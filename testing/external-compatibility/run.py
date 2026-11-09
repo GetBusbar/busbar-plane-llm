@@ -9,6 +9,7 @@ fixture is not an inference engine. Existing format checks remain independent.
 """
 import argparse
 from contextlib import contextmanager
+import errno
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -20,6 +21,7 @@ import re
 import signal
 import socket
 import subprocess
+import sys
 import tarfile
 import tempfile
 import shutil
@@ -89,6 +91,31 @@ def port():
         s.bind(('127.0.0.1', 0)); return s.getsockname()[1]
 
 
+def signal_owned_group(child, signum):
+    try:
+        os.killpg(child.pid, signum)
+    except ProcessLookupError:
+        pass
+    except PermissionError as error:
+        # XNU excludes SZOMB members from group signalling and may return EPERM
+        # after a shutdown/timeout race leaves only zombies. Never treat a
+        # reaped leader alone as proof that denied descendant cleanup is safe.
+        # https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_sig.c
+        if (sys.platform != 'darwin' or error.errno != errno.EPERM
+                or child.poll() is None):
+            raise
+        table = subprocess.check_output(
+            ['/bin/ps', '-axo', 'pgid=,stat='], text=True, timeout=1)
+        rows = [line.split() for line in table.splitlines() if line.strip()]
+        if not rows:
+            raise RuntimeError('cannot establish completed process-group state')
+        for row in rows:
+            if len(row) != 2 or not row[0].isdigit() or not row[1]:
+                raise RuntimeError('cannot parse process-group state')
+            if int(row[0]) == child.pid and not row[1].startswith('Z'):
+                raise
+
+
 @contextmanager
 def process(argv, log, env):
     with log.open('wb') as out:
@@ -96,10 +123,10 @@ def process(argv, log, env):
         try: yield child
         finally:
             if child.poll() is None:
-                os.killpg(child.pid, signal.SIGTERM)
+                signal_owned_group(child, signal.SIGTERM)
                 try: child.wait(timeout=10)
                 except subprocess.TimeoutExpired:
-                    os.killpg(child.pid, signal.SIGKILL); child.wait(timeout=5)
+                    signal_owned_group(child, signal.SIGKILL); child.wait(timeout=5)
 
 
 def wait_http(url, child):
