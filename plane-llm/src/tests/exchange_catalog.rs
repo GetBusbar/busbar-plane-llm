@@ -81,7 +81,37 @@ fn the_listing_paths_are_exact_catalog_claims_on_get() {
     }
     assert_eq!(
         all.iter().filter(|c| c.flags & CLAIM_CATALOG != 0).count(),
-        2,
-        "only the two listing paths are catalogs"
+        3,
+        "two listing paths and the single-model lookup are catalogs"
     );
+}
+
+#[test]
+fn single_model_lookup_returns_only_a_caller_visible_model_object() {
+    let names = vec!["visible".to_string(), "ft:model:tenant".to_string()];
+    for (path, id) in [
+        ("/v1/models/visible", "visible"),
+        ("/v1/models/ft%3Amodel%3Atenant", "ft:model:tenant"),
+    ] {
+        let answer = render_listing(path, &[], &names);
+        assert_eq!(answer.status, 200);
+        let body: serde_json::Value = serde_json::from_slice(&answer.body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"id": id, "object": "model", "created": 0, "owned_by": "busbar"})
+        );
+    }
+    for path in ["/v1/models/hidden", "/v1/models/"] {
+        let answer = render_listing(path, &[], &names);
+        assert_eq!(answer.status, 404);
+        let body: serde_json::Value = serde_json::from_slice(&answer.body).unwrap();
+        assert_eq!(body["error"]["code"], "model_not_found");
+        assert!(!String::from_utf8(answer.body).unwrap().contains("visible"));
+    }
+    let all = claims();
+    let claim = all
+        .iter()
+        .find(|c| c.verb == "GET" && c.target == "/v1/models/")
+        .unwrap();
+    assert_eq!(claim.flags & (CLAIM_EXACT | CLAIM_CATALOG), CLAIM_CATALOG);
 }

@@ -27,6 +27,12 @@ counts. A buffering observation proxy records fixture I/O; this does not assess
 stream timing or latency. Missing endpoints, empty/partial results, duplicates,
 failed assertions or contradictory exit status cannot pass.
 
+The fixture declares an OpenAI Chat upstream. Both Responses checks exercise the
+actual Responses ingress and its conversion to that upstream; upstream evidence
+therefore requires four Chat requests plus the two audio requests, rather than
+incorrectly requiring an outgoing Responses request. This does not claim a native
+Responses upstream was exercised.
+
 The separate OpenAI-owned `gpt-oss/compatibility-test` is also pinned. Its whole
 case file, both API types and five repetitions remain owed. It tests semantic tool
 calling and needs a genuine capable model plus authorization to use it; this local

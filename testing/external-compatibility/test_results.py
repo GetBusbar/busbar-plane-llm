@@ -13,6 +13,15 @@ spec = importlib.util.spec_from_file_location('external', Path(__file__).with_na
 a = importlib.util.module_from_spec(spec); spec.loader.exec_module(a)
 
 class ResultTests(unittest.TestCase):
+    def test_translated_responses_still_require_all_six_actual_upstream_hops(self):
+        traffic=[{'method':'POST','path':'/v1/chat/completions'} for _ in range(4)]
+        traffic += [{'method':'POST','path':'/v1/audio/transcriptions'},
+                    {'method':'POST','path':'/v1/audio/speech'}]
+        self.assertEqual(a.upstream_coverage(traffic)['post_counts']['/chat/completions'],4)
+        for i in range(len(traffic)):
+            with self.subTest(missing=i),self.assertRaises(ValueError):
+                a.upstream_coverage(traffic[:i]+traffic[i+1:])
+
     def test_subject_composition_preserves_other_pins_and_requires_candidate(self):
         pinned={'name':'busbar-plane-llm','version':'1.6.0','source':'git+https://example/plane#old'}
         path={'name':'busbar-plane-llm','version':'1.6.0'}

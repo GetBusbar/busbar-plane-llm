@@ -743,6 +743,16 @@ pub fn claims() -> Vec<ClaimSpec> {
         claim.refusal_dialect = dialect_of(crate::exchange::arrive::envelope_for(path));
         claim
     });
+    let model = std::iter::once({
+        let mut claim = ClaimSpec::new(
+            "GET",
+            crate::exchange::catalog::MODEL_PATH_PREFIX,
+            TRANSPORT,
+            CLAIM_CATALOG,
+        );
+        claim.refusal_dialect = dialect_of("openai");
+        claim
+    });
     let claimed = DIALECT_CLAIMS
         .iter()
         .copied()
@@ -774,6 +784,7 @@ pub fn claims() -> Vec<ClaimSpec> {
         .chain(entries)
         .chain(signed)
         .chain(catalogs)
+        .chain(model)
         .chain(fallbacks)
         .collect()
 }

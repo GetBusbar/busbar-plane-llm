@@ -3,7 +3,8 @@
 
 //! The list-models catalog, rendered: `GET /v1/models` and `GET /v1beta/models` answer the names the
 //! kernel lists for the caller in the envelope of the dialect the request names (answered with no
-//! unit; the plane renders, the kernel lists).
+//! unit; the plane renders, the kernel lists). OpenAI model retrieval selects one
+//! name from that same caller-visible list.
 
 use crate::codec::protocol::ProtocolDecl;
 
@@ -18,6 +19,8 @@ const SNIFF_PATH: &str = "/v1/models";
 pub const BETA_PATH: &str = "/v1beta/models";
 /// The listing route every dialect shares.
 pub const PATH: &str = "/v1/models";
+/// OpenAI's single-model lookup, using only the caller-visible catalog names.
+pub const MODEL_PATH_PREFIX: &str = "/v1/models/";
 
 /// What the caller reads: the status, the head fields and the body.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,6 +75,26 @@ pub fn render_listing(
     fields: &[(Vec<u8>, Vec<u8>)],
     names: &[String],
 ) -> ModelsCatalogAnswer {
+    if let Some(encoded) = path.strip_prefix(MODEL_PATH_PREFIX) {
+        let requested = super::arrive::percent_decode(encoded);
+        let found = names
+            .iter()
+            .find(|name| !requested.is_empty() && **name == requested);
+        let value = found.map_or_else(
+            || {
+                serde_json::json!({"error": {
+                    "message": "The model does not exist or is not available.",
+                    "type": "invalid_request_error", "param": null, "code": "model_not_found"
+                }})
+            },
+            |name| crate::codec::openai_chat::model_object(name),
+        );
+        return ModelsCatalogAnswer {
+            status: if found.is_some() { 200 } else { 404 },
+            fields: vec![("content-type".to_string(), b"application/json".to_vec())],
+            body: serde_json::to_vec(&value).unwrap_or_default(),
+        };
+    }
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let value = dialect(path, fields)
         .and_then(|d| d.models_list_envelope)

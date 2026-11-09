@@ -229,6 +229,20 @@ def build_environment(environment, workspace):
             'PYTHONDONTWRITEBYTECODE':'1'}
 
 
+def upstream_coverage(traffic):
+    # The fixture declares an OpenAI Chat upstream. Busbar legitimately converts
+    # both Responses ingress checks to Chat; the unmodified external judge tests
+    # the Responses replies at the actual ingress URL. Require all six real hops.
+    counts = {path: sum(r['method']=='POST' and r['path'].split('?')[0].endswith(path)
+                       for r in traffic)
+              for path in ('/chat/completions','/audio/transcriptions','/audio/speech')}
+    if counts['/chat/completions'] < 4 or any(counts[p] < 1 for p in
+            ('/audio/transcriptions','/audio/speech')):
+        raise ValueError('actual Busbar traffic did not cover all six declared upstream hops')
+    return {'provider_protocol':'openai', 'post_counts':counts,
+            'responses_ingress':'translated to the configured Chat upstream; judged at ingress'}
+
+
 def verify_composition(before, after):
     def others(lock):
         return [p for p in lock['package'] if p['name'] != 'busbar-plane-llm']
@@ -349,10 +363,7 @@ def main():
                     result['subject_endpoint'] = url
                     subject = run_judge(workspace/'tester',url,key,expected,out,'subject',env)
                     independent['subject'] = subject
-            required_paths = ('/chat/completions','/responses','/audio/transcriptions','/audio/speech')
-            if any(not any(r['method']=='POST' and r['path'].split('?')[0].endswith(path) for r in traffic)
-                   for path in required_paths):
-                raise ValueError('actual Busbar upstream traffic did not cover every requested endpoint')
+            result['upstream_coverage'] = upstream_coverage(traffic)
             result['network_evidence_sha256'] = digest((out/'busbar-network/index.json').read_bytes())
             independent['status'] = 'pass' if subject['pass']==len(expected) else 'fail'
             # Even a successful independent proxy profile cannot satisfy unrun vendor semantics.

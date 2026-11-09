@@ -40,11 +40,13 @@ pub fn protocol() -> Protocol {
 /// OpenAI's `GET /v1/models` envelope: `model` objects (`owned_by: "busbar"`, `created: 0`) in
 /// `{ "object": "list", "data": [...] }`.
 fn models_list_envelope(names: &[&str]) -> serde_json::Value {
-    let data: Vec<serde_json::Value> = names
-        .iter()
-        .map(|id| serde_json::json!({ (keys::ID): id, (keys::OBJECT): keys::MODEL, (CREATED): 0, "owned_by": "busbar" }))
-        .collect();
+    let data: Vec<serde_json::Value> = names.iter().map(|id| model_object(id)).collect();
     serde_json::json!({ (keys::OBJECT): LIST, (keys::DATA): data })
+}
+
+/// A model object shared by the list and retrieve endpoints.
+pub(crate) fn model_object(id: &str) -> serde_json::Value {
+    serde_json::json!({ (keys::ID): id, (keys::OBJECT): keys::MODEL, (CREATED): 0, "owned_by": "busbar" })
 }
 
 /// Router detection: `/v1/chat/completions` (7), then the OpenAI-family JSON/audio/image ops
