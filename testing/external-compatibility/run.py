@@ -25,6 +25,7 @@ import tempfile
 import shutil
 import threading
 import time
+import tomllib
 import urllib.request
 
 HERE = Path(__file__).resolve().parent
@@ -226,6 +227,56 @@ def build_environment(environment, workspace):
             'PYTHONDONTWRITEBYTECODE':'1'}
 
 
+def verify_composition(before, after):
+    def others(lock):
+        return [p for p in lock['package'] if p['name'] != 'busbar-plane-llm']
+    if others(before) != others(after):
+        raise ValueError('external subject composition changed unrelated dependency pins')
+    plane = [p for p in after['package'] if p['name'] == 'busbar-plane-llm']
+    if len(plane) != 1 or 'source' in plane[0]:
+        raise ValueError('external subject does not resolve exactly the candidate plane')
+
+
+def build_subject(checkout, workspace, out, env):
+    """Compose the actual candidate for the external judge, independent of the native oracle."""
+    host = workspace/'host'
+    host.mkdir()
+    archive = subprocess.Popen(['git','-C',checkout,'archive','--format=tar','HEAD'],stdout=subprocess.PIPE)
+    try:
+        with tarfile.open(fileobj=archive.stdout,mode='r|') as source:
+            source.extractall(host,filter='data')
+    finally:
+        archive.stdout.close()
+        code = archive.wait()
+    if code: raise ValueError('immutable host source archive failed')
+    manifest = host/'dist/default/Cargo.toml'
+    lock = host/'dist/default/Cargo.lock'
+    document = tomllib.loads(manifest.read_text())
+    url = document['workspace']['dependencies']['busbar-plane-llm']['git']
+    before = tomllib.loads(lock.read_text())
+    patch = 'patch.' + json.dumps(url) + '.busbar-plane-llm.path=' + json.dumps(str(REPO/'plane-llm'))
+    with (out/'subject-compose.log').open('wb') as log:
+        subprocess.run(['cargo','update','--manifest-path',str(manifest),'-p','busbar-plane-llm',
+                        '--config',patch],env=env,stdout=log,stderr=log,check=True,timeout=300)
+        verify_composition(before,tomllib.loads(lock.read_text()))
+        metadata = subprocess.check_output(['cargo','metadata','--locked','--format-version','1',
+            '--manifest-path',str(manifest),'--config',patch],env=env,stderr=log,text=True,timeout=300)
+    planes = [p for p in json.loads(metadata)['packages'] if p['name']=='busbar-plane-llm']
+    if len(planes)!=1 or Path(planes[0]['manifest_path']).resolve()!=(REPO/'plane-llm/Cargo.toml').resolve():
+        raise ValueError('compiled subject metadata names another plane source')
+    target = workspace/'subject-target'
+    with (out/'subject-build.log').open('wb') as log:
+        subprocess.run(['cargo','build','--locked','--manifest-path',str(manifest),
+            '--bin','busbar','--target-dir',str(target),'--config',patch],
+            env={**env,'CARGO_PROFILE_DEV_DEBUG':'0'},stdout=log,stderr=log,check=True,timeout=3600)
+    binary = target/'debug/busbar'
+    if not binary.is_file(): raise ValueError('actual assembled binary missing')
+    return binary, {'assembled_lock_sha256':digest(lock.read_bytes()),
+        'host_manifest_sha256':digest(manifest.read_bytes()),
+        'candidate_manifest_sha256':digest((REPO/'plane-llm/Cargo.toml').read_bytes()),
+        'candidate_resolved':True,'unrelated_dependency_pins_unchanged':True}
+
+
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument('--out', type=Path, required=True)
     args = ap.parse_args(); out = args.out.resolve(); out.mkdir(parents=True, exist_ok=False)
@@ -286,10 +337,8 @@ def main():
             independent['negative_control'] = negative
             if control['pass'] != len(expected) or negative['fail'] != len(expected):
                 raise ValueError('published control or deliberately broken negative control did not hold')
-            with (out/'subject-build.stderr').open('wb') as log:
-                built = subprocess.run(['bash',str(REPO/'testing/conformance/llm.sh'),'--subject'],env=env,stdout=subprocess.PIPE,stderr=log,check=True,timeout=1800)
-            binary = Path(built.stdout.decode().strip().splitlines()[-1])
-            if not binary.is_file(): raise ValueError('existing harness produced no actual Busbar executable')
+            binary, composition = build_subject(checkout,workspace,out,env)
+            result['subject_composition'] = composition
             result['binary_sha256'] = digest(binary.read_bytes())
             with recording_upstream(out/'busbar-network',upstream) as (observed_port, traffic):
                 with busbar(binary,workspace/'subject',observed_port,env) as (url,key):

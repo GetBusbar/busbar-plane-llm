@@ -13,6 +13,16 @@ spec = importlib.util.spec_from_file_location('external', Path(__file__).with_na
 a = importlib.util.module_from_spec(spec); spec.loader.exec_module(a)
 
 class ResultTests(unittest.TestCase):
+    def test_subject_composition_preserves_other_pins_and_requires_candidate(self):
+        pinned={'name':'busbar-plane-llm','version':'1.6.0','source':'git+https://example/plane#old'}
+        path={'name':'busbar-plane-llm','version':'1.6.0'}
+        other={'name':'retained','version':'1.0.0','checksum':'original'}
+        before={'package':[pinned,other]}
+        a.verify_composition(before,{'package':[path,other]})
+        for packages in ([pinned,other],[path,{**other,'version':'2.0.0'}],[path,path,other],[other]):
+            with self.subTest(packages=packages),self.assertRaises(ValueError):
+                a.verify_composition(before,{'package':packages})
+
     def test_disposable_build_paths_keep_native_short_tmpdir(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)

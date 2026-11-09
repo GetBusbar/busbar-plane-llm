@@ -9,8 +9,13 @@ The independent MIT tester's **entire six-suite default profile**, plus its publ
 
 1. Its own published mockserver (control).
 2. A deliberately broken HTTP peer (every selected suite must fail).
-3. The actual Busbar executable built by the existing `llm.sh --subject` harness,
-   using that same published mockserver as controlled upstream.
+3. The actual assembled Busbar executable built from the immutable host with this
+   candidate plane, using that same published mockserver as controlled upstream.
+
+The disposable composition verifies that Cargo resolves this candidate plane and
+that unrelated dependency pins remain unchanged, then builds with `--locked` and
+retains the assembled lock and binary hashes. This independent evaluation does
+not depend on the internal signed recording oracle; native admission still does.
 
 This is a complete execution of that declared eight-suite profile, not the tester's
 whole API roster. Its definitions are SDK interoperability checks, including
@@ -32,7 +37,7 @@ It never synthesizes tool-call answers to satisfy the vendor suite.
 Protected CI runs:
 
 ```sh
-# Set the existing immutable host/checkout, judge authority and task-owned target.
+# Set the existing immutable host/checkout and task-owned target.
 # CONFORMANCE_OUT must be a fresh directory under the CI evidence area.
 bash testing/conformance/external-openai.sh
 ```
