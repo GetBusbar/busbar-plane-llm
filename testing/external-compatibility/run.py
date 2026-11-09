@@ -21,6 +21,8 @@ import signal
 import socket
 import subprocess
 import tarfile
+import tempfile
+import shutil
 import threading
 import time
 import urllib.request
@@ -217,6 +219,13 @@ def run_judge(binary, url, key, expected, out, name, env):
     return parse_results(raw, expected, result.returncode)
 
 
+def build_environment(environment, workspace):
+    # Keep the native runner's short TMPDIR, including for Rust/SQLite fixtures.
+    return {**environment, 'GOCACHE':str(workspace/'go-cache'),
+            'GOMODCACHE':str(workspace/'go-mod'), 'GOPATH':str(workspace/'go-path'),
+            'PYTHONDONTWRITEBYTECODE':'1'}
+
+
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument('--out', type=Path, required=True)
     args = ap.parse_args(); out = args.out.resolve(); out.mkdir(parents=True, exist_ok=False)
@@ -226,14 +235,25 @@ def main():
         'repo': 'GetBusbar/busbar-plane-llm',
         'source': subprocess.check_output(['git','-C',str(REPO),'rev-parse','HEAD'],text=True).strip(),
         'host': os.environ.get('BUSBAR_PIN'), 'judge_pins':pins, 'judges': {}}
+    scratch = None
+    workspace = None
     try:
+        scratch_parent = os.environ.get('CARGO_TARGET_DIR') or os.environ.get('TMPDIR')
+        if not scratch_parent:
+            raise ValueError('task-owned scratch root required')
+        Path(scratch_parent).mkdir(parents=True, exist_ok=True)
+        scratch = tempfile.TemporaryDirectory(prefix='external-compat-',dir=scratch_parent)
+        workspace = Path(scratch.name)
         checkout = os.environ.get('BUSBAR_CHECKOUT')
         if not checkout or not re.fullmatch('[0-9a-f]{40}', result['host'] or ''):
             raise ValueError('immutable actual host checkout and full revision required')
         if subprocess.check_output(['git','-C',checkout,'rev-parse','HEAD'],text=True).strip() != result['host']:
             raise ValueError('actual host checkout differs from declared revision')
-        tester, semantic = out/'tester-source', out/'openai-source'
-        download(pins['beranekio'], tester); download(pins['gpt_oss'], semantic)
+        tester, semantic = workspace/'tester-source', workspace/'openai-source'
+        result['source_archives_sha256'] = {'beranekio':download(pins['beranekio'], tester),
+            'gpt_oss':download(pins['gpt_oss'], semantic)}
+        (out/'judge-pins.json').write_text(json.dumps(pins,indent=2)+'\n')
+        shutil.copyfile(semantic/pins['gpt_oss']['case_file'],out/'gpt-oss-cases.jsonl')
         result['judges']['gpt_oss'] = semantic_dependency(pins['gpt_oss'], semantic)
         expected = pins['beranekio']['default_suites'] + pins['beranekio']['additional_requested_suites']
         independent = {'commit':pins['beranekio']['commit'], 'sdk':pins['beranekio']['sdk'],
@@ -244,15 +264,15 @@ def main():
         actual = re.search(r'var DefaultSuites = \[\]string\{(.*?)\}', source, re.S)
         if not actual or re.findall(r'"([a-z0-9_]+)"', actual[1]) != pins['beranekio']['default_suites']:
             raise ValueError('pinned upstream default roster disagrees with declared owed cases')
-        env = {**os.environ, 'GOCACHE':str(out/'go-cache'), 'GOMODCACHE':str(out/'go-mod'),
-               'GOPATH':str(out/'go-path'), 'TMPDIR':str(out), 'PYTHONDONTWRITEBYTECODE':'1'}
+        env = build_environment(os.environ,workspace)
         for name, package in [('tester','./cmd/openai-compatibility-tester'),('mock','./cmd/mockserver')]:
             with (out/('build-'+name+'.log')).open('wb') as log:
-                subprocess.run(['go','build','-mod=readonly','-o',str(out/name),package],cwd=tester,env=env,stdout=log,stderr=log,check=True,timeout=600)
+                subprocess.run(['go','build','-mod=readonly','-modcacherw','-o',str(workspace/name),package],cwd=tester,env=env,stdout=log,stderr=log,check=True,timeout=600)
+        result['judge_binaries_sha256'] = {name:digest((workspace/name).read_bytes()) for name in ('tester','mock')}
         upstream = port()
-        with process([str(out/'mock'),'-addr',f'127.0.0.1:{upstream}'],out/'upstream.log',env) as child:
+        with process([str(workspace/'mock'),'-addr',f'127.0.0.1:{upstream}'],out/'upstream.log',env) as child:
             wait_http(f'http://127.0.0.1:{upstream}/v1/models',child)
-            control = run_judge(out/'tester',f'http://127.0.0.1:{upstream}/v1','fixture-only',expected,out,'control',env)
+            control = run_judge(workspace/'tester',f'http://127.0.0.1:{upstream}/v1','fixture-only',expected,out,'control',env)
             independent['control'] = control
             class Broken(BaseHTTPRequestHandler):
                 def do_GET(self): self.send_error(404)
@@ -261,7 +281,7 @@ def main():
             negative_server = ThreadingHTTPServer(('127.0.0.1',0),Broken)
             thread = threading.Thread(target=negative_server.serve_forever,daemon=True); thread.start()
             try:
-                negative = run_judge(out/'tester',f'http://127.0.0.1:{negative_server.server_port}/v1','fixture-only',expected,out,'negative',env)
+                negative = run_judge(workspace/'tester',f'http://127.0.0.1:{negative_server.server_port}/v1','fixture-only',expected,out,'negative',env)
             finally: negative_server.shutdown(); negative_server.server_close(); thread.join(timeout=5)
             independent['negative_control'] = negative
             if control['pass'] != len(expected) or negative['fail'] != len(expected):
@@ -272,9 +292,11 @@ def main():
             if not binary.is_file(): raise ValueError('existing harness produced no actual Busbar executable')
             result['binary_sha256'] = digest(binary.read_bytes())
             with recording_upstream(out/'busbar-network',upstream) as (observed_port, traffic):
-                with busbar(binary,out/'subject',observed_port,env) as (url,key):
+                with busbar(binary,workspace/'subject',observed_port,env) as (url,key):
+                    result['subject_configuration_sha256'] = {name:digest((workspace/'subject'/name).read_bytes())
+                        for name in ('config.yaml','providers.yaml')}
                     result['subject_endpoint'] = url
-                    subject = run_judge(out/'tester',url,key,expected,out,'subject',env)
+                    subject = run_judge(workspace/'tester',url,key,expected,out,'subject',env)
                     independent['subject'] = subject
             required_paths = ('/chat/completions','/responses','/audio/transcriptions','/audio/speech')
             if any(not any(r['method']=='POST' and r['path'].split('?')[0].endswith(path) for r in traffic)
@@ -285,8 +307,21 @@ def main():
             # Even a successful independent proxy profile cannot satisfy unrun vendor semantics.
             result['status'] = 'not-run' if subject['pass']==len(expected) else 'fail'
     except Exception as error:
-        result['reason'] = f'{type(error).__name__}: {error}'
+        result['reason'] = (f'{type(error).__name__}: external process failed; see stage logs'
+                            if isinstance(error,(subprocess.CalledProcessError,subprocess.TimeoutExpired))
+                            else f'{type(error).__name__}: {error}')
     finally:
+        try:
+            if workspace is not None and (workspace/'subject').is_dir():
+                for path in (workspace/'subject').glob('*.log'):
+                    shutil.copyfile(path,out/('subject-'+path.name))
+        except OSError as error:
+            result.update(status='fail',reason=f'evidence log preservation failed: {type(error).__name__}')
+        try:
+            if scratch is not None:
+                scratch.cleanup()
+        except OSError as error:
+            result.update(status='fail',reason=f'disposable workspace cleanup failed: {type(error).__name__}')
         (out/'evaluation.json').write_text(json.dumps(result,indent=2)+'\n')
     return 0 if result['status']=='pass' else 1
 

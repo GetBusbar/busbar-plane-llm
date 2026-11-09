@@ -13,6 +13,21 @@ spec = importlib.util.spec_from_file_location('external', Path(__file__).with_na
 a = importlib.util.module_from_spec(spec); spec.loader.exec_module(a)
 
 class ResultTests(unittest.TestCase):
+    def test_disposable_build_paths_keep_native_short_tmpdir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            original={'TMPDIR':'/short/native-tmp','CARGO_TARGET_DIR':str(root)}
+            with tempfile.TemporaryDirectory(prefix='external-compat-',dir=root) as scratch:
+                workspace=Path(scratch)
+                env=a.build_environment(original,workspace)
+                self.assertEqual(env['TMPDIR'],'/short/native-tmp')
+                for key in ('GOCACHE','GOMODCACHE','GOPATH'):
+                    self.assertTrue(Path(env[key]).is_relative_to(workspace))
+                    Path(env[key]).mkdir()
+                    (Path(env[key])/'disposable').write_text('cache')
+            self.assertFalse(workspace.exists())
+            self.assertEqual(list(root.iterdir()),[])
+
     def test_complete_named_external_results(self):
         raw = b'==> progress\n2 of 2 suites passed\n  [PASS] first\n  [PASS] second\n'
         self.assertEqual(a.parse_results(raw,['first','second'],0)['pass'],2)

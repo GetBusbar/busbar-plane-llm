@@ -37,6 +37,11 @@ Protected CI runs:
 bash testing/conformance/external-openai.sh
 ```
 
+Downloaded source trees, Go dependencies/caches and judge binaries live in a disposable
+subdirectory of the task-owned target and are removed on exit. Native `TMPDIR` is
+preserved. Evidence retains pins, source and binary hashes, the owed case roster,
+raw results/logs and network traffic, without archiving toolchains or Go caches.
+
 The command writes `evaluation.json` and exits nonzero until all required evidence
 exists. Missing toolchains/build failures are failed executions, not skipped green.
 External code/dependencies and the actual endpoint profile run only in CI. Local
