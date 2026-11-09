@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""External endpoint judges over real Busbar; no live provider inference or credits.
+
+The independent judge's published mockserver is the controlled upstream. All of
+its default suites plus both audio suites are owed, with unchanged assertions.
+OpenAI's separate semantic tool-calling suite remains explicitly not-run: this
+fixture is not an inference engine. Existing format checks remain independent.
+"""
+import argparse
+from contextlib import contextmanager
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import subprocess
+import tarfile
+import threading
+import time
+import urllib.request
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent.parent
+
+
+def digest(data): return hashlib.sha256(data).hexdigest()
+
+
+def download(pin, dest):
+    raw = urllib.request.urlopen(pin['repository'].replace('https://github.com/', 'https://codeload.github.com/')
+                                 + '/tar.gz/' + pin['commit'], timeout=60).read()
+    if digest(raw) != pin['archive_sha256']:
+        raise ValueError('external source archive digest mismatch')
+    dest.mkdir(parents=True, exist_ok=False)
+    with tarfile.open(fileobj=io.BytesIO(raw), mode='r:gz') as archive:
+        for item in archive:
+            if item.isdir(): continue
+            parts = Path(item.name).parts[1:]
+            if not item.isfile() or not parts or any(p in ('..', '/') for p in parts):
+                raise ValueError('external archive has unsafe entry')
+            path = dest.joinpath(*parts)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(archive.extractfile(item).read())
+    return digest(raw)
+
+
+def parse_results(raw, expected, exit_code):
+    """Read the external runner's own terminal summary, never infer missing passes."""
+    text = raw.decode('utf-8', errors='strict')
+    rows = re.findall(r'^  \[(PASS|FAIL)\] ([a-z0-9_]+)(?::.*)?$', text, re.M)
+    if len(rows) != len(expected) or len({r[1] for r in rows}) != len(rows) or {r[1] for r in rows} != set(expected):
+        raise ValueError('missing, duplicate or unexpected external suite result')
+    passed = sum(status == 'PASS' for status, _ in rows)
+    summary = re.findall(r'^(\d+) of (\d+) suites passed$', text, re.M)
+    if summary != [(str(passed), str(len(expected)))]:
+        raise ValueError('external summary disagrees with per-suite results')
+    if (exit_code == 0) != (passed == len(expected)):
+        raise ValueError('external exit code disagrees with actual assertions')
+    return {'expected': len(expected), 'run': len(rows), 'pass': passed,
+            'fail': len(rows)-passed, 'skip': 0,
+            'suites': {name: status.lower() for status, name in rows},
+            'raw_sha256': digest(raw)}
+
+
+def semantic_dependency(pin, root):
+    cases = (root / pin['case_file']).read_bytes()
+    roster = [json.loads(line) for line in cases.splitlines() if line.strip()]
+    if not roster: raise ValueError('empty OpenAI semantic case roster')
+    return {'status': 'not-run', 'commit': pin['commit'], 'case_file_sha256': digest(cases),
+            'expected_cases': len(roster), 'api_types': pin['api_types'], 'repetitions': pin['repetitions'],
+            'expected': len(roster)*len(pin['api_types'])*pin['repetitions'],
+            'run': 0, 'pass': 0, 'fail': 0, 'skip': 0,
+            'not_run': len(roster)*len(pin['api_types'])*pin['repetitions'], 'reason': pin['dependency']}
+
+
+def port():
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0)); return s.getsockname()[1]
+
+
+@contextmanager
+def process(argv, log, env):
+    with log.open('wb') as out:
+        child = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT, env=env, start_new_session=True)
+        try: yield child
+        finally:
+            if child.poll() is None:
+                os.killpg(child.pid, signal.SIGTERM)
+                try: child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    os.killpg(child.pid, signal.SIGKILL); child.wait(timeout=5)
+
+
+def wait_http(url, child):
+    for _ in range(400):
+        if child.poll() is not None: raise ValueError('fixture process exited before readiness')
+        try:
+            with urllib.request.urlopen(url, timeout=.2) as r:
+                if r.status == 200: return
+        except (OSError, urllib.error.HTTPError): pass
+        time.sleep(.05)
+    raise ValueError('fixture did not become ready')
+
+
+@contextmanager
+def busbar(binary, work, upstream_port, env):
+    """The existing audio fixture's product bootstrap, including supported migration."""
+    work.mkdir()
+    listen, admin = port(), port()
+    signing = subprocess.run([str(binary), '--generate-signing-key'], capture_output=True, env=env, check=True).stdout
+    (work/'signing.key').write_bytes(signing)
+    (work/'providers.yaml').write_text('openai:\n  protocol: openai\n  base_url: "http://127.0.0.1:%d"\n' % upstream_port)
+    config = work/'config.yaml'
+    config.write_text(f'''listen: "127.0.0.1:{listen}"
+admin_listen: "127.0.0.1:{admin}"
+advanced:
+  allow_destinations: ["127.0.0.1"]
+identity-providers:
+  admin-tokens:
+    module: admin-tokens
+    token: {{ env: BUSBAR_ADMIN_TOKEN }}
+auth:
+  chain: [keys]
+  signing_key: {{ file: {json.dumps(str(work/'signing.key'))} }}
+  admin_auth: [admin-tokens]
+groups:
+  conformance:
+    limits: [{{ requests: 100000, per: day }}]
+providers:
+  openai:
+    api_key: {{ env: EXTERNAL_FIXTURE_KEY }}
+models:
+  m-openai-chat:
+    provider: openai
+pools:
+  compatibility:
+    members: [{{ model: m-openai-chat }}]
+''')
+    env = {**env, 'BUSBAR_CONFIG': str(config), 'BUSBAR_PROVIDERS': str(work/'providers.yaml'),
+           'BUSBAR_ADMIN_TOKEN': 'external-compatibility-local-admin', 'EXTERNAL_FIXTURE_KEY': 'fixture-only'}
+    with (work/'validation.log').open('wb') as log:
+        valid = subprocess.run([str(binary), '--validate'], env=env, stdout=log, stderr=log)
+        if valid.returncode:
+            migrated = subprocess.run([str(binary), '--migrate-config', str(config)], env=env, stdout=subprocess.PIPE, stderr=log, check=True)
+            if not migrated.stdout: raise ValueError('empty supported config migration')
+            config.write_bytes(migrated.stdout)
+            subprocess.run([str(binary), '--validate'], env=env, stdout=log, stderr=log, check=True)
+    with process([str(binary)], work/'busbar.log', env) as child:
+        wait_http(f'http://127.0.0.1:{listen}/healthz', child)
+        request = urllib.request.Request(f'http://127.0.0.1:{admin}/api/v1/admin/keys',
+            data=b'{"name":"external-compatibility","group":"conformance"}',
+            headers={'Authorization':'Bearer '+env['BUSBAR_ADMIN_TOKEN'], 'Content-Type':'application/json'})
+        with urllib.request.urlopen(request, timeout=10) as r: token = json.load(r).get('token')
+        if not token: raise ValueError('actual product minted no fixture key')
+        yield f'http://127.0.0.1:{listen}/v1', token
+
+
+@contextmanager
+def recording_upstream(directory, upstream_port):
+    """Observe actual Busbar upstream I/O without changing the published fixture bytes."""
+    directory.mkdir()
+    records = []
+    lock = threading.Lock()
+    class Recorder(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def forward(self):
+            body = self.rfile.read(int(self.headers.get('Content-Length', '0')))
+            if self.headers.get('Transfer-Encoding', '').lower() == 'chunked':
+                body = b''
+                while True:
+                    size = int(self.rfile.readline().split(b';')[0], 16)
+                    if not size:
+                        self.rfile.readline(); break
+                    body += self.rfile.read(size); self.rfile.read(2)
+            connection = http.client.HTTPConnection('127.0.0.1', upstream_port, timeout=60)
+            headers = {k:v for k,v in self.headers.items() if k.lower() not in
+                       ('host','connection','content-length','transfer-encoding')}
+            try:
+                connection.request(self.command, self.path, body=body, headers=headers)
+                response = connection.getresponse(); answer = response.read()
+                self.send_response(response.status)
+                for key, value in response.getheaders():
+                    if key.lower() not in ('content-length','connection','transfer-encoding'):
+                        self.send_header(key,value)
+                self.send_header('Content-Length',str(len(answer))); self.end_headers()
+                self.wfile.write(answer)
+                with lock:
+                    index = len(records)
+                    (directory/f'{index}.request').write_bytes(body)
+                    (directory/f'{index}.response').write_bytes(answer)
+                    records.append({'method':self.command,'path':self.path,'status':response.status,
+                        'request_sha256':digest(body),'response_sha256':digest(answer)})
+            finally: connection.close()
+        do_GET = forward
+        do_POST = forward
+    server = ThreadingHTTPServer(('127.0.0.1',0),Recorder)
+    thread = threading.Thread(target=server.serve_forever,daemon=True); thread.start()
+    try: yield server.server_port, records
+    finally:
+        server.shutdown(); server.server_close(); thread.join(timeout=5)
+        (directory/'index.json').write_text(json.dumps(records,indent=2)+'\n')
+
+
+def run_judge(binary, url, key, expected, out, name, env):
+    argv = [str(binary), '--base-url', url, '--api-key', key, '--model', 'm-openai-chat',
+            '--responses-model', 'm-openai-chat', '--whisper-model', 'm-openai-chat',
+            '--tts-model', 'm-openai-chat', '--suites', ','.join(expected)]
+    result = subprocess.run(argv, capture_output=True, env=env, timeout=600)
+    raw = result.stdout
+    (out/(name+'.stdout')).write_bytes(raw); (out/(name+'.stderr')).write_bytes(result.stderr)
+    return parse_results(raw, expected, result.returncode)
+
+
+def main():
+    ap = argparse.ArgumentParser(); ap.add_argument('--out', type=Path, required=True)
+    args = ap.parse_args(); out = args.out.resolve(); out.mkdir(parents=True, exist_ok=False)
+    pins = json.loads((HERE/'judges.json').read_text())
+    result = {'schema': 'busbar.external-endpoint-evaluation/1', 'status': 'fail',
+        'scope': 'Published external SDK endpoint criteria through actual Busbar with published controlled upstream; no live provider or certification.',
+        'repo': 'GetBusbar/busbar-plane-llm',
+        'source': subprocess.check_output(['git','-C',str(REPO),'rev-parse','HEAD'],text=True).strip(),
+        'host': os.environ.get('BUSBAR_PIN'), 'judge_pins':pins, 'judges': {}}
+    try:
+        checkout = os.environ.get('BUSBAR_CHECKOUT')
+        if not checkout or not re.fullmatch('[0-9a-f]{40}', result['host'] or ''):
+            raise ValueError('immutable actual host checkout and full revision required')
+        if subprocess.check_output(['git','-C',checkout,'rev-parse','HEAD'],text=True).strip() != result['host']:
+            raise ValueError('actual host checkout differs from declared revision')
+        tester, semantic = out/'tester-source', out/'openai-source'
+        download(pins['beranekio'], tester); download(pins['gpt_oss'], semantic)
+        result['judges']['gpt_oss'] = semantic_dependency(pins['gpt_oss'], semantic)
+        expected = pins['beranekio']['default_suites'] + pins['beranekio']['additional_requested_suites']
+        independent = {'commit':pins['beranekio']['commit'], 'sdk':pins['beranekio']['sdk'],
+            'profile':'all upstream default suites + audio_transcriptions + audio_speech; not full API conformance',
+            'expected_roster':expected, 'status':'fail'}
+        result['judges']['beranekio'] = independent
+        source = (tester/'internal/config/config.go').read_text()
+        actual = re.search(r'var DefaultSuites = \[\]string\{(.*?)\}', source, re.S)
+        if not actual or re.findall(r'"([a-z0-9_]+)"', actual[1]) != pins['beranekio']['default_suites']:
+            raise ValueError('pinned upstream default roster disagrees with declared owed cases')
+        env = {**os.environ, 'GOCACHE':str(out/'go-cache'), 'GOMODCACHE':str(out/'go-mod'),
+               'GOPATH':str(out/'go-path'), 'TMPDIR':str(out), 'PYTHONDONTWRITEBYTECODE':'1'}
+        for name, package in [('tester','./cmd/openai-compatibility-tester'),('mock','./cmd/mockserver')]:
+            with (out/('build-'+name+'.log')).open('wb') as log:
+                subprocess.run(['go','build','-mod=readonly','-o',str(out/name),package],cwd=tester,env=env,stdout=log,stderr=log,check=True,timeout=600)
+        upstream = port()
+        with process([str(out/'mock'),'-addr',f'127.0.0.1:{upstream}'],out/'upstream.log',env) as child:
+            wait_http(f'http://127.0.0.1:{upstream}/v1/models',child)
+            control = run_judge(out/'tester',f'http://127.0.0.1:{upstream}/v1','fixture-only',expected,out,'control',env)
+            independent['control'] = control
+            class Broken(BaseHTTPRequestHandler):
+                def do_GET(self): self.send_error(404)
+                def do_POST(self): self.send_error(404)
+                def log_message(self,*a): pass
+            negative_server = ThreadingHTTPServer(('127.0.0.1',0),Broken)
+            thread = threading.Thread(target=negative_server.serve_forever,daemon=True); thread.start()
+            try:
+                negative = run_judge(out/'tester',f'http://127.0.0.1:{negative_server.server_port}/v1','fixture-only',expected,out,'negative',env)
+            finally: negative_server.shutdown(); negative_server.server_close(); thread.join(timeout=5)
+            independent['negative_control'] = negative
+            if control['pass'] != len(expected) or negative['fail'] != len(expected):
+                raise ValueError('published control or deliberately broken negative control did not hold')
+            with (out/'subject-build.stderr').open('wb') as log:
+                built = subprocess.run(['bash',str(REPO/'testing/conformance/llm.sh'),'--subject'],env=env,stdout=subprocess.PIPE,stderr=log,check=True,timeout=1800)
+            binary = Path(built.stdout.decode().strip().splitlines()[-1])
+            if not binary.is_file(): raise ValueError('existing harness produced no actual Busbar executable')
+            result['binary_sha256'] = digest(binary.read_bytes())
+            with recording_upstream(out/'busbar-network',upstream) as (observed_port, traffic):
+                with busbar(binary,out/'subject',observed_port,env) as (url,key):
+                    result['subject_endpoint'] = url
+                    subject = run_judge(out/'tester',url,key,expected,out,'subject',env)
+                    independent['subject'] = subject
+            required_paths = ('/chat/completions','/responses','/audio/transcriptions','/audio/speech')
+            if any(not any(r['method']=='POST' and r['path'].split('?')[0].endswith(path) for r in traffic)
+                   for path in required_paths):
+                raise ValueError('actual Busbar upstream traffic did not cover every requested endpoint')
+            result['network_evidence_sha256'] = digest((out/'busbar-network/index.json').read_bytes())
+            independent['status'] = 'pass' if subject['pass']==len(expected) else 'fail'
+            # Even a successful independent proxy profile cannot satisfy unrun vendor semantics.
+            result['status'] = 'not-run' if subject['pass']==len(expected) else 'fail'
+    except Exception as error:
+        result['reason'] = f'{type(error).__name__}: {error}'
+    finally:
+        (out/'evaluation.json').write_text(json.dumps(result,indent=2)+'\n')
+    return 0 if result['status']=='pass' else 1
+
+
+if __name__ == '__main__': raise SystemExit(main())

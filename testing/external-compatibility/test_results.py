@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Targeted adapter tests only; upstream execution belongs to protected CI."""
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+import threading
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import unittest
+
+spec = importlib.util.spec_from_file_location('external', Path(__file__).with_name('run.py'))
+a = importlib.util.module_from_spec(spec); spec.loader.exec_module(a)
+
+class ResultTests(unittest.TestCase):
+    def test_complete_named_external_results(self):
+        raw = b'==> progress\n2 of 2 suites passed\n  [PASS] first\n  [PASS] second\n'
+        self.assertEqual(a.parse_results(raw,['first','second'],0)['pass'],2)
+
+    def test_empty_partial_duplicate_unexpected_and_contradictory_never_pass(self):
+        for raw,rc in [(b'',0),(b'1 of 1 suites passed\n  [PASS] first\n',0),
+            (b'2 of 2 suites passed\n  [PASS] first\n  [PASS] first\n',0),
+            (b'2 of 2 suites passed\n  [PASS] first\n  [PASS] other\n',0),
+            (b'2 of 2 suites passed\n  [PASS] first\n  [FAIL] second: broken\n',0),
+            (b'2 of 2 suites passed\n  [PASS] first\n  [PASS] second\n',1)]:
+            with self.subTest(raw=raw),self.assertRaises(ValueError): a.parse_results(raw,['first','second'],rc)
+
+    def test_failed_assertions_survive(self):
+        result=a.parse_results(b'1 of 2 suites passed\n  [PASS] first\n  [FAIL] second: bad\n',['first','second'],1)
+        self.assertEqual(result['fail'],1)
+        self.assertEqual(result['suites']['second'],'fail')
+
+    def test_network_recorder_preserves_fixture_bytes(self):
+        class Fixture(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body=self.rfile.read(int(self.headers['Content-Length']))
+                self.send_response(200);self.end_headers();self.wfile.write(body)
+            def log_message(self,*a): pass
+        server=ThreadingHTTPServer(('127.0.0.1',0),Fixture)
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                directory=Path(tmp)/'network'
+                with a.recording_upstream(directory,server.server_port) as (port,records):
+                    request=urllib.request.Request(f'http://127.0.0.1:{port}/v1/responses',data=b'\x00fixture\xff')
+                    with urllib.request.urlopen(request,timeout=3) as response:
+                        self.assertEqual(response.read(),b'\x00fixture\xff')
+                self.assertEqual(len(records),1)
+                self.assertEqual((directory/'0.request').read_bytes(),b'\x00fixture\xff')
+                self.assertEqual((directory/'0.response').read_bytes(),b'\x00fixture\xff')
+                self.assertEqual(records[0]['request_sha256'],a.digest(b'\x00fixture\xff'))
+        finally:
+            server.shutdown();server.server_close();thread.join(timeout=3)
+
+    def test_semantic_model_dependency_cannot_turn_green(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);(root/'cases.jsonl').write_text('{"tool":"one"}\n{"tool":"two"}\n')
+            result=a.semantic_dependency({'case_file':'cases.jsonl','api_types':['chat','responses'],
+                'repetitions':5,'dependency':'genuine model required','commit':'a'*40},root)
+            self.assertEqual(result['expected'],20)
+            self.assertEqual(result['status'],'not-run')
+            self.assertEqual(result['run'],0)
+            self.assertEqual(result['skip'],0)
+            self.assertEqual(result['not_run'],20)
+
+if __name__=='__main__':unittest.main()
