@@ -30,6 +30,8 @@ import urllib.request
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
+# The pinned upstream mock's published model identity, not a live provider call.
+FIXTURE_MODEL = 'gpt-4o-mini'
 
 
 def digest(data): return hashlib.sha256(data).hexdigest()
@@ -139,11 +141,11 @@ providers:
   openai:
     api_key: {{ env: EXTERNAL_FIXTURE_KEY }}
 models:
-  m-openai-chat:
+  {FIXTURE_MODEL}:
     provider: openai
 pools:
   compatibility:
-    members: [{{ model: m-openai-chat }}]
+    members: [{{ model: {FIXTURE_MODEL} }}]
 ''')
     env = {**env, 'BUSBAR_CONFIG': str(config), 'BUSBAR_PROVIDERS': str(work/'providers.yaml'),
            'BUSBAR_ADMIN_TOKEN': 'external-compatibility-local-admin', 'EXTERNAL_FIXTURE_KEY': 'fixture-only'}
@@ -211,9 +213,9 @@ def recording_upstream(directory, upstream_port):
 
 
 def run_judge(binary, url, key, expected, out, name, env):
-    argv = [str(binary), '--base-url', url, '--api-key', key, '--model', 'm-openai-chat',
-            '--responses-model', 'm-openai-chat', '--whisper-model', 'm-openai-chat',
-            '--tts-model', 'm-openai-chat', '--suites', ','.join(expected)]
+    argv = [str(binary), '--base-url', url, '--api-key', key, '--model', FIXTURE_MODEL,
+            '--responses-model', FIXTURE_MODEL, '--whisper-model', FIXTURE_MODEL,
+            '--tts-model', FIXTURE_MODEL, '--suites', ','.join(expected)]
     result = subprocess.run(argv, capture_output=True, env=env, timeout=600)
     raw = result.stdout
     (out/(name+'.stdout')).write_bytes(raw); (out/(name+'.stderr')).write_bytes(result.stderr)
