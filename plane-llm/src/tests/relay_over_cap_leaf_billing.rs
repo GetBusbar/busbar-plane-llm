@@ -269,3 +269,29 @@ fn capped_image_item_payload_requires_direct_last_member_string() {
         }
     }
 }
+
+/// A SAME-DIALECT GEMINI TRANSCRIPTION IS BILLED (it was not: the op did not tap usage, so the
+/// relay ended with no usage at all). Every `usageMetadata` count lands under its own class through
+/// the one dialect table, uncapped and over the translate cap alike. Cap 256: the fixture's
+/// `usageMetadata` value is ~150 bytes, so the over-cap `RootUsage` projection keeps it, while the
+/// padded body is far past the cap.
+#[test]
+fn same_dialect_gemini_transcription_bills_thoughts_cached_and_tool_use() {
+    let body = format!(
+        r#"{{"candidates":[{{"content":{{"parts":[{{"text":"{}"}}],"role":"model"}},"finishReason":"STOP"}}],"usageMetadata":{{"promptTokenCount":20,"candidatesTokenCount":5,"thoughtsTokenCount":40,"cachedContentTokenCount":8,"toolUsePromptTokenCount":3,"totalTokenCount":68}}}}"#,
+        "x".repeat(1024)
+    );
+    for cap in [body.len() + 1, 256] {
+        for chunk in [1, 7, 128, body.len()] {
+            let end = delivered("gemini", OpVerb::TRANSCRIPTION, body.as_bytes(), cap, chunk);
+            let usage = end
+                .usage
+                .unwrap_or_else(|| panic!("billed (cap {cap}, chunk {chunk})"));
+            assert_eq!(
+                (usage.input, usage.output, usage.cache_read),
+                (15, 45, Some(8)),
+                "cap {cap}, chunk {chunk}"
+            );
+        }
+    }
+}
