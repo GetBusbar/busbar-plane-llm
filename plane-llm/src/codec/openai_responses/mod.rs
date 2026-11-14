@@ -390,7 +390,7 @@ fn build_responses_usage(usage: &crate::codec::ir::IrUsage) -> serde_json::Value
         .saturating_add(cache_read)
         .saturating_add(cache_write);
     let total = input_total.saturating_add(usage.output_tokens);
-    serde_json::json!({
+    let mut wire = serde_json::json!({
         (keys::INPUT_TOKENS): usage.wire_total(&["input", "cache_read", "cache_write"], input_total),
         (INPUT_TOKENS_DETAILS): {
             (keys::CACHED_TOKENS): usage.wire_count("cache_read", cache_read),
@@ -401,7 +401,17 @@ fn build_responses_usage(usage: &crate::codec::ir::IrUsage) -> serde_json::Value
             (keys::REASONING_TOKENS): usage.detail.reasoning_tokens.unwrap_or(0),
         },
         "total_tokens": usage.wire_total(&["input", "output", "cache_read", "cache_write"], total),
-    })
+    });
+    use crate::codec::ir::open_class::{CACHE_WRITE_12H_CLASS, CACHE_WRITE_30M_CLASS};
+    if usage.detail.exact_counts.as_ref().is_some_and(|e| {
+        e.contains_key(CACHE_WRITE_30M_CLASS) && e.contains_key(CACHE_WRITE_12H_CLASS)
+    }) {
+        wire[INPUT_TOKENS_DETAILS]["cache_write_tokens_details"] = serde_json::json!({
+            "ttl_30m_tokens": usage.wire_count(CACHE_WRITE_30M_CLASS, 0),
+            "ttl_12h_tokens": usage.wire_count(CACHE_WRITE_12H_CLASS, 0),
+        });
+    }
+    wire
 }
 
 /// The `usage` object for a response that has counted nothing yet (the `response.created`
@@ -1140,7 +1150,9 @@ fn write_responses_status(reason: crate::codec::ir::IrStopReason) -> &'static st
     match reason {
         S::MaxTokens | S::Safety => STATUS_INCOMPLETE,
         S::Error => STATUS_FAILED,
-        _ => STATUS_COMPLETED,
+        S::EndTurn | S::StopSequence | S::ToolUse | S::Refusal | S::PauseTurn | S::Other => {
+            STATUS_COMPLETED
+        }
     }
 }
 
@@ -1151,7 +1163,13 @@ fn write_responses_incomplete_reason(reason: crate::codec::ir::IrStopReason) -> 
     match reason {
         S::MaxTokens => INCOMPLETE_REASON_MAX_OUTPUT,
         S::Safety => INCOMPLETE_REASON_CONTENT_FILTER,
-        _ => INCOMPLETE_REASON_OTHER,
+        S::EndTurn
+        | S::StopSequence
+        | S::ToolUse
+        | S::Refusal
+        | S::PauseTurn
+        | S::Error
+        | S::Other => INCOMPLETE_REASON_OTHER,
     }
 }
 
@@ -1191,10 +1209,29 @@ fn write_text_format(rf: &crate::codec::ir::IrResponseFormat) -> serde_json::Val
     }
 }
 
+pub(crate) mod cache_writes;
+pub(crate) mod tool_usage;
+
 /// The Responses usage counts, as data. `input_tokens` includes the cached prefix, so
 /// `input_tokens_details.cached_tokens` is subtracted (saturating) to leave uncached input and
 /// carried as the additive cache read (`None` when absent, never `Some(0)`).
 const USAGE: &[UsageCount] = &[
+    (
+        CountSlot::CacheWrite30m,
+        CountRead::Opt(&[
+            INPUT_TOKENS_DETAILS,
+            "cache_write_tokens_details",
+            "ttl_30m_tokens",
+        ]),
+    ),
+    (
+        CountSlot::CacheWrite12h,
+        CountRead::Opt(&[
+            INPUT_TOKENS_DETAILS,
+            "cache_write_tokens_details",
+            "ttl_12h_tokens",
+        ]),
+    ),
     (CountSlot::Input, CountRead::Zero(&[keys::INPUT_TOKENS])),
     (
         CountSlot::Input,
@@ -1230,6 +1267,12 @@ fn read_responses_usage(
     response: Option<&serde_json::Value>,
 ) -> Result<crate::codec::ir::IrUsage, IrError> {
     let mut ir = crate::codec::usage_count::read_usage(COUNT_LABEL, usage, USAGE)?;
+    cache_writes::normalize(&cache_writes::RESPONSES, usage, &mut ir);
+    if usage.is_some_and(|v| !v.is_null() && !v.is_object()) {
+        ir.detail
+            .refused_counts
+            .push("Responses usage is not an unambiguous object".into());
+    }
 
     ir.detail.usage_identity_note = (!crate::codec::usage_count::refused_any(usage, USAGE))
         .then(|| {
@@ -1241,6 +1284,7 @@ fn read_responses_usage(
             )
         })
         .flatten();
+    tool_usage::read(response, &mut ir);
     ir.detail.service_tier = crate::codec::carry::read_word(
         map::WORDS_SERVED_TIER,
         response.and_then(|r| r.get(keys::SERVICE_TIER)),
@@ -1492,6 +1536,15 @@ impl ResponsesWriter {
     /// (falls back to `DEFAULT_MODEL`).
     fn set_model(&self, model: &str) {
         self.stream().model = Some(model.to_string());
+    }
+
+    /// Seed the `model` latch when nothing latched it yet (see
+    /// [`ProtocolWriter::set_reported_model`]). A poisoned lock is a no-op.
+    fn seed_model(&self, model: &str) {
+        let mut stream = self.stream();
+        if stream.model.is_none() {
+            stream.model = Some(model.to_string());
+        }
     }
 
     /// The captured `model`, else `DEFAULT_MODEL` (never set, or poisoned lock). Replay keeps every

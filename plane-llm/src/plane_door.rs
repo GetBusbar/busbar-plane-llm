@@ -7,6 +7,8 @@
 //! (`busbar-plane-llm-plugin`, via `busbar_contract::export_door!`), so the two cannot answer
 //! differently.
 
+mod native;
+
 type StaticServices = KindStaticServices<busbar_contract::plugin::markers::PlaneKind>;
 
 type Services = KindServices<busbar_contract::plugin::markers::PlaneKind>;
@@ -107,6 +109,7 @@ const SECTIONS: &[Section] = &[
     ),
     section(sections::LIMITS, SECTION_CONSUMED),
     section(webhook::SECTION, 0),
+    section(native::SECTION, 0),
 ];
 
 const OPS: &[OpClassId] = crate::meta::OP_CLASSES;
@@ -168,14 +171,39 @@ const fn open_class(k: usize) -> BillableClass {
 /// and never where it is refunded (the plane's report is the one fee decider).
 pub const FEE_CLASS: &str = busbar_contract::plane::PER_REQUEST;
 /// [`FEE_CLASS`]'s index in the tail's billable classes.
-pub const FEE_CLASS_INDEX: u32 = (TOKEN_CLASSES.len() + OPEN_CLASSES.len()) as u32;
+pub const FEE_CLASS_INDEX: u32 = 19;
 
-/// Billable class `i` of the tail: the token classes, the open classes, then the fee unit.
+// Preserve every historical index, including the request fee. New open classes follow it.
+const LEGACY_OPEN_CLASSES: usize = 17;
+const APPENDED_OPEN_FIRST: usize =
+    crate::observations::profiles::FIRST_CLASS + crate::observations::profiles::CLASSES.len();
+
+const fn open_class_index(k: usize) -> u32 {
+    if k >= LEGACY_OPEN_CLASSES {
+        return (APPENDED_OPEN_FIRST + k - LEGACY_OPEN_CLASSES) as u32;
+    }
+    let index = TOKEN_CLASSES.len() + k;
+    (index + (index >= FEE_CLASS_INDEX as usize) as usize) as u32
+}
+
+/// Billable class `i`: historical tokens/open classes/fee, followed by newly appended classes.
 const fn billable_class(i: usize) -> BillableClass {
-    if i < TOKEN_CLASSES.len() {
+    if i >= APPENDED_OPEN_FIRST {
+        open_class(LEGACY_OPEN_CLASSES + i - APPENDED_OPEN_FIRST)
+    } else if i >= crate::observations::profiles::FIRST_CLASS {
+        BillableClass {
+            class: abi_str(
+                crate::observations::profiles::CLASSES
+                    [i - crate::observations::profiles::FIRST_CLASS],
+            ),
+            family: abi_str(busbar_contract::plane::TOKEN_FAMILY),
+        }
+    } else if i < TOKEN_CLASSES.len() {
         billable(i)
     } else if i < FEE_CLASS_INDEX as usize {
         open_class(i - TOKEN_CLASSES.len())
+    } else if i > FEE_CLASS_INDEX as usize {
+        open_class(i - TOKEN_CLASSES.len() - 1)
     } else {
         BillableClass {
             class: abi_str(FEE_CLASS),
@@ -184,8 +212,10 @@ const fn billable_class(i: usize) -> BillableClass {
     }
 }
 
-const BILLABLE_CLASSES: &[BillableClass] =
-    &rows!(BillableClass; FEE_CLASS_INDEX as usize + 1, billable_class);
+const _: () = assert!(
+    TOKEN_CLASSES.len() + LEGACY_OPEN_CLASSES + 1 == crate::observations::profiles::FIRST_CLASS
+);
+const BILLABLE_CLASSES: &[BillableClass] = &rows!(BillableClass; APPENDED_OPEN_FIRST + OPEN_CLASSES.len() - LEGACY_OPEN_CLASSES, billable_class);
 /// The tail's fee units: [`FEE_CLASS`].
 const FEE_UNITS: &[AbiStr] = &[abi_str(FEE_CLASS)];
 
@@ -314,16 +344,51 @@ const STREAMING_CONTENT_TYPES: &[AbiStr] = &[
 /// The Statement tail: the plane's static facts.
 const TAIL_ROW: PlaneTail = {
     let mut t = PlaneTail::EMPTY
+        .with_record_kinds(&[abi_str(crate::observations::lookup::RECORD_KIND)])
         .with_streaming_content_types(STREAMING_CONTENT_TYPES)
         .with_dialects(DIALECT_NAMES)
         .with_dialect_auth(DIALECT_AUTH)
         .with_scope_kinds(SCOPE_KINDS)
         .with_op_classes(OP_CLASSES)
         .with_billable_classes(BILLABLE_CLASSES)
+        .with_class_parents(&[
+            busbar_contract::abi::plane::ClassParent {
+                child: 20,
+                parent: 3,
+            },
+            busbar_contract::abi::plane::ClassParent {
+                child: 21,
+                parent: 3,
+            },
+            busbar_contract::abi::plane::ClassParent {
+                child: 22,
+                parent: 0,
+            },
+            busbar_contract::abi::plane::ClassParent {
+                child: 23,
+                parent: 1,
+            },
+            busbar_contract::abi::plane::ClassParent {
+                child: 24,
+                parent: 2,
+            },
+            busbar_contract::abi::plane::ClassParent {
+                child: 25,
+                parent: 0,
+            },
+            busbar_contract::abi::plane::ClassParent {
+                child: 26,
+                parent: 1,
+            },
+            busbar_contract::abi::plane::ClassParent {
+                child: 27,
+                parent: 2,
+            },
+        ])
         .with_fee_units(FEE_UNITS)
         .with_route_cost(ROUTE_COST)
         .with_refusal_statuses(&crate::refusal::REFUSAL_STATUSES);
-    t.flags = TAIL_FALLBACK | TAIL_PROBES;
+    t.flags = TAIL_FALLBACK | TAIL_PROBES | busbar_contract::abi::plane::TAIL_AUTHENTICATED_ROUTE;
     t.ingress = INGRESS_REQUEST_RESPONSE | INGRESS_RESPONSE_STREAM;
 
     t.dispatch_shape = SHAPE_PIECEWISE;
@@ -342,9 +407,67 @@ pub const TAIL: &PlaneTail = &TAIL_ROW;
 
 /// The Statement's extensions: the plane's provider keys ([`crate::meta::PROVIDER_KEYS`]) under the
 /// contract's one key for them, built at compile time.
-pub(crate) const EXTENSIONS: &[u8] = &extensions::entry::<
+const PROVIDER_EXTENSION: &[u8] = &extensions::entry::<
     { extensions::entry_len(EXT_PROVIDER_KEYS, PROVIDER_KEYS.as_bytes()) },
 >(EXT_PROVIDER_KEYS, PROVIDER_KEYS.as_bytes());
+const CONDITIONAL_EXTENSION: &[u8] = &extensions::entry::<
+    {
+        extensions::entry_len(
+            busbar_contract::abi::sdk::plane::conditional::CAPABILITY,
+            b"1",
+        )
+    },
+>(
+    busbar_contract::abi::sdk::plane::conditional::CAPABILITY,
+    b"1",
+);
+const GUARD_EXTENSION: &[u8] = &extensions::entry::<
+    {
+        extensions::entry_len(
+            busbar_contract::abi::sdk::plane::conditional::REQUIRED_KINDS,
+            &[1, 0, 0, 0, 0, 0, 0, 0],
+        )
+    },
+>(
+    busbar_contract::abi::sdk::plane::conditional::REQUIRED_KINDS,
+    &[1, 0, 0, 0, 0, 0, 0, 0],
+);
+const OPTIONAL_EXTENSION: &[u8] = &extensions::entry::<
+    {
+        extensions::entry_len(
+            busbar_contract::abi::sdk::plane::conditional::OPTIONAL,
+            b"1",
+        )
+    },
+>(
+    busbar_contract::abi::sdk::plane::conditional::OPTIONAL,
+    b"1",
+);
+const EXTENSIONS_LEN: usize = PROVIDER_EXTENSION.len()
+    + CONDITIONAL_EXTENSION.len()
+    + GUARD_EXTENSION.len()
+    + OPTIONAL_EXTENSION.len();
+pub(crate) const EXTENSIONS: &[u8] = &{
+    let mut bytes = [0; EXTENSIONS_LEN];
+    let parts = [
+        PROVIDER_EXTENSION,
+        CONDITIONAL_EXTENSION,
+        GUARD_EXTENSION,
+        OPTIONAL_EXTENSION,
+    ];
+    let mut offset = 0;
+    let mut part = 0;
+    while part < parts.len() {
+        let mut i = 0;
+        while i < parts[part].len() {
+            bytes[offset] = parts[part][i];
+            offset += 1;
+            i += 1;
+        }
+        part += 1;
+    }
+    bytes
+};
 
 /// The schema of the lifecycle shaping envelope, separate from dialect requests.
 const SETTINGS_SCHEMA: &[u8] = include_bytes!("settings.schema.json");
@@ -434,6 +557,7 @@ struct Pending {
 
 /// What the door keeps for one unit, from its `arrive` to its end.
 struct UnitState {
+    native: Option<native::Native>,
     /// The generation's tables the unit arrived on.
     shaping: Arc<Shaping>,
     /// The arrival, read once at `arrive`.
@@ -474,6 +598,7 @@ struct UnitState {
 impl UnitState {
     fn new(shaping: Arc<Shaping>) -> Self {
         UnitState {
+            native: None,
             shaping,
             arrived: None,
             caller: Vec::new(),
@@ -578,6 +703,8 @@ impl<S> UnitBook<S> {
 /// One instance: every live generation's snapshot and tables, the units in flight, and the host's
 /// clock.
 pub struct LlmDoor {
+    leases: busbar_contract::abi::sdk::life::Leases,
+    native: crate::observations::native_request::NativeConfig,
     generations: Generations<PlaneSnapshot>,
     shapings: Mutex<BTreeMap<u64, Arc<Shaping>>>,
     units: Mutex<UnitBook<UnitState>>,
@@ -808,11 +935,12 @@ pub fn webhook_claims(webhooks: Webhooks) -> Vec<ClaimSpec> {
 const RESPONSES: &str = "responses";
 
 /// The generation's snapshot: the plane's claims, and its receivers' claims.
-fn snapshot(webhooks: Webhooks) -> SnapshotSpec {
+fn snapshot(webhooks: Webhooks, native_enabled: bool) -> SnapshotSpec {
     SnapshotSpec {
         claims: claims()
             .into_iter()
             .chain(webhook_claims(webhooks))
+            .chain(native::claims(native_enabled))
             .collect(),
         ..SnapshotSpec::default()
     }
@@ -871,7 +999,8 @@ pub fn counts(units: &Units) -> Vec<UnitCount> {
         return TOKEN_CLASSES.iter().copied().chain(OPEN_CLASSES.iter().map(|(name, _)| *name))
             .enumerate().filter_map(|(class, name)| {
                 let count = exact.get(name)?;
-                match UnitCount::from_count(class as u32, source, *count) {
+                let class = if class < TOKEN_CLASSES.len() { class as u32 } else { open_class_index(class - TOKEN_CLASSES.len()) };
+                match UnitCount::from_count(class, source, *count) {
                     Ok(unit) => Some(unit),
                     Err(error) => {
                         tracing::warn!(class = name, %error, "usage count REFUSED at declared store range");
@@ -905,7 +1034,7 @@ pub fn counts(units: &Units) -> Vec<UnitCount> {
             .position(|(class, _)| *class == name.as_str())
         {
             Some(k) => out.push(UnitCount {
-                class: u32::try_from(TOKEN_CLASSES.len() + k).unwrap_or(u32::MAX),
+                class: open_class_index(k),
                 source: UNITS_REPORTED,
                 amount,
             }),
@@ -1129,6 +1258,22 @@ fn attempt(host: &DoorHost, unit: &mut UnitState, piece: &PieceIn<'_>) -> Answer
     };
     match built {
         Ok(mut request) => {
+            if unit
+                .shaping
+                .lane(&unit.member)
+                .is_some_and(|l| l.dialect == "anthropic")
+                && crate::codec::json::validate_unique_json(&request.body).is_err()
+            {
+                return answered(refuse::answered(
+                    host,
+                    &attempt::Answer {
+                        status: 400,
+                        envelope: unit.arrived.as_ref().map_or("anthropic", |a| a.dialect),
+                        kind: crate::codec::protocol::KIND_INVALID_REQUEST,
+                        message: "ambiguous or malformed request JSON".into(),
+                    },
+                ));
+            }
             let egress = unit.shaping.lane(&unit.member).map_or("", |l| l.dialect);
             let answer = Answer {
                 to_far_end: true,
@@ -1389,10 +1534,14 @@ macro_rules! slot {
 }
 
 /// The plane's lifecycle on the SDK's [`PlaneLife`] (`lifecycle: plane_life(LlmDoor)`): `tick`,
-/// `drive`, `release` and `close` are defaults (no tick, no unsolicited output, no lease); the plane
+/// `drive` and `close` are defaults; generic release owns native pending-answer leases. The plane
 /// states its settings, what a generation publishes, its tables beside each generation, and its `cancel`.
 impl PlaneLife for LlmDoor {
     type Held = ();
+
+    fn leases(&self) -> Option<&busbar_contract::abi::sdk::life::Leases> {
+        Some(&self.leases)
+    }
 
     fn generations(&self) -> &Generations<PlaneSnapshot> {
         &self.generations
@@ -1419,7 +1568,10 @@ impl PlaneLife for LlmDoor {
         let open = input.open();
         let shaping = read_settings(open.settings().bytes()).map_err(Refusal::failed)?;
         let webhooks = webhook::from_owned(input.owned().bytes()).map_err(Refusal::failed)?;
+        let native = native::config(input.owned().bytes(), &shaping).map_err(Refusal::failed)?;
         let door = LlmDoor {
+            native,
+            leases: Default::default(),
             generations: Generations::new(),
             shapings: Mutex::new(BTreeMap::from([(open.generation(), Arc::new(shaping))])),
             units: Mutex::new(UnitBook::default()),
@@ -1427,7 +1579,7 @@ impl PlaneLife for LlmDoor {
             webhooks,
         };
         let first = Published {
-            spec: snapshot(door.webhooks),
+            spec: snapshot(door.webhooks, !door.native.models.is_empty()),
             held: (),
         };
         Ok(Opened { plane: door, first })
@@ -1436,9 +1588,10 @@ impl PlaneLife for LlmDoor {
     /// `refresh`: the new tables judged and kept for `generation`, and its snapshot.
     fn refresh(&self, settings: &[u8], generation: u64) -> Result<Published<()>, Refusal> {
         let shaping = read_settings(settings).map_err(Refusal::refused)?;
+        self.native.validate(&shaping).map_err(Refusal::refused)?;
         guard(&self.shapings).insert(generation, Arc::new(shaping));
         Ok(Published {
-            spec: snapshot(self.webhooks),
+            spec: snapshot(self.webhooks, !self.native.models.is_empty()),
             held: (),
         })
     }
@@ -1533,6 +1686,21 @@ slot!(
                 }
             };
         }
+        if native::recognizes(&target) {
+            let result = native::arrive(door, &mut unit, &method, &target, body, &mut out);
+            let outcome = match result {
+                Ok(()) => Outcome::Ready,
+                Err(message) => {
+                    let declined=Declined {why:arrive::Decline::BodyParse,status:400,envelope:"gemini",kind:crate::codec::protocol::KIND_INVALID_REQUEST,message:message.into(),entry:None};
+                    out.set(|o|&o.refusal,declined.why.code());
+                    out.set(|o|&o.refusal_status,400);
+                    unit.declined=Some(declined);
+                    out.fail(Refusal::bare())
+                }
+            };
+            guard(&door.units).hold(input.unit(),unit);
+            return outcome;
+        }
         let caller = unit.caller_fields();
         let arrival = arrive::arrive(&method, &target, &caller, body, &*unit.shaping);
         drop(caller);
@@ -1588,6 +1756,31 @@ slot!(
 );
 
 slot!(
+    /// Read only original ownership after authentication and before normal route authorization.
+    AuthenticatedRoute, busbar_contract::abi::plane::AuthenticatedRouteIn, busbar_contract::abi::plane::AuthenticatedRouteOut, |instance,input,mut out| {
+        let Some(door)=instance.get() else {return Outcome::Failed;};
+        let key=input.unit();
+        let Some(mut unit)=guard(&door.units).take(key) else {return Outcome::Fault;};
+        guard(&door.units).bind(input.head().ticket(),key);
+        let result=native::authenticated(door,&mut unit,&input);
+        guard(&door.units).hold(key,unit);
+        match result {
+            std::task::Poll::Pending=>Outcome::Pending,
+            std::task::Poll::Ready(Err(_))=> {
+                out.set(|o|&o.refusal,1);out.set(|o|&o.refusal_status,404);Outcome::Refused
+            }
+            std::task::Poll::Ready(Ok(entry))=> {
+                let mut buffer=input.entry_buf();buffer.extend(entry.as_bytes());
+                if !buffer.fits() {return Outcome::Fault;}
+                let (written,_)=buffer.settle(false);
+                out.set(|o|&o.entry_written,written as u32);out.set(|o|&o.route,ROUTE_DIRECT);
+                Outcome::Ready
+            }
+        }
+    }
+);
+
+slot!(
     /// `on_piece`: the plane's answer to the piece, computed once and delivered in host-sized
     /// chunks; a unit whose caller's reply is complete ends.
     OnPiece, OnPieceIn, OnPieceOut, |instance, input, mut out| {
@@ -1613,6 +1806,19 @@ slot!(
         let Some(mut unit) = taken else {
             return Outcome::Fault;
         };
+        if unit.pending.is_none() && unit.native.is_some() {
+            let mut answer=match native::piece(door,&mut unit,&input) {
+                Ok(native::PieceResult::Pending(bytes))=> {
+                    out.lease_secret(|o|&o.head.extensions,&door.leases,bytes,busbar_contract::abi::mechanism::call::BLOB_OCTETS);
+                    guard(&door.units).hold(key,unit);
+                    return Outcome::Pending;
+                }
+                Ok(native::PieceResult::Answer(answer))=>answer,
+                Err(error)=>native::failure(error),
+            };
+            fee_unit(&mut unit,&mut answer);
+            unit.pending=Some(Pending {answer,sent:0,opened:false});
+        }
         if unit.pending.is_none() {
             if input.from() == FROM_FAR_END && input.flags() & PIECE_FINAL != 0 {
                 unit.final_answer = true;
@@ -1752,7 +1958,7 @@ slot!(
 );
 
 slot!(
-    /// `hydrate`: the plane keeps no durable state.
+    /// `hydrate`: native records are read through authenticated request-driven lookup.
     Hydrate, GenIn, OutHead, |_, _, _| { Outcome::Ready }
 );
 
@@ -1839,6 +2045,9 @@ slot!(
         if view.stream {
             flags |= REQUEST_STREAM;
         }
+        if view.text_complete {
+            flags |= busbar_contract::abi::hook::REQUEST_TEXT_COMPLETE;
+        }
         flags |= rewrite_flags;
         out.host_str(|o| &o.view.pool, &arena, pool);
         out.host_str(|o| &o.view.ingress_dialect, &arena, dialect);
@@ -1919,6 +2128,7 @@ busbar_contract::plugin_door! {
         arrive: Safe<Arrive>, on_piece: Safe<OnPiece>, refusal: Safe<RefusalSlot>,
         serve: Safe<Serve>, hydrate: Safe<Hydrate>, start: Safe<Start>, project: Safe<Project>,
         catalog: Safe<CatalogSlot>,
+        authenticated_route: Safe<AuthenticatedRoute>,
     },
 }
 
@@ -1966,3 +2176,19 @@ mod exact_count_ingress_tests {
 #[cfg(test)]
 #[path = "tests/settings_schema.rs"]
 mod settings_schema_tests;
+
+#[cfg(test)]
+// This targeted fixture exercises raw ABI entry points only in test builds.
+#[allow(unsafe_code)]
+#[path = "../tests/support/native_interactions.rs"]
+mod native_interactions_tests;
+
+#[cfg(test)]
+#[allow(unsafe_code)]
+#[path = "../tests/support/execution_counts.rs"]
+mod execution_counts;
+
+#[cfg(test)]
+#[allow(unsafe_code)]
+#[path = "../tests/support/responses_tool_counts.rs"]
+mod responses_tool_counts;

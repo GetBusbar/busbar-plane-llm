@@ -3,6 +3,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import selectors
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -71,6 +73,81 @@ else:
         commands = [json.loads(line) for line in self.log.read_text().splitlines()]
         self.assertEqual(commands[1], ["build", "--locked", "--release", "--manifest-path",
                                        "dist/default/Cargo.toml", "--bin", "busbar"])
+
+    def test_recording_uses_functional_profile_and_keeps_identity_arguments_and_failure(self):
+        (self.src / "bin").mkdir()
+        oracle = self.src / "bin/oracle"
+        oracle.write_text('''#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ["COMMAND_LOG"], "w") as f:
+    json.dump({"args": sys.argv[1:], "lto": os.environ["CARGO_PROFILE_RELEASE_LTO"],
+               "units": os.environ["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"],
+               "opt": os.environ["CARGO_PROFILE_RELEASE_OPT_LEVEL"],
+               "judge": os.environ["BUSBAR_ORACLE_JUDGE_PATH"]}, f)
+for i in range(140):
+    print("record --native: building the candidate private detail " + str(i), file=sys.stderr, flush=True)
+print("Authorization: credential fixture", file=sys.stderr, flush=True)
+sys.exit(int(os.environ["RECORDER_EXIT"]))
+''')
+        oracle.chmod(0o755)
+        self.env["BUSBAR_ORACLE_JUDGE_PATH"] = "/controller/immutable-judge"
+        for code in (0, 7):
+            with self.subTest(exit_code=code):
+                self.env["RECORDER_EXIT"] = str(code)
+                result = self.shell('record_subject "$SRC" "$D/line-probe"')
+                self.assertEqual(result.returncode, code, result.stderr)
+                invocation = json.loads(self.log.read_text())
+                self.assertEqual(invocation, {
+                    "args": ["record", "--bin", str(self.out / "line-probe"),
+                             "--plane", "llm", "--out", str(self.out / "recording")],
+                    "lto": "off", "units": "16", "opt": "1", "judge": "/controller/immutable-judge"})
+                self.assertEqual(len(result.stderr.splitlines()), 120)
+                self.assertIn("llm recorder phase: building run-keyed candidate", result.stderr)
+                self.assertNotIn("private detail", result.stderr)
+                self.assertNotIn("credential fixture", result.stderr)
+                self.assertEqual(len((self.out / "record.log").read_text().splitlines()), 141)
+
+        # The functional recording must not alter a subsequent release producer's profile.
+        self.env.update(RECORDER_EXIT='0', CARGO_PROFILE_RELEASE_OPT_LEVEL='3',
+                        CARGO_PROFILE_RELEASE_LTO='fat', CARGO_PROFILE_RELEASE_CODEGEN_UNITS='1')
+        result = self.shell('''record_subject "$SRC" "$D/line-probe" || exit $?
+printf '%s/%s/%s' "$CARGO_PROFILE_RELEASE_OPT_LEVEL" "$CARGO_PROFILE_RELEASE_LTO" "$CARGO_PROFILE_RELEASE_CODEGEN_UNITS"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '3/fat/1')
+        invocation = json.loads(self.log.read_text())
+        self.assertEqual((invocation['opt'], invocation['lto'], invocation['units']), ('1', 'off', '16'))
+
+    def test_recording_phase_is_visible_before_recorder_exit(self):
+        (self.src / "bin").mkdir()
+        oracle = self.src / "bin/oracle"
+        release = self.root / "release-recorder"
+        self.env["RELEASE_RECORDER"] = str(release)
+        oracle.write_text('''#!/usr/bin/env python3
+import os, pathlib, sys, time
+print("record --native: building the candidate private detail", file=sys.stderr, flush=True)
+while not pathlib.Path(os.environ["RELEASE_RECORDER"]).exists():
+    time.sleep(0.01)
+''')
+        oracle.chmod(0o755)
+        proc = subprocess.Popen(["bash", "-c", self.helpers + '\nrecord_subject "$SRC" "$D/line-probe"'],
+                                env=self.env, stderr=subprocess.PIPE, start_new_session=True)
+        try:
+            with selectors.DefaultSelector() as ready:
+                ready.register(proc.stderr, selectors.EVENT_READ)
+                self.assertTrue(ready.select(3), "phase output was buffered until recorder exit")
+            self.assertEqual(proc.stderr.readline(),
+                             b"llm recorder phase: building run-keyed candidate\n")
+            self.assertIsNone(proc.poll())
+        finally:
+            release.touch()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=3)
+            proc.stderr.close()
+        self.assertEqual(proc.returncode, 0)
 
     def test_recorded_candidate_path_and_digest_are_required(self):
         probe = self.out / "line-probe"

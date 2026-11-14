@@ -656,6 +656,9 @@ EOF
 # named copies of the document inside the digest's own directory: `all` for every copy, `parsed`
 # for the pre-parsed spec.parsed.json alone.
 drift() {
+  # Only the disposable copies passed below may be mutated. Controller-staged specs
+  # are read-only; cp preserves those modes, so restore owner writes on the copy.
+  chmod -R u+rwX "$1" || return 1
   python3 - "$1" "$2" <<'EOF'
 import glob, json, os, sys
 d, what = glob.glob(os.path.join(sys.argv[1], "cohere", "*"))[0], sys.argv[2]
@@ -696,7 +699,9 @@ SRC_CACHE="${BUSBAR_LLM_SPEC_CACHE:-$HOME/.cache/busbar-llm-specs}"
 
 # (n) every copy drifted. `--no-vendor` so this is offline and so the answer comes from the cache
 # check rather than from a re-download quietly repairing the drift mid-test.
-cp -R "$SRC_CACHE" "$W/n-cache"; drift "$W/n-cache" all
+if ! cp -R "$SRC_CACHE" "$W/n-cache" || ! drift "$W/n-cache" all; then
+  say FAIL "(n) could not prepare the drifted spec cache"; exit 1
+fi
 RUN_ARGS="--no-vendor"
 rc="$(BUSBAR_LLM_SPEC_CACHE="$W/n-cache" run "$W/n-rec" "$W/n")"
 RUN_ARGS=""
@@ -710,7 +715,9 @@ fi
 # every cache check passes. The verdict must still be RED on the missing `id`: a pre-parse of a
 # spec is not a spec, and nothing may reach the checker that was not measured against the pin.
 cp -R "$W/n-rec" "$W/o-rec"
-cp -R "$SRC_CACHE" "$W/o-cache"; drift "$W/o-cache" parsed
+if ! cp -R "$SRC_CACHE" "$W/o-cache" || ! drift "$W/o-cache" parsed; then
+  say FAIL "(o) could not prepare the drifted pre-parse cache"; exit 1
+fi
 RUN_ARGS="--no-vendor"
 rc="$(BUSBAR_LLM_SPEC_CACHE="$W/o-cache" run "$W/o-rec" "$W/o")"
 RUN_ARGS=""
@@ -801,7 +808,8 @@ for changed in ("Cargo.toml", "Cargo.lock"):
     root = work / changed
     root.mkdir(parents=True)
     for name in ("Cargo.toml", "Cargo.lock", "plane-llm/Cargo.toml",
-                 "testing/conformance/llm.sh", "testing/conformance/requirements-llm.txt"):
+                 "testing/conformance/llm.sh", "testing/conformance/requirements-llm.txt",
+                 "testing/conformance/python.sh"):
         dst = root / name
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / name, dst)
@@ -837,6 +845,9 @@ for changed in ("Cargo.toml", "Cargo.lock"):
                BUSBAR_ORACLE_SHA256_LINUX_AARCH64="3" * 64,
                BUSBAR_ORACLE_CRATE="cache-fixture", BUSBAR_ORACLE_BIN="cache-fixture",
                BUSBAR_ORACLE_JUDGE_PATH=str(oracle))
+    # This fixture deliberately exercises the legacy failing bootstrap, before pip
+    # or Cargo can run. It owns a disposable host and carries no controller identity.
+    env.pop("CONFORMANCE_CAPABILITIES", None)
     def run_subject():
         return subprocess.run(["bash", str(root / "testing/conformance/llm.sh"), "--subject"],
                               env=env, capture_output=True, text=True)
@@ -890,6 +901,13 @@ if python3 "$here/../conformance/test_llm_subject.py" >"$W/subject-contract.log"
 else
   cat "$W/subject-contract.log"
   say FAIL "recorder subject input or measured binary retention violated its contract"
+fi
+
+if python3 -B "$here/../conformance/test_llm_offline.py" >"$W/offline-contract.log" 2>&1; then
+  say PASS "isolated Python, dependency pins, offline specs and cached-subject refusal hold"
+else
+  cat "$W/offline-contract.log"
+  say FAIL "the isolated owner runtime violated its offline input contract"
 fi
 
 echo

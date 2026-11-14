@@ -79,6 +79,9 @@ pub struct StreamTranslate {
     /// terminal frame was never closed by the egress reader (truncated upstream, or a terminal branch
     /// that does not drain every block, e.g. cohere `message-end` closes only text).
     open_blocks: std::collections::BTreeMap<usize, bool>,
+    /// The model a cross-protocol stream reports when the far end names none: the name the caller
+    /// sent ([`StreamTranslate::set_reported_model`]). Never set on a same-protocol stream.
+    reported_model: Option<String>,
     /// Test-only: counts frames that reached the `crate::codec::json::parse_str` DOM parse in the
     /// SSE loop, proving the same-proto read probe elides the parse for frames with no usage or
     /// failure.
@@ -142,6 +145,7 @@ impl StreamTranslate {
             pending_terminal: None,
             pending_stop: false,
             open_blocks: std::collections::BTreeMap::new(),
+            reported_model: None,
             #[cfg(test)]
             decode_calls: std::cell::Cell::new(0),
         })
@@ -166,6 +170,18 @@ impl StreamTranslate {
         self.ingress.writer().set_request_echo(ingress_request_body);
     }
 
+    /// Hand a cross-protocol stream the model it reports when the far end names none (the name the
+    /// caller sent), and forward it to the ingress writer. Fill-only: a `MessageStart` model the far
+    /// end reports passes through unchanged. A no-op on a same-protocol stream, which stays
+    /// byte-exact, and for an empty name.
+    pub fn set_reported_model(&mut self, model: &str) {
+        if self.same_proto || model.is_empty() {
+            return;
+        }
+        self.reported_model = Some(model.to_string());
+        self.ingress.writer().set_reported_model(model);
+    }
+
     /// Translate one egress event `(event_type, payload)` into ingress wire bytes, advancing the
     /// decode state.
     fn translate_event(
@@ -175,6 +191,9 @@ impl StreamTranslate {
         data: &serde_json::Value,
         out: &mut Vec<u8>,
     ) {
+        if self.egress.name_static() == "responses" && self.message_stopped {
+            return;
+        }
         let ingress_name = self.ingress.name_static();
 
         let seam = crate::codec::drops::Seam {
@@ -204,6 +223,7 @@ impl StreamTranslate {
                 self.translate_ir_event(host, ingress_name, ev, out);
             }
         }
+        self.capture_responses_calls(event_type, data);
     }
 
     /// Far-end wire paths this stream dropped on its way to the caller, each warned once; the host
@@ -239,9 +259,18 @@ impl StreamTranslate {
         }
 
         if let crate::codec::ir::IrStreamEvent::MessageStart {
-            id, created, usage, ..
+            id,
+            created,
+            usage,
+            model,
+            ..
         } = &mut ev
         {
+            if !self.same_proto && model.as_deref().is_none_or(str::is_empty) {
+                if let Some(reported) = &self.reported_model {
+                    *model = Some(reported.clone());
+                }
+            }
             if let Some(u) = usage {
                 self.start_usage = Some(u.clone());
 
@@ -495,6 +524,27 @@ impl StreamTranslate {
         }
     }
 
+    // The ordinary metering carrier keeps completed-call facts even if no final usage frame
+    // arrives. Both stream paths use the same bounded provider-owned accumulator.
+    fn capture_responses_calls(&mut self, event: &str, data: &serde_json::Value) {
+        if self.egress.name_static() == "responses"
+            && self.decode.responses_tool_calls.observe(event, data)
+        {
+            let mut usage = self.last_usage.clone().unwrap_or_default();
+            self.decode.responses_tool_calls.apply(&mut usage);
+            if self.last_usage.is_some()
+                || usage
+                    .detail
+                    .exact_counts
+                    .as_ref()
+                    .is_some_and(|counts| !counts.is_empty())
+                || !usage.detail.refused_counts.is_empty()
+            {
+                self.last_usage = Some(usage);
+            }
+        }
+    }
+
     /// Same-protocol usage side-channel (Change B step 2): runs only the egress reader and the
     /// start-usage/backfill/`last_usage` accumulation of `translate_event`, with no remap, identity
     /// strip, writer or reframe, since the original bytes re-emit verbatim.
@@ -504,12 +554,20 @@ impl StreamTranslate {
         event_type: &str,
         data: &serde_json::Value,
     ) {
+        if self.egress.name_static() == "responses" && self.message_stopped {
+            return;
+        }
         let events =
             self.egress
                 .reader()
                 .read_response_events(host, event_type, data, &mut self.decode);
         self.recover_unread_stream_usage(event_type, data, &events);
         for ev in events {
+            if self.egress.name_static() == "responses"
+                && matches!(ev, crate::codec::ir::IrStreamEvent::MessageStop)
+            {
+                self.message_stopped = true;
+            }
             if let crate::codec::ir::IrStreamEvent::MessageStart { usage: Some(u), .. } = &ev {
                 self.start_usage = Some(u.clone());
                 self.fold_reported_usage(u);
@@ -531,6 +589,7 @@ impl StreamTranslate {
                 self.fold_reported_usage(&trailing);
             }
         }
+        self.capture_responses_calls(event_type, data);
     }
 
     /// Write one IR event through the ingress writer and append its framed bytes to `out`. Branches
@@ -848,13 +907,27 @@ impl StreamTranslate {
             if data.is_empty() || data == SSE_DONE_SENTINEL {
                 continue;
             }
+            if self.egress.name_static() == "anthropic"
+                && crate::codec::json::validate_unique_json(data.as_bytes()).is_err()
+            {
+                // Never let a later duplicate value turn ambiguous usage into a measured count.
+                self.abort();
+                break;
+            }
             if !self.same_proto {
                 #[cfg(test)]
                 self.decode_calls.set(self.decode_calls.get() + 1);
-                let Ok(value) = crate::codec::json::parse_str::<serde_json::Value>(&data) else {
+                let Ok(mut value) = crate::codec::json::parse_str::<serde_json::Value>(&data)
+                else {
                     self.abort();
                     break;
                 };
+                if self.egress.name_static() == "responses" {
+                    super::openai_responses::tool_usage::mask_ambiguous_event(
+                        data.as_bytes(),
+                        &mut value,
+                    );
+                }
                 self.translate_event(host, event_type, &value, &mut out);
                 continue;
             }
@@ -865,9 +938,16 @@ impl StreamTranslate {
             if reads {
                 #[cfg(test)]
                 self.decode_calls.set(self.decode_calls.get() + 1);
-                let Ok(value) = crate::codec::json::parse_str::<serde_json::Value>(&data) else {
+                let Ok(mut value) = crate::codec::json::parse_str::<serde_json::Value>(&data)
+                else {
                     continue;
                 };
+                if self.egress.name_static() == "responses" {
+                    super::openai_responses::tool_usage::mask_ambiguous_event(
+                        data.as_bytes(),
+                        &mut value,
+                    );
+                }
                 self.extract_usage_only(host, event_type, &value);
             }
 
@@ -1273,11 +1353,19 @@ fn backfill_from_start_usage(
         for (class, count) in start_exact {
             exact.entry(class.clone()).or_insert(*count);
         }
+        use crate::codec::ir::open_class::{CACHE_WRITE_12H_CLASS, CACHE_WRITE_30M_CLASS};
+        if exact.contains_key(CACHE_WRITE_30M_CLASS) && exact.contains_key(CACHE_WRITE_12H_CLASS) {
+            exact.remove("cache_write");
+        }
     }
-    usage
-        .detail
-        .refused_counts
-        .extend(start.detail.refused_counts.iter().cloned());
+    for rc in &start.detail.refused_counts {
+        if usage.detail.refused_counts.len() >= 64 {
+            break;
+        }
+        if !usage.detail.refused_counts.contains(rc) {
+            usage.detail.refused_counts.push(rc.clone());
+        }
+    }
     if usage.input_tokens == 0 {
         usage.input_tokens = start.input_tokens;
     }
@@ -1330,9 +1418,12 @@ fn merge_trailing_usage_detail(
         reasoning_tokens,
         cache_creation_5m_input_tokens,
         cache_creation_1h_input_tokens,
+        cache_creation_30m_input_tokens,
+        cache_creation_12h_input_tokens,
         search_units,
         web_search_requests,
         web_fetch_requests,
+        code_execution_requests,
         service_tier,
         input_audio_tokens,
         output_audio_tokens,
@@ -1357,11 +1448,27 @@ fn merge_trailing_usage_detail(
         acc.exact_tool_use_prompt_tokens = *exact_tool_use_prompt_tokens;
     }
     if let Some(exact) = exact_counts {
+        use crate::codec::ir::open_class::{CACHE_WRITE_12H_CLASS, CACHE_WRITE_30M_CLASS};
+        if exact.contains_key(CACHE_WRITE_30M_CLASS) && exact.contains_key(CACHE_WRITE_12H_CLASS) {
+            if let Some(previous) = &mut acc.exact_counts {
+                previous.remove("cache_write");
+            }
+        }
         acc.exact_counts
             .get_or_insert_with(Default::default)
             .extend(exact.clone());
     }
-    acc.refused_counts.extend(refused_counts.iter().cloned());
+    // Cap refused_counts to avoid unbounded growth on long streams that repeat the same
+    // refusal in every usage frame. Only distinct messages matter for diagnostics; the
+    // vec's non-emptiness gates the null-total signal.
+    for rc in refused_counts {
+        if acc.refused_counts.len() >= 64 {
+            break;
+        }
+        if !acc.refused_counts.contains(rc) {
+            acc.refused_counts.push(rc.clone());
+        }
+    }
 
     if reasoning_tokens.is_some() {
         acc.reasoning_tokens = *reasoning_tokens;
@@ -1371,6 +1478,12 @@ fn merge_trailing_usage_detail(
     }
     if cache_creation_1h_input_tokens.is_some() {
         acc.cache_creation_1h_input_tokens = *cache_creation_1h_input_tokens;
+    }
+    if cache_creation_30m_input_tokens.is_some() {
+        acc.cache_creation_30m_input_tokens = *cache_creation_30m_input_tokens;
+    }
+    if cache_creation_12h_input_tokens.is_some() {
+        acc.cache_creation_12h_input_tokens = *cache_creation_12h_input_tokens;
     }
     if search_units.is_some() {
         acc.search_units = *search_units;
@@ -1383,6 +1496,10 @@ fn merge_trailing_usage_detail(
     if web_fetch_requests.is_some() {
         acc.web_fetch_requests = *web_fetch_requests;
     }
+    if code_execution_requests.is_some() {
+        acc.code_execution_requests = *code_execution_requests;
+    }
+
     if service_tier.is_some() {
         acc.service_tier = service_tier.clone();
     }

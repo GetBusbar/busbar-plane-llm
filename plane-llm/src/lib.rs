@@ -11,6 +11,7 @@ mod dialect;
 mod exchange;
 mod meta;
 mod migrate;
+mod observations;
 mod options;
 mod plane_door;
 mod refusal;
@@ -208,6 +209,11 @@ mod regression_relay_over_cap_leaf_billing;
 #[allow(unsafe_code)]
 #[path = "tests/relay_over_cap_titan.rs"]
 mod regression_relay_over_cap_titan;
+
+#[cfg(test)]
+#[allow(unsafe_code)]
+#[path = "tests/reported_model.rs"]
+mod regression_reported_model;
 
 #[cfg(test)]
 #[allow(unsafe_code)]

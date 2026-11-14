@@ -167,13 +167,41 @@ const MAX_TOOL_INDEX: u64 = 127;
 const MAX_OPEN_TOOLS: usize = crate::codec::dialect::MAX_OPEN_TOOL_CALLS;
 
 /// OpenAI Chat's usage counts, as data. `prompt_tokens` already includes the cached prefix
-/// (`prompt_tokens_details.cached_tokens`), which is subtracted (saturating) and carried as the
-/// IR's additive cache read.
+/// (`prompt_tokens_details.cached_tokens`) and the cache writes
+/// (`prompt_tokens_details.cache_write_tokens`); both are subtracted (saturating) and carried as
+/// the IR's additive cache read and cache write, as on Responses (owner LEDGER-100: every count a
+/// provider reports is ledgered under its own class; OpenAI bills a write at its own rate). A TTL
+/// partition of the write meters by TTL through the shared Responses rule
+/// ([`crate::codec::openai_responses::cache_writes`]).
 const USAGE: &[UsageCount] = &[
+    (
+        CountSlot::CacheWrite30m,
+        CountRead::Opt(&[
+            PROMPT_TOKENS_DETAILS,
+            "cache_write_tokens_details",
+            "ttl_30m_tokens",
+        ]),
+    ),
+    (
+        CountSlot::CacheWrite12h,
+        CountRead::Opt(&[
+            PROMPT_TOKENS_DETAILS,
+            "cache_write_tokens_details",
+            "ttl_12h_tokens",
+        ]),
+    ),
     (CountSlot::Input, CountRead::Zero(&[PROMPT_TOKENS])),
     (
         CountSlot::Input,
         CountRead::Less(&[PROMPT_TOKENS_DETAILS, keys::CACHED_TOKENS]),
+    ),
+    (
+        CountSlot::Input,
+        CountRead::Less(&[PROMPT_TOKENS_DETAILS, keys::CACHE_WRITE_TOKENS]),
+    ),
+    (
+        CountSlot::CacheWrite,
+        CountRead::Opt(&[PROMPT_TOKENS_DETAILS, keys::CACHE_WRITE_TOKENS]),
     ),
     (CountSlot::Output, CountRead::Zero(&[COMPLETION_TOKENS])),
     (
@@ -202,6 +230,15 @@ const USAGE: &[UsageCount] = &[
     ),
 ];
 
+/// Chat's cache slices: `prompt_tokens_details` slices of `prompt_tokens`.
+const CACHE_WRITE_SLICES: crate::codec::openai_responses::cache_writes::CacheWriteSlices =
+    crate::codec::openai_responses::cache_writes::CacheWriteSlices {
+        details: PROMPT_TOKENS_DETAILS,
+        total: PROMPT_TOKENS,
+        partition_refusal: "OpenAI Chat cache write partition is missing, invalid, or inconsistent",
+        over_total_refusal: "OpenAI Chat cached + cache-write tokens exceed the prompt total",
+    };
+
 /// Stable identifier of the identity [`read_openai_usage`] checks `usage.total_tokens` against,
 /// carried on [`crate::codec::ir::UsageIdentityNote::identity`].
 const OPENAI_USAGE_IDENTITY: &str = "openai.usage";
@@ -213,6 +250,7 @@ fn read_openai_usage(
     tier: Option<&serde_json::Value>,
 ) -> Result<crate::codec::ir::IrUsage, IrError> {
     let mut ir = crate::codec::usage_count::read_usage(VENDOR_NAME, usage, USAGE)?;
+    crate::codec::openai_responses::cache_writes::normalize(&CACHE_WRITE_SLICES, usage, &mut ir);
 
     ir.detail.usage_identity_note = (!crate::codec::usage_count::refused_any(usage, USAGE))
         .then(|| {

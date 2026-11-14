@@ -22,15 +22,15 @@ fn every_open_class_is_named_once() {
     }
 }
 
-/// No open class is in the token family: a token-family class counts toward a `tokens:` cap, and
-/// the caps count exactly the itemized tokens they counted in 1.5.5.
+/// Disjoint cache-write children and image-tool token partitions join the token family.
 #[test]
-fn no_open_class_counts_toward_a_token_cap() {
+fn only_disjoint_token_classes_count_toward_a_token_cap() {
     for (class, family) in OPEN_CLASSES {
-        assert_ne!(
-            *family,
-            busbar_contract::plane::TOKEN_FAMILY,
-            "{class} would count toward a tokens: cap"
+        assert_eq!(
+            *family == busbar_contract::plane::TOKEN_FAMILY,
+            matches!(*class, CACHE_WRITE_30M_CLASS | CACHE_WRITE_12H_CLASS)
+                || RESPONSES_TOOL_CLASSES[..12].contains(class),
+            "unexpected token family for {class}"
         );
     }
 }

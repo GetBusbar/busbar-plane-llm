@@ -295,3 +295,26 @@ fn an_absent_duration_is_still_not_a_billing() {
     let r = crate::codec::openai_chat::handler::read_transcription_response(wire).expect("reads");
     assert_eq!(r.usage, None, "no seconds means no duration billing");
 }
+
+/// A GEMINI TRANSCRIPTION ECHOED TO AN OPENAI-SHAPED CALLER ADDS UP. The Gemini reader bills the
+/// uncached input (prompt - cached + toolUse), the cache read and the thinking-inclusive output; the
+/// OpenAI writer keeps cached tokens inside `input_tokens` (OpenAI's convention, as the chat writer's
+/// `prompt_tokens`), so `input_tokens + output_tokens == total_tokens`. 23 = prompt 20 + toolUse 3.
+#[test]
+fn gemini_transcription_echo_to_openai_counts_cached_inside_input_tokens() {
+    let wire = br#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":5,"thoughtsTokenCount":40,"cachedContentTokenCount":8,"toolUsePromptTokenCount":3,"totalTokenCount":68}}"#;
+    let resp = crate::codec::gemini::handler::read_transcription_response(wire).expect("reads");
+    let wb = crate::codec::leaf_codec::transcription_write_response("openai", &resp);
+    let v: serde_json::Value = serde_json::from_slice(&wb.bytes).expect("valid json");
+    assert_eq!(
+        v["usage"],
+        serde_json::json!({
+            "type": "tokens",
+            "input_tokens": 23,
+            "output_tokens": 45,
+            "total_tokens": 68,
+        })
+    );
+    let n = |k: &str| v["usage"][k].as_u64().expect("a whole count");
+    assert_eq!(n("input_tokens") + n("output_tokens"), n("total_tokens"));
+}

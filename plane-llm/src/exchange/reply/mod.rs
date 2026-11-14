@@ -359,6 +359,11 @@ impl Reply {
                 handler: op,
                 meter: true,
                 translate_cap: ctx.translate_cap,
+                reported_model: if ingress == egress {
+                    ""
+                } else {
+                    &ctx.arrived.model
+                },
             },
             ctx.arrived.operation,
         );
@@ -384,10 +389,13 @@ impl Reply {
         at: At,
     ) -> Piece<'a> {
         let Some(transcoder) = self.invoke.as_mut() else {
-            return self.read(host, ctx, bytes, last, at);
+            let mut piece = self.read(host, ctx, bytes, last, at);
+            super::cache::enforce_usage(ctx, &mut piece);
+            return piece;
         };
         let framed = transcoder.feed(bytes);
-        let p = self.read(host, ctx, &framed, last, at);
+        let mut p = self.read(host, ctx, &framed, last, at);
+        super::cache::enforce_usage(ctx, &mut p);
         Piece {
             head: p.head,
             bytes: Cow::Owned(p.bytes.into_owned()),
@@ -550,7 +558,7 @@ impl Reply {
         ctx: &ReplyCtx<'_>,
         transport: bool,
     ) -> Piece<'static> {
-        match std::mem::replace(&mut self.state, State::Done) {
+        let mut piece = match std::mem::replace(&mut self.state, State::Done) {
             State::Done => pending(),
             state @ State::Error { .. } => {
                 self.state = state;
@@ -582,7 +590,9 @@ impl Reply {
                     tap_fault: None,
                 }
             }
-        }
+        };
+        super::cache::enforce_usage(ctx, &mut piece);
+        piece
     }
 
     fn judge<'a>(
@@ -667,7 +677,11 @@ fn whole_piece<'a>(
             ingress: ctx.arrived.dialect,
             egress: ctx.lane.dialect,
             operation: ctx.arrived.operation,
-            model: &ctx.lane.model,
+            model: if ctx.arrived.dialect == ctx.lane.dialect {
+                ""
+            } else {
+                &ctx.arrived.model
+            },
             wants_stream: ctx.intent.wants_stream,
             json_array: json_array(ctx),
             request: ctx.arrived.parsed.as_ref().or(multipart_echo.as_ref()),

@@ -475,6 +475,7 @@ fn relay_ctx<'a>(ingress: &'a str, egress: &'a str, far_is_stream: bool) -> Rela
         handler: chat_handler(ingress),
         meter: true,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+        reported_model: "",
     }
 }
 
@@ -1696,17 +1697,20 @@ mod rehomed_answers {
     /// REHOMES `crates/busbar-llm/src/engine/tests/forward_pool_integration_tests.rs::test_sse_events_single_data_prefix`
     #[test]
     fn test_sse_events_single_data_prefix() {
-        let (arrived, lane) = ask("anthropic", "anthropic", true);
+        let (arrived, lane) = ask("openai", "openai", true);
         let ctx = reply_ctx(&arrived, &lane, false);
-        let far = data_stream(&["event-0", "event-1"]);
+        let events = [
+            r#"{"choices":[{"delta":{"content":"event-0"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"event-1"}}]}"#,
+        ];
+        let far = data_stream(&events);
         let read = answer(&ctx, 200, SSE_HEAD, &[&far], false);
         assert_eq!(read.status, 200);
         let text = read.text();
         assert!(!text.contains("data: data:"), "{text}");
-        assert!(
-            text.contains("data: event-0\n\n") && text.contains("data: event-1\n\n"),
-            "{text}"
-        );
+        for event in events {
+            assert!(text.contains(&format!("data: {event}\n\n")), "{text}");
+        }
     }
 
     /// REHOMES `crates/busbar-llm/src/engine/tests/forward_pool_integration_tests.rs::test_stream_inspection_tap_usage_parsing`
@@ -1808,7 +1812,7 @@ mod rehomed_answers {
                 head: JSON_HEAD,
                 body,
             };
-            let relayed = failure::relay(HOST, "anthropic", "openai", &far);
+            let relayed = failure::relay(HOST, "anthropic", "openai", &far, 0);
             let judged = judge(
                 HOST,
                 "anthropic",
@@ -3033,7 +3037,7 @@ mod rehomed_answers {
                         head: JSON_HEAD,
                         body,
                     };
-                    let relayed = failure::relay(HOST, caller, far, &far_error);
+                    let relayed = failure::relay(HOST, caller, far, &far_error, 0);
                     assert_eq!(relayed.status, status, "{caller}<-{far} {status}");
                     if caller == far {
                         assert_eq!(relayed.body, body, "{caller}: verbatim");

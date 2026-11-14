@@ -80,7 +80,7 @@ pub fn wire_token_count(
     whole: u64,
 ) -> serde_json::Value {
     match &usage.exact_counts {
-        Some(exact) => exact.get(class).map_or_else(
+        Some(exact) => exact_class(exact, class).map_or_else(
             || {
                 if usage.refused_counts.is_empty() {
                     serde_json::json!(0)
@@ -94,20 +94,53 @@ pub fn wire_token_count(
     }
 }
 
-/// Serialize the exact token total of a leaf response.
-pub fn wire_token_total(usage: &busbar_contract::billing::TokenUsage) -> serde_json::Value {
+/// Serialize the sum of a leaf response's named classes (the `TokenUsage` twin of
+/// `IrUsage::wire_total`): `null` if any count was refused, the exact sum of `classes` when exact
+/// counts are carried, otherwise the legacy whole figure `whole`.
+pub fn wire_token_sum(
+    usage: &busbar_contract::billing::TokenUsage,
+    classes: &[&str],
+    whole: u64,
+) -> serde_json::Value {
     if !usage.refused_counts.is_empty() {
         return serde_json::Value::Null;
     }
     match &usage.exact_counts {
-        Some(exact) => Count::total(
-            ["input", "output", "cache_read", "cache_write"]
-                .iter()
-                .filter_map(|class| exact.get(*class).copied()),
-        )
-        .map_or(serde_json::Value::Null, |n| serde_json::json!(n)),
-        None => serde_json::json!(usage.input.saturating_add(usage.output)),
+        Some(exact) => Count::total(classes.iter().filter_map(|class| exact_class(exact, class)))
+            .map_or(serde_json::Value::Null, |n| serde_json::json!(n)),
+        None => serde_json::json!(whole),
     }
+}
+
+/// Serialize the exact token total of a leaf response.
+pub fn wire_token_total(usage: &busbar_contract::billing::TokenUsage) -> serde_json::Value {
+    wire_token_sum(
+        usage,
+        &["input", "output", "cache_read", "cache_write"],
+        usage
+            .input
+            .saturating_add(usage.output)
+            .saturating_add(usage.cache_read.unwrap_or(0))
+            .saturating_add(usage.cache_creation.unwrap_or(0)),
+    )
+}
+
+/// Read a reporting total without putting a priced parent beside its priced children.
+/// Split cache writes are stored only as open classes in the authoritative billed map.
+pub fn exact_class(
+    exact: &std::collections::BTreeMap<String, Count>,
+    class: &str,
+) -> Option<Count> {
+    if class == "cache_write" {
+        use crate::codec::ir::open_class::{CACHE_WRITE_12H_CLASS, CACHE_WRITE_30M_CLASS};
+        if let (Some(a), Some(b)) = (
+            exact.get(CACHE_WRITE_30M_CLASS),
+            exact.get(CACHE_WRITE_12H_CLASS),
+        ) {
+            return a.checked_add(*b).ok();
+        }
+    }
+    exact.get(class).copied()
 }
 
 /// A usage field that was there and could not be read as a count. Distinct from absence: "reported
@@ -281,6 +314,8 @@ pub enum CountSlot {
     WebSearchRequests,
     /// `IrUsageDetail::web_fetch_requests`.
     WebFetchRequests,
+    /// Provider-reported execution request count; never seconds.
+    CodeExecutionRequests,
     /// `IrUsageDetail::search_units`.
     SearchUnits,
     /// `IrUsageDetail::billed_input_tokens`.
@@ -299,9 +334,13 @@ pub enum CountSlot {
     AcceptedPrediction,
     /// `IrUsageDetail::rejected_prediction_tokens`.
     RejectedPrediction,
+    /// Responses disjoint thirty-minute cache writes.
+    CacheWrite30m,
+    /// Responses disjoint twelve-hour cache writes.
+    CacheWrite12h,
 }
 
-const SLOTS: usize = 18;
+const SLOTS: usize = 21;
 
 /// How one count is read off the usage object and folded into its slot. A path names the member
 /// from the usage object down; every member before the last is a parent object.
@@ -516,6 +555,14 @@ pub fn read_usage(
     }
     let mut exact_counts = std::collections::BTreeMap::new();
     for (slot, class) in [
+        (
+            CountSlot::CacheWrite30m,
+            crate::codec::ir::open_class::CACHE_WRITE_30M_CLASS,
+        ),
+        (
+            CountSlot::CacheWrite12h,
+            crate::codec::ir::open_class::CACHE_WRITE_12H_CLASS,
+        ),
         (CountSlot::Input, busbar_contract::records::UNIT_INPUT),
         (CountSlot::Output, busbar_contract::records::UNIT_OUTPUT),
         (
@@ -537,6 +584,10 @@ pub fn read_usage(
         (
             CountSlot::WebFetchRequests,
             crate::codec::ir::open_class::WEB_FETCH_REQUESTS_CLASS,
+        ),
+        (
+            CountSlot::CodeExecutionRequests,
+            crate::codec::ir::open_class::CODE_EXECUTION_REQUESTS_CLASS,
         ),
         (
             CountSlot::Classifications,
@@ -575,8 +626,11 @@ pub fn read_usage(
             reasoning_tokens: get(CountSlot::Reasoning),
             cache_creation_5m_input_tokens: get(CountSlot::CacheWrite5m),
             cache_creation_1h_input_tokens: get(CountSlot::CacheWrite1h),
+            cache_creation_30m_input_tokens: get(CountSlot::CacheWrite30m),
+            cache_creation_12h_input_tokens: get(CountSlot::CacheWrite12h),
             web_search_requests: get(CountSlot::WebSearchRequests),
             web_fetch_requests: get(CountSlot::WebFetchRequests),
+            code_execution_requests: get(CountSlot::CodeExecutionRequests),
             search_units: get(CountSlot::SearchUnits),
             billed_input_tokens: get(CountSlot::ProviderInput),
             billed_output_tokens: get(CountSlot::ProviderOutput),
@@ -644,7 +698,7 @@ pub fn stated_total_note(
         let summed = Count::total(
             ["input", "output", "cache_read", "cache_write"]
                 .iter()
-                .filter_map(|class| exact.get(*class).copied()),
+                .filter_map(|class| exact_class(exact, class)),
         )
         .ok()?;
         if !reported.fits_a_64_bit_column() {

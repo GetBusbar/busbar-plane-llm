@@ -137,13 +137,20 @@ impl ProtocolReader for ResponsesReader {
         &self,
         body: &serde_json::Value,
     ) -> Option<busbar_contract::billing::TokenUsage> {
-        let usage = body.get(keys::USAGE).filter(|usage| usage.is_object())?;
+        let usage = body.get(keys::USAGE);
+        if usage.is_none() && body.get("tool_usage").is_none() && body.get("output").is_none() {
+            return None;
+        }
 
-        Some(
-            read_responses_usage(Some(usage), Some(body))
-                .ok()?
-                .to_token_usage(),
-        )
+        let measured = read_responses_usage(usage, Some(body)).ok()?;
+        (usage.is_some_and(|value| !value.is_null())
+            || measured
+                .detail
+                .exact_counts
+                .as_ref()
+                .is_some_and(|counts| !counts.is_empty())
+            || !measured.detail.refused_counts.is_empty())
+        .then(|| measured.to_token_usage())
     }
 
     fn recover_truncated_usage(&self, tail: &[u8]) -> Option<busbar_contract::billing::TokenUsage> {
@@ -1107,12 +1114,16 @@ impl ProtocolReader for ResponsesReader {
                             provider_signal.as_deref().unwrap_or(SIGNAL_RESPONSE_FAILED),
                         );
 
-                        let usage = match response_obj
-                            .get(keys::USAGE)
-                            .filter(|u| !u.is_null())
-                            .map(|u| read_responses_usage(Some(u), Some(response_obj)))
-                            .transpose()
-                        {
+                        let usage = match read_responses_usage(
+                            response_obj.get(keys::USAGE),
+                            Some(response_obj),
+                        )
+                        .map(|usage| {
+                            (response_obj.get(keys::USAGE).is_some_and(|v| !v.is_null())
+                                || !usage.detail.open_units.is_empty()
+                                || !usage.detail.refused_counts.is_empty())
+                            .then_some(usage)
+                        }) {
                             Ok(usage) => usage,
                             Err(refusal) => {
                                 out.push(IrStreamEvent::Error(refusal));
@@ -1217,24 +1228,11 @@ impl ProtocolReader for ResponsesReader {
                         stop_reason
                     };
 
-                    let usage = response_obj
-                        .get(keys::USAGE)
-                        .map(|u| read_responses_usage(Some(u), Some(response_obj)))
-                        .transpose();
-                    let usage = match usage {
-                        Ok(usage) => usage.unwrap_or(crate::codec::ir::IrUsage {
-                            input_tokens: 0,
-                            output_tokens: 0,
-                            cache_creation_input_tokens: None,
-                            cache_read_input_tokens: None,
-                            detail: crate::codec::ir::IrUsageDetail {
-                                service_tier: crate::codec::carry::read_word(
-                                    super::map::WORDS_SERVED_TIER,
-                                    response_obj.get(keys::SERVICE_TIER),
-                                ),
-                                ..Default::default()
-                            },
-                        }),
+                    let usage = match read_responses_usage(
+                        response_obj.get(keys::USAGE),
+                        Some(response_obj),
+                    ) {
+                        Ok(usage) => usage,
                         Err(refusal) => {
                             out.push(IrStreamEvent::Error(refusal));
                             return out;
@@ -1591,12 +1589,20 @@ impl ProtocolReader for ResponsesReader {
         Some(crate::codec::ir::IrSignatureOrigin::OpenAi)
     }
 
-    /// Usage and terminal failures ride the terminal and error events; the reader reads the
+    /// Aggregate usage and failures ride terminal events; completed-call facts also ride item
+    /// and tool completion events. The reader reads the
     /// event name, never the payload's `type`.
     fn same_proto_reads(&self, event_type: &str, _payload: &[u8]) -> bool {
         matches!(
             event_type,
-            EVT_RESPONSE_COMPLETED | EVT_RESPONSE_FAILED | EVT_RESPONSE_INCOMPLETE | "error"
+            EVT_RESPONSE_COMPLETED
+                | EVT_RESPONSE_FAILED
+                | EVT_RESPONSE_INCOMPLETE
+                | "error"
+                | EVT_OUTPUT_ITEM_ADDED
+                | EVT_OUTPUT_ITEM_DONE
+                | "response.image_generation_call.completed"
+                | "response.code_interpreter_call.completed"
         )
     }
 

@@ -84,13 +84,32 @@ fn the_tail_is_one_the_contract_accepts() {
         ),
         Ok(())
     );
-    assert_eq!(TAIL.flags, TAIL_FALLBACK | TAIL_PROBES);
+    assert_eq!(
+        TAIL.flags,
+        TAIL_FALLBACK | TAIL_PROBES | busbar_contract::abi::plane::TAIL_AUTHENTICATED_ROUTE
+    );
+    assert_eq!(TAIL.record_kinds_len, 1);
+    assert_eq!(
+        busbar_contract::abi::sdk::plane::conditional::required_kinds(
+            crate::plane_door::EXTENSIONS
+        )
+        .unwrap(),
+        vec![0]
+    );
+    assert_eq!(
+        busbar_contract::abi::mechanism::extensions::unique(
+            crate::plane_door::EXTENSIONS,
+            busbar_contract::abi::sdk::plane::conditional::OPTIONAL
+        )
+        .unwrap(),
+        Some(b"1".as_slice())
+    );
     assert_eq!(TAIL.dialects_len(), DIALECTS.len());
     assert_eq!(TAIL.op_classes_len(), 7);
     assert_eq!(
         TAIL.billable_classes_len(),
-        20,
-        "tokens in, out, cache read, cache write, the open classes, then the per-request fee unit"
+        44,
+        "historical classes and fee retain their indices; native tariff classes are appended"
     );
 
     assert_eq!(
@@ -111,9 +130,45 @@ fn the_tail_is_one_the_contract_accepts() {
             ("guardrail_sensitive_information_policy_units", "count"),
             ("guardrail_topic_policy_units", "count"),
             ("guardrail_word_policy_units", "count"),
+            ("cache_write_30m", "token"),
+            ("cache_write_12h", "token"),
+            ("code_execution_requests", "count"),
+            ("image_tool_uncached_text_input_tokens", "token"),
+            ("image_tool_cached_text_input_tokens", "token"),
+            ("image_tool_text_input_cache_unknown_tokens", "token"),
+            ("image_tool_uncached_image_input_tokens", "token"),
+            ("image_tool_cached_image_input_tokens", "token"),
+            ("image_tool_image_input_cache_unknown_tokens", "token"),
+            ("image_tool_uncached_input_tokens", "token"),
+            ("image_tool_cached_input_tokens", "token"),
+            ("image_tool_input_cache_unknown_tokens", "token"),
+            ("image_tool_text_output_tokens", "token"),
+            ("image_tool_image_output_tokens", "token"),
+            ("image_tool_output_tokens", "token"),
+            ("image_generation_completed_calls", "count"),
+            ("code_interpreter_completed_calls", "count"),
+            ("hosted_shell_completed_calls", "count"),
         ]
     );
     let stated = unsafe { TAIL.billable_classes() };
+    // SAFETY: the declaration borrows a static class-parent table.
+    let parents = unsafe { TAIL.class_parents() };
+    assert_eq!(
+        parents
+            .iter()
+            .map(|p| (p.child, p.parent))
+            .collect::<Vec<_>>(),
+        [
+            (20, 3),
+            (21, 3),
+            (22, 0),
+            (23, 1),
+            (24, 2),
+            (25, 0),
+            (26, 1),
+            (27, 2)
+        ]
+    );
 
     let tokens = [
         ("input", "token"),
@@ -121,8 +176,24 @@ fn the_tail_is_one_the_contract_accepts() {
         ("cache_read", "token"),
         ("cache_write", "token"),
     ];
+    for (k, expected) in crate::observations::profiles::CLASSES.iter().enumerate() {
+        let b = &stated[crate::observations::profiles::FIRST_CLASS + k];
+        // SAFETY: each declared class and family is backed by a static string.
+        let (name, family) = unsafe {
+            (
+                std::slice::from_raw_parts(b.class.ptr(), b.class.len()),
+                std::slice::from_raw_parts(b.family.ptr(), b.family.len()),
+            )
+        };
+        assert_eq!(name, expected.as_bytes());
+        assert_eq!(family, b"token");
+    }
     for (k, (class, family)) in tokens.iter().chain(OPEN_CLASSES).enumerate() {
-        let b = &stated[k];
+        let b = &stated[if k >= 21 {
+            k + 7
+        } else {
+            k + usize::from(k >= 19)
+        }];
         // SAFETY: each `AbiStr` names a `'static` string of `len` bytes.
         let (c, f) = unsafe {
             (
@@ -142,10 +213,7 @@ fn the_tail_is_one_the_contract_accepts() {
     // SAFETY: a `'static` str the door states (abi_str).
     let fee = unsafe { std::slice::from_raw_parts(fee.ptr(), fee.len()) };
     assert_eq!(fee, busbar_contract::plane::PER_REQUEST.as_bytes());
-    assert_eq!(
-        crate::plane_door::FEE_CLASS_INDEX as usize,
-        TAIL.billable_classes_len() - 1
-    );
+    assert_eq!(crate::plane_door::FEE_CLASS_INDEX as usize, 19);
 }
 
 #[test]
@@ -532,7 +600,17 @@ fn the_sticky_key_is_the_pools_header_else_the_chat_bodys_system() {
 #[test]
 fn every_open_class_becomes_one_reported_count_at_its_tail_index() {
     use busbar_contract::abi::plane::UNITS_REPORTED;
-    for (k, (class, _)) in OPEN_CLASSES.iter().enumerate() {
+    // SAFETY: the static tail owns all class declarations for this process.
+    let declared = unsafe { TAIL.billable_classes() };
+    for (class, _) in OPEN_CLASSES.iter() {
+        let index = declared
+            .iter()
+            .position(|row| {
+                // SAFETY: each AbiStr is backed by a static class name.
+                (unsafe { std::slice::from_raw_parts(row.class.ptr(), row.class.len()) })
+                    == class.as_bytes()
+            })
+            .expect("declared class");
         let units = crate::exchange::reply::Units {
             open: std::collections::BTreeMap::from([(class.to_string(), 7)]),
             ..Default::default()
@@ -541,7 +619,7 @@ fn every_open_class_becomes_one_reported_count_at_its_tail_index() {
         assert_eq!(out.len(), 1, "{class}: {out:?}");
         assert_eq!(
             (out[0].class, out[0].source, out[0].amount),
-            (u32::try_from(4 + k).expect("small"), UNITS_REPORTED, 7),
+            (u32::try_from(index).expect("small"), UNITS_REPORTED, 7),
             "{class}"
         );
     }

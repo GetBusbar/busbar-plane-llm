@@ -19,7 +19,7 @@
 # A dialect is `pass` only when all three hold. A subject that cannot be built or booted is `fail` (armed).
 #
 # Env: CONFORMANCE_SUITE, CONFORMANCE_OUT, BUSBAR_CHECKOUT, BUSBAR_PIN, CARGO_TARGET_DIR (as run.sh sets).
-# Needs: rust, python3 with venv (PyYAML comes from a hash-pinned requirements file), curl, git.
+# Needs: rust, python3 (controller-installed or a hash-pinned venv), curl, git.
 #
 #   bash testing/conformance/llm.sh --selftest   # the swap bites: BUSBAR_CHECKOUT (busbar at the pin) gets
 #                                                # this checkout's plane, and a busbar it cannot swap is refused
@@ -39,7 +39,8 @@ from pathlib import Path
 root, pin = Path(sys.argv[1]), sys.argv[2]
 inputs = ["Cargo.toml", "Cargo.lock", "plane-llm", "testing/llm-conformance",
           "testing/conformance/requirements-llm.txt", "testing/conformance/llm.sh",
-          "testing/conformance/test_llm_subject.py"]
+          "testing/conformance/python.sh", "testing/conformance/capabilities.py",
+          "testing/conformance/test_llm_subject.py", "testing/conformance/test_llm_offline.py"]
 paths = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z", "--cached",
                                  "--others", "--", *inputs]).split(b"\0")
 digest = hashlib.sha256()
@@ -148,6 +149,36 @@ os.replace(root / "busbar.new", root / "busbar")
 PYSUBJECT
 }
 
+# Keep release-mode cfgs and the full locked default distribution for functional probes,
+# with light optimization for both compilation and repeated probe execution. The release producer
+# owns shipping optimization settings. The signed recorder still builds with its run key
+# and verifies the measured executable; these settings apply only to this invocation.
+record_subject() {
+  CARGO_PROFILE_RELEASE_OPT_LEVEL=1 CARGO_PROFILE_RELEASE_LTO=off \
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+    "$1/bin/oracle" record --bin "$2" --plane llm --out "$D/recording" 2>&1 \
+    | tee "$D/record.log" \
+    | python3 -u -c '
+import re, sys
+count = 0
+for line in sys.stdin:
+    message = None
+    if line.startswith("record --native: building the candidate "):
+        message = "llm recorder phase: building run-keyed candidate"
+    else:
+        match = re.match(r"^\s*(Compiling|Checking|Finished) ([A-Za-z0-9_-]+)(?:\s|$)", line)
+        if match:
+            message = "llm recorder compiler: " + match[1] + " " + match[2][:100]
+    if message is not None and count < 120:
+        print(message, flush=True)
+        count += 1
+' >&2
+  local results=("${PIPESTATUS[@]}")
+  # Preserve the recorder's refusal; a failed evidence sink is also not a recording.
+  [ "${results[0]}" = 0 ] || return "${results[0]}"
+  [ "${results[1]}" = 0 ] && [ "${results[2]}" = 0 ]
+}
+
 # Swap THIS checkout's plane-llm into the staged busbar at $1 (written at run time, never committed).
 # The plane is a git pin of busbar's distribution workspace (dist/default/Cargo.toml's
 # [workspace.dependencies]); the swap patches that pin's source with this checkout's crate and moves the
@@ -213,28 +244,29 @@ case "$dialect" in anthropic|openai|responses|gemini|bedrock|cohere) ;; *) say "
 key="$(cache_key)" || { say "could not identify conformance inputs"; exit 1; }
 D="$TGT/llm-conformance/$key"
 mkdir -p "$D"
+# shellcheck source=testing/conformance/python.sh
+. "$repo/testing/conformance/python.sh"
+
+# Even a completed shared run cannot hide a missing or changed isolated runtime.
+runtime_fail=""
+if [ -n "${CONFORMANCE_CAPABILITIES+x}" ]; then
+  llm_python "$repo" "$TGT" >"$D/venv.log" 2>&1 || runtime_fail="the pinned installed Python environment is unavailable (see venv.log)"
+  if [ -z "$runtime_fail" ]; then
+    bash "$H/vendor.sh" --check >"$D/vendor.log" 2>&1 \
+      || runtime_fail="the pinned offline spec cache is incomplete (see vendor.log)"
+  fi
+fi
 
 # ── the shared run ───────────────────────────────────────────────────────────────────────────────
 shared_run() {
-  local fail=""   # the first reason the run cannot be judged at all; every suite inherits it
+  local fail="$runtime_fail"   # the first reason the run cannot be judged at all; every suite inherits it
   oracle_preflight >"$D/judge.log" 2>&1 || {
     tail -n 30 "$D/judge.log" >&2
     fail="the trusted oracle judge is unavailable (see judge.log)"
   }
-  # Python with PyYAML, from the hash-pinned file, once per requirements content.
-  local req="$repo/testing/conformance/requirements-llm.txt" venv
-  venv="$TGT/llm-conformance/venv-$(sha < "$req" | cut -c1-12)"
-  if [ -z "$fail" ] && { [ ! -x "$venv/bin/python" ] || ! "$venv/bin/python" -c 'import yaml' 2>/dev/null; }; then
-    rm -rf "$venv"
-    { "${LLM_CONFORMANCE_PYTHON:-python3}" -m venv "$venv" \
-      && "$venv/bin/python" -m pip install --disable-pip-version-check --quiet --require-hashes --only-binary=:all: -r "$req"; } \
-      >"$D/venv.log" 2>&1 || {
-        tail -n 30 "$D/venv.log" >&2
-        rm -rf "$venv"
-        fail="the hash-pinned python environment could not be built (see venv.log)"
-      }
+  if [ -z "$fail" ] && [ -z "${CONFORMANCE_CAPABILITIES+x}" ]; then
+    llm_python "$repo" "$TGT" >"$D/venv.log" 2>&1 || fail="the hash-pinned python environment could not be built (see venv.log)"
   fi
-  [ -z "$fail" ] && export PATH="$venv/bin:$PATH"
 
   # busbar at the pin with this checkout's plane swapped in (written at run time, never committed).
   local SRC="$D/busbar-src"
@@ -263,13 +295,13 @@ shared_run() {
     }
   fi
   if [ -z "$fail" ]; then
-    say "=== subject: record the llm cells"
+    say "=== subject: record the llm cells (functional release profile: opt-level 1, LTO off, 16 codegen units)"
     export MODERNCI_CACHE_DIR="${MODERNCI_CACHE_DIR:-$TGT/llm-conformance/oracle-cache}"
     # The trusted runner supplies the immutable judge identity and pre-fetched judge path.
     # bin/oracle verifies that path against the supplied architecture digest before executing it.
     # Never derive judge authority from a candidate/host file or fetch a judge inside this run.
     rm -rf "$D/recording"
-    "$SRC/bin/oracle" record --bin "$subject_bin" --plane llm --out "$D/recording" >"$D/record.log" 2>&1 || rec_rc=$?
+    record_subject "$SRC" "$subject_bin" || rec_rc=$?
     if [ "$rec_rc" -ne 0 ]; then tail -15 "$D/record.log" >&2; fail="the llm cells could not be recorded (exit $rec_rc; see record.log)"; fi
     if [ -z "$fail" ]; then
       retain_recorded_subject "$subject_bin" >>"$D/record.log" 2>&1 || fail="the recording did not retain its measured subject (see record.log)"
@@ -294,19 +326,21 @@ PY
 # failure from an earlier check run is not an answer: the line tries again.
 marker="$(dirname "$CONFORMANCE_OUT")/.llm-shared-$key"
 complete() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if not d["fail"] and d["selftest_rc"]==0 else 1)' "$D/shared.json" 2>/dev/null; }
-if [ -s "$D/shared.json" ] && { [ -e "$marker" ] || complete; }; then
+if [ -z "$runtime_fail" ] && [ -s "$D/shared.json" ] && { [ -e "$marker" ] || complete; }; then
   say "shared run cached at $D"
 else
   rm -f "$D/shared.json"; shared_run; : > "$marker"
 fi
 if [ "$mode" = subject ]; then
+  python3 -I -c 'import json,sys; sys.exit(1 if json.load(open(sys.argv[1]))["fail"] else 0)' "$D/shared.json" \
+    || { say "the shared run could not produce a measured subject ($D)"; exit 1; }
   [ -x "$D/busbar" ] || { say "the shared run built no busbar ($D)"; exit 1; }
   echo "$D/busbar"; exit 0
 fi
 
 # ── this suite's verdict, from the shared ledger ─────────────────────────────────────────────────
 # The evidence this suite's verdict rests on, kept with the check's outputs (target/conformance/<id>/).
-for f in judge.log swap.log selftest.log build.log record.log run.log venv.log out/report.md out/ledger.tsv shared.json; do
+for f in judge.log swap.log selftest.log build.log record.log run.log venv.log vendor.log out/report.md out/ledger.tsv shared.json; do
   if [ -f "$D/$f" ]; then
     case "$f" in build.log) tail -n 200 "$D/$f" ;; *) cat "$D/$f" ;; esac > "$CONFORMANCE_OUT/$(basename "$f")" 2>/dev/null || true
   fi

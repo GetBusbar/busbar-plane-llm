@@ -45,6 +45,10 @@ fn owed(cell: &str) -> Value {
 /// The owed answer's status, body and head-field names (content-length is the transport's).
 fn assert_matches(cell: &str, r: &Rendered) {
     let want = owed(cell);
+    assert_matches_answer(cell, r, &want);
+}
+
+fn assert_matches_answer(cell: &str, r: &Rendered, want: &Value) {
     assert_eq!(
         u64::from(r.status),
         want["status"].as_u64().expect("status"),
@@ -228,10 +232,21 @@ fn a_path_no_dialect_serves_reads_the_routers_not_found_in_the_paths_envelope() 
 
 #[test]
 fn a_dialect_path_hit_with_another_method_reads_the_405() {
-    assert_matches(
-        "http.crosscut__wrong-method__GET-messages",
-        &arrival_refusal("GET", "/v1/messages", &[], b""),
+    let rendered = arrival_refusal("GET", "/v1/messages", &[], b"");
+    assert_eq!(
+        rendered
+            .fields
+            .iter()
+            .find(|(name, _)| name == "allow")
+            .map(|(_, value)| value.as_slice()),
+        Some(b"POST".as_slice())
     );
+    let cell = "http.crosscut__wrong-method__GET-messages";
+    let mut want = owed(cell);
+    // Arrival knows the route's method; the generic kernel-refusal renderer does not.
+    // Keep this required advertisement local to the route-aware refusal's answer.
+    want["headers"]["allow"] = Value::String("POST".into());
+    assert_matches_answer(cell, &rendered, &want);
 }
 
 #[test]

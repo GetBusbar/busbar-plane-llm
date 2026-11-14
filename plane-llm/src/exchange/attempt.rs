@@ -223,10 +223,15 @@ pub fn relay_request<'a>(
         {
             return match super::multipart::rewrite_model(content_type, hop_bytes, lane.wire_model) {
                 Some(bytes) if bytes == hop_bytes => unchanged,
-                bytes => Translated {
-                    bytes: Cow::Owned(bytes.unwrap_or_default()),
+                Some(bytes) => Translated {
+                    bytes: Cow::Owned(bytes),
                     pristine: false,
                 },
+                // A rewrite that cannot parse the multipart structure (missing boundary,
+                // duplicate model field, unclosed body, or delimiter in the model) preserves
+                // the caller's body: the upstream receives it unchanged and returns its own
+                // error for the malformed parts, rather than receiving an empty body.
+                None => unchanged,
             };
         }
         return unchanged;
@@ -347,6 +352,10 @@ fn translate_into<'a>(
 ) -> Result<Translated<'a>, Answer> {
     let egress = lane.dialect;
     if ingress == egress {
+        if operation == OpVerb::CHAT {
+            super::cache::validate_request_bytes(ingress, egress, lane.caps, body, hop_bytes)
+                .map_err(|message| answer(envelope, 400, KIND_INVALID_REQUEST, message))?;
+        }
         let relayed = relay_request(lane, content_type, hop_bytes);
         if relayed.bytes.is_empty() && !hop_bytes.is_empty() {
             return Err(answer(
@@ -815,6 +824,34 @@ fn forward_over(
         .collect()
 }
 
+/// Apply the same native caller forwarding rules to the dedicated JSON Interactions adapter.
+/// Preserve JSON framing, the configured billing-project header and operator-forced fields;
+/// the kernel supplies governed credentials.
+pub(crate) fn native_forward_fields(
+    lane: &Lane,
+    own: Vec<(String, Vec<u8>)>,
+    caller: HeadFields<'_>,
+) -> Vec<(String, Vec<u8>)> {
+    let forwarded = caller
+        .iter()
+        .filter_map(|(name, value)| {
+            let name = std::str::from_utf8(name).ok()?.to_ascii_lowercase();
+            let forced = lane.options.iter().any(|o| {
+                o.place == Place::Header
+                    && o.precedence == Precedence::Forced
+                    && o.wire.eq_ignore_ascii_case(&name)
+            });
+            (!governed(&name)
+                && name != ACCEPT
+                && name != "content-type"
+                && name != "x-goog-user-project"
+                && !forced)
+                .then(|| (name, value.to_vec()))
+        })
+        .collect();
+    forward_over(own, forwarded)
+}
+
 /// Build one attempt's far-end request for `member` of `pool`.
 pub fn build(
     host: &dyn crate::codec::cells::CodecHost,
@@ -832,8 +869,8 @@ pub fn build(
         .ok_or_else(|| internal(ingress))?;
     let body_is_json = arrived.parsed.is_some();
     let intent = stream_intent(handler, arrived.parsed.as_ref());
-    let relay = ingress == lane.dialect;
-    let hop_v = if relay { None } else { arrived.parsed.as_ref() };
+    // Native relay also uses the already-parsed view to validate lane-bound controls.
+    let hop_v = arrived.parsed.as_ref();
     let reasoning = shaping.reasoning(pool, member).unwrap_or(lane.reasoning);
     let t = translate_request(
         host,

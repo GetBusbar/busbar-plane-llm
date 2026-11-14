@@ -43,6 +43,14 @@ fn settings_schema_matches_lifecycle_grammar() {
             false,
         ),
         (r#"{"providers":{"p":{"max_output_key":"typo"}}}"#, false),
+        (
+            r#"{"providers":{"p":{"protocol":"responses","model_capabilities":[{"models":["cache-v1"],"responses_cache_ttl":true}]}},"models":{"m":{"provider":"p","upstream_model":"cache-v1"}}}"#,
+            true,
+        ),
+        (
+            r#"{"providers":{"p":{"model_capabilities":[{"models":["cache-v1"],"responses_cache_ttl":"true"}]}}}"#,
+            false,
+        ),
         (r#"{"limits":{"default_max_tokens":-1}}"#, false),
         (r#"{"pools":{"p":{"members":[{}]}}}"#, false),
     ] {
@@ -245,6 +253,44 @@ fn settings_schema_gemini_timeout_preserves_u64_and_signed_zero() {
             read_settings(text.as_bytes()).is_ok(),
             accepted,
             "native: {text}"
+        );
+    }
+}
+
+#[test]
+fn settings_schema_describes_optional_native_interactions() {
+    let schema: Value = serde_json::from_slice(SETTINGS_SCHEMA).unwrap();
+    let validator = jsonschema::validator_for(&schema["$defs"]["owned_sections"]).unwrap();
+    let shaping=Shaping::from_settings(&serde_json::json!({"providers":{"google":{"protocol":"gemini"}},"models":{"entry":{"provider":"google"}}})).unwrap();
+    for (value, valid) in [
+        (serde_json::json!({"interactions":null}), true),
+        (serde_json::json!({"interactions":{}}), true),
+        (
+            serde_json::json!({"interactions":{"models":{"entry":{"account_namespace":"account","pricing_modes":["standard"]}}}}),
+            true,
+        ),
+        (
+            serde_json::json!({"interactions":{"models":{"entry":{"account_namespace":"account","pricing_modes":["flex"]}}}}),
+            true,
+        ),
+        (
+            serde_json::json!({"interactions":{"models":{"entry":{"account_namespace":"account","pricing_modes":["priority"]}}}}),
+            true,
+        ),
+        (
+            serde_json::json!({"interactions":{"models":{"entry":{"account_namespace":"account","pricing_modes":["unknown"]}}}}),
+            false,
+        ),
+        (
+            serde_json::json!({"interactions":{"models":{"entry":{"account_namespace":"account"}}}}),
+            false,
+        ),
+        (serde_json::json!({"interactions":{"typo":true}}), false),
+    ] {
+        assert_eq!(validator.is_valid(&value), valid, "schema: {value}");
+        assert_eq!(
+            native::config(&serde_json::to_vec(&value).unwrap(), &shaping).is_ok(),
+            valid
         );
     }
 }
