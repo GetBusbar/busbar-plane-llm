@@ -5,6 +5,23 @@
 //! prefix while it is within its cap, so root-member custody is provable even if the root never
 //! closes.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 /// Skip only JSON whitespace.
 fn whitespace(buf: &[u8], mut at: usize) -> usize {
     while buf

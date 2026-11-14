@@ -5,6 +5,23 @@
 //! declarations and the neutral billing carrier (no socket, clock or configuration but the host's
 //! translation cap), and the suites that pin them are codec suites, so they travel with the codecs.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 use serde_json::Value;
 
 /// Remove the router-internal shim keys the route layer injects for path-model ingress protocols

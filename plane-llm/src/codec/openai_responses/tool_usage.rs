@@ -5,6 +5,23 @@
 //! `tool_usage.image_gen` is an available-record aggregate, not a complete per-call manifest.
 //! https://developers.openai.com/api/reference/resources/responses/methods/retrieve
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 use crate::codec::ir::{open_class::RESPONSES_TOOL_CLASSES as C, IrUsage};
 use busbar_contract::Count;
 use serde_json::Value;
