@@ -245,7 +245,7 @@ fn deleting_content_preserves_unresolved_accounting_tombstone() {
 #[test]
 fn stale_checkpoints_and_unknown_components_do_not_advance() {
     let r = bound();
-    assert!(r.deleted(0, 3, b"stale").is_err());
+    assert!(r.deleted(0, 3, &mut b"stale".to_vec()).is_err());
     let result = ObservationResult::Accepted(Receipt {
         settlement_id: [1; 16],
         duplicate: false,

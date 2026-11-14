@@ -292,6 +292,7 @@ pub(super) fn authenticated(
                 binding: found.run.binding(),
             }),
         )
+        .map(|_pristine| ())
     } else {
         native_request::check_stored(lane, config, found.run.binding(), &native.operation)
     };
