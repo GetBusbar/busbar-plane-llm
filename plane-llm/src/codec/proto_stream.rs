@@ -79,6 +79,9 @@ pub struct StreamTranslate {
     /// terminal frame was never closed by the egress reader (truncated upstream, or a terminal branch
     /// that does not drain every block, e.g. cohere `message-end` closes only text).
     open_blocks: std::collections::BTreeMap<usize, bool>,
+    /// The model a cross-protocol stream reports when the far end names none: the name the caller
+    /// sent ([`StreamTranslate::set_reported_model`]). Never set on a same-protocol stream.
+    reported_model: Option<String>,
     /// Test-only: counts frames that reached the `crate::codec::json::parse_str` DOM parse in the
     /// SSE loop, proving the same-proto read probe elides the parse for frames with no usage or
     /// failure.
@@ -142,6 +145,7 @@ impl StreamTranslate {
             pending_terminal: None,
             pending_stop: false,
             open_blocks: std::collections::BTreeMap::new(),
+            reported_model: None,
             #[cfg(test)]
             decode_calls: std::cell::Cell::new(0),
         })
@@ -164,6 +168,18 @@ impl StreamTranslate {
     /// Forward the original ingress request body to the ingress writer for the stream's life.
     pub fn set_request_echo(&mut self, ingress_request_body: &serde_json::Value) {
         self.ingress.writer().set_request_echo(ingress_request_body);
+    }
+
+    /// Hand a cross-protocol stream the model it reports when the far end names none (the name the
+    /// caller sent), and forward it to the ingress writer. Fill-only: a `MessageStart` model the far
+    /// end reports passes through unchanged. A no-op on a same-protocol stream, which stays
+    /// byte-exact, and for an empty name.
+    pub fn set_reported_model(&mut self, model: &str) {
+        if self.same_proto || model.is_empty() {
+            return;
+        }
+        self.reported_model = Some(model.to_string());
+        self.ingress.writer().set_reported_model(model);
     }
 
     /// Translate one egress event `(event_type, payload)` into ingress wire bytes, advancing the
@@ -243,9 +259,18 @@ impl StreamTranslate {
         }
 
         if let crate::codec::ir::IrStreamEvent::MessageStart {
-            id, created, usage, ..
+            id,
+            created,
+            usage,
+            model,
+            ..
         } = &mut ev
         {
+            if !self.same_proto && model.as_deref().is_none_or(str::is_empty) {
+                if let Some(reported) = &self.reported_model {
+                    *model = Some(reported.clone());
+                }
+            }
             if let Some(u) = usage {
                 self.start_usage = Some(u.clone());
 

@@ -212,6 +212,11 @@ mod regression_relay_over_cap_titan;
 
 #[cfg(test)]
 #[allow(unsafe_code)]
+#[path = "tests/reported_model.rs"]
+mod regression_reported_model;
+
+#[cfg(test)]
+#[allow(unsafe_code)]
 #[path = "tests/responses_regressions.rs"]
 mod regression_responses_regressions;
 

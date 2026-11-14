@@ -475,6 +475,7 @@ fn relay_ctx<'a>(ingress: &'a str, egress: &'a str, far_is_stream: bool) -> Rela
         handler: chat_handler(ingress),
         meter: true,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+        reported_model: "",
     }
 }
 

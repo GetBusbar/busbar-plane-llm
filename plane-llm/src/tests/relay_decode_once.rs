@@ -37,6 +37,7 @@ fn chat_single_decode_preserves_validated_billing_and_faults() {
                 handler,
                 meter: true,
                 translate_cap: cap,
+                reported_model: "",
             };
             let mut legacy = Relay::new(context());
             let mut once = Relay::new_for_operation(context(), OpVerb::CHAT);
