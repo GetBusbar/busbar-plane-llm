@@ -28,7 +28,7 @@ mod writer;
 /// Build this dialect's wire codec. A fresh instance per resolution (the writer carries per-stream
 /// mutable state).
 pub fn protocol() -> Protocol {
-    Protocol::new(VENDOR_NAME, CohereReader, CohereWriter)
+    Protocol::new(VENDOR_NAME, CohereReader, CohereWriter::new())
 }
 
 /// Router detection: the v2/v1 chat paths (`/v2/chat`, `/v1/chat`, rung 8) and the v2 embed/rerank
@@ -121,7 +121,7 @@ pub(crate) const ENTRY: super::proto_codec::DialectEntry = super::proto_codec::D
     decl: &DECL,
     protocol,
     with_writer: |f| {
-        let w = CohereWriter;
+        let w = CohereWriter::new();
         f(&w)
     },
     with_reader: |f| f(&CohereReader),
@@ -1219,25 +1219,39 @@ struct CohereCitationBlock {
     contiguous: bool,
 }
 
-/// Value-namespace constructor for [`CohereWriter`]. A `const` and a struct may share a name (they
-/// live in the value and type namespaces respectively), so `Protocol::cohere()` can keep writing
-/// the bare `CohereWriter` literal while the type now carries per-stream state.
+/// Test-only value-namespace constructor for [`CohereWriter`]: a `const` and a struct may
+/// share a name, so test sites keep writing the bare `CohereWriter` literal. Production
+/// builds each writer with [`CohereWriter::new`].
+#[cfg(test)]
 #[allow(non_upper_case_globals)]
 #[allow(clippy::declare_interior_mutable_const)]
-pub const CohereWriter: CohereWriter = CohereWriter {
-    stream: StreamCell::new(CohereStream {
-        block_indices: crate::codec::proto_codec::EmittedBlockIndices::new(),
-        open_tool_indices: std::collections::BTreeSet::new(),
-        open_text_indices: std::collections::BTreeSet::new(),
-        stream_id: None,
-        citation_blocks: std::collections::BTreeMap::new(),
-        next_citation_index: 0,
-        answer_chars: 0,
-        citation_bytes: 0,
-        citation_truncated: false,
-        translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
-    }),
-};
+pub const CohereWriter: CohereWriter = CohereWriter::new();
+
+impl CohereWriter {
+    /// A fresh writer with its own empty per-stream state; production builds one per resolution.
+    pub const fn new() -> Self {
+        CohereWriter {
+            stream: StreamCell::new(CohereStream {
+                block_indices: crate::codec::proto_codec::EmittedBlockIndices::new(),
+                open_tool_indices: std::collections::BTreeSet::new(),
+                open_text_indices: std::collections::BTreeSet::new(),
+                stream_id: None,
+                citation_blocks: std::collections::BTreeMap::new(),
+                next_citation_index: 0,
+                answer_chars: 0,
+                citation_bytes: 0,
+                citation_truncated: false,
+                translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+            }),
+        }
+    }
+}
+
+impl Default for CohereWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl CohereWriter {
     fn begin_stream(&self) {
