@@ -48,7 +48,7 @@ pub const STREAM_QUERY: (&str, &str) = ("alt", "sse");
 
 /// Build this dialect's wire codec. A fresh instance per resolution.
 pub fn protocol() -> Protocol {
-    Protocol::new(COUNT_LABEL, GeminiReader, GeminiWriter)
+    Protocol::new(COUNT_LABEL, GeminiReader, GeminiWriter::new())
 }
 
 /// The [`ProtocolDecl::models_list_envelope`] builder: Gemini's `GET /v1(beta)/models` shape. Each
@@ -191,7 +191,7 @@ pub(crate) const ENTRY: super::proto_codec::DialectEntry = super::proto_codec::D
     decl: &DECL,
     protocol,
     with_writer: |f| {
-        let w = GeminiWriter;
+        let w = GeminiWriter::new();
         f(&w)
     },
     with_reader: |f| f(&GeminiReader),
@@ -1354,24 +1354,40 @@ struct GeminiStreamBlock {
     contiguous: bool,
 }
 
-/// Value-namespace constructor for [`GeminiWriter`], so sites writing the bare `GeminiWriter`
+/// Test-only value-namespace constructor for [`GeminiWriter`]: a `const` and a struct may
+/// share a name, so test sites keep writing the bare `GeminiWriter` literal. Production
+/// builds each writer with [`GeminiWriter::new`].
+#[cfg(test)]
 #[allow(non_upper_case_globals)]
 #[allow(clippy::declare_interior_mutable_const)]
-pub const GeminiWriter: GeminiWriter = GeminiWriter {
-    stream: StreamCell::new(GeminiStream {
-        open_tools: Vec::new(),
-        response_id: None,
-        stream_text: GeminiStreamText {
-            text: String::new(),
-            truncated: false,
-            block_starts: std::collections::BTreeMap::new(),
-            emitted_bytes: 0,
-            chars: 0,
-            marks: Vec::new(),
-        },
-        translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
-    }),
-};
+pub const GeminiWriter: GeminiWriter = GeminiWriter::new();
+
+impl GeminiWriter {
+    /// A fresh writer with its own empty per-stream state; production builds one per resolution.
+    pub const fn new() -> Self {
+        GeminiWriter {
+            stream: StreamCell::new(GeminiStream {
+                open_tools: Vec::new(),
+                response_id: None,
+                stream_text: GeminiStreamText {
+                    text: String::new(),
+                    truncated: false,
+                    block_starts: std::collections::BTreeMap::new(),
+                    emitted_bytes: 0,
+                    chars: 0,
+                    marks: Vec::new(),
+                },
+                translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+            }),
+        }
+    }
+}
+
+impl Default for GeminiWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl GeminiWriter {
     /// Resolve entropy outside the stream lock, then publish the first successful identity.

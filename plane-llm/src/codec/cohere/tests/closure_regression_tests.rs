@@ -76,7 +76,7 @@ fn reading_an_absent_identity_preserves_usage_without_needing_entropy() {
 fn unavailable_entropy_never_becomes_a_buffered_or_streamed_identity() {
     for id in [None, Some("")] {
         let host = Entropy::new(false);
-        let writer = CohereWriter::new();
+        let writer = CohereWriter;
         let response = IrResponse {
             id: id.map(str::to_owned),
             ..Default::default()
@@ -105,7 +105,7 @@ fn unavailable_entropy_never_becomes_a_buffered_or_streamed_identity() {
 #[test]
 fn a_valid_stream_identity_is_minted_once_or_carried_without_entropy() {
     let host = Entropy::new(true);
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let (_, first) = writer.write_response_event(&host, &start(None)).unwrap();
     let id = first["id"].as_str().unwrap();
     assert_eq!(
@@ -124,7 +124,7 @@ fn a_valid_stream_identity_is_minted_once_or_carried_without_entropy() {
     }
     assert_eq!(host.draws.load(Ordering::Relaxed), 1);
     assert_eq!(unavailable.draws.load(Ordering::Relaxed), 0);
-    let carried = CohereWriter::new();
+    let carried = CohereWriter;
     let (_, frame) = carried
         .write_response_event(&unavailable, &start(Some(id)))
         .unwrap();
@@ -304,7 +304,7 @@ fn genuine_errors_use_v2_error_even_when_the_signal_mentions_safety() {
         Some("upstream unavailable"),
         None,
     ] {
-        let writer = CohereWriter::new();
+        let writer = CohereWriter;
         let event = IrStreamEvent::Error(IrError {
             class: StatusClass::ServerError,
             provider_signal: signal.map(str::to_owned),
@@ -328,7 +328,7 @@ fn genuine_errors_use_v2_error_even_when_the_signal_mentions_safety() {
             "{decoded:?}"
         );
     }
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let (_, safe) = writer
         .write_response_event(
             crate::codec::test_host::HOST,

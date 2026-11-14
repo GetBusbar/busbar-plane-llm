@@ -50,7 +50,7 @@ fn assert_pairs(frames: &[(String, serde_json::Value)], first: usize, count: usi
 
 #[test]
 fn citation_ordinals_span_deltas_and_blocks_and_restart_after_message_stop() {
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     start(&writer);
     assert_pairs(&citations(&writer, 42, 2), 0, 2);
     start(&writer); // A repeated start belongs to the same message.
@@ -64,7 +64,7 @@ fn citation_ordinals_span_deltas_and_blocks_and_restart_after_message_stop() {
 
 #[test]
 fn exhausted_citation_ordinal_emits_error_without_orphan_end_and_resets() {
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     start(&writer);
     writer.stream.lock().next_citation_index = usize::MAX;
     let frames = citations(&writer, 0, 2);

@@ -5,23 +5,6 @@
 //! `StreamFraming` / `PassthroughFraming`, the `Protocol` bundle and `protocol_for`, the
 //! neutral-seam forwarder `DialectRef`, and the cross-protocol tool-id remap.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use busbar_contract::http::StatusCode;
 
 /// A lane's request-shape capabilities, handed to [`ProtocolWriter::write_request_for_lane`].

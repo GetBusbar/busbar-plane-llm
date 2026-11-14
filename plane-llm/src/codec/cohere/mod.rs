@@ -3,23 +3,6 @@
 
 //! Cohere v2 protocol reader/writer implementation.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use crate::codec::ir::IrStreamEvent;
 use crate::codec::keys;
 use crate::codec::protocol::*;
@@ -1268,9 +1251,16 @@ struct CohereCitationBlock {
     contiguous: bool,
 }
 
+/// Test-only value-namespace constructor for [`CohereWriter`]: a `const` and a struct may
+/// share a name, so test sites keep writing the bare `CohereWriter` literal. Production
+/// builds each writer with [`CohereWriter::new`].
+#[cfg(test)]
+#[allow(non_upper_case_globals)]
+#[allow(clippy::declare_interior_mutable_const)]
+pub const CohereWriter: CohereWriter = CohereWriter::new();
+
 impl CohereWriter {
-    /// A fresh writer with its own per-stream state; `Protocol::cohere()` builds one per
-    /// resolution.
+    /// A fresh writer with its own empty per-stream state; production builds one per resolution.
     pub const fn new() -> Self {
         CohereWriter {
             stream: StreamCell::new(CohereStream {

@@ -34,7 +34,7 @@ mod writer;
 
 /// Build this dialect's wire codec (a fresh instance per resolution).
 pub fn protocol() -> Protocol {
-    Protocol::new(VENDOR_NAME, OpenAiReader, OpenAiWriter)
+    Protocol::new(VENDOR_NAME, OpenAiReader, OpenAiWriter::new())
 }
 
 /// OpenAI's `GET /v1/models` envelope: `model` objects (`owned_by: "busbar"`, `created: 0`) in
@@ -149,7 +149,7 @@ pub(crate) const ENTRY: super::proto_codec::DialectEntry = super::proto_codec::D
     decl: &DECL,
     protocol,
     with_writer: |f| {
-        let w = OpenAiWriter;
+        let w = OpenAiWriter::new();
         f(&w)
     },
     with_reader: |f| f(&OpenAiReader),
@@ -1142,15 +1142,31 @@ struct OpenAiStream {
     refusal_blocks: std::collections::BTreeSet<usize>,
 }
 
-/// Value-namespace constructor for [`OpenAiWriter`], like the sibling writers' consts: a `const`
+/// Test-only value-namespace constructor for [`OpenAiWriter`]: a `const` and a struct may
+/// share a name, so test sites keep writing the bare `OpenAiWriter` literal. Production
+/// builds each writer with [`OpenAiWriter::new`].
+#[cfg(test)]
 #[allow(non_upper_case_globals)]
 #[allow(clippy::declare_interior_mutable_const)]
-pub const OpenAiWriter: OpenAiWriter = OpenAiWriter {
-    stream: StreamCell::new(OpenAiStream {
-        chunk_id: None,
-        refusal_blocks: std::collections::BTreeSet::new(),
-    }),
-};
+pub const OpenAiWriter: OpenAiWriter = OpenAiWriter::new();
+
+impl OpenAiWriter {
+    /// A fresh writer with its own empty per-stream state; production builds one per resolution.
+    pub const fn new() -> Self {
+        OpenAiWriter {
+            stream: StreamCell::new(OpenAiStream {
+                chunk_id: None,
+                refusal_blocks: std::collections::BTreeSet::new(),
+            }),
+        }
+    }
+}
+
+impl Default for OpenAiWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[cfg(test)]
 include!("tests/mod_openai_writer_helper.rs");

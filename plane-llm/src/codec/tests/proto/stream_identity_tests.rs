@@ -64,7 +64,7 @@ fn a_duplicate_message_start_keeps_the_stream_id_it_opened_with() {
     );
     assert_eq!(gemini.0, "id_first");
 
-    let w = CohereWriter::new();
+    let w = CohereWriter;
     let cohere = two_starts(&w, "/id");
     assert_eq!(
         cohere.0, cohere.1,
@@ -108,7 +108,7 @@ fn a_synthesized_stream_id_is_also_minted_only_once() {
             ("gemini", a, b)
         },
         {
-            let w = CohereWriter::new();
+            let w = CohereWriter;
             let (a, b) = two_starts_stripped(&w, "/id", &stripped);
             ("cohere", a, b)
         },

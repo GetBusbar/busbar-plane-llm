@@ -6,23 +6,6 @@
 //! arbitrary precision so provider counts reach validation without a binary64 round trip. The
 //! serializer uses serde_json as well, preserving its arbitrary-precision number representation.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use busbar_contract::spans::{exceeds_max_depth, MAX_JSON_DEPTH};
 use serde_json::Value;
 

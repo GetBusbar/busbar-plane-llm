@@ -28,7 +28,7 @@ fn foreign_vendor_image_ref_never_corrupts_any_writer() {
         value: serde_json::json!({ "file_id": "file-x" }),
     };
     let req = req_with_image(foreign);
-    let cohere = CohereWriter::new();
+    let cohere = CohereWriter;
     let gemini = GeminiWriter;
     let bedrock = BedrockWriter;
     let o =
@@ -78,7 +78,7 @@ fn base64_image_projects_intact_on_every_writer() {
     let openai = OpenAiWriter;
     let gemini = GeminiWriter;
     let bedrock = BedrockWriter;
-    let cohere = CohereWriter::new();
+    let cohere = CohereWriter;
     for (name, media_token, wire) in [
         (
             "openai",

@@ -64,7 +64,7 @@ fn test_write_request() {
         ..Default::default()
     };
 
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let json = writer.write_request(crate::codec::test_host::HOST, &ir);
 
     assert!(json.get("messages").is_some());
@@ -119,7 +119,7 @@ fn test_read_request_roundtrip() {
         ..Default::default()
     };
 
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let reader = CohereReader;
     let json = writer.write_request(crate::codec::test_host::HOST, &ir);
     let ir2 = reader
@@ -169,7 +169,7 @@ fn test_write_response_roundtrip() {
     });
 
     let reader = CohereReader;
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let resp = reader
         .read_response(crate::codec::test_host::HOST, &json)
         .expect("read_response should succeed");
@@ -291,7 +291,7 @@ fn test_cross_protocol_system_prompt_preserved_to_cohere() {
         !ir.system.is_empty(),
         "anthropic system must land in IrRequest.system"
     );
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let cohere = writer.write_request(crate::codec::test_host::HOST, &ir);
     let msgs = cohere.get("messages").unwrap().as_array().unwrap();
     assert_eq!(
@@ -355,7 +355,7 @@ fn test_write_response_preserves_parallel_tool_calls() {
         ..Default::default()
     };
 
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let json = writer.write_response(crate::codec::test_host::HOST, &resp);
 
     let tool_calls = json
@@ -390,7 +390,7 @@ fn test_write_request_sole_tooluse_omits_empty_content() {
         ..Default::default()
     };
 
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let json = writer.write_request(crate::codec::test_host::HOST, &ir);
     let msgs = json.get("messages").unwrap().as_array().unwrap();
     let assistant = &msgs[0];
@@ -415,7 +415,7 @@ fn test_write_request_text_block_shapes() {
         }],
         ..Default::default()
     };
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let j = writer.write_request(crate::codec::test_host::HOST, &single);
     assert_eq!(
         j.get("messages").unwrap().as_array().unwrap()[0].get("content"),
@@ -668,7 +668,7 @@ fn test_stream_content_delta_array_form_only_emits_text_typed_blocks() {
 /// `{"error":{"message","type"}}`, and NOT carrying a synthesized `id`.
 #[test]
 fn test_write_error_native_cohere_envelope() {
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let v = writer.write_error(
         crate::codec::test_host::HOST,
         404,
@@ -726,7 +726,7 @@ fn test_same_protocol_roundtrip_preserves_id() {
         "upstream id captured verbatim into the IR"
     );
 
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let out = writer.write_response(crate::codec::test_host::HOST, &resp);
     assert_eq!(
         out.get("id").and_then(|i| i.as_str()),
@@ -757,7 +757,7 @@ fn test_same_protocol_stream_roundtrip_preserves_id() {
     };
     assert_eq!(captured.as_deref(), Some(upstream_id));
 
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let (_, frame) = writer
         .write_response_event(crate::codec::test_host::HOST, &evs[0])
         .expect("message-start must serialize");
@@ -783,7 +783,7 @@ fn test_cross_protocol_write_synthesizes_valid_id() {
         ..Default::default()
     };
 
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let out = writer.write_response(crate::codec::test_host::HOST, &resp);
     let id = out
         .get("id")
@@ -935,7 +935,7 @@ fn test_safety_finish_reason_writes_error_non_stream() {
         id: Some("r1".to_string()),
         ..Default::default()
     };
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let body = writer.write_response(crate::codec::test_host::HOST, &resp);
     assert_eq!(
         body.get("finish_reason").and_then(|v| v.as_str()),
@@ -960,7 +960,7 @@ fn test_safety_finish_reason_writes_error_stream() {
         usage: crate::codec::ir::IrUsage::default(),
         stop_detail: None,
     };
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let (_, frame) = writer
         .write_response_event(crate::codec::test_host::HOST, &ev)
         .expect("message-end must serialize");
@@ -1008,7 +1008,7 @@ fn test_generic_error_does_not_fold_into_safety_and_round_trips() {
         "ERROR_TOXIC must still read back as IR `safety`"
     );
 
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let err_resp = crate::codec::ir::IrResponse {
         stop_reason: Some(crate::codec::ir::IrStopReason::Error),
         id: Some("e1".to_string()),
@@ -1077,7 +1077,7 @@ fn test_huge_tool_frame_index_rejected_below_sentinel() {
 /// protocol-indistinguishability tell).
 #[test]
 fn test_stream_error_emits_native_message_end_not_error_event() {
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
 
     let infra = IrStreamEvent::Error(crate::codec::protocol::IrError {
         class: busbar_contract::upstream::StatusClass::ServerError,
@@ -1366,7 +1366,7 @@ fn test_write_response_tool_calls_nested_and_roundtrip() {
         ..Default::default()
     };
 
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let body = writer.write_response(crate::codec::test_host::HOST, &resp);
 
     assert!(
@@ -1414,7 +1414,7 @@ fn test_write_response_event_content_delta_is_object() {
         index: 0,
         delta: crate::codec::ir::IrDelta::TextDelta("chunk".to_string()),
     };
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let (_, frame) = writer
         .write_response_event(crate::codec::test_host::HOST, &ev)
         .expect("content-delta must serialize");
@@ -1440,7 +1440,7 @@ fn test_write_response_event_content_delta_is_object() {
 /// API reference), so the READER must decode that exact object back to a TextDelta.
 #[test]
 fn test_content_delta_writer_reader_roundtrip_object_shape() {
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let (_, frame) = writer
         .write_response_event(
             crate::codec::test_host::HOST,
@@ -2000,7 +2000,7 @@ fn test_stream_citation_after_content_end_is_dropped() {
 /// array.
 #[test]
 fn test_write_response_event_citation_start_is_single_object() {
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     writer.write_response_event(
         crate::codec::test_host::HOST,
         &IrStreamEvent::BlockDelta {
@@ -2189,7 +2189,7 @@ fn test_write_request_stream_field_conditional() {
         ..Default::default()
     };
 
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let non_streaming = writer.write_request(crate::codec::test_host::HOST, &base);
     assert!(
         non_streaming.get("stream").is_none(),
@@ -2222,7 +2222,7 @@ fn test_stream_field_roundtrip_omitted() {
         .read_request(&native)
         .expect("read_request should succeed");
     assert!(!ir.stream, "absent `stream` reads as false");
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let out = writer.write_request(crate::codec::test_host::HOST, &ir);
     assert!(
         out.get("stream").is_none(),
@@ -2247,7 +2247,7 @@ fn test_write_response_event_message_end_carries_usage() {
         },
         stop_detail: None,
     };
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let (_, frame) = writer
         .write_response_event(crate::codec::test_host::HOST, &ev)
         .expect("message-end must serialize");
@@ -2280,7 +2280,7 @@ fn test_write_response_event_message_end_zero_usage_present() {
         usage: crate::codec::ir::IrUsage::default(),
         stop_detail: None,
     };
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let (_, frame) = writer
         .write_response_event(crate::codec::test_host::HOST, &ev)
         .expect("message-end must serialize");
@@ -2307,7 +2307,7 @@ fn test_message_end_usage_stream_roundtrip() {
         cache_read_input_tokens: None,
         detail: crate::codec::ir::IrUsageDetail::default(),
     };
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let (_, frame) = writer
         .write_response_event(
             crate::codec::test_host::HOST,
@@ -2356,7 +2356,7 @@ fn test_tool_role_text_alongside_result_not_dropped() {
         }],
         ..Default::default()
     };
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let out = writer.write_request(crate::codec::test_host::HOST, &ir);
     let msgs = out.get("messages").unwrap().as_array().unwrap();
     assert_eq!(msgs.len(), 1, "one tool message emitted");
@@ -2392,7 +2392,7 @@ fn test_tool_result_multi_block_content_joins_without_space() {
         }],
         ..Default::default()
     };
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let out = writer.write_request(crate::codec::test_host::HOST, &ir);
     let msgs = out.get("messages").unwrap().as_array().unwrap();
     let content = msgs[0].get("content").and_then(|c| c.as_str()).unwrap();
@@ -2416,7 +2416,7 @@ fn test_tool_role_text_without_result_not_dropped() {
         }],
         ..Default::default()
     };
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let out = writer.write_request(crate::codec::test_host::HOST, &ir);
     let msgs = out.get("messages").unwrap().as_array().unwrap();
     assert_eq!(
@@ -2445,7 +2445,7 @@ fn test_tool_role_multi_text_without_result_is_string() {
         }],
         ..Default::default()
     };
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let out = writer.write_request(crate::codec::test_host::HOST, &ir);
     let msgs = out.get("messages").unwrap().as_array().unwrap();
     assert_eq!(
@@ -2944,7 +2944,7 @@ fn test_modeled_keys_are_the_mapping_rows() {
 /// Cohere-ingress client must emit native `tool-call-start` / `tool-call-delta` frames.
 #[test]
 fn test_write_response_event_emits_tool_call_frames() {
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
 
     let start = IrStreamEvent::BlockStart {
         index: 2,
@@ -3011,7 +3011,7 @@ fn test_write_response_event_emits_tool_call_frames() {
 /// reader: a BlockStart{ToolUse} + BlockDelta(args) re-read yields the same id/name/arguments.
 #[test]
 fn test_writer_tool_call_frames_roundtrip_through_reader() {
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let (_, start_frame) = writer
         .write_response_event(
             crate::codec::test_host::HOST,
@@ -3064,7 +3064,7 @@ fn test_writer_tool_call_frames_roundtrip_through_reader() {
 /// suppresses it rather than emitting a fabricated non-native frame.
 #[test]
 fn test_write_response_event_redacted_thinking_and_image_blocks_suppressed() {
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     assert!(writer
         .write_response_event(
             crate::codec::test_host::HOST,
@@ -3178,7 +3178,7 @@ fn test_tool_message_roundtrip_no_duplicate_text() {
     let ir = CohereReader
         .read_request(&body)
         .expect("read_request should succeed");
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let out = writer.write_request(crate::codec::test_host::HOST, &ir);
     let msgs = out.get("messages").unwrap().as_array().unwrap();
     let tool_msg = msgs
@@ -3391,7 +3391,7 @@ fn test_stream_tool_ir_index_o1_lookup_matches_insertion_order_at_scale() {
 /// `tool-call-start` frame) must emit `tool-call-end`, NOT `content-end`.
 #[test]
 fn test_block_stop_closes_tool_block_with_tool_call_end() {
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
 
     let (_, start) = writer
         .write_response_event(
@@ -3429,7 +3429,7 @@ fn test_block_stop_closes_tool_block_with_tool_call_end() {
 /// `content-start`/text `BlockStart`) must still emit `content-end`.
 #[test]
 fn test_block_stop_closes_text_block_with_content_end() {
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
 
     let (_, start) = writer
         .write_response_event(
@@ -3464,7 +3464,7 @@ fn test_block_stop_closes_text_block_with_content_end() {
 /// index and `tool-call-end` for the tool index — based on which kind opened that index.
 #[test]
 fn test_block_stop_mixed_text_and_tool_close_events() {
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
 
     writer
         .write_response_event(
@@ -3521,7 +3521,7 @@ fn test_block_stop_mixed_text_and_tool_close_events() {
 /// which the reader maps back to a BlockStart{ToolUse} then a BlockStop.
 #[test]
 fn test_tool_block_open_close_roundtrip_through_reader() {
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let (_, start_frame) = writer
         .write_response_event(
             crate::codec::test_host::HOST,
@@ -3572,7 +3572,7 @@ fn test_tool_block_open_close_roundtrip_through_reader() {
 /// duplicate close) must NOT re-report `tool-call-end`.
 #[test]
 fn test_block_stop_tool_index_consumed_on_close() {
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     writer
         .write_response_event(
             crate::codec::test_host::HOST,
@@ -3622,7 +3622,7 @@ fn test_write_response_stop_sequence_maps_to_stop_sequence() {
         id: Some("c14c80c3-18eb-4519-9460-6c92edd8cfb4".to_string()),
         ..Default::default()
     };
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let out = writer.write_response(crate::codec::test_host::HOST, &resp);
     assert_eq!(
         out.get("finish_reason").and_then(|r| r.as_str()),
@@ -3646,7 +3646,7 @@ fn test_write_response_end_turn_maps_to_complete() {
         id: Some("c14c80c3-18eb-4519-9460-6c92edd8cfb4".to_string()),
         ..Default::default()
     };
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let out = writer.write_response(crate::codec::test_host::HOST, &resp);
     assert_eq!(
         out.get("finish_reason").and_then(|r| r.as_str()),
@@ -3658,7 +3658,7 @@ fn test_write_response_end_turn_maps_to_complete() {
 /// `stop_sequence` back as native `STOP_SEQUENCE` (not `COMPLETE`) in the message-end frame.
 #[test]
 fn test_stream_message_delta_stop_sequence_maps_to_stop_sequence() {
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let (_, frame) = writer
         .write_response_event(
             crate::codec::test_host::HOST,
@@ -3706,7 +3706,7 @@ fn test_stop_sequence_roundtrips_symmetrically() {
         Some(crate::codec::ir::IrStopReason::StopSequence)
     );
 
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let out = writer.write_response(crate::codec::test_host::HOST, &ir);
     assert_eq!(
         out.get("finish_reason").and_then(|r| r.as_str()),
@@ -3946,7 +3946,7 @@ fn test_bad_request_body_mentioning_tokens_is_context_length() {
 /// with no matching `content-start`.
 #[test]
 fn test_thinking_blockstop_emits_no_orphan_content_end() {
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
 
     let start = writer.write_response_event(
         crate::codec::test_host::HOST,
@@ -3990,7 +3990,7 @@ fn test_thinking_blockstop_emits_no_orphan_content_end() {
 /// open-text tracking must not suppress legitimate text closes.
 #[test]
 fn test_text_block_emits_balanced_content_start_and_end() {
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
 
     let start = writer.write_response_event(
         crate::codec::test_host::HOST,
@@ -4056,7 +4056,7 @@ fn test_cohere_tool_choice_required_roundtrips() {
         Some(crate::codec::ir::IrToolChoice::Required)
     );
 
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let out = writer.write_request(crate::codec::test_host::HOST, &ir);
     assert_eq!(
         out.get("tool_choice").and_then(|v| v.as_str()),
@@ -4077,7 +4077,7 @@ fn test_cohere_tool_choice_none() {
         .expect("read_request should succeed");
     assert_eq!(ir.tool_choice, Some(crate::codec::ir::IrToolChoice::None));
 
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let out = writer.write_request(crate::codec::test_host::HOST, &ir);
     assert_eq!(
         out.get("tool_choice").and_then(|v| v.as_str()),
@@ -4090,7 +4090,7 @@ fn test_cohere_tool_choice_specific_degrades_to_required() {
     let ir = ir_with_tool_choice(Some(crate::codec::ir::IrToolChoice::Tool {
         name: "get_weather".to_string(),
     }));
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let out = writer.write_request(crate::codec::test_host::HOST, &ir);
     assert_eq!(
         out.get("tool_choice").and_then(|v| v.as_str()),
@@ -4102,7 +4102,7 @@ fn test_cohere_tool_choice_specific_degrades_to_required() {
 #[test]
 fn test_cohere_tool_choice_auto_omitted() {
     let ir = ir_with_tool_choice(Some(crate::codec::ir::IrToolChoice::Auto));
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let out = writer.write_request(crate::codec::test_host::HOST, &ir);
     assert!(
         out.get("tool_choice").is_none(),
@@ -4117,7 +4117,7 @@ fn test_cohere_tool_choice_auto_omitted() {
         .read_request(&body)
         .expect("read_request should succeed");
     assert_eq!(ir.tool_choice, None);
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let out = writer.write_request(crate::codec::test_host::HOST, &ir);
     assert!(out.get("tool_choice").is_none());
 }
@@ -4126,7 +4126,7 @@ fn test_cohere_tool_choice_auto_omitted() {
 fn test_cohere_writer_clamps_temperature_above_one() {
     let mut ir = ir_with_tool_choice(None);
     ir.temperature = Some(1.8);
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let out = writer.write_request(crate::codec::test_host::HOST, &ir);
     assert_eq!(
         out.get("temperature").and_then(|v| v.as_f64()),
@@ -4183,7 +4183,7 @@ fn test_cohere_sampling_controls_survive_roundtrip() {
     assert!(!ir.extra.contains_key("response_format"));
 
     let out = {
-        let __w = CohereWriter::new();
+        let __w = CohereWriter;
         __w.write_request(crate::codec::test_host::HOST, &ir)
     };
     assert_eq!(out.get("frequency_penalty"), Some(&serde_json::json!(0.5)));
@@ -4236,7 +4236,7 @@ fn test_cohere_image_content_part_read_write_roundtrip() {
     }
 
     let out = {
-        let __w = CohereWriter::new();
+        let __w = CohereWriter;
         __w.write_request(crate::codec::test_host::HOST, &ir)
     };
     let msgs = out.get("messages").and_then(|m| m.as_array()).unwrap();
@@ -4305,7 +4305,7 @@ fn read_write_response_error_finish_reason_round_trips() {
         resp.stop_reason,
         Some(crate::codec::ir::IrStopReason::Error)
     );
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let out = writer.write_response(crate::codec::test_host::HOST, &resp);
     assert_eq!(
         out.get("finish_reason").and_then(|v| v.as_str()),
@@ -4344,7 +4344,7 @@ fn response_format_json_schema_round_trips_cohere_shape() {
 
     assert!(!ir.extra.contains_key("response_format"));
 
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let out = writer.write_request(crate::codec::test_host::HOST, &ir);
     assert_eq!(
         out.pointer("/response_format/type")
@@ -4367,7 +4367,7 @@ fn n_candidate_count_never_emitted_on_cohere() {
         ..Default::default()
     };
     req.n = Some(3);
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let out = writer.write_request(crate::codec::test_host::HOST, &req);
     assert!(
         out.get("n").is_none() && out.get("num_generations").is_none(),
@@ -4475,7 +4475,7 @@ fn test_stream_tool_plan_delta_becomes_leading_reasoning_before_tool_call() {
 /// NOT as the native `tool_plan` slot.
 #[test]
 fn test_write_response_reemits_folded_tool_plan_as_content_not_tool_plan() {
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let resp = crate::codec::ir::IrResponse {
         content: vec![
             crate::codec::ir::IrBlock::text("First I will check the weather.".to_string()),
@@ -4603,7 +4603,7 @@ fn test_anthropic_user_tool_result_survives_to_cohere() {
         "Anthropic carries tool_result on a User-role message in the IR"
     );
 
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let cohere = writer.write_request(crate::codec::test_host::HOST, &ir);
     let msgs = cohere.get("messages").unwrap().as_array().unwrap();
     let tool_msg = msgs
@@ -4667,7 +4667,7 @@ fn test_anthropic_user_tool_result_plus_text_splits_to_tool_and_user() {
         .expect("IR must carry a User message bundling a ToolResult AND follow-up Text");
     assert_eq!(bundled.role, crate::codec::ir::IrRole::User);
 
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let cohere = writer.write_request(crate::codec::test_host::HOST, &ir);
     let msgs = cohere.get("messages").unwrap().as_array().unwrap();
 
@@ -4814,7 +4814,7 @@ fn cohere_writer_emits_every_citation_in_a_multi_citation_delta() {
         raw: None,
         ..Default::default()
     };
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let frames = writer.write_response_events(
         crate::codec::test_host::HOST,
         &crate::codec::ir::IrStreamEvent::BlockDelta {
@@ -4926,7 +4926,7 @@ fn raw_stop_reason_ignores_the_key_inside_delivered_text() {
 
 #[test]
 fn empty_writer_text_deltas_do_not_allocate_citation_anchors() {
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     for index in 0..1024 {
         writer.write_response_event(
             crate::codec::test_host::HOST,

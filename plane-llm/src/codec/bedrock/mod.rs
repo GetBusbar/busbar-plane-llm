@@ -137,7 +137,7 @@ const WIDTH: &str = "width";
 
 /// Build this dialect's wire codec. A fresh instance per resolution.
 pub fn protocol() -> Protocol {
-    Protocol::new(VENDOR_NAME, BedrockReader, BedrockWriter)
+    Protocol::new(VENDOR_NAME, BedrockReader, BedrockWriter::new())
 }
 
 /// Router detection. The AWS SigV4 `Authorization: AWS4-HMAC-SHA256…` signature is the tightest
@@ -258,7 +258,7 @@ pub(crate) const ENTRY: super::proto_codec::DialectEntry = super::proto_codec::D
     decl: &DECL,
     protocol,
     with_writer: |f| {
-        let w = BedrockWriter;
+        let w = BedrockWriter::new();
         f(&w)
     },
     with_reader: |f| f(&BedrockReader),
@@ -1849,15 +1849,31 @@ struct BedrockStream {
     block_indices: crate::codec::proto_codec::EmittedBlockIndices,
 }
 
-/// Value-namespace constructor for [`BedrockWriter`], mirroring `CohereWriter`'s. `protocol_for`
+/// Test-only value-namespace constructor for [`BedrockWriter`]: a `const` and a struct may
+/// share a name, so test sites keep writing the bare `BedrockWriter` literal. Production
+/// builds each writer with [`BedrockWriter::new`].
+#[cfg(test)]
 #[allow(non_upper_case_globals)]
 #[allow(clippy::declare_interior_mutable_const)]
-pub const BedrockWriter: BedrockWriter = BedrockWriter {
-    stream: StreamCell::new(BedrockStream {
-        open_block_indices: std::collections::BTreeSet::new(),
-        block_indices: crate::codec::proto_codec::EmittedBlockIndices::new(),
-    }),
-};
+pub const BedrockWriter: BedrockWriter = BedrockWriter::new();
+
+impl BedrockWriter {
+    /// A fresh writer with its own empty per-stream state; production builds one per resolution.
+    pub const fn new() -> Self {
+        BedrockWriter {
+            stream: StreamCell::new(BedrockStream {
+                open_block_indices: std::collections::BTreeSet::new(),
+                block_indices: crate::codec::proto_codec::EmittedBlockIndices::new(),
+            }),
+        }
+    }
+}
+
+impl Default for BedrockWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl BedrockWriter {
     fn begin_stream(&self) {

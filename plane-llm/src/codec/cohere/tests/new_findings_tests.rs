@@ -59,7 +59,7 @@ fn many_tool_prefix_blocks_keep_order_and_are_folded_once() {
         }],
         ..Default::default()
     };
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     let wire = writer.write_request(crate::codec::test_host::HOST, &request);
     let messages = wire["messages"].as_array().unwrap();
     assert_eq!(messages[0]["content"], format!("{}first", prefix.join("")));
@@ -68,7 +68,7 @@ fn many_tool_prefix_blocks_keep_order_and_are_folded_once() {
 
 #[test]
 fn citation_anchor_lookup_handles_sparse_indices_and_interleaving() {
-    let writer = CohereWriter::new();
+    let writer = CohereWriter;
     for n in 0..4000 {
         writer.record_citation_text(n * 1000, "é");
     }

@@ -1399,7 +1399,7 @@ fn redacted_reasoning_drops_on_writers_without_a_native_form() {
         ..Default::default()
     };
 
-    let (gw, rw, cw) = (GeminiWriter, ResponsesWriter, CohereWriter::new());
+    let (gw, rw, cw) = (GeminiWriter, ResponsesWriter, CohereWriter);
     let gemini = gw
         .write_response(crate::codec::test_host::HOST, &ir)
         .to_string();

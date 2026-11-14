@@ -8,7 +8,7 @@ use serde_json::json;
 #[test]
 fn text_thinking_text_and_multiple_text_blocks_roundtrip() {
     for thinking in [false, true] {
-        let writer = CohereWriter::new();
+        let writer = CohereWriter;
         let mut state = StreamDecodeState::default();
         let mut decoded = Vec::new();
         for index in 0..3 {
@@ -205,7 +205,7 @@ fn provider_error_signal_never_reaches_cohere_diagnostics() {
         retry_after: None,
     });
     let frame = tracing::dispatcher::with_default(&subscriber, || {
-        let writer = CohereWriter::new();
+        let writer = CohereWriter;
         writer.write_response_event(crate::codec::test_host::HOST, &event)
     });
     let messages = crate::codec_diagnostics::diagnostic_texts(&capture);

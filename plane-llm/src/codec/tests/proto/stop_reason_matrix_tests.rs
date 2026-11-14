@@ -72,7 +72,7 @@ fn every_writer_emits_only_valid_native_finish_tokens() {
     ];
 
     let responses_ok = ["completed", "incomplete", "failed"];
-    let cohere_writer = CohereWriter::new();
+    let cohere_writer = CohereWriter;
     let gemini_writer = GeminiWriter;
     let responses_writer = ResponsesWriter;
     let bedrock_writer = BedrockWriter;
