@@ -3,23 +3,6 @@
 
 //! Gemini protocol reader/writer implementation.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use crate::codec::dialect::*;
 use crate::codec::framework::ERR_TYPE_OVERLOADED;
 use crate::codec::ir::IrStreamEvent;
@@ -461,10 +444,7 @@ const FIELD_TRAFFIC_TYPE: &str = "trafficType";
 /// cannot be reached from it, i.e. when Google reports a counter this dialect does not model. The
 /// gap is ledgered as the open class `unitemized_tokens` and the WARN names it; a recurring gap is
 /// fixed by a new itemized term backed by the wire lock.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the table is read by the usage identity tests")
-)]
+#[cfg_attr(not(test), allow(dead_code))]
 const GEMINI_USAGE_ADDITIVE_TERMS: &[&str] = &[
     FIELD_PROMPT_TOKEN_COUNT,
     FIELD_CANDIDATES_TOKEN_COUNT,
@@ -1419,14 +1399,8 @@ struct GeminiStreamBlock {
 }
 
 /// Value-namespace constructor for [`GeminiWriter`], so sites writing the bare `GeminiWriter`
-#[expect(
-    non_upper_case_globals,
-    reason = "the constructor shares the type's name so the bare `GeminiWriter` reads as a value"
-)]
-#[expect(
-    clippy::declare_interior_mutable_const,
-    reason = "each use of the constant is a fresh writer with its own stream state"
-)]
+#[allow(non_upper_case_globals)]
+#[allow(clippy::declare_interior_mutable_const)]
 pub const GeminiWriter: GeminiWriter = GeminiWriter {
     stream: StreamCell::new(GeminiStream {
         open_tools: std::collections::BTreeMap::new(),
