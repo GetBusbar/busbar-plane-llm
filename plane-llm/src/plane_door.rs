@@ -31,6 +31,8 @@ type StaticServices = KindStaticServices<busbar_contract::plugin::markers::Plane
 type Services = KindServices<busbar_contract::plugin::markers::PlaneKind>;
 
 use std::collections::BTreeMap;
+
+use foldhash::{HashMap, HashMapExt};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use busbar_contract::abi::hook::{REQUEST_HAS_MAX_TOKENS, REQUEST_HAS_TOOLS, REQUEST_STREAM};
