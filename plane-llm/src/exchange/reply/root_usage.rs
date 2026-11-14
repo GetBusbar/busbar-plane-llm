@@ -334,7 +334,10 @@ impl RootUsage {
                             }
                         }
                         if self.stack.len() == 3 {
-                            let name = key_name(&self.key_bytes);
+                            // Only an item of `data` or `predictions` names a field it counts.
+                            let name = matches!(self.array_key, Some(0 | 1))
+                                .then(|| key_name(&self.key_bytes))
+                                .flatten();
                             self.item_key = match (self.array_key, name.as_deref()) {
                                 (Some(0), Some("b64_json"))
                                 | (Some(1), Some("bytesBase64Encoded")) => Some(0),
@@ -524,11 +527,14 @@ impl RootUsage {
 /// A quoted member name as read (`"…"`, at most the scanner's bounded prefix): borrowed when it
 /// holds no escape, decoded otherwise; `None` where serde_json would not read it as a string.
 fn key_name(quoted: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
-    match serde_json::from_slice::<&str>(quoted) {
-        Ok(name) => Some(std::borrow::Cow::Borrowed(name)),
-        Err(_) => serde_json::from_slice::<String>(quoted)
+    if quoted.contains(&b'\\') {
+        serde_json::from_slice::<String>(quoted)
             .ok()
-            .map(std::borrow::Cow::Owned),
+            .map(std::borrow::Cow::Owned)
+    } else {
+        serde_json::from_slice::<&str>(quoted)
+            .ok()
+            .map(std::borrow::Cow::Borrowed)
     }
 }
 
