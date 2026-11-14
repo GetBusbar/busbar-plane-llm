@@ -150,17 +150,20 @@ leaf_op! {
 const TRANSCRIBE_INSTRUCTION: &str = "Transcribe the following audio verbatim.";
 const TRANSLATE_INSTRUCTION: &str = "Translate the following audio to text.";
 
+/// A media payload as the base64 text the wire carries: borrowed when it already is base64, encoded
+/// once otherwise.
+fn b64_payload(payload: &MediaPayload) -> std::borrow::Cow<'_, str> {
+    match payload {
+        MediaPayload::B64(s) => std::borrow::Cow::Borrowed(s.as_str()),
+        MediaPayload::Bytes(b) => std::borrow::Cow::Owned(base64_encode(b)),
+    }
+}
+
 /// IR to Gemini transcription request wire ([`GeminiTranscription::write_request`]).
 pub fn write_transcription_request(r: &crate::codec::ir::audio::TranscriptionReq) -> Bytes {
     let (mime, data) = match &r.audio {
-        Some(blob) => {
-            let d = match &blob.payload {
-                MediaPayload::B64(s) => s.clone(),
-                MediaPayload::Bytes(b) => base64_encode(b),
-            };
-            (blob.mime_type.clone(), d)
-        }
-        None => (String::new(), String::new()),
+        Some(blob) => (blob.mime_type.as_str(), b64_payload(&blob.payload)),
+        None => ("", std::borrow::Cow::Borrowed("")),
     };
 
     let instruction = if r.target_language.is_some() {
@@ -178,8 +181,9 @@ pub fn write_transcription_request(r: &crate::codec::ir::audio::TranscriptionReq
     parts.push(
         json!({ (FIELD_INLINE_DATA_SNAKE): { (FIELD_MIME_TYPE_SNAKE): mime, (keys::DATA): data } }),
     );
-    let mut body =
-        json!({ (FIELD_CONTENTS): [{ (keys::ROLE): keys::USER, (FIELD_PARTS): parts }] });
+    let mut body = json!({ (FIELD_CONTENTS): [{ (keys::ROLE): keys::USER, (FIELD_PARTS): null }] });
+    // Moved into its slot: `json!` would serialize a second copy of the parts and their audio.
+    body[FIELD_CONTENTS][0][FIELD_PARTS] = Value::Array(parts);
 
     if let Some(t) = r.temperature {
         body[FIELD_GENERATION_CONFIG] = json!({ "temperature": t });
@@ -256,27 +260,24 @@ pub fn write_speech_request(r: &crate::codec::ir::audio::SpeechReq) -> Bytes {
     };
 
     let text = match &r.instructions {
-        Some(instr) if !instr.trim().is_empty() => format!("{}: {}", instr.trim(), r.input),
-        _ => r.input.clone(),
+        Some(instr) if !instr.trim().is_empty() => {
+            std::borrow::Cow::Owned(format!("{}: {}", instr.trim(), r.input))
+        }
+        _ => std::borrow::Cow::Borrowed(r.input.as_str()),
     };
-    let body = json!({
+    let mut body = json!({
         (FIELD_CONTENTS): [{ (keys::ROLE): keys::USER, (FIELD_PARTS): [{ (keys::TEXT): text }]}],
-        (FIELD_GENERATION_CONFIG): { (FIELD_RESPONSE_MODALITIES): [GEMINI_AUDIO], "speechConfig": speech_config },
+        (FIELD_GENERATION_CONFIG): { (FIELD_RESPONSE_MODALITIES): [GEMINI_AUDIO], "speechConfig": null },
     });
+    body[FIELD_GENERATION_CONFIG]["speechConfig"] = speech_config;
     Bytes::from(serde_json::to_vec(&body).unwrap_or_default())
 }
 
 /// IR to Gemini TTS response wire ([`GeminiSpeech::write_response`]).
 pub fn write_speech_response(r: &SpeechResp) -> WireBody {
     let (data, mime) = match &r.audio {
-        Some(blob) => {
-            let d = match &blob.payload {
-                MediaPayload::B64(s) => s.clone(),
-                MediaPayload::Bytes(b) => base64_encode(b),
-            };
-            (d, blob.mime_type.clone())
-        }
-        None => (String::new(), keys::AUDIO_MPEG.into()),
+        Some(blob) => (b64_payload(&blob.payload), blob.mime_type.as_str()),
+        None => (std::borrow::Cow::Borrowed(""), keys::AUDIO_MPEG),
     };
     let body = json!({
         (FIELD_CANDIDATES): [{
@@ -337,10 +338,11 @@ pub fn write_image_request(r: &crate::codec::ir::image::ImageReq) -> Bytes {
     if let Some(tier) = &r.image_size_tier {
         params[FIELD_SAMPLE_IMAGE_SIZE] = json!(tier);
     }
-    let body = json!({
-        "instances": [{ "prompt": r.prompt.clone().unwrap_or_default() }],
-        (keys::PARAMETERS): params,
+    let mut body = json!({
+        "instances": [{ "prompt": r.prompt.as_deref().unwrap_or_default() }],
+        (keys::PARAMETERS): null,
     });
+    body[keys::PARAMETERS] = params;
     Bytes::from(serde_json::to_vec(&body).unwrap_or_default())
 }
 
@@ -354,7 +356,7 @@ pub fn write_image_response(r: &crate::codec::ir::image::ImageResp) -> WireBody 
             if let Some(b64) = &img.b64 {
                 p[FIELD_BYTES_BASE64_ENCODED] = json!(b64);
             }
-            p[FIELD_MIME_TYPE] = json!(img.mime_type.clone().unwrap_or_else(|| "image/png".into()));
+            p[FIELD_MIME_TYPE] = json!(img.mime_type.as_deref().unwrap_or("image/png"));
             p
         })
         .collect();
@@ -410,7 +412,7 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
                      multi-input request (the rest are not sent)"
                 );
             }
-            v.first().cloned().unwrap_or_default()
+            v.first().map_or("", String::as_str)
         }
         other => {
             crate::codec::drops::writer_drop!(
@@ -420,7 +422,7 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
                 "Gemini :embedContent takes text input only; dropping a non-text embeddings \
                  input ({other:?} kind) with no analog"
             );
-            String::new()
+            ""
         }
     };
 
@@ -439,11 +441,11 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
 
 /// IR to Gemini `:embedContent` response wire (the embeddings `OperationHandler::write_response`).
 pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
-    let values: Vec<f32> = r
+    let values: &[f32] = r
         .embeddings
         .first()
         .and_then(|item| match item.vectors.get(&EncFmt::Float) {
-            Some(VectorData::Float(v)) => Some(v.clone()),
+            Some(VectorData::Float(v)) => Some(v.as_slice()),
             _ => None,
         })
         .unwrap_or_default();
@@ -478,7 +480,7 @@ pub fn read_transcription_request(
                     .or_else(|| d.get(FIELD_MIME_TYPE))
                     .and_then(Value::as_str)
                     .unwrap_or("application/octet-stream");
-                if !mime.to_ascii_lowercase().starts_with("audio/") {
+                if !super::starts_with_ascii_ci(mime, "audio/") {
                     continue;
                 }
 
@@ -688,32 +690,28 @@ pub fn read_image_request(
 ) -> Result<crate::codec::ir::image::ImageReq, IngressReject> {
     let wire: Value =
         serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
-    let params = wire.get(keys::PARAMETERS).cloned().unwrap_or_default();
+    let params = wire.get(keys::PARAMETERS);
+    let param = |key: &str| params.and_then(|p| p.get(key));
     Ok(crate::codec::ir::image::ImageReq {
         prompt: wire
             .pointer("/instances/0/prompt")
             .and_then(Value::as_str)
             .map(str::to_string),
-        n: params
-            .get(FIELD_SAMPLE_COUNT)
+        n: param(FIELD_SAMPLE_COUNT)
             .and_then(Value::as_u64)
             .and_then(|n| u32::try_from(n).ok()),
-        aspect_ratio: params
-            .get(FIELD_ASPECT_RATIO)
+        aspect_ratio: param(FIELD_ASPECT_RATIO)
             .and_then(Value::as_str)
             .map(str::to_string),
-        person_generation: params
-            .get(FIELD_PERSON_GENERATION)
+        person_generation: param(FIELD_PERSON_GENERATION)
             .and_then(Value::as_str)
             .map(str::to_string),
 
-        negative_prompt: params
-            .get(FIELD_NEGATIVE_PROMPT)
+        negative_prompt: param(FIELD_NEGATIVE_PROMPT)
             .and_then(Value::as_str)
             .map(str::to_string),
-        seed: params.get(keys::SEED).and_then(Value::as_u64),
-        guidance_scale: params
-            .get(FIELD_GUIDANCE_SCALE)
+        seed: param(keys::SEED).and_then(Value::as_u64),
+        guidance_scale: param(FIELD_GUIDANCE_SCALE)
             .and_then(Value::as_f64)
             .map(|f| {
                 let value = f as f32;
@@ -722,8 +720,7 @@ pub fn read_image_request(
                 })
             })
             .transpose()?,
-        image_size_tier: params
-            .get(FIELD_SAMPLE_IMAGE_SIZE)
+        image_size_tier: param(FIELD_SAMPLE_IMAGE_SIZE)
             .and_then(Value::as_str)
             .map(str::to_string),
         ..Default::default()
