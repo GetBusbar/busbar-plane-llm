@@ -10,6 +10,18 @@ fn part_index(
 ) -> Option<usize> {
     let output = wire_index(data, OUTPUT_INDEX)?;
     let content = wire_index(data, "content_index")?;
+    part_index_at(output, content, state)
+}
+
+/// [`part_index`] for positions already in hand (a snapshot walk), bounded like a wire index.
+fn part_index_at(
+    output: usize,
+    content: usize,
+    state: &mut crate::codec::ir::StreamDecodeState,
+) -> Option<usize> {
+    if output > MAX_OUTPUT_INDEX || content > MAX_OUTPUT_INDEX {
+        return None;
+    }
     if let Some(&index) = state.responses_parts.get(&(output, content)) {
         return Some(index);
     }
@@ -34,9 +46,14 @@ fn wire_index(data: &serde_json::Value, key: &str) -> Option<usize> {
 }
 
 fn invalid_stream_index() -> IrStreamEvent {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a malformed stream index ends the stream; IrError owns its signal"
+    )]
+    let provider_signal = Some("invalid_response_index".to_string());
     IrStreamEvent::Error(IrError {
         class: StatusClass::ServerError,
-        provider_signal: Some("invalid_response_index".to_string()),
+        provider_signal,
         retry_after: None,
     })
 }
@@ -87,21 +104,29 @@ fn close_open_blocks(
     out: &mut Vec<IrStreamEvent>,
     state: &mut crate::codec::ir::StreamDecodeState,
 ) {
-    let mut indices: Vec<usize> = state
-        .open_tools
-        .iter()
-        .map(|&key| {
-            if key >= TEXT_INDEX_KEY_OFFSET {
-                key - TEXT_INDEX_KEY_OFFSET
-            } else {
-                key
-            }
-        })
-        .collect();
-    state.open_tools.clear();
-    indices.sort_unstable();
-    indices.dedup();
-    for index in indices {
+    // The open set is ordered, so its plain keys and its text keys (offset) are each ascending:
+    // merge the two runs in place for the ascending, de-duplicated block indices.
+    let open = std::mem::take(&mut state.open_tools);
+    let mut plain = open.range(..TEXT_INDEX_KEY_OFFSET).copied().peekable();
+    let mut text = open
+        .range(TEXT_INDEX_KEY_OFFSET..)
+        .map(|&key| key - TEXT_INDEX_KEY_OFFSET)
+        .peekable();
+    let mut last = None;
+    loop {
+        let index = match (plain.peek(), text.peek()) {
+            (Some(&p), Some(&t)) if p <= t => plain.next(),
+            (Some(_), Some(_)) | (None, Some(_)) => text.next(),
+            (Some(_), None) => plain.next(),
+            (None, None) => None,
+        };
+        let Some(index) = index else {
+            break;
+        };
+        if last == Some(index) {
+            continue;
+        }
+        last = Some(index);
         state.responses_closed.insert(index);
         out.push(IrStreamEvent::BlockStop { index });
     }
@@ -187,12 +212,20 @@ impl ProtocolReader for ResponsesReader {
             if !oversized_status {
                 return None;
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: an oversized-request refusal body is lowered once for the prose scan"
+            )]
             let lower = String::from_utf8_lossy(body).to_lowercase();
-            if crate::codec::dialect::context_length_prose_scan(&lower) {
-                Some(crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH.to_string())
-            } else {
-                None
+            if !crate::codec::dialect::context_length_prose_scan(&lower) {
+                return None;
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: RawUpstreamError owns its provider code"
+            )]
+            let code = crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH.to_string();
+            Some(code)
         });
 
         busbar_contract::upstream::RawUpstreamError {
@@ -1075,12 +1108,11 @@ impl ProtocolReader for ResponsesReader {
                         state.responses_closed.insert(output);
                         out.push(IrStreamEvent::BlockStop { index: output });
                     }
-                    let indices: Vec<usize> = state
+                    // This item's parts are one contiguous key range of the ordered part map.
+                    for (_, &idx) in state
                         .responses_parts
-                        .iter()
-                        .filter_map(|(&(item, _), &idx)| (item == output).then_some(idx))
-                        .collect();
-                    for idx in indices {
+                        .range((output, 0)..=(output, usize::MAX))
+                    {
                         if state.open_tools.remove(&(idx + TEXT_INDEX_KEY_OFFSET)) {
                             state.responses_closed.insert(idx);
                             out.push(IrStreamEvent::BlockStop { index: idx });
@@ -1097,7 +1129,7 @@ impl ProtocolReader for ResponsesReader {
                         .unwrap_or("");
 
                     if status == STATUS_FAILED {
-                        let provider_signal = response_obj
+                        let signal = response_obj
                             .get(keys::ERROR_WORD)
                             .and_then(|e| e.get(keys::CODE))
                             .and_then(|c| c.as_str())
@@ -1107,12 +1139,14 @@ impl ProtocolReader for ResponsesReader {
                                     .and_then(|e| e.get(keys::TYPE))
                                     .and_then(|t| t.as_str())
                             })
-                            .map(String::from)
-                            .or_else(|| Some(SIGNAL_RESPONSE_FAILED.to_string()));
+                            .unwrap_or(SIGNAL_RESPONSE_FAILED);
 
-                        let class = class_for_response_failed(
-                            provider_signal.as_deref().unwrap_or(SIGNAL_RESPONSE_FAILED),
-                        );
+                        let class = class_for_response_failed(signal);
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "error: a failed response becomes an IrError, which owns its signal"
+                        )]
+                        let provider_signal = Some(signal.to_string());
 
                         let usage = match read_responses_usage(
                             response_obj.get(keys::USAGE),
@@ -1191,12 +1225,8 @@ impl ProtocolReader for ResponsesReader {
                                 if let Some(text) =
                                     block.get(keys::REFUSAL).and_then(|r| r.as_str())
                                 {
-                                    let Some(idx) = part_index(
-                                        &serde_json::json!({
-                                            "output_index": item_pos, "content_index": content_pos
-                                        }),
-                                        state,
-                                    ) else {
+                                    let Some(idx) = part_index_at(item_pos, content_pos, state)
+                                    else {
                                         out.push(invalid_stream_index());
                                         return out;
                                     };
@@ -1249,10 +1279,15 @@ impl ProtocolReader for ResponsesReader {
                     });
                     out.push(IrStreamEvent::MessageStop);
                 } else if event_type == EVT_RESPONSE_FAILED {
-                    let provider_signal = SIGNAL_RESPONSE_FAILED;
+                    let signal = SIGNAL_RESPONSE_FAILED;
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "error: a failed response becomes an IrError, which owns its signal"
+                    )]
+                    let provider_signal = Some(signal.to_string());
                     out.push(IrStreamEvent::Error(IrError {
-                        class: class_for_response_failed(provider_signal),
-                        provider_signal: Some(provider_signal.to_string()),
+                        class: class_for_response_failed(signal),
+                        provider_signal,
                         retry_after: None,
                     }));
                     close_open_blocks(&mut out, state);
@@ -1281,9 +1316,14 @@ impl ProtocolReader for ResponsesReader {
                     .get(keys::CODE)
                     .and_then(|code| code.as_str())
                     .unwrap_or(SIGNAL_RESPONSE_FAILED);
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "error: a stream error event becomes an IrError, which owns its signal"
+                )]
+                let provider_signal = Some(signal.to_string());
                 out.push(IrStreamEvent::Error(IrError {
                     class: class_for_response_failed(signal),
-                    provider_signal: Some(signal.to_string()),
+                    provider_signal,
                     retry_after: None,
                 }));
                 close_open_blocks(&mut out, state);
@@ -1305,7 +1345,7 @@ impl ProtocolReader for ResponsesReader {
         let status = obj.get(keys::STATUS).and_then(|s| s.as_str()).unwrap_or("");
 
         if status == STATUS_FAILED {
-            let provider_signal = obj
+            let signal = obj
                 .get(keys::ERROR_WORD)
                 .and_then(|e| e.get(keys::CODE))
                 .and_then(|c| c.as_str())
@@ -1314,12 +1354,14 @@ impl ProtocolReader for ResponsesReader {
                         .and_then(|e| e.get(keys::TYPE))
                         .and_then(|t| t.as_str())
                 })
-                .map(String::from)
-                .or_else(|| Some(SIGNAL_RESPONSE_FAILED.to_string()));
+                .unwrap_or(SIGNAL_RESPONSE_FAILED);
 
-            let class = class_for_response_failed(
-                provider_signal.as_deref().unwrap_or(SIGNAL_RESPONSE_FAILED),
-            );
+            let class = class_for_response_failed(signal);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: a failed response becomes an IrError, which owns its signal"
+            )]
+            let provider_signal = Some(signal.to_string());
             return Err(IrError {
                 class,
                 provider_signal,
@@ -1514,7 +1556,7 @@ impl ProtocolReader for ResponsesReader {
 
         if obj
             .get(keys::INSTRUCTIONS)
-            .is_some_and(|v| !v.is_null() && v != &serde_json::json!(""))
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
         {
             crate::codec::drops::writer_drop!(
                 crate::codec::drops::wire(keys::INSTRUCTIONS),
@@ -1540,7 +1582,7 @@ impl ProtocolReader for ResponsesReader {
 
         if obj
             .get(PREVIOUS_RESPONSE_ID)
-            .is_some_and(|v| !v.is_null() && v != &serde_json::json!(""))
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
         {
             crate::codec::drops::writer_drop!(
                 crate::codec::drops::wire(PREVIOUS_RESPONSE_ID),
