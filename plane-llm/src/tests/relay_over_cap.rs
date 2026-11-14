@@ -35,6 +35,7 @@ fn relay() -> Relay {
         handler: embeddings_handler(),
         meter: true,
         translate_cap: CAP,
+        reported_model: "",
     })
 }
 
@@ -154,6 +155,7 @@ fn operation_relay(protocol: &str, verb: OpVerb) -> Relay {
             handler,
             meter: true,
             translate_cap: CAP,
+            reported_model: "",
         },
         verb,
     )

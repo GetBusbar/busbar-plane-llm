@@ -199,7 +199,7 @@ fn an_unreadable_image_count_is_recorded_as_unknown_and_the_answer_served() {
 }
 
 /// THE TRANSCRIPTION READER REFUSES AN UNREADABLE BILLED COUNT ON ITS OWN (LLM3#6) — reached on
-/// the CROSS-PROTOCOL seam (the op does not tap same-protocol usage).
+/// both seams (the cross-protocol translate and the same-protocol usage tap).
 #[test]
 fn an_unreadable_transcription_count_refuses_itself_and_the_transcript_is_served() {
     let wire = br#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":[],"candidatesTokenCount":5}}"#;
@@ -214,38 +214,74 @@ fn an_unreadable_transcription_count_refuses_itself_and_the_transcript_is_served
     }
 }
 
+/// THE TRANSCRIPTION READER BILLS EVERY `usageMetadata` COUNT UNDER ITS OWN CLASS, through the one
+/// dialect table the chat path uses (`gemini::usage::USAGE`): thinking is output (Google prices output
+/// "including thinking tokens"), the cached slice inside `promptTokenCount` is a cache read, and the
+/// tool-use prompt tokens are input (AGREED §1, LEDGER-100). Nothing is left as an unbilled residual.
 #[test]
-fn transcription_records_thought_cached_and_tool_use_counts_as_residual_units() {
+fn transcription_bills_thoughts_as_output_cached_as_cache_read_and_tool_use_as_input() {
     let wire = br#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":5,"thoughtsTokenCount":40,"cachedContentTokenCount":8,"toolUsePromptTokenCount":3,"totalTokenCount":68}}"#;
     let resp = crate::codec::gemini::handler::read_transcription_response(wire).expect("reads");
+    assert_eq!(resp.text, "hi");
     match resp.billing() {
         Some(busbar_contract::billing::Billing::Tokens(t)) => {
-            assert_eq!((t.input, t.output), (20, 5), "the bill is v1.5.5's");
-            assert_eq!((t.cache_read, t.cache_creation), (None, None));
-            assert!(t.open_units.is_empty(), "nothing new is billed");
             assert_eq!(
-                t.residual_units,
-                std::collections::BTreeMap::from([
-                    ("cachedContentTokenCount".to_string(), 8),
-                    ("thoughtsTokenCount".to_string(), 40),
-                    ("toolUsePromptTokenCount".to_string(), 3),
-                ]),
-                "every other reported count is recorded"
+                (t.input, t.output),
+                (15, 45),
+                "input = prompt - cached + toolUse; output = candidates + thoughts"
+            );
+            assert_eq!((t.cache_read, t.cache_creation), (Some(8), None));
+            assert!(
+                t.residual_units.is_empty(),
+                "every reported count is billed, none left residual: {:?}",
+                t.residual_units
+            );
+            assert!(t.refused_counts.is_empty(), "{:?}", t.refused_counts);
+            assert_eq!(
+                t.exact_counts,
+                Some(std::collections::BTreeMap::from([
+                    ("cache_read".to_string(), busbar_contract::Count::from(8u64)),
+                    ("input".to_string(), busbar_contract::Count::from(15u64)),
+                    ("output".to_string(), busbar_contract::Count::from(45u64)),
+                ]))
             );
         }
         other => panic!("expected token billing, got {other:?}"),
     }
+}
+
+/// AN UNREADABLE `thoughtsTokenCount` IS REFUSED, NOT SILENTLY LEFT OFF: the output slot it feeds is
+/// refused (never read as the candidates count alone), the refusal is recorded, and the transcript is
+/// still served (LLM3#6; AGREED §1, refuse rather than default open).
+#[test]
+fn an_unreadable_transcription_thoughts_count_refuses_the_output_slot_and_the_transcript_is_served()
+{
     let wire = br#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":5,"thoughtsTokenCount":"40","cachedContentTokenCount":0}}"#;
     let resp = crate::codec::gemini::handler::read_transcription_response(wire)
-        .expect("an unreadable recorded count refuses nothing");
+        .expect("an unreadable count refuses itself, never the transcript");
+    assert_eq!(resp.text, "hi");
     match resp.billing() {
         Some(busbar_contract::billing::Billing::Tokens(t)) => {
-            assert_eq!((t.input, t.output), (20, 5));
-            assert!(
-                t.residual_units.is_empty(),
-                "an unknown or zero count is left off: {:?}",
-                t.residual_units
+            assert_eq!(
+                (t.input, t.output),
+                (20, 0),
+                "the output slot is refused, not billed as 5"
             );
+            assert!(
+                t.refused_counts
+                    .iter()
+                    .any(|r| r.contains("thoughtsTokenCount")),
+                "the refusal names the count: {:?}",
+                t.refused_counts
+            );
+            assert!(
+                !t.exact_counts
+                    .as_ref()
+                    .is_some_and(|e| e.contains_key("output")),
+                "a refused slot has no exact count: {:?}",
+                t.exact_counts
+            );
+            assert!(t.residual_units.is_empty(), "{:?}", t.residual_units);
         }
         other => panic!("expected token billing, got {other:?}"),
     }
@@ -267,4 +303,26 @@ fn an_absent_count_still_reads_as_zero_and_no_usage_object_still_reads() {
     let wire = br#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}"#;
     crate::codec::gemini::handler::read_transcription_response(wire)
         .expect("a usageMetadata-less response reads");
+}
+
+/// THE GEMINI TRANSCRIPTION ECHO ADDS UP. The reader puts the cached slice in `cache_read` and the
+/// thinking in `output`; the writer folds the cache back into `promptTokenCount` (Google's own
+/// convention), echoes `cachedContentTokenCount`, and carries thinking inside `candidatesTokenCount`,
+/// as the chat echo does. `promptTokenCount` is 23 = prompt 20 + toolUse 3: transcription has no
+/// tool-use field to subtract back out (requests carry no tools), so the tool-use slice echoes as prompt.
+#[test]
+fn gemini_transcription_echo_counts_cached_inside_prompt_and_thinking_inside_candidates() {
+    let wire = br#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":5,"thoughtsTokenCount":40,"cachedContentTokenCount":8,"toolUsePromptTokenCount":3,"totalTokenCount":68}}"#;
+    let resp = crate::codec::gemini::handler::read_transcription_response(wire).expect("reads");
+    let wb = crate::codec::leaf_codec::transcription_write_response("gemini", &resp);
+    let v: serde_json::Value = serde_json::from_slice(&wb.bytes).expect("valid json");
+    assert_eq!(
+        v["usageMetadata"],
+        serde_json::json!({
+            "promptTokenCount": 23,
+            "cachedContentTokenCount": 8,
+            "candidatesTokenCount": 45,
+            "totalTokenCount": 68,
+        })
+    );
 }

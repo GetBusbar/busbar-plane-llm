@@ -314,7 +314,16 @@ pub fn write_transcription_response(r: &TranscriptionResp) -> WireBody {
                 json!({ (keys::TYPE): super::W_DURATION, (super::SECONDS): seconds });
         }
         Some(Billing::Tokens(t)) => {
-            body[keys::USAGE] = json!({ (keys::TYPE): "tokens", (keys::INPUT_TOKENS): crate::codec::usage_count::wire_token_count(t, "input", t.input),
+            // OpenAI's `input_tokens` includes cached tokens (as the chat writer's `prompt_tokens`),
+            // so the uncached input and the cache classes are summed back into it and
+            // `input_tokens + output_tokens == total_tokens`.
+            body[keys::USAGE] = json!({ (keys::TYPE): "tokens", (keys::INPUT_TOKENS): crate::codec::usage_count::wire_token_sum(
+                    t,
+                    &["input", "cache_read", "cache_write"],
+                    t.input
+                        .saturating_add(t.cache_read.unwrap_or(0))
+                        .saturating_add(t.cache_creation.unwrap_or(0)),
+                ),
                 (keys::OUTPUT_TOKENS): crate::codec::usage_count::wire_token_count(t, "output", t.output), (keys::TOTAL_TOKENS): crate::codec::usage_count::wire_token_total(t) });
         }
         _ => {}
