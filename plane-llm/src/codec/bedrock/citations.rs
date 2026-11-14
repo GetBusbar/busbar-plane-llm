@@ -1,6 +1,23 @@
 //! Converse `Citation` projection: the neutral [`crate::codec::ir::IrCitation`] to and from the Bedrock
 //! `Citation` object and the buffered `citationsContent` block.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 /// Project an [`crate::codec::ir::IrCitation`] into the Converse `Citation` object, the same field
 /// set the streaming `citation` delta carries, so one helper serves both paths.
 use crate::codec::keys;

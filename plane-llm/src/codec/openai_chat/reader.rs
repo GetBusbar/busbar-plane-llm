@@ -126,6 +126,7 @@ impl ProtocolReader for OpenAiReader {
         status: StatusCode,
         body: &[u8],
     ) -> busbar_contract::upstream::RawUpstreamError {
+        // TODO(cold): an upstream error body is parsed into the DOM, on the non-2xx answer only.
         let json = crate::codec::json::parse::<serde_json::Value>(body).ok();
         let error_obj = json
             .as_ref()
@@ -146,13 +147,16 @@ impl ProtocolReader for OpenAiReader {
             if !oversized_status {
                 return None;
             }
+            // TODO(cold): the context-length prose scan reads a lowercased 400/413 error message.
             let message = error_obj
                 .and_then(|e_obj| e_obj.get(keys::MESSAGE))
                 .and_then(|m| m.as_str())
                 .unwrap_or("")
                 .to_lowercase();
             if context_length_prose_scan(&message) {
-                Some(crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH.to_string())
+                // TODO(cold): RawUpstreamError carries the provider code as a String.
+                let code = crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH.to_string();
+                Some(code)
             } else {
                 None
             }
@@ -211,7 +215,7 @@ impl ProtocolReader for OpenAiReader {
 
         let mut message_extras = serde_json::Map::new();
 
-        let mut legacy_calls: Vec<(String, String, bool)> = Vec::new();
+        let mut legacy_calls: Vec<(&str, String, bool)> = Vec::new();
         if let Some(messages_val) = obj.get(keys::MESSAGES) {
             let msgs_arr = messages_val.as_array().ok_or_else(ir_parse_error)?;
 
@@ -358,13 +362,11 @@ impl ProtocolReader for OpenAiReader {
                     {
                         if let Some(fc) = msg_val.get(keys::FUNCTION_CALL).filter(|f| f.is_object())
                         {
-                            let name = fc
-                                .get(keys::NAME)
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            let id = synth_response_tool_call_id(legacy_calls.len(), &name);
-                            legacy_calls.push((name.clone(), id.clone(), false));
+                            let wire_name =
+                                fc.get(keys::NAME).and_then(|v| v.as_str()).unwrap_or("");
+                            let name = wire_name.to_string();
+                            let id = synth_response_tool_call_id(legacy_calls.len(), wire_name);
+                            legacy_calls.push((wire_name, id.clone(), false));
                             msg_content.push(crate::codec::ir::IrBlock::ToolUse {
                                 id,
                                 name,
@@ -385,7 +387,7 @@ impl ProtocolReader for OpenAiReader {
                             match legacy_calls
                                 .iter_mut()
                                 .rev()
-                                .find(|(n, _, matched)| n == fname && !matched)
+                                .find(|(n, _, matched)| *n == fname && !matched)
                             {
                                 Some((_, id, matched)) => {
                                     *matched = true;
@@ -1026,7 +1028,7 @@ impl ProtocolReader for OpenAiReader {
                 }
                 other => Some(other),
             };
-            let usage = chunk_usage.unwrap_or(IrUsage {
+            let usage = chunk_usage.unwrap_or_else(|| IrUsage {
                 input_tokens: 0,
                 output_tokens: 0,
                 cache_creation_input_tokens: None,
