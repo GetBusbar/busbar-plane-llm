@@ -82,7 +82,7 @@ impl State {
         let mut bytes = Vec::new();
         error_event(message, &mut bytes);
         Answer {
-            bytes: Cow::Owned(bytes),
+            bytes: bytes.into(),
             verdict: VERDICT_HARD,
             done: true,
             audits: unresolved(),
@@ -262,9 +262,10 @@ fn receive_inner(
             .as_ref()
             .is_some_and(|c| c.terminal.is_none());
     if missing_terminal {
-        error_event(
-            "native stream ended without authoritative completion",
-            &mut chunk.output,
+        chunk.output.extend_from_slice(
+            &state
+                .error("native stream ended without authoritative completion")
+                .bytes,
         );
     }
     if chunk.output.is_empty() && !chunk.last {
@@ -283,7 +284,7 @@ fn receive_inner(
         } else {
             Fields::None
         },
-        bytes: Cow::Owned(chunk.output),
+        bytes: chunk.output.into(),
         verdict: if missing_terminal {
             VERDICT_HARD
         } else if chunk.last {
