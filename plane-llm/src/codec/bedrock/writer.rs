@@ -287,8 +287,13 @@ impl ProtocolWriter for BedrockWriter {
             IrStreamEvent::Error(err) => {
                 self.finish_stream();
                 let (exception_name, message) = bedrock_stream_exception_for(err);
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "error: the exception event owns its member name"
+                )]
+                let exception_name = exception_name.to_string();
                 Some((
-                    exception_name.to_string(),
+                    exception_name,
                     serde_json::json!({ (keys::MESSAGE): message }),
                 ))
             }
@@ -336,7 +341,12 @@ impl ProtocolWriter for BedrockWriter {
     ) -> Option<(String, String)> {
         self.finish_stream();
         let (exception_name, message) = bedrock_stream_exception_for(err);
-        Some((exception_name.to_string(), message))
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the exception frame owns its member name"
+        )]
+        let exception_name = exception_name.to_string();
+        Some((exception_name, message))
     }
 
     fn write_response(
@@ -635,12 +645,10 @@ impl BedrockWriter {
         let emit_inline_message_cache = message_cache_points.is_none();
         // Partition once; preserve stash order for equal-position markers and retain
         // projected indices even when an entry has no usable wire marker.
-        let mut markers_by_message: std::collections::HashMap<u64, Vec<serde_json::Value>> =
-            std::collections::HashMap::new();
-        let mut modelled_by_message: std::collections::HashMap<
-            u64,
-            std::collections::BTreeSet<usize>,
-        > = std::collections::HashMap::new();
+        let mut markers_by_message: foldhash::HashMap<u64, Vec<serde_json::Value>> =
+            foldhash::HashMap::default();
+        let mut modelled_by_message: foldhash::HashMap<u64, std::collections::BTreeSet<usize>> =
+            foldhash::HashMap::default();
         for (entries, modelled) in [
             (message_cache_points, false),
             (message_guard_content, true),
@@ -1030,15 +1038,13 @@ impl BedrockWriter {
             .cloned()
             .unwrap_or_default();
 
-        let sent_tools: Vec<&crate::codec::ir::IrTool> = match &req.allowed_tools {
-            Some(allowed) => req
-                .tools
-                .iter()
-                .filter(|t| allowed.contains(&t.name))
-                .collect(),
-            None => req.tools.iter().collect(),
+        let is_sent = |t: &&crate::codec::ir::IrTool| {
+            req.allowed_tools
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(&t.name))
         };
-        if !sent_tools.is_empty() {
+        let mut sent_tools = req.tools.iter().filter(is_sent).peekable();
+        if sent_tools.peek().is_some() {
             let mut tools_arr: Vec<serde_json::Value> = Vec::new();
             for tool in sent_tools {
                 let mut tool_spec = serde_json::Map::new();

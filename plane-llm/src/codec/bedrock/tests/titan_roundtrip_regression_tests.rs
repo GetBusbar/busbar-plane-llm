@@ -212,3 +212,151 @@ fn bedrock_image_oversize_geometry_does_not_wrap() {
         "in-range geometry must parse unchanged"
     );
 }
+
+/// The InvokeModel writers serialize borrowed IR straight to bytes; each body is byte-for-byte the
+/// one the sorted-map JSON tree they replace wrote (member order, number spelling, null usage).
+#[test]
+fn invoke_writers_write_the_tree_bytes() {
+    let tree = |v: Value| serde_json::to_vec(&v).unwrap();
+
+    let image = crate::codec::ir::image::ImageReq {
+        prompt: Some("a \"bus\"".into()),
+        n: Some(3),
+        ..Default::default()
+    };
+    assert_eq!(
+        write_image_request(&image).to_vec(),
+        tree(serde_json::json!({
+            "taskType": "TEXT_IMAGE",
+            "textToImageParams": { "text": "a \"bus\"" },
+            "imageGenerationConfig": { "numberOfImages": 3 },
+        }))
+    );
+    let bare = crate::codec::ir::image::ImageReq::default();
+    assert_eq!(
+        write_image_request(&bare).to_vec(),
+        tree(serde_json::json!({
+            "taskType": "TEXT_IMAGE",
+            "textToImageParams": { "text": "" },
+            "imageGenerationConfig": { "numberOfImages": 1 },
+        }))
+    );
+
+    let images = crate::codec::ir::image::ImageResp {
+        images: vec![
+            crate::codec::framework::ImageOutput {
+                b64: Some("QUJD".into()),
+                ..Default::default()
+            },
+            crate::codec::framework::ImageOutput {
+                url: Some("https://x".into()),
+                ..Default::default()
+            },
+            crate::codec::framework::ImageOutput {
+                b64: Some("REVG".into()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        write_image_response(&images).bytes.to_vec(),
+        tree(serde_json::json!({ "images": ["QUJD", "REVG"] }))
+    );
+
+    for dimensions in [None, Some(256)] {
+        let req = EmbeddingsReq {
+            input: EmbInput::Text(vec!["héllo".to_string(), "b".to_string()]),
+            dimensions,
+            ..Default::default()
+        };
+        let mut want = serde_json::json!({ "inputText": "héllo" });
+        if let Some(d) = dimensions {
+            want["dimensions"] = serde_json::json!(d);
+        }
+        assert_eq!(write_embeddings_request(&req).to_vec(), tree(want));
+    }
+
+    let floats = vec![0.1f32, -1.5, 3.0e-8, f32::MAX, f32::NAN, 0.0];
+    let mut item = EmbeddingItem::default();
+    item.vectors
+        .insert(EncFmt::Float, VectorData::Float(floats.clone()));
+    let usages = [
+        None,
+        Some(busbar_contract::billing::TokenUsage {
+            input: 7,
+            ..Default::default()
+        }),
+        Some(busbar_contract::billing::TokenUsage {
+            exact_counts: Some(Default::default()),
+            refused_counts: vec!["input".into()],
+            ..Default::default()
+        }),
+    ];
+    for usage in usages {
+        let resp = EmbeddingsResp {
+            embeddings: vec![item.clone()],
+            usage: usage.clone(),
+            ..Default::default()
+        };
+        let mut want = serde_json::json!({ "embedding": floats });
+        if let Some(u) = &usage {
+            want["inputTextTokenCount"] =
+                crate::codec::usage_count::wire_token_count(u, "input", u.input);
+        }
+        assert_eq!(write_embeddings_response(&resp).bytes.to_vec(), tree(want));
+    }
+    assert_eq!(
+        write_embeddings_response(&EmbeddingsResp::default())
+            .bytes
+            .to_vec(),
+        tree(serde_json::json!({ "embedding": Vec::<f32>::new() }))
+    );
+
+    for top_n in [None, Some(2)] {
+        let req = crate::codec::ir::rerank::RerankReq {
+            query: "q".into(),
+            documents: vec!["a".into(), "b\n".into()],
+            top_n,
+            ..Default::default()
+        };
+        let mut want = serde_json::json!({
+            "query": "q",
+            "documents": ["a", "b\n"],
+            "api_version": 2,
+        });
+        if let Some(n) = top_n {
+            want["top_n"] = serde_json::json!(n);
+        }
+        assert_eq!(write_rerank_request(&req).to_vec(), tree(want));
+    }
+
+    for id in [None, Some("r1")] {
+        let resp = crate::codec::ir::rerank::RerankResp {
+            id: id.map(Into::into),
+            results: vec![
+                crate::codec::ir::rerank::RerankResult {
+                    index: 1,
+                    relevance_score: 0.123456789012345,
+                    document: None,
+                },
+                crate::codec::ir::rerank::RerankResult {
+                    index: 0,
+                    relevance_score: f64::INFINITY,
+                    document: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut want = serde_json::json!({
+            "results": [
+                {"index": 1, "relevance_score": 0.123456789012345},
+                {"index": 0, "relevance_score": f64::INFINITY},
+            ],
+        });
+        if let Some(id) = id {
+            want["id"] = serde_json::json!(id);
+        }
+        assert_eq!(write_rerank_response(&resp).bytes.to_vec(), tree(want));
+    }
+}
