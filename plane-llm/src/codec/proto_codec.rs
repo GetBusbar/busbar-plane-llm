@@ -533,6 +533,11 @@ pub trait ProtocolWriter: Send + Sync {
     /// `metadata`, `tool_choice`, `parallel_tool_calls`, `tools`).
     fn set_request_echo(&self, _ingress_request_body: &serde_json::Value) {}
 
+    /// Hand this writer the model a cross-protocol stream reports when the far end names none (the
+    /// name the caller sent), for a writer that names the model on frames written before any
+    /// `MessageStart` (OpenAI Responses `response.failed`). A model the far end reports wins.
+    fn set_reported_model(&self, _model: &str) {}
+
     /// Hand this writer the translation cap its plane enforces (`limits.request_body_max_bytes`): the
     /// byte ceiling any one per-item accumulator may reach over a stream.
     fn set_translate_cap(&self, _cap: usize) {}
