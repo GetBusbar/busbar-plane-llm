@@ -450,6 +450,7 @@ impl Relay {
                                 None
                             }
                             None if self.image_usage => {
+                                self.note_unbilled_usage_metadata();
                                 open_billing = self
                                     .root_usage
                                     .as_ref()
@@ -498,6 +499,9 @@ impl Relay {
                         }
 
                         Err(_) if self.image_usage => {
+                            // The op reader refused the body: the tap's decode fault, whether or
+                            // not the op's own tap read it (an Imagen tap reads nothing).
+                            tap_fault.get_or_insert(UsageTapFault::Decode);
                             match self.handler.recover_response_billing(host, &buf) {
                                 Some(Billing::Tokens(tokens)) => Some(tokens),
                                 billing => {
@@ -544,7 +548,7 @@ impl Relay {
     pub fn cut(&mut self, host: &dyn crate::codec::cells::CodecHost, transport: bool) -> Cut {
         let had_first = self.first_byte;
         if had_first && self.far_is_stream {
-            let usage = self.streamed_usage();
+            let usage = self.streamed_usage(host);
             let bytes = match self.json_array.as_mut() {
                 Some(framer) => framer.finish_with_server_error(wire::MID_STREAM_GENERIC_DETAIL),
                 None => wire::mid_stream_error_bytes(
@@ -571,7 +575,7 @@ impl Relay {
                 "pre-first-byte-transport"
             },
             partial: had_first,
-            usage: self.incurred_usage(),
+            usage: self.incurred_usage(host),
         }
     }
 
@@ -605,23 +609,36 @@ impl Relay {
     /// The usage a stream's readers have read so far. A whole answer also exposes
     /// a refused report as soon as its original JSON root completes, before the
     /// final body bytes can escape while transport EOF is still pending.
+    /// An OpenAI or Imagen image answer is judged by its op handler, not the chat dialect's usage
+    /// table, so the verdict never depends on how the body was framed.
     #[must_use]
-    pub fn streamed_usage(&self) -> Option<TokenUsage> {
+    pub fn streamed_usage(&self, host: &dyn crate::codec::cells::CodecHost) -> Option<TokenUsage> {
         if let Some(t) = &self.translate {
             return t.usage().map(|u| u.to_token_usage());
         }
         self.root_usage
             .as_ref()
             .and_then(root_usage::RootUsage::finish)
-            .and_then(|body| wire::reported_usage(self.ingress, &body))
+            .and_then(|body| {
+                if self.image_op_reads_usage() {
+                    match self.handler.recover_response_billing(host, &body) {
+                        Some(Billing::Tokens(tokens)) => Some(tokens),
+                        _ => None,
+                    }
+                } else {
+                    wire::reported_usage(self.ingress, &body)
+                }
+            })
             .filter(|usage| !usage.refused_counts.is_empty())
     }
 
     /// The usage an answer that ended early had incurred: what a stream's readers accumulated; for a
     /// same-dialect whole body the far end cut, only the usage the bytes in hand report (never a
     /// floor).
+    /// An OpenAI or Imagen image body is read by its op handler, never the chat dialect's usage
+    /// table: an Imagen `usageMetadata` bills nothing (and is noted).
     #[must_use]
-    pub fn incurred_usage(&self) -> Option<TokenUsage> {
+    pub fn incurred_usage(&self, host: &dyn crate::codec::cells::CodecHost) -> Option<TokenUsage> {
         match self.translate.as_ref() {
             Some(t) => t.usage().map(|u| u.to_token_usage()),
             None if self.upstream_failed
@@ -629,9 +646,40 @@ impl Relay {
                 && !self.nonstream_buf.is_empty()
                 && !self.nonstream_buf_truncated =>
             {
-                wire::reported_usage(self.ingress, &self.nonstream_buf)
+                if self.image_op_reads_usage() {
+                    self.note_unbilled_usage_metadata();
+                    match self
+                        .handler
+                        .recover_response_billing(host, &self.nonstream_buf)
+                    {
+                        Some(Billing::Tokens(tokens)) => Some(tokens),
+                        _ => None,
+                    }
+                } else {
+                    wire::reported_usage(self.ingress, &self.nonstream_buf)
+                }
             }
             None => None,
+        }
+    }
+
+    /// An image answer whose usage only its op handler reads: OpenAI `usage` (tokens, refusals
+    /// included) and Imagen (none). Bedrock image relays keep the dialect's reading.
+    fn image_op_reads_usage(&self) -> bool {
+        self.image_usage && matches!(self.ingress, "openai" | "gemini")
+    }
+
+    /// Note an Imagen answer's ignored `usageMetadata` where no reader runs on its full body (the
+    /// over-cap image count, a cut): seen on the root scan, oversized or `null` included.
+    fn note_unbilled_usage_metadata(&self) {
+        if self.image_usage
+            && self.ingress == "gemini"
+            && self
+                .root_usage
+                .as_ref()
+                .is_some_and(root_usage::RootUsage::usage_metadata_seen)
+        {
+            crate::codec::gemini::handler::note_unbilled_usage_metadata();
         }
     }
 }

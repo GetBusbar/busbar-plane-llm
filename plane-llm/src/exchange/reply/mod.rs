@@ -467,7 +467,7 @@ impl Reply {
                     None
                 };
                 if !last {
-                    if let Some(u) = relay.streamed_usage() {
+                    if let Some(u) = relay.streamed_usage(host) {
                         *units = Units::of(Some(&u), BTreeMap::new());
                     }
                     return Piece {

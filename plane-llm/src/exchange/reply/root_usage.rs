@@ -46,7 +46,12 @@ pub(super) struct RootUsage {
     // Counts come from validated original arrays, never from a synthetic wire member.
     array_key: Option<usize>,
     arrays: [Option<(u32, bool)>; 3],
-    image_usage_present: [bool; 2],
+    // A root `usage` member was seen (an OpenAI image answer's token report), even when the
+    // projection could not keep it.
+    usage_seen: bool,
+    // A root `usageMetadata` member was seen, even oversized or `null`: never a billing basis on an
+    // Imagen answer, only noted.
+    usage_metadata_seen: bool,
     item_object: bool,
     item_string: bool,
     item_fields: [bool; 3],
@@ -81,7 +86,8 @@ impl RootUsage {
             values: Map::new(),
             array_key: None,
             arrays: [None; 3],
-            image_usage_present: [false; 2],
+            usage_seen: false,
+            usage_metadata_seen: false,
             item_object: false,
             item_string: false,
             item_fields: [false; 3],
@@ -284,10 +290,10 @@ impl RootUsage {
                                 self.arrays[index] = None;
                             }
                             let repeated_usage =
-                                name.as_deref() == Some("usage") && self.image_usage_present[0];
+                                name.as_deref() == Some("usage") && self.usage_seen;
                             match name.as_deref() {
-                                Some("usage") => self.image_usage_present[0] = true,
-                                Some("usageMetadata") => self.image_usage_present[1] = true,
+                                Some("usage") => self.usage_seen = true,
+                                Some("usageMetadata") => self.usage_metadata_seen = true,
                                 _ => {}
                             }
                             self.output_active =
@@ -486,19 +492,25 @@ impl RootUsage {
     }
 
     /// Count only shape-valid provider image entries; filtered Imagen entries are not images.
-    /// A reported usage member (even oversized or null) suppresses per-image cost billing.
+    /// A captured OpenAI `usage` is judged by the image reader; only an uncaptured (oversized or
+    /// ambiguous) one suppresses per-image billing. Imagen `usageMetadata` never does.
     pub(super) fn image_count(&self, protocol: &str) -> Option<u32> {
         if self.bad || !self.done || self.string || !self.scalar.is_empty() {
             return None;
         }
         let index = match protocol {
-            "openai" if !self.image_usage_present[0] => 0,
-            "gemini" if !self.image_usage_present[1] => 1,
+            "openai" if !(self.usage_seen && !self.values.contains_key("usage")) => 0,
+            "gemini" => 1,
             "bedrock" => 2,
             _ => return None,
         };
         let (count, valid) = self.arrays[index]?;
         valid.then_some(count)
+    }
+
+    /// A root `usageMetadata` member was seen, whatever its value or size.
+    pub(super) fn usage_metadata_seen(&self) -> bool {
+        self.usage_metadata_seen
     }
 
     /// Only a completely validated document can bill through this projection. Error/status fields

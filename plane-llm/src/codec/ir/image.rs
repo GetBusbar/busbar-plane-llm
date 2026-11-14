@@ -153,52 +153,28 @@ pub struct CostBasis {
 pub struct ImageResp {
     pub created: Option<u64>,
     pub images: Vec<ImageOutput>,
-    pub usage: Option<ImageTokens>,
+    /// The token counts a token-priced image model reported (gpt-image-1 `usage`), billed as
+    /// `input` / `output` tokens; a present unreadable count is refused (`refused_counts`), never
+    /// read as 0. `None` for a per-image answer, whose charge is [`Self::cost_basis`].
+    pub usage: Option<TokenUsage>,
     pub cost_basis: Option<CostBasis>,
     pub warnings: Vec<String>,
     pub extra: SourceScopedExtra,
 }
 
-/// The token counts an image answer reported (gpt-image-1 `usage`, a Gemini image model's
-/// `usageMetadata`), recorded and never billed (see [`ImageResp::billing`]). `None` is unknown: a
-/// count this build cannot read is left out of the record, never written as 0, and never refuses the
-/// answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ImageTokens {
-    pub input: Option<u64>,
-    pub output: Option<u64>,
-}
-
-/// The residual key an image answer's reported INPUT token count is recorded under.
-pub const IMAGE_INPUT_TOKENS_RESIDUAL: &str = "image.input_tokens";
-/// The residual key an image answer's reported OUTPUT token count is recorded under.
-pub const IMAGE_OUTPUT_TOKENS_RESIDUAL: &str = "image.output_tokens";
-
 impl ImageResp {
-    /// Billing projection. An answer reporting token usage (gpt-image-1, a Gemini image model) bills
-    /// no token: its counts are recorded on [`TokenUsage::residual_units`] (the settle's one
-    /// `usage.residual` audit row), never on the four billed tiers.
+    /// Billing projection. An answer reporting token usage (gpt-image-1) is billed as `input` /
+    /// `output` tokens, refusing a present unreadable count; otherwise the image count is billed
+    /// per image. The reader decides the basis: it sets `cost_basis` only when `usage` is `None`,
+    /// so an image is never billed both ways.
     pub fn billing(&self) -> Option<Billing> {
-        if let Some(u) = &self.usage {
-            let mut residual_units = std::collections::BTreeMap::new();
-            for (class, n) in [
-                (IMAGE_INPUT_TOKENS_RESIDUAL, u.input),
-                (IMAGE_OUTPUT_TOKENS_RESIDUAL, u.output),
-            ] {
-                if let Some(n) = n.filter(|n| *n != 0) {
-                    residual_units.insert(class.to_string(), n);
-                }
-            }
-            Some(Billing::Tokens(TokenUsage {
-                residual_units,
-                ..Default::default()
-            }))
-        } else {
-            self.cost_basis.as_ref().map(|cb| Billing::Images {
+        match &self.usage {
+            Some(u) => Some(Billing::Tokens(u.clone())),
+            None => self.cost_basis.as_ref().map(|cb| Billing::Images {
                 count: cb.count,
                 size: cb.size.clone(),
                 quality: cb.quality.clone(),
-            })
+            }),
         }
     }
 }

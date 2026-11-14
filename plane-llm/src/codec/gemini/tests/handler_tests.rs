@@ -316,27 +316,19 @@ fn image_read_response_captures_base64_image_bytes() {
 }
 
 #[test]
-fn image_response_usage_metadata_is_recorded_never_billed() {
+fn image_response_usage_metadata_is_never_billed() {
+    // Owner call ACCEPT (image-billing): Imagen is priced per image, so the answer bills its image
+    // count and `usageMetadata` is neither billed nor recorded (it was residual tokens).
     let wire = serde_json::to_vec(&json!({
         "predictions": [{ "bytesBase64Encoded": "AAAA", "mimeType": "image/png" }],
         "usageMetadata": { "promptTokenCount": 20, "candidatesTokenCount": 10 },
     }))
     .unwrap();
     let resp = super::read_image_response(&wire).unwrap();
+    assert_eq!(resp.usage, None);
     match resp.billing() {
-        Some(busbar_contract::billing::Billing::Tokens(t)) => {
-            assert_eq!((t.input, t.output), (0, 0), "no image token bills: {t:?}");
-            assert_eq!(
-                t.residual_units,
-                std::collections::BTreeMap::from([
-                    ("image.input_tokens".to_string(), 20),
-                    ("image.output_tokens".to_string(), 10),
-                ])
-            );
-        }
-        other => {
-            panic!("a token-reporting Gemini image answer is a zero token line, got {other:?}")
-        }
+        Some(busbar_contract::billing::Billing::Images { count, .. }) => assert_eq!(count, 1),
+        other => panic!("an Imagen answer bills per image, got {other:?}"),
     }
 }
 
@@ -860,9 +852,10 @@ fn image_response_writer_writes_no_usage_metadata() {
             b64: Some("aGVsbG8=".into()),
             ..Default::default()
         }],
-        usage: Some(crate::codec::ir::image::ImageTokens {
-            input: Some(10),
-            output: Some(5),
+        usage: Some(busbar_contract::billing::TokenUsage {
+            input: 10,
+            output: 5,
+            ..Default::default()
         }),
         ..Default::default()
     };

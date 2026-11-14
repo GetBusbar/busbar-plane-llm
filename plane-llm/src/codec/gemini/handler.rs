@@ -296,20 +296,32 @@ leaf_op! {
     GeminiImage: COUNT_LABEL,
     ImageReqHandle = read_image_request,
     ImageRespHandle = read_image_response;
-    // Buffer the same-protocol non-stream 2xx body so the default `extract_usage` runs this op's
-    // reader: a token-reporting image model's `usageMetadata` is recorded (never billed; see
-    // `ImageResp::billing`) and an Imagen per-image answer bills its `images` count.
+    // Buffer the same-protocol non-stream 2xx body so the relay reads it with this op's reader:
+    // Imagen is priced per image, so the answer bills its `images` count and a `usageMetadata`
+    // beside it is never a billing basis (see `note_unbilled_usage_metadata`).
     fn taps_usage(&self) -> bool {
         true
     }
+    // An Imagen answer carries no token usage, so the tap reads nothing: the relay's one
+    // `read_response` bills the image count (and notes an ignored `usageMetadata` once), instead
+    // of the body being read twice.
+    fn extract_usage(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        _ingress: &str,
+        _body: &[u8],
+    ) -> Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault> {
+        Ok(None)
+    }
+    // Nothing on an Imagen answer bills when its predictions do not read: `usageMetadata` is not
+    // the charge. Every caller reaches this only where the body's reader already ran (and noted),
+    // or on a projection that holds no predictions, so this neither parses nor logs.
     fn recover_response_billing(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
-        body: &[u8],
+        _body: &[u8],
     ) -> Option<busbar_contract::billing::Billing> {
-        let value: Value = crate::codec::json::parse(body).ok()?;
-        let usage = read_image_usage(&value, &mut Vec::new())?;
-        crate::codec::ir::image::ImageResp { usage: Some(usage), ..Default::default() }.billing()
+        None
     }
 
 }
@@ -730,25 +742,24 @@ pub fn read_image_request(
     })
 }
 
-fn read_image_usage(
-    v: &Value,
-    warnings: &mut Vec<String>,
-) -> Option<crate::codec::ir::image::ImageTokens> {
-    v.get(FIELD_USAGE_METADATA)
-        .map(|u| crate::codec::ir::image::ImageTokens {
-            input: crate::codec::usage_count::recorded_count(u, FIELD_PROMPT_TOKEN_COUNT, warnings),
-            output: crate::codec::usage_count::recorded_count(
-                u,
-                FIELD_CANDIDATES_TOKEN_COUNT,
-                warnings,
-            ),
-        })
+/// Imagen (`:predict`) is priced per image: a `usageMetadata` member on its answer is not the
+/// charge, so its counts are never read for billing. Logged once per answer, on the channel
+/// `usage_count::recorded_count` uses, so the ignored member is never silent.
+pub(crate) fn note_unbilled_usage_metadata() {
+    tracing::warn!(
+        vendor = "gemini",
+        "usageMetadata on an Imagen :predict answer is not a billing basis: billed per image, \
+         its counts ignored"
+    );
 }
 
 /// Wire to concrete `ImageResp`, shared by the leaf-op handle and the `leaf_codec` read dispatch.
 pub fn read_image_response(wire: &[u8]) -> Result<crate::codec::ir::image::ImageResp, CodecError> {
     let v: Value =
         serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
+    if v.get(FIELD_USAGE_METADATA).is_some() {
+        note_unbilled_usage_metadata();
+    }
     let predictions = v
         .get(FIELD_PREDICTIONS)
         .and_then(Value::as_array)
@@ -784,22 +795,14 @@ pub fn read_image_response(wire: &[u8]) -> Result<crate::codec::ir::image::Image
         });
     }
 
-    let mut warnings = Vec::new();
-    let usage = read_image_usage(&v, &mut warnings);
-
-    let cost_basis = if usage.is_none() {
-        Some(crate::codec::ir::image::CostBasis {
-            count: u32::try_from(images.len()).unwrap_or(u32::MAX),
-            ..Default::default()
-        })
-    } else {
-        None
-    };
+    // Billed per image whatever `usageMetadata` said (noted above).
+    let cost_basis = Some(crate::codec::ir::image::CostBasis {
+        count: u32::try_from(images.len()).unwrap_or(u32::MAX),
+        ..Default::default()
+    });
     Ok(crate::codec::ir::image::ImageResp {
         images,
-        usage,
         cost_basis,
-        warnings,
         ..Default::default()
     })
 }

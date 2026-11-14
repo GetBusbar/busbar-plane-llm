@@ -116,49 +116,44 @@ fn buffered_read_response_reads_float_encoded_counts() {
     assert_eq!(ir.usage.detail.rejected_prediction_tokens, Some(2));
 }
 
-/// AN UNREADABLE IMAGE COUNT IS RECORDED AS UNKNOWN: THE ANSWER IS SERVED, THE COUNT NEVER 0.
+/// AN UNREADABLE IMAGE COUNT IS REFUSED, LIKE EVERY OTHER BILLED COUNT: NEVER SERVED AS 0.
+/// Owner call ACCEPT (image-billing): gpt-image-1 counts are billed, so a present unreadable one
+/// is refused (it was recorded as unknown and the answer served).
 #[test]
-fn an_unreadable_image_count_is_recorded_as_unknown_and_the_answer_served() {
+fn an_unreadable_image_count_is_refused_and_names_its_field() {
     let wire = br#"{"data":[{"b64_json":"aGk="}],"usage":{"input_tokens":"27","output_tokens":5}}"#;
     let resp = crate::codec::openai_chat::handler::read_image_response(wire)
-        .expect("the answer is served whatever its usage said, as in 1.5.5");
-    assert_eq!(resp.images.len(), 1, "the image is served");
-    assert_eq!(
-        resp.usage,
-        Some(crate::codec::ir::image::ImageTokens {
-            input: None,
-            output: Some(5),
-        }),
-        "the unreadable count is unknown, not 0; the readable one is read"
-    );
-    assert!(
-        resp.warnings.iter().any(|w| w.contains("input_tokens")),
-        "the unreadable field is named: {:?}",
-        resp.warnings
-    );
+        .expect("the body reads; the refusal rides its usage");
+    assert_eq!(resp.images.len(), 1);
     match resp.billing() {
         Some(busbar_contract::billing::Billing::Tokens(t)) => {
-            assert_eq!((t.input, t.output), (0, 0), "image tokens never bill");
-            assert_eq!(
-                t.residual_units,
-                std::collections::BTreeMap::from([("image.output_tokens".to_string(), 5)]),
-                "the unknown count is left out of the record, never recorded as 0"
+            assert_eq!(t.refused_counts.len(), 1, "{t:?}");
+            assert!(
+                t.refused_counts[0]
+                    .contains("usage field `input_tokens` is present but is not a count"),
+                "the unreadable field is named: {t:?}"
             );
+            assert_eq!(t.output, 5, "the readable count is read");
+            assert!(t.residual_units.is_empty(), "{t:?}");
         }
-        other => panic!("expected a zero token line, got {other:?}"),
+        other => panic!("expected a refused token line, got {other:?}"),
     }
+    assert!(
+        resp.cost_basis.is_none(),
+        "no per-image charge beside the tokens"
+    );
     let written: serde_json::Value = serde_json::from_slice(
         &crate::codec::openai_chat::handler::write_image_response(&resp).bytes,
     )
     .unwrap();
     assert_eq!(
         written.pointer("/usage/input_tokens"),
-        None,
+        Some(&serde_json::Value::Null),
         "no 0 is written for it: {written}"
     );
     assert_eq!(
         written.pointer("/usage/total_tokens"),
-        None,
+        Some(&serde_json::Value::Null),
         "nor a total that would include it"
     );
     assert_eq!(
@@ -171,11 +166,10 @@ fn an_unreadable_image_count_is_recorded_as_unknown_and_the_answer_served() {
         .expect("a float-spelled count reads");
     match resp.billing() {
         Some(busbar_contract::billing::Billing::Tokens(t)) => {
-            assert_eq!((t.input, t.output), (0, 0));
-            assert_eq!(t.residual_units.get("image.input_tokens"), Some(&27));
-            assert_eq!(t.residual_units.get("image.output_tokens"), Some(&5));
+            assert_eq!((t.input, t.output), (27, 5));
+            assert!(t.refused_counts.is_empty(), "{t:?}");
         }
-        other => panic!("expected a zero token line, got {other:?}"),
+        other => panic!("expected the stated tokens, got {other:?}"),
     }
 }
 
@@ -236,14 +230,11 @@ fn an_absent_count_still_reads_as_zero_and_no_usage_object_still_reads() {
         .expect("absent output_tokens reads");
     match resp.billing() {
         Some(busbar_contract::billing::Billing::Tokens(t)) => {
-            assert_eq!((t.input, t.output), (0, 0), "image tokens never bill");
-            assert_eq!(
-                t.residual_units,
-                std::collections::BTreeMap::from([("image.input_tokens".to_string(), 27)]),
-                "an absent count is zero, and a zero is not recorded"
-            );
+            // Owner call ACCEPT (image-billing): the stated count bills (it was a residual).
+            assert_eq!((t.input, t.output), (27, 0), "an absent count is zero");
+            assert!(t.residual_units.is_empty(), "{t:?}");
         }
-        other => panic!("expected a zero token line, got {other:?}"),
+        other => panic!("expected the stated tokens, got {other:?}"),
     }
 
     let wire = br#"{"data":[{"b64_json":"aGk="}]}"#;
