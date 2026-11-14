@@ -1205,8 +1205,10 @@ fn function_call_part(
 
 /// The native `usageMetadata` RECONSTRUCTED from the normalized IR usage, shared by the stream's
 /// terminal chunk and `write_response`, with the `totalTokenCount` it states: four additive terms,
-/// exactly as Google states them — prompt (cache-inclusive) + candidates + the tool-use prompt term
-/// (thinking is already inside `output_tokens`).
+/// exactly as Google states them — prompt (cache-inclusive) + candidates + thoughts + the tool-use
+/// prompt term. IR `output_tokens` includes the reasoning sub-bucket, so the output is split into
+/// answer-only `candidatesTokenCount` and `thoughtsTokenCount` ([`gemini_output_split`]); the total
+/// is unchanged.
 fn gemini_usage_metadata(
     usage: &crate::codec::ir::IrUsage,
     emit_total: bool,
@@ -1241,10 +1243,14 @@ fn gemini_usage_metadata(
         FIELD_PROMPT_TOKEN_COUNT.to_string(),
         exact_prompt.map_or_else(|| serde_json::json!(prompt_total), |n| serde_json::json!(n)),
     );
-    usage_metadata.insert(
-        FIELD_CANDIDATES_TOKEN_COUNT.to_string(),
-        usage.wire_count("output", usage.output_tokens),
-    );
+    let (candidates, thoughts) = gemini_output_split(usage);
+    usage_metadata.insert(FIELD_CANDIDATES_TOKEN_COUNT.to_string(), candidates);
+    if let Some(thoughts) = thoughts {
+        usage_metadata.insert(
+            FIELD_THOUGHTS_TOKEN_COUNT.to_string(),
+            serde_json::json!(thoughts),
+        );
+    }
     if emit_total {
         usage_metadata.insert(
             FIELD_TOTAL_TOKEN_COUNT.to_string(),
@@ -1282,6 +1288,55 @@ fn gemini_usage_metadata(
         );
     }
     (usage_metadata, total)
+}
+
+/// Google's `candidatesTokenCount` and `thoughtsTokenCount` for IR usage, whose `output_tokens`
+/// includes the reasoning sub-bucket: the inverse of this plane's Gemini reader (`usage.rs`:
+/// Output = candidates + thoughts, Reasoning = thoughts). Thoughts are stated whenever reasoning is
+/// a whole non-zero count, a refused output included (candidates stays `null`). The exact path keeps
+/// a fractional output exact. When reasoning exceeds the output no split is written: candidates
+/// keeps the full output and thoughts are omitted, so the block stays additive and a Gemini reader
+/// reads back exactly the output held.
+fn gemini_output_split(usage: &crate::codec::ir::IrUsage) -> (serde_json::Value, Option<u64>) {
+    let full = usage.wire_count("output", usage.output_tokens);
+    let Some(reasoning) = usage.detail.reasoning_tokens.filter(|r| *r > 0) else {
+        return (full, None);
+    };
+    let split = match &usage.detail.exact_counts {
+        None => usage
+            .output_tokens
+            .checked_sub(reasoning)
+            .map(|answer| serde_json::json!(answer)),
+        Some(exact) => match crate::codec::usage_count::exact_class(exact, "output") {
+            None if !usage.detail.refused_counts.is_empty() => Some(full.clone()),
+            None => None,
+            Some(output) => {
+                let reasoning = busbar_contract::Count::from(reasoning);
+                if reasoning <= output {
+                    output
+                        .checked_sub(reasoning)
+                        .ok()
+                        .map(|answer| serde_json::json!(answer))
+                } else {
+                    None
+                }
+            }
+        },
+    };
+    match split {
+        Some(candidates) => (candidates, Some(reasoning)),
+        None => {
+            tracing::warn!(
+                protocol = "gemini",
+                output = %full,
+                reasoning,
+                "usage reasoning exceeds output: reasoning split not written; \
+                 candidatesTokenCount left at the full output, thoughtsTokenCount omitted; \
+                 totalTokenCount and billing unaffected"
+            );
+            (full, None)
+        }
+    }
 }
 
 impl GeminiWriter {

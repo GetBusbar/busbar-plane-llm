@@ -56,8 +56,9 @@ pub struct LaneCaps {
     /// — the only reasoning on-mode some models accept. False: a reasoning ask is written as
     /// `thinking.budget_tokens`, the form every other model of that dialect accepts.
     pub anthropic_adaptive_thinking: bool,
-    /// The lane accepts native structured outputs (`output_config.format`). False: a structured
-    /// output directive is written in the dialect's pre-capability form (a forced tool).
+    /// The lane accepts native structured outputs (`output_config.format`). False: an Anthropic lane
+    /// refuses a JSON output mode with 400 (it has no other form); a schema-less JSON output mode is
+    /// refused on every Anthropic lane.
     pub native_structured_output: bool,
     /// The lane accepts `reasoning_effort: "none"` / `reasoning.effort: "none"` (the two dialect
     /// spellings) — reasoning switched OFF on a model that reasons by default. False: an Off ask

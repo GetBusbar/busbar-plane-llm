@@ -594,7 +594,18 @@ pub fn read_usage(
     }
     let get = |slot: CountSlot| {
         slots[slot as usize].and_then(|n| {
-            (n.micros() % 1_000_000 == 0)
+            let whole = n.micros() % 1_000_000 == 0;
+            if !whole && matches!(slot, CountSlot::Reasoning) {
+                // Reasoning is a non-billed sub-bucket of the output; a fractional one is kept out
+                // of the reasoning split, which a writer cannot tell from an absent one.
+                tracing::warn!(
+                    protocol,
+                    field = "reasoning",
+                    "reasoning count is not a whole number: kept out of the reasoning split; the \
+                     billed output is unaffected"
+                );
+            }
+            whole
                 .then(|| u64::try_from(n.micros() / 1_000_000).ok())
                 .flatten()
         })
