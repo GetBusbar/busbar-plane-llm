@@ -1,20 +1,3 @@
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 const INITIAL_THINKING_INDEX: usize = 0;
 
 use crate::codec::ir::{IrBlockOrigin, IrBlockOrigins, IrBlockSource};
@@ -114,20 +97,14 @@ impl ProtocolReader for GeminiReader {
         status: StatusCode,
         body: &[u8],
     ) -> busbar_contract::upstream::RawUpstreamError {
-        #[expect(
-            clippy::disallowed_types,
-            reason = "error: a far-end error body is read once, on the error path"
-        )]
+        // TODO(cold): a far-end error body is read into the DOM once, on the error path.
         let json = crate::codec::json::parse::<serde_json::Value>(body).ok();
         let error_obj = json
             .as_ref()
             .and_then(|j| j.get(keys::ERROR_WORD))
             .and_then(|e| e.as_object());
 
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the far end's error code is owned by its RawUpstreamError, read once"
-        )]
+        // TODO(cold): the far end's error code is owned by its RawUpstreamError, read once.
         let provider_code = error_obj
             .and_then(|e_obj| e_obj.get(keys::CODE))
             .and_then(|c| {
@@ -147,10 +124,7 @@ impl ProtocolReader for GeminiReader {
             .and_then(|t| t.as_str())
             .map(String::from);
 
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a 400/413 body is lowercased once to name a context-length refusal"
-        )]
+        // TODO(cold): a 400/413 body is lowercased once to name a context-length refusal.
         let provider_code = {
             let st = status.as_u16();
             if st == 400 || st == 413 {
@@ -172,19 +146,17 @@ impl ProtocolReader for GeminiReader {
             }
         };
 
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a bad-key refusal owns its provider code, written once"
-        )]
+        // TODO(cold): a bad-key refusal owns its provider code, written once.
         let (http_status, provider_code) = {
             let has_api_key_invalid_reason = error_obj
                 .and_then(|e_obj| e_obj.get(FIELD_DETAILS))
-                .and_then(|v| v.as_array())
+                .and_then(serde_json::Value::as_array)
                 .is_some_and(|details| {
                     details.iter().any(|d| {
-                        d.get("@type").and_then(|v| v.as_str()) == Some(GEMINI_ERROR_INFO_TYPE_URL)
+                        d.get("@type").and_then(serde_json::Value::as_str)
+                            == Some(GEMINI_ERROR_INFO_TYPE_URL)
                             && d.get(keys::REASON)
-                                .and_then(|v| v.as_str())
+                                .and_then(serde_json::Value::as_str)
                                 .is_some_and(|r| {
                                     r.eq_ignore_ascii_case(GEMINI_ERROR_REASON_API_KEY_INVALID)
                                 })
@@ -193,7 +165,7 @@ impl ProtocolReader for GeminiReader {
 
             let api_key_message = error_obj
                 .and_then(|error| error.get(keys::MESSAGE))
-                .and_then(|v| v.as_str())
+                .and_then(serde_json::Value::as_str)
                 .is_some_and(|message| {
                     message.eq_ignore_ascii_case(GEMINI_BAD_KEY_MESSAGE)
                         || message

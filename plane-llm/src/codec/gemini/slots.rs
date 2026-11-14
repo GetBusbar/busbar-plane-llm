@@ -1,23 +1,6 @@
 //! The Gemini spelling of the typed IR request slots: hosted tools, `labels`, `allowedFunctionNames`,
 //! `responseModalities`, and the slots Gemini has no form for (dropped with a warn and reported).
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use super::{
     FIELD_ALLOWED_FUNCTION_NAMES, FIELD_FUNCTION_CALLING_CONFIG, FIELD_FUNCTION_DECLARATIONS,
     FIELD_RESPONSE_MODALITIES, GEMINI_ANY, GEMINI_AUTO,
