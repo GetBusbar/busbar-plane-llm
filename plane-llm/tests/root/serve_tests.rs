@@ -5286,7 +5286,7 @@ fn a_1_5_5_request_lifecycle_emits_no_alarm_or_dispute_event_or_metric() {
             .expect("a runtime");
         rt.block_on(async {
             let _one = ONE_PUBLISHER.lock().await;
-            let instance = "serve-door-alarm-silence";
+            let instance = "serve-door-quiet-lifecycle";
             let far = seat_far_end(200, door_word("messages_answer")).await;
 
             let rig = rig(

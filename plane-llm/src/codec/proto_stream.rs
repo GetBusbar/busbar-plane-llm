@@ -908,9 +908,12 @@ impl StreamTranslate {
                 continue;
             }
             if self.egress.name_static() == "anthropic"
-                && crate::codec::json::validate_unique_json(data.as_bytes()).is_err()
+                && crate::codec::json::validate_unique_json(data.as_bytes())
+                    .is_err_and(|e| e.is_data())
             {
-                // Never let a later duplicate value turn ambiguous usage into a measured count.
+                // Never let a later duplicate value turn ambiguous usage into a measured count. Only a
+                // duplicate key (a data error) is ambiguous: a frame that is not JSON at all is relayed
+                // verbatim on a same-protocol stream and aborts a translated one at its own parse.
                 self.abort();
                 break;
             }
