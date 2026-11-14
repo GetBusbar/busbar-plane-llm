@@ -130,7 +130,7 @@ fn initial(replay: bool) -> (Native, Backend) {
         cache_read_class: 2,
         output_class: 1,
         tool_use_class: None,
-        priced_classes: vec![0, 1, 2],
+        priced_classes: vec![0, 1, 2].into(),
     };
     let mut session = Session::create(
         Partition::new(&"a".repeat(64), "account").unwrap(),
@@ -172,7 +172,7 @@ fn initial(replay: bool) -> (Native, Backend) {
         session: Some(session),
         head_sent: true,
         response: Vec::new(),
-        response_fields: Vec::new(),
+        response_fields: FlatFields::default(),
         response_status: 0,
         response_queued: false,
         recovery_intent: None,

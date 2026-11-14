@@ -3,11 +3,14 @@
 
 use super::{
     crossing::{Completion, Crossing, Progress},
-    interactions::{valid_id, Binding},
+    inline::Inline,
+    interactions::{valid_id, Binding, MAX_ID},
+    json_view::Node,
     lifecycle::{self, Checkpoint, CreatePlan, Partition, Recovery, Run},
     lookup::{Found, RECORD_INDEX},
 };
-use busbar_contract::abi::sdk::plane::observation::{Observation, ObservationResult, ScopeRequest};
+use busbar_contract::abi::sdk::plane::observation::{ObservationResult, ScopeRequest};
+use std::borrow::Cow;
 
 /// A callback either returns one owned pending intent or has completed this lifecycle barrier.
 pub enum Step {
@@ -37,10 +40,18 @@ enum Publication {
 enum Stage {
     Scope(Crossing, AfterScope),
     Publish(Crossing, Box<Publication>, AfterPublish),
-    Component(Crossing, Observation),
+    Component(Crossing),
     Close(Crossing),
     Ready,
     Failed,
+}
+
+/// The statuses of a terminal provider snapshot.
+fn terminal_status(status: Option<&str>) -> bool {
+    matches!(
+        status,
+        Some("completed" | "failed" | "cancelled" | "incomplete" | "budget_exceeded")
+    )
 }
 
 /// One admitted native request, retaining durable run bytes for exact conditional updates.
@@ -53,7 +64,12 @@ pub struct Session {
     dispatched: bool,
     responded: bool,
     unresolved_final: bool,
-    response: Option<(u16, Vec<u8>, bool, Vec<u8>)>,
+    /// The provider response's status, whether its final profile is supported, and that profile,
+    /// while its final evidence waits on the provider ID's publication.
+    response: Option<(u16, bool, Cow<'static, [u8]>)>,
+    /// The provider response body, held from [`Session::response_with_profile`] until
+    /// [`Session::take_body`] hands it back.
+    body: Vec<u8>,
 }
 impl Session {
     /// Start only after concrete route selection, request/profile validation and capability checks.
@@ -75,6 +91,7 @@ impl Session {
             responded: false,
             unresolved_final: false,
             response: None,
+            body: Vec::new(),
             stage: Stage::Scope(
                 Crossing::scope(
                     ScopeRequest::create_requiring(binding.required_classes()),
@@ -110,6 +127,7 @@ impl Session {
             responded: false,
             unresolved_final: false,
             response: None,
+            body: Vec::new(),
         })
     }
     /// The original run is available only after scope/create publication has completed.
@@ -119,6 +137,10 @@ impl Session {
     /// A terminal provider response lacked a supported complete economic manifest.
     pub fn unresolved_final(&self) -> bool {
         self.unresolved_final
+    }
+    /// The provider response body [`Session::response_with_profile`] took, handed back.
+    pub fn take_body(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.body)
     }
     /// Consume the single dispatch permission. No retry, restore or uncertain receipt can grant
     /// another paid create; even a second invocation on this same object is refused.
@@ -158,11 +180,8 @@ impl Session {
         let run = self.run.as_ref().ok_or("missing original run")?;
         self.stage = match run.recovery() {
             Recovery::Submit { observations, .. } => {
-                let next = observations
-                    .into_iter()
-                    .next()
-                    .ok_or("empty component manifest")?;
-                Stage::Component(Crossing::observation(&next, input)?, next)
+                let next = observations.first().ok_or("empty component manifest")?;
+                Stage::Component(Crossing::observation(next.clone(), input)?)
             }
             Recovery::Quarantined => {
                 self.unresolved_final = true;
@@ -194,7 +213,7 @@ impl Session {
         let checkpoint = self.run.as_ref().unwrap().bind_provider(
             RECORD_INDEX,
             correlation,
-            &self.original,
+            &mut self.original,
             id,
         )?;
         self.publish(checkpoint, AfterPublish::Ready, input)
@@ -210,13 +229,14 @@ impl Session {
         Ok(())
     }
 
-    /// Supply one complete buffered response. The caller's bytes remain unchanged outside this
-    /// object. `supported_final_profile` must be established by the native provider validator;
-    /// false preserves unresolved accounting instead of pretending all components are complete.
+    /// Supply one complete buffered response, which the session holds until
+    /// [`Session::take_body`]: its bytes are never changed. `supported_final_profile` must be
+    /// established by the native provider validator; false preserves unresolved accounting instead
+    /// of pretending all components are complete.
     pub fn response(
         &mut self,
         status: u16,
-        body: &[u8],
+        body: Vec<u8>,
         deleted: bool,
         supported_final_profile: bool,
         input: &[u8],
@@ -226,7 +246,7 @@ impl Session {
             body,
             deleted,
             supported_final_profile,
-            b"gemini-text-full-steps/v1",
+            Cow::Borrowed(b"gemini-text-full-steps/v1"),
             input,
         )
     }
@@ -234,10 +254,10 @@ impl Session {
     pub fn response_with_profile(
         &mut self,
         status: u16,
-        body: &[u8],
+        body: Vec<u8>,
         deleted: bool,
         supported_final_profile: bool,
-        profile: &[u8],
+        profile: Cow<'static, [u8]>,
         input: &[u8],
     ) -> Result<(), &'static str> {
         if profile.len() > 4096 || (supported_final_profile && profile.is_empty()) {
@@ -251,76 +271,68 @@ impl Session {
             return Err("unexpected native response");
         }
         self.responded = true;
+        self.body = body;
         if !(200..300).contains(&status) {
             return Ok(());
         }
         if deleted {
             let correlation = self.correlation()?;
             let run = self.run.as_ref().ok_or("missing run")?;
-            let checkpoint = run.deleted(RECORD_INDEX, correlation, &self.original)?;
+            let checkpoint = run.deleted(RECORD_INDEX, correlation, &mut self.original)?;
             return self.publish(checkpoint, AfterPublish::Reconcile, input);
         }
-        let value: serde_json::Value =
-            crate::codec::json::parse(body).map_err(|_| "invalid native response")?;
-        let terminal = matches!(
-            value.get("status").and_then(serde_json::Value::as_str),
-            Some("completed" | "failed" | "cancelled" | "incomplete" | "budget_exceeded")
-        );
+        let root = Node::parse(&self.body).ok_or("invalid native response")?;
+        let terminal = terminal_status(root.get("status").and_then(Node::as_str).as_deref());
         self.unresolved_final = terminal && !supported_final_profile;
-        let id = value
+        // A valid provider ID is at most `MAX_ID` bytes.
+        let id: Inline<MAX_ID> = root
             .get("id")
-            .and_then(serde_json::Value::as_str)
+            .and_then(Node::as_str)
             .filter(|id| valid_id(id))
+            .and_then(|id| Inline::new(&id))
             .ok_or("response has no provider ID")?;
         let run = self.run.as_ref().ok_or("missing run")?;
-        if run.provider_id().is_some_and(|original| original != id) {
+        if run.provider_id().is_some_and(|original| original != &*id) {
             return Err("provider response identity changed");
         }
-        self.response = Some((
-            status,
-            body.to_vec(),
-            supported_final_profile,
-            profile.to_vec(),
-        ));
+        self.response = Some((status, supported_final_profile, profile));
         if run.provider_id().is_none() {
             let correlation = self.correlation()?;
             let checkpoint = self.run.as_ref().unwrap().bind_provider(
                 RECORD_INDEX,
                 correlation,
-                &self.original,
-                id,
+                &mut self.original,
+                &id,
             )?;
             return self.publish(checkpoint, AfterPublish::Response, input);
         }
         self.final_response(input)
     }
     fn final_response(&mut self, input: &[u8]) -> Result<(), &'static str> {
-        let (status, body, supported, profile) =
+        let (status, supported, profile) =
             self.response.take().ok_or("missing response evidence")?;
         let correlation = self.correlation()?;
         let run = self.run.as_ref().ok_or("missing run")?;
         // Existing complete manifests are immutable. Retrieval and replay settle the same stored
         // observations; provider content deletion does not remove their protected evidence.
-        if !supported || run.same_final_response(status, &body) {
+        if !supported || run.same_final_response(status, &self.body) {
             return self.reconcile(input);
         }
         match run.final_response_with_profile(
             RECORD_INDEX,
             correlation,
-            &self.original,
+            &mut self.original,
             status,
-            &body,
-            &profile,
+            &self.body,
+            profile,
         ) {
             Ok(checkpoint) => self.publish(checkpoint, AfterPublish::Reconcile, input),
             Err(_) => {
-                self.unresolved_final = matches!(
-                    crate::codec::json::parse::<serde_json::Value>(&body)
-                        .ok()
-                        .as_ref()
-                        .and_then(|v| v.get("status"))
-                        .and_then(serde_json::Value::as_str),
-                    Some("completed" | "failed" | "cancelled" | "incomplete" | "budget_exceeded")
+                self.unresolved_final = terminal_status(
+                    Node::parse(&self.body)
+                        .and_then(|root| root.get("status"))
+                        .and_then(Node::as_str)
+                        .as_deref(),
                 );
                 self.stage = Stage::Ready;
                 Ok(())
@@ -341,7 +353,7 @@ impl Session {
                 }
                 Stage::Scope(c, after) => (c, Pending::Scope(after)),
                 Stage::Publish(c, plan, after) => (c, Pending::Publish(plan, after)),
-                Stage::Component(c, o) => (c, Pending::Component(o)),
+                Stage::Component(c) => (c, Pending::Component),
                 Stage::Close(c) => (c, Pending::Close),
             };
             let result = match crossing.poll(input)? {
@@ -387,7 +399,7 @@ impl Session {
                         Publication::Create(plan) => plan.committed(&result)?.into_run(),
                         Publication::Checkpoint(plan) => plan.committed(&result)?,
                     };
-                    self.original = run.encode()?;
+                    run.encode_into(&mut self.original)?;
                     self.run = Some(run);
                     match after {
                         AfterPublish::Ready => self.stage = Stage::Ready,
@@ -395,7 +407,10 @@ impl Session {
                         AfterPublish::Response => self.final_response(input)?,
                     }
                 }
-                (Pending::Component(observation), Completion::Observation(result)) => {
+                (Pending::Component, Completion::Observation(result)) => {
+                    let observation = crossing
+                        .submitted()
+                        .ok_or("host refused or could not resolve native lifecycle")?;
                     let correlation = self.correlation()?;
                     let run = self.run.as_ref().ok_or("missing run")?;
                     let checkpoint = if matches!(&result,ObservationResult::Accepted(r) if r.quarantined)
@@ -404,16 +419,16 @@ impl Session {
                         run.quarantined_receipt(
                             RECORD_INDEX,
                             correlation,
-                            &self.original,
-                            &observation,
+                            &mut self.original,
+                            observation,
                             &result,
                         )?
                     } else {
                         run.accepted(
                             RECORD_INDEX,
                             correlation,
-                            &self.original,
-                            &observation,
+                            &mut self.original,
+                            observation,
                             &result,
                         )?
                     };
@@ -424,7 +439,7 @@ impl Session {
                     let checkpoint = self.run.as_ref().ok_or("missing run")?.closed(
                         RECORD_INDEX,
                         correlation,
-                        &self.original,
+                        &mut self.original,
                         &result,
                     )?;
                     self.publish(checkpoint, AfterPublish::Ready, input)?;
@@ -438,7 +453,7 @@ impl Session {
 enum Pending {
     Scope(AfterScope),
     Publish(Box<Publication>, AfterPublish),
-    Component(Observation),
+    Component,
     Close,
 }
 impl Pending {
@@ -446,7 +461,7 @@ impl Pending {
         match self {
             Self::Scope(after) => Stage::Scope(crossing, after),
             Self::Publish(plan, after) => Stage::Publish(crossing, plan, after),
-            Self::Component(o) => Stage::Component(crossing, o),
+            Self::Component => Stage::Component(crossing),
             Self::Close => Stage::Close(crossing),
         }
     }
@@ -455,6 +470,7 @@ impl Pending {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use busbar_contract::abi::sdk::plane::observation::Observation;
     use busbar_contract::abi::{
         mechanism::{extensions, ticket::Ticket},
         sdk::plane::{conditional, observation},
@@ -588,7 +604,7 @@ mod tests {
             cache_read_class: 2,
             output_class: 1,
             tool_use_class: None,
-            priced_classes: vec![0, 1, 2],
+            priced_classes: vec![0, 1, 2].into(),
         }
     }
     fn create(host: &Host) -> Session {
@@ -613,7 +629,7 @@ mod tests {
             binding.input_class = classes.input;
             binding.output_class = classes.output;
             binding.cache_read_class = classes.cache_read;
-            binding.priced_classes = classes.required().to_vec();
+            binding.priced_classes = classes.required().to_vec().into();
             let mut session = Session::create(
                 Partition::new(&"a".repeat(64), "a").unwrap(),
                 "intent".into(),
@@ -655,7 +671,7 @@ mod tests {
             restored
                 .response(
                     200,
-                    &serde_json::to_vec(&response).unwrap(),
+                    serde_json::to_vec(&response).unwrap(),
                     false,
                     true,
                     &host.input,
@@ -685,7 +701,7 @@ mod tests {
         session.dispatch().unwrap();
         assert!(session.dispatch().is_err());
         session
-            .response(200, &response(), false, true, &host.input)
+            .response(200, response(), false, true, &host.input)
             .unwrap();
         host.drive(&mut session);
         assert_eq!(host.counts, 4);
@@ -729,7 +745,7 @@ mod tests {
         host.drive(&mut session);
         session.dispatch().unwrap();
         session
-            .response(200, &response(), false, true, &host.input)
+            .response(200, response(), false, true, &host.input)
             .unwrap();
         host.drive(&mut session);
         assert_eq!(host.close, 1);
@@ -744,7 +760,7 @@ mod tests {
             .unwrap()
             .replace("\"total_output_tokens\":5", "\"total_output_tokens\":8");
         resumed
-            .response(200, changed.as_bytes(), false, true, &host.input)
+            .response(200, changed.into_bytes(), false, true, &host.input)
             .unwrap();
         host.drive(&mut resumed);
         assert!(matches!(
@@ -769,7 +785,7 @@ mod tests {
         host.drive(&mut session);
         session.dispatch().unwrap();
         session
-            .response(200, &response(), false, false, &host.input)
+            .response(200, response(), false, false, &host.input)
             .unwrap();
         host.drive(&mut session);
         assert!(matches!(
@@ -804,7 +820,7 @@ mod recovery_tests {
             cache_read_class: 2,
             output_class: 1,
             tool_use_class: None,
-            priced_classes: vec![0, 1, 2],
+            priced_classes: vec![0, 1, 2].into(),
         };
         let applied = |correlation| ConditionalResult {
             correlation,
@@ -816,13 +832,13 @@ mod recovery_tests {
             .unwrap()
             .into_run();
         let run = run
-            .bind_provider(0, 2, &run.encode().unwrap(), "id")
+            .bind_provider(0, 2, &mut run.encode().unwrap(), "id")
             .unwrap()
             .committed(&applied(2))
             .unwrap();
         let raw=br#"{"id":"id","model":"wire","status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":"private output"}]}],"usage":{"total_input_tokens":10,"total_cached_tokens":3,"total_output_tokens":5,"total_thought_tokens":2,"total_tool_use_tokens":0}}"#;
         let checkpoint = run
-            .final_response(0, 3, &run.encode().unwrap(), 200, raw)
+            .final_response(0, 3, &mut run.encode().unwrap(), 200, raw)
             .unwrap();
         let RecordMutation::Put { value, .. } = &checkpoint.candidate.mutations[0] else {
             panic!()
@@ -832,7 +848,7 @@ mod recovery_tests {
         assert!(!String::from_utf8_lossy(value).contains("private output"));
         assert!(String::from_utf8_lossy(value).contains("final_evidence"));
         let restored = restored
-            .deleted(0, 4, value)
+            .deleted(0, 4, &mut value.clone())
             .unwrap()
             .committed(&applied(4))
             .unwrap();
@@ -849,8 +865,8 @@ mod recovery_tests {
             .accepted(
                 0,
                 5,
-                &restored.encode().unwrap(),
-                &observations[0],
+                &mut restored.encode().unwrap(),
+                observations.first().unwrap(),
                 &accepted,
             )
             .unwrap()
@@ -868,7 +884,7 @@ mod recovery_tests {
             .closed(
                 0,
                 6,
-                &first.encode().unwrap(),
+                &mut first.encode().unwrap(),
                 &ObservationResult::ScopeReady {
                     scope: [7; 32],
                     closed: true

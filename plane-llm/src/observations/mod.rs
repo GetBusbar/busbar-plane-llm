@@ -25,7 +25,9 @@ pub mod crossing;
 // No production evidence acquisition uses this reference model.
 #[cfg(test)]
 pub mod hosted;
+pub mod inline;
 pub mod interactions;
+mod json_view;
 pub mod lifecycle;
 pub mod lookup;
 pub mod native_request;

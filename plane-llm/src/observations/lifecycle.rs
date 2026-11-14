@@ -6,71 +6,226 @@
 //! and require durable conditional/observation capabilities before enabling paid create.
 //! A recovered dispatch intent without a provider ID is unresolved: it never grants another send.
 
+use super::inline::Inline;
 use super::interactions::{valid_id, Binding};
+use super::json_view::Node;
 use busbar_contract::abi::sdk::plane::{
     conditional::{ConditionalCandidate, ConditionalResult, RecordMutation, RecordPredicate},
     observation::{Observation, ObservationResult, ScopeRequest, State},
 };
 use busbar_contract::host_records::{Decision, Expected};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::fmt;
+use std::io::Write as _;
 
 const MAX_RECORD: usize = 32 * 1024;
+/// The longest principal reference or account namespace a partition holds.
+pub const MAX_PARTITION: usize = 128;
+/// The longest record key this plane writes: a run key (`runs/`, principal, hex account, intent)
+/// with its evidence suffix, an ID index key, or an intent index key.
+pub const MAX_KEY: usize = 640;
+/// The longest component identity: the event key's length, then both bounded keys.
+const MAX_IDENTITY: usize = 4 + 256 + 256;
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+/// One record key, written in place.
+#[derive(Clone, Copy)]
+pub struct Key {
+    len: usize,
+    bytes: [u8; MAX_KEY],
+}
+
+impl Key {
+    fn new() -> Self {
+        Self {
+            len: 0,
+            bytes: [0; MAX_KEY],
+        }
+    }
+
+    fn push(&mut self, part: &[u8]) -> Result<(), &'static str> {
+        let end = self.len + part.len();
+        self.bytes
+            .get_mut(self.len..end)
+            .ok_or("record key exceeds its bound")?
+            .copy_from_slice(part);
+        self.len = end;
+        Ok(())
+    }
+
+    fn push_hex(&mut self, part: &[u8]) -> Result<(), &'static str> {
+        for byte in part {
+            self.push(&[HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]])?;
+        }
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for Key {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl fmt::Debug for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
+    }
+}
+
+impl std::io::Write for Key {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.push(buf).map_err(std::io::Error::other)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl PartialEq<Key> for Vec<u8> {
+    fn eq(&self, other: &Key) -> bool {
+        self.as_slice() == &**other
+    }
+}
+
+/// `key` past the lowercase hex spelling of `bytes`, when it starts with it.
+fn strip_hex<'k>(key: &'k [u8], bytes: &[u8]) -> Option<&'k [u8]> {
+    let mut rest = key;
+    for byte in bytes {
+        rest =
+            rest.strip_prefix(&[HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]][..])?;
+    }
+    Some(rest)
+}
+
+/// A host principal reference and provider account namespace a partition can hold.
+fn check_partition(caller_ref: &str, account_namespace: &str) -> Result<(), &'static str> {
+    if caller_ref.len() < 32
+        || caller_ref.len() > MAX_PARTITION
+        || !caller_ref
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        || account_namespace.is_empty()
+        || account_namespace.len() > MAX_PARTITION
+    {
+        return Err("missing or invalid host principal/account partition");
+    }
+    Ok(())
+}
 
 /// Host-issued principal reference plus frozen provider account partition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Partition {
-    caller: String,
-    account: String,
+    caller: Inline<MAX_PARTITION>,
+    account: Inline<MAX_PARTITION>,
 }
 impl Partition {
     /// Build only from `OnPieceIn.caller_ref` and admitted configuration, never caller headers.
     pub fn new(caller_ref: &str, account_namespace: &str) -> Result<Self, &'static str> {
-        if caller_ref.len() < 32
-            || caller_ref.len() > 128
-            || !caller_ref
-                .bytes()
-                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-            || account_namespace.is_empty()
-            || account_namespace.len() > 128
-        {
-            return Err("missing or invalid host principal/account partition");
+        check_partition(caller_ref, account_namespace)?;
+        match (Inline::new(caller_ref), Inline::new(account_namespace)) {
+            (Some(caller), Some(account)) => Ok(Self { caller, account }),
+            _ => Err("missing or invalid host principal/account partition"),
         }
-        Ok(Self {
-            caller: caller_ref.into(),
-            account: account_namespace.into(),
-        })
     }
     /// Principal/account prefix for bounded request-driven reconciliation listing.
-    pub fn run_prefix(&self) -> Vec<u8> {
-        format!("runs/{}/{}/", self.caller, hex::encode(&self.account)).into_bytes()
+    fn write_run_prefix(&self, key: &mut Key) -> Result<(), &'static str> {
+        key.push(b"runs/")?;
+        key.push(self.caller.as_bytes())?;
+        key.push(b"/")?;
+        key.push_hex(self.account.as_bytes())?;
+        key.push(b"/")
+    }
+    /// What of `key` follows this partition's run prefix, when it has the prefix.
+    fn after_run_prefix<'k>(&self, key: &'k [u8]) -> Option<&'k [u8]> {
+        let rest = key
+            .strip_prefix(b"runs/")?
+            .strip_prefix(self.caller.as_bytes())?
+            .strip_prefix(b"/")?;
+        strip_hex(rest, self.account.as_bytes())?.strip_prefix(b"/")
     }
     /// Exact provider-ID lookup key. A miss is unattributed and grants no new scope.
-    pub fn provider_key(&self, id: &str) -> Result<Vec<u8>, &'static str> {
+    pub fn provider_key(&self, id: &str) -> Result<Key, &'static str> {
         let mut key = provider_lookup_prefix(&self.caller, id)?;
-        key.extend(hex::encode(&self.account).as_bytes());
+        key.push_hex(self.account.as_bytes())?;
         Ok(key)
     }
 }
 
 /// Authenticated pre-route lookup prefix. List at most two rows: zero is unattributed, two is
 /// ambiguous across provider accounts, and only exactly one may resolve a stored object's route.
-pub fn provider_lookup_prefix(caller_ref: &str, id: &str) -> Result<Vec<u8>, &'static str> {
-    Partition::new(caller_ref, "validation")?;
+pub fn provider_lookup_prefix(caller_ref: &str, id: &str) -> Result<Key, &'static str> {
+    check_partition(caller_ref, "validation")?;
     if !valid_id(id) {
         return Err("invalid provider ID");
     }
-    Ok(format!("ids/{caller_ref}/{id}/").into_bytes())
+    let mut key = Key::new();
+    key.push(b"ids/")?;
+    key.push(caller_ref.as_bytes())?;
+    key.push(b"/")?;
+    key.push(id.as_bytes())?;
+    key.push(b"/")?;
+    Ok(key)
 }
 
 /// Principal-bound lookup for the host-random intent used by autonomous polling.
-pub fn intent_key(caller_ref: &str, intent: &str) -> Result<Vec<u8>, &'static str> {
-    Partition::new(caller_ref, "validation")?;
+pub fn intent_key(caller_ref: &str, intent: &str) -> Result<Key, &'static str> {
+    check_partition(caller_ref, "validation")?;
     if !valid_id(intent) {
         return Err("invalid create intent");
     }
-    Ok(format!("intents/{caller_ref}/{intent}").into_bytes())
+    let mut key = Key::new();
+    key.push(b"intents/")?;
+    key.push(caller_ref.as_bytes())?;
+    key.push(b"/")?;
+    key.push(intent.as_bytes())?;
+    Ok(key)
+}
+
+/// A predicate on `key`, the key's bytes written into the candidate's own.
+fn predicate(kind: u32, key: &[u8], expected: Expected) -> RecordPredicate {
+    let mut predicate = RecordPredicate {
+        kind,
+        key: Vec::with_capacity(key.len()),
+        expected,
+    };
+    predicate.key.extend_from_slice(key);
+    predicate
+}
+
+/// A put of `key`, the key's bytes and the value `write` encodes written into the mutation's own.
+fn put(
+    kind: u32,
+    key: &[u8],
+    write: impl FnOnce(&mut Vec<u8>) -> Result<(), &'static str>,
+) -> Result<RecordMutation, &'static str> {
+    let mut mutation = RecordMutation::Put {
+        kind,
+        key: Vec::with_capacity(key.len()),
+        value: Vec::new(),
+    };
+    if let RecordMutation::Put {
+        key: owned, value, ..
+    } = &mut mutation
+    {
+        owned.extend_from_slice(key);
+        write(value)?;
+    }
+    Ok(mutation)
 }
 
 /// Protected original intent lookup, published atomically with the create intent before work
@@ -82,6 +237,15 @@ pub struct IntentIndex {
     intent: String,
     run_key: Vec<u8>,
 }
+
+/// An [`IntentIndex`] as it is published, over the run it names.
+#[derive(Serialize)]
+struct IntentIndexOf<'a> {
+    partition: &'a Partition,
+    intent: &'a str,
+    run_key: &'a [u8],
+}
+
 impl IntentIndex {
     /// Validate the original principal and exact run key before reading the run.
     pub fn decode(bytes: &[u8], caller: &str, intent: &str) -> Result<Self, &'static str> {
@@ -90,13 +254,11 @@ impl IntentIndex {
         }
         intent_key(caller, intent)?;
         let index: Self = serde_json::from_slice(bytes).map_err(|_| "invalid intent index")?;
-        Partition::new(&index.partition.caller, &index.partition.account)?;
+        check_partition(&index.partition.caller, &index.partition.account)?;
         if index.partition.caller != caller || index.intent != intent {
             return Err("intent ownership mismatch");
         }
-        let mut expected = index.partition.run_prefix();
-        expected.extend(intent.as_bytes());
-        if expected != index.run_key {
+        if index.partition.after_run_prefix(&index.run_key) != Some(intent.as_bytes()) {
             return Err("intent run key mismatch");
         }
         Ok(index)
@@ -119,6 +281,15 @@ pub struct ProviderIndex {
     provider_id: String,
     run_key: Vec<u8>,
 }
+
+/// A [`ProviderIndex`] as it is published, over the run it names.
+#[derive(Serialize)]
+struct ProviderIndexOf<'a> {
+    partition: &'a Partition,
+    provider_id: &'a str,
+    run_key: &'a [u8],
+}
+
 impl ProviderIndex {
     /// Decode only the unique lookup row under this authenticated principal and exact opaque ID.
     pub fn decode(bytes: &[u8], caller_ref: &str, id: &str) -> Result<Self, &'static str> {
@@ -127,10 +298,10 @@ impl ProviderIndex {
         }
         provider_lookup_prefix(caller_ref, id)?;
         let index: Self = serde_json::from_slice(bytes).map_err(|_| "invalid provider index")?;
-        Partition::new(&index.partition.caller, &index.partition.account)?;
+        check_partition(&index.partition.caller, &index.partition.account)?;
         if index.partition.caller != caller_ref
             || index.provider_id != id
-            || !index.run_key.starts_with(&index.partition.run_prefix())
+            || index.partition.after_run_prefix(&index.run_key).is_none()
         {
             return Err("provider index ownership mismatch");
         }
@@ -173,19 +344,23 @@ pub struct Run {
 struct FinalEvidence {
     http_status: u16,
     body: Vec<u8>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    profile: Vec<u8>,
+    #[serde(default, skip_serializing_if = "no_profile")]
+    profile: Cow<'static, [u8]>,
+}
+
+fn no_profile(profile: &Cow<'static, [u8]>) -> bool {
+    profile.is_empty()
 }
 
 /// Safe next step after a restart or retry. There is intentionally no create action.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Recovery {
+pub enum Recovery<'a> {
     /// The create may have reached the provider. Retain reservation and reconcile externally.
     LostCreate,
     /// Reattach this original scope, then retrieve the known provider ID under the original route.
     Poll {
         /// Original provider ID.
-        id: String,
+        id: &'a str,
         /// Reattach request; the host verifies original principal and rates.
         attach: ScopeRequest,
     },
@@ -194,7 +369,7 @@ pub enum Recovery {
         /// Original scope attach, authorized by the host.
         attach: ScopeRequest,
         /// Final components still lacking a definitive accepted receipt.
-        observations: Vec<Observation>,
+        observations: Unsettled<'a>,
     },
     /// Content was removed before all economic components settled. Keep the unresolved record.
     DeletedUnresolved,
@@ -204,6 +379,49 @@ pub enum Recovery {
     Tombstone,
     /// Conflicting authoritative totals were durably quarantined; never close or invent ordering.
     Quarantined,
+}
+
+/// A run's final components still lacking a definitive receipt, in manifest order, read where the
+/// run keeps them.
+#[derive(Clone, Copy)]
+pub struct Unsettled<'a> {
+    run: &'a Run,
+}
+
+impl<'a> Unsettled<'a> {
+    /// The components, in manifest order.
+    pub fn iter(self) -> impl Iterator<Item = &'a Observation> {
+        let run = self.run;
+        let components = run.components.iter().flatten();
+        components.filter(move |o| run.unsettled(o))
+    }
+    /// How many there are.
+    #[cfg(test)]
+    pub fn len(self) -> usize {
+        self.iter().count()
+    }
+    /// Whether there are none.
+    pub fn is_empty(self) -> bool {
+        self.first().is_none()
+    }
+    /// The first, the next to submit.
+    pub fn first(self) -> Option<&'a Observation> {
+        self.iter().next()
+    }
+}
+
+impl PartialEq for Unsettled<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for Unsettled<'_> {}
+
+impl fmt::Debug for Unsettled<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
 }
 
 /// One create-intent publication. This value is consumed before it can grant one dispatch.
@@ -272,37 +490,28 @@ pub fn prepare_create(
         evidence_history: Vec::new(),
         quarantined: BTreeSet::new(),
     };
-    let key = run.key();
+    let key = run.record_key()?;
     let mut candidate = ConditionalCandidate {
         correlation,
-        predicates: vec![RecordPredicate {
-            kind,
-            key: key.clone(),
-            expected: Expected::Absent,
-        }],
-        mutations: vec![RecordMutation::Put {
-            kind,
-            key,
-            value: run.encode()?,
-        }],
+        predicates: vec![predicate(kind, &key, Expected::Absent)],
+        mutations: vec![put(kind, &key, |value| run.encode_into(value))?],
         chains: Vec::new(),
     };
-    let key = intent_key(&run.partition.caller, intent)?;
-    candidate.predicates.push(RecordPredicate {
-        kind,
-        key: key.clone(),
-        expected: Expected::Absent,
-    });
-    candidate.mutations.push(RecordMutation::Put {
-        kind,
-        key,
-        value: serde_json::to_vec(&IntentIndex {
-            partition: run.partition.clone(),
-            intent: intent.into(),
-            run_key: run.key(),
-        })
-        .map_err(|_| "invalid intent index")?,
-    });
+    let index_key = intent_key(&run.partition.caller, intent)?;
+    candidate
+        .predicates
+        .push(predicate(kind, &index_key, Expected::Absent));
+    candidate.mutations.push(put(kind, &index_key, |value| {
+        serde_json::to_writer(
+            value,
+            &IntentIndexOf {
+                partition: &run.partition,
+                intent,
+                run_key: &key,
+            },
+        )
+        .map_err(|_| "invalid intent index")
+    })?);
     Ok(CreatePlan { candidate, run })
 }
 
@@ -324,6 +533,30 @@ impl Checkpoint {
     }
 }
 
+/// A sink that only checks the bytes written into it are exactly `rest`, counting them.
+struct Same<'a> {
+    rest: &'a [u8],
+    same: bool,
+    written: usize,
+}
+
+impl std::io::Write for Same<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.written += buf.len();
+        if self.same {
+            match self.rest.strip_prefix(buf) {
+                Some(rest) => self.rest = rest,
+                None => self.same = false,
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Run {
     /// Host-random local create intent, never a provider operation identifier.
     pub fn intent(&self) -> &str {
@@ -338,18 +571,50 @@ impl Run {
         self.provider_id.as_deref()
     }
     /// Logical record key inside the declared plugin instance record kind.
-    pub fn key(&self) -> Vec<u8> {
-        let mut key = self.partition.run_prefix();
-        key.extend(self.intent.as_bytes());
-        key
+    fn record_key(&self) -> Result<Key, &'static str> {
+        let mut key = Key::new();
+        self.partition.write_run_prefix(&mut key)?;
+        key.push(self.intent.as_bytes())?;
+        Ok(key)
     }
-    /// Bounded durable encoding. Retain exact read bytes for subsequent CAS.
-    pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
-        let bytes = serde_json::to_vec(self).map_err(|_| "invalid run record")?;
-        if bytes.len() > MAX_RECORD {
+    /// Whether `key` is this run's logical record key.
+    pub fn is_key(&self, key: &[u8]) -> bool {
+        self.partition.after_run_prefix(key) == Some(self.intent.as_bytes())
+    }
+    /// Logical record key inside the declared plugin instance record kind.
+    #[cfg(test)]
+    pub fn key(&self) -> Vec<u8> {
+        self.record_key().unwrap().to_vec()
+    }
+    /// Bounded durable encoding, written into `out` in place of what it held. Retain exact read
+    /// bytes for subsequent CAS.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        out.clear();
+        serde_json::to_writer(&mut *out, self).map_err(|_| "invalid run record")?;
+        if out.len() > MAX_RECORD {
             return Err("oversized run record");
         }
+        Ok(())
+    }
+    /// Bounded durable encoding. Retain exact read bytes for subsequent CAS.
+    #[cfg(test)]
+    pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
+        let mut bytes = Vec::new();
+        self.encode_into(&mut bytes)?;
         Ok(bytes)
+    }
+    /// Whether the bounded durable encoding is exactly `bytes`, read off as it is produced.
+    fn encodes_to(&self, bytes: &[u8]) -> Result<bool, &'static str> {
+        let mut same = Same {
+            rest: bytes,
+            same: true,
+            written: 0,
+        };
+        serde_json::to_writer(&mut same, self).map_err(|_| "invalid run record")?;
+        if same.written > MAX_RECORD {
+            return Err("oversized run record");
+        }
+        Ok(same.same && same.rest.is_empty())
     }
     /// Read only under the admitted principal/account partition; never adopt unknown ownership.
     pub fn decode(bytes: &[u8], partition: &Partition) -> Result<Self, &'static str> {
@@ -357,6 +622,8 @@ impl Run {
             return Err("oversized run record");
         }
         let run: Self = serde_json::from_slice(bytes).map_err(|_| "invalid run record")?;
+        let identified =
+            |framed: &[u8], v: &[Observation]| v.iter().any(|o| identity_is(o, framed));
         if run.version != 1
             || run.partition != *partition
             || run.binding.account_namespace != partition.account
@@ -373,19 +640,22 @@ impl Run {
                     || !(200..300).contains(&e.http_status)
             })
             || run.components.as_ref().is_some_and(|v| {
-                let identities: BTreeSet<_> = v.iter().map(component_identity).collect();
                 v.is_empty()
                     || v.len() > 64
-                    || identities.len() != v.len()
+                    || v.iter()
+                        .enumerate()
+                        .any(|(i, a)| v[..i].iter().any(|b| same_identity(a, b)))
                     || v.iter().any(|o| {
                         o.scope != run.binding.scope
                             || o.state != State::Final
                             || o.validate().is_err()
                     })
-                    || !run.accepted.is_subset(&identities)
-                    || !run.quarantined.is_subset(&identities)
+                    || !run.accepted.iter().all(|a| identified(a.as_slice(), v))
+                    || !run.quarantined.iter().all(|q| identified(q.as_slice(), v))
                     || !run.accepted.is_disjoint(&run.quarantined)
-                    || (run.closed && run.accepted != identities)
+                    // Every accepted identity is one of the distinct components here, so the two
+                    // are the same set exactly when they are the same size.
+                    || (run.closed && run.accepted.len() != v.len())
             })
             || (run.components.is_none()
                 && (!run.accepted.is_empty() || !run.quarantined.is_empty()))
@@ -402,20 +672,23 @@ impl Run {
         }
         Ok(run)
     }
+    /// Whether `observation` has neither an accepted nor a quarantined receipt.
+    fn unsettled(&self, observation: &Observation) -> bool {
+        Identity::of(observation).is_none_or(|id| {
+            !self.accepted.contains(id.as_bytes()) && !self.quarantined.contains(id.as_bytes())
+        })
+    }
+    /// Whether the run is closed: its [`Run::recovery`] is [`Recovery::Tombstone`].
+    pub fn is_tombstone(&self) -> bool {
+        self.closed
+    }
     /// On restore, never recreate a possibly paid operation. Poll only after host scope attach.
-    pub fn recovery(&self) -> Recovery {
+    pub fn recovery(&self) -> Recovery<'_> {
         if self.closed {
             return Recovery::Tombstone;
         }
-        if let Some(components) = &self.components {
-            let observations: Vec<_> = components
-                .iter()
-                .filter(|o| {
-                    !self.accepted.contains(&component_identity(o))
-                        && !self.quarantined.contains(&component_identity(o))
-                })
-                .cloned()
-                .collect();
+        if self.components.is_some() {
+            let observations = Unsettled { run: self };
             if observations.is_empty() {
                 if !self.quarantined.is_empty() {
                     return Recovery::Quarantined;
@@ -430,38 +703,37 @@ impl Run {
         if self.content_deleted {
             return Recovery::DeletedUnresolved;
         }
-        match &self.provider_id {
+        match self.provider_id.as_deref() {
             None => Recovery::LostCreate,
             Some(id) => Recovery::Poll {
-                id: id.clone(),
+                id,
                 attach: ScopeRequest::attach(self.binding.scope),
             },
         }
     }
+    /// The CAS from `original` (this run's exact bytes, moved into the candidate's predicate) to
+    /// `next`. A refused change leaves `original` where it was.
     fn change(
         &self,
         kind: u32,
         correlation: u64,
-        original: &[u8],
+        original: &mut Vec<u8>,
         next: Self,
     ) -> Result<Checkpoint, &'static str> {
-        if correlation == 0 || self.encode()? != original {
+        if correlation == 0 || !self.encodes_to(original)? {
             return Err("checkpoint requires exact original record");
         }
-        let key = self.key();
+        let key = self.record_key()?;
+        let mutation = put(kind, &key, |value| next.encode_into(value))?;
         Ok(Checkpoint {
             candidate: ConditionalCandidate {
                 correlation,
-                predicates: vec![RecordPredicate {
+                predicates: vec![predicate(
                     kind,
-                    key: key.clone(),
-                    expected: Expected::Bytes(original.to_vec()),
-                }],
-                mutations: vec![RecordMutation::Put {
-                    kind,
-                    key,
-                    value: next.encode()?,
-                }],
+                    &key,
+                    Expected::Bytes(std::mem::take(original)),
+                )],
+                mutations: vec![mutation],
                 chains: Vec::new(),
             },
             next,
@@ -472,42 +744,41 @@ impl Run {
         &self,
         kind: u32,
         correlation: u64,
-        original: &[u8],
+        original: &mut Vec<u8>,
         id: &str,
     ) -> Result<Checkpoint, &'static str> {
         if self.provider_id.is_some() || self.closed || !valid_id(id) {
             return Err("run cannot bind this provider ID");
         }
+        // Both keys are read before the change takes the original, so a refusal keeps it.
+        let key = self.partition.provider_key(id)?;
+        let run_key = self.record_key()?;
         let mut next = self.clone();
         next.provider_id = Some(id.into());
         let mut checkpoint = self.change(kind, correlation, original, next)?;
-        let key = self.partition.provider_key(id)?;
-        checkpoint.candidate.predicates.push(RecordPredicate {
-            kind,
-            key: key.clone(),
-            expected: Expected::Absent,
-        });
-        checkpoint.candidate.mutations.push(RecordMutation::Put {
-            kind,
-            key,
-            value: serde_json::to_vec(&ProviderIndex {
-                partition: self.partition.clone(),
-                provider_id: id.into(),
-                run_key: self.key(),
-            })
-            .map_err(|_| "invalid provider index")?,
-        });
+        checkpoint
+            .candidate
+            .predicates
+            .push(predicate(kind, &key, Expected::Absent));
+        checkpoint
+            .candidate
+            .mutations
+            .push(put(kind, &key, |value| {
+                serde_json::to_writer(
+                    value,
+                    &ProviderIndexOf {
+                        partition: &self.partition,
+                        provider_id: id,
+                        run_key: &run_key,
+                    },
+                )
+                .map_err(|_| "invalid provider index")
+            })?);
         Ok(checkpoint)
     }
-    /// Freeze the complete component manifest from an authoritative terminal response.
-    /// Include hosted leaf components; absence of final usage must not call this method.
-    pub fn final_components(
-        &self,
-        kind: u32,
-        correlation: u64,
-        original: &[u8],
-        observations: &[Observation],
-    ) -> Result<Checkpoint, &'static str> {
+    /// This run with `observations` as its complete component manifest, once each is a valid,
+    /// distinct final component of the original scope.
+    fn with_manifest(&self, observations: Vec<Observation>) -> Result<Self, &'static str> {
         if self.provider_id.is_none()
             || self.components.is_some()
             || self.closed
@@ -516,18 +787,31 @@ impl Run {
         {
             return Err("cannot finalize component manifest");
         }
-        let mut components = BTreeSet::new();
-        for observation in observations {
+        for (i, observation) in observations.iter().enumerate() {
             observation.validate().map_err(|_| "invalid observation")?;
             if observation.scope != self.binding.scope
                 || observation.state != State::Final
-                || !components.insert(component_identity(observation))
+                || observations[..i]
+                    .iter()
+                    .any(|seen| same_identity(seen, observation))
             {
                 return Err("unrelated or duplicate component");
             }
         }
         let mut next = self.clone();
-        next.components = Some(observations.to_vec());
+        next.components = Some(observations);
+        Ok(next)
+    }
+    /// Freeze the complete component manifest from an authoritative terminal response.
+    /// Include hosted leaf components; absence of final usage must not call this method.
+    pub fn final_components(
+        &self,
+        kind: u32,
+        correlation: u64,
+        original: &mut Vec<u8>,
+        observations: Vec<Observation>,
+    ) -> Result<Checkpoint, &'static str> {
+        let next = self.with_manifest(observations)?;
         self.change(kind, correlation, original, next)
     }
 
@@ -540,7 +824,7 @@ impl Run {
         &self,
         kind: u32,
         correlation: u64,
-        original: &[u8],
+        original: &mut Vec<u8>,
         http_status: u16,
         body: &[u8],
     ) -> Result<Checkpoint, &'static str> {
@@ -550,7 +834,7 @@ impl Run {
             original,
             http_status,
             body,
-            b"gemini-text-full-steps/v1",
+            Cow::Borrowed(b"gemini-text-full-steps/v1"),
         )
     }
     /// Retain the bounded type-only proof for a complete observed stream or full-step snapshot.
@@ -559,24 +843,25 @@ impl Run {
         &self,
         kind: u32,
         correlation: u64,
-        original: &[u8],
+        original: &mut Vec<u8>,
         http_status: u16,
         body: &[u8],
-        profile: &[u8],
+        profile: Cow<'static, [u8]>,
     ) -> Result<Checkpoint, &'static str> {
         if profile.is_empty() || profile.len() > 4096 {
             return Err("invalid economic profile evidence");
         }
         use super::interactions::{normalize, Evidence, Normalized};
         let id = self.provider_id().ok_or("unbound provider response")?;
-        let mut reference = self.key();
+        let mut reference = self.record_key()?;
         if self.components.is_some() {
             if self.evidence_history.len() >= 8 {
                 return Err("conflict evidence bound reached");
             }
-            reference.extend(format!("#evidence/{}", self.evidence_history.len()).as_bytes());
+            write!(reference, "#evidence/{}", self.evidence_history.len())
+                .map_err(|_| "record key exceeds its bound")?;
         } else {
-            reference.extend(b"#final-evidence");
+            reference.push(b"#final-evidence")?;
         }
         let Normalized::Final { observations, .. } = normalize(
             &self.binding,
@@ -589,32 +874,33 @@ impl Run {
         ) else {
             return Err("provider response has no complete authoritative usage");
         };
-        let value: serde_json::Value =
-            crate::codec::json::parse(body).map_err(|_| "invalid evidence")?;
-        let object = value.as_object().ok_or("invalid buffered evidence")?;
-        if object.contains_key("event_type") {
+        let root = Node::parse(body).ok_or("invalid evidence")?;
+        if !root.is_object() {
+            return Err("invalid buffered evidence");
+        }
+        if root.get("event_type").is_some() {
             return Err("buffered evidence cannot be an event envelope");
         }
-        let retained = ["id", "model", "service_tier", "status", "usage"]
-            .into_iter()
-            .filter_map(|k| object.get(k).map(|v| (k.to_owned(), v.clone())))
-            .collect::<serde_json::Map<_, _>>();
-        let body = serde_json::to_vec(&retained).map_err(|_| "invalid evidence")?;
-        if body.len() > 16 * 1024 {
+        let mut evidence = FinalEvidence {
+            http_status,
+            body: Vec::new(),
+            profile,
+        };
+        write_retained(root, &mut evidence.body).ok_or("invalid evidence")?;
+        if evidence.body.len() > 16 * 1024 {
             return Err("oversized usage evidence");
         }
-        let mut checkpoint = if let Some(previous) = &self.components {
+        // The raw facts join the run before its one CAS value is encoded.
+        let next = if let Some(previous) = &self.components {
             if same_economics(previous, &observations) {
                 return Err("unchanged final evidence");
             }
-            if previous
-                .iter()
-                .map(component_identity)
-                .collect::<BTreeSet<_>>()
-                != observations
+            // Both manifests are of distinct components, so they are the same set exactly when
+            // they are the same size and each of one is in the other.
+            if previous.len() != observations.len()
+                || observations
                     .iter()
-                    .map(component_identity)
-                    .collect::<BTreeSet<_>>()
+                    .any(|o| !previous.iter().any(|p| same_identity(p, o)))
             {
                 return Err("changed economic component set");
             }
@@ -623,29 +909,14 @@ impl Run {
             next.accepted.clear();
             next.quarantined.clear();
             next.closed = false;
-            self.change(kind, correlation, original, next)?
+            next.evidence_history.push(evidence);
+            next
         } else {
-            self.final_components(kind, correlation, original, &observations)?
+            let mut next = self.with_manifest(observations)?;
+            next.final_evidence = Some(evidence);
+            next
         };
-        if self.components.is_some() {
-            checkpoint.next.evidence_history.push(FinalEvidence {
-                http_status,
-                body,
-                profile: profile.to_vec(),
-            });
-        } else {
-            checkpoint.next.final_evidence = Some(FinalEvidence {
-                http_status,
-                body,
-                profile: profile.to_vec(),
-            });
-        }
-        // Rebuild the one CAS value after adding the raw facts, preserving the exact predicate.
-        let RecordMutation::Put { value, .. } = &mut checkpoint.candidate.mutations[0] else {
-            return Err("invalid final checkpoint");
-        };
-        *value = checkpoint.next.encode()?;
-        Ok(checkpoint)
+        self.change(kind, correlation, original, next)
     }
     /// Compare incoming final quantities with the durable manifest without inventing a revision.
     pub fn same_final_response(&self, http_status: u16, body: &[u8]) -> bool {
@@ -672,7 +943,7 @@ impl Run {
         &self,
         kind: u32,
         correlation: u64,
-        original: &[u8],
+        original: &mut Vec<u8>,
         observation: &Observation,
         result: &ObservationResult,
     ) -> Result<Checkpoint, &'static str> {
@@ -686,7 +957,9 @@ impl Run {
             return Err("component has no quarantine receipt");
         }
         let mut next = self.clone();
-        next.accepted.remove(&component_identity(observation));
+        if let Some(id) = Identity::of(observation) {
+            next.accepted.remove(id.as_bytes());
+        }
         next.quarantined.insert(component_identity(observation));
         self.change(kind, correlation, original, next)
     }
@@ -695,7 +968,7 @@ impl Run {
         &self,
         kind: u32,
         correlation: u64,
-        original: &[u8],
+        original: &mut Vec<u8>,
         observation: &Observation,
         result: &ObservationResult,
     ) -> Result<Checkpoint, &'static str> {
@@ -717,7 +990,7 @@ impl Run {
         &self,
         kind: u32,
         correlation: u64,
-        original: &[u8],
+        original: &mut Vec<u8>,
     ) -> Result<Checkpoint, &'static str> {
         let mut next = self.clone();
         next.content_deleted = true;
@@ -728,7 +1001,7 @@ impl Run {
         &self,
         kind: u32,
         correlation: u64,
-        original: &[u8],
+        original: &mut Vec<u8>,
         result: &ObservationResult,
     ) -> Result<Checkpoint, &'static str> {
         if !matches!(self.recovery(), Recovery::Close(_))
@@ -740,6 +1013,28 @@ impl Run {
         next.closed = true;
         self.change(kind, correlation, original, next)
     }
+}
+
+/// The retained usage evidence of a buffered snapshot: its `id`, `model`, `service_tier`,
+/// `status` and `usage` members, as `serde_json` writes the object of those it parses to.
+fn write_retained(root: Node<'_>, out: &mut Vec<u8>) -> Option<()> {
+    out.push(b'{');
+    let mut first = true;
+    for key in ["id", "model", "service_tier", "status", "usage"] {
+        let Some(value) = root.get(key) else {
+            continue;
+        };
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        out.push(b'"');
+        out.extend_from_slice(key.as_bytes());
+        out.extend_from_slice(b"\":");
+        value.write_canonical(out)?;
+    }
+    out.push(b'}');
+    Some(())
 }
 
 fn same_economics(left: &[Observation], right: &[Observation]) -> bool {
@@ -755,6 +1050,44 @@ fn same_economics(left: &[Observation], right: &[Observation]) -> bool {
                     && a.rated_subject == b.rated_subject
             })
         })
+}
+
+/// Whether two components have one identity ([`component_identity`]).
+fn same_identity(a: &Observation, b: &Observation) -> bool {
+    a.event_key == b.event_key && a.component_key == b.component_key
+}
+
+/// Whether `framed` is the component's identity ([`component_identity`]).
+fn identity_is(observation: &Observation, framed: &[u8]) -> bool {
+    framed
+        .strip_prefix(&(observation.event_key.len() as u32).to_be_bytes()[..])
+        .and_then(|rest| rest.strip_prefix(observation.event_key.as_slice()))
+        == Some(observation.component_key.as_slice())
+}
+
+/// A component's identity ([`component_identity`]), written in place.
+struct Identity {
+    len: usize,
+    bytes: [u8; MAX_IDENTITY],
+}
+
+impl Identity {
+    /// The identity, when the component's keys are within their bounds (every valid one's are).
+    fn of(observation: &Observation) -> Option<Self> {
+        let event = observation.event_key.as_slice();
+        let component = observation.component_key.as_slice();
+        let len = 4 + event.len() + component.len();
+        let mut bytes = [0; MAX_IDENTITY];
+        let framed = bytes.get_mut(..len)?;
+        framed[..4].copy_from_slice(&(event.len() as u32).to_be_bytes());
+        framed[4..4 + event.len()].copy_from_slice(event);
+        framed[4 + event.len()..].copy_from_slice(component);
+        Some(Self { len, bytes })
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
 }
 
 fn component_identity(observation: &Observation) -> Vec<u8> {

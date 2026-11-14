@@ -49,3 +49,26 @@ pub fn text_classes(tier: &str) -> Result<TextClasses, &'static str> {
         cache_read: first + 2,
     })
 }
+
+/// Each tier's [`TextClasses::required`], kept once for every binding that names them.
+const STANDARD_CLASSES: [u32; 3] = [0, 1, 2];
+const FLEX_CLASSES: [u32; 3] = [
+    FIRST_CLASS as u32,
+    FIRST_CLASS as u32 + 1,
+    FIRST_CLASS as u32 + 2,
+];
+const PRIORITY_CLASSES: [u32; 3] = [
+    FIRST_CLASS as u32 + 3,
+    FIRST_CLASS as u32 + 4,
+    FIRST_CLASS as u32 + 5,
+];
+
+/// The exact tier's [`TextClasses::required`] rates, borrowed from the profile table.
+pub fn priced_classes(tier: &str) -> Result<&'static [u32], &'static str> {
+    match tier {
+        "standard" => Ok(&STANDARD_CLASSES),
+        "flex" => Ok(&FLEX_CLASSES),
+        "priority" => Ok(&PRIORITY_CLASSES),
+        _ => Err("unsupported native service tier"),
+    }
+}
