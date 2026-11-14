@@ -327,3 +327,6 @@ fn request_and_snapshot_shape_stream_large_structured_content_counts() {
     drop(handle);
     assert_shape_counts_without_payload_allocation(snapshot.as_ref(), expected);
 }
+
+#[path = "perf_harness.rs"]
+mod perf_harness;

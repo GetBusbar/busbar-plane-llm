@@ -116,3 +116,100 @@ fn exact_parser_rejects_malformed_documents_and_validates_without_dom() {
     assert!(parse::<serde::de::IgnoredAny>(body).is_ok());
     assert!(parse::<serde::de::IgnoredAny>(b"[1,]").is_err());
 }
+
+/// The one-pass exact reader answers every document exactly as the contract's container-by-
+/// container reader does: the same value (numbers by lexeme, marker keys literal, last duplicate
+/// wins, member order) or a refusal for both.
+#[test]
+fn the_one_pass_reader_matches_the_contract_reader() {
+    let deep = |depth: usize| format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+    let deep_object = |depth: usize| format!("{}1{}", r#"{"k":"#.repeat(depth), "}".repeat(depth));
+    let mut docs: Vec<Vec<u8>> = [
+        r#"{"a":1,"b":[1,2.5,-0,1e+400,18446744073709551617,-9223372036854775809],"c":{"d":null}}"#,
+        r#"{"x":1,"x":{"y":2},"x":[3]}"#,
+        r#"{"z":1,"a":2,"m":3}"#,
+        r#"{"$serde_json::private::Number":"12"}"#,
+        r#"{"$serde_json::private::Number":12,"other":true}"#,
+        r#"{"$serde_json::private::Number":"12"}"#,
+        r#"[{"$serde_json::private::Number":"1"},{"n":0.1}]"#,
+        r#""a string with \"escapes\" é 😀""#,
+        "18446744073709551617",
+        "-0",
+        "0.000",
+        " true ",
+        "null",
+        "[]",
+        "{}",
+        r#"{"k\n":"v\t","":""}"#,
+        r#"{"a":1,}"#,
+        r#"[1,]"#,
+        r#"{"a":1} trailing"#,
+        r#"{"a":01}"#,
+        r#""\ud800""#,
+        r#"{"a":"unterminated"#,
+        "",
+        "   ",
+        "{\"a\":\"\u{1}\"}",
+        "nul",
+    ]
+    .iter()
+    .map(|s| s.as_bytes().to_vec())
+    .collect();
+    for depth in [1, 2, 64, 126, 127, 128, 129] {
+        docs.push(deep(depth).into_bytes());
+        docs.push(deep_object(depth).into_bytes());
+    }
+    docs.push(b"{\"a\":\"\xff\"}".to_vec());
+    let golden =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/codec/tests/proto/golden");
+    for entry in std::fs::read_dir(golden).expect("the golden corpus is readable") {
+        let path = entry.expect("an entry").path();
+        if path.extension().is_some_and(|e| e == "json") {
+            docs.push(std::fs::read(path).expect("a golden reads"));
+        }
+    }
+    for doc in &docs {
+        let ours = parse::<Value>(doc);
+        let theirs = if exceeds_max_depth(doc, MAX_JSON_DEPTH) {
+            Err(())
+        } else {
+            busbar_contract::spans::parse_value(doc).map_err(|_| ())
+        };
+        match (&ours, &theirs) {
+            (Ok(a), Ok(b)) => {
+                assert_eq!(a, b, "{}", String::from_utf8_lossy(doc));
+                assert_eq!(
+                    to_vec(a).unwrap(),
+                    to_vec(b).unwrap(),
+                    "{}",
+                    String::from_utf8_lossy(doc)
+                );
+            }
+            (Err(_), Err(())) => {}
+            _ => panic!(
+                "the readers disagree on {}: ours {:?}, contract {:?}",
+                String::from_utf8_lossy(doc),
+                ours.is_ok(),
+                theirs.is_ok()
+            ),
+        }
+    }
+}
+
+/// The duplicate-key check reads past its inline key slots into its ordered set unchanged.
+#[test]
+fn duplicate_keys_are_found_inline_and_past_the_inline_slots() {
+    let wide = |dup: bool| {
+        let mut members: Vec<String> = (0..40).map(|i| format!(r#""k{i}":{i}"#)).collect();
+        if dup {
+            members.push(r#""k3":0"#.to_string());
+        }
+        format!("{{{}}}", members.join(","))
+    };
+    assert!(validate_unique_json(wide(false).as_bytes()).is_ok());
+    assert!(validate_unique_json(wide(true).as_bytes()).is_err());
+    assert!(validate_unique_json(br#"{"a":1,"b":2,"a":3}"#).is_err());
+    assert!(validate_unique_json(br#"{"a":1,"a":3}"#).is_err());
+    assert!(validate_unique_json(br#"{"a":{"a":1},"b":[{"a":1,"b":2}]}"#).is_ok());
+    assert!(validate_unique_json(br#"{"n":1.5,"m":1e400}"#).is_ok());
+}

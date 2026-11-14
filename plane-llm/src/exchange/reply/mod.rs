@@ -115,8 +115,14 @@ impl Units {
     /// The units of a token usage: its four token tiers, and every open class it counted (a turn's
     /// billed searches) beside the open classes the answer's billing named.
     #[must_use]
-    pub fn of(usage: Option<&TokenUsage>, mut open: BTreeMap<String, u64>) -> Self {
-        let mut u = usage.cloned().unwrap_or_default();
+    pub fn of(usage: Option<&TokenUsage>, open: BTreeMap<String, u64>) -> Self {
+        Self::of_owned(usage.cloned(), open)
+    }
+
+    /// [`Self::of`] over a usage the caller hands over, not copied.
+    #[must_use]
+    pub fn of_owned(usage: Option<TokenUsage>, mut open: BTreeMap<String, u64>) -> Self {
+        let mut u = usage.unwrap_or_default();
         if let Some(exact) = &mut u.exact_counts {
             // These are separately derived operation counts, not the legacy usage projections.
             for (class, amount) in &open {
@@ -462,8 +468,8 @@ impl Reply {
                     None
                 };
                 if !last {
-                    if let Some(u) = relay.streamed_usage() {
-                        *units = Units::of(Some(&u), BTreeMap::new());
+                    if let Some(u) = relay.streamed_usage_update() {
+                        *units = Units::of_owned(Some(u), BTreeMap::new());
                     }
                     return Piece {
                         verdict: if head.is_some() {
@@ -496,7 +502,7 @@ impl Reply {
                 let units = if bills {
                     Units {
                         stated: units.floor,
-                        ..Units::of(end.usage.as_ref(), end.open_units)
+                        ..Units::of_owned(end.usage, end.open_units)
                     }
                 } else {
                     Units::default()
@@ -576,7 +582,7 @@ impl Reply {
                 Piece {
                     head,
                     bytes: Cow::Owned(cut.bytes.unwrap_or_default()),
-                    units: Units::of(cut.usage.as_ref(), BTreeMap::new()),
+                    units: Units::of_owned(cut.usage, BTreeMap::new()),
                     verdict: Verdict::Hard,
                     fault: Some(Fault::Transient(cut.reason)),
                     done: true,

@@ -23,6 +23,14 @@ fn delta_chunk(delta: serde_json::Value) -> Option<(String, serde_json::Value)> 
 }
 
 impl ProtocolWriter for OpenAiWriter {
+    fn stream_text_delta_key(&self, index: usize) -> Option<&'static str> {
+        Some(if self.is_refusal_block(index) {
+            keys::REFUSAL
+        } else {
+            keys::CONTENT
+        })
+    }
+
     fn upstream_path(&self) -> &str {
         PATH_UPSTREAM
     }

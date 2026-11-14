@@ -540,7 +540,8 @@ fn piece_inner(
                 .request
                 .as_mut()
                 .map(|r| std::mem::take(&mut r.body))
-                .unwrap_or_default(),
+                .unwrap_or_default()
+                .into(),
             ..Answer::default()
         })),
         FROM_FAR_END => {
@@ -621,7 +622,7 @@ fn piece_inner(
                 Step::Ready => Ok(PieceResult::Answer(Answer {
                     status: u32::from(native.response_status),
                     fields: std::mem::take(&mut native.response_fields),
-                    bytes: std::mem::take(&mut native.response),
+                    bytes: std::mem::take(&mut native.response).into(),
                     verdict: VERDICT_OK,
                     done: true,
                     audits: native.session.as_ref().filter(|s| s.unresolved_final()).map(|_| vec![(
@@ -644,7 +645,8 @@ pub(super) fn failure(message: &str) -> Answer {
         bytes: serde_json::to_vec(
             &serde_json::json!({"error":{"code":503,"status":"UNAVAILABLE","message":message}}),
         )
-        .unwrap_or_default(),
+        .unwrap_or_default()
+        .into(),
         verdict: VERDICT_HARD,
         done: true,
         ..Answer::default()

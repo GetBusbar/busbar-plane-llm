@@ -252,8 +252,7 @@ pub fn write_sse_frame(out: &mut Vec<u8>, event_type: &str, data: &serde_json::V
         out.push(b'\n');
     }
     out.extend_from_slice(b"data: ");
-
-    out.extend_from_slice(&crate::codec::json::to_vec(data).unwrap_or_default());
+    crate::codec::json::write_into(out, data);
     out.extend_from_slice(b"\n\n");
 }
 
