@@ -276,10 +276,16 @@ impl Binding {
     /// profile, rather than today's model configuration or a standard-tier fallback, determines
     /// reattachment requirements for an existing run.
     pub fn required_classes(&self) -> Vec<u32> {
-        let mut classes = vec![self.input_class, self.output_class, self.cache_read_class];
-        classes.extend(self.tool_use_class);
-        classes.sort();
-        classes.dedup();
+        // Ordered and deduplicated at insert.
+        let mut classes: Vec<u32> = Vec::with_capacity(4);
+        for class in [self.input_class, self.output_class, self.cache_read_class]
+            .into_iter()
+            .chain(self.tool_use_class)
+        {
+            if let Err(at) = classes.binary_search(&class) {
+                classes.insert(at, class);
+            }
+        }
         classes
     }
 }

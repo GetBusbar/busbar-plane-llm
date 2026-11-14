@@ -83,7 +83,7 @@ fn measure(name: &str, mut f: impl FnMut()) {
             println!("  {n:5} {site}");
         }
     }
-    times.sort_unstable();
+    times.sort();
     let p = |q: f64| times[((times.len() as f64 - 1.0) * q) as usize];
     println!(
         "perf {name}: allocs={min_allocs} bytes={min_bytes} p50_ns={} p99_ns={} iters={n}",
