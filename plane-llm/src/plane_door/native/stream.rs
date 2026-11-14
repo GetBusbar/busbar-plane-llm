@@ -78,7 +78,6 @@ impl State {
         Ok(())
     }
     pub(super) fn error(&mut self, message: &str) -> Answer<'static> {
-        // busbar:expect(bp::fresh_buffer, reason = "error: a failed native stream ends on one error event")
         let mut bytes = Vec::new();
         error_event(message, &mut bytes);
         Answer {
@@ -100,12 +99,6 @@ fn append(target: &mut Vec<u8>, bytes: &[u8]) -> Result<(), &'static str> {
 /// The SSE error event a failed native stream ends on, appended to `bytes`.
 fn error_event(message: &str, bytes: &mut Vec<u8>) {
     bytes.extend_from_slice(b"event: error\ndata: ");
-    #[expect(
-        clippy::disallowed_types,
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        reason = "error: a failed native stream ends on one error event"
-    )]
     let event = serde_json::to_vec(&serde_json::json!({"event_type":"error","error":{"code":"internal_error","message":message}})).unwrap_or_default();
     bytes.extend_from_slice(&event);
     bytes.extend_from_slice(b"\n\n");

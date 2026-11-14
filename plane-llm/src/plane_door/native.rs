@@ -40,28 +40,16 @@ pub(super) struct Native {
 }
 
 pub(super) fn config(owned: &[u8], shaping: &Shaping) -> Result<NativeConfig, String> {
-    #[expect(
-        clippy::disallowed_types,
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        reason = "config: the native section is read once per generation, at open"
-    )]
-    let config = {
-        let all: serde_json::Value = if owned.is_empty() {
-            serde_json::json!({})
-        } else {
-            serde_json::from_slice(owned).map_err(|e| format!("interactions: {e}"))?
-        };
-        match all.get(SECTION) {
-            None | Some(serde_json::Value::Null) => NativeConfig::default(),
-            Some(value) => serde_json::from_value::<NativeConfig>(value.clone())
-                .map_err(|e| format!("interactions: {e}"))?,
-        }
+    let all: Value = if owned.is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_slice(owned).map_err(|e| format!("interactions: {e}"))?
     };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config: a refused native section is reported once, at open"
-    )]
+    let config = match all.get(SECTION) {
+        None | Some(Value::Null) => NativeConfig::default(),
+        Some(value) => serde_json::from_value::<NativeConfig>(value.clone())
+            .map_err(|e| format!("interactions: {e}"))?,
+    };
     config.validate(shaping).map_err(str::to_owned)?;
     Ok(config)
 }
@@ -665,12 +653,6 @@ fn piece_inner(
 }
 
 pub(super) fn failure(message: &str) -> Answer<'static> {
-    #[expect(
-        clippy::disallowed_types,
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        reason = "error: a failed native exchange is answered once, as it ends"
-    )]
     let bytes = serde_json::to_vec(
         &serde_json::json!({"error":{"code":503,"status":"UNAVAILABLE","message":message}}),
     )

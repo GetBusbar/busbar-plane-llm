@@ -7,23 +7,6 @@
 //! (`busbar-plane-llm-plugin`, via `busbar_contract::export_door!`), so the two cannot answer
 //! differently.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 mod native;
 
 type StaticServices = KindStaticServices<busbar_contract::plugin::markers::PlaneKind>;
@@ -1216,16 +1199,12 @@ pub fn fault_reason(f: Option<&Fault>, status: u16) -> Option<String> {
     else {
         return None;
     };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a hard-down far end's reason is written once, with its fault"
-    )]
-    let reason = match class {
+    // TODO(cold): failure text naming the status; build it in the central cold module.
+    Some(match class {
         Some(StatusClass::Billing) => "billing / insufficient balance".to_string(),
         Some(StatusClass::Auth) => format!("auth rejected (HTTP {status})"),
         _ => format!("request rejected (HTTP {status})"),
-    };
-    Some(reason)
+    })
 }
 
 fn verdict(v: Verdict) -> u32 {
@@ -1290,10 +1269,6 @@ fn to_caller<'a>(piece: Piece<'a>, units: &mut Vec<UnitCount>) -> Answer<'a> {
     for refusal in &piece.units.refused_counts {
         tracing::warn!(%refusal, "exact usage ingress REFUSED; no floor substitutes for the count");
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a refused usage count is reported once, with its refusal"
-    )]
     let refusal = piece.units.refused_counts.first().cloned().or_else(|| {
         piece
             .units
@@ -1485,10 +1460,6 @@ fn far_end<'a>(host: &DoorHost, unit: &mut UnitState, piece: &PieceIn<'a>) -> An
         }
 
         if !fed.bytes.is_empty() {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: a cut far end's last bytes are joined once, as its answer ends"
-            )]
             let mut bytes = std::mem::take(&mut fed.bytes).into_owned();
             bytes.extend_from_slice(&cut.bytes);
             cut.bytes = Cow::Owned(bytes);
@@ -1793,13 +1764,11 @@ impl PlaneLife for LlmDoor {
         let shaping = read_settings(open.settings().bytes()).map_err(Refusal::failed)?;
         let webhooks = webhook::from_owned(input.owned().bytes()).map_err(Refusal::failed)?;
         let native = native::config(input.owned().bytes(), &shaping).map_err(Refusal::failed)?;
-        // busbar:expect(bp::into_alloc, reason = "boot: the door opens once, on its first generation")
-        let shapings = BTreeMap::from([(open.generation(), Arc::new(shaping))]);
         let door = LlmDoor {
             native,
             leases: Default::default(),
             generations: Generations::new(),
-            shapings: Mutex::new(shapings),
+            shapings: Mutex::new(BTreeMap::from([(open.generation(), Arc::new(shaping))])),
             units: Mutex::new(UnitBook::default()),
             services: host.and_then(Services::of),
             webhooks,

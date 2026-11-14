@@ -168,32 +168,26 @@ fn envelope(kind: &str, message: &str) -> Vec<u8> {
 
 /// A refused answer's body, re-stated in the Anthropic dialect's error envelope from Bedrock's
 /// `{"message": …}` and its `x-amzn-ErrorType` field.
+#[cfg(test)]
 #[must_use]
 pub fn error_body(head: HeadFields<'_>, body: &[u8]) -> Vec<u8> {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "error: a refused answer's body is read once, on the refusal path"
-    )]
-    let parsed: Option<Value> = serde_json::from_slice(body).ok();
-    let typed = parsed.as_ref().and_then(|v| v.get("type"));
-    if typed.and_then(|t| t.as_str()) == Some("error") {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a refusal already in the dialect's envelope is answered as sent"
-        )]
-        let relayed = body.to_vec();
-        return relayed;
+    restate_error(head, body.to_vec())
+}
+
+/// A refused answer's body, re-stated in the Anthropic dialect's error envelope from Bedrock's
+/// `{"message": …}` and its `x-amzn-ErrorType` field; a body already in that envelope is handed
+/// back as it came, with no copy.
+#[must_use]
+pub fn restate_error(head: HeadFields<'_>, body: Vec<u8>) -> Vec<u8> {
+    if last_str(&body, "type").as_deref() == Some("error") {
+        return body;
     }
     let exception = head
         .iter()
         .find(|(n, _)| n.eq_ignore_ascii_case(ERROR_TYPE_FIELD.as_bytes()))
         .map(|(_, v)| String::from_utf8_lossy(v))
         .unwrap_or_default();
-    let message = parsed
-        .as_ref()
-        .and_then(|v| v.get("message").or_else(|| v.get("Message")))
-        .and_then(|m| m.as_str())
-        .map_or_else(|| String::from_utf8_lossy(body), Cow::Borrowed);
+    let message = message_member(&body).unwrap_or_else(|| String::from_utf8_lossy(&body));
     envelope(kind_of(&exception), &message)
 }
 
@@ -264,16 +258,8 @@ impl Transcoder {
                 }
                 sse(&mut out, &kind, event.as_slice());
             } else if !event_type.is_empty() {
-                #[expect(
-                    clippy::disallowed_types,
-                    reason = "error: an exception frame is read once, as the stream ends on it"
-                )]
-                let parsed = serde_json::from_slice::<Value>(&payload).ok();
-                let message = parsed
-                    .as_ref()
-                    .and_then(|v| v.get("message").or_else(|| v.get("Message")))
-                    .and_then(|m| m.as_str())
-                    .map_or_else(|| String::from_utf8_lossy(&payload), Cow::Borrowed);
+                let message =
+                    message_member(&payload).unwrap_or_else(|| String::from_utf8_lossy(&payload));
                 sse(&mut out, "error", &envelope(kind_of(&event_type), &message));
                 self.ended = true;
                 return out;
@@ -295,6 +281,18 @@ impl Transcoder {
 /// it), borrowed when it carries no escape; `None` when `json` is not an object, or the member is
 /// absent or not a string. Every other member is skipped unread (no JSON tree).
 fn last_str<'a>(json: &'a [u8], key: &str) -> Option<Cow<'a, str>> {
+    raw_str(last_raw(json, key)?)
+}
+
+/// A Bedrock error's `message` member, else its `Message` member, as a string: the first of the two
+/// that is present decides, so a present non-string `message` reads as no message at all.
+fn message_member(json: &[u8]) -> Option<Cow<'_, str>> {
+    raw_str(last_raw(json, "message").or_else(|| last_raw(json, "Message"))?)
+}
+
+/// The JSON object `json`'s member `key` (its last occurrence), unparsed; `None` when `json` is not
+/// one JSON object or the member is absent. Every other member is skipped unread (no JSON tree).
+fn last_raw<'a>(json: &'a [u8], key: &str) -> Option<&'a serde_json::value::RawValue> {
     use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
     use serde_json::value::RawValue;
 
@@ -336,14 +334,19 @@ fn last_str<'a>(json: &'a [u8], key: &str) -> Option<Cow<'a, str>> {
         }
     }
 
+    let mut de = serde_json::Deserializer::from_slice(json);
+    let raw = de.deserialize_map(Last(key)).ok()?;
+    de.end().ok()?;
+    raw
+}
+
+/// One unparsed JSON value as a string, borrowed when it carries no escape; `None` when it is not a
+/// string.
+fn raw_str(raw: &serde_json::value::RawValue) -> Option<Cow<'_, str>> {
     /// One JSON string, borrowed when it carries no escape.
     #[derive(serde::Deserialize)]
     struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
 
-    let mut de = serde_json::Deserializer::from_slice(json);
-    let raw = de.deserialize_map(Last(key)).ok()?;
-    de.end().ok()?;
-    let raw = raw?;
     if !raw.get().starts_with('"') {
         return None;
     }
