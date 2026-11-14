@@ -270,3 +270,191 @@ fn capped_image_item_payload_requires_direct_last_member_string() {
         }
     }
 }
+
+/// The note an Imagen answer's ignored `usageMetadata` is logged with.
+const IMAGEN_NOTE: &str = "usageMetadata on an Imagen :predict answer is not a billing basis";
+
+fn imagen_notes(cap: &crate::codec_diagnostics::DiagnosticEvents) -> usize {
+    crate::codec_diagnostics::diagnostic_texts(cap)
+        .iter()
+        .filter(|event| event.contains(IMAGEN_NOTE))
+        .count()
+}
+
+/// [`delivered`] under the WARN capture subscriber.
+fn delivered_noted(
+    protocol: &str,
+    operation: OpVerb,
+    body: &[u8],
+    cap: usize,
+    chunk: usize,
+) -> (End, crate::codec_diagnostics::DiagnosticEvents) {
+    let (events, subscriber) = crate::codec_diagnostics::warnings();
+    let end = tracing::dispatcher::with_default(&subscriber, || {
+        delivered(protocol, operation, body, cap, chunk)
+    });
+    (end, events)
+}
+
+/// A same-dialect IMAGE relay at a cap above `body`, fed it whole, then cut by the far end's
+/// transport after the first byte.
+fn cut_after_body(
+    protocol: &str,
+    body: &[u8],
+) -> (
+    crate::exchange::reply::relay::Cut,
+    crate::codec_diagnostics::DiagnosticEvents,
+) {
+    let handler = crate::codec::DECLS
+        .iter()
+        .find(|d| d.name == protocol)
+        .unwrap()
+        .handler
+        .unwrap()
+        .operation_handler(OpVerb::IMAGE)
+        .unwrap();
+    let mut relay = Relay::new_for_operation(
+        RelayCtx {
+            ingress: protocol,
+            egress: protocol,
+            far_is_stream: false,
+            json_array: false,
+            client_include_usage: false,
+            request: None,
+            handler,
+            meter: true,
+            translate_cap: body.len() + 1,
+            reported_model: "",
+        },
+        OpVerb::IMAGE,
+    );
+    let (events, subscriber) = crate::codec_diagnostics::warnings();
+    let cut = tracing::dispatcher::with_default(&subscriber, || {
+        let _ = relay.feed(&common::TestHost, body);
+        relay.cut(&common::TestHost, true)
+    });
+    (cut, events)
+}
+
+/// RED at cae831d: `Relay::cut` (`relay.rs:544-576`) bills `incurred_usage` (`:624-636`), which
+/// runs `wire::reported_usage("gemini", ..)`, the Gemini CHAT reader's `recover_truncated_usage`
+/// (`gemini/reader.rs:82-93`): `usageMetadata` bills as input 7 / output 9 (and an `"abc"` count is
+/// refused). An Imagen answer is billed per image: its `usageMetadata` never bills.
+#[test]
+fn cut_imagen_answer_does_not_bill_usage_metadata() {
+    for counts in [
+        r#""promptTokenCount":7,"candidatesTokenCount":9"#,
+        r#""promptTokenCount":7,"candidatesTokenCount":"abc""#,
+    ] {
+        let body = format!(
+            r#"{{"predictions":[{{"bytesBase64Encoded":"AAAA"}},{{"bytesBase64Encoded":"BBBB"}}],"usageMetadata":{{{counts}}}}}"#
+        );
+        let (cut, events) = cut_after_body("gemini", body.as_bytes());
+        assert!(cut.partial, "{counts}");
+        assert_eq!(cut.usage, None, "{counts}");
+        assert_eq!(imagen_notes(&events), 1, "{counts}");
+    }
+
+    // A cut gpt-image-1 answer is read by its own image reader: the unreadable count is refused.
+    let body = br#"{"data":[{"b64_json":"x"}],"usage":{"input_tokens":5,"output_tokens":"abc"}}"#;
+    let (cut, _) = cut_after_body("openai", body);
+    let usage = cut.usage.expect("the cut answer's own usage is read");
+    assert_eq!(usage.refused_counts.len(), 1, "{usage:?}");
+    assert!(
+        usage.refused_counts[0].contains("output_tokens"),
+        "{usage:?}"
+    );
+}
+
+/// RED at cae831d: `RootUsage::image_count` (`root_usage.rs:490-496`) suppresses the Imagen count
+/// whenever a root `usageMetadata` was seen (`"gemini" if !self.image_usage_present[1]`), so the
+/// over-cap image arm (`relay.rs:452-463`) bills no `images`; the valid counts instead come back
+/// as residual tokens through `GeminiImage::recover_response_billing` (`gemini/handler.rs:305-313`).
+#[test]
+fn imagen_usage_metadata_does_not_suppress_capped_image_count() {
+    let payload = "x".repeat(2000);
+    for usage in [
+        r#"{"promptTokenCount":5,"candidatesTokenCount":2}"#.to_string(),
+        format!(r#"{{"padding":"{}"}}"#, "x".repeat(1000)),
+        "null".into(),
+    ] {
+        let body = format!(
+            r#"{{"predictions":[{{"bytesBase64Encoded":"{payload}"}},{{"bytesBase64Encoded":"{payload}"}}],"usageMetadata":{usage}}}"#
+        );
+        for chunk in [1, 7, 128, body.len()] {
+            let (end, events) =
+                delivered_noted("gemini", OpVerb::IMAGE, body.as_bytes(), 128, chunk);
+            assert_eq!(
+                end.open_units.get("images"),
+                Some(&2),
+                "{usage}, chunk={chunk}"
+            );
+            assert_eq!(end.usage, None, "{usage}, chunk={chunk}");
+            assert_eq!(imagen_notes(&events), 1, "{usage}, chunk={chunk}");
+        }
+    }
+}
+
+/// RED at cae831d: any root `usage` member suppresses the OpenAI count
+/// (`"openai" if !self.image_usage_present[0]`, `root_usage.rs:495`), and
+/// `OpenAiImage::recover_response_billing` (`openai_chat/handler.rs:514-521`) reads a `null` or
+/// `{}` `usage` as a zero token line: nothing is billed.
+#[test]
+fn openai_null_usage_does_not_suppress_capped_image_count() {
+    let payload = "x".repeat(2000);
+    for usage in ["null", "{}"] {
+        let body = format!(
+            r#"{{"data":[{{"b64_json":"{payload}"}},{{"b64_json":"{payload}"}}],"usage":{usage}}}"#
+        );
+        for chunk in [1, 7, 128, body.len()] {
+            let end = delivered("openai", OpVerb::IMAGE, body.as_bytes(), 128, chunk);
+            assert_eq!(
+                end.open_units.get("images"),
+                Some(&2),
+                "{usage}, chunk={chunk}"
+            );
+            assert_eq!(end.usage, None, "{usage}, chunk={chunk}");
+        }
+    }
+}
+
+/// RED at cae831d: cap 4096 is above the body, so `end()` takes the in-cap branch
+/// (`relay.rs:468`); `far_reported_failure` (`:642-655`) is false (the Gemini chat reader refuses
+/// it with `ir_parse`, `gemini/reader.rs:1031`); the default `extract_usage` (`cells.rs:65-67`)
+/// fails its read, so `:490` stores `Decode`; `read_response` fails at
+/// `gemini/handler.rs:752-757` (no `predictions`), and the `Err(_) if self.image_usage` arm
+/// (`relay.rs:500-502`) bills what `GeminiImage::recover_response_billing` returns: residual tokens
+/// (`image.input_tokens: 7`, `ir/image.rs:181-195`). `usageMetadata` is not an Imagen charge.
+#[test]
+fn in_cap_imagen_answer_without_predictions_does_not_bill_usage_metadata() {
+    let body = br#"{"usageMetadata":{"promptTokenCount":7}}"#;
+    for chunk in [7, body.len()] {
+        let end = delivered("gemini", OpVerb::IMAGE, body, 4096, chunk);
+        assert_eq!(end.usage, None, "chunk={chunk}");
+        assert_eq!(
+            end.tap_fault,
+            Some(crate::codec::cells::UsageTapFault::Decode),
+            "chunk={chunk}"
+        );
+        assert!(!end.open_units.contains_key("images"), "chunk={chunk}");
+    }
+}
+
+/// Regression guard (GREEN at cae831d and after): a malformed in-cap Imagen answer keeps the usage
+/// tap's decode fault. The prediction has no `bytesBase64Encoded`, `gcsUri` or
+/// `raiFilteredReason`, so `read_image_response` fails (`gemini/handler.rs:772-774`) and the relay
+/// stores `Decode`, whichever reader saw the failure first.
+#[test]
+fn malformed_in_cap_imagen_answer_keeps_its_decode_tap_fault() {
+    let body = br#"{"predictions":[{"padding":"x"}]}"#;
+    for chunk in [7, body.len()] {
+        let end = delivered("gemini", OpVerb::IMAGE, body, 4096, chunk);
+        assert_eq!(
+            end.tap_fault,
+            Some(crate::codec::cells::UsageTapFault::Decode),
+            "chunk={chunk}"
+        );
+        assert_eq!(end.usage, None, "chunk={chunk}");
+        assert!(!end.open_units.contains_key("images"), "chunk={chunk}");
+    }
+}

@@ -780,6 +780,40 @@ fn image_response_usage_is_recorded_never_billed() {
     assert_eq!((tapped.input, tapped.output), (0, 0));
 }
 
+/// RED at cae831d: `read_image_usage` (`openai_chat/handler.rs:1136-1145`) reads the counts into
+/// `ImageTokens`, which `ImageResp::billing` (`ir/image.rs:181-195`) records as residuals, so
+/// `Billing::Tokens` carries input 0 / output 0. OpenAI prices gpt-image-1 per token.
+#[test]
+fn gpt_image_answer_bills_its_stated_tokens() {
+    let wire = br#"{"data":[{"b64_json":"x"}],"usage":{"input_tokens":5,"output_tokens":272}}"#;
+    let resp = super::read_image_response(wire).unwrap();
+    match resp.billing() {
+        Some(busbar_contract::billing::Billing::Tokens(t)) => {
+            assert_eq!((t.input, t.output), (5, 272), "{t:?}");
+            assert!(t.residual_units.is_empty(), "{t:?}");
+            assert!(t.refused_counts.is_empty(), "{t:?}");
+        }
+        other => panic!("gpt-image-1 bills its stated tokens, got {other:?}"),
+    }
+}
+
+/// RED at cae831d: a `null` `usage` is present (`v.get("usage")` is `Some(Null)`), so
+/// `read_image_usage` returns `ImageTokens { Some(0), Some(0) }` and `cost_basis` is `None`
+/// (`openai_chat/handler.rs:1179-1186`): a zero `Billing::Tokens`, no image billed.
+#[test]
+fn dalle_answer_with_null_usage_bills_per_image() {
+    let wire = br#"{"created":1,"data":[{"url":"https://x/a.png"}],"usage":null}"#;
+    let resp = super::read_image_response(wire).unwrap();
+    assert!(
+        matches!(
+            resp.billing(),
+            Some(busbar_contract::billing::Billing::Images { count: 1, .. })
+        ),
+        "{:?}",
+        resp.billing()
+    );
+}
+
 #[test]
 fn image_response_without_usage_bills_per_image() {
     let wire = json!({

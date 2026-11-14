@@ -340,6 +340,42 @@ fn image_response_usage_metadata_is_recorded_never_billed() {
     }
 }
 
+/// RED at cae831d: `read_image_usage` (`gemini/handler.rs:733-746`) reads `usageMetadata`, so
+/// `cost_basis` is `None` (`:790-797`) and `ImageResp::billing` gives residual `Billing::Tokens`.
+/// Imagen is priced per image: the answer bills its image count and `usageMetadata` is noted once.
+#[test]
+fn imagen_answer_with_usage_metadata_bills_per_image() {
+    let wire = serde_json::to_vec(&json!({
+        "predictions": [
+            { "bytesBase64Encoded": "AAAA" },
+            { "bytesBase64Encoded": "BBBB" },
+        ],
+        "usageMetadata": { "promptTokenCount": 7, "candidatesTokenCount": 9 },
+    }))
+    .unwrap();
+    let (cap, subscriber) = warnings();
+    let resp = tracing::dispatcher::with_default(&subscriber, || {
+        super::read_image_response(&wire).unwrap()
+    });
+    assert!(
+        matches!(
+            resp.billing(),
+            Some(busbar_contract::billing::Billing::Images { count: 2, .. })
+        ),
+        "{:?}",
+        resp.billing()
+    );
+    assert_eq!(
+        diagnostic_texts(&cap)
+            .iter()
+            .filter(
+                |e| e.contains("usageMetadata on an Imagen :predict answer is not a billing basis")
+            )
+            .count(),
+        1
+    );
+}
+
 #[test]
 fn image_response_without_usage_bills_per_image() {
     let wire = serde_json::to_vec(&json!({
