@@ -982,12 +982,7 @@ fn test_writer_tool_call_args_capped_at_max_len() {
 
     {
         let stream = writer.stream.lock();
-        let args = &stream
-            .open_tools
-            .iter()
-            .find(|t| t.index == 1)
-            .expect("open")
-            .args;
+        let args = &stream.open_tools.get(&1).expect("open").args;
         assert!(
             args.len() <= cap,
             "accumulated args buffer must never exceed translate_body_max_bytes() ({}), got {}",

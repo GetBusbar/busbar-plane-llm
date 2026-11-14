@@ -3,6 +3,23 @@
 
 //! Gemini protocol reader/writer implementation.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 use crate::codec::dialect::*;
 use crate::codec::framework::ERR_TYPE_OVERLOADED;
 use crate::codec::ir::IrStreamEvent;
@@ -17,11 +34,7 @@ use busbar_contract::http::StatusCode;
 use busbar_contract::upstream::CanonicalSignal;
 use busbar_contract::upstream::StatusClass;
 
-#[allow(unused_imports)]
 use super::proto_codec::*;
-
-#[allow(unused_imports)]
-use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter, StreamFraming};
 
 mod citations;
 mod framer;
@@ -448,7 +461,10 @@ const FIELD_TRAFFIC_TYPE: &str = "trafficType";
 /// cannot be reached from it, i.e. when Google reports a counter this dialect does not model. The
 /// gap is ledgered as the open class `unitemized_tokens` and the WARN names it; a recurring gap is
 /// fixed by a new itemized term backed by the wire lock.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the table is read by the usage identity tests")
+)]
 const GEMINI_USAGE_ADDITIVE_TERMS: &[&str] = &[
     FIELD_PROMPT_TOKEN_COUNT,
     FIELD_CANDIDATES_TOKEN_COUNT,
@@ -728,30 +744,28 @@ fn read_gemini_media_part(part: &serde_json::Value) -> Option<crate::codec::ir::
             .and_then(|d| d.as_str())
             .unwrap_or("")
             .to_string();
-        return Some(
-            if mime_type.to_ascii_lowercase().starts_with(keys::IMAGE_) {
-                crate::codec::ir::IrBlock::Image {
-                    source: crate::codec::ir::IrImageSource::Base64 {
-                        media_type: mime_type,
-                        data,
-                    },
-                    cache_control: None,
-                    detail: None,
-                }
-            } else {
-                crate::codec::ir::IrBlock::Media {
-                    kind: crate::codec::ir::IrMediaKind::from_media_type(&mime_type),
-                    source: crate::codec::ir::IrImageSource::Base64 {
-                        media_type: mime_type,
-                        data,
-                    },
-                    name: None,
-                    cache_control: None,
-                    citations: None,
-                    context: None,
-                }
-            },
-        );
+        return Some(if starts_with_ascii_ci(&mime_type, keys::IMAGE_) {
+            crate::codec::ir::IrBlock::Image {
+                source: crate::codec::ir::IrImageSource::Base64 {
+                    media_type: mime_type,
+                    data,
+                },
+                cache_control: None,
+                detail: None,
+            }
+        } else {
+            crate::codec::ir::IrBlock::Media {
+                kind: crate::codec::ir::IrMediaKind::from_media_type(&mime_type),
+                source: crate::codec::ir::IrImageSource::Base64 {
+                    media_type: mime_type,
+                    data,
+                },
+                name: None,
+                cache_control: None,
+                citations: None,
+                context: None,
+            }
+        });
     }
     if let Some(file_data) = part.get(FIELD_FILE_DATA) {
         let uri = file_data
@@ -772,7 +786,7 @@ fn read_gemini_media_part(part: &serde_json::Value) -> Option<crate::codec::ir::
             }
         };
         return Some(
-            if mime.is_empty() || mime.to_ascii_lowercase().starts_with(keys::IMAGE_) {
+            if mime.is_empty() || starts_with_ascii_ci(mime, keys::IMAGE_) {
                 crate::codec::ir::IrBlock::Image {
                     source,
                     cache_control: None,
@@ -835,14 +849,33 @@ fn gemini_mime_for_kind(kind: crate::codec::ir::IrMediaKind) -> &'static str {
     }
 }
 
+/// Whether `s` starts with the lower-case ASCII `prefix`, ignoring ASCII case: the
+/// `s.to_ascii_lowercase().starts_with(prefix)` test without the lowered copy.
+fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
 /// A representative `image/*` `mimeType` for a bare-URL image (`fileData` requires one, see above).
 fn gemini_image_mime_for_url(uri: &str) -> &'static str {
     let path = uri.split(['?', '#']).next().unwrap_or(uri);
-    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let ext = path.rsplit('.').next().unwrap_or("");
+    // Lower-cased on the stack: every listed extension is at most 4 bytes, so a longer one misses
+    // the tables either way.
+    let mut lowered = [0u8; 8];
+    let ext = match lowered.get_mut(..ext.len()) {
+        Some(buf) => {
+            buf.copy_from_slice(ext.as_bytes());
+            buf.make_ascii_lowercase();
+            std::str::from_utf8(buf).unwrap_or("")
+        }
+        None => "",
+    };
     const GEMINI_IMAGE_TYPES: &[(&str, &str)] = &[("heic", "image/heic"), ("heif", "image/heif")];
     crate::codec::dialect::media_type(
         &[crate::codec::dialect::IMAGE_MEDIA_TYPES, GEMINI_IMAGE_TYPES],
-        &ext,
+        ext,
     )
     .unwrap_or("image/jpeg")
 }
@@ -850,13 +883,15 @@ fn gemini_image_mime_for_url(uri: &str) -> &'static str {
 /// `thinkingConfig.thinkingLevel` (Gemini 3) to the IR effort ask (IR audit GEM-09). The same concept
 /// as OpenAI's `reasoning_effort`, so one-for-one onto [`crate::codec::ir::IrReasoningEffort`].
 fn read_gemini_thinking_level(level: &str) -> Option<crate::codec::ir::IrReasoningAsk> {
-    let effort = match level.to_ascii_lowercase().as_str() {
-        "minimal" => crate::codec::ir::IrReasoningEffort::Minimal,
-        "low" => crate::codec::ir::IrReasoningEffort::Low,
-        "medium" => crate::codec::ir::IrReasoningEffort::Medium,
-        "high" => crate::codec::ir::IrReasoningEffort::High,
-        _ => return None,
-    };
+    use crate::codec::ir::IrReasoningEffort;
+    let effort = [
+        ("minimal", IrReasoningEffort::Minimal),
+        ("low", IrReasoningEffort::Low),
+        ("medium", IrReasoningEffort::Medium),
+        ("high", IrReasoningEffort::High),
+    ]
+    .into_iter()
+    .find_map(|(name, effort)| level.eq_ignore_ascii_case(name).then_some(effort))?;
     Some(crate::codec::ir::IrReasoningAsk::Effort(effort))
 }
 
@@ -881,6 +916,20 @@ fn read_gemini_thinking_budget(v: &serde_json::Value) -> Option<i32> {
     i32::try_from(n).ok().filter(|n| *n >= -1)
 }
 
+/// The JSON Schema spelling of a Gemini OpenAPI `Type` enum name, as a static string.
+fn json_schema_type_name(gemini_type: &str) -> Option<&'static str> {
+    match gemini_type {
+        "STRING" => Some("string"),
+        "NUMBER" => Some("number"),
+        "INTEGER" => Some("integer"),
+        "BOOLEAN" => Some("boolean"),
+        "ARRAY" => Some("array"),
+        "OBJECT" => Some("object"),
+        "NULL" => Some("null"),
+        _ => None,
+    }
+}
+
 /// Normalize a Gemini OpenAPI-subset `Schema` (`parameters`, `responseSchema`) into JSON Schema for
 /// the IR (IR audit GEM-11).
 fn gemini_openapi_schema_to_json_schema(schema: &serde_json::Value) -> serde_json::Value {
@@ -894,12 +943,8 @@ fn gemini_openapi_schema_to_json_schema(schema: &serde_json::Value) -> serde_jso
         let mut out = serde_json::Map::new();
         for (k, val) in obj {
             let mapped = match k.as_str() {
-                keys::TYPE => match val.as_str() {
-                    Some(t) => match t {
-                        "STRING" | "NUMBER" | "INTEGER" | "BOOLEAN" | "ARRAY" | "OBJECT"
-                        | "NULL" => serde_json::json!(t.to_ascii_lowercase()),
-                        _ => val.clone(),
-                    },
+                keys::TYPE => match val.as_str().and_then(json_schema_type_name) {
+                    Some(name) => serde_json::json!(name),
                     None => val.clone(),
                 },
                 keys::PROPERTIES | "$defs" | keys::DEFINITIONS => match val.as_object() {
@@ -1090,24 +1135,27 @@ fn read_gemini_tool_choice(
 ) -> Option<crate::codec::ir::IrToolChoice> {
     let fcc = tool_config?.get(FIELD_FUNCTION_CALLING_CONFIG)?;
     let mode = fcc.get(keys::MODE).and_then(|m| m.as_str())?;
-    match mode.to_uppercase().as_str() {
-        GEMINI_AUTO => Some(crate::codec::ir::IrToolChoice::Auto),
-        keys::NONE_UPPER => Some(crate::codec::ir::IrToolChoice::None),
-        GEMINI_ANY => {
-            let names = fcc
-                .get(FIELD_ALLOWED_FUNCTION_NAMES)
-                .and_then(|a| a.as_array());
-            match names {
-                Some(arr) if arr.len() > 1 => Some(crate::codec::ir::IrToolChoice::Required),
-                _ => match names.and_then(|a| a.first()).and_then(|n| n.as_str()) {
-                    Some(name) => Some(crate::codec::ir::IrToolChoice::Tool {
-                        name: name.to_string(),
-                    }),
-                    None => Some(crate::codec::ir::IrToolChoice::Required),
-                },
-            }
+    // ASCII case folding matches what upper-casing did: no non-ASCII character upper-cases into
+    // a letter of these three modes.
+    if mode.eq_ignore_ascii_case(GEMINI_AUTO) {
+        Some(crate::codec::ir::IrToolChoice::Auto)
+    } else if mode.eq_ignore_ascii_case(keys::NONE_UPPER) {
+        Some(crate::codec::ir::IrToolChoice::None)
+    } else if mode.eq_ignore_ascii_case(GEMINI_ANY) {
+        let names = fcc
+            .get(FIELD_ALLOWED_FUNCTION_NAMES)
+            .and_then(|a| a.as_array());
+        match names {
+            Some(arr) if arr.len() > 1 => Some(crate::codec::ir::IrToolChoice::Required),
+            _ => match names.and_then(|a| a.first()).and_then(|n| n.as_str()) {
+                Some(name) => Some(crate::codec::ir::IrToolChoice::Tool {
+                    name: name.to_string(),
+                }),
+                None => Some(crate::codec::ir::IrToolChoice::Required),
+            },
         }
-        _ => None,
+    } else {
+        None
     }
 }
 
@@ -1140,12 +1188,28 @@ fn coerce_tool_args(input: &serde_json::Value) -> serde_json::Value {
         Some(s) => crate::codec::json::parse_str(s).unwrap_or_else(|_| input.clone()),
         None => input.clone(),
     };
+    wrap_tool_args(candidate)
+}
+
+/// [`coerce_tool_args`] over arguments this writer already owns (a streamed call's parsed `args`),
+/// so they are moved into the part rather than copied.
+fn coerce_owned_tool_args(input: serde_json::Value) -> serde_json::Value {
+    let parsed = input
+        .as_str()
+        .and_then(|s| crate::codec::json::parse_str::<serde_json::Value>(s).ok());
+    wrap_tool_args(parsed.unwrap_or(input))
+}
+
+/// An object as is, `null` as `{}`, anything else moved under `args`.
+fn wrap_tool_args(candidate: serde_json::Value) -> serde_json::Value {
     if candidate.is_object() {
         candidate
     } else if candidate.is_null() {
         serde_json::json!({})
     } else {
-        serde_json::json!({ (FIELD_ARGS): candidate })
+        let mut wrapped = serde_json::json!({ (FIELD_ARGS): null });
+        wrapped[FIELD_ARGS] = candidate;
+        wrapped
     }
 }
 
@@ -1284,18 +1348,17 @@ fn gemini_error_status_class(status: Option<&str>, code: Option<u64>) -> StatusC
 /// emitted on `BlockStart` or the deltas, and `BlockStop` parses the reassembled string once and
 /// emits a single `{name, args}` part. A zero-argument call flushes `{name, args:{}}`, never lost.
 ///
-/// The buffer is a `Vec` keyed by IR block index, not one slot: a backend may open parallel tool
+/// The buffer is a map keyed by IR block index, not one slot: a backend may open parallel tool
 /// blocks (the OpenAI reader emits BlockStart(1), BlockStart(2), their deltas, then BlockStop(1),
 /// BlockStop(2)), and a single slot would be clobbered by the second BlockStart.
 ///
 /// `StreamTranslate::new` builds a fresh `Protocol::gemini()` per stream, so the state is
 /// stream-scoped, as with `ResponsesWriter`'s `sequence`/`response_id`.
-/// One open streaming tool call in [`GeminiWriter::open_tools`]: the IR block `index`, the call's
+/// One open streaming tool call in [`GeminiStream::open_tools`], under its IR block index: the call's
 /// `id` (re-emitted as `functionCall.id`, GEM-08), its function `name`, and the `InputJsonDelta`
 /// fragments concatenated into `args`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct GeminiOpenTool {
-    index: usize,
     id: String,
     name: String,
     args: String,
@@ -1310,12 +1373,13 @@ pub struct GeminiWriter {
 /// A Gemini stream's per-stream state (see [`GeminiWriter`]).
 #[derive(Clone)]
 struct GeminiStream {
-    /// The open streaming tool calls, one [`GeminiOpenTool`] per open block. `index` matches later
-    /// `BlockDelta`/`BlockStop` events to the right block (parallel calls share no slot); `args` is
-    /// every fragment concatenated and parsed once on `BlockStop` (empty means a zero-argument call,
-    /// flushed as `args:{}`). A `Vec` keeps the common 0-2 open tools cheap; the linear scan is
-    /// bounded by the upstream reader's tool-frame cap.
-    open_tools: Vec<GeminiOpenTool>,
+    /// The open streaming tool calls, one [`GeminiOpenTool`] per open block, keyed by IR block
+    /// index so later `BlockDelta`/`BlockStop` events find their block (parallel calls share no
+    /// slot) without a scan; `args` is every fragment concatenated and parsed once on `BlockStop`
+    /// (empty means a zero-argument call, flushed as `args:{}`). At most `MAX_GEMINI_TOOL_FRAMES`.
+    open_tools: std::collections::BTreeMap<usize, GeminiOpenTool>,
+    /// Entries of flushed tool blocks, kept so the next block reuses their buffers.
+    spare_tools: Vec<GeminiOpenTool>,
     /// This stream's `responseId`, minted once and replayed on every later identity frame. A stream
     /// can carry two `MessageStart`s (the Anthropic reader emits one per upstream frame), and a fresh
     /// id for the second changed `chunk.response_id` mid-stream in the `google-genai` SDK. A native
@@ -1355,11 +1419,18 @@ struct GeminiStreamBlock {
 }
 
 /// Value-namespace constructor for [`GeminiWriter`], so sites writing the bare `GeminiWriter`
-#[allow(non_upper_case_globals)]
-#[allow(clippy::declare_interior_mutable_const)]
+#[expect(
+    non_upper_case_globals,
+    reason = "the constructor shares the type's name so the bare `GeminiWriter` reads as a value"
+)]
+#[expect(
+    clippy::declare_interior_mutable_const,
+    reason = "each use of the constant is a fresh writer with its own stream state"
+)]
 pub const GeminiWriter: GeminiWriter = GeminiWriter {
     stream: StreamCell::new(GeminiStream {
-        open_tools: Vec::new(),
+        open_tools: std::collections::BTreeMap::new(),
+        spare_tools: Vec::new(),
         response_id: None,
         stream_text: GeminiStreamText {
             text: String::new(),
