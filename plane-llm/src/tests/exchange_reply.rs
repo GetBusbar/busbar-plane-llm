@@ -5282,3 +5282,287 @@ fn oversized_error_bodies_keep_the_upstream_status_and_bounded_prefix() {
         }
     }
 }
+
+/// UPG-A26c: the terminal frame busbar writes when a stream is cut continues the identity the
+/// stream already stated (the head's request id; a same-dialect Responses stream's `response.id`,
+/// `model`, `created_at` and `sequence_number`) and states no sampling value nobody stated.
+mod stream_identity {
+    use super::*;
+    use crate::codec::anthropic::synth_anthropic_request_id;
+    use crate::codec::cells::CodecHost;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    /// A host whose every entropy draw is one base62 value past the last, so two mints on one
+    /// stream differ (the fixed `HOST` mints `req_01` + 24 `'7'`s every time, which hides a frame
+    /// that minted its own id). Each test builds its own, so no counter is shared.
+    struct SteppingHost(AtomicU8);
+
+    impl CodecHost for SteppingHost {
+        fn fill_entropy(&self, out: &mut [u8]) -> bool {
+            let n = self.0.fetch_add(1, Ordering::Relaxed) % 62;
+            out.fill(n);
+            true
+        }
+
+        fn wall_clock_now(&self) -> Option<u64> {
+            Some(1_700_000_000)
+        }
+    }
+
+    /// The stepping host really mints two different ids, so a test on it cannot pass vacuously.
+    fn assert_two_mints_differ() {
+        let probe = SteppingHost(AtomicU8::new(1));
+        assert_ne!(
+            synth_anthropic_request_id(&probe),
+            synth_anthropic_request_id(&probe),
+            "the stepping host must mint two different ids"
+        );
+    }
+
+    /// A streamed chat arrival of `dialect`, in that dialect's own request shape.
+    fn streamed(dialect: &'static str) -> Arrived {
+        let body = match dialect {
+            "anthropic" => serde_json::json!({"model": "p", "max_tokens": 64, "stream": true,
+                "messages": [{"role": "user", "content": "hi"}]}),
+            "responses" => serde_json::json!({"model": "p", "stream": true, "input": "hi"}),
+            _ => serde_json::json!({"model": "p", "stream": true,
+                "messages": [{"role": "user", "content": "hi"}]}),
+        };
+        let mut arrived = arrival(dialect, true);
+        arrived.body = serde_json::to_vec(&body).unwrap();
+        arrived.parsed = Some(body);
+        arrived.path = match dialect {
+            "anthropic" => "/v1/messages",
+            "responses" => "/v1/responses",
+            _ => "/v1/chat/completions",
+        }
+        .to_string();
+        arrived
+    }
+
+    /// What a caller of `caller` read when a far end of `far` answered `head`, sent `far_bytes`
+    /// and then its transport failed: the head fields, the relayed bytes, and the cut's bytes.
+    fn cut_after(
+        host: &dyn CodecHost,
+        caller: &'static str,
+        far: &'static str,
+        head: &[(&[u8], &[u8])],
+        far_bytes: &[u8],
+    ) -> (Vec<(String, Vec<u8>)>, Vec<u8>, Vec<u8>) {
+        let arrived = streamed(caller);
+        let lane = lane(far);
+        let ctx = ReplyCtx {
+            arrived: &arrived,
+            lane: &lane,
+            intent: stream_intent(chat_handler(caller), arrived.parsed.as_ref()),
+            passthrough: false,
+            translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+        };
+        let mut reply = Reply::new(host, &ctx, 200, head);
+        let piece = reply.feed(host, &ctx, far_bytes, false, AT);
+        let mut fields = piece.head.map(|h| h.fields);
+        let relayed = piece.bytes.into_owned();
+        let cut = reply.cut(host, &ctx, true);
+        assert!(cut.done, "{caller}<-{far}: the cut ends the answer");
+        if fields.is_none() {
+            fields = cut.head.map(|h| h.fields);
+        }
+        (
+            fields.expect("the caller's head"),
+            relayed,
+            cut.bytes.into_owned(),
+        )
+    }
+
+    /// Every SSE `data:` payload in `bytes`, parsed.
+    fn payloads(bytes: &[u8]) -> Vec<Value> {
+        std::str::from_utf8(bytes)
+            .expect("event text")
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|data| *data != "[DONE]")
+            .map(|data| serde_json::from_str(data).expect("JSON data"))
+            .collect()
+    }
+
+    /// The `request-id` the caller's head states.
+    fn head_request_id(fields: &[(String, Vec<u8>)]) -> String {
+        let id = field(fields, "request-id").expect("an anthropic head states a request id");
+        String::from_utf8(id.to_vec()).expect("text")
+    }
+
+    /// The `error.request_id` on an Anthropic cut's terminal `error` frame.
+    fn frame_request_id(cut: &[u8]) -> String {
+        let frames = payloads(cut);
+        let frame = frames
+            .iter()
+            .find(|f| f["type"] == "error")
+            .unwrap_or_else(|| panic!("an error frame: {}", String::from_utf8_lossy(cut)));
+        frame["request_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the frame names a request id: {frame}"))
+            .to_string()
+    }
+
+    const SSE: &[(&[u8], &[u8])] = &[(b"content-type", b"text/event-stream")];
+
+    const ANTHROPIC_START: &[u8] = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_far\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"served-m\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}}\n\n";
+
+    const OPENAI_FIRST: &[u8] = b"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\"},\"finish_reason\":null}]}\n\n";
+
+    /// T1: an Anthropic stream whose head minted its request id ends, when cut, on an error frame
+    /// naming that same id. RED: the frame minted a fresh one.
+    #[test]
+    fn an_anthropic_cut_names_the_request_id_its_head_stated() {
+        assert_two_mints_differ();
+        let h = SteppingHost(AtomicU8::new(1));
+        let host: &dyn CodecHost = &h;
+        let (fields, _, cut) = cut_after(host, "anthropic", "anthropic", SSE, ANTHROPIC_START);
+        assert_eq!(frame_request_id(&cut), head_request_id(&fields));
+    }
+
+    /// T1b: the head relays the far end's own request id; the cut's frame names it too.
+    #[test]
+    fn an_anthropic_cut_names_the_far_ends_relayed_request_id() {
+        let head: &[(&[u8], &[u8])] = &[
+            (b"content-type", b"text/event-stream"),
+            (b"request-id", b"req_far0001"),
+        ];
+        let (fields, _, cut) = cut_after(HOST, "anthropic", "anthropic", head, ANTHROPIC_START);
+        assert_eq!(head_request_id(&fields), "req_far0001");
+        assert_eq!(frame_request_id(&cut), "req_far0001");
+    }
+
+    /// T1c: a cross-protocol stream to an Anthropic caller (its head minted the id) ends on a frame
+    /// naming the head's id.
+    #[test]
+    fn a_cross_protocol_anthropic_cut_names_the_request_id_its_head_stated() {
+        assert_two_mints_differ();
+        let h = SteppingHost(AtomicU8::new(1));
+        let host: &dyn CodecHost = &h;
+        let (fields, _, cut) = cut_after(host, "anthropic", "openai", SSE, OPENAI_FIRST);
+        assert_eq!(frame_request_id(&cut), head_request_id(&fields));
+    }
+
+    /// T1d: a cross-protocol head that carries the far end's `request-id`; the frame names it.
+    #[test]
+    fn a_cross_protocol_anthropic_cut_names_the_relayed_request_id() {
+        let head: &[(&[u8], &[u8])] = &[
+            (b"content-type", b"text/event-stream"),
+            (b"request-id", b"req_far0002"),
+        ];
+        let (fields, _, cut) = cut_after(HOST, "anthropic", "openai", head, OPENAI_FIRST);
+        assert_eq!(head_request_id(&fields), "req_far0002");
+        assert_eq!(frame_request_id(&cut), "req_far0002");
+    }
+
+    /// The far end's `response.created` and one delta, framed with `event:` lines or without.
+    fn responses_far(with_event_lines: bool) -> Vec<u8> {
+        let frames = [
+            (
+                "response.created",
+                r#"{"type":"response.created","sequence_number":0,"response":{"id":"resp_far","object":"response","created_at":1690000000,"status":"in_progress","model":"served-m","output":[]}}"#,
+            ),
+            (
+                "response.output_text.delta",
+                r#"{"type":"response.output_text.delta","sequence_number":1,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"hel"}"#,
+            ),
+        ];
+        let mut out = String::new();
+        for (event, data) in frames {
+            if with_event_lines {
+                out += &format!("event: {event}\n");
+            }
+            out += &format!("data: {data}\n\n");
+        }
+        out.into_bytes()
+    }
+
+    /// The `response.failed` frame of a Responses cut.
+    fn failed_frame(cut: &[u8]) -> Value {
+        payloads(cut)
+            .into_iter()
+            .find(|f| f["type"] == "response.failed")
+            .unwrap_or_else(|| panic!("a response.failed frame: {}", String::from_utf8_lossy(cut)))
+    }
+
+    fn assert_continues_the_far_stream(with_event_lines: bool) {
+        let far = responses_far(with_event_lines);
+        let (_, relayed, cut) = cut_after(HOST, "responses", "responses", SSE, &far);
+        assert_eq!(relayed, far, "the far end's frames relay byte-exact");
+        let failed = failed_frame(&cut);
+        let r = &failed["response"];
+        assert_eq!(r["id"], "resp_far", "{failed}");
+        assert_eq!(r["model"], "served-m", "{failed}");
+        assert_eq!(r["created_at"], 1_690_000_000u64, "{failed}");
+        assert_eq!(failed["sequence_number"], 2, "{failed}");
+        assert_eq!(r["temperature"], Value::Null, "{failed}");
+        assert_eq!(r["top_p"], Value::Null, "{failed}");
+        assert!(
+            r.get("temperature").is_some() && r.get("top_p").is_some(),
+            "{failed}"
+        );
+    }
+
+    /// T2: a same-dialect Responses stream cut after its first frames ends on a `response.failed`
+    /// that continues the stream's own id, model, created_at and numbering. RED: a minted id, the
+    /// fallback `gpt-4o`, `sequence_number` 0 and invented `1.0` sampling members.
+    #[test]
+    fn a_responses_cut_continues_the_streams_identity() {
+        assert_continues_the_far_stream(true);
+    }
+
+    /// T2b: the same with event-less frames (a Responses payload always names its `type`).
+    #[test]
+    fn an_event_less_responses_cut_continues_the_streams_identity() {
+        assert_continues_the_far_stream(false);
+    }
+
+    /// T2c: a first frame that is no lifecycle frame (and a malformed one) latches nothing: the
+    /// bytes still relay exactly and the cut's `response.failed` is well formed, naming the model
+    /// the caller asked for rather than a fallback.
+    #[test]
+    fn a_responses_cut_after_a_non_lifecycle_first_frame_names_the_asked_model() {
+        let fars: [&[u8]; 2] = [
+            b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":0,\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"hel\"}\n\n",
+            b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\n\n",
+        ];
+        for far in fars {
+            let (_, relayed, cut) = cut_after(HOST, "responses", "responses", SSE, far);
+            assert_eq!(relayed, far, "the far end's frames relay byte-exact");
+            let failed = failed_frame(&cut);
+            let r = &failed["response"];
+            assert_eq!(r["model"], "p", "{failed}");
+            assert!(
+                r["id"].as_str().is_some_and(|id| id.starts_with("resp_")),
+                "{failed}"
+            );
+            assert!(failed["sequence_number"].is_u64(), "{failed}");
+            assert_eq!(r["status"], "failed", "{failed}");
+        }
+    }
+
+    /// T3 (guard): a cross-protocol stream to a Responses caller keeps one `response.id` from
+    /// `response.created` to `response.failed`, and numbers its frames strictly increasing.
+    #[test]
+    fn a_cross_protocol_responses_cut_keeps_one_id_and_increasing_numbers() {
+        let (_, relayed, cut) = cut_after(HOST, "responses", "openai", SSE, OPENAI_FIRST);
+        let mut all = relayed;
+        all.extend_from_slice(&cut);
+        let frames = payloads(&all);
+        let created = frames
+            .iter()
+            .find(|f| f["type"] == "response.created")
+            .expect("response.created");
+        let failed = failed_frame(&cut);
+        assert_eq!(
+            failed["response"]["id"], created["response"]["id"],
+            "{failed}"
+        );
+        let numbers: Vec<u64> = frames
+            .iter()
+            .map(|f| f["sequence_number"].as_u64().expect("numbered"))
+            .collect();
+        assert!(numbers.windows(2).all(|w| w[0] < w[1]), "{numbers:?}");
+    }
+}
