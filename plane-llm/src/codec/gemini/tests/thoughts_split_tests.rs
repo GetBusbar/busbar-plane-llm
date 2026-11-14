@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::codec::ir::{IrStreamEvent, IrUsage, IrUsageDetail};
-use crate::codec::protocol::{ProtocolReader as _, ProtocolWriter as _};
+use crate::codec::proto_codec::{ProtocolReader as _, ProtocolWriter as _};
 use crate::codec_diagnostics::warnings;
 use busbar_contract::Count;
 use serde_json::{json, Value};
