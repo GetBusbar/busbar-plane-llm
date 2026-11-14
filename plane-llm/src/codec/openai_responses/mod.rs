@@ -42,7 +42,7 @@ mod writer;
 /// Build this dialect's wire codec. A fresh instance per resolution: `ResponsesWriter` carries
 /// per-stream mutable state (`sequence`, `response_id`).
 pub fn protocol() -> Protocol {
-    Protocol::new(VENDOR_NAME, ResponsesReader, ResponsesWriter)
+    Protocol::new(VENDOR_NAME, ResponsesReader, ResponsesWriter::new())
 }
 
 /// Router detection for `/v1/responses` (rung 10).
@@ -124,7 +124,7 @@ pub(crate) const ENTRY: super::proto_codec::DialectEntry = super::proto_codec::D
     decl: &DECL,
     protocol,
     with_writer: |f| {
-        let w = ResponsesWriter;
+        let w = ResponsesWriter::new();
         f(&w)
     },
     with_reader: |f| f(&ResponsesReader),
@@ -1431,18 +1431,33 @@ struct ToolCallAccum {
     arguments: String,
 }
 
-/// Value-namespace constructor for [`ResponsesWriter`], so `Protocol::responses()` can write the
-/// bare literal.
+/// Test-only value-namespace constructor for [`ResponsesWriter`]: a `const` and a struct may
+/// share a name, so test sites keep writing the bare `ResponsesWriter` literal. Production
+/// builds each writer with [`ResponsesWriter::new`].
+#[cfg(test)]
 #[allow(non_upper_case_globals)]
 #[allow(clippy::declare_interior_mutable_const)]
-pub const ResponsesWriter: ResponsesWriter = ResponsesWriter {
-    sequence: AtomicU64::new(0),
-    started: AtomicBool::new(false),
-    failed: AtomicBool::new(false),
-    accumulation_failed: AtomicBool::new(false),
-    translate_cap: AtomicUsize::new(crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT),
-    stream: StreamCell::new(ResponsesStream::NEW),
-};
+pub const ResponsesWriter: ResponsesWriter = ResponsesWriter::new();
+
+impl ResponsesWriter {
+    /// A fresh writer with its own empty per-stream state; production builds one per resolution.
+    pub const fn new() -> Self {
+        ResponsesWriter {
+            sequence: AtomicU64::new(0),
+            started: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            accumulation_failed: AtomicBool::new(false),
+            translate_cap: AtomicUsize::new(crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT),
+            stream: StreamCell::new(ResponsesStream::NEW),
+        }
+    }
+}
+
+impl Default for ResponsesWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl ResponsesStream {
     /// A fresh stream: nothing captured, open or accumulated.

@@ -41,7 +41,7 @@ use crate::codec::egress_prep::LaneCaps;
 
 /// Build this dialect's wire codec (a fresh instance per resolution).
 pub fn protocol() -> Protocol {
-    Protocol::new(VENDOR_NAME, AnthropicReader, AnthropicWriter)
+    Protocol::new(VENDOR_NAME, AnthropicReader, AnthropicWriter::new())
 }
 
 /// A native Anthropic stream emits `event: ping` right after `message_start`; a translated stream
@@ -179,7 +179,7 @@ pub(crate) const ENTRY: super::proto_codec::DialectEntry = super::proto_codec::D
     decl: &DECL,
     protocol,
     with_writer: |f| {
-        let w = AnthropicWriter;
+        let w = AnthropicWriter::new();
         f(&w)
     },
     with_reader: |f| f(&AnthropicReader),
@@ -1447,20 +1447,34 @@ struct AnthropicStream {
     request_id: Option<String>,
 }
 
-/// Value-namespace constructor for [`AnthropicWriter`]. `protocol_for` builds a fresh writer per
-/// stream, so each use inlines an independent empty set.
+/// Test-only value-namespace constructor for [`AnthropicWriter`]: a `const` and a struct may
+/// share a name, so test sites keep writing the bare `AnthropicWriter` literal. Production
+/// builds each writer with [`AnthropicWriter::new`].
+#[cfg(test)]
 #[allow(non_upper_case_globals)]
 #[allow(clippy::declare_interior_mutable_const)]
-pub const AnthropicWriter: AnthropicWriter = AnthropicWriter {
-    stream: StreamCell::new(AnthropicStream {
-        wire_indices: std::collections::BTreeMap::new(),
-        open_block_indices: std::collections::BTreeSet::new(),
-        tool_input_started: std::collections::BTreeSet::new(),
-        invalid_tool_input: false,
-        message_id: None,
-        request_id: None,
-    }),
-};
+pub const AnthropicWriter: AnthropicWriter = AnthropicWriter::new();
+
+impl AnthropicWriter {
+    /// A fresh writer with its own empty per-stream state; production builds one per resolution.
+    pub const fn new() -> Self {
+        AnthropicWriter {
+            stream: StreamCell::new(AnthropicStream {
+                wire_indices: std::collections::BTreeMap::new(),
+                open_block_indices: std::collections::BTreeSet::new(),
+                tool_input_started: std::collections::BTreeSet::new(),
+                invalid_tool_input: false,
+                message_id: None,
+            }),
+        }
+    }
+}
+
+impl Default for AnthropicWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[cfg(test)]
 include!("tests/mod_anthropic_writer_helper.rs");
