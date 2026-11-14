@@ -114,12 +114,20 @@ impl ProtocolReader for GeminiReader {
         status: StatusCode,
         body: &[u8],
     ) -> busbar_contract::upstream::RawUpstreamError {
+        #[expect(
+            clippy::disallowed_types,
+            reason = "error: a far-end error body is read once, on the error path"
+        )]
         let json = crate::codec::json::parse::<serde_json::Value>(body).ok();
         let error_obj = json
             .as_ref()
             .and_then(|j| j.get(keys::ERROR_WORD))
             .and_then(|e| e.as_object());
 
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the far end's error code is owned by its RawUpstreamError, read once"
+        )]
         let provider_code = error_obj
             .and_then(|e_obj| e_obj.get(keys::CODE))
             .and_then(|c| {
@@ -139,6 +147,10 @@ impl ProtocolReader for GeminiReader {
             .and_then(|t| t.as_str())
             .map(String::from);
 
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a 400/413 body is lowercased once to name a context-length refusal"
+        )]
         let provider_code = {
             let st = status.as_u16();
             if st == 400 || st == 413 {
@@ -160,16 +172,19 @@ impl ProtocolReader for GeminiReader {
             }
         };
 
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a bad-key refusal owns its provider code, written once"
+        )]
         let (http_status, provider_code) = {
             let has_api_key_invalid_reason = error_obj
                 .and_then(|e_obj| e_obj.get(FIELD_DETAILS))
-                .and_then(serde_json::Value::as_array)
+                .and_then(|v| v.as_array())
                 .is_some_and(|details| {
                     details.iter().any(|d| {
-                        d.get("@type").and_then(serde_json::Value::as_str)
-                            == Some(GEMINI_ERROR_INFO_TYPE_URL)
+                        d.get("@type").and_then(|v| v.as_str()) == Some(GEMINI_ERROR_INFO_TYPE_URL)
                             && d.get(keys::REASON)
-                                .and_then(serde_json::Value::as_str)
+                                .and_then(|v| v.as_str())
                                 .is_some_and(|r| {
                                     r.eq_ignore_ascii_case(GEMINI_ERROR_REASON_API_KEY_INVALID)
                                 })
@@ -178,7 +193,7 @@ impl ProtocolReader for GeminiReader {
 
             let api_key_message = error_obj
                 .and_then(|error| error.get(keys::MESSAGE))
-                .and_then(serde_json::Value::as_str)
+                .and_then(|v| v.as_str())
                 .is_some_and(|message| {
                     message.eq_ignore_ascii_case(GEMINI_BAD_KEY_MESSAGE)
                         || message
@@ -793,7 +808,7 @@ impl ProtocolReader for GeminiReader {
                                         index: ir_idx,
                                         block: crate::codec::ir::IrBlockMeta::ToolUse {
                                             id,
-                                            name: name_val.clone(),
+                                            name: name_val,
                                         },
                                         refusal: false,
                                     });
@@ -867,10 +882,12 @@ impl ProtocolReader for GeminiReader {
                 let (target, start) = c
                     .start_index
                     .and_then(|start| state.gemini_citations.owner(start))
-                    .unwrap_or((
-                        state.text_index.unwrap_or(usize::MAX),
-                        state.text_block_start,
-                    ));
+                    .unwrap_or_else(|| {
+                        (
+                            state.text_index.unwrap_or(usize::MAX),
+                            state.text_block_start,
+                        )
+                    });
                 let block_start = i64::try_from(start).unwrap_or(i64::MAX);
                 if block_start > 0 {
                     c.start_index = c.start_index.map(|s| (s - block_start).max(0));

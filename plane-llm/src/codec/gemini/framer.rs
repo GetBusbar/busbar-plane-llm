@@ -18,7 +18,6 @@
 )]
 
 use super::*;
-use crate::codec::keys;
 
 /// Re-frame a Gemini SSE response stream as the JSON-array format a native `:streamGenerateContent`
 pub struct GeminiJsonArrayFramer {
@@ -75,7 +74,10 @@ impl GeminiJsonArrayFramer {
                 out.push(b'[');
                 self.started = true;
             }
-            out.extend_from_slice(data.to_string().as_bytes());
+            if serde_json::to_writer(&mut out, &data).is_err() {
+                self.aborted = true;
+                break;
+            }
         }
 
         if self.frames.pending() > Self::MAX_BUF {
@@ -126,9 +128,6 @@ impl GeminiJsonArrayFramer {
             return Vec::new();
         }
         self.finished = true;
-        let err = serde_json::json!({
-            (keys::ERROR_WORD): { (keys::CODE): code, (keys::MESSAGE): message, (keys::STATUS): status }
-        });
         let mut out: Vec<u8> = Vec::new();
         if self.started {
             out.push(b',');
@@ -136,10 +135,32 @@ impl GeminiJsonArrayFramer {
             out.push(b'[');
             self.started = true;
         }
-        out.extend_from_slice(err.to_string().as_bytes());
+        let err = ErrorElement {
+            error: ErrorStatus {
+                code,
+                message,
+                status,
+            },
+        };
+        // Serializing two borrowed structs of a u16 and two strs into a Vec cannot fail.
+        let _ = serde_json::to_writer(&mut out, &err);
         out.push(b']');
         out
     }
+}
+
+/// The in-band `{"error":{"code","message","status"}}` element (`google.rpc.Status`), written
+/// straight into the framer's output in the key order the wire carries.
+#[derive(serde::Serialize)]
+struct ErrorElement<'a> {
+    error: ErrorStatus<'a>,
+}
+
+#[derive(serde::Serialize)]
+struct ErrorStatus<'a> {
+    code: u16,
+    message: &'a str,
+    status: &'a str,
 }
 
 impl crate::codec::protocol::ArrayStreamFramer for GeminiJsonArrayFramer {

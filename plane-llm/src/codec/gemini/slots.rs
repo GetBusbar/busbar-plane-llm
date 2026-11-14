@@ -211,18 +211,25 @@ pub(super) fn read_gemini_allowed_tools(
     tool_config: Option<&serde_json::Value>,
 ) -> Option<Vec<String>> {
     let fcc = tool_config?.get(FIELD_FUNCTION_CALLING_CONFIG)?;
-    let mode = fcc.get(keys::MODE).and_then(|m| m.as_str())?.to_uppercase();
-    let names: Vec<String> = fcc
-        .get(FIELD_ALLOWED_FUNCTION_NAMES)?
-        .as_array()?
-        .iter()
-        .filter_map(|n| n.as_str().map(str::to_string))
-        .collect();
-    match mode.as_str() {
-        GEMINI_ANY if names.len() > 1 => Some(names),
-        GEMINI_AUTO if !names.is_empty() => Some(names),
-        _ => None,
+    let mode = fcc.get(keys::MODE).and_then(|m| m.as_str())?;
+    let listed = fcc.get(FIELD_ALLOWED_FUNCTION_NAMES)?.as_array()?;
+    let named = listed.iter().filter(|n| n.is_string()).count();
+    let restricts = if mode.eq_ignore_ascii_case(GEMINI_ANY) {
+        named > 1
+    } else if mode.eq_ignore_ascii_case(GEMINI_AUTO) {
+        named > 0
+    } else {
+        false
+    };
+    if !restricts {
+        return None;
     }
+    Some(
+        listed
+            .iter()
+            .filter_map(|n| n.as_str().map(str::to_string))
+            .collect(),
+    )
 }
 
 /// `generationConfig.responseModalities` → the IR output modalities (IR-19). An unknown word is
