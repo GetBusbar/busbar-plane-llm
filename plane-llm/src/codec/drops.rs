@@ -1029,9 +1029,15 @@ impl Carried {
                 Cover::Above => {}
             }
         }
-        let mut path = String::with_capacity(root.len() + 64);
+        thread_local! {
+            /// The walk's path buffer, kept between walks (one per stream frame) on this thread.
+            static WALK_PATH: std::cell::Cell<String> = const { std::cell::Cell::new(String::new()) };
+        }
+        let mut path = WALK_PATH.take();
+        path.clear();
         path.push_str(root);
         self.walk(body, &mut path, &mut out);
+        WALK_PATH.set(path);
         out.ordered
     }
 

@@ -127,7 +127,7 @@ impl RootUsage {
         }
         if !self.scalar.is_empty() {
             if matches!(byte, b',' | b'}' | b']' | b' ' | b'\n' | b'\r' | b'\t') {
-                if serde_json::from_slice::<Value>(&self.scalar).is_err() {
+                if serde_json::from_slice::<serde::de::IgnoredAny>(&self.scalar).is_err() {
                     self.bad = true;
                     return;
                 }
@@ -273,7 +273,7 @@ impl RootUsage {
                     self.string = false;
                     if self.key {
                         if self.stack.len() == 1 {
-                            let name = serde_json::from_slice::<String>(&self.key_bytes).ok();
+                            let name = key_name(&self.key_bytes);
                             self.array_key = match name.as_deref() {
                                 Some("data") => Some(0),
                                 Some("predictions") => Some(1),
@@ -297,27 +297,32 @@ impl RootUsage {
                                 self.output_bytes = 0;
                                 self.output_bad = !self.seen.insert("output".into());
                             }
-                            self.name = name.filter(|s| {
-                                if self.tool_item {
-                                    matches!(
-                                        s.as_str(),
-                                        "id" | "type" | "status" | "container_id" | "environment"
-                                    )
-                                } else {
-                                    matches!(
-                                        s.as_str(),
-                                        "usage"
-                                            | "usageMetadata"
-                                            | "meta"
-                                            | "trace"
-                                            | "status"
-                                            | "error"
-                                            | "metrics"
-                                            | "inputTextTokenCount"
-                                            | "tool_usage"
-                                    )
-                                }
-                            });
+                            self.name = name
+                                .filter(|s| {
+                                    if self.tool_item {
+                                        matches!(
+                                            &**s,
+                                            "id" | "type"
+                                                | "status"
+                                                | "container_id"
+                                                | "environment"
+                                        )
+                                    } else {
+                                        matches!(
+                                            &**s,
+                                            "usage"
+                                                | "usageMetadata"
+                                                | "meta"
+                                                | "trace"
+                                                | "status"
+                                                | "error"
+                                                | "metrics"
+                                                | "inputTextTokenCount"
+                                                | "tool_usage"
+                                        )
+                                    }
+                                })
+                                .map(std::borrow::Cow::into_owned);
                             if let Some(name) = &self.name {
                                 if !self.seen.insert(name.clone()) {
                                     self.ambiguous.insert(name.clone());
@@ -329,7 +334,7 @@ impl RootUsage {
                             }
                         }
                         if self.stack.len() == 3 {
-                            let name = serde_json::from_slice::<String>(&self.key_bytes).ok();
+                            let name = key_name(&self.key_bytes);
                             self.item_key = match (self.array_key, name.as_deref()) {
                                 (Some(0), Some("b64_json"))
                                 | (Some(1), Some("bytesBase64Encoded")) => Some(0),
@@ -371,11 +376,7 @@ impl RootUsage {
             if self.character.len() > 6 && self.character.len() < 12 {
                 return;
             }
-            let mut quoted = Vec::with_capacity(14);
-            quoted.push(b'"');
-            quoted.extend_from_slice(&self.character);
-            quoted.push(b'"');
-            if serde_json::from_slice::<String>(&quoted).is_err() {
+            if !escape_reads(&self.character) {
                 self.bad = true;
             }
             self.character.clear();
@@ -517,6 +518,41 @@ impl RootUsage {
             return None;
         }
         serde_json::to_vec(&self.values).ok()
+    }
+}
+
+/// A quoted member name as read (`"…"`, at most the scanner's bounded prefix): borrowed when it
+/// holds no escape, decoded otherwise; `None` where serde_json would not read it as a string.
+fn key_name(quoted: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
+    match serde_json::from_slice::<&str>(quoted) {
+        Ok(name) => Some(std::borrow::Cow::Borrowed(name)),
+        Err(_) => serde_json::from_slice::<String>(quoted)
+            .ok()
+            .map(std::borrow::Cow::Owned),
+    }
+}
+
+/// Whether one escape the scanner gathered (`\x`, `\uXXXX`, or a leading surrogate's
+/// `\uXXXX\uXXXX`) reads as serde_json reads it inside a UTF-8 string: a known short escape, or
+/// four hex digits naming a scalar value, a leading surrogate only with its trailing one. (The
+/// scanner gathers twelve bytes only after a leading surrogate.)
+fn escape_reads(escape: &[u8]) -> bool {
+    fn hex4(digits: &[u8]) -> Option<u16> {
+        digits.iter().try_fold(0u16, |n, d| {
+            Some(n * 16 + u16::try_from((*d as char).to_digit(16)?).ok()?)
+        })
+    }
+    match escape {
+        [b'\\', b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't'] => true,
+        [b'\\', b'u', unit @ ..] if unit.len() == 4 => {
+            hex4(unit).is_some_and(|n| !(0xD800..=0xDFFF).contains(&n))
+        }
+        [b'\\', b'u', lead @ .., b'\\', b'u', _, _, _, _] if lead.len() == 4 => {
+            let trail = &escape[8..];
+            hex4(lead).is_some_and(|n| (0xD800..=0xDBFF).contains(&n))
+                && hex4(trail).is_some_and(|n| (0xDC00..=0xDFFF).contains(&n))
+        }
+        _ => false,
     }
 }
 
