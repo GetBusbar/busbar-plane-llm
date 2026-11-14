@@ -25,7 +25,10 @@ pub use busbar_plane_llm::{door, DECLARES, MACRO_DOOR};
         clippy::allow_attributes_without_reason
     )
 )]
-#[allow(unsafe_code)]
+#[expect(
+    unsafe_code,
+    reason = "boot: the export_door macro emits the plugin's one #[no_mangle] entry symbol"
+)]
 mod exported {
     busbar_contract::export_door!(busbar_plane_llm::door);
 }

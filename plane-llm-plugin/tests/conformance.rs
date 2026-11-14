@@ -3379,7 +3379,7 @@ fn llm_declares_its_actual_statement_needs_and_requested_profile() {
         .iter()
         .map(|need| need.transport.as_str())
         .collect();
-    needs.sort();
+    needs.sort_unstable();
     needs.dedup();
     let mut declared: Vec<_> = declared["needs"]
         .as_array()
@@ -3387,7 +3387,7 @@ fn llm_declares_its_actual_statement_needs_and_requested_profile() {
         .iter()
         .map(|need| need.as_str().unwrap())
         .collect();
-    declared.sort();
+    declared.sort_unstable();
     declared.dedup();
     assert_eq!(needs, declared);
     if std::env::var_os("BUSBAR_EXPECT_RELEASE").is_some() {

@@ -24,6 +24,39 @@
 
 use serde_json::Value;
 
+/// How many registered dialects declare an array-stream shim key.
+const SHIM_KEY_COUNT: usize = shim_key_count();
+
+/// Every registered dialect's array-stream shim key, in [`crate::codec::DIALECTS`] order, gathered at
+/// compile time so the strip does not walk the dialect table per body.
+const SHIM_KEYS: [&str; SHIM_KEY_COUNT] = shim_keys();
+
+const fn shim_key_count() -> usize {
+    let dialects = crate::codec::DIALECTS;
+    let (mut i, mut n) = (0, 0);
+    while i < dialects.len() {
+        if dialects[i].decl.array_stream_shim_key.is_some() {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+const fn shim_keys<const N: usize>() -> [&'static str; N] {
+    let dialects = crate::codec::DIALECTS;
+    let mut out = [""; N];
+    let (mut i, mut n) = (0, 0);
+    while i < dialects.len() {
+        if let Some(key) = dialects[i].decl.array_stream_shim_key {
+            out[n] = key;
+            n += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Remove the router-internal shim keys the route layer injects for path-model ingress protocols
 /// (`gemini`, `bedrock`), whose wire carries the model in the URL and stream intent in the path.
 ///
@@ -42,10 +75,7 @@ use serde_json::Value;
 pub fn strip_router_shim_keys(v: &mut Value, egress_protocol: &str) -> bool {
     let mut changed = false;
     if let Some(obj) = v.as_object_mut() {
-        for key in crate::codec::DECLS
-            .iter()
-            .filter_map(|d| d.array_stream_shim_key)
-        {
+        for key in SHIM_KEYS {
             if obj.remove(key).is_some() {
                 changed = true;
             }

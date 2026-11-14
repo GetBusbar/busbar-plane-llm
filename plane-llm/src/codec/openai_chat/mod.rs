@@ -33,12 +33,10 @@ use crate::codec::protocol::*;
 use busbar_contract::upstream::CanonicalSignal;
 use busbar_contract::upstream::StatusClass;
 
-#[allow(unused_imports)]
 use super::proto_codec::*;
 use crate::codec::egress_prep::{LaneCaps, MaxOutputKey};
 use crate::codec::usage_count::{CountRead, CountSlot, UsageCount};
 
-#[allow(unused_imports)]
 use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter, StreamFraming};
 
 #[rustfmt::skip]
@@ -539,13 +537,26 @@ fn media_part_from_ir(
 /// Map an audio mime onto `input_audio.format`, or `None` when it has no form in the closed
 /// `{wav, mp3}` enum.
 fn openai_audio_input_format(media_type: &str) -> Option<&'static str> {
-    match media_type.to_ascii_lowercase().as_str() {
+    let mut buf = [0u8; ASCII_LOWER_MAX];
+    match ascii_lower(media_type, &mut buf)? {
         keys::AUDIO_MPEG | "audio/mp3" | "audio/mpeg3" | "audio/x-mpeg-3" => Some(FORMAT_MP3),
         AUDIO_WAV | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" | "audio/x-pn-wav" => {
             Some(keys::WAV)
         }
         _ => None,
     }
+}
+
+/// The longest word [`ascii_lower`] folds; every mime and extension this dialect matches is shorter.
+const ASCII_LOWER_MAX: usize = 32;
+
+/// `word` ASCII-lowercased into `buf` (the bytes `str::to_ascii_lowercase` yields, without a heap
+/// copy), or `None` when it is longer than the buffer and so matches no listed word.
+fn ascii_lower<'b>(word: &str, buf: &'b mut [u8; ASCII_LOWER_MAX]) -> Option<&'b str> {
+    let out = buf.get_mut(..word.len())?;
+    out.copy_from_slice(word.as_bytes());
+    out.make_ascii_lowercase();
+    std::str::from_utf8(out).ok()
 }
 
 /// The Chat content-part kinds this reader models.
@@ -791,10 +802,14 @@ fn read_openai_block(block_val: &serde_json::Value) -> Result<crate::codec::ir::
 /// The media type of a bare-base64 `file.file_data` payload, from its `filename` extension;
 /// `application/octet-stream` when there is none or it is unlisted (no type is invented).
 fn file_media_type_from_name(name: Option<&str>) -> &'static str {
-    let ext = name
-        .and_then(|n| n.rsplit_once('.'))
-        .map(|(_, e)| e.to_ascii_lowercase())
-        .unwrap_or_default();
+    let mut buf = [0u8; ASCII_LOWER_MAX];
+    let ext = match name.and_then(|n| n.rsplit_once('.')) {
+        Some((_, e)) => match ascii_lower(e, &mut buf) {
+            Some(e) => e,
+            None => return keys::APPLICATION_OCTET_STREAM,
+        },
+        None => "",
+    };
     const CHAT_MEDIA_TYPES: &[(&str, &str)] = &[
         ("htm", "text/html"),
         ("json", "application/json"),
@@ -810,7 +825,7 @@ fn file_media_type_from_name(name: Option<&str>) -> &'static str {
             crate::codec::dialect::IMAGE_MEDIA_TYPES,
             CHAT_MEDIA_TYPES,
         ],
-        &ext,
+        ext,
     )
     .unwrap_or(keys::APPLICATION_OCTET_STREAM)
 }
@@ -1122,8 +1137,14 @@ struct OpenAiStream {
 }
 
 /// Value-namespace constructor for [`OpenAiWriter`], like the sibling writers' consts: a `const`
-#[allow(non_upper_case_globals)]
-#[allow(clippy::declare_interior_mutable_const)]
+#[expect(
+    non_upper_case_globals,
+    reason = "config: a value-namespace twin of the OpenAiWriter type keeps the bare literal"
+)]
+#[expect(
+    clippy::declare_interior_mutable_const,
+    reason = "config: each use of the const is a fresh per-resolution writer with its own cell"
+)]
 pub const OpenAiWriter: OpenAiWriter = OpenAiWriter {
     stream: StreamCell::new(OpenAiStream {
         chunk_id: None,
