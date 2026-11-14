@@ -28,8 +28,10 @@ bytes = { workspace = true }
 # The event-stream frame checksum (CRC-32/ISO-HDLC) and the synthesized-id hex codec.
 crc32fast = { workspace = true }
 hex = { workspace = true }
-# The one wire-compatible hasher: synthesized tool-call ids keep 1.5.5's bytes (codec::tool_call_id).
-siphasher = { workspace = true }
+# The signature envelope's base64url payload.
+base64 = { workspace = true }
+# Path-segment percent decoding (provider and model names in the convenience routes).
+percent-encoding = { workspace = true }
 tracing = { workspace = true }
 zeroize = { workspace = true }
 

@@ -329,6 +329,7 @@ dependencies = [
 name = "busbar-plane-llm"
 version = "1.6.0"
 dependencies = [
+ "base64",
  "busbar-contract",
  "busbar-kernel",
  "busbar-plugin-loader",
@@ -338,6 +339,7 @@ dependencies = [
  "getrandom 0.3.4",
  "hex",
  "jsonschema",
+ "percent-encoding",
  "serde",
  "serde_json",
  "siphasher",
