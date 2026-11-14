@@ -1416,6 +1416,10 @@ mod ir_round3_tests;
 #[path = "tests/usage_census_tests.rs"]
 mod usage_census_tests;
 
+#[cfg(test)]
+#[path = "tests/billed_units_ledger_tests.rs"]
+mod billed_units_ledger_tests;
+
 /// The answer slots on the Cohere wire, and the cache-read count row.
 #[cfg(test)]
 #[path = "tests/df_map_audit_tests.rs"]
