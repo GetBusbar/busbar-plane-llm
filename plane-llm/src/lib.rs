@@ -242,3 +242,8 @@ mod regression_both_ways;
 #[cfg(test)]
 #[path = "tests/driver_private.rs"]
 mod regression_driver_private;
+
+#[cfg(test)]
+#[allow(unsafe_code)]
+#[path = "tests/egress_refusal_audit.rs"]
+mod regression_egress_refusal_audit;

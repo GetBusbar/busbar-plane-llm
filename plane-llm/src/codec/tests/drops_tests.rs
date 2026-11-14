@@ -992,10 +992,8 @@ fn egress_dropped_controls_reports_the_right_controls_per_dialect() {
         .read_request(&body)
         .expect("openai body must parse to IR");
     let default_lane = crate::codec::chat_handle::ChatReqHandle(ir.clone(), Default::default());
-    assert_eq!(
-        default_lane.egress_dropped_controls("anthropic"),
-        vec!["response_format"]
-    );
+    // JSON output mode on Anthropic is carried or REFUSED (the writer's `Err`), never dropped.
+    assert!(default_lane.egress_dropped_controls("anthropic").is_empty());
     assert_eq!(
         default_lane.egress_dropped_controls("bedrock"),
         vec!["response_format", "tool_choice=none"]
@@ -1008,10 +1006,7 @@ fn egress_dropped_controls_reports_the_right_controls_per_dialect() {
             ..Default::default()
         },
     );
-    assert_eq!(
-        native_lane.egress_dropped_controls("anthropic"),
-        vec!["response_format"]
-    );
+    assert!(native_lane.egress_dropped_controls("anthropic").is_empty());
 }
 
 #[test]

@@ -1432,6 +1432,10 @@ mod ir_round3_tests;
 #[path = "tests/df_map_audit_tests.rs"]
 mod df_map_audit_tests;
 
+#[cfg(test)]
+#[path = "tests/thoughts_split_tests.rs"]
+mod thoughts_split_tests;
+
 /// A candidate's and the prompt's `safetyRatings[]` to IR safety verdicts: the category, with
 /// `blocked` as both `flagged` and `blocked`.
 fn read_safety_ratings(
