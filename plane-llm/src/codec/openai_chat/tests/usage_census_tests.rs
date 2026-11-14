@@ -30,7 +30,7 @@ const OPENAI_COUNT_CLASSES: &[(&str, Class)] = &[
     ),
     (
         "prompt_tokens_details.cache_write_tokens",
-        Class::SliceOf("prompt_tokens"),
+        Class::Ledgered(-1, 0, 1, 0),
     ),
     (
         "prompt_tokens_details.audio_tokens",
