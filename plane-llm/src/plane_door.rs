@@ -1032,6 +1032,16 @@ fn push_claims(all: &mut Vec<ClaimSpec>) {
         claim.refusal_dialect = dialect_of(crate::exchange::arrive::envelope_for(path));
         claim
     });
+    let model = std::iter::once({
+        let mut claim = ClaimSpec::new(
+            "GET",
+            crate::exchange::catalog::MODEL_PATH_PREFIX,
+            TRANSPORT,
+            CLAIM_CATALOG,
+        );
+        claim.refusal_dialect = dialect_of("openai");
+        claim
+    });
     let claimed = DIALECT_CLAIMS
         .iter()
         .copied()
@@ -1059,22 +1069,13 @@ fn push_claims(all: &mut Vec<ClaimSpec>) {
         claim.refusal_dialect = dialect_of(fallback);
         claim
     });
-    all.extend(
-        claimed
-            .chain(entries)
-            .chain(signed)
-            .chain(catalogs)
-            .chain(fallbacks),
-    );
-}
-
-/// The plane's claims ([`push_claims`]) on their own.
-#[cfg(test)]
-#[must_use]
-pub fn claims() -> Vec<ClaimSpec> {
-    let mut all = Vec::new();
-    push_claims(&mut all);
-    all
+    claimed
+        .chain(entries)
+        .chain(signed)
+        .chain(catalogs)
+        .chain(model)
+        .chain(fallbacks)
+        .collect()
 }
 
 /// The receivers' claims: each webhook receiver its `webhooks:` section switches on, an exact path

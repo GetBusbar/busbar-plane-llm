@@ -1,0 +1,22 @@
+{
+  "schema": "busbar.external-judges/1",
+  "beranekio": {
+    "repository": "https://github.com/beranekio/openai-compatibility-tester",
+    "commit": "65fbb9b836e8f3ce417d10bca1b06a8a789eb528",
+    "archive_sha256": "5a9c223879739cd9f1383ca9ba9e509d634ccbb661fef0de8c286f899357f09b",
+    "license": "MIT",
+    "sdk": "openai-go/v3 v3.91.1",
+    "default_suites": ["models", "models_get", "chat_completions", "chat_completions_stream", "responses", "responses_stream"],
+    "additional_requested_suites": ["audio_transcriptions", "audio_speech"]
+  },
+  "gpt_oss": {
+    "repository": "https://github.com/openai/gpt-oss",
+    "commit": "277020131d524f06bed5f66b694a92ed7f6e5224",
+    "archive_sha256": "671746a14ea017761f595f27eeed83b53dd0632714e845c91dbf51c2fcf3f8ba",
+    "license": "Apache-2.0",
+    "case_file": "compatibility-test/cases.jsonl",
+    "api_types": ["chat", "responses"],
+    "repetitions": 5,
+    "dependency": "A genuine tool-calling model endpoint and authorization to use it. The published case roster requires model semantics; a scripted response fixture cannot qualify it."
+  }
+}
