@@ -13,7 +13,7 @@ use crate::codec::leaf_codec::LeafCodec;
 use busbar_contract::operation::OpVerb;
 use busbar_contract::SlabBytes;
 use bytes::Bytes;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 pub struct BedrockRequestHandler;
 /// This protocol's own chat instance; remove it and the registry arm and chat 404s via the
@@ -104,11 +104,15 @@ fn invoke_drop(name: &'static str) {
 /// IR to Titan image request wire ([`BedrockImage::write_request`]): `taskType`, prompt `text` and
 /// `numberOfImages` only.
 pub fn write_image_request(r: &crate::codec::ir::image::ImageReq) -> Bytes {
-    let body = json!({
-        "taskType": "TEXT_IMAGE",
-        (super::TEXT_TO_IMAGE_PARAMS): { (keys::TEXT): r.prompt.clone().unwrap_or_default() },
-        (super::IMAGE_GENERATION_CONFIG): { (super::NUMBER_OF_IMAGES): r.n.unwrap_or(1) },
-    });
+    let body = TitanImageRequest {
+        image_generation_config: TitanImageConfig {
+            number_of_images: r.n.unwrap_or(1),
+        },
+        task_type: "TEXT_IMAGE",
+        text_to_image_params: TitanTextParams {
+            text: r.prompt.as_deref().unwrap_or(""),
+        },
+    };
     for (name, present) in [
         ("negative_prompt", r.negative_prompt.is_some()),
         (keys::SEED, r.seed.is_some()),
@@ -136,10 +140,108 @@ pub fn write_image_response(r: &crate::codec::ir::image::ImageResp) -> WireBody 
             );
         }
     }
-    let images: Vec<&str> = r.images.iter().filter_map(|i| i.b64.as_deref()).collect();
+    let body = TitanImageResponse {
+        images: Base64Images(&r.images),
+    };
     WireBody::json(SlabBytes::from(
-        serde_json::to_vec(&json!({ (super::IMAGES): images })).unwrap_or_default(),
+        serde_json::to_vec(&body).unwrap_or_default(),
     ))
+}
+
+// The InvokeModel wire bodies, serialized straight from borrowed IR (no JSON tree, no copies).
+// Members are declared in sorted key order: the bytes are those the sorted-map tree they replace
+// wrote.
+
+/// Titan image request: `{imageGenerationConfig, taskType, textToImageParams}`.
+#[derive(serde::Serialize)]
+struct TitanImageRequest<'a> {
+    #[serde(rename = "imageGenerationConfig")]
+    image_generation_config: TitanImageConfig,
+    #[serde(rename = "taskType")]
+    task_type: &'static str,
+    #[serde(rename = "textToImageParams")]
+    text_to_image_params: TitanTextParams<'a>,
+}
+
+#[derive(serde::Serialize)]
+struct TitanImageConfig {
+    #[serde(rename = "numberOfImages")]
+    number_of_images: u32,
+}
+
+#[derive(serde::Serialize)]
+struct TitanTextParams<'a> {
+    text: &'a str,
+}
+
+/// Titan image response: `{images: [b64, ...]}`.
+#[derive(serde::Serialize)]
+struct TitanImageResponse<'a> {
+    images: Base64Images<'a>,
+}
+
+/// The base64 payloads of `images` in order, skipping the URL-only ones Titan cannot carry.
+struct Base64Images<'a>(&'a [crate::codec::framework::ImageOutput]);
+
+impl serde::Serialize for Base64Images<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.0.iter().filter_map(|i| i.b64.as_deref()))
+    }
+}
+
+/// Titan embeddings request: `{dimensions?, inputText}`.
+#[derive(serde::Serialize)]
+struct TitanEmbeddingsRequest<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dimensions: Option<u32>,
+    #[serde(rename = "inputText")]
+    input_text: &'a str,
+}
+
+/// Titan embeddings response: `{embedding, inputTextTokenCount?}`.
+#[derive(serde::Serialize)]
+struct TitanEmbeddingsResponse<'a> {
+    embedding: &'a [f32],
+    #[serde(
+        rename = "inputTextTokenCount",
+        skip_serializing_if = "Option::is_none"
+    )]
+    input_text_token_count: Option<Value>,
+}
+
+/// Bedrock rerank request: `{api_version, documents, query, top_n?}`.
+#[derive(serde::Serialize)]
+struct RerankRequestWire<'a> {
+    api_version: u32,
+    documents: &'a [String],
+    query: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_n: Option<u32>,
+}
+
+/// Bedrock rerank response: `{id?, results: [{index, relevance_score}]}`.
+#[derive(serde::Serialize)]
+struct RerankResponseWire<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
+    results: RerankResults<'a>,
+}
+
+/// Each result's `{index, relevance_score}`; the echoed document is dropped (Bedrock has no slot).
+struct RerankResults<'a>(&'a [crate::codec::ir::rerank::RerankResult]);
+
+impl serde::Serialize for RerankResults<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(serde::Serialize)]
+        struct Row {
+            index: usize,
+            relevance_score: f64,
+        }
+        s.collect_seq(self.0.iter().map(|x| Row {
+            index: x.index,
+            relevance_score: x.relevance_score,
+        }))
+    }
 }
 
 /// Amazon Titan Embeddings via `/model/{id}/invoke`: `inputText` (+ v2 dims/normalize). The model
@@ -189,7 +291,7 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
                      multi-input request (the rest are not sent)"
                 );
             }
-            v.first().cloned().unwrap_or_default()
+            v.first().map_or("", String::as_str)
         }
         other => {
             crate::codec::drops::writer_drop!(
@@ -199,13 +301,13 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
                 "Titan embeddings takes text input only; dropping a non-text embeddings \
                  input ({other:?} kind) with no analog"
             );
-            String::new()
+            ""
         }
     };
-    let mut body = json!({ (super::INPUT_TEXT): text });
-    if let Some(d) = r.dimensions {
-        body[keys::DIMENSIONS] = json!(d);
-    }
+    let body = TitanEmbeddingsRequest {
+        dimensions: r.dimensions,
+        input_text: text,
+    };
 
     if r.normalize.is_some() {
         invoke_drop(super::NORMALIZE);
@@ -215,24 +317,25 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
 
 /// IR to Titan embeddings response wire ([`BedrockEmbeddings::write_response`]).
 pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
-    let floats: Vec<f32> = r
+    let floats: &[f32] = r
         .embeddings
         .first()
         .and_then(|item| match item.vectors.get(&EncFmt::Float) {
-            Some(VectorData::Float(v)) => Some(v.clone()),
+            Some(VectorData::Float(v)) => Some(v.as_slice()),
             _ => None,
         })
         .unwrap_or_default();
-    let mut body = json!({ (keys::EMBEDDING): floats });
-    if let Some(u) = &r.usage {
-        body[super::INPUT_TEXT_TOKEN_COUNT] =
-            crate::codec::usage_count::wire_token_count(u, "input", u.input);
-    }
+    let body = TitanEmbeddingsResponse {
+        embedding: floats,
+        input_text_token_count: r
+            .usage
+            .as_ref()
+            .map(|u| crate::codec::usage_count::wire_token_count(u, "input", u.input)),
+    };
     WireBody::json(SlabBytes::from(
         serde_json::to_vec(&body).unwrap_or_default(),
     ))
 }
-
 /// Bedrock rerank models (`cohere.rerank-*`, `amazon.rerank-*`) via `/model/{id}/invoke`:
 struct BedrockRerank;
 
@@ -271,14 +374,12 @@ leaf_op! {
 
 /// IR to rerank request wire ([`BedrockRerank::write_request`]).
 pub fn write_rerank_request(r: &crate::codec::ir::rerank::RerankReq) -> Bytes {
-    let mut body = json!({
-        (keys::QUERY): r.query,
-        (keys::DOCUMENTS): r.documents,
-        "api_version": 2,
-    });
-    if let Some(n) = r.top_n {
-        body[keys::TOP_N] = json!(n);
-    }
+    let body = RerankRequestWire {
+        api_version: 2,
+        documents: &r.documents,
+        query: &r.query,
+        top_n: r.top_n,
+    };
 
     if r.return_documents.is_some() {
         invoke_drop(keys::RETURN_DOCUMENTS);
@@ -291,15 +392,10 @@ pub fn write_rerank_response(r: &crate::codec::ir::rerank::RerankResp) -> WireBo
     if r.results.iter().any(|x| x.document.is_some()) {
         invoke_drop(keys::DOCUMENT);
     }
-    let results: Vec<Value> = r
-        .results
-        .iter()
-        .map(|x| json!({"index": x.index, "relevance_score": x.relevance_score}))
-        .collect();
-    let mut body = json!({ (keys::RESULTS): results });
-    if let Some(id) = &r.id {
-        body[keys::ID] = json!(id);
-    }
+    let body = RerankResponseWire {
+        id: r.id.as_deref(),
+        results: RerankResults(&r.results),
+    };
     WireBody::json(SlabBytes::from(
         serde_json::to_vec(&body).unwrap_or_default(),
     ))
@@ -319,32 +415,30 @@ pub fn read_image_request(
     body: &[u8],
     _content_type: &str,
 ) -> Result<crate::codec::ir::image::ImageReq, IngressReject> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a malformed body owns its parser message on the refusal"
+    )]
     let wire: Value =
         serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
-    let params = wire
-        .get(super::TEXT_TO_IMAGE_PARAMS)
-        .cloned()
-        .unwrap_or_default();
-    let cfg = wire
-        .get(super::IMAGE_GENERATION_CONFIG)
-        .cloned()
-        .unwrap_or_default();
+    // Members read in place under each section; an absent or non-object section reads as empty.
+    let param = |k: &str| wire.get(super::TEXT_TO_IMAGE_PARAMS).and_then(|p| p.get(k));
+    let cfg = |k: &str| {
+        wire.get(super::IMAGE_GENERATION_CONFIG)
+            .and_then(|c| c.get(k))
+    };
     Ok(crate::codec::ir::image::ImageReq {
-        prompt: params
-            .get(keys::TEXT)
+        prompt: param(keys::TEXT)
             .and_then(Value::as_str)
             .map(str::to_string),
-        negative_prompt: params
-            .get(super::NEGATIVE_TEXT)
+        negative_prompt: param(super::NEGATIVE_TEXT)
             .and_then(Value::as_str)
             .map(str::to_string),
-        n: cfg
-            .get(super::NUMBER_OF_IMAGES)
+        n: cfg(super::NUMBER_OF_IMAGES)
             .and_then(Value::as_u64)
             .and_then(|n| u32::try_from(n).ok()),
-        seed: cfg.get(keys::SEED).and_then(Value::as_u64),
-        guidance_scale: cfg
-            .get(super::CFG_SCALE)
+        seed: cfg(keys::SEED).and_then(Value::as_u64),
+        guidance_scale: cfg(super::CFG_SCALE)
             .and_then(Value::as_f64)
             .map(|f| {
                 let value = f as f32;
@@ -355,8 +449,8 @@ pub fn read_image_request(
             .transpose()?,
 
         size: match (
-            cfg.get(super::WIDTH).and_then(Value::as_u64),
-            cfg.get(super::HEIGHT).and_then(Value::as_u64),
+            cfg(super::WIDTH).and_then(Value::as_u64),
+            cfg(super::HEIGHT).and_then(Value::as_u64),
         ) {
             (Some(w), Some(h)) => match (u32::try_from(w).ok(), u32::try_from(h).ok()) {
                 (Some(width), Some(height)) => {
@@ -366,8 +460,7 @@ pub fn read_image_request(
             },
             _ => None,
         },
-        quality: cfg
-            .get(keys::QUALITY)
+        quality: cfg(keys::QUALITY)
             .and_then(Value::as_str)
             .map(str::to_string),
         ..Default::default()
@@ -376,6 +469,10 @@ pub fn read_image_request(
 
 /// Wire to concrete `ImageResp`, shared by the leaf-op handle and the `leaf_codec` read dispatch.
 pub fn read_image_response(wire: &[u8]) -> Result<crate::codec::ir::image::ImageResp, CodecError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a malformed body owns its parser message on the refusal"
+    )]
     let v: Value =
         serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
     let images = v
@@ -410,6 +507,10 @@ pub fn read_embeddings_request(
     body: &[u8],
     _content_type: &str,
 ) -> Result<crate::codec::ir::embeddings::EmbeddingsReq, IngressReject> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a malformed body owns its parser message on the refusal"
+    )]
     let wire: Value =
         serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
     let Some(text) = wire.get(super::INPUT_TEXT).and_then(Value::as_str) else {
@@ -433,6 +534,10 @@ pub fn read_embeddings_request(
 pub fn read_embeddings_response(
     wire: &[u8],
 ) -> Result<crate::codec::ir::embeddings::EmbeddingsResp, CodecError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a malformed body owns its parser message on the refusal"
+    )]
     let v: Value =
         serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
     let mut item = EmbeddingItem::default();
@@ -486,6 +591,10 @@ pub fn read_rerank_request(
     body: &[u8],
     _content_type: &str,
 ) -> Result<crate::codec::ir::rerank::RerankReq, IngressReject> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a malformed body owns its parser message on the refusal"
+    )]
     let wire: Value =
         serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
     let query = wire
@@ -518,6 +627,10 @@ pub fn read_rerank_request(
 pub fn read_rerank_response(
     wire: &[u8],
 ) -> Result<crate::codec::ir::rerank::RerankResp, CodecError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a malformed body owns its parser message on the refusal"
+    )]
     let v: Value =
         serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
     Ok(crate::codec::ir::rerank::RerankResp {

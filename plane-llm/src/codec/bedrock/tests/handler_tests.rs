@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::codec_diagnostics::{diagnostic_texts, warnings};
+use serde_json::json;
 
 #[test]
 fn invoke_rerank_not_misclassified_by_inputtext_substring() {

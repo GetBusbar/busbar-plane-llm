@@ -3,6 +3,23 @@
 
 //! Bedrock Converse protocol reader/writer implementation.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 use crate::codec::ir::IrStreamEvent;
 use crate::codec::keys;
 use crate::codec::protocol::*;
@@ -15,13 +32,9 @@ use busbar_contract::http::{HeaderName, HeaderValue, StatusCode};
 use busbar_contract::upstream::CanonicalSignal;
 use busbar_contract::upstream::StatusClass;
 
-#[allow(unused_imports)]
 use super::proto_codec::*;
 use crate::codec::egress_prep::LaneCaps;
 use crate::codec::usage_count::{CountRead, CountSlot, UsageCount};
-
-#[allow(unused_imports)]
-use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter, StreamFraming};
 
 mod citations;
 pub mod handler;
@@ -292,29 +305,24 @@ pub const REFUSALS_JSON: &str = include_str!("refusals.json");
 
 /// The exception [`REFUSALS_JSON`] declares for `kind`, or `None` when no row lists it.
 fn declared_refusal(kind: &str) -> Option<&'static str> {
-    type Rows = Vec<(Vec<String>, &'static str)>;
-    static ROWS: std::sync::OnceLock<Rows> = std::sync::OnceLock::new();
-    ROWS.get_or_init(|| {
-        let doc: serde_json::Value = serde_json::from_str(REFUSALS_JSON).unwrap_or_default();
-        doc["refusals"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|row| {
-                let exception: &'static str =
-                    Box::leak(row["exception"].as_str()?.to_owned().into_boxed_str());
-                let kinds = row["kinds"]
-                    .as_array()?
-                    .iter()
-                    .filter_map(|k| k.as_str().map(str::to_owned))
-                    .collect();
-                Some((kinds, exception))
-            })
-            .collect()
-    })
-    .iter()
-    .find(|(kinds, _)| kinds.iter().any(|k| k == kind))
-    .map(|(_, exception)| *exception)
+    /// One `refusals` row, borrowed straight from the static table text (no copies, no leaks).
+    #[derive(serde::Deserialize)]
+    struct Row<'a> {
+        #[serde(borrow)]
+        kinds: Vec<&'a str>,
+        exception: &'a str,
+    }
+    #[derive(serde::Deserialize, Default)]
+    struct Doc<'a> {
+        #[serde(borrow)]
+        refusals: Vec<Row<'a>>,
+    }
+    static DOC: std::sync::OnceLock<Doc<'static>> = std::sync::OnceLock::new();
+    DOC.get_or_init(|| serde_json::from_str(REFUSALS_JSON).unwrap_or_default())
+        .refusals
+        .iter()
+        .find(|row| row.kinds.contains(&kind))
+        .map(|row| row.exception)
 }
 
 /// Map busbar's generic error `kind` to the Bedrock Converse exception name in `__type`. The
@@ -354,6 +362,20 @@ pub fn error_kind_to_bedrock_type(kind: &str) -> &'static str {
 /// Mint a UUID-v4-shaped request id for the `x-amzn-RequestId` header, which a native response
 /// always carries (success and error, stream and non-stream; its absence is a proxy tell).
 pub fn synth_amzn_request_id(host: &dyn crate::codec::cells::CodecHost) -> Option<String> {
+    let mut out = [0u8; AMZN_REQUEST_ID_LEN];
+    write_amzn_request_id(host, &mut out).map(String::from)
+}
+
+/// Length of a hyphenated UUID: 32 lowercase hex digits and 4 hyphens.
+const AMZN_REQUEST_ID_LEN: usize = 36;
+
+/// Mint the request id of [`synth_amzn_request_id`] straight into `out` (no heap): 16 entropy bytes
+/// with the v4 version and variant bits, as lowercase hex grouped 8-4-4-4-12.
+fn write_amzn_request_id<'o>(
+    host: &dyn crate::codec::cells::CodecHost,
+    out: &'o mut [u8; AMZN_REQUEST_ID_LEN],
+) -> Option<&'o str> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut buf = [0u8; 16];
     if !host.fill_entropy(&mut buf) {
         return None;
@@ -362,15 +384,18 @@ pub fn synth_amzn_request_id(host: &dyn crate::codec::cells::CodecHost) -> Optio
     buf[6] = (buf[6] & 0x0f) | 0x40;
     buf[8] = (buf[8] & 0x3f) | 0x80;
 
-    let s = ::hex::encode(buf);
-    Some(format!(
-        "{}-{}-{}-{}-{}",
-        &s[0..8],
-        &s[8..12],
-        &s[12..16],
-        &s[16..20],
-        &s[20..32]
-    ))
+    let mut at = 0;
+    for (i, b) in buf.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            out[at] = b'-';
+            at += 1;
+        }
+        out[at] = HEX[usize::from(b >> 4)];
+        out[at + 1] = HEX[usize::from(b & 0x0f)];
+        at += 2;
+    }
+    // Every byte written is ASCII, so this never fails.
+    std::str::from_utf8(out).ok()
 }
 
 /// Attach `x-amzn-RequestId` and `x-amzn-errortype` (mirroring the body `__type` via
@@ -381,8 +406,9 @@ fn attach_bedrock_error_headers(
     headers: &mut busbar_contract::http::HeaderMap,
     kind: &str,
 ) {
-    if let Some(id) = synth_amzn_request_id(host) {
-        if let Ok(hv) = HeaderValue::from_str(&id) {
+    let mut id = [0u8; AMZN_REQUEST_ID_LEN];
+    if let Some(id) = write_amzn_request_id(host, &mut id) {
+        if let Ok(hv) = HeaderValue::from_str(id) {
             headers.insert(HeaderName::from_static(HDR_AMZN_REQUEST_ID), hv);
         }
     }
@@ -405,6 +431,10 @@ fn bedrock_stream_exception_for(err: &crate::codec::protocol::IrError) -> (&'sta
         | StatusClass::ServerError
         | StatusClass::Network => EXC_INTERNAL_SERVER,
     };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a stream exception frame owns its message"
+    )]
     let message = err
         .provider_signal
         .clone()
@@ -783,7 +813,7 @@ fn bedrock_media_block(
 
         None => match bedrock_document_text(source) {
             Some(text) => crate::codec::ir::IrImageSource::Base64 {
-                media_type: bedrock_text_media_type(format),
+                media_type: bedrock_text_media_type(format).to_string(),
                 data: busbar_contract::media::base64_encode(text.as_bytes()),
             },
 
@@ -822,41 +852,84 @@ fn bedrock_media_block(
 }
 
 /// Inline text of a `DocumentSource` that carries text, not bytes: `text`, or `content[]` `{text}`
-fn bedrock_document_text(source: Option<&serde_json::Value>) -> Option<String> {
+fn bedrock_document_text(source: Option<&serde_json::Value>) -> Option<std::borrow::Cow<'_, str>> {
     let source = source?;
     if let Some(t) = source.get(keys::TEXT).and_then(|t| t.as_str()) {
-        return Some(t.to_string());
+        return Some(std::borrow::Cow::Borrowed(t));
     }
-    let parts: Vec<&str> = source
-        .get(keys::CONTENT)?
-        .as_array()?
+    let content = source.get(keys::CONTENT)?.as_array()?;
+    let mut parts = content
+        .iter()
+        .filter_map(|p| p.get(keys::TEXT).and_then(|t| t.as_str()));
+    let first = parts.next()?;
+    // One part is the text itself; only several are joined into an owned buffer.
+    if parts.next().is_none() {
+        return Some(std::borrow::Cow::Borrowed(first));
+    }
+    let parts: Vec<&str> = content
         .iter()
         .filter_map(|p| p.get(keys::TEXT).and_then(|t| t.as_str()))
         .collect();
-    (!parts.is_empty()).then(|| parts.join("\n"))
+    Some(std::borrow::Cow::Owned(parts.join("\n")))
 }
 
 /// Mime type of a text document source: the format's own text type (`md`, `csv`, `html`, `txt`),
 /// else `text/plain`.
-fn bedrock_text_media_type(format: &str) -> String {
-    let m = bedrock_media_type_for_format(crate::codec::ir::IrMediaKind::Document, format);
-    if m.starts_with("text/") {
-        m
-    } else {
-        keys::TEXT_PLAIN.to_string()
+fn bedrock_text_media_type(format: &str) -> &'static str {
+    // Only the document table names a `text/` type; every other arm of
+    // [`bedrock_media_type_for_format`] is non-text, so it falls back to `text/plain`.
+    let mut buf = [0u8; LOWER_TOKEN_MAX];
+    let token = ascii_lower_in(format, &mut buf).unwrap_or("");
+    crate::codec::dialect::media_type(&[crate::codec::dialect::DOCUMENT_MEDIA_TYPES], token)
+        .filter(|m| m.starts_with("text/"))
+        .unwrap_or(keys::TEXT_PLAIN)
+}
+
+/// Room for the longest token a format or mime match below compares against (the 65-byte
+/// spreadsheet mime type). A longer input matches no arm, exactly as its lowercased copy would not.
+const LOWER_TOKEN_MAX: usize = 96;
+
+/// `s` ASCII-lowercased into `buf` (what `to_ascii_lowercase` returns), or `None` when it is longer
+/// than `buf` and so cannot equal any token it is matched against.
+fn ascii_lower_in<'b>(s: &str, buf: &'b mut [u8; LOWER_TOKEN_MAX]) -> Option<&'b str> {
+    let out = buf.get_mut(..s.len())?;
+    out.copy_from_slice(s.as_bytes());
+    out.make_ascii_lowercase();
+    // ASCII lowercasing keeps UTF-8 valid, so this never fails.
+    std::str::from_utf8(out).ok()
+}
+
+/// Displays `s` ASCII-lowercased: the same text as `s.to_ascii_lowercase()`, without the copy.
+struct AsciiLower<'a>(&'a str);
+
+impl std::fmt::Display for AsciiLower<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write as _;
+        self.0
+            .chars()
+            .try_for_each(|c| f.write_char(c.to_ascii_lowercase()))
     }
+}
+
+/// `haystack.to_ascii_lowercase().contains(needle)` for a lowercase ASCII `needle`, without the copy.
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 /// Converse's bare container token (`pdf`, `csv`, `mp4`) to a mime type. Unknown tokens fall back to
 /// the kind's generic type rather than inventing `application/<token>`.
 fn bedrock_media_type_for_format(kind: crate::codec::ir::IrMediaKind, format: &str) -> String {
-    let token = format.to_ascii_lowercase();
+    let mut buf = [0u8; LOWER_TOKEN_MAX];
+    let token = ascii_lower_in(format, &mut buf).unwrap_or("");
     if let Some(m) =
-        crate::codec::dialect::media_type(&[crate::codec::dialect::DOCUMENT_MEDIA_TYPES], &token)
+        crate::codec::dialect::media_type(&[crate::codec::dialect::DOCUMENT_MEDIA_TYPES], token)
     {
         return m.to_string();
     }
-    match token.as_str() {
+    match token {
         DOC => APPLICATION_MSWORD.to_string(),
         DOCX => APPLICATION_VND_OPENXMLFORMATS_OFFICEDOCUMENT_WORDPROCESSINGML_DOCUMENT.to_string(),
         XLS => APPLICATION_VND_MS_EXCEL.to_string(),
@@ -997,7 +1070,8 @@ fn bedrock_document_format(source: &crate::codec::ir::IrImageSource) -> Option<&
     let crate::codec::ir::IrImageSource::Base64 { media_type, .. } = source else {
         return Some(PDF);
     };
-    let f = match media_type.to_ascii_lowercase().as_str() {
+    let mut buf = [0u8; LOWER_TOKEN_MAX];
+    let f = match ascii_lower_in(media_type, &mut buf).unwrap_or("") {
         "application/pdf" => PDF,
         "text/csv" => "csv",
         keys::TEXT_PLAIN => "txt",
@@ -1007,11 +1081,11 @@ fn bedrock_document_format(source: &crate::codec::ir::IrImageSource) -> Option<&
         APPLICATION_VND_OPENXMLFORMATS_OFFICEDOCUMENT_WORDPROCESSINGML_DOCUMENT => DOCX,
         APPLICATION_VND_MS_EXCEL => XLS,
         APPLICATION_VND_OPENXMLFORMATS_OFFICEDOCUMENT_SPREADSHEETML_SHEET => XLSX,
-        other => {
+        _ => {
             crate::codec::drops::writer_drop!(
                 crate::codec::drops::DOCUMENT,
                 &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                [media_type = %other, ],
+                [media_type = %AsciiLower(media_type), ],
                 "dropping document attachment on Bedrock egress: the mime type is not a member of \
                  Converse's DocumentFormat union {{pdf,csv,doc,docx,xls,xlsx,html,txt,md}} and AWS \
                  rejects anything else; the block is NOT emitted");
@@ -1026,11 +1100,9 @@ fn bedrock_video_format(source: &crate::codec::ir::IrImageSource) -> Option<&'st
     let crate::codec::ir::IrImageSource::Base64 { media_type, .. } = source else {
         return Some(FORMAT_MP4);
     };
-    let subtype = media_type
-        .to_ascii_lowercase()
-        .strip_prefix("video/")
-        .map(String::from);
-    let f = match subtype.as_deref() {
+    let mut buf = [0u8; LOWER_TOKEN_MAX];
+    let subtype = ascii_lower_in(media_type, &mut buf).and_then(|m| m.strip_prefix("video/"));
+    let f = match subtype {
         Some(FORMAT_MP4) => FORMAT_MP4,
         Some("quicktime") | Some(MOV) => MOV,
         Some(WEBM) => WEBM,
@@ -1139,7 +1211,7 @@ fn set_preceding_block_cache_control(blocks: &mut [crate::codec::ir::IrBlock]) {
 /// Splice captured `cachePoint` blocks back into a written content array at the original absolute
 /// positions, reconstructing the native ordering on a same-protocol passthrough.
 fn splice_cache_points(arr: &mut Vec<serde_json::Value>, entries: &[serde_json::Value]) {
-    let mut pending: Vec<(usize, serde_json::Value)> = Vec::new();
+    let mut pending: Vec<(usize, usize, serde_json::Value)> = Vec::new();
     for entry in entries {
         let Some(idx) = entry.get(keys::I).and_then(|v| v.as_u64()) else {
             continue;
@@ -1147,14 +1219,15 @@ fn splice_cache_points(arr: &mut Vec<serde_json::Value>, entries: &[serde_json::
         let Some(block) = entry.get(keys::BLOCK) else {
             continue;
         };
-        pending.push((idx as usize, block.clone()));
+        pending.push((idx as usize, pending.len(), block.clone()));
     }
-    pending.sort_by_key(|(idx, _)| *idx);
+    // The arrival sequence breaks index ties, so the unstable sort keeps the stable order.
+    pending.sort_unstable_by_key(|&(idx, seq, _)| (idx, seq));
     // Sorted insertions can only affect the uncommitted suffix. Keep that suffix in a
     // deque so duplicate indices retain Vec::insert's reverse ordering without shifts.
     let mut original = std::mem::take(arr).into_iter();
     let mut suffix = std::collections::VecDeque::new();
-    for (idx, block) in pending {
+    for (idx, _, block) in pending {
         while arr.len() < idx {
             let Some(next) = suffix.pop_front().or_else(|| original.next()) else {
                 break;
@@ -1233,8 +1306,7 @@ fn read_bedrock_image_block(image: &serde_json::Value) -> Option<crate::codec::i
     let format_str = image
         .get(keys::FORMAT)
         .and_then(|f| f.as_str())
-        .unwrap_or("")
-        .to_string();
+        .unwrap_or("");
     let source = image.get(keys::SOURCE);
 
     if let Some(bytes) = source
@@ -1359,8 +1431,7 @@ fn stop_reason_map(ward: &str) -> crate::codec::ir::IrStopReason {
 /// Whether a Bedrock model id names a Claude model (`anthropic.` / `claude`, covering bare ids,
 /// inference profiles and ARNs).
 fn bedrock_model_is_claude(model: &str) -> bool {
-    let m = model.to_ascii_lowercase();
-    m.contains("anthropic.") || m.contains("claude")
+    contains_ignore_ascii_case(model, "anthropic.") || contains_ignore_ascii_case(model, "claude")
 }
 
 /// Which family minted the reasoning signatures of a conversation addressed to `model` (IR-18).
@@ -1369,22 +1440,17 @@ fn bedrock_signature_origin(model: Option<&str>) -> Option<crate::codec::ir::IrS
     if bedrock_model_is_claude(model) {
         return Some(crate::codec::ir::IrSignatureOrigin::Anthropic);
     }
-    let id = model
-        .rsplit('/')
-        .next()
-        .unwrap_or(model)
-        .to_ascii_lowercase();
+    // Matched case-insensitively in place, as on the ASCII-lowercased id.
+    let id = model.rsplit('/').next().unwrap_or(model);
     let mut parts = id.split('.');
     let first = parts.next().unwrap_or("");
-    let provider = match first {
-        "us" | "eu" | "apac" | "global" | "us-gov" | "jp" | "au" | "ca" => parts.next(),
-        _ => Some(first),
-    }?;
+    let is_region = ["us", "eu", "apac", "global", "us-gov", "jp", "au", "ca"]
+        .iter()
+        .any(|region| first.eq_ignore_ascii_case(region));
+    let provider = if is_region { parts.next() } else { Some(first) }?;
     let names_provider = parts.next().is_some_and(|rest| !rest.is_empty())
         && !provider.is_empty()
-        && provider
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+        && provider.bytes().all(|b| b.is_ascii_alphanumeric());
     names_provider.then_some(crate::codec::ir::IrSignatureOrigin::BedrockOther)
 }
 
@@ -1604,9 +1670,15 @@ fn guardrail_units(
                         Ok(sum) if sum.fits_a_64_bit_column() => {
                             exact.insert(class.to_owned(), sum);
                         }
-                        _ => units
-                            .refused_counts
-                            .push(format!("guardrail count {class} exceeds the store range")),
+                        _ => {
+                            #[expect(
+                                clippy::disallowed_methods,
+                                reason = "error: a refused count carries its refusal sentence"
+                            )]
+                            units
+                                .refused_counts
+                                .push(format!("guardrail count {class} exceeds the store range"));
+                        }
                     }
                     if let Some(whole) = usage
                         .get(count)
@@ -1618,6 +1690,10 @@ fn guardrail_units(
                 Ok(None) => {}
                 Err(unreadable) => {
                     crate::codec::usage_count::refused_count(VENDOR_NAME, &unreadable);
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "error: a refused count carries its refusal sentence"
+                    )]
                     units.refused_counts.push(unreadable.to_string());
                 }
             }
@@ -1850,8 +1926,14 @@ struct BedrockStream {
 }
 
 /// Value-namespace constructor for [`BedrockWriter`], mirroring `CohereWriter`'s. `protocol_for`
-#[allow(non_upper_case_globals)]
-#[allow(clippy::declare_interior_mutable_const)]
+#[expect(
+    non_upper_case_globals,
+    reason = "config: a value-namespace twin of the BedrockWriter type keeps the bare literal"
+)]
+#[expect(
+    clippy::declare_interior_mutable_const,
+    reason = "config: each use of the const is a fresh per-resolution writer with its own cell"
+)]
 pub const BedrockWriter: BedrockWriter = BedrockWriter {
     stream: StreamCell::new(BedrockStream {
         open_block_indices: std::collections::BTreeSet::new(),
