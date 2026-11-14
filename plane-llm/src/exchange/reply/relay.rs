@@ -168,6 +168,10 @@ pub struct RelayCtx<'a> {
     /// same-dialect prefix and each independently retained billing member, and on what the
     /// translator's writer accumulates. The root projection retains at most seven such members.
     pub translate_cap: usize,
+    /// Fills the model only when a cross-protocol stream names none, using only the name the
+    /// caller sent. A model the far end reports is passed through unchanged. Empty within one
+    /// dialect, which reports only what the far end said.
+    pub reported_model: &'a str,
 }
 
 /// A relay's translator and JSON-array framer, before the relay is opened over them.
@@ -188,6 +192,9 @@ pub fn parts(ctx: &RelayCtx<'_>) -> Parts {
         t.set_client_include_usage(ctx.client_include_usage);
         if let Some(body) = ctx.request {
             t.set_request_echo(body);
+        }
+        if ctx.ingress != ctx.egress && !ctx.reported_model.is_empty() {
+            t.set_reported_model(ctx.reported_model);
         }
         t
     });

@@ -154,6 +154,8 @@ park = true
 "choices[].message.function_call.arguments" = { prim = "tool_arguments" }
 "choices[].message.function_call.name" = { prim = "name" }
 "usage.prompt_tokens_details.cache_write_tokens" = { prim = "cache_write_tokens" }
+"usage.prompt_tokens_details.cache_write_tokens_details.ttl_30m_tokens" = { prim = "ttl_30m_tokens" }
+"usage.prompt_tokens_details.cache_write_tokens_details.ttl_12h_tokens" = { prim = "ttl_12h_tokens" }
 
 # The stream events the dialect's stream reader and writer carry (`prim`: code carries them).
 [rows.stream]
