@@ -16,7 +16,7 @@ fn arrived(dialect: &'static str, body: &[u8], parsed: Option<serde_json::Value>
         operation: busbar_contract::operation::OpVerb::EMBEDDINGS,
         model: "m0".to_string(),
         content_type: "application/json".to_string(),
-        body: body.to_vec(),
+        body: body.to_vec().into(),
         parsed,
         path: "/v1/embeddings".to_string(),
         query: None,

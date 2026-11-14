@@ -44,8 +44,8 @@ pub struct FarRequest {
     pub target: String,
     /// The head fields, in order; the kernel's credential fields follow them.
     pub fields: Vec<(String, Vec<u8>)>,
-    /// The body.
-    pub body: Vec<u8>,
+    /// The body: the arrival's own bytes, shared, when it went out as the caller sent it.
+    pub body: bytes::Bytes,
     /// The body went out as the caller sent it.
     pub pristine: bool,
     /// What did not cross to the far end's dialect: the controls it cannot represent, then every
@@ -240,6 +240,17 @@ pub fn relay_request<'a>(
         return unchanged;
     }
     let model = serde_json::to_vec(lane.wire_model).unwrap_or_default();
+    if !far.has_model_in_url && lane.path_base.is_none() {
+        if let Some(spliced) = splice_model_only(hop_bytes, &model) {
+            return match spliced {
+                Some(bytes) => Translated {
+                    bytes: Cow::Owned(bytes),
+                    pristine: false,
+                },
+                None => unchanged,
+            };
+        }
+    }
     let reshape = if lane.path_base.is_some() {
         path_base_members(far)
     } else {
@@ -269,6 +280,78 @@ pub fn relay_request<'a>(
         },
         None => unchanged,
     }
+}
+
+/// The governed edits of a body-model relay with no path base (each router key removed, `model`
+/// set) for the common body: an object every member name of which is plain printable ASCII, naming
+/// no router key and one or more `model` members. Each `model` member whose value does not already
+/// read as `model` takes it, exactly as [`spans::apply_top`] would cut it, in one pass and one
+/// allocation. `None`: not such a body (the general edit decides); `Some(None)`: nothing to cut.
+fn splice_model_only(hop_bytes: &[u8], model: &[u8]) -> Option<Option<Vec<u8>>> {
+    let mut plain = true;
+    let mut router_key = false;
+    let mut cuts: [(usize, usize); 4] = [(0, 0); 4];
+    let mut models = 0usize;
+    spans::scan(hop_bytes, 0, |m| {
+        let inner = m
+            .raw_key
+            .get(1..m.raw_key.len().saturating_sub(1))
+            .unwrap_or_default();
+        if !inner
+            .iter()
+            .all(|b| (0x20..0x7f).contains(b) && *b != b'\\')
+        {
+            plain = false;
+            return;
+        }
+        if DECLS
+            .iter()
+            .filter_map(|d| d.array_stream_shim_key)
+            .any(|k| inner == k.as_bytes())
+        {
+            router_key = true;
+        }
+        if inner == b"model" {
+            if let Some(cut) = cuts.get_mut(models) {
+                *cut = (m.value_start, m.value_end);
+            }
+            models += 1;
+        }
+    })?;
+    if !plain || router_key || models == 0 || models > cuts.len() {
+        return None;
+    }
+    let same = |value: &[u8]| {
+        value == model
+            || matches!(
+                (
+                    serde_json::from_slice::<Value>(value),
+                    serde_json::from_slice::<Value>(model),
+                ),
+                (Ok(a), Ok(b)) if a == b
+            )
+    };
+    let mut changed = [false; 4];
+    let (mut taken, mut cut) = (0usize, 0usize);
+    for (i, (start, end)) in cuts[..models].iter().enumerate() {
+        if !same(&hop_bytes[*start..*end]) {
+            changed[i] = true;
+            taken += end - start;
+            cut += 1;
+        }
+    }
+    if cut == 0 {
+        return Some(None);
+    }
+    let mut out = Vec::with_capacity(hop_bytes.len() - taken + model.len() * cut);
+    let mut at = 0;
+    for (start, end) in (0..models).filter(|i| changed[*i]).map(|i| cuts[i]) {
+        out.extend_from_slice(&hop_bytes[at..start]);
+        out.extend_from_slice(model);
+        at = end;
+    }
+    out.extend_from_slice(&hop_bytes[at..]);
+    Some(Some(out))
 }
 
 /// What the far end is sent for one hop's body.
@@ -886,13 +969,12 @@ pub fn build(
     );
     let (translated, dropped_controls) = (t.outcome?, t.dropped_controls);
     let pristine = translated.pristine;
-    let body = inject_stream_usage(
-        ingress,
-        lane,
-        &intent,
-        body_is_json,
-        translated.bytes.into_owned(),
-    )?;
+    let body = match translated.bytes {
+        // The relay borrows only the arrival's own body: share it rather than copy it.
+        Cow::Borrowed(_) => arrived.body.clone(),
+        Cow::Owned(bytes) => bytes.into(),
+    };
+    let body = inject_stream_usage(ingress, lane, &intent, body_is_json, body)?;
     let path = upstream_path(lane, arrived.operation, intent.wants_stream)
         .ok_or_else(|| internal(ingress))?;
     let (mut target, _canonical) = wire_and_canonical_path(&path);
@@ -918,7 +1000,7 @@ pub fn build(
     let (fields, body, pristine) = if lane.invoke {
         let (fields, beta) = super::invoke::fields(fields, intent.wants_stream);
         let body = super::invoke::body(&body, &beta).ok_or_else(|| internal(ingress))?;
-        (fields, body, false)
+        (fields, body.into(), false)
     } else {
         (fields, body, pristine)
     };
@@ -943,8 +1025,8 @@ fn inject_stream_usage(
     lane: &Lane,
     intent: &StreamIntent,
     body_is_json: bool,
-    payload: Vec<u8>,
-) -> Result<Vec<u8>, Answer> {
+    payload: bytes::Bytes,
+) -> Result<bytes::Bytes, Answer> {
     if !(intent.wants_stream
         && body_is_json
         && decl(lane.dialect).is_some_and(|d| d.stream_usage_requires_opt_in)
@@ -952,14 +1034,16 @@ fn inject_stream_usage(
     {
         return Ok(payload);
     }
-    try_inject_stream_include_usage(payload).map_err(|_unmeterable| {
-        answer(
-            ingress,
-            400,
-            KIND_INVALID_REQUEST,
-            DETAIL_STREAM_OPTIONS_NOT_OBJECT,
-        )
-    })
+    try_inject_stream_include_usage(payload.into())
+        .map(bytes::Bytes::from)
+        .map_err(|_unmeterable| {
+            answer(
+                ingress,
+                400,
+                KIND_INVALID_REQUEST,
+                DETAIL_STREAM_OPTIONS_NOT_OBJECT,
+            )
+        })
 }
 
 /// The member a streamed request is asked for its usage with, and the object it lives in.
@@ -994,3 +1078,7 @@ pub fn try_inject_stream_include_usage(payload: Vec<u8>) -> Result<Vec<u8>, Vec<
     drop(set);
     Ok(out.unwrap_or(payload))
 }
+
+#[cfg(test)]
+#[path = "attempt/tests/model_splice.rs"]
+mod model_splice_tests;
