@@ -580,17 +580,17 @@ fn the_sticky_key_is_the_pools_header_else_the_chat_bodys_system() {
     let session: &[(&[u8], &[u8])] = &[(b"X-Session-Id", b"s-1")];
     assert_eq!(
         affinity_key("x-session-id", session, chat, Some(&body)),
-        Some("s-1".to_string())
+        Some("s-1")
     );
     assert_eq!(
         affinity_key("x-user-id", session, chat, Some(&body)),
-        Some("be brief".to_string()),
+        Some("be brief"),
         "another pool's header is not this pool's"
     );
     let unreadable: &[(&[u8], &[u8])] = &[(b"x-session-id", b"s\x01")];
     assert_eq!(
         affinity_key("x-session-id", unreadable, chat, Some(&body)),
-        Some("be brief".to_string())
+        Some("be brief")
     );
     let plain = serde_json::json!({"model": "p", "system": "", "messages": []});
     assert_eq!(affinity_key("x-session-id", &[], chat, Some(&plain)), None);
@@ -719,7 +719,7 @@ fn test_affinity_header_session_mode_without_name_uses_default() {
     let session: &[(&[u8], &[u8])] = &[(b"x-session-id", b"s-7")];
     assert_eq!(
         affinity_key(shaping.affinity_header("p"), session, None, None),
-        Some("s-7".to_string()),
+        Some("s-7"),
         "the default header is the one the pool keys on"
     );
 }
