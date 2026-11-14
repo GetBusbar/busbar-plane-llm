@@ -648,16 +648,7 @@ impl ProtocolWriter for ResponsesWriter {
             } => {
                 let mut resp_obj = serde_json::Map::new();
 
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "UPG-A26c: the opening mint IS the stream's id"
-                )]
-                let id = self
-                    .carried_response_id()
-                    .filter(|_| !opening)
-                    .or_else(|| id.clone())
-                    .map(Ok)
-                    .unwrap_or_else(|| synthesize_response_id(host))?;
+                let id = self.opening_response_id(host, opening, id.as_ref())?;
 
                 self.set_response_id(&id);
                 let created_at = created.unwrap_or_else(|| self.default_created_at(host));
@@ -1426,15 +1417,7 @@ impl ProtocolWriter for ResponsesWriter {
 
         let mut obj = serde_json::Map::new();
 
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "UPG-A26c: a whole body, no earlier frame"
-        )]
-        let id = resp
-            .id
-            .clone()
-            .map(Ok)
-            .unwrap_or_else(|| synthesize_response_id(host))?;
+        let id = Self::whole_body_response_id(host, resp.id.clone())?;
         let created_at = resp
             .created
             .unwrap_or_else(|| self.default_created_at(host));

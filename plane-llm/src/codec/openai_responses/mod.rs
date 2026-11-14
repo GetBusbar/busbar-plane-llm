@@ -34,6 +34,7 @@ mod map;
 pub mod handler;
 mod origin;
 mod reader;
+mod response_id;
 mod slots;
 mod writer;
 
@@ -235,7 +236,7 @@ struct LogprobAccum {
 /// `text_block_open` bool cannot pair BlockStart/BlockStop per index.
 const TEXT_INDEX_KEY_OFFSET: usize = 1_000;
 
-/// Base62 alphabet for the opaque suffix of native ids ([`synthesize_item_id`], [`synthesize_response_id`]).
+/// Base62 alphabet for the opaque suffix of native ids ([`synthesize_item_id`], [`response_id`]).
 const BASE62: &[u8; 62] = crate::codec::dialect::BASE62_ALPHABET;
 
 /// Width of the base62 suffix on a synthesized item id. Native ids carry a long opaque token, so 48
@@ -521,16 +522,6 @@ fn read_responses_reasoning_effort(word: &str) -> Option<crate::codec::ir::IrRea
         other => crate::codec::ir::IrReasoningEffort::parse_extended(other)
             .map(crate::codec::ir::IrReasoningAsk::Effort),
     }
-}
-
-/// Synthesize a `resp_<opaque base62>` id for cross-protocol responses where the backend supplied
-/// none.
-fn synthesize_response_id(host: &dyn crate::codec::cells::CodecHost) -> Result<String, IrError> {
-    Ok(format!(
-        "{}{}",
-        RESPONSE_ID_PREFIX,
-        synth_token::<RESPONSE_ID_TOKEN_LEN>(host)?
-    ))
 }
 
 /// Accumulate a `system`/`developer` input turn's content into `system_blocks` (feeding
@@ -1512,20 +1503,6 @@ impl ResponsesWriter {
     /// a poisoned lock); the caller then synthesizes one.
     fn carried_response_id(&self) -> Option<String> {
         self.stream().response_id.clone()
-    }
-
-    /// The captured `response.id` for a terminal lifecycle frame, minted only when nothing was
-    /// latched (a terminal frame before any `MessageStart` or relayed `response.created`).
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "UPG-A26c: mints only when nothing was latched"
-    )]
-    fn carried_or_mint_response_id(
-        &self,
-        host: &dyn crate::codec::cells::CodecHost,
-    ) -> Result<String, IrError> {
-        self.carried_response_id()
-            .map_or_else(|| synthesize_response_id(host), Ok)
     }
 
     /// Store the `created_at` captured on `MessageStart` for terminal events. A poisoned lock is a

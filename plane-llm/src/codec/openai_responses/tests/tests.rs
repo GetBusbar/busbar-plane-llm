@@ -1,8 +1,3 @@
-#![expect(
-    clippy::disallowed_methods,
-    reason = "these tests exercise the minter itself"
-)]
-
 use super::*;
 use crate::codec::ir::StreamDecodeState;
 use crate::codec_diagnostics::{diagnostic_texts, warnings};
@@ -3103,7 +3098,9 @@ fn test_message_start_emits_identity() {
 fn test_synthesize_response_id_unique() {
     let n = 1000;
     let ids: std::collections::HashSet<String> = (0..n)
-        .map(|_| synthesize_response_id(crate::codec::test_host::HOST).expect("test entropy"))
+        .map(|_| {
+            response_id::minted_response_id(crate::codec::test_host::HOST).expect("test entropy")
+        })
         .collect();
     assert_eq!(
         ids.len(),
@@ -3123,7 +3120,8 @@ fn test_synth_token_meets_minimum_width() {
     const { assert!(ITEM_ID_TOKEN_LEN >= MIN_TOKEN_LEN) };
     const { assert!(RESPONSE_ID_TOKEN_LEN >= MIN_TOKEN_LEN) };
 
-    let resp_id = synthesize_response_id(crate::codec::test_host::HOST).expect("test entropy");
+    let resp_id =
+        response_id::minted_response_id(crate::codec::test_host::HOST).expect("test entropy");
     let resp_suffix = resp_id
         .strip_prefix("resp_")
         .expect("synthesized response id uses resp_ prefix");
@@ -4890,7 +4888,7 @@ fn test_write_error_maps_overloaded_to_server_error() {
 /// fingerprint a proxied response or extract the server clock from the id.
 #[test]
 fn test_synthesize_response_id_is_opaque_native_length() {
-    let id = synthesize_response_id(crate::codec::test_host::HOST).expect("test entropy");
+    let id = response_id::minted_response_id(crate::codec::test_host::HOST).expect("test entropy");
     let suffix = id.strip_prefix("resp_").expect("resp_ prefix");
     assert_eq!(
         suffix.len(),
@@ -4948,7 +4946,8 @@ fn test_synthesized_ids_are_unique() {
     for _ in 0..10_000 {
         assert!(
             seen.insert(
-                synthesize_response_id(crate::codec::test_host::HOST).expect("test entropy")
+                response_id::minted_response_id(crate::codec::test_host::HOST)
+                    .expect("test entropy")
             ),
             "duplicate resp_ id"
         );

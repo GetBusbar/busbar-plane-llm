@@ -1504,17 +1504,6 @@ impl AnthropicWriter {
         }
     }
 
-    /// THE STREAM'S request id for a terminal error frame: the one its head stated, else a fresh
-    /// mint (not stored: a stream whose head stated no id has nothing to agree with).
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "UPG-A26c: mints only when no head id was stated"
-    )]
-    fn carried_request_id(&self, host: &dyn crate::codec::cells::CodecHost) -> Option<String> {
-        let latched = self.stream.lock().request_id.clone();
-        latched.or_else(|| synth_request_id(host).ok())
-    }
-
     /// Record that a `content_block_start` was WRITTEN for IR block `index`, so it owes a closing
     /// `content_block_stop`.
     fn mark_block_open(&self, index: usize) -> bool {
