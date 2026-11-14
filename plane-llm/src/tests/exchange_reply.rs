@@ -5332,7 +5332,7 @@ mod stream_identity {
                 "messages": [{"role": "user", "content": "hi"}]}),
         };
         let mut arrived = arrival(dialect, true);
-        arrived.body = serde_json::to_vec(&body).unwrap();
+        arrived.body = serde_json::to_vec(&body).unwrap().into();
         arrived.parsed = Some(body);
         arrived.path = match dialect {
             "anthropic" => "/v1/messages",
