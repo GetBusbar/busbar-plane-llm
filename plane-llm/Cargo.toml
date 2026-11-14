@@ -28,6 +28,10 @@ bytes = { workspace = true }
 # The event-stream frame checksum (CRC-32/ISO-HDLC) and the synthesized-id hex codec.
 crc32fast = { workspace = true }
 hex = { workspace = true }
+# The signature envelope's base64url payload.
+base64 = { workspace = true }
+# Path-segment percent decoding (provider and model names in the convenience routes).
+percent-encoding = { workspace = true }
 tracing = { workspace = true }
 zeroize = { workspace = true }
 

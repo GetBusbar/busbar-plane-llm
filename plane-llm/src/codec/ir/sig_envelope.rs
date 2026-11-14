@@ -94,52 +94,17 @@ pub fn for_client(
     }
 }
 
-const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
 /// RFC 4648 §5 base64url, no padding.
 fn b64url_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let n = chunk
-            .iter()
-            .enumerate()
-            .fold(0u32, |acc, (i, b)| acc | (u32::from(*b) << (16 - 8 * i)));
-        let emit = chunk.len() + 1;
-        for i in 0..emit {
-            let idx = ((n >> (18 - 6 * i)) & 0x3f) as usize;
-            out.push(char::from(B64URL[idx]));
-        }
-    }
-    out
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
+/// The inverse of [`b64url_encode`]: padding, the standard alphabet and non-zero trailing bits
+/// are refused.
 fn b64url_decode(s: &str) -> Option<Vec<u8>> {
-    fn val(c: u8) -> Option<u32> {
-        B64URL.iter().position(|&x| x == c).map(|p| p as u32)
-    }
-    let bytes = s.as_bytes();
-    if bytes.len() % 4 == 1 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
-    for chunk in bytes.chunks(4) {
-        let mut n = 0u32;
-        for (i, c) in chunk.iter().enumerate() {
-            n |= val(*c)? << (18 - 6 * i);
-        }
-        let produced = chunk.len() - 1;
-        for i in 0..produced {
-            out.push(((n >> (16 - 8 * i)) & 0xff) as u8);
-        }
-
-        let used_bits = 6 * chunk.len();
-        let kept_bits = 8 * produced;
-        if used_bits > kept_bits {
-            let mask = (1u32 << (used_bits - kept_bits)) - 1;
-            if (n >> (24 - used_bits)) & mask != 0 {
-                return None;
-            }
-        }
-    }
-    Some(out)
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(s)
+        .ok()
 }
