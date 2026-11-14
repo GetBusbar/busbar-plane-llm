@@ -9,12 +9,12 @@ fn retained_caller_values_have_zeroizing_ownership_and_borrow_without_copying() 
 
     let shaping = Shaping::from_settings(&serde_json::json!({})).unwrap();
     let mut unit = UnitState::new(Arc::new(shaping));
-    unit.caller.push((
-        b"authorization".to_vec(),
-        zeroize::Zeroizing::new(b"Bearer private".to_vec()),
-    ));
-    requires_wipe_on_drop(&unit.caller[0].1);
+    unit.keep_caller_field(b"authorization", b"Bearer private");
+    requires_wipe_on_drop(&unit.caller);
     let fields = unit.caller_fields();
     assert_eq!(fields[0].1, b"Bearer private");
-    assert_eq!(fields[0].1.as_ptr(), unit.caller[0].1.as_ptr());
+    assert_eq!(
+        fields[0].1.as_ptr(),
+        unit.caller[b"authorization".len()..].as_ptr()
+    );
 }

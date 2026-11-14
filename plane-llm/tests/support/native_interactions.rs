@@ -87,7 +87,9 @@ impl Drop for InstanceGuard {
 }
 #[test]
 fn native_claims_are_optional_and_create_is_at_most_once() {
-    assert!(native::claims(false).is_empty());
+    let mut none = Vec::new();
+    native::push_claims(false, &mut none);
+    assert!(none.is_empty());
     let disabled = InstanceGuard::open(false);
     assert_eq!(
         disabled
@@ -194,18 +196,16 @@ fn native_forwarding_preserves_framing_and_configured_account_headers() {
         ("content-type".into(), b"application/json".to_vec()),
         ("x-goog-user-project".into(), b"configured-project".to_vec()),
     ];
-    let fields = attempt::native_forward_fields(
-        &shaping.lanes["entry"],
-        own,
-        &[
-            (b"authorization", b"Bearer caller-secret"),
-            (b"x-goog-api-key", b"caller-key"),
-            (b"accept", b"text/event-stream"),
-            (b"content-type", b"text/plain"),
-            (b"x-goog-user-project", b"other-billing-project"),
-            (b"x-client-trace", b"trace"),
-        ],
-    );
+    let caller: &[(&[u8], &[u8])] = &[
+        (b"authorization", b"Bearer caller-secret"),
+        (b"x-goog-api-key", b"caller-key"),
+        (b"accept", b"text/event-stream"),
+        (b"content-type", b"text/plain"),
+        (b"x-goog-user-project", b"other-billing-project"),
+        (b"x-client-trace", b"trace"),
+    ];
+    let fields =
+        attempt::native_forward_fields(&shaping.lanes["entry"], own, caller.iter().copied());
     assert!(!fields
         .iter()
         .any(|(k, _)| k == "authorization" || k == "x-goog-api-key"));

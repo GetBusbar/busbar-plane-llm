@@ -78,11 +78,10 @@ impl State {
         Ok(())
     }
     pub(super) fn error(&mut self, message: &str) -> Answer<'static> {
-        // busbar:expect(bp::fresh_buffer, reason = "error: a failed native stream ends on one error event")
         let mut bytes = Vec::new();
         error_event(message, &mut bytes);
         Answer {
-            bytes: bytes.into(),
+            bytes: Cow::Owned(bytes),
             verdict: VERDICT_HARD,
             done: true,
             audits: unresolved(),
@@ -100,12 +99,6 @@ fn append(target: &mut Vec<u8>, bytes: &[u8]) -> Result<(), &'static str> {
 /// The SSE error event a failed native stream ends on, appended to `bytes`.
 fn error_event(message: &str, bytes: &mut Vec<u8>) {
     bytes.extend_from_slice(b"event: error\ndata: ");
-    #[expect(
-        clippy::disallowed_types,
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        reason = "error: a failed native stream ends on one error event"
-    )]
     let event = serde_json::to_vec(&serde_json::json!({"event_type":"error","error":{"code":"internal_error","message":message}})).unwrap_or_default();
     bytes.extend_from_slice(&event);
     bytes.extend_from_slice(b"\n\n");
@@ -262,10 +255,9 @@ fn receive_inner(
             .as_ref()
             .is_some_and(|c| c.terminal.is_none());
     if missing_terminal {
-        chunk.output.extend_from_slice(
-            &state
-                .error("native stream ended without authoritative completion")
-                .bytes,
+        error_event(
+            "native stream ended without authoritative completion",
+            &mut chunk.output,
         );
     }
     if chunk.output.is_empty() && !chunk.last {
@@ -284,7 +276,7 @@ fn receive_inner(
         } else {
             Fields::None
         },
-        bytes: chunk.output.into(),
+        bytes: Cow::Owned(chunk.output),
         verdict: if missing_terminal {
             VERDICT_HARD
         } else if chunk.last {
