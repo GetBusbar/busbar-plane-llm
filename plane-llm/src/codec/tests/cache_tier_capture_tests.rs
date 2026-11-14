@@ -35,8 +35,10 @@
 //!   cache-read usage, conserving the reported total.
 //! * openai_responses — `usage.input_tokens_details.cache_write_tokens`, a slice split from
 //!   `input_tokens` into cache-write usage, beside the cache-read slice.
-//! * openai_chat — its current usage table does not declare a cache-write slice; these assertions
-//!   retain that separate contract rather than inferring support from Responses.
+//! * openai_chat — `usage.prompt_tokens_details.cache_write_tokens`, split from `prompt_tokens`
+//!   into cache-write usage exactly as Responses does. The evidence is Chat-specific: the Chat wire
+//!   lock declares the member, real Chat answers carry it, and OpenAI bills a write at its own rate
+//!   (owner LEDGER-100: every count a provider reports is ledgered under its own class).
 //! * cohere (truncated recovery) — the recovery path and the buffered path must bill the SAME
 //!   bucket for the same completion.
 
@@ -545,8 +547,10 @@ fn openai_chat_recorded_body_invents_no_cache_write() {
     );
 }
 
+/// `prompt_tokens_details.cache_write_tokens` is split from the prompt total into the cache-write
+/// tier beside the cache-read slice (owner LEDGER-100; OpenAI bills a write at its own rate).
 #[test]
-fn openai_chat_cache_write_tokens_bill_inside_the_input() {
+fn openai_chat_cache_write_tokens_split_from_the_input() {
     let recorded = oracle_cell_body("llm__openai__openai__request__ok");
     let reported_prompt = recorded
         .pointer("/usage/prompt_tokens")
@@ -567,8 +571,9 @@ fn openai_chat_cache_write_tokens_bill_inside_the_input() {
         .read_response(crate::codec::test_host::HOST, &body)
         .expect("chat parses");
     assert_eq!(
-        ir.usage.cache_creation_input_tokens, None,
-        "cache_write_tokens must not split out to the cache-write tier: {ir:?}"
+        ir.usage.cache_creation_input_tokens,
+        Some(6),
+        "cache_write_tokens must reach the cache-write tier: {ir:?}"
     );
     assert_eq!(
         ir.usage.cache_read_input_tokens,
@@ -577,13 +582,25 @@ fn openai_chat_cache_write_tokens_bill_inside_the_input() {
     );
     assert_eq!(
         ir.usage.input_tokens,
-        reported_prompt - 2,
-        "input_tokens is the reported total less the cached prefix only: {ir:?}"
+        reported_prompt - 2 - 6,
+        "ordinary input excludes both cache slices: {ir:?}"
+    );
+    let ledgered = ir.usage.to_token_usage();
+    assert_eq!(
+        ledgered.input + ledgered.cache_read.unwrap() + ledgered.cache_creation.unwrap(),
+        reported_prompt
+    );
+    let exact = ledgered.exact_counts.as_ref().expect("exact usage");
+    assert_eq!(exact["cache_read"], busbar_contract::Count::from(2u64));
+    assert_eq!(exact["cache_write"], busbar_contract::Count::from(6u64));
+    assert_eq!(
+        exact["input"],
+        busbar_contract::Count::from(reported_prompt - 8)
     );
 }
 
 #[test]
-fn openai_chat_cache_write_tokens_ride_the_usage_chunk_inside_the_input() {
+fn openai_chat_cache_write_tokens_ride_the_usage_chunk_split_from_the_input() {
     let mut state = StreamDecodeState::default();
     let events = OpenAiReader.read_response_events(
         crate::codec::test_host::HOST,
@@ -600,13 +617,20 @@ fn openai_chat_cache_write_tokens_ride_the_usage_chunk_inside_the_input() {
     );
     let usage = terminal_usage(&events);
     assert_eq!(
-        usage.cache_creation_input_tokens, None,
-        "the streamed cache write stays inside the input: {usage:?}"
+        usage.cache_creation_input_tokens,
+        Some(6),
+        "the streamed cache write has its own tier: {usage:?}"
     );
     assert_eq!(
-        usage.input_tokens, 9,
-        "the streamed input is the total less the cached prefix only (11-2): {usage:?}"
+        usage.input_tokens, 3,
+        "the streamed input excludes both cache tiers (11-2-6): {usage:?}"
     );
+    let ledgered = usage.to_token_usage();
+    let exact = ledgered.exact_counts.as_ref().expect("exact usage");
+    assert_eq!(exact["input"], busbar_contract::Count::from(3u64));
+    assert_eq!(exact["cache_read"], busbar_contract::Count::from(2u64));
+    assert_eq!(exact["cache_write"], busbar_contract::Count::from(6u64));
+    assert_eq!(exact["output"], busbar_contract::Count::from(7u64));
 }
 
 /// BUSBAR NEVER CHARGES MORE INPUT THAN THE PROVIDER STATED — including on the Cohere billed path.
