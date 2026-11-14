@@ -1538,6 +1538,15 @@ impl ResponsesWriter {
         self.stream().model = Some(model.to_string());
     }
 
+    /// Seed the `model` latch when nothing latched it yet (see
+    /// [`ProtocolWriter::set_reported_model`]). A poisoned lock is a no-op.
+    fn seed_model(&self, model: &str) {
+        let mut stream = self.stream();
+        if stream.model.is_none() {
+            stream.model = Some(model.to_string());
+        }
+    }
+
     /// The captured `model`, else `DEFAULT_MODEL` (never set, or poisoned lock). Replay keeps every
     /// event's `model` identical and non-null.
     fn carried_model(&self) -> String {

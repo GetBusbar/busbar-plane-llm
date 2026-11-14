@@ -79,7 +79,9 @@ pub struct WholeCtx<'a> {
     pub egress: &'a str,
     /// The operation.
     pub operation: OpVerb,
-    /// The model's configured name (a translated answer that names none reports it).
+    /// Fills the model only when a cross-protocol answer names none, using only the name the
+    /// caller sent. A model the far end reports is passed through unchanged. Empty within one
+    /// dialect, which reports only what the far end said.
     pub model: &'a str,
     /// The caller asked for a stream.
     pub wants_stream: bool,
