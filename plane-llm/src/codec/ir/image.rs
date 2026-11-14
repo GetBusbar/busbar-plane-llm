@@ -13,10 +13,8 @@ pub enum ImageOp {
     #[default]
     Generate,
     /// No egress writer emits anything but `/v1/images/generations`, so nothing constructs this yet; kept so the IR can express an edit.
-    #[allow(dead_code)]
     Edit,
     /// Nothing constructs this in production yet; kept for the same reason as `Edit`.
-    #[cfg_attr(not(test), allow(dead_code))]
     Variation,
 }
 

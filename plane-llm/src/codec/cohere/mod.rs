@@ -12,10 +12,8 @@ use busbar_contract::upstream::CanonicalSignal;
 #[cfg(test)]
 use busbar_contract::upstream::StatusClass;
 
-#[allow(unused_imports)]
 use super::proto_codec::*;
 
-#[allow(unused_imports)]
 use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter, StreamFraming};
 
 pub mod handler;

@@ -17,10 +17,8 @@ use busbar_contract::http::StatusCode;
 use busbar_contract::upstream::CanonicalSignal;
 use busbar_contract::upstream::StatusClass;
 
-#[allow(unused_imports)]
 use super::proto_codec::*;
 
-#[allow(unused_imports)]
 use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter, StreamFraming};
 
 mod citations;
@@ -448,7 +446,6 @@ const FIELD_TRAFFIC_TYPE: &str = "trafficType";
 /// cannot be reached from it, i.e. when Google reports a counter this dialect does not model. The
 /// gap is ledgered as the open class `unitemized_tokens` and the WARN names it; a recurring gap is
 /// fixed by a new itemized term backed by the wire lock.
-#[cfg_attr(not(test), allow(dead_code))]
 const GEMINI_USAGE_ADDITIVE_TERMS: &[&str] = &[
     FIELD_PROMPT_TOKEN_COUNT,
     FIELD_CANDIDATES_TOKEN_COUNT,

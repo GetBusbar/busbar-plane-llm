@@ -15,12 +15,10 @@ use busbar_contract::http::{HeaderName, HeaderValue, StatusCode};
 use busbar_contract::upstream::CanonicalSignal;
 use busbar_contract::upstream::StatusClass;
 
-#[allow(unused_imports)]
 use super::proto_codec::*;
 use crate::codec::egress_prep::LaneCaps;
 use crate::codec::usage_count::{CountRead, CountSlot, UsageCount};
 
-#[allow(unused_imports)]
 use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter, StreamFraming};
 
 mod citations;

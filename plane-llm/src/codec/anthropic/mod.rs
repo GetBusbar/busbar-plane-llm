@@ -36,11 +36,9 @@ use busbar_contract::http::StatusCode;
 use busbar_contract::upstream::CanonicalSignal;
 use busbar_contract::upstream::StatusClass;
 
-#[allow(unused_imports)]
 use super::proto_codec::*;
 use crate::codec::egress_prep::LaneCaps;
 
-#[allow(unused_imports)]
 use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter, StreamFraming};
 
 /// Build this dialect's wire codec (a fresh instance per resolution).

@@ -4,8 +4,6 @@
 //! The (op, protocol) READ dispatch, test-only. Symmetric to the write dispatchers in
 //! `leaf_codec`.
 
-#![allow(dead_code)]
-
 use super::*;
 
 /// The request read for `(op, proto)`; a protocol with no reader for the op is a `BadRequest`.

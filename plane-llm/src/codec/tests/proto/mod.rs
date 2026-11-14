@@ -8,8 +8,6 @@
 //! dev-dependency for the neutral seams (registry accessors, `proxy`/`handlers`/`egress_auth`,
 //! substrate atoms).
 
-#![allow(unused_imports)]
-
 pub use crate::codec::proto_codec::*;
 pub use crate::codec::proto_stream::*;
 pub use crate::codec::{anthropic, bedrock, cohere, gemini, openai_chat, openai_responses};

@@ -35,11 +35,9 @@ pub enum EmbInput {
     Text(Vec<String>),
     /// Cohere/Gemini/Bedrock accept token-array input; no 1.5.0 ingress reader constructs this
     /// variant yet, but the superset IR must be able to express it once one does.
-    #[allow(dead_code)]
     Tokens(Vec<Vec<u32>>),
     /// Cohere/Gemini/Bedrock accept image input for embedding; no 1.5.0 ingress reader constructs
     /// this variant yet, but the superset IR must be able to express it once one does.
-    #[allow(dead_code)]
     Images(Vec<String>),
 }
 

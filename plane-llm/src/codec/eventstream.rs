@@ -94,7 +94,6 @@ pub(crate) fn drain_frames_signaled(
 /// `scanned` is bytes walked as complete frames; `edits` buffer edits; `shifted` bytes those edits
 /// moved (a front `drain` memmoves the tail). Every edit goes through [`consume_front`] /
 /// [`clear_all`], so a per-frame editor shows `edits == frames` and `shifted` quadratic in frames.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DrainWork {
     pub frames: usize,

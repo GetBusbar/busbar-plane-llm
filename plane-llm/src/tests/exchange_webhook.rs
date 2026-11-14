@@ -6,8 +6,6 @@
 //! `webhooks:` section switches it on, the auth kind verifies the sender, and the plane reads the
 //! delivery and acknowledges it.
 
-#![allow(unused_unsafe)]
-
 use crate::exchange::webhook::{
     ack, from_owned, is_receiver, read_event, Event, Webhooks, MALFORMED, PATH, SECTION,
 };
