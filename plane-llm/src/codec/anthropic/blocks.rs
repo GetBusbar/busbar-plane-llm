@@ -499,11 +499,28 @@ pub(super) fn read_block_with_origin(
                 .get(keys::CONTENT)
                 .and_then(|v| v.as_array())
                 .map(|arr| {
-                    arr.iter()
-                        .filter(|b| b.get(keys::TYPE).and_then(|t| t.as_str()) == Some(keys::TEXT))
-                        .filter_map(|b| b.get(keys::TEXT).and_then(|t| t.as_str()))
-                        .collect::<Vec<_>>()
-                        .join("\n")
+                    // The text parts joined by `\n`, sized in a first pass and written once: no
+                    // intermediate `Vec<&str>`.
+                    let texts = || {
+                        arr.iter()
+                            .filter(|b| {
+                                b.get(keys::TYPE).and_then(|t| t.as_str()) == Some(keys::TEXT)
+                            })
+                            .filter_map(|b| b.get(keys::TEXT).and_then(|t| t.as_str()))
+                    };
+                    let (parts, len) = texts().fold((0usize, 0usize), |(parts, len), t| {
+                        (parts + 1, len + t.len())
+                    });
+                    texts().enumerate().fold(
+                        String::with_capacity(len + parts.saturating_sub(1)),
+                        |mut body, (i, t)| {
+                            if i > 0 {
+                                body.push('\n');
+                            }
+                            body.push_str(t);
+                            body
+                        },
+                    )
                 })
                 .unwrap_or_default();
 

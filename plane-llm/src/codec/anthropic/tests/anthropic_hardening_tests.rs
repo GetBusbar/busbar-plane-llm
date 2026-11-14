@@ -118,6 +118,58 @@ fn extract_error_context_length_from_message() {
     );
 }
 
+/// The static wire media type equals the `image/<subtype>` the writer used to format, for every
+/// subtype the IR accepts, and stays `None` outside that set.
+#[test]
+fn image_media_type_is_the_formatted_subtype() {
+    for media_type in [
+        "image/jpeg",
+        "image/jpg",
+        "IMAGE/PNG",
+        "image/gif",
+        "image/WebP",
+        "image/bmp",
+        "text/plain",
+    ] {
+        assert_eq!(
+            anthropic_image_media_type(media_type).map(str::to_owned),
+            crate::codec::ir::image_subtype_if_supported(media_type).map(|s| format!("image/{s}")),
+            "{media_type}"
+        );
+    }
+}
+
+/// The phrasing match lowers per char exactly as `to_lowercase` would on the whole body: mixed
+/// case, a non-ASCII char that lowers to ASCII (Kelvin sign to `k`) and a non-phrase body agree
+/// with the lowered-copy answer.
+#[test]
+fn extract_error_context_length_phrasing_matches_the_lowered_body() {
+    for body in [
+        "Prompt Is Too LONG: 210000 tokens > 200000 maximum",
+        "input EXCEEDS THE MAXIMUM to\u{212A}en budget",
+        "request exceeds the maximum Context window",
+        "request exceeds the maximum size",
+        "\u{130}nvalid request",
+        "",
+    ] {
+        let lowered = body.to_lowercase();
+        let expected = lowered.contains("prompt is too long")
+            || (lowered.contains("exceeds the maximum")
+                && (lowered.contains("token") || lowered.contains("context")));
+        let raw = AnthropicReader.extract_error(StatusCode::BAD_REQUEST, body.as_bytes());
+        assert_eq!(
+            raw.provider_code.as_deref() == Some("context_length_exceeded"),
+            expected,
+            "{body:?}"
+        );
+    }
+    let raw = AnthropicReader.extract_error(StatusCode::PAYLOAD_TOO_LARGE, b"Prompt is too long");
+    assert_eq!(
+        raw.provider_code.as_deref(),
+        Some("context_length_exceeded")
+    );
+}
+
 /// Oversized indices are refused rather than aliased onto another block's supported index.
 #[test]
 fn pathological_block_indices_refuse_all_three_stream_events() {
