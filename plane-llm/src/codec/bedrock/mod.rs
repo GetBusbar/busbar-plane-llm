@@ -431,10 +431,7 @@ fn bedrock_stream_exception_for(err: &crate::codec::protocol::IrError) -> (&'sta
         | StatusClass::ServerError
         | StatusClass::Network => EXC_INTERNAL_SERVER,
     };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a stream exception frame owns its message"
-    )]
+    // TODO(cold): a stream exception frame owns its message.
     let message = err
         .provider_signal
         .clone()
@@ -1211,7 +1208,9 @@ fn set_preceding_block_cache_control(blocks: &mut [crate::codec::ir::IrBlock]) {
 /// Splice captured `cachePoint` blocks back into a written content array at the original absolute
 /// positions, reconstructing the native ordering on a same-protocol passthrough.
 fn splice_cache_points(arr: &mut Vec<serde_json::Value>, entries: &[serde_json::Value]) {
-    let mut pending: Vec<(usize, usize, serde_json::Value)> = Vec::new();
+    // Keyed by `(index, arrival order)`: ordered by index at insertion, ties in stash order.
+    let mut pending: std::collections::BTreeMap<(usize, usize), serde_json::Value> =
+        std::collections::BTreeMap::new();
     for entry in entries {
         let Some(idx) = entry.get(keys::I).and_then(|v| v.as_u64()) else {
             continue;
@@ -1219,15 +1218,14 @@ fn splice_cache_points(arr: &mut Vec<serde_json::Value>, entries: &[serde_json::
         let Some(block) = entry.get(keys::BLOCK) else {
             continue;
         };
-        pending.push((idx as usize, pending.len(), block.clone()));
+        let seq = pending.len();
+        pending.insert((idx as usize, seq), block.clone());
     }
-    // The arrival sequence breaks index ties, so the unstable sort keeps the stable order.
-    pending.sort_unstable_by_key(|&(idx, seq, _)| (idx, seq));
     // Sorted insertions can only affect the uncommitted suffix. Keep that suffix in a
     // deque so duplicate indices retain Vec::insert's reverse ordering without shifts.
     let mut original = std::mem::take(arr).into_iter();
     let mut suffix = std::collections::VecDeque::new();
-    for (idx, _, block) in pending {
+    for ((idx, _), block) in pending {
         while arr.len() < idx {
             let Some(next) = suffix.pop_front().or_else(|| original.next()) else {
                 break;
@@ -1671,10 +1669,7 @@ fn guardrail_units(
                             exact.insert(class.to_owned(), sum);
                         }
                         _ => {
-                            #[expect(
-                                clippy::disallowed_methods,
-                                reason = "error: a refused count carries its refusal sentence"
-                            )]
+                            // TODO(cold): a refused count carries its refusal sentence.
                             units
                                 .refused_counts
                                 .push(format!("guardrail count {class} exceeds the store range"));
@@ -1690,10 +1685,7 @@ fn guardrail_units(
                 Ok(None) => {}
                 Err(unreadable) => {
                     crate::codec::usage_count::refused_count(VENDOR_NAME, &unreadable);
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "error: a refused count carries its refusal sentence"
-                    )]
+                    // TODO(cold): a refused count carries its refusal sentence.
                     units.refused_counts.push(unreadable.to_string());
                 }
             }
