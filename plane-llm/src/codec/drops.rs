@@ -1016,6 +1016,12 @@ impl Carried {
     /// The notation-A path of every member of `body` (read at `root`, `""` for the document's
     /// root) that this dialect does not carry, the shallowest only, each once, in the order met.
     pub fn unmapped(&self, root: &str, body: &Value) -> Vec<String> {
+        self.unmapped_in(root, body, &mut String::new())
+    }
+
+    /// [`Self::unmapped`] over `path`, a buffer the caller keeps between walks (a stream's
+    /// decode state), so a walk per frame names its members without allocating a path.
+    pub fn unmapped_in(&self, root: &str, body: &Value, path: &mut String) -> Vec<String> {
         let mut out = Paths::default();
         if root.len() > MAX_DROP_PATH_BYTES {
             out.omit();
@@ -1029,15 +1035,9 @@ impl Carried {
                 Cover::Above => {}
             }
         }
-        thread_local! {
-            /// The walk's path buffer, kept between walks (one per stream frame) on this thread.
-            static WALK_PATH: std::cell::Cell<String> = const { std::cell::Cell::new(String::new()) };
-        }
-        let mut path = WALK_PATH.take();
         path.clear();
         path.push_str(root);
-        self.walk(body, &mut path, &mut out);
-        WALK_PATH.set(path);
+        self.walk(body, path, &mut out);
         out.ordered
     }
 
@@ -1146,7 +1146,12 @@ pub const UNMAPPED_ANSWER_MEMBER: &str =
 /// Drop, on the open attempt, every member of `body` (read at `root`) that `carried` does not
 /// carry.
 pub fn note_unmapped(carried: &Carried, root: &str, body: &Value) {
-    for path in carried.unmapped(root, body) {
+    note_unmapped_in(carried, root, body, &mut String::new());
+}
+
+/// [`note_unmapped`] over the caller's kept path buffer ([`Carried::unmapped_in`]).
+pub fn note_unmapped_in(carried: &Carried, root: &str, body: &Value, path: &mut String) {
+    for path in carried.unmapped_in(root, body, path) {
         note(Dropped::new(
             path,
             &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
@@ -1179,7 +1184,7 @@ pub fn read_stream_frame(
             } else {
                 ""
             };
-            note_unmapped(&carried, root, data);
+            note_unmapped_in(&carried, root, data, &mut state.walk_path);
         }
         events
     });
