@@ -2453,6 +2453,10 @@ mod native_interactions_tests;
 mod execution_counts;
 
 #[cfg(test)]
+#[path = "../tests/support/image_billing.rs"]
+mod image_billing;
+
+#[cfg(test)]
 #[allow(unsafe_code)]
 #[path = "../tests/support/responses_tool_counts.rs"]
 mod responses_tool_counts;
