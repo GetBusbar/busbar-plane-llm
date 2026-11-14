@@ -102,28 +102,38 @@ fn assert_exact_numeric_body(raw: &str, leaf: bool, refused: bool) {
 
 #[test]
 fn exact_numeric_ingress_whole_preserves_microcounts() {
-    for raw in ["9007199254740.000001", "9223372036854.775807"] {
+    for raw in ["8589934591.999999", "27.000001"] {
         assert_exact_numeric_body(raw, false, false);
     }
 }
 
 #[test]
 fn exact_numeric_ingress_whole_refuses_unrepresentable_decimals() {
-    for raw in ["27.0000000000000001", "9223372036854.775808"] {
+    for raw in [
+        "27.0000000000000001",
+        "9223372036854.775808",
+        "9007199254740.000001",
+        "9223372036854.775807",
+    ] {
         assert_exact_numeric_body(raw, false, true);
     }
 }
 
 #[test]
 fn exact_numeric_ingress_leaf_preserves_microcounts() {
-    for raw in ["9007199254740.000001", "9223372036854.775807"] {
+    for raw in ["8589934591.999999", "27.000001"] {
         assert_exact_numeric_body(raw, true, false);
     }
 }
 
 #[test]
 fn exact_numeric_ingress_leaf_refuses_unrepresentable_decimals() {
-    for raw in ["27.0000000000000001", "9223372036854.775808"] {
+    for raw in [
+        "27.0000000000000001",
+        "9223372036854.775808",
+        "9007199254740.000001",
+        "9223372036854.775807",
+    ] {
         assert_exact_numeric_body(raw, true, true);
     }
 }

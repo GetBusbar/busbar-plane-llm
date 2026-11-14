@@ -2,11 +2,22 @@
 
 use busbar_contract::Count;
 
-/// Read the original decimal spelling retained by serde_json's arbitrary_precision feature.
+/// Below 2^33 units the binary64 step is at most 2^-20 < 1e-6, so every scale-6 decimal keeps a
+/// distinct double whose shortest text is the original value.
+const EXACT_FRACTION_BOUND: f64 = 8_589_934_592.0;
+
+/// Read a count: 64-bit integers exactly; any other number only below 2^33 units, else refused.
 pub fn read_count(v: &serde_json::Value) -> Option<Count> {
     let serde_json::Value::Number(number) = v else {
         return None;
     };
+    if !(number.is_u64() || number.is_i64())
+        && !number
+            .as_f64()
+            .is_some_and(|f| f.abs() < EXACT_FRACTION_BOUND)
+    {
+        return None;
+    }
     Count::parse(&number.to_string())
         .ok()
         .filter(|n| !n.is_negative())

@@ -18,7 +18,7 @@ fn exact_raw_decimal_reaches_the_live_abi_without_an_integer_projection() {
         "1e3",
         "0",
         "0.000001",
-        "9223372036854.775807",
+        "8589934591.999999",
     ] {
         let body = format!(r#"{{"input":{raw},"output":0}}"#);
         let parsed = serde_json::from_str(&body).unwrap();
@@ -37,7 +37,14 @@ fn exact_raw_decimal_reaches_the_live_abi_without_an_integer_projection() {
 
 #[test]
 fn invalid_scale_and_store_overflow_are_explicit_refusals_without_a_floor() {
-    for raw in ["0.0000001", "9223372036854.775808", "9223372036855", "-1"] {
+    for raw in [
+        "0.0000001",
+        "9223372036854.775808",
+        "9223372036855",
+        "-1",
+        "8589934592.5",
+        "9223372036854.775807",
+    ] {
         let parsed = serde_json::from_str(&format!(r#"{{"input":{raw},"output":27.1}}"#)).unwrap();
         let usage = read_usage("test", Some(&parsed), TABLE)
             .unwrap()
