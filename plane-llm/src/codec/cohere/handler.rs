@@ -154,10 +154,7 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
             Vec::new()
         }
     };
-    let input_type = r
-        .input_type
-        .clone()
-        .unwrap_or_else(|| "search_document".to_string());
+    let input_type = r.input_type.as_deref().unwrap_or("search_document");
 
     let embedding_types: Vec<&str> = if r.encoding_formats.is_empty() {
         vec![FLOAT]

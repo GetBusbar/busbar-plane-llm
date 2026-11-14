@@ -4938,3 +4938,40 @@ fn empty_writer_text_deltas_do_not_allocate_citation_anchors() {
     }
     assert!(writer.stream.lock().citation_blocks.is_empty());
 }
+
+/// `lossy_lower_contains` answers exactly as `from_utf8_lossy(..).to_lowercase().contains(..)`,
+/// including Unicode lowering into ASCII (KELVIN SIGN to `k`), invalid UTF-8 runs (one U+FFFD each,
+/// so a needle never spans one) and KMP restarts on partial matches.
+#[test]
+fn lossy_lower_contains_matches_the_allocating_form() {
+    let bodies: &[&[u8]] = &[
+        b"Too Many TOKENS in request",
+        "to\u{212A}en limit".as_bytes(),
+        b"too\xffmany tokens",
+        b"tok\xc3en",
+        b"tttoken",
+        b"toto too long",
+        b"\xf0\x9f\x98\x80 maximum TOKEN",
+        b"",
+        b"exceed",
+    ];
+    for body in bodies {
+        let lower = String::from_utf8_lossy(body).to_lowercase();
+        for needle in [
+            "too many tokens",
+            "too long",
+            "token",
+            "context",
+            "input",
+            "token limit",
+            "exceeds",
+            "maximum",
+        ] {
+            assert_eq!(
+                super::lossy_lower_contains(body, needle),
+                lower.contains(needle),
+                "{needle:?} in {body:?}"
+            );
+        }
+    }
+}

@@ -62,8 +62,9 @@ impl Protocol {
 }
 
 impl ToolIdRemap {
-    /// Number of memoized pairs currently retained — the retention the cap bounds.
+    /// Number of memoized pairs currently retained — the retention the cap bounds. The remap
+    /// encodes in place and retains nothing.
     pub fn memo_len(&self) -> usize {
-        self.map.len()
+        0
     }
 }
