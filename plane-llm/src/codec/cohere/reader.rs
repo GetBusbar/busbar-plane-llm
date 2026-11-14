@@ -1231,18 +1231,42 @@ impl ProtocolReader for CohereReader {
     }
 }
 
-/// Cohere's usage counts, as data. The raw `tokens` bucket gives the totals; `billed_units` is the
-/// provider-metered bucket (token counts, `search_units`, `classifications`).
+/// Cohere's usage counts, as data. `billed_units` is what Cohere invoices
+/// (docs.cohere.com/reference/chat: "The number of billed input tokens";
+/// /docs/how-does-cohere-pricing-work prices only billed input and output), so a
+/// billed member is the ledgered count and its raw `tokens` member is read only when the billed
+/// one is absent (warned). Cohere prices no cache tier: on a billed turn
+/// `cached_tokens` sits inside the billed input and is not ledgered; on a raw turn it is split off
+/// the raw input as before (both counts are raw-space). `billed_units` also carries
+/// `search_units` and `classifications`.
 const USAGE: &[UsageCount] = &[
     (
         CountSlot::Input,
-        CountRead::Zero(&[keys::TOKENS, keys::INPUT_TOKENS]),
+        CountRead::Prefer(
+            &[keys::BILLED_UNITS, keys::INPUT_TOKENS],
+            &[keys::TOKENS, keys::INPUT_TOKENS],
+        ),
     ),
-    (CountSlot::Input, CountRead::Less(&[keys::CACHED_TOKENS])),
-    (CountSlot::CacheRead, CountRead::Opt(&[keys::CACHED_TOKENS])),
+    (
+        CountSlot::Input,
+        CountRead::IfAbsent(
+            &[keys::BILLED_UNITS, keys::INPUT_TOKENS],
+            &CountRead::Less(&[keys::CACHED_TOKENS]),
+        ),
+    ),
+    (
+        CountSlot::CacheRead,
+        CountRead::IfAbsent(
+            &[keys::BILLED_UNITS, keys::INPUT_TOKENS],
+            &CountRead::Opt(&[keys::CACHED_TOKENS]),
+        ),
+    ),
     (
         CountSlot::Output,
-        CountRead::Zero(&[keys::TOKENS, keys::OUTPUT_TOKENS]),
+        CountRead::Prefer(
+            &[keys::BILLED_UNITS, keys::OUTPUT_TOKENS],
+            &[keys::TOKENS, keys::OUTPUT_TOKENS],
+        ),
     ),
     (
         CountSlot::SearchUnits,

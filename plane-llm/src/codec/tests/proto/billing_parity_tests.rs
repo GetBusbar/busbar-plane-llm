@@ -76,8 +76,8 @@ fn nonstream_same_proto_all_protocols() {
 }
 
 /// A Cohere completion whose separately-metered `billed_units` differ from the raw `tokens` bucket
-/// must be ledgered IDENTICALLY whether it was served buffered or streamed, and on the raw counts
-/// 1.5.5 billed.
+/// must be ledgered IDENTICALLY whether it was served buffered or streamed, and on `billed_units`,
+/// the counts Cohere invoices.
 #[test]
 fn buffered_billing_and_stream_tap_agree_on_cohere_billed_units() {
     use busbar_contract::billing::Billing;
@@ -94,8 +94,8 @@ fn buffered_billing_and_stream_tap_agree_on_cohere_billed_units() {
     let streamed = ir.usage.to_token_usage();
     assert_eq!(
         (streamed.input, streamed.output),
-        (100, 40),
-        "the stream tap ledgers the RAW counts, as 1.5.5 did"
+        (120, 50),
+        "the stream tap ledgers billed_units, the invoiced counts"
     );
 
     let buffered = match chat_handle::ChatRespHandle(

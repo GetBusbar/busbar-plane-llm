@@ -9,8 +9,8 @@ use crate::codec::usage_census::{
 };
 
 /// Which turn a count is measured on: one that reports the `billed_units` bucket beside the raw
-/// `tokens`, or one that reports the raw `tokens` alone. The raw counts are the ledger's either way
-/// (`IrUsage::to_token_usage`, as 1.5.5 billed them).
+/// `tokens`, or one that reports the raw `tokens` alone. A billed turn ledgers `billed_units`, the
+/// counts Cohere invoices; a raw turn ledgers its raw `tokens`, less the cache hit.
 #[derive(Clone, Copy)]
 enum Turn {
     /// Raw `tokens`, the cache hit and every `billed_units` count.
@@ -32,8 +32,8 @@ const COHERE_COUNT_CLASSES: &[(&str, (Turn, Ledgered))] = &[
             movement
         }),
     ),
-    ("billed_units.input_tokens", (Turn::Billed, NONE)),
-    ("billed_units.output_tokens", (Turn::Billed, NONE)),
+    ("billed_units.input_tokens", (Turn::Billed, at(IN, 1))),
+    ("billed_units.output_tokens", (Turn::Billed, at(OUT, 1))),
     (
         "billed_units.search_units",
         (Turn::Billed, at(slot("search_units"), 1)),
@@ -44,12 +44,21 @@ const COHERE_COUNT_CLASSES: &[(&str, (Turn, Ledgered))] = &[
     ),
 ];
 
+/// The raw and cache counts of a BILLED turn: each moves nothing, because `billed_units` is the
+/// whole invoiced quantity there (Cohere prices no cache tier). The pin that a raw or cache count
+/// can never add to a billed turn.
+const COHERE_BILLED_TURN_RAW_COUNTS: &[(&str, Ledgered)] = &[
+    ("tokens.input_tokens", NONE),
+    ("tokens.output_tokens", NONE),
+    ("cached_tokens", NONE),
+];
+
 fn base_usage(turn: Turn) -> serde_json::Value {
     match turn {
         Turn::Billed => serde_json::json!({
             "tokens": {"input_tokens": 1000, "output_tokens": 100},
             "cached_tokens": 50,
-            "billed_units": {"input_tokens": 1000, "output_tokens": 100,
+            "billed_units": {"input_tokens": 940, "output_tokens": 90,
                              "search_units": 2, "classifications": 1}
         }),
         Turn::Raw => serde_json::json!({
@@ -144,6 +153,29 @@ fn every_usage_count_in_the_wire_lock_is_ledgered_in_its_class() {
             class.map(|c| 7 * c),
             "stream: 7 more `message-end.delta.usage.{field}` must move (input, output, cache read, \
              cache write, every open class) by its class"
+        );
+    }
+}
+
+/// On a billed turn, 7 more raw `tokens` or `cached_tokens` move nothing on any read path.
+#[test]
+fn a_billed_turns_raw_and_cache_counts_never_move_the_ledger() {
+    for &(field, class) in COHERE_BILLED_TURN_RAW_COUNTS {
+        let before = buffered_and_truncated(&base_usage(Turn::Billed));
+        let stream_before = streamed(&base_usage(Turn::Billed));
+        let mut usage = base_usage(Turn::Billed);
+        bump(&mut usage, field, 7);
+        let after = buffered_and_truncated(&usage);
+        for (path, (a, b)) in ["buffered", "truncated"]
+            .iter()
+            .zip(after.iter().zip(before.iter()))
+        {
+            assert_eq!(moved(*a, *b), class, "{path}: billed turn `usage.{field}`");
+        }
+        assert_eq!(
+            moved(streamed(&usage), stream_before),
+            class,
+            "stream: billed turn `usage.{field}`"
         );
     }
 }

@@ -198,8 +198,12 @@ fn readable_blocks_are_not_opaque() {
     }
 }
 
+/// `to_token_usage` copies the count the reader chose and never re-chooses between the raw
+/// totals and `billed_*`: the Cohere reader is what puts `billed_units` in the input/output slots
+/// (`cohere/tests/billed_units_ledger_tests.rs`,
+/// `a_billed_turn_ledgers_billed_units_not_raw_tokens`).
 #[test]
-fn cohere_bills_its_raw_tokens_whatever_billed_units_says() {
+fn to_token_usage_copies_the_readers_count_and_never_rechooses_billed_units() {
     let raw_wins_when_absent = IrUsage {
         input_tokens: 100,
         output_tokens: 40,
@@ -229,7 +233,7 @@ fn cohere_bills_its_raw_tokens_whatever_billed_units_says() {
     assert_eq!(
         (tu.input, tu.output),
         (100, 40),
-        "billed_units present → the ledger still bills the RAW tokens bucket, as 1.5.5 did"
+        "billed_* present → the projection copies the reader's input/output slots unchanged"
     );
 
     let tier = crate::codec::usage_census::tier_usage(&tu);

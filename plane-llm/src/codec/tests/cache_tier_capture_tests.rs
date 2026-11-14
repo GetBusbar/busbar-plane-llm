@@ -120,6 +120,16 @@ fn with_member(body: &Value, pointer: &str, value: Value) -> Value {
     out
 }
 
+/// `body`'s Cohere raw turn: the same answer with its `usage.billed_units` removed.
+fn without_billed_units(body: &Value) -> Value {
+    let mut out = body.clone();
+    out["usage"]
+        .as_object_mut()
+        .expect("a usage object")
+        .remove("billed_units");
+    out
+}
+
 /// The recorded Bedrock Converse body is the shape the reader must handle, and busbar must not
 /// invent a TTL split for a turn that reported none.
 #[test]
@@ -247,7 +257,8 @@ fn cohere_recorded_raw_body_reads_without_inventing_a_cache_read() {
     );
 }
 
-/// Cached input reaches its own tier and is removed from ordinary input, conserving the total.
+/// On a raw turn, cached input reaches its own tier and is removed from ordinary input, conserving
+/// the total; on a billed turn the billed input is ledgered whole and no cache read is.
 #[test]
 fn cohere_cached_tokens_split_from_the_input() {
     let raw = conformance_raw_body("selftest-recording", "llm__cohere__cohere__request__ok");
@@ -258,7 +269,27 @@ fn cohere_cached_tokens_split_from_the_input() {
         .expect("the recording states an input total");
 
     let body = with_member(&recorded, "/usage/cached_tokens", json!(4));
+    let reported_billed = recorded
+        .pointer("/usage/billed_units/input_tokens")
+        .and_then(Value::as_u64)
+        .expect("the recording states a billed input");
 
+    // The billed turn: the billed input is the whole prompt (Cohere prices no cache tier).
+    let billed = CohereReader
+        .read_response(crate::codec::test_host::HOST, &body)
+        .expect("cohere parses");
+    assert_eq!(billed.usage.input_tokens, reported_billed, "{billed:?}");
+    assert_eq!(billed.usage.cache_read_input_tokens, None, "{billed:?}");
+    let ledgered = billed.usage.to_token_usage();
+    let exact = ledgered.exact_counts.as_ref().expect("exact usage");
+    assert!(!exact.contains_key("cache_read"), "{exact:?}");
+    assert_eq!(
+        exact["input"],
+        busbar_contract::Count::from(reported_billed)
+    );
+
+    // The raw turn (no billed_units): the cache hit splits off the raw input.
+    let body = without_billed_units(&body);
     let ir = CohereReader
         .read_response(crate::codec::test_host::HOST, &body)
         .expect("cohere parses");
@@ -290,27 +321,41 @@ fn cohere_cached_tokens_split_from_the_input() {
     );
 }
 
-/// The stream terminal preserves the same cache-read split as a buffered response.
+/// The stream terminal ledgers the same buckets as a buffered response: billed whole, raw split.
 #[test]
 fn cohere_cached_tokens_split_on_the_stream_terminal() {
-    let mut state = StreamDecodeState::default();
-    let events = CohereReader.read_response_events(
-        crate::codec::test_host::HOST,
-        "",
-        &json!({
-            "type": "message-end",
-            "delta": {
-                "finish_reason": "COMPLETE",
-                "usage": {
-                    "tokens": {"input_tokens": 11, "output_tokens": 7},
-                    "billed_units": {"input_tokens": 11, "output_tokens": 7},
-                    "cached_tokens": 4
-                }
-            }
-        }),
-        &mut state,
+    let terminal = |usage: Value| {
+        let mut state = StreamDecodeState::default();
+        let events = CohereReader.read_response_events(
+            crate::codec::test_host::HOST,
+            "",
+            &json!({
+                "type": "message-end",
+                "delta": {"finish_reason": "COMPLETE", "usage": usage}
+            }),
+            &mut state,
+        );
+        terminal_usage(&events).clone()
+    };
+
+    // The billed turn: billed 11 is the whole prompt (Cohere prices no cache tier).
+    let usage = terminal(json!({
+        "tokens": {"input_tokens": 11, "output_tokens": 7},
+        "billed_units": {"input_tokens": 11, "output_tokens": 7},
+        "cached_tokens": 4
+    }));
+    assert_eq!(usage.cache_read_input_tokens, None, "{usage:?}");
+    let ledgered = usage.to_token_usage();
+    assert_eq!(
+        (ledgered.input, ledgered.output, ledgered.cache_read),
+        (11, 7, None)
     );
-    let usage = terminal_usage(&events);
+
+    // The raw turn (no billed_units): the cache hit splits off the raw input.
+    let usage = terminal(json!({
+        "tokens": {"input_tokens": 11, "output_tokens": 7},
+        "cached_tokens": 4
+    }));
     assert_eq!(
         usage.cache_read_input_tokens,
         Some(4),
@@ -361,21 +406,10 @@ fn cohere_truncated_recovery_bills_the_same_bucket_as_the_buffered_path() {
         "one completion must produce ONE invoice: the truncated-recovery path and the buffered \
          path must ledger identical counts.\n  recovered: {recovered:?}\n   buffered: {buffered:?}"
     );
-    let raw_in = recorded
-        .pointer("/usage/tokens/input_tokens")
-        .and_then(Value::as_u64);
-    let raw_out = recorded
-        .pointer("/usage/tokens/output_tokens")
-        .and_then(Value::as_u64);
     assert_eq!(
-        Some(buffered.input),
-        raw_in,
-        "and the bucket they agree on is the RAW one 1.5.5 billed, not the billed 25: {buffered:?}"
-    );
-    assert_eq!(
-        Some(buffered.output),
-        raw_out,
-        "the raw output count is ledgered too, not the billed 13: {buffered:?}"
+        (buffered.input, buffered.output),
+        (25, 13),
+        "and the bucket they agree on is billed_units, the counts Cohere invoices: {buffered:?}"
     );
 }
 
@@ -605,9 +639,9 @@ fn cohere_billed_input_and_cache_read_never_exceed_the_reported_total() {
     let raw = conformance_raw_body("selftest-recording", "llm__cohere__cohere__request__ok");
     let recorded: Value = serde_json::from_str(&raw).expect("the recorded raw body is JSON");
     let reported_input = recorded
-        .pointer("/usage/tokens/input_tokens")
+        .pointer("/usage/billed_units/input_tokens")
         .and_then(Value::as_u64)
-        .expect("the recording states an input total");
+        .expect("the recording states a billed input, the invoiced total");
 
     let body = with_member(&recorded, "/usage/cached_tokens", json!(4));
 
@@ -622,15 +656,14 @@ fn cohere_billed_input_and_cache_read_never_exceed_the_reported_total() {
     assert_eq!(
         ledgered.input + ledgered.cache_read.unwrap_or(0),
         reported_input,
-        "the ledgered input lanes must sum to the {reported_input} input tokens Cohere reported, \
-         never more — got input={} + cache_read={:?}",
+        "the ledgered input lanes must sum to the {reported_input} billed input tokens Cohere \
+         invoiced, never more — got input={} + cache_read={:?}",
         ledgered.input,
         ledgered.cache_read
     );
     assert_eq!(
-        ledgered.cache_read,
-        Some(4),
-        "the cached share retains its cache-read tier inside the reported total: {ledgered:?}"
+        ledgered.cache_read, None,
+        "Cohere prices no cache tier: the cached share is inside the billed input: {ledgered:?}"
     );
 }
 
