@@ -35,14 +35,29 @@ fn write(resp: &crate::codec::ir::IrResponse) -> serde_json::Value {
         .write_response(crate::codec::test_host::HOST, resp)
 }
 
+/// On a raw turn (no `billed_units` token counts) the cache-read row splits `cached_tokens` off
+/// the raw input and the writer carries it; on a billed turn the billed input is the whole prompt
+/// (Cohere prices no cache tier), so no cache read is ledgered or written.
 #[test]
 fn the_cache_read_count_row_bills_inside_the_input_and_is_written() {
-    let resp = read(&answer());
-    assert_eq!(resp.usage.cache_read_input_tokens, Some(4));
-    assert_eq!(resp.usage.input_tokens, 8);
-    assert_eq!(resp.usage.billable_tokens(), 14);
-    let out = write(&resp);
+    let mut raw_answer = answer();
+    raw_answer["usage"]
+        .as_object_mut()
+        .expect("usage object")
+        .remove("billed_units");
+    let raw = read(&raw_answer);
+    assert_eq!(raw.usage.cache_read_input_tokens, Some(4));
+    assert_eq!(raw.usage.input_tokens, 8);
+    assert_eq!(raw.usage.billable_tokens(), 14);
+    let out = write(&raw);
     assert_eq!(out["usage"]["cached_tokens"], json!(4), "{out}");
+
+    let billed = read(&answer());
+    assert_eq!(billed.usage.cache_read_input_tokens, None);
+    assert_eq!(billed.usage.input_tokens, 9);
+    assert_eq!(billed.usage.billable_tokens(), 11);
+    let out = write(&billed);
+    assert!(out["usage"].get("cached_tokens").is_none(), "{out}");
 }
 
 #[test]

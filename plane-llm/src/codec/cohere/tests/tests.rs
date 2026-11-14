@@ -1256,8 +1256,8 @@ fn test_read_response_usage_float_token_counts_survive_as_integers() {
         .read_response(crate::codec::test_host::HOST, &json)
         .expect("read_response should succeed");
     assert_eq!(
-        resp.usage.input_tokens, 27,
-        "a float-encoded input_tokens count must survive as the exact integer, not 0"
+        resp.usage.input_tokens, 25,
+        "a float-encoded billed input_tokens count must survive as the exact integer, not 0"
     );
     assert_eq!(
         resp.usage.output_tokens, 9,
@@ -1267,6 +1267,22 @@ fn test_read_response_usage_float_token_counts_survive_as_integers() {
     assert_eq!(resp.usage.detail.billed_output_tokens, Some(9));
     assert_eq!(resp.usage.detail.search_units, Some(3));
     assert_eq!(resp.usage.detail.billed_classifications, Some(1));
+
+    // The raw turn (no billed token counts): the float-encoded raw `tokens` are ledgered.
+    let mut raw = json;
+    let billed = raw["usage"]["billed_units"]
+        .as_object_mut()
+        .expect("billed_units object");
+    billed.remove("input_tokens");
+    billed.remove("output_tokens");
+    let resp = CohereReader
+        .read_response(crate::codec::test_host::HOST, &raw)
+        .expect("read_response should succeed");
+    assert_eq!(
+        (resp.usage.input_tokens, resp.usage.output_tokens),
+        (27, 9),
+        "float-encoded raw counts must survive as the exact integers, not 0"
+    );
 }
 
 /// MONEY BUG regression (streaming path): the SAME float-encoded usage counts arrive on the
@@ -1302,8 +1318,8 @@ fn test_stream_message_end_usage_float_token_counts_survive_as_integers() {
         );
     };
     assert_eq!(
-        usage.input_tokens, 27,
-        "a float-encoded streamed input_tokens count must survive as the exact integer, not 0"
+        usage.input_tokens, 25,
+        "a float-encoded streamed billed input_tokens count must survive as the exact integer, not 0"
     );
     assert_eq!(
         usage.output_tokens, 9,
@@ -1313,6 +1329,35 @@ fn test_stream_message_end_usage_float_token_counts_survive_as_integers() {
     assert_eq!(usage.detail.billed_output_tokens, Some(9));
     assert_eq!(usage.detail.search_units, Some(3));
     assert_eq!(usage.detail.billed_classifications, Some(1));
+
+    // The raw turn (no billed token counts): the float-encoded raw `tokens` are ledgered.
+    let mut state = crate::codec::ir::StreamDecodeState::default();
+    let evs = reader.read_response_events(
+        crate::codec::test_host::HOST,
+        "",
+        &serde_json::json!({
+            "type": ET_MESSAGE_END,
+            "delta": {
+                "finish_reason": COHERE_FINISH_COMPLETE,
+                "usage": {
+                    "tokens": {"input_tokens": 27.0, "output_tokens": 9.0},
+                    "billed_units": {"search_units": 3.0, "classifications": 1.0}
+                }
+            }
+        }),
+        &mut state,
+    );
+    let crate::codec::ir::IrStreamEvent::MessageDelta { ref usage, .. } = &evs[0] else {
+        panic!(
+            "message-end must emit a MessageDelta first, got {:?}",
+            evs[0]
+        );
+    };
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens),
+        (27, 9),
+        "float-encoded streamed raw counts must survive as the exact integers, not 0"
+    );
 }
 
 /// MONEY BUG regression (truncated-tail recovery path): a HEAD-truncated non-stream billing buffer

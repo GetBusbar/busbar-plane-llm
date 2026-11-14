@@ -369,6 +369,15 @@ pub enum CountRead {
         /// The entry's count member.
         count: &'static str,
     },
+    /// A provider-metered count preferred over a raw one (Cohere's `billed_units` over its
+    /// `tokens`). `primary` readable sets the slot and `fallback` is never read; `primary` present
+    /// but unreadable REFUSES (the slot is invalid, it never falls back); `primary` absent or
+    /// `null` reads `fallback` as [`CountRead::Zero`] and warns that the raw count is recorded.
+    Prefer(&'static [&'static str], &'static [&'static str]),
+    /// `inner`, applied only when the member at the guard path is absent or `null`. A present
+    /// guard, readable or not, skips `inner`: the guard's own refusal is its
+    /// [`CountRead::Prefer`] row's. Never warns.
+    IfAbsent(&'static [&'static str], &'static CountRead),
 }
 
 /// One row of a dialect's usage table.
@@ -458,9 +467,30 @@ pub fn read_usage(
     let mut slots = [None::<Count>; SLOTS];
     let mut invalid = [false; SLOTS];
     for &(slot, read) in table {
+        let Some(read) = unguarded(usage, read) else {
+            continue;
+        };
         let before = refused_counts.borrow().len();
         let s = &mut slots[slot as usize];
         match read {
+            CountRead::Prefer(primary, fallback) => {
+                *s = match opt(usage, primary) {
+                    Ok(None) => {
+                        if usage.is_some() {
+                            tracing::warn!(
+                                protocol,
+                                primary = ?primary,
+                                "billed count absent: the raw count is recorded"
+                            );
+                        }
+                        let (up, field) = parent(usage, fallback);
+                        kept(exact_count_opt(up, field))
+                    }
+                    read => kept(read),
+                };
+            }
+            // `unguarded` has applied every guard.
+            CountRead::IfAbsent(..) => {}
             CountRead::Zero(path) => {
                 let (up, field) = parent(usage, path);
                 *s = kept(exact_count_opt(up, field));
@@ -634,7 +664,35 @@ pub fn read_usage(
 /// `null`, not a count).
 #[must_use]
 pub fn refused_any(usage: Option<&serde_json::Value>, table: &[UsageCount]) -> bool {
-    table.iter().any(|&(_, read)| match read {
+    table.iter().any(|&(_, read)| refuses(usage, read))
+}
+
+/// Whether the member at `path` is present and not `null`.
+fn present(usage: Option<&serde_json::Value>, path: &[&str]) -> bool {
+    at(usage, path).is_some_and(|v| !v.is_null())
+}
+
+/// The read a row applies once its [`CountRead::IfAbsent`] guards are taken: `None` when a
+/// present guard skips it.
+fn unguarded(usage: Option<&serde_json::Value>, mut read: CountRead) -> Option<CountRead> {
+    while let CountRead::IfAbsent(guard, inner) = read {
+        if present(usage, guard) {
+            return None;
+        }
+        read = *inner;
+    }
+    Some(read)
+}
+
+/// Whether one row's read refuses a count of `usage`.
+fn refuses(usage: Option<&serde_json::Value>, read: CountRead) -> bool {
+    match read {
+        CountRead::Prefer(primary, fallback) => match opt(usage, primary) {
+            Err(_) => true,
+            Ok(Some(_)) => false,
+            Ok(None) => opt(usage, fallback).is_err(),
+        },
+        CountRead::IfAbsent(guard, inner) => !present(usage, guard) && refuses(usage, *inner),
         CountRead::Zero(path)
         | CountRead::Opt(path)
         | CountRead::Less(path)
@@ -651,7 +709,7 @@ pub fn refused_any(usage: Option<&serde_json::Value>, table: &[UsageCount]) -> b
             .filter(|entry| entry.get(key).and_then(|k| k.as_str()) == Some(value))
             .any(|entry| exact_count_opt(Some(entry), count).is_err()),
         CountRead::Lenient(_) | CountRead::ListFirst { .. } => false,
-    })
+    }
 }
 
 /// The stated-total cross-check: the total a provider states beside its itemized counts, against

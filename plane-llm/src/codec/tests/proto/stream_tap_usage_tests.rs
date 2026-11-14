@@ -143,8 +143,8 @@ fn same_proto_tap_carries_cohere_billed_units() {
     let ledgered = u.to_token_usage();
     assert_eq!(
         (ledgered.input, ledgered.output),
-        (100, 40),
-        "streamed Cohere must ledger the raw totals, not the billed attribution"
+        (120, 50),
+        "streamed Cohere must ledger billed_units, the invoiced counts"
     );
 }
 

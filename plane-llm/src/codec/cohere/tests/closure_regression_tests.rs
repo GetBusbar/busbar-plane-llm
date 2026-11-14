@@ -59,7 +59,8 @@ fn reading_an_absent_identity_preserves_usage_without_needing_entropy() {
     assert_eq!(response.id, None);
     assert_eq!(
         (response.usage.input_tokens, response.usage.output_tokens),
-        (17, 9)
+        (7, 3),
+        "the billed_units, the counts Cohere invoices"
     );
     assert_eq!(response.usage.detail.billed_input_tokens, Some(7));
     let mut state = StreamDecodeState::default();
