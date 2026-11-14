@@ -7224,7 +7224,7 @@ fn test_hosted_tools_dropped_cross_protocol() {
         "Gemini egress must keep the surviving function tool: {gemini}"
     );
 
-    let cohere_writer = super::super::cohere::CohereWriter;
+    let cohere_writer = super::super::cohere::CohereWriter::new();
     let cohere = cohere_writer.write_request(crate::codec::test_host::HOST, &ir);
     assert!(
         !any_empty_name(&cohere),

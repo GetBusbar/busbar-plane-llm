@@ -216,7 +216,7 @@ fn resolving_every_dialect_by_name_adds_no_allocation_overhead() {
 
     let anthropic = anthropic::AnthropicWriter;
     let bedrock = bedrock::BedrockWriter;
-    let cohere = cohere::CohereWriter;
+    let cohere = cohere::CohereWriter::new();
     let gemini = gemini::GeminiWriter;
     let openai = openai_chat::OpenAiWriter;
     let responses = openai_responses::ResponsesWriter;

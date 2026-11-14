@@ -12,7 +12,7 @@ fn request_roundtrip(body: serde_json::Value) -> serde_json::Value {
         .read_request(&body)
         .expect("cohere request parses");
 
-    let w = CohereWriter;
+    let w = CohereWriter::new();
     w.write_request(crate::codec::test_host::HOST, &ir)
 }
 
@@ -21,7 +21,7 @@ fn response_roundtrip(body: serde_json::Value) -> serde_json::Value {
     let ir = CohereReader
         .read_response(crate::codec::test_host::HOST, &body)
         .expect("cohere response parses");
-    let w = CohereWriter;
+    let w = CohereWriter::new();
     w.write_response(crate::codec::test_host::HOST, &ir)
 }
 
@@ -234,7 +234,7 @@ fn cohere_request_model_is_stamped_by_routing_lane() {
         "the cohere writer does not itself emit model (the routing lane does): {body}"
     );
 
-    let w = CohereWriter;
+    let w = CohereWriter::new();
     let changed = w.rewrite_model_if_needed(&mut body, "command-r-plus");
     assert!(changed, "stamping a fresh model must report a change");
     assert_eq!(
@@ -348,7 +348,7 @@ fn cohere_response_logprobs_drop_is_warned() {
         let ir = CohereReader
             .read_response(crate::codec::test_host::HOST, &body)
             .expect("cohere response parses");
-        let w = CohereWriter;
+        let w = CohereWriter::new();
         let out = w.write_response(crate::codec::test_host::HOST, &ir);
         (ir, out)
     });
@@ -392,7 +392,7 @@ fn stream_usage() -> crate::codec::ir::IrUsage {
 #[test]
 fn cohere_stream_events_reach_a_cohere_client() {
     use crate::codec::ir::{IrBlockMeta, IrDelta, IrRole, IrStreamEvent};
-    let w = CohereWriter;
+    let w = CohereWriter::new();
 
     let (_, start) = w
         .write_response_event(
@@ -508,7 +508,7 @@ fn cohere_stream_events_reach_a_cohere_client() {
 #[test]
 fn cohere_stream_citation_end_pairs_with_start() {
     use crate::codec::ir::{IrCitation, IrDelta, IrStreamEvent};
-    let w = CohereWriter;
+    let w = CohereWriter::new();
 
     let citation = IrCitation {
         domain: None,

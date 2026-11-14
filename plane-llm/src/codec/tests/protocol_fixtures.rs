@@ -57,7 +57,7 @@ impl Protocol {
     /// Construct a Cohere (v2 chat) protocol instance — TEST FIXTURE SHIM, same rationale as
     /// [`Protocol::anthropic`]: the dialect is a module of the LLM plugin crate (`busbar-llm`).
     pub fn cohere() -> Self {
-        Self::new(PROTO_COHERE, CohereReader, CohereWriter)
+        Self::new(PROTO_COHERE, CohereReader, CohereWriter::new())
     }
 }
 

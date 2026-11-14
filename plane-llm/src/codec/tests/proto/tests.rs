@@ -1350,7 +1350,7 @@ fn string_args_writers_emit_raw_tool_args_verbatim() {
         "Responses must emit raw string args verbatim"
     );
 
-    let coh_w = CohereWriter;
+    let coh_w = CohereWriter::new();
     assert!(coh_w
         .try_write_response(crate::codec::test_host::HOST, &ir)
         .is_err());

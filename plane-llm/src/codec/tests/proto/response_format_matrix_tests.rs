@@ -43,7 +43,7 @@ fn every_writer_emits_its_native_shape() {
         "no Gemini-shaped key may leak into OpenAI: {o}"
     );
 
-    let cohere_writer = CohereWriter;
+    let cohere_writer = CohereWriter::new();
     let c = cohere_writer.write_request(crate::codec::test_host::HOST, &req);
     assert_eq!(
         c.pointer("/response_format/type"),
@@ -149,7 +149,7 @@ fn req_with_tool_choice_no_tools() -> crate::codec::ir::IrRequest {
 #[test]
 fn tool_choice_without_tools_is_omitted_on_every_writer() {
     let req = req_with_tool_choice_no_tools();
-    let cohere_writer = CohereWriter;
+    let cohere_writer = CohereWriter::new();
     let gemini_writer = GeminiWriter;
     let responses_writer = ResponsesWriter;
     let bedrock_writer = BedrockWriter;
@@ -304,7 +304,7 @@ fn parallel_tool_calls_discarded_on_gemini_cohere_bedrock_warns() {
     let subscriber = cap_subscriber.clone();
     let with_flag = req(Some(true));
     let gemini_writer = GeminiWriter;
-    let cohere_writer = CohereWriter;
+    let cohere_writer = CohereWriter::new();
     let bedrock_writer = BedrockWriter;
     tracing::dispatcher::with_default(&subscriber, || {
         gemini_writer.write_request(crate::codec::test_host::HOST, &with_flag);
