@@ -141,6 +141,8 @@ pub(crate) const RESPONSE_PATHS: &[&str] = &[
     "choices[].message.function_call.arguments",
     "choices[].message.function_call.name",
     "usage.prompt_tokens_details.cache_write_tokens",
+    "usage.prompt_tokens_details.cache_write_tokens_details.ttl_30m_tokens",
+    "usage.prompt_tokens_details.cache_write_tokens_details.ttl_12h_tokens",
 ];
 
 /// The stream wire paths this dialect carries (the drop walk's map).
