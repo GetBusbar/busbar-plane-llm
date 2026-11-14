@@ -291,6 +291,7 @@ fn a_terminal_flush_entropy_failure_marks_the_real_relay_end_failed() {
         handler: &HANDLER,
         meter: true,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+        reported_model: "",
     };
 
     let delta = b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n";

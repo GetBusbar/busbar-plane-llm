@@ -83,14 +83,51 @@ fn chat_body(usage: serde_json::Value) -> serde_json::Value {
     })
 }
 
-/// The cache-write slice bills inside the input on every path and in every spelling, as in 1.5.5:
+/// The cache-write slice keeps its own tier on every path (owner LEDGER-100: every reported count
+/// is ledgered under its own class; OpenAI bills a write at its own rate, not inside the input).
+/// An unreadable slice refuses the input it would be subtracted from, as on Responses; a `null`
+/// slice is absence.
 #[test]
-fn cache_write_tokens_bill_inside_the_input_on_every_path() {
+fn cache_write_tokens_keep_their_own_tier_on_every_path() {
+    let n = |s: &str| busbar_contract::Count::parse(s).unwrap();
     for spelling in [
         serde_json::json!(40),
         serde_json::json!("40"),
         serde_json::Value::Null,
     ] {
+        let (expected, exact, refused): (_, Option<std::collections::BTreeMap<_, _>>, _) =
+            if spelling.is_number() {
+                (
+                    (60, 9, Some(40)),
+                    Some(
+                        [
+                            ("input".to_owned(), n("60")),
+                            ("output".to_owned(), n("9")),
+                            ("cache_write".to_owned(), n("40")),
+                        ]
+                        .into(),
+                    ),
+                    false,
+                )
+            } else if spelling.is_null() {
+                (
+                    (100, 9, None),
+                    Some(
+                        [
+                            ("input".to_owned(), n("100")),
+                            ("output".to_owned(), n("9")),
+                        ]
+                        .into(),
+                    ),
+                    false,
+                )
+            } else {
+                (
+                    (0, 9, None),
+                    Some([("output".to_owned(), n("9"))].into()),
+                    true,
+                )
+            };
         let usage = serde_json::json!({
             "prompt_tokens": 100, "completion_tokens": 9,
             "prompt_tokens_details": {"cache_write_tokens": spelling}
@@ -99,7 +136,7 @@ fn cache_write_tokens_bill_inside_the_input_on_every_path() {
             .read_response(crate::codec::test_host::HOST, &chat_body(usage.clone()))
             .expect("the cache-write slice never refuses the answer");
         let t = ir.usage.to_token_usage();
-        assert_eq!((t.input, t.output, t.cache_creation), (100, 9, None));
+        assert_eq!((t.input, t.output, t.cache_creation), expected);
 
         let mut state = crate::codec::ir::StreamDecodeState::default();
         let chunk = serde_json::json!({
@@ -122,7 +159,7 @@ fn cache_write_tokens_bill_inside_the_input_on_every_path() {
             .unwrap_or_else(|| panic!("the usage chunk carries its usage: {ev:?}"));
         assert_eq!(
             (streamed.input, streamed.output, streamed.cache_creation),
-            (100, 9, None)
+            expected
         );
 
         let tail = format!(r#"{{"usage":{usage}}}"#);
@@ -131,7 +168,16 @@ fn cache_write_tokens_bill_inside_the_input_on_every_path() {
             .expect("the usage recovers");
         assert_eq!(
             (recovered.input, recovered.output, recovered.cache_creation),
-            (100, 9, None)
+            expected
         );
+        for observed in [&t, &streamed, &recovered] {
+            assert_eq!(observed.exact_counts, exact, "{spelling}");
+            assert_eq!(
+                !observed.refused_counts.is_empty(),
+                refused,
+                "{spelling}: {:?}",
+                observed.refused_counts
+            );
+        }
     }
 }

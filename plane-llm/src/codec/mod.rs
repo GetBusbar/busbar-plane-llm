@@ -223,6 +223,11 @@ mod leaf_write_dispatch_tests;
 #[path = "tests/cache_tier_capture_tests.rs"]
 mod cache_tier_capture_tests;
 
+/// Chat and Responses ledger an OpenAI cache write under its own class, partition included.
+#[cfg(test)]
+#[path = "tests/openai_cache_write_parity_tests.rs"]
+mod openai_cache_write_parity_tests;
+
 #[cfg(test)]
 #[path = "tests/image_detail_warn_tests.rs"]
 mod image_detail_warn_tests;
