@@ -3,6 +3,23 @@
 
 //! Gemini protocol reader/writer implementation.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 use crate::codec::dialect::*;
 use crate::codec::framework::ERR_TYPE_OVERLOADED;
 use crate::codec::ir::IrStreamEvent;
@@ -17,11 +34,7 @@ use busbar_contract::http::StatusCode;
 use busbar_contract::upstream::CanonicalSignal;
 use busbar_contract::upstream::StatusClass;
 
-#[allow(unused_imports)]
 use super::proto_codec::*;
-
-#[allow(unused_imports)]
-use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter, StreamFraming};
 
 mod citations;
 mod framer;
