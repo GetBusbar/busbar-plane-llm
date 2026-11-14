@@ -627,8 +627,8 @@ impl DoorRig {
         self.book
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .audit_records
-            .clone()
+            .audit_records()
+            .to_vec()
     }
 
     pub async fn bucket(&self, bucket: &str) -> (u64, i64, u64, u64) {
@@ -729,7 +729,7 @@ impl DoorRig {
         self.book
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .audit_records
+            .audit_records()
             .len()
     }
 }
