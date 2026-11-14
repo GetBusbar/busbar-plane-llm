@@ -12,11 +12,9 @@ use busbar_contract::upstream::CanonicalSignal;
 #[cfg(test)]
 use busbar_contract::upstream::StatusClass;
 
-#[allow(unused_imports)]
 use super::proto_codec::*;
 
-#[allow(unused_imports)]
-use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter, StreamFraming};
+use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter};
 
 pub mod handler;
 #[rustfmt::skip]
@@ -1156,16 +1154,50 @@ impl CohereReader {
     /// True when the upstream error body carries Cohere v2's oversized-request ("context length
     /// exceeded") phrasing.
     fn body_signals_context_length(body: &[u8]) -> bool {
-        let lower = String::from_utf8_lossy(body).to_lowercase();
-        lower.contains("too many tokens")
-            || (lower.contains("too long")
-                && (lower.contains(keys::TOKEN)
-                    || lower.contains(keys::CONTEXT)
-                    || lower.contains("input")))
-            || lower.contains("token limit")
-            || (lower.contains("exceeds") && lower.contains(keys::CONTEXT))
-            || (lower.contains(keys::MAXIMUM) && lower.contains(keys::TOKEN))
+        let has = |needle: &str| lossy_lower_contains(body, needle);
+        has("too many tokens")
+            || (has("too long") && (has(keys::TOKEN) || has(keys::CONTEXT) || has("input")))
+            || has("token limit")
+            || (has("exceeds") && has(keys::CONTEXT))
+            || (has(keys::MAXIMUM) && has(keys::TOKEN))
     }
+}
+
+/// Whether `String::from_utf8_lossy(body).to_lowercase()` contains `needle` (lowercase ASCII, at
+/// most 32 bytes), without building either string: the lossy chars are lowered one at a time and
+/// streamed through a KMP matcher. Each invalid UTF-8 run reads as one U+FFFD, exactly as the
+/// lossy decode does.
+fn lossy_lower_contains(body: &[u8], needle: &str) -> bool {
+    let n = needle.as_bytes();
+    debug_assert!(!n.is_empty() && n.len() <= 32 && !n.iter().any(u8::is_ascii_uppercase));
+    let mut fail = [0usize; 32];
+    let mut k = 0;
+    for i in 1..n.len() {
+        while k > 0 && n[i] != n[k] {
+            k = fail[k - 1];
+        }
+        if n[i] == n[k] {
+            k += 1;
+        }
+        fail[i] = k;
+    }
+    let mut m = 0;
+    let chars = body.utf8_chunks().flat_map(|chunk| {
+        let replacement = (!chunk.invalid().is_empty()).then_some(char::REPLACEMENT_CHARACTER);
+        chunk.valid().chars().chain(replacement)
+    });
+    for c in chars.flat_map(char::to_lowercase) {
+        while m > 0 && u32::from(c) != u32::from(n[m]) {
+            m = fail[m - 1];
+        }
+        if u32::from(c) == u32::from(n[m]) {
+            m += 1;
+            if m == n.len() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[derive(Clone)]

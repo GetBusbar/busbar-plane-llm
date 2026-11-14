@@ -272,10 +272,20 @@ pub fn to_string<T: serde::Serialize>(value: &T) -> Result<String, serde_json::E
 
 /// Sanitized one-line parse-error description for operator logs, never the raw library `Display`,
 /// which (with sonic-rs) embeds a fragment of the offending bytes that may hold secrets/PII. "<n>
-/// bytes" suffices to correlate.
+/// bytes" suffices to correlate. Rendered straight into the log line, so it allocates nothing.
 #[inline]
-pub fn parse_err_log(bytes_len: usize) -> String {
-    format!("invalid JSON ({bytes_len} bytes)")
+pub fn parse_err_log(bytes_len: usize) -> ParseErrLog {
+    ParseErrLog(bytes_len)
+}
+
+/// The `invalid JSON (<n> bytes)` log text, written by `Display` without an intermediate `String`.
+#[derive(Clone, Copy, Debug)]
+pub struct ParseErrLog(usize);
+
+impl std::fmt::Display for ParseErrLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "invalid JSON ({} bytes)", self.0)
+    }
 }
 
 #[cfg(test)]

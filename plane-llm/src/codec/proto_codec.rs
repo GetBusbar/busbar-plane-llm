@@ -982,35 +982,53 @@ pub const TOOL_ID_REMAP_MARKER: &str = "bb1";
 ///
 /// Forward (response): each foreign egress tool id becomes `<prefix><MARKER><hex(egress_id)>`, so
 /// an OpenAI `call_…` reaches an Anthropic client as a native `toolu_…` (a foreign one is a proxy
-/// tell). The in-request map only memoizes; the encoding is deterministic regardless.
+/// tell). The encoding is a pure function of the id, so the remap keeps no state: each id is
+/// rewritten in place in its own buffer.
 ///
 /// Reverse (next request): the client echoes the native id in a `tool_result`;
 /// [`decode_native_tool_id`] strips the marker and hex-decodes it to the original egress id. An id
 /// without the marker is client-authored (or same-protocol) and passes through.
 #[derive(Default)]
-pub struct ToolIdRemap {
-    map: std::collections::HashMap<String, String>,
-}
+pub struct ToolIdRemap {}
 
-/// Bound on memoized egress-to-native tool-id pairs per [`ToolIdRemap`]. The map only memoizes a
-/// pure deterministic encode, so refusing inserts past the cap changes no answer, only retention.
+/// The retention bound a [`ToolIdRemap`] must stay under. It retains nothing, so it is trivially met.
+#[cfg(test)]
 pub const TOOL_ID_REMAP_MAX_MEMO: usize = crate::codec::dialect::MAX_OPEN_TOOL_CALLS;
 
-impl ToolIdRemap {
-    /// Reshape one egress tool id into the ingress protocol's native form (deterministic, memoized).
-    pub fn native_for(&mut self, ingress_protocol: &str, egress_id: &str) -> String {
-        let Some(prefix) = native_tool_id_prefix(ingress_protocol) else {
-            return egress_id.to_string();
-        };
-        if let Some(existing) = self.map.get(egress_id) {
-            return existing.clone();
-        }
-        let native = format!("{prefix}{TOOL_ID_REMAP_MARKER}{}", ::hex::encode(egress_id));
+/// Rewrite `id` in place to `<prefix><MARKER><lowercase hex(id)>`, growing its own buffer (no second
+/// string). Hex digits are written from the back: the hex pair of byte `i` lands at
+/// `head + 2i >= i`, so every source byte is read before its slot is overwritten.
+fn encode_native_in_place(prefix: &str, id: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let head = prefix.len() + TOOL_ID_REMAP_MARKER.len();
+    let len = id.len();
+    let mut bytes = std::mem::take(id).into_bytes();
+    bytes.resize(head + 2 * len, 0);
+    for i in (0..len).rev() {
+        let b = bytes[i];
+        bytes[head + 2 * i] = HEX[usize::from(b >> 4)];
+        bytes[head + 2 * i + 1] = HEX[usize::from(b & 0x0f)];
+    }
+    bytes[..prefix.len()].copy_from_slice(prefix.as_bytes());
+    bytes[prefix.len()..head].copy_from_slice(TOOL_ID_REMAP_MARKER.as_bytes());
+    // Always valid: the prefix and marker are `&str` and the tail is ASCII hex.
+    *id = String::from_utf8(bytes).unwrap_or_default();
+}
 
-        if self.map.len() < TOOL_ID_REMAP_MAX_MEMO {
-            self.map.insert(egress_id.to_string(), native.clone());
+impl ToolIdRemap {
+    /// Reshape one egress tool id into the ingress protocol's native form (deterministic).
+    #[cfg(test)]
+    pub fn native_for(&mut self, ingress_protocol: &str, egress_id: &str) -> String {
+        let mut id = String::from(egress_id);
+        self.remap_id(ingress_protocol, &mut id);
+        id
+    }
+
+    /// Reshape one egress tool id, in place, into the ingress protocol's native form.
+    pub fn remap_id(&mut self, ingress_protocol: &str, id: &mut String) {
+        if let Some(prefix) = native_tool_id_prefix(ingress_protocol) {
+            encode_native_in_place(prefix, id);
         }
-        native
     }
 
     /// Rewrite every tool id in a non-stream `IrResponse` to the ingress-native form (in place).
@@ -1035,21 +1053,21 @@ impl ToolIdRemap {
             ..
         } = event
         {
-            *id = self.native_for(ingress_protocol, id);
+            self.remap_id(ingress_protocol, id);
         }
     }
 
     pub fn remap_block(&mut self, ingress_protocol: &str, block: &mut crate::codec::ir::IrBlock) {
         match block {
             crate::codec::ir::IrBlock::ToolUse { id, .. } => {
-                *id = self.native_for(ingress_protocol, id);
+                self.remap_id(ingress_protocol, id);
             }
             crate::codec::ir::IrBlock::ToolResult {
                 tool_use_id,
                 content,
                 ..
             } => {
-                *tool_use_id = self.native_for(ingress_protocol, tool_use_id);
+                self.remap_id(ingress_protocol, tool_use_id);
                 for inner in content {
                     self.remap_block(ingress_protocol, inner);
                 }
@@ -1065,7 +1083,7 @@ impl ToolIdRemap {
 }
 
 /// Recover the original egress tool id from a busbar-reshaped native id (the exact reverse of
-/// [`ToolIdRemap::native_for`]): `Some(original)` when `id` carries the marker after the ingress
+/// [`ToolIdRemap::remap_id`]): `Some(original)` when `id` carries the marker after the ingress
 /// protocol's own native prefix and the hex tail decodes to valid UTF-8, else `None` (client-
 /// authored, pass through).
 pub fn decode_native_tool_id(ingress_protocol: &str, id: &str) -> Option<String> {

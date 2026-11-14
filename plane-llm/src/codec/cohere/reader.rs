@@ -897,7 +897,7 @@ impl ProtocolReader for CohereReader {
                     .map(|u| read_cohere_usage(Some(u)))
                     .transpose();
                 let usage = match usage {
-                    Ok(usage) => usage.unwrap_or(crate::codec::ir::IrUsage::default()),
+                    Ok(usage) => usage.unwrap_or_default(),
                     Err(refusal) => {
                         out.push(IrStreamEvent::Error(refusal));
                         return out;
@@ -1161,7 +1161,7 @@ impl ProtocolReader for CohereReader {
                         .and_then(|v| v.as_str())
                         .unwrap_or("{}");
                     let input = crate::codec::json::parse_str(arguments)
-                        .unwrap_or(serde_json::Value::String(arguments.to_string()));
+                        .unwrap_or_else(|_| serde_json::Value::String(arguments.to_string()));
                     {
                         block_origins
                             .response
