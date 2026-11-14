@@ -51,29 +51,29 @@ pub const IMAGES_CLASS: &str = "images";
 pub const AUDIO_MS_CLASS: &str = "audio_ms";
 
 /// Bedrock guardrail `invocationMetrics.usage.automatedReasoningPolicies`.
-pub const GUARDRAIL_AUTOMATED_REASONING_POLICIES_CLASS: &str =
+pub(crate) const GUARDRAIL_AUTOMATED_REASONING_POLICIES_CLASS: &str =
     "guardrail_automated_reasoning_policies";
 /// Bedrock guardrail `invocationMetrics.usage.automatedReasoningPolicyUnits`.
-pub const GUARDRAIL_AUTOMATED_REASONING_POLICY_UNITS_CLASS: &str =
+pub(crate) const GUARDRAIL_AUTOMATED_REASONING_POLICY_UNITS_CLASS: &str =
     "guardrail_automated_reasoning_policy_units";
 /// Bedrock guardrail `invocationMetrics.usage.contentPolicyImageUnits`.
-pub const GUARDRAIL_CONTENT_POLICY_IMAGE_UNITS_CLASS: &str = "guardrail_content_policy_image_units";
+pub(crate) const GUARDRAIL_CONTENT_POLICY_IMAGE_UNITS_CLASS: &str = "guardrail_content_policy_image_units";
 /// Bedrock guardrail `invocationMetrics.usage.contentPolicyUnits`.
-pub const GUARDRAIL_CONTENT_POLICY_UNITS_CLASS: &str = "guardrail_content_policy_units";
+pub(crate) const GUARDRAIL_CONTENT_POLICY_UNITS_CLASS: &str = "guardrail_content_policy_units";
 /// Bedrock guardrail `invocationMetrics.usage.contextualGroundingPolicyUnits`.
-pub const GUARDRAIL_CONTEXTUAL_GROUNDING_POLICY_UNITS_CLASS: &str =
+pub(crate) const GUARDRAIL_CONTEXTUAL_GROUNDING_POLICY_UNITS_CLASS: &str =
     "guardrail_contextual_grounding_policy_units";
 /// Bedrock guardrail `invocationMetrics.usage.sensitiveInformationPolicyFreeUnits` (AWS prices
 /// these at nothing; they are still reported units, so the operator's card says what they cost).
-pub const GUARDRAIL_SENSITIVE_INFORMATION_POLICY_FREE_UNITS_CLASS: &str =
+pub(crate) const GUARDRAIL_SENSITIVE_INFORMATION_POLICY_FREE_UNITS_CLASS: &str =
     "guardrail_sensitive_information_policy_free_units";
 /// Bedrock guardrail `invocationMetrics.usage.sensitiveInformationPolicyUnits`.
-pub const GUARDRAIL_SENSITIVE_INFORMATION_POLICY_UNITS_CLASS: &str =
+pub(crate) const GUARDRAIL_SENSITIVE_INFORMATION_POLICY_UNITS_CLASS: &str =
     "guardrail_sensitive_information_policy_units";
 /// Bedrock guardrail `invocationMetrics.usage.topicPolicyUnits`.
 pub const GUARDRAIL_TOPIC_POLICY_UNITS_CLASS: &str = "guardrail_topic_policy_units";
 /// Bedrock guardrail `invocationMetrics.usage.wordPolicyUnits`.
-pub const GUARDRAIL_WORD_POLICY_UNITS_CLASS: &str = "guardrail_word_policy_units";
+pub(crate) const GUARDRAIL_WORD_POLICY_UNITS_CLASS: &str = "guardrail_word_policy_units";
 
 /// Disjoint Responses cache writes, priced by their own operator-supplied rates.
 pub const CACHE_WRITE_30M_CLASS: &str = "cache_write_30m";

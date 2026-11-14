@@ -631,14 +631,14 @@ leaf_op! {
 
 /// IR → openai moderation request wire (the body of [`OpenAiModeration::write_request`], moved behind
 /// the `(moderation, openai)` key).
-pub fn write_moderation_request(r: &ModerationReq) -> Bytes {
+pub(crate) fn write_moderation_request(r: &ModerationReq) -> Bytes {
     let body = json!({ (keys::MODEL): r.model, (keys::INPUT): input_to_value(&r.input) });
     Bytes::from(serde_json::to_vec(&body).unwrap_or_default())
 }
 
 /// IR → openai moderation response wire (the body of [`OpenAiModeration::write_response`], moved
 /// behind the `(moderation, openai)` key).
-pub fn write_moderation_response(r: &ModerationResp) -> WireBody {
+pub(crate) fn write_moderation_response(r: &ModerationResp) -> WireBody {
     let results: Vec<Value> = r
         .results
         .iter()
@@ -1204,7 +1204,7 @@ pub fn read_image_response(wire: &[u8]) -> Result<crate::codec::ir::image::Image
 }
 
 /// Wire -> concrete `ModerationReq` parse, extracted from the `OperationHandler::read_request`
-pub fn read_moderation_request(
+pub(crate) fn read_moderation_request(
     body: &[u8],
     _content_type: &str,
 ) -> Result<crate::codec::ir::moderation::ModerationReq, IngressReject> {

@@ -23,10 +23,10 @@ use serde_json::Value;
 const CACHED_CONTENT: &str = "cachedContent";
 
 /// Google's documented dummy `thoughtSignature` sentinel.
-pub const GEMINI_SKIP_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
+pub(crate) const GEMINI_SKIP_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
 
 /// Warn when an image detail hint has no cross-protocol representation.
-pub fn warn_dropped_image_details(ir: &IrRequest) {
+pub(crate) fn warn_dropped_image_details(ir: &IrRequest) {
     fn walk(blocks: &[crate::codec::ir::IrBlock]) {
         for block in blocks {
             match block {
@@ -221,7 +221,7 @@ pub fn chat_prepare_for_egress(ir: &mut IrRequest, prep: &EgressPrep) {
 
 /// The members the caller's request holds in `extra` do not cross a translate attempt: each is
 /// dropped through the one drop path, named by its wire path, and `extra` is emptied.
-pub fn drop_request_extra(ir: &mut IrRequest, ingress_protocol: &str) {
+pub(crate) fn drop_request_extra(ir: &mut IrRequest, ingress_protocol: &str) {
     if ir
         .extra
         .contains_key(crate::codec::dialect::MESSAGE_NAMES_SENTINEL)

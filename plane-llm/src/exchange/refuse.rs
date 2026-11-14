@@ -105,7 +105,7 @@ fn kind_of_status(status: u16) -> &'static str {
 /// `reject_kind_for_status`): 429 a rate limit, 408 a timeout, the 503 of a load-bearing hook that
 /// could not answer overloaded (retryable), any status with no natural kind an invalid request.
 #[must_use]
-pub fn gate_kind(status: u16) -> &'static str {
+pub(crate) fn gate_kind(status: u16) -> &'static str {
     match status {
         401 => KIND_AUTHENTICATION,
         403 => KIND_PERMISSION,

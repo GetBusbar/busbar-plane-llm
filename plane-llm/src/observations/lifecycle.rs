@@ -43,7 +43,7 @@ impl Partition {
         })
     }
     /// Principal/account prefix for bounded request-driven reconciliation listing.
-    pub fn run_prefix(&self) -> Vec<u8> {
+    pub(crate) fn run_prefix(&self) -> Vec<u8> {
         format!("runs/{}/{}/", self.caller, hex::encode(&self.account)).into_bytes()
     }
     /// Exact provider-ID lookup key. A miss is unattributed and grants no new scope.

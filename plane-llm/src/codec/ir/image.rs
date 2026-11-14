@@ -168,9 +168,9 @@ pub struct ImageTokens {
 }
 
 /// The residual key an image answer's reported INPUT token count is recorded under.
-pub const IMAGE_INPUT_TOKENS_RESIDUAL: &str = "image.input_tokens";
+pub(crate) const IMAGE_INPUT_TOKENS_RESIDUAL: &str = "image.input_tokens";
 /// The residual key an image answer's reported OUTPUT token count is recorded under.
-pub const IMAGE_OUTPUT_TOKENS_RESIDUAL: &str = "image.output_tokens";
+pub(crate) const IMAGE_OUTPUT_TOKENS_RESIDUAL: &str = "image.output_tokens";
 
 impl ImageResp {
     /// Billing projection. An answer reporting token usage (gpt-image-1, a Gemini image model) bills

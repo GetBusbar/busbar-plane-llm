@@ -1009,7 +1009,7 @@ impl ToolIdRemap {
         }
     }
 
-    pub fn remap_block(&mut self, ingress_protocol: &str, block: &mut crate::codec::ir::IrBlock) {
+    pub(crate) fn remap_block(&mut self, ingress_protocol: &str, block: &mut crate::codec::ir::IrBlock) {
         match block {
             crate::codec::ir::IrBlock::ToolUse { id, .. } => {
                 *id = self.native_for(ingress_protocol, id);

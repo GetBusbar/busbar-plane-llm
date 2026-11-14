@@ -19,7 +19,7 @@ const AUTH_JWT_BEARER: &str = "jwt-bearer";
 const AUTH_OAUTH_CLIENT_CREDENTIALS: &str = "oauth-client-credentials";
 
 /// The dialect a provider speaks when it names none.
-pub const DEFAULT_PROTOCOL: &str = "anthropic";
+pub(crate) const DEFAULT_PROTOCOL: &str = "anthropic";
 /// The global output-token default when `limits` names none.
 pub const DEFAULT_MAX_TOKENS: u32 = 4096;
 /// The effort → thinking-budget table when `limits` names none (minimal, low, medium, high).
@@ -358,7 +358,7 @@ pub mod sections {
 }
 
 /// The header a pool's session affinity reads when its `affinity` names none.
-pub const DEFAULT_AFFINITY_HEADER: &str = "x-session-id";
+pub(crate) const DEFAULT_AFFINITY_HEADER: &str = "x-session-id";
 
 impl Shaping {
     /// The header the session affinity of the unit routed over `pool` reads: the pool's own
