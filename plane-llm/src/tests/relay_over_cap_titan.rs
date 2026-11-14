@@ -33,6 +33,7 @@ fn capped_titan_embedding_preserves_root_input_tokens_for_every_chunk_size() {
                 handler,
                 meter: true,
                 translate_cap: 128,
+                reported_model: "",
             },
             OpVerb::EMBEDDINGS,
         );
