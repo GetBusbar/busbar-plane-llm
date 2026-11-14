@@ -158,9 +158,9 @@ impl<'a> Node<'a> {
                             start: member.value_start,
                             end: member.value_end,
                         };
-                        match &next {
-                            Some((least, _)) if **least < *key => {}
-                            _ => next = Some((key, value)),
+                        // A key equal to the least so far is a later duplicate, whose value wins.
+                        if next.as_ref().is_none_or(|(least, _)| *key <= **least) {
+                            next = Some((key, value));
                         }
                     })?;
                     if !ok {

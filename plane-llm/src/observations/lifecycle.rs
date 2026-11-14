@@ -650,8 +650,8 @@ impl Run {
                             || o.state != State::Final
                             || o.validate().is_err()
                     })
-                    || !run.accepted.iter().all(|a| identified(a.as_slice(), v))
-                    || !run.quarantined.iter().all(|q| identified(q.as_slice(), v))
+                    || !run.accepted.iter().all(|a| identified(a.as_slice(), v.as_slice()))
+                    || !run.quarantined.iter().all(|q| identified(q.as_slice(), v.as_slice()))
                     || !run.accepted.is_disjoint(&run.quarantined)
                     // Every accepted identity is one of the distinct components here, so the two
                     // are the same set exactly when they are the same size.
