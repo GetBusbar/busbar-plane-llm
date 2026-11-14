@@ -2,40 +2,53 @@
 //! final observation settlement. Each input chunk is ingested once across host PENDING retries.
 
 use super::*;
+use crate::observations::inline::Inline;
+use crate::observations::interactions::MAX_ID;
 use crate::observations::native_stream::{
-    NativeStream, ProfileVerdict, StreamCompletion, StreamFrame, StreamIssue, StreamMode,
+    write_profile_evidence, NativeStream, ProfileVerdict, StreamCompletion, StreamFrame,
+    StreamIssue, StreamMode,
 };
 
 pub(super) struct State {
     parser: Option<NativeStream>,
     prelude: Vec<u8>,
     terminal_wire: Vec<u8>,
+    /// The final profile evidence, written once the stream ends.
+    profile: Vec<u8>,
+    /// The frames the parser wrote for the last chunk, reused chunk to chunk.
+    frames: Vec<StreamFrame>,
     chunk: Option<Chunk>,
     pub(super) head_delivered: bool,
     checked_type: bool,
 }
 struct Chunk {
     output: Vec<u8>,
-    created_id: Option<String>,
+    created_id: Option<Inline<MAX_ID>>,
     bind_started: bool,
     completion: Option<StreamCompletion>,
     final_started: bool,
     last: bool,
 }
 impl State {
-    pub(super) fn new(mode: StreamMode, id: Option<String>) -> Result<Self, &'static str> {
+    pub(super) fn new(mode: StreamMode, id: Option<&str>) -> Result<Self, &'static str> {
         Ok(Self {
             parser: Some(
                 NativeStream::new(mode, id).map_err(|_| "invalid native stream identity")?,
             ),
             prelude: Vec::new(),
             terminal_wire: Vec::new(),
+            profile: Vec::new(),
+            frames: Vec::new(),
             chunk: None,
             head_delivered: false,
             checked_type: false,
         })
     }
-    fn add(&mut self, chunk: &mut Chunk, frames: Vec<StreamFrame>) -> Result<(), &'static str> {
+    fn add(
+        &mut self,
+        chunk: &mut Chunk,
+        frames: impl Iterator<Item = StreamFrame>,
+    ) -> Result<(), &'static str> {
         for frame in frames {
             if matches!(
                 frame.issue,
@@ -51,7 +64,7 @@ impl State {
                 return Err("native stream contains invalid identity or event evidence");
             }
             if let Some(id) = frame.created_id {
-                if chunk.created_id.as_ref().is_some_and(|old| old != &id) {
+                if chunk.created_id.is_some_and(|old| old != id) {
                     return Err("native stream changed identity");
                 }
                 chunk.created_id = Some(id);
@@ -64,12 +77,12 @@ impl State {
         }
         Ok(())
     }
-    pub(super) fn error(&mut self, message: &str) -> Answer {
-        let mut bytes = b"event: error\ndata: ".to_vec();
-        bytes.extend(serde_json::to_vec(&serde_json::json!({"event_type":"error","error":{"code":"internal_error","message":message}})).unwrap_or_default());
-        bytes.extend(b"\n\n");
+    pub(super) fn error(&mut self, message: &str) -> Answer<'static> {
+        // busbar:expect(bp::fresh_buffer, reason = "error: a failed native stream ends on one error event")
+        let mut bytes = Vec::new();
+        error_event(message, &mut bytes);
         Answer {
-            bytes: bytes.into(),
+            bytes: Cow::Owned(bytes),
             verdict: VERDICT_HARD,
             done: true,
             audits: unresolved(),
@@ -84,12 +97,28 @@ fn append(target: &mut Vec<u8>, bytes: &[u8]) -> Result<(), &'static str> {
     target.extend(bytes);
     Ok(())
 }
-fn unresolved() -> Vec<(u32, Vec<u8>, Vec<u8>)> {
-    vec![(
-        AUDIT_DEGRADED,
-        b"interaction.usage_unresolved".to_vec(),
-        b"stream does not establish supported complete final usage evidence".to_vec(),
+/// The SSE error event a failed native stream ends on, appended to `bytes`.
+fn error_event(message: &str, bytes: &mut Vec<u8>) {
+    bytes.extend_from_slice(b"event: error\ndata: ");
+    #[expect(
+        clippy::disallowed_types,
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        reason = "error: a failed native stream ends on one error event"
     )]
+    let event = serde_json::to_vec(&serde_json::json!({"event_type":"error","error":{"code":"internal_error","message":message}})).unwrap_or_default();
+    bytes.extend_from_slice(&event);
+    bytes.extend_from_slice(b"\n\n");
+}
+fn unresolved() -> Audits {
+    Audits {
+        fixed: Some((
+            AUDIT_DEGRADED,
+            USAGE_UNRESOLVED,
+            b"stream does not establish supported complete final usage evidence",
+        )),
+        ..Audits::default()
+    }
 }
 
 pub(super) fn receive(
@@ -117,17 +146,7 @@ fn receive_inner(
         if input.flags() & PIECE_HAS_STATUS != 0 && !trailers {
             native.response_status =
                 u16::try_from(input.status_code()).map_err(|_| "invalid native stream status")?;
-            native.response_fields = input
-                .head_fields()
-                .iter()
-                .filter_map(|field| {
-                    let name = field.name().bytes();
-                    (!name.eq_ignore_ascii_case(b"content-length")
-                        && !name.eq_ignore_ascii_case(b"transfer-encoding")
-                        && !name.eq_ignore_ascii_case(b"connection"))
-                    .then(|| (name.to_vec(), field.value().bytes().to_vec()))
-                })
-                .collect();
+            keep_response_fields(native, input);
         }
         if !state.checked_type {
             let event_stream = native.response_fields.iter().any(|(name, value)| {
@@ -153,25 +172,28 @@ fn receive_inner(
             final_started: false,
             last: input.flags() & PIECE_LAST != 0,
         };
+        // The frame list is lent to the parser and handed back for the next chunk.
+        let mut frames = std::mem::take(&mut state.frames);
         if !trailers {
-            let frames = state
+            state
                 .parser
                 .as_mut()
                 .ok_or("native stream already ended")?
-                .push(input.bytes().bytes())
+                .push_into(input.bytes().bytes(), &mut frames)
                 .map_err(|_| "native stream exceeds bounded framing")?;
-            state.add(&mut chunk, frames)?;
+            state.add(&mut chunk, frames.drain(..))?;
         }
         if chunk.last {
-            let mut completion = state
+            let completion = state
                 .parser
                 .take()
                 .ok_or("native stream already ended")?
-                .finish();
-            state.add(&mut chunk, std::mem::take(&mut completion.frames))?;
+                .finish_into(&mut frames);
+            state.add(&mut chunk, frames.drain(..))?;
             append(&mut state.terminal_wire, &completion.tail)?;
             chunk.completion = Some(completion);
         }
+        state.frames = frames;
         state.chunk = Some(chunk);
     }
     let chunk = state.chunk.as_mut().ok_or("missing stream chunk")?;
@@ -189,16 +211,23 @@ fn receive_inner(
     if chunk.last && !chunk.final_started {
         let completion = chunk
             .completion
-            .as_ref()
+            .as_mut()
             .ok_or("missing stream completion")?;
-        if let Some(terminal) = &completion.terminal {
-            let profile=serde_json::to_vec(&serde_json::json!({"version":1,"verdict":completion.profile,"diagnostics":completion.diagnostics})).map_err(|_|"invalid stream profile evidence")?;
+        if let Some(terminal) = completion.terminal.as_mut() {
+            state.profile.clear();
+            write_profile_evidence(
+                completion.profile,
+                &completion.diagnostics,
+                &mut state.profile,
+            )
+            .map_err(|_| "invalid stream profile evidence")?;
+            // The final interaction and its profile evidence are the session's from here.
             session.response_with_profile(
                 native.response_status,
-                &terminal.interaction,
+                std::mem::take(&mut terminal.interaction),
                 false,
                 matches!(completion.profile, ProfileVerdict::Supported(_)),
-                &profile,
+                Cow::Owned(std::mem::take(&mut state.profile)),
                 extension,
             )?;
         } else {
@@ -233,10 +262,9 @@ fn receive_inner(
             .as_ref()
             .is_some_and(|c| c.terminal.is_none());
     if missing_terminal {
-        chunk.output.extend_from_slice(
-            &state
-                .error("native stream ended without authoritative completion")
-                .bytes,
+        error_event(
+            "native stream ended without authoritative completion",
+            &mut chunk.output,
         );
     }
     if chunk.output.is_empty() && !chunk.last {
@@ -251,11 +279,11 @@ fn receive_inner(
             0
         },
         fields: if first {
-            std::mem::take(&mut native.response_fields)
+            Fields::Flat(std::mem::take(&mut native.response_fields))
         } else {
-            Vec::new()
+            Fields::None
         },
-        bytes: chunk.output.into(),
+        bytes: Cow::Owned(chunk.output),
         verdict: if missing_terminal {
             VERDICT_HARD
         } else if chunk.last {
@@ -267,7 +295,7 @@ fn receive_inner(
         audits: if chunk.last && session.unresolved_final() {
             unresolved()
         } else {
-            Vec::new()
+            Audits::default()
         },
         ..Answer::default()
     }))

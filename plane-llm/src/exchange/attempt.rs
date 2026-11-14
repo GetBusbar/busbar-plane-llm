@@ -983,13 +983,13 @@ fn forward_over(
 /// Apply the same native caller forwarding rules to the dedicated JSON Interactions adapter.
 /// Preserve JSON framing, the configured billing-project header and operator-forced fields;
 /// the kernel supplies governed credentials.
-pub(crate) fn native_forward_fields(
+pub(crate) fn native_forward_fields<'a>(
     lane: &Lane,
     own: Vec<(String, Vec<u8>)>,
-    caller: HeadFields<'_>,
+    caller: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
 ) -> Vec<(String, Vec<u8>)> {
     let forwarded = caller
-        .iter()
+        .into_iter()
         .filter_map(|(name, value)| {
             let name = std::str::from_utf8(name).ok()?.to_ascii_lowercase();
             let forced = lane.options.iter().any(|o| {

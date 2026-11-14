@@ -7,7 +7,8 @@ mod stream;
 use super::*;
 use crate::observations::{
     crossing::Crossing,
-    interactions::{self, Binding, Create, Operation},
+    inline::Inline,
+    interactions::{self, Binding, Create, Operation, MAX_MODEL},
     lifecycle::Partition,
     lookup::{Found, IntentLookup, Lookup},
     native_request::{self, NativeConfig},
@@ -27,7 +28,7 @@ pub(super) struct Native {
     session: Option<Session>,
     head_sent: bool,
     response: Vec<u8>,
-    response_fields: Vec<(Vec<u8>, Vec<u8>)>,
+    response_fields: FlatFields,
     response_status: u16,
     response_queued: bool,
     streaming: bool,
@@ -35,42 +36,55 @@ pub(super) struct Native {
     recovery_intent: Option<String>,
     intent_lookup: Option<IntentLookup>,
     work: Option<recovery::Work>,
-    pending_answer: Option<Answer>,
+    pending_answer: Option<Answer<'static>>,
 }
 
 pub(super) fn config(owned: &[u8], shaping: &Shaping) -> Result<NativeConfig, String> {
-    let all: Value = if owned.is_empty() {
-        serde_json::json!({})
-    } else {
-        serde_json::from_slice(owned).map_err(|e| format!("interactions: {e}"))?
+    #[expect(
+        clippy::disallowed_types,
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        reason = "config: the native section is read once per generation, at open"
+    )]
+    let config = {
+        let all: serde_json::Value = if owned.is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_slice(owned).map_err(|e| format!("interactions: {e}"))?
+        };
+        match all.get(SECTION) {
+            None | Some(serde_json::Value::Null) => NativeConfig::default(),
+            Some(value) => serde_json::from_value::<NativeConfig>(value.clone())
+                .map_err(|e| format!("interactions: {e}"))?,
+        }
     };
-    let config = match all.get(SECTION) {
-        None | Some(Value::Null) => NativeConfig::default(),
-        Some(value) => serde_json::from_value::<NativeConfig>(value.clone())
-            .map_err(|e| format!("interactions: {e}"))?,
-    };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "config: a refused native section is reported once, at open"
+    )]
     config.validate(shaping).map_err(str::to_owned)?;
     Ok(config)
 }
 
-pub(super) fn claims(enabled: bool) -> Vec<ClaimSpec> {
+pub(super) fn push_claims(enabled: bool, all: &mut Vec<ClaimSpec>) {
     if !enabled {
-        return Vec::new();
+        return;
     }
-    [
-        ("POST", "/v1beta/interactions", CLAIM_EXACT),
-        ("GET", "/v1beta/interactions/", 0),
-        ("POST", "/v1beta/interactions/", 0),
-        ("DELETE", "/v1beta/interactions/", 0),
-        ("GET", recovery::PREFIX, 0),
-    ]
-    .into_iter()
-    .map(|(verb, path, flags)| {
-        let mut c = ClaimSpec::new(verb, path, TRANSPORT, flags);
-        c.refusal_dialect = u16::try_from(dialect_index("gemini")).unwrap_or(0);
-        c
-    })
-    .collect()
+    all.extend(
+        [
+            ("POST", "/v1beta/interactions", CLAIM_EXACT),
+            ("GET", "/v1beta/interactions/", 0),
+            ("POST", "/v1beta/interactions/", 0),
+            ("DELETE", "/v1beta/interactions/", 0),
+            ("GET", recovery::PREFIX, 0),
+        ]
+        .into_iter()
+        .map(|(verb, path, flags)| {
+            let mut c = ClaimSpec::new(verb, path, TRANSPORT, flags);
+            c.refusal_dialect = u16::try_from(dialect_index("gemini")).unwrap_or(0);
+            c
+        }),
+    );
 }
 
 pub(super) fn recognizes(target: &str) -> bool {
@@ -94,7 +108,7 @@ pub(super) fn arrive(
     let recovery_intent = recovery::intent(method, target)?;
     let work = recovery_intent
         .as_deref()
-        .map(|intent| recovery::Work::restore(intent, &unit.caller_fields()))
+        .map(|intent| recovery::Work::restore(intent, unit.caller_iter()))
         .transpose()?;
     let operation = if recovery_intent.is_some() {
         Operation::Get {
@@ -115,12 +129,12 @@ pub(super) fn arrive(
         let config = door
             .native
             .models
-            .get(&create.model)
+            .get(create.model.as_str())
             .ok_or("native model is not enabled")?;
         if create.previous_interaction_id.is_some() {
             out.route(busbar_contract::abi::plane::ROUTE_AUTHENTICATED, "");
         } else {
-            native_request::prepare_create(lane, config, &create, body, None)?;
+            native_request::check_create(lane, config, &create, body, None)?;
             out.route(ROUTE_DIRECT, &create.model);
         }
         Some(create)
@@ -143,16 +157,16 @@ pub(super) fn arrive(
         op_class_of(busbar_contract::operation::OpVerb::CHAT),
     );
     out.set(|o| &o.principal_need, PRINCIPAL_REQUIRED);
-    unit.native = Some(Native {
+    let mut native = Native {
         operation,
         create,
-        body: body.to_vec(),
+        body: Vec::new(),
         lookup: None,
         found: None,
         session: None,
         head_sent: false,
         response: Vec::new(),
-        response_fields: Vec::new(),
+        response_fields: FlatFields::default(),
         response_status: 0,
         response_queued: false,
         streaming,
@@ -161,7 +175,11 @@ pub(super) fn arrive(
         intent_lookup: None,
         work,
         pending_answer: None,
-    });
+    };
+    // The caller's body is lent for this call only: it is kept, once, for the request it becomes.
+    native.body.reserve_exact(body.len());
+    native.body.extend_from_slice(body);
+    unit.native = Some(native);
     Ok(())
 }
 
@@ -169,7 +187,7 @@ pub(super) fn authenticated(
     door: &LlmDoor,
     unit: &mut UnitState,
     input: &Lent<'_, busbar_contract::abi::plane::AuthenticatedRouteIn>,
-) -> Poll<Result<String, &'static str>> {
+) -> Poll<Result<Inline<MAX_MODEL>, &'static str>> {
     let Some(native) = unit.native.as_mut() else {
         return Poll::Ready(Err("missing native request"));
     };
@@ -205,7 +223,7 @@ pub(super) fn authenticated(
             stream: false,
             last_event_id: None,
         };
-        let entry = found.run.binding().route_entry.clone();
+        let entry = found.run.binding().route_entry;
         let lane = unit
             .shaping
             .lane(&entry)
@@ -213,18 +231,20 @@ pub(super) fn authenticated(
         let config = door
             .native
             .models
-            .get(&entry)
+            .get(entry.as_str())
             .ok_or("original native model is not enabled")?;
-        native_request::prepare_stored(lane, config, found.run.binding(), &native.operation)?;
+        native_request::check_stored(lane, config, found.run.binding(), &native.operation)?;
         native.found = Some(found);
         return Poll::Ready(Ok(entry));
     }
     let id = match &native.operation {
-        Operation::Get { id, .. } | Operation::Cancel { id } | Operation::Delete { id } => id,
+        Operation::Get { id, .. } | Operation::Cancel { id } | Operation::Delete { id } => {
+            id.as_str()
+        }
         Operation::Create => match native
             .create
             .as_ref()
-            .and_then(|c| c.previous_interaction_id.as_ref())
+            .and_then(|c| c.previous_interaction_id.as_deref())
         {
             Some(id) => id,
             None => return Poll::Ready(Err("missing continuation ID")),
@@ -251,18 +271,18 @@ pub(super) fn authenticated(
         }
         Poll::Ready(Ok(found)) => found,
     };
-    let entry = found.run.binding().route_entry.clone();
+    let entry = found.run.binding().route_entry;
     let Some(lane) = unit.shaping.lane(&entry) else {
         return Poll::Ready(Err("original model is not configured"));
     };
-    let Some(config) = door.native.models.get(&entry) else {
+    let Some(config) = door.native.models.get(entry.as_str()) else {
         return Poll::Ready(Err("original native model is not enabled"));
     };
     let prepared = if let Some(create) = &native.create {
-        if create.model != entry {
+        if create.model != *entry {
             return Poll::Ready(Err("continuation must use original route"));
         }
-        native_request::prepare_create(
+        native_request::check_create(
             lane,
             config,
             create,
@@ -273,7 +293,7 @@ pub(super) fn authenticated(
             }),
         )
     } else {
-        native_request::prepare_stored(lane, config, found.run.binding(), &native.operation)
+        native_request::check_stored(lane, config, found.run.binding(), &native.operation)
     };
     if let Err(error) = prepared {
         return Poll::Ready(Err(error));
@@ -284,7 +304,24 @@ pub(super) fn authenticated(
 
 pub(super) enum PieceResult {
     Pending(Vec<u8>),
-    Answer(Answer),
+    Answer(Answer<'static>),
+}
+
+/// The action of a native answer's degraded row: its usage could not be settled.
+const USAGE_UNRESOLVED: &[u8] = b"interaction.usage_unresolved";
+
+/// Keep the far end's head fields, less those that frame its body for one hop.
+fn keep_response_fields(native: &mut Native, input: &Lent<'_, OnPieceIn>) {
+    native.response_fields.clear();
+    for field in input.head_fields().iter() {
+        let name = field.name().bytes();
+        if !name.eq_ignore_ascii_case(b"content-length")
+            && !name.eq_ignore_ascii_case(b"transfer-encoding")
+            && !name.eq_ignore_ascii_case(b"connection")
+        {
+            native.response_fields.push(name, field.value().bytes());
+        }
+    }
 }
 
 pub(super) fn piece(
@@ -305,12 +342,7 @@ pub(super) fn piece(
                     .session
                     .as_ref()
                     .and_then(|s| s.run())
-                    .is_some_and(|r| {
-                        matches!(
-                            r.recovery(),
-                            crate::observations::lifecycle::Recovery::Tombstone
-                        )
-                    })
+                    .is_some_and(crate::observations::lifecycle::Run::is_tombstone)
                 && native.work.is_some() =>
         {
             match door
@@ -385,11 +417,12 @@ fn piece_inner(
                         id: f.run.provider_id().unwrap_or(""),
                         binding: f.run.binding(),
                     });
+                    // The kept body becomes the request's own (moved unless the model is spliced).
                     let request = native_request::prepare_create(
                         lane,
                         config,
                         create,
-                        &native.body,
+                        std::mem::take(&mut native.body),
                         predecessor,
                     )?;
                     let caller = std::str::from_utf8(input.caller_ref().bytes())
@@ -408,20 +441,24 @@ fn piece_inner(
                             &mut random,
                         )
                         .map_err(|_| "host random unavailable")?;
-                    let classes =
-                        crate::observations::profiles::text_classes(&create.pricing_mode)?;
+                    let classes = crate::observations::profiles::text_classes(create.pricing_mode)?;
+                    // The partition bounds the account; a native lane, its model names.
                     let binding = Binding {
                         scope: [0; 32],
-                        account_namespace: config.account_namespace.clone(),
-                        route_entry: member.into(),
-                        model: lane.wire_model().into(),
-                        pricing_mode: create.pricing_mode.clone(),
-                        usage_schema: "gemini-interactions-2026-11-10".into(),
+                        account_namespace: Inline::new(&config.account_namespace)
+                            .ok_or("missing or invalid host principal/account partition")?,
+                        route_entry: Inline::new(member).ok_or("selected native model missing")?,
+                        model: Inline::new(lane.wire_model())
+                            .ok_or("invalid selected native model")?,
+                        pricing_mode: Cow::Borrowed(create.pricing_mode),
+                        usage_schema: Cow::Borrowed(interactions::USAGE_SCHEMA),
                         input_class: classes.input,
                         cache_read_class: classes.cache_read,
                         output_class: classes.output,
                         tool_use_class: None,
-                        priced_classes: classes.required().to_vec(),
+                        priced_classes: Cow::Borrowed(
+                            crate::observations::profiles::priced_classes(create.pricing_mode)?,
+                        ),
                     };
                     (
                         request,
@@ -440,14 +477,15 @@ fn piece_inner(
                     )?;
                     (request, Session::stored(found, extension)?)
                 };
-                let forwarded = recovery::forwarded(&unit.caller_fields());
-                let forwarded: Vec<_> = forwarded
-                    .iter()
-                    .map(|(name, value)| (name.as_slice(), value.as_slice()))
-                    .collect();
-                request.fields = attempt::native_forward_fields(lane, request.fields, &forwarded);
+                request.fields = attempt::native_forward_fields(
+                    lane,
+                    request.fields,
+                    unit.caller_iter()
+                        .filter(|(name, _)| recovery::forwards(name)),
+                );
                 unit.request = Some(request);
-                unit.member = member.into();
+                unit.member.clear();
+                unit.member.push_str(member);
                 native.session = Some(session);
             }
             match native.session.as_mut().unwrap().poll(extension)? {
@@ -480,12 +518,7 @@ fn piece_inner(
                     .session
                     .as_ref()
                     .and_then(|s| s.run())
-                    .is_some_and(|r| {
-                        matches!(
-                            r.recovery(),
-                            crate::observations::lifecycle::Recovery::Tombstone
-                        )
-                    })
+                    .is_some_and(crate::observations::lifecycle::Run::is_tombstone)
             {
                 return Ok(PieceResult::Answer(Answer {
                     status: 204,
@@ -511,37 +544,29 @@ fn piece_inner(
                     .session
                     .as_ref()
                     .and_then(|s| s.run())
-                    .and_then(|r| r.provider_id())
-                    .map(str::to_owned);
+                    .and_then(|r| r.provider_id());
                 native.stream = Some(stream::State::new(mode, id)?);
             }
             native.head_sent = true;
-            let request = unit
-                .request
-                .as_ref()
-                .ok_or("missing native upstream request")?;
+            if unit.request.is_none() {
+                return Err("missing native upstream request");
+            }
+            // The verb, target and head fields are read off `unit.request` as the answer opens.
             Ok(PieceResult::Answer(Answer {
                 to_far_end: true,
-                request: Some((
-                    request.verb.as_bytes().to_vec(),
-                    request.target.as_bytes().to_vec(),
-                )),
-                fields: request
-                    .fields
-                    .iter()
-                    .map(|(k, v)| (k.as_bytes().to_vec(), v.clone()))
-                    .collect(),
+                request: true,
+                fields: Fields::Request,
                 ..Answer::default()
             }))
         }
         FROM_CALLER => Ok(PieceResult::Answer(Answer {
             to_far_end: true,
-            bytes: unit
-                .request
-                .as_mut()
-                .map(|r| std::mem::take(&mut r.body))
-                .unwrap_or_default()
-                .into(),
+            bytes: Cow::Owned(
+                unit.request
+                    .as_mut()
+                    .map(|r| std::mem::take(&mut r.body))
+                    .unwrap_or_default(),
+            ),
             ..Answer::default()
         })),
         FROM_FAR_END => {
@@ -572,17 +597,7 @@ fn piece_inner(
                     if input.flags() & PIECE_HAS_STATUS != 0 {
                         native.response_status = u16::try_from(input.status_code())
                             .map_err(|_| "invalid native response status")?;
-                        native.response_fields = input
-                            .head_fields()
-                            .iter()
-                            .filter_map(|field| {
-                                let name = field.name().bytes();
-                                (!name.eq_ignore_ascii_case(b"content-length")
-                                    && !name.eq_ignore_ascii_case(b"transfer-encoding")
-                                    && !name.eq_ignore_ascii_case(b"connection"))
-                                .then(|| (name.to_vec(), field.value().bytes().to_vec()))
-                            })
-                            .collect();
+                        keep_response_fields(native, input);
                     }
                     let bytes = input.bytes().bytes();
                     if native.response.len().saturating_add(bytes.len()) > MAX_RESPONSE {
@@ -600,13 +615,14 @@ fn piece_inner(
                     return Err("native upstream response has no valid status");
                 }
                 let profile = native_request::final_text_profile(&native.response).is_ok();
+                // The session holds the body from here until the answer takes it back.
                 native
                     .session
                     .as_mut()
                     .ok_or("missing native session")?
                     .response(
                         native.response_status,
-                        &native.response,
+                        std::mem::take(&mut native.response),
                         matches!(native.operation, Operation::Delete { .. }),
                         profile,
                         extension,
@@ -621,15 +637,24 @@ fn piece_inner(
                 Step::Pending(bytes) => Ok(PieceResult::Pending(bytes)),
                 Step::Ready => Ok(PieceResult::Answer(Answer {
                     status: u32::from(native.response_status),
-                    fields: std::mem::take(&mut native.response_fields),
-                    bytes: std::mem::take(&mut native.response).into(),
+                    fields: Fields::Flat(std::mem::take(&mut native.response_fields)),
+                    bytes: Cow::Owned(
+                        native
+                            .session
+                            .as_mut()
+                            .map(Session::take_body)
+                            .unwrap_or_default(),
+                    ),
                     verdict: VERDICT_OK,
                     done: true,
-                    audits: native.session.as_ref().filter(|s| s.unresolved_final()).map(|_| vec![(
-                        AUDIT_DEGRADED,
-                        b"interaction.usage_unresolved".to_vec(),
-                        b"terminal provider response lacks supported complete usage evidence".to_vec(),
-                    )]).unwrap_or_default(),
+                    audits: Audits {
+                        fixed: native.session.as_ref().filter(|s| s.unresolved_final()).map(|_| (
+                            AUDIT_DEGRADED,
+                            USAGE_UNRESOLVED,
+                            &b"terminal provider response lacks supported complete usage evidence"[..],
+                        )),
+                        ..Audits::default()
+                    },
                     ..Answer::default()
                 })),
             }
@@ -638,15 +663,21 @@ fn piece_inner(
     }
 }
 
-pub(super) fn failure(message: &str) -> Answer {
+pub(super) fn failure(message: &str) -> Answer<'static> {
+    #[expect(
+        clippy::disallowed_types,
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        reason = "error: a failed native exchange is answered once, as it ends"
+    )]
+    let bytes = serde_json::to_vec(
+        &serde_json::json!({"error":{"code":503,"status":"UNAVAILABLE","message":message}}),
+    )
+    .unwrap_or_default();
     Answer {
         status: 503,
-        fields: vec![(b"content-type".to_vec(), b"application/json".to_vec())],
-        bytes: serde_json::to_vec(
-            &serde_json::json!({"error":{"code":503,"status":"UNAVAILABLE","message":message}}),
-        )
-        .unwrap_or_default()
-        .into(),
+        fields: Fields::Json,
+        bytes: Cow::Owned(bytes),
         verdict: VERDICT_HARD,
         done: true,
         ..Answer::default()

@@ -13,7 +13,7 @@ pub(super) fn binding() -> Binding {
         cache_read_class: 2,
         output_class: 1,
         tool_use_class: Some(22),
-        priced_classes: vec![0, 1, 2, 22],
+        priced_classes: vec![0, 1, 2, 22].into(),
     }
 }
 pub(super) fn body() -> Value {
@@ -59,7 +59,7 @@ fn native_tier_usage_requires_confirmation_and_uses_only_its_original_classes() 
         binding.output_class = classes.output;
         binding.cache_read_class = classes.cache_read;
         binding.tool_use_class = None;
-        binding.priced_classes = classes.required().to_vec();
+        binding.priced_classes = classes.required().to_vec().into();
         let mut body = body();
         body["usage"]["total_tool_use_tokens"] = json!(0);
         assert!(matches!(
@@ -78,7 +78,10 @@ fn native_tier_usage_requires_confirmation_and_uses_only_its_original_classes() 
         assert_eq!(rows[2].counts[&classes.output], Count::from(30));
         assert_eq!(rows[3].counts[&classes.output], Count::from(40));
         assert!(rows.iter().all(|r| r.counts.keys().all(|c| *c >= 22)));
-        binding.priced_classes.retain(|c| *c != classes.cache_read);
+        binding
+            .priced_classes
+            .to_mut()
+            .retain(|c| *c != classes.cache_read);
         assert!(matches!(
             normalized(&binding, &body),
             Normalized::Pending(_)
@@ -216,7 +219,7 @@ fn unknown_model_modality_and_missing_tariff_remain_unresolved() {
         Normalized::Pending(_)
     ));
     config = binding();
-    config.priced_classes.retain(|c| *c != 1);
+    config.priced_classes.to_mut().retain(|c| *c != 1);
     assert!(matches!(
         normalized(&config, &body()),
         Normalized::Pending(_)
