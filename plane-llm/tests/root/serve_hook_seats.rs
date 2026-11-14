@@ -891,7 +891,7 @@ pub(crate) async fn try_rig(instance: &'static str, opts: RigOpts<'_>) -> Result
         ));
     }
     let defs: HashMap<String, busbar_kernel::config::ProviderDef> =
-        serde_yaml::from_str(&defs_yaml).expect("the providers");
+        busbar_contract::yaml::from_str(&defs_yaml).expect("the providers");
     let mut cfg = busbar_kernel::config::resolve(&deploy, &defs).map_err(|e| e.join("; "))?;
     let providers = provider_routes(
         &cfg.providers,
@@ -1226,7 +1226,7 @@ pub(crate) async fn try_rig(instance: &'static str, opts: RigOpts<'_>) -> Result
         gov: Arc::clone(&gov),
         journal: Some(Arc::clone(&post) as Arc<dyn busbar_kernel::plane_driver::HookJournal>),
     };
-    let sections: BTreeMap<&'static str, serde_yaml::Value> = sections;
+    let sections: BTreeMap<&'static str, busbar_contract::yaml::Value> = sections;
 
     let served = compose_planes_over(
         &crate::LINKED,

@@ -83,7 +83,7 @@ async fn key_spend(rig: &DoorRig) -> Result<i64, String> {
 }
 
 fn card_of(entry: &str) -> BTreeMap<String, busbar_kernel::config::RateEntryCfg> {
-    serde_yaml::from_str(&format!("m0: {entry}\n")).expect("the card parses")
+    busbar_contract::yaml::from_str(&format!("m0: {entry}\n")).expect("the card parses")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
