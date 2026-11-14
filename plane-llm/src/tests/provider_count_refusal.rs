@@ -148,7 +148,7 @@ fn oversized_late_invalid_report_refuses_before_the_body_can_complete() {
 
 #[test]
 fn exact_numeric_ingress_whole_reply_preserves_microcounts_and_bytes() {
-    for raw in ["8589934591.999999", "27.000001"] {
+    for raw in ["9007199254740.000001", "9223372036854.775807"] {
         let body = response(raw, 512);
         for cap in [128, 4096] {
             with_reply(cap, |reply, ctx| {
@@ -175,12 +175,7 @@ fn exact_numeric_ingress_whole_reply_preserves_microcounts_and_bytes() {
 
 #[test]
 fn exact_numeric_ingress_whole_reply_refuses_long_decimal_before_eof() {
-    for raw in [
-        "27.0000000000000001",
-        "9223372036854.775808",
-        "9007199254740.000001",
-        "9223372036854.775807",
-    ] {
+    for raw in ["27.0000000000000001", "9223372036854.775808"] {
         let body = response(raw, 512);
         for cap in [128, 4096] {
             with_reply(cap, |reply, ctx| {

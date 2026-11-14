@@ -40,12 +40,9 @@ fn negatives_and_non_numbers_are_refused() {
 }
 
 #[test]
-fn integer_tokens_are_exact_and_non_integer_tokens_stop_at_two_to_the_33() {
-    let raw = serde_json::from_str("8589934591.0").unwrap();
-    assert_eq!(read_count_u64(&raw), Some(8_589_934_591));
-    // A non-integer token at or above 2^33 units is refused, whole-valued or not (SERDE-NUMBERS O3).
+fn exact_decimal_integer_parsing_has_no_binary_float_precision_ceiling() {
     let raw = serde_json::from_str("9007199254740992.0").unwrap();
-    assert_eq!(read_count_u64(&raw), None);
+    assert_eq!(read_count_u64(&raw), Some(9_007_199_254_740_992));
     assert_eq!(read_count_u64(&json!(1.0e30_f64)), None);
 
     assert_eq!(

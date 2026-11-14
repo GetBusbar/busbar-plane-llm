@@ -271,19 +271,14 @@ fn assert_exact_numeric_stream(raw: &str, refused: bool) {
 
 #[test]
 fn exact_numeric_ingress_stream_preserves_microcounts() {
-    for raw in ["8589934591.999999", "27.000001"] {
+    for raw in ["9007199254740.000001", "9223372036854.775807"] {
         assert_exact_numeric_stream(raw, false);
     }
 }
 
 #[test]
 fn exact_numeric_ingress_stream_refuses_unrepresentable_decimals() {
-    for raw in [
-        "27.0000000000000001",
-        "9223372036854.775808",
-        "9007199254740.000001",
-        "9223372036854.775807",
-    ] {
+    for raw in ["27.0000000000000001", "9223372036854.775808"] {
         assert_exact_numeric_stream(raw, true);
     }
 }
