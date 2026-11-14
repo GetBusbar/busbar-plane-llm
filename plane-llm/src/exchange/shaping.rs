@@ -1,6 +1,23 @@
 //! The plane's shaping tables: what it reads, once per open or refresh, out of the settings the
 //! kernel hands it.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 use std::collections::{BTreeMap, HashMap};
 
 use crate::codec::egress_prep::{LaneCaps, MaxOutputKey};

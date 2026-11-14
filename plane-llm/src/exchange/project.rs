@@ -1,6 +1,23 @@
 //! The hook projection, sans I/O: what a hook is shown of an arrival, and a request-stage hook's
 //! rewrite applied to the arrival in its own dialect.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 use busbar_contract::abi::plane::PROJECT_REWRITE_NOT_APPLICABLE;
 use busbar_contract::hooks::RewriteReply;
 use busbar_contract::ir::facts::{ContentItem, IrFacts, Shape, Slot};

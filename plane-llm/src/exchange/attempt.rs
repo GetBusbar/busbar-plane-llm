@@ -1,6 +1,23 @@
 //! One attempt's far-end request, sans I/O: the verb, target, head fields and body the plane answers
 //! an ATTEMPT piece with.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 use std::borrow::Cow;
 
 use crate::codec::cells::{EgressCtx, EgressWire, IngressReject, OperationHandler};
