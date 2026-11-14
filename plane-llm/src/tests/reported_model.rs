@@ -43,7 +43,7 @@ fn arrived(dialect: &'static str, asked: &str, stream: bool, json_array: bool) -
         operation: OpVerb::CHAT,
         model: asked.to_string(),
         content_type: "application/json".into(),
-        body: serde_json::to_vec(&request).unwrap(),
+        body: serde_json::to_vec(&request).unwrap().into(),
         parsed: Some(request),
         path: String::new(),
         query: None,
