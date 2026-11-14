@@ -10,7 +10,7 @@ pub const ENVELOPE_PREFIX: &str = "bbsig1:";
 
 impl IrSignatureOrigin {
     /// The envelope's origin word.
-    pub fn as_envelope_word(self) -> &'static str {
+    pub(crate) fn as_envelope_word(self) -> &'static str {
         match self {
             IrSignatureOrigin::Anthropic => "anthropic",
             IrSignatureOrigin::Gemini => "gemini",
@@ -20,7 +20,7 @@ impl IrSignatureOrigin {
     }
 
     /// Inverse of [`Self::as_envelope_word`]; an unknown word is `None`.
-    pub fn from_envelope_word(word: &str) -> Option<Self> {
+    pub(crate) fn from_envelope_word(word: &str) -> Option<Self> {
         match word {
             "anthropic" => Some(IrSignatureOrigin::Anthropic),
             "gemini" => Some(IrSignatureOrigin::Gemini),

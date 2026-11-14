@@ -156,7 +156,7 @@ const fn op(i: usize) -> OpClass {
 
 /// The token classes, the one source of this plane's token class names: the first four of the tail's
 /// billable classes.
-pub const TOKEN_CLASSES: [&str; 4] = [
+pub(crate) const TOKEN_CLASSES: [&str; 4] = [
     busbar_contract::records::UNIT_INPUT,
     busbar_contract::records::UNIT_OUTPUT,
     busbar_contract::records::UNIT_CACHE_READ,
@@ -609,7 +609,7 @@ const DROPPED_CONTROL: &[u8] = b"egress.control_unrepresentable";
 /// The action of the audit row a stream synthesised from a whole answer writes (busbar answers in
 /// the caller's dialect and mode, and marks the conversion): its outcome is
 /// `applied`, its resource names the far end's dialect.
-pub const STREAM_SYNTHESIZED: &[u8] = b"egress.stream_synthesized";
+pub(crate) const STREAM_SYNTHESIZED: &[u8] = b"egress.stream_synthesized";
 
 impl Answer<'_> {
     /// The walk ends here: nothing for the far end, nothing more for the caller.

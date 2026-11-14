@@ -36,6 +36,8 @@ use busbar_contract::upstream::StatusClass;
 
 use super::proto_codec::*;
 
+use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter};
+
 mod citations;
 mod framer;
 pub mod handler;
@@ -419,13 +421,13 @@ const FIELD_CANDIDATES_TOKEN_COUNT: &str = "candidatesTokenCount";
 const FIELD_TOTAL_TOKEN_COUNT: &str = "totalTokenCount";
 /// Key for the thinking token count in `usageMetadata` (2.5-series models). Unlike OpenAI's
 /// `reasoning_tokens` it is not a subset of the visible output count but a separate additive term;
-/// see [`GEMINI_USAGE_ADDITIVE_TERMS`].
+/// see `GEMINI_USAGE_ADDITIVE_TERMS`.
 const FIELD_THOUGHTS_TOKEN_COUNT: &str = "thoughtsTokenCount";
 /// JSON key for the context-cache token count inside `usageMetadata`.
 const FIELD_CACHED_CONTENT_TOKEN_COUNT: &str = "cachedContentTokenCount";
 /// Key for the server-side tool-use prompt tokens in `usageMetadata`. Despite the name it is not a
 /// slice of `promptTokenCount` but a fourth additive term beside it, charged at the input rate and
-/// billed since 1.6.0 (see [`GEMINI_USAGE_ADDITIVE_TERMS`]).
+/// billed since 1.6.0 (see `GEMINI_USAGE_ADDITIVE_TERMS`).
 const FIELD_TOOL_USE_PROMPT_TOKEN_COUNT: &str = "toolUsePromptTokenCount";
 /// Key for the billing-lane marker in `usageMetadata` (`ON_DEMAND` / `PROVISIONED`). Informational,
 /// not billed (see [`crate::codec::ir::types::IrUsageDetail::traffic_type`]).
@@ -461,10 +463,7 @@ const FIELD_TRAFFIC_TYPE: &str = "trafficType";
 /// cannot be reached from it, i.e. when Google reports a counter this dialect does not model. The
 /// gap is ledgered as the open class `unitemized_tokens` and the WARN names it; a recurring gap is
 /// fixed by a new itemized term backed by the wire lock.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the table is read by the usage identity tests")
-)]
+#[cfg(test)]
 const GEMINI_USAGE_ADDITIVE_TERMS: &[&str] = &[
     FIELD_PROMPT_TOKEN_COUNT,
     FIELD_CANDIDATES_TOKEN_COUNT,

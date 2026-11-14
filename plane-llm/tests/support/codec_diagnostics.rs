@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Codec diagnostic events observed while a concrete codec operation runs on this thread.
-#![allow(dead_code)]
 use std::sync::{Arc, Mutex};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};

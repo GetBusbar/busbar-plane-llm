@@ -39,6 +39,8 @@ use busbar_contract::upstream::StatusClass;
 use super::proto_codec::*;
 use crate::codec::egress_prep::LaneCaps;
 
+use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter};
+
 /// Build this dialect's wire codec (a fresh instance per resolution).
 pub fn protocol() -> Protocol {
     Protocol::new(VENDOR_NAME, AnthropicReader, AnthropicWriter::new())

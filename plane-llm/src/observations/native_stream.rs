@@ -24,9 +24,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Maximum pending frame and maximum input chunk, each independently bounded.
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// Maximum structured events inspected during one stream.
-pub const MAX_EVENTS: usize = 4096;
+pub(crate) const MAX_EVENTS: usize = 4096;
 /// Maximum indexed steps tracked during one stream.
-pub const MAX_STEPS: usize = 1024;
+pub(crate) const MAX_STEPS: usize = 1024;
 
 /// Whether this request starts at the beginning or resumes after a cursor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

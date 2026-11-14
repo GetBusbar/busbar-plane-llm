@@ -143,20 +143,8 @@ impl Partition {
         }
     }
     /// Principal/account prefix for bounded request-driven reconciliation listing.
-    fn write_run_prefix(&self, key: &mut Key) -> Result<(), &'static str> {
-        key.push(b"runs/")?;
-        key.push(self.caller.as_bytes())?;
-        key.push(b"/")?;
-        key.push_hex(self.account.as_bytes())?;
-        key.push(b"/")
-    }
-    /// What of `key` follows this partition's run prefix, when it has the prefix.
-    fn after_run_prefix<'k>(&self, key: &'k [u8]) -> Option<&'k [u8]> {
-        let rest = key
-            .strip_prefix(b"runs/")?
-            .strip_prefix(self.caller.as_bytes())?
-            .strip_prefix(b"/")?;
-        strip_hex(rest, self.account.as_bytes())?.strip_prefix(b"/")
+    pub(crate) fn run_prefix(&self) -> Vec<u8> {
+        format!("runs/{}/{}/", self.caller, hex::encode(&self.account)).into_bytes()
     }
     /// Exact provider-ID lookup key. A miss is unattributed and grants no new scope.
     pub fn provider_key(&self, id: &str) -> Result<Key, &'static str> {

@@ -40,7 +40,7 @@ impl AnthropicWriter {
 
     /// The same envelope with the `request_id` supplied (see [`request_id_from_entropy`]), for a
     /// caller that may not read a random source.
-    pub fn error_envelope_with_request_id(
+    pub(crate) fn error_envelope_with_request_id(
         error_type: &str,
         message: &str,
         request_id: &str,

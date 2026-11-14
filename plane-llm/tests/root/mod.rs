@@ -6,25 +6,6 @@
 //! compiled as a child of the composition root's serve module in its test builds (`super::` is
 //! `root::serve`).
 
-/// THIS PLANE'S CAPABILITY-EQUALITY COLUMNS (`qa/capability-equality.json`): the cells its root leg
-/// answers for.
-pub(crate) const COLUMNS: &[&str] = &["llm"];
-
-/// `(capability, column, reason)`: the root-leg cells this plane is NOT owed, each the ledger's own
-/// not-applicable cell with its reason, word for word.
-pub(crate) const NOT_APPLICABLE: &[(&str, &str, &str)] = &[
-    (
-        "trust-pinning",
-        "llm",
-        "LLM providers are operator-declared config endpoints, not peer-published artifacts; there is no upstream-authored schema or card to pin. The trust lifecycle governs artifacts a peer authors.",
-    ),
-    (
-        "net-guard",
-        "llm",
-        "LLM egress targets are operator-configured provider endpoints; no request-authored URL reaches the LLM egress path, so there is no SSRF surface -- which is why grep finds no net_guard consumer under proxy/.",
-    ),
-];
-
 /// Actual plane composition cases that scan source refusals at the caller boundary.
 #[cfg(linked_driver_proofs)]
 mod secret_source;

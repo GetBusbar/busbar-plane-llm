@@ -5,7 +5,6 @@ use busbar_contract::services::*;
 pub struct TranslationEntropy {
     pub fills: std::sync::atomic::AtomicU64,
 }
-#[allow(unused_variables)]
 impl HostServices for TranslationEntropy {
     fn now(&self) -> Reading {
         Reading {

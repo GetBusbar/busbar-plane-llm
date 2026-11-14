@@ -184,7 +184,7 @@ pub fn catalogue(dialect: &str) -> &'static [WireOption] {
 /// busbar's own provider keys: the kernel's (the destination, the credential and its auth binding,
 /// the health probe, the metadata carve-outs) and this plane's (the dialect, the error map, the lane
 /// capabilities).
-pub const BUSBAR_KEYS: &[&str] = &[
+pub(crate) const BUSBAR_KEYS: &[&str] = &[
     "api_key",
     "protocol",
     "base_url",

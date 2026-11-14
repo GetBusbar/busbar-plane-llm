@@ -4,8 +4,6 @@
 //! The llm plane's door, its static half: a Statement and tail the contract accepts, the needs
 //! the dialects' schemes call for, the settings it reads, and the counts it reports.
 
-#![allow(unused_unsafe)]
-
 use crate::dialect::DIALECTS;
 use crate::exchange::reply::Units;
 use crate::plane_door::{

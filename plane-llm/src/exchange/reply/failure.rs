@@ -39,7 +39,7 @@ pub(crate) fn request_id_field(
 
 /// Read the supported operation's error identity from its response heads and body.
 #[must_use]
-pub fn raw_error_with_head(
+pub(crate) fn raw_error_with_head(
     far: &str,
     operation: OpVerb,
     status: u16,

@@ -54,7 +54,7 @@ pub enum Slot {
 
 /// The control order: every request control a dialect may have no form for, in the order dropped
 /// controls are warned and audited.
-pub const CONTROL_ORDER: &[Slot] = &[
+pub(crate) const CONTROL_ORDER: &[Slot] = &[
     Slot::TopK,
     Slot::Stop,
     Slot::FrequencyPenalty,

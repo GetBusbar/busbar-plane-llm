@@ -36,6 +36,8 @@ use super::proto_codec::*;
 use crate::codec::egress_prep::LaneCaps;
 use crate::codec::usage_count::{CountRead, CountSlot, UsageCount};
 
+use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter, StreamFraming};
+
 mod citations;
 pub mod handler;
 #[rustfmt::skip]

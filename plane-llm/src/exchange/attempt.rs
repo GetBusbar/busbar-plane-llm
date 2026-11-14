@@ -145,7 +145,7 @@ pub fn ingress_reject(envelope: &'static str, reject: &IngressReject) -> Answer 
 
 /// The caller's refusal for a translation the far end's dialect turned away.
 #[must_use]
-pub fn translate_reject(envelope: &'static str, reject: TranslateReqReject) -> Answer {
+pub(crate) fn translate_reject(envelope: &'static str, reject: TranslateReqReject) -> Answer {
     match reject {
         TranslateReqReject::Ingress(reject) => ingress_reject(envelope, &reject),
         TranslateReqReject::EgressUnsupported => answer(
@@ -779,7 +779,7 @@ pub fn with_caller_query(dialect: &str, target: &str, caller_query: &str) -> Opt
 /// by precedence: the operator's defaults (a same-dialect caller's own value of the name replaces
 /// them) and the forced ones (sent whatever the caller sent; the dialect governs them).
 #[must_use]
-pub fn option_fields(lane: &Lane) -> (Vec<HeadField>, Vec<HeadField>) {
+pub(crate) fn option_fields(lane: &Lane) -> (Vec<HeadField>, Vec<HeadField>) {
     let (forced, defaults): (Vec<_>, Vec<_>) = lane
         .options
         .iter()

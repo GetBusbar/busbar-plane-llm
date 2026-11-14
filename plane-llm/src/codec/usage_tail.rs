@@ -139,7 +139,7 @@ const MAX_TOKEN_BYTES: usize = 64;
 
 /// The longest stop-reason key (quotes included) [`StopKeyScanner`] looks for; the bound lets it
 /// carry its state inline.
-pub const MAX_STOP_KEY_BYTES: usize = 32;
+pub(crate) const MAX_STOP_KEY_BYTES: usize = 32;
 
 /// The deepest container nesting [`StopKeyScanner`] tracks kinds of. A stop field sits a few levels
 /// deep; a deeper body is still scanned but its deeper containers are never the stop field's.
