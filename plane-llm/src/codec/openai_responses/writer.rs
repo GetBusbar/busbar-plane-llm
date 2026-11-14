@@ -20,6 +20,13 @@ impl ProtocolWriter for ResponsesWriter {
         self.store_request_echo(ingress_request_body);
     }
 
+    /// Seed the stream's `model` latch with the name the caller sent, so a lifecycle frame written
+    /// before any `MessageStart` (`response.failed`) names it rather than `DEFAULT_MODEL`. The
+    /// opening `MessageStart` still latches the model it carries.
+    fn set_reported_model(&self, model: &str) {
+        self.seed_model(model);
+    }
+
     /// Latch the stream's translation cap from the plane's settings.
     fn set_translate_cap(&self, cap: usize) {
         self.store_translate_cap(cap);

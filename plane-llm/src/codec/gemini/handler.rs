@@ -10,9 +10,8 @@ use super::{
     FIELD_INLINE_DATA_SNAKE, FIELD_MIME_TYPE, FIELD_MIME_TYPE_SNAKE, FIELD_NEGATIVE_PROMPT,
     FIELD_OUTPUT_DIMENSIONALITY, FIELD_PARTS, FIELD_PERSON_GENERATION, FIELD_PREDICTIONS,
     FIELD_PROMPT_TOKEN_COUNT, FIELD_RESPONSE_MODALITIES, FIELD_SAMPLE_COUNT,
-    FIELD_SAMPLE_IMAGE_SIZE, FIELD_STREAM_GENERATE_CONTENT, FIELD_THOUGHTS_TOKEN_COUNT,
-    FIELD_TOOL_USE_PROMPT_TOKEN_COUNT, FIELD_TOTAL_TOKEN_COUNT, FIELD_USAGE_METADATA, FIELD_VALUES,
-    GEMINI_AUDIO, GEMINI_FINISH_STOP,
+    FIELD_SAMPLE_IMAGE_SIZE, FIELD_STREAM_GENERATE_CONTENT, FIELD_TOTAL_TOKEN_COUNT,
+    FIELD_USAGE_METADATA, FIELD_VALUES, GEMINI_AUDIO, GEMINI_FINISH_STOP,
 };
 use crate::codec::cells::{CodecError, IngressReject, RequestHandler};
 use crate::codec::ir::audio::{SpeechResp, TranscriptionResp};
@@ -142,6 +141,20 @@ leaf_op! {
     GeminiTranscription: COUNT_LABEL,
     TranscriptionReqHandle = read_transcription_request,
     TranscriptionRespHandle = read_transcription_response;
+    // Metered in its own dialect as across one: a same-dialect transcription's body is buffered so
+    // the relay bills the `usageMetadata` it reports through the same table the translated path
+    // uses ([`transcription_billing`]); without the tap the relay ended with no usage at all.
+    fn taps_usage(&self) -> bool {
+        true
+    }
+    fn recover_response_billing(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        body: &[u8],
+    ) -> Option<busbar_contract::billing::Billing> {
+        let value: Value = crate::codec::json::parse(body).ok()?;
+        transcription_billing(&value).ok().flatten()
+    }
 }
 
 /// The two synthetic directive texts the transcription writer prepends, named so the reader can
@@ -197,11 +210,26 @@ pub fn write_transcription_response(r: &crate::codec::ir::audio::TranscriptionRe
     });
 
     if let Some(busbar_contract::billing::Billing::Tokens(t)) = &r.usage {
+        // Google's `promptTokenCount` includes the cached slice, so the uncached input and the
+        // cache classes are summed back into it; `candidatesTokenCount` carries `output`, which
+        // includes thinking, as the chat echo does. `TokenUsage` has no tool-use field, so a
+        // nonzero `toolUsePromptTokenCount` echoes inside the prompt (transcription requests carry
+        // no tools; the chat writer subtracts `exact_tool_use_prompt_tokens` for this).
         body[FIELD_USAGE_METADATA] = json!({
-            (FIELD_PROMPT_TOKEN_COUNT): crate::codec::usage_count::wire_token_count(t, "input", t.input),
+            (FIELD_PROMPT_TOKEN_COUNT): crate::codec::usage_count::wire_token_sum(
+                t,
+                &["input", "cache_read", "cache_write"],
+                t.input
+                    .saturating_add(t.cache_read.unwrap_or(0))
+                    .saturating_add(t.cache_creation.unwrap_or(0)),
+            ),
             (FIELD_CANDIDATES_TOKEN_COUNT): crate::codec::usage_count::wire_token_count(t, "output", t.output),
             (FIELD_TOTAL_TOKEN_COUNT): crate::codec::usage_count::wire_token_total(t),
         });
+        if let Some(cached) = t.cache_read {
+            body[FIELD_USAGE_METADATA][FIELD_CACHED_CONTENT_TOKEN_COUNT] =
+                crate::codec::usage_count::wire_token_count(t, "cache_read", cached);
+        }
     }
     WireBody::json(SlabBytes::from(
         serde_json::to_vec(&body).unwrap_or_default(),
@@ -534,29 +562,23 @@ pub fn read_transcription_request(
     })
 }
 
-/// `usageMetadata` counts a transcription answer reports beside the two it bills. The chat table
-/// (`gemini::usage::USAGE`) itemizes them into meter classes, but transcription bills only the
-/// prompt and candidates counts, so these are residual units keyed by Google's count name, never
-/// billed (a reported unit is never left unledgered; billed figures do not move).
-const TRANSCRIPTION_RESIDUAL_COUNTS: [&str; 3] = [
-    FIELD_THOUGHTS_TOKEN_COUNT,
-    FIELD_CACHED_CONTENT_TOKEN_COUNT,
-    FIELD_TOOL_USE_PROMPT_TOKEN_COUNT,
-];
-
-/// Residual units of a transcription answer's `usageMetadata` ([`TRANSCRIPTION_RESIDUAL_COUNTS`]),
-/// read through `usage_count::recorded_count`: absent or zero is left off (sparse), and an unreadable
-/// one is unknown, left off and warned in the log, never 0 and never a refusal.
-fn transcription_residual_units(usage: &Value) -> std::collections::BTreeMap<String, u64> {
-    let mut warnings = Vec::new();
-    TRANSCRIPTION_RESIDUAL_COUNTS
-        .iter()
-        .filter_map(|&field| {
-            crate::codec::usage_count::recorded_count(usage, field, &mut warnings)
-                .filter(|n| *n != 0)
-                .map(|n| (field.to_string(), n))
+/// A transcription answer's `usageMetadata` as billing, through the dialect's one usage table
+/// ([`super::usage::read_gemini_usage`], the chat path's reader): input = prompt - cached + toolUse,
+/// output = candidates + thoughts (Google prices output "including thinking tokens"), cache read =
+/// cached, and a stated total above the itemized counts is billed as unitemized tokens. An unreadable
+/// count is refused per slot (warned, recorded in `refused_counts`) and the transcript is still
+/// served (LLM3#6). No `usageMetadata` is no usage. Shared by the cross-dialect reader and the
+/// same-dialect relay tap, so both seams bill the same.
+fn transcription_billing(
+    v: &Value,
+) -> Result<Option<busbar_contract::billing::Billing>, CodecError> {
+    v.get(FIELD_USAGE_METADATA)
+        .map(|_| {
+            super::usage::read_gemini_usage(v)
+                .map(|u| busbar_contract::billing::Billing::Tokens(u.to_token_usage()))
         })
-        .collect()
+        .transpose()
+        .map_err(|e| CodecError::Malformed(format!("{e:?}")))
 }
 
 /// Wire to concrete `TranscriptionResp`, shared by the leaf-op handle and the `leaf_codec` read dispatch.
@@ -566,26 +588,7 @@ pub fn read_transcription_response(
     let v: Value =
         serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
     let text = joined_text(&v, "/candidates/0/content/parts");
-    let usage = crate::codec::usage_count::token_usage(
-        COUNT_LABEL,
-        v.get(FIELD_USAGE_METADATA),
-        &[
-            (
-                FIELD_PROMPT_TOKEN_COUNT,
-                busbar_contract::records::UNIT_INPUT,
-            ),
-            (
-                FIELD_CANDIDATES_TOKEN_COUNT,
-                busbar_contract::records::UNIT_OUTPUT,
-            ),
-        ],
-    )
-    .map(|mut usage| {
-        if let Some(raw) = v.get(FIELD_USAGE_METADATA) {
-            usage.residual_units = transcription_residual_units(raw);
-        }
-        busbar_contract::billing::Billing::Tokens(usage)
-    });
+    let usage = transcription_billing(&v)?;
 
     Ok(TranscriptionResp {
         text,

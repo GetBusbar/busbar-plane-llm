@@ -174,13 +174,19 @@ fn streaming_terminal_refuses_an_unreadable_cache_count_on_its_own() {
 /// Cache-write counts retain their tier; an unreadable slice also refuses dependent uncached input.
 #[test]
 fn cache_write_tokens_keep_their_own_tier_on_every_path() {
-    for spelling in [serde_json::json!(40), serde_json::json!("40")] {
+    for spelling in [
+        serde_json::json!(40),
+        serde_json::json!("40"),
+        serde_json::Value::Null,
+    ] {
         let expected = if spelling.is_number() {
             (60, 9, Some(40))
+        } else if spelling.is_null() {
+            (100, 9, None)
         } else {
             (0, 9, None)
         };
-        let refused = !spelling.is_number();
+        let refused = spelling.is_string();
         let usage = serde_json::json!({
             "input_tokens": 100, "output_tokens": 9,
             "input_tokens_details": {"cache_write_tokens": spelling}
@@ -222,6 +228,25 @@ fn cache_write_tokens_keep_their_own_tier_on_every_path() {
         for observed in [&t, &streamed, &recovered] {
             if refused {
                 assert_refused_cache_preserves_output(observed);
+            } else if spelling.is_null() {
+                // `null` is absence: nothing is subtracted and no write is ledgered.
+                assert!(observed.refused_counts.is_empty());
+                assert_eq!(
+                    observed.exact_counts,
+                    Some(
+                        [
+                            (
+                                "input".to_owned(),
+                                busbar_contract::Count::parse("100").unwrap()
+                            ),
+                            (
+                                "output".to_owned(),
+                                busbar_contract::Count::parse("9").unwrap()
+                            ),
+                        ]
+                        .into()
+                    )
+                );
             } else {
                 assert!(observed.refused_counts.is_empty());
                 assert_eq!(

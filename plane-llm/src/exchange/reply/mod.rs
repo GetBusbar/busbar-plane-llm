@@ -359,6 +359,11 @@ impl Reply {
                 handler: op,
                 meter: true,
                 translate_cap: ctx.translate_cap,
+                reported_model: if ingress == egress {
+                    ""
+                } else {
+                    &ctx.arrived.model
+                },
             },
             ctx.arrived.operation,
         );
@@ -672,7 +677,11 @@ fn whole_piece<'a>(
             ingress: ctx.arrived.dialect,
             egress: ctx.lane.dialect,
             operation: ctx.arrived.operation,
-            model: &ctx.lane.model,
+            model: if ctx.arrived.dialect == ctx.lane.dialect {
+                ""
+            } else {
+                &ctx.arrived.model
+            },
             wants_stream: ctx.intent.wants_stream,
             json_array: json_array(ctx),
             request: ctx.arrived.parsed.as_ref().or(multipart_echo.as_ref()),
