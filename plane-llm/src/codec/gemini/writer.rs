@@ -6,23 +6,40 @@ use crate::codec::keys;
 mod remaining_gemini_tests;
 
 fn tool_overflow_error() -> crate::codec::protocol::IrError {
+    stream_tool_error("tool arguments exceed the translation limit")
+}
+
+/// A streamed tool call refused on the error path: `IrError` owns its refusal text.
+fn stream_tool_error(signal: &'static str) -> crate::codec::protocol::IrError {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: IrError owns its provider signal; built only when a stream is refused"
+    )]
+    let provider_signal = Some(signal.to_string());
     crate::codec::protocol::IrError {
         class: StatusClass::ServerError,
-        provider_signal: Some("tool arguments exceed the translation limit".to_string()),
+        provider_signal,
         retry_after: None,
     }
 }
 
+/// `{key: value}` with `value` moved into its slot, where `json!` would serialize a copy of it.
+fn keyed(key: &str, value: serde_json::Value) -> serde_json::Value {
+    let mut obj = serde_json::json!({ (key): null });
+    obj[key] = value;
+    obj
+}
+
 /// One streamed `GenerateContentResponse` frame carrying `part` as the model's only part.
 fn model_part_frame(part: serde_json::Value) -> (String, serde_json::Value) {
-    (
-        String::new(),
-        serde_json::json!({
-            (FIELD_CANDIDATES): [{
-                (keys::CONTENT): { (keys::ROLE): keys::MODEL, (FIELD_PARTS): [part] }
-            }]
-        }),
-    )
+    let mut frame = serde_json::json!({
+        (FIELD_CANDIDATES): [{
+            (keys::CONTENT): { (keys::ROLE): keys::MODEL, (FIELD_PARTS): [null] }
+        }]
+    });
+    // Moved into its slot: `json!` would serialize a copy of the whole part.
+    frame[FIELD_CANDIDATES][0][keys::CONTENT][FIELD_PARTS][0] = part;
+    (String::new(), frame)
 }
 
 impl ProtocolWriter for GeminiWriter {
@@ -98,7 +115,9 @@ impl ProtocolWriter for GeminiWriter {
                 } else {
                     keys::USER
                 };
-                serde_json::json!({ (keys::ROLE): g_role, (FIELD_PARTS): [{ (keys::TEXT): text }] })
+                let mut turn = serde_json::json!({ (keys::ROLE): g_role, (FIELD_PARTS): [{ (keys::TEXT): null }] });
+                turn[FIELD_PARTS][0][keys::TEXT] = serde_json::Value::String(text);
+                turn
             })
             .collect();
         obj.insert(FIELD_CONTENTS.to_string(), serde_json::Value::Array(framed));
@@ -145,7 +164,7 @@ impl ProtocolWriter for GeminiWriter {
             if !parts.is_empty() {
                 out.insert(
                     FIELD_SYSTEM_INSTRUCTION.to_string(),
-                    serde_json::json!({ (FIELD_PARTS): parts }),
+                    keyed(FIELD_PARTS, serde_json::Value::Array(parts)),
                 );
             }
         }
@@ -236,72 +255,63 @@ impl ProtocolWriter for GeminiWriter {
 
                         let known_call = tool_name_by_id.get(tool_use_id.as_str()).copied();
                         let name: &str = known_call.unwrap_or(tool_use_id.as_str());
-                        let response_text = content
-                            .iter()
-                            .filter_map(|b| match b {
-                                crate::codec::ir::IrBlock::Text { text, .. } => Some(text.clone()),
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" ");
+                        // The text blocks, joined by a space: one block (the usual result) is
+                        // borrowed as is, and only a multi-block result is copied, once.
+                        let mut texts = content.iter().filter_map(|b| match b {
+                            crate::codec::ir::IrBlock::Text { text, .. } => Some(text.as_str()),
+                            _ => None,
+                        });
+                        let response_text: std::borrow::Cow<'_, str> =
+                            match (texts.next(), texts.next()) {
+                                (None, _) => std::borrow::Cow::Borrowed(""),
+                                (Some(only), None) => std::borrow::Cow::Borrowed(only),
+                                (Some(first), Some(second)) => {
+                                    let mut joined =
+                                        String::with_capacity(first.len() + 1 + second.len());
+                                    joined.push_str(first);
+                                    for text in std::iter::once(second).chain(texts) {
+                                        joined.push(' ');
+                                        joined.push_str(text);
+                                    }
+                                    std::borrow::Cow::Owned(joined)
+                                }
+                            };
 
-
-                        let json_values: Vec<&serde_json::Value> = content
-                            .iter()
-                            .filter_map(|b| match b {
-                                crate::codec::ir::IrBlock::Json(v) => Some(v),
-                                _ => None,
-                            })
-                            .collect();
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-                        let payload: serde_json::Value = if json_values.is_empty() {
-                            crate::codec::json::parse_str(&response_text)
-                                .unwrap_or_else(|_| serde_json::json!(response_text))
-                        } else if response_text.is_empty() {
-                            match json_values.as_slice() {
-                                [one] => (*one).clone(),
-                                many => serde_json::Value::Array(
-                                    many.iter().map(|v| (*v).clone()).collect(),
-                                ),
+                        let mut json_values = content.iter().filter_map(|b| match b {
+                            crate::codec::ir::IrBlock::Json(v) => Some(v),
+                            _ => None,
+                        });
+                        let payload: serde_json::Value = match json_values.next() {
+                            None => crate::codec::json::parse_str(&response_text)
+                                .unwrap_or_else(|_| serde_json::json!(response_text)),
+                            Some(first) if response_text.is_empty() => match json_values.next() {
+                                None => first.clone(),
+                                Some(second) => {
+                                    let mut many = vec![first.clone(), second.clone()];
+                                    many.extend(json_values.cloned());
+                                    serde_json::Value::Array(many)
+                                }
+                            },
+                            Some(first) => {
+                                let mut all = vec![serde_json::json!(response_text), first.clone()];
+                                all.extend(json_values.cloned());
+                                serde_json::Value::Array(all)
                             }
-                        } else {
-                            let mut all = vec![serde_json::json!(response_text)];
-                            all.extend(json_values.iter().map(|v| (*v).clone()));
-                            serde_json::Value::Array(all)
                         };
-
-
                         let response_val: serde_json::Value = if *is_error {
                             match payload {
                                 serde_json::Value::Object(o) if o.contains_key(keys::ERROR_WORD) => {
                                     serde_json::Value::Object(o)
                                 }
                                 serde_json::Value::Null => serde_json::json!({ (keys::ERROR_WORD): {} }),
-                                other => serde_json::json!({ (keys::ERROR_WORD): other }),
+                                other => keyed(keys::ERROR_WORD, other),
                             }
                         } else if payload.is_object() {
                             payload
                         } else if payload.is_null() {
                             serde_json::json!({})
                         } else {
-                            serde_json::json!({ (keys::OUTPUT): payload })
+                            keyed(keys::OUTPUT, payload)
                         };
                         let mut fr_obj = serde_json::Map::new();
 
@@ -318,9 +328,7 @@ impl ProtocolWriter for GeminiWriter {
                         if !media_parts.is_empty() {
                             fr_obj.insert(FIELD_PARTS.to_string(), serde_json::Value::Array(media_parts));
                         }
-                        parts_arr.push(serde_json::json!({
-                            (FIELD_FUNCTION_RESPONSE): serde_json::Value::Object(fr_obj)
-                        }))
+                        parts_arr.push(keyed(FIELD_FUNCTION_RESPONSE, serde_json::Value::Object(fr_obj)))
                     }
                     crate::codec::ir::IrBlock::Image { source, .. } => match source {
 
@@ -445,15 +453,16 @@ impl ProtocolWriter for GeminiWriter {
             (Some(names), None | Some(crate::codec::ir::IrToolChoice::Auto)) => Some(names),
             _ => None,
         };
-        let func_tools: Vec<&crate::codec::ir::IrTool> = req
-            .tools
-            .iter()
-            .filter(|tool| omit_to_subset.is_none_or(|names| names.contains(&tool.name)))
-            .collect();
+        let offered = |tool: &crate::codec::ir::IrTool| {
+            omit_to_subset.is_none_or(|names| names.contains(&tool.name))
+        };
+        let has_func_tools = req.tools.iter().any(offered);
         let hosted_entries = write_gemini_hosted_tools(&req.hosted_tools);
-        if !func_tools.is_empty() || !hosted_entries.is_empty() {
-            let func_decls: Vec<_> = func_tools
+        if has_func_tools || !hosted_entries.is_empty() {
+            let func_decls: Vec<_> = req
+                .tools
                 .iter()
+                .filter(|tool| offered(*tool))
                 .map(|tool| {
                     let mut obj = serde_json::Map::new();
                     obj.insert(keys::NAME.to_string(), serde_json::json!(tool.name));
@@ -471,7 +480,10 @@ impl ProtocolWriter for GeminiWriter {
 
             let mut tool_entries = Vec::with_capacity(1 + hosted_entries.len());
             if !func_decls.is_empty() {
-                tool_entries.push(serde_json::json!({(FIELD_FUNCTION_DECLARATIONS): func_decls}));
+                tool_entries.push(keyed(
+                    FIELD_FUNCTION_DECLARATIONS,
+                    serde_json::Value::Array(func_decls),
+                ));
             }
             tool_entries.extend(hosted_entries);
             out.insert(
@@ -487,7 +499,7 @@ impl ProtocolWriter for GeminiWriter {
             .cloned()
             .unwrap_or_default();
         if let Some(tc) = &req.tool_choice {
-            if func_tools.is_empty() {
+            if !has_func_tools {
                 crate::codec::drops::writer_drop!(
                     crate::codec::drops::TOOL_CHOICE,
                     &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
@@ -779,14 +791,14 @@ impl ProtocolWriter for GeminiWriter {
                 if let Some(response_id) = response_id {
                     frame.insert(
                         FIELD_RESPONSE_ID.to_string(),
-                        serde_json::json!(response_id),
+                        serde_json::Value::String(response_id),
                     );
                 }
 
                 if let Some(model) = model {
                     frame.insert(FIELD_MODEL_VERSION.to_string(), serde_json::json!(model));
                 }
-                Some(("".to_string(), serde_json::Value::Object(frame)))
+                Some((String::new(), serde_json::Value::Object(frame)))
             }
 
             IrStreamEvent::BlockStart {
@@ -841,7 +853,7 @@ impl ProtocolWriter for GeminiWriter {
                         let cap = stream.translate_cap;
                         if let Some(GeminiOpenTool {
                             args, overflowed, ..
-                        }) = stream.open_tools.iter_mut().find(|t| t.index == *index)
+                        }) = stream.open_tools.get_mut(index)
                         {
                             if !*overflowed && args.len().saturating_add(json_str.len()) <= cap {
                                 args.push_str(json_str);
@@ -871,74 +883,71 @@ impl ProtocolWriter for GeminiWriter {
                     if citations.is_empty() {
                         None
                     } else {
-                        let spans: Vec<_> =
-                            {
-                                let stream = self.stream.lock();
-                                let st = &stream.stream_text;
-                                let anchor =
-                                    st.block_starts.get(index).filter(|block| block.contiguous);
-                                match anchor {
-                                    Some(block) => {
-                                        let start = block.start;
-                                        let end = block.end.min(st.text.len());
-                                        let text = if st.truncated {
-                                            ""
-                                        } else {
-                                            &st.text[start..end]
-                                        };
-                                        let idx = GeminiCharIndex::from_marks(&st.text, &st.marks);
-                                        let base = idx.char_offset(start as i64);
-                                        citations
-                                            .iter()
-                                            .map(|citation| {
-                                                if native_citation_source(citation).is_some() {
-                                                    return None;
-                                                }
-                                                crate::codec::url_citation_wire::citation_span(
-                                                    text, 0, citation,
-                                                )
-                                                .map(|(s, e)| {
-                                                    (
-                                                        idx.byte_offset(s.saturating_add(base)),
-                                                        idx.byte_offset(e.saturating_add(base)),
-                                                    )
-                                                })
-                                            })
-                                            .collect()
-                                    }
-                                    None => vec![None; citations.len()],
-                                }
-                            };
-                        let sources: Vec<_> = citations
-                            .iter()
-                            .zip(spans)
-                            .filter_map(|(citation, span)| write_gemini_citation(citation, span))
-                            .collect();
+                        // Each citation's span is resolved and written in the one pass, under the
+                        // stream lock that anchors it, with no per-delta span list between them.
+                        let sources: Vec<_> = {
+                            let stream = self.stream.lock();
+                            let st = &stream.stream_text;
+                            let anchor = st
+                                .block_starts
+                                .get(index)
+                                .filter(|block| block.contiguous)
+                                .map(|block| {
+                                    let start = block.start;
+                                    let end = block.end.min(st.text.len());
+                                    let text = if st.truncated {
+                                        ""
+                                    } else {
+                                        &st.text[start..end]
+                                    };
+                                    let idx = GeminiCharIndex::from_marks(&st.text, &st.marks);
+                                    let base = idx.char_offset(start as i64);
+                                    (text, idx, base)
+                                });
+                            citations
+                                .iter()
+                                .filter_map(|citation| {
+                                    let span = anchor.as_ref().and_then(|(text, idx, base)| {
+                                        if native_citation_source(citation).is_some() {
+                                            return None;
+                                        }
+                                        crate::codec::url_citation_wire::citation_span(
+                                            text, 0, citation,
+                                        )
+                                        .map(|(s, e)| {
+                                            (
+                                                idx.byte_offset(s.saturating_add(*base)),
+                                                idx.byte_offset(e.saturating_add(*base)),
+                                            )
+                                        })
+                                    });
+                                    write_gemini_citation(citation, span)
+                                })
+                                .collect()
+                        };
                         if sources.is_empty() {
                             return None;
                         }
-                        Some((
-                            "".to_string(),
-                            serde_json::json!({
-                                (FIELD_CANDIDATES): [{
-                                    (FIELD_CITATION_METADATA): { (FIELD_CITATION_SOURCES): sources }
-                                }]
-                            }),
-                        ))
+                        let mut frame = serde_json::json!({
+                            (FIELD_CANDIDATES): [{
+                                (FIELD_CITATION_METADATA): { (FIELD_CITATION_SOURCES): null }
+                            }]
+                        });
+                        frame[FIELD_CANDIDATES][0][FIELD_CITATION_METADATA]
+                            [FIELD_CITATION_SOURCES] = serde_json::Value::Array(sources);
+                        Some((String::new(), frame))
                     }
                 }
                 crate::codec::ir::IrDelta::LogprobsDelta(lps) => {
                     if lps.is_empty() {
                         None
                     } else {
-                        Some((
-                            "".to_string(),
-                            serde_json::json!({
-                                (FIELD_CANDIDATES): [{
-                                    (FIELD_LOGPROBS_RESULT): write_gemini_logprobs_result(lps)
-                                }]
-                            }),
-                        ))
+                        let mut frame = serde_json::json!({
+                            (FIELD_CANDIDATES): [{ (FIELD_LOGPROBS_RESULT): null }]
+                        });
+                        frame[FIELD_CANDIDATES][0][FIELD_LOGPROBS_RESULT] =
+                            write_gemini_logprobs_result(lps);
+                        Some((String::new(), frame))
                     }
                 }
             },
@@ -976,19 +985,16 @@ impl ProtocolWriter for GeminiWriter {
                         serde_json::json!(create_time),
                     );
                 }
-                Some(("".to_string(), serde_json::Value::Object(out_obj)))
+                Some((String::new(), serde_json::Value::Object(out_obj)))
             }
 
             IrStreamEvent::MessageStop => None,
 
             IrStreamEvent::Error(err) => {
                 let (code, status_name) = gemini_stream_error_code_status(err.class);
-                let message = err
-                    .provider_signal
-                    .clone()
-                    .unwrap_or_else(|| keys::ERROR_WORD.to_string());
+                let message = err.provider_signal.as_deref().unwrap_or(keys::ERROR_WORD);
                 Some((
-                    "".to_string(),
+                    String::new(),
                     serde_json::json!({
                         (keys::ERROR_WORD): {
                             (keys::CODE): code,
@@ -1107,15 +1113,17 @@ impl ProtocolWriter for GeminiWriter {
         let mut candidate = serde_json::json!({
             (keys::CONTENT): {
                 (keys::ROLE): keys::MODEL,
-                (FIELD_PARTS): parts_arr
+                (FIELD_PARTS): null
             }
         });
+        candidate[keys::CONTENT][FIELD_PARTS] = serde_json::Value::Array(parts_arr);
         candidate[FIELD_FINISH_REASON] = serde_json::json!(finish_reason);
 
         if !citation_sources.is_empty() {
-            candidate[FIELD_CITATION_METADATA] = serde_json::json!({
-                (FIELD_CITATION_SOURCES): citation_sources
-            });
+            candidate[FIELD_CITATION_METADATA] = keyed(
+                FIELD_CITATION_SOURCES,
+                serde_json::Value::Array(citation_sources),
+            );
         }
 
         if !resp.logprobs.is_empty() {
@@ -1128,9 +1136,7 @@ impl ProtocolWriter for GeminiWriter {
         if let Some(ratings) = super::write_safety_ratings(&resp.safety) {
             candidate[super::FIELD_SAFETY_RATINGS] = ratings;
         }
-        let mut out = serde_json::json!({
-            (FIELD_CANDIDATES): [candidate]
-        });
+        let mut out = keyed(FIELD_CANDIDATES, serde_json::Value::Array(vec![candidate]));
         out[FIELD_USAGE_METADATA] = serde_json::Value::Object(usage_metadata);
 
         if let Some(ref model) = resp.model {
@@ -1284,59 +1290,54 @@ fn gemini_usage_metadata(
 }
 
 impl GeminiWriter {
+    /// Open (or reopen) the tool block at `index`, keyed by it. A new block takes a spare entry, so
+    /// its `id`/`name`/`args` buffers are the ones a flushed block left behind.
     fn start_tool(&self, index: usize, id: &str, name: &str) -> Result<(), IrError> {
-        let tools = &mut self.stream.lock().open_tools;
-        if let Some(entry) = tools.iter_mut().find(|tool| tool.index == index) {
-            entry.id = id.to_string();
-            entry.name = name.to_string();
-            entry.args.clear();
-            entry.overflowed = false;
-        } else {
-            if tools.len() >= MAX_GEMINI_TOOL_FRAMES {
-                return Err(IrError {
-                    class: StatusClass::ServerError,
-                    provider_signal: Some("tool count exceeds the translation limit".to_string()),
-                    retry_after: None,
-                });
+        let mut stream = self.stream.lock();
+        let stream = &mut *stream;
+        let open = stream.open_tools.len();
+        let tool = match stream.open_tools.entry(index) {
+            std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                if open >= MAX_GEMINI_TOOL_FRAMES {
+                    return Err(stream_tool_error(
+                        "tool count exceeds the translation limit",
+                    ));
+                }
+                slot.insert(stream.spare_tools.pop().unwrap_or_default())
             }
-            tools.push(GeminiOpenTool {
-                index,
-                id: id.to_string(),
-                name: name.to_string(),
-                args: String::new(),
-                overflowed: false,
-            });
-        }
+        };
+        tool.id.clear();
+        tool.id.push_str(id);
+        tool.name.clear();
+        tool.name.push_str(name);
+        tool.args.clear();
+        tool.overflowed = false;
         Ok(())
     }
 
+    /// Close the tool block at `index` into its `functionCall` frame, and keep its entry as a spare.
     fn flush_tool(&self, index: usize) -> Result<Option<(String, serde_json::Value)>, IrError> {
-        let tool = {
-            let mut stream = self.stream.lock();
-            stream
-                .open_tools
-                .iter()
-                .position(|tool| tool.index == index)
-                .map(|position| stream.open_tools.remove(position))
+        let Some(tool) = self.stream.lock().open_tools.remove(&index) else {
+            return Ok(None);
         };
-        let Some(tool) = tool else { return Ok(None) };
-        if tool.overflowed {
-            return Err(tool_overflow_error());
-        }
-        let args = if tool.args.is_empty() {
-            serde_json::json!({})
+        let frame = if tool.overflowed {
+            Err(tool_overflow_error())
+        } else if tool.args.is_empty() {
+            Ok(serde_json::json!({}))
         } else {
-            crate::codec::json::parse_str::<serde_json::Value>(&tool.args).map_err(|_| IrError {
-                class: StatusClass::ServerError,
-                provider_signal: Some("malformed streamed tool arguments".to_string()),
-                retry_after: None,
-            })?
-        };
-        Ok(Some(model_part_frame(function_call_part(
-            &tool.id,
-            &tool.name,
-            coerce_tool_args(&args),
-            None,
-        ))))
+            crate::codec::json::parse_str::<serde_json::Value>(&tool.args)
+                .map_err(|_| stream_tool_error("malformed streamed tool arguments"))
+        }
+        .map(|args| {
+            model_part_frame(function_call_part(
+                &tool.id,
+                &tool.name,
+                coerce_owned_tool_args(args),
+                None,
+            ))
+        });
+        self.stream.lock().spare_tools.push(tool);
+        frame.map(Some)
     }
 }
