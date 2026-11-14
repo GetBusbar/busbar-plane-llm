@@ -154,13 +154,12 @@ pub(super) fn read_gemini_streamed_citations(
     let new_chunks = gm
         .and_then(|g| g.get(FIELD_GROUNDING_CHUNKS))
         .and_then(|v| v.as_array());
-    let mut accepted_chunks = Vec::new();
+    let accepted_from = state.chunks.len();
     for chunk in new_chunks.into_iter().flatten() {
         if !state.retain(chunk_size(chunk)) {
             break;
         }
         state.chunks.push(chunk.clone());
-        accepted_chunks.push(chunk.clone());
     }
     let mut supports = Vec::new();
     for support in gm
@@ -208,8 +207,13 @@ pub(super) fn read_gemini_streamed_citations(
         .and_then(|v| v.as_array())
         .is_none_or(Vec::is_empty)
     {
-        let candidate = serde_json::json!({(FIELD_GROUNDING_METADATA): {(FIELD_GROUNDING_CHUNKS): accepted_chunks}});
-        out.extend(grounding_citations_at(&candidate, &anchor, None, None));
+        // This chunk's own chunks, read in place from the registry they were just kept in.
+        out.extend(grounding_citations_at(
+            candidate,
+            &anchor,
+            Some(&state.chunks[accepted_from..]),
+            None,
+        ));
     }
     Ok(out)
 }
@@ -506,7 +510,10 @@ fn grounding_citations_at(
 
     let mut out = Vec::new();
     let mut cloned_bytes = 0usize;
-    'supports: for support in supports {
+    // The support (numbered from 1) that last cited each chunk: a chunk index repeated inside one
+    // support is read once, with no per-support set.
+    let mut cited_by = vec![0usize; chunks.len()];
+    'supports: for (support_no, support) in (1usize..).zip(supports) {
         let segment = support.get("segment");
         let part = segment
             .and_then(|s| s.get("partIndex"))
@@ -547,7 +554,6 @@ fn grounding_citations_at(
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
         for idx in support
             .get("groundingChunkIndices")
             .and_then(|v| v.as_array())
@@ -556,14 +562,15 @@ fn grounding_citations_at(
         {
             let Some((i, chunk)) = idx
                 .as_u64()
-                .and_then(|i| chunks.get(i as usize).map(|c| (i, c)))
+                .and_then(|i| chunks.get(i as usize).map(|c| (i as usize, c)))
             else {
                 continue;
             };
 
-            if !seen.insert(i) {
+            if cited_by[i] == support_no {
                 continue;
             }
+            cited_by[i] = support_no;
 
             cloned_bytes = cloned_bytes
                 .saturating_add(chunk_bytes(chunk))
@@ -625,30 +632,33 @@ pub(super) fn attach_gemini_citations_to_text_blocks(
     candidate: &serde_json::Value,
     content: &mut [crate::codec::ir::IrBlock],
 ) {
-    let text_positions: Vec<(usize, String)> = content
-        .iter()
-        .enumerate()
-        .filter_map(|(i, b)| match b {
-            crate::codec::ir::IrBlock::Text { text, .. } => Some((i, text.clone())),
+    fn block_text(block: &crate::codec::ir::IrBlock) -> Option<&str> {
+        match block {
+            crate::codec::ir::IrBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
-        })
-        .collect();
-    if text_positions.is_empty() {
+        }
+    }
+    let text_blocks = content.iter().filter(|b| block_text(b).is_some()).count();
+    if text_blocks == 0 {
         return;
     }
 
-    let full_text: String = text_positions.iter().map(|(_, t)| t.as_str()).collect();
+    let full_text: String = content.iter().filter_map(block_text).collect();
 
     let citations = read_gemini_citations(candidate, Some(&full_text));
     if citations.is_empty() {
         return;
     }
 
-    let mut block_char_ranges: Vec<(usize, i64, i64)> = Vec::with_capacity(text_positions.len());
+    let mut block_char_ranges: Vec<(usize, i64, i64)> = Vec::with_capacity(text_blocks);
     let mut cursor: i64 = 0;
-    for (content_idx, text) in &text_positions {
+    for (content_idx, text) in content
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| block_text(b).map(|t| (i, t)))
+    {
         let len = text.chars().count() as i64;
-        block_char_ranges.push((*content_idx, cursor, cursor + len));
+        block_char_ranges.push((content_idx, cursor, cursor + len));
         cursor += len;
     }
 

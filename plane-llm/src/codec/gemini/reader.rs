@@ -97,12 +97,14 @@ impl ProtocolReader for GeminiReader {
         status: StatusCode,
         body: &[u8],
     ) -> busbar_contract::upstream::RawUpstreamError {
+        // TODO(cold): a far-end error body is read into the DOM once, on the error path.
         let json = crate::codec::json::parse::<serde_json::Value>(body).ok();
         let error_obj = json
             .as_ref()
             .and_then(|j| j.get(keys::ERROR_WORD))
             .and_then(|e| e.as_object());
 
+        // TODO(cold): the far end's error code is owned by its RawUpstreamError, read once.
         let provider_code = error_obj
             .and_then(|e_obj| e_obj.get(keys::CODE))
             .and_then(|c| {
@@ -122,6 +124,7 @@ impl ProtocolReader for GeminiReader {
             .and_then(|t| t.as_str())
             .map(String::from);
 
+        // TODO(cold): a 400/413 body is lowercased once to name a context-length refusal.
         let provider_code = {
             let st = status.as_u16();
             if st == 400 || st == 413 {
@@ -143,6 +146,7 @@ impl ProtocolReader for GeminiReader {
             }
         };
 
+        // TODO(cold): a bad-key refusal owns its provider code, written once.
         let (http_status, provider_code) = {
             let has_api_key_invalid_reason = error_obj
                 .and_then(|e_obj| e_obj.get(FIELD_DETAILS))
@@ -776,7 +780,7 @@ impl ProtocolReader for GeminiReader {
                                         index: ir_idx,
                                         block: crate::codec::ir::IrBlockMeta::ToolUse {
                                             id,
-                                            name: name_val.clone(),
+                                            name: name_val,
                                         },
                                         refusal: false,
                                     });
