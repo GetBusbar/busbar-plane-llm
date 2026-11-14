@@ -320,7 +320,7 @@ pub fn write_transcription_response(r: &TranscriptionResp) -> WireBody {
         _ => {}
     }
     WireBody::json(SlabBytes::from(
-        serde_json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::to_vec(&body).unwrap_or_default(),
     ))
 }
 
@@ -374,7 +374,7 @@ pub fn write_speech_request(r: &SpeechReq) -> Bytes {
     if let Some(speed) = r.speed {
         body[super::SPEED] = json!(speed);
     }
-    Bytes::from(serde_json::to_vec(&body).unwrap_or_default())
+    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
 }
 
 /// IR → openai speech (TTS) response wire (the body of [`OpenAiSpeech::write_response`], moved behind
@@ -462,7 +462,7 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
     if r.encoding_formats.contains(&EncFmt::Base64) {
         body[super::ENCODING_FORMAT] = json!(keys::BASE64);
     }
-    Bytes::from(serde_json::to_vec(&body).unwrap_or_default())
+    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
 }
 
 /// IR → openai embeddings response wire (the body of [`OpenAiEmbeddings::write_response`], moved
@@ -491,7 +491,7 @@ pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
         body[keys::USAGE] = json!({ (super::PROMPT_TOKENS): crate::codec::usage_count::wire_token_count(u, "input", u.input), (keys::TOTAL_TOKENS): crate::codec::usage_count::wire_token_total(u) });
     }
     WireBody::json(SlabBytes::from(
-        serde_json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::to_vec(&body).unwrap_or_default(),
     ))
 }
 
@@ -565,7 +565,7 @@ pub fn write_image_request(r: &ImageReq) -> Bytes {
     if let Some(u) = &r.user {
         body[keys::USER] = json!(u);
     }
-    Bytes::from(serde_json::to_vec(&body).unwrap_or_default())
+    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
 }
 
 /// IR → openai image response wire (the body of [`OpenAiImage::write_response`], moved behind the
@@ -608,7 +608,7 @@ pub fn write_image_response(r: &ImageResp) -> WireBody {
         body[keys::USAGE] = Value::Object(usage);
     }
     WireBody::json(SlabBytes::from(
-        serde_json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::to_vec(&body).unwrap_or_default(),
     ))
 }
 
@@ -624,7 +624,7 @@ leaf_op! {
 /// the `(moderation, openai)` key).
 pub fn write_moderation_request(r: &ModerationReq) -> Bytes {
     let body = json!({ (keys::MODEL): r.model, (keys::INPUT): input_to_value(&r.input) });
-    Bytes::from(serde_json::to_vec(&body).unwrap_or_default())
+    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
 }
 
 /// IR → openai moderation response wire (the body of [`OpenAiModeration::write_response`], moved
@@ -650,7 +650,7 @@ pub fn write_moderation_response(r: &ModerationResp) -> WireBody {
         body[keys::MODEL] = json!(m);
     }
     WireBody::json(SlabBytes::from(
-        serde_json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::to_vec(&body).unwrap_or_default(),
     ))
 }
 

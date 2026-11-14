@@ -180,7 +180,7 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
     if let Some(t) = &r.truncate {
         body[TRUNCATE] = json!(t);
     }
-    Bytes::from(serde_json::to_vec(&body).unwrap_or_default())
+    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
 }
 
 /// IR to Cohere v2 embed response wire ([`CohereEmbeddings::write_response`]).
@@ -233,7 +233,7 @@ pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
         body[keys::META] = json!({ (keys::BILLED_UNITS): { (keys::INPUT_TOKENS): crate::codec::usage_count::wire_token_count(u, "input", u.input) } });
     }
     WireBody::json(SlabBytes::from(
-        serde_json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::to_vec(&body).unwrap_or_default(),
     ))
 }
 
@@ -292,7 +292,7 @@ pub fn write_rerank_request(r: &crate::codec::ir::rerank::RerankReq) -> Bytes {
     if let Some(rd) = r.return_documents {
         body[keys::RETURN_DOCUMENTS] = json!(rd);
     }
-    Bytes::from(serde_json::to_vec(&body).unwrap_or_default())
+    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
 }
 
 /// IR to Cohere v2 rerank response wire ([`CohereRerank::write_response`]).
@@ -324,7 +324,7 @@ pub fn write_rerank_response(r: &crate::codec::ir::rerank::RerankResp) -> WireBo
         body[keys::META] = json!({ (keys::BILLED_UNITS): { (keys::SEARCH_UNITS): su } });
     }
     WireBody::json(SlabBytes::from(
-        serde_json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::to_vec(&body).unwrap_or_default(),
     ))
 }
 

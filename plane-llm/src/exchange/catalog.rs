@@ -82,6 +82,6 @@ pub fn render_listing(
             "content-type".to_string(),
             crate::codec::protocol::APPLICATION_JSON.as_bytes().to_vec(),
         )],
-        body: serde_json::to_vec(&value).unwrap_or_default(),
+        body: crate::codec::json::to_vec(&value).unwrap_or_default(),
     }
 }
