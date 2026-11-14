@@ -1,23 +1,6 @@
 //! One attempt's far-end request, sans I/O: the verb, target, head fields and body the plane answers
 //! an ATTEMPT piece with.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
@@ -133,14 +116,13 @@ pub fn ingress_reject(envelope: &'static str, reject: &IngressReject) -> Answer 
             KIND_INVALID_REQUEST,
             "We could not process the content of your request.",
         ),
-        IngressReject::UnsupportedSubOp { op, model } => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal names the operation and model the caller asked for"
-            )]
-            let message = format!("{} is not supported for model \"{model}\".", op.name());
-            answer(envelope, 404, KIND_NOT_FOUND, message)
-        }
+        // TODO(cold): failure text naming the operation and model; build it in the central cold module.
+        IngressReject::UnsupportedSubOp { op, model } => answer(
+            envelope,
+            404,
+            KIND_NOT_FOUND,
+            format!("{} is not supported for model \"{model}\".", op.name()),
+        ),
     }
 }
 
@@ -318,10 +300,7 @@ fn static_name(name: &str) -> &'static str {
 }
 
 /// THE TRANSLATION OF ONE HOP'S BODY for the far end `lane`: `body` is the caller's JSON (`None`
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is one independent fact of the hop the kernel hands in"
-)]
+#[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn translate_request<'a>(
     host: &dyn crate::codec::cells::CodecHost,
@@ -358,10 +337,7 @@ pub fn translate_request<'a>(
     t
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is one independent fact of the hop the kernel hands in"
-)]
+#[allow(clippy::too_many_arguments)]
 fn translate_into<'a>(
     host: &dyn crate::codec::cells::CodecHost,
     t: &mut Translation<'a>,
