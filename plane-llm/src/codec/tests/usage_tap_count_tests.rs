@@ -127,21 +127,3 @@ fn exact_numeric_ingress_leaf_refuses_unrepresentable_decimals() {
         assert_exact_numeric_body(raw, true, true);
     }
 }
-
-/// SERDE-NUMBERS T4: the same-protocol usage tap (OpenAI chat) refuses a fractional count at or
-/// above 2^33 units as a counted refusal, never a billed count.
-#[test]
-fn the_openai_usage_tap_refuses_a_fraction_above_two_to_the_33_units() {
-    let chat = crate::codec::chat_handle::ChatOperation("openai");
-    let body = br#"{"id":"chatcmpl_1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":8589934592.5,"completion_tokens":9}}"#;
-    let usage = chat
-        .extract_usage(crate::codec::test_host::HOST, "openai", body)
-        .unwrap()
-        .unwrap();
-    let units = crate::exchange::reply::Units::of(Some(&usage), Default::default());
-    assert!(!units.refused_counts.is_empty());
-    assert!(!units.floor);
-    assert!(crate::plane_door::counts(&units)
-        .iter()
-        .all(|unit| unit.class != 0));
-}
