@@ -1799,8 +1799,8 @@ fn eventstream_every_content_block_start_has_exactly_one_stop() {
             _ => {}
         }
     }
-    starts.sort_unstable();
-    stops.sort_unstable();
+    starts.sort();
+    stops.sort();
     assert!(!stops.is_empty(), "expected at least one emitted block");
 
     {

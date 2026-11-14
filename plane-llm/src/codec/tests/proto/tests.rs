@@ -7,7 +7,7 @@ use busbar_contract::http::StatusCode;
 fn test_streaming_content_types_cached_set() {
     let got = streaming_content_types();
     let mut want = ["text/event-stream", "application/vnd.amazon.eventstream"];
-    want.sort_unstable();
+    want.sort();
     assert_eq!(
         got, want,
         "cached streaming CT set must be exactly the SSE + amazon-eventstream pair"

@@ -99,7 +99,7 @@ fn close_open_blocks(
         })
         .collect();
     state.open_tools.clear();
-    indices.sort_unstable();
+    indices.sort();
     indices.dedup();
     for index in indices {
         state.responses_closed.insert(index);

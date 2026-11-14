@@ -10,7 +10,7 @@ use super::*;
 #[test]
 fn every_open_class_is_named_once() {
     let mut names: Vec<&str> = OPEN_CLASSES.iter().map(|(c, _)| *c).collect();
-    names.sort_unstable();
+    names.sort();
     names.dedup();
     assert_eq!(names.len(), OPEN_CLASSES.len(), "{OPEN_CLASSES:?}");
     for (class, family) in OPEN_CLASSES {
@@ -44,7 +44,7 @@ fn every_guardrail_count_has_its_own_declared_class() {
     for class in &classes {
         assert!(declared.contains(class), "{class} is not declared");
     }
-    classes.sort_unstable();
+    classes.sort();
     classes.dedup();
     assert_eq!(classes.len(), GUARDRAIL_COUNT_CLASSES.len());
 }

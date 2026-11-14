@@ -491,7 +491,7 @@ fn test_stream_tool_before_text_no_index_collision() {
             })
             .collect();
         let n = start_indices.len();
-        start_indices.sort_unstable();
+        start_indices.sort();
         start_indices.dedup();
         assert_eq!(
             start_indices.len(),
@@ -607,7 +607,7 @@ fn test_stream_two_tools_distinct_indices() {
             _ => None,
         })
         .collect();
-    tool_indices.sort_unstable();
+    tool_indices.sort();
     assert_eq!(
         tool_indices,
         vec![0, 1],
@@ -665,7 +665,7 @@ fn test_stream_text_then_tool_keeps_text_at_zero() {
             _ => None,
         })
         .collect();
-    tool_indices.sort_unstable();
+    tool_indices.sort();
     assert_eq!(
         tool_indices,
         vec![1, 2],

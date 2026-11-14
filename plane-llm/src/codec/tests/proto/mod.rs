@@ -52,7 +52,7 @@ pub fn streaming_content_types() -> &'static [&'static str] {
             .iter()
             .filter_map(|d| d.streaming_content_type)
             .collect();
-        out.sort_unstable();
+        out.sort();
         out.dedup();
         out
     })

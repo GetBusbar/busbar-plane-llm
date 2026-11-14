@@ -203,7 +203,7 @@ pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
     let mut emb = serde_json::Map::new();
     let count = by_enc.values().next().map_or(0, Vec::len);
     for (enc, vals) in &mut by_enc {
-        vals.sort_unstable_by_key(|(index, _)| *index);
+        vals.sort_by_key(|(index, _)| *index);
         if vals.len() != count
             || vals
                 .iter()

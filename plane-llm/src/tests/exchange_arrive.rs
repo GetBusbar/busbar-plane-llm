@@ -1111,7 +1111,7 @@ fn reachable_arrival_body_refusals_are_distinct_400s() {
             "Request body must be a JSON object."
         ]
     );
-    sentences.sort_unstable();
+    sentences.sort();
     sentences.dedup();
     assert_eq!(sentences.len(), 2, "two reasons share one sentence");
 }
