@@ -150,8 +150,7 @@ impl ProtocolWriter for GeminiWriter {
             }
         }
 
-        let mut tool_name_by_id: std::collections::HashMap<&str, &str> =
-            std::collections::HashMap::new();
+        let mut tool_name_by_id: foldhash::HashMap<&str, &str> = foldhash::HashMap::default();
         for (message_index, msg) in req.messages.iter().enumerate() {
             let _message_origins = req
                 .block_origins
