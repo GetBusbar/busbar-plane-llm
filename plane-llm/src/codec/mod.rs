@@ -141,6 +141,9 @@ pub mod rerank_wire;
 /// dialect writers.
 pub mod ir_encode;
 
+/// The one wire-compatible hasher: synthesized tool-call ids keep 1.5.5's bytes.
+pub(crate) mod tool_call_id;
+
 /// The per-`(operation, egress-protocol)` leaf-op writer dispatch — the non-chat twin of chat's
 /// `protocol_for(proto).writer()`.
 pub mod leaf_codec;

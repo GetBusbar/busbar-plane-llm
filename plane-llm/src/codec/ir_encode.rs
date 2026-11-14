@@ -82,11 +82,7 @@ pub fn ping_request() -> crate::codec::ir::IrRequest {
 /// upstream `id` was blank or absent (a blank `tool_use.id` is rejected by the Anthropic reader and
 /// breaks `tool_result` correlation).
 pub(crate) fn synth_response_tool_call_id(ordinal: usize, name: &str) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    ordinal.hash(&mut hasher);
-    name.hash(&mut hasher);
-    format!("call_{:016x}", hasher.finish())
+    crate::codec::tool_call_id::response(ordinal, name)
 }
 
 /// Decode a tool-call `arguments` field into the IR tool input. OpenAI's shape is a JSON string
