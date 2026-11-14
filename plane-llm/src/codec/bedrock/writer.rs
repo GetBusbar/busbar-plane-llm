@@ -287,8 +287,13 @@ impl ProtocolWriter for BedrockWriter {
             IrStreamEvent::Error(err) => {
                 self.finish_stream();
                 let (exception_name, message) = bedrock_stream_exception_for(err);
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "error: the exception event owns its member name"
+                )]
+                let exception_name = exception_name.to_string();
                 Some((
-                    exception_name.to_string(),
+                    exception_name,
                     serde_json::json!({ (keys::MESSAGE): message }),
                 ))
             }
@@ -336,7 +341,12 @@ impl ProtocolWriter for BedrockWriter {
     ) -> Option<(String, String)> {
         self.finish_stream();
         let (exception_name, message) = bedrock_stream_exception_for(err);
-        Some((exception_name.to_string(), message))
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the exception frame owns its member name"
+        )]
+        let exception_name = exception_name.to_string();
+        Some((exception_name, message))
     }
 
     fn write_response(
@@ -1028,15 +1038,13 @@ impl BedrockWriter {
             .cloned()
             .unwrap_or_default();
 
-        let sent_tools: Vec<&crate::codec::ir::IrTool> = match &req.allowed_tools {
-            Some(allowed) => req
-                .tools
-                .iter()
-                .filter(|t| allowed.contains(&t.name))
-                .collect(),
-            None => req.tools.iter().collect(),
+        let is_sent = |t: &&crate::codec::ir::IrTool| {
+            req.allowed_tools
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(&t.name))
         };
-        if !sent_tools.is_empty() {
+        let mut sent_tools = req.tools.iter().filter(is_sent).peekable();
+        if sent_tools.peek().is_some() {
             let mut tools_arr: Vec<serde_json::Value> = Vec::new();
             for tool in sent_tools {
                 let mut tool_spec = serde_json::Map::new();
