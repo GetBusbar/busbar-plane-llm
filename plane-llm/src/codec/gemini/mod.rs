@@ -642,13 +642,9 @@ fn synth_response_id(host: &dyn crate::codec::cells::CodecHost) -> Option<String
 /// Synthesize a stable, non-empty tool-call id for a Gemini `functionCall`. The wire carries none,
 /// and an empty id on Anthropic/OpenAI egress (which require one to correlate the later
 /// `tool_result`) made same-named calls indistinguishable and broke result routing.
+/// The bytes are 1.5.5's ([`crate::codec::tool_call_id`], the one wire-compatible hasher).
 fn synth_tool_call_id(call_index: usize, function_name: &str, turn_salt: &str) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    call_index.hash(&mut hasher);
-    function_name.hash(&mut hasher);
-    turn_salt.hash(&mut hasher);
-    format!("call_{:016x}", hasher.finish())
+    crate::codec::tool_call_id::gemini(call_index, function_name, turn_salt)
 }
 
 /// The native call id on a `functionCall` / `functionResponse` object (IR audit GEM-08). Both `id`s

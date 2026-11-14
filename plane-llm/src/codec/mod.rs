@@ -141,6 +141,9 @@ pub mod rerank_wire;
 /// dialect writers.
 pub mod ir_encode;
 
+/// The one wire-compatible hasher: synthesized tool-call ids keep 1.5.5's bytes.
+pub(crate) mod tool_call_id;
+
 /// The per-`(operation, egress-protocol)` leaf-op writer dispatch — the non-chat twin of chat's
 /// `protocol_for(proto).writer()`.
 pub mod leaf_codec;
@@ -214,8 +217,8 @@ mod write_error_frame_tests;
 mod decode_native_tool_id_tests;
 
 #[cfg(test)]
-#[path = "tests/same_dialect_restream_identity_tests.rs"]
-mod same_dialect_restream_identity_tests;
+#[path = "tests/tool_call_id_tests.rs"]
+mod tool_call_id_tests;
 
 #[cfg(test)]
 #[path = "tests/leaf_write_dispatch_tests.rs"]

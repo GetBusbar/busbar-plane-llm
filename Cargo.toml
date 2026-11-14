@@ -152,6 +152,7 @@ prost-build = { version = "0.14", default-features = false }
 protoc-bin-vendored = "3"
 redis = { version = "1", default-features = false, features = ["script"] }
 rusqlite = { version = "0.42", features = ["bundled"] }
+siphasher = { version = "1", default-features = false }
 sonic-number = "=0.1.3"
 ulid = "1"
 
