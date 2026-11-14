@@ -130,6 +130,9 @@ pub struct Relay {
     upstream_bytes: usize,
     upstream_failed: bool,
     first_byte: bool,
+    /// The translator's usage as [`Relay::streamed_usage_update`] last reported it, so a piece that
+    /// moved no count re-derives nothing.
+    reported_usage: Option<crate::codec::ir::IrUsage>,
 }
 
 impl std::fmt::Debug for Relay {
@@ -279,6 +282,7 @@ impl Relay {
             upstream_bytes: 0,
             upstream_failed: false,
             first_byte: false,
+            reported_usage: None,
         }
     }
 
@@ -615,6 +619,20 @@ impl Relay {
             .and_then(root_usage::RootUsage::finish)
             .and_then(|body| wire::reported_usage(self.ingress, &body))
             .filter(|usage| !usage.refused_counts.is_empty())
+    }
+
+    /// [`Self::streamed_usage`] when it may differ from what this call last answered, `None` when a
+    /// translated stream's usage has not moved since (the caller's units already state it).
+    pub fn streamed_usage_update(&mut self) -> Option<TokenUsage> {
+        let Some(t) = &self.translate else {
+            return self.streamed_usage();
+        };
+        let now = t.usage();
+        if now == self.reported_usage.as_ref() {
+            return None;
+        }
+        self.reported_usage = now.cloned();
+        now.map(crate::codec::ir::IrUsage::to_token_usage)
     }
 
     /// The usage an answer that ended early had incurred: what a stream's readers accumulated; for a

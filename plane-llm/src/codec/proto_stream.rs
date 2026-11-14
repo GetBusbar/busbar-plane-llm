@@ -618,6 +618,21 @@ impl StreamTranslate {
             _ => {}
         }
 
+        // A plain text delta the ingress frames by hand: its one chunk, with no drop to note.
+        if let crate::codec::ir::IrStreamEvent::BlockDelta {
+            index,
+            delta: crate::codec::ir::IrDelta::TextDelta(text),
+        } = ev
+        {
+            if !self.ingress_eventstream {
+                if let Some(key) = self.ingress.writer().stream_text_delta_key(*index) {
+                    if self.framing.write_text_chunk(key, text, out) {
+                        return;
+                    }
+                }
+            }
+        }
+
         let origin = match ev {
             crate::codec::ir::IrStreamEvent::BlockStart { index, .. }
             | crate::codec::ir::IrStreamEvent::BlockDelta { index, .. }
