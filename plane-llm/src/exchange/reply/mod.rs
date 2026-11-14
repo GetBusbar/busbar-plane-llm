@@ -94,7 +94,9 @@ pub struct Units {
     /// Explicit usage refusals carried to the live door.
     pub refused_counts: Vec<String>,
     /// Authoritative exact billed counts; None preserves legacy whole-unit producers.
-    pub exact_counts: Option<BTreeMap<String, busbar_contract::Count>>,
+    /// Shared, so the cumulative units every relayed piece carries are handed on without copying
+    /// the map.
+    pub exact_counts: Option<std::sync::Arc<BTreeMap<String, busbar_contract::Count>>>,
     /// Uncached input tokens.
     pub tokens_in: u64,
     /// Output tokens.
@@ -140,7 +142,7 @@ impl Units {
             open.entry(class).or_insert(n);
         }
         Units {
-            exact_counts: u.exact_counts,
+            exact_counts: u.exact_counts.map(std::sync::Arc::new),
             refused_counts: u.refused_counts,
             tokens_in: u.input,
             tokens_out: u.output,

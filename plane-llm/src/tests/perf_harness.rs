@@ -2,7 +2,8 @@
 //! exchange on the hot paths (arrive, attempt build, whole answer, streamed relay and streamed
 //! translation). Each scenario prints one line; `BUSBAR_PERF_ITERS` raises the iteration count for a
 //! timing run (`cargo test --release --lib perf_harness -- --nocapture`) and `BUSBAR_PERF_ONLY`
-//! keeps the scenarios whose name holds it (a profile of one path); the default keeps the
+//! keeps the scenarios whose name holds it (a profile of one path); `BUSBAR_PERF_TRACE` prints each
+//! scenario's allocating call sites (a debug build names them best); the default keeps the
 //! ordinary test run cheap. Every scenario also asserts the answer it measures is a success.
 
 use super::{FORWARD_ALLOCATED_BYTES, FORWARD_ALLOCATIONS};
@@ -76,6 +77,11 @@ fn measure(name: &str, mut f: impl FnMut()) {
         times.push(dt);
         min_allocs = min_allocs.min(a);
         min_bytes = min_bytes.min(b);
+    }
+    if std::env::var("BUSBAR_PERF_TRACE").is_ok() {
+        for (site, n) in super::allocation_sites(&mut f).iter().take(40) {
+            println!("  {n:5} {site}");
+        }
     }
     times.sort_unstable();
     let p = |q: f64| times[((times.len() as f64 - 1.0) * q) as usize];

@@ -77,3 +77,28 @@ fn sse_event_type_splits_on_bare_cr() {
     assert_eq!(sse_event_type(b"data: {}\n\n"), "");
     assert_eq!(sse_event_type(b""), "");
 }
+
+/// The line iterator yields exactly the spans the contract's collected list holds, for every mix
+/// of `\n`, `\r\n` and lone `\r` terminators, empty lines and an unterminated last line.
+#[test]
+fn line_spans_match_the_contract_line_list() {
+    let pieces: [&[u8]; 6] = [b"", b"a", b"\n", b"\r", b"\r\n", b"data: x"];
+    let mut inputs: Vec<Vec<u8>> = Vec::new();
+    for a in pieces {
+        for b in pieces {
+            for c in pieces {
+                for d in pieces {
+                    inputs.push([a, b, c, d].concat());
+                }
+            }
+        }
+    }
+    inputs.push(b"event: e\r\ndata: {}\r\n\r\n".to_vec());
+    for input in &inputs {
+        assert_eq!(
+            super::line_spans(input).collect::<Vec<_>>(),
+            crate::codec::protocol::sse_line_spans(input),
+            "{input:?}"
+        );
+    }
+}

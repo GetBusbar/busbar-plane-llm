@@ -888,6 +888,15 @@ impl StreamTranslate {
             };
             let end = search_from + rel + term_len;
             let frame_start = consumed;
+            if !self.same_proto && out.capacity() == 0 {
+                // One allocation for the piece's translated frames, sized for an event's usual
+                // growth across dialects, rather than a doubling per frame.
+                out.reserve(
+                    (src.len() - frame_start)
+                        .saturating_mul(2)
+                        .saturating_add(64),
+                );
+            }
             let frame = &src[frame_start..end];
             consumed = end;
             self.scanned = end;

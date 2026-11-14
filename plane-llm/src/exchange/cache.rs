@@ -159,7 +159,7 @@ pub fn enforce_usage(ctx: &super::reply::ReplyCtx<'_>, piece: &mut super::reply:
     units.cache_read = 0;
     units.cache_write = 0;
     units.open.remove("unitemized_tokens");
-    if let Some(exact) = &mut units.exact_counts {
+    if let Some(exact) = units.exact_counts.as_mut().map(std::sync::Arc::make_mut) {
         for class in [
             "input",
             "cache_read",

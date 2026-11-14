@@ -8,7 +8,7 @@
 
 use crate::codec::framework::ERR_TYPE_SERVER_ERROR;
 use crate::codec::protocol::{
-    sse_line_spans, ERR_TYPE_API_ERROR, ERR_TYPE_AUTHENTICATION, ERR_TYPE_INSUFFICIENT_QUOTA,
+    ERR_TYPE_API_ERROR, ERR_TYPE_AUTHENTICATION, ERR_TYPE_INSUFFICIENT_QUOTA,
     ERR_TYPE_INVALID_REQUEST, ERR_TYPE_NOT_FOUND, ERR_TYPE_PERMISSION, ERR_TYPE_RATE_LIMIT,
 };
 
@@ -199,7 +199,7 @@ pub fn rewrite_text_pairs(messages: &[serde_json::Value]) -> Option<Vec<(String,
 #[cfg(test)]
 pub fn sse_event_type(frame: &[u8]) -> &str {
     let mut name = "";
-    for (start, end) in sse_line_spans(frame) {
+    for (start, end) in line_spans(frame) {
         if let Some(rest) = frame[start..end].strip_prefix(b"event:") {
             name = std::str::from_utf8(rest).map(str::trim).unwrap_or("");
         }
@@ -218,13 +218,42 @@ pub fn tool_arguments_to_string(input: &serde_json::Value) -> String {
     }
 }
 
+/// The `(start, end)` of every line of `bytes`, as [`sse_line_spans`] lists them (a line ends at
+/// `\n`, `\r\n` or a lone `\r`; a last unterminated line counts), yielded without collecting them.
+pub(crate) fn line_spans(bytes: &[u8]) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let (mut start, mut i) = (0usize, 0usize);
+    std::iter::from_fn(move || {
+        while i < bytes.len() {
+            let len = match bytes[i] {
+                b'\n' => 1,
+                b'\r' if bytes.get(i + 1) == Some(&b'\n') => 2,
+                b'\r' => 1,
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            let line = (start, i);
+            i += len;
+            start = i;
+            return Some(line);
+        }
+        if start < bytes.len() {
+            let line = (start, bytes.len());
+            start = bytes.len();
+            return Some(line);
+        }
+        None
+    })
+}
+
 /// Parse one SSE frame into `(event_type, data_payload)`, both borrowed: the payload is owned only
 /// when the frame has several `data:` lines, joined with `\n` per the SSE spec.
 pub fn parse_sse_frame(frame: &[u8]) -> Option<(&str, std::borrow::Cow<'_, str>)> {
     let text = std::str::from_utf8(frame).ok()?;
     let mut event_type = "";
     let mut data: Option<std::borrow::Cow<'_, str>> = None;
-    for (start, end) in sse_line_spans(frame) {
+    for (start, end) in line_spans(frame) {
         let line = &text[start..end];
         if let Some(rest) = line.strip_prefix("event:") {
             event_type = rest.trim();

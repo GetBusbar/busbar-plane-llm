@@ -5,9 +5,53 @@ use std::cell::Cell;
 thread_local! { static FORWARD_ALLOCATIONS: Cell<u64> = const { Cell::new(0) }; }
 thread_local! { static FORWARD_ALLOCATED_BYTES: Cell<usize> = const { Cell::new(0) }; }
 struct ForwardAllocator;
-// SAFETY: forwards every allocation and layout unchanged to System; the counter is thread-local.
+thread_local! {
+    /// While set, each allocation on this thread records its call site ([`trace_site`]).
+    static TRACE: Cell<bool> = const { Cell::new(false) };
+    /// The call sites recorded while [`TRACE`] was set, each with its allocation count.
+    static SITES: std::cell::RefCell<std::collections::HashMap<String, u64>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Record the allocating call site: the three innermost frames of this crate (the allocator and
+/// the harness excluded). Tracing is off while it records, so its own allocations are not counted.
+fn trace_site() {
+    if !TRACE.with(Cell::get) {
+        return;
+    }
+    TRACE.with(|t| t.set(false));
+    let trace = std::backtrace::Backtrace::force_capture().to_string();
+    let site = trace
+        .lines()
+        .filter_map(|line| line.trim().split_once(": ").map(|(_, name)| name))
+        .filter(|name| {
+            name.contains("busbar_plane_llm")
+                && !name.contains("alloc_gate::trace_site")
+                && !name.contains("ForwardAllocator")
+                && !name.contains("perf_harness")
+        })
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" <- ");
+    SITES.with(|s| *s.borrow_mut().entry(site).or_insert(0) += 1);
+    TRACE.with(|t| t.set(true));
+}
+
+/// Run `f` with every allocation's call site recorded; the sites, most allocations first.
+fn allocation_sites(f: impl FnOnce()) -> Vec<(String, u64)> {
+    SITES.with(|s| s.borrow_mut().clear());
+    TRACE.with(|t| t.set(true));
+    f();
+    TRACE.with(|t| t.set(false));
+    let mut sites: Vec<(String, u64)> = SITES.with(|s| s.borrow_mut().drain().collect());
+    sites.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    sites
+}
+
+// SAFETY: forwards every allocation and layout unchanged to System; the counters are thread-local.
 unsafe impl GlobalAlloc for ForwardAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        trace_site();
         FORWARD_ALLOCATIONS.with(|n| n.set(n.get() + 1));
         FORWARD_ALLOCATED_BYTES.with(|n| n.set(n.get() + layout.size()));
         unsafe { System.alloc(layout) }
@@ -18,6 +62,7 @@ unsafe impl GlobalAlloc for ForwardAllocator {
         unsafe { System.alloc_zeroed(layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        trace_site();
         FORWARD_ALLOCATIONS.with(|n| n.set(n.get() + 1));
         FORWARD_ALLOCATED_BYTES.with(|n| n.set(n.get() + size));
         unsafe { System.realloc(ptr, layout, size) }

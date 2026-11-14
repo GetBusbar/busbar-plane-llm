@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use super::RootUsage;
+use super::{escape_reads, key_name, RootUsage};
 
 fn project(bytes: &[u8], cap: usize, chunk: usize) -> Option<serde_json::Value> {
     let mut scan = RootUsage::new(cap);
@@ -172,4 +172,66 @@ fn responses_projection_metadata_overflow_cannot_become_an_empty_call_list() {
         value["output"] == serde_json::Value::Bool(false)
             || value["output"][0]["id"] == serde_json::Value::Bool(false)
     );
+}
+
+/// The escape check answers exactly as serde_json reading the escape as a whole string does, for
+/// every short escape, every four-digit unit and a leading surrogate with every kind of follower.
+#[test]
+fn escape_check_reads_as_serde_json_reads_the_quoted_escape() {
+    let serde_reads = |escape: &[u8]| {
+        let mut quoted = vec![b'"'];
+        quoted.extend_from_slice(escape);
+        quoted.push(b'"');
+        serde_json::from_slice::<String>(&quoted).is_ok()
+    };
+    let mut escapes: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b'\\', b]).collect();
+    for unit in 0..=0xFFFFu32 {
+        escapes.push(format!("\\u{unit:04X}").into_bytes());
+    }
+    for unit in ["00g0", "+0AB", " 0AB", "-001", "zzzz", "12\"4"] {
+        escapes.push(format!("\\u{unit}").into_bytes());
+    }
+    let edges = [
+        0x0000, 0x0041, 0xD7FF, 0xD800, 0xD801, 0xDBFF, 0xDC00, 0xDC01, 0xDFFF, 0xE000, 0xFFFF,
+    ];
+    // The scanner gathers twelve bytes only after a leading surrogate (any other unit is checked
+    // at six), so those are the twelve-byte escapes it asks about.
+    for lead in edges.into_iter().filter(|u| (0xD800..=0xDBFF).contains(u)) {
+        for trail in edges {
+            escapes.push(format!("\\u{lead:04X}\\u{trail:04x}").into_bytes());
+        }
+        escapes.push(format!("\\u{lead:04X}\\n\\u0041").into_bytes());
+        escapes.push(format!("\\u{lead:04X}\\uDC0g").into_bytes());
+        escapes.push(format!("\\u{lead:04X}\"abcde").into_bytes());
+    }
+    for escape in &escapes {
+        assert_eq!(
+            escape_reads(escape),
+            serde_reads(escape),
+            "{}",
+            String::from_utf8_lossy(escape)
+        );
+    }
+}
+
+/// A member name reads as serde_json reads it, borrowed when it holds no escape.
+#[test]
+fn key_names_read_as_serde_json_reads_them() {
+    for quoted in [
+        &br#""usage""#[..],
+        br#""us\u0061ge""#,
+        br#""""#,
+        br#""unterminated"#,
+        br#""\ud800""#,
+        b"\"\xff\"",
+    ] {
+        let ours = key_name(quoted);
+        assert_eq!(
+            ours.as_deref(),
+            serde_json::from_slice::<String>(quoted).ok().as_deref()
+        );
+        if !quoted.contains(&b'\\') {
+            assert!(!matches!(ours, Some(std::borrow::Cow::Owned(_))));
+        }
+    }
 }
