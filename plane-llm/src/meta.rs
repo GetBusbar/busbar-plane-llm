@@ -42,7 +42,8 @@ macro_rules! help_endpoints {
     POST /v1beta/models/<model>:<action>   Gemini-format ingress
     POST /model/<modelId>/converse         Bedrock Converse ingress
     POST /model/<modelId>/converse-stream  Bedrock Converse streaming ingress
-    GET  /v1/models  /v1beta/models        list models (answers in the caller's dialect)"
+    GET  /v1/models  /v1beta/models        list models (answers in the caller's dialect)
+    GET  /v1/models/<model>               retrieve a caller-visible OpenAI model object"
     };
 }
 
