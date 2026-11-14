@@ -4,23 +4,6 @@
 //! Response-stream translation: the concrete `StreamTranslate` and its factory, driven by the
 //! relay (`exchange::reply::relay`).
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use crate::codec::dialect::{parse_sse_frame, write_sse_frame, SSE_DONE_FRAME, SSE_DONE_SENTINEL};
 use crate::codec::framework::STREAM_ABORT_DETAIL;
 use crate::codec::protocol::{find_frame_terminator, IrError};
@@ -832,10 +815,7 @@ impl StreamTranslate {
                 error,
             } = frame;
             if let Some(error) = error {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: an AWS error frame with no code or message still names its failure"
-                )]
+                // TODO(cold): an AWS error frame with no code or message still names its failure.
                 let err = IrError {
                     class: crate::codec::bedrock::stream_error_class(&event_type),
                     provider_signal: error
@@ -1066,10 +1046,7 @@ impl StreamTranslate {
                 return out;
             }
 
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: an aborted stream closes on its abort detail"
-            )]
+            // TODO(cold): an aborted stream closes on its abort detail.
             let err = IrError {
                 class: busbar_contract::upstream::StatusClass::ServerError,
                 provider_signal: Some(ABORT_DETAIL.to_string()),

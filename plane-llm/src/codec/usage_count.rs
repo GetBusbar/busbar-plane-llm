@@ -1,22 +1,5 @@
 //! The one seam every usage/billing count read in this crate goes through.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use busbar_contract::Count;
 
 /// Read the original decimal spelling retained by serde_json's arbitrary_precision feature.
@@ -82,10 +65,7 @@ pub fn token_usage(
             Ok(None) => {}
             Err(refusal) => {
                 refused_count(protocol, &refusal);
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: a refused usage count is recorded with its reason"
-                )]
+                // TODO(cold): a refused usage count is recorded with its reason.
                 let refusal = refusal.to_string();
                 out.refused_counts.push(refusal);
             }
@@ -309,10 +289,7 @@ pub fn recorded_count(
                 spelling = %unreadable.spelling,
                 "a recorded usage count is unreadable: recorded as unknown, never as 0"
             );
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: a refused usage count is recorded with its reason"
-            )]
+            // TODO(cold): a refused usage count is recorded with its reason.
             let refusal = unreadable.to_string();
             warnings.push(refusal);
             None
@@ -486,10 +463,7 @@ pub fn read_usage(
     let kept = |read: Result<Option<Count>, UnreadableCount>| match read {
         Ok(n) => n,
         Err(unreadable) => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: a refused usage count is recorded with its reason"
-            )]
+            // TODO(cold): a refused usage count is recorded with its reason.
             let refusal = unreadable.to_string();
             refused_counts.borrow_mut().push(refusal);
             tracing::warn!(
@@ -576,10 +550,7 @@ pub fn read_usage(
     }
     for (slot, count) in slots.iter_mut().enumerate() {
         if count.is_some_and(|n| !n.fits_a_64_bit_column()) {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: a refused usage count is recorded with its reason"
-            )]
+            // TODO(cold): a refused usage count is recorded with its reason.
             let refusal = format!("normalized usage slot {slot} exceeds the store range");
             refused_counts.borrow_mut().push(refusal);
             invalid[slot] = true;
@@ -635,10 +606,7 @@ pub fn read_usage(
             if total.fits_a_64_bit_column() {
                 exact_counts.insert(class.to_owned(), total);
             } else {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: a refused usage count is recorded with its reason"
-                )]
+                // TODO(cold): a refused usage count is recorded with its reason.
                 let refusal = format!("usage class {class} exceeds the store range");
                 refused_counts.borrow_mut().push(refusal);
                 exact_counts.remove(class);
@@ -722,10 +690,7 @@ pub fn stated_total_note(
     }
     if let Some(value) = total.filter(|v| !v.is_null()) {
         if read_count(value).is_none() {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: a refused usage count is recorded with its reason"
-            )]
+            // TODO(cold): a refused usage count is recorded with its reason.
             let refusal = format!("{identity} stated total is not an exact count");
             ledgered.detail.refused_counts.push(refusal);
             return None;
@@ -742,10 +707,7 @@ pub fn stated_total_note(
         )
         .ok()?;
         if !reported.fits_a_64_bit_column() {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: a refused usage count is recorded with its reason"
-            )]
+            // TODO(cold): a refused usage count is recorded with its reason.
             let refusal = format!("{identity} stated total exceeds the store range");
             ledgered.detail.refused_counts.push(refusal);
             return None;

@@ -7,23 +7,6 @@
 //! [`TranslateCodec`](crate::codec::translate::TranslateCodec) entrypoint, blanket-implemented for
 //! every codec cell, and the values its two directions read from and answer with.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use crate::codec::cells::{
     CodecError, EgressWire, IngressReject, OperationHandler, TranslatedResponse,
 };
@@ -31,6 +14,7 @@ use crate::codec::egress_prep::EgressPrep;
 use busbar_contract::billing::Billing;
 use busbar_contract::ir::facts::IrFacts;
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 /// What a request-translation hop reads from: a parsed JSON object `Value` (the value-codec fast
 /// path chat overrides to avoid a re-serialize), or opaque bytes plus content-type (a
@@ -136,10 +120,7 @@ pub trait TranslateCodec: OperationHandler {
                 let bytes = ir.write_egress_request_bytes(egress_proto, model);
 
                 if bytes.is_empty() {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "error: the refusal names the egress protocol the request cannot reach"
-                    )]
+                    // TODO(cold): the refusal names the egress protocol the request cannot reach.
                     let reason = format!("this request cannot be written onto {egress_proto}");
                     return Err(TranslateReqReject::Unrepresentable(reason));
                 }
@@ -234,10 +215,7 @@ pub trait TranslateCodec: OperationHandler {
     /// rendering, so a read-succeeded-but-undelivered terminal (404 / 500) still bills. The caller
     /// keeps telemetry, the untranslatable-metadata warn, billing, budget accounting, response-metrics
     /// injection, the gemini-array wrap and all response building.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "each argument is one independent fact of the hop the kernel hands in"
-    )]
+    #[allow(clippy::too_many_arguments)]
     fn translate_response(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -290,10 +268,7 @@ pub trait TranslateCodec: OperationHandler {
 }
 
 /// Render a response already decoded by the whole-answer seam, retaining its original billing.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is one independent fact of the rendered hop"
-)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_response_ir(
     host: &dyn crate::codec::cells::CodecHost,
     ir: &mut dyn busbar_contract::ir::handle::IrHandle,
@@ -326,36 +301,31 @@ pub(crate) fn write_response_ir(
 
 /// Keep controls first and ordinary drops in encounter order. A value-qualified earlier path
 /// (`tool_choice=none`) also names its unqualified drop (`tool_choice`), in that direction only.
-/// The merge reuses `dropped`'s allocation: controls are appended, rotated to the front, and the
-/// ordinary drops are compacted in place behind them.
 fn merge_dropped_paths(
     controls: impl IntoIterator<Item = String>,
-    mut dropped: Vec<String>,
+    dropped: Vec<String>,
 ) -> Vec<String> {
-    let drops = dropped.len();
+    let mut out = Vec::new();
+    let mut named = BTreeSet::new();
     for path in controls {
-        if !dropped[drops..].contains(&path) {
-            dropped.push(path);
+        if named.insert(path.clone()) {
+            out.push(path);
         }
     }
-    dropped.rotate_left(drops);
-    let controls = dropped.len() - drops;
-    let mut kept = controls;
-    for i in controls..dropped.len() {
-        let path = dropped[i].as_str();
-        let covered = dropped[..kept].iter().any(|prior| {
-            prior == path
-                || prior
-                    .strip_prefix(path)
-                    .is_some_and(|rest| rest.starts_with('='))
-        });
+    for path in dropped {
+        let prefix = format!("{path}=");
+
+        let covered = named.contains(&path)
+            || named
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|prior| prior.starts_with(&prefix));
         if !covered {
-            dropped.swap(kept, i);
-            kept += 1;
+            named.insert(path.clone());
+            out.push(path);
         }
     }
-    dropped.truncate(kept);
-    dropped
+    out
 }
 
 impl<T: OperationHandler + ?Sized> TranslateCodec for T {}

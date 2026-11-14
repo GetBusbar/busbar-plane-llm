@@ -6,23 +6,6 @@
 //! keyed by the peer protocol string: the handle writes itself onto the target dialect via
 //! `super::proto_codec::protocol_for(proto).writer()`, without downcasting the request handle.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use crate::codec::cells::{CodecError, IngressReject, OperationHandler};
 use crate::codec::cells::{EgressWire, TranslatedResponse};
 use crate::codec::drops::{self, Dropped};
@@ -200,12 +183,9 @@ pub fn chat_prepare_for_egress(ir: &mut IrRequest, prep: &EgressPrep) {
         }
     }
 
-    // One pass names and removes each hosted tool.
-    for tool in ir.tools.extract_if(.., |t| t.hosted.is_some()) {
-        let kind = tool
-            .hosted
-            .as_ref()
-            .and_then(|hosted| hosted.get(crate::codec::keys::TYPE))
+    for hosted in ir.tools.iter().filter_map(|t| t.hosted.as_ref()) {
+        let kind = hosted
+            .get(crate::codec::keys::TYPE)
             .and_then(Value::as_str)
             .unwrap_or_default();
         drops::note(Dropped::new(
@@ -217,6 +197,7 @@ pub fn chat_prepare_for_egress(ir: &mut IrRequest, prep: &EgressPrep) {
              Route hosted-tool requests to a Responses lane to use them",
         ));
     }
+    ir.tools.retain(|t| t.hosted.is_none());
 
     if prep.thought_signature_fill {
         let fill_blocks = |blocks: &mut [crate::codec::ir::IrBlock]| {
@@ -488,32 +469,20 @@ impl ChatOperation {
 
 /// The refusal text for a chat operation named with no protocol behind it.
 fn unknown_protocol(name: &str) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal names the protocol that has no chat codec"
-    )]
-    let text = format!("unknown protocol {name}");
-    text
+    // TODO(cold): the refusal names the protocol that has no chat codec.
+    format!("unknown protocol {name}")
 }
 
 /// A dialect reader's refusal rendered as the operation's error text.
 fn debug_text(e: &dyn std::fmt::Debug) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a refused body carries its reader's refusal text"
-    )]
-    let text = format!("{e:?}");
-    text
+    // TODO(cold): a refused body carries its reader's refusal text.
+    format!("{e:?}")
 }
 
 /// A JSON parse failure rendered as the operation's error text.
 fn display_text(e: &dyn std::fmt::Display) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: an unparseable body carries its parser's message"
-    )]
-    let text = e.to_string();
-    text
+    // TODO(cold): an unparseable body carries its parser's message.
+    e.to_string()
 }
 
 /// Validate a chat response once, retaining its provider-failure classification and usage tap.

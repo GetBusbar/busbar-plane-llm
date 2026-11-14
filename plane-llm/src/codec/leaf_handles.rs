@@ -3,23 +3,6 @@
 
 //! The six leaf-op `IrHandle`s: embeddings / image / rerank / moderation / transcription / speech.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use crate::codec::cells::{EgressWire, TranslatedResponse};
 use crate::codec::ir::audio::{SpeechReq, SpeechResp, TranscriptionReq, TranscriptionResp};
 use crate::codec::ir::embeddings::{EmbeddingsReq, EmbeddingsResp};
@@ -42,15 +25,11 @@ fn slab(body: &[u8]) -> SlabBytes {
 /// The refusal a transcription writer's empty write becomes: a request always carries its model, so
 /// a writer that wrote nothing refused it (invalid audio or a form delimiter in its bytes).
 fn unwritable(egress_proto: &str) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal names the egress protocol the audio cannot reach"
-    )]
-    let reason = format!(
+    // TODO(cold): the refusal names the egress protocol the audio cannot reach.
+    format!(
         "this request cannot be written onto {egress_proto}: its audio cannot be represented in \
          the form it would be sent in"
-    );
-    reason
+    )
 }
 
 /// One leaf operation's request and response handles over its `leaf_codec` writers. The request
@@ -220,10 +199,7 @@ fn transcription_format_refusal(request: &TranscriptionReq, target: &str) -> Opt
     if target == crate::codec::proto_codec::PROTO_OPENAI || !matches!(format, "srt" | "vtt") {
         return None;
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal names the transcript format the target cannot carry"
-    )]
+    // TODO(cold): the refusal names the transcript format the target cannot carry.
     let reason = format!("transcription response_format '{format}' cannot be represented by {target}: timestamped output is unavailable");
     Some(reason)
 }

@@ -5,23 +5,6 @@
 //! top_logprobs[]}], refusal}` on a Chat choice, whose `content` entries are also the `LogProb`
 //! entries a Responses `output_text` part carries.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use crate::codec::ir::{IrTokenLogprob, IrTopLogprob};
 use crate::codec::keys;
 

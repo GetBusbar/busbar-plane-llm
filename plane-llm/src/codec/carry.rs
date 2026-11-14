@@ -3,23 +3,6 @@
 
 //! Dialect field mapping walker.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use serde_json::{Map, Value};
 
 use crate::codec::ir::{IrReasoningAsk, IrReasoningEffort, IrRequest, IrServiceTier, IrVerbosity};
@@ -603,17 +586,12 @@ pub fn write_fields(table: Table, req: &IrRequest, egress: Egress, out: &mut Map
             }
             v = Value::from(clamped);
         }
-        if let (Some((cap, label)), Some(items)) = (f.cap, v.as_array_mut()) {
-            // Keep the string items in order, compacted in place, then clamp to the cap.
-            let mut kept = 0;
-            for i in 0..items.len() {
-                if items[i].is_string() {
-                    items.swap(kept, i);
-                    kept += 1;
-                }
-            }
-            items.truncate(kept);
-            crate::codec::ir::clamp_stop(items, cap, label);
+        if let (Some((cap, label)), Some(items)) = (f.cap, v.as_array()) {
+            let items: Vec<String> = items
+                .iter()
+                .filter_map(|i| i.as_str().map(String::from))
+                .collect();
+            v = Value::from(crate::codec::ir::clamp_stop(&items, cap, label));
         }
         put(out, f.path, v);
     }

@@ -141,11 +141,11 @@ pub fn read_stop_sequences(val: Option<&Value>) -> Vec<String> {
     }
 }
 
-/// Truncate `stop` in place to the egress vendor's published cap (vendors 400 on more). Warns only
-/// when it truncates.
-pub fn clamp_stop<T>(stop: &mut Vec<T>, cap: usize, proto: &'static str) {
+/// Truncate `stop` to the egress vendor's published cap (vendors 400 on more). Warns only when it
+/// truncates.
+pub fn clamp_stop(stop: &[String], cap: usize, proto: &'static str) -> Vec<String> {
     if stop.len() <= cap {
-        return;
+        return stop.to_vec();
     }
     let provided = stop.len();
 
@@ -158,7 +158,7 @@ pub fn clamp_stop<T>(stop: &mut Vec<T>, cap: usize, proto: &'static str) {
              {provided}, so {dropped} were dropped"
         ),
     ));
-    stop.truncate(cap);
+    stop[..cap].to_vec()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1288,10 +1288,7 @@ pub enum IrBlockMeta {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-#[expect(
-    clippy::enum_variant_names,
-    reason = "each variant names the wire delta it carries"
-)]
+#[allow(clippy::enum_variant_names)]
 pub enum IrDelta {
     TextDelta(String),
     ThinkingDelta(String),

@@ -565,18 +565,18 @@ pub const FALLBACK_RESTRICT_NO_ELIGIBLE_LANE: Diagnostic = Diagnostic {
 // across config reloads, even when an invalid class name is arbitrarily long.
 const ERROR_MAP_WARNING_CACHE_CAPACITY: usize = 256;
 
-fn fresh_error_map_warning(seen: &mut std::collections::VecDeque<u64>, value: &str) -> bool {
-    use std::hash::{Hash, Hasher};
+/// The 64-bit FNV-1a fingerprint of an `error_map` value: deterministic, keyless and cheap, which
+/// is all a warn-dedupe cache needs (a collision only suppresses one warning until it is evicted).
+fn value_fingerprint(value: &str) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    value.bytes().fold(OFFSET_BASIS, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(PRIME)
+    })
+}
 
-    #[expect(
-        clippy::disallowed_types,
-        reason = "error: a failure mapped to an unknown class is fingerprinted to dedupe its warn"
-    )]
-    let fingerprint = {
-        let mut hasher = std::hash::DefaultHasher::new();
-        value.hash(&mut hasher);
-        hasher.finish()
-    };
+fn fresh_error_map_warning(seen: &mut std::collections::VecDeque<u64>, value: &str) -> bool {
+    let fingerprint = value_fingerprint(value);
     if seen.contains(&fingerprint) {
         return false;
     }

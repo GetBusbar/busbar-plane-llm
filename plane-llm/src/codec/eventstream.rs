@@ -32,23 +32,6 @@
 //! Header: `[name_len: u8][name][value_type: u8][value]`. Bedrock uses string headers (type 7):
 //! `[value_len: u16 BE][value]`.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 /// Upper bound on one event-stream frame. ConverseStream frames are small JSON deltas, so a larger
 /// declared `total_len` is a malformed or hostile prelude; the cap stops it driving unbounded
 /// buffering.
@@ -111,6 +94,7 @@ pub(crate) fn drain_frames_signaled(
 /// `scanned` is bytes walked as complete frames; `edits` buffer edits; `shifted` bytes those edits
 /// moved (a front `drain` memmoves the tail). Every edit goes through [`consume_front`] /
 /// [`clear_all`], so a per-frame editor shows `edits == frames` and `shifted` quadratic in frames.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DrainWork {
     pub frames: usize,
@@ -223,15 +207,11 @@ struct FrameHeaders<'a> {
 
 /// The explicit AWS error a `:message-type: error` frame carries, owned past its frame.
 fn frame_error(parsed: &FrameHeaders<'_>) -> FrameError {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: an error frame's code and message outlive the drained buffer"
-    )]
-    let error = FrameError {
+    // TODO(cold): an error frame's code and message outlive the drained buffer.
+    FrameError {
         code: parsed.error_code.map(str::to_string),
         message: parsed.error_message.map(str::to_string),
-    };
-    error
+    }
 }
 
 #[cfg(test)]

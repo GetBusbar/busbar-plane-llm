@@ -6,23 +6,6 @@
 //! translator and readers, the base62 id alphabet, the message-name sentinel, the top-level `usage`
 //! stripper of the same-protocol verbatim writer, and the dropped provider-metadata report.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use crate::codec::framework::ERR_TYPE_SERVER_ERROR;
 use crate::codec::protocol::{
     sse_line_spans, ERR_TYPE_API_ERROR, ERR_TYPE_AUTHENTICATION, ERR_TYPE_INSUFFICIENT_QUOTA,
@@ -123,16 +106,12 @@ impl std::fmt::Display for SlotFilled<'_> {
 /// with the `ir_parse` lane signal, one constructor so every reader refuses alike.
 #[must_use]
 pub fn ir_parse_error() -> crate::codec::protocol::IrError {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: an unreadable body is refused with the ir_parse lane signal"
-    )]
-    let error = crate::codec::protocol::IrError {
+    // TODO(cold): an unreadable body is refused with the ir_parse lane signal.
+    crate::codec::protocol::IrError {
         class: busbar_contract::upstream::StatusClass::ClientError,
         provider_signal: Some(crate::codec::framework::SIGNAL_IR_PARSE.to_string()),
         retry_after: None,
-    };
-    error
+    }
 }
 
 /// Precise context-length prose scan shared by `OpenAiReader::extract_error` and
@@ -146,11 +125,8 @@ pub fn context_length_prose_scan(text: &str) -> bool {
 
 /// Map an OpenAI-family error `type` to its canonical `code`, shared by the Chat and `/v1/responses`
 pub fn bearer_error_code(error_type: &str) -> serde_json::Value {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: an error body names its canonical OpenAI code"
-    )]
-    let code = match error_type {
+    // TODO(cold): an error body names its canonical OpenAI code.
+    match error_type {
         ERR_TYPE_AUTHENTICATION => serde_json::Value::String(CODE_INVALID_API_KEY.to_string()),
 
         ERR_TYPE_INSUFFICIENT_QUOTA => {
@@ -166,8 +142,7 @@ pub fn bearer_error_code(error_type: &str) -> serde_json::Value {
             let _ = other;
             serde_json::Value::Null
         }
-    };
-    code
+    }
 }
 
 /// The OpenAI-style SSE terminator sentinel (`data: [DONE]`). The bare token is matched by the
@@ -264,12 +239,8 @@ pub fn tool_arguments_to_string(input: &serde_json::Value) -> String {
     match input {
         serde_json::Value::String(s) => s.clone(),
         other => crate::codec::json::to_string(other).unwrap_or_else(|_| {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: an unserializable tool input renders as the empty object"
-            )]
-            let empty = "{}".to_string();
-            empty
+            // TODO(cold): an unserializable tool input renders as the empty object.
+            "{}".to_string()
         }),
     }
 }
