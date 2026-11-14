@@ -635,12 +635,10 @@ impl BedrockWriter {
         let emit_inline_message_cache = message_cache_points.is_none();
         // Partition once; preserve stash order for equal-position markers and retain
         // projected indices even when an entry has no usable wire marker.
-        let mut markers_by_message: std::collections::HashMap<u64, Vec<serde_json::Value>> =
-            std::collections::HashMap::new();
-        let mut modelled_by_message: std::collections::HashMap<
-            u64,
-            std::collections::BTreeSet<usize>,
-        > = std::collections::HashMap::new();
+        let mut markers_by_message: foldhash::HashMap<u64, Vec<serde_json::Value>> =
+            foldhash::HashMap::default();
+        let mut modelled_by_message: foldhash::HashMap<u64, std::collections::BTreeSet<usize>> =
+            foldhash::HashMap::default();
         for (entries, modelled) in [
             (message_cache_points, false),
             (message_guard_content, true),
