@@ -562,12 +562,12 @@ fn piece_inner(
         }
         FROM_CALLER => Ok(PieceResult::Answer(Answer {
             to_far_end: true,
-            bytes: Cow::Owned(
-                unit.request
-                    .as_mut()
-                    .map(|r| std::mem::take(&mut r.body))
-                    .unwrap_or_default(),
-            ),
+            bytes: unit
+                .request
+                .as_mut()
+                .map(|r| std::mem::take(&mut r.body))
+                .unwrap_or_default()
+                .into(),
             ..Answer::default()
         })),
         FROM_FAR_END => {
@@ -638,14 +638,8 @@ fn piece_inner(
                 Step::Pending(bytes) => Ok(PieceResult::Pending(bytes)),
                 Step::Ready => Ok(PieceResult::Answer(Answer {
                     status: u32::from(native.response_status),
-                    fields: Fields::Flat(std::mem::take(&mut native.response_fields)),
-                    bytes: Cow::Owned(
-                        native
-                            .session
-                            .as_mut()
-                            .map(Session::take_body)
-                            .unwrap_or_default(),
-                    ),
+                    fields: std::mem::take(&mut native.response_fields),
+                    bytes: std::mem::take(&mut native.response).into(),
                     verdict: VERDICT_OK,
                     done: true,
                     audits: Audits {
@@ -665,14 +659,24 @@ fn piece_inner(
 }
 
 pub(super) fn failure(message: &str) -> Answer<'static> {
+    #[expect(
+        clippy::disallowed_types,
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        reason = "error: a failed native exchange is answered once, as it ends"
+    )]
     let bytes = serde_json::to_vec(
         &serde_json::json!({"error":{"code":503,"status":"UNAVAILABLE","message":message}}),
     )
     .unwrap_or_default();
     Answer {
         status: 503,
-        fields: Fields::Json,
-        bytes: Cow::Owned(bytes),
+        fields: vec![(b"content-type".to_vec(), b"application/json".to_vec())],
+        bytes: serde_json::to_vec(
+            &serde_json::json!({"error":{"code":503,"status":"UNAVAILABLE","message":message}}),
+        )
+        .unwrap_or_default()
+        .into(),
         verdict: VERDICT_HARD,
         done: true,
         ..Answer::default()

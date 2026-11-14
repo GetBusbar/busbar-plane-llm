@@ -224,7 +224,10 @@ impl ProtocolReader for BedrockReader {
             .or_else(|| body_identity(keys::CODE))
             .or_else(|| body_identity(super::DUNDER_TYPE));
 
-        // TODO(cold): a 400 body is classified on its lowercased text, as before.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a 400 body is classified on its lowercased text, as before"
+        )]
         let provider_code = if status == StatusCode::BAD_REQUEST {
             let lower = String::from_utf8_lossy(body).to_lowercase();
             if lower.contains("input is longer than the maximum number of tokens")
@@ -988,7 +991,10 @@ impl ProtocolReader for BedrockReader {
                     .map(String::from);
 
                 let class = super::stream_error_class(exc);
-                // TODO(cold): a stream exception owns its signal.
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "error: a stream exception owns its signal"
+                )]
                 out.push(IrStreamEvent::Error(crate::codec::protocol::IrError {
                     class,
                     provider_signal: message.or_else(|| Some(exc.to_string())),

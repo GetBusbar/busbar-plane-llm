@@ -101,21 +101,29 @@ fn close_open_blocks(
     out: &mut Vec<IrStreamEvent>,
     state: &mut crate::codec::ir::StreamDecodeState,
 ) {
-    let mut indices: Vec<usize> = state
-        .open_tools
-        .iter()
-        .map(|&key| {
-            if key >= TEXT_INDEX_KEY_OFFSET {
-                key - TEXT_INDEX_KEY_OFFSET
-            } else {
-                key
-            }
-        })
-        .collect();
-    state.open_tools.clear();
-    indices.sort();
-    indices.dedup();
-    for index in indices {
+    // The open set is ordered, so its plain keys and its text keys (offset) are each ascending:
+    // merge the two runs in place for the ascending, de-duplicated block indices.
+    let open = std::mem::take(&mut state.open_tools);
+    let mut plain = open.range(..TEXT_INDEX_KEY_OFFSET).copied().peekable();
+    let mut text = open
+        .range(TEXT_INDEX_KEY_OFFSET..)
+        .map(|&key| key - TEXT_INDEX_KEY_OFFSET)
+        .peekable();
+    let mut last = None;
+    loop {
+        let index = match (plain.peek(), text.peek()) {
+            (Some(&p), Some(&t)) if p <= t => plain.next(),
+            (Some(_), Some(_)) | (None, Some(_)) => text.next(),
+            (Some(_), None) => plain.next(),
+            (None, None) => None,
+        };
+        let Some(index) = index else {
+            break;
+        };
+        if last == Some(index) {
+            continue;
+        }
+        last = Some(index);
         state.responses_closed.insert(index);
         out.push(IrStreamEvent::BlockStop { index });
     }

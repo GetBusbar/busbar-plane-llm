@@ -244,8 +244,11 @@ pub fn mid_stream_error_bytes(
                 ))
                 .unwrap_or_default()
             });
-            // TODO(cold): the cut stream's one error frame; build it in the central cold module.
-            if event_type.is_empty() {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: a cut stream ends on one error frame"
+            )]
+            let frame = if event_type.is_empty() {
                 format!("data: {data}\n\n").into_bytes()
             } else {
                 format!("event: {event_type}\ndata: {data}\n\n").into_bytes()
@@ -261,8 +264,12 @@ pub fn mid_stream_error_bytes(
 pub fn agnostic_stream_error_frame(message: &str) -> Vec<u8> {
     let envelope = super::super::refuse::agnostic_envelope(KIND_API_ERROR, message);
     let data = crate::codec::json::to_string(&envelope).unwrap_or_default();
-    // TODO(cold): the cut stream's one error frame; build it in the central cold module.
-    format!("data: {data}\n\n").into_bytes()
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a cut stream ends on one error frame"
+    )]
+    let frame = format!("data: {data}\n\n").into_bytes();
+    frame
 }
 
 /// The floor a delivered body that demonstrably spent tokens bills when its usage cannot be read:

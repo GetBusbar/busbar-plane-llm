@@ -287,7 +287,11 @@ impl ProtocolWriter for BedrockWriter {
             IrStreamEvent::Error(err) => {
                 self.finish_stream();
                 let (exception_name, message) = bedrock_stream_exception_for(err);
-                // TODO(cold): the exception event owns its member name.
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "error: the exception event owns its member name"
+                )]
+                let exception_name = exception_name.to_string();
                 Some((
                     exception_name,
                     serde_json::json!({ (keys::MESSAGE): message }),
@@ -337,8 +341,12 @@ impl ProtocolWriter for BedrockWriter {
     ) -> Option<(String, String)> {
         self.finish_stream();
         let (exception_name, message) = bedrock_stream_exception_for(err);
-        // TODO(cold): the exception frame owns its member name.
-        Some((exception_name.to_string(), message))
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the exception frame owns its member name"
+        )]
+        let exception_name = exception_name.to_string();
+        Some((exception_name, message))
     }
 
     fn write_response(

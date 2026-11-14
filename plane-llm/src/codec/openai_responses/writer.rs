@@ -9,18 +9,12 @@ fn event(name: &'static str, mut data: serde_json::Value) -> (String, serde_json
     (name.to_string(), data)
 }
 
-/// The `sequence_number` a relayed Responses frame carries, read without parsing the frame: the
-/// first `"sequence_number":` member (inside a JSON string its quotes would be escaped, so a match
-/// is a real member; Responses events carry it only at the top level), then its ASCII digits. An
-/// absent, non-numeric or overflowing value is `None`.
-fn relayed_sequence_number(data: &str) -> Option<u64> {
-    const KEY: &str = "\"sequence_number\":";
-    let at = data.find(KEY)? + KEY.len();
-    let rest = data[at..].trim_start_matches(|c: char| c.is_ascii_whitespace());
-    let digits = rest
-        .find(|c: char| !c.is_ascii_digit())
-        .map_or(rest, |end| &rest[..end]);
-    digits.parse().ok()
+/// A `response.*` event's data, `{"response": <resp>}`, with the response object moved in
+/// (`json!` would re-serialize, i.e. deep-copy, the whole response with its output items).
+fn response_data(resp: serde_json::Map<String, serde_json::Value>) -> serde_json::Value {
+    let mut data = serde_json::Map::new();
+    data.insert(keys::RESPONSE.to_string(), serde_json::Value::Object(resp));
+    serde_json::Value::Object(data)
 }
 
 impl ProtocolWriter for ResponsesWriter {
@@ -650,7 +644,28 @@ impl ProtocolWriter for ResponsesWriter {
             } => {
                 let mut resp_obj = serde_json::Map::new();
 
-                let id = self.opening_response_id(host, opening, id.as_ref())?;
+                // A replayed start keeps the carried id; an opening one latches the event's id (or
+                // a fresh one) for the terminal events.
+                let carried = if opening {
+                    None
+                } else {
+                    self.stream()
+                        .response_id
+                        .as_deref()
+                        .map(serde_json::Value::from)
+                };
+                let id = match carried {
+                    Some(carried) => carried,
+                    None => {
+                        let fresh = match id {
+                            Some(id) => id.clone(),
+                            None => synthesize_response_id(host)?,
+                        };
+                        let wire = serde_json::Value::from(fresh.as_str());
+                        self.stream().response_id = Some(fresh);
+                        wire
+                    }
+                };
 
                 let created_at = created.unwrap_or_else(|| self.default_created_at(host));
 
@@ -678,15 +693,8 @@ impl ProtocolWriter for ResponsesWriter {
                         .unwrap_or_else(zero_responses_usage),
                 );
 
-                fill_required_response_members(
-                    &mut resp_obj,
-                    self.carried_request_echo().as_ref(),
-                    None,
-                );
-                vec![event(
-                    EVT_RESPONSE_CREATED,
-                    serde_json::json!({ (keys::RESPONSE): resp_obj }),
-                )]
+                fill_required_response_members(&mut resp_obj, self.stream().request_echo.as_ref());
+                vec![event(EVT_RESPONSE_CREATED, response_data(resp_obj))]
             }
 
             IrStreamEvent::BlockStart {
@@ -1140,8 +1148,8 @@ impl ProtocolWriter for ResponsesWriter {
 
                 let mut resp_obj = serde_json::Map::new();
 
-                let response_id = self.carried_or_mint_response_id(host)?;
-                resp_obj.insert(keys::ID.to_string(), serde_json::json!(response_id));
+                let response_id = self.carried_response_id(host)?;
+                resp_obj.insert(keys::ID.to_string(), response_id);
                 resp_obj.insert(keys::OBJECT.to_string(), serde_json::json!(OBJ_RESPONSE));
 
                 resp_obj.insert(
@@ -1188,11 +1196,7 @@ impl ProtocolWriter for ResponsesWriter {
                     resp_obj.insert(keys::SERVICE_TIER.to_string(), serde_json::json!(tier));
                 }
 
-                fill_required_response_members(
-                    &mut resp_obj,
-                    self.carried_request_echo().as_ref(),
-                    None,
-                );
+                fill_required_response_members(&mut resp_obj, self.stream().request_echo.as_ref());
 
                 let event_name = match status {
                     STATUS_FAILED => EVT_RESPONSE_FAILED,
@@ -1209,7 +1213,7 @@ impl ProtocolWriter for ResponsesWriter {
 
                 let code = responses_error_code(err);
 
-                let response_id = self.carried_or_mint_response_id(host)?;
+                let response_id = self.carried_response_id(host)?;
                 let mut resp_obj = serde_json::Map::new();
                 resp_obj.insert(keys::ID.to_string(), response_id);
                 resp_obj.insert(keys::OBJECT.to_string(), serde_json::json!(OBJ_RESPONSE));
@@ -1227,11 +1231,7 @@ impl ProtocolWriter for ResponsesWriter {
                     keys::ERROR_WORD.to_string(),
                     serde_json::json!({ (keys::CODE): code, (keys::MESSAGE): message }),
                 );
-                fill_required_response_members(
-                    &mut resp_obj,
-                    self.carried_request_echo().as_ref(),
-                    None,
-                );
+                fill_required_response_members(&mut resp_obj, self.stream().request_echo.as_ref());
 
                 self.failed.store(true, Ordering::Relaxed);
                 vec![event(EVT_RESPONSE_FAILED, response_data(resp_obj))]

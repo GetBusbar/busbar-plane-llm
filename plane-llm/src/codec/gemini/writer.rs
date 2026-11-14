@@ -11,10 +11,14 @@ fn tool_overflow_error() -> crate::codec::protocol::IrError {
 
 /// A streamed tool call refused on the error path: `IrError` owns its refusal text.
 fn stream_tool_error(signal: &'static str) -> crate::codec::protocol::IrError {
-    // TODO(cold): IrError owns its provider signal; built only when a stream is refused.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: IrError owns its provider signal; built only when a stream is refused"
+    )]
+    let provider_signal = Some(signal.to_string());
     crate::codec::protocol::IrError {
         class: StatusClass::ServerError,
-        provider_signal: Some(signal.to_string()),
+        provider_signal,
         retry_after: None,
     }
 }

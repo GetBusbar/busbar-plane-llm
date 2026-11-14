@@ -112,11 +112,15 @@ impl PathModel {
     #[must_use]
     pub fn model_not_found_message(&self, model: &str) -> Option<String> {
         let version = self.model_not_found_version?;
-        // TODO(cold): failure text naming the model; build it in the central cold module.
-        Some(format!(
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the not-found refusal names the model and API version asked for"
+        )]
+        let sentence = format!(
             "models/{model} is not found for API version {version}, \
              or is not supported for the task you are trying to perform."
-        ))
+        );
+        Some(sentence)
     }
 }
 

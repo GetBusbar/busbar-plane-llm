@@ -415,7 +415,10 @@ pub fn read_image_request(
     body: &[u8],
     _content_type: &str,
 ) -> Result<crate::codec::ir::image::ImageReq, IngressReject> {
-    // TODO(cold): a malformed body owns its parser message on the refusal.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a malformed body owns its parser message on the refusal"
+    )]
     let wire: Value =
         serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
     // Members read in place under each section; an absent or non-object section reads as empty.
@@ -466,7 +469,10 @@ pub fn read_image_request(
 
 /// Wire to concrete `ImageResp`, shared by the leaf-op handle and the `leaf_codec` read dispatch.
 pub fn read_image_response(wire: &[u8]) -> Result<crate::codec::ir::image::ImageResp, CodecError> {
-    // TODO(cold): a malformed body owns its parser message on the refusal.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a malformed body owns its parser message on the refusal"
+    )]
     let v: Value =
         serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
     let images = v
@@ -501,7 +507,10 @@ pub fn read_embeddings_request(
     body: &[u8],
     _content_type: &str,
 ) -> Result<crate::codec::ir::embeddings::EmbeddingsReq, IngressReject> {
-    // TODO(cold): a malformed body owns its parser message on the refusal.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a malformed body owns its parser message on the refusal"
+    )]
     let wire: Value =
         serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
     let Some(text) = wire.get(super::INPUT_TEXT).and_then(Value::as_str) else {
@@ -525,7 +534,10 @@ pub fn read_embeddings_request(
 pub fn read_embeddings_response(
     wire: &[u8],
 ) -> Result<crate::codec::ir::embeddings::EmbeddingsResp, CodecError> {
-    // TODO(cold): a malformed body owns its parser message on the refusal.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a malformed body owns its parser message on the refusal"
+    )]
     let v: Value =
         serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
     let mut item = EmbeddingItem::default();
@@ -579,7 +591,10 @@ pub fn read_rerank_request(
     body: &[u8],
     _content_type: &str,
 ) -> Result<crate::codec::ir::rerank::RerankReq, IngressReject> {
-    // TODO(cold): a malformed body owns its parser message on the refusal.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a malformed body owns its parser message on the refusal"
+    )]
     let wire: Value =
         serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
     let query = wire
@@ -612,7 +627,10 @@ pub fn read_rerank_request(
 pub fn read_rerank_response(
     wire: &[u8],
 ) -> Result<crate::codec::ir::rerank::RerankResp, CodecError> {
-    // TODO(cold): a malformed body owns its parser message on the refusal.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a malformed body owns its parser message on the refusal"
+    )]
     let v: Value =
         serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
     Ok(crate::codec::ir::rerank::RerankResp {

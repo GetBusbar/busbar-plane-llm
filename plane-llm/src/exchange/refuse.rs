@@ -75,6 +75,10 @@ pub fn render(
 ) -> Rendered {
     let agnostic =
         || crate::codec::json::to_vec(&agnostic_envelope(kind, message)).unwrap_or_default();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a refusal owns its head fields, rendered once on the refusal path"
+    )]
     let mut fields = vec![(
         "content-type".to_string(),
         APPLICATION_JSON.as_bytes().to_vec(),
@@ -170,8 +174,11 @@ pub fn gate_refusal(
 /// model: the dialect's own copy where the path gave one (`shaped`), else the neutral sentence.
 #[must_use]
 pub fn model_not_found(model: &str, shaped: Option<&str>) -> String {
-    // TODO(cold): failure text naming the model; build it in the central cold module.
-    shaped.map_or_else(
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the not-found refusal names the model the caller asked for"
+    )]
+    let sentence = shaped.map_or_else(
         || format!("The model '{model}' does not exist or you do not have access to it."),
         str::to_string,
     );

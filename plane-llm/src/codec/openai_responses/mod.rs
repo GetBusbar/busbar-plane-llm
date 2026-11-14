@@ -558,6 +558,12 @@ fn read_responses_reasoning_effort(word: &str) -> Option<crate::codec::ir::IrRea
     }
 }
 
+/// Synthesize a `resp_<opaque base62>` id for cross-protocol responses where the backend supplied
+/// none.
+fn synthesize_response_id(host: &dyn crate::codec::cells::CodecHost) -> Result<String, IrError> {
+    prefixed_token::<RESPONSE_ID_TOKEN_LEN>(host, RESPONSE_ID_PREFIX, "")
+}
+
 /// Accumulate a `system`/`developer` input turn's content into `system_blocks` (feeding
 /// `IrRequest.system`) so the prompt is not dropped cross-protocol.
 fn push_system_content(
@@ -1594,24 +1600,10 @@ impl ResponsesWriter {
         }
     }
 
-    /// The captured `model`, else the model the caller's request named (its echo: a same-dialect
-    /// stream whose far end stated none), else `DEFAULT_MODEL` (never set, or poisoned lock).
-    /// Replay keeps every event's `model` identical and non-null.
-    fn carried_model(&self) -> String {
-        let stream = self.stream();
-        stream
-            .model
-            .clone()
-            .or_else(|| {
-                stream
-                    .request_echo
-                    .as_ref()
-                    .and_then(|echo| echo.get(keys::MODEL))
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|m| !m.is_empty())
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string())
+    /// The captured `model`, else `DEFAULT_MODEL` (never set, or poisoned lock). Replay keeps every
+    /// event's `model` identical and non-null.
+    fn carried_model(&self) -> serde_json::Value {
+        serde_json::Value::from(self.stream().model.as_deref().unwrap_or(DEFAULT_MODEL))
     }
 
     /// Store the request-echo members of the original ingress request body (see

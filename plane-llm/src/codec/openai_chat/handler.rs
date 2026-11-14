@@ -856,33 +856,50 @@ struct ModerationRequestWire<'a> {
 
 /// IR → openai moderation request wire (the body of [`OpenAiModeration::write_request`], moved behind
 /// the `(moderation, openai)` key).
-pub(crate) fn write_moderation_request(r: &ModerationReq) -> Bytes {
-    let body = json!({ (keys::MODEL): r.model, (keys::INPUT): input_to_value(&r.input) });
-    Bytes::from(serde_json::to_vec(&body).unwrap_or_default())
+pub fn write_moderation_request(r: &ModerationReq) -> Bytes {
+    let body = ModerationRequestWire {
+        input: ModerationInputWire(&r.input),
+        model: &r.model,
+    };
+    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
+}
+
+/// One OpenAI moderation result, borrowed from the IR (members in the wire's key order).
+#[derive(Serialize)]
+struct ModerationResultWire<'a> {
+    categories: &'a BTreeMap<String, bool>,
+    category_applied_input_types: &'a BTreeMap<String, Vec<String>>,
+    category_scores: &'a BTreeMap<String, f64>,
+    flagged: bool,
+}
+
+fn moderation_result_wire(res: &ModerationResult) -> ModerationResultWire<'_> {
+    ModerationResultWire {
+        categories: &res.categories,
+        category_applied_input_types: &res.applied_input_types,
+        category_scores: &res.category_scores,
+        flagged: res.flagged,
+    }
+}
+
+/// The OpenAI moderation answer, borrowed from the IR (members in the wire's key order).
+#[derive(Serialize)]
+struct ModerationResponseWire<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+    results: SeqWire<'a, ModerationResult, ModerationResultWire<'a>>,
 }
 
 /// IR → openai moderation response wire (the body of [`OpenAiModeration::write_response`], moved
 /// behind the `(moderation, openai)` key).
-pub(crate) fn write_moderation_response(r: &ModerationResp) -> WireBody {
-    let results: Vec<Value> = r
-        .results
-        .iter()
-        .map(|res| {
-            json!({
-                (super::FLAGGED): res.flagged,
-                (super::CATEGORIES): json_map(&res.categories),
-                (super::CATEGORY_SCORES): json_map(&res.category_scores),
-                (super::CATEGORY_APPLIED_INPUT_TYPES): json_map(&res.applied_input_types),
-            })
-        })
-        .collect();
-    let mut body = json!({ (keys::RESULTS): results });
-    if let Some(id) = &r.id {
-        body[keys::ID] = json!(id);
-    }
-    if let Some(m) = &r.model {
-        body[keys::MODEL] = json!(m);
-    }
+pub fn write_moderation_response(r: &ModerationResp) -> WireBody {
+    let body = ModerationResponseWire {
+        id: r.id.as_deref(),
+        model: r.model.as_deref(),
+        results: SeqWire(&r.results, moderation_result_wire),
+    };
     WireBody::json(SlabBytes::from(
         crate::codec::json::to_vec(&body).unwrap_or_default(),
     ))

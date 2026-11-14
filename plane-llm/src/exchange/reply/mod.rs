@@ -150,7 +150,10 @@ impl Units {
                 if count.fits_a_64_bit_column() {
                     exact.entry(class.clone()).or_insert(count);
                 } else {
-                    // TODO(cold): failure text naming the count; build it in the central cold module.
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "error: a refused count is reported once, with its refusal"
+                    )]
                     u.refused_counts
                         .push(format!("count {class} exceeds the store range"));
                 }

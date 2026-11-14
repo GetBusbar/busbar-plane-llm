@@ -217,8 +217,8 @@ mod write_error_frame_tests;
 mod decode_native_tool_id_tests;
 
 #[cfg(test)]
-#[path = "tests/tool_call_id_tests.rs"]
-mod tool_call_id_tests;
+#[path = "tests/same_dialect_restream_identity_tests.rs"]
+mod same_dialect_restream_identity_tests;
 
 #[cfg(test)]
 #[path = "tests/leaf_write_dispatch_tests.rs"]
