@@ -29,7 +29,7 @@ fn the_metric_label_surface_is_exactly_these_thirteen() {
         .map(|op| op.name())
         .chain(facts.served.op_classes.iter().copied())
         .collect();
-    labels.sort_unstable();
+    labels.sort();
     labels.dedup();
     assert_eq!(
         labels,

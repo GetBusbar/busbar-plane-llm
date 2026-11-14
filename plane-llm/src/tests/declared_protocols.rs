@@ -61,7 +61,7 @@ fn the_absorbed_sweeps_produce_the_sets_they_produced_before() {
         .iter()
         .filter_map(|decl| decl.streaming_content_type)
         .collect();
-    event_content_types.sort_unstable();
+    event_content_types.sort();
     event_content_types.dedup();
     assert_eq!(
         event_content_types,
@@ -72,7 +72,7 @@ fn the_absorbed_sweeps_produce_the_sets_they_produced_before() {
         .iter()
         .filter_map(|decl| decl.array_stream_shim_key)
         .collect();
-    array_stream_shim_keys.sort_unstable();
+    array_stream_shim_keys.sort();
     array_stream_shim_keys.dedup();
     assert_eq!(
         array_stream_shim_keys,
@@ -88,7 +88,7 @@ fn the_absorbed_sweeps_produce_the_sets_they_produced_before() {
                 .flat_map(|decl| decl.head_keys.iter().copied()),
         )
         .collect();
-    head_keys.sort_unstable();
+    head_keys.sort();
     head_keys.dedup();
     assert_eq!(
         head_keys,
@@ -108,7 +108,7 @@ fn the_declared_verbs_are_the_verbs_the_handler_serves() {
             .chain(declared_verbs().iter())
             .copied()
             .collect();
-        candidates.sort_unstable_by_key(|op| op.name());
+        candidates.sort_by_key(|op| op.name());
         candidates.dedup_by_key(|op| op.name());
         let mut served: Vec<&'static str> = candidates
             .iter()
@@ -116,8 +116,8 @@ fn the_declared_verbs_are_the_verbs_the_handler_serves() {
             .map(|op| op.name())
             .collect();
         let mut declared: Vec<&'static str> = decl.verbs.iter().map(|v| v.name()).collect();
-        declared.sort_unstable();
-        served.sort_unstable();
+        declared.sort();
+        served.sort();
         assert_eq!(
             declared, served,
             "{}'s declaration and its handler disagree about which verbs it serves",

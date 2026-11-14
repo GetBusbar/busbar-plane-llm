@@ -190,7 +190,7 @@ fn openai_sparse_tool_index_does_not_collide_text_onto_tool_block() {
         n, 2,
         "exactly two BlockStart frames (one tool, one text) are expected; got {events:?}"
     );
-    start_indices.sort_unstable();
+    start_indices.sort();
     start_indices.dedup();
     assert_eq!(
         start_indices.len(),
@@ -227,7 +227,7 @@ fn openai_tool_index_zero_after_text_does_not_collide() {
             _ => None,
         })
         .collect();
-    start_indices.sort_unstable();
+    start_indices.sort();
     assert_eq!(
         start_indices,
         vec![0, 1, 2],

@@ -68,8 +68,8 @@ fn assert_matches_answer(cell: &str, r: &Rendered, want: &Value) {
         .map(String::as_str)
         .filter(|n| *n != "content-length")
         .collect();
-    have.sort_unstable();
-    rec.sort_unstable();
+    have.sort();
+    rec.sort();
     assert_eq!(have, rec, "{cell}: head field names");
     let ct = r
         .fields
@@ -328,7 +328,7 @@ fn body_of(r: &Rendered) -> Value {
 
 fn names_of(r: &Rendered) -> Vec<&str> {
     let mut have: Vec<&str> = r.fields.iter().map(|(n, _)| n.as_str()).collect();
-    have.sort_unstable();
+    have.sort();
     have
 }
 

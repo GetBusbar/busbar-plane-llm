@@ -2713,7 +2713,7 @@ fn stream_tool_then_text_no_index_collision_and_stops_pair() {
             _ => None,
         })
         .collect();
-    stops.sort_unstable();
+    stops.sort();
     assert_eq!(
         stops,
         vec![0, 1, 2],

@@ -465,7 +465,7 @@ fn the_door_states_its_six_protocols_for_the_root_to_link() {
         .collect();
     assert_eq!(names.len(), 6, "{names:?}");
     let mut unique = names.clone();
-    unique.sort_unstable();
+    unique.sort();
     unique.dedup();
     assert_eq!(unique.len(), 6, "each dialect once: {names:?}");
 }
@@ -481,10 +481,10 @@ fn every_need_keeps_all_but_every_dialects_governed_response_fields() {
         .flat_map(|d| d.governed_response_headers.iter().copied())
         .chain(crate::dialect::ACCOUNT_RESPONSE_HEADERS.iter().copied())
         .collect();
-    governed.sort_unstable();
+    governed.sort();
     governed.dedup();
     let mut denied = DENY_RESPONSE_HEADERS.to_vec();
-    denied.sort_unstable();
+    denied.sort();
     assert_eq!(denied, governed);
     for n in NEEDS {
         assert_eq!(n.keep_mode, KEEP_ALL_EXCEPT_DENIED);
@@ -670,9 +670,9 @@ fn every_protocol_serves_chat_via_its_request_handler() {
         );
     }
     let mut stated: Vec<&str> = DIALECTS.iter().map(|d| d.name).collect();
-    stated.sort_unstable();
+    stated.sort();
     let mut shipped = SHIPPED_DIALECTS.to_vec();
-    shipped.sort_unstable();
+    shipped.sort();
     assert_eq!(
         stated, shipped,
         "the plane states exactly the six shipped dialects"

@@ -1108,7 +1108,7 @@ fn test_stream_error_emits_native_message_end_not_error_event() {
     assert_eq!(
         frame.get("delta").and_then(|d| d.as_object()).map(|d| {
             let mut keys: Vec<&str> = d.keys().map(String::as_str).collect();
-            keys.sort_unstable();
+            keys.sort();
             keys
         }),
         Some(vec!["finish_reason", "usage"]),

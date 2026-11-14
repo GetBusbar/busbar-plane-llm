@@ -49,7 +49,7 @@ fn every_plane_code_is_the_catalog_entry_of_its_number() {
 #[test]
 fn no_plane_code_is_listed_twice() {
     let mut codes: Vec<u16> = DIAGNOSTICS.iter().map(|d| d.code).collect();
-    codes.sort_unstable();
+    codes.sort();
     codes.dedup();
     assert_eq!(
         codes.len(),

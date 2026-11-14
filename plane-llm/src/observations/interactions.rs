@@ -278,7 +278,7 @@ impl Binding {
     pub fn required_classes(&self) -> Vec<u32> {
         let mut classes = vec![self.input_class, self.output_class, self.cache_read_class];
         classes.extend(self.tool_use_class);
-        classes.sort_unstable();
+        classes.sort();
         classes.dedup();
         classes
     }

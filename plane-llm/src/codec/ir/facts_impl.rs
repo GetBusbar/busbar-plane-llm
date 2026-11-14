@@ -193,7 +193,7 @@ pub fn project(req: &IrRequest) -> Vec<ContentItem<'_>> {
     let clamp = |r: &std::ops::Range<usize>| r.start.min(len)..r.end.min(len);
     // Sort only coverage ranges; the original folds retain their conversation order below.
     let mut ranges: Vec<_> = req.system_folds.iter().map(|f| clamp(&f.blocks)).collect();
-    ranges.sort_unstable_by_key(|r| r.start);
+    ranges.sort_by_key(|r| r.start);
     let mut ranges = ranges.into_iter().peekable();
     let mut covered_until = 0;
     for (b, block) in req.system.iter().enumerate() {
