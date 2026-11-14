@@ -662,10 +662,10 @@ fn gem08_call_ids_reach_gemini() {
     );
 }
 
-/// A Gemini client of a reasoning lane reads the `candidatesTokenCount` 1.5.5 wrote: the whole
-/// output, reasoning included, with no `thoughtsTokenCount` (v1.5.5
-/// `crates/busbar/src/proto/gemini/writer.rs:962-964`) — buffered and streamed; the total is
-/// unchanged.
+/// GEM-13: reasoning tokens reach a Gemini client as the additive `thoughtsTokenCount`, beside a
+/// `candidatesTokenCount` that counts only the answer (ai.google.dev `UsageMetadata`) — buffered and
+/// streamed; the total is unchanged. (The 1.5.5 bytes, candidates = whole output, told a Gemini
+/// client the thinking was answer.)
 #[test]
 fn reasoning_tokens_stay_inside_candidates_for_a_gemini_client() {
     let resp = json!({"id": "chatcmpl-1", "object": "chat.completion", "created": 1, "model": "o3",
@@ -674,8 +674,8 @@ fn reasoning_tokens_stay_inside_candidates_for_a_gemini_client() {
             "completion_tokens_details": {"reasoning_tokens": 20}}});
     let out = xresp("openai", "gemini", &resp);
     let um = &out["usageMetadata"];
-    assert_eq!(um["candidatesTokenCount"], json!(30), "{out}");
-    assert!(um.get("thoughtsTokenCount").is_none(), "{out}");
+    assert_eq!(um["candidatesTokenCount"], json!(10), "{out}");
+    assert_eq!(um["thoughtsTokenCount"], json!(20), "{out}");
     assert_eq!(um["totalTokenCount"], json!(40), "{out}");
 
     let writer = GeminiWriter;
@@ -700,8 +700,8 @@ fn reasoning_tokens_stay_inside_candidates_for_a_gemini_client() {
         )
         .expect("terminal frame");
     let um = &frame["usageMetadata"];
-    assert_eq!(um["candidatesTokenCount"], json!(30), "{frame}");
-    assert!(um.get("thoughtsTokenCount").is_none(), "{frame}");
+    assert_eq!(um["candidatesTokenCount"], json!(10), "{frame}");
+    assert_eq!(um["thoughtsTokenCount"], json!(20), "{frame}");
     assert_eq!(um["totalTokenCount"], json!(40), "{frame}");
 }
 

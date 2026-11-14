@@ -156,17 +156,10 @@ impl ProtocolWriter for AnthropicWriter {
     fn dropped_egress_controls_for_lane(
         &self,
         req: &crate::codec::ir::IrRequest,
-        caps: &LaneCaps,
+        _caps: &LaneCaps,
     ) -> Vec<&'static str> {
+        // A JSON output mode is carried or refused (`try_write_request_for_lane`), never dropped.
         let mut dropped = Vec::new();
-
-        if req
-            .response_format
-            .as_ref()
-            .is_some_and(|rf| rf.json && (!caps.native_structured_output || rf.schema.is_none()))
-        {
-            dropped.push(keys::RESPONSE_FORMAT);
-        }
         dropped.extend(
             crate::codec::carry::dropped(super::map::REQUEST, super::map::CONTROLS, req)
                 .map(crate::codec::carry::Slot::name),
@@ -330,41 +323,26 @@ impl ProtocolWriter for AnthropicWriter {
 
         let mut output_config = serde_json::Map::new();
 
-        if caps.native_structured_output {
-            if let Some(rf) = req.response_format.as_ref().filter(|rf| rf.json) {
-                match &rf.schema {
-                    Some(schema) => {
-                        let mut schema = schema.clone();
-                        close_object_schemas(&mut schema);
-
-                        if let (Some(desc), Some(obj)) = (&rf.description, schema.as_object_mut()) {
-                            obj.entry(keys::DESCRIPTION)
-                                .or_insert_with(|| serde_json::json!(desc));
-                        }
-                        output_config.insert(
-                            keys::FORMAT.to_string(),
-                            serde_json::json!({ (keys::TYPE): OUTPUT_FORMAT_JSON_SCHEMA, (keys::SCHEMA): schema }),
-                        );
-                    }
-                    None => {
-                        crate::codec::drops::writer_drop!(
-                            crate::codec::drops::RESPONSE_FORMAT,
-                            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                            [parameter = keys::RESPONSE_FORMAT,],
-                            "dropping schema-less JSON mode on Anthropic egress: structured outputs \
-                             require a JSON schema and the Messages API has no schema-less JSON mode \
-                             (lossy-by-target)"
-                        );
-                    }
-                }
+        // A JSON output mode rides native `output_config.format` only on a lane that declares
+        // `native_structured_output` and only with a schema (the Messages API has no schema-less
+        // JSON mode). Every other one is REFUSED, never dropped into a 200 of free prose.
+        if let Some(rf) = req.response_format.as_ref().filter(|rf| rf.json) {
+            if !caps.native_structured_output {
+                return Err(json_output_refused(JSON_OUTPUT_NOT_NATIVE));
             }
-        } else if req.response_format.as_ref().is_some_and(|rf| rf.json) {
-            crate::codec::drops::writer_drop!(
-                crate::codec::drops::RESPONSE_FORMAT,
-                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                [parameter = keys::RESPONSE_FORMAT,],
-                "dropping response_format on Anthropic egress: this lane does not declare native \
-                 structured outputs (lossy-by-target)"
+            let Some(schema) = &rf.schema else {
+                return Err(json_output_refused(JSON_OUTPUT_WITHOUT_SCHEMA));
+            };
+            let mut schema = schema.clone();
+            close_object_schemas(&mut schema);
+
+            if let (Some(desc), Some(obj)) = (&rf.description, schema.as_object_mut()) {
+                obj.entry(keys::DESCRIPTION)
+                    .or_insert_with(|| serde_json::json!(desc));
+            }
+            output_config.insert(
+                keys::FORMAT.to_string(),
+                serde_json::json!({ (keys::TYPE): OUTPUT_FORMAT_JSON_SCHEMA, (keys::SCHEMA): schema }),
             );
         }
         if let Some(max_tokens) = req.max_tokens {
@@ -944,6 +922,27 @@ fn invalid_tool_input() -> IrError {
     IrError {
         class: StatusClass::ServerError,
         provider_signal: Some(INVALID_TOOL_INPUT.into()),
+        retry_after: None,
+    }
+}
+
+/// A JSON output mode on an Anthropic lane that does not declare native structured outputs.
+const JSON_OUTPUT_NOT_NATIVE: &str =
+    "JSON output mode is not supported on this Anthropic lane: it \
+     does not declare native_structured_output; declare it for a model that supports structured \
+     outputs, or route to a lane that does";
+
+/// A JSON output mode without a schema, on any Anthropic lane.
+const JSON_OUTPUT_WITHOUT_SCHEMA: &str = "JSON output mode without a schema is not supported on \
+     Anthropic: the Messages API has structured outputs only with a JSON schema; send the request \
+     with a JSON schema";
+
+/// The refusal of a JSON output mode the Anthropic lane cannot carry: the caller's 400
+/// `invalid_request` carries `reason` (`EgressWire::Unrepresentable`).
+fn json_output_refused(reason: &'static str) -> IrError {
+    IrError {
+        class: StatusClass::ClientError,
+        provider_signal: Some(reason.into()),
         retry_after: None,
     }
 }

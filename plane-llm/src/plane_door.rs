@@ -60,7 +60,9 @@ use busbar_contract::abi::plane::{
 };
 use busbar_contract::abi::plane::{CatalogIn, CatalogOut, CLAIM_CATALOG, DIALECT_PROVIDER};
 use busbar_contract::abi::plane::{PlaneCancelIn, PlaneCancelOut};
-use busbar_contract::abi::plane::{RecordWrite, AUDIT_APPLIED, AUDIT_DEGRADED, RECORD_AUDIT};
+use busbar_contract::abi::plane::{
+    RecordWrite, AUDIT_APPLIED, AUDIT_DEGRADED, AUDIT_REJECTED, RECORD_AUDIT,
+};
 use busbar_contract::abi::plane::{CLAIM_RAW_AFFIX, CLAIM_SIGNED_INGRESS};
 use busbar_contract::abi::sdk::door::{abi_str, statement};
 use busbar_contract::abi::sdk::life::Refusal;
@@ -583,28 +585,19 @@ struct Answer<'a> {
     tap_fault: u8,
     /// The caller's reply is complete.
     done: bool,
-    /// The unit's audit rows, each written as a `RECORD_AUDIT` (see [`Answer::audit_rows`]).
-    audits: Audits,
-}
-
-/// The audit rows an answer writes, `(outcome, action, resource)` each: what a TRANSLATE attempt
-/// could not carry (degraded `egress.control_unrepresentable` rows), a stream synthesised from a
-/// whole answer ([`STREAM_SYNTHESIZED`]), and a native answer's fixed degraded row. Each row's
-/// resource is written straight into the host's arena from the words it is made of.
-#[derive(Debug, Default)]
-struct Audits {
-    /// The request's dropped controls, `<control> on <egress>`, read off the unit's request.
-    controls: bool,
-    /// A TRANSLATE answer's dropped wire paths, `<path> from <dialect>`.
-    paths: Vec<String>,
-    /// The stream was synthesised from a whole answer.
-    synthesized: bool,
-    /// One fixed `(outcome, action, resource)` row.
-    fixed: Option<(u32, &'static [u8], &'static [u8])>,
+    /// The unit's audit rows, `(outcome, action, resource)`, each written as a `RECORD_AUDIT`: what a
+    /// TRANSLATE attempt could not carry (degraded `egress.control_unrepresentable` rows), a request
+    /// an egress refused before dial (a rejected [`EGRESS_UNREPRESENTABLE`] row), and a stream
+    /// synthesised from a whole answer ([`STREAM_SYNTHESIZED`]).
+    audits: Vec<(u32, Vec<u8>, Vec<u8>)>,
 }
 
 /// The action of a dropped control's audit row.
 const DROPPED_CONTROL: &[u8] = b"egress.control_unrepresentable";
+
+/// The action of the audit row an egress refusal writes (outcome `rejected`): the request was
+/// refused before dial because the far end's dialect cannot carry it.
+const EGRESS_UNREPRESENTABLE: &[u8] = b"egress.unrepresentable";
 
 /// The action of the audit row a stream synthesised from a whole answer writes (busbar answers in
 /// the caller's dialect and mode, and marks the conversion): its outcome is
@@ -1419,15 +1412,17 @@ fn attempt(host: &DoorHost, unit: &mut UnitState, piece: &PieceIn<'_>) -> Answer
                 .is_some_and(|l| l.dialect == "anthropic")
                 && crate::codec::json::validate_unique_json(&request.body).is_err()
             {
-                return answered(refuse::answered(
+                return refused_unrepresentable(
                     host,
+                    unit,
                     &attempt::Answer {
                         status: 400,
                         envelope: unit.arrived.as_ref().map_or("anthropic", |a| a.dialect),
                         kind: crate::codec::protocol::KIND_INVALID_REQUEST,
                         message: "ambiguous or malformed request JSON".into(),
+                        audit: Some("ambiguous or malformed request JSON".into()),
                     },
-                ));
+                );
             }
             unit.request = Some(request);
             // The verb, target, head fields and dropped controls are read off `unit.request`.
@@ -1443,9 +1438,26 @@ fn attempt(host: &DoorHost, unit: &mut UnitState, piece: &PieceIn<'_>) -> Answer
             }
         }
 
-        Err(Some(refused)) => answered(refuse::answered(host, &refused)),
+        Err(Some(refused)) => refused_unrepresentable(host, unit, &refused),
         Err(None) => Answer::hard(),
     }
+}
+
+/// An ATTEMPT's refusal as the caller's whole answer. An egress refusal (`refused.audit`) also
+/// writes one `rejected` [`EGRESS_UNREPRESENTABLE`] audit row, `<reason> on <egress dialect>
+/// member <member>`: every refusal is audited, and the row (with the caller's head and nothing for
+/// the far end) is the kernel's refused-unspent trigger. The member is named only in the row.
+fn refused_unrepresentable(host: &DoorHost, unit: &UnitState, refused: &attempt::Answer) -> Answer {
+    let mut answer = answered(refuse::answered(host, refused));
+    if let Some(reason) = &refused.audit {
+        let egress = unit.shaping.lane(&unit.member).map_or("", |l| l.dialect);
+        answer.audits.push((
+            AUDIT_REJECTED,
+            EGRESS_UNREPRESENTABLE.to_vec(),
+            format!("{reason} on {egress} member {}", unit.member).into_bytes(),
+        ));
+    }
+    answer
 }
 
 /// One piece of the far end's answer.

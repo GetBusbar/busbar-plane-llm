@@ -51,6 +51,10 @@ pub struct Answer {
     pub kind: &'static str,
     /// The message.
     pub message: Cow<'static, str>,
+    /// The reason of an egress refusal (the far end's dialect cannot carry the request), which the
+    /// door records as a `rejected` `egress.unrepresentable` audit row naming the member; `None`
+    /// for every other answer.
+    pub audit: Option<Cow<'static, str>>,
 }
 
 /// The request bound for the far end.
@@ -116,6 +120,7 @@ fn answer(
         envelope,
         kind,
         message: message.into(),
+        audit: None,
     }
 }
 
@@ -154,9 +159,10 @@ pub(crate) fn translate_reject(envelope: &'static str, reject: TranslateReqRejec
             KIND_NOT_FOUND,
             DETAIL_MODEL_UNSUPPORTED_OPERATION,
         ),
-        TranslateReqReject::Unrepresentable(reason) => {
-            answer(envelope, 400, KIND_INVALID_REQUEST, reason)
-        }
+        TranslateReqReject::Unrepresentable(reason) => Answer {
+            audit: Some(Cow::Owned(reason.clone())),
+            ..answer(envelope, 400, KIND_INVALID_REQUEST, reason)
+        },
     }
 }
 
@@ -462,15 +468,17 @@ fn translate_into<'a>(
     if ingress == egress {
         if operation == OpVerb::CHAT {
             super::cache::validate_request_bytes(ingress, egress, lane.caps, body, hop_bytes)
-                .map_err(|message| answer(envelope, 400, KIND_INVALID_REQUEST, message))?;
+                .map_err(|message| {
+                    translate_reject(envelope, TranslateReqReject::Unrepresentable(message))
+                })?;
         }
         let relayed = relay_request(lane, content_type, hop_bytes);
         if relayed.bytes.is_empty() && !hop_bytes.is_empty() {
-            return Err(answer(
+            return Err(translate_reject(
                 envelope,
-                400,
-                KIND_INVALID_REQUEST,
-                "We could not rewrite the routed multipart model.",
+                TranslateReqReject::Unrepresentable(
+                    "We could not rewrite the routed multipart model.".to_owned(),
+                ),
             ));
         }
         return Ok(relayed);

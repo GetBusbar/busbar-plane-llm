@@ -3,6 +3,11 @@
 use super::super::proto_codec::protocol_for;
 use serde_json::{json, Value};
 
+/// The refusal of a JSON output mode on a lane without native structured outputs.
+const NOT_NATIVE: &str = "JSON output mode is not supported on this Anthropic lane: it does not declare native_structured_output; declare it for a model that supports structured outputs, or route to a lane that does";
+/// The refusal of a schema-less JSON output mode on any Anthropic lane.
+const WITHOUT_SCHEMA: &str = "JSON output mode without a schema is not supported on Anthropic: the Messages API has structured outputs only with a JSON schema; send the request with a JSON schema";
+
 /// `ingress` reader → the egress seam: the IR an egress writer receives.
 fn prepared(ingress: &'static str, body: &Value) -> crate::codec::ir::IrRequest {
     let mut req = protocol_for(ingress)
@@ -330,23 +335,24 @@ fn ant07_response_format_is_native_and_leaves_tool_choice_alone() {
         .unwrap();
     let anthropic = protocol_for("anthropic").unwrap();
     let w = anthropic.writer();
-    let out3 = w.write_request_for_lane(
-        crate::codec::test_host::HOST,
-        &ir,
-        "claude-x",
-        &newest_lane(),
-    );
-    assert!(out3.get("output_config").is_none(), "{out3}");
-    assert_eq!(out3["tools"].as_array().unwrap().len(), 1, "{out3}");
-    assert!(w
+    let refused = w
+        .try_write_request_for_lane(
+            crate::codec::test_host::HOST,
+            &ir,
+            "claude-x",
+            &newest_lane(),
+        )
+        .expect_err("schema-less JSON mode has no Anthropic form: refused, never dropped");
+    assert_eq!(refused.provider_signal.as_deref(), Some(WITHOUT_SCHEMA));
+    assert!(!w
         .dropped_egress_controls_for_lane(&ir, &newest_lane())
         .contains(&"response_format"));
 }
 
 /// ANT-07, the lane that does NOT declare native structured outputs (the default — Claude 3.x,
-/// Sonnet 4 / Opus 4.0 400 on `output_config.format`): the directive is DROPPED with a warn and
-/// reported, exactly as 1.5.5 dropped it (v1.5.5 `crates/busbar/src/proto/anthropic/writer.rs:343-347`;
-/// CHANGELOG 1.6.0: an omitted lane-capability key "sends what 1.5.5 sent").
+/// Sonnet 4 / Opus 4.0 400 on `output_config.format`): the directive is REFUSED with the
+/// non-native reason (enterprise rule: refuse rather than default open), never dropped into a
+/// 200 of free prose the caller cannot use.
 #[test]
 fn ant07_default_lane_drops_the_directive_as_in_1_5_5() {
     let body = json!({
@@ -355,14 +361,17 @@ fn ant07_default_lane_drops_the_directive_as_in_1_5_5() {
         "response_format": {"type": "json_schema", "json_schema": {"name": "out",
             "schema": {"type": "object", "properties": {"n": {"type": "integer"}}}}}
     });
-    let out = xreq_lane("openai", "anthropic", &body, &Default::default());
-    assert!(out.get("output_config").is_none(), "{out}");
-    assert!(out.get("tool_choice").is_none(), "{out}");
-    assert!(out.get("tools").is_none(), "{out}");
-
-    assert_eq!(xreq("openai", "anthropic", &body), out);
     let anthropic = protocol_for("anthropic").unwrap();
     let w = anthropic.writer();
+    let refused = w
+        .try_write_request_for_lane(
+            crate::codec::test_host::HOST,
+            &prepared("openai", &body),
+            "claude-x",
+            &Default::default(),
+        )
+        .expect_err("a JSON schema on a non-native lane is refused");
+    assert_eq!(refused.provider_signal.as_deref(), Some(NOT_NATIVE));
     for rf in [
         json!({"type": "json_object"}),
         json!({"type": "json_schema", "json_schema": {"name": "out", "schema": {"type": "object"}}}),
@@ -376,6 +385,14 @@ fn ant07_default_lane_drops_the_directive_as_in_1_5_5() {
             )
             .unwrap();
         assert!(w
+            .try_write_request_for_lane(
+                crate::codec::test_host::HOST,
+                &ir,
+                "claude-x",
+                &Default::default()
+            )
+            .is_err());
+        assert!(!w
             .dropped_egress_controls_for_lane(&ir, &Default::default())
             .contains(&"response_format"));
     }
@@ -735,19 +752,23 @@ fn openai_json_object_onto_a_default_anthropic_lane_is_dropped_and_reported() {
         "messages": [{"role": "user", "content": "hi"}],
         "response_format": {"type": "json_object"}
     });
-    let out = xreq_lane("openai", "anthropic", &body, &Default::default());
-    assert!(out.as_object().is_some_and(|o| !o.is_empty()), "{out}");
-    assert!(out.get("response_format").is_none(), "{out}");
-    assert!(out.get("tool_choice").is_none(), "{out}");
-    assert!(out.get("tools").is_none(), "{out}");
     let ir = protocol_for("openai")
         .unwrap()
         .reader()
         .read_request(&body)
         .unwrap();
-    assert!(protocol_for("anthropic")
-        .unwrap()
-        .writer()
+    let anthropic = protocol_for("anthropic").unwrap();
+    let w = anthropic.writer();
+    let refused = w
+        .try_write_request_for_lane(
+            crate::codec::test_host::HOST,
+            &ir,
+            "claude-x",
+            &Default::default(),
+        )
+        .expect_err("json_object on a non-native lane is refused, never dropped");
+    assert_eq!(refused.provider_signal.as_deref(), Some(NOT_NATIVE));
+    assert!(!w
         .dropped_egress_controls_for_lane(&ir, &Default::default())
         .contains(&"response_format"));
 }
@@ -775,17 +796,119 @@ fn native_structured_output_lane_drops_schema_less_json_and_reports_it() {
 
     let object_body = json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}],
                              "response_format": {"type": "json_object"}});
-    let object_mode = xreq_lane("openai", "anthropic", &object_body, &native);
-    assert!(object_mode.get("output_config").is_none(), "{object_mode}");
-    assert!(object_mode.get("tools").is_none(), "{object_mode}");
     let ir = protocol_for("openai")
         .unwrap()
         .reader()
         .read_request(&object_body)
         .unwrap();
-    assert!(protocol_for("anthropic")
-        .unwrap()
-        .writer()
+    let anthropic = protocol_for("anthropic").unwrap();
+    let w = anthropic.writer();
+    let refused = w
+        .try_write_request_for_lane(crate::codec::test_host::HOST, &ir, "claude-x", &native)
+        .expect_err("schema-less JSON mode is refused on a native lane too");
+    assert_eq!(refused.provider_signal.as_deref(), Some(WITHOUT_SCHEMA));
+    assert!(!w
         .dropped_egress_controls_for_lane(&ir, &native)
         .contains(&"response_format"));
+}
+
+/// Every ingress JSON mode reaches the one Anthropic rule: Gemini `responseMimeType` with a
+/// `responseSchema` rides `output_config.format` on a native lane; without one it is schema-less
+/// and refused; Responses `text.format: json_object` is schema-less and refused.
+#[test]
+fn every_ingress_json_mode_meets_the_one_anthropic_rule() {
+    let native = crate::codec::egress_prep::LaneCaps {
+        native_structured_output: true,
+        ..Default::default()
+    };
+    let anthropic = protocol_for("anthropic").unwrap();
+    let w = anthropic.writer();
+    let write = |ingress: &'static str, body: Value| {
+        w.try_write_request_for_lane(
+            crate::codec::test_host::HOST,
+            &prepared(ingress, &body),
+            "claude-x",
+            &native,
+        )
+    };
+    let gemini = |config: Value| json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}], "generationConfig": config});
+    let carried = write(
+        "gemini",
+        gemini(json!({"responseMimeType": "application/json",
+            "responseSchema": {"type": "OBJECT", "properties": {"a": {"type": "STRING"}}}})),
+    )
+    .expect("a Gemini schema rides output_config.format");
+    assert_eq!(
+        carried.pointer("/output_config/format/type"),
+        Some(&json!("json_schema")),
+        "{carried}"
+    );
+    for (ingress, body) in [
+        (
+            "gemini",
+            gemini(json!({"responseMimeType": "application/json"})),
+        ),
+        (
+            "responses",
+            json!({"model": "m", "input": "hi", "text": {"format": {"type": "json_object"}}}),
+        ),
+    ] {
+        let refused = write(ingress, body).expect_err("schema-less JSON mode is refused");
+        assert_eq!(
+            refused.provider_signal.as_deref(),
+            Some(WITHOUT_SCHEMA),
+            "{ingress}"
+        );
+    }
+}
+
+/// The shipped `anthropic` entry's rules (core `providers.yaml`, Anthropic's structured-outputs
+/// supported-model list) resolved by this plane: Sonnet 4.5 is native and carries the schema;
+/// Opus 4.1 is not listed and is refused.
+#[test]
+fn a_sonnet_4_5_lane_carries_the_schema_and_an_opus_4_1_lane_refuses_it() {
+    let shaping = crate::exchange::shaping::Shaping::from_settings(&json!({
+        "providers": {"anthropic": {"protocol": "anthropic", "model_capabilities": [
+            {"models": ["claude-opus-5-5*", "claude-fable-5*"], "anthropic_adaptive_thinking": true,
+             "native_structured_output": true, "thinking_always_on": true},
+            {"models": ["claude-opus-4-7*", "claude-opus-5*", "claude-sonnet-5*", "claude-fable-5*"],
+             "anthropic_adaptive_thinking": true, "native_structured_output": true},
+            {"models": ["claude-mythos-*", "claude-haiku-5-5*", "claude-haiku-4-5*",
+                        "claude-opus-4-8*", "claude-opus-4-6*", "claude-opus-4-5*",
+                        "claude-sonnet-4-6*", "claude-sonnet-4-5*"],
+             "native_structured_output": true}]}},
+        "models": {
+            "s45": {"provider": "anthropic", "upstream_model": "claude-sonnet-4-5-20250929"},
+            "o41": {"provider": "anthropic", "upstream_model": "claude-opus-4-1-20250805"}
+        }
+    }))
+    .expect("settings read");
+    let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+        "response_format": {"type": "json_schema", "json_schema": {"name": "o",
+            "schema": {"type": "object"}}}});
+    let anthropic = protocol_for("anthropic").unwrap();
+    let w = anthropic.writer();
+    let lane = |m: &str| shaping.lane(m).expect("lane").caps;
+    let out = w
+        .try_write_request_for_lane(
+            crate::codec::test_host::HOST,
+            &prepared("openai", &body),
+            "claude-sonnet-4-5-20250929",
+            &lane("s45"),
+        )
+        .expect("Sonnet 4.5 is on Anthropic's structured-outputs list");
+    assert_eq!(
+        out.pointer("/output_config/format/type"),
+        Some(&json!("json_schema")),
+        "{out}"
+    );
+    assert!(!lane("o41").native_structured_output);
+    assert!(w
+        .try_write_request_for_lane(
+            crate::codec::test_host::HOST,
+            &prepared("openai", &body),
+            "claude-opus-4-1-20250805",
+            &lane("o41"),
+        )
+        .is_err());
 }
