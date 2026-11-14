@@ -14,10 +14,11 @@
 //! steps; `interaction.status_update` has `interaction_id`, not a complete resource.
 //! Missing history in a resumed stream cannot prove absent tool/media economics.
 
-use super::{interactions::valid_id, native_request::final_text_profile};
-use busbar_contract::spans;
+use super::inline::Inline;
+use super::interactions::{valid_id, MAX_ID, MAX_MODEL};
+use super::json_view::Node;
+use super::native_request::final_text_profile;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Maximum pending frame and maximum input chunk, each independently bounded.
@@ -123,13 +124,88 @@ pub struct ProfileDiagnostics {
     pub issue: Option<StreamIssue>,
 }
 
+/// The type-only profile evidence a stream's final verdict is retained with: `version`,
+/// `verdict` and `diagnostics`, each object's members in key order.
+#[derive(Serialize)]
+struct ProfileEvidence<'a> {
+    diagnostics: DiagnosticsEvidence<'a>,
+    verdict: VerdictEvidence,
+    version: u32,
+}
+
+/// [`ProfileDiagnostics`], its members in key order.
+#[derive(Serialize)]
+struct DiagnosticsEvidence<'a> {
+    completed_steps: u32,
+    delta_types: &'a BTreeSet<String>,
+    event_types: &'a BTreeSet<String>,
+    events: u32,
+    frames: u64,
+    issue: Option<StreamIssue>,
+    mode: StreamMode,
+    saw_completed: bool,
+    saw_created: bool,
+    step_types: &'a BTreeSet<String>,
+}
+
+/// [`ProfileVerdict`], its members in key order.
+#[derive(Serialize)]
+struct VerdictEvidence {
+    detail: VerdictDetail,
+    state: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum VerdictDetail {
+    Proof(ProofKind),
+    Issue(StreamIssue),
+}
+
+/// Write a stream's final profile evidence into `out`.
+pub fn write_profile_evidence(
+    verdict: ProfileVerdict,
+    diagnostics: &ProfileDiagnostics,
+    out: &mut Vec<u8>,
+) -> Result<(), serde_json::Error> {
+    let verdict = match verdict {
+        ProfileVerdict::Supported(proof) => VerdictEvidence {
+            detail: VerdictDetail::Proof(proof),
+            state: "supported",
+        },
+        ProfileVerdict::Unresolved(issue) => VerdictEvidence {
+            detail: VerdictDetail::Issue(issue),
+            state: "unresolved",
+        },
+    };
+    serde_json::to_writer(
+        out,
+        &ProfileEvidence {
+            diagnostics: DiagnosticsEvidence {
+                completed_steps: diagnostics.completed_steps,
+                delta_types: &diagnostics.delta_types,
+                event_types: &diagnostics.event_types,
+                events: diagnostics.events,
+                frames: diagnostics.frames,
+                issue: diagnostics.issue,
+                mode: diagnostics.mode,
+                saw_completed: diagnostics.saw_completed,
+                saw_created: diagnostics.saw_created,
+                step_types: &diagnostics.step_types,
+            },
+            verdict,
+            version: 1,
+        },
+    )
+}
+
 /// One complete, untouched SSE frame, ready for runtime-controlled forwarding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamFrame {
     /// Original bytes including the exact CR/LF frame separator.
     pub wire: Vec<u8>,
     /// First validated created ID; publish its durable binding before forwarding.
-    pub created_id: Option<String>,
+    pub created_id: Option<Inline<MAX_ID>>,
     /// Hold this frame and all following bytes until EOF/settlement.
     pub terminal: bool,
     /// Sticky profile issue visible at this frame, without modifying its wire bytes.
@@ -143,10 +219,12 @@ pub struct Terminal {
     pub interaction: Vec<u8>,
 }
 
-/// EOF result. Forward `frames` then `tail` in order to preserve all original bytes.
+/// EOF result. Forward the frames [`NativeStream::finish_into`] wrote, then `tail`, in order to
+/// preserve all original bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamCompletion {
     /// A bare-CR frame delimiter may become complete only at EOF.
+    #[cfg(test)]
     pub frames: Vec<StreamFrame>,
     /// Unfinished raw frame bytes; nonempty means CutFrame and no supported proof.
     pub tail: Vec<u8>,
@@ -169,37 +247,54 @@ pub struct NativeStream {
     pending: Vec<u8>,
     line_has_content: bool,
     pending_cr: bool,
-    provider_id: Option<String>,
-    reported_model: Option<String>,
-    reported_tier: Option<String>,
-    event_ids: BTreeSet<String>,
+    provider_id: Option<Inline<MAX_ID>>,
+    reported_model: Option<Inline<MAX_MODEL>>,
+    reported_tier: Option<&'static str>,
+    event_ids: BTreeSet<Inline<MAX_ID>>,
     steps: BTreeMap<u32, (StepKind, bool)>,
+    /// How many of `steps` have started but not stopped.
+    open_steps: usize,
     next_step: u32,
     history_complete: bool,
     hold: bool,
     terminal: Option<Terminal>,
     final_has_steps: bool,
     diagnostics: ProfileDiagnostics,
+    /// A multi-line frame's data lines, joined; reused frame to frame.
+    joined: Vec<u8>,
+}
+
+/// A frame's data: one line, read where it lies, or several, joined in the stream's buffer.
+#[derive(Clone, Copy)]
+enum Data<'w> {
+    Line(&'w [u8]),
+    Joined,
 }
 
 impl NativeStream {
     /// Start under runtime-authenticated request mode and original provider identity.
     /// A replay requires the ID obtained by durable caller-scoped lookup.
-    pub fn new(mode: StreamMode, expected_id: Option<String>) -> Result<Self, StreamIssue> {
-        if expected_id.as_deref().is_some_and(|id| !valid_id(id))
+    pub fn new(mode: StreamMode, expected_id: Option<&str>) -> Result<Self, StreamIssue> {
+        if expected_id.is_some_and(|id| !valid_id(id))
             || (mode == StreamMode::Replay && expected_id.is_none())
         {
             return Err(StreamIssue::InvalidExpectedId);
         }
+        // A valid ID is at most `MAX_ID` bytes.
+        let provider_id = match expected_id {
+            Some(id) => Some(Inline::new(id).ok_or(StreamIssue::InvalidExpectedId)?),
+            None => None,
+        };
         Ok(Self {
             pending: Vec::new(),
             line_has_content: false,
             pending_cr: false,
-            provider_id: expected_id,
+            provider_id,
             reported_model: None,
             reported_tier: None,
             event_ids: BTreeSet::new(),
             steps: BTreeMap::new(),
+            open_steps: 0,
             next_step: 0,
             history_complete: mode == StreamMode::Fresh,
             hold: false,
@@ -217,17 +312,23 @@ impl NativeStream {
                 saw_completed: false,
                 issue: None,
             },
+            joined: Vec::new(),
         })
     }
 
-    /// Consume one chunk exactly once. On size refusal stop ingestion; no proof is possible.
-    /// Semantic failures still return original frames with explicit unresolved diagnostics.
-    pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<StreamFrame>, StreamIssue> {
+    /// Consume one chunk exactly once, its complete frames written into `frames` in place of what
+    /// it held. On size refusal stop ingestion; no proof is possible. Semantic failures still
+    /// return original frames with explicit unresolved diagnostics.
+    pub fn push_into(
+        &mut self,
+        chunk: &[u8],
+        frames: &mut Vec<StreamFrame>,
+    ) -> Result<(), StreamIssue> {
+        frames.clear();
         if chunk.len() > MAX_FRAME_BYTES {
             self.fail(StreamIssue::SizeLimit);
             return Err(StreamIssue::SizeLimit);
         }
-        let mut frames = Vec::new();
         for &byte in chunk {
             // Bound returned frame-object overhead even for a chunk of only empty lines.
             if frames.len() == MAX_EVENTS {
@@ -238,27 +339,35 @@ impl NativeStream {
                 self.pending_cr = false;
                 if byte == b'\n' {
                     self.append(byte)?;
-                    self.end_line(&mut frames);
+                    self.end_line(frames);
                     continue;
                 }
-                self.end_line(&mut frames);
+                self.end_line(frames);
             }
             self.append(byte)?;
             match byte {
                 b'\r' => self.pending_cr = true,
-                b'\n' => self.end_line(&mut frames),
+                b'\n' => self.end_line(frames),
                 _ => self.line_has_content = true,
             }
         }
-        Ok(frames)
+        Ok(())
     }
 
-    /// Finish at transport EOF. Truncation or trailing semantic failures prevent proof.
-    pub fn finish(mut self) -> StreamCompletion {
+    /// [`NativeStream::push_into`] a fresh list.
+    #[cfg(test)]
+    pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<StreamFrame>, StreamIssue> {
         let mut frames = Vec::new();
+        self.push_into(chunk, &mut frames).map(|()| frames)
+    }
+
+    /// Finish at transport EOF, a last frame written into `frames` in place of what it held.
+    /// Truncation or trailing semantic failures prevent proof.
+    pub fn finish_into(mut self, frames: &mut Vec<StreamFrame>) -> StreamCompletion {
+        frames.clear();
         if self.pending_cr {
             self.pending_cr = false;
-            self.end_line(&mut frames);
+            self.end_line(frames);
         }
         if !self.pending.is_empty() {
             self.fail(StreamIssue::CutFrame);
@@ -276,7 +385,7 @@ impl NativeStream {
             } else if !self.history_complete
                 || !self.diagnostics.saw_created
                 || self.steps.is_empty()
-                || self.steps.values().any(|(_, closed)| !closed)
+                || self.open_steps > 0
             {
                 ProfileVerdict::Unresolved(StreamIssue::IncompleteHistory)
             } else {
@@ -289,12 +398,22 @@ impl NativeStream {
             self.fail(issue);
         }
         StreamCompletion {
-            frames,
+            #[cfg(test)]
+            frames: Vec::new(),
             tail: self.pending,
             terminal: self.terminal,
             profile,
             diagnostics: self.diagnostics,
         }
+    }
+
+    /// [`NativeStream::finish_into`], its frames kept on the completion.
+    #[cfg(test)]
+    pub fn finish(self) -> StreamCompletion {
+        let mut frames = Vec::new();
+        let mut completion = self.finish_into(&mut frames);
+        completion.frames = frames;
+        completion
     }
 
     fn fail(&mut self, issue: StreamIssue) {
@@ -315,13 +434,16 @@ impl NativeStream {
         }
         let wire = std::mem::take(&mut self.pending);
         self.diagnostics.frames = self.diagnostics.frames.saturating_add(1);
-        let created_id = match self.inspect(&wire) {
+        // The joined-data buffer is lent to the frame's inspection and kept for the next frame.
+        let mut joined = std::mem::take(&mut self.joined);
+        let created_id = match self.inspect(&wire, &mut joined) {
             Ok(id) => id,
             Err(issue) => {
                 self.fail(issue);
                 None
             }
         };
+        self.joined = joined;
         frames.push(StreamFrame {
             wire,
             created_id,
@@ -330,46 +452,55 @@ impl NativeStream {
         });
     }
 
-    fn inspect(&mut self, wire: &[u8]) -> Result<Option<String>, StreamIssue> {
-        let frame = parse_frame(wire)?;
-        let Some(data) = frame.data else {
-            return Ok(None);
+    fn inspect(
+        &mut self,
+        wire: &[u8],
+        joined: &mut Vec<u8>,
+    ) -> Result<Option<Inline<MAX_ID>>, StreamIssue> {
+        let frame = parse_frame(wire, joined)?;
+        let data: &[u8] = match frame.data {
+            None => return Ok(None),
+            Some(Data::Line(line)) => line,
+            Some(Data::Joined) => joined,
         };
         if self.diagnostics.events as usize == MAX_EVENTS {
             return Err(StreamIssue::StateLimit);
         }
         self.diagnostics.events += 1;
-        let root: Value =
-            crate::codec::json::parse(&data).map_err(|_| StreamIssue::MalformedEvent)?;
-        crate::codec::json::validate_unique_json(&data).map_err(|_| StreamIssue::MalformedEvent)?;
-        let object = root.as_object().ok_or(StreamIssue::MalformedEvent)?;
-        let kind = object
+        let root = Node::parse(data).ok_or(StreamIssue::MalformedEvent)?;
+        crate::codec::json::validate_unique_json(data).map_err(|_| StreamIssue::MalformedEvent)?;
+        if !root.is_object() {
+            return Err(StreamIssue::MalformedEvent);
+        }
+        let kind = root
             .get("event_type")
-            .and_then(Value::as_str)
+            .and_then(Node::as_str)
             .ok_or(StreamIssue::MalformedEvent)?;
-        if frame.event.as_deref().is_some_and(|event| event != kind) {
+        let kind: &str = &kind;
+        if frame.event.is_some_and(|event| event != kind) {
             return Err(StreamIssue::MalformedEvent);
         }
         if kind == "interaction.completed" {
             self.hold = true;
         }
-        let event_id = object
+        let event_id = root
             .get("event_id")
             .map(|value| value.as_str().ok_or(StreamIssue::MalformedEvent))
             .transpose()?;
         if frame
             .id
-            .as_deref()
-            .zip(event_id)
+            .zip(event_id.as_deref())
             .is_some_and(|(a, b)| a != b)
         {
             return Err(StreamIssue::MalformedEvent);
         }
-        if let Some(id) = event_id.or(frame.id.as_deref()) {
+        if let Some(id) = event_id.as_deref().or(frame.id) {
             if !valid_id(id) {
                 return Err(StreamIssue::MalformedEvent);
             }
-            if !self.event_ids.insert(id.to_owned()) {
+            // A valid ID is at most `MAX_ID` bytes.
+            let id = Inline::new(id).ok_or(StreamIssue::MalformedEvent)?;
+            if !self.event_ids.insert(id) {
                 return Err(StreamIssue::DuplicateEventId);
             }
         }
@@ -378,16 +509,13 @@ impl NativeStream {
         }
         match kind {
             "interaction.created" | "interaction.completed" => {
-                only_keys(&root, &["event_type", "event_id", "interaction"])?;
+                only_keys(root, &["event_type", "event_id", "interaction"])?;
                 self.diagnostics.event_types.insert(kind.into());
                 let interaction = root.get("interaction").ok_or(StreamIssue::MalformedEvent)?;
-                let id = self.identity(interaction.get("id"))?.to_owned();
+                let id = self.identity(interaction.get("id"))?;
                 self.model(interaction.get("model"))?;
                 self.tier(interaction.get("service_tier"))?;
                 interaction_fields(interaction)?;
-                let span = spans::members(&data, 0)
-                    .and_then(|members| members.last("interaction").cloned())
-                    .ok_or(StreamIssue::MalformedEvent)?;
                 if kind == "interaction.created" {
                     if self.diagnostics.saw_created {
                         return Err(StreamIssue::InvalidSequence);
@@ -396,11 +524,17 @@ impl NativeStream {
                         self.history_complete = false;
                     }
                     self.diagnostics.saw_created = true;
-                    if interaction.get("status").and_then(Value::as_str) != Some("in_progress") {
+                    if !interaction
+                        .get("status")
+                        .is_some_and(|status| status.str_is("in_progress"))
+                    {
                         return Err(StreamIssue::InvalidSequence);
                     }
                     if let Some(steps) = interaction.get("steps") {
-                        if steps.as_array().is_none_or(|items| !items.is_empty()) {
+                        if steps
+                            .elements()
+                            .is_none_or(|mut items| items.next().is_some())
+                        {
                             return Err(StreamIssue::UnsupportedEvent);
                         }
                     }
@@ -409,13 +543,14 @@ impl NativeStream {
                     }
                     Ok(Some(id))
                 } else {
-                    if !terminal_status(interaction.get("status").and_then(Value::as_str)) {
+                    if !terminal_status(interaction.get("status").and_then(Node::as_str).as_deref())
+                    {
                         return Err(StreamIssue::InvalidSequence);
                     }
                     self.diagnostics.saw_completed = true;
                     self.final_has_steps = interaction.get("steps").is_some();
                     self.terminal = Some(Terminal {
-                        interaction: data[span.value_start..span.value_end].to_vec(),
+                        interaction: data[interaction.range()].to_vec(),
                     });
                     usage_profile(
                         interaction.get("usage").ok_or(StreamIssue::MissingUsage)?,
@@ -426,7 +561,7 @@ impl NativeStream {
             }
             "interaction.status_update" => {
                 only_keys(
-                    &root,
+                    root,
                     &[
                         "event_type",
                         "event_id",
@@ -439,9 +574,9 @@ impl NativeStream {
                 self.identity(root.get("interaction_id"))?;
                 let status = root
                     .get("status")
-                    .and_then(Value::as_str)
+                    .and_then(Node::as_str)
                     .ok_or(StreamIssue::MalformedEvent)?;
-                if terminal_status(Some(status)) {
+                if terminal_status(Some(&status)) {
                     self.hold = true;
                 } else if status != "in_progress" {
                     return Err(StreamIssue::UnsupportedEvent);
@@ -458,16 +593,21 @@ impl NativeStream {
                 }
                 let index = root
                     .get("index")
-                    .and_then(Value::as_u64)
+                    .and_then(Node::as_u64)
                     .filter(|index| *index < MAX_STEPS as u64)
                     .ok_or(StreamIssue::StateLimit)? as u32;
                 match kind {
                     "step.start" => {
-                        only_keys(&root, &["event_type", "event_id", "index", "step"])?;
+                        only_keys(root, &["event_type", "event_id", "index", "step"])?;
                         let step = root.get("step").ok_or(StreamIssue::MalformedEvent)?;
                         let (step_kind, name) = step_profile(step)?;
                         self.diagnostics.step_types.insert(name.into());
-                        if self.steps.insert(index, (step_kind, false)).is_some() {
+                        // A start opens its step, even over one already recorded.
+                        let replaced = self.steps.insert(index, (step_kind, false));
+                        if !matches!(replaced, Some((_, false))) {
+                            self.open_steps += 1;
+                        }
+                        if replaced.is_some() {
                             return Err(StreamIssue::InvalidSequence);
                         }
                         if index != self.next_step {
@@ -477,7 +617,7 @@ impl NativeStream {
                     }
                     "step.delta" => {
                         only_keys(
-                            &root,
+                            root,
                             &["event_type", "event_id", "index", "delta", "metadata"],
                         )?;
                         let delta = root.get("delta").ok_or(StreamIssue::MalformedEvent)?;
@@ -497,12 +637,13 @@ impl NativeStream {
                     }
                     _ => {
                         only_keys(
-                            &root,
+                            root,
                             &["event_type", "event_id", "index", "usage", "step_usage"],
                         )?;
                         match self.steps.get_mut(&index) {
                             Some((_, closed)) if !*closed => {
                                 *closed = true;
+                                self.open_steps -= 1;
                                 self.diagnostics.completed_steps += 1;
                             }
                             Some(_) => return Err(StreamIssue::InvalidSequence),
@@ -521,61 +662,71 @@ impl NativeStream {
         }
     }
 
-    fn identity(&mut self, value: Option<&Value>) -> Result<&str, StreamIssue> {
+    /// The provider ID `value` names, the stream's own from then on.
+    fn identity(&mut self, value: Option<Node<'_>>) -> Result<Inline<MAX_ID>, StreamIssue> {
         let id = value
-            .and_then(Value::as_str)
+            .and_then(Node::as_str)
             .filter(|id| valid_id(id))
             .ok_or(StreamIssue::MalformedEvent)?;
         if self
             .provider_id
             .as_deref()
-            .is_some_and(|original| original != id)
+            .is_some_and(|original| original != &*id)
         {
             return Err(StreamIssue::IdentityMismatch);
         }
-        self.provider_id.get_or_insert_with(|| id.to_owned());
-        Ok(self.provider_id.as_deref().unwrap())
+        // A valid ID is at most `MAX_ID` bytes.
+        let id = Inline::new(&id).ok_or(StreamIssue::MalformedEvent)?;
+        Ok(*self.provider_id.get_or_insert(id))
     }
-    fn model(&mut self, value: Option<&Value>) -> Result<(), StreamIssue> {
+    fn model(&mut self, value: Option<Node<'_>>) -> Result<(), StreamIssue> {
         if let Some(value) = value {
             let model = value
                 .as_str()
-                .filter(|model| !model.is_empty() && model.len() <= 256)
+                .filter(|model| !model.is_empty() && model.len() <= MAX_MODEL)
                 .ok_or(StreamIssue::MalformedEvent)?;
             if self
                 .reported_model
                 .as_deref()
-                .is_some_and(|original| original != model)
+                .is_some_and(|original| original != &*model)
             {
                 return Err(StreamIssue::ModelMismatch);
             }
-            self.reported_model.get_or_insert_with(|| model.to_owned());
+            if self.reported_model.is_none() {
+                self.reported_model = Some(Inline::new(&model).ok_or(StreamIssue::MalformedEvent)?);
+            }
         }
         Ok(())
     }
-    fn tier(&mut self, value: Option<&Value>) -> Result<(), StreamIssue> {
+    fn tier(&mut self, value: Option<Node<'_>>) -> Result<(), StreamIssue> {
         if let Some(value) = value {
             let tier = value.as_str().ok_or(StreamIssue::UnsupportedUsage)?;
-            super::profiles::text_classes(tier).map_err(|_| StreamIssue::UnsupportedUsage)?;
+            super::profiles::text_classes(&tier).map_err(|_| StreamIssue::UnsupportedUsage)?;
             if self
                 .reported_tier
-                .as_deref()
-                .is_some_and(|original| original != tier)
+                .is_some_and(|original| original != &*tier)
             {
                 return Err(StreamIssue::UnsupportedUsage);
             }
-            self.reported_tier.get_or_insert_with(|| tier.to_owned());
+            // A tier with text classes is one of the profile table's.
+            self.reported_tier.get_or_insert(match &*tier {
+                "flex" => "flex",
+                "priority" => "priority",
+                _ => "standard",
+            });
         }
         Ok(())
     }
 }
 
-struct ParsedFrame {
-    data: Option<Vec<u8>>,
-    event: Option<String>,
-    id: Option<String>,
+struct ParsedFrame<'w> {
+    data: Option<Data<'w>>,
+    event: Option<&'w str>,
+    id: Option<&'w str>,
 }
-fn parse_frame(wire: &[u8]) -> Result<ParsedFrame, StreamIssue> {
+/// A frame's fields, each read where it lies in `wire`; data on several lines is joined in
+/// `joined`.
+fn parse_frame<'w>(wire: &'w [u8], joined: &mut Vec<u8>) -> Result<ParsedFrame<'w>, StreamIssue> {
     std::str::from_utf8(wire).map_err(|_| StreamIssue::InvalidUtf8)?;
     let mut frame = ParsedFrame {
         data: None,
@@ -594,18 +745,27 @@ fn parse_frame(wire: &[u8]) -> Result<ParsedFrame, StreamIssue> {
             .map_or((line, &b""[..]), |at| (&line[..at], &line[at + 1..]));
         let value = value.strip_prefix(b" ").unwrap_or(value);
         match field {
-            b"data" => match &mut frame.data {
-                None => frame.data = Some(value.to_vec()),
-                Some(data) => {
-                    data.push(b'\n');
-                    data.extend_from_slice(value);
+            b"data" => match frame.data {
+                None => frame.data = Some(Data::Line(value)),
+                Some(Data::Line(first)) => {
+                    joined.clear();
+                    joined.extend_from_slice(first);
+                    joined.push(b'\n');
+                    joined.extend_from_slice(value);
+                    frame.data = Some(Data::Joined);
+                }
+                Some(Data::Joined) => {
+                    joined.push(b'\n');
+                    joined.extend_from_slice(value);
                 }
             },
+            // The frame is UTF-8 and splits only at ASCII bytes, so each field is too.
             b"event" if frame.event.is_none() => {
-                frame.event = Some(std::str::from_utf8(value).unwrap().to_owned())
+                frame.event =
+                    Some(std::str::from_utf8(value).map_err(|_| StreamIssue::InvalidUtf8)?)
             }
             b"id" if frame.id.is_none() && !value.contains(&0) => {
-                frame.id = Some(std::str::from_utf8(value).unwrap().to_owned())
+                frame.id = Some(std::str::from_utf8(value).map_err(|_| StreamIssue::InvalidUtf8)?)
             }
             b"retry" if !retry && !value.is_empty() && value.iter().all(u8::is_ascii_digit) => {
                 retry = true
@@ -619,9 +779,11 @@ fn parse_frame(wire: &[u8]) -> Result<ParsedFrame, StreamIssue> {
     Ok(frame)
 }
 
-fn only_keys(value: &Value, allowed: &[&str]) -> Result<(), StreamIssue> {
-    let object = value.as_object().ok_or(StreamIssue::MalformedEvent)?;
-    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+fn only_keys(value: Node<'_>, allowed: &[&str]) -> Result<(), StreamIssue> {
+    if !value
+        .keys_within(allowed)
+        .ok_or(StreamIssue::MalformedEvent)?
+    {
         return Err(StreamIssue::UnsupportedEvent);
     }
     Ok(())
@@ -632,7 +794,7 @@ fn terminal_status(status: Option<&str>) -> bool {
         Some("completed" | "failed" | "cancelled" | "incomplete" | "budget_exceeded")
     )
 }
-fn interaction_fields(value: &Value) -> Result<(), StreamIssue> {
+fn interaction_fields(value: Node<'_>) -> Result<(), StreamIssue> {
     only_keys(
         value,
         &[
@@ -652,32 +814,32 @@ fn interaction_fields(value: &Value) -> Result<(), StreamIssue> {
     )?;
     if value.get("service_tier").is_some_and(|tier| {
         tier.as_str()
-            .is_none_or(|tier| super::profiles::text_classes(tier).is_err())
+            .is_none_or(|tier| super::profiles::text_classes(&tier).is_err())
     }) {
         return Err(StreamIssue::UnsupportedUsage);
     }
     Ok(())
 }
-fn text_content(value: &Value) -> Result<(), StreamIssue> {
+fn text_content(value: Node<'_>) -> Result<(), StreamIssue> {
     only_keys(value, &["type", "text", "annotations"])?;
-    if value.get("type").and_then(Value::as_str) != Some("text")
-        || !value.get("text").is_some_and(Value::is_string)
+    if !value.get("type").is_some_and(|kind| kind.str_is("text"))
+        || !value.get("text").is_some_and(Node::is_string)
         || value
             .get("annotations")
-            .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
+            .is_some_and(|v| v.elements().is_none_or(|mut a| a.next().is_some()))
     {
         return Err(StreamIssue::UnsupportedEvent);
     }
     Ok(())
 }
-fn content_array(value: &Value) -> Result<(), StreamIssue> {
-    for content in value.as_array().ok_or(StreamIssue::MalformedEvent)? {
+fn content_array(value: Node<'_>) -> Result<(), StreamIssue> {
+    for content in value.elements().ok_or(StreamIssue::MalformedEvent)? {
         text_content(content)?;
     }
     Ok(())
 }
-fn step_profile(value: &Value) -> Result<(StepKind, &'static str), StreamIssue> {
-    match value.get("type").and_then(Value::as_str) {
+fn step_profile(value: Node<'_>) -> Result<(StepKind, &'static str), StreamIssue> {
+    match value.get("type").and_then(Node::as_str).as_deref() {
         Some("model_output") => {
             only_keys(value, &["type", "content"])?;
             if let Some(content) = value.get("content") {
@@ -698,8 +860,8 @@ fn step_profile(value: &Value) -> Result<(StepKind, &'static str), StreamIssue> 
         _ => Err(StreamIssue::UnsupportedEvent),
     }
 }
-fn delta_profile(value: &Value) -> Result<(StepKind, &'static str), StreamIssue> {
-    match value.get("type").and_then(Value::as_str) {
+fn delta_profile(value: Node<'_>) -> Result<(StepKind, &'static str), StreamIssue> {
+    match value.get("type").and_then(Node::as_str).as_deref() {
         Some("text") => {
             text_content(value)?;
             Ok((StepKind::Text, "text"))
@@ -719,7 +881,7 @@ fn delta_profile(value: &Value) -> Result<(StepKind, &'static str), StreamIssue>
         _ => Err(StreamIssue::UnsupportedEvent),
     }
 }
-fn usage_profile(usage: &Value, complete: bool) -> Result<(), StreamIssue> {
+fn usage_profile(usage: Node<'_>, complete: bool) -> Result<(), StreamIssue> {
     only_keys(
         usage,
         &[
@@ -762,7 +924,7 @@ fn usage_profile(usage: &Value, complete: bool) -> Result<(), StreamIssue> {
     }
     if usage
         .get("grounding_tool_count")
-        .is_some_and(|rows| rows.as_array().is_none_or(|rows| !rows.is_empty()))
+        .is_some_and(|rows| rows.elements().is_none_or(|mut rows| rows.next().is_some()))
     {
         return Err(StreamIssue::UnsupportedUsage);
     }
@@ -774,20 +936,26 @@ fn usage_profile(usage: &Value, complete: bool) -> Result<(), StreamIssue> {
     ] {
         if let Some(rows) = usage.get(field) {
             let rows = rows
-                .as_array()
-                .filter(|rows| rows.len() <= 5)
+                .elements()
+                .filter(|rows| rows.clone().count() <= 5)
                 .ok_or(StreamIssue::UnsupportedUsage)?;
-            let mut seen = BTreeSet::new();
+            let mut seen = [false; 5];
             for row in rows {
                 only_keys(row, &["modality", "tokens"])
                     .map_err(|_| StreamIssue::UnsupportedUsage)?;
                 let modality = row
                     .get("modality")
-                    .and_then(Value::as_str)
+                    .and_then(Node::as_str)
                     .ok_or(StreamIssue::UnsupportedUsage)?;
-                if !matches!(modality, "text" | "image" | "audio" | "video" | "document")
-                    || !seen.insert(modality)
-                {
+                let slot = match &*modality {
+                    "text" => 0,
+                    "image" => 1,
+                    "audio" => 2,
+                    "video" => 3,
+                    "document" => 4,
+                    _ => return Err(StreamIssue::UnsupportedUsage),
+                };
+                if std::mem::replace(&mut seen[slot], true) {
                     return Err(StreamIssue::UnsupportedUsage);
                 }
                 let count = exact_integer(row.get("tokens").ok_or(StreamIssue::UnsupportedUsage)?)?;
@@ -799,8 +967,9 @@ fn usage_profile(usage: &Value, complete: bool) -> Result<(), StreamIssue> {
     }
     Ok(())
 }
-fn exact_integer(value: &Value) -> Result<u64, StreamIssue> {
-    crate::codec::usage_count::read_count(value)
+fn exact_integer(value: Node<'_>) -> Result<u64, StreamIssue> {
+    value
+        .count()
         .ok_or(StreamIssue::UnsupportedUsage)?
         .whole_u64()
         .map_err(|_| StreamIssue::UnsupportedUsage)
@@ -809,6 +978,7 @@ fn exact_integer(value: &Value) -> Result<u64, StreamIssue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     fn created() -> Value {
         serde_json::json!({"event_type":"interaction.created","event_id":"e-created","interaction":{"id":"run-1","model":"gemini-pinned","status":"in_progress"}})

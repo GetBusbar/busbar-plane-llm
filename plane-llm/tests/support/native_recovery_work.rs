@@ -135,7 +135,7 @@ fn recovery_work_survives_pending_open_and_settles_only_after_confirmation() {
     ));
     STATE.with(|s| assert_eq!(s.borrow().opens, 1));
     let fields = [(WORK_HEADER, REFERENCE)];
-    let mut restored = Work::restore(&"a".repeat(64), &fields).unwrap();
+    let mut restored = Work::restore(&"a".repeat(64), fields).unwrap();
     assert!(matches!(
         restored.attach(&services, TICKET),
         Poll::Ready(Ok(()))
@@ -167,19 +167,17 @@ fn recovery_reference_cannot_redirect_to_another_intent_or_leak_upstream() {
         (WORK_HEADER, REFERENCE),
         (b"safe".as_slice(), b"value".as_slice()),
     ];
-    let mut work = Work::restore(&"a".repeat(64), &fields).unwrap();
+    let mut work = Work::restore(&"a".repeat(64), fields).unwrap();
     assert!(matches!(
         work.attach(&services(), TICKET),
         Poll::Ready(Err(_))
     ));
-    assert_eq!(
-        forwarded(&fields),
-        vec![(b"safe".to_vec(), b"value".to_vec())]
-    );
-    assert!(Work::restore(&"a".repeat(64), &[]).is_err());
+    assert!(!forwards(WORK_HEADER));
+    assert!(forwards(b"safe"));
+    assert!(Work::restore(&"a".repeat(64), []).is_err());
     assert!(Work::restore(
         &"a".repeat(64),
-        &[(WORK_HEADER, REFERENCE), (WORK_HEADER, REFERENCE)]
+        [(WORK_HEADER, REFERENCE), (WORK_HEADER, REFERENCE)]
     )
     .is_err());
     assert!(intent("POST", &target(&"a".repeat(64))).is_err());

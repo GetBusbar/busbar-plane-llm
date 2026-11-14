@@ -17,12 +17,12 @@
 //! remain outside these text profiles.
 
 use super::interactions::{self, Binding, Create, Operation};
+use super::json_view::Node;
 use crate::exchange::attempt::{self, FarRequest};
 use crate::exchange::shaping::{Lane, Shaping};
 use crate::options::Place;
 use busbar_contract::spans::{self, Edit};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -74,25 +74,23 @@ pub struct Continuation<'a> {
     pub binding: &'a Binding,
 }
 
-/// Prepare one new paid create after route selection and predecessor ownership lookup.
+/// Check one new paid create after route selection and predecessor ownership lookup, without
+/// preparing it ([`prepare_create`] prepares it once dispatch is due).
 ///
-/// The already parsed envelope must still agree with these exact body bytes. Only
-/// the top-level model string is spliced; every other supported byte is retained.
-/// Head fields contain safe native defaults only. The runtime must apply its shared
-/// auth-governed caller-field forwarding helper before dispatch; credentials remain
-/// entirely host-owned. This function never accepts a caller-provided target.
-pub fn prepare_create(
+/// The already parsed envelope must still agree with these exact body bytes. Answers whether the
+/// body goes out as the caller sent it (its model is the selected lane's wire model).
+pub fn check_create(
     lane: &Lane,
     opt_in: &NativeModel,
     create: &Create,
     body: &[u8],
     continuation: Option<Continuation<'_>>,
-) -> Result<FarRequest, &'static str> {
+) -> Result<bool, &'static str> {
     validate_lane(lane, opt_in)?;
     if interactions::create(body)? != *create {
         return Err("create envelope differs from original request body");
     }
-    if !opt_in.pricing_modes.contains(&create.pricing_mode) {
+    if !opt_in.pricing_modes.contains(create.pricing_mode) {
         return Err("native service tier is not enabled");
     }
     validate_plain_text(body)?;
@@ -104,18 +102,35 @@ pub fn prepare_create(
         }
         _ => return Err("continuation requires matching owned predecessor lookup"),
     }
-    let pristine = create.model == lane.wire_model();
+    Ok(create.model == lane.wire_model())
+}
+
+/// Prepare one new paid create after route selection and predecessor ownership lookup.
+///
+/// The body ([`check_create`]d here again) becomes the request's own: only the top-level model
+/// string is spliced; every other supported byte is retained. Head fields contain safe native
+/// defaults only. The runtime must apply its shared auth-governed caller-field forwarding helper
+/// before dispatch; credentials remain entirely host-owned. This function never accepts a
+/// caller-provided target.
+pub fn prepare_create(
+    lane: &Lane,
+    opt_in: &NativeModel,
+    create: &Create,
+    body: Vec<u8>,
+    continuation: Option<Continuation<'_>>,
+) -> Result<FarRequest, &'static str> {
+    let pristine = check_create(lane, opt_in, create, &body, continuation)?;
     let body = if pristine {
-        body.to_vec()
+        body
     } else {
         let model = crate::codec::json::to_vec(&lane.wire_model())
             .map_err(|_| "cannot encode selected native model")?;
-        spans::apply_top(body, &[Edit::Set("model", Cow::Borrowed(&model))])
+        spans::apply_top(&body, &[Edit::Set("model", Cow::Borrowed(&model))])
             .ok_or("cannot splice selected native model")?
     };
     Ok(FarRequest {
         verb: "POST",
-        target: "/v1beta/interactions".into(),
+        target: CREATE_TARGET.into(),
         fields: default_fields(lane, create.stream)?,
         body,
         pristine,
@@ -123,23 +138,27 @@ pub fn prepare_create(
     })
 }
 
-/// Prepare a stored operation only on its original, already authorized destination.
+/// The native create path.
+const CREATE_TARGET: &str = "/v1beta/interactions";
+
+/// Check a stored operation only on its original, already authorized destination, without
+/// preparing it ([`prepare_stored`] prepares it once dispatch is due).
 ///
 /// The runtime must verify the operation's ID owns `binding` before calling. This
 /// helper checks route/account/model/tier consistency but does not perform lookup.
 /// A changed configuration is refused; it never silently chooses a failover lane.
-pub fn prepare_stored(
+pub fn check_stored(
     lane: &Lane,
     opt_in: &NativeModel,
     binding: &Binding,
     operation: &Operation,
-) -> Result<FarRequest, &'static str> {
+) -> Result<(), &'static str> {
     validate_lane(lane, opt_in)?;
     validate_binding_route(lane, opt_in, binding)?;
-    if !opt_in.pricing_modes.contains(&binding.pricing_mode) {
+    if !opt_in.pricing_modes.contains(binding.pricing_mode.as_ref()) {
         return Err("original native service tier is not enabled");
     }
-    let (verb, id, suffix, stream) = match operation {
+    let id = match operation {
         Operation::Get {
             id,
             stream,
@@ -148,43 +167,86 @@ pub fn prepare_stored(
             if last_event_id.is_some() && !stream {
                 return Err("event cursor requires streaming");
             }
-            let mut query = if *stream {
-                "?stream=true".to_owned()
-            } else {
-                String::new()
-            };
-            if let Some(cursor) = last_event_id {
-                if !interactions::valid_cursor(cursor) {
-                    return Err("invalid event cursor");
-                }
-                query.push_str("&last_event_id=");
-                for byte in cursor.bytes() {
-                    if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-                        query.push(byte as char);
-                    } else {
-                        use std::fmt::Write;
-                        write!(&mut query, "%{byte:02X}")
-                            .map_err(|_| "cannot encode event cursor")?;
-                    }
-                }
+            if last_event_id
+                .as_deref()
+                .is_some_and(|cursor| !interactions::valid_cursor(cursor))
+            {
+                return Err("invalid event cursor");
             }
-            ("GET", id, query, *stream)
+            id
         }
-        Operation::Cancel { id } => ("POST", id, "/cancel".to_owned(), false),
-        Operation::Delete { id } => ("DELETE", id, String::new(), false),
+        Operation::Cancel { id } | Operation::Delete { id } => id,
         Operation::Create => return Err("stored operation cannot create a paid run"),
     };
     if !interactions::valid_id(id) {
         return Err("invalid stored interaction ID");
     }
-    Ok(FarRequest {
+    Ok(())
+}
+
+/// Prepare a stored operation only on its original, already authorized destination
+/// ([`check_stored`]ed here again).
+pub fn prepare_stored(
+    lane: &Lane,
+    opt_in: &NativeModel,
+    binding: &Binding,
+    operation: &Operation,
+) -> Result<FarRequest, &'static str> {
+    check_stored(lane, opt_in, binding, operation)?;
+    // Each verb, its ID, and how long its query or suffix can run (every cursor byte escaped).
+    let (verb, id, stream, tail) = match operation {
+        Operation::Get {
+            id,
+            stream,
+            last_event_id,
+        } => (
+            "GET",
+            id,
+            *stream,
+            "?stream=true&last_event_id=".len() + last_event_id.as_ref().map_or(0, |c| 3 * c.len()),
+        ),
+        Operation::Cancel { id } => ("POST", id, false, "/cancel".len()),
+        Operation::Delete { id } => ("DELETE", id, false, 0),
+        Operation::Create => return Err("stored operation cannot create a paid run"),
+    };
+    let mut request = FarRequest {
         verb,
-        target: format!("/v1beta/interactions/{id}{suffix}"),
+        target: String::with_capacity(CREATE_TARGET.len() + 1 + id.len() + tail),
         fields: default_fields(lane, stream)?,
         body: Vec::new(),
         pristine: true,
         dropped_controls: Vec::new(),
-    })
+    };
+    // The target is written once, straight into the request's own.
+    let target = &mut request.target;
+    target.push_str(CREATE_TARGET);
+    target.push('/');
+    target.push_str(id);
+    match operation {
+        Operation::Get {
+            stream,
+            last_event_id,
+            ..
+        } => {
+            if *stream {
+                target.push_str("?stream=true");
+            }
+            if let Some(cursor) = last_event_id {
+                target.push_str("&last_event_id=");
+                for byte in cursor.bytes() {
+                    if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                        target.push(byte as char);
+                    } else {
+                        use std::fmt::Write;
+                        write!(target, "%{byte:02X}").map_err(|_| "cannot encode event cursor")?;
+                    }
+                }
+            }
+        }
+        Operation::Cancel { .. } => target.push_str("/cancel"),
+        Operation::Delete { .. } | Operation::Create => {}
+    }
+    Ok(request)
 }
 
 /// Check a complete buffered final snapshot for the supported text-only economics.
@@ -355,10 +417,10 @@ fn validate_binding_route(
 ) -> Result<(), &'static str> {
     let classes = super::profiles::text_classes(&binding.pricing_mode)?;
     if binding.scope == [0; 32]
-        || binding.route_entry != lane.model
+        || *binding.route_entry != *lane.model
         || binding.model != lane.wire_model()
-        || binding.account_namespace != opt_in.account_namespace
-        || !opt_in.pricing_modes.contains(&binding.pricing_mode)
+        || *binding.account_namespace != *opt_in.account_namespace
+        || !opt_in.pricing_modes.contains(binding.pricing_mode.as_ref())
         || binding.input_class != classes.input
         || binding.output_class != classes.output
         || binding.cache_read_class != classes.cache_read
@@ -411,58 +473,59 @@ fn default_fields(lane: &Lane, stream: bool) -> Result<Vec<(String, Vec<u8>)>, &
 }
 
 fn validate_plain_text(body: &[u8]) -> Result<(), &'static str> {
-    let value: Value = crate::codec::json::parse(body).map_err(|_| "malformed native request")?;
-    let object = value.as_object().ok_or("native request is not an object")?;
+    let root = Node::parse(body).ok_or("malformed native request")?;
+    if !root.is_object() {
+        return Err("native request is not an object");
+    }
     let top = unique_object(body, 0)?;
-    if object.keys().any(|key| {
-        !matches!(
-            key.as_str(),
-            "model"
-                | "input"
-                | "system_instruction"
-                | "generation_config"
-                | "service_tier"
-                | "store"
-                | "background"
-                | "stream"
-                | "previous_interaction_id"
-        )
-    }) {
+    let known = root.keys_within(&[
+        "model",
+        "input",
+        "system_instruction",
+        "generation_config",
+        "service_tier",
+        "store",
+        "background",
+        "stream",
+        "previous_interaction_id",
+    ]);
+    if known != Some(true) {
         return Err("unsupported native tool, modality or request field");
     }
-    if !object.get("input").is_some_and(Value::is_string)
-        || object
+    if !root.get("input").is_some_and(Node::is_string)
+        || root
             .get("system_instruction")
             .is_some_and(|value| !value.is_string())
     {
         return Err("native profile requires plain text input");
     }
-    if let Some(generation) = object.get("generation_config") {
-        let generation = generation
-            .as_object()
-            .ok_or("invalid native generation config")?;
+    if let Some(generation) = root.get("generation_config") {
+        if !generation.is_object() {
+            return Err("invalid native generation config");
+        }
         let member = top
             .last("generation_config")
             .ok_or("missing generation config span")?;
         unique_object(body, member.value_start)?;
-        for (key, value) in generation {
-            let valid = match key.as_str() {
+        let mut valid = true;
+        generation.each_key(|key, value| {
+            valid &= match key {
                 "seed" => value.as_i64().is_some(),
                 "max_output_tokens" => value.as_u64().is_some_and(|n| n > 0),
                 "stop_sequences" => value
-                    .as_array()
-                    .is_some_and(|items| items.iter().all(Value::is_string)),
+                    .elements()
+                    .is_some_and(|mut items| items.all(Node::is_string)),
                 "thinking_level" => value
                     .as_str()
-                    .is_some_and(|v| matches!(v, "minimal" | "low" | "medium" | "high")),
-                "thinking_summaries" => {
-                    value.as_str().is_some_and(|v| matches!(v, "auto" | "none"))
-                }
+                    .is_some_and(|v| matches!(&*v, "minimal" | "low" | "medium" | "high")),
+                "thinking_summaries" => value
+                    .as_str()
+                    .is_some_and(|v| matches!(&*v, "auto" | "none")),
                 _ => false,
             };
-            if !valid {
-                return Err("unsupported native generation config");
-            }
+        });
+        if !valid {
+            return Err("unsupported native generation config");
         }
     }
     Ok(())
@@ -484,6 +547,7 @@ fn unique_object(body: &[u8], start: usize) -> Result<spans::Object, &'static st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     fn shaping() -> Shaping {
         Shaping::from_settings(&serde_json::json!({
@@ -510,7 +574,7 @@ mod tests {
             cache_read_class: 2,
             output_class: 1,
             tool_use_class: None,
-            priced_classes: vec![0, 1, 2],
+            priced_classes: vec![0, 1, 2].into(),
         }
     }
     fn prepare(body: &[u8]) -> Result<FarRequest, &'static str> {
@@ -519,7 +583,7 @@ mod tests {
             &tables.lanes["entry"],
             &opt_in(),
             &interactions::create(body)?,
-            body,
+            body.to_vec(),
             None,
         )
     }
@@ -549,7 +613,14 @@ mod tests {
         assert!(request.pristine);
         let mut create = interactions::create(body).unwrap();
         create.pricing_mode = "flex".into();
-        assert!(prepare_create(&shaping().lanes["entry"], &opt_in(), &create, body, None).is_err());
+        assert!(prepare_create(
+            &shaping().lanes["entry"],
+            &opt_in(),
+            &create,
+            body.to_vec(),
+            None
+        )
+        .is_err());
     }
 
     #[test]
@@ -722,12 +793,12 @@ mod tests {
         let original = binding();
         let tables = shaping();
         let lane = &tables.lanes["entry"];
-        assert!(prepare_create(lane, &opt_in(), &create, body, None).is_err());
+        assert!(prepare_create(lane, &opt_in(), &create, body.to_vec(), None).is_err());
         assert!(prepare_create(
             lane,
             &opt_in(),
             &create,
-            body,
+            body.to_vec(),
             Some(Continuation {
                 id: "other",
                 binding: &original
@@ -738,7 +809,7 @@ mod tests {
             lane,
             &opt_in(),
             &create,
-            body,
+            body.to_vec(),
             Some(Continuation {
                 id: "run-1",
                 binding: &original,
@@ -754,7 +825,7 @@ mod tests {
             lane,
             &opt_in(),
             &create,
-            body,
+            body.to_vec(),
             Some(Continuation {
                 id: "run-1",
                 binding: &other
@@ -776,7 +847,7 @@ mod tests {
                 &shaping().lanes["entry"],
                 &configured,
                 &create,
-                body.as_bytes(),
+                body.as_bytes().to_vec(),
                 None,
             )
             .unwrap();

@@ -5,12 +5,24 @@
 //! Thoughts are additional output. Tool-use prompts are an independent component whose rate
 //! must be configured explicitly. `total_tokens` and modality breakdowns are diagnostic only.
 
+use super::inline::Inline;
+use super::json_view::Node;
 use busbar_contract::abi::sdk::plane::observation::{Observation, ScopeId};
 use busbar_contract::Count;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use std::borrow::Cow;
 
 const MAX_BODY: usize = 1024 * 1024;
+/// The longest model name a create may select.
+pub const MAX_MODEL: usize = 256;
+/// The longest provider interaction ID.
+pub const MAX_ID: usize = 192;
+/// The longest provider event cursor.
+pub const MAX_CURSOR: usize = 1024;
+/// The longest encoded event cursor a query may carry.
+const MAX_ENCODED_CURSOR: usize = 3072;
+/// The one usage interpretation this adapter normalizes.
+pub const USAGE_SCHEMA: &str = "gemini-interactions-2026-11-10";
 
 /// A native Interactions operation. Retrieval and resumed streaming share an identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,7 +36,7 @@ pub enum Operation {
         /// Stream selection.
         stream: bool,
         /// Opaque provider event cursor; never an accounting revision.
-        last_event_id: Option<String>,
+        last_event_id: Option<Inline<MAX_CURSOR>>,
     },
     /// Request cancellation; authoritative incurred usage can still settle afterwards.
     Cancel {
@@ -42,11 +54,11 @@ pub enum Operation {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Create {
     /// Caller-selected route name, resolved and frozen before the scope is issued.
-    pub model: String,
+    pub model: Inline<MAX_MODEL>,
     /// Requested provider service tier, frozen into the admitted accounting binding.
-    pub pricing_mode: String,
+    pub pricing_mode: &'static str,
     /// Context from another run. This never reuses that run's accounting scope.
-    pub previous_interaction_id: Option<String>,
+    pub previous_interaction_id: Option<Inline<MAX_ID>>,
     /// Background execution requested by the caller.
     pub background: bool,
     /// Event-stream response requested by the caller.
@@ -60,46 +72,52 @@ pub fn create(body: &[u8]) -> Result<Create, &'static str> {
     if body.len() > MAX_BODY {
         return Err("oversized create request");
     }
-    let value: Value = crate::codec::json::parse(body).map_err(|_| "malformed create request")?;
-    let object = value.as_object().ok_or("create request is not an object")?;
-    let model = object
+    let root = Node::parse(body).ok_or("malformed create request")?;
+    if !root.is_object() {
+        return Err("create request is not an object");
+    }
+    let model = root
         .get("model")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty() && s.len() <= 256)
+        .and_then(Node::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= MAX_MODEL)
         .ok_or("create requires a model")?;
-    if object.contains_key("agent") || object.contains_key("continuation_token") {
+    if root.get("agent").is_some() || root.get("continuation_token").is_some() {
         return Err("unsupported agent or continuation-token variant");
     }
-    let boolean = |key: &str, default| match object.get(key) {
+    let boolean = |key: &str, default| match root.get(key) {
         None => Ok(default),
-        Some(Value::Bool(v)) => Ok(*v),
-        _ => Err("invalid create boolean"),
+        Some(value) => value.as_bool().ok_or("invalid create boolean"),
     };
     if !boolean("store", true)? {
         return Err("observation accounting requires stored execution");
     }
-    let previous_interaction_id = match object.get("previous_interaction_id") {
+    let previous_interaction_id = match root.get("previous_interaction_id") {
         None => None,
-        Some(Value::String(id)) if valid_id(id) => Some(id.clone()),
-        _ => return Err("invalid previous interaction ID"),
+        Some(value) => match value.as_str() {
+            Some(id) if valid_id(&id) => Inline::new(&id),
+            _ => None,
+        }
+        .map(Some)
+        .ok_or("invalid previous interaction ID")?,
     };
     Ok(Create {
-        model: model.into(),
-        pricing_mode: pricing_mode(object.get("service_tier"))?.into(),
+        // A model is at most `MAX_MODEL` bytes, checked above.
+        model: Inline::new(&model).ok_or("create requires a model")?,
+        pricing_mode: pricing_mode(root.get("service_tier"))?,
         previous_interaction_id,
         background: boolean("background", false)?,
         stream: boolean("stream", false)?,
     })
 }
 
-fn pricing_mode(value: Option<&Value>) -> Result<&str, &'static str> {
-    match value {
-        None => Ok("standard"),
-        Some(Value::String(value))
-            if matches!(value.as_str(), "standard" | "priority" | "flex") =>
-        {
-            Ok(value)
-        }
+fn pricing_mode(value: Option<Node<'_>>) -> Result<&'static str, &'static str> {
+    let Some(value) = value else {
+        return Ok("standard");
+    };
+    match value.as_str().as_deref() {
+        Some("standard") => Ok("standard"),
+        Some("priority") => Ok("priority"),
+        Some("flex") => Ok("flex"),
         _ => Err("unsupported provider service tier"),
     }
 }
@@ -168,11 +186,17 @@ pub fn operation(method: &str, target: &str) -> Result<Operation, &'static str> 
 pub(super) fn valid_cursor(cursor: &str) -> bool {
     !cursor.is_empty() && cursor.len() <= 1024 && !cursor.chars().any(char::is_control)
 }
-fn decode_cursor(value: &str) -> Result<String, &'static str> {
-    if value.len() > 3072 {
+fn decode_cursor(value: &str) -> Result<Inline<MAX_CURSOR>, &'static str> {
+    if value.len() > MAX_ENCODED_CURSOR {
         return Err("oversized event cursor");
     }
-    let mut bytes = Vec::with_capacity(value.len());
+    // Decoding never lengthens the cursor, so its bytes fit where the encoded bound does.
+    let mut decoded = [0; MAX_ENCODED_CURSOR];
+    let mut len = 0;
+    let mut push = |byte: u8| {
+        decoded[len] = byte;
+        len += 1;
+    };
     let mut i = 0;
     let input = value.as_bytes();
     while i < input.len() {
@@ -189,24 +213,24 @@ fn decode_cursor(value: &str) -> Result<String, &'static str> {
                     .copied()
                     .and_then(hex)
                     .ok_or("malformed event cursor escape")?;
-                bytes.push(hi * 16 + lo);
+                push(hi * 16 + lo);
                 i += 3;
             }
             b'+' => {
-                bytes.push(b' ');
+                push(b' ');
                 i += 1;
             }
             byte => {
-                bytes.push(byte);
+                push(byte);
                 i += 1;
             }
         }
     }
-    let cursor = String::from_utf8(bytes).map_err(|_| "event cursor is not UTF-8")?;
-    if !valid_cursor(&cursor) {
+    let cursor = std::str::from_utf8(&decoded[..len]).map_err(|_| "event cursor is not UTF-8")?;
+    if !valid_cursor(cursor) {
         return Err("invalid event cursor");
     }
-    Ok(cursor)
+    Inline::new(cursor).ok_or("invalid event cursor")
 }
 
 pub(super) fn valid_id(id: &str) -> bool {
@@ -226,15 +250,15 @@ pub struct Binding {
     /// Host-issued original ownership and price-era scope.
     pub scope: ScopeId,
     /// Provider account namespace frozen at creation.
-    pub account_namespace: String,
+    pub account_namespace: Inline<{ super::lifecycle::MAX_PARTITION }>,
     /// Original concrete destination entry, recorded after route selection; polls never fail over.
-    pub route_entry: String,
+    pub route_entry: Inline<MAX_MODEL>,
     /// Actual model selected at creation, never selected by a poll response.
-    pub model: String,
+    pub model: Inline<MAX_MODEL>,
     /// Original service tier; its host-issued scope freezes the associated rate era.
-    pub pricing_mode: String,
+    pub pricing_mode: Cow<'static, str>,
     /// Operator-approved usage interpretation/version.
-    pub usage_schema: String,
+    pub usage_schema: Cow<'static, str>,
     /// Declared ordinary input class.
     pub input_class: u32,
     /// Declared cache-read class.
@@ -244,7 +268,7 @@ pub struct Binding {
     /// Explicitly priced tool-use prompt class; absent refuses nonzero tool usage.
     pub tool_use_class: Option<u32>,
     /// Classes confirmed priced by the admitted configuration, including explicit zero rates.
-    pub priced_classes: Vec<u32>,
+    pub priced_classes: Cow<'static, [u32]>,
 }
 
 impl Binding {
@@ -261,6 +285,7 @@ impl Binding {
 }
 
 /// A protected provider response and its attributable original run.
+#[derive(Clone, Copy)]
 pub struct Evidence<'a> {
     /// Original ID found through durable, principal-scoped lookup; `None` is historical/unknown.
     pub known_id: Option<&'a str>,
@@ -279,8 +304,9 @@ pub enum Normalized {
     Final {
         /// One observation per economic component.
         observations: Vec<Observation>,
-        /// Wire-faithful usage, including optional modality arrays.
-        usage: Value,
+        /// Where the wire-faithful usage object, including optional modality arrays, lies in the
+        /// evidence body.
+        usage: std::ops::Range<usize>,
     },
     /// More evidence or an explicitly supported tariff is necessary.
     Pending(&'static str),
@@ -322,11 +348,11 @@ fn normalize_inner(
     {
         return Err("missing original binding or protected evidence");
     }
-    if binding.usage_schema != "gemini-interactions-2026-11-10" {
+    if binding.usage_schema != USAGE_SCHEMA {
         return Err("unsupported usage schema");
     }
     if !matches!(
-        binding.pricing_mode.as_str(),
+        binding.pricing_mode.as_ref(),
         "standard" | "priority" | "flex"
     ) {
         return Err("unsupported original pricing mode");
@@ -337,39 +363,39 @@ fn normalize_inner(
     {
         return Err("overlapping declared token classes");
     }
-    let root: Value =
-        crate::codec::json::parse(bytes).map_err(|_| "malformed interaction evidence")?;
-    let object = match root.get("event_type").and_then(Value::as_str) {
+    let root = Node::parse(bytes).ok_or("malformed interaction evidence")?;
+    let event_type = root.get("event_type").and_then(Node::as_str);
+    let object = match event_type.as_deref() {
         Some("interaction.completed") => root
             .get("interaction")
             .ok_or("event lacks complete interaction")?,
         Some(_) => return Err("event is not authoritative final usage"),
-        None => &root,
+        None => root,
     };
     let id = object
         .get("id")
-        .and_then(Value::as_str)
+        .and_then(Node::as_str)
         .ok_or("missing interaction ID")?;
-    if id != known_id || !valid_id(id) {
+    if id != known_id || !valid_id(&id) {
         return Err("interaction identity mismatch");
     }
     if object
         .get("model")
-        .is_some_and(|m| m.as_str() != Some(binding.model.as_str()))
+        .is_some_and(|m| !m.str_is(&binding.model))
         || object.get("agent").is_some()
     {
         return Err("unknown or changed model variant");
     }
     if object
         .get("service_tier")
-        .is_some_and(|value| value.as_str() != Some(binding.pricing_mode.as_str()))
+        .is_some_and(|value| !value.str_is(&binding.pricing_mode))
     {
         return Err("changed provider pricing mode");
     }
     if binding.pricing_mode != "standard" && object.get("service_tier").is_none() {
         return Err("nonstandard provider pricing mode is not confirmed");
     }
-    match object.get("status").and_then(Value::as_str) {
+    match object.get("status").and_then(Node::as_str).as_deref() {
         Some("completed" | "failed" | "cancelled" | "incomplete" | "budget_exceeded") => {}
         _ => return Err("run has no authoritative terminal snapshot"),
     }
@@ -400,11 +426,8 @@ fn normalize_inner(
     if let Some(total) = usage.get("total_tokens") {
         integer_value(total)?;
     }
-    let key = serde_json::to_vec(&(binding.account_namespace.as_str(), id))
-        .map_err(|_| "invalid economic key")?;
-    if key.len() > 256 {
-        return Err("economic key exceeds host bound");
-    }
+    let mut key = [0; MAX_KEY];
+    let key = economic_key(&binding.account_namespace, &id, &mut key)?;
     let mut observations = Vec::new();
     for (component, class, amount) in [
         ("prompt", binding.input_class, ordinary),
@@ -413,13 +436,13 @@ fn normalize_inner(
         ("thoughts", binding.output_class, thoughts),
     ] {
         observations.push(component_observation(
-            binding, &key, component, class, amount, evidence,
+            binding, key, component, class, amount, evidence,
         )?);
     }
     match binding.tool_use_class {
         Some(class) => observations.push(component_observation(
             binding,
-            &key,
+            key,
             "tool_use_prompt",
             class,
             tools,
@@ -430,8 +453,25 @@ fn normalize_inner(
     }
     Ok(Normalized::Final {
         observations,
-        usage: usage.clone(),
+        usage: usage.range(),
     })
+}
+
+/// The host's bound on an economic key.
+const MAX_KEY: usize = 256;
+
+/// The economic key, `[account, id]` as JSON, the identity every component of one run shares,
+/// written into `buf`; a key past the host's bound does not fit.
+fn economic_key<'b>(
+    account: &str,
+    id: &str,
+    buf: &'b mut [u8; MAX_KEY],
+) -> Result<&'b [u8], &'static str> {
+    let mut rest = &mut buf[..];
+    serde_json::to_writer(&mut rest, &(account, id))
+        .map_err(|_| "economic key exceeds host bound")?;
+    let written = MAX_KEY - rest.len();
+    Ok(&buf[..written])
 }
 
 fn component_observation(
@@ -451,34 +491,40 @@ fn component_observation(
         .map_err(|_| "invalid usage observation")
 }
 
-fn integer(usage: &Value, field: &str) -> Result<Count, &'static str> {
+fn integer(usage: Node<'_>, field: &str) -> Result<Count, &'static str> {
     integer_value(usage.get(field).ok_or("missing usage component")?)
 }
-fn integer_value(value: &Value) -> Result<Count, &'static str> {
-    let count = crate::codec::usage_count::read_count(value).ok_or("invalid usage number")?;
+fn integer_value(value: Node<'_>) -> Result<Count, &'static str> {
+    let count = value.count().ok_or("invalid usage number")?;
     if !count.fits_a_64_bit_column() || count.micros() % 1_000_000 != 0 {
         return Err("usage number is fractional or excessive");
     }
     Ok(count)
 }
-fn modality_breakdown(usage: &Value, field: &str, total: Count) -> Result<(), &'static str> {
+fn modality_breakdown(usage: Node<'_>, field: &str, total: Count) -> Result<(), &'static str> {
     let Some(value) = usage.get(field) else {
         return Ok(());
     };
     let rows = value
-        .as_array()
-        .filter(|r| r.len() <= 5)
+        .elements()
+        .filter(|rows| rows.clone().count() <= 5)
         .ok_or("invalid modality breakdown")?;
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = [false; 5];
     let mut sum = Count::ZERO;
     for row in rows {
         let modality = row
             .get("modality")
-            .and_then(Value::as_str)
+            .and_then(Node::as_str)
             .ok_or("missing modality")?;
-        if !matches!(modality, "text" | "image" | "audio" | "video" | "document")
-            || !seen.insert(modality)
-        {
+        let slot = match modality.as_ref() {
+            "text" => 0,
+            "image" => 1,
+            "audio" => 2,
+            "video" => 3,
+            "document" => 4,
+            _ => return Err("unknown or duplicate modality"),
+        };
+        if std::mem::replace(&mut seen[slot], true) {
             return Err("unknown or duplicate modality");
         }
         // This first adapter's aggregate rates are valid only for text. Preserve other evidence

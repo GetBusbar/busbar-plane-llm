@@ -22,12 +22,36 @@ pub(super) fn intent(method: &str, target: &str) -> Result<Option<String>, &'sta
     }
     Ok(Some(intent.into()))
 }
-pub(super) fn target(intent: &str) -> String {
-    format!("{PREFIX}{intent}")
+/// The longest intent a run carries (`interactions::valid_id`).
+const MAX_INTENT: usize = 192;
+
+/// A recovery poll target, `PREFIX` then the intent, held inline.
+struct Target {
+    len: usize,
+    bytes: [u8; PREFIX.len() + MAX_INTENT],
+}
+impl Target {
+    fn new(intent: &str) -> Self {
+        let mut target = Self {
+            len: 0,
+            bytes: [0; PREFIX.len() + MAX_INTENT],
+        };
+        // An intent no run can carry leaves the target empty, which no work record names.
+        if intent.len() <= MAX_INTENT {
+            target.bytes[..PREFIX.len()].copy_from_slice(PREFIX.as_bytes());
+            target.bytes[PREFIX.len()..PREFIX.len() + intent.len()]
+                .copy_from_slice(intent.as_bytes());
+            target.len = PREFIX.len() + intent.len();
+        }
+        target
+    }
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
+    }
 }
 
 pub(super) struct Work {
-    target: String,
+    target: Target,
     reference: Option<String>,
     handle: Option<u64>,
     settled: bool,
@@ -35,15 +59,18 @@ pub(super) struct Work {
 impl Work {
     pub(super) fn new(intent: &str) -> Self {
         Self {
-            target: target(intent),
+            target: Target::new(intent),
             reference: None,
             handle: None,
             settled: false,
         }
     }
-    pub(super) fn restore(intent: &str, fields: &[(&[u8], &[u8])]) -> Result<Self, &'static str> {
+    pub(super) fn restore<'a>(
+        intent: &str,
+        fields: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
+    ) -> Result<Self, &'static str> {
         let mut values = fields
-            .iter()
+            .into_iter()
             .filter(|(name, _)| name.eq_ignore_ascii_case(WORK_HEADER));
         let (_, value) = values.next().ok_or("recovery work reference required")?;
         if values.next().is_some() || value.is_empty() || value.len() > 128 {
@@ -86,7 +113,7 @@ impl Work {
             self.handle = Some(found.handle);
             self.settled = found.state == WORK_SETTLED;
         } else {
-            let record = poll_record(&self.target)?;
+            let record = poll_record(self.target.as_str())?;
             let opened = match services.work_open(
                 handle,
                 crate::observations::lookup::RECORD_KIND,
@@ -114,7 +141,7 @@ impl Work {
             return Poll::Ready(Ok(()));
         }
         let work = self.handle.ok_or("recovery work is not attached")?;
-        let record = poll_record(&self.target)?;
+        let record = poll_record(self.target.as_str())?;
         let handle = CompletionHandle {
             ticket,
             seq: 92,
@@ -132,13 +159,15 @@ impl Work {
 }
 
 /// Recovery headers are host-local hints. They are never forwarded to a provider, even if the
-/// operator enables broad caller-header forwarding.
-pub(super) fn forwarded(fields: &[(&[u8], &[u8])]) -> Vec<(Vec<u8>, Vec<u8>)> {
-    fields
-        .iter()
-        .filter(|(name, _)| !name.eq_ignore_ascii_case(WORK_HEADER))
-        .map(|(name, value)| (name.to_vec(), value.to_vec()))
-        .collect()
+/// operator enables broad caller-header forwarding: whether the caller field `name` may be.
+pub(super) fn forwards(name: &[u8]) -> bool {
+    !name.eq_ignore_ascii_case(WORK_HEADER)
+}
+
+/// The recovery poll target an intent names.
+#[cfg(test)]
+pub(super) fn target(intent: &str) -> String {
+    Target::new(intent).as_str().to_owned()
 }
 
 #[cfg(test)]

@@ -172,12 +172,22 @@ pub fn client_fault_kind(class: StatusClass) -> &'static str {
 /// `None` when the body is not JSON or names none.
 #[must_use]
 pub fn extract_error_message(bytes: &[u8]) -> Option<String> {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "error: a far-end error body is read once, on the error path"
+    )]
     let v: Value = crate::codec::json::parse(bytes).ok()?;
-    v.get("error")
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the caller's refusal owns the far end's message"
+    )]
+    let message = v
+        .get("error")
         .and_then(|e| e.get("message"))
         .and_then(|m| m.as_str())
         .or_else(|| v.get("message").and_then(|m| m.as_str()))
-        .map(|s| s.to_string())
+        .map(|s| s.to_string());
+    message
 }
 
 /// The kind and message a far-end error of `status` is reshaped with for a caller of another
@@ -185,6 +195,10 @@ pub fn extract_error_message(bytes: &[u8]) -> Option<String> {
 #[must_use]
 pub fn cross_protocol_error(status: u16, bytes: &[u8]) -> (&'static str, String) {
     let kind = cross_protocol_error_kind(status);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the caller's refusal owns its message"
+    )]
     let msg = extract_error_message(bytes).unwrap_or_else(|| GENERIC_REJECTED_DETAIL.to_string());
     (kind, msg)
 }
@@ -201,6 +215,10 @@ pub fn mid_stream_error_bytes(
     message: &str,
     translate: Option<&mut crate::codec::proto_stream::StreamTranslate>,
 ) -> Vec<u8> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a cut stream's signal owns its message"
+    )]
     let err = CanonicalSignal {
         class: StatusClass::ServerError,
         provider_signal: Some(message.to_string()),
@@ -220,14 +238,22 @@ pub fn mid_stream_error_bytes(
     match frame {
         Some((event_type, data)) => {
             let data = crate::codec::json::to_string(&data).unwrap_or_else(|_| {
-                serde_json::json!({ "error": { "message": message, "type": KIND_API_ERROR } })
-                    .to_string()
+                crate::codec::json::to_string(&super::super::refuse::agnostic_envelope(
+                    KIND_API_ERROR,
+                    message,
+                ))
+                .unwrap_or_default()
             });
-            if event_type.is_empty() {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: a cut stream ends on one error frame"
+            )]
+            let frame = if event_type.is_empty() {
                 format!("data: {data}\n\n").into_bytes()
             } else {
                 format!("event: {event_type}\ndata: {data}\n\n").into_bytes()
-            }
+            };
+            frame
         }
         None => agnostic_stream_error_frame(message),
     }
@@ -236,8 +262,14 @@ pub fn mid_stream_error_bytes(
 /// The dialect-free terminal stream error frame: a bare `data:` frame over the agnostic envelope.
 #[must_use]
 pub fn agnostic_stream_error_frame(message: &str) -> Vec<u8> {
-    let data = super::super::refuse::agnostic_envelope(KIND_API_ERROR, message).to_string();
-    format!("data: {data}\n\n").into_bytes()
+    let envelope = super::super::refuse::agnostic_envelope(KIND_API_ERROR, message);
+    let data = crate::codec::json::to_string(&envelope).unwrap_or_default();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a cut stream ends on one error frame"
+    )]
+    let frame = format!("data: {data}\n\n").into_bytes();
+    frame
 }
 
 /// The floor a delivered body that demonstrably spent tokens bills when its usage cannot be read:

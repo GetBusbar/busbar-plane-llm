@@ -539,12 +539,11 @@ fn unknown_model(target: &str, body: &[u8]) -> (String, Rendered) {
     let h: Vec<(&[u8], &[u8])> = vec![(b"content-type".as_slice(), b"application/json".as_slice())];
     let a = crate::exchange::arrive::arrive("POST", target, &h, body, &())
         .expect("the arrival is read");
-    let message = model_not_found(
-        &a.model,
-        a.path_model
-            .as_ref()
-            .and_then(|p| p.model_not_found_message.as_deref()),
-    );
+    let shaped = a
+        .path_model
+        .as_ref()
+        .and_then(|p| p.model_not_found_message(&a.model));
+    let message = model_not_found(&a.model, shaped.as_deref());
     let r = kernel_refusal(
         HOST,
         a.dialect,

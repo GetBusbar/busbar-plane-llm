@@ -24,13 +24,14 @@ pub enum Progress {
 
 enum Intent {
     Scope(observation::ScopeRequest),
-    Observation,
+    Observation(observation::Observation),
     Conditional(conditional::Request),
 }
 
 /// One intent. Not cloneable: a completed exchange cannot be silently replayed as a new send.
 pub struct Crossing {
     intent: Intent,
+    /// The intent's encoding, until its first post hands it to the host.
     encoded: Vec<u8>,
     posted: bool,
     complete: bool,
@@ -60,7 +61,7 @@ impl Crossing {
 
     /// Submit one final component whose evidence and manifest are already durable.
     pub fn observation(
-        value: &observation::Observation,
+        value: observation::Observation,
         input: &[u8],
     ) -> Result<Self, &'static str> {
         Self::supported(input)?;
@@ -68,8 +69,8 @@ impl Crossing {
             return Err("component is not attached to original host scope");
         }
         Ok(Self {
-            intent: Intent::Observation,
             encoded: value.extension().map_err(|_| "invalid observation")?,
+            intent: Intent::Observation(value),
             posted: false,
             complete: false,
         })
@@ -96,6 +97,23 @@ impl Crossing {
         })
     }
 
+    /// The component this exchange submits, when it submits one.
+    pub fn submitted(&self) -> Option<&observation::Observation> {
+        match &self.intent {
+            Intent::Observation(value) => Some(value),
+            Intent::Scope(_) | Intent::Conditional(_) => None,
+        }
+    }
+
+    /// The intent's encoding, written again for a re-call that still owes the host its post.
+    fn encode(&self) -> Result<Vec<u8>, &'static str> {
+        match &self.intent {
+            Intent::Scope(request) => request.extension().map_err(|_| "invalid scope request"),
+            Intent::Observation(value) => value.extension().map_err(|_| "invalid observation"),
+            Intent::Conditional(request) => conditional::encode_request(request),
+        }
+    }
+
     /// Emit once before inspecting completion. Re-calls keep the original immutable intent.
     pub fn poll(&mut self, input: &[u8]) -> Result<Progress, &'static str> {
         if self.complete {
@@ -103,7 +121,8 @@ impl Crossing {
         }
         if !self.posted {
             self.posted = true;
-            return Ok(Progress::Pending(self.encoded.clone()));
+            // The first post hands the host the encoding itself.
+            return Ok(Progress::Pending(std::mem::take(&mut self.encoded)));
         }
         let completion = match &self.intent {
             Intent::Conditional(request) => {
@@ -126,7 +145,7 @@ impl Crossing {
                 }
                 result.map(Completion::Observation)
             }
-            Intent::Observation => {
+            Intent::Observation(_) => {
                 let result =
                     observation::result(input).map_err(|_| "invalid observation receipt")?;
                 if matches!(
@@ -139,7 +158,7 @@ impl Crossing {
             }
         };
         match completion {
-            None => Ok(Progress::Pending(self.encoded.clone())),
+            None => Ok(Progress::Pending(self.encode()?)),
             Some(completion) => {
                 self.complete = true;
                 Ok(Progress::Complete(completion))
@@ -185,7 +204,7 @@ mod tests {
             .count(0, busbar_contract::Count::ONE)
             .unwrap()
             .final_totals();
-        let mut first = Crossing::observation(&o, &input()).unwrap();
+        let mut first = Crossing::observation(o.clone(), &input()).unwrap();
         assert!(matches!(
             first.poll(&receipt()).unwrap(),
             Progress::Pending(_)
@@ -195,7 +214,7 @@ mod tests {
             Progress::Complete(Completion::Observation(_))
         ));
         assert!(first.poll(&receipt()).is_err());
-        let mut next = Crossing::observation(&o, &input()).unwrap();
+        let mut next = Crossing::observation(o, &input()).unwrap();
         assert!(matches!(
             next.poll(&receipt()).unwrap(),
             Progress::Pending(_)

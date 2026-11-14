@@ -16,7 +16,7 @@ fn binding() -> Binding {
         cache_read_class: 2,
         output_class: 1,
         tool_use_class: None,
-        priced_classes: vec![0, 1, 2],
+        priced_classes: vec![0, 1, 2].into(),
     }
 }
 fn applied(correlation: u64) -> ConditionalResult {
@@ -34,7 +34,7 @@ fn new_run() -> Run {
 }
 fn bound() -> Run {
     let r = new_run();
-    r.bind_provider(0, 2, &r.encode().unwrap(), "provider-a")
+    r.bind_provider(0, 2, &mut r.encode().unwrap(), "provider-a")
         .unwrap()
         .committed(&applied(2))
         .unwrap()
@@ -74,7 +74,7 @@ fn dispatch_requires_exact_applied_create_receipt() {
 #[test]
 fn recovered_lost_create_never_grants_a_second_send() {
     let r = new_run();
-    let restored = Run::decode(&r.encode().unwrap(), &partition()).unwrap();
+    let restored = Run::decode(&mut r.encode().unwrap(), &partition()).unwrap();
     assert_eq!(restored.recovery(), Recovery::LostCreate);
 }
 
@@ -111,7 +111,7 @@ fn recovery_intent_index_is_atomic_owned_and_names_only_the_original_run() {
 fn id_binding_is_atomic_absent_only_with_original_record_cas() {
     let r = new_run();
     let c = r
-        .bind_provider(0, 2, &r.encode().unwrap(), "provider-a")
+        .bind_provider(0, 2, &mut r.encode().unwrap(), "provider-a")
         .unwrap();
     assert_eq!(c.candidate.predicates.len(), 2);
     assert_eq!(c.candidate.mutations.len(), 2);
@@ -121,7 +121,7 @@ fn id_binding_is_atomic_absent_only_with_original_record_cas() {
     ));
     let r = c.committed(&applied(2)).unwrap();
     assert!(r
-        .bind_provider(0, 3, &r.encode().unwrap(), "provider-b")
+        .bind_provider(0, 3, &mut r.encode().unwrap(), "provider-b")
         .is_err());
     assert_eq!(
         r.recovery(),
@@ -149,7 +149,7 @@ fn principal_account_and_configuration_are_pinned_on_restart() {
 fn authenticated_id_lookup_separates_accounts_and_refuses_adoption() {
     let r = new_run();
     let c = r
-        .bind_provider(0, 2, &r.encode().unwrap(), "provider-a")
+        .bind_provider(0, 2, &mut r.encode().unwrap(), "provider-a")
         .unwrap();
     let RecordMutation::Put { key, value, .. } = &c.candidate.mutations[1] else {
         panic!("index put")
@@ -174,7 +174,7 @@ fn every_component_requires_final_nonquarantined_receipt_before_explicit_close()
     let r = bound();
     let o = observation(&r);
     let r = r
-        .final_components(0, 3, &r.encode().unwrap(), std::slice::from_ref(&o))
+        .final_components(0, 3, &mut r.encode().unwrap(), vec![o.clone()])
         .unwrap()
         .committed(&applied(3))
         .unwrap();
@@ -188,7 +188,9 @@ fn every_component_requires_final_nonquarantined_receipt_before_explicit_close()
             quarantined: true,
         }),
     ] {
-        assert!(r.accepted(0, 4, &r.encode().unwrap(), &o, &result).is_err());
+        assert!(r
+            .accepted(0, 4, &mut r.encode().unwrap(), &o, &result)
+            .is_err());
     }
     let result = ObservationResult::Accepted(Receipt {
         settlement_id: [1; 16],
@@ -196,7 +198,7 @@ fn every_component_requires_final_nonquarantined_receipt_before_explicit_close()
         quarantined: false,
     });
     let r = r
-        .accepted(0, 4, &r.encode().unwrap(), &o, &result)
+        .accepted(0, 4, &mut r.encode().unwrap(), &o, &result)
         .unwrap()
         .committed(&applied(4))
         .unwrap();
@@ -205,7 +207,7 @@ fn every_component_requires_final_nonquarantined_receipt_before_explicit_close()
         .closed(
             0,
             5,
-            &r.encode().unwrap(),
+            &mut r.encode().unwrap(),
             &ObservationResult::PendingReconciliation
         )
         .is_err());
@@ -213,7 +215,7 @@ fn every_component_requires_final_nonquarantined_receipt_before_explicit_close()
         .closed(
             0,
             5,
-            &r.encode().unwrap(),
+            &mut r.encode().unwrap(),
             &ObservationResult::ScopeReady {
                 scope: [7; 32],
                 closed: true,
@@ -223,7 +225,7 @@ fn every_component_requires_final_nonquarantined_receipt_before_explicit_close()
         .committed(&applied(5))
         .unwrap();
     assert_eq!(
-        Run::decode(&r.encode().unwrap(), &partition())
+        Run::decode(&mut r.encode().unwrap(), &partition())
             .unwrap()
             .recovery(),
         Recovery::Tombstone
@@ -233,7 +235,7 @@ fn every_component_requires_final_nonquarantined_receipt_before_explicit_close()
 fn deleting_content_preserves_unresolved_accounting_tombstone() {
     let r = bound();
     let r = r
-        .deleted(0, 3, &r.encode().unwrap())
+        .deleted(0, 3, &mut r.encode().unwrap())
         .unwrap()
         .committed(&applied(3))
         .unwrap();
@@ -250,7 +252,7 @@ fn stale_checkpoints_and_unknown_components_do_not_advance() {
         quarantined: false,
     });
     assert!(r
-        .accepted(0, 3, &r.encode().unwrap(), &observation(&r), &result)
+        .accepted(0, 3, &mut r.encode().unwrap(), &observation(&r), &result)
         .is_err());
 }
 
@@ -261,7 +263,12 @@ fn independent_events_with_same_component_survive_restart_and_content_deletion()
     let mut second = first.clone();
     second.event_key = b"hosted-independent-interval".to_vec();
     let r = r
-        .final_components(0, 3, &r.encode().unwrap(), &[first.clone(), second.clone()])
+        .final_components(
+            0,
+            3,
+            &mut r.encode().unwrap(),
+            vec![first.clone(), second.clone()],
+        )
         .unwrap()
         .committed(&applied(3))
         .unwrap();
@@ -271,25 +278,27 @@ fn independent_events_with_same_component_survive_restart_and_content_deletion()
         quarantined: false,
     });
     let r = r
-        .accepted(0, 4, &r.encode().unwrap(), &first, &result)
+        .accepted(0, 4, &mut r.encode().unwrap(), &first, &result)
         .unwrap()
         .committed(&applied(4))
         .unwrap();
     let r = r
-        .deleted(0, 5, &r.encode().unwrap())
+        .deleted(0, 5, &mut r.encode().unwrap())
         .unwrap()
         .committed(&applied(5))
         .unwrap();
-    let r = Run::decode(&r.encode().unwrap(), &partition()).unwrap();
-    assert_eq!(
-        r.recovery(),
-        Recovery::Submit {
-            attach: ScopeRequest::attach([7; 32]),
-            observations: vec![second.clone()]
-        }
-    );
+    let r = Run::decode(&mut r.encode().unwrap(), &partition()).unwrap();
+    let Recovery::Submit {
+        attach,
+        observations,
+    } = r.recovery()
+    else {
+        panic!("manifest lost its unsettled component")
+    };
+    assert_eq!(attach, ScopeRequest::attach([7; 32]));
+    assert!(observations.iter().eq([&second]));
     let r = r
-        .accepted(0, 6, &r.encode().unwrap(), &second, &result)
+        .accepted(0, 6, &mut r.encode().unwrap(), &second, &result)
         .unwrap()
         .committed(&applied(6))
         .unwrap();

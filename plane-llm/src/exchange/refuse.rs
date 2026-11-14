@@ -1,6 +1,23 @@
 //! A refusal, rendered: the status, head fields and body the caller reads, in the dialect envelope
 //! the previous release answered in.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 use crate::codec::framework::KIND_TIMEOUT;
 use crate::codec::protocol::{
     APPLICATION_JSON, KIND_API_ERROR, KIND_AUTHENTICATION, KIND_INSUFFICIENT_QUOTA,
@@ -8,7 +25,7 @@ use crate::codec::protocol::{
     KIND_REQUEST_TOO_LARGE,
 };
 use busbar_contract::abi::plane::{class_of_word, reason_of, RefusalClass};
-use serde_json::Value;
+use serde::Serialize;
 
 use super::decl;
 
@@ -23,10 +40,27 @@ pub struct Rendered {
     pub body: Vec<u8>,
 }
 
-/// The agnostic envelope: `{"error": {"message", "type"}}`.
+/// The agnostic envelope: `{"error": {"message", "type"}}`, serialized straight from the borrowed
+/// words (no JSON tree).
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Agnostic<'a> {
+    error: AgnosticError<'a>,
+}
+
+/// The agnostic envelope's `error` member.
+#[derive(Clone, Copy, Debug, Serialize)]
+struct AgnosticError<'a> {
+    message: &'a str,
+    #[serde(rename = "type")]
+    kind: &'a str,
+}
+
+/// The agnostic envelope for `kind` and `message`.
 #[must_use]
-pub fn agnostic_envelope(kind: &str, message: &str) -> Value {
-    serde_json::json!({ "error": { "message": message, "type": kind } })
+pub fn agnostic_envelope<'a>(kind: &'a str, message: &'a str) -> Agnostic<'a> {
+    Agnostic {
+        error: AgnosticError { message, kind },
+    }
 }
 
 /// RENDER one refusal in `envelope`'s dialect (empty or unknown: the agnostic envelope).
@@ -39,22 +73,29 @@ pub fn render(
     message: &str,
     retry_after_s: u32,
 ) -> Rendered {
-    let dialect = decl(envelope).and_then(|d| d.dialect());
-    let written = match &dialect {
-        Some(di) => di.write_error(host, status, kind, message),
-        None => agnostic_envelope(kind, message),
-    };
-    let body = crate::codec::json::to_vec(&written).unwrap_or_else(|_| {
-        crate::codec::json::to_vec(&agnostic_envelope(kind, message)).unwrap_or_default()
-    });
+    let agnostic =
+        || crate::codec::json::to_vec(&agnostic_envelope(kind, message)).unwrap_or_default();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a refusal owns its head fields, rendered once on the refusal path"
+    )]
     let mut fields = vec![(
         "content-type".to_string(),
         APPLICATION_JSON.as_bytes().to_vec(),
     )];
-    if let Some(di) = &dialect {
-        fields.extend(di.error_response_fields(host, kind, &written));
-    }
+    let body = match decl(envelope).and_then(|d| d.dialect()) {
+        Some(di) => {
+            let written = di.write_error(host, status, kind, message);
+            fields.extend(di.error_response_fields(host, kind, &written));
+            crate::codec::json::to_vec(&written).unwrap_or_else(|_| agnostic())
+        }
+        None => agnostic(),
+    };
     if retry_after_s != 0 {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a refusal owns its head fields, rendered once on the refusal path"
+        )]
         fields.push((
             "retry-after".to_string(),
             retry_after_s.to_string().into_bytes(),
@@ -133,10 +174,15 @@ pub fn gate_refusal(
 /// model: the dialect's own copy where the path gave one (`shaped`), else the neutral sentence.
 #[must_use]
 pub fn model_not_found(model: &str, shaped: Option<&str>) -> String {
-    shaped.map_or_else(
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the not-found refusal names the model the caller asked for"
+    )]
+    let sentence = shaped.map_or_else(
         || format!("The model '{model}' does not exist or you do not have access to it."),
         str::to_string,
-    )
+    );
+    sentence
 }
 
 /// Whether a reason is an authentication refusal (its class is `Unauthenticated`): those answer in
@@ -195,6 +241,10 @@ pub fn declined(
 ) -> Rendered {
     let mut r = render(host, d.envelope, d.status, d.kind, &d.message, 0);
     if d.status == 405 {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the 405 refusal owns its Allow field"
+        )]
         r.fields.push(("allow".to_string(), b"POST".to_vec()));
     }
     r

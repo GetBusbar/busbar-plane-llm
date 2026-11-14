@@ -1,7 +1,25 @@
 //! One attempt's far-end request, sans I/O: the verb, target, head fields and body the plane answers
 //! an ATTEMPT piece with.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 use std::borrow::Cow;
+use std::fmt::Write as _;
 
 use crate::codec::cells::{EgressCtx, EgressWire, IngressReject, OperationHandler};
 use crate::codec::egress_prep::EgressPrep;
@@ -115,12 +133,14 @@ pub fn ingress_reject(envelope: &'static str, reject: &IngressReject) -> Answer 
             KIND_INVALID_REQUEST,
             "We could not process the content of your request.",
         ),
-        IngressReject::UnsupportedSubOp { op, model } => answer(
-            envelope,
-            404,
-            KIND_NOT_FOUND,
-            format!("{} is not supported for model \"{model}\".", op.name()),
-        ),
+        IngressReject::UnsupportedSubOp { op, model } => {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: the refusal names the operation and model the caller asked for"
+            )]
+            let message = format!("{} is not supported for model \"{model}\".", op.name());
+            answer(envelope, 404, KIND_NOT_FOUND, message)
+        }
     }
 }
 
@@ -298,7 +318,10 @@ fn static_name(name: &str) -> &'static str {
 }
 
 /// THE TRANSLATION OF ONE HOP'S BODY for the far end `lane`: `body` is the caller's JSON (`None`
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is one independent fact of the hop the kernel hands in"
+)]
 #[must_use]
 pub fn translate_request<'a>(
     host: &dyn crate::codec::cells::CodecHost,
@@ -335,7 +358,10 @@ pub fn translate_request<'a>(
     t
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is one independent fact of the hop the kernel hands in"
+)]
 fn translate_into<'a>(
     host: &dyn crate::codec::cells::CodecHost,
     t: &mut Translation<'a>,
@@ -500,6 +526,7 @@ pub fn upstream_path(lane: &Lane, operation: OpVerb, stream: bool) -> Option<Str
     })
 }
 
+#[cfg(test)]
 fn path_is_uri_unreserved(path: &str) -> bool {
     path.bytes().all(|b| {
         matches!(b,
@@ -508,6 +535,7 @@ fn path_is_uri_unreserved(path: &str) -> bool {
 }
 
 /// RFC 3986 percent-encoding of a path, `/` kept: every byte outside the unreserved set is `%XX`.
+#[cfg(test)]
 #[must_use]
 pub fn uri_encode_path(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
@@ -516,7 +544,9 @@ pub fn uri_encode_path(path: &str) -> String {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
                 out.push(b as char);
             }
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
         }
     }
     out
@@ -524,6 +554,7 @@ pub fn uri_encode_path(path: &str) -> String {
 
 /// The path as it goes on the wire and as a request signature canonicalises it: an unreserved path
 /// is both; any other is percent-encoded on the wire and encoded twice for the signature.
+#[cfg(test)]
 #[must_use]
 pub fn wire_and_canonical_path(url_path: &str) -> (String, String) {
     let (path, query) = match url_path.split_once('?') {
@@ -544,6 +575,48 @@ pub fn wire_and_canonical_path(url_path: &str) -> (String, String) {
         None => wire_path,
     };
     (wire, canonical)
+}
+
+/// Upper-case hex digits, as percent-encoding writes them.
+const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+/// Whether `b` is a path byte RFC 3986 leaves unencoded (`/` kept).
+fn path_byte_unreserved(b: u8) -> bool {
+    matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/')
+}
+
+/// The path and query as they go on the wire ([`wire_and_canonical_path`]'s wire half), encoded in
+/// `url_path`'s own buffer: an unreserved path is returned as it came, any other has each byte
+/// outside the unreserved set widened to `%XX` in place, the query kept as it came.
+#[must_use]
+pub fn wire_path(url_path: String) -> String {
+    let path_len = url_path.find('?').unwrap_or(url_path.len());
+    let encoded = url_path.as_bytes()[..path_len]
+        .iter()
+        .filter(|b| !path_byte_unreserved(**b))
+        .count();
+    if encoded == 0 {
+        return url_path;
+    }
+    let mut bytes = url_path.into_bytes();
+    let (old, extra) = (bytes.len(), 2 * encoded);
+    bytes.resize(old + extra, 0);
+    bytes.copy_within(path_len..old, path_len + extra);
+    let mut w = path_len + extra;
+    for r in (0..path_len).rev() {
+        let b = bytes[r];
+        if path_byte_unreserved(b) {
+            w -= 1;
+            bytes[w] = b;
+        } else {
+            w -= 3;
+            bytes[w] = b'%';
+            bytes[w + 1] = HEX[usize::from(b >> 4)];
+            bytes[w + 2] = HEX[usize::from(b & 0x0f)];
+        }
+    }
+    // Every byte of the path is ASCII now and the query is the caller's own UTF-8.
+    String::from_utf8(bytes).unwrap_or_default()
 }
 
 /// Whether busbar governs the request header `name` (case-insensitive) for any dialect. The union,
@@ -668,18 +741,18 @@ pub(crate) fn default_head_fields(
 /// added unless the target already has the name (a same-dialect caller's value, or busbar's stream
 /// framing); a forced one replaces any value the target carries.
 #[must_use]
-pub fn with_option_query(lane: &Lane, target: &str) -> String {
-    let opts: Vec<&SetOption> = lane
+pub fn with_option_query(lane: &Lane, target: String) -> String {
+    let mut opts = lane
         .options
         .iter()
         .filter(|o| o.place == Place::Query)
-        .collect();
-    if opts.is_empty()
+        .peekable();
+    if opts.peek().is_none()
         || crate::dialect::dialect(lane.dialect).is_some_and(|d| d.egress_scheme == SIGNED_SCHEME)
     {
-        return target.to_string();
+        return target;
     }
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
     let key = |pair: &str| {
         let name = pair.split_once('=').map_or(pair, |(k, _)| k);
         decode_query_name(name)
@@ -712,7 +785,7 @@ fn query_encode(value: &str) -> String {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            let _ = write!(out, "%{b:02X}");
         }
     }
     out
@@ -827,13 +900,13 @@ fn forward_over(
 /// Apply the same native caller forwarding rules to the dedicated JSON Interactions adapter.
 /// Preserve JSON framing, the configured billing-project header and operator-forced fields;
 /// the kernel supplies governed credentials.
-pub(crate) fn native_forward_fields(
+pub(crate) fn native_forward_fields<'a>(
     lane: &Lane,
     own: Vec<(String, Vec<u8>)>,
-    caller: HeadFields<'_>,
+    caller: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
 ) -> Vec<(String, Vec<u8>)> {
     let forwarded = caller
-        .iter()
+        .into_iter()
         .filter_map(|(name, value)| {
             let name = std::str::from_utf8(name).ok()?.to_ascii_lowercase();
             let forced = lane.options.iter().any(|o| {
@@ -895,7 +968,7 @@ pub fn build(
     )?;
     let path = upstream_path(lane, arrived.operation, intent.wants_stream)
         .ok_or_else(|| internal(ingress))?;
-    let (mut target, _canonical) = wire_and_canonical_path(&path);
+    let mut target = wire_path(path);
     if ingress == lane.dialect {
         if let Some(t) = arrived
             .query
@@ -905,7 +978,7 @@ pub fn build(
             target = t;
         }
     }
-    let target = with_option_query(lane, &target);
+    let target = with_option_query(lane, target);
     let fields = head_fields(
         lane,
         handler,
