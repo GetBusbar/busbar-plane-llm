@@ -32,6 +32,23 @@
 //! Header: `[name_len: u8][name][value_type: u8][value]`. Bedrock uses string headers (type 7):
 //! `[value_len: u16 BE][value]`.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 /// Upper bound on one event-stream frame. ConverseStream frames are small JSON deltas, so a larger
 /// declared `total_len` is a malformed or hostile prelude; the cap stops it driving unbounded
 /// buffering.

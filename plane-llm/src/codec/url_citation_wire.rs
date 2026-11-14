@@ -5,6 +5,23 @@
 //! codecs, in a module named for the mechanism so neither dialect imports the other (design F3
 //! self-contained).
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 /// Build a Responses `annotations` array from the IR citations annotating a span of assistant text
 /// (the flat `UrlCitationBody`).
 pub fn url_annotations(

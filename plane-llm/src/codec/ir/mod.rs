@@ -5,6 +5,23 @@
 //! protocol's Reader/Writer maps to and from, so any ingress can reach any backend losslessly (see
 //! `docs/adr/0005-ir-fidelity.md`).
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 pub mod audio;
 pub mod embeddings;
 /// `impl IrFacts for IrRequest` + `project` — relocated with the concrete chat IR (G6 A4b).

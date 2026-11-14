@@ -6,6 +6,23 @@
 //! translator and readers, the base62 id alphabet, the message-name sentinel, the top-level `usage`
 //! stripper of the same-protocol verbatim writer, and the dropped provider-metadata report.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 use crate::codec::framework::ERR_TYPE_SERVER_ERROR;
 use crate::codec::protocol::{
     sse_line_spans, ERR_TYPE_API_ERROR, ERR_TYPE_AUTHENTICATION, ERR_TYPE_INSUFFICIENT_QUOTA,
