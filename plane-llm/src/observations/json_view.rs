@@ -86,11 +86,6 @@ impl<'a> Node<'a> {
         }
     }
 
-    /// Whether this is `null`.
-    pub fn is_null(self) -> bool {
-        self.raw() == b"null"
-    }
-
     fn number(self) -> Option<&'a str> {
         let raw = self.raw();
         matches!(raw.first(), Some(b'-' | b'0'..=b'9'))
