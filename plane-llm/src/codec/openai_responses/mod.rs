@@ -3,6 +3,9 @@
 
 //! OpenAI Responses API protocol reader/writer implementation.
 
+// TODO(cold): not yet marked request-path. Its readers still hand IrError owned signal Strings and
+// walk the serde_json DOM; mark the tree once the central `cold` module and a borrowed IrError land.
+
 use crate::codec::dialect::ir_parse_error;
 use crate::codec::ir::IrStreamEvent;
 use crate::codec::keys;
@@ -20,12 +23,10 @@ use crate::codec::protocol::{
 use busbar_contract::upstream::CanonicalSignal;
 use busbar_contract::upstream::StatusClass;
 
-#[allow(unused_imports)]
 use super::proto_codec::*;
 use crate::codec::usage_count::{CountRead, CountSlot, UsageCount};
 
-#[allow(unused_imports)]
-use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter, StreamFraming};
+use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 #[rustfmt::skip]
@@ -349,9 +350,9 @@ const ACCUMULATION_FAILURE_MSG: &str = "Responses stream accumulation limit exce
 
 /// Fill a fixed-width base62 token entirely from the OS CSPRNG, with no counter overlay (a counter
 /// leaves constant high digits, a fingerprint a native random id never carries).
-fn synth_token<const N: usize>(
+fn synth_token_bytes<const N: usize>(
     host: &dyn crate::codec::cells::CodecHost,
-) -> Result<String, IrError> {
+) -> Result<[u8; N], IrError> {
     struct MinWidth<const M: usize>;
     impl<const M: usize> MinWidth<M> {
         const OK: () = assert!(
@@ -364,7 +365,31 @@ fn synth_token<const N: usize>(
     if !crate::codec::dialect::fill_base62(host, &mut token, BASE62) {
         return Err(entropy_error());
     }
-    String::from_utf8(token.to_vec()).map_err(|_| entropy_error())
+    Ok(token)
+}
+
+/// [`synth_token_bytes`] as a String.
+#[cfg(test)]
+fn synth_token<const N: usize>(
+    host: &dyn crate::codec::cells::CodecHost,
+) -> Result<String, IrError> {
+    String::from_utf8(synth_token_bytes::<N>(host)?.to_vec()).map_err(|_| entropy_error())
+}
+
+/// `prefix`, `separator` and a fresh N-char token, written straight into the one String the id
+/// is (no token String, no format pass).
+fn prefixed_token<const N: usize>(
+    host: &dyn crate::codec::cells::CodecHost,
+    prefix: &str,
+    separator: &str,
+) -> Result<String, IrError> {
+    let token = synth_token_bytes::<N>(host)?;
+    let token = std::str::from_utf8(&token).map_err(|_| entropy_error())?;
+    let mut id = String::with_capacity(prefix.len() + separator.len() + N);
+    id.push_str(prefix);
+    id.push_str(separator);
+    id.push_str(token);
+    Ok(id)
 }
 
 /// Mint a fresh per-output-item id (`msg_…`, `fc_…`) for the streaming writer, since IR block events
@@ -373,10 +398,7 @@ fn synthesize_item_id(
     host: &dyn crate::codec::cells::CodecHost,
     prefix: &str,
 ) -> Result<String, IrError> {
-    Ok(format!(
-        "{prefix}_{}",
-        synth_token::<ITEM_ID_TOKEN_LEN>(host)?
-    ))
+    prefixed_token::<ITEM_ID_TOKEN_LEN>(host, prefix, "_")
 }
 
 /// Build the Responses `usage` object from [`crate::codec::ir::IrUsage`] with every member the
@@ -418,6 +440,18 @@ fn build_responses_usage(usage: &crate::codec::ir::IrUsage) -> serde_json::Value
 fn zero_responses_usage() -> serde_json::Value {
     build_responses_usage(&crate::codec::ir::IrUsage::default())
 }
+
+/// The request members a `Response` echoes (read by `fill_required_response_members`); the
+/// streaming writer latches only these from the ingress body.
+const REQUEST_ECHO_MEMBERS: [&str; 7] = [
+    keys::INSTRUCTIONS,
+    keys::TOOLS,
+    keys::TOOL_CHOICE,
+    keys::PARALLEL_TOOL_CALLS,
+    keys::METADATA,
+    keys::TEMPERATURE,
+    TOP_P,
+];
 
 /// Fill the members the spec marks required that the writer cannot derive from the IR: the
 /// request-echo fields (`instructions`, `tools`, `tool_choice`, `parallel_tool_calls`, `metadata`,
@@ -525,11 +559,7 @@ fn read_responses_reasoning_effort(word: &str) -> Option<crate::codec::ir::IrRea
 /// Synthesize a `resp_<opaque base62>` id for cross-protocol responses where the backend supplied
 /// none.
 fn synthesize_response_id(host: &dyn crate::codec::cells::CodecHost) -> Result<String, IrError> {
-    Ok(format!(
-        "{}{}",
-        RESPONSE_ID_PREFIX,
-        synth_token::<RESPONSE_ID_TOKEN_LEN>(host)?
-    ))
+    prefixed_token::<RESPONSE_ID_TOKEN_LEN>(host, RESPONSE_ID_PREFIX, "")
 }
 
 /// Accumulate a `system`/`developer` input turn's content into `system_blocks` (feeding
@@ -693,10 +723,10 @@ fn is_response_error_code(signal: &str) -> bool {
 }
 
 /// Keep a native ResponseError code; otherwise project the IR class into that closed enum.
-fn responses_error_code(err: &crate::codec::protocol::IrError) -> String {
+fn responses_error_code(err: &crate::codec::protocol::IrError) -> &str {
     if let Some(s) = err.provider_signal.as_deref() {
         if is_response_error_code(s) {
-            return s.to_string();
+            return s;
         }
     }
     let code = match err.class {
@@ -723,7 +753,7 @@ fn responses_error_code(err: &crate::codec::protocol::IrError) -> String {
              emitting a canonical code and retaining the provider signal in the message"
         );
     }
-    code.to_string()
+    code
 }
 
 #[derive(Clone)]
@@ -1501,16 +1531,22 @@ impl ResponsesWriter {
         };
     }
 
-    /// Store the `response.id` captured on `MessageStart` for terminal events. A poisoned lock is a
-    /// no-op (the terminal arm synthesizes a fresh id).
-    fn set_response_id(&self, id: &str) {
-        self.stream().response_id = Some(id.to_string());
-    }
-
-    /// The captured `response.id`, or `None` if never set (terminal event before `MessageStart`, or
-    /// a poisoned lock); the caller then synthesizes one.
-    fn carried_response_id(&self) -> Option<String> {
-        self.stream().response_id.clone()
+    /// The wire `response.id` for a terminal event: the one captured on `MessageStart`, else (a
+    /// terminal event before `MessageStart`) a fresh one. Written straight from the carried id, with
+    /// no intermediate copy.
+    fn carried_response_id(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+    ) -> Result<serde_json::Value, IrError> {
+        let carried = self
+            .stream()
+            .response_id
+            .as_deref()
+            .map(serde_json::Value::from);
+        match carried {
+            Some(id) => Ok(id),
+            None => synthesize_response_id(host).map(serde_json::Value::from),
+        }
     }
 
     /// Store the `created_at` captured on `MessageStart` for terminal events. A poisoned lock is a
@@ -1549,23 +1585,26 @@ impl ResponsesWriter {
 
     /// The captured `model`, else `DEFAULT_MODEL` (never set, or poisoned lock). Replay keeps every
     /// event's `model` identical and non-null.
-    fn carried_model(&self) -> String {
-        self.stream()
-            .model
-            .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string())
+    fn carried_model(&self) -> serde_json::Value {
+        serde_json::Value::from(self.stream().model.as_deref().unwrap_or(DEFAULT_MODEL))
     }
 
-    /// Store the original ingress request body (see [`ProtocolWriter::set_request_echo`]). A
-    /// poisoned lock is a no-op (echo members take the spec defaults).
+    /// Store the request-echo members of the original ingress request body (see
+    /// [`ProtocolWriter::set_request_echo`]): only the [`REQUEST_ECHO_MEMBERS`] that
+    /// `fill_required_response_members` reads, not the whole body (its `input` can be megabytes).
+    /// A non-object body echoes nothing, as it did when stored whole. A poisoned lock is a no-op
+    /// (echo members take the spec defaults).
     fn store_request_echo(&self, body: &serde_json::Value) {
-        self.stream().request_echo = Some(body.clone());
-    }
-
-    /// The captured request echo, or `None` if never set. `fill_required_response_members` treats
-    /// `None` like an empty object.
-    fn carried_request_echo(&self) -> Option<serde_json::Value> {
-        self.stream().request_echo.clone()
+        let echo = body.as_object().map(|obj| {
+            let mut members = serde_json::Map::new();
+            for key in REQUEST_ECHO_MEMBERS {
+                if let Some(value) = obj.get(key) {
+                    members.insert(key.to_string(), value.clone());
+                }
+            }
+            serde_json::Value::Object(members)
+        });
+        self.stream().request_echo = echo;
     }
 
     /// The next `sequence_number` (0 after [`Self::reset_sequence_number`]) and advance the counter.
