@@ -23,7 +23,7 @@ use busbar_contract::upstream::StatusClass;
 use super::proto_codec::*;
 use crate::codec::usage_count::{CountRead, CountSlot, UsageCount};
 
-use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter, StreamFraming};
+use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 #[rustfmt::skip]

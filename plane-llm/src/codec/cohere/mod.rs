@@ -14,7 +14,7 @@ use busbar_contract::upstream::StatusClass;
 
 use super::proto_codec::*;
 
-use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter, StreamFraming};
+use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter};
 
 pub mod handler;
 #[rustfmt::skip]
