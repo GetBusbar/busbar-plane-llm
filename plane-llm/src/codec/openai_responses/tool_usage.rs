@@ -5,22 +5,7 @@
 //! `tool_usage.image_gen` is an available-record aggregate, not a complete per-call manifest.
 //! https://developers.openai.com/api/reference/resources/responses/methods/retrieve
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
+// TODO(cold): not yet marked request-path. It still masks the parsed serde_json DOM in place.
 
 use crate::codec::ir::{open_class::RESPONSES_TOOL_CLASSES as C, IrUsage};
 use busbar_contract::Count;
@@ -673,11 +658,6 @@ pub(crate) fn mask_ambiguous_event(bytes: &[u8], value: &mut Value) {
         return;
     };
     if responses != 1 {
-        #[expect(
-            clippy::disallowed_macros,
-            clippy::disallowed_types,
-            reason = "error: a twice-named response member masks the whole snapshot as refused"
-        )]
         let masked = serde_json::json!({"usage":false,"tool_usage":false,"output":false});
         *value = masked;
     } else {

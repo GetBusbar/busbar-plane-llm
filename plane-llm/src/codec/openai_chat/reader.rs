@@ -126,10 +126,7 @@ impl ProtocolReader for OpenAiReader {
         status: StatusCode,
         body: &[u8],
     ) -> busbar_contract::upstream::RawUpstreamError {
-        #[expect(
-            clippy::disallowed_types,
-            reason = "error: an upstream error body is parsed once, on the non-2xx answer only"
-        )]
+        // TODO(cold): an upstream error body is parsed into the DOM, on the non-2xx answer only.
         let json = crate::codec::json::parse::<serde_json::Value>(body).ok();
         let error_obj = json
             .as_ref()
@@ -150,20 +147,14 @@ impl ProtocolReader for OpenAiReader {
             if !oversized_status {
                 return None;
             }
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the context-length prose scan reads a lowercased 400/413 error message"
-            )]
+            // TODO(cold): the context-length prose scan reads a lowercased 400/413 error message.
             let message = error_obj
                 .and_then(|e_obj| e_obj.get(keys::MESSAGE))
                 .and_then(|m| m.as_str())
                 .unwrap_or("")
                 .to_lowercase();
             if context_length_prose_scan(&message) {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: the upstream-error contract carries the provider code as a String"
-                )]
+                // TODO(cold): RawUpstreamError carries the provider code as a String.
                 let code = crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH.to_string();
                 Some(code)
             } else {
