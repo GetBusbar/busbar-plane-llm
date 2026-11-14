@@ -520,3 +520,48 @@ fn a_same_protocol_answer_with_no_model_is_relayed_byte_for_byte() {
         assert_eq!(body, stream_far, "{dialect} stream");
     }
 }
+
+/// UNIT: a same-protocol translator ignores a reported model; a `MessageStart` with no model is
+/// re-emitted byte for byte.
+#[test]
+fn a_same_protocol_translator_ignores_the_reported_model() {
+    use crate::codec::proto_stream::StreamTranslate;
+    let host = crate::codec::test_host::HOST;
+    let far = cohere_stream();
+    let run = |reported: Option<&str>| {
+        let mut t = StreamTranslate::new_same_proto("cohere").expect("a cohere translator");
+        if let Some(model) = reported {
+            t.set_reported_model(model);
+        }
+        let mut out = t.feed(host, &far);
+        out.extend(t.finish(host));
+        out
+    };
+    let reported = run(Some("team-alias"));
+    assert_eq!(reported, run(None));
+    assert_eq!(reported, far);
+}
+
+/// UNIT: a Responses writer told the reported model names it on a `response.failed` written before
+/// any `MessageStart` (was `gpt-4o`).
+#[test]
+fn a_responses_writer_names_the_reported_model_on_an_early_failure() {
+    use crate::codec::ir::IrStreamEvent;
+    use crate::codec::openai_responses::ResponsesWriter;
+    use crate::codec::proto_codec::ProtocolWriter;
+    use crate::codec::protocol::IrError;
+    let writer = ResponsesWriter;
+    writer.set_reported_model("team-alias");
+    let (name, frame) = writer
+        .write_response_event(
+            crate::codec::test_host::HOST,
+            &IrStreamEvent::Error(IrError {
+                class: busbar_contract::upstream::StatusClass::ServerError,
+                provider_signal: None,
+                retry_after: None,
+            }),
+        )
+        .expect("a response.failed frame");
+    assert_eq!(name, "response.failed");
+    assert_eq!(frame["response"]["model"], "team-alias");
+}

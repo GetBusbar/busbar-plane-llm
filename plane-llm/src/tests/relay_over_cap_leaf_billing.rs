@@ -26,6 +26,7 @@ fn delivered(protocol: &str, operation: OpVerb, body: &[u8], cap: usize, chunk: 
             handler,
             meter: true,
             translate_cap: cap,
+            reported_model: "",
         },
         operation,
     );
