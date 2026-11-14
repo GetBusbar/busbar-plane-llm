@@ -5,6 +5,8 @@
 //! provider upstream with no allowlist; 1.6.0 refuses one unless `advanced.allow_destinations`
 //! names it.
 
+use std::collections::BTreeSet;
+
 use busbar_contract::abi::sdk::migrate::{Migrate, MigrateNeed, Migrated};
 use busbar_contract::net::url_host;
 use serde_json::Value;
@@ -30,7 +32,12 @@ impl Migrate for LlmMigration {
     fn migrate(settings: Value, from: &str) -> Migrated {
         let mut needs: Vec<MigrateNeed> = Vec::new();
         let providers = settings.get(sections::PROVIDERS).and_then(Value::as_object);
-        for provider in providers.into_iter().flat_map(|p| p.values()) {
+        let reach = reachable(&settings);
+        let dialled = providers
+            .into_iter()
+            .flat_map(|p| p.iter())
+            .filter(|(name, _)| reach.as_ref().is_none_or(|r| r.contains(name.as_str())));
+        for (_, provider) in dialled {
             for key in DIALLED {
                 let host = provider.get(key).and_then(Value::as_str).and_then(url_host);
                 if let Some(need) = host.map(MigrateNeed::AllowDestinationIfPrivate) {
@@ -45,6 +52,34 @@ impl Migrate for LlmMigration {
         }
         Migrated::new(settings, Vec::new(), needs)
     }
+}
+
+/// The providers this deployment can dial: each provider a model names, plus each provider the
+/// deployment's own `providers:` section authors. A catalog-only entry that no model names has no
+/// lane (`Shaping::from_settings` builds lanes from `models:` only), so the plane never dials it,
+/// and it raises no destination need. `None` means the sections came without provenance (no
+/// `SOURCE_DOCUMENTS`), so `providers` is the deployment's own section and every entry is kept,
+/// as today.
+fn reachable(settings: &Value) -> Option<BTreeSet<&str>> {
+    use busbar_contract::abi::sdk::migrate::SOURCE_DOCUMENTS;
+    let authored = settings
+        .get(SOURCE_DOCUMENTS)?
+        .get(sections::PROVIDERS)?
+        .get("authored");
+    let models = settings.get(sections::MODELS).and_then(Value::as_object);
+    Some(
+        authored
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|a| a.keys().map(String::as_str))
+            .chain(
+                models
+                    .into_iter()
+                    .flat_map(|m| m.values())
+                    .filter_map(|m| m.get("provider").and_then(Value::as_str)),
+            )
+            .collect(),
+    )
 }
 
 fn credential_needs(settings: &Value, needs: &mut Vec<MigrateNeed>) {
