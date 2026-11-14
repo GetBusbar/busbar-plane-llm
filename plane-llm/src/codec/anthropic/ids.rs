@@ -13,11 +13,36 @@ pub(super) fn synth_message_id(
 }
 
 /// Mint a native-shaped `req_01` id for the top level of a synthesized error envelope, which
-/// carries a `request_id` on the native API.
-pub(super) fn synth_request_id(
+/// carries a `request_id` on the native API. Private to this module: the only mints are the two
+/// sanctioned ones below (UPG-A26c: a stream's error frame names the id its head stated).
+fn mint_request_id(host: &dyn crate::codec::cells::CodecHost) -> Result<String, IrError> {
+    synth_id_with_prefix(host, "req_")
+}
+
+impl AnthropicWriter {
+    /// THE STREAM'S request id for a terminal error frame: the one its head stated, else a fresh
+    /// mint (not stored: a stream whose head stated no id has nothing to agree with).
+    pub(super) fn carried_request_id(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+    ) -> Option<String> {
+        let latched = self.stream.lock().request_id.clone();
+        latched.or_else(|| mint_request_id(host).ok())
+    }
+
+    /// A fresh request id for a whole, stream-less error envelope (`auth.rs`): there is no stream
+    /// head to agree with.
+    pub(super) fn envelope_request_id(host: &dyn crate::codec::cells::CodecHost) -> Option<String> {
+        mint_request_id(host).ok()
+    }
+}
+
+/// The raw `req_` mint, for the tests that exercise the minter itself.
+#[cfg(test)]
+pub(super) fn minted_request_id(
     host: &dyn crate::codec::cells::CodecHost,
 ) -> Result<String, IrError> {
-    synth_id_with_prefix(host, "req_")
+    mint_request_id(host)
 }
 
 /// The same `req_01<24 base62>` id built from entropy the caller supplies (a plane may read no

@@ -35,6 +35,7 @@ mod map;
 pub mod handler;
 mod origin;
 mod reader;
+mod response_id;
 mod slots;
 mod writer;
 
@@ -236,7 +237,7 @@ struct LogprobAccum {
 /// `text_block_open` bool cannot pair BlockStart/BlockStop per index.
 const TEXT_INDEX_KEY_OFFSET: usize = 1_000;
 
-/// Base62 alphabet for the opaque suffix of native ids ([`synthesize_item_id`], [`synthesize_response_id`]).
+/// Base62 alphabet for the opaque suffix of native ids ([`synthesize_item_id`], [`response_id`]).
 const BASE62: &[u8; 62] = crate::codec::dialect::BASE62_ALPHABET;
 
 /// Width of the base62 suffix on a synthesized item id. Native ids carry a long opaque token, so 48
@@ -455,11 +456,15 @@ const REQUEST_ECHO_MEMBERS: [&str; 7] = [
 
 /// Fill the members the spec marks required that the writer cannot derive from the IR: the
 /// request-echo fields (`instructions`, `tools`, `tool_choice`, `parallel_tool_calls`, `metadata`,
-/// `temperature`, `top_p`) and nullable `incomplete_details`.
+/// `temperature`, `top_p`) and nullable `incomplete_details`. A sampling member (`temperature`,
+/// `top_p`) the caller did not echo is `unstated_sampling`: `None` writes `null` (the spec types
+/// both `number | null`), the truthful value when neither the caller nor the far end stated one.
 fn fill_required_response_members(
     obj: &mut serde_json::Map<String, serde_json::Value>,
     echo: Option<&serde_json::Value>,
+    unstated_sampling: Option<f64>,
 ) {
+    let unstated = || unstated_sampling.map_or(serde_json::Value::Null, serde_json::Value::from);
     let echoed = |key: &str| {
         echo.and_then(|e| e.get(key))
             .filter(|v| !v.is_null())
@@ -489,12 +494,9 @@ fn fill_required_response_members(
         ),
         (
             keys::TEMPERATURE,
-            echoed(keys::TEMPERATURE).unwrap_or_else(|| serde_json::json!(1.0)),
+            echoed(keys::TEMPERATURE).unwrap_or_else(unstated),
         ),
-        (
-            TOP_P,
-            echoed(TOP_P).unwrap_or_else(|| serde_json::json!(1.0)),
-        ),
+        (TOP_P, echoed(TOP_P).unwrap_or_else(unstated)),
     ];
     for (key, value) in defaults {
         obj.entry(key.to_string()).or_insert(value);
@@ -554,12 +556,6 @@ fn read_responses_reasoning_effort(word: &str) -> Option<crate::codec::ir::IrRea
         other => crate::codec::ir::IrReasoningEffort::parse_extended(other)
             .map(crate::codec::ir::IrReasoningAsk::Effort),
     }
-}
-
-/// Synthesize a `resp_<opaque base62>` id for cross-protocol responses where the backend supplied
-/// none.
-fn synthesize_response_id(host: &dyn crate::codec::cells::CodecHost) -> Result<String, IrError> {
-    prefixed_token::<RESPONSE_ID_TOKEN_LEN>(host, RESPONSE_ID_PREFIX, "")
 }
 
 /// Accumulate a `system`/`developer` input turn's content into `system_blocks` (feeding
@@ -1583,10 +1579,24 @@ impl ResponsesWriter {
         }
     }
 
-    /// The captured `model`, else `DEFAULT_MODEL` (never set, or poisoned lock). Replay keeps every
-    /// event's `model` identical and non-null.
-    fn carried_model(&self) -> serde_json::Value {
-        serde_json::Value::from(self.stream().model.as_deref().unwrap_or(DEFAULT_MODEL))
+    /// The captured `model`, else the model the caller's request named (its echo: a same-dialect
+    /// stream whose far end stated none), else `DEFAULT_MODEL` (never set, or poisoned lock).
+    /// Replay keeps every event's `model` identical and non-null.
+    fn carried_model(&self) -> String {
+        let stream = self.stream();
+        stream
+            .model
+            .clone()
+            .or_else(|| {
+                stream
+                    .request_echo
+                    .as_ref()
+                    .and_then(|echo| echo.get(keys::MODEL))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|m| !m.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| DEFAULT_MODEL.to_string())
     }
 
     /// Store the request-echo members of the original ingress request body (see

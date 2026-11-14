@@ -1441,6 +1441,10 @@ struct AnthropicStream {
     /// Anthropic reader emits `MessageStart` 1:1 with the upstream frame, so a duplicate can reach
     /// this writer; a native id is fixed for the life of the message, so the first one wins.
     message_id: Option<String>,
+    /// The request id the caller's answer head states (see
+    /// [`ProtocolWriter::set_stream_request_id`]); a terminal error frame names it. The first one
+    /// wins, like `message_id`.
+    request_id: Option<String>,
 }
 
 /// Value-namespace constructor for [`AnthropicWriter`]. `protocol_for` builds a fresh writer per
@@ -1454,6 +1458,7 @@ pub const AnthropicWriter: AnthropicWriter = AnthropicWriter {
         tool_input_started: std::collections::BTreeSet::new(),
         invalid_tool_input: false,
         message_id: None,
+        request_id: None,
     }),
 };
 
@@ -1497,6 +1502,14 @@ impl AnthropicWriter {
         let id = mint()?;
         stream.message_id = Some(id.clone());
         Ok(id)
+    }
+
+    /// Latch the request id the stream's head stated; the first one wins.
+    fn latch_request_id(&self, id: &str) {
+        let mut stream = self.stream.lock();
+        if stream.request_id.is_none() {
+            stream.request_id = Some(id.to_string());
+        }
     }
 
     /// Record that a `content_block_start` was WRITTEN for IR block `index`, so it owes a closing

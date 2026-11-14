@@ -40,6 +40,11 @@ impl ProtocolWriter for AnthropicWriter {
         Box::new(self.clone())
     }
 
+    /// Latch the request id the caller's head states; the stream's error frame names it.
+    fn set_stream_request_id(&self, id: &str) {
+        self.latch_request_id(id);
+    }
+
     fn upstream_path(&self) -> &str {
         PATH_UPSTREAM
     }
@@ -801,7 +806,7 @@ impl ProtocolWriter for AnthropicWriter {
 
                 data_obj.insert(
                     super::REQUEST_ID.to_string(),
-                    serde_json::json!(synth_request_id(host).ok()),
+                    serde_json::json!(self.carried_request_id(host)),
                 );
                 Some((
                     keys::ERROR_WORD.to_string(),

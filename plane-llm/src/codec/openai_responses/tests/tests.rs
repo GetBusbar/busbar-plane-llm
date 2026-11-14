@@ -3098,7 +3098,9 @@ fn test_message_start_emits_identity() {
 fn test_synthesize_response_id_unique() {
     let n = 1000;
     let ids: std::collections::HashSet<String> = (0..n)
-        .map(|_| synthesize_response_id(crate::codec::test_host::HOST).expect("test entropy"))
+        .map(|_| {
+            response_id::minted_response_id(crate::codec::test_host::HOST).expect("test entropy")
+        })
         .collect();
     assert_eq!(
         ids.len(),
@@ -3118,7 +3120,8 @@ fn test_synth_token_meets_minimum_width() {
     const { assert!(ITEM_ID_TOKEN_LEN >= MIN_TOKEN_LEN) };
     const { assert!(RESPONSE_ID_TOKEN_LEN >= MIN_TOKEN_LEN) };
 
-    let resp_id = synthesize_response_id(crate::codec::test_host::HOST).expect("test entropy");
+    let resp_id =
+        response_id::minted_response_id(crate::codec::test_host::HOST).expect("test entropy");
     let resp_suffix = resp_id
         .strip_prefix("resp_")
         .expect("synthesized response id uses resp_ prefix");
@@ -4885,7 +4888,7 @@ fn test_write_error_maps_overloaded_to_server_error() {
 /// fingerprint a proxied response or extract the server clock from the id.
 #[test]
 fn test_synthesize_response_id_is_opaque_native_length() {
-    let id = synthesize_response_id(crate::codec::test_host::HOST).expect("test entropy");
+    let id = response_id::minted_response_id(crate::codec::test_host::HOST).expect("test entropy");
     let suffix = id.strip_prefix("resp_").expect("resp_ prefix");
     assert_eq!(
         suffix.len(),
@@ -4943,7 +4946,8 @@ fn test_synthesized_ids_are_unique() {
     for _ in 0..10_000 {
         assert!(
             seen.insert(
-                synthesize_response_id(crate::codec::test_host::HOST).expect("test entropy")
+                response_id::minted_response_id(crate::codec::test_host::HOST)
+                    .expect("test entropy")
             ),
             "duplicate resp_ id"
         );
@@ -7302,11 +7306,12 @@ fn test_responses_usage_carries_all_required_fields() {
 /// `parallel_tool_calls`, `metadata`, `temperature`, `top_p`) and the nullable
 /// `incomplete_details` — must be PRESENT on the non-stream body and on the inner `response` of
 /// every lifecycle event (`response.created`, `response.completed`, `response.failed`), with the
-/// spec's default values where the IR carries nothing; and every `output_text` part (and the
-/// streaming `output_text.delta`/`.done` events) must carry `logprobs`.
+/// spec's default values where the IR carries nothing (a lifecycle event states `null` for a
+/// `temperature`/`top_p` nobody stated, UPG-A26c; the whole body keeps `1.0`); and every
+/// `output_text` part (and the streaming `output_text.delta`/`.done` events) must carry `logprobs`.
 #[test]
 fn responses_spec_required_members_present_on_every_response_shape() {
-    fn assert_required(resp: &serde_json::Value, ctx: &str) {
+    fn assert_required(resp: &serde_json::Value, ctx: &str, sampling: serde_json::Value) {
         for key in [
             "id",
             "object",
@@ -7333,8 +7338,8 @@ fn responses_spec_required_members_present_on_every_response_shape() {
         assert_eq!(resp["tool_choice"], "auto", "{ctx}");
         assert_eq!(resp["parallel_tool_calls"], true, "{ctx}");
         assert_eq!(resp["metadata"], serde_json::json!({}), "{ctx}");
-        assert_eq!(resp["temperature"], 1.0, "{ctx}");
-        assert_eq!(resp["top_p"], 1.0, "{ctx}");
+        assert_eq!(resp["temperature"], sampling, "{ctx}");
+        assert_eq!(resp["top_p"], sampling, "{ctx}");
         if let Some(usage) = resp.get("usage") {
             assert!(usage.is_object(), "{ctx}: usage must be an object: {usage}");
             assert!(
@@ -7377,7 +7382,7 @@ fn responses_spec_required_members_present_on_every_response_shape() {
             ..Default::default()
         },
     );
-    assert_required(&body, "non-stream body");
+    assert_required(&body, "non-stream body", serde_json::json!(1.0));
     assert_eq!(body["incomplete_details"], serde_json::Value::Null);
 
     let truncated = non_stream.write_response(
@@ -7399,7 +7404,11 @@ fn responses_spec_required_members_present_on_every_response_shape() {
             ..Default::default()
         },
     );
-    assert_required(&truncated, "non-stream incomplete body");
+    assert_required(
+        &truncated,
+        "non-stream incomplete body",
+        serde_json::json!(1.0),
+    );
     assert_eq!(
         truncated["incomplete_details"]["reason"],
         "max_output_tokens"
@@ -7418,7 +7427,11 @@ fn responses_spec_required_members_present_on_every_response_shape() {
             },
         )
         .expect("created");
-    assert_required(&created.1["response"], "response.created");
+    assert_required(
+        &created.1["response"],
+        "response.created",
+        serde_json::Value::Null,
+    );
 
     let opened = writer.write_response_events(
         crate::codec::test_host::HOST,
@@ -7465,7 +7478,11 @@ fn responses_spec_required_members_present_on_every_response_shape() {
             },
         )
         .expect("completed");
-    assert_required(&completed.1["response"], "response.completed");
+    assert_required(
+        &completed.1["response"],
+        "response.completed",
+        serde_json::Value::Null,
+    );
 
     let failed = writer
         .write_response_event(
@@ -7477,7 +7494,11 @@ fn responses_spec_required_members_present_on_every_response_shape() {
             }),
         )
         .expect("failed");
-    assert_required(&failed.1["response"], "response.failed");
+    assert_required(
+        &failed.1["response"],
+        "response.failed",
+        serde_json::Value::Null,
+    );
 }
 
 /// Streamed token logprobs (an IR `LogprobsDelta`) are buffered and emitted on the

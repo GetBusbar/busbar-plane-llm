@@ -991,7 +991,7 @@ fn synth_message_id_no_collision_under_rapid_minting() {
 fn synth_request_id_no_collision_under_rapid_minting() {
     let n = 10_000;
     let ids: std::collections::HashSet<String> = (0..n)
-        .map(|_| synth_request_id(crate::codec::test_host::HOST).expect("test entropy"))
+        .map(|_| minted_request_id(crate::codec::test_host::HOST).expect("test entropy"))
         .collect();
     assert_eq!(
         ids.len(),
@@ -1393,7 +1393,7 @@ fn redacted_thinking_response_round_trips_as_native_block() {
 fn synth_id_uniform_and_unique_under_burst() {
     let n = 20_000usize;
     let ids: Vec<String> = (0..n)
-        .map(|_| synth_request_id(crate::codec::test_host::HOST).expect("test entropy"))
+        .map(|_| minted_request_id(crate::codec::test_host::HOST).expect("test entropy"))
         .collect();
     let unique: std::collections::HashSet<&String> = ids.iter().collect();
     assert_eq!(
@@ -1434,7 +1434,7 @@ fn synth_id_uniform_and_unique_under_burst() {
 /// or alphabet — `req_01` + 24 base62 chars = 30 total.
 #[test]
 fn synth_id_matches_native_length_and_alphabet() {
-    let id = synth_request_id(crate::codec::test_host::HOST).expect("test entropy");
+    let id = minted_request_id(crate::codec::test_host::HOST).expect("test entropy");
     assert_eq!(id.len(), 30, "native 30-char length");
     let token = id.strip_prefix("req_01").expect("req_01 prefix");
     assert_eq!(token.len(), 24, "24-char base62 token");
@@ -2081,7 +2081,7 @@ fn synth_ids_match_native_shape_base62_versioned_fixed_length() {
         "msg_",
     );
     check(
-        &synth_request_id(crate::codec::test_host::HOST).expect("test entropy"),
+        &minted_request_id(crate::codec::test_host::HOST).expect("test entropy"),
         "req_",
     );
 }
@@ -2093,8 +2093,8 @@ fn synth_ids_are_csprng_unique_within_tick() {
     let a = synth_message_id(crate::codec::test_host::HOST).expect("test entropy");
     let b = synth_message_id(crate::codec::test_host::HOST).expect("test entropy");
     assert_ne!(a, b, "two synthesized message ids must never collide");
-    let ra = synth_request_id(crate::codec::test_host::HOST).expect("test entropy");
-    let rb = synth_request_id(crate::codec::test_host::HOST).expect("test entropy");
+    let ra = minted_request_id(crate::codec::test_host::HOST).expect("test entropy");
+    let rb = minted_request_id(crate::codec::test_host::HOST).expect("test entropy");
     assert_ne!(ra, rb, "two synthesized request ids must never collide");
 
     for id in [&a, &b, &ra, &rb] {
