@@ -106,6 +106,13 @@ controls never silently become another provider's cache settings. Legacy native
 `prompt_cache_retention` remains separate and cannot be combined with the new
 model contract. Prices always follow reported usage, not the requested TTL.
 
+OpenAI Chat reads `usage.prompt_tokens_details.cache_write_tokens` the same way:
+it is ledgered as `cache_write`, split from `prompt_tokens` beside
+`cached_tokens`, and a `prompt_tokens_details.cache_write_tokens_details`
+partition follows the rule above. On both dialects, cached plus cache-write
+tokens above the prompt total refuse the input-side counts (an explained
+`refused_counts` entry) instead of over-billing input; output stays billable.
+
 The split classes belong to the existing token family and declare `cache_write`
 as their parent through neutral host metadata. Host cap/reporting projections
 include both children in that reserved total; raw metering and pricing retain
