@@ -4,22 +4,8 @@
 //! OpenAI `RequestHandler` and its OperationHandlers. OperationHandlers are pure codecs — wire ↔ IR,
 //! both directions, nothing else: moderation, embeddings, images, audio, and chat each get one.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
+// TODO(cold): not yet marked request-path. Its refusals carry decoder text and a formatted count,
+// which need the central `cold` module; it also still walks the serde_json DOM.
 
 use crate::codec::cells::{CodecError, IngressReject, RequestHandler};
 use crate::codec::ir::moderation::{
@@ -138,10 +124,7 @@ fn sanitize_mime_type(raw: &str) -> Cow<'_, str> {
     } else if core.is_ascii() {
         Cow::Borrowed(core)
     } else {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a MIME type carrying non-ASCII is malformed input; only its repair copies"
-        )]
+        // TODO(cold): only a malformed (non-ASCII) MIME type is copied, to repair it.
         let repaired: String = core.chars().filter(char::is_ascii).collect();
         Cow::Owned(repaired)
     }
@@ -477,10 +460,7 @@ fn parse_transcription_usage(wire: &[u8], u: &Value) -> Result<Option<Billing>, 
             if u.get(super::SECONDS).is_none() {
                 return Ok(None);
             }
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the malformed-usage refusal names the bad count; built only on failure"
-            )]
+            // TODO(cold): the malformed-usage refusal names the bad count.
             let seconds = busbar_contract::Count::read_at(wire, "/usage/seconds")
                 .map_err(|e| CodecError::Malformed(format!("usage.seconds: {e}")))?
                 .ok_or_else(|| {
@@ -1159,10 +1139,7 @@ pub fn read_speech_request(
     body: &[u8],
     _content_type: &str,
 ) -> Result<crate::codec::ir::audio::SpeechReq, IngressReject> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the parse refusal carries the decoder's message; built only on failure"
-    )]
+    // TODO(cold): the parse refusal carries the decoder's message.
     let wire: Value =
         serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
     let get = |k: &str| {
@@ -1230,10 +1207,7 @@ pub fn read_embeddings_request(
     body: &[u8],
     _content_type: &str,
 ) -> Result<crate::codec::ir::embeddings::EmbeddingsReq, IngressReject> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the parse refusal carries the decoder's message; built only on failure"
-    )]
+    // TODO(cold): the parse refusal carries the decoder's message.
     let wire: Value =
         serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
     let model = wire
@@ -1288,10 +1262,7 @@ pub fn read_embeddings_request(
 pub fn read_embeddings_response(
     wire: &[u8],
 ) -> Result<crate::codec::ir::embeddings::EmbeddingsResp, CodecError> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the parse refusal carries the decoder's message; built only on failure"
-    )]
+    // TODO(cold): the parse refusal carries the decoder's message.
     let v: Value =
         serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
     let embeddings = v
@@ -1361,10 +1332,7 @@ pub fn read_image_request(
     body: &[u8],
     _content_type: &str,
 ) -> Result<crate::codec::ir::image::ImageReq, IngressReject> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the parse refusal carries the decoder's message; built only on failure"
-    )]
+    // TODO(cold): the parse refusal carries the decoder's message.
     let wire: Value =
         serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
     let model = wire
@@ -1453,10 +1421,7 @@ fn read_image_usage(
 
 /// Wire -> concrete `ImageResp` parse, extracted from the `OperationHandler::read_response`
 pub fn read_image_response(wire: &[u8]) -> Result<crate::codec::ir::image::ImageResp, CodecError> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the parse refusal carries the decoder's message; built only on failure"
-    )]
+    // TODO(cold): the parse refusal carries the decoder's message.
     let v: Value =
         serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
     let images: Vec<ImageOutput> = v
@@ -1510,10 +1475,7 @@ pub fn read_moderation_request(
     body: &[u8],
     _content_type: &str,
 ) -> Result<crate::codec::ir::moderation::ModerationReq, IngressReject> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the parse refusal carries the decoder's message; built only on failure"
-    )]
+    // TODO(cold): the parse refusal carries the decoder's message.
     let wire: Value =
         serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
     let model = wire
@@ -1533,10 +1495,7 @@ pub fn read_moderation_request(
 pub fn read_moderation_response(
     wire: &[u8],
 ) -> Result<crate::codec::ir::moderation::ModerationResp, CodecError> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the parse refusal carries the decoder's message; built only on failure"
-    )]
+    // TODO(cold): the parse refusal carries the decoder's message.
     let v: Value =
         serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
     let results = v
