@@ -23,7 +23,7 @@ fn arrived(dialect: &'static str) -> Arrived {
         operation: OpVerb::IMAGE,
         model: "model".into(),
         content_type: "application/json".into(),
-        body: br#"{"prompt":"a cat"}"#.to_vec(),
+        body: br#"{"prompt":"a cat"}"#.to_vec().into(),
         parsed: Some(serde_json::json!({"prompt":"a cat"})),
         path: if dialect == "gemini" {
             "/v1beta/models/imagen:predict".into()
@@ -106,7 +106,7 @@ fn answer(dialect: &'static str, pieces: &[&[u8]]) -> (Vec<Piece<'static>>, Diag
 
 /// The caller's answer for one piece: `(verdict, fault reason)`.
 fn verdict(piece: &Piece<'static>) -> (u32, String) {
-    let answer = to_caller(piece.clone());
+    let answer = to_caller(piece.clone(), &mut Vec::new());
     (
         answer.verdict,
         String::from_utf8_lossy(&answer.fault_reason).into_owned(),
