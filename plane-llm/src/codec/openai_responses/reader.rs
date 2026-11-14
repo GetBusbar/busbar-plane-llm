@@ -46,10 +46,7 @@ fn wire_index(data: &serde_json::Value, key: &str) -> Option<usize> {
 }
 
 fn invalid_stream_index() -> IrStreamEvent {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a malformed stream index ends the stream; IrError owns its signal"
-    )]
+    // TODO(cold): IrError owns its signal as a String.
     let provider_signal = Some("invalid_response_index".to_string());
     IrStreamEvent::Error(IrError {
         class: StatusClass::ServerError,
@@ -212,18 +209,12 @@ impl ProtocolReader for ResponsesReader {
             if !oversized_status {
                 return None;
             }
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: an oversized-request refusal body is lowered once for the prose scan"
-            )]
+            // TODO(cold): an oversized-request refusal body is lowered once for the prose scan.
             let lower = String::from_utf8_lossy(body).to_lowercase();
             if !crate::codec::dialect::context_length_prose_scan(&lower) {
                 return None;
             }
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: RawUpstreamError owns its provider code"
-            )]
+            // TODO(cold): RawUpstreamError owns its provider code as a String.
             let code = crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH.to_string();
             Some(code)
         });
@@ -1142,10 +1133,7 @@ impl ProtocolReader for ResponsesReader {
                             .unwrap_or(SIGNAL_RESPONSE_FAILED);
 
                         let class = class_for_response_failed(signal);
-                        #[expect(
-                            clippy::disallowed_methods,
-                            reason = "error: a failed response becomes an IrError, which owns its signal"
-                        )]
+                        // TODO(cold): IrError owns its signal as a String.
                         let provider_signal = Some(signal.to_string());
 
                         let usage = match read_responses_usage(
@@ -1280,10 +1268,7 @@ impl ProtocolReader for ResponsesReader {
                     out.push(IrStreamEvent::MessageStop);
                 } else if event_type == EVT_RESPONSE_FAILED {
                     let signal = SIGNAL_RESPONSE_FAILED;
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "error: a failed response becomes an IrError, which owns its signal"
-                    )]
+                    // TODO(cold): IrError owns its signal as a String.
                     let provider_signal = Some(signal.to_string());
                     out.push(IrStreamEvent::Error(IrError {
                         class: class_for_response_failed(signal),
@@ -1316,10 +1301,7 @@ impl ProtocolReader for ResponsesReader {
                     .get(keys::CODE)
                     .and_then(|code| code.as_str())
                     .unwrap_or(SIGNAL_RESPONSE_FAILED);
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: a stream error event becomes an IrError, which owns its signal"
-                )]
+                // TODO(cold): IrError owns its signal as a String.
                 let provider_signal = Some(signal.to_string());
                 out.push(IrStreamEvent::Error(IrError {
                     class: class_for_response_failed(signal),
@@ -1357,10 +1339,7 @@ impl ProtocolReader for ResponsesReader {
                 .unwrap_or(SIGNAL_RESPONSE_FAILED);
 
             let class = class_for_response_failed(signal);
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: a failed response becomes an IrError, which owns its signal"
-            )]
+            // TODO(cold): IrError owns its signal as a String.
             let provider_signal = Some(signal.to_string());
             return Err(IrError {
                 class,
