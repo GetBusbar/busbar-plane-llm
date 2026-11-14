@@ -120,9 +120,9 @@ pub trait TranslateCodec: OperationHandler {
                 let bytes = ir.write_egress_request_bytes(egress_proto, model);
 
                 if bytes.is_empty() {
-                    return Err(TranslateReqReject::Unrepresentable(format!(
-                        "this request cannot be written onto {egress_proto}"
-                    )));
+                    // TODO(cold): the refusal names the egress protocol the request cannot reach.
+                    let reason = format!("this request cannot be written onto {egress_proto}");
+                    return Err(TranslateReqReject::Unrepresentable(reason));
                 }
                 Ok(TranslatedRequest {
                     wire: EgressWire::Bytes(bytes),

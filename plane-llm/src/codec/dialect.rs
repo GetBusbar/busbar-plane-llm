@@ -73,10 +73,32 @@ pub fn warn_dropped<'a>(dropped: impl IntoIterator<Item = &'a str>, warn: &DropW
                     parameter = name,
                     path = %path,
                     "{}",
-                    template.replace("{slot}", name)
+                    SlotFilled { template, name }
                 );
             }
         }
+    }
+}
+
+/// A [`DropWarn::Parameter`] template with each `{slot}` filled by the dropped name, rendered
+/// straight into the log line: the same text `template.replace("{slot}", name)` builds, without
+/// the per-drop String.
+struct SlotFilled<'a> {
+    template: &'a str,
+    name: &'a str,
+}
+
+impl std::fmt::Display for SlotFilled<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut pieces = self.template.split("{slot}");
+        if let Some(first) = pieces.next() {
+            f.write_str(first)?;
+        }
+        for piece in pieces {
+            f.write_str(self.name)?;
+            f.write_str(piece)?;
+        }
+        Ok(())
     }
 }
 
@@ -84,6 +106,7 @@ pub fn warn_dropped<'a>(dropped: impl IntoIterator<Item = &'a str>, warn: &DropW
 /// with the `ir_parse` lane signal, one constructor so every reader refuses alike.
 #[must_use]
 pub fn ir_parse_error() -> crate::codec::protocol::IrError {
+    // TODO(cold): an unreadable body is refused with the ir_parse lane signal.
     crate::codec::protocol::IrError {
         class: busbar_contract::upstream::StatusClass::ClientError,
         provider_signal: Some(crate::codec::framework::SIGNAL_IR_PARSE.to_string()),
@@ -102,6 +125,7 @@ pub fn context_length_prose_scan(text: &str) -> bool {
 
 /// Map an OpenAI-family error `type` to its canonical `code`, shared by the Chat and `/v1/responses`
 pub fn bearer_error_code(error_type: &str) -> serde_json::Value {
+    // TODO(cold): an error body names its canonical OpenAI code.
     match error_type {
         ERR_TYPE_AUTHENTICATION => serde_json::Value::String(CODE_INVALID_API_KEY.to_string()),
 
@@ -214,7 +238,10 @@ pub fn sse_event_type(frame: &[u8]) -> &str {
 pub fn tool_arguments_to_string(input: &serde_json::Value) -> String {
     match input {
         serde_json::Value::String(s) => s.clone(),
-        other => crate::codec::json::to_string(other).unwrap_or_else(|_| "{}".to_string()),
+        other => crate::codec::json::to_string(other).unwrap_or_else(|_| {
+            // TODO(cold): an unserializable tool input renders as the empty object.
+            "{}".to_string()
+        }),
     }
 }
 

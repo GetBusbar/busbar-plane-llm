@@ -479,6 +479,24 @@ impl ChatOperation {
     }
 }
 
+/// The refusal text for a chat operation named with no protocol behind it.
+fn unknown_protocol(name: &str) -> String {
+    // TODO(cold): the refusal names the protocol that has no chat codec.
+    format!("unknown protocol {name}")
+}
+
+/// A dialect reader's refusal rendered as the operation's error text.
+fn debug_text(e: &dyn std::fmt::Debug) -> String {
+    // TODO(cold): a refused body carries its reader's refusal text.
+    format!("{e:?}")
+}
+
+/// A JSON parse failure rendered as the operation's error text.
+fn display_text(e: &dyn std::fmt::Display) -> String {
+    // TODO(cold): an unparseable body carries its parser's message.
+    e.to_string()
+}
+
 /// Validate a chat response once, retaining its provider-failure classification and usage tap.
 pub(crate) fn inspect_response_usage(
     host: &dyn crate::codec::cells::CodecHost,
@@ -592,11 +610,11 @@ impl OperationHandler for ChatOperation {
     fn read_request_value(&self, v: &Value) -> Result<Box<dyn IrHandle>, IngressReject> {
         let p = self
             .proto()
-            .ok_or_else(|| IngressReject::BadRequest(format!("unknown protocol {}", self.0)))?;
+            .ok_or_else(|| IngressReject::BadRequest(unknown_protocol(self.0)))?;
         p.reader()
             .read_request(v)
             .map(|r| Box::new(ChatReqHandle(r, Default::default())) as Box<dyn IrHandle>)
-            .map_err(|e| IngressReject::BadRequest(format!("{e:?}")))
+            .map_err(|e| IngressReject::BadRequest(debug_text(&e)))
     }
     fn read_response_value(
         &self,
@@ -605,7 +623,7 @@ impl OperationHandler for ChatOperation {
     ) -> Result<Box<dyn IrHandle>, CodecError> {
         let p = self
             .proto()
-            .ok_or_else(|| CodecError::Malformed(format!("unknown protocol {}", self.0)))?;
+            .ok_or_else(|| CodecError::Malformed(unknown_protocol(self.0)))?;
         p.reader()
             .read_response(host, v)
             .map(|r| {
@@ -615,22 +633,22 @@ impl OperationHandler for ChatOperation {
                     false,
                 )) as Box<dyn IrHandle>
             })
-            .map_err(|e| CodecError::Malformed(format!("{e:?}")))
+            .map_err(|e| CodecError::Malformed(debug_text(&e)))
     }
     fn read_request(
         &self,
         body: &[u8],
         _content_type: &str,
     ) -> Result<Box<dyn IrHandle>, IngressReject> {
-        let v: Value =
-            serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
+        let v: Value = serde_json::from_slice(body)
+            .map_err(|e| IngressReject::BadRequest(display_text(&e)))?;
         let p = self
             .proto()
-            .ok_or_else(|| IngressReject::BadRequest(format!("unknown protocol {}", self.0)))?;
+            .ok_or_else(|| IngressReject::BadRequest(unknown_protocol(self.0)))?;
         p.reader()
             .read_request(&v)
             .map(|r| Box::new(ChatReqHandle(r, Default::default())) as Box<dyn IrHandle>)
-            .map_err(|e| IngressReject::BadRequest(format!("{e:?}")))
+            .map_err(|e| IngressReject::BadRequest(debug_text(&e)))
     }
     fn read_response(
         &self,
@@ -643,13 +661,13 @@ impl OperationHandler for ChatOperation {
             })?;
         }
         let mut v: Value =
-            serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
+            serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(display_text(&e)))?;
         if self.0 == "responses" {
             super::openai_responses::tool_usage::mask_ambiguous(wire, &mut v);
         }
         let p = self
             .proto()
-            .ok_or_else(|| CodecError::Malformed(format!("unknown protocol {}", self.0)))?;
+            .ok_or_else(|| CodecError::Malformed(unknown_protocol(self.0)))?;
         p.reader()
             .read_response(host, &v)
             .map(|r| {
@@ -659,6 +677,6 @@ impl OperationHandler for ChatOperation {
                     false,
                 )) as Box<dyn IrHandle>
             })
-            .map_err(|e| CodecError::Malformed(format!("{e:?}")))
+            .map_err(|e| CodecError::Malformed(debug_text(&e)))
     }
 }

@@ -15,17 +15,17 @@ use busbar_contract::ir::handle::sealed::Sealed;
 use busbar_contract::ir::handle::IrHandle;
 use busbar_contract::operation::OpVerb;
 use busbar_contract::SlabBytes;
-use bytes::Bytes;
 use serde_json::Value;
 
 /// A leaf dialect writer's request body as the contract's byte slab the handle hands the engine.
-fn slab(body: Bytes) -> SlabBytes {
-    SlabBytes::from(&body[..])
+fn slab(body: &[u8]) -> SlabBytes {
+    SlabBytes::from(body)
 }
 
 /// The refusal a transcription writer's empty write becomes: a request always carries its model, so
 /// a writer that wrote nothing refused it (invalid audio or a form delimiter in its bytes).
 fn unwritable(egress_proto: &str) -> String {
+    // TODO(cold): the refusal names the egress protocol the audio cannot reach.
     format!(
         "this request cannot be written onto {egress_proto}: its audio cannot be represented in \
          the form it would be sent in"
@@ -54,7 +54,7 @@ macro_rules! leaf_handles {
                 Box::new(self.0.clone())
             }
             fn set_model(&mut self, model: &str) {
-                self.0.model = model.to_string();
+                model.clone_into(&mut self.0.model);
             }
             fn write_egress_request(
                 &mut self,
@@ -68,17 +68,17 @@ macro_rules! leaf_handles {
                 leaf_handles!(@refuse $refuse bytes egress_proto);
                 match serde_json::from_slice::<Value>(&bytes) {
                     Ok(v) => EgressWire::Json(v),
-                    Err(_) if self.0.model == model => EgressWire::Bytes(slab(bytes)),
+                    Err(_) if self.0.model == model => EgressWire::Bytes(slab(&bytes)),
                     Err(_) => {
-                        self.0.model = model.to_string();
-                        EgressWire::Bytes(slab(super::leaf_codec::$write_req(egress_proto, &self.0)))
+                        model.clone_into(&mut self.0.model);
+                        EgressWire::Bytes(slab(&super::leaf_codec::$write_req(egress_proto, &self.0)))
                     }
                 }
             }
             fn write_egress_request_bytes(&mut self, egress_proto: &str, model: &str) -> SlabBytes {
                 leaf_handles!(@format_bytes $req, self.0, egress_proto);
-                self.0.model = model.to_string();
-                slab(super::leaf_codec::$write_req(egress_proto, &self.0))
+                model.clone_into(&mut self.0.model);
+                slab(&super::leaf_codec::$write_req(egress_proto, &self.0))
             }
         }
 
@@ -130,7 +130,7 @@ macro_rules! leaf_handles {
     (@response_echo TranscriptionRespHandle) => {
         fn apply_request_echo(&mut self, request: &Value) {
             if let Some(format) = request.get("response_format").and_then(Value::as_str) {
-                self.0.response_format = Some(format.to_string());
+                format.clone_into(self.0.response_format.get_or_insert_with(String::new));
             }
         }
     };
@@ -144,7 +144,7 @@ macro_rules! leaf_handles {
     (@prepare_model TranscriptionReqHandle, $ir:expr, $proto:ident, $model:ident) => {
         // OpenAI transcription writes multipart, whose model cannot be stamped as JSON later.
         if $proto == super::proto_codec::PROTO_OPENAI {
-            $ir.model = $model.to_string();
+            $model.clone_into(&mut $ir.model);
         }
     };
     (@prepare_model $other:ident, $ir:expr, $proto:ident, $model:ident) => {};
@@ -196,8 +196,12 @@ macro_rules! leaf_handles {
 /// reconstructed.
 fn transcription_format_refusal(request: &TranscriptionReq, target: &str) -> Option<String> {
     let format = request.response_format.as_deref()?;
-    (target != crate::codec::proto_codec::PROTO_OPENAI && matches!(format, "srt" | "vtt"))
-        .then(|| format!("transcription response_format '{format}' cannot be represented by {target}: timestamped output is unavailable"))
+    if target == crate::codec::proto_codec::PROTO_OPENAI || !matches!(format, "srt" | "vtt") {
+        return None;
+    }
+    // TODO(cold): the refusal names the transcript format the target cannot carry.
+    let reason = format!("transcription response_format '{format}' cannot be represented by {target}: timestamped output is unavailable");
+    Some(reason)
 }
 
 leaf_handles!(EmbeddingsReqHandle(EmbeddingsReq), EmbeddingsRespHandle(EmbeddingsResp), EMBEDDINGS,

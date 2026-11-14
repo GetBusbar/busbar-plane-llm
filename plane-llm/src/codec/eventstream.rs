@@ -167,11 +167,7 @@ fn drain_frames_signaled_counted(
         let headers = &rem[PRELUDE_LEN..PRELUDE_LEN + headers_len];
         let parsed = parse_frame_headers(headers);
         let event_type = event_type_from_headers(&parsed);
-        let error =
-            (parsed.message_type.as_deref() == Some(MSG_TYPE_ERROR)).then_some(FrameError {
-                code: parsed.error_code,
-                message: parsed.error_message,
-            });
+        let error = (parsed.message_type == Some(MSG_TYPE_ERROR)).then(|| frame_error(&parsed));
         let payload = rem[PRELUDE_LEN + headers_len..total_len - CRC_BYTES].to_vec();
         out.push(DecodedFrame {
             event_type,
@@ -198,56 +194,62 @@ fn drain_frames_signaled_counted(
 include!("tests/eventstream_drain_frames_helper.rs");
 
 /// The framing headers `drain_frames_checked` reads: `:event-type`, plus `:message-type` and
-/// `:exception-type` that a modeled-exception frame carries instead. All optional strings.
+/// `:exception-type` that a modeled-exception frame carries instead. All optional strings, borrowed
+/// from the frame's header block.
 #[derive(Default)]
-struct FrameHeaders {
-    event_type: Option<String>,
-    message_type: Option<String>,
-    exception_type: Option<String>,
-    error_code: Option<String>,
-    error_message: Option<String>,
+struct FrameHeaders<'a> {
+    event_type: Option<&'a str>,
+    message_type: Option<&'a str>,
+    exception_type: Option<&'a str>,
+    error_code: Option<&'a str>,
+    error_message: Option<&'a str>,
+}
+
+/// The explicit AWS error a `:message-type: error` frame carries, owned past its frame.
+fn frame_error(parsed: &FrameHeaders<'_>) -> FrameError {
+    // TODO(cold): an error frame's code and message outlive the drained buffer.
+    FrameError {
+        code: parsed.error_code.map(str::to_string),
+        message: parsed.error_message.map(str::to_string),
+    }
 }
 
 #[cfg(test)]
 include!("tests/eventstream_event_type_for_frame_helper.rs");
 
-fn event_type_from_headers(parsed: &FrameHeaders) -> String {
-    if parsed.message_type.as_deref() == Some(MSG_TYPE_ERROR) {
-        if let Some(code) = &parsed.error_code {
-            return normalize_error_token(code);
-        }
+fn event_type_from_headers(parsed: &FrameHeaders<'_>) -> String {
+    let token = match parsed.message_type {
+        Some(MSG_TYPE_ERROR) => parsed.error_code.map(bare_error_token),
+        Some(MSG_TYPE_EXCEPTION) => parsed.exception_type.map(bare_error_token),
+        _ => None,
+    };
+    let mut event_type = String::from(token.or(parsed.event_type).unwrap_or_default());
+    if token.is_some() {
+        lowercase_first(&mut event_type);
     }
-    if parsed.message_type.as_deref() == Some(MSG_TYPE_EXCEPTION) {
-        if let Some(exc) = &parsed.exception_type {
-            return normalize_error_token(exc);
-        }
-    }
-    parsed.event_type.clone().unwrap_or_default()
+    event_type
 }
 
-/// Normalize an AWS failure-name header (`:exception-type` or `:error-code`) to the reader's
-/// union-member token: drop namespace / shape-ARN qualification, lowercase the first letter.
-fn normalize_error_token(raw: &str) -> String {
-    let bare = raw
-        .rsplit(['#', '/'])
+/// An AWS failure-name header (`:exception-type` or `:error-code`) without its namespace /
+/// shape-ARN qualification; [`lowercase_first`] then makes it the reader's union-member token.
+fn bare_error_token(raw: &str) -> &str {
+    raw.rsplit(['#', '/'])
         .find(|s| !s.is_empty())
-        .unwrap_or(raw);
-    lowercase_first(bare)
+        .unwrap_or(raw)
 }
 
-/// Lowercase only the first character (`InternalServerException` to `internalServerException`),
-/// mapping the PascalCase `:exception-type` to the Smithy union-member token the reader keys on.
-fn lowercase_first(s: &str) -> String {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(first) => first.to_ascii_lowercase().to_string() + chars.as_str(),
-        None => String::new(),
+/// Lowercase only the first character in place (`InternalServerException` to
+/// `internalServerException`), mapping the PascalCase `:exception-type` to the Smithy union-member
+/// token the reader keys on. Only an ASCII first byte changes, as `char::to_ascii_lowercase` does.
+fn lowercase_first(s: &mut str) {
+    if let Some(first) = s.get_mut(..1) {
+        first.make_ascii_lowercase();
     }
 }
 
 /// Scan the header block for the `:event-type`, `:message-type` and `:exception-type` string
 /// headers.
-fn parse_frame_headers(mut h: &[u8]) -> FrameHeaders {
+fn parse_frame_headers(mut h: &[u8]) -> FrameHeaders<'_> {
     let mut found = FrameHeaders::default();
     while !h.is_empty() {
         let Some(&name_len_byte) = h.first() else {
@@ -300,13 +302,11 @@ fn parse_frame_headers(mut h: &[u8]) -> FrameHeaders {
 
         if let Some(v) = value.and_then(|v| std::str::from_utf8(v).ok()) {
             match name {
-                n if n == HDR_EVENT_TYPE.as_bytes() => found.event_type = Some(v.to_string()),
-                n if n == HDR_MESSAGE_TYPE.as_bytes() => found.message_type = Some(v.to_string()),
-                n if n == HDR_EXCEPTION_TYPE.as_bytes() => {
-                    found.exception_type = Some(v.to_string())
-                }
-                n if n == HDR_ERROR_CODE.as_bytes() => found.error_code = Some(v.to_string()),
-                n if n == HDR_ERROR_MESSAGE.as_bytes() => found.error_message = Some(v.to_string()),
+                n if n == HDR_EVENT_TYPE.as_bytes() => found.event_type = Some(v),
+                n if n == HDR_MESSAGE_TYPE.as_bytes() => found.message_type = Some(v),
+                n if n == HDR_EXCEPTION_TYPE.as_bytes() => found.exception_type = Some(v),
+                n if n == HDR_ERROR_CODE.as_bytes() => found.error_code = Some(v),
+                n if n == HDR_ERROR_MESSAGE.as_bytes() => found.error_message = Some(v),
                 _ => {}
             }
         }
@@ -370,13 +370,24 @@ pub fn encode_frame(event_type: &str, payload: &[u8]) -> Vec<u8> {
 /// `{"message": ...}` body. A Bedrock-ingress stream must emit this on a mid-stream upstream failure,
 /// not SSE `event: error` text, which makes an undecodable prelude/CRC for the SDK.
 pub fn encode_exception_frame(exception_type: &str, message: &str) -> Vec<u8> {
-    let payload = crate::codec::json::to_vec(&serde_json::json!({ "message": message }))
-        .unwrap_or_else(|_| b"{\"message\":\"An internal server error occurred.\"}".to_vec());
+    /// The modeled-exception JSON body, serialized straight from the borrowed message.
+    #[derive(serde::Serialize)]
+    struct ExceptionBody<'a> {
+        message: &'a str,
+    }
+    const FALLBACK_BODY: &[u8] = b"{\"message\":\"An internal server error occurred.\"}";
+    let payload = crate::codec::json::to_vec(&ExceptionBody { message });
+    let payload = payload.as_deref().unwrap_or(FALLBACK_BODY);
 
-    let exception_type = lowercase_first(exception_type);
-    let exception_type = exception_type.as_str();
     let mut frame = frame_open();
-    if !push_string_header(&mut frame, HDR_EXCEPTION_TYPE, exception_type)
+    let exception_pushed = push_string_header(&mut frame, HDR_EXCEPTION_TYPE, exception_type);
+    if exception_pushed && !exception_type.is_empty() {
+        // The `:exception-type` value is the union-member token: its first ASCII letter lowered in
+        // place, as `lowercase_first` does.
+        let first = frame.len() - exception_type.len();
+        frame[first].make_ascii_lowercase();
+    }
+    if !exception_pushed
         || !push_string_header(
             &mut frame,
             HDR_CONTENT_TYPE,
@@ -391,7 +402,7 @@ pub fn encode_exception_frame(exception_type: &str, message: &str) -> Vec<u8> {
         );
         return Vec::new();
     }
-    frame_close(frame, &payload)
+    frame_close(frame, payload)
 }
 
 /// Length of the fixed event-stream prelude: `total_len:u32 + headers_len:u32 + prelude_crc:u32`.

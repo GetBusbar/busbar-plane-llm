@@ -7,7 +7,7 @@ pub fn read_count(v: &serde_json::Value) -> Option<Count> {
     let serde_json::Value::Number(number) = v else {
         return None;
     };
-    Count::parse(&number.to_string())
+    Count::parse(number.as_str())
         .ok()
         .filter(|n| !n.is_negative())
 }
@@ -65,7 +65,9 @@ pub fn token_usage(
             Ok(None) => {}
             Err(refusal) => {
                 refused_count(protocol, &refusal);
-                out.refused_counts.push(refusal.to_string());
+                // TODO(cold): a refused usage count is recorded with its reason.
+                let refusal = refusal.to_string();
+                out.refused_counts.push(refusal);
             }
         }
     }
@@ -83,14 +85,14 @@ pub fn wire_token_count(
         Some(exact) => exact_class(exact, class).map_or_else(
             || {
                 if usage.refused_counts.is_empty() {
-                    serde_json::json!(0)
+                    serde_json::Value::from(0)
                 } else {
                     serde_json::Value::Null
                 }
             },
             |n| serde_json::json!(n),
         ),
-        None => serde_json::json!(whole),
+        None => serde_json::Value::from(whole),
     }
 }
 
@@ -108,7 +110,7 @@ pub fn wire_token_sum(
     match &usage.exact_counts {
         Some(exact) => Count::total(classes.iter().filter_map(|class| exact_class(exact, class)))
             .map_or(serde_json::Value::Null, |n| serde_json::json!(n)),
-        None => serde_json::json!(whole),
+        None => serde_json::Value::from(whole),
     }
 }
 
@@ -287,7 +289,9 @@ pub fn recorded_count(
                 spelling = %unreadable.spelling,
                 "a recorded usage count is unreadable: recorded as unknown, never as 0"
             );
-            warnings.push(unreadable.to_string());
+            // TODO(cold): a refused usage count is recorded with its reason.
+            let refusal = unreadable.to_string();
+            warnings.push(refusal);
             None
         }
     }
@@ -468,7 +472,9 @@ pub fn read_usage(
     let kept = |read: Result<Option<Count>, UnreadableCount>| match read {
         Ok(n) => n,
         Err(unreadable) => {
-            refused_counts.borrow_mut().push(unreadable.to_string());
+            // TODO(cold): a refused usage count is recorded with its reason.
+            let refusal = unreadable.to_string();
+            refused_counts.borrow_mut().push(refusal);
             tracing::warn!(
                 protocol,
                 field = unreadable.field,
@@ -574,9 +580,9 @@ pub fn read_usage(
     }
     for (slot, count) in slots.iter_mut().enumerate() {
         if count.is_some_and(|n| !n.fits_a_64_bit_column()) {
-            refused_counts.borrow_mut().push(format!(
-                "normalized usage slot {slot} exceeds the store range"
-            ));
+            // TODO(cold): a refused usage count is recorded with its reason.
+            let refusal = format!("normalized usage slot {slot} exceeds the store range");
+            refused_counts.borrow_mut().push(refusal);
             invalid[slot] = true;
         }
         if invalid[slot] {
@@ -630,9 +636,9 @@ pub fn read_usage(
             if total.fits_a_64_bit_column() {
                 exact_counts.insert(class.to_owned(), total);
             } else {
-                refused_counts
-                    .borrow_mut()
-                    .push(format!("usage class {class} exceeds the store range"));
+                // TODO(cold): a refused usage count is recorded with its reason.
+                let refusal = format!("usage class {class} exceeds the store range");
+                refused_counts.borrow_mut().push(refusal);
                 exact_counts.remove(class);
             }
         }
@@ -742,10 +748,9 @@ pub fn stated_total_note(
     }
     if let Some(value) = total.filter(|v| !v.is_null()) {
         if read_count(value).is_none() {
-            ledgered
-                .detail
-                .refused_counts
-                .push(format!("{identity} stated total is not an exact count"));
+            // TODO(cold): a refused usage count is recorded with its reason.
+            let refusal = format!("{identity} stated total is not an exact count");
+            ledgered.detail.refused_counts.push(refusal);
             return None;
         }
     }
@@ -760,10 +765,9 @@ pub fn stated_total_note(
         )
         .ok()?;
         if !reported.fits_a_64_bit_column() {
-            ledgered
-                .detail
-                .refused_counts
-                .push(format!("{identity} stated total exceeds the store range"));
+            // TODO(cold): a refused usage count is recorded with its reason.
+            let refusal = format!("{identity} stated total exceeds the store range");
+            ledgered.detail.refused_counts.push(refusal);
             return None;
         }
         if reported > summed {

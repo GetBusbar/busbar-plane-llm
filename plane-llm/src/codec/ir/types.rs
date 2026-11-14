@@ -686,13 +686,19 @@ impl IrBlock {
         cache_control: Option<CacheControl>,
     ) -> IrBlock {
         let header = search_result_header(source, title);
-        let text = if header.is_empty() {
-            body
-        } else if body.is_empty() {
-            header
-        } else {
-            format!("{header}\n{body}")
-        };
+        let header_len: usize = header.iter().map(|piece| piece.len()).sum();
+        // The header line goes in front of the passage inside the passage's own allocation.
+        let mut text = body;
+        if header_len > 0 {
+            let had_body = !text.is_empty();
+            text.reserve(header_len + usize::from(had_body));
+            if had_body {
+                text.insert(0, '\n');
+            }
+            for piece in header.iter().rev() {
+                text.insert_str(0, piece);
+            }
+        }
         let citations = if source.is_empty() && title.is_empty() {
             Vec::new()
         } else {
@@ -737,12 +743,14 @@ impl IrBlock {
         let source = c.url.as_deref().unwrap_or("");
         let title = c.title.as_deref().unwrap_or("");
         let header = search_result_header(source, title);
-        let body = if text.as_str() == header {
-            ""
-        } else {
-            text.strip_prefix(header.as_str())
+        let after_header = header
+            .iter()
+            .try_fold(text.as_str(), |rest, piece| rest.strip_prefix(piece));
+        let body = match after_header {
+            Some("") => "",
+            _ => after_header
                 .and_then(|t| t.strip_prefix('\n'))
-                .unwrap_or(text)
+                .unwrap_or(text),
         };
         Some(IrSearchResultParts {
             source,
@@ -797,10 +805,10 @@ pub enum IrMediaKind {
 impl IrMediaKind {
     /// Classify a mime type by its `audio/*` / `video/*` prefix; anything else is a Document.
     pub fn from_media_type(media_type: &str) -> Self {
-        let lower = media_type.to_ascii_lowercase();
-        if lower.starts_with("audio/") {
+        let prefix = media_type.get(..6);
+        if prefix.is_some_and(|p| p.eq_ignore_ascii_case("audio/")) {
             IrMediaKind::Audio
-        } else if lower.starts_with("video/") {
+        } else if prefix.is_some_and(|p| p.eq_ignore_ascii_case("video/")) {
             IrMediaKind::Video
         } else {
             IrMediaKind::Document
@@ -826,12 +834,17 @@ pub fn image_subtype_if_supported(media_type: &str) -> Option<&'static str> {
             .filter(|p| p.eq_ignore_ascii_case("image/"))
             .map(|_| &media_type[6..])
     })?;
-    match subtype.to_ascii_lowercase().as_str() {
-        "jpeg" | "jpg" => Some("jpeg"),
-        "png" => Some("png"),
-        "gif" => Some("gif"),
-        "webp" => Some("webp"),
-        _ => None,
+    let is = |name: &str| subtype.eq_ignore_ascii_case(name);
+    if is("jpeg") || is("jpg") {
+        Some("jpeg")
+    } else if is("png") {
+        Some("png")
+    } else if is("gif") {
+        Some("gif")
+    } else if is("webp") {
+        Some("webp")
+    } else {
+        None
     }
 }
 
@@ -907,13 +920,16 @@ impl IrResponseFormat {
     ) {
         use crate::codec::keys;
         let name = self.name.as_deref().unwrap_or(keys::RESPONSE);
-        out.insert(keys::NAME.to_string(), serde_json::json!(name));
+        out.insert(keys::NAME.to_string(), serde_json::Value::from(name));
         out.insert(keys::SCHEMA.to_string(), schema.clone());
         if let Some(s) = self.strict {
-            out.insert(keys::STRICT.to_string(), serde_json::json!(s));
+            out.insert(keys::STRICT.to_string(), serde_json::Value::from(s));
         }
         if let Some(d) = &self.description {
-            out.insert(keys::DESCRIPTION.to_string(), serde_json::json!(d));
+            out.insert(
+                keys::DESCRIPTION.to_string(),
+                serde_json::Value::from(d.as_str()),
+            );
         }
     }
 }
@@ -1145,14 +1161,14 @@ impl IrUsage {
             Some(exact) => crate::codec::usage_count::exact_class(exact, class).map_or_else(
                 || {
                     if self.detail.refused_counts.is_empty() {
-                        serde_json::json!(0)
+                        serde_json::Value::from(0)
                     } else {
                         serde_json::Value::Null
                     }
                 },
                 |n| serde_json::json!(n),
             ),
-            None => serde_json::json!(whole),
+            None => serde_json::Value::from(whole),
         }
     }
 
@@ -1170,7 +1186,7 @@ impl IrUsage {
                 );
                 total.map_or(serde_json::Value::Null, |n| serde_json::json!(n))
             }
-            None => serde_json::json!(whole),
+            None => serde_json::Value::from(whole),
         }
     }
 
@@ -1578,12 +1594,9 @@ impl IrModality {
 
     /// Case-insensitive, so both the OpenAI and the Gemini spellings parse.
     pub fn parse(s: &str) -> Option<Self> {
-        match s.to_ascii_lowercase().as_str() {
-            "text" => Some(IrModality::Text),
-            "audio" => Some(IrModality::Audio),
-            "image" => Some(IrModality::Image),
-            _ => None,
-        }
+        [IrModality::Text, IrModality::Audio, IrModality::Image]
+            .into_iter()
+            .find(|m| s.eq_ignore_ascii_case(m.as_str()))
     }
 }
 
@@ -1650,9 +1663,15 @@ impl IrCustomTool {
     /// The members as a JSON object (`name`, then `description` / `format` when set).
     pub fn write_members(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut out = serde_json::Map::new();
-        out.insert("name".to_string(), serde_json::json!(self.name));
+        out.insert(
+            "name".to_string(),
+            serde_json::Value::from(self.name.as_str()),
+        );
         if let Some(d) = &self.description {
-            out.insert("description".to_string(), serde_json::json!(d));
+            out.insert(
+                "description".to_string(),
+                serde_json::Value::from(d.as_str()),
+            );
         }
         if let Some(f) = &self.format {
             out.insert("format".to_string(), f.clone());
@@ -1740,7 +1759,9 @@ impl IrUserLocation {
         Self::MEMBERS
             .iter()
             .zip(values)
-            .filter_map(|(name, v)| Some(((*name).to_string(), serde_json::json!(v.as_ref()?))))
+            .filter_map(|(name, v)| {
+                Some(((*name).to_string(), serde_json::Value::from(v.as_deref()?)))
+            })
             .collect()
     }
 
@@ -1749,7 +1770,7 @@ impl IrUserLocation {
         let mut out = self.write_members();
         out.insert(
             "type".to_string(),
-            serde_json::json!(Self::TYPE_APPROXIMATE),
+            serde_json::Value::from(Self::TYPE_APPROXIMATE),
         );
         serde_json::Value::Object(out)
     }
@@ -1798,11 +1819,11 @@ pub enum IrSignatureOrigin {
 }
 
 /// The search-result slot's header line: `title — source`, or whichever of the two is present.
-fn search_result_header(source: &str, title: &str) -> String {
+fn search_result_header<'a>(source: &'a str, title: &'a str) -> [&'a str; 3] {
     match (title.is_empty(), source.is_empty()) {
-        (false, false) => format!("{title} — {source}"),
-        (false, true) => title.to_string(),
-        (true, false) => source.to_string(),
-        (true, true) => String::new(),
+        (false, false) => [title, " — ", source],
+        (false, true) => [title, "", ""],
+        (true, false) => [source, "", ""],
+        (true, true) => ["", "", ""],
     }
 }
