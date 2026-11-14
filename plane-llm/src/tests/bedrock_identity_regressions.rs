@@ -13,8 +13,8 @@ use busbar_contract::{
 };
 use codec_diagnostics::{diagnostic_texts, warnings, DiagnosticEvents};
 
+use foldhash::{HashMap, HashMapExt as _};
 use serde_json::{json, Value};
-use std::collections::HashMap;
 struct Host;
 impl CodecHost for Host {
     fn fill_entropy(&self, out: &mut [u8]) -> bool {
@@ -26,7 +26,7 @@ impl CodecHost for Host {
     }
 }
 fn mapped(head: HeadFields<'_>, body: &[u8], want: StatusClass, signal: Option<&str>) {
-    let map = HashMap::from([
+    let map = HashMap::from_iter([
         ("ThrottlingException".into(), "rate_limit".into()),
         ("OtherFault".into(), "billing".into()),
         ("A#B".into(), "timeout".into()),
@@ -173,7 +173,7 @@ fn native_auth_context_and_supported_operation_controls() {
         (b"x-native", b"a\xffb"),
     ];
     let body = br#"{"message":"native detail"}"#;
-    let map = HashMap::from([
+    let map = HashMap::from_iter([
         ("ThrottlingException".into(), "rate_limit".into()),
         ("native detail".into(), "timeout".into()),
     ]);

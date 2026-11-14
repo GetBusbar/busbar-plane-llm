@@ -1978,3 +1978,23 @@ fn encoded_query_names_cannot_override_governed_or_target_parameters() {
         Some("/x?a+b=one&odd%=ok".into())
     );
 }
+
+#[test]
+fn the_in_place_wire_path_writes_what_the_wire_and_canonical_pair_writes() {
+    use crate::exchange::attempt::wire_path;
+    for path in [
+        "/model/a.b-c_d~e/converse",
+        "/model/x:0/converse?q=1",
+        "/model/anthropic.claude-3-5-sonnet-20240620-v1:0/invoke",
+        "/v1/models/caf\u{e9} au lait:generate?alt=sse&k=v:1",
+        "/",
+        "",
+        "/a b/c%d?",
+    ] {
+        assert_eq!(
+            wire_path(path.into()),
+            wire_and_canonical_path(path).0,
+            "{path}"
+        );
+    }
+}

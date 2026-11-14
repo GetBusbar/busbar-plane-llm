@@ -292,8 +292,8 @@ fn failed_entropy_reply_refuses_without_inventing_identity_or_billing_the_abort(
 fn reflected_gemini_bad_key_prose_remains_client_error_on_the_actual_failure_route() {
     use crate::exchange::reply::failure::{judge, FarError};
     use busbar_contract::upstream::{Disposition, StatusClass};
-    let default_map = std::collections::HashMap::new();
-    let auth_map = std::collections::HashMap::from([("auth".to_string(), "auth".to_string())]);
+    let default_map = foldhash::HashMap::default();
+    let auth_map = foldhash::HashMap::from_iter([("auth".to_string(), "auth".to_string())]);
     for phrase in [
         "api key not valid",
         "invalid api key",

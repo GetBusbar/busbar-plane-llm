@@ -713,7 +713,7 @@ fn a_gemini_unknown_model_reads_geminis_versioned_sentence() {
         let shaped = a
             .path_model
             .as_ref()
-            .and_then(|p| p.model_not_found_message.clone());
+            .and_then(|p| p.model_not_found_message(&a.model));
         let message = model_not_found(&a.model, shaped.as_deref());
         let want = format!(
             "models/no-such-model is not found for API version {version}, or is not supported for the task you are trying to perform."
@@ -817,7 +817,7 @@ fn geminis_version_echo_follows_the_path_prefix() {
         let a = ok(target, &json(), br#"{"contents":[]}"#);
         let copy = a
             .path_model
-            .and_then(|p| p.model_not_found_message)
+            .and_then(|p| p.model_not_found_message(&a.model))
             .expect("gemini's own copy");
         assert!(
             copy.contains(&format!("for API version {version},")),
@@ -836,7 +836,7 @@ fn the_gemini_url_space_reads_every_fact() {
     let pm = a.path_model.expect("a path model");
     assert!(!pm.stream && !pm.json_array);
     assert_eq!(
-        pm.model_not_found_message.as_deref(),
+        pm.model_not_found_message(&a.model).as_deref(),
         Some("models/p is not found for API version v1beta, or is not supported for the task you are trying to perform.")
     );
     let pm = read("/v1beta/models/p:streamGenerateContent")
@@ -850,12 +850,15 @@ fn the_gemini_url_space_reads_every_fact() {
     let a = read("/v1beta/models/no-such-model:generateContent");
     assert_eq!(a.model, "no-such-model");
     assert_eq!(
-        a.path_model.and_then(|p| p.model_not_found_message).as_deref(),
+        a.path_model
+            .and_then(|p| p.model_not_found_message(&a.model))
+            .as_deref(),
         Some("models/no-such-model is not found for API version v1beta, or is not supported for the task you are trying to perform.")
     );
-    let copy = read("/v1/models/p:generateContent")
+    let a = read("/v1/models/p:generateContent");
+    let copy = a
         .path_model
-        .and_then(|p| p.model_not_found_message)
+        .and_then(|p| p.model_not_found_message(&a.model))
         .expect("a copy");
     assert!(copy.contains("API version v1,"), "{copy}");
     for target in ["/v1beta/models/p:countTokens", "/v1beta/models/p"] {
@@ -873,7 +876,7 @@ fn the_bedrock_url_space_reads_every_fact() {
     assert_eq!(a.operation, OpVerb::CHAT);
     let pm = a.path_model.expect("a path model");
     assert!(!pm.stream && !pm.json_array);
-    assert_eq!(pm.model_not_found_message, None);
+    assert_eq!(pm.model_not_found_version, None);
     let a = ok("/model/p/converse-stream", &json(), converse);
     assert_eq!(a.model, "p");
     let pm = a.path_model.expect("a path model");

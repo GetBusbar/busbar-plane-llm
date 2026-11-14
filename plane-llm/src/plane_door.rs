@@ -7,14 +7,30 @@
 //! (`busbar-plane-llm-plugin`, via `busbar_contract::export_door!`), so the two cannot answer
 //! differently.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 mod native;
 
 type StaticServices = KindStaticServices<busbar_contract::plugin::markers::PlaneKind>;
 
 type Services = KindServices<busbar_contract::plugin::markers::PlaneKind>;
 
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use busbar_contract::abi::hook::{REQUEST_HAS_MAX_TOKENS, REQUEST_HAS_TOOLS, REQUEST_STREAM};
@@ -487,12 +503,7 @@ pub const STATEMENT: Statement = {
 /// The settings blob read as the plane's tables: `{section: value}` for the sections it reads; an
 /// empty blob is no section at all.
 pub fn read_settings(settings: &[u8]) -> Result<Shaping, String> {
-    let value = if settings.is_empty() {
-        Value::Object(serde_json::Map::new())
-    } else {
-        serde_json::from_slice(settings).map_err(|e| e.to_string())?
-    };
-    Shaping::from_settings(&value)
+    crate::exchange::settings::read(settings)
 }
 
 /// One answer to one piece, in plain data, before it is written into the host's buffers. Its bytes
@@ -714,17 +725,17 @@ impl UnitState {
 /// nothing of it here, its ticket binding included, so neither map grows with the units served.
 #[derive(Debug)]
 pub struct UnitBook<S> {
-    units: HashMap<u64, S>,
-    tickets: HashMap<Ticket, u64>,
-    ticket_of: HashMap<u64, Ticket>,
+    units: foldhash::HashMap<u64, S>,
+    tickets: foldhash::HashMap<Ticket, u64>,
+    ticket_of: foldhash::HashMap<u64, Ticket>,
 }
 
 impl<S> Default for UnitBook<S> {
     fn default() -> Self {
         UnitBook {
-            units: HashMap::new(),
-            tickets: HashMap::new(),
-            ticket_of: HashMap::new(),
+            units: foldhash::HashMap::default(),
+            tickets: foldhash::HashMap::default(),
+            ticket_of: foldhash::HashMap::default(),
         }
     }
 }
@@ -1155,11 +1166,16 @@ pub fn fault_reason(f: Option<&Fault>, status: u16) -> Option<String> {
     else {
         return None;
     };
-    Some(match class {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a hard-down far end's reason is written once, with its fault"
+    )]
+    let reason = match class {
         Some(StatusClass::Billing) => "billing / insufficient balance".to_string(),
         Some(StatusClass::Auth) => format!("auth rejected (HTTP {status})"),
         _ => format!("request rejected (HTTP {status})"),
-    })
+    };
+    Some(reason)
 }
 
 fn verdict(v: Verdict) -> u32 {
@@ -1198,12 +1214,12 @@ fn fee_unit(unit: &mut UnitState, answer: &mut AnswerOf<'_>) {
 /// the pool's affinity header (`header`, matched case-blind) where the caller sent one readable as
 /// text, else the operation's body key (chat's non-empty `system`); `None` = no affinity.
 #[must_use]
-pub fn affinity_key(
+pub fn affinity_key<'a>(
     header: &str,
-    caller: &[(&[u8], &[u8])],
+    caller: &[(&'a [u8], &'a [u8])],
     handler: Option<&dyn crate::codec::cells::OperationHandler>,
-    body: Option<&Value>,
-) -> Option<String> {
+    body: Option<&'a Value>,
+) -> Option<&'a str> {
     let visible = |v: &[u8]| v.iter().all(|b| *b == b'\t' || (0x20..0x7f).contains(b));
     caller
         .iter()
@@ -1211,10 +1227,9 @@ pub fn affinity_key(
         .map(|(_, v)| *v)
         .filter(|v| visible(v))
         .and_then(|v| std::str::from_utf8(v).ok())
-        .map(str::to_string)
         .or_else(|| {
             let (h, b) = (handler?, body?);
-            h.body_affinity_key(b).map(str::to_string)
+            h.body_affinity_key(b)
         })
 }
 
@@ -1223,6 +1238,10 @@ fn to_caller(piece: Piece<'_>) -> AnswerOf<'_> {
     for refusal in &piece.units.refused_counts {
         tracing::warn!(%refusal, "exact usage ingress REFUSED; no floor substitutes for the count");
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a refused usage count is reported once, with its refusal"
+    )]
     let refusal = piece.units.refused_counts.first().cloned().or_else(|| {
         piece
             .units
@@ -1306,7 +1325,9 @@ struct PieceIn<'a> {
 
 /// An ATTEMPT: the far-end request for the member the walk picked.
 fn attempt(host: &DoorHost, unit: &mut UnitState, piece: &PieceIn<'_>) -> Answer {
-    unit.member = String::from_utf8_lossy(piece.member).into_owned();
+    // The member's name, written into the unit's own buffer (reused across its attempts).
+    unit.member.clear();
+    unit.member.push_str(&String::from_utf8_lossy(piece.member));
     unit.final_answer = false;
     unit.reply = None;
     unit.request = None;
@@ -1679,11 +1700,13 @@ impl PlaneLife for LlmDoor {
         let shaping = read_settings(open.settings().bytes()).map_err(Refusal::failed)?;
         let webhooks = webhook::from_owned(input.owned().bytes()).map_err(Refusal::failed)?;
         let native = native::config(input.owned().bytes(), &shaping).map_err(Refusal::failed)?;
+        // busbar:expect(bp::into_alloc, reason = "boot: the door opens once, on its first generation")
+        let shapings = BTreeMap::from([(open.generation(), Arc::new(shaping))]);
         let door = LlmDoor {
             native,
             leases: Default::default(),
             generations: Generations::new(),
-            shapings: Mutex::new(BTreeMap::from([(open.generation(), Arc::new(shaping))])),
+            shapings: Mutex::new(shapings),
             units: Mutex::new(UnitBook::default()),
             services: host.and_then(Services::of),
             webhooks,
@@ -1761,7 +1784,6 @@ slot!(
             guard(&door.units).hold(input.unit(), unit);
             return Outcome::Ready;
         }
-        // Borrowed from the lent head when it is UTF-8 (every ordinary request): no copy.
         let method = String::from_utf8_lossy(input.method().bytes());
         let target = String::from_utf8_lossy(input.target().bytes());
         let body = input.body().bytes();
@@ -1776,7 +1798,7 @@ slot!(
                     out.set(|o| &o.principal_need, PRINCIPAL_REQUIRED);
                     out.local();
                     unit.local = true;
-                    unit.ack = Some(webhook::ack(&event));
+                    webhook::ack(&event, unit.ack.get_or_insert_with(Vec::new));
                     guard(&door.units).hold(input.unit(), unit);
                     Outcome::Ready
                 }
@@ -1833,7 +1855,7 @@ slot!(
                         handler,
                         arrived.parsed.as_ref(),
                     ) {
-                        out.affinity(&key);
+                        out.affinity(key);
                     }
                 }
                 unit.arrived = Some(arrived);
@@ -1992,8 +2014,7 @@ slot!(
                 let envelope = match arrived {
                     Some(a) => a.dialect,
                     None => {
-                        let target =
-                            String::from_utf8_lossy(input.target().bytes()).into_owned();
+                        let target = String::from_utf8_lossy(input.target().bytes());
                         let path = target.split_once('?').map_or(&*target, |(p, _)| p);
                         envelope_for(path)
                     }
@@ -2003,14 +2024,13 @@ slot!(
                 // the kernel's own text.
                 let text = match arrived {
                     Some(a) if input.reason() == crate::refusal::reason::NO_DESTINATION => {
-                        refuse::model_not_found(
-                            &a.model,
-                            a.path_model
-                                .as_ref()
-                                .and_then(|p| p.model_not_found_message.as_deref()),
-                        )
+                        let shaped = a
+                            .path_model
+                            .as_ref()
+                            .and_then(|p| p.model_not_found_message(&a.model));
+                        std::borrow::Cow::Owned(refuse::model_not_found(&a.model, shaped.as_deref()))
                     }
-                    _ => String::from_utf8_lossy(input.text().bytes()).into_owned(),
+                    _ => String::from_utf8_lossy(input.text().bytes()),
                 };
                 let status = u16::try_from(input.status()).unwrap_or(500);
                 if input.cause() == REFUSAL_GATE {
@@ -2190,7 +2210,7 @@ slot!(
     /// `catalog`: a list-models catalog route's listing of the names the kernel hands it, in the
     /// envelope of the dialect the request names (`exchange::catalog`). Pure, and no unit exists.
     CatalogSlot, CatalogIn, CatalogOut, |_instance, input, mut out| {
-        let target = String::from_utf8_lossy(input.target().bytes()).into_owned();
+        let target = String::from_utf8_lossy(input.target().bytes());
         let path = target.split_once('?').map_or(&*target, |(p, _)| p);
         let head: zeroize::Zeroizing<Vec<(Vec<u8>, Vec<u8>)>> = zeroize::Zeroizing::new(input
             .fields()

@@ -1,8 +1,31 @@
 //! The OpenAI Responses webhook receiver, sans I/O: the plane's inbound leg for a background
 //! Responses turn's completion webhook.
 
-use serde::Deserialize;
-use serde_json::Value;
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
+use std::borrow::Cow;
+
+use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+
+/// The receivers the plane's owned sections switch on, read at open ([`super::settings::webhooks`]).
+pub use super::settings::webhooks as from_owned;
 
 /// The top-level section this plane owns for its webhook receivers (a Statement section that is
 /// neither declaring nor consumed: the plane opens with it as written).
@@ -21,32 +44,19 @@ pub struct Webhooks {
     pub openai_responses: bool,
 }
 
-/// The receivers the plane's owned sections switch on (`PlaneOpenIn::owned`: one JSON object keyed by
-/// section name, empty when the document writes none of them).
-pub fn from_owned(owned: &[u8]) -> Result<Webhooks, String> {
-    if owned.is_empty() {
-        return Ok(Webhooks::default());
-    }
-    let all: Value = serde_json::from_slice(owned).map_err(|e| format!("`{SECTION}`: {e}"))?;
-    match all.get(SECTION) {
-        None | Some(Value::Null) => Ok(Webhooks::default()),
-        Some(section) => Webhooks::deserialize(section).map_err(|e| format!("`{SECTION}`: {e}")),
-    }
-}
-
 /// Whether `(method, path)` is the Responses receiver's arrival.
 #[must_use]
 pub fn is_receiver(method: &str, path: &str) -> bool {
     method == "POST" && path == PATH
 }
 
-/// A verified delivery, read: the fields the acknowledgement echoes.
+/// A verified delivery, read: the fields the acknowledgement echoes, borrowed from the body.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
+pub struct Event<'a> {
     /// The event kind verbatim (`response.completed`, `response.failed`, …).
-    pub event_type: String,
+    pub event_type: Cow<'a, str>,
     /// The `resp_…` correlation id at `data.id`.
-    pub response_id: String,
+    pub response_id: Cow<'a, str>,
 }
 
 /// Why a delivery's body was refused (400): it is not a JSON object, or a field the receiver reads
@@ -55,30 +65,95 @@ pub const MALFORMED: &str =
     "malformed OpenAI Responses webhook event: expected a JSON object with a \
      non-empty string `type` and a `data` object carrying a non-empty string `id`";
 
-/// Read a delivery's body. `type` and `data.id` are required non-empty strings; the optional `id`
-pub fn read_event(body: &[u8]) -> Result<Event, &'static str> {
-    let value: Value = serde_json::from_slice(body).map_err(|_| MALFORMED)?;
-    let obj = value.as_object().ok_or(MALFORMED)?;
-    let event_type = match obj.get("type") {
-        Some(Value::String(s)) if !s.is_empty() => s.clone(),
-        _ => return Err(MALFORMED),
-    };
-    let response_id = match obj
-        .get("data")
-        .and_then(Value::as_object)
-        .map(|d| d.get("id"))
-    {
-        Some(Some(Value::String(s))) if !s.is_empty() => s.clone(),
-        _ => return Err(MALFORMED),
-    };
-    match obj.get("id") {
-        None | Some(Value::Null | Value::String(_)) => {}
-        Some(_) => return Err(MALFORMED),
+/// The members a delivery's reader looks at; every other member is skipped unread.
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum Key {
+    Type,
+    Data,
+    Id,
+    CreatedAt,
+    #[serde(other)]
+    Other,
+}
+
+/// A JSON object's members the reader looks at, each its last occurrence, unparsed.
+#[derive(Default)]
+struct Members<'a> {
+    kind: Option<&'a RawValue>,
+    data: Option<&'a RawValue>,
+    id: Option<&'a RawValue>,
+    created_at: Option<&'a RawValue>,
+}
+
+impl<'de> Deserialize<'de> for Members<'de> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Read;
+        impl<'de> Visitor<'de> for Read {
+            type Value = Members<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut m = Members::default();
+                while let Some(key) = map.next_key::<Key>()? {
+                    let slot = match key {
+                        Key::Type => &mut m.kind,
+                        Key::Data => &mut m.data,
+                        Key::Id => &mut m.id,
+                        Key::CreatedAt => &mut m.created_at,
+                        Key::Other => {
+                            map.next_value::<IgnoredAny>()?;
+                            continue;
+                        }
+                    };
+                    *slot = Some(map.next_value()?);
+                }
+                Ok(m)
+            }
+        }
+        d.deserialize_map(Read)
     }
-    match obj.get("created_at") {
-        None | Some(Value::Null) => {}
-        Some(v) if v.as_u64().is_some() => {}
-        Some(_) => return Err(MALFORMED),
+}
+
+/// One JSON string, borrowed when it carries no escape.
+#[derive(Deserialize)]
+struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
+
+/// The non-empty string `raw` holds, else `None`.
+fn non_empty(raw: Option<&RawValue>) -> Option<Cow<'_, str>> {
+    let raw = raw?;
+    if !raw.get().starts_with('"') {
+        return None;
+    }
+    let Text(s) = serde_json::from_str(raw.get()).ok()?;
+    (!s.is_empty()).then_some(s)
+}
+
+/// Read a delivery's body. `type` and `data.id` are required non-empty strings; the optional `id`
+/// is null or a string and the optional `created_at` null or an unsigned integer; every other member
+/// is ignored.
+pub fn read_event(body: &[u8]) -> Result<Event<'_>, &'static str> {
+    let obj: Members<'_> = serde_json::from_slice(body).map_err(|_| MALFORMED)?;
+    let event_type = non_empty(obj.kind).ok_or(MALFORMED)?;
+    let data = obj.data.ok_or(MALFORMED)?;
+    if !data.get().starts_with('{') {
+        return Err(MALFORMED);
+    }
+    let data: Members<'_> = serde_json::from_str(data.get()).map_err(|_| MALFORMED)?;
+    let response_id = non_empty(data.id).ok_or(MALFORMED)?;
+    if let Some(id) = obj.id {
+        if id.get() != "null" && !id.get().starts_with('"') {
+            return Err(MALFORMED);
+        }
+    }
+    if let Some(at) = obj.created_at {
+        let at = at.get();
+        let unsigned =
+            at.starts_with(|c: char| c.is_ascii_digit()) && serde_json::from_str::<u64>(at).is_ok();
+        if at != "null" && !unsigned {
+            return Err(MALFORMED);
+        }
     }
     Ok(Event {
         event_type,
@@ -86,14 +161,25 @@ pub fn read_event(body: &[u8]) -> Result<Event, &'static str> {
     })
 }
 
-/// THE ACKNOWLEDGEMENT a read delivery is answered with (200, `application/json`): receipt, and
-/// the correlation id and kind echoed back, as the receiver this ports answered.
-#[must_use]
-pub fn ack(event: &Event) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({
-        "received": true,
-        "response_id": event.response_id,
-        "type": event.event_type,
-    }))
-    .unwrap_or_default()
+/// The acknowledgement's members, in the order the receiver this ports wrote them.
+#[derive(Serialize)]
+struct Ack<'a> {
+    received: bool,
+    response_id: &'a str,
+    #[serde(rename = "type")]
+    event_type: &'a str,
+}
+
+/// THE ACKNOWLEDGEMENT a read delivery is answered with (200, `application/json`), written into
+/// `out`: receipt, and the correlation id and kind echoed back, as the receiver this ports answered.
+pub fn ack(event: &Event<'_>, out: &mut Vec<u8>) {
+    out.clear();
+    let ack = Ack {
+        received: true,
+        response_id: &event.response_id,
+        event_type: &event.event_type,
+    };
+    if serde_json::to_writer(&mut *out, &ack).is_err() {
+        out.clear();
+    }
 }

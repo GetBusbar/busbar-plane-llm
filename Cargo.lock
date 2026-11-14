@@ -334,6 +334,7 @@ dependencies = [
  "busbar-plugin-loader",
  "bytes",
  "crc32fast",
+ "foldhash",
  "getrandom 0.3.4",
  "hex",
  "jsonschema",

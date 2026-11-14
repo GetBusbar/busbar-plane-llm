@@ -1,6 +1,23 @@
 //! The far end's answer, sans I/O: the status, head fields and body the far end answered an attempt
 //! with, the units it reported, and what the answer means for the walk.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -133,6 +150,10 @@ impl Units {
                 if count.fits_a_64_bit_column() {
                     exact.entry(class.clone()).or_insert(count);
                 } else {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "error: a refused count is reported once, with its refusal"
+                    )]
                     u.refused_counts
                         .push(format!("count {class} exceeds the store range"));
                 }
@@ -500,9 +521,10 @@ impl Reply {
                 if !end.bytes.is_empty() {
                     out.to_mut().extend_from_slice(&end.bytes);
                 }
-                let fault = end.stream_fault.map(Fault::Transient).or(end
-                    .generation_failed
-                    .then_some(Fault::Transient(FAILED_GENERATION)));
+                let fault = end.stream_fault.map(Fault::Transient).or_else(|| {
+                    end.generation_failed
+                        .then_some(Fault::Transient(FAILED_GENERATION))
+                });
 
                 let translate_aborted = end.stream_fault == Some("stream-translate-abort");
                 let bills = end.stream_fault.is_none() || failed_generation || translate_aborted;
@@ -612,6 +634,10 @@ impl Reply {
         else {
             return pending();
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a far-end error's head is lent to its judgement once"
+        )]
         let pairs: Vec<(&[u8], &[u8])> = head
             .iter()
             .map(|(n, v)| (n.as_slice(), v.as_slice()))

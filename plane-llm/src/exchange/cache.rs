@@ -3,6 +3,23 @@
 
 //! Lane-pinned Responses cache controls and required usage partitions.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 use crate::codec::egress_prep::LaneCaps;
 use crate::codec::ir::open_class::{CACHE_WRITE_12H_CLASS, CACHE_WRITE_30M_CLASS};
 use serde_json::Value;
@@ -42,32 +59,28 @@ pub fn validate_request_bytes(
             &parsed
         }
     };
-    let mut points = Vec::new();
-    for item in body
-        .get("input")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        if let Some(point) = item.get(BREAKPOINT) {
-            points.push(point);
-        }
-        for key in ["content", "output"] {
-            for block in item
-                .get(key)
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                if let Some(point) = block.get(BREAKPOINT) {
-                    points.push(point);
-                }
-            }
-        }
-    }
+    // The breakpoints, walked in place each time they are read (no list is gathered): each input
+    // item's own, then its `content` blocks', then its `output` blocks'.
+    let points = || {
+        body.get("input")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .flat_map(|item| {
+                let blocks = ["content", "output"].into_iter().flat_map(move |key| {
+                    item.get(key)
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|block| block.get(BREAKPOINT))
+                });
+                item.get(BREAKPOINT).into_iter().chain(blocks)
+            })
+    };
+    let no_points = points().next().is_none();
     let options = body.get(OPTIONS);
     let retention = body.get(RETENTION);
-    if options.is_none() && points.is_empty() && retention.is_none() {
+    if options.is_none() && no_points && retention.is_none() {
         return Ok(());
     }
     if ingress != egress {
@@ -83,7 +96,7 @@ pub fn validate_request_bytes(
             return Err("prompt_cache_retention must be in_memory or 24h".into());
         }
     }
-    if options.is_none() && points.is_empty() {
+    if options.is_none() && no_points {
         return Ok(());
     }
     if ingress != "responses" || !caps.responses_cache_ttl {
@@ -109,7 +122,7 @@ pub fn validate_request_bytes(
             }
         }
     }
-    for point in points {
+    for point in points() {
         let object = point
             .as_object()
             .ok_or("prompt_cache_breakpoint must be an object")?;
