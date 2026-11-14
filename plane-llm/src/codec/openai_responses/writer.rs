@@ -9,6 +9,20 @@ fn event(name: &'static str, mut data: serde_json::Value) -> (String, serde_json
     (name.to_string(), data)
 }
 
+/// The `sequence_number` a relayed Responses frame carries, read without parsing the frame: the
+/// first `"sequence_number":` member (inside a JSON string its quotes would be escaped, so a match
+/// is a real member; Responses events carry it only at the top level), then its ASCII digits. An
+/// absent, non-numeric or overflowing value is `None`.
+fn relayed_sequence_number(data: &str) -> Option<u64> {
+    const KEY: &str = "\"sequence_number\":";
+    let at = data.find(KEY)? + KEY.len();
+    let rest = data[at..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .map_or(rest, |end| &rest[..end]);
+    digits.parse().ok()
+}
+
 impl ProtocolWriter for ResponsesWriter {
     fn upstream_path(&self) -> &str {
         "/v1/responses"
@@ -25,6 +39,53 @@ impl ProtocolWriter for ResponsesWriter {
     /// opening `MessageStart` still latches the model it carries.
     fn set_reported_model(&self, model: &str) {
         self.seed_model(model);
+    }
+
+    /// A same-dialect frame relayed past this writer: carry its `sequence_number` (so a frame this
+    /// writer writes later numbers last+1), and on the first data frame only, latch the stream's
+    /// `response.id`, `model` and `created_at` from a lifecycle frame. Keyed on the payload's
+    /// `type`, not the optional SSE `event:` line.
+    fn observe_relayed_frame(&self, _event_type: &str, data: &str) {
+        if let Some(n) = relayed_sequence_number(data) {
+            self.sequence
+                .fetch_max(n.saturating_add(1), Ordering::Relaxed);
+        }
+        if self.started.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let Ok(value) = crate::codec::json::parse_str::<serde_json::Value>(data) else {
+            return;
+        };
+        let lifecycle = value
+            .get(keys::TYPE)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|t| {
+                matches!(
+                    t,
+                    EVT_RESPONSE_CREATED | "response.in_progress" | "response.queued"
+                )
+            });
+        let Some(response) = value.get(keys::RESPONSE).filter(|_| lifecycle) else {
+            return;
+        };
+        let text = |key: &str| {
+            response
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+        };
+        if let Some(id) = text(keys::ID) {
+            self.set_response_id(id);
+        }
+        if let Some(model) = text(keys::MODEL) {
+            self.set_model(model);
+        }
+        if let Some(created_at) = response
+            .get(keys::CREATED_AT)
+            .and_then(serde_json::Value::as_u64)
+        {
+            self.set_created_at(created_at);
+        }
     }
 
     /// Latch the stream's translation cap from the plane's settings.
@@ -587,6 +648,10 @@ impl ProtocolWriter for ResponsesWriter {
             } => {
                 let mut resp_obj = serde_json::Map::new();
 
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "UPG-A26c: the opening mint IS the stream's id"
+                )]
                 let id = self
                     .carried_response_id()
                     .filter(|_| !opening)
@@ -621,7 +686,11 @@ impl ProtocolWriter for ResponsesWriter {
                         .unwrap_or_else(zero_responses_usage),
                 );
 
-                fill_required_response_members(&mut resp_obj, self.carried_request_echo().as_ref());
+                fill_required_response_members(
+                    &mut resp_obj,
+                    self.carried_request_echo().as_ref(),
+                    None,
+                );
                 vec![event(
                     EVT_RESPONSE_CREATED,
                     serde_json::json!({ (keys::RESPONSE): resp_obj }),
@@ -1079,10 +1148,7 @@ impl ProtocolWriter for ResponsesWriter {
 
                 let mut resp_obj = serde_json::Map::new();
 
-                let response_id = self
-                    .carried_response_id()
-                    .map(Ok)
-                    .unwrap_or_else(|| synthesize_response_id(host))?;
+                let response_id = self.carried_or_mint_response_id(host)?;
                 resp_obj.insert(keys::ID.to_string(), serde_json::json!(response_id));
                 resp_obj.insert(keys::OBJECT.to_string(), serde_json::json!(OBJ_RESPONSE));
 
@@ -1133,7 +1199,11 @@ impl ProtocolWriter for ResponsesWriter {
                     resp_obj.insert(keys::SERVICE_TIER.to_string(), serde_json::json!(tier));
                 }
 
-                fill_required_response_members(&mut resp_obj, self.carried_request_echo().as_ref());
+                fill_required_response_members(
+                    &mut resp_obj,
+                    self.carried_request_echo().as_ref(),
+                    None,
+                );
 
                 let event_name = match status {
                     STATUS_FAILED => EVT_RESPONSE_FAILED,
@@ -1156,10 +1226,7 @@ impl ProtocolWriter for ResponsesWriter {
 
                 let code = responses_error_code(err);
 
-                let response_id = self
-                    .carried_response_id()
-                    .map(Ok)
-                    .unwrap_or_else(|| synthesize_response_id(host))?;
+                let response_id = self.carried_or_mint_response_id(host)?;
                 let mut resp_obj = serde_json::Map::new();
                 resp_obj.insert(keys::ID.to_string(), serde_json::json!(response_id));
                 resp_obj.insert(keys::OBJECT.to_string(), serde_json::json!(OBJ_RESPONSE));
@@ -1180,7 +1247,11 @@ impl ProtocolWriter for ResponsesWriter {
                     keys::ERROR_WORD.to_string(),
                     serde_json::json!({ (keys::CODE): code, (keys::MESSAGE): message }),
                 );
-                fill_required_response_members(&mut resp_obj, self.carried_request_echo().as_ref());
+                fill_required_response_members(
+                    &mut resp_obj,
+                    self.carried_request_echo().as_ref(),
+                    None,
+                );
 
                 self.failed.store(true, Ordering::Relaxed);
                 vec![event(
@@ -1355,6 +1426,10 @@ impl ProtocolWriter for ResponsesWriter {
 
         let mut obj = serde_json::Map::new();
 
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "UPG-A26c: a whole body, no earlier frame"
+        )]
         let id = resp
             .id
             .clone()
@@ -1408,7 +1483,8 @@ impl ProtocolWriter for ResponsesWriter {
             );
         }
 
-        fill_required_response_members(&mut obj, resp.request_echo.as_ref());
+        // A whole body keeps the spec default for a sampling member nobody stated.
+        fill_required_response_members(&mut obj, resp.request_echo.as_ref(), Some(1.0));
 
         Ok(serde_json::Value::Object(obj))
     }

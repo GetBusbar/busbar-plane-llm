@@ -2,3 +2,7 @@
 # overwritten by the next sync. CI (busbar's plugin-ci.yml at the pin) runs clippy with -D warnings on
 # the 1.98.0 toolchain; the MSRV clippy judges against is each crate's own `rust-version`.
 too-many-arguments-threshold = 7
+disallowed-methods = [
+  { path = "busbar_plane_llm::codec::anthropic::ids::synth_request_id", allow-invalid = true, reason = "UPG-A26c: a stream's error frame names the request id its head stated; mint only through AnthropicWriter::carried_request_id or a stream-less envelope (anthropic/auth.rs)" },
+  { path = "busbar_plane_llm::codec::openai_responses::synthesize_response_id", allow-invalid = true, reason = "UPG-A26c: a stream's terminal frame continues the response id it opened with; mint only at MessageStart, in carried_or_mint_response_id, or in the whole-body writer" },
+]

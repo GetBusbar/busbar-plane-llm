@@ -182,6 +182,13 @@ impl StreamTranslate {
         self.ingress.writer().set_reported_model(model);
     }
 
+    /// Hand the ingress writer the request id the caller's answer head states, so a terminal error
+    /// frame names the stream's own id. Same-dialect and cross-protocol alike: the head id is the
+    /// caller's id in both.
+    pub fn set_stream_request_id(&mut self, id: &str) {
+        self.ingress.writer().set_stream_request_id(id);
+    }
+
     /// Translate one egress event `(event_type, payload)` into ingress wire bytes, advancing the
     /// decode state.
     fn translate_event(
@@ -931,6 +938,9 @@ impl StreamTranslate {
                 self.translate_event(host, event_type, &value, &mut out);
                 continue;
             }
+            self.ingress
+                .writer()
+                .observe_relayed_frame(event_type, &data);
             let reads = self
                 .egress
                 .reader()

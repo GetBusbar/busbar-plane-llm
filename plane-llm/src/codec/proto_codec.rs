@@ -538,6 +538,14 @@ pub trait ProtocolWriter: Send + Sync {
     /// `MessageStart` (OpenAI Responses `response.failed`). A model the far end reports wins.
     fn set_reported_model(&self, _model: &str) {}
 
+    /// Hand this writer the request id the caller's answer head states; a terminal error frame that
+    /// names a request id names this one.
+    fn set_stream_request_id(&self, _id: &str) {}
+
+    /// A same-dialect frame relayed byte-exact past this writer: latch whatever identity a later
+    /// synthesized frame must continue. Bounded, never allocating per frame.
+    fn observe_relayed_frame(&self, _event_type: &str, _data: &str) {}
+
     /// Hand this writer the translation cap its plane enforces (`limits.request_body_max_bytes`): the
     /// byte ceiling any one per-item accumulator may reach over a stream.
     fn set_translate_cap(&self, _cap: usize) {}

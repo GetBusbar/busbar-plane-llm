@@ -421,11 +421,15 @@ fn zero_responses_usage() -> serde_json::Value {
 
 /// Fill the members the spec marks required that the writer cannot derive from the IR: the
 /// request-echo fields (`instructions`, `tools`, `tool_choice`, `parallel_tool_calls`, `metadata`,
-/// `temperature`, `top_p`) and nullable `incomplete_details`.
+/// `temperature`, `top_p`) and nullable `incomplete_details`. A sampling member (`temperature`,
+/// `top_p`) the caller did not echo is `unstated_sampling`: `None` writes `null` (the spec types
+/// both `number | null`), the truthful value when neither the caller nor the far end stated one.
 fn fill_required_response_members(
     obj: &mut serde_json::Map<String, serde_json::Value>,
     echo: Option<&serde_json::Value>,
+    unstated_sampling: Option<f64>,
 ) {
+    let unstated = || unstated_sampling.map_or(serde_json::Value::Null, serde_json::Value::from);
     let echoed = |key: &str| {
         echo.and_then(|e| e.get(key))
             .filter(|v| !v.is_null())
@@ -455,12 +459,9 @@ fn fill_required_response_members(
         ),
         (
             keys::TEMPERATURE,
-            echoed(keys::TEMPERATURE).unwrap_or_else(|| serde_json::json!(1.0)),
+            echoed(keys::TEMPERATURE).unwrap_or_else(unstated),
         ),
-        (
-            TOP_P,
-            echoed(TOP_P).unwrap_or_else(|| serde_json::json!(1.0)),
-        ),
+        (TOP_P, echoed(TOP_P).unwrap_or_else(unstated)),
     ];
     for (key, value) in defaults {
         obj.entry(key.to_string()).or_insert(value);
@@ -1513,6 +1514,20 @@ impl ResponsesWriter {
         self.stream().response_id.clone()
     }
 
+    /// The captured `response.id` for a terminal lifecycle frame, minted only when nothing was
+    /// latched (a terminal frame before any `MessageStart` or relayed `response.created`).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "UPG-A26c: mints only when nothing was latched"
+    )]
+    fn carried_or_mint_response_id(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+    ) -> Result<String, IrError> {
+        self.carried_response_id()
+            .map_or_else(|| synthesize_response_id(host), Ok)
+    }
+
     /// Store the `created_at` captured on `MessageStart` for terminal events. A poisoned lock is a
     /// no-op (falls back to `now_unix_secs`).
     fn set_created_at(&self, created_at: u64) {
@@ -1547,12 +1562,23 @@ impl ResponsesWriter {
         }
     }
 
-    /// The captured `model`, else `DEFAULT_MODEL` (never set, or poisoned lock). Replay keeps every
-    /// event's `model` identical and non-null.
+    /// The captured `model`, else the model the caller's request named (its echo: a same-dialect
+    /// stream whose far end stated none), else `DEFAULT_MODEL` (never set, or poisoned lock).
+    /// Replay keeps every event's `model` identical and non-null.
     fn carried_model(&self) -> String {
-        self.stream()
+        let stream = self.stream();
+        stream
             .model
             .clone()
+            .or_else(|| {
+                stream
+                    .request_echo
+                    .as_ref()
+                    .and_then(|echo| echo.get(keys::MODEL))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|m| !m.is_empty())
+                    .map(str::to_string)
+            })
             .unwrap_or_else(|| DEFAULT_MODEL.to_string())
     }
 

@@ -10,6 +10,10 @@ use crate::codec::keys;
 impl AnthropicWriter {
     /// Build the native error envelope for a resolved `error.type`. Native bodies carry a top-level
     /// `request_id`; busbar mints one since its absence is a tell.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "UPG-A26c: a whole envelope, no stream to agree with"
+    )]
     pub(super) fn error_envelope(
         host: &dyn crate::codec::cells::CodecHost,
         error_type: &str,

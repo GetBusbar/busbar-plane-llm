@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "these tests exercise the minter itself"
+)]
+
 use super::*;
 use crate::codec_diagnostics::{diagnostic_texts, warnings};
 

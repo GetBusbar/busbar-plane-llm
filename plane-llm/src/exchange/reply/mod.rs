@@ -344,7 +344,12 @@ impl Reply {
                 }
             }
         }
-        fields.extend(failure::request_id_field(host, ingress, head));
+        let rid = failure::request_id_field(host, ingress, head);
+        let stream_request_id = rid
+            .as_ref()
+            .and_then(|(_, v)| std::str::from_utf8(v).ok())
+            .map(str::to_string);
+        fields.extend(rid);
         if ingress == egress {
             wire::relay_far_head(ingress, &mut fields, head);
         }
@@ -367,6 +372,9 @@ impl Reply {
             },
             ctx.arrived.operation,
         );
+        if let Some(id) = stream_request_id.as_deref() {
+            relay.set_stream_request_id(id);
+        }
         relay.defer_nonstream();
         Reply {
             ended_partial: false,

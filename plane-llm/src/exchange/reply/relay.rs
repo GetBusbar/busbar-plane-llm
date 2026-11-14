@@ -282,6 +282,14 @@ impl Relay {
         }
     }
 
+    /// Hand the stream's translator the request id the caller's head states, so a terminal error
+    /// frame names it rather than minting its own. A no-op on a relay with no translator.
+    pub fn set_stream_request_id(&mut self, id: &str) {
+        if let Some(t) = self.translate.as_mut() {
+            t.set_stream_request_id(id);
+        }
+    }
+
     /// A far-end byte has arrived.
     #[must_use]
     pub fn had_first(&self) -> bool {
