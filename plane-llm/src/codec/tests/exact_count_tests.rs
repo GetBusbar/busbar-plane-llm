@@ -137,3 +137,42 @@ fn leaf_counts_preserve_fractions_and_refusals_through_live_units() {
         assert!(counts(&Units::of(Some(&usage), Default::default())).is_empty());
     }
 }
+
+/// SERDE-NUMBERS T4: a non-integer count is read only below 2^33 units, where binary64 still
+/// separates every scale-6 decimal. Above it the count is a counted refusal, never a floor, with or
+/// without serde_json's arbitrary_precision feature.
+#[test]
+fn fractional_counts_are_read_only_below_two_to_the_33_units() {
+    for raw in ["27.5", "8589934591.999999"] {
+        let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            read_count(&value),
+            Some(Count::parse(raw).unwrap()),
+            "{raw}"
+        );
+        let parsed = serde_json::from_str(&format!(r#"{{"input":{raw},"output":0}}"#)).unwrap();
+        let usage = read_usage("test", Some(&parsed), TABLE)
+            .unwrap()
+            .to_token_usage();
+        assert!(usage.refused_counts.is_empty(), "{raw}");
+        assert_eq!(
+            usage.exact_counts.as_ref().unwrap()["input"],
+            Count::parse(raw).unwrap(),
+            "{raw}"
+        );
+    }
+    for raw in ["8589934592.5", "1234567890123.456789"] {
+        let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(read_count(&value), None, "{raw}");
+        let parsed = serde_json::from_str(&format!(r#"{{"input":{raw},"output":0}}"#)).unwrap();
+        let usage = read_usage("test", Some(&parsed), TABLE)
+            .unwrap()
+            .to_token_usage();
+        assert!(!usage.refused_counts.is_empty(), "{raw}");
+        assert!(!usage.exact_counts.as_ref().unwrap().contains_key("input"));
+        let units = Units::of(Some(&usage), Default::default());
+        assert!(!units.refused_counts.is_empty(), "{raw}");
+        assert!(!units.floor);
+        assert!(counts(&units).iter().all(|unit| unit.class != 0), "{raw}");
+    }
+}
