@@ -607,6 +607,23 @@ fn percent_decode_passes_a_trailing_percent_safely() {
     assert_eq!(percent_decode("abc%3"), "abc%3");
 }
 
+/// The percent decoder's table, pinned byte for byte: either hex case, `+` stays a `+`, `%%41` keeps
+/// the first `%`, and a valid escape that is not UTF-8 is U+FFFD.
+#[test]
+fn percent_decode_matches_its_fixture_table() {
+    for (raw, want) in [
+        ("", ""),
+        ("%2f%2F", "//"),
+        ("%%41", "%A"),
+        ("a+b%2B", "a+b+"),
+        ("%E2%9C%93", "\u{2713}"),
+        ("%FF", "\u{FFFD}"),
+        ("%C3%28", "\u{FFFD}("),
+    ] {
+        assert_eq!(percent_decode(raw), want, "{raw:?}");
+    }
+}
+
 /// A body-model arrival refused for its model, as the caller reads it.
 fn model_refusal(target: &str, body: &[u8]) -> (u16, Value) {
     let d = no(target, &json(), body);

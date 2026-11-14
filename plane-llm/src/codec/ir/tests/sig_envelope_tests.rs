@@ -353,3 +353,34 @@ fn ir19_claude_signature_survives_a_gemini_client_round_trip_stream() {
         "Anthropic egress carries the original signature byte-identical: {out}"
     );
 }
+
+/// The envelope's base64url, pinned byte for byte: unpadded RFC 4648 section 5 at every tail
+/// length, and a payload with padding, a standard-alphabet byte, a dangling sextet or non-zero
+/// trailing bits is not an envelope.
+#[test]
+fn envelope_payload_is_strict_unpadded_base64url() {
+    let anthropic = IrSignatureOrigin::Anthropic;
+    for (sig, payload) in [
+        ("", ""),
+        ("s", "cw"),
+        ("si", "c2k"),
+        ("sig", "c2ln"),
+        ("\u{fb}\u{ff}", "w7vDvw"),
+        ("??>", "Pz8-"),
+        ("??", "Pz8"),
+        ("?\u{7f}", "P38"),
+    ] {
+        let wrapped = sig_envelope::wrap(anthropic, sig);
+        assert_eq!(wrapped, format!("{ENVELOPE_PREFIX}anthropic:{payload}"));
+        assert_eq!(
+            sig_envelope::unwrap(&wrapped),
+            Some((anthropic, sig.to_string()))
+        );
+    }
+    for payload in [
+        "c2k=", "c2ln====", "c2l", "c2lnA", "Pz8+", "Pz8/", "c2 n", "w7vDvw==",
+    ] {
+        let carried = format!("{ENVELOPE_PREFIX}anthropic:{payload}");
+        assert_eq!(sig_envelope::unwrap(&carried), None, "{payload}");
+    }
+}
