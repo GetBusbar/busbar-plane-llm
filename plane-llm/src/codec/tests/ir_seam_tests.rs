@@ -1419,6 +1419,7 @@ fn cohere_writer_refuses_tools_and_citations_that_lose_ir_meaning() {
                 ..Default::default()
             },
             4096,
+            false,
         );
         assert!(matches!(
             handle.write_ingress_response(crate::codec::test_host::HOST, "cohere", true),
@@ -1434,6 +1435,7 @@ fn cohere_writer_refuses_tools_and_citations_that_lose_ir_meaning() {
             ..Default::default()
         },
         4096,
+        false,
     );
     let TranslatedResponse::Json(written) =
         handle.write_ingress_response(crate::codec::test_host::HOST, "cohere", true)

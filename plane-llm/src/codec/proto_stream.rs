@@ -47,6 +47,9 @@ pub struct StreamTranslate {
     /// ingress preparation pass, so their tool ids are in the client's shape and must not be
     /// reshaped again.
     ir_already_prepared: bool,
+    /// A same-dialect whole answer re-emitted as its own stream: the far end's `id`/`created` ride
+    /// through on `MessageStart`, as on the relayed stream. Never set on a live stream.
+    keep_identity: bool,
     /// Input-token usage captured at `MessageStart.usage`, carried to the terminal `MessageDelta`.
     start_usage: Option<crate::codec::ir::IrUsage>,
     /// Set once a terminal `MessageStop` was emitted. Guards against a trailing `MessageDelta`
@@ -135,6 +138,7 @@ impl StreamTranslate {
             tool_id_remap: ToolIdRemap::default(),
 
             ir_already_prepared: false,
+            keep_identity: false,
             start_usage: None,
             message_stopped: false,
             same_proto,
@@ -276,8 +280,10 @@ impl StreamTranslate {
 
                 self.fold_reported_usage(u);
             }
-            *id = None;
-            *created = None;
+            if !self.keep_identity {
+                *id = None;
+                *created = None;
+            }
         }
 
         if let crate::codec::ir::IrStreamEvent::MessageDelta { usage, .. } = &mut ev {
@@ -455,6 +461,28 @@ impl StreamTranslate {
         ir: &crate::codec::ir::IrResponse,
         translate_cap: usize,
     ) -> Option<Vec<u8>> {
+        Self::synthesize(host, ingress, ir, translate_cap, false)
+    }
+
+    /// Re-emit a same-dialect whole answer as its own stream: the far end's id/created ride through,
+    /// as on the relayed stream.
+    pub fn resynthesize_own_answer(
+        host: &dyn crate::codec::cells::CodecHost,
+        ingress: &str,
+        ir: &crate::codec::ir::IrResponse,
+        translate_cap: usize,
+    ) -> Option<Vec<u8>> {
+        Self::synthesize(host, ingress, ir, translate_cap, true)
+    }
+
+    /// Shared body of [`Self::synthesize_from_response`] and [`Self::resynthesize_own_answer`].
+    fn synthesize(
+        host: &dyn crate::codec::cells::CodecHost,
+        ingress: &str,
+        ir: &crate::codec::ir::IrResponse,
+        translate_cap: usize,
+        keep_identity: bool,
+    ) -> Option<Vec<u8>> {
         let mut st = Self::build(ingress, ingress, false)?.with_translate_cap(translate_cap);
         if st.ingress_eventstream {
             return None;
@@ -471,6 +499,7 @@ impl StreamTranslate {
         }
 
         st.ir_already_prepared = true;
+        st.keep_identity = keep_identity;
         let (events, origins) = response_to_ir_events_with_origins(ir);
         st.decode.block_origins = origins;
         let ingress_name = st.ingress.name_static();

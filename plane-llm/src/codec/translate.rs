@@ -215,6 +215,9 @@ pub trait TranslateCodec: OperationHandler {
     /// rendering, so a read-succeeded-but-undelivered terminal (404 / 500) still bills. The caller
     /// keeps telemetry, the untranslatable-metadata warn, billing, budget accounting, response-metrics
     /// injection, the gemini-array wrap and all response building.
+    ///
+    /// `same_protocol`: the answer is in the caller's dialect; the cross-protocol `prepare_for_ingress`
+    /// is not applied (contract: `IrHandle::prepare_for_ingress`).
     #[allow(clippy::too_many_arguments)]
     fn translate_response(
         &self,
@@ -223,6 +226,7 @@ pub trait TranslateCodec: OperationHandler {
 
         ingress_serves_op: bool,
         ingress_protocol: &str,
+        same_protocol: bool,
 
         lane_model: &str,
         now: u64,
@@ -241,7 +245,9 @@ pub trait TranslateCodec: OperationHandler {
                 if let Some(body) = ingress_request_body {
                     ir.apply_request_echo(body);
                 }
-                ir.prepare_for_ingress(ingress_protocol, now);
+                if !same_protocol {
+                    ir.prepare_for_ingress(ingress_protocol, now);
+                }
 
                 Ok((
                     usage,
@@ -255,6 +261,7 @@ pub trait TranslateCodec: OperationHandler {
                     ir.as_mut(),
                     ingress_serves_op,
                     ingress_protocol,
+                    same_protocol,
                     lane_model,
                     now,
                     wants_stream,
@@ -268,12 +275,16 @@ pub trait TranslateCodec: OperationHandler {
 }
 
 /// Render a response already decoded by the whole-answer seam, retaining its original billing.
+///
+/// `same_protocol`: the answer is in the caller's dialect; the cross-protocol `prepare_for_ingress` is
+/// not applied (contract: `IrHandle::prepare_for_ingress`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_response_ir(
     host: &dyn crate::codec::cells::CodecHost,
     ir: &mut dyn busbar_contract::ir::handle::IrHandle,
     ingress_serves_op: bool,
     ingress_protocol: &str,
+    same_protocol: bool,
     lane_model: &str,
     now: u64,
     wants_stream: bool,
@@ -287,7 +298,9 @@ pub(crate) fn write_response_ir(
         ir.apply_request_echo(body);
     }
     ir.apply_translate_cap(translate_cap);
-    ir.prepare_for_ingress(ingress_protocol, now);
+    if !same_protocol {
+        ir.prepare_for_ingress(ingress_protocol, now);
+    }
     if wants_stream {
         if let Some(frames) = ir.wrap_buffered_as_stream(host, ingress_protocol, elapsed_ms) {
             return (usage, TranslatedResponse::StreamFrames(frames));

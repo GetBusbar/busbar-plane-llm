@@ -160,6 +160,7 @@ pub fn translate(
     status: u16,
     bytes: &[u8],
 ) -> Whole {
+    let same_protocol = ctx.ingress == ctx.egress;
     let egress_op = handler(ctx.egress, ctx.operation);
     let ingress_serves = handler(ctx.ingress, ctx.operation).is_some();
     let mut body_json = crate::codec::json::parse::<Value>(bytes);
@@ -170,7 +171,15 @@ pub fn translate(
     }
     let mut refused = None;
     if body_json.is_err() {
-        match opaque(host, ctx, status, egress_op, ingress_serves, bytes) {
+        match opaque(
+            host,
+            ctx,
+            status,
+            egress_op,
+            ingress_serves,
+            same_protocol,
+            bytes,
+        ) {
             Ok(Some(w)) => return w,
             Ok(None) => {}
             Err(detail) => {
@@ -183,7 +192,7 @@ pub fn translate(
     }
     if let (Ok(rv), Some(eh)) = (&body_json, egress_op) {
         if decl(ctx.ingress).is_some_and(|d| d.codec.is_some()) {
-            match json(host, ctx, status, eh, ingress_serves, rv) {
+            match json(host, ctx, status, eh, ingress_serves, same_protocol, rv) {
                 Ok(Some(w)) => return w,
                 Ok(None) => {}
                 Err(detail) => {
@@ -217,6 +226,7 @@ fn opaque(
     status: u16,
     egress_op: Option<&'static dyn OperationHandler>,
     ingress_serves: bool,
+    same_protocol: bool,
     bytes: &[u8],
 ) -> Result<Option<Whole>, String> {
     let Some(eh) = egress_op else {
@@ -228,6 +238,7 @@ fn opaque(
             TranslateRespInput::Opaque(bytes),
             ingress_serves,
             ctx.ingress,
+            same_protocol,
             ctx.model,
             ctx.now_s,
             false,
@@ -268,10 +279,11 @@ fn json(
     status: u16,
     eh: &dyn OperationHandler,
     ingress_serves: bool,
+    same_protocol: bool,
     rv: &Value,
 ) -> Result<Option<Whole>, String> {
-    let read = || json_inner(host, ctx, status, eh, ingress_serves, rv);
-    let (answer, dropped) = if ctx.ingress == ctx.egress {
+    let read = || json_inner(host, ctx, status, eh, ingress_serves, same_protocol, rv);
+    let (answer, dropped) = if same_protocol {
         (read(), Vec::new())
     } else {
         drops::scope(
@@ -298,6 +310,7 @@ fn json_inner(
     status: u16,
     eh: &dyn OperationHandler,
     ingress_serves: bool,
+    same_protocol: bool,
     rv: &Value,
 ) -> Result<Option<Whole>, String> {
     use busbar_contract::ir::handle::IrHandle as _;
@@ -321,7 +334,7 @@ fn json_inner(
         .flatten();
     let (usage, answered) = if let Some(decoded) = decoded {
         let mut ir = match decoded? {
-            Ok(ir) => crate::codec::chat_handle::ChatRespHandle(ir, ctx.translate_cap),
+            Ok(ir) => crate::codec::chat_handle::ChatRespHandle(ir, ctx.translate_cap, false),
             Err(usage) => {
                 return Ok(Some(whole(
                     WholeEnd::FailedGeneration,
@@ -342,6 +355,7 @@ fn json_inner(
             &mut ir,
             ingress_serves,
             ctx.ingress,
+            same_protocol,
             ctx.model,
             ctx.now_s,
             ctx.wants_stream && !ctx.json_array,
@@ -355,6 +369,7 @@ fn json_inner(
             TranslateRespInput::Json(rv),
             ingress_serves,
             ctx.ingress,
+            same_protocol,
             ctx.model,
             ctx.now_s,
             ctx.wants_stream && !ctx.json_array,
