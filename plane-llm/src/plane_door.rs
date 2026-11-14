@@ -30,8 +30,7 @@ type StaticServices = KindStaticServices<busbar_contract::plugin::markers::Plane
 
 type Services = KindServices<busbar_contract::plugin::markers::PlaneKind>;
 
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use busbar_contract::abi::hook::{REQUEST_HAS_MAX_TOKENS, REQUEST_HAS_TOOLS, REQUEST_STREAM};
@@ -1275,11 +1274,8 @@ pub fn fault_reason(f: Option<&Fault>, status: u16) -> Option<String> {
     else {
         return None;
     };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a hard-down far end's reason is written once, with its fault"
-    )]
-    let reason = match class {
+    // TODO(cold): failure text naming the status; build it in the central cold module.
+    Some(match class {
         Some(StatusClass::Billing) => "billing / insufficient balance".to_string(),
         Some(StatusClass::Auth) => format!("auth rejected (HTTP {status})"),
         _ => format!("request rejected (HTTP {status})"),
@@ -1435,7 +1431,7 @@ struct PieceIn<'a> {
 }
 
 /// An ATTEMPT: the far-end request for the member the walk picked.
-fn attempt(host: &DoorHost, unit: &mut UnitState, piece: &PieceIn<'_>) -> Answer<'static> {
+fn attempt(host: &DoorHost, unit: &mut UnitState, piece: &PieceIn<'_>) -> Answer {
     // The member's name, written into the unit's own buffer (reused across its attempts).
     unit.member.clear();
     unit.member.push_str(&String::from_utf8_lossy(piece.member));
@@ -1981,7 +1977,6 @@ slot!(
             guard(&door.units).hold(input.unit(), unit);
             return Outcome::Ready;
         }
-        // Borrowed from the lent head when it is UTF-8 (every ordinary request): no copy.
         let method = String::from_utf8_lossy(input.method().bytes());
         let target = String::from_utf8_lossy(input.target().bytes());
         let body = input.body().bytes();
@@ -2218,8 +2213,7 @@ slot!(
                 let envelope = match arrived {
                     Some(a) => a.dialect,
                     None => {
-                        let target =
-                            String::from_utf8_lossy(input.target().bytes()).into_owned();
+                        let target = String::from_utf8_lossy(input.target().bytes());
                         let path = target.split_once('?').map_or(&*target, |(p, _)| p);
                         envelope_for(path)
                     }
@@ -2415,7 +2409,7 @@ slot!(
     /// `catalog`: a list-models catalog route's listing of the names the kernel hands it, in the
     /// envelope of the dialect the request names (`exchange::catalog`). Pure, and no unit exists.
     CatalogSlot, CatalogIn, CatalogOut, |_instance, input, mut out| {
-        let target = String::from_utf8_lossy(input.target().bytes()).into_owned();
+        let target = String::from_utf8_lossy(input.target().bytes());
         let path = target.split_once('?').map_or(&*target, |(p, _)| p);
         let head: zeroize::Zeroizing<Vec<(Vec<u8>, Vec<u8>)>> = zeroize::Zeroizing::new(input
             .fields()

@@ -112,15 +112,11 @@ impl PathModel {
     #[must_use]
     pub fn model_not_found_message(&self, model: &str) -> Option<String> {
         let version = self.model_not_found_version?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the not-found refusal names the model and API version asked for"
-        )]
-        let sentence = format!(
+        // TODO(cold): failure text naming the model; build it in the central cold module.
+        Some(format!(
             "models/{model} is not found for API version {version}, \
              or is not supported for the task you are trying to perform."
-        );
-        Some(sentence)
+        ))
     }
 }
 
@@ -500,6 +496,7 @@ fn gemini_arrival(
     let (model, action) = match rest.rsplit_once(':') {
         Some((m, a)) if !m.is_empty() && !a.is_empty() => (m.to_string(), a.to_string()),
         _ => {
+            // TODO(cold): failure text naming the path; build it in the central cold module.
             return Err(path_not_found(path, || {
                 #[expect(
                     clippy::disallowed_methods,
@@ -516,6 +513,7 @@ fn gemini_arrival(
         .and_then(|d| d.handler)
         .and_then(|rh| rh.resolve_operation(path, body));
     let Some(operation) = operation else {
+        // TODO(cold): failure text naming the model and action; build it in the central cold module.
         return Err(path_not_found(path, || {
             #[expect(
                 clippy::disallowed_methods,

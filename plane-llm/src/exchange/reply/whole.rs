@@ -454,10 +454,6 @@ fn json_inner(
 
 /// An error the whole path cannot read past, as the text its caller is answered with.
 fn error_text(error: &impl std::fmt::Debug) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: an unreadable answer's error is written once, on the error path"
-    )]
-    let text = format!("{error:?}");
-    text
+    // TODO(cold): failure text from the error; build it in the central cold module.
+    format!("{error:?}")
 }

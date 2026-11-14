@@ -150,10 +150,7 @@ impl Units {
                 if count.fits_a_64_bit_column() {
                     exact.entry(class.clone()).or_insert(count);
                 } else {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "error: a refused count is reported once, with its refusal"
-                    )]
+                    // TODO(cold): failure text naming the count; build it in the central cold module.
                     u.refused_counts
                         .push(format!("count {class} exceeds the store range"));
                 }
@@ -644,7 +641,7 @@ impl Reply {
             .collect();
 
         let body = if ctx.lane.invoke {
-            invoke::error_body(&pairs, &body)
+            invoke::restate_error(&pairs, body)
         } else {
             body
         };

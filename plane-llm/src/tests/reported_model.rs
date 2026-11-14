@@ -50,7 +50,7 @@ fn arrived(dialect: &'static str, asked: &str, stream: bool, json_array: bool) -
         path_model: matches!(dialect, "gemini" | "bedrock").then_some(PathModel {
             stream,
             json_array,
-            model_not_found_message: None,
+            model_not_found_version: None,
         }),
     }
 }

@@ -133,14 +133,13 @@ pub fn ingress_reject(envelope: &'static str, reject: &IngressReject) -> Answer 
             KIND_INVALID_REQUEST,
             "We could not process the content of your request.",
         ),
-        IngressReject::UnsupportedSubOp { op, model } => {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the refusal names the operation and model the caller asked for"
-            )]
-            let message = format!("{} is not supported for model \"{model}\".", op.name());
-            answer(envelope, 404, KIND_NOT_FOUND, message)
-        }
+        // TODO(cold): failure text naming the operation and model; build it in the central cold module.
+        IngressReject::UnsupportedSubOp { op, model } => answer(
+            envelope,
+            404,
+            KIND_NOT_FOUND,
+            format!("{} is not supported for model \"{model}\".", op.name()),
+        ),
     }
 }
 
