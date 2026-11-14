@@ -708,7 +708,7 @@ fn arrival(dialect: &'static str, stream: bool) -> Arrived {
         operation: OpVerb::CHAT,
         model: "p".to_string(),
         content_type: "application/json".to_string(),
-        body: serde_json::to_vec(&body).unwrap(),
+        body: serde_json::to_vec(&body).unwrap().into(),
         parsed: Some(body),
         path: "/v1/chat/completions".to_string(),
         query: None,
@@ -1254,7 +1254,7 @@ mod rehomed_answers {
             operation: OpVerb::CHAT,
             model: "p".to_string(),
             content_type: "application/json".to_string(),
-            body: serde_json::to_vec(&request).expect("JSON"),
+            body: serde_json::to_vec(&request).expect("JSON").into(),
             parsed: Some(request),
             path: String::new(),
             query: None,
@@ -3186,7 +3186,7 @@ fn a_responses_stream_that_fails_bills_no_tokens_and_agrees_with_its_buffered_tw
     let mut arrived = arrival("responses", true);
     arrived.path = "/v1/responses".to_string();
     let body = serde_json::json!({"model": "p", "stream": true, "input": "hi"});
-    arrived.body = serde_json::to_vec(&body).unwrap();
+    arrived.body = serde_json::to_vec(&body).unwrap().into();
     arrived.parsed = Some(body);
     let lane = lane("responses");
     let ctx = ReplyCtx {
@@ -3219,7 +3219,7 @@ fn a_responses_stream_that_fails_bills_no_tokens_and_agrees_with_its_buffered_tw
         let mut a = arrival("responses", false);
         a.path = "/v1/responses".to_string();
         let body = serde_json::json!({"model": "p", "input": "hi"});
-        a.body = serde_json::to_vec(&body).unwrap();
+        a.body = serde_json::to_vec(&body).unwrap().into();
         a.parsed = Some(body);
         a
     };
@@ -3248,7 +3248,7 @@ fn a_responses_streams_top_level_error_event_fails_the_exchange_without_changing
     let mut arrived = arrival("responses", true);
     arrived.path = "/v1/responses".to_string();
     let body = serde_json::json!({"model": "p", "stream": true, "input": "hi"});
-    arrived.body = serde_json::to_vec(&body).unwrap();
+    arrived.body = serde_json::to_vec(&body).unwrap().into();
     arrived.parsed = Some(body);
     let lane = lane("responses");
     let ctx = ReplyCtx {
@@ -3330,7 +3330,8 @@ mod rehomed_metering {
             body: request
                 .as_ref()
                 .map(|body| serde_json::to_vec(body).expect("JSON"))
-                .unwrap_or_default(),
+                .unwrap_or_default()
+                .into(),
             parsed: request,
             path: String::new(),
             query: None,
@@ -5112,7 +5113,9 @@ fn failed_responses_preserve_same_dialect_refunds_and_cross_dialect_reported_wor
         if ingress == "responses" {
             arrived.path = "/v1/responses".into();
             arrived.parsed = Some(serde_json::json!({"model":"p","input":"hi"}));
-            arrived.body = serde_json::to_vec(arrived.parsed.as_ref().unwrap()).unwrap();
+            arrived.body = serde_json::to_vec(arrived.parsed.as_ref().unwrap())
+                .unwrap()
+                .into();
         }
         let lane = lane("responses");
         let reply_ctx = ReplyCtx {

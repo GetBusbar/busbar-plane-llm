@@ -256,7 +256,17 @@ fn read_rewrite(rewrite: &[u8]) -> Option<RewriteReply> {
 
 /// Apply a request-stage hook's rewrite to `arrived` in its own dialect: the dialect frames the
 /// rewrite's messages (and tools) into its conversation container.
-pub fn apply_rewrite(arrived: &mut Arrived, rewrite: &[u8]) -> Option<Vec<u8>> {
+#[cfg(test)]
+pub fn apply_rewrite(arrived: &mut Arrived, rewrite: &[u8]) -> Option<bytes::Bytes> {
+    apply_rewrite_keeping(arrived, rewrite).map(|(bytes, _)| bytes)
+}
+
+/// [`apply_rewrite`], handing back the parsed body it replaced (so a caller that may undo the
+/// rewrite keeps the prior request without copying it). `None` leaves `arrived` as it was.
+pub fn apply_rewrite_keeping(
+    arrived: &mut Arrived,
+    rewrite: &[u8],
+) -> Option<(bytes::Bytes, Option<Value>)> {
     let reply = read_rewrite(rewrite)?;
     if reply.messages.is_empty() {
         return None;
@@ -286,14 +296,14 @@ pub fn apply_rewrite(arrived: &mut Arrived, rewrite: &[u8]) -> Option<Vec<u8>> {
             .map(|key| spans::Edit::Remove(key.as_str())),
     );
 
-    let bytes = if edits.is_empty() {
+    let bytes: bytes::Bytes = if edits.is_empty() {
         arrived.body.clone()
     } else {
-        spans::apply_top(&arrived.body, &edits)?
+        spans::apply_top(&arrived.body, &edits)?.into()
     };
-    arrived.body.clone_from(&bytes);
-    arrived.parsed = Some(v);
-    Some(bytes)
+    arrived.body = bytes.clone();
+    let prior = arrived.parsed.replace(v);
+    Some((bytes, prior))
 }
 
 /// The plane's word on a rewrite it did not apply, in the `project` answer's view flags:

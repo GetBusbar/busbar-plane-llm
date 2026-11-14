@@ -373,5 +373,38 @@ fn request_and_snapshot_shape_stream_large_structured_content_counts() {
     assert_shape_counts_without_payload_allocation(snapshot.as_ref(), expected);
 }
 
+/// A request relayed as the caller sent it reaches the far end as the arrival's own bytes: the
+/// attempt shares them, copying nothing of a large body.
+#[test]
+fn a_pristine_relay_shares_the_arrivals_body() {
+    let shaping = served_generation();
+    let filler = "x".repeat(1 << 20);
+    let body = serde_json::to_vec(&serde_json::json!({
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": filler}],
+        "max_tokens": 16,
+    }))
+    .expect("serializes");
+    let caller: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
+    let arrived =
+        crate::exchange::arrive::arrive("POST", "/v1/chat/completions", caller, &body, &shaping)
+            .expect("arrives");
+    let before = FORWARD_ALLOCATED_BYTES.with(Cell::get);
+    let far = crate::exchange::attempt::build(HOST, &arrived, caller, &shaping, "gpt-4o", "gpt-4o")
+        .expect("the attempt is written");
+    let allocated = FORWARD_ALLOCATED_BYTES.with(|n| n.get() - before);
+    assert!(far.pristine);
+    assert_eq!(far.body, body);
+    assert_eq!(
+        far.body.as_ptr(),
+        arrived.body.as_ptr(),
+        "the bytes are shared"
+    );
+    assert!(
+        allocated < 64 * 1024,
+        "the attempt copied the body: {allocated} bytes"
+    );
+}
+
 #[path = "perf_harness.rs"]
 mod perf_harness;

@@ -404,7 +404,7 @@ fn native_images_and_citation_responses_retain_literal_bytes() {
             operation,
             model: "model".into(),
             content_type: "application/json".into(),
-            body: b"{}".to_vec(),
+            body: b"{}".to_vec().into(),
             parsed: Some(json!({})),
             path: "/model/model/converse".into(),
             query: None,

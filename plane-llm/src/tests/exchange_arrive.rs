@@ -1368,7 +1368,7 @@ fn a_hook_rewrite_splices_only_the_members_it_changes() {
     let mut arrived = ok("/v1/chat/completions", &json(), body);
     let rewrite = br#"{"messages":[{"role":"user","content":"compressed"}],"tools":[]}"#;
     let bytes = apply_rewrite(&mut arrived, rewrite).expect("the rewrite applies");
-    let text = String::from_utf8(bytes.clone()).expect("utf-8");
+    let text = String::from_utf8(bytes.to_vec()).expect("utf-8");
     assert!(
         text.starts_with(r#"{ "temperature" : 1.50, "model": "m0","#),
         "untouched members keep their bytes and order: {text}"

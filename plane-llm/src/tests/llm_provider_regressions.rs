@@ -34,7 +34,7 @@ fn answer<'a>(
         operation,
         model: "model".into(),
         content_type: "application/json".into(),
-        body: serde_json::to_vec(&request).unwrap(),
+        body: serde_json::to_vec(&request).unwrap().into(),
         parsed: Some(request),
         path: "/v1/chat/completions".into(),
         query: None,

@@ -99,7 +99,7 @@ fn the_wire_model_is_written_when_it_differs() {
     let r = build(HOST, &a, &h, &shaping(), "p", "gpt-alias").expect("built");
     assert_eq!(
         r.body,
-        br#"{"z":1.50, "model":"gpt-4o","messages":[],"a":{"y":1,"x":2}}"#
+        &br#"{"z":1.50, "model":"gpt-4o","messages":[],"a":{"y":1,"x":2}}"#[..]
     );
 }
 
@@ -288,7 +288,8 @@ fn a_streamed_request_asks_a_far_end_that_reports_usage_only_when_asked() {
     let r = build(HOST, &a, &h, &shaping(), "p", "gpt").expect("built");
     assert_eq!(
         r.body,
-        br#"{"stream_options":{"include_usage":true},"model":"gpt","stream":true,"messages":[]}"#
+        &br#"{"stream_options":{"include_usage":true},"model":"gpt","stream":true,"messages":[]}"#
+            [..]
     );
     assert_eq!(field(&r, "accept"), [b"text/event-stream".as_slice()]);
     let a = arrived(
