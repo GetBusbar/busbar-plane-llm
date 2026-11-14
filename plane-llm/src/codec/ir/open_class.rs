@@ -57,7 +57,8 @@ pub(crate) const GUARDRAIL_AUTOMATED_REASONING_POLICIES_CLASS: &str =
 pub(crate) const GUARDRAIL_AUTOMATED_REASONING_POLICY_UNITS_CLASS: &str =
     "guardrail_automated_reasoning_policy_units";
 /// Bedrock guardrail `invocationMetrics.usage.contentPolicyImageUnits`.
-pub(crate) const GUARDRAIL_CONTENT_POLICY_IMAGE_UNITS_CLASS: &str = "guardrail_content_policy_image_units";
+pub(crate) const GUARDRAIL_CONTENT_POLICY_IMAGE_UNITS_CLASS: &str =
+    "guardrail_content_policy_image_units";
 /// Bedrock guardrail `invocationMetrics.usage.contentPolicyUnits`.
 pub(crate) const GUARDRAIL_CONTENT_POLICY_UNITS_CLASS: &str = "guardrail_content_policy_units";
 /// Bedrock guardrail `invocationMetrics.usage.contextualGroundingPolicyUnits`.
