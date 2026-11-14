@@ -7,7 +7,6 @@
 //! the member: the kernel's refused-unspent trigger (the caller's head, an `AUDIT_REJECTED` row, no
 //! `EMIT_TO_FAR_END`), so nothing is billed and the request-rate slot is released.
 
-use std::mem::zeroed;
 use std::sync::Arc;
 
 use crate::plane_door;
@@ -17,16 +16,12 @@ use busbar_contract::abi::plane::{
     RecordWrite, UnitCount, AUDIT_REJECTED, EMIT_DONE, EMIT_TO_FAR_END, FROM_KERNEL, RECORD_AUDIT,
     VERDICT_NONE, VERDICT_RETRY,
 };
+use busbar_contract::abi::sdk::test_support::zeroed as z;
 use busbar_plugin_loader::dispatch::kinds::plane::Plane;
 use busbar_plugin_loader::dispatch::{
     in_head, load_linked, out_head, Bind, DispatchConfig, Dispatcher, Frame, LinkedRow, NoSink,
     Plugin,
 };
-
-fn z<T>() -> T {
-    // SAFETY: every `in`/`out` here is plain C data; all-zero is a valid value of each.
-    unsafe { zeroed() }
-}
 
 fn octets(b: &'static [u8]) -> Blob {
     Blob {
