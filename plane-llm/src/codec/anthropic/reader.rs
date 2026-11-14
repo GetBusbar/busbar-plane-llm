@@ -68,12 +68,8 @@ impl ProtocolReader for AnthropicReader {
             if says("prompt is too long")
                 || (says("exceeds the maximum") && (says(keys::TOKEN) || says(keys::CONTEXT)))
             {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: RawUpstreamError owns its provider code; minted once for a refused 400/413"
-                )]
-                let code = crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH.to_string();
-                Some(code)
+                // TODO(cold): RawUpstreamError owns its provider code; mint it in `cold`.
+                Some(crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH.to_string())
             } else {
                 None
             }

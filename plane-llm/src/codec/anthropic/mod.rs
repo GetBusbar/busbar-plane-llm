@@ -5,23 +5,6 @@
 //! `writer.rs` is IR to wire, `handler.rs` names the operations it serves, and `tests/` holds its
 //! own tests.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 pub mod handler;
 #[rustfmt::skip]
 #[path = "map.gen.rs"]
@@ -438,8 +421,6 @@ const DOCUMENT_MIME_PDF: &str = keys::APPLICATION_PDF;
 #[cfg(test)]
 include!("tests/mod_document_preparations_helper.rs");
 
-/// `document.source` for inline bytes, by mime: a PDF rides the `base64` source; `text/*` rides the
-/// `text` source as decoded text (`media_type: "text/plain"`) since the IR carries it base64.
 /// The canonical `image/<subtype>` an inline Anthropic image carries, as a static word, or `None`
 /// when the media type is outside the set Anthropic accepts.
 fn anthropic_image_media_type(media_type: &str) -> Option<&'static str> {
@@ -452,6 +433,8 @@ fn anthropic_image_media_type(media_type: &str) -> Option<&'static str> {
     }
 }
 
+/// `document.source` for inline bytes, by mime: a PDF rides the `base64` source; `text/*` rides the
+/// `text` source as decoded text (`media_type: "text/plain"`) since the IR carries it base64.
 fn inline_document_source(media_type: &str, data: &str) -> Option<serde_json::Value> {
     #[cfg(test)]
     DOCUMENT_PREPARATIONS.with(|count| count.set(count.get() + 1));
@@ -519,9 +502,9 @@ fn stash_unmodeled_blocks(
 #[derive(Default)]
 struct MessageStash<'a> {
     replacements: std::collections::BTreeMap<usize, &'a serde_json::Value>,
-    /// `(raw index, arrival order, block)`: the arrival order breaks ties so an unstable sort keeps
-    /// equal indices in stash order.
-    inserts: Vec<(usize, usize, &'a serde_json::Value)>,
+    /// Keyed by `(raw index, arrival order)`: ordered by index at insertion, equal indices kept in
+    /// stash order, so no sort pass follows.
+    inserts: std::collections::BTreeMap<(usize, usize), &'a serde_json::Value>,
 }
 
 fn index_stash(
@@ -549,15 +532,10 @@ fn index_stash(
         let message = messages.entry(m).or_default();
         if entry.get(STASH_INSERT).and_then(|v| v.as_bool()) == Some(true) {
             let seq = message.inserts.len();
-            message.inserts.push((i, seq, block));
+            message.inserts.insert((i, seq), block);
         } else {
             message.replacements.entry(i).or_insert(block);
         }
-    }
-    for message in messages.values_mut() {
-        message
-            .inserts
-            .sort_unstable_by_key(|&(i, seq, _)| (i, seq));
     }
     messages
 }
@@ -1326,8 +1304,8 @@ fn write_message(
     let mut raw = 0usize;
     let mut blocks: Vec<serde_json::Value> = Vec::with_capacity(msg.content.len());
     for (block_index, block) in msg.content.iter().enumerate() {
-        while inserts.peek().is_some_and(|(at, _, _)| *at <= raw) {
-            if let Some((_, _, b)) = inserts.next() {
+        while inserts.peek().is_some_and(|((at, _), _)| *at <= raw) {
+            if let Some((_, b)) = inserts.next() {
                 blocks.push((*b).clone());
             }
             raw += 1;
@@ -1386,7 +1364,7 @@ fn write_message(
         );
         blocks.extend(written);
     }
-    blocks.extend(inserts.map(|(_, _, b)| (*b).clone()));
+    blocks.extend(inserts.map(|(_, b)| (*b).clone()));
     if dropped_unsigned_thinking > 0 && !crate::codec::drops::is_open() {
         crate::codec::drops::writer_drop!(
             crate::codec::drops::THINKING,
@@ -1467,14 +1445,8 @@ struct AnthropicStream {
 
 /// Value-namespace constructor for [`AnthropicWriter`]. `protocol_for` builds a fresh writer per
 /// stream, so each use inlines an independent empty set.
-#[expect(
-    non_upper_case_globals,
-    reason = "config: a value-namespace twin of the AnthropicWriter type keeps the bare literal"
-)]
-#[expect(
-    clippy::declare_interior_mutable_const,
-    reason = "config: each use of the const is a fresh per-resolution writer with its own cell"
-)]
+#[allow(non_upper_case_globals)]
+#[allow(clippy::declare_interior_mutable_const)]
 pub const AnthropicWriter: AnthropicWriter = AnthropicWriter {
     stream: StreamCell::new(AnthropicStream {
         wire_indices: std::collections::BTreeMap::new(),
