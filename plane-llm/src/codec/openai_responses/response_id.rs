@@ -9,11 +9,7 @@ use super::*;
 /// Synthesize a `resp_<opaque base62>` id for cross-protocol responses where the backend supplied
 /// none.
 fn mint_response_id(host: &dyn crate::codec::cells::CodecHost) -> Result<String, IrError> {
-    Ok(format!(
-        "{}{}",
-        RESPONSE_ID_PREFIX,
-        synth_token::<RESPONSE_ID_TOKEN_LEN>(host)?
-    ))
+    prefixed_token::<RESPONSE_ID_TOKEN_LEN>(host, RESPONSE_ID_PREFIX, "")
 }
 
 impl ResponsesWriter {

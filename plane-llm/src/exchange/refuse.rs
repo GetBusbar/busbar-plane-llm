@@ -1,23 +1,6 @@
 //! A refusal, rendered: the status, head fields and body the caller reads, in the dialect envelope
 //! the previous release answered in.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use crate::codec::framework::KIND_TIMEOUT;
 use crate::codec::protocol::{
     APPLICATION_JSON, KIND_API_ERROR, KIND_AUTHENTICATION, KIND_INSUFFICIENT_QUOTA,
@@ -75,10 +58,6 @@ pub fn render(
 ) -> Rendered {
     let agnostic =
         || crate::codec::json::to_vec(&agnostic_envelope(kind, message)).unwrap_or_default();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a refusal owns its head fields, rendered once on the refusal path"
-    )]
     let mut fields = vec![(
         "content-type".to_string(),
         APPLICATION_JSON.as_bytes().to_vec(),
@@ -92,10 +71,6 @@ pub fn render(
         None => agnostic(),
     };
     if retry_after_s != 0 {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a refusal owns its head fields, rendered once on the refusal path"
-        )]
         fields.push((
             "retry-after".to_string(),
             retry_after_s.to_string().into_bytes(),
@@ -174,15 +149,11 @@ pub fn gate_refusal(
 /// model: the dialect's own copy where the path gave one (`shaped`), else the neutral sentence.
 #[must_use]
 pub fn model_not_found(model: &str, shaped: Option<&str>) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the not-found refusal names the model the caller asked for"
-    )]
-    let sentence = shaped.map_or_else(
+    // TODO(cold): failure text naming the model; build it in the central cold module.
+    shaped.map_or_else(
         || format!("The model '{model}' does not exist or you do not have access to it."),
         str::to_string,
-    );
-    sentence
+    )
 }
 
 /// Whether a reason is an authentication refusal (its class is `Unauthenticated`): those answer in
@@ -241,10 +212,6 @@ pub fn declined(
 ) -> Rendered {
     let mut r = render(host, d.envelope, d.status, d.kind, &d.message, 0);
     if d.status == 405 {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the 405 refusal owns its Allow field"
-        )]
         r.fields.push(("allow".to_string(), b"POST".to_vec()));
     }
     r

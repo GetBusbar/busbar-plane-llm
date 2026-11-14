@@ -442,9 +442,11 @@ fn zero_responses_usage() -> serde_json::Value {
     build_responses_usage(&crate::codec::ir::IrUsage::default())
 }
 
-/// The request members a `Response` echoes (read by `fill_required_response_members`); the
-/// streaming writer latches only these from the ingress body.
-const REQUEST_ECHO_MEMBERS: [&str; 7] = [
+/// The request members a `Response` echoes (read by `fill_required_response_members`), and the
+/// `model` [`ResponsesWriter::carried_model`] falls back to; the streaming writer latches only these
+/// from the ingress body.
+const REQUEST_ECHO_MEMBERS: [&str; 8] = [
+    keys::MODEL,
     keys::INSTRUCTIONS,
     keys::TOOLS,
     keys::TOOL_CHOICE,
@@ -556,12 +558,6 @@ fn read_responses_reasoning_effort(word: &str) -> Option<crate::codec::ir::IrRea
         other => crate::codec::ir::IrReasoningEffort::parse_extended(other)
             .map(crate::codec::ir::IrReasoningAsk::Effort),
     }
-}
-
-/// Synthesize a `resp_<opaque base62>` id for cross-protocol responses where the backend supplied
-/// none.
-fn synthesize_response_id(host: &dyn crate::codec::cells::CodecHost) -> Result<String, IrError> {
-    prefixed_token::<RESPONSE_ID_TOKEN_LEN>(host, RESPONSE_ID_PREFIX, "")
 }
 
 /// Accumulate a `system`/`developer` input turn's content into `system_blocks` (feeding
@@ -1548,22 +1544,16 @@ impl ResponsesWriter {
         };
     }
 
-    /// The wire `response.id` for a terminal event: the one captured on `MessageStart`, else (a
-    /// terminal event before `MessageStart`) a fresh one. Written straight from the carried id, with
-    /// no intermediate copy.
-    fn carried_response_id(
-        &self,
-        host: &dyn crate::codec::cells::CodecHost,
-    ) -> Result<serde_json::Value, IrError> {
-        let carried = self
-            .stream()
-            .response_id
-            .as_deref()
-            .map(serde_json::Value::from);
-        match carried {
-            Some(id) => Ok(id),
-            None => synthesize_response_id(host).map(serde_json::Value::from),
-        }
+    /// Store the `response.id` captured on `MessageStart` (or a relayed lifecycle frame) for
+    /// terminal events. A poisoned lock is a no-op (the terminal arm mints a fresh id).
+    fn set_response_id(&self, id: &str) {
+        self.stream().response_id = Some(id.to_string());
+    }
+
+    /// The captured `response.id`, or `None` if never set (terminal event before `MessageStart`, or
+    /// a poisoned lock); the caller then mints one ([`Self::carried_or_mint_response_id`]).
+    fn carried_response_id(&self) -> Option<String> {
+        self.stream().response_id.clone()
     }
 
     /// Store the `created_at` captured on `MessageStart` for terminal events. A poisoned lock is a
@@ -1600,10 +1590,24 @@ impl ResponsesWriter {
         }
     }
 
-    /// The captured `model`, else `DEFAULT_MODEL` (never set, or poisoned lock). Replay keeps every
-    /// event's `model` identical and non-null.
-    fn carried_model(&self) -> serde_json::Value {
-        serde_json::Value::from(self.stream().model.as_deref().unwrap_or(DEFAULT_MODEL))
+    /// The captured `model`, else the model the caller's request named (its echo: a same-dialect
+    /// stream whose far end stated none), else `DEFAULT_MODEL` (never set, or poisoned lock).
+    /// Replay keeps every event's `model` identical and non-null.
+    fn carried_model(&self) -> String {
+        let stream = self.stream();
+        stream
+            .model
+            .clone()
+            .or_else(|| {
+                stream
+                    .request_echo
+                    .as_ref()
+                    .and_then(|echo| echo.get(keys::MODEL))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|m| !m.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| DEFAULT_MODEL.to_string())
     }
 
     /// Store the request-echo members of the original ingress request body (see
@@ -1622,6 +1626,12 @@ impl ResponsesWriter {
             serde_json::Value::Object(members)
         });
         self.stream().request_echo = echo;
+    }
+
+    /// The captured request echo, or `None` if never set. `fill_required_response_members` treats
+    /// `None` like an empty object.
+    fn carried_request_echo(&self) -> Option<serde_json::Value> {
+        self.stream().request_echo.clone()
     }
 
     /// The next `sequence_number` (0 after [`Self::reset_sequence_number`]) and advance the counter.

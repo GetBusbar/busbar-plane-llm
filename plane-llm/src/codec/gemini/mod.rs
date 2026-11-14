@@ -461,10 +461,7 @@ const FIELD_TRAFFIC_TYPE: &str = "trafficType";
 /// cannot be reached from it, i.e. when Google reports a counter this dialect does not model. The
 /// gap is ledgered as the open class `unitemized_tokens` and the WARN names it; a recurring gap is
 /// fixed by a new itemized term backed by the wire lock.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the table is read by the usage identity tests")
-)]
+#[cfg(test)]
 const GEMINI_USAGE_ADDITIVE_TERMS: &[&str] = &[
     FIELD_PROMPT_TOKEN_COUNT,
     FIELD_CANDIDATES_TOKEN_COUNT,
@@ -1414,31 +1411,41 @@ struct GeminiStreamBlock {
     contiguous: bool,
 }
 
-/// Value-namespace constructor for [`GeminiWriter`], so sites writing the bare `GeminiWriter`
-#[expect(
-    non_upper_case_globals,
-    reason = "the constructor shares the type's name so the bare `GeminiWriter` reads as a value"
-)]
-#[expect(
-    clippy::declare_interior_mutable_const,
-    reason = "each use of the constant is a fresh writer with its own stream state"
-)]
-pub const GeminiWriter: GeminiWriter = GeminiWriter {
-    stream: StreamCell::new(GeminiStream {
-        open_tools: std::collections::BTreeMap::new(),
-        spare_tools: Vec::new(),
-        response_id: None,
-        stream_text: GeminiStreamText {
-            text: String::new(),
-            truncated: false,
-            block_starts: std::collections::BTreeMap::new(),
-            emitted_bytes: 0,
-            chars: 0,
-            marks: Vec::new(),
-        },
-        translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
-    }),
-};
+/// Test-only value-namespace constructor for [`GeminiWriter`]: a `const` and a struct may
+/// share a name, so test sites keep writing the bare `GeminiWriter` literal. Production
+/// builds each writer with [`GeminiWriter::new`].
+#[cfg(test)]
+#[allow(non_upper_case_globals)]
+#[allow(clippy::declare_interior_mutable_const)]
+pub const GeminiWriter: GeminiWriter = GeminiWriter::new();
+
+impl GeminiWriter {
+    /// A fresh writer with its own empty per-stream state; production builds one per resolution.
+    pub const fn new() -> Self {
+        GeminiWriter {
+            stream: StreamCell::new(GeminiStream {
+                open_tools: std::collections::BTreeMap::new(),
+                spare_tools: Vec::new(),
+                response_id: None,
+                stream_text: GeminiStreamText {
+                    text: String::new(),
+                    truncated: false,
+                    block_starts: std::collections::BTreeMap::new(),
+                    emitted_bytes: 0,
+                    chars: 0,
+                    marks: Vec::new(),
+                },
+                translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+            }),
+        }
+    }
+}
+
+impl Default for GeminiWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl GeminiWriter {
     /// Resolve entropy outside the stream lock, then publish the first successful identity.

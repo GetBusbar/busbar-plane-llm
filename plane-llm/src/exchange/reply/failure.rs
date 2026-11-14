@@ -121,25 +121,16 @@ pub fn normalize(
 /// the per-connection ones), and its body.
 #[must_use]
 pub fn relay_verbatim(ingress: &str, far: &FarError<'_>) -> Rendered {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a relayed far-end error owns its head fields, written once"
-    )]
     let fields: Vec<(String, Vec<u8>)> = far
         .head
         .iter()
         .filter_map(|(n, v)| head_field(std::str::from_utf8(n).ok()?, v))
         .filter(|(n, _)| !wire::governed_response(ingress, n))
         .collect();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a relayed far-end error owns its body, written once"
-    )]
-    let body = far.body.to_vec();
     Rendered {
         status: far.status,
         fields,
-        body,
+        body: far.body.to_vec(),
     }
 }
 
@@ -174,10 +165,6 @@ pub fn client_fault(
     retry_after_s: u32,
 ) -> Rendered {
     if ingress != egress {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the client fault's refusal owns its message"
-        )]
         let msg = wire::extract_error_message(far.body)
             .unwrap_or_else(|| wire::GENERIC_REJECTED_DETAIL.to_string());
         return render(

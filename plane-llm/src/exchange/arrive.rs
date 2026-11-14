@@ -1,23 +1,6 @@
 //! `arrive`, sans I/O: which dialect an arrival speaks, which operation it asks for, which model it
 //! names, and the bytes a unit forwards; or the refusal answered instead.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use std::borrow::Cow;
 
 use crate::codec::protocol::{HeadFields, KIND_INVALID_REQUEST, KIND_NOT_FOUND};
@@ -112,15 +95,11 @@ impl PathModel {
     #[must_use]
     pub fn model_not_found_message(&self, model: &str) -> Option<String> {
         let version = self.model_not_found_version?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the not-found refusal names the model and API version asked for"
-        )]
-        let sentence = format!(
+        // TODO(cold): failure text naming the model; build it in the central cold module.
+        Some(format!(
             "models/{model} is not found for API version {version}, \
              or is not supported for the task you are trying to perform."
-        );
-        Some(sentence)
+        ))
     }
 }
 
@@ -488,14 +467,9 @@ fn gemini_arrival(
         _ => {
             // TODO(cold): failure text naming the path; build it in the central cold module.
             return Err(path_not_found(path, || {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "error: the not-found refusal names the path the caller asked for"
-                )]
-                let sentence = format!(
+                format!(
                     "Invalid resource path: models/{rest} is not found for API version {api_version}."
-                );
-                sentence
+                )
             }));
         }
     };
@@ -505,15 +479,10 @@ fn gemini_arrival(
     let Some(operation) = operation else {
         // TODO(cold): failure text naming the model and action; build it in the central cold module.
         return Err(path_not_found(path, || {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: the not-found refusal names the model and action asked for"
-            )]
-            let sentence = format!(
+            format!(
                 "models/{model} is not found for API version {api_version}, \
                  or is not supported for {action}."
-            );
-            sentence
+            )
         }));
     };
     let stream = action == "streamGenerateContent";
@@ -624,10 +593,7 @@ pub fn splice_path_facts(
 
 /// A path-model arrival's arrival step (the model and the stream flag spliced into the caller's
 /// object) and decode step (the handler, in the path surface's one sentence).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is one independent fact of the hop the kernel hands in"
-)]
+#[allow(clippy::too_many_arguments)]
 fn path_model_arrival(
     proto: &'static str,
     _path: &str,

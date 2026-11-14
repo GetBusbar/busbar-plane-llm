@@ -213,3 +213,9 @@ fn duplicate_keys_are_found_inline_and_past_the_inline_slots() {
     assert!(validate_unique_json(br#"{"a":{"a":1},"b":[{"a":1,"b":2}]}"#).is_ok());
     assert!(validate_unique_json(br#"{"n":1.5,"m":1e400}"#).is_ok());
 }
+
+#[test]
+fn parse_err_log_renders_the_same_log_text() {
+    assert_eq!(parse_err_log(0).to_string(), "invalid JSON (0 bytes)");
+    assert_eq!(parse_err_log(4096).to_string(), "invalid JSON (4096 bytes)");
+}

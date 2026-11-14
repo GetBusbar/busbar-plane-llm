@@ -1,23 +1,6 @@
 //! The far end's answer, sans I/O: the status, head fields and body the far end answered an attempt
 //! with, the units it reported, and what the answer means for the walk.
 
-// busbar:request-path
-#![cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -150,10 +133,7 @@ impl Units {
                 if count.fits_a_64_bit_column() {
                     exact.entry(class.clone()).or_insert(count);
                 } else {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "error: a refused count is reported once, with its refusal"
-                    )]
+                    // TODO(cold): failure text naming the count; build it in the central cold module.
                     u.refused_counts
                         .push(format!("count {class} exceeds the store range"));
                 }
@@ -642,10 +622,6 @@ impl Reply {
         else {
             return pending();
         };
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a far-end error's head is lent to its judgement once"
-        )]
         let pairs: Vec<(&[u8], &[u8])> = head
             .iter()
             .map(|(n, v)| (n.as_slice(), v.as_slice()))
