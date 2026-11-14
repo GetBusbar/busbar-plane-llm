@@ -6,7 +6,9 @@
 //! arbitrary precision so provider counts reach validation without a binary64 round trip. The
 //! serializer uses serde_json as well, preserving its arbitrary-precision number representation.
 
-use busbar_contract::spans::{exceeds_max_depth, MAX_JSON_DEPTH};
+#[cfg(test)]
+use busbar_contract::spans::exceeds_max_depth;
+use busbar_contract::spans::MAX_JSON_DEPTH;
 use serde_json::Value;
 
 /// The document forms used by the JSON seam: an exact value or validation without a DOM.
@@ -14,29 +16,216 @@ use serde_json::Value;
 /// `Value` cannot use its ordinary `Deserialize` implementation here: with arbitrary precision,
 /// it interprets literal objects containing serde_json's private number key as numeric tokens.
 pub trait JsonDocument: Sized {
-    fn parse_json(bytes: &[u8]) -> Result<Self, serde_json::Error>;
+    /// Parse `bytes`, already known to nest no deeper than `depth` (at most `MAX_JSON_DEPTH`).
+    fn parse_json(bytes: &[u8], depth: usize) -> Result<Self, serde_json::Error>;
 }
 
 impl JsonDocument for Value {
-    fn parse_json(bytes: &[u8]) -> Result<Self, serde_json::Error> {
-        busbar_contract::spans::parse_value(bytes)
+    fn parse_json(bytes: &[u8], depth: usize) -> Result<Self, serde_json::Error> {
+        // serde_json's own recursion limit refuses the 128th nested container; a document that deep
+        // (and still within the plane's bound) takes the contract's container-by-container reader.
+        if depth >= SERDE_RECURSION_LIMIT {
+            return busbar_contract::spans::parse_value(bytes);
+        }
+        exact::parse(bytes)
     }
 }
 
 impl JsonDocument for serde::de::IgnoredAny {
-    fn parse_json(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+    fn parse_json(bytes: &[u8], _depth: usize) -> Result<Self, serde_json::Error> {
         serde_json::from_slice(bytes)
     }
+}
+
+/// The nesting at which serde_json's default recursion limit refuses a document.
+const SERDE_RECURSION_LIMIT: usize = 128;
+
+/// The deepest container nesting of `bytes`, or `None` past `max`: the same scan (strings and
+/// escapes skipped, a stray close saturating at zero) as [`exceeds_max_depth`], one pass.
+fn nesting_within(bytes: &[u8], max: usize) -> Option<usize> {
+    let mut depth: usize = 0;
+    let mut deepest: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > max {
+                    return None;
+                }
+                deepest = deepest.max(depth);
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Some(deepest)
 }
 
 /// Parse body bytes while retaining exact decimal numbers. Rejects deeply nested input (`MAX_JSON_DEPTH`)
 /// before building a `Value`, returning a parse `Err` so callers take their malformed-body (400) path.
 #[inline]
 pub fn parse<T: JsonDocument>(bytes: &[u8]) -> Result<T, serde_json::Error> {
-    if exceeds_max_depth(bytes, MAX_JSON_DEPTH) {
-        return T::parse_json(b"");
+    match nesting_within(bytes, MAX_JSON_DEPTH) {
+        Some(depth) => T::parse_json(bytes, depth),
+        None => T::parse_json(b"", 0),
     }
-    T::parse_json(bytes)
+}
+
+/// The exact-value reader in one pass: the contract's `parse_value` semantics (exact numeric
+/// lexemes, literal object keys including serde_json's private number marker, last duplicate
+/// wins) without re-reading each nested container from its raw text.
+mod exact {
+    use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+    use serde_json::{Map, Number, Value};
+    use std::fmt;
+
+    pub(super) fn parse(bytes: &[u8]) -> Result<Value, serde_json::Error> {
+        let mut de = serde_json::Deserializer::from_slice(bytes);
+        let value = ExactSeed.deserialize(&mut de)?;
+        de.end()?;
+        Ok(value)
+    }
+
+    struct ExactSeed;
+
+    impl<'de> DeserializeSeed<'de> for ExactSeed {
+        type Value = Value;
+        fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+            d.deserialize_any(ExactVisitor)
+        }
+    }
+
+    struct ExactVisitor;
+
+    impl<'de> Visitor<'de> for ExactVisitor {
+        type Value = Value;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("any valid JSON value")
+        }
+        fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+            Ok(Value::Bool(v))
+        }
+        fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+            Ok(Value::Number(v.into()))
+        }
+        fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+            Ok(Value::Number(v.into()))
+        }
+        fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+            Ok(Number::from_f64(v).map_or(Value::Null, Value::Number))
+        }
+        fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+            Ok(Value::String(v.to_owned()))
+        }
+        fn visit_string<E>(self, v: String) -> Result<Value, E> {
+            Ok(Value::String(v))
+        }
+        fn visit_unit<E>(self) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_none<E>(self) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_some<D: de::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+            ExactSeed.deserialize(d)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+            let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+            while let Some(item) = seq.next_element_seed(ExactSeed)? {
+                items.push(item);
+            }
+            Ok(Value::Array(items))
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+            let mut object = Map::new();
+            match map.next_key_seed(KeySeed)? {
+                None => return Ok(Value::Object(object)),
+                // serde_json hands an arbitrary-precision number over as a one-entry map whose
+                // key is its own marker; a literal key in the document never arrives that way.
+                Some(Key::NumberToken) => {
+                    let lexeme: String = map.next_value()?;
+                    return lexeme
+                        .parse::<Number>()
+                        .map(Value::Number)
+                        .map_err(de::Error::custom);
+                }
+                Some(Key::Literal(key)) => {
+                    let value = map.next_value_seed(ExactSeed)?;
+                    object.insert(key, value);
+                }
+            }
+            while let Some(key) = map.next_key_seed(LiteralKeySeed)? {
+                let value = map.next_value_seed(ExactSeed)?;
+                object.insert(key, value);
+            }
+            Ok(Value::Object(object))
+        }
+    }
+
+    /// serde_json's arbitrary-precision number marker.
+    const NUMBER_TOKEN: &str = "$serde_json::private::Number";
+
+    enum Key {
+        /// A member name read from the document.
+        Literal(String),
+        /// serde_json's arbitrary-precision number marker (never a document's own key).
+        NumberToken,
+    }
+
+    /// The first key of a map: a document's member name is read through the key deserializer's
+    /// newtype hook (`visit_newtype_struct`); serde_json's number marker deserializer has no such
+    /// hook and answers the marker itself as a plain borrowed string.
+    struct KeySeed;
+
+    impl<'de> DeserializeSeed<'de> for KeySeed {
+        type Value = Key;
+        fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Key, D::Error> {
+            d.deserialize_newtype_struct("busbar::plane_llm::json::Key", KeyVisitor)
+        }
+    }
+
+    struct KeyVisitor;
+
+    impl<'de> Visitor<'de> for KeyVisitor {
+        type Value = Key;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an object key")
+        }
+        fn visit_newtype_struct<D: de::Deserializer<'de>>(self, d: D) -> Result<Key, D::Error> {
+            LiteralKeySeed.deserialize(d).map(Key::Literal)
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Key, E> {
+            Ok(if v == NUMBER_TOKEN {
+                Key::NumberToken
+            } else {
+                Key::Literal(v.to_owned())
+            })
+        }
+    }
+
+    /// A member name, owned (a `Map` key).
+    struct LiteralKeySeed;
+
+    impl<'de> DeserializeSeed<'de> for LiteralKeySeed {
+        type Value = String;
+        fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<String, D::Error> {
+            <String as de::Deserialize>::deserialize(d)
+        }
+    }
 }
 
 /// Parse an SSE payload or other string with the same exact-number and depth guarantees as [`parse`].
@@ -49,6 +238,30 @@ pub fn parse_str<T: JsonDocument>(s: &str) -> Result<T, serde_json::Error> {
 #[inline]
 pub fn to_vec<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, serde_json::Error> {
     serde_json::to_vec(value)
+}
+
+/// Serialize a document onto the end of `out`, in place (no intermediate buffer). A document that
+/// does not serialize adds nothing, as `to_vec(..).unwrap_or_default()` appended nothing.
+#[inline]
+pub fn write_into<T: serde::Serialize + ?Sized>(out: &mut Vec<u8>, value: &T) {
+    let mark = out.len();
+    if serde_json::to_writer(&mut *out, value).is_err() {
+        out.truncate(mark);
+    }
+}
+
+/// Whether a `serde_json::Map` iterates its members sorted by key (its default) rather than in
+/// insertion order (its `preserve_order` build, which a crate elsewhere in the build may switch on):
+/// a writer that frames a member list by hand lays it out exactly as the `Map` would. Read once.
+#[must_use]
+pub fn map_keys_sorted() -> bool {
+    static SORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SORTED.get_or_init(|| {
+        let mut probe = serde_json::Map::new();
+        probe.insert("b".to_owned(), Value::Null);
+        probe.insert("a".to_owned(), Value::Null);
+        probe.keys().next().is_some_and(|k| k == "a")
+    })
 }
 
 /// Serialize a document to a `String` (error envelopes, SSE-event data) with exact numbers.
@@ -73,7 +286,6 @@ mod seam_tests;
 // Numeric visitors discard values; accounting always reads the original exact-number JSON.
 pub(crate) fn validate_unique_json(bytes: &[u8]) -> Result<(), serde_json::Error> {
     use serde::Deserialize;
-    use std::collections::BTreeSet;
     struct Unique;
     impl<'de> Deserialize<'de> for Unique {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -112,8 +324,8 @@ pub(crate) fn validate_unique_json(bytes: &[u8]) -> Result<(), serde_json::Error
                     self,
                     mut map: A,
                 ) -> Result<Unique, A::Error> {
-                    let mut keys = BTreeSet::new();
-                    while let Some(key) = map.next_key::<String>()? {
+                    let mut keys = KeySet::default();
+                    while let Some(key) = map.next_key_seed(KeyName)? {
                         if !keys.insert(key) {
                             return Err(serde::de::Error::custom("duplicate key"));
                         }
@@ -126,4 +338,71 @@ pub(crate) fn validate_unique_json(bytes: &[u8]) -> Result<(), serde_json::Error
         }
     }
     serde_json::from_slice::<Unique>(bytes).map(|_| ())
+}
+
+/// One object's member names as read: borrowed from the document when unescaped, so checking a
+/// frame's keys for duplicates allocates nothing for an ordinary frame.
+struct KeyName;
+
+impl<'de> serde::de::DeserializeSeed<'de> for KeyName {
+    type Value = std::borrow::Cow<'de, str>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = std::borrow::Cow<'de, str>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object key")
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                v: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(std::borrow::Cow::Borrowed(v))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(std::borrow::Cow::Owned(v.to_owned()))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(std::borrow::Cow::Owned(v))
+            }
+        }
+        d.deserialize_str(V)
+    }
+}
+
+/// How many names one object keeps inline before its set moves to an ordered tree.
+const INLINE_KEYS: usize = 16;
+
+/// The member names seen in one object: a linear scan over an inline array for an ordinary
+/// object, an ordered set past [`INLINE_KEYS`] so a wide object stays `O(n log n)`.
+#[derive(Default)]
+struct KeySet<'de> {
+    inline: [Option<std::borrow::Cow<'de, str>>; INLINE_KEYS],
+    len: usize,
+    spilled: Option<std::collections::BTreeSet<std::borrow::Cow<'de, str>>>,
+}
+
+impl<'de> KeySet<'de> {
+    /// Add `key`; `false` when the object already named it.
+    fn insert(&mut self, key: std::borrow::Cow<'de, str>) -> bool {
+        if let Some(set) = self.spilled.as_mut() {
+            return set.insert(key);
+        }
+        if self.inline[..self.len]
+            .iter()
+            .any(|k| k.as_deref() == Some(&*key))
+        {
+            return false;
+        }
+        if self.len < INLINE_KEYS {
+            self.inline[self.len] = Some(key);
+            self.len += 1;
+            return true;
+        }
+        let mut set: std::collections::BTreeSet<_> =
+            self.inline.iter_mut().filter_map(Option::take).collect();
+        set.insert(key);
+        self.spilled = Some(set);
+        true
+    }
 }

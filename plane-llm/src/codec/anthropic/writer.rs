@@ -2,6 +2,35 @@ use super::*;
 use crate::codec::keys;
 
 impl ProtocolWriter for AnthropicWriter {
+    /// The `content_block_delta` frame the writer makes for a text delta, its block index the wire
+    /// index the stream assigned it, laid out as its `Map` would lay it out.
+    fn write_text_delta_sse(&self, index: usize, text: &str, out: &mut Vec<u8>) -> bool {
+        use crate::codec::json::write_into;
+        let wire = self
+            .stream
+            .lock()
+            .wire_indices
+            .get(&index)
+            .copied()
+            .unwrap_or(index);
+        out.extend_from_slice(b"event: content_block_delta\ndata: ");
+        if crate::codec::json::map_keys_sorted() {
+            out.extend_from_slice(br#"{"delta":{"text":"#);
+            write_into(out, text);
+            out.extend_from_slice(br#","type":"text_delta"},"index":"#);
+            write_into(out, &wire);
+            out.extend_from_slice(br#","type":"content_block_delta"}"#);
+        } else {
+            out.extend_from_slice(br#"{"type":"content_block_delta","index":"#);
+            write_into(out, &wire);
+            out.extend_from_slice(br#","delta":{"type":"text_delta","text":"#);
+            write_into(out, text);
+            out.extend_from_slice(b"}}");
+        }
+        out.extend_from_slice(b"\n\n");
+        true
+    }
+
     /// No image-fidelity slot: an image's `detail` is dropped, with the seam's warn.
     fn carries_image_detail(&self) -> bool {
         false

@@ -293,26 +293,97 @@ const MAX_DROP_BYTES: usize = 64 * 1024;
 const MAX_DROP_PATH_BYTES: usize = 4096;
 const OMITTED_PATH: &str = "[additional dropped paths omitted]";
 
+/// How many paths an attempt keeps before its membership test moves from a scan of `ordered` to an
+/// ordered index: an ordinary stream drops a handful, and reopening its scope each frame then copies
+/// nothing.
+const INDEXED_PAST: usize = 32;
+
 #[derive(Default)]
 struct Paths {
     ordered: Vec<String>,
-    index: BTreeSet<String>,
+    /// The paths of `ordered` as a set, built only once `ordered` passes [`INDEXED_PAST`].
+    index: Option<BTreeSet<String>>,
     bytes: usize,
     full: bool,
 }
 
 impl Paths {
+    /// `path` is already among the retained paths.
+    fn contains(&self, path: &str) -> bool {
+        match &self.index {
+            Some(index) => index.contains(path),
+            None => self.ordered.iter().any(|p| p == path),
+        }
+    }
+
+    /// Retain `path` (already checked against the bounds) in order, and in the index once built.
+    fn retain(&mut self, path: String) {
+        if let Some(index) = self.index.as_mut() {
+            index.insert(path.clone());
+        } else if self.ordered.len() >= INDEXED_PAST {
+            let mut index: BTreeSet<String> = self.ordered.iter().cloned().collect();
+            index.insert(path.clone());
+            self.index = Some(index);
+        }
+        self.ordered.push(path);
+    }
+
     fn omit(&mut self) {
         if !self.full {
             self.full = true;
             self.bytes += OMITTED_PATH.len();
-            self.index.insert(OMITTED_PATH.to_string());
-            self.ordered.push(OMITTED_PATH.to_string());
+            self.retain(OMITTED_PATH.to_string());
         }
     }
 
     fn push(&mut self, path: &str) -> bool {
-        if self.full || self.index.contains(path) {
+        self.push_cow(Cow::Borrowed(path))
+    }
+
+    /// The paths a reopened attempt starts from (a stream's earlier frames), re-bounded in place:
+    /// each is kept in order, a repeat included, up to the first that breaks a bound, which is
+    /// replaced by the omission marker and ends the list. The list keeps its own allocation.
+    fn adopt(mut paths: Vec<String>) -> Paths {
+        let mut bounded = Paths::default();
+        let mut at = 0;
+        while at < paths.len() {
+            let path = &paths[at];
+            let repeat = match &bounded.index {
+                Some(index) => index.contains(path.as_str()),
+                None => paths[..at].iter().any(|p| p == path),
+            };
+            let breaks = if repeat {
+                at >= MAX_DROP_PATHS - 1
+                    || path.len() > MAX_DROP_BYTES - OMITTED_PATH.len() - bounded.bytes
+            } else {
+                path == OMITTED_PATH
+                    || at >= MAX_DROP_PATHS - 1
+                    || path.len() > MAX_DROP_PATH_BYTES
+                    || path.len() > MAX_DROP_BYTES - OMITTED_PATH.len() - bounded.bytes
+            };
+            if breaks {
+                paths.truncate(at);
+                bounded.ordered = paths;
+                bounded.omit();
+                return bounded;
+            }
+            bounded.bytes += path.len();
+            if let Some(index) = bounded.index.as_mut() {
+                if !repeat {
+                    index.insert(path.clone());
+                }
+            } else if at >= INDEXED_PAST {
+                bounded.index = Some(paths[..=at].iter().cloned().collect());
+            }
+            at += 1;
+        }
+        bounded.ordered = paths;
+        bounded
+    }
+
+    /// [`Self::push`], taking an owned path without copying it.
+    fn push_cow(&mut self, path: Cow<'_, str>) -> bool {
+        if self.full || self.contains(&path) {
             return false;
         }
         if path == OMITTED_PATH
@@ -324,8 +395,7 @@ impl Paths {
             return false;
         }
         self.bytes += path.len();
-        self.index.insert(path.to_string());
-        self.ordered.push(path.to_string());
+        self.retain(path.into_owned());
         true
     }
 
@@ -345,11 +415,20 @@ impl Paths {
     }
 }
 
+/// A seam's dialect name: the declaration's own `'static` spelling for every declared dialect, so
+/// opening a scope (per stream frame) copies no name.
+fn dialect_name(name: &str) -> Cow<'static, str> {
+    crate::codec::DECLS
+        .iter()
+        .find(|d| d.name == name)
+        .map_or_else(|| Cow::Owned(name.to_owned()), |d| Cow::Borrowed(d.name))
+}
+
 /// The open attempt on this thread.
 struct Open {
     direction: Direction,
-    ingress: String,
-    egress: String,
+    ingress: Cow<'static, str>,
+    egress: Cow<'static, str>,
     paths: Paths,
     block_origin: Option<crate::codec::ir::IrBlockOrigin>,
 }
@@ -428,28 +507,11 @@ pub(crate) struct ScopeGuard {
 impl ScopeGuard {
     /// Open an attempt for `seam`, with the paths already dropped (a stream's earlier frames; empty if fresh).
     pub(crate) fn open(seam: Seam<'_>, paths: Vec<String>) -> ScopeGuard {
-        let mut bounded = Paths::default();
-        for path in paths {
-            if bounded.index.contains(&path) && !bounded.full {
-                if bounded.ordered.len() >= MAX_DROP_PATHS - 1
-                    || path.len() > MAX_DROP_BYTES - OMITTED_PATH.len() - bounded.bytes
-                {
-                    bounded.omit();
-                } else {
-                    bounded.bytes += path.len();
-                    bounded.ordered.push(path);
-                }
-            } else {
-                bounded.push(&path);
-            }
-            if bounded.full {
-                break;
-            }
-        }
+        let bounded = Paths::adopt(paths);
         let open = Open {
             direction: seam.direction,
-            ingress: seam.ingress.to_string(),
-            egress: seam.egress.to_string(),
+            ingress: dialect_name(seam.ingress),
+            egress: dialect_name(seam.egress),
             paths: bounded,
             block_origin: None,
         };
@@ -524,8 +586,8 @@ pub fn note(d: Dropped) {
         return;
     };
     let source = match direction {
-        Direction::Request => ingress.as_str(),
-        Direction::Response => egress.as_str(),
+        Direction::Request => &*ingress,
+        Direction::Response => &*egress,
     };
     let d = match d.at {
         At::Slot(rows) if direction == Direction::Request => Dropped {
@@ -835,14 +897,6 @@ fn under(path: &str, top: &str) -> bool {
         && matches!(path.as_bytes()[top.len()], b'.' | b'[')
 }
 
-fn join(path: &str, step: &str) -> String {
-    if path.is_empty() {
-        step.to_string()
-    } else {
-        format!("{path}.{step}")
-    }
-}
-
 /// The run of the sorted `table` that starts with `prefix` (one contiguous run in a sorted table).
 fn prefixed<'t>(
     table: &'t [&'static str],
@@ -926,17 +980,17 @@ impl Carried {
         })
     }
 
-    /// The objects at `path` are a union keyed by their `type` member (notation A `type=<arm>`).
-    fn uses_arms(&self, path: &str) -> bool {
-        let arm = join(path, "type=");
-        if self.rows().any(|q| q.starts_with(&arm))
+    /// The objects at a path are a union keyed by their `type` member (notation A `type=<arm>`):
+    /// some carried row, reroot or listed drop starts with `arm` (a path's `type=` prefix).
+    fn arm_prefix_used(&self, arm: &str) -> bool {
+        if self.rows().any(|q| q.starts_with(arm))
             || self
                 .reroot
-                .is_some_and(|r| r.at.iter().any(|(from, _)| from.starts_with(&arm)))
+                .is_some_and(|r| r.at.iter().any(|(from, _)| from.starts_with(arm)))
         {
             return true;
         }
-        let (spelled, answer) = self.spelled(&arm);
+        let (spelled, answer) = self.spelled(arm);
         let listed = self.listed(&spelled, answer).next().is_some();
         listed
     }
@@ -962,6 +1016,12 @@ impl Carried {
     /// The notation-A path of every member of `body` (read at `root`, `""` for the document's
     /// root) that this dialect does not carry, the shallowest only, each once, in the order met.
     pub fn unmapped(&self, root: &str, body: &Value) -> Vec<String> {
+        self.unmapped_in(root, body, &mut String::new())
+    }
+
+    /// [`Self::unmapped`] over `path`, a buffer the caller keeps between walks (a stream's
+    /// decode state), so a walk per frame names its members without allocating a path.
+    pub fn unmapped_in(&self, root: &str, body: &Value, path: &mut String) -> Vec<String> {
         let mut out = Paths::default();
         if root.len() > MAX_DROP_PATH_BYTES {
             out.omit();
@@ -975,53 +1035,60 @@ impl Carried {
                 Cover::Above => {}
             }
         }
-        self.walk(body, root, &mut out);
+        path.clear();
+        path.push_str(root);
+        self.walk(body, path, &mut out);
         out.ordered
     }
 
-    fn walk(&self, v: &Value, path: &str, out: &mut Paths) {
+    /// Walk `v`, the member at `path`; `path` is one buffer the walk extends by each step and
+    /// cuts back after it, so naming a member costs no allocation of its own.
+    fn walk(&self, v: &Value, path: &mut String, out: &mut Paths) {
         if out.full {
             return;
         }
+        let mark = path.len();
         match v {
             Value::Array(items) => {
                 if path.len() + 2 > MAX_DROP_PATH_BYTES {
                     out.omit();
                     return;
                 }
-                let p = format!("{path}[]");
+                path.push_str("[]");
                 for item in items {
                     if out.full {
                         break;
                     }
-                    self.walk(item, &p, out);
+                    self.walk(item, path, out);
                 }
             }
             Value::Object(obj) => {
                 let arm = obj
                     .get(crate::codec::keys::TYPE)
                     .and_then(Value::as_str)
-                    .filter(|_| self.uses_arms(path));
-                let base = match arm {
-                    Some(kind) => {
-                        if path.len().saturating_add(kind.len()).saturating_add(6)
-                            > MAX_DROP_PATH_BYTES
-                        {
-                            out.omit();
+                    .filter(|_| self.uses_arms_at(path));
+                if let Some(kind) = arm {
+                    if path.len().saturating_add(kind.len()).saturating_add(6) > MAX_DROP_PATH_BYTES
+                    {
+                        out.omit();
+                        return;
+                    }
+                    push_step(path, "type=");
+                    path.push_str(kind);
+                    match self.cover(path) {
+                        Cover::Carried => {
+                            path.truncate(mark);
                             return;
                         }
-                        let b = join(path, &format!("type={kind}"));
-                        match self.cover(&b) {
-                            Cover::Carried => return,
-                            Cover::Unmapped => {
-                                out.push(&b);
-                                return;
-                            }
-                            Cover::Above => b,
+                        Cover::Unmapped => {
+                            out.push(path);
+                            path.truncate(mark);
+                            return;
                         }
+                        Cover::Above => {}
                     }
-                    None => path.to_string(),
-                };
+                }
+                let base = path.len();
                 for (key, child) in obj {
                     if out.full {
                         break;
@@ -1032,24 +1099,42 @@ impl Carried {
                     {
                         continue;
                     }
-                    if base.len().saturating_add(key.len()).saturating_add(1) > MAX_DROP_PATH_BYTES
-                    {
+                    if base.saturating_add(key.len()).saturating_add(1) > MAX_DROP_PATH_BYTES {
                         out.omit();
                         break;
                     }
-                    let p = join(&base, key);
-                    match self.cover(&p) {
+                    push_step(path, key);
+                    match self.cover(path) {
                         Cover::Carried => {}
                         Cover::Unmapped => {
-                            out.push(&p);
+                            out.push(path);
                         }
-                        Cover::Above => self.walk(child, &p, out),
+                        Cover::Above => self.walk(child, path, out),
                     }
+                    path.truncate(base);
                 }
             }
             _ => {}
         }
+        path.truncate(mark);
     }
+
+    /// [`Self::uses_arms`] at `path`, its arm prefix written onto the walk's buffer and cut back.
+    fn uses_arms_at(&self, path: &mut String) -> bool {
+        let mark = path.len();
+        push_step(path, "type=");
+        let arms = self.arm_prefix_used(path);
+        path.truncate(mark);
+        arms
+    }
+}
+
+/// `path` extended by one step: `path.step`, or `step` alone at the root.
+fn push_step(path: &mut String, step: &str) {
+    if !path.is_empty() {
+        path.push('.');
+    }
+    path.push_str(step);
 }
 
 /// The warn of an answer member the caller's dialect has no form for.
@@ -1061,7 +1146,12 @@ pub const UNMAPPED_ANSWER_MEMBER: &str =
 /// Drop, on the open attempt, every member of `body` (read at `root`) that `carried` does not
 /// carry.
 pub fn note_unmapped(carried: &Carried, root: &str, body: &Value) {
-    for path in carried.unmapped(root, body) {
+    note_unmapped_in(carried, root, body, &mut String::new());
+}
+
+/// [`note_unmapped`] over the caller's kept path buffer ([`Carried::unmapped_in`]).
+pub fn note_unmapped_in(carried: &Carried, root: &str, body: &Value, path: &mut String) {
+    for path in carried.unmapped_in(root, body, path) {
         note(Dropped::new(
             path,
             &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
@@ -1094,7 +1184,7 @@ pub fn read_stream_frame(
             } else {
                 ""
             };
-            note_unmapped(&carried, root, data);
+            note_unmapped_in(&carried, root, data, &mut state.walk_path);
         }
         events
     });

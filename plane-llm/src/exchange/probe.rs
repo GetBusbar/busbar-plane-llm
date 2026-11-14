@@ -70,7 +70,7 @@ pub fn request(host: &dyn crate::codec::cells::CodecHost, lane: &Lane) -> Option
         verb: "POST",
         target,
         fields,
-        body,
+        body: body.into(),
         pristine: false,
         dropped_controls: Vec::new(),
     })

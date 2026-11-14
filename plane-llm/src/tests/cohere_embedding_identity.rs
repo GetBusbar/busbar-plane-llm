@@ -20,7 +20,7 @@ fn answer<'a>(ingress: &'static str, egress: &'static str, body: &'a [u8]) -> Pi
         operation: OpVerb::EMBEDDINGS,
         model: "model".into(),
         content_type: "application/json".into(),
-        body: serde_json::to_vec(&request).unwrap(),
+        body: serde_json::to_vec(&request).unwrap().into(),
         parsed: Some(request),
         path: "/v2/embed".into(),
         query: None,

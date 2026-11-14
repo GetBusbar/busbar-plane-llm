@@ -102,7 +102,9 @@ pub struct Arrived {
     pub content_type: String,
     /// The bytes a unit forwards: the caller's, or (for a path-model body) the caller's object with
     /// the model and the stream flag spliced in as byte-level members ([`splice_path_facts`]).
-    pub body: Vec<u8>,
+    /// Shared: an attempt that relays it untouched (and a hook's retry copy) hands it on without
+    /// copying it.
+    pub body: bytes::Bytes,
     /// The body as JSON, when it is JSON.
     pub parsed: Option<Value>,
     /// The request path.
@@ -403,7 +405,7 @@ fn body_arrival(
         operation,
         model,
         content_type: ct,
-        body: body.to_vec(),
+        body: bytes::Bytes::copy_from_slice(body),
         parsed,
         #[cfg(test)]
         path: path.to_string(),
@@ -653,7 +655,7 @@ fn path_model_arrival(
         operation,
         model,
         content_type: content_type(fields),
-        body: spliced,
+        body: spliced.into(),
         parsed: Some(v),
         #[cfg(test)]
         path: _path.to_string(),

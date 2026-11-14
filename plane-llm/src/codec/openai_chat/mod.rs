@@ -945,6 +945,64 @@ struct OpenAiStreamFraming {
 }
 
 impl StreamFraming for OpenAiStreamFraming {
+    /// The chunk the writer makes for a text delta (`{object, choices: [{index, delta: {key: text},
+    /// finish_reason: null}]}`) with the latched identity replayed onto it, as its `Map` would lay
+    /// it out. Neither the tool-call remap nor the usage un-fold touches such a chunk.
+    fn write_text_chunk(&mut self, key: &'static str, text: &str, out: &mut Vec<u8>) -> bool {
+        use crate::codec::json::write_into;
+        out.extend_from_slice(b"data: ");
+        let identity = self.chunk_identity.as_ref();
+        let choices = |out: &mut Vec<u8>, sorted: bool| {
+            out.extend_from_slice(br#""choices":[{"#);
+            let delta = |out: &mut Vec<u8>| {
+                out.extend_from_slice(br#""delta":{"#);
+                write_into(out, key);
+                out.push(b':');
+                write_into(out, text);
+                out.push(b'}');
+            };
+            if sorted {
+                delta(out);
+                out.extend_from_slice(br#","finish_reason":null,"index":0}]"#);
+            } else {
+                out.extend_from_slice(br#""index":0,"#);
+                delta(out);
+                out.extend_from_slice(br#","finish_reason":null}]"#);
+            }
+        };
+        let member = |out: &mut Vec<u8>, name: &str, value: &serde_json::Value| {
+            out.push(b',');
+            write_into(out, name);
+            out.push(b':');
+            write_into(out, value);
+        };
+        out.push(b'{');
+        if crate::codec::json::map_keys_sorted() {
+            choices(out, true);
+            if let Some(identity) = identity {
+                member(out, CREATED, &identity.created);
+                member(out, keys::ID, &identity.id);
+                if let Some(model) = &identity.model {
+                    member(out, keys::MODEL, model);
+                }
+            }
+            out.extend_from_slice(br#","object":"chat.completion.chunk"}"#);
+        } else {
+            out.extend_from_slice(br#""object":"chat.completion.chunk","#);
+            choices(out, false);
+            if let Some(identity) = identity {
+                member(out, keys::ID, &identity.id);
+                member(out, CREATED, &identity.created);
+                if let Some(model) = &identity.model {
+                    member(out, keys::MODEL, model);
+                }
+            }
+            out.push(b'}');
+        }
+        out.extend_from_slice(b"\n\n");
+        true
+    }
+
     fn on_egress_chunk(&mut self, chunk: &mut serde_json::Value) -> Option<serde_json::Value> {
         self.apply_chunk_identity(chunk);
         self.remap_tool_call_index(chunk);
@@ -1185,6 +1243,10 @@ impl OpenAiWriter {
 #[cfg(test)]
 #[path = "tests/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/text_chunk_tests.rs"]
+mod text_chunk_tests;
 
 #[cfg(test)]
 #[path = "tests/input_hardening_tests.rs"]

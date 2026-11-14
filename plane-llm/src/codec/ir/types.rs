@@ -1301,6 +1301,9 @@ pub enum IrDelta {
 /// OpenAI's flat stream uses it to synthesize block boundaries from chunks.
 #[derive(Debug, Clone, Default)]
 pub struct StreamDecodeState {
+    /// The drop walk's path buffer, kept for the stream's life so walking each frame allocates no
+    /// path (its content is scratch, rewritten by every walk).
+    pub(crate) walk_path: String,
     /// Provider-observed Responses tool-call identities, independent of content block lifetime.
     pub(crate) responses_tool_calls: crate::codec::openai_responses::tool_usage::StreamCalls,
     /// Responses message parts retain distinct IR identities for the stream lifetime.

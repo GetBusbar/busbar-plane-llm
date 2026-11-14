@@ -618,6 +618,25 @@ impl StreamTranslate {
             _ => {}
         }
 
+        // A plain text delta the ingress frames by hand: its one chunk, with no drop to note.
+        if let crate::codec::ir::IrStreamEvent::BlockDelta {
+            index,
+            delta: crate::codec::ir::IrDelta::TextDelta(text),
+        } = ev
+        {
+            if !self.ingress_eventstream {
+                let writer = self.ingress.writer();
+                if writer.write_text_delta_sse(*index, text, out) {
+                    return;
+                }
+                if let Some(key) = writer.stream_text_delta_key(*index) {
+                    if self.framing.write_text_chunk(key, text, out) {
+                        return;
+                    }
+                }
+            }
+        }
+
         let origin = match ev {
             crate::codec::ir::IrStreamEvent::BlockStart { index, .. }
             | crate::codec::ir::IrStreamEvent::BlockDelta { index, .. }
@@ -898,6 +917,15 @@ impl StreamTranslate {
             };
             let end = search_from + rel + term_len;
             let frame_start = consumed;
+            if !self.same_proto && out.capacity() == 0 {
+                // One allocation for the piece's translated frames, sized for an event's usual
+                // growth across dialects, rather than a doubling per frame.
+                out.reserve(
+                    (src.len() - frame_start)
+                        .saturating_mul(2)
+                        .saturating_add(64),
+                );
+            }
             let frame = &src[frame_start..end];
             consumed = end;
             self.scanned = end;

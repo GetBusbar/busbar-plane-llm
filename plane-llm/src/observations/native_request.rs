@@ -117,7 +117,7 @@ pub fn prepare_create(
         verb: "POST",
         target: "/v1beta/interactions".into(),
         fields: default_fields(lane, create.stream)?,
-        body,
+        body: body.into(),
         pristine,
         dropped_controls: Vec::new(),
     })
@@ -181,7 +181,7 @@ pub fn prepare_stored(
         verb,
         target: format!("/v1beta/interactions/{id}{suffix}"),
         fields: default_fields(lane, stream)?,
-        body: Vec::new(),
+        body: bytes::Bytes::new(),
         pristine: true,
         dropped_controls: Vec::new(),
     })
@@ -528,7 +528,7 @@ mod tests {
     fn create_splices_only_top_level_model_and_preserves_exact_other_bytes() {
         let body = br#" { "model" : "entry", "input":"model: entry", "generation_config":{"seed":9007199254740993}, "background":true } "#;
         let request = prepare(body).unwrap();
-        assert_eq!(request.body, br#" { "model" : "gemini-pinned", "input":"model: entry", "generation_config":{"seed":9007199254740993}, "background":true } "#);
+        assert_eq!(request.body, &br#" { "model" : "gemini-pinned", "input":"model: entry", "generation_config":{"seed":9007199254740993}, "background":true } "#[..]);
         assert_eq!(request.verb, "POST");
         assert_eq!(request.target, "/v1beta/interactions");
         assert!(!request.pristine);
@@ -545,7 +545,7 @@ mod tests {
     fn matching_wire_model_keeps_body_pristine_and_envelope_mismatch_is_refused() {
         let body = br#"{"model":"gemini-pinned", "input":"hello"}"#;
         let request = prepare(body).unwrap();
-        assert_eq!(request.body, body);
+        assert_eq!(request.body, &body[..]);
         assert!(request.pristine);
         let mut create = interactions::create(body).unwrap();
         create.pricing_mode = "flex".into();

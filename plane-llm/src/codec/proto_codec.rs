@@ -220,6 +220,21 @@ pub trait ProtocolReader: Send + Sync {
 }
 
 pub trait ProtocolWriter: Send + Sync {
+    /// The delta member a plain text delta of stream block `index` is written under, when this
+    /// writer's whole answer to that event is the one chunk [`StreamFraming::write_text_chunk`]
+    /// frames; `None` (the default) sends every event through
+    /// [`Self::try_write_response_events`].
+    fn stream_text_delta_key(&self, _index: usize) -> Option<&'static str> {
+        None
+    }
+
+    /// Frame a plain text delta of stream block `index` straight onto `out` as SSE, byte-identical
+    /// to [`Self::try_write_response_events`] under this writer's own (pass-through) framing and the
+    /// SSE frame; `false` (the default): nothing written, the general path frames it.
+    fn write_text_delta_sse(&self, _index: usize, _text: &str, _out: &mut Vec<u8>) -> bool {
+        false
+    }
+
     /// The upstream path suffix (e.g. "/v1/messages").
     fn upstream_path(&self) -> &str;
 
@@ -551,6 +566,13 @@ pub trait ProtocolWriter: Send + Sync {
 /// and include_usage un-fold, and the Bedrock messageStop/metadata deferral and finish flush, live
 /// behind this trait in the owning protocol's module.
 pub trait StreamFraming: Send {
+    /// Text-delta seam: frame one plain text delta (`key` its delta member, `text` its text) onto
+    /// `out` exactly as the writer's chunk, [`Self::on_egress_chunk`] and the SSE frame together
+    /// would, without building the chunk. `false`: this framing has no such path, nothing written.
+    fn write_text_chunk(&mut self, _key: &'static str, _text: &str, _out: &mut Vec<u8>) -> bool {
+        false
+    }
+
     /// Egress-chunk seam (OpenAI ingress), called for every reframed `chat.completion.chunk` just
     /// before framing. (a) Replays the latched stream identity (`id`/`created`/`model`) onto `chunk`
     /// in place (the opening chunk latches it; later chunks lack it), so the stream shares one id as

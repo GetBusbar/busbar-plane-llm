@@ -26,7 +26,7 @@ fn cut(protocol: &'static str, body: &[u8], chunk: usize, cap: usize) -> Piece<'
         operation: OpVerb::CHAT,
         model: "model".into(),
         content_type: "application/json".into(),
-        body: serde_json::to_vec(&request).unwrap(),
+        body: serde_json::to_vec(&request).unwrap().into(),
         parsed: Some(request),
         path: "/v1/chat/completions".into(),
         query: None,

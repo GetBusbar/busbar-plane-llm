@@ -13,6 +13,7 @@ type StaticServices = KindStaticServices<busbar_contract::plugin::markers::Plane
 
 type Services = KindServices<busbar_contract::plugin::markers::PlaneKind>;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -494,9 +495,11 @@ pub fn read_settings(settings: &[u8]) -> Result<Shaping, String> {
     Shaping::from_settings(&value)
 }
 
-/// One answer to one piece, in plain data, before it is written into the host's buffers.
+/// One answer to one piece, in plain data, before it is written into the host's buffers. Its bytes
+/// may borrow the piece they answer (a relayed far-end piece): written straight into the reply
+/// buffer, they are copied only when part of them must wait for the next call ([`Pending`]).
 #[derive(Debug, Default)]
-struct Answer {
+struct AnswerOf<'a> {
     /// The bytes and fields are bound for the far end; otherwise for the caller.
     to_far_end: bool,
     /// The far-end request's verb and target, on the answer that opens it.
@@ -506,7 +509,7 @@ struct Answer {
     /// Head fields: the far-end request's, or the caller's reply's.
     fields: Vec<(Vec<u8>, Vec<u8>)>,
     /// The bytes.
-    bytes: Vec<u8>,
+    bytes: Payload<'a>,
     /// The cumulative units.
     units: Vec<UnitCount>,
     /// `VERDICT_*`.
@@ -534,26 +537,105 @@ const DROPPED_CONTROL: &[u8] = b"egress.control_unrepresentable";
 /// `applied`, its resource names the far end's dialect.
 pub const STREAM_SYNTHESIZED: &[u8] = b"egress.stream_synthesized";
 
-impl Answer {
+/// An answer's bytes: the piece's own, borrowed for the call; the plane's, owned; or bytes the unit
+/// already holds (its arrival's body), shared.
+#[derive(Debug)]
+enum Payload<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Vec<u8>),
+    Shared(bytes::Bytes),
+}
+
+impl Default for Payload<'_> {
+    fn default() -> Self {
+        Payload::Owned(Vec::new())
+    }
+}
+
+impl std::ops::Deref for Payload<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Payload::Borrowed(bytes) => bytes,
+            Payload::Owned(bytes) => bytes,
+            Payload::Shared(bytes) => bytes,
+        }
+    }
+}
+
+impl From<Vec<u8>> for Payload<'_> {
+    fn from(bytes: Vec<u8>) -> Self {
+        Payload::Owned(bytes)
+    }
+}
+
+impl From<bytes::Bytes> for Payload<'_> {
+    fn from(bytes: bytes::Bytes) -> Self {
+        Payload::Shared(bytes)
+    }
+}
+
+impl<'a> From<Cow<'a, [u8]>> for Payload<'a> {
+    fn from(bytes: Cow<'a, [u8]>) -> Self {
+        match bytes {
+            Cow::Borrowed(bytes) => Payload::Borrowed(bytes),
+            Cow::Owned(bytes) => Payload::Owned(bytes),
+        }
+    }
+}
+
+/// An answer that owns its bytes: one kept across calls.
+type Answer = AnswerOf<'static>;
+
+impl AnswerOf<'_> {
     /// The walk ends here: nothing for the far end, nothing more for the caller.
     fn hard() -> Self {
-        Answer {
+        AnswerOf {
             verdict: VERDICT_HARD,
             done: true,
-            ..Answer::default()
+            ..AnswerOf::default()
+        }
+    }
+
+    /// This answer with its bytes from `from` on owned, for a later call to go on writing.
+    fn rest_owned(self, from: usize) -> Answer {
+        let bytes = match self.bytes {
+            Payload::Owned(mut bytes) => {
+                bytes.drain(..from);
+                Payload::Owned(bytes)
+            }
+            Payload::Shared(bytes) => Payload::Shared(bytes.slice(from..)),
+            Payload::Borrowed(bytes) => Payload::Owned(bytes[from..].to_vec()),
+        };
+        AnswerOf {
+            to_far_end: self.to_far_end,
+            request: self.request,
+            status: self.status,
+            fields: self.fields,
+            bytes,
+            units: self.units,
+            verdict: self.verdict,
+            fault: self.fault,
+            fault_reason: self.fault_reason,
+            tap_fault: self.tap_fault,
+            done: self.done,
+            audits: self.audits,
         }
     }
 }
 
 /// An answer part-way out.
 #[derive(Debug)]
-struct Pending {
-    answer: Answer,
+struct PendingOf<'a> {
+    answer: AnswerOf<'a>,
     /// Bytes of `answer.bytes` already emitted.
     sent: usize,
     /// The head, fields and units are out.
     opened: bool,
 }
+
+/// An answer part-way out across calls.
+type Pending = PendingOf<'static>;
 
 /// What the door keeps for one unit, from its `arrive` to its end.
 struct UnitState {
@@ -1092,7 +1174,7 @@ fn verdict(v: Verdict) -> u32 {
 /// The request's fee unit on `answer` (the plane's report is the one fee decider): incurred when
 /// the caller's reply opens under a success status (the fee is refunded for a non-2xx caller
 /// status, and only then).
-fn fee_unit(unit: &mut UnitState, answer: &mut Answer) {
+fn fee_unit(unit: &mut UnitState, answer: &mut AnswerOf<'_>) {
     if !answer.units.is_empty() {
         unit.reported.clone_from(&answer.units);
     }
@@ -1137,7 +1219,7 @@ pub fn affinity_key(
 }
 
 /// A reply piece as the caller's answer.
-fn to_caller(piece: Piece<'_>) -> Answer {
+fn to_caller(piece: Piece<'_>) -> AnswerOf<'_> {
     for refusal in &piece.units.refused_counts {
         tracing::warn!(%refusal, "exact usage ingress REFUSED; no floor substitutes for the count");
     }
@@ -1155,10 +1237,10 @@ fn to_caller(piece: Piece<'_>) -> Answer {
     let (status, fields) = piece
         .head
         .map_or((0, Vec::new()), |h| (u32::from(h.status), owned(h.fields)));
-    Answer {
+    AnswerOf {
         status,
         fields,
-        bytes: piece.bytes.into_owned(),
+        bytes: piece.bytes.into(),
         units: counts(&piece.units),
         verdict: if refused {
             VERDICT_COUNT_REFUSED
@@ -1177,7 +1259,7 @@ fn to_caller(piece: Piece<'_>) -> Answer {
 }
 
 /// A far-end reply piece as the caller's answer, with the reason its fault reading states (`status`:
-fn far_answer(piece: Piece<'_>, status: u16) -> Answer {
+fn far_answer(piece: Piece<'_>, status: u16) -> AnswerOf<'_> {
     let reason = fault_reason(piece.fault.as_ref(), status);
     let mut answer = to_caller(piece);
     if answer.verdict != VERDICT_COUNT_REFUSED {
@@ -1191,7 +1273,7 @@ fn answered(r: refuse::Rendered) -> Answer {
     Answer {
         status: u32::from(r.status),
         fields: owned(r.fields),
-        bytes: r.body,
+        bytes: Payload::Owned(r.body),
         done: true,
         ..Answer::default()
     }
@@ -1294,7 +1376,7 @@ fn attempt(host: &DoorHost, unit: &mut UnitState, piece: &PieceIn<'_>) -> Answer
 }
 
 /// One piece of the far end's answer.
-fn far_end(host: &DoorHost, unit: &mut UnitState, piece: &PieceIn<'_>) -> Answer {
+fn far_end<'p>(host: &DoorHost, unit: &mut UnitState, piece: &PieceIn<'p>) -> AnswerOf<'p> {
     let Some(lane) = unit.shaping.lane(&unit.member) else {
         return Answer::hard();
     };
@@ -1305,9 +1387,9 @@ fn far_end(host: &DoorHost, unit: &mut UnitState, piece: &PieceIn<'_>) -> Answer
             Some(s) if (200..300).contains(&s) => VERDICT_OK,
             Some(_) => VERDICT_HARD,
         };
-        return Answer {
+        return AnswerOf {
             status: piece.status.unwrap_or(0),
-            bytes: piece.bytes.to_vec(),
+            bytes: Payload::Borrowed(piece.bytes),
             verdict: v,
             done: piece.last,
             ..Answer::default()
@@ -1386,7 +1468,12 @@ fn far_end(host: &DoorHost, unit: &mut UnitState, piece: &PieceIn<'_>) -> Answer
 }
 
 /// The plane's answer to one piece.
-fn answer(host: &DoorHost, unit: &mut UnitState, from: u32, piece: &PieceIn<'_>) -> Answer {
+fn answer<'p>(
+    host: &DoorHost,
+    unit: &mut UnitState,
+    from: u32,
+    piece: &PieceIn<'p>,
+) -> AnswerOf<'p> {
     match from {
         FROM_KERNEL => attempt(host, unit, piece),
 
@@ -1398,7 +1485,7 @@ fn answer(host: &DoorHost, unit: &mut UnitState, from: u32, piece: &PieceIn<'_>)
                     b"content-type".to_vec(),
                     crate::codec::protocol::APPLICATION_JSON.as_bytes().to_vec(),
                 )],
-                bytes: ack,
+                bytes: Payload::Owned(ack),
                 done: true,
                 ..Answer::default()
             })
@@ -1406,11 +1493,12 @@ fn answer(host: &DoorHost, unit: &mut UnitState, from: u32, piece: &PieceIn<'_>)
 
         FROM_CALLER => Answer {
             to_far_end: true,
-            bytes: unit
-                .request
-                .as_mut()
-                .map(|r| std::mem::take(&mut r.body))
-                .unwrap_or_default(),
+            bytes: Payload::Shared(
+                unit.request
+                    .as_mut()
+                    .map(|r| std::mem::take(&mut r.body))
+                    .unwrap_or_default(),
+            ),
             ..Answer::default()
         },
         FROM_FAR_END => far_end(host, unit, piece),
@@ -1423,12 +1511,48 @@ fn answer(host: &DoorHost, unit: &mut UnitState, from: u32, piece: &PieceIn<'_>)
 /// `more = 1` while any are left.
 fn deliver(
     unit: &mut UnitState,
+    fresh: Option<AnswerOf<'_>>,
     input: Lent<'_, OnPieceIn>,
     out: &mut Out<'_, OnPieceOut>,
 ) -> (Outcome, bool) {
-    let Some(p) = unit.pending.as_mut() else {
-        return (Outcome::Fault, false);
+    let final_answer = unit.final_answer;
+    let Some(mut fresh) = fresh.map(|answer| PendingOf {
+        answer,
+        sent: 0,
+        opened: false,
+    }) else {
+        let Some(p) = unit.pending.as_mut() else {
+            return (Outcome::Fault, false);
+        };
+        let (outcome, ended, more) = emit(p, final_answer, input, out);
+        if !more {
+            unit.pending = None;
+        }
+        return (outcome, ended);
     };
+    let (outcome, ended, more) = emit(&mut fresh, final_answer, input, out);
+    if more {
+        let PendingOf {
+            answer,
+            sent,
+            opened,
+        } = fresh;
+        unit.pending = Some(Pending {
+            answer: answer.rest_owned(sent),
+            sent: 0,
+            opened,
+        });
+    }
+    (outcome, ended)
+}
+
+/// Write `p`'s next chunk (see [`deliver`]); the third value says bytes are left.
+fn emit(
+    p: &mut PendingOf<'_>,
+    final_answer: bool,
+    input: Lent<'_, OnPieceIn>,
+    out: &mut Out<'_, OnPieceOut>,
+) -> (Outcome, bool, bool) {
     if !p.opened {
         let (mut fields, mut units, mut records, mut arena) = (
             input.fields_buf(),
@@ -1467,7 +1591,7 @@ fn deliver(
             &arena,
             Some(&records),
         ) {
-            return (Outcome::Failed, false);
+            return (Outcome::Failed, false, true);
         }
         if let Some((verb, target)) = request {
             out.set(|o| &o.verb, verb);
@@ -1482,14 +1606,14 @@ fn deliver(
     let rest = &p.answer.bytes[p.sent..];
     let n = input.reply_buf().stream(rest);
     if n == 0 && !rest.is_empty() {
-        return (Outcome::Fault, false);
+        return (Outcome::Fault, false, true);
     }
     p.sent += n;
     let more = p.sent < p.answer.bytes.len();
     let to_far_end = p.answer.to_far_end;
     let done = p.answer.done && !more;
 
-    let retried = p.answer.verdict == VERDICT_RETRY && !unit.final_answer;
+    let retried = p.answer.verdict == VERDICT_RETRY && !final_answer;
     let far = if to_far_end { EMIT_TO_FAR_END } else { 0 };
     out.set(|o| &o.emitted, n as u64);
     out.set(|o| &o.more, u32::from(more));
@@ -1498,10 +1622,7 @@ fn deliver(
     out.set(|o| &o.fault, std::mem::take(&mut p.answer.fault));
     out.set(|o| &o.tap_fault, std::mem::take(&mut p.answer.tap_fault));
     out.set(|o| &o.flags, far | if done { EMIT_DONE } else { 0 });
-    if !more {
-        unit.pending = None;
-    }
-    (Outcome::Ready, done && !to_far_end && !retried)
+    (Outcome::Ready, done && !to_far_end && !retried, more)
 }
 
 /// One slot body on the SDK's safe surface, over this plane's [`LlmDoor`].
@@ -1640,12 +1761,13 @@ slot!(
             guard(&door.units).hold(input.unit(), unit);
             return Outcome::Ready;
         }
-        let method = String::from_utf8_lossy(input.method().bytes()).into_owned();
-        let target = String::from_utf8_lossy(input.target().bytes()).into_owned();
+        // Borrowed from the lent head when it is UTF-8 (every ordinary request): no copy.
+        let method = String::from_utf8_lossy(input.method().bytes());
+        let target = String::from_utf8_lossy(input.target().bytes());
         let body = input.body().bytes();
         // A WEBHOOK DELIVERY the `webhooks:` section switched on: the plane answers it itself, after
         // the kernel verified its sender (the line's auth); a body that does not read is refused.
-        let path = target.split_once('?').map_or(target.as_str(), |(p, _)| p);
+        let path = target.split_once('?').map_or(&*target, |(p, _)| p);
         if door.webhooks.openai_responses && webhook::is_receiver(&method, path) {
             let read = webhook::read_event(body);
             return match read {
@@ -1808,7 +1930,7 @@ slot!(
             fee_unit(&mut unit,&mut answer);
             unit.pending=Some(Pending {answer,sent:0,opened:false});
         }
-        if unit.pending.is_none() {
+        let fresh = if unit.pending.is_none() {
             if input.from() == FROM_FAR_END && input.flags() & PIECE_FINAL != 0 {
                 unit.final_answer = true;
             }
@@ -1838,13 +1960,11 @@ slot!(
             };
             let mut answer = answer(&door.host(), &mut unit, input.from(), &piece);
             fee_unit(&mut unit, &mut answer);
-            unit.pending = Some(Pending {
-                answer,
-                sent: 0,
-                opened: false,
-            });
-        }
-        let (outcome, ended) = deliver(&mut unit, input, &mut out);
+            Some(answer)
+        } else {
+            None
+        };
+        let (outcome, ended) = deliver(&mut unit, fresh, input, &mut out);
         if ended {
             guard(&door.units).ends(key);
         } else {
@@ -1874,7 +1994,7 @@ slot!(
                     None => {
                         let target =
                             String::from_utf8_lossy(input.target().bytes()).into_owned();
-                        let path = target.split_once('?').map_or(target.as_str(), |(p, _)| p);
+                        let path = target.split_once('?').map_or(&*target, |(p, _)| p);
                         envelope_for(path)
                     }
                 };
@@ -1980,11 +2100,12 @@ slot!(
         let rewrite = input.rewrite().bytes();
         // Buffer sizing retries must start from the request before this hook. Tools are
         // append operations, so replaying a rewrite against its own result is not idempotent.
-        let original = (!rewrite.is_empty()).then(|| (arrived.body.clone(), arrived.parsed.clone()));
-        let rewritten = if rewrite.is_empty() {
-            None
+        let original_body = (!rewrite.is_empty()).then(|| arrived.body.clone());
+        let (rewritten, original_parsed) = if rewrite.is_empty() {
+            (None, None)
         } else {
-            project::apply_rewrite(arrived, rewrite)
+            project::apply_rewrite_keeping(arrived, rewrite)
+                .map_or((None, None), |(bytes, prior)| (Some(bytes), Some(prior)))
         };
         // A rewrite with nowhere to go in this operation's body says so, so the kernel tells it
         // from a chat whose rewrite failed to apply (which it refuses).
@@ -2014,8 +2135,10 @@ slot!(
         out.set(|o| &o.messages_needed, tnd as u32);
         out.set(|o| &o.body, Span { offset: SPAN_ABSENT, ..Span::ZERO });
         if short {
-            if let Some((body, parsed)) = original {
+            if let Some(body) = original_body {
                 arrived.body = body;
+            }
+            if let Some(parsed) = original_parsed {
                 arrived.parsed = parsed;
             }
             guard(&door.units).hold(key, unit);
@@ -2068,7 +2191,7 @@ slot!(
     /// envelope of the dialect the request names (`exchange::catalog`). Pure, and no unit exists.
     CatalogSlot, CatalogIn, CatalogOut, |_instance, input, mut out| {
         let target = String::from_utf8_lossy(input.target().bytes()).into_owned();
-        let path = target.split_once('?').map_or(target.as_str(), |(p, _)| p);
+        let path = target.split_once('?').map_or(&*target, |(p, _)| p);
         let head: zeroize::Zeroizing<Vec<(Vec<u8>, Vec<u8>)>> = zeroize::Zeroizing::new(input
             .fields()
             .iter()

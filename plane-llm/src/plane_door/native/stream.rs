@@ -69,7 +69,7 @@ impl State {
         bytes.extend(serde_json::to_vec(&serde_json::json!({"event_type":"error","error":{"code":"internal_error","message":message}})).unwrap_or_default());
         bytes.extend(b"\n\n");
         Answer {
-            bytes,
+            bytes: bytes.into(),
             verdict: VERDICT_HARD,
             done: true,
             audits: unresolved(),
@@ -233,8 +233,8 @@ fn receive_inner(
             .as_ref()
             .is_some_and(|c| c.terminal.is_none());
     if missing_terminal {
-        chunk.output.extend(
-            state
+        chunk.output.extend_from_slice(
+            &state
                 .error("native stream ended without authoritative completion")
                 .bytes,
         );
@@ -255,7 +255,7 @@ fn receive_inner(
         } else {
             Vec::new()
         },
-        bytes: chunk.output,
+        bytes: chunk.output.into(),
         verdict: if missing_terminal {
             VERDICT_HARD
         } else if chunk.last {

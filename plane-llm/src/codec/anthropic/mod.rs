@@ -1505,6 +1505,10 @@ impl AnthropicWriter {
 }
 
 #[cfg(test)]
+#[path = "tests/text_delta_sse_tests.rs"]
+mod text_delta_sse_tests;
+
+#[cfg(test)]
 #[path = "tests/anthropic_hardening_tests.rs"]
 mod anthropic_hardening_tests;
 
