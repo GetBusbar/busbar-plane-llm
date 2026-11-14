@@ -36,12 +36,8 @@ use busbar_contract::http::StatusCode;
 use busbar_contract::upstream::CanonicalSignal;
 use busbar_contract::upstream::StatusClass;
 
-#[allow(unused_imports)]
 use super::proto_codec::*;
 use crate::codec::egress_prep::LaneCaps;
-
-#[allow(unused_imports)]
-use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter, StreamFraming};
 
 /// Build this dialect's wire codec (a fresh instance per resolution).
 pub fn protocol() -> Protocol {
@@ -425,6 +421,18 @@ const DOCUMENT_MIME_PDF: &str = keys::APPLICATION_PDF;
 #[cfg(test)]
 include!("tests/mod_document_preparations_helper.rs");
 
+/// The canonical `image/<subtype>` an inline Anthropic image carries, as a static word, or `None`
+/// when the media type is outside the set Anthropic accepts.
+fn anthropic_image_media_type(media_type: &str) -> Option<&'static str> {
+    match crate::codec::ir::image_subtype_if_supported(media_type)? {
+        "jpeg" => Some("image/jpeg"),
+        "png" => Some("image/png"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
 /// `document.source` for inline bytes, by mime: a PDF rides the `base64` source; `text/*` rides the
 /// `text` source as decoded text (`media_type: "text/plain"`) since the IR carries it base64.
 fn inline_document_source(media_type: &str, data: &str) -> Option<serde_json::Value> {
@@ -443,7 +451,7 @@ fn inline_document_source(media_type: &str, data: &str) -> Option<serde_json::Va
         .is_some_and(|top| top.eq_ignore_ascii_case(keys::TEXT));
     if is_text {
         let bytes = busbar_contract::media::base64_decode(data)?;
-        let text = String::from_utf8(bytes.to_vec()).ok()?;
+        let text = std::str::from_utf8(&bytes).ok()?;
         return Some(serde_json::json!({
             (keys::TYPE): keys::TEXT,
             (MEDIA_TYPE): DOCUMENT_MIME_TEXT_PLAIN,
@@ -494,7 +502,9 @@ fn stash_unmodeled_blocks(
 #[derive(Default)]
 struct MessageStash<'a> {
     replacements: std::collections::BTreeMap<usize, &'a serde_json::Value>,
-    inserts: Vec<(usize, &'a serde_json::Value)>,
+    /// Keyed by `(raw index, arrival order)`: ordered by index at insertion, equal indices kept in
+    /// stash order, so no sort pass follows.
+    inserts: std::collections::BTreeMap<(usize, usize), &'a serde_json::Value>,
 }
 
 fn index_stash(
@@ -521,13 +531,11 @@ fn index_stash(
         };
         let message = messages.entry(m).or_default();
         if entry.get(STASH_INSERT).and_then(|v| v.as_bool()) == Some(true) {
-            message.inserts.push((i, block));
+            let seq = message.inserts.len();
+            message.inserts.insert((i, seq), block);
         } else {
             message.replacements.entry(i).or_insert(block);
         }
-    }
-    for message in messages.values_mut() {
-        message.inserts.sort_by_key(|(i, _)| *i);
     }
     messages
 }
@@ -1007,10 +1015,10 @@ fn write_block_prepared(
                     serde_json::json!({ (keys::TYPE): keys::IMAGE, (keys::SOURCE): { (keys::TYPE): keys::URL, (keys::URL): url } })
                 }
                 crate::codec::ir::IrImageSource::Base64 { media_type, data } => {
-                    match crate::codec::ir::image_subtype_if_supported(media_type) {
-                        Some(subtype) => serde_json::json!({
+                    match anthropic_image_media_type(media_type) {
+                        Some(wire_media_type) => serde_json::json!({
                             (keys::TYPE): keys::IMAGE,
-                            (keys::SOURCE): { (keys::TYPE): keys::BASE64, (MEDIA_TYPE): format!("image/{subtype}"), (keys::DATA): data }
+                            (keys::SOURCE): { (keys::TYPE): keys::BASE64, (MEDIA_TYPE): wire_media_type, (keys::DATA): data }
                         }),
                         None => {
                             crate::codec::drops::writer_drop!(
@@ -1296,7 +1304,7 @@ fn write_message(
     let mut raw = 0usize;
     let mut blocks: Vec<serde_json::Value> = Vec::with_capacity(msg.content.len());
     for (block_index, block) in msg.content.iter().enumerate() {
-        while inserts.peek().is_some_and(|(at, _)| *at <= raw) {
+        while inserts.peek().is_some_and(|((at, _), _)| *at <= raw) {
             if let Some((_, b)) = inserts.next() {
                 blocks.push((*b).clone());
             }

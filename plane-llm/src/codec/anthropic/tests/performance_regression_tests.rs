@@ -20,7 +20,7 @@ fn audit_anthropic_stash_index_preserves_duplicates_and_invalid_entries() {
         indexed[&1]
             .inserts
             .iter()
-            .map(|(i, b)| (*i, (*b).clone()))
+            .map(|((i, _), b)| (*i, (*b).clone()))
             .collect::<Vec<_>>(),
         vec![(0, json!("b")), (2, json!("a")), (2, json!("c"))]
     );

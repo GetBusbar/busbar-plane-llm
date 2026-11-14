@@ -63,11 +63,12 @@ impl ProtocolReader for AnthropicReader {
             if !is_request_size_status {
                 return None;
             }
-            let lower = String::from_utf8_lossy(body).to_lowercase();
-            if lower.contains("prompt is too long")
-                || (lower.contains("exceeds the maximum")
-                    && (lower.contains(keys::TOKEN) || lower.contains(keys::CONTEXT)))
+            let text = String::from_utf8_lossy(body);
+            let says = |needle: &str| contains_lowered(&text, needle);
+            if says("prompt is too long")
+                || (says("exceeds the maximum") && (says(keys::TOKEN) || says(keys::CONTEXT)))
             {
+                // TODO(cold): RawUpstreamError owns its provider code; mint it in `cold`.
                 Some(crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH.to_string())
             } else {
                 None
@@ -707,6 +708,17 @@ impl ProtocolReader for AnthropicReader {
             ..Default::default()
         })
     }
+}
+
+/// Whether the ASCII-lowercase `needle` occurs in `hay` lowercased, read through per-char
+/// lowering instead of a lowered copy of the whole body. Same answer as
+/// `hay.to_lowercase().contains(needle)`: the only multi-char lowering (U+0130) starts with its
+/// ASCII `i`, and the final-sigma rule only swaps one non-ASCII sigma for another.
+fn contains_lowered(hay: &str, needle: &str) -> bool {
+    hay.char_indices().any(|(at, _)| {
+        let mut lowered = hay[at..].chars().flat_map(char::to_lowercase);
+        needle.chars().all(|n| lowered.next() == Some(n))
+    })
 }
 
 #[cfg(test)]
