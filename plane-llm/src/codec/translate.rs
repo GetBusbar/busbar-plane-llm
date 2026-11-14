@@ -31,7 +31,6 @@ use crate::codec::egress_prep::EgressPrep;
 use busbar_contract::billing::Billing;
 use busbar_contract::ir::facts::IrFacts;
 use serde_json::Value;
-use std::collections::BTreeSet;
 
 /// What a request-translation hop reads from: a parsed JSON object `Value` (the value-codec fast
 /// path chat overrides to avoid a re-serialize), or opaque bytes plus content-type (a
@@ -137,9 +136,12 @@ pub trait TranslateCodec: OperationHandler {
                 let bytes = ir.write_egress_request_bytes(egress_proto, model);
 
                 if bytes.is_empty() {
-                    return Err(TranslateReqReject::Unrepresentable(format!(
-                        "this request cannot be written onto {egress_proto}"
-                    )));
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "error: the refusal names the egress protocol the request cannot reach"
+                    )]
+                    let reason = format!("this request cannot be written onto {egress_proto}");
+                    return Err(TranslateReqReject::Unrepresentable(reason));
                 }
                 Ok(TranslatedRequest {
                     wire: EgressWire::Bytes(bytes),
@@ -232,7 +234,10 @@ pub trait TranslateCodec: OperationHandler {
     /// rendering, so a read-succeeded-but-undelivered terminal (404 / 500) still bills. The caller
     /// keeps telemetry, the untranslatable-metadata warn, billing, budget accounting, response-metrics
     /// injection, the gemini-array wrap and all response building.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is one independent fact of the hop the kernel hands in"
+    )]
     fn translate_response(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -285,7 +290,10 @@ pub trait TranslateCodec: OperationHandler {
 }
 
 /// Render a response already decoded by the whole-answer seam, retaining its original billing.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is one independent fact of the rendered hop"
+)]
 pub(crate) fn write_response_ir(
     host: &dyn crate::codec::cells::CodecHost,
     ir: &mut dyn busbar_contract::ir::handle::IrHandle,
@@ -318,31 +326,36 @@ pub(crate) fn write_response_ir(
 
 /// Keep controls first and ordinary drops in encounter order. A value-qualified earlier path
 /// (`tool_choice=none`) also names its unqualified drop (`tool_choice`), in that direction only.
+/// The merge reuses `dropped`'s allocation: controls are appended, rotated to the front, and the
+/// ordinary drops are compacted in place behind them.
 fn merge_dropped_paths(
     controls: impl IntoIterator<Item = String>,
-    dropped: Vec<String>,
+    mut dropped: Vec<String>,
 ) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut named = BTreeSet::new();
+    let drops = dropped.len();
     for path in controls {
-        if named.insert(path.clone()) {
-            out.push(path);
+        if !dropped[drops..].contains(&path) {
+            dropped.push(path);
         }
     }
-    for path in dropped {
-        let prefix = format!("{path}=");
-
-        let covered = named.contains(&path)
-            || named
-                .range(prefix.clone()..)
-                .next()
-                .is_some_and(|prior| prior.starts_with(&prefix));
+    dropped.rotate_left(drops);
+    let controls = dropped.len() - drops;
+    let mut kept = controls;
+    for i in controls..dropped.len() {
+        let path = dropped[i].as_str();
+        let covered = dropped[..kept].iter().any(|prior| {
+            prior == path
+                || prior
+                    .strip_prefix(path)
+                    .is_some_and(|rest| rest.starts_with('='))
+        });
         if !covered {
-            named.insert(path.clone());
-            out.push(path);
+            dropped.swap(kept, i);
+            kept += 1;
         }
     }
-    out
+    dropped.truncate(kept);
+    dropped
 }
 
 impl<T: OperationHandler + ?Sized> TranslateCodec for T {}

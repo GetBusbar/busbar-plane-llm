@@ -200,9 +200,12 @@ pub fn chat_prepare_for_egress(ir: &mut IrRequest, prep: &EgressPrep) {
         }
     }
 
-    for hosted in ir.tools.iter().filter_map(|t| t.hosted.as_ref()) {
-        let kind = hosted
-            .get(crate::codec::keys::TYPE)
+    // One pass names and removes each hosted tool.
+    for tool in ir.tools.extract_if(.., |t| t.hosted.is_some()) {
+        let kind = tool
+            .hosted
+            .as_ref()
+            .and_then(|hosted| hosted.get(crate::codec::keys::TYPE))
             .and_then(Value::as_str)
             .unwrap_or_default();
         drops::note(Dropped::new(
@@ -214,7 +217,6 @@ pub fn chat_prepare_for_egress(ir: &mut IrRequest, prep: &EgressPrep) {
              Route hosted-tool requests to a Responses lane to use them",
         ));
     }
-    ir.tools.retain(|t| t.hosted.is_none());
 
     if prep.thought_signature_fill {
         let fill_blocks = |blocks: &mut [crate::codec::ir::IrBlock]| {
@@ -477,6 +479,36 @@ impl ChatOperation {
     }
 }
 
+/// The refusal text for a chat operation named with no protocol behind it.
+fn unknown_protocol(name: &str) -> String {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the refusal names the protocol that has no chat codec"
+    )]
+    let text = format!("unknown protocol {name}");
+    text
+}
+
+/// A dialect reader's refusal rendered as the operation's error text.
+fn debug_text(e: &dyn std::fmt::Debug) -> String {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a refused body carries its reader's refusal text"
+    )]
+    let text = format!("{e:?}");
+    text
+}
+
+/// A JSON parse failure rendered as the operation's error text.
+fn display_text(e: &dyn std::fmt::Display) -> String {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: an unparseable body carries its parser's message"
+    )]
+    let text = e.to_string();
+    text
+}
+
 /// Validate a chat response once, retaining its provider-failure classification and usage tap.
 pub(crate) fn inspect_response_usage(
     host: &dyn crate::codec::cells::CodecHost,
@@ -590,11 +622,11 @@ impl OperationHandler for ChatOperation {
     fn read_request_value(&self, v: &Value) -> Result<Box<dyn IrHandle>, IngressReject> {
         let p = self
             .proto()
-            .ok_or_else(|| IngressReject::BadRequest(format!("unknown protocol {}", self.0)))?;
+            .ok_or_else(|| IngressReject::BadRequest(unknown_protocol(self.0)))?;
         p.reader()
             .read_request(v)
             .map(|r| Box::new(ChatReqHandle(r, Default::default())) as Box<dyn IrHandle>)
-            .map_err(|e| IngressReject::BadRequest(format!("{e:?}")))
+            .map_err(|e| IngressReject::BadRequest(debug_text(&e)))
     }
     fn read_response_value(
         &self,
@@ -603,7 +635,7 @@ impl OperationHandler for ChatOperation {
     ) -> Result<Box<dyn IrHandle>, CodecError> {
         let p = self
             .proto()
-            .ok_or_else(|| CodecError::Malformed(format!("unknown protocol {}", self.0)))?;
+            .ok_or_else(|| CodecError::Malformed(unknown_protocol(self.0)))?;
         p.reader()
             .read_response(host, v)
             .map(|r| {
@@ -612,22 +644,22 @@ impl OperationHandler for ChatOperation {
                     crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
                 )) as Box<dyn IrHandle>
             })
-            .map_err(|e| CodecError::Malformed(format!("{e:?}")))
+            .map_err(|e| CodecError::Malformed(debug_text(&e)))
     }
     fn read_request(
         &self,
         body: &[u8],
         _content_type: &str,
     ) -> Result<Box<dyn IrHandle>, IngressReject> {
-        let v: Value =
-            serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
+        let v: Value = serde_json::from_slice(body)
+            .map_err(|e| IngressReject::BadRequest(display_text(&e)))?;
         let p = self
             .proto()
-            .ok_or_else(|| IngressReject::BadRequest(format!("unknown protocol {}", self.0)))?;
+            .ok_or_else(|| IngressReject::BadRequest(unknown_protocol(self.0)))?;
         p.reader()
             .read_request(&v)
             .map(|r| Box::new(ChatReqHandle(r, Default::default())) as Box<dyn IrHandle>)
-            .map_err(|e| IngressReject::BadRequest(format!("{e:?}")))
+            .map_err(|e| IngressReject::BadRequest(debug_text(&e)))
     }
     fn read_response(
         &self,
@@ -640,13 +672,13 @@ impl OperationHandler for ChatOperation {
             })?;
         }
         let mut v: Value =
-            serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
+            serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(display_text(&e)))?;
         if self.0 == "responses" {
             super::openai_responses::tool_usage::mask_ambiguous(wire, &mut v);
         }
         let p = self
             .proto()
-            .ok_or_else(|| CodecError::Malformed(format!("unknown protocol {}", self.0)))?;
+            .ok_or_else(|| CodecError::Malformed(unknown_protocol(self.0)))?;
         p.reader()
             .read_response(host, &v)
             .map(|r| {
@@ -655,6 +687,6 @@ impl OperationHandler for ChatOperation {
                     crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
                 )) as Box<dyn IrHandle>
             })
-            .map_err(|e| CodecError::Malformed(format!("{e:?}")))
+            .map_err(|e| CodecError::Malformed(debug_text(&e)))
     }
 }

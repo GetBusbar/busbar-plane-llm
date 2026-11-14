@@ -566,11 +566,17 @@ pub const FALLBACK_RESTRICT_NO_ELIGIBLE_LANE: Diagnostic = Diagnostic {
 const ERROR_MAP_WARNING_CACHE_CAPACITY: usize = 256;
 
 fn fresh_error_map_warning(seen: &mut std::collections::VecDeque<u64>, value: &str) -> bool {
-    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::hash::{Hash, Hasher};
 
-    let mut hasher = DefaultHasher::new();
-    value.hash(&mut hasher);
-    let fingerprint = hasher.finish();
+    #[expect(
+        clippy::disallowed_types,
+        reason = "error: a failure mapped to an unknown class is fingerprinted to dedupe its warn"
+    )]
+    let fingerprint = {
+        let mut hasher = std::hash::DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
+    };
     if seen.contains(&fingerprint) {
         return false;
     }

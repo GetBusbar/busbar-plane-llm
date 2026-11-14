@@ -57,22 +57,35 @@ pub fn parse_image_url(url: &str) -> crate::codec::ir::IrImageSource {
 /// Signal that this egress dialect cannot express [`crate::codec::ir::IrTool::strict`], naming the
 /// tools whose strict-schema guarantee is dropped.
 pub fn warn_dropped_tool_strict(tools: &[crate::codec::ir::IrTool], egress: &'static str) {
-    let named: Vec<&str> = tools
-        .iter()
-        .filter(|t| t.strict.is_some())
-        .map(|t| t.name.as_str())
-        .collect();
-    if named.is_empty() {
+    if !tools.iter().any(|t| t.strict.is_some()) {
         return;
     }
+    let named = StrictToolNames(tools);
     crate::codec::drops::writer_drop!(
         crate::codec::drops::STRICT,
         &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-        [egress = %egress, tools = %named.join(","),],
+        [egress = %egress, tools = %named,],
         "dropping `tools[].strict` on this egress: the target protocol has no per-tool strict-schema \
          flag, so the model's arguments are NO LONGER GUARANTEED to conform to the tool schema. \
          Validate tool arguments on this route, or pin the request to an openai/responses lane"
     );
+}
+
+/// The names of the tools carrying `strict`, comma-joined straight into the warn line.
+struct StrictToolNames<'a>(&'a [crate::codec::ir::IrTool]);
+
+impl std::fmt::Display for StrictToolNames<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut separator = "";
+        for tool in self.0 {
+            if tool.strict.is_some() {
+                f.write_str(separator)?;
+                f.write_str(&tool.name)?;
+                separator = ",";
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The minimal one-token "ping" IR request a health probe serializes through a dialect's own
@@ -100,10 +113,19 @@ pub fn ping_request() -> crate::codec::ir::IrRequest {
 /// breaks `tool_result` correlation).
 pub(crate) fn synth_response_tool_call_id(ordinal: usize, name: &str) -> String {
     use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    ordinal.hash(&mut hasher);
-    name.hash(&mut hasher);
-    format!("call_{:016x}", hasher.finish())
+    // SipHash-1-3 under the zero key, as before: the id is on the wire and must not change.
+    #[expect(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "error: a tool call that arrives with no id gets a stable synthesized one"
+    )]
+    let id = {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        ordinal.hash(&mut hasher);
+        name.hash(&mut hasher);
+        format!("call_{:016x}", hasher.finish())
+    };
+    id
 }
 
 /// Decode a tool-call `arguments` field into the IR tool input. OpenAI's shape is a JSON string

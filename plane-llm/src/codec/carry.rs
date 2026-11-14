@@ -603,12 +603,17 @@ pub fn write_fields(table: Table, req: &IrRequest, egress: Egress, out: &mut Map
             }
             v = Value::from(clamped);
         }
-        if let (Some((cap, label)), Some(items)) = (f.cap, v.as_array()) {
-            let items: Vec<String> = items
-                .iter()
-                .filter_map(|i| i.as_str().map(String::from))
-                .collect();
-            v = Value::from(crate::codec::ir::clamp_stop(&items, cap, label));
+        if let (Some((cap, label)), Some(items)) = (f.cap, v.as_array_mut()) {
+            // Keep the string items in order, compacted in place, then clamp to the cap.
+            let mut kept = 0;
+            for i in 0..items.len() {
+                if items[i].is_string() {
+                    items.swap(kept, i);
+                    kept += 1;
+                }
+            }
+            items.truncate(kept);
+            crate::codec::ir::clamp_stop(items, cap, label);
         }
         put(out, f.path, v);
     }

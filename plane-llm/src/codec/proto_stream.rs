@@ -28,6 +28,9 @@ use crate::codec::protocol::{find_frame_terminator, IrError};
 use super::proto_codec::{protocol_for, Protocol, SameProtoEdit, StreamFraming, ToolIdRemap};
 use std::borrow::Cow;
 
+/// The terminal error a mid-stream upstream failure records when its reader carried no signal.
+const UPSTREAM_STREAM_ERROR: &str = "upstream stream error";
+
 /// Pure cross-protocol response-stream translator. Feed egress-protocol SSE bytes, get ingress
 /// SSE bytes: `egress.reader().read_response_events` (wire to IR, stateful fan-out) composed with
 /// `ingress.writer().write_response_event` (IR to wire).
@@ -78,7 +81,7 @@ pub struct StreamTranslate {
     /// A genuine terminal error seen mid-stream, set when a reader emits an
     /// [`crate::codec::ir::IrStreamEvent::Error`] (Anthropic `error`, OpenAI in-band `{"error":...}`,
     /// Responses `response.failed`, Bedrock `*Exception`).
-    terminal_error: Option<String>,
+    terminal_error: Option<Cow<'static, str>>,
     /// Stop writing after a local encoding failure while continuing to read upstream usage.
     encoding_failed: bool,
     /// An upstream terminal error retains its refund semantics even if encoding also fails.
@@ -292,7 +295,7 @@ impl StreamTranslate {
             self.terminal_error = Some(
                 err.provider_signal
                     .clone()
-                    .unwrap_or_else(|| "upstream stream error".to_string()),
+                    .map_or(Cow::Borrowed(UPSTREAM_STREAM_ERROR), Cow::Owned),
             );
         }
 
@@ -337,7 +340,7 @@ impl StreamTranslate {
                         ..
                     } = emit
                     {
-                        *d = stop_detail.clone();
+                        d.clone_from(stop_detail);
                     }
                 }
                 for emit in &events {
@@ -480,7 +483,7 @@ impl StreamTranslate {
     fn fold_reported_usage(&mut self, reported: &crate::codec::ir::IrUsage) {
         let acc = self
             .last_usage
-            .get_or_insert(crate::codec::ir::IrUsage::default());
+            .get_or_insert_with(crate::codec::ir::IrUsage::default);
         merge_trailing_usage(acc, reported);
     }
 
@@ -570,7 +573,7 @@ impl StreamTranslate {
                 self.terminal_error = Some(
                     err.provider_signal
                         .clone()
-                        .unwrap_or_else(|| "upstream stream error".to_string()),
+                        .map_or(Cow::Borrowed(UPSTREAM_STREAM_ERROR), Cow::Owned),
                 );
             }
             if let crate::codec::ir::IrStreamEvent::MessageDelta { usage, .. } = &ev {
@@ -642,7 +645,7 @@ impl StreamTranslate {
             Err(error) => {
                 self.encoding_failed = true;
                 if self.terminal_error.is_none() {
-                    self.terminal_error = error.provider_signal;
+                    self.terminal_error = error.provider_signal.map(Cow::Owned);
                 }
 
                 let error = if let crate::codec::ir::IrStreamEvent::Error(original) = ev {
@@ -653,7 +656,7 @@ impl StreamTranslate {
                         original
                             .provider_signal
                             .as_deref()
-                            .unwrap_or("upstream stream error"),
+                            .unwrap_or(UPSTREAM_STREAM_ERROR),
                     )
                 } else {
                     self.ingress.writer().encoding_failure(host)
@@ -662,12 +665,16 @@ impl StreamTranslate {
                 return;
             }
         };
+        // One clock read per translated event: every frame it fans out to carries the same latency.
+        let elapsed_ms = if self.ingress_eventstream && !frames.is_empty() {
+            self.started_at
+                .zip(host.monotonic_ns())
+                .map(|(start, now)| now.saturating_sub(start) / 1_000_000)
+        } else {
+            None
+        };
         for (out_et, mut out_data) in frames {
             if self.ingress_eventstream {
-                let elapsed_ms = self
-                    .started_at
-                    .zip(host.monotonic_ns())
-                    .map(|(start, now)| now.saturating_sub(start) / 1_000_000);
                 self.framing
                     .inject_streaming_metrics(&out_et, &mut out_data, elapsed_ms);
                 let payload = crate::codec::json::to_vec(&out_data).unwrap_or_default();
@@ -800,6 +807,10 @@ impl StreamTranslate {
                 error,
             } = frame;
             if let Some(error) = error {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "error: an AWS error frame with no code or message still names its failure"
+                )]
                 let err = IrError {
                     class: crate::codec::bedrock::stream_error_class(&event_type),
                     provider_signal: error
@@ -810,7 +821,7 @@ impl StreamTranslate {
                 };
                 if self.same_proto {
                     self.upstream_error = true;
-                    self.terminal_error = err.provider_signal;
+                    self.terminal_error = err.provider_signal.map(Cow::Owned);
                 } else {
                     self.translate_ir_event(
                         host,
@@ -1030,6 +1041,10 @@ impl StreamTranslate {
                 return out;
             }
 
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: an aborted stream closes on its abort detail"
+            )]
             let err = IrError {
                 class: busbar_contract::upstream::StatusClass::ServerError,
                 provider_signal: Some(ABORT_DETAIL.to_string()),
@@ -1396,7 +1411,9 @@ fn merge_trailing_usage(acc: &mut crate::codec::ir::IrUsage, trailing: &crate::c
         || trailing.cache_creation_input_tokens.is_some()
         || trailing.cache_read_input_tokens.is_some();
     if counted {
-        acc.detail.usage_identity_note = trailing.detail.usage_identity_note.clone();
+        acc.detail
+            .usage_identity_note
+            .clone_from(&trailing.detail.usage_identity_note);
     }
 }
 
@@ -1493,11 +1510,11 @@ fn merge_trailing_usage_detail(
     }
 
     if service_tier.is_some() {
-        acc.service_tier = service_tier.clone();
+        acc.service_tier.clone_from(service_tier);
     }
 
     if by_modality.is_some() {
-        acc.by_modality = by_modality.clone();
+        acc.by_modality.clone_from(by_modality);
     }
 
     if input_audio_tokens.is_some() {
@@ -1525,26 +1542,26 @@ fn merge_trailing_usage_detail(
     }
 
     if usage_identity_note.is_some() {
-        acc.usage_identity_note = usage_identity_note.clone();
+        acc.usage_identity_note.clone_from(usage_identity_note);
     }
     if billed_classifications.is_some() {
         acc.billed_classifications = *billed_classifications;
     }
 
     if !open_units.is_empty() {
-        acc.open_units = open_units.clone();
+        acc.open_units.clone_from(open_units);
     }
 
     if !residual_units.is_empty() {
-        acc.residual_units = residual_units.clone();
+        acc.residual_units.clone_from(residual_units);
     }
 
     if traffic_type.is_some() {
-        acc.traffic_type = traffic_type.clone();
+        acc.traffic_type.clone_from(traffic_type);
     }
 
     if create_time.is_some() {
-        acc.create_time = create_time.clone();
+        acc.create_time.clone_from(create_time);
     }
 }
 
