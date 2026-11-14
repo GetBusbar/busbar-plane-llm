@@ -332,7 +332,9 @@ pub struct ChatReqHandle(pub IrRequest, pub crate::codec::egress_prep::LaneCaps)
 /// The chat response handle: the response, and the translation cap its plane enforces
 /// ([`IrHandle::apply_translate_cap`]; [`crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT`]
 /// until set), which bounds what a writer accumulates when re-emitting the response as a stream.
-pub struct ChatRespHandle(pub IrResponse, pub usize);
+/// The third field is `cross_prepared`: `prepare_for_ingress` ran on this answer (it crossed dialects); a
+/// stream synthesized from it then carries the caller-dialect identity the writer mints.
+pub struct ChatRespHandle(pub IrResponse, pub usize, pub bool);
 
 impl Sealed for ChatReqHandle {}
 impl Sealed for ChatRespHandle {}
@@ -399,6 +401,7 @@ impl IrHandle for ChatRespHandle {
     }
 
     fn prepare_for_ingress(&mut self, ingress_protocol: &str, now_epoch: u64) {
+        self.2 = true;
         chat_prepare_for_ingress(&mut self.0, ingress_protocol, now_epoch);
     }
 
@@ -427,12 +430,21 @@ impl IrHandle for ChatRespHandle {
                     .wrap_buffered_as_stream(host, &self.0, elapsed_ms)
             })
             .or_else(|| {
-                super::proto_stream::StreamTranslate::synthesize_from_response(
-                    host,
-                    ingress_protocol,
-                    &self.0,
-                    self.1,
-                )
+                if self.2 {
+                    super::proto_stream::StreamTranslate::synthesize_from_response(
+                        host,
+                        ingress_protocol,
+                        &self.0,
+                        self.1,
+                    )
+                } else {
+                    super::proto_stream::StreamTranslate::resynthesize_own_answer(
+                        host,
+                        ingress_protocol,
+                        &self.0,
+                        self.1,
+                    )
+                }
             })
     }
     fn write_ingress_response(
@@ -600,6 +612,7 @@ impl OperationHandler for ChatOperation {
                 Box::new(ChatRespHandle(
                     r,
                     crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+                    false,
                 )) as Box<dyn IrHandle>
             })
             .map_err(|e| CodecError::Malformed(format!("{e:?}")))
@@ -643,6 +656,7 @@ impl OperationHandler for ChatOperation {
                 Box::new(ChatRespHandle(
                     r,
                     crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+                    false,
                 )) as Box<dyn IrHandle>
             })
             .map_err(|e| CodecError::Malformed(format!("{e:?}")))
