@@ -160,3 +160,35 @@ mod discovery_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod reach_tests {
+    use super::*;
+    use busbar_contract::abi::sdk::migrate::SOURCE_DOCUMENTS;
+    use serde_json::json;
+
+    #[test]
+    fn catalog_only_providers_no_model_names_raise_no_destination_need() {
+        let settings = json!({
+            "providers": {
+                "used": {"base_url": "http://10.20.0.1:8000"},
+                "authored": {"base_url": "http://10.20.0.2"},
+                "catalog-only": {"base_url": "http://10.20.0.3", "token_url": "http://10.20.0.4/t"}
+            },
+            "models": {"m": {"provider": "used"}},
+            SOURCE_DOCUMENTS: {"providers": {
+                "authored": {"authored": {}},
+                "catalog": {"used": {}, "authored": {}, "catalog-only": {}}
+            }}
+        });
+        let mut got = LlmMigration::migrate(settings, "1.5.5").needs;
+        got.sort_by_key(|n| format!("{n:?}"));
+        assert_eq!(
+            got,
+            vec![
+                MigrateNeed::AllowDestinationIfPrivate("10.20.0.1".into()),
+                MigrateNeed::AllowDestinationIfPrivate("10.20.0.2".into()),
+            ]
+        );
+    }
+}
