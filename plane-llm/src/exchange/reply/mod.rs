@@ -142,6 +142,10 @@ impl Units {
                 if count.fits_a_64_bit_column() {
                     exact.entry(class.clone()).or_insert(count);
                 } else {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "error: a refused count is reported once, with its refusal"
+                    )]
                     u.refused_counts
                         .push(format!("count {class} exceeds the store range"));
                 }
@@ -504,9 +508,10 @@ impl Reply {
                 if !end.bytes.is_empty() {
                     out.to_mut().extend_from_slice(&end.bytes);
                 }
-                let fault = end.stream_fault.map(Fault::Transient).or(end
-                    .generation_failed
-                    .then_some(Fault::Transient(FAILED_GENERATION)));
+                let fault = end.stream_fault.map(Fault::Transient).or_else(|| {
+                    end.generation_failed
+                        .then_some(Fault::Transient(FAILED_GENERATION))
+                });
 
                 let translate_aborted = end.stream_fault == Some("stream-translate-abort");
                 let bills = end.stream_fault.is_none() || failed_generation || translate_aborted;
@@ -616,6 +621,10 @@ impl Reply {
         else {
             return pending();
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a far-end error's head is lent to its judgement once"
+        )]
         let pairs: Vec<(&[u8], &[u8])> = head
             .iter()
             .map(|(n, v)| (n.as_slice(), v.as_slice()))

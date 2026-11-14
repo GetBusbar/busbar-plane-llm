@@ -21,6 +21,7 @@
 use std::borrow::Cow;
 
 use crate::codec::protocol::HeadFields;
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::codec::eventstream::{drain_frames_signaled, DrainStatus};
@@ -32,8 +33,8 @@ pub const PROTOCOL: &str = "bedrock-invoke";
 /// The dialect the envelope carries: its bodies, events and usage are that dialect's own.
 pub const CARRIED: &str = "anthropic";
 
-/// The API version the envelope's body states.
-const VERSION: &str = "bedrock-2023-05-31";
+/// The API version the envelope's body states, as the JSON string it is stated in.
+const VERSION_JSON: &[u8] = b"\"bedrock-2023-05-31\"";
 /// The body member that states it.
 const VERSION_KEY: &str = "anthropic_version";
 /// The body member the caller's beta flags ride in.
@@ -90,82 +91,109 @@ pub fn fields(fields: Vec<HeadField>, stream: bool) -> (Vec<HeadField>, Vec<Vec<
 /// flags (each field's comma-separated list, in order) as `anthropic_beta`.
 #[must_use]
 pub fn body(messages: &[u8], beta: &[Vec<u8>]) -> Option<Vec<u8>> {
-    let flags: Vec<Value> = beta
-        .iter()
-        .flat_map(|v| {
-            String::from_utf8_lossy(v)
-                .split(',')
-                .map(|f| f.trim().to_string())
-                .collect::<Vec<_>>()
-        })
-        .filter(|f| !f.is_empty())
-        .map(Value::String)
-        .collect();
-    let version = serde_json::to_vec(VERSION).ok()?;
-    let mut edits = vec![
+    // The flags as one JSON array, written straight from the borrowed field text (no JSON tree).
+    let mut array = Vec::new();
+    for field in beta {
+        let text = String::from_utf8_lossy(field);
+        for flag in text.split(',').map(str::trim).filter(|f| !f.is_empty()) {
+            array.push(if array.is_empty() { b'[' } else { b',' });
+            serde_json::to_writer(&mut array, flag).ok()?;
+        }
+    }
+    let stated = if array.is_empty() {
+        3
+    } else {
+        array.push(b']');
+        4
+    };
+    let edits = [
         Edit::Remove("model"),
         Edit::Remove("stream"),
-        Edit::Set(VERSION_KEY, Cow::Owned(version)),
+        Edit::Set(VERSION_KEY, Cow::Borrowed(VERSION_JSON)),
+        Edit::Set(BETA_KEY, Cow::Borrowed(&array)),
     ];
-    if !flags.is_empty() {
-        edits.push(Edit::Set(
-            BETA_KEY,
-            Cow::Owned(serde_json::to_vec(&Value::Array(flags)).ok()?),
-        ));
-    }
-    spans::apply_top(messages, &edits)
+    spans::apply_top(messages, &edits[..stated])
 }
+
+/// The Anthropic dialect's error kind for each Bedrock exception name, the name matched in any case.
+const KINDS: [(&str, &str); 9] = [
+    ("validationexception", "invalid_request_error"),
+    ("accessdeniedexception", "permission_error"),
+    ("unrecognizedclientexception", "permission_error"),
+    ("resourcenotfoundexception", "not_found_error"),
+    ("throttlingexception", "rate_limit_error"),
+    ("servicequotaexceededexception", "rate_limit_error"),
+    ("serviceunavailableexception", "overloaded_error"),
+    ("modelnotreadyexception", "overloaded_error"),
+    ("modeltimeoutexception", "timeout_error"),
+];
 
 /// The Anthropic dialect's error kind for a Bedrock exception name (`ValidationException`, or the
 /// event-stream form `validationException`, with or without a `:…` suffix).
 fn kind_of(exception: &str) -> &'static str {
     let name = exception.split(':').next().unwrap_or("").trim();
-    match name.to_ascii_lowercase().as_str() {
-        "validationexception" => "invalid_request_error",
-        "accessdeniedexception" | "unrecognizedclientexception" => "permission_error",
-        "resourcenotfoundexception" => "not_found_error",
-        "throttlingexception" | "servicequotaexceededexception" => "rate_limit_error",
-        "serviceunavailableexception" | "modelnotreadyexception" => "overloaded_error",
-        "modeltimeoutexception" => "timeout_error",
-        _ => "api_error",
+    for (exception, kind) in KINDS {
+        if name.eq_ignore_ascii_case(exception) {
+            return kind;
+        }
     }
+    "api_error"
+}
+
+/// The Anthropic dialect's error envelope, its members in the order the JSON tree it replaces
+/// wrote them (sorted): `{"error": {"message", "type"}, "type": "error"}`.
+#[derive(Serialize)]
+struct Envelope<'a> {
+    error: EnvelopeError<'a>,
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+/// The envelope's `error` member.
+#[derive(Serialize)]
+struct EnvelopeError<'a> {
+    message: &'a str,
+    #[serde(rename = "type")]
+    kind: &'a str,
 }
 
 /// The Anthropic dialect's error envelope for a refusal's `kind` and `message`.
 fn envelope(kind: &str, message: &str) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({
-        "type": "error",
-        "error": { "type": kind, "message": message },
-    }))
-    .unwrap_or_default()
+    let envelope = Envelope {
+        error: EnvelopeError { message, kind },
+        kind: "error",
+    };
+    crate::codec::json::to_vec(&envelope).unwrap_or_default()
 }
 
 /// A refused answer's body, re-stated in the Anthropic dialect's error envelope from Bedrock's
 /// `{"message": …}` and its `x-amzn-ErrorType` field.
 #[must_use]
 pub fn error_body(head: HeadFields<'_>, body: &[u8]) -> Vec<u8> {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "error: a refused answer's body is read once, on the refusal path"
+    )]
     let parsed: Option<Value> = serde_json::from_slice(body).ok();
-    if parsed
-        .as_ref()
-        .and_then(|v| v.get("type"))
-        .and_then(Value::as_str)
-        == Some("error")
-    {
-        return body.to_vec();
+    let typed = parsed.as_ref().and_then(|v| v.get("type"));
+    if typed.and_then(|t| t.as_str()) == Some("error") {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a refusal already in the dialect's envelope is answered as sent"
+        )]
+        let relayed = body.to_vec();
+        return relayed;
     }
     let exception = head
         .iter()
         .find(|(n, _)| n.eq_ignore_ascii_case(ERROR_TYPE_FIELD.as_bytes()))
-        .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+        .map(|(_, v)| String::from_utf8_lossy(v))
         .unwrap_or_default();
     let message = parsed
         .as_ref()
         .and_then(|v| v.get("message").or_else(|| v.get("Message")))
-        .and_then(Value::as_str)
-        .map_or_else(
-            || String::from_utf8_lossy(body).into_owned(),
-            str::to_string,
-        );
+        .and_then(|m| m.as_str())
+        .map_or_else(|| String::from_utf8_lossy(body), Cow::Borrowed);
     envelope(kind_of(&exception), &message)
 }
 
@@ -201,13 +229,11 @@ impl Transcoder {
                 error,
             } = frame;
             if let Some(error) = error {
-                let message = error.message.unwrap_or_else(|| {
-                    if payload.is_empty() {
-                        "AWS event-stream error".to_string()
-                    } else {
-                        String::from_utf8_lossy(&payload).into_owned()
-                    }
-                });
+                let message: Cow<'_, str> = match error.message {
+                    Some(message) => Cow::Owned(message),
+                    None if payload.is_empty() => Cow::Borrowed("AWS event-stream error"),
+                    None => String::from_utf8_lossy(&payload),
+                };
                 sse(
                     &mut out,
                     "error",
@@ -226,10 +252,7 @@ impl Transcoder {
                     self.ended = true;
                     return out;
                 };
-                let kind = serde_json::from_slice::<Value>(&event)
-                    .ok()
-                    .and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_string))
-                    .unwrap_or_default();
+                let kind = last_str(event.as_slice(), "type").unwrap_or_default();
                 if kind.contains(['\r', '\n']) {
                     sse(
                         &mut out,
@@ -239,17 +262,18 @@ impl Transcoder {
                     self.ended = true;
                     return out;
                 }
-                sse(&mut out, &kind, &event);
+                sse(&mut out, &kind, event.as_slice());
             } else if !event_type.is_empty() {
-                let message = serde_json::from_slice::<Value>(&payload)
-                    .ok()
-                    .and_then(|v| {
-                        v.get("message")
-                            .or_else(|| v.get("Message"))
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                    })
-                    .unwrap_or_else(|| String::from_utf8_lossy(&payload).into_owned());
+                #[expect(
+                    clippy::disallowed_types,
+                    reason = "error: an exception frame is read once, as the stream ends on it"
+                )]
+                let parsed = serde_json::from_slice::<Value>(&payload).ok();
+                let message = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("message").or_else(|| v.get("Message")))
+                    .and_then(|m| m.as_str())
+                    .map_or_else(|| String::from_utf8_lossy(&payload), Cow::Borrowed);
                 sse(&mut out, "error", &envelope(kind_of(&event_type), &message));
                 self.ended = true;
                 return out;
@@ -267,17 +291,83 @@ impl Transcoder {
     }
 }
 
+/// The JSON object `json`'s string member `key` (its last occurrence, as a last-wins reader sees
+/// it), borrowed when it carries no escape; `None` when `json` is not an object, or the member is
+/// absent or not a string. Every other member is skipped unread (no JSON tree).
+fn last_str<'a>(json: &'a [u8], key: &str) -> Option<Cow<'a, str>> {
+    use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
+    use serde_json::value::RawValue;
+
+    /// A key, read as whether it is the one sought.
+    struct KeyIs<'k>(&'k str);
+    impl<'de> DeserializeSeed<'de> for KeyIs<'_> {
+        type Value = bool;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
+            d.deserialize_str(self)
+        }
+    }
+    impl Visitor<'_> for KeyIs<'_> {
+        type Value = bool;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a member name")
+        }
+        fn visit_str<E: serde::de::Error>(self, name: &str) -> Result<bool, E> {
+            Ok(name == self.0)
+        }
+    }
+
+    /// The object's members, the sought one kept unparsed.
+    struct Last<'k>(&'k str);
+    impl<'de> Visitor<'de> for Last<'_> {
+        type Value = Option<&'de RawValue>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut found = None;
+            while let Some(hit) = map.next_key_seed(KeyIs(self.0))? {
+                if hit {
+                    found = Some(map.next_value::<&'de RawValue>()?);
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(found)
+        }
+    }
+
+    /// One JSON string, borrowed when it carries no escape.
+    #[derive(serde::Deserialize)]
+    struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
+
+    let mut de = serde_json::Deserializer::from_slice(json);
+    let raw = de.deserialize_map(Last(key)).ok()?;
+    de.end().ok()?;
+    let raw = raw?;
+    if !raw.get().starts_with('"') {
+        return None;
+    }
+    let Text(text) = serde_json::from_str(raw.get()).ok()?;
+    Some(text)
+}
+
 /// One `chunk` frame's event: its `bytes` member, base64-decoded. An event that spans lines is
 /// written on one, since a server-sent event's data is one line here.
-fn chunk_event(payload: &[u8]) -> Option<Vec<u8>> {
-    let v: Value = serde_json::from_slice(payload).ok()?;
-    let encoded = v.get("bytes")?.as_str()?;
-    let event = busbar_contract::media::base64_decode(encoded)?.to_vec();
-    let parsed: Value = serde_json::from_slice(&event).ok()?;
-    if event.contains(&b'\n') || event.contains(&b'\r') {
-        return serde_json::to_vec(&parsed).ok();
+fn chunk_event(payload: &[u8]) -> Option<busbar_contract::bounded::SlabBytes> {
+    let encoded = last_str(payload, "bytes")?;
+    let event = busbar_contract::media::base64_decode(&encoded)?;
+    let bytes = event.as_slice();
+    serde_json::from_slice::<serde::de::IgnoredAny>(bytes).ok()?;
+    if bytes.contains(&b'\n') || bytes.contains(&b'\r') {
+        return compact(bytes).map(busbar_contract::bounded::SlabBytes::from);
     }
     Some(event)
+}
+
+/// A multi-line event written on one line, as its JSON tree re-serializes it.
+fn compact(event: &[u8]) -> Option<Vec<u8>> {
+    let parsed: Value = serde_json::from_slice(event).ok()?;
+    serde_json::to_vec(&parsed).ok()
 }
 
 /// One server-sent event, the data written as it came.

@@ -102,8 +102,26 @@ pub struct PathModel {
     pub stream: bool,
     /// The stream is a JSON array rather than an event stream (gemini asked without the query's event-stream switch).
     pub json_array: bool,
-    /// The dialect's own model-not-found sentence, when it has one.
-    pub model_not_found_message: Option<String>,
+    /// The API version the dialect's own model-not-found sentence names, when it has one.
+    pub model_not_found_version: Option<&'static str>,
+}
+
+impl PathModel {
+    /// The dialect's own model-not-found sentence for `model`, when it has one: written only when a
+    /// refusal reads it.
+    #[must_use]
+    pub fn model_not_found_message(&self, model: &str) -> Option<String> {
+        let version = self.model_not_found_version?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the not-found refusal names the model and API version asked for"
+        )]
+        let sentence = format!(
+            "models/{model} is not found for API version {version}, \
+             or is not supported for the task you are trying to perform."
+        );
+        Some(sentence)
+    }
 }
 
 /// An arrival the plane will serve.
@@ -481,9 +499,14 @@ fn gemini_arrival(
         Some((m, a)) if !m.is_empty() && !a.is_empty() => (m.to_string(), a.to_string()),
         _ => {
             return Err(path_not_found(path, || {
-                format!(
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "error: the not-found refusal names the path the caller asked for"
+                )]
+                let sentence = format!(
                     "Invalid resource path: models/{rest} is not found for API version {api_version}."
-                )
+                );
+                sentence
             }));
         }
     };
@@ -492,10 +515,15 @@ fn gemini_arrival(
         .and_then(|rh| rh.resolve_operation(path, body));
     let Some(operation) = operation else {
         return Err(path_not_found(path, || {
-            format!(
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: the not-found refusal names the model and action asked for"
+            )]
+            let sentence = format!(
                 "models/{model} is not found for API version {api_version}, \
                  or is not supported for {action}."
-            )
+            );
+            sentence
         }));
     };
     let stream = action == "streamGenerateContent";
@@ -503,10 +531,7 @@ fn gemini_arrival(
     let facts = PathModel {
         stream,
         json_array,
-        model_not_found_message: Some(format!(
-            "models/{model} is not found for API version {api_version}, \
-             or is not supported for the task you are trying to perform."
-        )),
+        model_not_found_version: Some(api_version),
     };
     path_model_arrival(
         PROTO_GEMINI,
@@ -556,7 +581,7 @@ fn bedrock_arrival(
                 PathModel {
                     stream,
                     json_array: false,
-                    model_not_found_message: None,
+                    model_not_found_version: None,
                 },
             ),
             None => Err(unsupported()),
@@ -609,7 +634,10 @@ pub fn splice_path_facts(
 
 /// A path-model arrival's arrival step (the model and the stream flag spliced into the caller's
 /// object) and decode step (the handler, in the path surface's one sentence).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is one independent fact of the hop the kernel hands in"
+)]
 fn path_model_arrival(
     proto: &'static str,
     _path: &str,

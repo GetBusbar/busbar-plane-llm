@@ -100,12 +100,14 @@ fn a_delivery_is_read_and_acknowledged_with_its_correlation_id() {
     assert_eq!(
         event,
         Event {
-            event_type: "response.completed".to_string(),
-            response_id: "resp_abc".to_string(),
+            event_type: "response.completed".into(),
+            response_id: "resp_abc".into(),
         }
     );
+    let mut acked = Vec::new();
+    ack(&event, &mut acked);
     assert_eq!(
-        ack(&event),
+        acked,
         br#"{"received":true,"response_id":"resp_abc","type":"response.completed"}"#.to_vec(),
         "the acknowledgement the receiver this ports answered"
     );
@@ -142,8 +144,8 @@ fn a_delivery_without_its_optional_fields_reads_and_a_numeric_type_does_not() {
     assert_eq!(
         read_event(lenient),
         Ok(Event {
-            event_type: "response.failed".to_string(),
-            response_id: "resp_1".to_string(),
+            event_type: "response.failed".into(),
+            response_id: "resp_1".into(),
         })
     );
     assert_eq!(

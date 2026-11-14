@@ -233,7 +233,7 @@ fn opaque(
             ctx.request,
             ctx.translate_cap,
         )
-        .map_err(|e| format!("{e:?}"))?;
+        .map_err(|e| error_text(&e))?;
     let wire = match answered {
         TranslatedResponse::Typed(wire) => wire,
         TranslatedResponse::Untranslatable => {
@@ -312,7 +312,7 @@ fn json_inner(
                     {
                         Ok(Err(reader.recover_response_usage(rv).map(Billing::Tokens)))
                     }
-                    Err(error) => Err(format!("{error:?}")),
+                    Err(error) => Err(error_text(&error)),
                 }
             })
         })
@@ -360,7 +360,7 @@ fn json_inner(
             ctx.request,
             ctx.translate_cap,
         )
-        .map_err(|error| format!("{error:?}"))?
+        .map_err(|error| error_text(&error))?
     };
     crate::codec::chat_handle::drop_untranslatable_response(ctx.egress, rv);
 
@@ -411,9 +411,8 @@ fn json_inner(
                 dialect.inject_response_metrics(&mut translated, ctx.elapsed_ms);
             }
             let answer = if ctx.json_array && ctx.wants_stream {
-                let arr = Value::Array(vec![translated]);
-                let body = crate::codec::json::to_vec(&arr)
-                    .unwrap_or_else(|_| arr.to_string().into_bytes());
+                // The one-element array, serialized from the translated answer in place.
+                let body = crate::codec::json::to_vec(&[&translated]).unwrap_or_default();
                 Rendered {
                     status,
                     fields: head_field("content-type", APPLICATION_JSON.as_bytes())
@@ -422,8 +421,7 @@ fn json_inner(
                     body,
                 }
             } else {
-                let body = crate::codec::json::to_vec(&translated)
-                    .unwrap_or_else(|_| translated.to_string().into_bytes());
+                let body = crate::codec::json::to_vec(&translated).unwrap_or_default();
                 delivered(host, ctx, status, APPLICATION_JSON.as_bytes(), body)
             };
             whole(WholeEnd::Delivered, usage, answer)
@@ -435,4 +433,14 @@ fn json_inner(
         ),
     };
     Ok(Some(w))
+}
+
+/// An error the whole path cannot read past, as the text its caller is answered with.
+fn error_text(error: &impl std::fmt::Debug) -> String {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: an unreadable answer's error is written once, on the error path"
+    )]
+    let text = format!("{error:?}");
+    text
 }

@@ -21,7 +21,7 @@
 
 use crate::codec::protocol::{APPLICATION_JSON, EGRESS_UA_DEFAULT};
 
-use super::attempt::{default_head_fields, wire_and_canonical_path, with_option_query, FarRequest};
+use super::attempt::{default_head_fields, wire_path, with_option_query, FarRequest};
 use super::decl;
 use super::shaping::Lane;
 
@@ -67,8 +67,7 @@ pub fn request(host: &dyn crate::codec::cells::CodecHost, lane: &Lane) -> Option
     } else {
         body
     };
-    let (target, _canonical) = wire_and_canonical_path(&path);
-    let target = with_option_query(lane, &target);
+    let target = with_option_query(lane, wire_path(path));
     let user_agent = decl(lane.dialect).map_or(EGRESS_UA_DEFAULT, |d| d.egress_user_agent);
 
     let (mut fields, forced) = default_head_fields(

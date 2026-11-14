@@ -4,7 +4,7 @@
 //! The far end's answer, sans I/O: a far-end error judged, a whole answer translated, a relayed
 //! answer, and the reply that drives them, through the public API.
 
-use std::collections::HashMap;
+use foldhash::{HashMap, HashMapExt as _};
 
 use crate::exchange::reply::failure::{auth_failure, judge, normalize, relay_verbatim, FarError};
 use crate::exchange::reply::wire::head_field;
@@ -1261,7 +1261,7 @@ mod rehomed_answers {
             path_model: matches!(dialect, "gemini" | "bedrock").then_some(PathModel {
                 stream,
                 json_array,
-                model_not_found_message: None,
+                model_not_found_version: None,
             }),
         }
     }
@@ -3337,7 +3337,7 @@ mod rehomed_metering {
             path_model: matches!(dialect, "gemini" | "bedrock").then_some(PathModel {
                 stream,
                 json_array,
-                model_not_found_message: None,
+                model_not_found_version: None,
             }),
         }
     }

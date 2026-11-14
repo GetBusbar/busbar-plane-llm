@@ -2,8 +2,6 @@
 //! provider's error map places it in a class, the class names its disposition) and what the caller
 //! reads for it.
 
-use std::collections::HashMap;
-
 use crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH;
 use crate::codec::protocol::{HeadFields, KIND_AUTHENTICATION};
 use busbar_contract::operation::OpVerb;
@@ -79,7 +77,7 @@ fn mapped_class(value: &str) -> Option<StatusClass> {
 pub fn normalize(
     status: u16,
     raw: &RawUpstreamError,
-    error_map: &HashMap<String, String>,
+    error_map: &foldhash::HashMap<String, String>,
 ) -> CanonicalSignal {
     let signal = |class, provider_signal| CanonicalSignal {
         class,
@@ -123,16 +121,25 @@ pub fn normalize(
 /// the per-connection ones), and its body.
 #[must_use]
 pub fn relay_verbatim(ingress: &str, far: &FarError<'_>) -> Rendered {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a relayed far-end error owns its head fields, written once"
+    )]
     let fields: Vec<(String, Vec<u8>)> = far
         .head
         .iter()
         .filter_map(|(n, v)| head_field(std::str::from_utf8(n).ok()?, v))
         .filter(|(n, _)| !wire::governed_response(ingress, n))
         .collect();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a relayed far-end error owns its body, written once"
+    )]
+    let body = far.body.to_vec();
     Rendered {
         status: far.status,
         fields,
-        body: far.body.to_vec(),
+        body,
     }
 }
 
@@ -167,6 +174,10 @@ pub fn client_fault(
     retry_after_s: u32,
 ) -> Rendered {
     if ingress != egress {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the client fault's refusal owns its message"
+        )]
         let msg = wire::extract_error_message(far.body)
             .unwrap_or_else(|| wire::GENERIC_REJECTED_DETAIL.to_string());
         return render(
@@ -215,7 +226,7 @@ pub fn judge(
     ingress: &str,
     egress: &str,
     operation: OpVerb,
-    error_map: &HashMap<String, String>,
+    error_map: &foldhash::HashMap<String, String>,
     passthrough: bool,
     far: &FarError<'_>,
 ) -> Judged {

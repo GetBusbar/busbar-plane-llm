@@ -26,7 +26,7 @@ fn an_error_map_warning_allows_synchronous_subscriber_reentry() {
     }
     let count = Arc::new(AtomicUsize::new(0));
     tracing::subscriber::with_default(Reentrant(count.clone()), || {
-        let mut map = std::collections::HashMap::new();
+        let mut map = foldhash::HashMap::default();
         map.insert("fixture".to_string(), VALUE.to_string());
         let mut raw = busbar_contract::upstream::RawUpstreamError::from_status(503);
         raw.provider_code = Some("fixture".to_string());
