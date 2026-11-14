@@ -70,21 +70,23 @@ pub(super) fn write_custom_tools(req: &IrRequest) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// The hosted-tool kinds the Chat writer cannot express (for `dropped_egress_controls`).
-pub(super) fn dropped_hosted_kinds(req: &IrRequest) -> Vec<&'static str> {
-    let mut out: Vec<&'static str> = Vec::new();
-    for tool in &req.hosted_tools {
-        if matches!(
-            tool,
-            IrHostedTool::CodeExecution | IrHostedTool::WebFetch(_)
-        ) {
-            let k = tool.kind_str();
-            if !out.contains(&k) {
-                out.push(k);
-            }
-        }
+/// The hosted-tool kinds the Chat writer cannot express (for `dropped_egress_controls`): each
+/// kind once, in the order of its first appearance, read straight off the request.
+pub(super) fn dropped_hosted_kinds(req: &IrRequest) -> impl Iterator<Item = &'static str> + '_ {
+    let first = |dropped: fn(&IrHostedTool) -> bool| {
+        req.hosted_tools
+            .iter()
+            .position(dropped)
+            .map(|at| (at, req.hosted_tools[at].kind_str()))
+    };
+    let mut kinds = [
+        first(|tool| matches!(tool, IrHostedTool::CodeExecution)),
+        first(|tool| matches!(tool, IrHostedTool::WebFetch(_))),
+    ];
+    if matches!(kinds, [Some((code_at, _)), Some((fetch_at, _))] if fetch_at < code_at) {
+        kinds.swap(0, 1);
     }
-    out
+    kinds.into_iter().flatten().map(|(_, kind)| kind)
 }
 
 /// The Chat `tool_choice` the writer emits for `req` (before its no-tools guard): the allowed-tools

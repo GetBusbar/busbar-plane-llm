@@ -24,6 +24,20 @@ fn host_now(host: &dyn crate::codec::cells::CodecHost) -> u64 {
     host.wall_clock_now().unwrap_or(0)
 }
 
+/// `n` in decimal, written into `buf` without allocating (a `usize` has at most 20 digits).
+fn decimal_key(mut n: usize, buf: &mut [u8; 20]) -> &str {
+    let mut start = buf.len();
+    loop {
+        start -= 1;
+        buf[start] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[start..]).unwrap_or_default()
+}
+
 /// One streamed `chat.completion.chunk` frame carrying `delta` on its single choice, unfinished.
 fn delta_chunk(delta: serde_json::Value) -> Option<(String, serde_json::Value)> {
     Some((
@@ -117,6 +131,10 @@ impl ProtocolWriter for OpenAiWriter {
                 crate::codec::ir::IrRole::System => keys::SYSTEM,
             };
 
+            // The per-message sentinel maps are keyed by the decimal message index.
+            let mut msg_key_buf = [0u8; 20];
+            let msg_key = decimal_key(msg_idx, &mut msg_key_buf);
+
             let content_val: serde_json::Value = if msg.content.is_empty() {
                 serde_json::json!("")
             } else {
@@ -193,7 +211,7 @@ impl ProtocolWriter for OpenAiWriter {
             });
 
             if let Some(name) = message_names
-                .and_then(|m| m.get(&msg_idx.to_string()))
+                .and_then(|m| m.get(msg_key))
                 .and_then(|v| v.as_str())
             {
                 if let Some(o) = msg_obj.as_object_mut() {
@@ -202,7 +220,7 @@ impl ProtocolWriter for OpenAiWriter {
             }
 
             if let Some(ex) = message_extras
-                .and_then(|m| m.get(&msg_idx.to_string()))
+                .and_then(|m| m.get(msg_key))
                 .and_then(|v| v.as_object())
             {
                 if let Some(o) = msg_obj.as_object_mut() {
@@ -295,7 +313,7 @@ impl ProtocolWriter for OpenAiWriter {
                         }
 
                         if let Some(fname) = message_extras
-                            .and_then(|m| m.get(&msg_idx.to_string()))
+                            .and_then(|m| m.get(msg_key))
                             .and_then(|e| e.get(LEGACY_FUNCTION_ROLE_KEY))
                         {
                             tool_result_obj = serde_json::json!({
@@ -566,7 +584,7 @@ impl ProtocolWriter for OpenAiWriter {
                         (keys::FINISH_REASON): null
                     }]
                 });
-                Some(("".to_string(), chunk))
+                Some((String::new(), chunk))
             }
             IrStreamEvent::BlockStart {
                 index,
@@ -647,7 +665,7 @@ impl ProtocolWriter for OpenAiWriter {
                                 (keys::FINISH_REASON): null
                             }]
                         });
-                        Some(("".to_string(), chunk_obj))
+                        Some((String::new(), chunk_obj))
                     }
                 }
             },
@@ -722,14 +740,11 @@ impl ProtocolWriter for OpenAiWriter {
                         obj.insert(keys::SERVICE_TIER.to_string(), serde_json::json!(tier));
                     }
                 }
-                Some(("".to_string(), chunk_obj))
+                Some((String::new(), chunk_obj))
             }
             IrStreamEvent::MessageStop => None,
             IrStreamEvent::Error(err) => {
-                let message = err
-                    .provider_signal
-                    .clone()
-                    .unwrap_or_else(|| keys::ERROR_WORD.to_string());
+                let message = err.provider_signal.as_deref().unwrap_or(keys::ERROR_WORD);
 
                 let error_type = match err.class {
                     busbar_contract::upstream::StatusClass::RateLimit => ERR_TYPE_RATE_LIMIT,
@@ -754,7 +769,7 @@ impl ProtocolWriter for OpenAiWriter {
                         (keys::PARAM): serde_json::Value::Null,
                     }
                 });
-                Some(("".to_string(), error_obj))
+                Some((String::new(), error_obj))
             }
         };
         Ok(frame.into_iter().collect())
@@ -1069,7 +1084,7 @@ impl ProtocolWriter for OpenAiWriter {
                 .usage
                 .detail
                 .input_audio_tokens
-                .or(modality.and_then(|m| m.input.audio))
+                .or_else(|| modality.and_then(|m| m.input.audio))
             {
                 ptd.insert(AUDIO_TOKENS.to_string(), serde_json::json!(a));
             }
@@ -1097,7 +1112,7 @@ impl ProtocolWriter for OpenAiWriter {
                 .usage
                 .detail
                 .output_audio_tokens
-                .or(modality.and_then(|m| m.output.audio))
+                .or_else(|| modality.and_then(|m| m.output.audio))
             {
                 ctd.insert(AUDIO_TOKENS.to_string(), serde_json::json!(a));
             }
@@ -1135,3 +1150,7 @@ impl ProtocolWriter for OpenAiWriter {
         Ok(serde_json::Value::Object(obj))
     }
 }
+
+#[cfg(test)]
+#[path = "tests/writer_key_tests.rs"]
+mod key_tests;

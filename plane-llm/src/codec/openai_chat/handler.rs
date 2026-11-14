@@ -34,7 +34,11 @@ use crate::codec::cells::{EgressCtx, WireBody};
 use busbar_contract::operation::OpVerb;
 use busbar_contract::SlabBytes;
 use bytes::Bytes;
-use serde_json::{json, Value};
+use serde::Serialize;
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// Endpoint paths — each appears on BOTH the egress side (`upstream_path`) and the ingress match
@@ -122,17 +126,24 @@ use busbar_contract::media::base64_decode;
 type MultipartField<'a> = crate::exchange::multipart::TranscriptionField<'a>;
 
 /// Sanitize a client-supplied MIME type before it enters the IR: a MIME type is `type/subtype`
-fn sanitize_mime_type(raw: &str) -> String {
-    let clean: String = raw
-        .chars()
-        .take_while(|c| !c.is_control())
-        .filter(|c| c.is_ascii() && !c.is_control())
-        .collect();
-    let trimmed = clean.trim();
-    if trimmed.is_empty() {
-        keys::APPLICATION_OCTET_STREAM.to_string()
+///
+/// The value is everything before the first control character, with non-ASCII characters dropped
+/// and surrounding spaces trimmed (the only whitespace left once controls are cut off). A clean
+/// ASCII type, the normal case, is borrowed as is; only a type carrying non-ASCII is copied.
+fn sanitize_mime_type(raw: &str) -> Cow<'_, str> {
+    let head = raw.find(char::is_control).map_or(raw, |end| &raw[..end]);
+    let core = head.trim_matches(|c: char| c == ' ' || !c.is_ascii());
+    if core.is_empty() {
+        Cow::Borrowed(keys::APPLICATION_OCTET_STREAM)
+    } else if core.is_ascii() {
+        Cow::Borrowed(core)
     } else {
-        trimmed.to_string()
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a MIME type carrying non-ASCII is malformed input; only its repair copies"
+        )]
+        let repaired: String = core.chars().filter(char::is_ascii).collect();
+        Cow::Owned(repaired)
     }
 }
 
@@ -192,20 +203,35 @@ pub const TRANSCRIPTION_BOUNDARY: &str = "----busbaraudioMIME";
 const TRANSCRIPTION_CONTENT_TYPE: &str = "multipart/form-data; boundary=----busbaraudioMIME";
 
 /// Does `part` contain the multipart delimiter, i.e. can splicing it into a body framed with
-/// `boundary` terminate its own part and start a new one?
+/// `boundary` terminate its own part and start a new one? The delimiter is `--{boundary}` at the
+/// start of the part or right after any `\n`, matched in place.
 fn part_carries_delimiter(part: &[u8], boundary: &str) -> bool {
-    let head = format!("--{boundary}");
-    let head = head.as_bytes();
-    if part.starts_with(head) {
-        return true;
-    }
-    let needle = [b"\n".as_slice(), head].concat();
-    part.windows(needle.len()).any(|w| w == needle)
+    let boundary = boundary.as_bytes();
+    let delimiter_at = |at: &[u8]| {
+        at.strip_prefix(b"--")
+            .is_some_and(|rest| rest.starts_with(boundary))
+    };
+    delimiter_at(part)
+        || part
+            .iter()
+            .enumerate()
+            .any(|(i, &b)| b == b'\n' && delimiter_at(&part[i + 1..]))
+}
+
+/// Append a part's opening lines up to its closing name quote:
+/// `--{boundary}\r\nContent-Disposition: form-data; name="{name}"`.
+fn push_part_head(out: &mut Vec<u8>, boundary: &str, name: &str) {
+    out.extend_from_slice(b"--");
+    out.extend_from_slice(boundary.as_bytes());
+    out.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(b"\"");
 }
 
 /// IR → openai multipart transcription request wire (the body of
 /// [`OpenAiTranscription::write_request`], moved behind the `(transcription, openai)` key).
 pub fn write_transcription_request(r: &TranscriptionReq) -> Bytes {
+    use std::io::Write as _;
     let boundary = TRANSCRIPTION_BOUNDARY;
     if [
         Some(r.model.as_str()),
@@ -224,12 +250,10 @@ pub fn write_transcription_request(r: &TranscriptionReq) -> Bytes {
     }
     let mut out: Vec<u8> = Vec::new();
     let mut push_field = |name: &str, val: &str| {
-        out.extend_from_slice(
-            format!(
-                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{val}\r\n"
-            )
-            .as_bytes(),
-        );
+        push_part_head(&mut out, boundary, name);
+        out.extend_from_slice(b"\r\n\r\n");
+        out.extend_from_slice(val.as_bytes());
+        out.extend_from_slice(b"\r\n");
     };
     push_field(keys::MODEL, &r.model);
 
@@ -244,7 +268,11 @@ pub fn write_transcription_request(r: &TranscriptionReq) -> Bytes {
     }
 
     if let Some(t) = r.temperature {
-        push_field(keys::TEMPERATURE, &t.to_string());
+        push_part_head(&mut out, boundary, keys::TEMPERATURE);
+        out.extend_from_slice(b"\r\n\r\n");
+        // Writing into a `Vec<u8>` cannot fail.
+        let _ = write!(out, "{t}");
+        out.extend_from_slice(b"\r\n");
     }
     if let Some(blob) = &r.audio {
         let bytes = match &blob.payload {
@@ -266,12 +294,145 @@ pub fn write_transcription_request(r: &TranscriptionReq) -> Bytes {
             );
             return Bytes::new();
         }
-        out.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio\"\r\nContent-Type: {safe_mime}\r\n\r\n").as_bytes());
+        push_part_head(&mut out, boundary, "file");
+        out.extend_from_slice(b"; filename=\"audio\"\r\nContent-Type: ");
+        out.extend_from_slice(safe_mime.as_bytes());
+        out.extend_from_slice(b"\r\n\r\n");
         out.extend_from_slice(&bytes);
         out.extend_from_slice(b"\r\n");
     }
-    out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    out.extend_from_slice(b"--");
+    out.extend_from_slice(boundary.as_bytes());
+    out.extend_from_slice(b"--\r\n");
     Bytes::from(out)
+}
+
+/// A borrowed slice serialized as a JSON array of each element's wire view, built per element as
+/// the serializer walks it (no intermediate array).
+struct SeqWire<'a, T, W>(&'a [T], fn(&'a T) -> W);
+
+impl<T, W> SeqWire<'_, T, W> {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl<T, W: Serialize> Serialize for SeqWire<'_, T, W> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.0.iter().map(self.1))
+    }
+}
+
+/// `{"url": ..}`, the object an OpenAI `image_url` member carries.
+#[derive(Serialize)]
+struct UrlWire<'a> {
+    url: &'a str,
+}
+
+/// The OpenAI token-usage object of a leaf answer. Members are declared in the wire's key order
+/// (sorted, as the serialized map always was).
+#[derive(Serialize)]
+struct TokenUsageWire<T> {
+    input_tokens: T,
+    output_tokens: T,
+    total_tokens: T,
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+/// The whisper duration usage object, `{"seconds": .., "type": "duration"}`.
+#[derive(Serialize)]
+struct DurationUsageWire<'a> {
+    seconds: &'a busbar_contract::Count,
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+/// A transcription answer's `usage`, borrowed from its billing: only the duration and token
+/// shapes have a wire form (the writer omits `usage` for any other).
+struct TranscriptionUsageWire<'a>(&'a Billing);
+
+impl Serialize for TranscriptionUsageWire<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Billing::Duration { seconds } => DurationUsageWire {
+                seconds,
+                kind: super::W_DURATION,
+            }
+            .serialize(s),
+            Billing::Tokens(t) => TokenUsageWire {
+                input_tokens: crate::codec::usage_count::wire_token_count(t, "input", t.input),
+                output_tokens: crate::codec::usage_count::wire_token_count(t, "output", t.output),
+                total_tokens: crate::codec::usage_count::wire_token_total(t),
+                kind: "tokens",
+            }
+            .serialize(s),
+            _ => s.serialize_none(),
+        }
+    }
+}
+
+/// One transcription segment on the wire, borrowed from the IR (members in the wire's key order).
+#[derive(Serialize)]
+struct SegmentWire<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    avg_logprob: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compression_ratio: Option<f64>,
+    end: f64,
+    id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    no_speech_prob: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speaker: Option<&'a str>,
+    start: f64,
+    text: &'a str,
+}
+
+fn segment_wire(s: &crate::codec::ir::audio::Segment) -> SegmentWire<'_> {
+    SegmentWire {
+        avg_logprob: s.avg_logprob,
+        compression_ratio: s.compression_ratio,
+        end: s.end,
+        id: s.id,
+        no_speech_prob: s.no_speech_prob,
+        speaker: s.speaker.as_deref(),
+        start: s.start,
+        text: &s.text,
+    }
+}
+
+/// One transcription word on the wire, borrowed from the IR (members in the wire's key order).
+#[derive(Serialize)]
+struct WordWire<'a> {
+    end: f64,
+    start: f64,
+    word: &'a str,
+}
+
+fn word_wire(w: &crate::codec::ir::audio::Word) -> WordWire<'_> {
+    WordWire {
+        end: w.end,
+        start: w.start,
+        word: &w.word,
+    }
+}
+
+/// The OpenAI transcription JSON answer, borrowed from the IR and serialized straight into the
+/// body (members in the wire's key order).
+#[derive(Serialize)]
+struct TranscriptionBodyWire<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    language: Option<&'a str>,
+    #[serde(skip_serializing_if = "SeqWire::is_empty")]
+    segments: SeqWire<'a, crate::codec::ir::audio::Segment, SegmentWire<'a>>,
+    text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<TranscriptionUsageWire<'a>>,
+    #[serde(skip_serializing_if = "SeqWire::is_empty")]
+    words: SeqWire<'a, crate::codec::ir::audio::Word, WordWire<'a>>,
 }
 
 /// IR → openai transcription response wire (the body of [`OpenAiTranscription::write_response`], moved
@@ -281,63 +442,22 @@ pub fn write_transcription_response(r: &TranscriptionResp) -> WireBody {
         r.response_format.as_deref(),
         Some(keys::TEXT | "srt" | "vtt")
     ) {
-        return WireBody::typed(SlabBytes::from(r.text.clone().into_bytes()), "text/plain");
+        return WireBody::typed(SlabBytes::from(r.text.as_bytes()), "text/plain");
     }
-    let mut body = json!({ (keys::TEXT): r.text });
-
-    if let Some(lang) = &r.detected_language {
-        body[super::LANGUAGE] = json!(lang);
-    }
-    if let Some(d) = r.duration_seconds {
-        body[super::W_DURATION] = json!(d);
-    }
-    if !r.segments.is_empty() {
-        body[super::SEGMENTS] = Value::Array(
-            r.segments
-                .iter()
-                .map(|s| {
-                    let mut o = json!({
-                        (keys::ID): s.id, (keys::START): s.start, (keys::END): s.end, (keys::TEXT): s.text,
-                    });
-                    if let Some(v) = s.avg_logprob {
-                        o[super::AVG_LOGPROB] = json!(v);
-                    }
-                    if let Some(v) = s.no_speech_prob {
-                        o[super::NO_SPEECH_PROB] = json!(v);
-                    }
-                    if let Some(v) = s.compression_ratio {
-                        o[super::COMPRESSION_RATIO] = json!(v);
-                    }
-                    if let Some(sp) = &s.speaker {
-                        o[keys::SPEAKER] = json!(sp);
-                    }
-                    o
-                })
-                .collect(),
-        );
-    }
-    if !r.words.is_empty() {
-        body[super::W_WORDS] = Value::Array(
-            r.words
-                .iter()
-                .map(|w| json!({ (super::WORD): w.word, (keys::START): w.start, (keys::END): w.end }))
-                .collect(),
-        );
-    }
-
-    match &r.usage {
-        Some(Billing::Duration { seconds }) => {
-            body[keys::USAGE] =
-                json!({ (keys::TYPE): super::W_DURATION, (super::SECONDS): seconds });
-        }
-        Some(Billing::Tokens(t)) => {
-            body[keys::USAGE] = json!({ (keys::TYPE): "tokens", (keys::INPUT_TOKENS): crate::codec::usage_count::wire_token_count(t, "input", t.input),
-                (keys::OUTPUT_TOKENS): crate::codec::usage_count::wire_token_count(t, "output", t.output), (keys::TOTAL_TOKENS): crate::codec::usage_count::wire_token_total(t) });
-        }
-        _ => {}
-    }
+    let body = TranscriptionBodyWire {
+        duration: r.duration_seconds,
+        language: r.detected_language.as_deref(),
+        segments: SeqWire(&r.segments, segment_wire),
+        text: &r.text,
+        usage: r
+            .usage
+            .as_ref()
+            .filter(|u| matches!(u, Billing::Duration { .. } | Billing::Tokens(_)))
+            .map(TranscriptionUsageWire),
+        words: SeqWire(&r.words, word_wire),
+    };
     WireBody::json(SlabBytes::from(
-        serde_json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::to_vec(&body).unwrap_or_default(),
     ))
 }
 
@@ -348,6 +468,10 @@ fn parse_transcription_usage(wire: &[u8], u: &Value) -> Result<Option<Billing>, 
             if u.get(super::SECONDS).is_none() {
                 return Ok(None);
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: the malformed-usage refusal names the bad count; built only on failure"
+            )]
             let seconds = busbar_contract::Count::read_at(wire, "/usage/seconds")
                 .map_err(|e| CodecError::Malformed(format!("usage.seconds: {e}")))?
                 .ok_or_else(|| {
@@ -377,21 +501,32 @@ leaf_op! {
     SpeechRespHandle = read_speech_response;
 }
 
+/// The OpenAI speech (TTS) request, borrowed from the IR (members in the wire's key order).
+#[derive(Serialize)]
+struct SpeechRequestWire<'a> {
+    input: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instructions: Option<&'a str>,
+    model: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speed: Option<f32>,
+    voice: &'a str,
+}
+
 /// IR → openai speech (TTS) request wire (the body of [`OpenAiSpeech::write_request`], moved behind
 /// the `(speech, openai)` key).
 pub fn write_speech_request(r: &SpeechReq) -> Bytes {
-    let mut body = json!({ (keys::MODEL): r.model, (keys::INPUT): r.input, "voice": r.timbre });
-    if let Some(f) = &r.response_format {
-        body[keys::RESPONSE_FORMAT] = json!(f);
-    }
-
-    if let Some(instr) = &r.instructions {
-        body[keys::INSTRUCTIONS] = json!(instr);
-    }
-    if let Some(speed) = r.speed {
-        body[super::SPEED] = json!(speed);
-    }
-    Bytes::from(serde_json::to_vec(&body).unwrap_or_default())
+    let body = SpeechRequestWire {
+        input: &r.input,
+        instructions: r.instructions.as_deref(),
+        model: &r.model,
+        response_format: r.response_format.as_deref(),
+        speed: r.speed,
+        voice: &r.timbre,
+    };
+    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
 }
 
 /// IR → openai speech (TTS) response wire (the body of [`OpenAiSpeech::write_response`], moved behind
@@ -450,12 +585,33 @@ leaf_op! {
 
 }
 
+/// An OpenAI embeddings `input`: one string, or an array of strings.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum EmbeddingsInputWire<'a> {
+    One(&'a str),
+    Many(&'a [String]),
+}
+
+/// The OpenAI embeddings request, borrowed from the IR (members in the wire's key order).
+#[derive(Serialize)]
+struct EmbeddingsRequestWire<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dimensions: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    encoding_format: Option<&'static str>,
+    input: EmbeddingsInputWire<'a>,
+    model: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user: Option<&'a str>,
+}
+
 /// IR → openai embeddings request wire (the body of [`OpenAiEmbeddings::write_request`], moved behind
 /// the `(embeddings, openai)` key).
 pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
     let input = match &r.input {
-        EmbInput::Text(v) if v.len() == 1 => json!(v[0]),
-        EmbInput::Text(v) => json!(v),
+        EmbInput::Text(v) if v.len() == 1 => EmbeddingsInputWire::One(&v[0]),
+        EmbInput::Text(v) => EmbeddingsInputWire::Many(v),
         other => {
             crate::codec::drops::writer_drop!(
                 crate::codec::drops::member(keys::INPUT),
@@ -464,51 +620,89 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
                 "openai embeddings input is text-only here; dropping a non-text embeddings \
                  input ({other:?} kind) with no analog"
             );
-            json!([])
+            EmbeddingsInputWire::Many(&[])
         }
     };
-    let mut body = json!({ (keys::MODEL): r.model, (keys::INPUT): input });
-    if let Some(d) = r.dimensions {
-        body[keys::DIMENSIONS] = json!(d);
-    }
+    let body = EmbeddingsRequestWire {
+        dimensions: r.dimensions,
+        encoding_format: r
+            .encoding_formats
+            .contains(&EncFmt::Base64)
+            .then_some(keys::BASE64),
+        input,
+        model: &r.model,
+        user: r.user.as_deref(),
+    };
+    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
+}
 
-    if let Some(u) = &r.user {
-        body[keys::USER] = json!(u);
-    }
+/// One embedding vector on the wire: floats, base64 text, or integers.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum VectorWire<'a> {
+    Floats(&'a [f32]),
+    Text(&'a str),
+    Ints(&'a [i32]),
+}
 
-    if r.encoding_formats.contains(&EncFmt::Base64) {
-        body[super::ENCODING_FORMAT] = json!(keys::BASE64);
+/// One `data` entry of an OpenAI embeddings answer (members in the wire's key order).
+#[derive(Serialize)]
+struct EmbeddingWire<'a> {
+    embedding: VectorWire<'a>,
+    index: usize,
+    object: &'static str,
+}
+
+/// The float vector when the item has one; otherwise its first vector if that is base64 or
+/// integers; otherwise an empty array.
+fn embedding_wire(item: &EmbeddingItem) -> EmbeddingWire<'_> {
+    let embedding = match item.vectors.get(&EncFmt::Float) {
+        Some(VectorData::Float(f)) => VectorWire::Floats(f),
+        _ => match item.vectors.values().next() {
+            Some(VectorData::Base64(b)) => VectorWire::Text(b),
+            Some(VectorData::Int(v)) => VectorWire::Ints(v),
+            _ => VectorWire::Floats(&[]),
+        },
+    };
+    EmbeddingWire {
+        embedding,
+        index: item.index,
+        object: keys::EMBEDDING,
     }
-    Bytes::from(serde_json::to_vec(&body).unwrap_or_default())
+}
+
+/// The OpenAI embeddings `usage` object (members in the wire's key order).
+#[derive(Serialize)]
+struct EmbeddingsUsageWire<T> {
+    prompt_tokens: T,
+    total_tokens: T,
+}
+
+/// The OpenAI embeddings answer, borrowed from the IR (members in the wire's key order).
+#[derive(Serialize)]
+struct EmbeddingsResponseWire<'a, T> {
+    data: SeqWire<'a, EmbeddingItem, EmbeddingWire<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+    object: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<EmbeddingsUsageWire<T>>,
 }
 
 /// IR → openai embeddings response wire (the body of [`OpenAiEmbeddings::write_response`], moved
 /// behind the `(embeddings, openai)` key).
 pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
-    let data: Vec<Value> = r
-        .embeddings
-        .iter()
-        .map(|item| {
-            let emb = match item.vectors.get(&EncFmt::Float) {
-                Some(VectorData::Float(f)) => json!(f),
-                _ => match item.vectors.values().next() {
-                    Some(VectorData::Base64(b)) => json!(b),
-                    Some(VectorData::Int(v)) => json!(v),
-                    _ => json!([]),
-                },
-            };
-            json!({ (keys::OBJECT): keys::EMBEDDING, (keys::INDEX): item.index, (keys::EMBEDDING): emb })
-        })
-        .collect();
-    let mut body = json!({ (keys::OBJECT): super::LIST, (keys::DATA): data });
-    if let Some(m) = &r.model {
-        body[keys::MODEL] = json!(m);
-    }
-    if let Some(u) = &r.usage {
-        body[keys::USAGE] = json!({ (super::PROMPT_TOKENS): crate::codec::usage_count::wire_token_count(u, "input", u.input), (keys::TOTAL_TOKENS): crate::codec::usage_count::wire_token_total(u) });
-    }
+    let body = EmbeddingsResponseWire {
+        data: SeqWire(&r.embeddings, embedding_wire),
+        model: r.model.as_deref(),
+        object: super::LIST,
+        usage: r.usage.as_ref().map(|u| EmbeddingsUsageWire {
+            prompt_tokens: crate::codec::usage_count::wire_token_count(u, "input", u.input),
+            total_tokens: crate::codec::usage_count::wire_token_total(u),
+        }),
+    };
     WireBody::json(SlabBytes::from(
-        serde_json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::to_vec(&body).unwrap_or_default(),
     ))
 }
 
@@ -539,93 +733,120 @@ leaf_op! {
 
 }
 
+/// An OpenAI image `size`: `"{width}x{height}"`, written straight into the body, or `"auto"`.
+struct ImageSizeWire(ImageSize);
+
+impl Serialize for ImageSizeWire {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            ImageSize::Wh { width, height } => s.collect_str(&format_args!("{width}x{height}")),
+            ImageSize::Auto => s.serialize_str(keys::AUTO),
+        }
+    }
+}
+
+/// The OpenAI image generation request, borrowed from the IR (members in the wire's key order).
+#[derive(Serialize)]
+struct ImageRequestWire<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    background: Option<&'a str>,
+    model: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    moderation: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    n: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_compression: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_format: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quality: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size: Option<ImageSizeWire>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    style: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user: Option<&'a str>,
+}
+
 /// IR → openai image request wire (the body of [`OpenAiImage::write_request`], moved behind the
 /// `(image, openai)` key).
 pub fn write_image_request(r: &ImageReq) -> Bytes {
-    let mut body = json!({ (keys::MODEL): r.model });
-    if let Some(p) = &r.prompt {
-        body[keys::PROMPT] = json!(p);
-    }
-    if let Some(n) = r.n {
-        body[super::W_N] = json!(n);
-    }
-    match r.size {
-        Some(ImageSize::Wh { width, height }) => {
-            body[super::SIZE] = json!(format!("{width}x{height}"));
-        }
-        Some(ImageSize::Auto) => body[super::SIZE] = json!(keys::AUTO),
-        None => {}
-    }
+    let body = ImageRequestWire {
+        background: r.background.as_deref(),
+        model: &r.model,
+        moderation: r.moderation.as_deref(),
+        n: r.n,
+        output_compression: r.output_compression,
+        output_format: r.output_format.as_deref(),
+        prompt: r.prompt.as_deref(),
+        quality: r.quality.as_deref(),
+        response_format: r.response_format.as_deref(),
+        size: r.size.map(ImageSizeWire),
+        style: r.style.as_deref(),
+        user: r.user.as_deref(),
+    };
+    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
+}
 
-    if let Some(q) = &r.quality {
-        body[keys::QUALITY] = json!(q);
-    }
-    if let Some(s) = &r.style {
-        body[super::STYLE] = json!(s);
-    }
-    if let Some(f) = &r.response_format {
-        body[keys::RESPONSE_FORMAT] = json!(f);
-    }
+/// One `data` entry of an OpenAI image answer (members in the wire's key order).
+#[derive(Serialize)]
+struct ImageDataWire<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    b64_json: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revised_prompt: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<&'a str>,
+}
 
-    if let Some(b) = &r.background {
-        body[super::BACKGROUND] = json!(b);
+fn image_data_wire(img: &ImageOutput) -> ImageDataWire<'_> {
+    ImageDataWire {
+        b64_json: img.b64.as_deref(),
+        revised_prompt: img.revised_prompt.as_deref(),
+        url: img.url.as_deref(),
     }
-    if let Some(f) = &r.output_format {
-        body[keys::OUTPUT_FORMAT] = json!(f);
-    }
-    if let Some(c) = r.output_compression {
-        body[super::OUTPUT_COMPRESSION] = json!(c);
-    }
-    if let Some(m) = &r.moderation {
-        body[keys::MODERATION] = json!(m);
-    }
-    if let Some(u) = &r.user {
-        body[keys::USER] = json!(u);
-    }
-    Bytes::from(serde_json::to_vec(&body).unwrap_or_default())
+}
+
+/// The OpenAI image `usage` object: each side present when known, the total when both are.
+#[derive(Serialize)]
+struct ImageUsageWire {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total_tokens: Option<u64>,
+}
+
+/// The OpenAI image answer, borrowed from the IR (members in the wire's key order).
+#[derive(Serialize)]
+struct ImageResponseWire<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created: Option<u64>,
+    data: SeqWire<'a, ImageOutput, ImageDataWire<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<ImageUsageWire>,
 }
 
 /// IR → openai image response wire (the body of [`OpenAiImage::write_response`], moved behind the
 /// `(image, openai)` key).
 pub fn write_image_response(r: &ImageResp) -> WireBody {
-    let data: Vec<Value> = r
-        .images
-        .iter()
-        .map(|img| {
-            let mut o = serde_json::Map::new();
-            if let Some(b) = &img.b64 {
-                o.insert(super::B64_JSON.into(), json!(b));
-            }
-            if let Some(u) = &img.url {
-                o.insert(keys::URL.into(), json!(u));
-            }
-            if let Some(rp) = &img.revised_prompt {
-                o.insert(super::REVISED_PROMPT.into(), json!(rp));
-            }
-            Value::Object(o)
-        })
-        .collect();
-    let mut body = json!({ (keys::DATA): data });
-
-    if let Some(created) = r.created {
-        body[super::CREATED] = json!(created);
-    }
-
-    if let Some(u) = &r.usage {
-        let mut usage = serde_json::Map::new();
-        if let Some(n) = u.input {
-            usage.insert(keys::INPUT_TOKENS.into(), json!(n));
-        }
-        if let Some(n) = u.output {
-            usage.insert(keys::OUTPUT_TOKENS.into(), json!(n));
-        }
-        if let (Some(i), Some(o)) = (u.input, u.output) {
-            usage.insert(keys::TOTAL_TOKENS.into(), json!(i.saturating_add(o)));
-        }
-        body[keys::USAGE] = Value::Object(usage);
-    }
+    let body = ImageResponseWire {
+        created: r.created,
+        data: SeqWire(&r.images, image_data_wire),
+        usage: r.usage.as_ref().map(|u| ImageUsageWire {
+            input_tokens: u.input,
+            output_tokens: u.output,
+            total_tokens: u.input.zip(u.output).map(|(i, o)| i.saturating_add(o)),
+        }),
+    };
     WireBody::json(SlabBytes::from(
-        serde_json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::to_vec(&body).unwrap_or_default(),
     ))
 }
 
@@ -637,37 +858,61 @@ leaf_op! {
     ModerationRespHandle = read_moderation_response;
 }
 
+/// The OpenAI moderation request, borrowed from the IR (members in the wire's key order).
+#[derive(Serialize)]
+struct ModerationRequestWire<'a> {
+    input: ModerationInputWire<'a>,
+    model: &'a str,
+}
+
 /// IR → openai moderation request wire (the body of [`OpenAiModeration::write_request`], moved behind
 /// the `(moderation, openai)` key).
 pub fn write_moderation_request(r: &ModerationReq) -> Bytes {
-    let body = json!({ (keys::MODEL): r.model, (keys::INPUT): input_to_value(&r.input) });
-    Bytes::from(serde_json::to_vec(&body).unwrap_or_default())
+    let body = ModerationRequestWire {
+        input: ModerationInputWire(&r.input),
+        model: &r.model,
+    };
+    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
+}
+
+/// One OpenAI moderation result, borrowed from the IR (members in the wire's key order).
+#[derive(Serialize)]
+struct ModerationResultWire<'a> {
+    categories: &'a BTreeMap<String, bool>,
+    category_applied_input_types: &'a BTreeMap<String, Vec<String>>,
+    category_scores: &'a BTreeMap<String, f64>,
+    flagged: bool,
+}
+
+fn moderation_result_wire(res: &ModerationResult) -> ModerationResultWire<'_> {
+    ModerationResultWire {
+        categories: &res.categories,
+        category_applied_input_types: &res.applied_input_types,
+        category_scores: &res.category_scores,
+        flagged: res.flagged,
+    }
+}
+
+/// The OpenAI moderation answer, borrowed from the IR (members in the wire's key order).
+#[derive(Serialize)]
+struct ModerationResponseWire<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+    results: SeqWire<'a, ModerationResult, ModerationResultWire<'a>>,
 }
 
 /// IR → openai moderation response wire (the body of [`OpenAiModeration::write_response`], moved
 /// behind the `(moderation, openai)` key).
 pub fn write_moderation_response(r: &ModerationResp) -> WireBody {
-    let results: Vec<Value> = r
-        .results
-        .iter()
-        .map(|res| {
-            json!({
-                (super::FLAGGED): res.flagged,
-                (super::CATEGORIES): json_map(&res.categories),
-                (super::CATEGORY_SCORES): json_map(&res.category_scores),
-                (super::CATEGORY_APPLIED_INPUT_TYPES): json_map(&res.applied_input_types),
-            })
-        })
-        .collect();
-    let mut body = json!({ (keys::RESULTS): results });
-    if let Some(id) = &r.id {
-        body[keys::ID] = json!(id);
-    }
-    if let Some(m) = &r.model {
-        body[keys::MODEL] = json!(m);
-    }
+    let body = ModerationResponseWire {
+        id: r.id.as_deref(),
+        model: r.model.as_deref(),
+        results: SeqWire(&r.results, moderation_result_wire),
+    };
     WireBody::json(SlabBytes::from(
-        serde_json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::to_vec(&body).unwrap_or_default(),
     ))
 }
 
@@ -700,21 +945,42 @@ fn parse_input(v: Option<&Value>) -> Result<Vec<ModerationInput>, IngressReject>
     }
 }
 
-fn input_to_value(input: &[ModerationInput]) -> Value {
-    if let [ModerationInput::Text(s)] = input {
-        return json!(s);
+/// One item of an OpenAI moderation `input` array (members in the wire's key order).
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ModerationPartWire<'a> {
+    Text {
+        text: &'a str,
+        #[serde(rename = "type")]
+        kind: &'static str,
+    },
+    Image {
+        image_url: UrlWire<'a>,
+        #[serde(rename = "type")]
+        kind: &'static str,
+    },
+}
+
+/// An OpenAI moderation `input`: a lone text input is the bare string, anything else an array of
+/// typed parts.
+struct ModerationInputWire<'a>(&'a [ModerationInput]);
+
+impl Serialize for ModerationInputWire<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if let [ModerationInput::Text(text)] = self.0 {
+            return s.serialize_str(text);
+        }
+        s.collect_seq(self.0.iter().map(|i| match i {
+            ModerationInput::Text(text) => ModerationPartWire::Text {
+                text,
+                kind: keys::TEXT,
+            },
+            ModerationInput::ImageUrl(url) => ModerationPartWire::Image {
+                image_url: UrlWire { url },
+                kind: keys::IMAGE_URL,
+            },
+        }))
     }
-    Value::Array(
-        input
-            .iter()
-            .map(|i| match i {
-                ModerationInput::Text(t) => json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): t }),
-                ModerationInput::ImageUrl(u) => {
-                    json!({ (keys::TYPE): keys::IMAGE_URL, (keys::IMAGE_URL): { (keys::URL): u } })
-                }
-            })
-            .collect(),
-    )
 }
 
 fn parse_result(v: &Value) -> Result<ModerationResult, CodecError> {
@@ -745,10 +1011,6 @@ fn obj_map<T>(v: Option<&Value>, f: impl Fn(&Value) -> Option<T>) -> BTreeMap<St
                 .collect()
         })
         .unwrap_or_default()
-}
-
-fn json_map<V: serde::Serialize>(m: &BTreeMap<String, V>) -> Value {
-    Value::Object(m.iter().map(|(k, v)| (k.clone(), json!(v))).collect())
 }
 
 #[cfg(test)]
@@ -785,8 +1047,11 @@ pub fn read_transcription_request(
                     mime_type: f
                         .content_type
                         .as_deref()
-                        .map(sanitize_mime_type)
-                        .unwrap_or_else(|| keys::APPLICATION_OCTET_STREAM.into()),
+                        .map_or(
+                            Cow::Borrowed(keys::APPLICATION_OCTET_STREAM),
+                            sanitize_mime_type,
+                        )
+                        .into_owned(),
                     pcm: None,
                 })
             }
@@ -885,6 +1150,10 @@ pub fn read_speech_request(
     body: &[u8],
     _content_type: &str,
 ) -> Result<crate::codec::ir::audio::SpeechReq, IngressReject> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the parse refusal carries the decoder's message; built only on failure"
+    )]
     let wire: Value =
         serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
     let get = |k: &str| {
@@ -952,6 +1221,10 @@ pub fn read_embeddings_request(
     body: &[u8],
     _content_type: &str,
 ) -> Result<crate::codec::ir::embeddings::EmbeddingsReq, IngressReject> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the parse refusal carries the decoder's message; built only on failure"
+    )]
     let wire: Value =
         serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
     let model = wire
@@ -1006,6 +1279,10 @@ pub fn read_embeddings_request(
 pub fn read_embeddings_response(
     wire: &[u8],
 ) -> Result<crate::codec::ir::embeddings::EmbeddingsResp, CodecError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the parse refusal carries the decoder's message; built only on failure"
+    )]
     let v: Value =
         serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
     let embeddings = v
@@ -1075,6 +1352,10 @@ pub fn read_image_request(
     body: &[u8],
     _content_type: &str,
 ) -> Result<crate::codec::ir::image::ImageReq, IngressReject> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the parse refusal carries the decoder's message; built only on failure"
+    )]
     let wire: Value =
         serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
     let model = wire
@@ -1163,6 +1444,10 @@ fn read_image_usage(
 
 /// Wire -> concrete `ImageResp` parse, extracted from the `OperationHandler::read_response`
 pub fn read_image_response(wire: &[u8]) -> Result<crate::codec::ir::image::ImageResp, CodecError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the parse refusal carries the decoder's message; built only on failure"
+    )]
     let v: Value =
         serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
     let images: Vec<ImageOutput> = v
@@ -1216,6 +1501,10 @@ pub fn read_moderation_request(
     body: &[u8],
     _content_type: &str,
 ) -> Result<crate::codec::ir::moderation::ModerationReq, IngressReject> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the parse refusal carries the decoder's message; built only on failure"
+    )]
     let wire: Value =
         serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
     let model = wire
@@ -1235,6 +1524,10 @@ pub fn read_moderation_request(
 pub fn read_moderation_response(
     wire: &[u8],
 ) -> Result<crate::codec::ir::moderation::ModerationResp, CodecError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the parse refusal carries the decoder's message; built only on failure"
+    )]
     let v: Value =
         serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
     let results = v
