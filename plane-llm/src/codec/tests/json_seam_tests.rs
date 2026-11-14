@@ -116,3 +116,9 @@ fn exact_parser_rejects_malformed_documents_and_validates_without_dom() {
     assert!(parse::<serde::de::IgnoredAny>(body).is_ok());
     assert!(parse::<serde::de::IgnoredAny>(b"[1,]").is_err());
 }
+
+#[test]
+fn parse_err_log_renders_the_same_log_text() {
+    assert_eq!(parse_err_log(0).to_string(), "invalid JSON (0 bytes)");
+    assert_eq!(parse_err_log(4096).to_string(), "invalid JSON (4096 bytes)");
+}
