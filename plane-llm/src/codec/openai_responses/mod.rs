@@ -1253,7 +1253,7 @@ fn write_text_format(rf: &crate::codec::ir::IrResponseFormat) -> serde_json::Val
     }
 }
 
-mod cache_writes;
+pub(crate) mod cache_writes;
 pub(crate) mod tool_usage;
 
 /// The Responses usage counts, as data. `input_tokens` includes the cached prefix, so
@@ -1311,7 +1311,7 @@ fn read_responses_usage(
     response: Option<&serde_json::Value>,
 ) -> Result<crate::codec::ir::IrUsage, IrError> {
     let mut ir = crate::codec::usage_count::read_usage(COUNT_LABEL, usage, USAGE)?;
-    cache_writes::normalize(usage, &mut ir);
+    cache_writes::normalize(&cache_writes::RESPONSES, usage, &mut ir);
     if usage.is_some_and(|v| !v.is_null() && !v.is_object()) {
         ir.detail
             .refused_counts
@@ -1592,6 +1592,15 @@ impl ResponsesWriter {
     /// (falls back to `DEFAULT_MODEL`).
     fn set_model(&self, model: &str) {
         self.stream().model = Some(model.to_string());
+    }
+
+    /// Seed the `model` latch when nothing latched it yet (see
+    /// [`ProtocolWriter::set_reported_model`]). A poisoned lock is a no-op.
+    fn seed_model(&self, model: &str) {
+        let mut stream = self.stream();
+        if stream.model.is_none() {
+            stream.model = Some(model.to_string());
+        }
     }
 
     /// The captured `model`, else `DEFAULT_MODEL` (never set, or poisoned lock). Replay keeps every
