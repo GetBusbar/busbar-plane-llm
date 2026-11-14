@@ -101,9 +101,30 @@ fn exchange(
     far_head: &[(&[u8], &[u8])],
     pieces: &[&[u8]],
 ) -> (u16, usize) {
+    exchange_at(
+        "/v1/chat/completions",
+        shaping,
+        pool,
+        member,
+        body,
+        far_head,
+        pieces,
+    )
+}
+
+/// [`exchange`] for a caller of the dialect `target` names.
+fn exchange_at(
+    target: &str,
+    shaping: &Shaping,
+    pool: &str,
+    member: &str,
+    body: &[u8],
+    far_head: &[(&[u8], &[u8])],
+    pieces: &[&[u8]],
+) -> (u16, usize) {
     let caller: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
-    let arrived = arrive("POST", "/v1/chat/completions", caller, body, shaping)
-        .expect("the caller's request arrives");
+    let arrived =
+        arrive("POST", target, caller, body, shaping).expect("the caller's request arrives");
     let far = build(HOST, &arrived, caller, shaping, pool, member).expect("the attempt is written");
     assert!(!far.body.is_empty());
     let lane = shaping.lane(member).expect("the member's lane");
@@ -266,6 +287,22 @@ fn perf_hot_paths() {
     let stream_q = tools_request("q", true);
     measure("stream openai>anthropic 200 deltas", || {
         let r = exchange(&shaping, "q", "claude", &stream_q, SSE_HEAD, &ant_frames);
+        assert_eq!(r.0, 200);
+        assert!(r.1 > 0);
+    });
+
+    let anthropic_caller =
+        br#"{"model":"p","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+    measure("stream anthropic>openai 200 deltas", || {
+        let r = exchange_at(
+            "/v1/messages",
+            &shaping,
+            "p",
+            "gpt-4o",
+            anthropic_caller,
+            SSE_HEAD,
+            &oai_frames,
+        );
         assert_eq!(r.0, 200);
         assert!(r.1 > 0);
     });

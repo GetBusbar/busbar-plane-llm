@@ -625,7 +625,11 @@ impl StreamTranslate {
         } = ev
         {
             if !self.ingress_eventstream {
-                if let Some(key) = self.ingress.writer().stream_text_delta_key(*index) {
+                let writer = self.ingress.writer();
+                if writer.write_text_delta_sse(*index, text, out) {
+                    return;
+                }
+                if let Some(key) = writer.stream_text_delta_key(*index) {
                     if self.framing.write_text_chunk(key, text, out) {
                         return;
                     }

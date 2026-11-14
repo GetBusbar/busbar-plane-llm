@@ -228,6 +228,13 @@ pub trait ProtocolWriter: Send + Sync {
         None
     }
 
+    /// Frame a plain text delta of stream block `index` straight onto `out` as SSE, byte-identical
+    /// to [`Self::try_write_response_events`] under this writer's own (pass-through) framing and the
+    /// SSE frame; `false` (the default): nothing written, the general path frames it.
+    fn write_text_delta_sse(&self, _index: usize, _text: &str, _out: &mut Vec<u8>) -> bool {
+        false
+    }
+
     /// The upstream path suffix (e.g. "/v1/messages").
     fn upstream_path(&self) -> &str;
 
