@@ -116,20 +116,35 @@ pub fn wire_token_count(
     }
 }
 
-/// Serialize the exact token total of a leaf response.
-pub fn wire_token_total(usage: &busbar_contract::billing::TokenUsage) -> serde_json::Value {
+/// Serialize the sum of a leaf response's named classes (the `TokenUsage` twin of
+/// `IrUsage::wire_total`): `null` if any count was refused, the exact sum of `classes` when exact
+/// counts are carried, otherwise the legacy whole figure `whole`.
+pub fn wire_token_sum(
+    usage: &busbar_contract::billing::TokenUsage,
+    classes: &[&str],
+    whole: u64,
+) -> serde_json::Value {
     if !usage.refused_counts.is_empty() {
         return serde_json::Value::Null;
     }
     match &usage.exact_counts {
-        Some(exact) => Count::total(
-            ["input", "output", "cache_read", "cache_write"]
-                .iter()
-                .filter_map(|class| exact_class(exact, class)),
-        )
-        .map_or(serde_json::Value::Null, |n| serde_json::json!(n)),
-        None => serde_json::Value::from(usage.input.saturating_add(usage.output)),
+        Some(exact) => Count::total(classes.iter().filter_map(|class| exact_class(exact, class)))
+            .map_or(serde_json::Value::Null, |n| serde_json::json!(n)),
+        None => serde_json::Value::from(whole),
     }
+}
+
+/// Serialize the exact token total of a leaf response.
+pub fn wire_token_total(usage: &busbar_contract::billing::TokenUsage) -> serde_json::Value {
+    wire_token_sum(
+        usage,
+        &["input", "output", "cache_read", "cache_write"],
+        usage
+            .input
+            .saturating_add(usage.output)
+            .saturating_add(usage.cache_read.unwrap_or(0))
+            .saturating_add(usage.cache_creation.unwrap_or(0)),
+    )
 }
 
 /// Read a reporting total without putting a priced parent beside its priced children.

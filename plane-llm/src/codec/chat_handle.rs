@@ -424,6 +424,13 @@ impl IrHandle for ChatRespHandle {
     fn apply_request_echo(&mut self, ingress_request_body: &Value) {
         self.0.request_echo = Some(ingress_request_body.clone());
     }
+    /// Fill-only: names `model` (the name the caller sent, on a cross-protocol answer) when the far
+    /// end's answer named none or an empty one. A model the far end reports is never overwritten.
+    fn fill_response_model_if_absent(&mut self, model: &str) {
+        if !model.is_empty() && self.0.model.as_deref().is_none_or(str::is_empty) {
+            self.0.model = Some(model.to_string());
+        }
+    }
     fn apply_translate_cap(&mut self, cap: usize) {
         self.1 = cap;
     }
