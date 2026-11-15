@@ -128,7 +128,7 @@ shared_run() {
     "$BUSBAR_ORACLE_BIN" record --busbar-repo "$BUSBAR_CHECKOUT" --candidate-bin "$BUSBAR_BIN" \
       --plugin "$archive" --plugin "$BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY" \
       --plugin "$BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE" \
-      --family llm --filter "^llm\\|.*\\|($kept)\$" \
+      --family llm --filter "^llm\\|.*\\|($kept)(@[^|]*)?\$" \
       --work-dir "$S/oracle" --out-dir "$D/recording" >"$D/record.log" 2>&1 || rec_rc=$?
     tail -n 3 "$D/record.log" >&2
     # The host's own words: each boot's busbar.log and the config it was brought to (the scratch dir under
