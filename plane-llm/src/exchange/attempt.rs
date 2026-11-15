@@ -179,48 +179,179 @@ fn path_base_members(far: &ProtocolDecl) -> Vec<(String, Option<Vec<u8>>)> {
     members
 }
 
-/// The common relay, proved without allocating: a body-model object that carries none of busbar's
-/// router keys and already names the lane's wire model (its last `model`, as a last-wins reader
-/// sees it).
-fn needs_no_splice(lane: FarShape<'_>, hop_bytes: &[u8]) -> bool {
-    let wire = lane.wire_model.as_bytes();
-    let plain = !wire.iter().any(|c| *c == b'"' || *c == b'\\' || *c < 0x20);
-    let mut router_key = false;
-    let mut model_is_wire = false;
-    let scanned = spans::scan(hop_bytes, 0, |m| {
-        if DECLS
-            .iter()
-            .filter_map(|d| d.array_stream_shim_key)
-            .any(|k| m.is(k))
-        {
-            router_key = true;
-        }
-        if m.is("model") {
-            let v = &hop_bytes[m.value_start..m.value_end];
-            model_is_wire = plain
-                && v.len() == wire.len() + 2
-                && v.first() == Some(&b'"')
-                && v.last() == Some(&b'"')
-                && &v[1..v.len() - 1] == wire;
+/// The top-level members busbar decides on, over every dialect a relay carries (F-RELAY-MODEL, owner
+/// ruling Q10). busbar reads a repeated member last-wins; a far end that reads the first would
+/// serve, bill and screen another request than the one decided on. They are: the route (`model`)
+/// and chat's affinity key (`system`); stream framing and metering (`stream`, `stream_options`);
+/// the output cap (`max_tokens`, openai's `max_completion_tokens`, responses' `max_output_tokens`,
+/// gemini's `generationConfig`, bedrock's `inferenceConfig`); the end user (`user`, `metadata`);
+/// the prompt and tool flag the hooks screen and estimate (`messages`, `input`, `instructions`,
+/// gemini's `contents` and `systemInstruction`, `tools`); and the lane-pinned cache controls
+/// (`prompt_cache_options`, `prompt_cache_retention`).
+const DECIDED: [&str; 19] = [
+    "model",
+    "stream",
+    "stream_options",
+    "max_tokens",
+    "max_completion_tokens",
+    "max_output_tokens",
+    "generationConfig",
+    "inferenceConfig",
+    "user",
+    "metadata",
+    "system",
+    "messages",
+    "input",
+    "instructions",
+    "contents",
+    "systemInstruction",
+    "tools",
+    "prompt_cache_options",
+    "prompt_cache_retention",
+];
+
+/// The decided members inside a decided object: `(object, member, path)`. The usage opt-in a
+/// streamed request is metered by, gemini's and bedrock's output caps, and the end user.
+const DECIDED_NESTED: [(&str, &str, &str); 4] = [
+    (
+        "stream_options",
+        "include_usage",
+        "stream_options.include_usage",
+    ),
+    (
+        "generationConfig",
+        "maxOutputTokens",
+        "generationConfig.maxOutputTokens",
+    ),
+    ("inferenceConfig", "maxTokens", "inferenceConfig.maxTokens"),
+    ("metadata", "user_id", "metadata.user_id"),
+];
+
+/// The position in `names` of a scanned member's decoded name: the key's bytes compared as written
+/// when it holds no escape (no allocation), else decoded once.
+fn name_index(m: &spans::RawMember<'_>, names: &[&str]) -> Option<usize> {
+    let inner = m
+        .raw_key
+        .get(1..m.raw_key.len().saturating_sub(1))
+        .unwrap_or_default();
+    if inner.contains(&b'\\') {
+        let key: String = serde_json::from_slice(m.raw_key).ok()?;
+        names.iter().position(|n| *n == key)
+    } else {
+        names.iter().position(|n| n.as_bytes() == inner)
+    }
+}
+
+/// The path of the decided member the decided object `object` (its value at `at`) names twice.
+fn nested_shadow(b: &[u8], object: &str, at: usize) -> Option<&'static str> {
+    let (_, member, path) = DECIDED_NESTED.iter().find(|(o, _, _)| *o == object)?;
+    if b.get(at) != Some(&b'{') {
+        return None;
+    }
+    let mut seen = 0u32;
+    spans::scan(b, at, |m| {
+        if m.is(member) {
+            seen = seen.saturating_add(1);
         }
     });
-    scanned.is_none() || (!router_key && model_is_wire)
+    (seen > 1).then_some(*path)
+}
+
+/// What the relay's one scan of a body's top-level members shows.
+struct RelayScan {
+    /// The body is an object the scan read to its close.
+    object: bool,
+    /// It carries one of busbar's router keys.
+    router_key: bool,
+    /// Its last `model` (as a last-wins reader sees it) already names the lane's wire model.
+    model_is_wire: bool,
+    /// The first decided member it names twice, by path ([`DECIDED`], [`DECIDED_NESTED`]).
+    shadowed: Option<&'static str>,
+}
+
+impl RelayScan {
+    /// One pass over the top-level members, without allocating for a key written without escapes;
+    /// a decided object of [`DECIDED_NESTED`] has its own members passed over once more.
+    fn of(wire_model: &str, hop_bytes: &[u8]) -> Self {
+        let wire = wire_model.as_bytes();
+        let plain = !wire.iter().any(|c| *c == b'"' || *c == b'\\' || *c < 0x20);
+        let mut router_key = false;
+        let mut model_is_wire = false;
+        let mut seen = 0u32;
+        let mut shadowed = None;
+        let scanned = spans::scan(hop_bytes, 0, |m| {
+            if DECLS
+                .iter()
+                .filter_map(|d| d.array_stream_shim_key)
+                .any(|k| m.is(k))
+            {
+                router_key = true;
+            }
+            let Some(i) = name_index(&m, &DECIDED) else {
+                return;
+            };
+            let bit = 1u32 << i;
+            if seen & bit != 0 && shadowed.is_none() {
+                shadowed = Some(DECIDED[i]);
+            }
+            seen |= bit;
+            if DECIDED[i] == "model" {
+                let v = &hop_bytes[m.value_start..m.value_end];
+                model_is_wire = plain
+                    && v.len() == wire.len() + 2
+                    && v.first() == Some(&b'"')
+                    && v.last() == Some(&b'"')
+                    && &v[1..v.len() - 1] == wire;
+            }
+            if shadowed.is_none() {
+                shadowed = nested_shadow(hop_bytes, DECIDED[i], m.value_start);
+            }
+        });
+        RelayScan {
+            object: scanned.is_some(),
+            router_key,
+            model_is_wire,
+            shadowed,
+        }
+    }
+
+    /// The common relay, proved by the scan: a body-model object that carries none of busbar's
+    /// router keys and already names the lane's wire model.
+    fn needs_no_splice(&self) -> bool {
+        !self.object || (!self.router_key && self.model_is_wire)
+    }
+}
+
+/// The refusal of a relayed body that names a decided member twice: busbar decided on the last,
+/// and the far end may read the first. Answered 400 and audited as an egress refusal (a `rejected`
+/// `egress.unrepresentable` row naming the member), so nothing is spent.
+fn shadowed_decision(envelope: &'static str, path: &'static str) -> Answer {
+    // TODO(cold): failure text naming the member; build it in the central cold module.
+    let reason = format!("ambiguous request JSON: the member `{path}` is repeated");
+    Answer {
+        audit: Some(Cow::Owned(reason.clone())),
+        ..answer(envelope, 400, KIND_INVALID_REQUEST, reason)
+    }
 }
 
 /// The relay of one same-dialect body: the caller's bytes with the governed splices only, each a
 /// byte-level member edit (`busbar_contract::spans`), never a re-serialization (dialect fidelity).
-#[must_use]
+/// A JSON body that names a member busbar decides on twice ([`DECIDED`]) is refused, whichever
+/// path it would take: its bytes say one thing to busbar and may say another to the far end.
+///
+/// # Errors
+/// The caller's 400, audited, for a body that repeats a decided member.
 pub fn relay_request<'a>(
     lane: FarShape<'_>,
     content_type: &str,
     hop_bytes: &'a [u8],
-) -> Translated<'a> {
+) -> Result<Translated<'a>, Answer> {
     let unchanged = Translated {
         bytes: Cow::Borrowed(hop_bytes),
         pristine: true,
     };
     let Some(far) = decl(lane.dialect) else {
-        return unchanged;
+        return Ok(unchanged);
     };
     if !relays_json(lane.dialect, content_type) {
         if lane.dialect == "openai"
@@ -229,34 +360,41 @@ pub fn relay_request<'a>(
                 .next()
                 .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("multipart/form-data"))
         {
-            return match super::multipart::rewrite_model(content_type, hop_bytes, lane.wire_model) {
-                Some(bytes) if bytes == hop_bytes => unchanged,
-                Some(bytes) => Translated {
-                    bytes: Cow::Owned(bytes),
-                    pristine: false,
+            return Ok(
+                match super::multipart::rewrite_model(content_type, hop_bytes, lane.wire_model) {
+                    Some(bytes) if bytes == hop_bytes => unchanged,
+                    Some(bytes) => Translated {
+                        bytes: Cow::Owned(bytes),
+                        pristine: false,
+                    },
+                    // A rewrite that cannot parse the multipart structure (missing boundary,
+                    // duplicate model field, unclosed body, or delimiter in the model) preserves
+                    // the caller's body: the upstream receives it unchanged and returns its own
+                    // error for the malformed parts, rather than receiving an empty body. (The
+                    // arrival already refused a repeated `model` field.)
+                    None => unchanged,
                 },
-                // A rewrite that cannot parse the multipart structure (missing boundary,
-                // duplicate model field, unclosed body, or delimiter in the model) preserves
-                // the caller's body: the upstream receives it unchanged and returns its own
-                // error for the malformed parts, rather than receiving an empty body.
-                None => unchanged,
-            };
+            );
         }
-        return unchanged;
+        return Ok(unchanged);
     }
-    if !far.has_model_in_url && lane.path_base.is_none() && needs_no_splice(lane, hop_bytes) {
-        return unchanged;
+    let scan = RelayScan::of(lane.wire_model, hop_bytes);
+    if let Some(path) = scan.shadowed {
+        return Err(shadowed_decision(far.name, path));
+    }
+    if !far.has_model_in_url && lane.path_base.is_none() && scan.needs_no_splice() {
+        return Ok(unchanged);
     }
     let model = serde_json::to_vec(lane.wire_model).unwrap_or_default();
     if !far.has_model_in_url && lane.path_base.is_none() {
         if let Some(spliced) = splice_model_only(hop_bytes, &model) {
-            return match spliced {
+            return Ok(match spliced {
                 Some(bytes) => Translated {
                     bytes: Cow::Owned(bytes),
                     pristine: false,
                 },
                 None => unchanged,
-            };
+            });
         }
     }
     let reshape = if lane.path_base.is_some() {
@@ -281,13 +419,13 @@ pub fn relay_request<'a>(
             None => Edit::Remove(k),
         });
     }
-    match spans::apply_top(hop_bytes, &edits) {
+    Ok(match spans::apply_top(hop_bytes, &edits) {
         Some(bytes) => Translated {
             bytes: Cow::Owned(bytes),
             pristine: false,
         },
         None => unchanged,
-    }
+    })
 }
 
 /// The governed edits of a body-model relay with no path base (each router key removed, `model`
@@ -449,7 +587,7 @@ fn translate_into<'a>(
                     translate_reject(envelope, TranslateReqReject::Unrepresentable(message))
                 })?;
         }
-        let relayed = relay_request(lane, content_type, hop_bytes);
+        let relayed = relay_request(lane, content_type, hop_bytes)?;
         if relayed.bytes.is_empty() && !hop_bytes.is_empty() {
             return Err(translate_reject(
                 envelope,

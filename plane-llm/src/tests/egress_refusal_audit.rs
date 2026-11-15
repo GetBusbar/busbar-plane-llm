@@ -310,7 +310,9 @@ fn prompt_cache_control_refusals_are_audited_across_and_within_a_dialect() {
     );
 }
 
-/// (2f) The Anthropic-lane duplicate-key refusal of a relayed caller body writes the row.
+/// (2f) The Anthropic-lane duplicate-key refusal of a relayed caller body writes the row. The
+/// repeated member is one busbar does not decide on (`temperature`): a repeated decided member
+/// (`max_tokens`) is refused on every lane by the relay itself (`relay_shadowed_decision`).
 #[test]
 fn a_duplicate_key_anthropic_body_is_refused_and_audited() {
     let (_d, p) = door();
@@ -318,7 +320,7 @@ fn a_duplicate_key_anthropic_body_is_refused_and_audited() {
         &p,
         9,
         b"/v1/messages",
-        br#"{"model":"p","max_tokens":16,"max_tokens":32,"messages":[{"role":"user","content":"hi"}]}"#,
+        br#"{"model":"p","max_tokens":16,"temperature":0.1,"temperature":0.2,"messages":[{"role":"user","content":"hi"}]}"#,
     );
     let a = attempt(&p, 9, b"plain-m", b"p");
     assert_refused(

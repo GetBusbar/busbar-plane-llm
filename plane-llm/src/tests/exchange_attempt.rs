@@ -1154,7 +1154,8 @@ fn a_same_dialect_hop_is_the_callers_bytes_with_the_governed_splices_only() {
     for (dialect, member, wire, carried, want) in cases {
         let s = one_lane(dialect, member, Some(wire), &[]);
         let lane = s.lane(member).expect("the lane");
-        let out = relay_request(lane.shape(), "application/json", carried.as_bytes());
+        let out =
+            relay_request(lane.shape(), "application/json", carried.as_bytes()).expect("relayed");
         assert_eq!(
             String::from_utf8_lossy(&out.bytes),
             want,
@@ -1924,7 +1925,8 @@ fn multipart_relay_rewrites_only_the_routed_model() {
     let shaping = one_lane("openai", "pool", Some("whisper-1"), &[]);
     let lane = shaping.lane("pool").unwrap();
     let body = b"--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\npool\r\n--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\n\0\xffbinary\r\n--B--\r\n";
-    let output = relay_request(lane.shape(), "Multipart/Form-Data; boundary=B", body);
+    let output =
+        relay_request(lane.shape(), "Multipart/Form-Data; boundary=B", body).expect("relayed");
     let expected = [
         b"--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1".as_slice(),
         &body[body.windows(6).position(|w| w == b"pool\r\n").unwrap() + 4..],
@@ -1939,7 +1941,8 @@ fn multipart_relay_adds_a_missing_model_and_refuses_ambiguity() {
     let shaping = one_lane("openai", "pool", Some("whisper-1"), &[]);
     let lane = shaping.lane("pool").unwrap();
     let body = b"--B\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\naudio\r\n--B--\r\n";
-    let output = relay_request(lane.shape(), "multipart/form-data; boundary=B", body);
+    let output =
+        relay_request(lane.shape(), "multipart/form-data; boundary=B", body).expect("relayed");
     assert_eq!(
         crate::exchange::multipart::multipart_model(
             "multipart/form-data; boundary=B",
@@ -1951,7 +1954,8 @@ fn multipart_relay_adds_a_missing_model_and_refuses_ambiguity() {
     // A duplicate model cannot be rewritten: the original body is preserved unchanged (the
     // upstream's own error for the duplicate is more helpful than forwarding an empty body).
     let duplicate = b"--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nx\r\n--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ny\r\n--B--\r\n";
-    let dup_result = relay_request(lane.shape(), "multipart/form-data; boundary=B", duplicate);
+    let dup_result =
+        relay_request(lane.shape(), "multipart/form-data; boundary=B", duplicate).expect("relayed");
     assert_eq!(dup_result.bytes.as_ref(), &duplicate[..]);
 }
 
