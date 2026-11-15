@@ -18,7 +18,8 @@
 #                     checkout's plane cdylib (BUSBAR_GOVERNANCE_TEST_PLANE_PLUGIN) packed by core's published
 #                     packer (BUSBAR_PLUGIN_PACK_BIN) and dropped into plugins.dir; nothing builds core.
 #                     Booted with one openai provider (the recording mock, testing/audio-conformance/mock.py)
-#                     and the keys auth chain; per op three cases: `ok`, `error` (the
+#                     and the keys auth chain, on busbar-store-memory and busbar-secret-file dropped in
+#                     beside it (testing/conformance/plugins); per op three cases: `ok`, `error` (the
 #                     provider answers 400), `unauthenticated` (no busbar key)
 # `pass` only when all three hold. A subject that cannot be packed or booted is `fail` (armed).
 #
@@ -66,6 +67,13 @@ subject_run() {
   for v in BUSBAR_BIN BUSBAR_PLUGIN_PACK_BIN BUSBAR_GOVERNANCE_TEST_PLANE_PLUGIN; do
     [ -n "$fail" ] || [ -f "${!v:-}" ] || fail="$v names no file (plugin CI exports it: core's published binaries at .busbar-ref, this plane's cdylib)"
   done
+  # Core alone links no store and no secret module: the boot config's `store: { module: memory }` and
+  # `{ file: ... }` signing key need busbar-store-memory and busbar-secret-file, packed by ci/conformance.yml
+  # from their newest green dev packages (testing/conformance/plugins) and dropped in beside this plane.
+  local mem="${BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY:-}" sfile="${BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE:-}" mem_pin="" sfile_pin=""
+  for v in BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE; do
+    [ -n "$fail" ] || [ -f "${!v:-}" ] || fail="$v names no file (ci/conformance.yml provides it for testing/conformance/plugins; see ci-reports/conformance-plugins.json)"
+  done
   # Packed unsigned by core's own packer (dev only: loaded under plugins.trust.allow_unsigned) and pinned
   # by the archive's sha256, as an operator pins a dropped-in plane (docs/plugins.md, bootstrap pins).
   if [ -z "$fail" ]; then
@@ -76,10 +84,15 @@ subject_run() {
       --out "$W/plugins/busbar-plane-llm.tar.gz" --allow-unsigned >"$run/pack.log" 2>&1 \
       || fail="the published packer could not pack this plane's cdylib: $(tail -n 3 "$run/pack.log" | tr '\n' ' ')"
   fi
+  if [ -z "$fail" ]; then
+    cp "$mem" "$W/plugins/busbar-store-memory.tar.gz" && cp "$sfile" "$W/plugins/busbar-secret-file.tar.gz" \
+      || fail="the store and secret packs could not be dropped into $W/plugins"
+  fi
   [ -n "$fail" ] || pin="$(sha <"$W/plugins/busbar-plane-llm.tar.gz")"
+  [ -n "$fail" ] || { mem_pin="$(sha <"$W/plugins/busbar-store-memory.tar.gz")"; sfile_pin="$(sha <"$W/plugins/busbar-secret-file.tar.gz")"; }
 
-  # the boot: one openai provider (the recording mock), one model, the keys auth chain, the memory store
-  # and core's open admin chain on loopback (no admin-auth plugin: a plugin is tested alone), written in
+  # the boot: one openai provider (the recording mock), one model, the keys auth chain, the memory store, the
+  # file secret module and core's open admin chain on loopback (no admin-auth plugin: a plugin is tested alone), written in
   # the 1.5.5 grammar every operator's config starts from and brought to this build's grammar by the
   # build's own `--migrate-config` when it refuses it (as an upgrading operator does)
   local L Ad M mpid="" bpid=""
@@ -103,6 +116,10 @@ plugins:
   fetch:
     - url: "https://plugins.example/busbar-plane-llm.tar.gz"
       sha256: "$pin"
+    - url: "https://plugins.example/busbar-store-memory.tar.gz"
+      sha256: "$mem_pin"
+    - url: "https://plugins.example/busbar-secret-file.tar.gz"
+      sha256: "$sfile_pin"
   trust:
     allow_unsigned: true
 auth:

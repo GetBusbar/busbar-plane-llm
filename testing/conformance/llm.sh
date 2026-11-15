@@ -7,9 +7,9 @@
 # machine-readable spec through this repo's OWN harness (testing/llm-conformance), in the three legs.
 #
 # ONE SHARED RUN, SIX VERDICTS. The first suite line of a check records the LLM wire cells of core's
-# testing/shadow-oracle/cells.json (the `llm|*` ids, 196 cells) and validates the recording; the other five
-# read the result beside the verdicts. Nothing builds core (owner, 2026-11-14/15: plugins run against core's
-# published binary):
+# testing/shadow-oracle/cells.json (the `llm|*` ids this plane owns, below) and validates the recording; the
+# other five read the result beside the verdicts. Nothing builds core (owner, 2026-11-14/15: plugins run
+# against core's published binary):
 #
 #   1. CONTROL           testing/llm-conformance/selftest.sh: known-good vendor/1.5.5 fixtures validate
 #   2. NEGATIVE CONTROL  the same selftest plants bad responses, streams and gaps; each MUST be refused
@@ -17,13 +17,24 @@
 #                        checkout's plane cdylib (BUSBAR_GOVERNANCE_TEST_PLANE_PLUGIN) packed by core's published
 #                        packer (BUSBAR_PLUGIN_PACK_BIN) and dropped into plugins.dir, recorded by the shared
 #                        oracle (BUSBAR_ORACLE_BIN: busbar-release's `busbar-oracle`, pinned by plugin CI)
-#                        with `record --plugin`; every owed row must PASS, none may SKIP
+#                        with `record --plugin`; every owed row must PASS, none may SKIP. Core alone links
+#                        no store and no secret module, so the oracle's config (`store: {module: memory}`,
+#                        `{file: ...}` secrets) also gets busbar-store-memory and busbar-secret-file, dropped
+#                        in the same way (testing/conformance/plugins; ci/conformance.yml provides each as
+#                        BUSBAR_CONFORMANCE_PACK_<REPO>)
 # A dialect is `pass` only when all three hold. A subject that cannot be packed, booted or recorded is `fail`
 # (armed), never a skip.
 #
+# CORE-OWNED CELLS ARE QA's (owner Q2, 2026-11-15: no duplicate checks between dev and qa). The cells whose
+# outcome is decided by core, not by this plane's wire, are neither recorded nor owed here: QA_OUTCOMES below
+# (budget kernel: over_budget, over_budget_total; key scope: out_of_scope; auth chain: unauthenticated;
+# routing and cooldown: upstream_down). They run in busbar-release ci/qa.yml (the oracle, on the drop set).
+# Every other llm cell (the ok*, malformed and stream_upstream_* wire shapes) is owed.
+#
 # Env: CONFORMANCE_SUITE, CONFORMANCE_OUT (plugin CI sets both per line), BUSBAR_BIN, BUSBAR_PLUGIN_PACK_BIN,
-# BUSBAR_GOVERNANCE_TEST_PLANE_PLUGIN, BUSBAR_ORACLE_BIN, BUSBAR_CHECKOUT (core at .busbar-ref: the cell
-# universe and the shared verdict the harness reads).
+# BUSBAR_GOVERNANCE_TEST_PLANE_PLUGIN, BUSBAR_ORACLE_BIN, BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY,
+# BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE, BUSBAR_CHECKOUT (core at .busbar-ref: the cell universe and the
+# shared verdict the harness reads).
 # Needs: python3 (controller-installed or a hash-pinned venv) for the harness, curl.
 set -uo pipefail
 : "${CONFORMANCE_SUITE:?}" "${CONFORMANCE_OUT:?}"
@@ -40,6 +51,8 @@ case "$dialect" in anthropic|openai|responses|gemini|bedrock|cohere) ;; *) say "
 # work dirs and the packed archive) lives under the target dir.
 D="$(dirname "$CONFORMANCE_OUT")/llm-run"
 S="$TGT/llm-conformance/published-host"
+# The outcomes core decides (see the header): recorded and judged by qa.yml, not here.
+QA_OUTCOMES="over_budget over_budget_total out_of_scope unauthenticated upstream_down"
 # shellcheck source=testing/conformance/python.sh
 . "$repo/testing/conformance/python.sh"
 
@@ -62,8 +75,27 @@ shared_run() {
   for v in BUSBAR_BIN BUSBAR_PLUGIN_PACK_BIN BUSBAR_GOVERNANCE_TEST_PLANE_PLUGIN BUSBAR_ORACLE_BIN; do
     [ -n "$fail" ] || [ -f "${!v:-}" ] || fail="$v names no file (plugin CI exports it: core's published binary and packer at .busbar-ref, this plane's cdylib, the pinned busbar-oracle)"
   done
+  # The store and secret module the oracle's config names, packed by ci/conformance.yml from their newest
+  # green dev packages (testing/conformance/plugins).
+  for v in BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE; do
+    [ -n "$fail" ] || [ -f "${!v:-}" ] || fail="$v names no file (ci/conformance.yml provides it for testing/conformance/plugins; see ci-reports/conformance-plugins.json)"
+  done
   [ -n "$fail" ] || [ -f "${BUSBAR_CHECKOUT:-}/testing/shadow-oracle/cells.json" ] \
     || fail="BUSBAR_CHECKOUT names no core checkout holding testing/shadow-oracle/cells.json (plugin CI exports core at .busbar-ref)"
+
+  # The cells this plane owns: core's cell universe without the QA_OUTCOMES llm cells. The recorder's id
+  # filter and the harness's owed set (run.sh --cells) are both derived from this one file.
+  local cells="$S/cells-dev.json" kept=""
+  if [ -z "$fail" ]; then
+    rm -rf "$S"; mkdir -p "$S"
+    jq --arg qa "$QA_OUTCOMES" '($qa | split(" ")) as $q
+        | .cells |= map(select(.family != "llm.wire" or ((.outcome // "") as $o | $q | index($o) | not)))' \
+      "$BUSBAR_CHECKOUT/testing/shadow-oracle/cells.json" >"$cells" 2>"$D/cells.log" \
+      && kept="$(jq -r '[.cells[] | select(.family == "llm.wire") | .outcome] | unique | join("|")' "$cells" 2>>"$D/cells.log")" \
+      || fail="the plane's cell set could not be cut from core's cells.json (see cells.log)"
+    [ -n "$fail" ] || [ -n "$kept" ] || fail="core's cells.json at .busbar-ref has no llm cell outside QA_OUTCOMES"
+    [ -n "$fail" ] || say "cells: $(jq '[.cells[] | select(.family == "llm.wire")] | length' "$cells") llm cells owned here; core-owned outcomes left to qa.yml: $QA_OUTCOMES"
+  fi
   if [ -z "$fail" ] && [ -z "${CONFORMANCE_CAPABILITIES+x}" ]; then
     llm_python "$repo" "$TGT" >"$D/venv.log" 2>&1 || fail="the hash-pinned python environment could not be built (see venv.log)"
   fi
@@ -72,7 +104,6 @@ shared_run() {
   # plugins.trust.allow_unsigned and pins the archive by its sha256, as an operator pins a dropped-in plane).
   local archive="$S/busbar-plane-llm.tar.gz"
   if [ -z "$fail" ]; then
-    rm -rf "$S"; mkdir -p "$S"
     env -u BUSBAR_SIGN_KEY "$BUSBAR_PLUGIN_PACK_BIN" pack --lib "$BUSBAR_GOVERNANCE_TEST_PLANE_PLUGIN" \
       --name busbar-plane-llm --alias llm --kind plane \
       --version "$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo/plane-llm-plugin/Cargo.toml" | head -n 1)" \
@@ -80,7 +111,7 @@ shared_run() {
       --out "$archive" --allow-unsigned >"$D/pack.log" 2>&1 \
       || fail="the published packer could not pack this plane's cdylib: $(tail -n 3 "$D/pack.log" | tr '\n' ' ')"
   fi
-  [ -n "$fail" ] || say "subject: core $(sha <"$BUSBAR_BIN" | cut -c1-16) + busbar-plane-llm.tar.gz $(sha <"$archive" | cut -c1-16)"
+  [ -n "$fail" ] || say "subject: core $(sha <"$BUSBAR_BIN" | cut -c1-16) + busbar-plane-llm.tar.gz $(sha <"$archive" | cut -c1-16) + busbar-store-memory $(sha <"$BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY" | cut -c1-16) + busbar-secret-file $(sha <"$BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE" | cut -c1-16)"
 
   # 1+2. CONTROL and NEGATIVE CONTROL: the harness's own selftest (BUSBAR_CHECKOUT supplies the shared verdict).
   local st_rc=0
@@ -95,9 +126,16 @@ shared_run() {
   if [ -z "$fail" ]; then
     say "=== subject: record the llm wire cells on the published host"
     "$BUSBAR_ORACLE_BIN" record --busbar-repo "$BUSBAR_CHECKOUT" --candidate-bin "$BUSBAR_BIN" \
-      --plugin "$archive" --family llm --filter '^llm\|' \
+      --plugin "$archive" --plugin "$BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY" \
+      --plugin "$BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE" \
+      --family llm --filter "^llm\\|.*\\|($kept)\$" \
       --work-dir "$S/oracle" --out-dir "$D/recording" >"$D/record.log" 2>&1 || rec_rc=$?
     tail -n 3 "$D/record.log" >&2
+    # The host's own words: each boot's busbar.log and the config it was brought to (the scratch dir under
+    # the target dir is not kept as evidence).
+    find "$S/oracle" \( -name busbar.log -o -name config.yaml \) -type f 2>/dev/null | head -n 8 | while IFS= read -r f; do
+      printf '== %s\n' "${f#"$S/oracle/"}"; tail -n 40 "$f"
+    done >"$D/oracle-boot.log"
     if [ "$rec_rc" -ne 0 ]; then
       fail="the oracle could not record the published host (exit $rec_rc): $(grep -m1 'RECORD FAILED' "$D/record.log" | cut -c1-400) (see record.log)"
     else
@@ -107,7 +145,7 @@ shared_run() {
   fi
   if [ -z "$fail" ]; then
     say "=== subject: validate against the published specs"
-    bash "$H/run.sh" --recording "$D/recording" --out "$D/out" >"$D/run.log" 2>&1 || run_rc=$?
+    bash "$H/run.sh" --recording "$D/recording" --out "$D/out" --cells "$cells" >"$D/run.log" 2>&1 || run_rc=$?
     tail -12 "$D/run.log" >&2
   fi
   # shared.json: the reason is one line of plain text (JSON-escaping is not needed once quotes,
@@ -126,7 +164,7 @@ fi
 
 # ── this suite's verdict, from the shared ledger ─────────────────────────────────────────────────
 # The evidence this suite's verdict rests on, kept with the check's outputs (conformance/<id>/).
-for f in pack.log selftest.log record.log run.log venv.log vendor.log out/report.md out/ledger.tsv shared.json recording/published-host.tsv; do
+for f in cells.log pack.log selftest.log record.log oracle-boot.log run.log venv.log vendor.log out/report.md out/ledger.tsv shared.json recording/published-host.tsv; do
   if [ -f "$D/$f" ]; then
     cat "$D/$f" > "$CONFORMANCE_OUT/$(basename "$f")" 2>/dev/null || true
   fi

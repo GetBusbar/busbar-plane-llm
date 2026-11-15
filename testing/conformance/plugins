@@ -1,0 +1,5 @@
+# The other plugins this repository's conformance suites boot core's published binary with
+# (busbar-release ci/conformance.yml: newest green dev package, packed unsigned, admitted by core at
+# .busbar-ref, exported as BUSBAR_CONFORMANCE_PACK_<REPO>). Core alone links no store and no secret module.
+busbar-store-memory   # store: { module: memory } (llm.sh's oracle config, audio.sh's boot)
+busbar-secret-file    # { file: ... } secrets: auth.signing_key, credentials.at_rest.key
