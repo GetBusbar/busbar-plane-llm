@@ -18,8 +18,8 @@
 #                     checkout's plane cdylib (BUSBAR_GOVERNANCE_TEST_PLANE_PLUGIN) packed by core's published
 #                     packer (BUSBAR_PLUGIN_PACK_BIN) and dropped into plugins.dir; nothing builds core.
 #                     Booted with one openai provider (the recording mock, testing/audio-conformance/mock.py)
-#                     and the keys auth chain, on busbar-store-memory and busbar-secret-file dropped in
-#                     beside it (testing/conformance/plugins); per op three cases: `ok`, `error` (the
+#                     and the keys auth chain, on busbar-store-memory, busbar-secret-file and busbar-secret-env
+#                     dropped in beside it (testing/conformance/plugins); per op three cases: `ok`, `error` (the
 #                     provider answers 400), `unauthenticated` (no busbar key)
 # `pass` only when all three hold. A subject that cannot be packed or booted is `fail` (armed).
 #
@@ -68,10 +68,12 @@ subject_run() {
     [ -n "$fail" ] || [ -f "${!v:-}" ] || fail="$v names no file (plugin CI exports it: core's published binaries at .busbar-ref, this plane's cdylib)"
   done
   # Core alone links no store and no secret module: the boot config's `store: { module: memory }` and
-  # `{ file: ... }` signing key need busbar-store-memory and busbar-secret-file, packed by ci/conformance.yml
-  # from their newest green dev packages (testing/conformance/plugins) and dropped in beside this plane.
-  local mem="${BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY:-}" sfile="${BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE:-}" mem_pin="" sfile_pin=""
-  for v in BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE; do
+  # `{ file: ... }` signing key and `{ env: ... }` provider key need busbar-store-memory, busbar-secret-file and
+  # busbar-secret-env, packed by ci/conformance.yml from their newest green dev packages
+  # (testing/conformance/plugins) and dropped in beside this plane.
+  local mem="${BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY:-}" sfile="${BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE:-}"
+  local senv="${BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_ENV:-}" mem_pin="" sfile_pin="" senv_pin=""
+  for v in BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_ENV; do
     [ -n "$fail" ] || [ -f "${!v:-}" ] || fail="$v names no file (ci/conformance.yml provides it for testing/conformance/plugins; see ci-reports/conformance-plugins.json)"
   done
   # Packed unsigned by core's own packer (dev only: loaded under plugins.trust.allow_unsigned) and pinned
@@ -86,10 +88,12 @@ subject_run() {
   fi
   if [ -z "$fail" ]; then
     cp "$mem" "$W/plugins/busbar-store-memory.tar.gz" && cp "$sfile" "$W/plugins/busbar-secret-file.tar.gz" \
+      && cp "$senv" "$W/plugins/busbar-secret-env.tar.gz" \
       || fail="the store and secret packs could not be dropped into $W/plugins"
   fi
   [ -n "$fail" ] || pin="$(sha <"$W/plugins/busbar-plane-llm.tar.gz")"
-  [ -n "$fail" ] || { mem_pin="$(sha <"$W/plugins/busbar-store-memory.tar.gz")"; sfile_pin="$(sha <"$W/plugins/busbar-secret-file.tar.gz")"; }
+  [ -n "$fail" ] || { mem_pin="$(sha <"$W/plugins/busbar-store-memory.tar.gz")"; sfile_pin="$(sha <"$W/plugins/busbar-secret-file.tar.gz")"
+    senv_pin="$(sha <"$W/plugins/busbar-secret-env.tar.gz")"; }
 
   # the boot: one openai provider (the recording mock), one model, the keys auth chain, the memory store, the
   # file secret module and core's open admin chain on loopback (no admin-auth plugin: a plugin is tested alone), written in
@@ -120,6 +124,8 @@ plugins:
       sha256: "$mem_pin"
     - url: "https://plugins.example/busbar-secret-file.tar.gz"
       sha256: "$sfile_pin"
+    - url: "https://plugins.example/busbar-secret-env.tar.gz"
+      sha256: "$senv_pin"
   trust:
     allow_unsigned: true
 auth:

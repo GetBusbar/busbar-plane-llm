@@ -19,9 +19,9 @@
 #                        oracle (BUSBAR_ORACLE_BIN: busbar-release's `busbar-oracle`, pinned by plugin CI)
 #                        with `record --plugin`; every owed row must PASS, none may SKIP. Core alone links
 #                        no store and no secret module, so the oracle's config (`store: {module: memory}`,
-#                        `{file: ...}` secrets) also gets busbar-store-memory and busbar-secret-file, dropped
-#                        in the same way (testing/conformance/plugins; ci/conformance.yml provides each as
-#                        BUSBAR_CONFORMANCE_PACK_<REPO>)
+#                        `{file: ...}` and `{env: ...}` secrets) also gets busbar-store-memory, busbar-secret-file
+#                        and busbar-secret-env, dropped in the same way (testing/conformance/plugins;
+#                        ci/conformance.yml provides each as BUSBAR_CONFORMANCE_PACK_<REPO>)
 # A dialect is `pass` only when all three hold. A subject that cannot be packed, booted or recorded is `fail`
 # (armed), never a skip.
 #
@@ -33,8 +33,8 @@
 #
 # Env: CONFORMANCE_SUITE, CONFORMANCE_OUT (plugin CI sets both per line), BUSBAR_BIN, BUSBAR_PLUGIN_PACK_BIN,
 # BUSBAR_GOVERNANCE_TEST_PLANE_PLUGIN, BUSBAR_ORACLE_BIN, BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY,
-# BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE, BUSBAR_CHECKOUT (core at .busbar-ref: the cell universe and the
-# shared verdict the harness reads).
+# BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE, BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_ENV, BUSBAR_CHECKOUT (core at
+# .busbar-ref: the cell universe and the shared verdict the harness reads).
 # Needs: python3 (controller-installed or a hash-pinned venv) for the harness, curl.
 set -uo pipefail
 : "${CONFORMANCE_SUITE:?}" "${CONFORMANCE_OUT:?}"
@@ -77,7 +77,7 @@ shared_run() {
   done
   # The store and secret module the oracle's config names, packed by ci/conformance.yml from their newest
   # green dev packages (testing/conformance/plugins).
-  for v in BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE; do
+  for v in BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_ENV; do
     [ -n "$fail" ] || [ -f "${!v:-}" ] || fail="$v names no file (ci/conformance.yml provides it for testing/conformance/plugins; see ci-reports/conformance-plugins.json)"
   done
   [ -n "$fail" ] || [ -f "${BUSBAR_CHECKOUT:-}/testing/shadow-oracle/cells.json" ] \
@@ -111,7 +111,7 @@ shared_run() {
       --out "$archive" --allow-unsigned >"$D/pack.log" 2>&1 \
       || fail="the published packer could not pack this plane's cdylib: $(tail -n 3 "$D/pack.log" | tr '\n' ' ')"
   fi
-  [ -n "$fail" ] || say "subject: core $(sha <"$BUSBAR_BIN" | cut -c1-16) + busbar-plane-llm.tar.gz $(sha <"$archive" | cut -c1-16) + busbar-store-memory $(sha <"$BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY" | cut -c1-16) + busbar-secret-file $(sha <"$BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE" | cut -c1-16)"
+  [ -n "$fail" ] || say "subject: core $(sha <"$BUSBAR_BIN" | cut -c1-16) + busbar-plane-llm.tar.gz $(sha <"$archive" | cut -c1-16) + busbar-store-memory $(sha <"$BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY" | cut -c1-16) + busbar-secret-file $(sha <"$BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE" | cut -c1-16) + busbar-secret-env $(sha <"$BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_ENV" | cut -c1-16)"
 
   # 1+2. CONTROL and NEGATIVE CONTROL: the harness's own selftest (BUSBAR_CHECKOUT supplies the shared verdict).
   local st_rc=0
@@ -127,7 +127,7 @@ shared_run() {
     say "=== subject: record the llm wire cells on the published host"
     "$BUSBAR_ORACLE_BIN" record --busbar-repo "$BUSBAR_CHECKOUT" --candidate-bin "$BUSBAR_BIN" \
       --plugin "$archive" --plugin "$BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY" \
-      --plugin "$BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE" \
+      --plugin "$BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE" --plugin "$BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_ENV" \
       --family llm --filter "^llm\\|.*\\|($kept)(@[^|]*)?\$" \
       --work-dir "$S/oracle" --out-dir "$D/recording" >"$D/record.log" 2>&1 || rec_rc=$?
     tail -n 3 "$D/record.log" >&2
