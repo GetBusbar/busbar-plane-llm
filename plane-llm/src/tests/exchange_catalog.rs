@@ -11,10 +11,10 @@ use crate::exchange::catalog::{render_listing, BETA_PATH, PATH};
 use crate::plane_door::claims;
 use busbar_contract::abi::plane::{CLAIM_CATALOG, CLAIM_EXACT};
 
-fn head(pairs: &[(&str, &str)]) -> Vec<(Vec<u8>, Vec<u8>)> {
+fn head<'a>(pairs: &[(&'a str, &'a str)]) -> Vec<(&'a [u8], &'a [u8])> {
     pairs
         .iter()
-        .map(|(n, v)| (n.as_bytes().to_vec(), v.as_bytes().to_vec()))
+        .map(|(n, v)| (n.as_bytes(), v.as_bytes()))
         .collect()
 }
 

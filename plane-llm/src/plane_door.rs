@@ -702,7 +702,7 @@ struct UnitState {
     arrived: Option<Arrived>,
     /// The caller's head fields, kept for every attempt's request: each field's name then value,
     /// back to back in one buffer that wipes on every drop path.
-    caller: zeroize::Zeroizing<Vec<u8>>,
+    caller: busbar_contract::secure::SecureVec,
     /// Each caller field's `(name end, value end)` in [`UnitState::caller`].
     caller_ends: Vec<(usize, usize)>,
     /// The arrival's refusal, rendered from at `refusal`.
@@ -746,7 +746,7 @@ impl UnitState {
             native: None,
             shaping,
             arrived: None,
-            caller: zeroize::Zeroizing::new(Vec::new()),
+            caller: busbar_contract::secure::SecureVec::new(),
             caller_ends: Vec::new(),
             declined: None,
             probe: false,
@@ -1916,7 +1916,9 @@ slot!(
         let (count, size) = input.fields().iter().fold((0, 0), |(count, size), field| {
             (count + 1, size + field.name().bytes().len() + field.value().bytes().len())
         });
-        unit.caller.reserve_exact(size);
+        if let Ok(sized) = busbar_contract::secure::SecureVec::with_capacity(size) {
+            unit.caller = sized;
+        }
         unit.caller_ends.reserve_exact(count);
         for field in input.fields().iter() {
             unit.keep_caller_field(field.name().bytes(), field.value().bytes());
@@ -2359,11 +2361,24 @@ slot!(
     CatalogSlot, CatalogIn, CatalogOut, |_instance, input, mut out| {
         let target = String::from_utf8_lossy(input.target().bytes());
         let path = target.split_once('?').map_or(&*target, |(p, _)| p);
-        let head: zeroize::Zeroizing<Vec<(Vec<u8>, Vec<u8>)>> = zeroize::Zeroizing::new(input
-            .fields()
+        // The head fields back to back in one buffer that wipes on every drop path, each field's
+        // `(name end, value end)` beside it.
+        let (mut kept, mut ends) = (busbar_contract::secure::SecureVec::new(), Vec::new());
+        for f in input.fields().iter() {
+            kept.extend_from_slice(f.name().bytes());
+            let name_end = kept.len();
+            kept.extend_from_slice(f.value().bytes());
+            ends.push((name_end, kept.len()));
+        }
+        let mut start = 0;
+        let head: Vec<(&[u8], &[u8])> = ends
             .iter()
-            .map(|f| (f.name().bytes().to_vec(), f.value().bytes().to_vec()))
-            .collect());
+            .map(|&(name_end, end)| {
+                let field = (&kept[start..name_end], &kept[name_end..end]);
+                start = end;
+                field
+            })
+            .collect();
         let names: Vec<String> = input
             .names()
             .iter()

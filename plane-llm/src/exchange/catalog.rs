@@ -37,7 +37,7 @@ pub struct ModelsCatalogAnswer {
 /// names, every value in arrival order): the fingerprint headers the dialects declare, each with
 /// its first value, then the tightest claim over the sniff path, then the residual default.
 #[must_use]
-pub fn dialect(path: &str, fields: &[(Vec<u8>, Vec<u8>)]) -> Option<&'static ProtocolDecl> {
+pub fn dialect(path: &str, fields: &[(&[u8], &[u8])]) -> Option<&'static ProtocolDecl> {
     let mut sniff: Vec<(&[u8], &[u8])> = Vec::new();
     for decl in DECLS.iter().filter(|d| d.codec.is_some()) {
         for name in decl.list_models_fingerprint_headers {
@@ -49,7 +49,7 @@ pub fn dialect(path: &str, fields: &[(Vec<u8>, Vec<u8>)]) -> Option<&'static Pro
                     .iter()
                     .any(|(n, _)| n.eq_ignore_ascii_case(name.as_bytes()))
                 {
-                    sniff.push((name.as_bytes(), value.as_slice()));
+                    sniff.push((name.as_bytes(), *value));
                 }
             }
         }
@@ -72,7 +72,7 @@ pub fn dialect(path: &str, fields: &[(Vec<u8>, Vec<u8>)]) -> Option<&'static Pro
 #[must_use]
 pub fn render_listing(
     path: &str,
-    fields: &[(Vec<u8>, Vec<u8>)],
+    fields: &[(&[u8], &[u8])],
     names: &[String],
 ) -> ModelsCatalogAnswer {
     if let Some(encoded) = path.strip_prefix(MODEL_PATH_PREFIX) {
