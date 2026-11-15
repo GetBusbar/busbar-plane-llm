@@ -116,13 +116,21 @@ fn image_usage_takes_priority_over_array_counts_even_when_oversized() {
             );
             for chunk in [1, 17, body.len()] {
                 let end = delivered(protocol, OpVerb::IMAGE, body.as_bytes(), 128, chunk);
+                // Owner call ACCEPT (image-billing). No arm bills `images` because its lone
+                // `{"padding"}` entry is not a valid image (not because usage suppresses it: a
+                // `null` OpenAI `usage` no longer does, see
+                // `openai_null_usage_does_not_suppress_capped_image_count`). For Gemini, an
+                // invalid Imagen prediction bills nothing even beside `usageMetadata`, which is
+                // never a billing basis (see
+                // `imagen_usage_metadata_does_not_suppress_capped_image_count`).
                 assert!(!end.open_units.contains_key("images"));
-                if usage.contains("TokenCount") || usage.contains("input_tokens") {
-                    let tokens = end
-                        .usage
-                        .expect("reported image counts retained as residuals");
-                    assert_eq!((tokens.input, tokens.output), (0, 0));
-                    assert_eq!(tokens.residual_units.get("image.input_tokens"), Some(&5));
+                if usage.contains("input_tokens") {
+                    let tokens = end.usage.clone().expect("reported gpt-image-1 tokens bill");
+                    assert_eq!((tokens.input, tokens.output), (5, 2));
+                    assert!(tokens.residual_units.is_empty(), "{tokens:?}");
+                }
+                if protocol == "gemini" {
+                    assert_eq!(end.usage, None, "{usage}");
                 }
             }
         }
@@ -150,7 +158,10 @@ fn image_count_ignores_spoofs_and_obeys_last_root_member() {
 }
 
 #[test]
-fn image_readers_refuse_missing_payload_but_recover_reported_residual_tokens() {
+fn image_readers_refuse_missing_payload_and_bill_only_their_own_basis() {
+    // Owner call ACCEPT (image-billing): OpenAI recovers its stated tokens as billed input /
+    // output (they were residuals); Imagen recovers nothing from `usageMetadata` (it was residual
+    // tokens), which is noted once per answer instead.
     for (protocol, array, usage) in [
         (
             "openai",
@@ -186,15 +197,27 @@ fn image_readers_refuse_missing_payload_but_recover_reported_residual_tokens() {
                 .read_response(&common::TestHost, body.as_bytes())
                 .is_err());
             let recovered = handler.recover_response_billing(&common::TestHost, body.as_bytes());
-            let Some(busbar_contract::billing::Billing::Tokens(tokens)) = recovered else {
-                panic!("independent image usage must survive malformed payload");
+            let expected = if protocol == "openai" {
+                let Some(busbar_contract::billing::Billing::Tokens(tokens)) = recovered else {
+                    panic!("independent gpt-image-1 usage must survive malformed payload");
+                };
+                assert_eq!((tokens.input, tokens.output), (5, 2));
+                assert!(tokens.residual_units.is_empty(), "{tokens:?}");
+                Some(tokens)
+            } else {
+                assert_eq!(recovered, None, "usageMetadata is never an Imagen charge");
+                None
             };
-            assert_eq!((tokens.input, tokens.output), (0, 0));
-            assert_eq!(tokens.residual_units.get("image.input_tokens"), Some(&5));
             for cap in [128, body.len() + 1] {
-                let end = delivered(protocol, OpVerb::IMAGE, body.as_bytes(), cap, 7);
-                assert_eq!(end.usage.as_ref(), Some(&tokens));
+                let (end, events) =
+                    delivered_noted(protocol, OpVerb::IMAGE, body.as_bytes(), cap, 7);
+                assert_eq!(end.usage, expected, "{protocol} {shape:?} cap={cap}");
                 assert!(end.open_units.is_empty());
+                assert_eq!(
+                    imagen_notes(&events),
+                    usize::from(protocol == "gemini"),
+                    "{protocol} {shape:?} cap={cap}"
+                );
             }
         }
         let empty = format!(r#"{{"{array}":[]}}"#);

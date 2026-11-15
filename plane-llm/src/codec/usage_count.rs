@@ -243,6 +243,15 @@ fn bounded_spelling(value: &serde_json::Value) -> String {
     spelling
 }
 
+/// The refusal for a usage member present in a shape no count can be read from (a non-object
+/// `usage`), spelled as every other [`UnreadableCount`] is, bounded against a hostile body.
+pub fn unreadable(field: &'static str, value: &serde_json::Value) -> UnreadableCount {
+    UnreadableCount {
+        field,
+        spelling: bounded_spelling(value),
+    }
+}
+
 /// Read one billed count out of a usage object: absent is zero, unreadable is a refusal.
 pub fn billed_count(
     usage: &serde_json::Value,

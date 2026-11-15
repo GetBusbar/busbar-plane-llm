@@ -742,7 +742,9 @@ fn multipart_single_char_boundary_parses_correctly() {
 }
 
 #[test]
-fn image_response_usage_is_recorded_never_billed() {
+fn image_response_usage_bills_its_stated_tokens() {
+    // Owner call ACCEPT (image-billing): gpt-image-1 is priced per token, so its stated `usage`
+    // bills as input / output (it was recorded as residuals and billed nothing).
     let wire = json!({
         "created": 1,
         "data": [{ "b64_json": "AAAA" }],
@@ -753,20 +755,16 @@ fn image_response_usage_is_recorded_never_billed() {
         Some(busbar_contract::billing::Billing::Tokens(t)) => {
             assert_eq!(
                 (t.input, t.output, t.cache_read, t.cache_creation),
-                (0, 0, None, None),
-                "no image token bills: {t:?}"
+                (20, 10, None, None),
+                "the stated image tokens bill: {t:?}"
             );
             assert!(t.open_units.is_empty(), "no open class bills: {t:?}");
-            assert_eq!(
-                t.residual_units,
-                std::collections::BTreeMap::from([
-                    ("image.input_tokens".to_string(), 20),
-                    ("image.output_tokens".to_string(), 10),
-                ]),
-                "the reported tokens are recorded"
+            assert!(
+                t.residual_units.is_empty(),
+                "nothing is left as a residual: {t:?}"
             );
         }
-        other => panic!("gpt-image-1 usage is recorded on a zero token line, got {other:?}"),
+        other => panic!("gpt-image-1 usage bills as tokens, got {other:?}"),
     }
 
     let tapped = crate::codec::cells::OperationHandler::extract_usage(
@@ -777,7 +775,7 @@ fn image_response_usage_is_recorded_never_billed() {
     )
     .expect("the tap reads the body")
     .expect("the tap reads the answer");
-    assert_eq!((tapped.input, tapped.output), (0, 0));
+    assert_eq!((tapped.input, tapped.output), (20, 10));
 }
 
 /// RED at cae831d: `read_image_usage` (`openai_chat/handler.rs:1136-1145`) reads the counts into
