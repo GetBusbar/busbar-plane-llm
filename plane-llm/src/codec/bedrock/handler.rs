@@ -185,7 +185,14 @@ struct Base64Images<'a>(&'a [crate::codec::framework::ImageOutput]);
 
 impl serde::Serialize for Base64Images<'_> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_seq(self.0.iter().filter_map(|i| i.b64.as_deref()))
+        use serde::ser::SerializeSeq as _;
+        let mut seq = s.serialize_seq(None)?;
+        for image in self.0 {
+            if let Some(b64) = image.b64.as_deref() {
+                seq.serialize_element(b64)?;
+            }
+        }
+        seq.end()
     }
 }
 

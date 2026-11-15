@@ -190,47 +190,59 @@ fn decode_cursor(value: &str) -> Result<Inline<MAX_CURSOR>, &'static str> {
     if value.len() > MAX_ENCODED_CURSOR {
         return Err("oversized event cursor");
     }
-    // Decoding never lengthens the cursor, so its bytes fit where the encoded bound does.
-    let mut decoded = [0; MAX_ENCODED_CURSOR];
-    let mut len = 0;
-    let mut push = |byte: u8| {
-        decoded[len] = byte;
-        len += 1;
-    };
-    let mut i = 0;
-    let input = value.as_bytes();
-    while i < input.len() {
-        match input[i] {
-            b'%' => {
-                let hex = |v: u8| (v as char).to_digit(16).map(|n| n as u8);
-                let hi = input
-                    .get(i + 1)
-                    .copied()
-                    .and_then(hex)
-                    .ok_or("malformed event cursor escape")?;
-                let lo = input
-                    .get(i + 2)
-                    .copied()
-                    .and_then(hex)
-                    .ok_or("malformed event cursor escape")?;
-                push(hi * 16 + lo);
-                i += 3;
+    // A cursor that decodes past MAX_CURSOR bytes is never valid, so it is decoded straight into
+    // the bounded cursor and refused when it overflows.
+    let cursor = Inline::<MAX_CURSOR>::filled(
+        |decoded| {
+            let mut len = 0;
+            let mut overflowed = false;
+            let mut push = |byte: u8| {
+                match decoded.get_mut(len) {
+                    Some(slot) => *slot = byte,
+                    None => overflowed = true,
+                }
+                len += 1;
+            };
+            let mut i = 0;
+            let input = value.as_bytes();
+            while i < input.len() {
+                match input[i] {
+                    b'%' => {
+                        let hex = |v: u8| (v as char).to_digit(16).map(|n| n as u8);
+                        let hi = input
+                            .get(i + 1)
+                            .copied()
+                            .and_then(hex)
+                            .ok_or("malformed event cursor escape")?;
+                        let lo = input
+                            .get(i + 2)
+                            .copied()
+                            .and_then(hex)
+                            .ok_or("malformed event cursor escape")?;
+                        push(hi * 16 + lo);
+                        i += 3;
+                    }
+                    b'+' => {
+                        push(b' ');
+                        i += 1;
+                    }
+                    byte => {
+                        push(byte);
+                        i += 1;
+                    }
+                }
             }
-            b'+' => {
-                push(b' ');
-                i += 1;
+            if overflowed {
+                return Err("invalid event cursor");
             }
-            byte => {
-                push(byte);
-                i += 1;
-            }
-        }
-    }
-    let cursor = std::str::from_utf8(&decoded[..len]).map_err(|_| "event cursor is not UTF-8")?;
-    if !valid_cursor(cursor) {
+            Ok(len)
+        },
+        "event cursor is not UTF-8",
+    )?;
+    if !valid_cursor(&cursor) {
         return Err("invalid event cursor");
     }
-    Inline::new(cursor).ok_or("invalid event cursor")
+    Ok(cursor)
 }
 
 pub(super) fn valid_id(id: &str) -> bool {

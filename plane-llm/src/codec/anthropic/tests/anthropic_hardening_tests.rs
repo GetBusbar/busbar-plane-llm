@@ -2189,7 +2189,7 @@ fn read_request_routes_unmodeled_keys_to_extra() {
 /// `error.message` must NEVER carry reverse-proxy vocabulary ("upstream", "gateway",
 /// "backend", "proxy").
 #[test]
-fn write_response_event_error_message_has_no_proxy_vocabulary() {
+fn write_response_event_error_message_carries_no_reverse_proxy_vocabulary() {
     for (signal, expected) in [
         (Some(ERR_TYPE_OVERLOADED.to_string()), "overloaded_error"),
         (Some(ERR_TYPE_RATE_LIMIT.to_string()), "rate_limit_error"),

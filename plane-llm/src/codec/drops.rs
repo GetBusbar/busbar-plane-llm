@@ -1021,7 +1021,7 @@ impl Carried {
 
     /// [`Self::unmapped`] over `path`, a buffer the caller keeps between walks (a stream's
     /// decode state), so a walk per frame names its members without allocating a path.
-    pub fn unmapped_in(&self, root: &str, body: &Value, path: &mut String) -> Vec<String> {
+    fn unmapped_in(&self, root: &str, body: &Value, path: &mut String) -> Vec<String> {
         let mut out = Paths::default();
         if root.len() > MAX_DROP_PATH_BYTES {
             out.omit();
@@ -1150,7 +1150,7 @@ pub fn note_unmapped(carried: &Carried, root: &str, body: &Value) {
 }
 
 /// [`note_unmapped`] over the caller's kept path buffer ([`Carried::unmapped_in`]).
-pub fn note_unmapped_in(carried: &Carried, root: &str, body: &Value, path: &mut String) {
+fn note_unmapped_in(carried: &Carried, root: &str, body: &Value, path: &mut String) {
     for path in carried.unmapped_in(root, body, path) {
         note(Dropped::new(
             path,

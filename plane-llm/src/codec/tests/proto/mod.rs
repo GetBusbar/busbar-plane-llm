@@ -10,10 +10,7 @@
 
 pub use crate::codec::proto_codec::*;
 pub use crate::codec::proto_stream::*;
-pub use crate::codec::{anthropic, bedrock, cohere, gemini, openai_chat, openai_responses};
-pub use crate::codec::{
-    chat_handle, ir, ir_encode, leaf_codec, leaf_handles, url_citation_wire, usage_tail,
-};
+pub use crate::codec::{bedrock, chat_handle, gemini, openai_chat, openai_responses};
 
 pub use crate::codec::anthropic::{synth_anthropic_request_id, AnthropicReader, AnthropicWriter};
 
@@ -27,8 +24,7 @@ pub(crate) use crate::codec::openai_chat::openai_writer;
 pub use crate::codec::openai_responses::{ResponsesReader, ResponsesWriter};
 
 pub use crate::codec::dialect::{
-    bearer_error_code, context_length_prose_scan, parse_sse_frame, sse_event_type,
-    strip_top_level_usage_member, write_sse_frame, BASE62_ALPHABET, SSE_DONE_FRAME,
+    bearer_error_code, context_length_prose_scan, parse_sse_frame, write_sse_frame,
     SSE_DONE_SENTINEL,
 };
 pub use crate::codec::framework::SIGNAL_IR_PARSE;

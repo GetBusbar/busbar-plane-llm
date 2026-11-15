@@ -348,7 +348,7 @@ struct FinalEvidence {
     profile: Cow<'static, [u8]>,
 }
 
-fn no_profile(profile: &Cow<'static, [u8]>) -> bool {
+fn no_profile(profile: &[u8]) -> bool {
     profile.is_empty()
 }
 
@@ -804,6 +804,7 @@ impl Run {
     }
     /// Freeze the complete component manifest from an authoritative terminal response.
     /// Include hosted leaf components; absence of final usage must not call this method.
+    #[cfg(test)]
     pub fn final_components(
         &self,
         kind: u32,

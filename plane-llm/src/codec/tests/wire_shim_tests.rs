@@ -174,10 +174,12 @@ fn a_residual_never_reaches_a_bill() {
         ..Default::default()
     };
     let with_residual = TokenUsage {
-        residual_units: std::collections::BTreeMap::from([
-            ("guardrail.inputAssessment.topicPolicyUnits".to_string(), 14),
-            ("bedrock.usage.stated_total_gap".to_string(), 7),
-        ]),
+        residual_units: [
+            ("guardrail.inputAssessment.topicPolicyUnits".to_owned(), 14),
+            ("bedrock.usage.stated_total_gap".to_owned(), 7),
+        ]
+        .into_iter()
+        .collect(),
         ..billed.clone()
     };
     assert_eq!(

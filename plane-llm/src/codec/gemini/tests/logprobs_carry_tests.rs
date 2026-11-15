@@ -94,7 +94,7 @@ fn tts_instructions_prefix_the_prompt_not_language_code() {
     let ir = crate::codec::ir::audio::SpeechReq {
         model: "gemini-2.5-flash-preview-tts".into(),
         input: "hello there".into(),
-        timbre: "Kore".into(),
+        timbre: "Kore".to_owned(),
         instructions: Some("speak cheerfully".into()),
         ..Default::default()
     };

@@ -618,7 +618,7 @@ impl Relay {
     /// a refused report as soon as its original JSON root completes, before the
     /// final body bytes can escape while transport EOF is still pending.
     #[must_use]
-    pub fn streamed_usage(&self) -> Option<TokenUsage> {
+    fn streamed_usage(&self) -> Option<TokenUsage> {
         if let Some(t) = &self.translate {
             return t.usage().map(|u| u.to_token_usage());
         }

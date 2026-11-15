@@ -20,96 +20,102 @@ impl HostServices for TranslationEntropy {
     ) -> Ran {
         Ran::Now((Snapshot::Refused(UNSERVED)).stored())
     }
-    fn dest_judge(&self, dest: &str, class: u32, flags: u32, later: Option<Later>) -> Ran {
+    fn dest_judge(&self, _dest: &str, _class: u32, _flags: u32, _later: Option<Later>) -> Ran {
         Ran::Now(Stored::refused(UNSERVED))
     }
-    fn records_get(&self, caller: &Caller, kind: &str, key: &[u8], later: Later) -> Ran {
+    fn records_get(&self, _caller: &Caller, _kind: &str, _key: &[u8], _later: Later) -> Ran {
         Ran::Now(Stored::refused(UNSERVED))
     }
-    fn records_list(&self, caller: &Caller, list: RecordsList, later: Later) -> Ran {
+    fn records_list(&self, _caller: &Caller, _list: RecordsList, _later: Later) -> Ran {
         Ran::Now(Stored::refused(UNSERVED))
     }
     fn records_claim(
         &self,
-        caller: &Caller,
-        kind: &str,
-        key: &[u8],
-        ttl_ms: u64,
-        later: Later,
+        _caller: &Caller,
+        _kind: &str,
+        _key: &[u8],
+        _ttl_ms: u64,
+        _later: Later,
     ) -> Ran {
         Ran::Now(Stored::refused(UNSERVED))
     }
-    fn sign(&self, caller: &Caller, data: &[u8]) -> Stored {
+    fn sign(&self, _caller: &Caller, _data: &[u8]) -> Stored {
         Stored::refused(UNSERVED)
     }
-    fn trust_sight(&self, caller: &Caller, counterparty: &str, hash: &str, later: Later) -> Ran {
+    fn trust_sight(
+        &self,
+        _caller: &Caller,
+        _counterparty: &str,
+        _hash: &str,
+        _later: Later,
+    ) -> Ran {
         Ran::Now(Stored::refused(UNSERVED))
     }
-    fn trust_unreached(&self, caller: &Caller, counterparty: &str) -> Stored {
+    fn trust_unreached(&self, _caller: &Caller, _counterparty: &str) -> Stored {
         Stored::refused(UNSERVED)
     }
     fn trust_sight_item(
         &self,
-        caller: &Caller,
-        counterparty: &str,
-        item: &str,
-        digest: &str,
+        _caller: &Caller,
+        _counterparty: &str,
+        _item: &str,
+        _digest: &str,
         _later: busbar_contract::services::Later,
     ) -> Ran {
         Ran::Now(Stored::refused(UNSERVED))
     }
     fn trust_decide(
         &self,
-        caller: &Caller,
+        _caller: &Caller,
         _ticket: busbar_contract::abi::mechanism::ticket::Ticket,
-        key: TrustKeyRef<'_>,
-        expected: Option<&str>,
-        approve: bool,
+        _key: TrustKeyRef<'_>,
+        _expected: Option<&str>,
+        _approve: bool,
         _later: busbar_contract::services::Later,
     ) -> Ran {
         Ran::Now(Stored::refused(UNSERVED))
     }
-    fn trust_state(&self, caller: &Caller, counterparty: &str) -> Stored {
+    fn trust_state(&self, _caller: &Caller, _counterparty: &str) -> Stored {
         Stored::refused(UNSERVED)
     }
     fn trust_serves(
         &self,
-        caller: &Caller,
-        counterparty: &str,
-        item: Option<&str>,
-        digest: Option<&str>,
+        _caller: &Caller,
+        _counterparty: &str,
+        _item: Option<&str>,
+        _digest: Option<&str>,
     ) -> Stored {
         Stored::refused(UNSERVED)
     }
-    fn trust_due(&self, caller: &Caller) -> Stored {
+    fn trust_due(&self, _caller: &Caller) -> Stored {
         Stored::refused(UNSERVED)
     }
     fn trust_verify(
         &self,
-        caller: &Caller,
-        counterparty: &str,
-        payload: &[u8],
-        signatures: &[u8],
+        _caller: &Caller,
+        _counterparty: &str,
+        _payload: &[u8],
+        _signatures: &[u8],
     ) -> Stored {
         Stored::refused(UNSERVED)
     }
-    fn entitlement_check(&self, caller: &Caller, unit: Option<u64>, target: &str) -> Stored {
+    fn entitlement_check(&self, _caller: &Caller, _unit: Option<u64>, _target: &str) -> Stored {
         Stored::refused(UNSERVED)
     }
-    fn session_emit(&self, caller: &Caller, session: u64, bytes: &[u8]) -> Stored {
+    fn session_emit(&self, _caller: &Caller, _session: u64, _bytes: &[u8]) -> Stored {
         Stored::refused(UNSERVED)
     }
     fn ticket_mint(
         &self,
-        caller: &Caller,
-        unit: Option<u64>,
-        ttl_secs: u64,
-        record: &[u8],
+        _caller: &Caller,
+        _unit: Option<u64>,
+        _ttl_secs: u64,
+        _record: &[u8],
         _later: busbar_contract::services::Later,
     ) -> Ran {
         Ran::Now(Stored::refused(UNSERVED))
     }
-    fn ticket_take(&self, caller: &Caller, unit: Option<u64>) -> Stored {
+    fn ticket_take(&self, _caller: &Caller, _unit: Option<u64>) -> Stored {
         Stored::refused(UNSERVED)
     }
     fn random_fill(&self, len: u64) -> Stored {
@@ -121,57 +127,69 @@ impl HostServices for TranslationEntropy {
         stored.bytes = bytes;
         stored
     }
-    fn records_secret(&self, kind: &str, id: &str, later: Later) -> Ran {
+    fn records_secret(&self, _kind: &str, _id: &str, _later: Later) -> Ran {
         Ran::Now(Stored::refused(UNSERVED))
     }
-    fn unit_nest(&self, caller: &Caller, unit: Option<u64>, ask: NestAsk, later: Later) -> Ran {
+    fn unit_nest(&self, _caller: &Caller, _unit: Option<u64>, _ask: NestAsk, _later: Later) -> Ran {
         Ran::Now(Stored::refused(UNSERVED))
     }
     fn work_open(
         &self,
-        caller: &Caller,
-        unit: Option<u64>,
-        kind: &str,
-        record: &[u8],
-        later: Later,
+        _caller: &Caller,
+        _unit: Option<u64>,
+        _kind: &str,
+        _record: &[u8],
+        _later: Later,
     ) -> Ran {
         Ran::Now(Stored::refused(UNSERVED))
     }
-    fn work_find(&self, caller: &Caller, unit: Option<u64>, reference: &[u8], later: Later) -> Ran {
+    fn work_find(
+        &self,
+        _caller: &Caller,
+        _unit: Option<u64>,
+        _reference: &[u8],
+        _later: Later,
+    ) -> Ran {
         Ran::Now(Stored::refused(UNSERVED))
     }
     fn work_settle(
         &self,
-        caller: &Caller,
-        unit: Option<u64>,
-        handle: u64,
-        record: &[u8],
-        later: Later,
+        _caller: &Caller,
+        _unit: Option<u64>,
+        _handle: u64,
+        _record: &[u8],
+        _later: Later,
     ) -> Ran {
         Ran::Now(Stored::refused(UNSERVED))
     }
-    fn work_resume(&self, caller: &Caller, unit: Option<u64>, handle: u64, later: Later) -> Ran {
+    fn work_resume(
+        &self,
+        _caller: &Caller,
+        _unit: Option<u64>,
+        _handle: u64,
+        _later: Later,
+    ) -> Ran {
         Ran::Now(Stored::refused(UNSERVED))
     }
-    fn disk_append(&self, dest: &DiskDest, bytes: Vec<u8>, later: Later) -> Ran {
+    fn disk_append(&self, _dest: &DiskDest, _bytes: Vec<u8>, _later: Later) -> Ran {
         Ran::Now(Stored::refused(UNSERVED))
     }
-    fn verify_lookup(&self, caller: &Caller, key: &[u8], later: Later) -> Ran {
+    fn verify_lookup(&self, _caller: &Caller, _key: &[u8], _later: Later) -> Ran {
         Ran::Now(Stored::refused(UNSERVED))
     }
-    fn verify_store(&self, caller: &Caller, key: &[u8], entry: &[u8], ttl_ms: u64) -> Stored {
+    fn verify_store(&self, _caller: &Caller, _key: &[u8], _entry: &[u8], _ttl_ms: u64) -> Stored {
         Stored::refused(UNSERVED)
     }
     fn content_scan(
         &self,
-        caller: &Caller,
-        unit: Option<u64>,
-        content: &[u8],
-        later: Later,
+        _caller: &Caller,
+        _unit: Option<u64>,
+        _content: &[u8],
+        _later: Later,
     ) -> Ran {
         Ran::Now(Stored::refused(UNSERVED))
     }
-    fn hook_call(&self, caller: &Caller, unit: Option<u64>, ask: HookAsk, later: Later) -> Ran {
+    fn hook_call(&self, _caller: &Caller, _unit: Option<u64>, _ask: HookAsk, _later: Later) -> Ran {
         Ran::Now(Stored::refused(UNSERVED))
     }
 }

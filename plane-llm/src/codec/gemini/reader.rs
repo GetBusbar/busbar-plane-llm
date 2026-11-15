@@ -854,10 +854,12 @@ impl ProtocolReader for GeminiReader {
                 let (target, start) = c
                     .start_index
                     .and_then(|start| state.gemini_citations.owner(start))
-                    .unwrap_or((
-                        state.text_index.unwrap_or(usize::MAX),
-                        state.text_block_start,
-                    ));
+                    .unwrap_or_else(|| {
+                        (
+                            state.text_index.unwrap_or(usize::MAX),
+                            state.text_block_start,
+                        )
+                    });
                 let block_start = i64::try_from(start).unwrap_or(i64::MAX);
                 if block_start > 0 {
                     c.start_index = c.start_index.map(|s| (s - block_start).max(0));

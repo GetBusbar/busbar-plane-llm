@@ -1018,7 +1018,7 @@ mod tests {
     }
     fn run(bytes: &[u8], mode: StreamMode) -> (Vec<StreamFrame>, StreamCompletion) {
         let mut stream =
-            NativeStream::new(mode, (mode == StreamMode::Replay).then(|| "run-1".into())).unwrap();
+            NativeStream::new(mode, (mode == StreamMode::Replay).then_some("run-1")).unwrap();
         let frames = stream.push(bytes).unwrap();
         (frames, stream.finish())
     }
@@ -1162,7 +1162,7 @@ mod tests {
         bytes.extend(frame(&changed, "\n"));
         let (_, result) = run(&bytes, StreamMode::Fresh);
         unresolved(&result, StreamIssue::IdentityMismatch);
-        let mut stream = NativeStream::new(StreamMode::Fresh, Some("other".into())).unwrap();
+        let mut stream = NativeStream::new(StreamMode::Fresh, Some("other")).unwrap();
         let frames = stream.push(&frame(&created(), "\n")).unwrap();
         assert!(frames[0].created_id.is_none());
         unresolved(&stream.finish(), StreamIssue::IdentityMismatch);

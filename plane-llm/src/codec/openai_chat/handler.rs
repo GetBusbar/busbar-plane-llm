@@ -856,7 +856,7 @@ struct ModerationRequestWire<'a> {
 
 /// IR → openai moderation request wire (the body of [`OpenAiModeration::write_request`], moved behind
 /// the `(moderation, openai)` key).
-pub fn write_moderation_request(r: &ModerationReq) -> Bytes {
+fn write_moderation_request(r: &ModerationReq) -> Bytes {
     let body = ModerationRequestWire {
         input: ModerationInputWire(&r.input),
         model: &r.model,
@@ -894,7 +894,7 @@ struct ModerationResponseWire<'a> {
 
 /// IR → openai moderation response wire (the body of [`OpenAiModeration::write_response`], moved
 /// behind the `(moderation, openai)` key).
-pub fn write_moderation_response(r: &ModerationResp) -> WireBody {
+fn write_moderation_response(r: &ModerationResp) -> WireBody {
     let body = ModerationResponseWire {
         id: r.id.as_deref(),
         model: r.model.as_deref(),

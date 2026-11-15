@@ -39,7 +39,7 @@ fn decimal_key(mut n: usize, buf: &mut [u8; 20]) -> &str {
 }
 
 /// One streamed `chat.completion.chunk` frame carrying `delta` on its single choice, unfinished.
-fn delta_chunk(delta: serde_json::Value) -> Option<(String, serde_json::Value)> {
+fn delta_chunk(delta: &serde_json::Value) -> Option<(String, serde_json::Value)> {
     Some((
         String::new(),
         serde_json::json!({
@@ -614,7 +614,7 @@ impl ProtocolWriter for OpenAiWriter {
                             (keys::FUNCTION): { (keys::NAME): name, (keys::ARGUMENTS): "" }
                         }]
                     });
-                    delta_chunk(delta_obj)
+                    delta_chunk(&delta_obj)
                 }
 
                 crate::codec::ir::IrBlockMeta::Thinking { .. }
@@ -628,7 +628,7 @@ impl ProtocolWriter for OpenAiWriter {
                     } else {
                         serde_json::json!({ (keys::CONTENT): text })
                     };
-                    delta_chunk(delta_obj)
+                    delta_chunk(&delta_obj)
                 }
                 crate::codec::ir::IrDelta::InputJsonDelta(json) => {
                     let delta_obj = serde_json::json!({
@@ -637,7 +637,7 @@ impl ProtocolWriter for OpenAiWriter {
                             (keys::FUNCTION): { (keys::ARGUMENTS): json }
                         }]
                     });
-                    delta_chunk(delta_obj)
+                    delta_chunk(&delta_obj)
                 }
                 crate::codec::ir::IrDelta::ThinkingDelta(_) => None,
 
@@ -658,7 +658,7 @@ impl ProtocolWriter for OpenAiWriter {
                     if annotations.is_empty() {
                         return Ok(Vec::new());
                     }
-                    delta_chunk(serde_json::json!({ (keys::ANNOTATIONS): annotations }))
+                    delta_chunk(&serde_json::json!({ (keys::ANNOTATIONS): annotations }))
                 }
                 crate::codec::ir::IrDelta::LogprobsDelta(lps) => {
                     if lps.is_empty() {

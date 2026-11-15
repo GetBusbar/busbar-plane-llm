@@ -562,7 +562,7 @@ fn speech_read_request_captures_prompt_text() {
 fn speech_write_request_prefixes_instructions_to_prompt_not_language_code() {
     let ir = crate::codec::ir::audio::SpeechReq {
         input: "hello".into(),
-        timbre: "Kore".into(),
+        timbre: "Kore".to_owned(),
         instructions: Some("speak cheerfully".into()),
         ..Default::default()
     };
@@ -647,7 +647,7 @@ fn gemini_transcription_forwards_caller_prompt_and_temperature() {
             payload: crate::codec::framework::MediaPayload::Bytes(
                 busbar_contract::SlabBytes::from(&b"x"[..]),
             ),
-            mime_type: "audio/mpeg".into(),
+            mime_type: "audio/mpeg".to_owned(),
             pcm: None,
         }),
         ..Default::default()
@@ -750,7 +750,7 @@ fn transcription_translate_round_trips_as_translate() {
     let req = crate::codec::ir::audio::TranscriptionReq {
         audio: Some(MediaBlob {
             payload: MediaPayload::B64(base64_encode(b"audio-bytes")),
-            mime_type: "audio/mp3".into(),
+            mime_type: "audio/mp3".to_owned(),
             pcm: None,
         }),
         target_language: Some("en".into()),
@@ -789,7 +789,7 @@ fn transcription_transcribe_round_trips_as_transcribe() {
     let req = crate::codec::ir::audio::TranscriptionReq {
         audio: Some(MediaBlob {
             payload: MediaPayload::B64(base64_encode(b"audio-bytes")),
-            mime_type: "audio/mp3".into(),
+            mime_type: "audio/mp3".to_owned(),
             pcm: None,
         }),
         ..Default::default()

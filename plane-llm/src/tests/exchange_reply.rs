@@ -335,7 +335,7 @@ fn letter(dialect: &str) -> char {
 
 /// Every native answer of `dialect` the codec's golden corpus holds: each `resp_X2Y_*.json` is a
 /// body written in dialect Y, so it is also a far end of dialect Y answering.
-pub fn native_answers(dialect: &str) -> Vec<(String, Vec<u8>)> {
+fn native_answers(dialect: &str) -> Vec<(String, Vec<u8>)> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/codec/tests/proto/golden");
     let infix = format!("2{}_", letter(dialect));
     let mut out: Vec<(String, Vec<u8>)> = std::fs::read_dir(&dir)
@@ -5343,6 +5343,9 @@ mod stream_identity {
         arrived
     }
 
+    /// A cut reply as a caller read it: the head fields, the relayed bytes, and the cut's bytes.
+    type CutReply = (Vec<(String, Vec<u8>)>, Vec<u8>, Vec<u8>);
+
     /// What a caller of `caller` read when a far end of `far` answered `head`, sent `far_bytes`
     /// and then its transport failed: the head fields, the relayed bytes, and the cut's bytes.
     fn cut_after(
@@ -5351,7 +5354,7 @@ mod stream_identity {
         far: &'static str,
         head: &[(&[u8], &[u8])],
         far_bytes: &[u8],
-    ) -> (Vec<(String, Vec<u8>)>, Vec<u8>, Vec<u8>) {
+    ) -> CutReply {
         let arrived = streamed(caller);
         let lane = lane(far);
         let ctx = ReplyCtx {

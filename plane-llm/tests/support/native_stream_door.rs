@@ -187,7 +187,7 @@ fn initial(replay: bool) -> (Native, Backend) {
                 } else {
                     StreamMode::Fresh
                 },
-                replay.then(|| "run-1".into()),
+                replay.then_some("run-1"),
             )
             .unwrap(),
         ),

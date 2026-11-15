@@ -74,7 +74,7 @@ fn dispatch_requires_exact_applied_create_receipt() {
 #[test]
 fn recovered_lost_create_never_grants_a_second_send() {
     let r = new_run();
-    let restored = Run::decode(&mut r.encode().unwrap(), &partition()).unwrap();
+    let restored = Run::decode(&r.encode().unwrap(), &partition()).unwrap();
     assert_eq!(restored.recovery(), Recovery::LostCreate);
 }
 
@@ -126,7 +126,7 @@ fn id_binding_is_atomic_absent_only_with_original_record_cas() {
     assert_eq!(
         r.recovery(),
         Recovery::Poll {
-            id: "provider-a".into(),
+            id: "provider-a",
             attach: ScopeRequest::attach([7; 32])
         }
     );
@@ -225,7 +225,7 @@ fn every_component_requires_final_nonquarantined_receipt_before_explicit_close()
         .committed(&applied(5))
         .unwrap();
     assert_eq!(
-        Run::decode(&mut r.encode().unwrap(), &partition())
+        Run::decode(&r.encode().unwrap(), &partition())
             .unwrap()
             .recovery(),
         Recovery::Tombstone
@@ -287,7 +287,7 @@ fn independent_events_with_same_component_survive_restart_and_content_deletion()
         .unwrap()
         .committed(&applied(5))
         .unwrap();
-    let r = Run::decode(&mut r.encode().unwrap(), &partition()).unwrap();
+    let r = Run::decode(&r.encode().unwrap(), &partition()).unwrap();
     let Recovery::Submit {
         attach,
         observations,

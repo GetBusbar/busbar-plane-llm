@@ -35,7 +35,7 @@ fn titan_embedding_rejects_corrupt_components_without_shifting_dimensions() {
 #[test]
 fn document_name_limits_preserve_valid_names_and_replace_oversize_names() {
     let source = crate::codec::ir::IrImageSource::Base64 {
-        media_type: "application/pdf".into(),
+        media_type: "application/pdf".to_owned(),
         data: "JVBERi0=".into(),
     };
     for length in [200, 201] {

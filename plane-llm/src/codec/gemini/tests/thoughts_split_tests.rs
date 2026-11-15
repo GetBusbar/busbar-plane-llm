@@ -8,7 +8,6 @@
 
 use super::*;
 use crate::codec::ir::{IrStreamEvent, IrUsage, IrUsageDetail};
-use crate::codec::proto_codec::{ProtocolReader as _, ProtocolWriter as _};
 use crate::codec_diagnostics::warnings;
 use busbar_contract::Count;
 use serde_json::{json, Value};
@@ -27,9 +26,11 @@ fn written(usage: &IrUsage) -> (Value, Value) {
         )
         .expect("read_response");
     resp.usage = usage.clone();
-    let buffered =
-        GeminiWriter.write_response(crate::codec::test_host::HOST, &resp)["usageMetadata"].clone();
-    let (_, frame) = GeminiWriter
+    let (buffered_writer, stream_writer) = (GeminiWriter::new(), GeminiWriter::new());
+    let buffered = buffered_writer.write_response(crate::codec::test_host::HOST, &resp)
+        ["usageMetadata"]
+        .clone();
+    let (_, frame) = stream_writer
         .write_response_event(
             crate::codec::test_host::HOST,
             &IrStreamEvent::MessageDelta {

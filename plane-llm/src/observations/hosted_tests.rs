@@ -17,8 +17,8 @@ fn context() -> HostedContext {
 fn provenance() -> Provenance {
     Provenance {
         account_namespace: "account-a".into(),
-        schema_version: "fixture-2026-11-10".into(),
-        tool_version: "fixture-tool-v1".into(),
+        schema_version: "fixture-2026-11-10".to_owned(),
+        tool_version: "fixture-tool-v1".to_owned(),
         stage: EvidenceStage::Final,
     }
 }
@@ -43,14 +43,16 @@ fn rated(class: u32) -> ClassBinding {
 fn container_config(variant: ContainerMeasure) -> HostedConfig {
     config(HostedMeasurement::OpenAiContainer {
         variant,
-        tiers: BTreeMap::from([("1g".into(), rated(10)), ("4g".into(), rated(11))]),
+        tiers: [("1g".to_owned(), rated(10)), ("4g".to_owned(), rated(11))]
+            .into_iter()
+            .collect(),
     })
 }
 
 fn container(usage: Option<ContainerUsage>) -> HostedEvidence {
     HostedEvidence::OpenAiContainer {
         provenance: provenance(),
-        container_id: "cntr_same".into(),
+        container_id: "cntr_same".to_owned(),
         interval_id: Some("economic-interval-1".into()),
         memory_tier: Some("1g".into()),
         usage,
@@ -194,7 +196,7 @@ fn anthropic_config() -> HostedConfig {
 fn execution() -> HostedEvidence {
     HostedEvidence::AnthropicExecution {
         provenance: provenance(),
-        container_id: "container-1".into(),
+        container_id: "container-1".to_owned(),
         interval_id: Some("execution-interval-1".into()),
         duration_seconds: Some(count(30)),
         code_execution_requests: Some(1),
@@ -279,14 +281,16 @@ fn image_binding(subject: u32) -> ImageBinding {
 
 fn image_config() -> HostedConfig {
     config(HostedMeasurement::OpenAiImage {
-        models: BTreeMap::from([
-            ("image-a".into(), image_binding(3)),
-            ("image-b".into(), image_binding(4)),
-        ]),
+        models: [
+            ("image-a".to_owned(), image_binding(3)),
+            ("image-b".to_owned(), image_binding(4)),
+        ]
+        .into_iter()
+        .collect(),
         documented_default: Some(ImageDefault {
-            parent_model: "parent-pinned".into(),
-            leaf_model: "image-a".into(),
-            documentation_ref: "protected:documented-default-fixture".into(),
+            parent_model: "parent-pinned".to_owned(),
+            leaf_model: "image-a".to_owned(),
+            documentation_ref: "protected:documented-default-fixture".to_owned(),
         }),
     })
 }
@@ -294,9 +298,9 @@ fn image_config() -> HostedConfig {
 fn image() -> HostedEvidence {
     HostedEvidence::OpenAiImage {
         provenance: provenance(),
-        parent_id: "resp-original".into(),
-        tool_call_id: "ig-1".into(),
-        parent_model: "parent-pinned".into(),
+        parent_id: "resp-original".to_owned(),
+        tool_call_id: "ig-1".to_owned(),
+        parent_model: "parent-pinned".to_owned(),
         reported_model: Some("image-b".into()),
         requested_model: Some("image-a".into()),
         usage: Some(ImageUsage {

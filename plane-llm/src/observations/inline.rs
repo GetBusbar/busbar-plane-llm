@@ -23,6 +23,18 @@ impl<const N: usize> Inline<N> {
         })
     }
 
+    /// The text `fill` writes into the held bytes, answering how many it wrote: refused with
+    /// `not_text` when those bytes are not one whole `str`, or with the refusal `fill` answers.
+    pub fn filled(
+        fill: impl FnOnce(&mut [u8; N]) -> Result<usize, &'static str>,
+        not_text: &'static str,
+    ) -> Result<Self, &'static str> {
+        let mut bytes = [0; N];
+        let len = fill(&mut bytes)?;
+        std::str::from_utf8(bytes.get(..len).ok_or(not_text)?).map_err(|_| not_text)?;
+        Ok(Self { len, bytes })
+    }
+
     /// The text.
     pub fn as_str(&self) -> &str {
         // Only whole `str`s are written in, so the bytes always read back as one.

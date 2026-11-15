@@ -45,7 +45,6 @@
 //! the SWEEP.
 
 use super::known_protocols;
-use super::*;
 use crate::codec::ir::IrRequest;
 use busbar_contract::ir::facts::IrFacts;
 use serde_json::Value;

@@ -123,7 +123,7 @@ impl Units {
 
     /// [`Self::of`] over a usage the caller hands over, not copied.
     #[must_use]
-    pub fn of_owned(usage: Option<TokenUsage>, mut open: BTreeMap<String, u64>) -> Self {
+    fn of_owned(usage: Option<TokenUsage>, mut open: BTreeMap<String, u64>) -> Self {
         let mut u = usage.unwrap_or_default();
         if let Some(exact) = &mut u.exact_counts {
             // These are separately derived operation counts, not the legacy usage projections.

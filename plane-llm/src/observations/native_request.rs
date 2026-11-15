@@ -559,7 +559,7 @@ mod tests {
     fn opt_in() -> NativeModel {
         NativeModel {
             account_namespace: "account-a".into(),
-            pricing_modes: ["standard".into()].into(),
+            pricing_modes: ["standard".to_owned()].into_iter().collect(),
         }
     }
     fn binding() -> Binding {
@@ -612,7 +612,7 @@ mod tests {
         assert_eq!(request.body, &body[..]);
         assert!(request.pristine);
         let mut create = interactions::create(body).unwrap();
-        create.pricing_mode = "flex".into();
+        create.pricing_mode = "flex";
         assert!(prepare_create(
             &shaping().lanes["entry"],
             &opt_in(),

@@ -458,7 +458,7 @@ impl ProtocolWriter for GeminiWriter {
             let func_decls: Vec<_> = req
                 .tools
                 .iter()
-                .filter(|tool| offered(*tool))
+                .filter(|tool| offered(tool))
                 .map(|tool| {
                     let mut obj = serde_json::Map::new();
                     obj.insert(keys::NAME.to_string(), serde_json::json!(tool.name));
