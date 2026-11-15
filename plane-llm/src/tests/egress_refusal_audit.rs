@@ -62,10 +62,24 @@ const SETTINGS: &[u8] = br#"{
     },
     "pools": { "p": { "members": ["native-m", "plain-m"] }, "r": { "members": ["resp-m"] } }
 }"#;
-const CALLER: &[Field] = &[
+/// An Anthropic caller's head.
+const ANTHROPIC_CALLER: &[Field] = &[
     field(b"content-type", b"application/json"),
     field(b"anthropic-version", b"2023-06-01"),
 ];
+/// Any other dialect's caller head: no `anthropic-version`, whose header claim outranks the
+/// `/v1/chat/completions`, `/v1/responses` and Gemini path claims (`codec/anthropic/mod.rs`), so an
+/// OpenAI or Gemini caller sending it would be read as Anthropic and refused before any attempt.
+const CALLER: &[Field] = &[field(b"content-type", b"application/json")];
+
+/// The head a caller of the dialect `target` names sends.
+fn caller_for(target: &[u8]) -> &'static [Field] {
+    if target.ends_with(b"/v1/messages") {
+        ANTHROPIC_CALLER
+    } else {
+        CALLER
+    }
+}
 
 fn door() -> (Dispatcher, Plugin<Plane>) {
     let d = Dispatcher::new(
@@ -108,7 +122,8 @@ fn arrive(p: &Plugin<Plane>, unit: u64, target: &'static [u8], body: &'static [u
     let mut a: Frame<ArriveIn, ArriveOut> = Frame::new(z(), z());
     (a.input.head, a.out.head) = (in_head(), out_head());
     (a.input.unit, a.input.method, a.input.target) = (unit, text(b"POST"), text(target));
-    (a.input.fields, a.input.fields_len) = (CALLER.as_ptr(), CALLER.len());
+    let caller = caller_for(target);
+    (a.input.fields, a.input.fields_len) = (caller.as_ptr(), caller.len());
     a.input.body = octets(body);
     assert_eq!(
         p.call(slot::ARRIVE, &mut a).outcome,

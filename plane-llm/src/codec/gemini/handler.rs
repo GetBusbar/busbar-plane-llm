@@ -743,8 +743,8 @@ pub fn read_image_request(
 }
 
 /// Imagen (`:predict`) is priced per image: a `usageMetadata` member on its answer is not the
-/// charge, so its counts are never read for billing. Logged once per answer, on the channel
-/// `usage_count::recorded_count` uses, so the ignored member is never silent.
+/// charge, so its counts are never read for billing. Logged once per answer, on the warning
+/// channel, so the ignored member is never silent.
 pub(crate) fn note_unbilled_usage_metadata() {
     tracing::warn!(
         vendor = "gemini",

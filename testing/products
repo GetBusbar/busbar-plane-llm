@@ -1,2 +1,0 @@
-# Sibling plugins these tests load; CI builds each at the pinned commit. Re-pin with the fleet.
-busbar-store-memory 58b444ecca2f53dee0ea6fb3aebc713dfc5847ca busbar-store-memory-plugin
