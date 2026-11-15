@@ -33,11 +33,8 @@ pub const HOST: &dyn CodecHost = &TestHost;
 /// The class the host's classifier places `raw` in with an EMPTY operator `error_map`, read off the
 /// shared fixture.
 pub fn classified(raw: &RawUpstreamError) -> CanonicalSignal {
-    let path =
-        std::path::PathBuf::from(std::env::var_os("BUSBAR_CHECKOUT").expect(
-            "BUSBAR_CHECKOUT is unset: busbar's tree at .busbar-ref (plugin CI exports it)",
-        ))
-        .join("testing/plane-copies/upstream-classes.json");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/plane-copies/upstream-classes.json");
     let doc: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(path).expect("fixture readable"))
             .expect("fixture is JSON");
@@ -51,7 +48,9 @@ pub fn classified(raw: &RawUpstreamError) -> CanonicalSignal {
                 && r["structured_type"].as_str() == raw.structured_type.as_deref()
                 && r["retry_after_secs"].as_u64() == raw.retry_after_secs
         })
-        .unwrap_or_else(|| panic!("{raw:?} is not in testing/plane-copies/upstream-classes.json"));
+        .unwrap_or_else(|| {
+            panic!("{raw:?} is not in plane-llm/tests/fixtures/plane-copies/upstream-classes.json")
+        });
     CanonicalSignal {
         class: StatusClass::parse(row["class"].as_str().expect("class")).expect("a class token"),
         provider_signal: raw.provider_code.clone(),
