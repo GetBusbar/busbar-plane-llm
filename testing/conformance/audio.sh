@@ -68,7 +68,7 @@ subject_run() {
   # 1.5.5 grammar every operator's config starts from and brought to this build's grammar by the
   # build's own `--migrate-config` when it refuses it (as an upgrading operator does)
   local W="$run/boot" L Ad M mpid="" bpid="" tok="audio-conformance-admin"
-  local benv=(BUSBAR_CONFIG="$W/config.yaml" BUSBAR_PROVIDERS="$W/providers.yaml" AUDIO_UPSTREAM_KEY=unused BUSBAR_ADMIN_TOKEN="$tok")
+  local benv=(BUSBAR_CONFIG="$W/config.yaml" AUDIO_UPSTREAM_KEY=unused BUSBAR_ADMIN_TOKEN="$tok")
   if [ -z "$fail" ]; then
     mkdir -p "$W"; L="$(port)"; Ad="$(port)"; M="$(port)"
     echo ok >"$run/mode"; : >"$run/upstream.jsonl"
