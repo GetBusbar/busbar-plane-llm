@@ -234,18 +234,31 @@ pub fn parse_str<T: JsonDocument>(s: &str) -> Result<T, serde_json::Error> {
     parse(s.as_bytes())
 }
 
-/// Serialize a document to body bytes, preserving arbitrary-precision JSON numbers.
+/// Serialize a document to body bytes, preserving arbitrary-precision JSON numbers, every object's
+/// members in key order ([`KeyOrdered`]).
 #[inline]
-pub fn to_vec<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, serde_json::Error> {
-    serde_json::to_vec(value)
+pub fn to_vec<T: serde::Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, serde_json::Error> {
+    if map_keys_sorted() {
+        return serde_json::to_vec(value);
+    }
+    serde_json::to_vec(&KeyOrdered(&serde_json::to_value(value)?))
 }
 
-/// Serialize a document onto the end of `out`, in place (no intermediate buffer). A document that
-/// does not serialize adds nothing, as `to_vec(..).unwrap_or_default()` appended nothing.
+/// Serialize a document onto the end of `out`, in place (no intermediate buffer), every object's
+/// members in key order. A document that does not serialize adds nothing, as
+/// `to_vec(..).unwrap_or_default()` appended nothing.
 #[inline]
 pub fn write_into<T: serde::Serialize + ?Sized>(out: &mut Vec<u8>, value: &T) {
     let mark = out.len();
-    if serde_json::to_writer(&mut *out, value).is_err() {
+    let written = if map_keys_sorted() {
+        serde_json::to_writer(&mut *out, value)
+    } else {
+        match serde_json::to_value(value) {
+            Ok(document) => serde_json::to_writer(&mut *out, &KeyOrdered(&document)),
+            Err(e) => Err(e),
+        }
+    };
+    if written.is_err() {
         out.truncate(mark);
     }
 }
@@ -264,10 +277,42 @@ pub fn map_keys_sorted() -> bool {
     })
 }
 
-/// Serialize a document to a `String` (error envelopes, SSE-event data) with exact numbers.
+/// Serialize a document to a `String` (error envelopes, SSE-event data) with exact numbers, every
+/// object's members in key order ([`KeyOrdered`]).
 #[inline]
-pub fn to_string<T: serde::Serialize>(value: &T) -> Result<String, serde_json::Error> {
-    serde_json::to_string(value)
+pub fn to_string<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, serde_json::Error> {
+    if map_keys_sorted() {
+        return serde_json::to_string(value);
+    }
+    serde_json::to_string(&KeyOrdered(&serde_json::to_value(value)?))
+}
+
+/// A document written with every object's members in key order, whatever order its map holds them
+/// in. 1.5.5 wrote every body this plane serializes so: its `serde_json` maps were key-ordered.
+/// `serde_json`'s `preserve_order` feature turns every map in the build into an insertion-ordered
+/// one, and Cargo unifies features across a binary, so any crate linked beside this plane (the
+/// default distribution's A2A plane enables it) would otherwise reorder the members of every
+/// translated request and answer this plane writes. Writing the order here keeps the plane's bytes
+/// independent of the feature set it is linked with.
+struct KeyOrdered<'a>(&'a Value);
+
+impl serde::Serialize for KeyOrdered<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self.0 {
+            Value::Object(members) => {
+                let mut sorted: Vec<(&String, &Value)> = members.iter().collect();
+                sorted.sort_by(|a, b| a.0.cmp(b.0));
+                let mut map = serializer.serialize_map(Some(sorted.len()))?;
+                for (key, value) in sorted {
+                    map.serialize_entry(key, &KeyOrdered(value))?;
+                }
+                map.end()
+            }
+            Value::Array(items) => serializer.collect_seq(items.iter().map(KeyOrdered)),
+            scalar => scalar.serialize(serializer),
+        }
+    }
 }
 
 /// Sanitized one-line parse-error description for operator logs, never the raw library `Display`,

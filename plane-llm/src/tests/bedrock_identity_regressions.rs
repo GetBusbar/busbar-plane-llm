@@ -467,11 +467,12 @@ fn dropped_image_urls_keep_recorded_token_usage_and_no_image_charge() {
         br#"{"images":[],"metrics":{"latencyMs":0}}"#
     );
     let Some(Billing::Tokens(usage)) = whole.usage else {
-        panic!("reported image tokens must remain recorded")
+        panic!("reported gpt-image-1 tokens must bill")
     };
-    assert_eq!((usage.input, usage.output), (0, 0));
-    assert_eq!(usage.residual_units.get("image.input_tokens"), Some(&17));
-    assert_eq!(usage.residual_units.get("image.output_tokens"), Some(&19));
+    // Owner call ACCEPT (image-billing): the stated tokens bill as input / output on the
+    // cross-protocol seam too (they were residuals that billed nothing).
+    assert_eq!((usage.input, usage.output), (17, 19));
+    assert!(usage.residual_units.is_empty(), "{usage:?}");
     assert_eq!(
         whole.dropped,
         [

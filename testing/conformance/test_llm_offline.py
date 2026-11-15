@@ -83,36 +83,6 @@ printf '%s\\n' "$LLM_CONFORMANCE_RUNTIME_PYTHON"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "/usr/bin/python3")
 
-    def test_cached_subject_cannot_mask_unavailable_offline_inputs(self):
-        script = self.owner / "testing/conformance/llm.sh"
-        shutil.copyfile(REPO / "testing/conformance/llm.sh", script)
-        subprocess.run(["git", "-C", str(self.owner), "init", "-q"], check=True, timeout=30)
-        self.env["BUSBAR_PIN"] = "b" * 40
-        self.env["BUSBAR_CHECKOUT"] = str(self.owner)
-        output = self.root / "output"
-        output.mkdir()
-        self.env["CONFORMANCE_OUT"] = str(output)
-        self.env["BUSBAR_LLM_SPEC_CACHE"] = str(self.root / "missing-spec-cache")
-        # The fresh run stops at the missing runtime/cache before any oracle or build.
-        for name in tuple(self.env):
-            if name.startswith("BUSBAR_ORACLE_"):
-                self.env.pop(name)
-        key = subprocess.check_output(["bash", str(script), "--cache-key"], env=self.env,
-                                      text=True, timeout=30).strip()
-        cached = Path(self.env["CARGO_TARGET_DIR"]) / "llm-conformance" / key
-        cached.mkdir(parents=True)
-        shared = cached / "shared.json"
-        shared.write_text(json.dumps({"fail": "", "selftest_rc": 0, "run_rc": 0}))
-        subject = cached / "busbar"
-        subject.write_text("#!/bin/sh\nexit 99\n")
-        subject.chmod(0o755)
-        result = subprocess.run(["bash", str(script), "--subject"], env=self.env,
-                                capture_output=True, text=True, timeout=30)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn(str(subject), result.stdout)
-        self.assertTrue(json.loads(shared.read_text())["fail"])
-        self.assertFalse(self.attempts.exists())
-
 
 class OfflineSpecs(unittest.TestCase):
     def setUp(self):

@@ -219,3 +219,35 @@ fn parse_err_log_renders_the_same_log_text() {
     assert_eq!(parse_err_log(0).to_string(), "invalid JSON (0 bytes)");
     assert_eq!(parse_err_log(4096).to_string(), "invalid JSON (4096 bytes)");
 }
+
+/// 1.5.5 wrote every translated body with each object's members in key order (its `serde_json`
+/// maps were sorted). A crate linked beside the plane can switch `serde_json` to insertion-ordered
+/// maps (`preserve_order`, unified across the binary); the seam must write key order regardless.
+#[test]
+fn objects_serialize_in_key_order_whatever_order_they_were_built_in() {
+    let mut inner = serde_json::Map::new();
+    inner.insert("type".into(), Value::from("text"));
+    inner.insert("text".into(), Value::from("ping"));
+    let mut message = serde_json::Map::new();
+    message.insert("role".into(), Value::from("user"));
+    message.insert("content".into(), Value::Array(vec![Value::Object(inner)]));
+    let mut body = serde_json::Map::new();
+    body.insert(
+        "messages".into(),
+        Value::Array(vec![Value::Object(message)]),
+    );
+    body.insert("max_tokens".into(), Value::from(4096));
+    body.insert("stream".into(), Value::from(false));
+    body.insert("model".into(), Value::from("m-cap"));
+    let body = Value::Object(body);
+    let expected = r#"{"max_tokens":4096,"messages":[{"content":[{"text":"ping","type":"text"}],"role":"user"}],"model":"m-cap","stream":false}"#;
+    assert_eq!(to_string(&body).unwrap(), expected);
+    assert_eq!(to_vec(&body).unwrap(), expected.as_bytes());
+    let exact =
+        parse::<Value>(br#"{"z":27.0000000000000001,"a":{"y":1e+400,"b":[{"d":1,"c":2}]}}"#)
+            .unwrap();
+    assert_eq!(
+        to_string(&exact).unwrap(),
+        r#"{"a":{"b":[{"c":2,"d":1}],"y":1e+400},"z":27.0000000000000001}"#
+    );
+}

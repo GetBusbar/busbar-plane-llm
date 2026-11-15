@@ -14,17 +14,19 @@
 #   negative control  each planted defect (a form without the file, a field the spec does not declare,
 #                     truncated audio, an error body missing what ErrorResponse requires, a provider
 #                     reached by an unauthenticated call, ...) MUST be refused by the assertion it targets
-#   subject           busbar at the pin with THIS checkout's plane-llm (built once per check by llm.sh
-#                     --subject), booted with one openai provider (the recording mock, testing/audio-conformance/mock.py)
+#   subject           core's PUBLISHED binary (BUSBAR_BIN, fetched by plugin CI at .busbar-ref) with THIS
+#                     checkout's plane cdylib (BUSBAR_GOVERNANCE_TEST_PLANE_PLUGIN) packed by core's published
+#                     packer (BUSBAR_PLUGIN_PACK_BIN) and dropped into plugins.dir; nothing builds core.
+#                     Booted with one openai provider (the recording mock, testing/audio-conformance/mock.py)
 #                     and the keys auth chain; per op three cases: `ok`, `error` (the
 #                     provider answers 400), `unauthenticated` (no busbar key)
-# `pass` only when all three hold. A subject that cannot be built or booted is `fail` (armed).
+# `pass` only when all three hold. A subject that cannot be packed or booted is `fail` (armed).
 #
 # The subject run is done ONCE per check into a cache beside the verdicts; each suite judges its op.
 set -uo pipefail
 op="${1:?usage: audio.sh transcribe|tts}"
 case "$op" in transcribe|tts) ;; *) echo "audio.sh: unknown op $op" >&2; exit 2 ;; esac
-: "${CONFORMANCE_SUITE:?}" "${CONFORMANCE_OUT:?}" "${BUSBAR_CHECKOUT:?}" "${BUSBAR_PIN:?}"
+: "${CONFORMANCE_SUITE:?}" "${CONFORMANCE_OUT:?}"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 A="$repo/testing/audio-conformance"
 H="$repo/testing/llm-conformance"
@@ -56,19 +58,32 @@ subject_run() {
   printf '%s\n' "${LLM_CONFORMANCE_RUNTIME_PYTHON:-/usr/bin/python3}" >"$run/python"
   [ -n "$fail" ] || bash "$H/vendor.sh" >"$run/vendor.log" 2>&1 || fail="the pinned specs could not be vendored (see vendor.log)"
 
-  # the subject: busbar at the pin with this checkout's plane-llm, the build the llm suites judge
-  local bin=""
+  # the subject: core's published binary with this checkout's plane dropped in. Plugin CI exports all
+  # three at .busbar-ref (the binary, its packer) and from this workspace's build (the cdylib); any one
+  # missing is a FAILURE, never a skip.
+  local bin="${BUSBAR_BIN:-}" pack="${BUSBAR_PLUGIN_PACK_BIN:-}" lib="${BUSBAR_GOVERNANCE_TEST_PLANE_PLUGIN:-}" v
+  local W="$run/boot" pin=""
+  for v in BUSBAR_BIN BUSBAR_PLUGIN_PACK_BIN BUSBAR_GOVERNANCE_TEST_PLANE_PLUGIN; do
+    [ -n "$fail" ] || [ -f "${!v:-}" ] || fail="$v names no file (plugin CI exports it: core's published binaries at .busbar-ref, this plane's cdylib)"
+  done
+  # Packed unsigned by core's own packer (dev only: loaded under plugins.trust.allow_unsigned) and pinned
+  # by the archive's sha256, as an operator pins a dropped-in plane (docs/plugins.md, bootstrap pins).
   if [ -z "$fail" ]; then
-    bin="$(CONFORMANCE_SUITE=llm-openai CONFORMANCE_OUT="$(dirname "$CONFORMANCE_OUT")/llm-subject" \
-      bash "$repo/testing/conformance/llm.sh" --subject 2>"$run/subject.log" | tail -n 1)"
-    [ -n "$bin" ] && [ -x "$bin" ] || fail="busbar with this plane could not be built (see subject.log: $(tail -n 2 "$run/subject.log" | tr '\n' ' '))"
+    mkdir -p "$W/plugins"
+    env -u BUSBAR_SIGN_KEY "$pack" pack --lib "$lib" --name busbar-plane-llm --alias llm --kind plane \
+      --version "$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo/plane-llm-plugin/Cargo.toml" | head -n 1)" \
+      --publisher busbar --description "llm plane audio conformance subject" --license Apache-2.0 \
+      --out "$W/plugins/busbar-plane-llm.tar.gz" --allow-unsigned >"$run/pack.log" 2>&1 \
+      || fail="the published packer could not pack this plane's cdylib: $(tail -n 3 "$run/pack.log" | tr '\n' ' ')"
   fi
+  [ -n "$fail" ] || pin="$(sha <"$W/plugins/busbar-plane-llm.tar.gz")"
 
-  # the boot: one openai provider (the recording mock), one model, the keys auth chain, written in the
-  # 1.5.5 grammar every operator's config starts from and brought to this build's grammar by the
+  # the boot: one openai provider (the recording mock), one model, the keys auth chain, the memory store
+  # and core's open admin chain on loopback (no admin-auth plugin: a plugin is tested alone), written in
+  # the 1.5.5 grammar every operator's config starts from and brought to this build's grammar by the
   # build's own `--migrate-config` when it refuses it (as an upgrading operator does)
-  local W="$run/boot" L Ad M mpid="" bpid="" tok="audio-conformance-admin"
-  local benv=(BUSBAR_CONFIG="$W/config.yaml" BUSBAR_PROVIDERS="$W/providers.yaml" AUDIO_UPSTREAM_KEY=unused BUSBAR_ADMIN_TOKEN="$tok")
+  local L Ad M mpid="" bpid=""
+  local benv=(BUSBAR_CONFIG="$W/config.yaml" AUDIO_UPSTREAM_KEY=unused BUSBAR_STATE_FILE=)
   if [ -z "$fail" ]; then
     mkdir -p "$W"; L="$(port)"; Ad="$(port)"; M="$(port)"
     echo ok >"$run/mode"; : >"$run/upstream.jsonl"
@@ -78,17 +93,23 @@ subject_run() {
     cat >"$W/config.yaml" <<YAML
 listen: "127.0.0.1:$L"
 admin_listen: "127.0.0.1:$Ad"
+admin_require_mtls: false
+store: { module: memory }
 advanced:
   allow_destinations: ["127.0.0.1"]   # the provider is the loopback mock (the destination guard's documented exception)
-identity-providers:
-  admin-tokens:
-    module: admin-tokens
-    token: { env: BUSBAR_ADMIN_TOKEN }
+plugins:
+  enabled: true
+  dir: "$W/plugins"
+  fetch:
+    - url: "https://plugins.example/busbar-plane-llm.tar.gz"
+      sha256: "$pin"
+  trust:
+    allow_unsigned: true
 auth:
   chain:
     - keys
   signing_key: { file: "$W/signing.key" }
-  admin_auth: [admin-tokens]
+  admin_auth: []
 groups:
   conformance:
     limits:
@@ -105,14 +126,14 @@ pools:
       - model: m-openai-chat
 YAML
   fi
-  if [ -z "$fail" ] && ! env "${benv[@]}" "$bin" --validate >"$run/validate.log" 2>&1; then
+  if [ -z "$fail" ] && ! (cd "$W" && env "${benv[@]}" "$bin" --validate) >"$run/validate.log" 2>&1; then
     "$bin" --migrate-config "$W/config.yaml" >"$W/config.migrated" 2>>"$run/validate.log" && [ -s "$W/config.migrated" ] \
       && cp "$W/config.yaml" "$W/config.1.5.5.yaml" && mv "$W/config.migrated" "$W/config.yaml"
-    env "${benv[@]}" "$bin" --validate >>"$run/validate.log" 2>&1 \
+    (cd "$W" && env "${benv[@]}" "$bin" --validate) >>"$run/validate.log" 2>&1 \
       || fail="busbar refuses the boot config, migrated or not: $(grep -v '^\s*$' "$run/validate.log" | tail -n 6 | tr '\n' ' ' | cut -c1-600)"
   fi
   if [ -z "$fail" ]; then
-    env "${benv[@]}" RUST_LOG=warn "$bin" </dev/null >"$run/busbar.log" 2>&1 & bpid=$!
+    (cd "$W" && exec env "${benv[@]}" RUST_LOG=warn "$bin" </dev/null >"$run/busbar.log" 2>&1) & bpid=$!
     local i=0
     while [ $i -lt 400 ]; do
       curl -fsS -m 1 -o /dev/null "http://127.0.0.1:$L/healthz" 2>/dev/null && break
@@ -124,7 +145,7 @@ YAML
   fi
   local ORACLE_TOKEN_OK=""
   if [ -z "$fail" ]; then
-    curl -sS -m 10 -X POST "http://127.0.0.1:$Ad/api/v1/admin/keys" -H "Authorization: Bearer $tok" \
+    curl -sS -m 10 -X POST "http://127.0.0.1:$Ad/api/v1/admin/keys" \
       -H 'Content-Type: application/json' -d '{"name":"audio-conformance","group":"conformance"}' >"$run/mint.json" 2>>"$run/config.log"
     ORACLE_TOKEN_OK="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("token") or "")' "$run/mint.json" 2>/dev/null)"
     [ -n "$ORACLE_TOKEN_OK" ] || fail="the admin API minted no key: $(head -c 300 "$run/mint.json")"

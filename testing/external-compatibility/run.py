@@ -174,7 +174,7 @@ pools:
   compatibility:
     members: [{{ model: {FIXTURE_MODEL} }}]
 ''')
-    env = {**env, 'BUSBAR_CONFIG': str(config), 'BUSBAR_PROVIDERS': str(work/'providers.yaml'),
+    env = {**env, 'BUSBAR_CONFIG': str(config),
            'BUSBAR_ADMIN_TOKEN': 'external-compatibility-local-admin', 'EXTERNAL_FIXTURE_KEY': 'fixture-only'}
     with (work/'validation.log').open('wb') as log:
         valid = subprocess.run([str(binary), '--validate'], env=env, stdout=log, stderr=log)
