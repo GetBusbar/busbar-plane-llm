@@ -227,3 +227,43 @@ mod reach_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod no_destination_tests {
+    use super::*;
+    use busbar_contract::abi::sdk::migrate::SOURCE_DOCUMENTS;
+    use serde_json::json;
+
+    /// P6 (r26): the provider hosts are core's (its candidate walk and `config::allow_dest`), so
+    /// `migrate` raises no destination need on the C2 (m)(2) fixtures: a private-looking provider
+    /// host, a token host, and a catalog-only provider no model names.
+    #[test]
+    fn migrate_raises_no_destination_need_on_the_m2_fixture() {
+        let fixtures = [
+            json!({"providers": {"local": {"base_url": "http://ollama.internal:11434"}}}),
+            json!({
+                "providers": {
+                    "used": {"base_url": "http://10.20.0.1:8000", "token_url": "http://10.20.0.9/t"},
+                    "authored": {"base_url": "http://10.20.0.2"},
+                    "catalog-only": {"base_url": "http://10.20.0.3", "token_url": "http://10.20.0.4/t"}
+                },
+                "models": {"m": {"provider": "used"}},
+                SOURCE_DOCUMENTS: {"providers": {
+                    "authored": {"authored": {}},
+                    "catalog": {"used": {}, "authored": {}, "catalog-only": {}}
+                }}
+            }),
+        ];
+        for settings in fixtures {
+            for from in ["1.5.5", "1.6.0"] {
+                let needs = LlmMigration::migrate(settings.clone(), from).needs;
+                assert!(
+                    !needs
+                        .iter()
+                        .any(|n| matches!(n, MigrateNeed::AllowDestinationIfPrivate(_))),
+                    "destination need raised from {from}: {needs:?}"
+                );
+            }
+        }
+    }
+}
