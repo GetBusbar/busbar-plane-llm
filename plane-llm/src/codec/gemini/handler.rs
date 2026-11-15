@@ -201,7 +201,7 @@ pub fn write_transcription_request(r: &crate::codec::ir::audio::TranscriptionReq
     if let Some(t) = r.temperature {
         body[FIELD_GENERATION_CONFIG] = json!({ "temperature": t });
     }
-    Bytes::from(serde_json::to_vec(&body).unwrap_or_default())
+    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
 }
 
 /// IR to Gemini transcription response wire ([`GeminiTranscription::write_response`]).
@@ -236,7 +236,7 @@ pub fn write_transcription_response(r: &crate::codec::ir::audio::TranscriptionRe
         }
     }
     WireBody::json(SlabBytes::from(
-        serde_json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::to_vec(&body).unwrap_or_default(),
     ))
 }
 
@@ -298,7 +298,7 @@ pub fn write_speech_request(r: &crate::codec::ir::audio::SpeechReq) -> Bytes {
         (FIELD_GENERATION_CONFIG): { (FIELD_RESPONSE_MODALITIES): [GEMINI_AUDIO], "speechConfig": null },
     });
     body[FIELD_GENERATION_CONFIG]["speechConfig"] = speech_config;
-    Bytes::from(serde_json::to_vec(&body).unwrap_or_default())
+    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
 }
 
 /// IR to Gemini TTS response wire ([`GeminiSpeech::write_response`]).
@@ -314,7 +314,7 @@ pub fn write_speech_response(r: &SpeechResp) -> WireBody {
         }],
     });
     WireBody::json(SlabBytes::from(
-        serde_json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::to_vec(&body).unwrap_or_default(),
     ))
 }
 
@@ -371,7 +371,7 @@ pub fn write_image_request(r: &crate::codec::ir::image::ImageReq) -> Bytes {
         (keys::PARAMETERS): null,
     });
     body[keys::PARAMETERS] = params;
-    Bytes::from(serde_json::to_vec(&body).unwrap_or_default())
+    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
 }
 
 /// IR to Imagen `:predict` response wire ([`GeminiImage::write_response`]).
@@ -391,7 +391,7 @@ pub fn write_image_response(r: &crate::codec::ir::image::ImageResp) -> WireBody 
 
     let body = json!({ (FIELD_PREDICTIONS): predictions });
     WireBody::json(SlabBytes::from(
-        serde_json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::to_vec(&body).unwrap_or_default(),
     ))
 }
 
@@ -464,7 +464,7 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
     if let Some(t) = &r.title {
         body[keys::TITLE] = json!(t);
     }
-    Bytes::from(serde_json::to_vec(&body).unwrap_or_default())
+    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
 }
 
 /// IR to Gemini `:embedContent` response wire (the embeddings `OperationHandler::write_response`).
@@ -478,7 +478,7 @@ pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
         })
         .unwrap_or_default();
     WireBody::json(SlabBytes::from(
-        serde_json::to_vec(&json!({ (keys::EMBEDDING): { (FIELD_VALUES): values } }))
+        crate::codec::json::to_vec(&json!({ (keys::EMBEDDING): { (FIELD_VALUES): values } }))
             .unwrap_or_default(),
     ))
 }

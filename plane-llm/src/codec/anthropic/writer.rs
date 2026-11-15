@@ -855,7 +855,7 @@ impl ProtocolWriter for AnthropicWriter {
                     }
                     crate::codec::ir::IrBlock::Json(v) => Some(serde_json::json!({
                         (keys::TYPE): keys::TEXT,
-                        (keys::TEXT): serde_json::to_string(v).unwrap_or_default(),
+                        (keys::TEXT): crate::codec::json::to_string(v).unwrap_or_default(),
                         (keys::CITATIONS): null,
                     })),
                     crate::codec::ir::IrBlock::HostedToolRecord { .. } => {
