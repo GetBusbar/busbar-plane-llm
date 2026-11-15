@@ -13,15 +13,19 @@
 #
 #   1. CONTROL           testing/llm-conformance/selftest.sh: known-good vendor/1.5.5 fixtures validate
 #   2. NEGATIVE CONTROL  the same selftest plants bad responses, streams and gaps; each MUST be refused
-#   3. SUBJECT           core's PUBLISHED binary (BUSBAR_BIN, fetched by plugin CI at .busbar-ref) with THIS
-#                        checkout's plane cdylib (BUSBAR_GOVERNANCE_TEST_PLANE_PLUGIN) packed by core's published
-#                        packer (BUSBAR_PLUGIN_PACK_BIN) and dropped into plugins.dir, recorded by the shared
-#                        oracle (BUSBAR_ORACLE_BIN: busbar-release's `busbar-oracle`, pinned by plugin CI)
-#                        with `record --plugin`; every owed row must PASS, none may SKIP. Core alone links
-#                        no store and no secret module, so the oracle's config (`store: {module: memory}`,
-#                        `{file: ...}` and `{env: ...}` secrets) also gets busbar-store-memory, busbar-secret-file
-#                        and busbar-secret-env, dropped in the same way (testing/conformance/plugins;
-#                        ci/conformance.yml provides each as BUSBAR_CONFORMANCE_PACK_<REPO>)
+#   3. SUBJECT           core's PUBLISHED test-harness build (BUSBAR_TEST_HARNESS_BIN, fetched by plugin CI at
+#                        .busbar-ref) with THIS checkout's plane cdylib, packed by ci/conformance.yml and signed
+#                        with the job's throwaway key (BUSBAR_CONFORMANCE_SELF_PACK), dropped into plugins.dir and
+#                        recorded by the shared oracle (BUSBAR_ORACLE_BIN: busbar-release's `busbar-oracle`,
+#                        pinned by plugin CI) with `record --plugin`; every owed row must PASS, none may SKIP.
+#                        The harness build trusts that key as first-party (BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY,
+#                        handed to every boot by the oracle), so the plane gets the provider egress core grants
+#                        first-party plugins only; an unsigned plane is refused it (HARNESS-SIGN, busbar-release
+#                        !521). Core alone links no store and no secret module, so the oracle's config
+#                        (`store: {module: memory}`, `{file: ...}` and `{env: ...}` secrets) also gets
+#                        busbar-store-memory, busbar-secret-file and busbar-secret-env, dropped in the same way
+#                        (testing/conformance/plugins; ci/conformance.yml provides each, signed with the same
+#                        key, as BUSBAR_CONFORMANCE_PACK_<REPO>)
 # A dialect is `pass` only when all three hold. A subject that cannot be packed, booted or recorded is `fail`
 # (armed), never a skip.
 #
@@ -31,8 +35,8 @@
 # routing and cooldown: upstream_down). They run in busbar-release ci/qa.yml (the oracle, on the drop set).
 # Every other llm cell (the ok*, malformed and stream_upstream_* wire shapes) is owed.
 #
-# Env: CONFORMANCE_SUITE, CONFORMANCE_OUT (plugin CI sets both per line), BUSBAR_BIN, BUSBAR_PLUGIN_PACK_BIN,
-# BUSBAR_GOVERNANCE_TEST_PLANE_PLUGIN, BUSBAR_ORACLE_BIN, BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY,
+# Env: CONFORMANCE_SUITE, CONFORMANCE_OUT (plugin CI sets both per line), BUSBAR_TEST_HARNESS_BIN,
+# BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY, BUSBAR_CONFORMANCE_SELF_PACK, BUSBAR_ORACLE_BIN, BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY,
 # BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE, BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_ENV, BUSBAR_CHECKOUT (core at
 # .busbar-ref: the cell universe and the shared verdict the harness reads).
 # Needs: python3 (controller-installed or a hash-pinned venv) for the harness, curl.
@@ -70,10 +74,16 @@ fi
 # ── the shared run ───────────────────────────────────────────────────────────────────────────────
 shared_run() {
   local fail="$runtime_fail" v
-  # The subject's inputs: plugin CI exports the published binary and packer (.busbar-ref), this plane's
-  # cdylib (this workspace's build), the pinned oracle and core's checkout. Any one missing is a FAILURE.
-  for v in BUSBAR_BIN BUSBAR_PLUGIN_PACK_BIN BUSBAR_GOVERNANCE_TEST_PLANE_PLUGIN BUSBAR_ORACLE_BIN; do
-    [ -n "$fail" ] || [ -f "${!v:-}" ] || fail="$v names no file (plugin CI exports it: core's published binary and packer at .busbar-ref, this plane's cdylib, the pinned busbar-oracle)"
+  # The subject's inputs: plugin CI exports core's published test-harness build (.busbar-ref) and the job's
+  # first-party key, this plane's harness-signed pack (this workspace's build), the pinned oracle and core's
+  # checkout. Any one missing is a FAILURE. Without the harness build no cell can pass (core refuses an
+  # unsigned plane its provider egress), so that is said first, not left to surface as an egress refusal.
+  [ -n "$fail" ] || [ -f "${BUSBAR_TEST_HARNESS_BIN:-}" ] \
+    || fail="BUSBAR_TEST_HARNESS_BIN names no file: core at .busbar-ref has no harness build (busbar-testharness-x86_64, published by core's dev pipeline since busbar-release HARNESS-SIGN !521), so this plane cannot be first-party and gets no provider egress"
+  [ -n "$fail" ] || [ -n "${BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY:-}" ] \
+    || fail="BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY is empty (ci/conformance.yml exports the job key's public half beside BUSBAR_TEST_HARNESS_BIN)"
+  for v in BUSBAR_CONFORMANCE_SELF_PACK BUSBAR_ORACLE_BIN; do
+    [ -n "$fail" ] || [ -f "${!v:-}" ] || fail="$v names no file (plugin CI exports it: this plane's harness-signed pack, the pinned busbar-oracle; the conformance job log says why a self pack was not made)"
   done
   # The store and secret module the oracle's config names, packed by ci/conformance.yml from their newest
   # green dev packages (testing/conformance/plugins).
@@ -100,18 +110,11 @@ shared_run() {
     llm_python "$repo" "$TGT" >"$D/venv.log" 2>&1 || fail="the hash-pinned python environment could not be built (see venv.log)"
   fi
 
-  # This plane's cdylib packed unsigned by core's own packer (dev only: the oracle admits it under
-  # plugins.trust.allow_unsigned and pins the archive by its sha256, as an operator pins a dropped-in plane).
-  local archive="$S/busbar-plane-llm.tar.gz"
-  if [ -z "$fail" ]; then
-    env -u BUSBAR_SIGN_KEY "$BUSBAR_PLUGIN_PACK_BIN" pack --lib "$BUSBAR_GOVERNANCE_TEST_PLANE_PLUGIN" \
-      --name busbar-plane-llm --alias llm --kind plane \
-      --version "$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo/plane-llm-plugin/Cargo.toml" | head -n 1)" \
-      --publisher busbar --description "llm plane wire conformance subject" --license Apache-2.0 \
-      --out "$archive" --allow-unsigned >"$D/pack.log" 2>&1 \
-      || fail="the published packer could not pack this plane's cdylib: $(tail -n 3 "$D/pack.log" | tr '\n' ' ')"
-  fi
-  [ -n "$fail" ] || say "subject: core $(sha <"$BUSBAR_BIN" | cut -c1-16) + busbar-plane-llm.tar.gz $(sha <"$archive" | cut -c1-16) + busbar-store-memory $(sha <"$BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY" | cut -c1-16) + busbar-secret-file $(sha <"$BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE" | cut -c1-16) + busbar-secret-env $(sha <"$BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_ENV" | cut -c1-16)"
+  # This plane's cdylib as ci/conformance.yml packed and harness-signed it (kind, alias and declares from
+  # core's pin vector). The oracle leaves a signed archive signed and pins it by its sha256, as an operator
+  # pins a dropped-in plane.
+  local archive="${BUSBAR_CONFORMANCE_SELF_PACK:-}"
+  [ -n "$fail" ] || say "subject: core harness build $(sha <"$BUSBAR_TEST_HARNESS_BIN" | cut -c1-16) + $(basename "$archive") $(sha <"$archive" | cut -c1-16) + busbar-store-memory $(sha <"$BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY" | cut -c1-16) + busbar-secret-file $(sha <"$BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE" | cut -c1-16) + busbar-secret-env $(sha <"$BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_ENV" | cut -c1-16)"
 
   # 1+2. CONTROL and NEGATIVE CONTROL: the harness's own selftest (BUSBAR_CHECKOUT supplies the shared verdict).
   local st_rc=0
@@ -125,7 +128,7 @@ shared_run() {
   local rec_rc=0 run_rc=0 failed
   if [ -z "$fail" ]; then
     say "=== subject: record the llm wire cells on the published host"
-    "$BUSBAR_ORACLE_BIN" record --busbar-repo "$BUSBAR_CHECKOUT" --candidate-bin "$BUSBAR_BIN" \
+    "$BUSBAR_ORACLE_BIN" record --busbar-repo "$BUSBAR_CHECKOUT" --candidate-bin "$BUSBAR_TEST_HARNESS_BIN" \
       --plugin "$archive" --plugin "$BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY" \
       --plugin "$BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE" --plugin "$BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_ENV" \
       --family llm --filter "^llm\\|.*\\|($kept)(@[^|]*)?\$" \

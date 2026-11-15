@@ -14,9 +14,11 @@
 #   negative control  each planted defect (a form without the file, a field the spec does not declare,
 #                     truncated audio, an error body missing what ErrorResponse requires, a provider
 #                     reached by an unauthenticated call, ...) MUST be refused by the assertion it targets
-#   subject           core's PUBLISHED binary (BUSBAR_BIN, fetched by plugin CI at .busbar-ref) with THIS
-#                     checkout's plane cdylib (BUSBAR_GOVERNANCE_TEST_PLANE_PLUGIN) packed by core's published
-#                     packer (BUSBAR_PLUGIN_PACK_BIN) and dropped into plugins.dir; nothing builds core.
+#   subject           core's PUBLISHED test-harness build (BUSBAR_TEST_HARNESS_BIN, fetched by plugin CI at
+#                     .busbar-ref) with THIS checkout's plane cdylib, packed by ci/conformance.yml and signed with
+#                     the job's throwaway key (BUSBAR_CONFORMANCE_SELF_PACK), dropped into plugins.dir and booted
+#                     with BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY, so the plane is first-party and gets its provider
+#                     egress (an unsigned plane is refused it; HARNESS-SIGN, busbar-release !521); nothing builds core.
 #                     Booted with one openai provider (the recording mock, testing/audio-conformance/mock.py)
 #                     and the keys auth chain, on busbar-store-memory, busbar-secret-file and busbar-secret-env
 #                     dropped in beside it (testing/conformance/plugins); per op three cases: `ok`, `error` (the
@@ -59,14 +61,19 @@ subject_run() {
   printf '%s\n' "${LLM_CONFORMANCE_RUNTIME_PYTHON:-/usr/bin/python3}" >"$run/python"
   [ -n "$fail" ] || bash "$H/vendor.sh" >"$run/vendor.log" 2>&1 || fail="the pinned specs could not be vendored (see vendor.log)"
 
-  # the subject: core's published binary with this checkout's plane dropped in. Plugin CI exports all
-  # three at .busbar-ref (the binary, its packer) and from this workspace's build (the cdylib); any one
-  # missing is a FAILURE, never a skip.
-  local bin="${BUSBAR_BIN:-}" pack="${BUSBAR_PLUGIN_PACK_BIN:-}" lib="${BUSBAR_GOVERNANCE_TEST_PLANE_PLUGIN:-}" v
+  # the subject: core's published test-harness build with this checkout's harness-signed plane dropped in.
+  # Plugin CI exports the build at .busbar-ref, the job's first-party key and the self pack (this
+  # workspace's build); any one missing is a FAILURE, never a skip. Without the harness build the plane is
+  # refused its provider egress, so that is said first.
+  local bin="${BUSBAR_TEST_HARNESS_BIN:-}" self="${BUSBAR_CONFORMANCE_SELF_PACK:-}" v
+  local fpk="${BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY:-}"
   local W="$run/boot" pin=""
-  for v in BUSBAR_BIN BUSBAR_PLUGIN_PACK_BIN BUSBAR_GOVERNANCE_TEST_PLANE_PLUGIN; do
-    [ -n "$fail" ] || [ -f "${!v:-}" ] || fail="$v names no file (plugin CI exports it: core's published binaries at .busbar-ref, this plane's cdylib)"
-  done
+  [ -n "$fail" ] || [ -f "$bin" ] \
+    || fail="BUSBAR_TEST_HARNESS_BIN names no file: core at .busbar-ref has no harness build (busbar-testharness-x86_64, published by core's dev pipeline since busbar-release HARNESS-SIGN !521), so this plane cannot be first-party and gets no provider egress"
+  [ -n "$fail" ] || [ -n "$fpk" ] \
+    || fail="BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY is empty (ci/conformance.yml exports the job key's public half beside BUSBAR_TEST_HARNESS_BIN)"
+  [ -n "$fail" ] || [ -f "$self" ] \
+    || fail="BUSBAR_CONFORMANCE_SELF_PACK names no file (ci/conformance.yml packs and signs this plane's cdylib; its log says why it did not)"
   # Core alone links no store and no secret module: the boot config's `store: { module: memory }` and
   # `{ file: ... }` signing key and `{ env: ... }` provider key need busbar-store-memory, busbar-secret-file and
   # busbar-secret-env, packed by ci/conformance.yml from their newest green dev packages
@@ -76,15 +83,13 @@ subject_run() {
   for v in BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_ENV; do
     [ -n "$fail" ] || [ -f "${!v:-}" ] || fail="$v names no file (ci/conformance.yml provides it for testing/conformance/plugins; see ci-reports/conformance-plugins.json)"
   done
-  # Packed unsigned by core's own packer (dev only: loaded under plugins.trust.allow_unsigned) and pinned
-  # by the archive's sha256, as an operator pins a dropped-in plane (docs/plugins.md, bootstrap pins).
+  # Every pack is signed with the job's key (first-party to the harness build, so no allow_unsigned: a bad
+  # signature is a refusal) and pinned by the archive's sha256, as an operator pins a dropped-in plane
+  # (docs/plugins.md, bootstrap pins).
   if [ -z "$fail" ]; then
     mkdir -p "$W/plugins"
-    env -u BUSBAR_SIGN_KEY "$pack" pack --lib "$lib" --name busbar-plane-llm --alias llm --kind plane \
-      --version "$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo/plane-llm-plugin/Cargo.toml" | head -n 1)" \
-      --publisher busbar --description "llm plane audio conformance subject" --license Apache-2.0 \
-      --out "$W/plugins/busbar-plane-llm.tar.gz" --allow-unsigned >"$run/pack.log" 2>&1 \
-      || fail="the published packer could not pack this plane's cdylib: $(tail -n 3 "$run/pack.log" | tr '\n' ' ')"
+    cp "$self" "$W/plugins/busbar-plane-llm.tar.gz" \
+      || fail="this plane's self pack could not be dropped into $W/plugins"
   fi
   if [ -z "$fail" ]; then
     cp "$mem" "$W/plugins/busbar-store-memory.tar.gz" && cp "$sfile" "$W/plugins/busbar-secret-file.tar.gz" \
@@ -100,7 +105,7 @@ subject_run() {
   # the 1.5.5 grammar every operator's config starts from and brought to this build's grammar by the
   # build's own `--migrate-config` when it refuses it (as an upgrading operator does)
   local L Ad M mpid="" bpid=""
-  local benv=(BUSBAR_CONFIG="$W/config.yaml" AUDIO_UPSTREAM_KEY=unused BUSBAR_STATE_FILE=)
+  local benv=(BUSBAR_CONFIG="$W/config.yaml" AUDIO_UPSTREAM_KEY=unused BUSBAR_STATE_FILE= BUSBAR_TEST_HARNESS_FIRST_PARTY_KEY="$fpk")
   if [ -z "$fail" ]; then
     mkdir -p "$W"; L="$(port)"; Ad="$(port)"; M="$(port)"
     echo ok >"$run/mode"; : >"$run/upstream.jsonl"
@@ -126,8 +131,6 @@ plugins:
       sha256: "$sfile_pin"
     - url: "https://plugins.example/busbar-secret-env.tar.gz"
       sha256: "$senv_pin"
-  trust:
-    allow_unsigned: true
 auth:
   chain:
     - keys
