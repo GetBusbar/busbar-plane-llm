@@ -234,6 +234,21 @@ selftest() {
 # the path of the busbar it built with this plane on the last line of stdout (exit 1 when there is
 # none). The one-shot audio suites (audio.sh) judge that same build.
 mode=verdict; [ "${1:-}" = --subject ] && mode=subject
+# ARMED AND RED until the subject is ported (R-CONFORMANCE, owner 2026-11-15: plugins run against core's
+# published binary, never a core build). The shared run below builds busbar's dist/default with this
+# plane swapped in and records through the shadow oracle's trusted judge; plugin CI provides neither (its
+# cargo guard refuses the build, and it sets no BUSBAR_ORACLE_*), and the oracle cannot record a plane
+# dropped into the published core-alone binary. The port: the subject becomes BUSBAR_BIN with this
+# plane's cdylib packed by BUSBAR_PLUGIN_PACK_BIN (as audio.sh does), recorded by a recorder that can
+# drive a dropped-in plane; the judge (validate.py) and its controls are unchanged. Never a skip.
+if [ "$mode" = verdict ] && [ -z "${BUSBAR_ORACLE_RELEASE_REPO:-}" ]; then
+  why="not run: the llm wire subject still builds core and records through the trusted shadow oracle; plugin CI builds no core and has no oracle judge (port pending: the subject must be core's published BUSBAR_BIN with this plane dropped in)"
+  say "$why"
+  if [ -n "${CONFORMANCE_OUT:-}" ] && mkdir -p "$CONFORMANCE_OUT"; then
+    printf '{"suite": "%s", "armed": true, "status": "fail", "reason": "%s"}\n' "${CONFORMANCE_SUITE:-llm}" "$why" >"$CONFORMANCE_OUT/verdict.json"
+  fi
+  exit 1
+fi
 : "${CONFORMANCE_SUITE:?}" "${CONFORMANCE_OUT:?}" "${BUSBAR_CHECKOUT:?}" "${BUSBAR_PIN:?}"
 
 dialect="${CONFORMANCE_SUITE#llm-}"
