@@ -187,12 +187,18 @@ fn attempt(p: &Plugin<Plane>, unit: u64, member: &'static [u8], pool: &'static [
 /// and exactly one `rejected` `egress.unrepresentable` row whose resource is `<reason> on
 /// <dialect> member <member>`.
 fn assert_refused(a: &Attempted, reason: &str, on: &str) {
+    assert_refused_as(a, reason, on, "invalid_request");
+}
+
+/// [`assert_refused`] for a caller whose dialect spells the invalid-request kind `wire_kind` (Gemini's
+/// error envelope states it as the `INVALID_ARGUMENT` status).
+fn assert_refused_as(a: &Attempted, reason: &str, on: &str, wire_kind: &str) {
     assert_eq!(a.outcome, Outcome::Ready, "{a:?}");
     assert_eq!(a.status, 400, "{a:?}");
     assert!(a.done && !a.to_far_end, "{a:?}");
     assert_eq!(a.verdict, VERDICT_NONE, "no failover strike: {a:?}");
     assert_ne!(a.verdict, VERDICT_RETRY);
-    assert!(a.emitted.contains("invalid_request"), "{a:?}");
+    assert!(a.emitted.contains(wire_kind), "{a:?}");
     assert_eq!(a.records.len(), 1, "{a:?}");
     let (kind, op, action, resource) = &a.records[0];
     assert_eq!((*kind, *op), (AUDIT_REJECTED, RECORD_AUDIT), "{a:?}");
@@ -258,10 +264,11 @@ fn schema_less_json_from_gemini_and_responses_is_refused_on_a_native_lane() {
         br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}],
             "generationConfig":{"responseMimeType":"application/json"}}"#,
     );
-    assert_refused(
+    assert_refused_as(
         &attempt(&p, 4, b"native-m", b"p"),
         SCHEMA_LESS,
         "on anthropic member native-m",
+        "INVALID_ARGUMENT",
     );
     arrive(
         &p,

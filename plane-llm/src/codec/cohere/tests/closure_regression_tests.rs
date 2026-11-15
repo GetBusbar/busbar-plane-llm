@@ -159,8 +159,10 @@ fn whole_delivery_failure_keeps_reported_usage_in_both_cohere_directions() {
         let source = if egress == "cohere" {
             cohere_body()
         } else {
+            // No `id`: an OpenAI caller re-served its own dialect keeps a far-end id (1a456dc) and
+            // draws no entropy, so every direction here must mint one for the failure to bite.
             json!({
-                "id":"upstream-id", "model":"m", "object":"chat.completion",
+                "model":"m", "object":"chat.completion",
                 "choices":[{"index":0,"message":{"role":"assistant","content":"unwritten-answer-canary"},"finish_reason":"stop"}],
                 "usage":{"prompt_tokens":17,"completion_tokens":9,"total_tokens":26}
             })
