@@ -178,6 +178,10 @@ mod regression_relay_over_cap_leaf_billing;
 mod regression_relay_over_cap_titan;
 
 #[cfg(test)]
+#[path = "tests/relay_shadowed_decision.rs"]
+mod regression_relay_shadowed_decision;
+
+#[cfg(test)]
 #[path = "tests/reported_model.rs"]
 mod regression_reported_model;
 

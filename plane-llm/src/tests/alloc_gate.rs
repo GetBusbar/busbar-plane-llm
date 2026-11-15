@@ -406,5 +406,25 @@ fn a_pristine_relay_shares_the_arrivals_body() {
     );
 }
 
+/// F-RELAY-MODEL: the shadowed-decision check rides the relay's one scan. A clean same-dialect body
+/// carrying the decided members (and the decided objects whose own members are checked) is relayed
+/// as the caller sent it with no allocation.
+#[test]
+fn the_shadowed_decision_check_allocates_nothing_on_a_clean_relay() {
+    let shaping = served_generation();
+    let lane = shaping.lane("gpt-4o").expect("the lane");
+    let body: &[u8] = br#"{"model":"gpt-4o","stream":true,"stream_options":{"include_usage":true},
+        "max_tokens":16,"user":"u","metadata":{"user_id":"u"},
+        "messages":[{"role":"user","content":"hi"}],"tools":[]}"#;
+    let allocations = count_forward_allocations(|| {
+        let _ = std::hint::black_box(crate::exchange::attempt::relay_request(
+            lane.shape(),
+            "application/json",
+            std::hint::black_box(body),
+        ));
+    });
+    assert_eq!(allocations, 0);
+}
+
 #[path = "perf_harness.rs"]
 mod perf_harness;
