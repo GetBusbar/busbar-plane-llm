@@ -125,7 +125,7 @@ fn image_usage_takes_priority_over_array_counts_even_when_oversized() {
                 // `imagen_usage_metadata_does_not_suppress_capped_image_count`).
                 assert!(!end.open_units.contains_key("images"));
                 if usage.contains("input_tokens") {
-                    let tokens = end.usage.expect("reported gpt-image-1 tokens bill");
+                    let tokens = end.usage.clone().expect("reported gpt-image-1 tokens bill");
                     assert_eq!((tokens.input, tokens.output), (5, 2));
                     assert!(tokens.residual_units.is_empty(), "{tokens:?}");
                 }
