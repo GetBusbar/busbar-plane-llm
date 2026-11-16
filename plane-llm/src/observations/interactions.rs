@@ -268,7 +268,7 @@ fn decode_cursor(value: &str) -> Result<Inline<MAX_CURSOR>, &'static str> {
     Ok(cursor)
 }
 
-pub(super) fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id != "."
         && id != ".."

@@ -678,7 +678,7 @@ fn a_json_array_caller_reads_its_stream_as_one_array() {
 
 use crate::exchange::arrive::Arrived;
 use crate::exchange::attempt::stream_intent;
-use crate::exchange::reply::{At, Fault, Reply, ReplyCtx, Units, Verdict};
+use crate::exchange::reply::{At, Fault, Piece, Reply, ReplyCtx, Units, Verdict};
 use crate::exchange::shaping::Lane;
 
 fn lane(dialect: &'static str) -> Lane {

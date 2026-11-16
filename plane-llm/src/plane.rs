@@ -1320,6 +1320,7 @@ pub(crate) fn head_of(bytes: &[u8]) -> Result<Head<'_>, Fail> {
 }
 
 /// The one REFUSAL core handed (render's arg, or P_EXHAUSTED's bytes).
+#[derive(Debug)]
 pub(crate) struct Refusal<'a> {
     pub status: u16,
     pub code: u32,
