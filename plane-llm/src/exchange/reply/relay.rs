@@ -750,8 +750,7 @@ fn cow_or_nothing(out: Cow<'_, [u8]>) -> Fed<'_> {
 
 /// The fault an unreadable usage raises: it is billed (the floor), and it is still a fault.
 fn fault_unreadable(protocol: &str, delivered: usize) {
-    busbar_contract::diag_warn!(
-        busbar_contract::diagnostic::USAGE_TAP_DECODE_FAILED,
+    tracing::warn!(
         protocol,
         delivered,
         "usage is present but unreadable on a delivered response; billing the floor estimate, \

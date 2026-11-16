@@ -1,105 +1,234 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE PLANE'S 1.5.5 UPGRADE (the boot's migration, WBS r11 (c)): there is nothing for the plane to convert.
-//! It answers no credential need (the credential of a `jwt-bearer` provider is converted by the auth plugin
-//! that owns it, through core's binding, never named by the plane), no destination need (the provider hosts
-//! are core's, its candidate walk), and reads neither `providers` nor `SOURCE_DOCUMENTS`.
+//! THE PLANE'S OWN MIGRATION (IF §7.2, §12.10 item 2, round 31; MIGRATE-ON-BOOT P6/M3): `open` and
+//! `check` hand every bag here, on every load path (boot, reload, admin install), and this module alone
+//! knows the older shapes. It is keyed on the bag's own marker, `format`:
+//!
+//! - `format` = [`FORMAT`] (current): read as it is; nothing is written back (one marker read).
+//! - no `format` (the 1.5.5 shape): the settings the old door was opened with, `{pools, providers,
+//!   models, limits, webhooks, interactions}`. `pools`, `providers` and `models` are core's own
+//!   configuration (core files them from its own sections, its candidate walk resolves the provider
+//!   hosts), so they are dropped here and the plane answers **no** CORE_CFG for them, no destination and
+//!   no credential need (WBS r11 (c), round 18). `limits` keeps the request-shaping defaults this plane
+//!   applies (`default_max_tokens`, `reasoning_effort_budgets`, `request_body_max_bytes`); `webhooks` and
+//!   `interactions` were the plane's own sections and are kept as they were. The canonical bag is written
+//!   back through `Open::settled`.
+//! - `format` > [`FORMAT`]: REFUSED R_VERSION, text starting `NEWER`; any other `format`: REFUSED
+//!   R_VERSION. Nothing is written then.
+//!
+//! The plane holds no data of its own (its records are core's), so there is nothing else to convert.
 
-use busbar_contract::abi::sdk::migrate::{Migrate, Migrated};
+use busbar_plugin_abi::fail::{refused, Fail};
+use serde::Deserialize;
 use serde_json::Value;
 
-/// The plane's migration: the settings, unchanged, with no report and no need.
+use crate::exchange::webhook::Webhooks;
+use crate::observations::native_request::NativeConfig;
+use crate::settings::{config_refusal, Limits, Settings, FORMAT};
+
+/// What `open` answers for a bag: the settings it serves with, and the canonical bag to write back when
+/// the one it was given was older (`None` = the bag was current, nothing is written).
 #[derive(Debug)]
-pub struct LlmMigration;
-
-impl Migrate for LlmMigration {
-    type Kind = busbar_contract::plugin::markers::PlaneKind;
-    fn migrate_references(settings: Value, _from: &str) -> Migrated {
-        Migrated::new(settings, Vec::new(), Vec::new())
-    }
-    fn migrate(settings: Value, _from: &str) -> Migrated {
-        Migrated::new(settings, Vec::new(), Vec::new())
-    }
+pub struct Settled {
+    /// The settings the instance serves with.
+    pub settings: Settings,
+    /// The canonical bag, when the given one was older.
+    pub write_back: Option<Vec<u8>>,
 }
 
-#[cfg(test)]
-/// The settings a sealed [`Migrated`] carries, read back under the dev-only test kernel seal.
-fn settings_of(answer: &Migrated) -> serde_json::Value {
-    let seal = busbar_contract::caps::KernelSeal::acquire_for_kernel();
-    serde_json::to_value(
-        busbar_contract::abi::sdk::migrate::MigrationAnswer::from(answer.clone()).authoring(&seal),
-    )
-    .expect("migrated settings serialize")
+/// The 1.5.5 bag: the sections the old door read, each optional. Members core owns are read only so the
+/// bag reads; any other member (a section the old door ignored) is ignored as 1.5.5 ignored it.
+#[derive(Deserialize)]
+struct Bag155 {
+    #[serde(default)]
+    limits: Option<Limits155>,
+    #[serde(default)]
+    webhooks: Option<Webhooks>,
+    #[serde(default)]
+    interactions: Option<NativeConfig>,
 }
 
-#[cfg(test)]
-mod no_credential_need_tests {
-    use super::*;
-    use serde_json::json;
+/// The 1.5.5 `limits` section: core's section, of which this plane read three keys (the rest were core's
+/// and stay there).
+#[derive(Deserialize)]
+struct Limits155 {
+    #[serde(default)]
+    default_max_tokens: Option<u32>,
+    #[serde(default)]
+    reasoning_effort_budgets: Option<Budgets155>,
+    #[serde(default)]
+    request_body_max_bytes: Option<usize>,
+}
 
-    /// WBS r11 (c): `migrate` names no other plugin. The `jwt-bearer` provider's credential is
-    /// converted by the auth plugin that owns it (core's binding), never asked for by the plane, so
-    /// the plane answers no need on any 1.5.5 provider shape, reads no `SOURCE_DOCUMENTS`, and
-    /// returns the settings as they came.
-    #[test]
-    fn migrate_raises_no_credential_need_on_a_jwt_bearer_provider() {
-        let fixtures = [
-            json!({"providers": {"jwt": {"auth": "jwt-bearer", "api_key": {"env": "K"}}}}),
-            json!({"providers": {"p": {"api_key": {"env": "K"}}},
-                   busbar_contract::abi::sdk::migrate::SOURCE_DOCUMENTS: {"providers": {
-                       "authored": {"p": {"api_key": {"env": "K"}}}, "catalog": null}}}),
-        ];
-        for settings in fixtures {
-            let answer = LlmMigration::migrate(settings.clone(), "1.5.5");
-            assert!(
-                answer.needs.is_empty(),
-                "plane raised a need: {:?}",
-                answer.needs
-            );
-            assert_eq!(settings_of(&answer), settings);
-            let needs = LlmMigration::migrate_references(settings, "1.5.5").needs;
-            assert!(needs.is_empty(), "plane raised a need: {needs:?}");
+/// The 1.5.5 budget table: unknown efforts were ignored.
+#[derive(Clone, Copy, Deserialize)]
+struct Budgets155 {
+    #[serde(default)]
+    minimal: Option<u32>,
+    #[serde(default)]
+    low: Option<u32>,
+    #[serde(default)]
+    medium: Option<u32>,
+    #[serde(default)]
+    high: Option<u32>,
+}
+
+/// Settle `bag` (the bound settings as JSON bytes; empty = no settings): the settings this instance serves
+/// with and, for an older bag, the canonical bag to write back.
+pub fn settle(bag: &[u8]) -> Result<Settled, Fail> {
+    if bag.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Settled {
+            settings: Settings::default(),
+            write_back: None,
+        });
+    }
+    let value: Value = serde_json::from_slice(bag).map_err(config_refusal)?;
+    let Some(object) = value.as_object() else {
+        return Err(config_refusal("expected one JSON object"));
+    };
+    match object.get("format") {
+        None => convert_155(value),
+        Some(Value::Number(n)) if n.as_u64() == Some(FORMAT) => Ok(Settled {
+            settings: Settings::read_canonical(value)?,
+            write_back: None,
+        }),
+        Some(Value::Number(n)) if n.as_u64().is_some_and(|f| f > FORMAT) => {
+            Err(Fail::refused_because(
+                refused::R_VERSION,
+                "NEWER: the llm plane's settings are in a format newer than this plugin reads; \
+                 upgrade the plugin or restore the settings this version wrote",
+            ))
         }
+        Some(_) => Err(Fail::refused_because(
+            refused::R_VERSION,
+            "the llm plane's settings name a `format` this plugin does not read",
+        )),
     }
 }
 
-#[cfg(test)]
-mod no_destination_tests {
-    use super::*;
-    use busbar_contract::abi::sdk::migrate::{MigrateNeed, SOURCE_DOCUMENTS};
-    use serde_json::json;
-
-    /// P6 (r26): the provider hosts are core's (its candidate walk and `config::allow_dest`), so
-    /// `migrate` raises no destination need on the C2 (m)(2) fixtures: a private-looking provider
-    /// host, a token host, and a catalog-only provider no model names.
-    #[test]
-    fn migrate_raises_no_destination_need_on_the_m2_fixture() {
-        let fixtures = [
-            json!({"providers": {"local": {"base_url": "http://ollama.internal:11434"}}}),
-            json!({
-                "providers": {
-                    "used": {"base_url": "http://\x3110.20.0.1:8000", "token_url": "http://\x3110.20.0.9/t"},
-                    "authored": {"base_url": "http://\x3110.20.0.2"},
-                    "catalog-only": {"base_url": "http://\x3110.20.0.3", "token_url": "http://\x3110.20.0.4/t"}
-                },
-                "models": {"m": {"provider": "used"}},
-                SOURCE_DOCUMENTS: {"providers": {
-                    "authored": {"authored": {}},
-                    "catalog": {"used": {}, "authored": {}, "catalog-only": {}}
-                }}
+/// The 1.5.5 bag converted (see the module doc).
+fn convert_155(value: Value) -> Result<Settled, Fail> {
+    let bag: Bag155 = serde_json::from_value(value).map_err(config_refusal)?;
+    let limits = bag.limits.map_or_else(Limits::default, |l| Limits {
+        default_max_tokens: l.default_max_tokens,
+        reasoning_effort_budgets: l
+            .reasoning_effort_budgets
+            .map(|b| crate::settings::Budgets {
+                minimal: b.minimal,
+                low: b.low,
+                medium: b.medium,
+                high: b.high,
             }),
-        ];
-        for settings in fixtures {
-            for from in ["1.5.5", "1.6.0"] {
-                let needs = LlmMigration::migrate(settings.clone(), from).needs;
-                assert!(
-                    !needs
-                        .iter()
-                        .any(|n| matches!(n, MigrateNeed::AllowDestinationIfPrivate(_))),
-                    "destination need raised from {from}: {needs:?}"
-                );
-            }
+        request_body_max_bytes: l.request_body_max_bytes,
+    });
+    let native = bag.interactions.unwrap_or_default();
+    native.validate_shape().map_err(config_refusal)?;
+    let settings = Settings::of_parts(limits, bag.webhooks.unwrap_or_default(), native);
+    let write_back = serde_json::to_vec(&settings.canonical()).map_err(config_refusal)?;
+    Ok(Settled {
+        settings,
+        write_back: Some(write_back),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn settle_json(bag: &Value) -> Result<Settled, Fail> {
+        settle(&serde_json::to_vec(bag).unwrap())
+    }
+
+    /// A 1.5.5 bag converts to the canonical one: core's sections dropped, the plane's own kept, the
+    /// shaping defaults lifted out of `limits`.
+    #[test]
+    fn a_1_5_5_bag_converts_to_the_canonical_bag() {
+        let settled = settle_json(&json!({
+            "pools": {"fast": {"members": ["haiku"]}},
+            "providers": {"anthropic": {"protocol": "anthropic", "api_key": {"env": "K"}}},
+            "models": {"haiku": {"provider": "anthropic"}},
+            "limits": {"default_max_tokens": 2048, "request_body_max_bytes": 1024,
+                       "reasoning_effort_budgets": {"low": 100}, "max_inflight": 9},
+            "webhooks": {"openai_responses": true}
+        }))
+        .unwrap();
+        let written: Value =
+            serde_json::from_slice(settled.write_back.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            written,
+            json!({
+                "format": 2,
+                "limits": {"default_max_tokens": 2048, "request_body_max_bytes": 1024,
+                           "reasoning_effort_budgets": {"minimal": 1024, "low": 100, "medium": 8192, "high": 16384}},
+                "webhooks": {"openai_responses": true},
+                "interactions": {"models": {}}
+            })
+        );
+        assert_eq!(settled.settings.default_max_tokens, 2048);
+        assert!(settled.settings.webhooks.openai_responses);
+    }
+
+    /// WBS r11 (c), round 18: the conversion names no other plugin, raises no credential or destination
+    /// need, answers no CORE_CFG and reads no `SOURCE_DOCUMENTS`: a `jwt-bearer` provider, a private
+    /// provider host and the source documents all convert to the same canonical bag as none at all.
+    #[test]
+    fn the_conversion_carries_nothing_of_core_s_own() {
+        let bare = settle_json(&json!({})).unwrap().write_back.unwrap();
+        for bag in [
+            json!({"providers": {"jwt": {"auth": "jwt-bearer", "api_key": {"env": "K"}}}}),
+            json!({"providers": {"local": {"base_url": "http://ollama.internal:11434"}}}),
+            json!({"providers": {"p": {"api_key": {"env": "K"}}},
+                   "SOURCE_DOCUMENTS": {"providers": {"authored": {}, "catalog": null}}}),
+        ] {
+            assert_eq!(
+                settle_json(&bag).unwrap().write_back.unwrap(),
+                bare,
+                "{bag}"
+            );
         }
+    }
+
+    /// The canonical bag is a fixed point: it reads with nothing written back.
+    #[test]
+    fn the_canonical_bag_opens_with_nothing_to_write_back() {
+        let first = settle_json(&json!({"limits": {"default_max_tokens": 7}})).unwrap();
+        let canonical = first.write_back.unwrap();
+        let again = settle(&canonical).unwrap();
+        assert!(again.write_back.is_none());
+        assert_eq!(again.settings, first.settings);
+    }
+
+    #[test]
+    fn an_empty_bag_opens_with_the_defaults_and_nothing_to_write() {
+        let settled = settle(b"").unwrap();
+        assert!(settled.write_back.is_none());
+        assert_eq!(settled.settings, Settings::default());
+    }
+
+    #[test]
+    fn a_newer_format_is_refused_newer_and_an_unknown_one_unsupported() {
+        let newer = settle_json(&json!({"format": 3})).unwrap_err();
+        assert_eq!(newer.code(), refused::R_VERSION);
+        assert!(newer.text().starts_with("NEWER"));
+        for format in [json!(1), json!("2"), json!(-1), json!(2.5)] {
+            let refused = settle_json(&json!({ "format": format })).unwrap_err();
+            assert_eq!(refused.code(), refused::R_VERSION, "{format}");
+            assert!(!refused.text().starts_with("NEWER"), "{format}");
+        }
+    }
+
+    #[test]
+    fn a_bag_that_does_not_read_is_refused_config() {
+        for bag in [&b"[]"[..], b"null", b"{", b"\xff"] {
+            assert_eq!(settle(bag).unwrap_err().code(), refused::R_CONFIG);
+        }
+        let bad = settle_json(&json!({"webhooks": {"openai_responses": "yes"}})).unwrap_err();
+        assert_eq!(bad.code(), refused::R_CONFIG);
+        let bad = settle_json(&json!({"interactions": {"models": {"m": {
+            "account_namespace": "", "pricing_modes": ["standard"]}}}}))
+        .unwrap_err();
+        assert_eq!(bad.code(), refused::R_CONFIG);
     }
 }

@@ -7,12 +7,35 @@
 
 use super::inline::Inline;
 use super::json_view::Node;
-use busbar_contract::abi::sdk::plane::observation::{Observation, ScopeId};
 use busbar_contract::Count;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
+
+/// A core-issued usage-observation custody scope (OBS_SCOPE_ID): 32 opaque bytes.
+pub type ScopeId = [u8; 32];
+
+/// One economic component of a run's final usage, stated to core as one OBSERVE (OBS_FINAL): its scope,
+/// the run's economic identity, the component name, its counts by class index and the evidence reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Observation {
+    /// The run's custody scope.
+    pub scope: ScopeId,
+    /// The run's economic identity, `[account, id]` as JSON: the same for every component of one run.
+    pub event_key: Vec<u8>,
+    /// The component (`prompt`, `cache_read`, `output`, `thoughts`, `tool_use_prompt`).
+    pub component: Vec<u8>,
+    /// The component's counts, by declared class index.
+    pub counts: BTreeMap<u32, Count>,
+    /// An authenticated revision identity (none: a final snapshot is the run's one total).
+    pub revision: Option<Vec<u8>>,
+    /// The protected evidence reference.
+    pub evidence: Vec<u8>,
+}
 
 const MAX_BODY: usize = 1024 * 1024;
+/// The longest provider account namespace a binding holds.
+pub const MAX_PARTITION: usize = 128;
 /// The longest model name a create may select.
 pub const MAX_MODEL: usize = 256;
 /// The longest provider interaction ID.
@@ -262,7 +285,7 @@ pub struct Binding {
     /// Host-issued original ownership and price-era scope.
     pub scope: ScopeId,
     /// Provider account namespace frozen at creation.
-    pub account_namespace: Inline<{ super::lifecycle::MAX_PARTITION }>,
+    pub account_namespace: Inline<MAX_PARTITION>,
     /// Original concrete destination entry, recorded after route selection; polls never fail over.
     pub route_entry: Inline<MAX_MODEL>,
     /// Actual model selected at creation, never selected by a poll response.
@@ -503,10 +526,17 @@ fn component_observation(
     if !binding.priced_classes.contains(&class) {
         return Err("component class has no approved price");
     }
-    Observation::new(binding.scope, key.to_vec(), component.as_bytes().to_vec())
-        .count(class, count)
-        .map(|o| o.final_totals().evidence(evidence.to_vec()))
-        .map_err(|_| "invalid usage observation")
+    if count.is_negative() || !count.fits_a_64_bit_column() || component.len() > 128 {
+        return Err("invalid usage observation");
+    }
+    Ok(Observation {
+        scope: binding.scope,
+        event_key: key.to_vec(),
+        component: component.as_bytes().to_vec(),
+        counts: BTreeMap::from([(class, count)]),
+        revision: None,
+        evidence: evidence.to_vec(),
+    })
 }
 
 fn integer(usage: Node<'_>, field: &str) -> Result<Count, &'static str> {

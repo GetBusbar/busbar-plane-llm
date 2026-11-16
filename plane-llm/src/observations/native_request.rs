@@ -19,7 +19,7 @@
 use super::interactions::{self, Binding, Create, Operation};
 use super::json_view::Node;
 use crate::exchange::attempt::{self, FarRequest};
-use crate::exchange::shaping::{Lane, Shaping};
+use crate::exchange::shaping::Lane;
 use crate::options::Place;
 use busbar_contract::spans::{self, Edit};
 use serde::{Deserialize, Serialize};
@@ -27,7 +27,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Explicit per-model native opt-in; an empty configuration enables nothing.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeConfig {
     /// Concrete shaping model entries, never pool names or arbitrary provider IDs.
@@ -39,7 +39,7 @@ pub struct NativeConfig {
 ///
 /// This is not a rate card. Host admission must separately prove each configured
 /// usage class has a rate; this structure never supplies a fallback tariff.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeModel {
     /// Stable provider account namespace used by durable ownership records.
@@ -49,17 +49,15 @@ pub struct NativeModel {
 }
 
 impl NativeConfig {
-    /// Validate only opted-in lanes; unrelated models need no observation/store setup.
-    pub fn validate(&self, shaping: &Shaping) -> Result<(), &'static str> {
+    /// Validate each opt-in's own fields at open (its account namespace and pricing modes). The lane an
+    /// opted-in model is served on is core's configuration: [`check_create`] and [`check_stored`] judge it
+    /// on every attempt, against the `Target` core chose.
+    pub fn validate_shape(&self) -> Result<(), &'static str> {
         for (model, opt_in) in &self.models {
-            let lane = shaping
-                .lanes
-                .get(model)
-                .ok_or("unknown native model entry")?;
-            if lane.model != *model {
-                return Err("native model entry differs from selected lane");
+            if model.is_empty() || model.len() > super::interactions::MAX_MODEL {
+                return Err("invalid native model entry");
             }
-            validate_lane(lane, opt_in)?;
+            validate_opt_in(opt_in)?;
         }
         Ok(())
     }
@@ -383,6 +381,21 @@ fn validate_lane(lane: &Lane, opt_in: &NativeModel) -> Result<(), &'static str> 
     if lane.model.is_empty() || lane.wire_model().is_empty() || lane.wire_model().len() > 256 {
         return Err("invalid selected native model");
     }
+    validate_opt_in(opt_in)?;
+    if lane.options.iter().any(|option| {
+        option.place == Place::Query
+            || option.invoke_only
+            || attempt::governed(&option.wire)
+            || option.wire.eq_ignore_ascii_case("accept")
+            || option.wire.eq_ignore_ascii_case("content-type")
+    }) {
+        return Err("unsupported native query or governed field option");
+    }
+    Ok(())
+}
+
+/// An opt-in's own fields: a bounded, trimmed account namespace and at least one known pricing mode.
+fn validate_opt_in(opt_in: &NativeModel) -> Result<(), &'static str> {
     if opt_in.account_namespace.is_empty()
         || opt_in.account_namespace.len() > 128
         || opt_in.account_namespace.trim() != opt_in.account_namespace
@@ -397,15 +410,6 @@ fn validate_lane(lane: &Lane, opt_in: &NativeModel) -> Result<(), &'static str> 
             .any(|mode| super::profiles::text_classes(mode).is_err())
     {
         return Err("invalid native pricing modes");
-    }
-    if lane.options.iter().any(|option| {
-        option.place == Place::Query
-            || option.invoke_only
-            || attempt::governed(&option.wire)
-            || option.wire.eq_ignore_ascii_case("accept")
-            || option.wire.eq_ignore_ascii_case("content-type")
-    }) {
-        return Err("unsupported native query or governed field option");
     }
     Ok(())
 }
@@ -627,13 +631,15 @@ mod tests {
     fn native_opt_in_is_disabled_by_default_and_only_validates_named_models() {
         let empty: NativeConfig = serde_json::from_str("{}").unwrap();
         assert!(empty.models.is_empty());
-        empty.validate(&Shaping::default()).unwrap();
+        empty.validate_shape().unwrap();
         let mut config = NativeConfig {
             models: [("entry".into(), opt_in())].into(),
         };
-        config.validate(&shaping()).unwrap();
-        config.models.insert("unknown".into(), opt_in());
-        assert!(config.validate(&shaping()).is_err());
+        config.validate_shape().unwrap();
+        let mut invalid = opt_in();
+        invalid.account_namespace.clear();
+        config.models.insert("bad-namespace".into(), invalid);
+        assert!(config.validate_shape().is_err());
         assert!(serde_json::from_str::<NativeConfig>(r#"{"enabled":true}"#).is_err());
         assert!(serde_json::from_str::<NativeModel>(
             r#"{"account_namespace":"a","pricing_modes":["standard"],"free":true}"#

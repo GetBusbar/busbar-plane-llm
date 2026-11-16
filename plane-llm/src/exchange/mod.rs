@@ -10,6 +10,8 @@ pub mod probe;
 pub mod project;
 pub mod refuse;
 pub mod reply;
+// A test fixture: 1.5.5-shaped settings read into one-generation tables, as the exchange tests build them.
+#[cfg(test)]
 pub mod settings;
 pub mod shaping;
 pub mod webhook;

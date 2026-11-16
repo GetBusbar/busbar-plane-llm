@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! One attempt's far end, read off the `Target` core chose (`crate::plane::lane`): the member's dialect,
+//! wire model, base path, plane-owned provider keys and route parameters become the one lane the attempt
+//! is written for; a member this plane cannot serve is declined, never dialled.
+
+use super::*;
+use crate::codec::egress_prep::MaxOutputKey;
+
+fn target<'a>(dialect: &'a str, model: &'a str, provider: &'a str) -> TargetView<'a> {
+    TargetView {
+        dialect,
+        model,
+        base_path: "",
+        upstream: "member-a",
+        provider,
+        params: Params::default(),
+    }
+}
+
+#[test]
+fn a_glob_matches_only_what_its_stars_allow() {
+    for (pattern, text, matches) in [
+        ("gpt-4o", "gpt-4o", true),
+        ("gpt-4o", "gpt-4o-mini", false),
+        ("gpt-*", "gpt-4o", true),
+        ("*-mini", "gpt-4o-mini", true),
+        ("*-mini", "gpt-4o", false),
+        ("o*-preview", "o1-preview", true),
+        ("a*b*c", "a-x-b-y-c", true),
+        ("a*b*c", "a-x-c-y-b", false),
+        ("ab*ba", "aba", false),
+        ("*", "", true),
+    ] {
+        assert_eq!(glob_match(pattern, text), matches, "{pattern} ~ {text}");
+    }
+}
+
+#[test]
+fn empty_provider_keys_read_as_none_and_garbage_does_not_read() {
+    for empty in ["", "  ", "{}"] {
+        let keys = ProviderKeys::read(empty).expect("an empty entry reads");
+        assert!(keys.error_map.is_empty());
+        assert!(keys.rest.is_empty());
+        assert_eq!(keys.caps("m"), LaneCaps::default());
+    }
+    assert!(ProviderKeys::read("[]").is_err());
+    assert!(ProviderKeys::read(r#"{"max_output_key": "typo"}"#).is_err());
+    assert!(ProviderKeys::read(r#"{"model_capabilities": [{"modls": []}]}"#).is_err());
+}
+
+/// The provider's switches apply to every model; the first `model_capabilities` row whose glob matches
+/// the wire model refines them.
+#[test]
+fn the_first_matching_capability_row_refines_the_providers_switches() {
+    let keys = ProviderKeys::read(
+        r#"{"max_output_key": "max_completion_tokens", "native_structured_output": true,
+            "model_capabilities": [
+              {"models": ["o1-*"], "reasoning_none": true, "max_output_key": "max_tokens"},
+              {"models": ["*"], "thinking_always_on": true}]}"#,
+    )
+    .expect("the keys read");
+    let o1 = keys.caps("o1-preview");
+    assert_eq!(o1.max_output_key, MaxOutputKey::MaxTokens);
+    assert!(o1.native_structured_output);
+    assert!(o1.reasoning_none);
+    assert!(
+        !o1.thinking_always_on,
+        "only the first matching row applies"
+    );
+    let other = keys.caps("gpt-4o");
+    assert_eq!(other.max_output_key, MaxOutputKey::MaxCompletionTokens);
+    assert!(other.thinking_always_on);
+    assert!(!other.reasoning_none);
+}
+
+/// A provider may serve several dialects: a key another dialect names is not sent here, and an invalid
+/// value of one this dialect names refuses the attempt.
+#[test]
+fn a_dialects_options_are_the_keys_it_names() {
+    let keys = ProviderKeys::read(
+        r#"{"OpenAI-Project": "project_1", "anthropic-beta": ["feature-1"], "error_map": {}}"#,
+    )
+    .expect("the keys read");
+    let openai = keys.options("m", "openai", false).expect("valid");
+    assert_eq!(openai.len(), 1);
+    assert_eq!(openai[0].wire, "openai-project");
+    let anthropic = keys.options("m", "anthropic", false).expect("valid");
+    assert_eq!(anthropic.len(), 1);
+    assert_eq!(anthropic[0].wire, "anthropic-beta");
+    assert!(keys
+        .options("m", "cohere", false)
+        .expect("valid")
+        .is_empty());
+
+    let bad = ProviderKeys::read(r#"{"OpenAI-Project": "bad project"}"#).expect("the keys read");
+    assert!(bad.options("m", "openai", false).is_err());
+}
+
+#[test]
+fn route_parameters_read_what_this_plane_shapes_with_and_ignore_the_rest() {
+    let params = Params::read([
+        ("default_max_tokens", &b"512"[..]),
+        ("reasoning", b"true"),
+        ("prompt_caching", b" true "),
+        ("context_max", b"128000"),
+        ("someone_elses", b"x"),
+    ]);
+    assert_eq!(
+        params,
+        Params {
+            default_max_tokens: Some(512),
+            reasoning: true,
+            prompt_caching: true,
+            context_max: Some(128_000),
+        }
+    );
+    let unreadable = Params::read([
+        ("default_max_tokens", &b"lots"[..]),
+        ("reasoning", b"yes"),
+        ("context_max", b"\xff"),
+    ]);
+    assert_eq!(unreadable, Params::default());
+}
+
+/// The lane of a member speaking another dialect than the caller: its dialect, the wire model it is
+/// sent when core names one, its base path without a trailing slash and its route parameters.
+#[test]
+fn a_targets_lane_carries_its_dialect_wire_model_base_and_parameters() {
+    let mut view = target("anthropic", "claude-wire", "{}");
+    view.base_path = "/proxy/";
+    view.params = Params {
+        default_max_tokens: Some(1024),
+        reasoning: true,
+        prompt_caching: false,
+        context_max: Some(200_000),
+    };
+    let lane = of_target(&view, "openai", "claude").expect("served");
+    assert_eq!(lane.dialect, "anthropic");
+    assert_eq!(lane.model, "claude", "the model the caller named");
+    assert_eq!(lane.upstream_model.as_deref(), Some("claude-wire"));
+    assert_eq!(lane.provider, "member-a");
+    assert_eq!(lane.path_base.as_deref(), Some("/proxy"));
+    assert_eq!(lane.default_max_tokens, Some(1024));
+    assert_eq!(lane.context_max, Some(200_000));
+    assert!(lane.reasoning);
+    assert!(!lane.invoke);
+
+    let same = of_target(&target("", "", ""), "openai", "gpt-4o").expect("served");
+    assert_eq!(same.dialect, "openai", "no dialect: the caller's own");
+    assert_eq!(same.upstream_model, None, "no wire model: the asked one");
+    assert_eq!(same.path_base, None);
+}
+
+#[test]
+fn the_invoke_envelope_carries_anthropic_with_no_static_heads() {
+    let lane = of_target(
+        &target(crate::exchange::invoke::PROTOCOL, "", ""),
+        "anthropic",
+        "claude",
+    )
+    .expect("served");
+    assert!(lane.invoke);
+    assert_eq!(lane.dialect, crate::exchange::invoke::CARRIED);
+    assert!(lane.statics.is_empty());
+}
+
+/// A member this plane cannot write for is declined with a reason, never dialled.
+#[test]
+fn an_unservable_member_is_declined_with_its_reason() {
+    let unknown = of_target(&target("not-a-dialect", "", ""), "openai", "m").unwrap_err();
+    assert!(unknown.0.contains("not-a-dialect"), "{}", unknown.0);
+    let garbage = of_target(&target("openai", "", "[1]"), "openai", "m").unwrap_err();
+    assert!(garbage.0.contains("do not read"), "{}", garbage.0);
+    let cache_ttl = of_target(
+        &target(
+            "openai",
+            "",
+            r#"{"model_capabilities": [{"models": ["*"], "responses_cache_ttl": true}]}"#,
+        ),
+        "openai",
+        "m",
+    )
+    .unwrap_err();
+    assert!(
+        cache_ttl.0.contains("responses_cache_ttl"),
+        "{}",
+        cache_ttl.0
+    );
+    let bad_option = of_target(
+        &target("openai", "", r#"{"OpenAI-Project": "bad project"}"#),
+        "openai",
+        "m",
+    );
+    assert!(bad_option.is_err());
+}
+
+/// The one-lane tables an attempt is written from: the lane under its member, and the instance's
+/// shaping defaults.
+#[test]
+fn the_shaping_of_a_lane_holds_it_under_its_member_with_the_instance_defaults() {
+    let settings = Settings {
+        default_max_tokens: 2048,
+        ..Settings::default()
+    };
+    let lane = of_target(&target("", "", ""), "openai", "gpt-4o").expect("served");
+    let shaping = shaping_of(lane, &settings);
+    assert!(shaping.lane("member-a").is_some());
+    assert!(shaping.pools.is_empty());
+    assert_eq!(shaping.default_max_tokens, 2048);
+    assert_eq!(shaping.reasoning_budgets, settings.reasoning_budgets);
+}

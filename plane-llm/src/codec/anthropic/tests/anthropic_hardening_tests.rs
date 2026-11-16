@@ -3877,8 +3877,9 @@ fn unmodelled_block_is_left_out_of_the_ir_and_spliced_back_same_dialect() {
 }
 
 #[test]
-fn the_tails_api_key_parameters_restate_the_credential_family_table() {
+fn the_described_header_row_restates_the_credential_family_table() {
     use crate::codec::protocol::CredentialHeader as H;
+    use crate::describe::Presentation;
     let Some(EgressScheme::Static {
         families,
         own,
@@ -3887,28 +3888,32 @@ fn the_tails_api_key_parameters_restate_the_credential_family_table() {
     else {
         panic!("anthropic declares a static credential scheme");
     };
-    let words = |h: H| match h {
-        H::Raw { header, trim_start } => {
-            let mut o = serde_json::json!({ "header": header });
-            if trim_start {
-                o["trim_start"] = serde_json::json!(true);
-            }
-            o
-        }
-        H::Bearer => serde_json::json!({}),
-    };
-    let params: serde_json::Value =
-        serde_json::from_str(crate::dialect::KEY_FAMILY_PARAMS).expect("the parameters are JSON");
-    let stated: Vec<serde_json::Value> = families
+    let Some(Presentation::Header {
+        key_header,
+        own_header,
+        passthrough_header,
+        families: described,
+    }) = crate::describe::DIALECT_AUTH
         .iter()
-        .map(|f| {
-            let mut row = words(f.presented_as);
-            row["prefix"] = serde_json::json!(f.prefix);
-            row
+        .find(|(dialect, _)| *dialect == "anthropic")
+        .map(|(_, presentation)| *presentation)
+    else {
+        panic!("anthropic describes a header presentation");
+    };
+    // A bearer is the row's absent header (or an empty family header).
+    let header = |h: H| match h {
+        H::Raw { header, .. } => Some(header),
+        H::Bearer => None,
+    };
+    let stated: Vec<(&str, &str, bool)> = families
+        .iter()
+        .map(|f| match f.presented_as {
+            H::Raw { header, trim_start } => (f.prefix, header, trim_start),
+            H::Bearer => (f.prefix, "", false),
         })
         .collect();
-    assert_eq!(params["families"], serde_json::json!(stated));
-    assert_eq!(params["own"], words(own));
-    assert_eq!(params["header"], words(own)["header"]);
-    assert_eq!(params["passthrough"], words(passthrough));
+    assert_eq!(described, stated.as_slice());
+    assert_eq!(own_header, header(own));
+    assert_eq!(key_header, header(own));
+    assert_eq!(passthrough_header, header(passthrough));
 }

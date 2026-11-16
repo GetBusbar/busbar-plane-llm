@@ -877,12 +877,23 @@ fn a_reply_judges_a_far_end_error() {
     }
 }
 
-/// THE BREAKER'S READING beside the walk's verdict:
+/// THE ATTEMPT A JUDGED FAILURE STATES (IF §8.6 ATTEMPT, §12.3) beside the reply's verdict: the window's
+/// overflow is retried on a larger member, a mapped rate limit and an outage retried with their class, the
+/// caller's own fault relayed, and a refused credential marks the member hard-down.
 #[test]
 fn a_judged_far_end_error_carries_the_breakers_reading_apart_from_its_verdict() {
-    use crate::plane_door::breaker_fault;
-    use busbar_contract::abi::transport::{
-        FAULT_CALLER, FAULT_HARD, FAULT_NONE, FAULT_RATE_LIMIT, FAULT_TRANSIENT,
+    use crate::plane::attempt_of;
+    use busbar_plugin_abi::plane::{
+        ATT_HARD, ATT_RELAY, ATT_RETRY, FC_AUTH, FC_BILLING, FC_CLIENT, FC_CONTEXT_LENGTH,
+        FC_RATE_LIMIT, FC_SERVER,
+    };
+    let judged = |verdict, disposition, class| Piece {
+        verdict,
+        fault: Some(Fault::Judged {
+            disposition,
+            class: Some(class),
+        }),
+        ..Piece::default()
     };
     let arrived = arrival("openai", false);
     let mut lane = lane("openai");
@@ -897,54 +908,66 @@ fn a_judged_far_end_error_carries_the_breakers_reading_apart_from_its_verdict() 
     let error = |code: &str| {
         format!(r#"{{"error":{{"message":"m","type":"invalid_request_error","code":"{code}"}}}}"#)
     };
-    for (status, code, verdict, reading) in [
-        (400, "context_length_exceeded", Verdict::Retry, FAULT_NONE),
-        (400, "1302", Verdict::Retry, FAULT_RATE_LIMIT),
-        (400, "bad_field", Verdict::Hard, FAULT_CALLER),
-        (401, "invalid_api_key", Verdict::Hard, FAULT_HARD),
-        (503, "busy", Verdict::Retry, FAULT_TRANSIENT),
+    for (status, code, verdict, attempt) in [
+        (
+            400,
+            "context_length_exceeded",
+            Verdict::Retry,
+            (ATT_RETRY, FC_CONTEXT_LENGTH),
+        ),
+        (400, "1302", Verdict::Retry, (ATT_RETRY, FC_RATE_LIMIT)),
+        (400, "bad_field", Verdict::Hard, (ATT_RELAY, FC_CLIENT)),
+        (401, "invalid_api_key", Verdict::Hard, (ATT_HARD, FC_AUTH)),
+        (503, "busy", Verdict::Retry, (ATT_RETRY, FC_SERVER)),
     ] {
         let mut reply = Reply::new(HOST, &ctx, status, JSON_HEAD);
         let body = error(code);
         let piece = reply.feed(HOST, &ctx, body.as_bytes(), true, AT);
         assert!(piece.done, "{status} {code}");
         assert_eq!(piece.verdict, verdict, "{status} {code}");
-        assert_eq!(
-            breaker_fault(piece.fault.as_ref()),
-            reading,
-            "{status} {code}"
-        );
+        assert_eq!(attempt_of(&piece), Some(attempt), "{status} {code}");
     }
 
-    assert_eq!(
-        breaker_fault(Some(&Fault::Transient("upstream-generation-failed"))),
-        FAULT_TRANSIENT
-    );
-    assert_eq!(breaker_fault(None), FAULT_NONE);
-    for (class, disposition, expected) in [
+    let generation = Piece {
+        verdict: Verdict::Hard,
+        fault: Some(Fault::Transient("upstream-generation-failed")),
+        ..Piece::default()
+    };
+    assert_eq!(attempt_of(&generation), Some((ATT_RETRY, FC_SERVER)));
+    let delivered = Piece {
+        verdict: Verdict::Ok,
+        ..Piece::default()
+    };
+    assert_eq!(attempt_of(&delivered), None, "a success states no attempt");
+    for (class, disposition, verdict, expected) in [
         (
             StatusClass::RateLimit,
             Disposition::TransientUpstream,
-            FAULT_RATE_LIMIT,
+            Verdict::Retry,
+            (ATT_RETRY, FC_RATE_LIMIT),
         ),
         (
             StatusClass::ServerError,
             Disposition::TransientUpstream,
-            FAULT_TRANSIENT,
+            Verdict::Retry,
+            (ATT_RETRY, FC_SERVER),
         ),
-        (StatusClass::Billing, Disposition::HardDown, FAULT_HARD),
+        (
+            StatusClass::Billing,
+            Disposition::HardDown,
+            Verdict::Retry,
+            (ATT_HARD, FC_BILLING),
+        ),
         (
             StatusClass::RateLimit,
             Disposition::ClientFault,
-            FAULT_CALLER,
+            Verdict::Hard,
+            (ATT_RELAY, FC_RATE_LIMIT),
         ),
     ] {
         assert_eq!(
-            breaker_fault(Some(&Fault::Judged {
-                disposition,
-                class: Some(class)
-            })),
-            expected
+            attempt_of(&judged(verdict, disposition, class)),
+            Some(expected)
         );
     }
 }
@@ -1202,11 +1225,10 @@ mod rehomed_answers {
     use std::borrow::Cow;
 
     use crate::codec::eventstream;
+    use crate::common::breaker::{breaker_fault, FAULT_HARD, FAULT_TRANSIENT};
     use crate::exchange::arrive::PathModel;
     use crate::exchange::attempt::StreamIntent;
     use crate::exchange::reply::{failure, wire, Piece};
-    use crate::plane_door::breaker_fault;
-    use busbar_contract::abi::transport::{FAULT_HARD, FAULT_TRANSIENT};
     use busbar_contract::upstream::CanonicalSignal;
     use serde_json::json;
 
@@ -3286,11 +3308,10 @@ mod rehomed_metering {
     use super::*;
     use std::borrow::Cow;
 
+    use crate::common::breaker::{breaker_fault, FAULT_NONE, FAULT_TRANSIENT};
     use crate::exchange::arrive::PathModel;
     use crate::exchange::attempt::StreamIntent;
     use crate::exchange::reply::{Piece, Units};
-    use crate::plane_door::breaker_fault;
-    use busbar_contract::abi::transport::{FAULT_NONE, FAULT_TRANSIENT};
     use serde_json::json;
 
     const SSE_HEAD: &[(&[u8], &[u8])] = &[(b"content-type", b"text/event-stream")];

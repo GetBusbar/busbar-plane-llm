@@ -24,11 +24,7 @@ use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-/// The receivers the plane's owned sections switch on, read at open ([`super::settings::webhooks`]).
-pub use super::settings::webhooks as from_owned;
-
-/// The top-level section this plane owns for its webhook receivers (a Statement section that is
-/// neither declaring nor consumed: the plane opens with it as written).
+/// The member of the instance's settings that switches the receivers on.
 pub const SECTION: &str = "webhooks";
 
 /// The path the OpenAI Responses receiver answers on: exact, POST only.

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE SETTINGS READ: the plane's tables ([`Shaping`]) and its owned `webhooks` section, read once
-//! per open or refresh out of the settings the kernel hands it. Config time, never per request.
+//! A TEST FIXTURE: 1.5.5-shaped `{providers, models, pools, limits}` settings read into the one-generation
+//! tables ([`Shaping`]) the exchange is written from, so the exchange tests state their far ends as an
+//! operator wrote them. Production reads each attempt's far end off core's `Target`
+//! ([`crate::plane::lane`]); this module is compiled for tests only.
 
 use std::collections::BTreeMap;
 

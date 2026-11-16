@@ -1,65 +1,53 @@
-//! The statuses this plane's refusals wear where they are not the kernel's defaults.
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
 
-use busbar_contract::abi::plane::{RefusalStatus, REFUSAL_ANY_DIALECT};
+//! The statuses this plane's refusals wear where a dialect's vendor answers with another status than the
+//! one core chose (IF §12.15: core picks the status, the plane renders it in the caller's dialect; a
+//! dialect whose vendor answers an unauthenticated call with 403 or 400 keeps answering so).
 
-use crate::dialect::DIALECTS;
+use busbar_plugin_abi::fail::refused;
 
-/// The place of `name` in [`DIALECTS`], the order the plane states its dialects in.
-const fn dialect_index(name: &str) -> u32 {
-    let mut i = 0;
-    while i < DIALECTS.len() {
-        if crate::plane_door::const_eq(DIALECTS[i].name, name) {
-            return i as u32;
+/// Whether `code` is an authentication refusal: no credential, a bad one, or an expired one. Those answer
+/// in the dialect's own vendor terms.
+#[must_use]
+pub fn is_authentication(code: u32) -> bool {
+    matches!(
+        code,
+        refused::R_AUTH_REQUIRED | refused::R_BAD_CREDENTIAL | refused::R_EXPIRED
+    )
+}
+
+/// The status a refusal of `code` wears in the `envelope` dialect, given the one core chose: Bedrock
+/// answers an unauthenticated call 403 and an exhausted budget 400, Gemini an unauthenticated call 400
+/// (the 1.5.5 per-dialect statuses); every other refusal keeps core's.
+#[must_use]
+pub fn status_for(envelope: &str, code: u32, status: u16) -> u16 {
+    match envelope {
+        "bedrock" if is_authentication(code) => 403,
+        "bedrock" if code == refused::R_BUDGET => 400,
+        "gemini" if is_authentication(code) => 400,
+        _ => status,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_per_dialect_statuses_are_the_1_5_5_ones() {
+        for code in [
+            refused::R_AUTH_REQUIRED,
+            refused::R_BAD_CREDENTIAL,
+            refused::R_EXPIRED,
+        ] {
+            assert_eq!(status_for("bedrock", code, 401), 403);
+            assert_eq!(status_for("gemini", code, 401), 400);
+            assert_eq!(status_for("anthropic", code, 401), 401);
+            assert_eq!(status_for("openai", code, 401), 401);
         }
-        i += 1;
-    }
-    panic!("a refusal status names a dialect the plane does not state");
-}
-
-/// The reason codes this plane states a status for: each a reason's place in the plane ABI's refusal
-/// vocabulary (`busbar_contract::abi::plane::reason_of`), pinned to its spelling by `tests/refusal_statuses.rs`.
-pub mod reason {
-    /// `unauthenticated`: no credential resolved to a principal.
-    pub const UNAUTHENTICATED: u32 = 12;
-    /// `over_budget`: a spend cap blocked the unit.
-    pub const OVER_BUDGET: u32 = 20;
-    /// `destination_unreachable`: no member of the pool answered.
-    #[cfg(test)]
-    pub const DESTINATION_UNREACHABLE: u32 = 31;
-    /// `group_frozen`: the caller's group is disabled.
-    #[cfg(test)]
-    pub const GROUP_FROZEN: u32 = 21;
-    /// `no_rate`: a rate card is configured and the model it would bill names no rate.
-    #[cfg(test)]
-    pub const NO_RATE: u32 = 17;
-    /// `no_destination`: the arrival's model names no pool and no configured model.
-    pub const NO_DESTINATION: u32 = 19;
-    /// `scheme_not_declared`: the plane narrowed to an auth scheme its claim never declared.
-    pub const SCHEME_NOT_DECLARED: u32 = 10;
-    /// `challenge_exhausted`: a challenge exchange ran past its round or byte bound.
-    pub const CHALLENGE_EXHAUSTED: u32 = 13;
-    /// `cursor_budget`: the node-global connection-cursor budget is exhausted.
-    pub const CURSOR_BUDGET: u32 = 1;
-    /// `credential_budget`: the per-connection credential slab could not hold the credential.
-    pub const CREDENTIAL_BUDGET: u32 = 2;
-}
-
-const fn row(dialect: u32, reason: u32, status: u32) -> RefusalStatus {
-    RefusalStatus {
-        dialect,
-        reason,
-        status,
-        _reserved: 0,
+        assert_eq!(status_for("bedrock", refused::R_BUDGET, 402), 400);
+        assert_eq!(status_for("openai", refused::R_BUDGET, 402), 402);
+        assert_eq!(status_for("bedrock", refused::R_RATE_LIMITED, 429), 429);
     }
 }
-
-/// The plane's refusal statuses, in its statement's order.
-pub const REFUSAL_STATUSES: [RefusalStatus; 7] = [
-    row(dialect_index("bedrock"), reason::UNAUTHENTICATED, 403),
-    row(dialect_index("gemini"), reason::UNAUTHENTICATED, 400),
-    row(dialect_index("bedrock"), reason::OVER_BUDGET, 400),
-    row(REFUSAL_ANY_DIALECT, reason::SCHEME_NOT_DECLARED, 400),
-    row(REFUSAL_ANY_DIALECT, reason::CHALLENGE_EXHAUSTED, 503),
-    row(REFUSAL_ANY_DIALECT, reason::CURSOR_BUDGET, 503),
-    row(REFUSAL_ANY_DIALECT, reason::CREDENTIAL_BUDGET, 503),
-];

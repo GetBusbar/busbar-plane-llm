@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The `llm` plane as a droppable busbar plugin: the `cdylib` a signed tarball carries
-//! (`kind: plane`).
+//! The **llm plane as a droppable busbar plugin**: the `cdylib` a signed tarball carries (`kind: plane`, alias
+//! `llm`). The logic crate holds the plugin (`busbar_plane_llm::PLUGIN`); this crate exports it as the image's one
+//! symbol, `busbar_plugin` (`export!`). A build that links the logic crate registers `PLUGIN` and carries no symbol.
 
 #![forbid(unsafe_code)]
 
-pub use busbar_plane_llm::{door, DECLARES, MACRO_DOOR};
+pub use busbar_plane_llm::{Llm, ERRORS, PLUGIN, SETTINGS_SCHEMA};
 
-busbar_contract::export_door!(busbar_plane_llm::door);
+// The exported entry, behind `dropped-in` (the cdylib build only): a build that links this crate as a row, alone
+// or beside others, must carry no `busbar_plugin` symbol.
+#[cfg(feature = "dropped-in")]
+busbar_plugin_abi::export!(busbar_plane_llm::PLUGIN);

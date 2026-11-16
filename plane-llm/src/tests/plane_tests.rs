@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The plane's own pure seams (`crate::plane`): the USAGE rows a far end's units become, the far end's
+//! head and core's REFUSAL as the plane reads them, and the operator reason an ATTEMPT carries. The
+//! request/upstream/piece/end flows run through the SDK's safe test host in the plugin crate's
+//! `tests/flows.rs`.
+
+use super::*;
+use busbar_contract::upstream::{Disposition, StatusClass};
+use busbar_plugin_abi::records::Reply;
+
+use crate::exchange::reply::{Fault, Units};
+
+fn rows(units: &Units) -> Vec<(&'static str, u64, u32)> {
+    usage_rows(units)
+        .iter()
+        .map(|r| (r.class, r.amount, r.source))
+        .collect()
+}
+
+/// Ports the door's `counts_are_the_far_ends_tokens_in_the_tails_class_order_...`: nothing before the
+/// far end states a count, then the four token classes in declared order, reported.
+#[test]
+fn the_token_classes_are_stated_in_order_and_nothing_before_one_is_reported() {
+    assert!(usage_rows(&Units::default()).is_empty());
+    let units = Units {
+        tokens_in: 7,
+        tokens_out: 3,
+        cache_read: 2,
+        cache_write: 1,
+        ..Units::default()
+    };
+    assert_eq!(
+        rows(&units),
+        vec![
+            ("input", 7, plane::SRC_REPORTED),
+            ("output", 3, plane::SRC_REPORTED),
+            ("cache_read", 2, plane::SRC_REPORTED),
+            ("cache_write", 1, plane::SRC_REPORTED),
+        ]
+    );
+    let floor = Units {
+        floor: true,
+        ..units
+    };
+    assert!(usage_rows(&floor)
+        .iter()
+        .all(|r| r.source == plane::SRC_FLOOR && r.scale == 0));
+    let stated_zero = Units {
+        stated: true,
+        ..Units::default()
+    };
+    assert_eq!(
+        rows(&stated_zero).len(),
+        4,
+        "a far end that stated zero tokens is reported as zero, not as nothing"
+    );
+}
+
+/// Ports `an_open_count_is_reported_in_its_declared_class_and_never_dropped`.
+#[test]
+fn an_open_count_is_stated_in_its_declared_class_and_an_unknown_one_never_under_another() {
+    let open = Units {
+        open: std::collections::BTreeMap::from([("search_units".to_string(), 12)]),
+        ..Units::default()
+    };
+    assert_eq!(rows(&open), vec![("search_units", 12, plane::SRC_REPORTED)]);
+    let both = Units {
+        tokens_in: 5,
+        ..open.clone()
+    };
+    let classes: Vec<&str> = usage_rows(&both).iter().map(|r| r.class).collect();
+    assert_eq!(
+        classes,
+        [
+            "input",
+            "output",
+            "cache_read",
+            "cache_write",
+            "search_units"
+        ]
+    );
+    let unknown = Units {
+        open: std::collections::BTreeMap::from([("nothing_stated".to_string(), 3)]),
+        ..Units::default()
+    };
+    assert!(
+        usage_rows(&unknown).is_empty(),
+        "a class the plane does not state is warned, never counted under another class"
+    );
+}
+
+/// Ports `every_open_class_becomes_one_reported_count_at_its_tail_index`: every open class becomes one
+/// reported row, and every class a row can name is one this plane declares (D_USAGE_CLASS), so core
+/// never meets an undeclared class.
+#[test]
+fn every_open_class_becomes_one_declared_reported_row() {
+    let declared: Vec<&str> = crate::describe::usage_classes().map(|(c, _)| c).collect();
+    for class in describe::TOKEN_CLASSES
+        .iter()
+        .chain(std::iter::once(&FEE_CLASS))
+    {
+        assert!(declared.contains(class), "{class} is declared");
+    }
+    for (class, _) in crate::codec::ir::open_class::OPEN_CLASSES {
+        let units = Units {
+            open: std::collections::BTreeMap::from([((*class).to_string(), 7)]),
+            ..Units::default()
+        };
+        assert_eq!(
+            rows(&units),
+            vec![(*class, 7, plane::SRC_REPORTED)],
+            "{class}"
+        );
+        assert!(declared.contains(class), "{class} is declared");
+    }
+}
+
+/// An exact count is stated whole when it is whole, else in micro-units, and one outside the store's
+/// range is refused, never floored or replaced.
+#[test]
+fn an_exact_count_keeps_its_fraction_and_one_out_of_range_is_refused() {
+    use busbar_contract::Count;
+    let exact = |pairs: &[(&str, &str)]| Units {
+        exact_counts: Some(std::sync::Arc::new(
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), Count::parse(v).unwrap()))
+                .collect(),
+        )),
+        ..Units::default()
+    };
+    let units = exact(&[("input", "27"), ("output", "27.1")]);
+    let got = usage_rows(&units);
+    assert_eq!(
+        got.iter()
+            .map(|r| (r.class, r.amount, r.scale))
+            .collect::<Vec<_>>(),
+        vec![("input", 27, 0), ("output", 27_100_000, 6)]
+    );
+    for row in &got {
+        assert_eq!(
+            row.count().unwrap(),
+            units.exact_counts.as_ref().unwrap()[row.class]
+        );
+    }
+    let negative = exact(&[("input", "-1"), ("output", "2")]);
+    assert_eq!(
+        usage_rows(&negative)
+            .iter()
+            .map(|r| r.class)
+            .collect::<Vec<_>>(),
+        ["output"],
+        "a negative count is refused, the others stand"
+    );
+}
+
+#[test]
+fn the_far_ends_head_reads_its_status_fields_and_retry_advice() {
+    let mut head = Reply::new();
+    head.put_pod(rtag::H_STATUS, &U32Rec { value: 429, _r: 0 })
+        .unwrap();
+    head.put_pair(rtag::PAIR, "content-type", b"application/json")
+        .unwrap();
+    head.put_pair(rtag::PAIR, "Retry-After", b" 30 ").unwrap();
+    let read = head_of(head.as_bytes()).unwrap();
+    assert_eq!(read.status, 429);
+    assert_eq!(read.retry_after_s, 30);
+    assert_eq!(read.fields.len(), 2);
+
+    let mut no_status = Reply::new();
+    no_status
+        .put_pair(rtag::PAIR, "content-type", b"text/plain")
+        .unwrap();
+    assert!(
+        head_of(no_status.as_bytes()).is_err(),
+        "a head with no status is the far end's protocol failure"
+    );
+}
+
+#[test]
+fn cores_refusal_reads_its_status_code_and_text() {
+    let mut bytes = Reply::new();
+    bytes
+        .put_pod_tail(
+            tag::REFUSAL,
+            &RefusalRec {
+                status: 404,
+                code: refused::R_NOT_FOUND,
+            },
+            b"no such model",
+        )
+        .unwrap();
+    let refusal = refusal_of(bytes.as_bytes()).unwrap();
+    assert_eq!(
+        (refusal.status, refusal.code, refusal.text),
+        (404, refused::R_NOT_FOUND, "no such model")
+    );
+    assert_eq!(
+        refusal_of(Reply::new().as_bytes()).unwrap_err().code(),
+        refused::R_INVALID,
+        "nothing to render is refused"
+    );
+}
+
+/// The operator reason an ATTEMPT carries: an exhausted account, a refused own credential and any other
+/// hard-down in the breaker's neutral words; a retryable failure names its class.
+#[test]
+fn an_attempts_reason_is_the_far_end_fault_reading_in_neutral_words() {
+    let judged = |disposition, class| Fault::Judged {
+        disposition,
+        class: Some(class),
+    };
+    assert_eq!(
+        fault_reason(
+            Some(&judged(Disposition::HardDown, StatusClass::Billing)),
+            402
+        ),
+        "billing / insufficient balance"
+    );
+    assert_eq!(
+        fault_reason(Some(&judged(Disposition::HardDown, StatusClass::Auth)), 401),
+        "auth rejected (HTTP 401)"
+    );
+    assert_eq!(
+        fault_reason(
+            Some(&judged(Disposition::HardDown, StatusClass::ClientError)),
+            404
+        ),
+        "request rejected (HTTP 404)"
+    );
+    assert!(fault_reason(
+        Some(&judged(
+            Disposition::TransientUpstream,
+            StatusClass::RateLimit
+        )),
+        429
+    )
+    .starts_with("upstream failed (HTTP 429"));
+    assert!(fault_reason(None, 502).contains("502"));
+}
+
+#[test]
+fn a_reason_or_resource_is_cut_at_a_character_boundary() {
+    let text = "é".repeat(400);
+    let short = cut(&text, REASON_MAX);
+    assert!(short.len() <= REASON_MAX);
+    assert!(text.starts_with(short));
+    assert_eq!(cut("short", REASON_MAX), "short");
+}
+
+/// The declaration of the dialect named `name`, from the one table the plane serves through.
+fn decl_named(name: &str) -> Option<&'static crate::codec::protocol::ProtocolDecl> {
+    crate::codec::DECLS.iter().copied().find(|d| d.name == name)
+}
+
+/// The six dialects 1.5.5 shipped, by the names its registry keyed them under.
+const SHIPPED_DIALECTS: [&str; 6] = [
+    "openai",
+    "anthropic",
+    "gemini",
+    "bedrock",
+    "cohere",
+    "responses",
+];
+
+/// LEGACY `crates/busbar-llm/src/engine/tests/dialect_registry_facts_tests.rs::registry_resolves_openai_and_its_moderation_handler`
+/// (moved from the deleted door's tests).
+#[test]
+fn registry_resolves_openai_and_its_moderation_handler() {
+    use busbar_contract::operation::OpVerb;
+    let handler = decl_named("openai")
+        .and_then(|d| d.handler)
+        .expect("the shipped protocol's handler is registered");
+    assert_eq!(handler.protocol_name(), "openai");
+    assert!(handler.operation_handler(OpVerb::MODERATION).is_some());
+    assert!(
+        decl_named("zzz-unknown").is_none(),
+        "unknown protocol -> None"
+    );
+}
+
+/// LEGACY `crates/busbar-llm/src/engine/tests/dialect_registry_facts_tests.rs::every_protocol_serves_chat_via_its_request_handler`
+/// (moved from the deleted door's tests).
+#[test]
+fn every_protocol_serves_chat_via_its_request_handler() {
+    use busbar_contract::operation::OpVerb;
+    for proto in SHIPPED_DIALECTS {
+        let handler = decl_named(proto)
+            .and_then(|d| d.handler)
+            .unwrap_or_else(|| panic!("{proto}: protocol registered"));
+        assert_eq!(handler.protocol_name(), proto);
+        assert!(
+            handler.operation_handler(OpVerb::CHAT).is_some(),
+            "{proto} must serve chat via operation_handler(Chat)"
+        );
+    }
+    let mut stated: Vec<&str> = crate::dialect::DIALECTS.iter().map(|d| d.name).collect();
+    stated.sort_unstable();
+    let mut shipped = SHIPPED_DIALECTS.to_vec();
+    shipped.sort_unstable();
+    assert_eq!(
+        stated, shipped,
+        "the plane states exactly the six shipped dialects"
+    );
+}
+
+/// LEGACY `crates/busbar-llm/src/engine/tests/dialect_registry_facts_tests.rs::chat_declares_its_capabilities`
+/// (moved from the deleted door's tests).
+#[test]
+fn chat_declares_its_capabilities() {
+    use busbar_contract::operation::OpVerb;
+    let chat = decl_named("openai")
+        .and_then(|d| d.handler)
+        .and_then(|h| h.operation_handler(OpVerb::CHAT))
+        .expect("the shipped protocol serves chat");
+    assert!(chat.streaming(), "chat streams");
+    assert!(chat.taps_usage(), "chat bills tokens from the body");
+    assert!(
+        chat.wants_stream(&serde_json::json!({"stream": true})),
+        "chat reads the stream boolean"
+    );
+    assert!(!chat.wants_stream(&serde_json::json!({})));
+    assert!(!chat.wants_stream(&serde_json::json!({"stream": false})));
+    assert_eq!(
+        chat.body_affinity_key(&serde_json::json!({"system": "you are helpful"})),
+        Some("you are helpful")
+    );
+    assert_eq!(
+        chat.body_affinity_key(&serde_json::json!({"system": ""})),
+        None
+    );
+}

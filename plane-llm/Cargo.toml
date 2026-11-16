@@ -1,5 +1,6 @@
-# busbar-plane-llm: the LLM plane. Its door (`plane_door::door`) over the six dialect codecs (the
-# `codec` module); the cdylib twin `busbar-plane-llm-plugin` exports the same door.
+# busbar-plane-llm: the LLM plane on the MIN-3 plugin interface (`busbar_plugin_abi`, IF §8.6), over its
+# six dialect codecs (the `codec` module). The thin cdylib twin `busbar-plane-llm-plugin` exports the same
+# `PLUGIN` header as the image's one symbol.
 [package]
 name = "busbar-plane-llm"
 version = "1.6.0"
@@ -7,11 +8,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "The LLM plane for busbar: the plugin contract's plane kind over its six dialect codecs."
-# `build.rs` states this crate's root cells (`tests/root/mod.rs`) and driver proofs
-# (`tests/on_driver`) under this `links` name, read by the composition root as
-# `DEP_BUSBAR_DOOR_CELLS_<CRATE>_CELLS` / `_DRIVER`. Links no native library.
-links = "busbar-door-cells-busbar-plane-llm"
+description = "The LLM plane for busbar on the MIN-3 plugin interface: six dialects of one protocol mapped to facts, wants and intents; core routes, authenticates, retries and prices."
 
 [lints]
 workspace = true
@@ -19,11 +16,15 @@ workspace = true
 [lib]
 name = "busbar_plane_llm"
 path = "src/lib.rs"
+# rlib only: the logic and its `PLUGIN` header (the dropped-in cdylib is `busbar-plane-llm-plugin`).
+crate-type = ["rlib"]
 
 [dependencies]
-busbar-contract = { workspace = true }
-# The MIN-3 SDK (IF §15 rule 1): the one busbar crate a plugin names, beside the contract the old door still uses.
+# The ONE busbar crate a plugin names for its interface (IF §15 rule 1), pinned by git rev to `.busbar-ref`.
 busbar-plugin-abi = { workspace = true }
+# The dialect codecs' shared vocabulary (IR, usage, upstream classes, spans): pure helpers only, nothing
+# under `busbar_contract::abi` at runtime.
+busbar-contract = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 bytes = { workspace = true }
@@ -42,20 +43,10 @@ tracing = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
-busbar-kernel = { workspace = true }
-# The safe test host and the conformance suites (rule 1b).
+# The safe test host and its test-support rows (`Watch`, the one GlobalAlloc in test code); the only
+# busbar dev-dependency (IF §15 rule 1b).
 busbar-plugin-test = { workspace = true }
-# Refusal fixtures retain their independent normalization oracle.
-sonic-rs = { workspace = true }
 jsonschema = { workspace = true }
 tracing-subscriber = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 getrandom = { workspace = true }
-busbar-contract = { workspace = true, features = ["test-seal"] }
-busbar-plugin-loader = { workspace = true, features = ["test-support"] }
-
-[package.metadata.busbar]
-build-script = "publishes the root cells, driver proofs and black-box case directory to the composition root through the links metadata"
-
-[package.metadata.busbar.test-contexts]
-inbound = [{ path = "tests/root_context/inbound.rs" }]

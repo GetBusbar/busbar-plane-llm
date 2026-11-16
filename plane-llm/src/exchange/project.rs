@@ -18,7 +18,6 @@
     )
 )]
 
-use busbar_contract::abi::plane::PROJECT_REWRITE_NOT_APPLICABLE;
 use busbar_contract::hooks::RewriteReply;
 use busbar_contract::ir::facts::{ContentItem, IrFacts, Shape, Slot};
 use busbar_contract::operation::OpVerb;
@@ -321,13 +320,4 @@ pub fn apply_rewrite_keeping(
     arrived.body = bytes.clone();
     let prior = arrived.parsed.replace(v);
     Some((bytes, prior))
-}
-
-/// The plane's word on a rewrite it did not apply, in the `project` answer's view flags:
-#[must_use]
-pub fn rewrite_flags(arrived: &Arrived, rewrite: &[u8], applied: bool) -> u32 {
-    if rewrite.is_empty() || applied || arrived.operation == OpVerb::CHAT {
-        return 0;
-    }
-    PROJECT_REWRITE_NOT_APPLICABLE
 }

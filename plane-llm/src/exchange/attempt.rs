@@ -832,7 +832,7 @@ pub fn governed(name: &str) -> bool {
     DIALECTS
         .iter()
         .flat_map(|d| d.governed_headers.iter())
-        .chain(busbar_contract::abi::host::conn::connector::NEVER_KEPT)
+        .chain(crate::dialect::NEVER_FORWARDED)
         .any(|g| name.eq_ignore_ascii_case(g))
 }
 

@@ -117,7 +117,7 @@ fn a_request_member_drop_is_named_by_the_callers_row() {
         &audited,
         &cap,
         "generationConfig.thinkingConfig.thinkingBudget",
-        "BUSBAR-7079",
+        "7079",
         "omitting reasoning OFF on OpenAI Chat egress",
     );
 }
@@ -139,7 +139,7 @@ fn a_request_block_drop_is_named_by_the_callers_block_container() {
         &audited,
         &cap,
         "input[].content[].type=input_image",
-        "BUSBAR-7085",
+        "7085",
         text,
     );
     let warn = warn_of(&cap, "input[].content[].type=input_image", text).unwrap();
@@ -164,13 +164,7 @@ fn an_answer_drop_is_named_by_the_far_ends_block_container() {
             "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1}}),
     );
     let text = "dropping a reasoning/thinking block on OpenAI Chat egress";
-    on_the_drop_path(
-        &audited,
-        &cap,
-        "content[].type=thinking",
-        "BUSBAR-7085",
-        text,
-    );
+    on_the_drop_path(&audited, &cap, "content[].type=thinking", "7085", text);
     let warn = warn_of(&cap, "content[].type=thinking", text).unwrap();
     assert!(warn.contains("direction=response"), "{warn}");
 }
@@ -187,7 +181,7 @@ fn gemini_writer_drop_is_on_the_drop_path() {
         &audited,
         &cap,
         "parallel_tool_calls",
-        "BUSBAR-7085",
+        "7085",
         "dropping parallel_tool_calls on Gemini egress",
     );
 }
@@ -203,7 +197,7 @@ fn cohere_writer_drop_is_on_the_drop_path() {
         &audited,
         &cap,
         "parallel_tool_calls",
-        "BUSBAR-7085",
+        "7085",
         "dropping parallel_tool_calls on Cohere egress",
     );
 }
@@ -219,7 +213,7 @@ fn bedrock_writer_drop_is_on_the_drop_path() {
         &audited,
         &cap,
         "parallel_tool_calls",
-        "BUSBAR-7085",
+        "7085",
         "dropping parallel_tool_calls on Bedrock egress",
     );
 }
@@ -236,7 +230,7 @@ fn responses_writer_drop_is_on_the_drop_path() {
         &audited,
         &cap,
         "tool_choice",
-        "BUSBAR-7085",
+        "7085",
         "dropping tool_choice on Responses egress",
     );
 }
@@ -323,7 +317,7 @@ fn bedrock_drops_an_image_format_it_has_no_member_for_never_png() {
         &audited,
         &cap,
         "messages[].content[].type=image",
-        "BUSBAR-7085",
+        "7085",
         "dropping image block on Bedrock egress",
     );
     let content = wire.pointer("/messages/0/content").expect("content");
@@ -399,7 +393,7 @@ fn a_gemini_dynamic_budget_is_dropped_never_replaced_by_medium() {
             &audited,
             &cap,
             "generationConfig.thinkingConfig.thinkingBudget",
-            "BUSBAR-7079",
+            "7079",
             text,
         );
         assert!(
@@ -459,7 +453,7 @@ fn a_request_readers_unknown_detail_word_is_on_the_drop_path() {
         &audited,
         &cap,
         "messages[].content[].image_url.detail",
-        "BUSBAR-7085",
+        "7085",
         "dropping an unknown image_url.detail word",
     );
 }
@@ -476,7 +470,7 @@ fn a_request_readers_unknown_effort_word_is_on_the_drop_path() {
         &audited,
         &cap,
         "reasoning_effort",
-        "BUSBAR-7079",
+        "7079",
         "reasoning_effort value has no IR word",
     );
 }
@@ -492,7 +486,7 @@ fn a_request_readers_unmodelled_tool_choice_is_on_the_drop_path() {
         &audited,
         &cap,
         "tool_choice",
-        "BUSBAR-7085",
+        "7085",
         "dropping Responses tool_choice on ir parse",
     );
 }
@@ -509,7 +503,7 @@ fn a_request_readers_unknown_modality_is_on_the_drop_path() {
         &audited,
         &cap,
         "generationConfig.responseModalities[]",
-        "BUSBAR-7085",
+        "7085",
         "gemini responseModalities entry has no IR modality",
     );
 }
@@ -561,7 +555,7 @@ fn an_answer_readers_extra_choices_are_on_the_drop_path() {
         &audited,
         &cap,
         "choices[]",
-        "BUSBAR-7085",
+        "7085",
         "openai response carried multiple choices",
     );
 }
@@ -581,7 +575,7 @@ fn an_answer_readers_extra_candidates_are_on_the_drop_path() {
         &audited,
         &cap,
         "candidates[]",
-        "BUSBAR-7085",
+        "7085",
         "gemini response carried multiple candidates",
     );
 }
@@ -600,7 +594,7 @@ fn an_answer_readers_bedrock_only_member_is_on_the_drop_path() {
         &audited,
         &cap,
         "trace",
-        "BUSBAR-7085",
+        "7085",
         "dropping Bedrock-only Converse response member `trace`",
     );
 }
@@ -620,7 +614,7 @@ fn an_answer_readers_request_echo_is_on_the_drop_path() {
         &audited,
         &cap,
         "instructions",
-        "BUSBAR-7085",
+        "7085",
         "dropping response `instructions` echo",
     );
 }
@@ -725,7 +719,7 @@ fn cohere_bounds_cross_dialect(parameter: &str, cases: &[(f64, f64)]) {
             "direction=request".into(),
             "ingress=openai".into(),
             "egress=cohere".into(),
-            "diag=BUSBAR-7085".into(),
+            "diag=7085".into(),
         ] {
             assert!(warning.contains(&field), "missing {field}: {warning}");
         }
@@ -903,13 +897,7 @@ fn cohere_bounds_gemini_top_p_is_audited_by_the_callers_wire_path() {
     let (wire, audited, cap) = translate_body("gemini", "cohere", &body);
     assert_eq!(wire, cohere_bounds_wire("top_p", 0.99));
     assert_eq!(audited, ["generationConfig.topP"]);
-    on_the_drop_path(
-        &audited,
-        &cap,
-        "generationConfig.topP",
-        "BUSBAR-7085",
-        "Cohere",
-    );
+    on_the_drop_path(&audited, &cap, "generationConfig.topP", "7085", "Cohere");
     let warnings = diagnostic_texts(&cap);
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     for text in [

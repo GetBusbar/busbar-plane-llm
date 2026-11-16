@@ -194,11 +194,11 @@ fn exact_fractional_stream_usage_survives_every_raw_chunk_boundary() {
         let _ = tap.finish(crate::codec::test_host::HOST);
         let usage = tap.usage().unwrap().to_token_usage();
         let units = crate::exchange::reply::Units::of(Some(&usage), Default::default());
-        let reported = crate::plane_door::counts(&units);
+        let reported = crate::plane::usage_rows(&units);
         assert_eq!(
             reported
                 .iter()
-                .find(|u| u.class == 0)
+                .find(|u| u.class == "input")
                 .unwrap()
                 .count()
                 .unwrap(),
@@ -208,7 +208,7 @@ fn exact_fractional_stream_usage_survives_every_raw_chunk_boundary() {
         assert_eq!(
             reported
                 .iter()
-                .find(|u| u.class == 1)
+                .find(|u| u.class == "output")
                 .unwrap()
                 .count()
                 .unwrap(),
@@ -246,8 +246,8 @@ fn assert_exact_numeric_stream(raw: &str, refused: bool) {
                 "{raw}, same={same}, split={at}"
             );
             assert!(!units.floor);
-            let reported = crate::plane_door::counts(&units);
-            let input = reported.iter().find(|u| u.class == 0);
+            let reported = crate::plane::usage_rows(&units);
+            let input = reported.iter().find(|u| u.class == "input");
             if refused {
                 assert!(input.is_none());
             } else {
@@ -259,7 +259,7 @@ fn assert_exact_numeric_stream(raw: &str, refused: bool) {
             assert_eq!(
                 reported
                     .iter()
-                    .find(|u| u.class == 1)
+                    .find(|u| u.class == "output")
                     .unwrap()
                     .count()
                     .unwrap(),

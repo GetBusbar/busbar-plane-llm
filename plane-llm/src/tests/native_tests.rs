@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! Native Gemini Interactions on the MIN-3 intents (`crate::plane::native`), their pure seams: the
+//! record a run is stored under, the binding it pins, the class names its usage is observed under, the
+//! core answers a FROM_CORE piece carries, and the plane's own fail-closed answers. The intent flows
+//! (WORK, OBS_SCOPE, LOOKUP, deferred FORWARD, OBSERVE) run in the plugin crate's `tests/flows.rs`.
+
+use super::*;
+use busbar_plugin_abi::records::Reply;
+
+fn record() -> Record {
+    Record {
+        v: 1,
+        model: "gemini-live".to_owned(),
+        upstream: "google-a".to_owned(),
+        wire_model: "gemini-2.5-pro".to_owned(),
+        account_namespace: "acct".to_owned(),
+        pricing_mode: "standard".to_owned(),
+        scope: "ab".repeat(32),
+        id: "interaction-1".to_owned(),
+        intent: "intent-1".to_owned(),
+        state: "live".to_owned(),
+    }
+}
+
+#[test]
+fn a_record_round_trips_and_refuses_a_member_it_does_not_know() {
+    let stored = serde_json::to_vec(&record()).unwrap();
+    let read: Record = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(read, record());
+    let mut value: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+    value["owner"] = serde_json::json!("someone");
+    assert!(
+        serde_json::from_value::<Record>(value).is_err(),
+        "a record carrying an unknown member is not trusted"
+    );
+    let mut early = serde_json::to_value(record()).unwrap();
+    let object = early.as_object_mut().unwrap();
+    object.remove("id");
+    object.remove("intent");
+    let early: Record = serde_json::from_value(early).unwrap();
+    assert!(
+        early.id.is_empty() && early.intent.is_empty(),
+        "a run the provider has not yet named reads with no id"
+    );
+}
+
+#[test]
+fn a_live_record_is_unsettled_and_a_final_or_deleted_one_is_settled() {
+    assert!(!record().settled());
+    for state in ["final", "deleted"] {
+        let r = Record {
+            state: state.to_owned(),
+            ..record()
+        };
+        assert!(r.settled(), "{state}");
+    }
+}
+
+/// The binding a stored run pins is the one it was created under: its scope, account, route entry,
+/// wire model and tier, with the tier's own classes; a record that does not read as a binding is
+/// refused, never re-bound.
+#[test]
+fn a_records_binding_is_the_one_it_was_created_under() {
+    let binding = record().binding().expect("the record binds");
+    assert_eq!(binding.scope, [0xab; 32]);
+    assert_eq!(binding.pricing_mode, "standard");
+    let classes = profiles::text_classes("standard").unwrap();
+    assert_eq!(binding.input_class, classes.input);
+    assert_eq!(binding.output_class, classes.output);
+    assert_eq!(binding.cache_read_class, classes.cache_read);
+
+    let flex = Record {
+        pricing_mode: "flex".to_owned(),
+        ..record()
+    }
+    .binding()
+    .expect("flex binds");
+    assert_eq!(
+        flex.input_class,
+        profiles::text_classes("flex").unwrap().input
+    );
+
+    for broken in [
+        Record {
+            pricing_mode: "turbo".to_owned(),
+            ..record()
+        },
+        Record {
+            scope: "zz".repeat(32),
+            ..record()
+        },
+        Record {
+            scope: "ab".to_owned(),
+            ..record()
+        },
+    ] {
+        assert!(broken.binding().is_err(), "{broken:?}");
+    }
+}
+
+/// Usage is observed under class names: the four token classes by index, then the native tier classes
+/// from their first index; no other index names a class.
+#[test]
+fn a_class_index_names_a_token_or_tier_class_and_nothing_else() {
+    for (index, name) in describe::TOKEN_CLASSES.iter().enumerate() {
+        assert_eq!(class_name(u32::try_from(index).unwrap()), Some(*name));
+    }
+    for (offset, name) in profiles::CLASSES.iter().enumerate() {
+        let index = u32::try_from(profiles::FIRST_CLASS + offset).unwrap();
+        assert_eq!(class_name(index), Some(*name));
+    }
+    let first = u32::try_from(profiles::FIRST_CLASS).unwrap();
+    for index in [4, first - 1, first + 6, u32::MAX] {
+        assert_eq!(class_name(index), None, "{index}");
+    }
+}
+
+#[test]
+fn record_keys_are_the_prefix_then_the_name() {
+    assert_eq!(key(KEY_INTERACTION, "abc"), b"ix/abc");
+    assert_eq!(key(KEY_INTENT, "w-1"), b"in/w-1");
+}
+
+#[test]
+fn a_retained_answer_never_grows_past_its_limit() {
+    let mut held = Vec::new();
+    append(&mut held, &vec![b'x'; MAX_RESPONSE]).expect("at the limit");
+    assert!(append(&mut held, b"y").is_err());
+    assert_eq!(held.len(), MAX_RESPONSE, "the refused bytes were not kept");
+}
+
+#[test]
+fn a_failed_stream_ends_on_one_error_event() {
+    let mut bytes = Vec::new();
+    error_event("upstream failed", &mut bytes);
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(text.starts_with("event: error\ndata: "));
+    assert!(text.ends_with("\n\n"));
+    let data: serde_json::Value = serde_json::from_str(
+        text.trim_end()
+            .strip_prefix("event: error\ndata: ")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(data["error"]["message"], "upstream failed");
+    assert_eq!(data["event_type"], "error");
+}
+
+/// 1.5.5's fail-closed answer when core cannot open durable work or custody: 503 `UNAVAILABLE`.
+#[test]
+fn the_fail_closed_answer_is_gemini_unavailable() {
+    let r = unavailable("custody refused");
+    assert_eq!(r.status, 503);
+    let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(body["error"]["status"], "UNAVAILABLE");
+    assert_eq!(body["error"]["code"], 503);
+    assert_eq!(body["error"]["message"], "custody refused");
+}
+
+/// A FROM_CORE piece's answers, as the session reads them: the work's status, state, reference and
+/// target, the custody scope, the first lookup's value, and every observation receipt.
+#[test]
+fn core_answers_read_their_work_scope_hit_and_receipts() {
+    let mut bytes = Reply::new();
+    let mut work_tail = Reply::new();
+    work_tail.put_text(tag::WK_REF, "w-1").unwrap();
+    work_tail
+        .put_text(tag::WK_TARGET, "/_busbar/llm/interactions/w-1")
+        .unwrap();
+    bytes
+        .put_pod_tail(
+            tag::WORK_ANS,
+            &WorkAns {
+                check: CHECK_WORK,
+                status: 0,
+                state: 1,
+                _r: 0,
+            },
+            work_tail.as_bytes(),
+        )
+        .unwrap();
+    bytes
+        .put_pod_tail(
+            tag::OBS_SCOPE_ANS,
+            &ObsScopeAns {
+                check: CHECK_SCOPE,
+                status: 0,
+            },
+            &[7; 32],
+        )
+        .unwrap();
+    let stored = serde_json::to_vec(&record()).unwrap();
+    let mut hit = b"ix/interaction-1".to_vec();
+    hit.extend_from_slice(&stored);
+    bytes
+        .put_pod_tail(
+            tag::LOOKUP_HIT,
+            &LookupHit {
+                lookup: 0,
+                key_len: 16,
+            },
+            &hit,
+        )
+        .unwrap();
+    for status in [0, 3] {
+        bytes
+            .put_pod_tail(tag::OBS_RECEIPT, &ObsReceipt { check: 1, status }, &[])
+            .unwrap();
+    }
+    let answers = read_core(bytes.as_bytes()).unwrap();
+    assert_eq!(
+        answers.work,
+        Some((
+            0,
+            1,
+            Some("w-1".to_owned()),
+            Some("/_busbar/llm/interactions/w-1".to_owned())
+        ))
+    );
+    assert_eq!(answers.scope, Some((0, Some([7; 32]))));
+    assert_eq!(answers.hit.as_deref(), Some(stored.as_slice()));
+    assert_eq!(answers.receipts, [0, 3]);
+
+    let none = read_core(Reply::new().as_bytes()).unwrap();
+    assert!(none.work.is_none() && none.scope.is_none() && none.hit.is_none());
+}

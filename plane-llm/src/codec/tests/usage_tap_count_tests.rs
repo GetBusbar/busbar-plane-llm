@@ -88,8 +88,8 @@ fn assert_exact_numeric_body(raw: &str, leaf: bool, refused: bool) {
         "{raw}, leaf={leaf}"
     );
     assert!(!units.floor);
-    let reported = crate::plane_door::counts(&units);
-    let input = reported.iter().find(|u| u.class == 0);
+    let reported = crate::plane::usage_rows(&units);
+    let input = reported.iter().find(|u| u.class == "input");
     if refused {
         assert!(input.is_none());
     } else {

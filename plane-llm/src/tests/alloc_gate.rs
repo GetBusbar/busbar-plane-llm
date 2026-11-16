@@ -1,84 +1,25 @@
-//! Same-dialect forwarding behavior and diagnostic allocation measurements.
+//! Same-dialect forwarding behavior and diagnostic allocation measurements, counted by the test-support
+//! boundary's one `GlobalAlloc` (`Watch`, SDK-SAFE-TEST-HOST §3.4), so this file holds no `unsafe`.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
-thread_local! { static FORWARD_ALLOCATIONS: Cell<u64> = const { Cell::new(0) }; }
-thread_local! { static FORWARD_ALLOCATED_BYTES: Cell<usize> = const { Cell::new(0) }; }
-struct ForwardAllocator;
-thread_local! {
-    /// While set, each allocation on this thread records its call site ([`trace_site`]).
-    static TRACE: Cell<bool> = const { Cell::new(false) };
-    /// The call sites recorded while [`TRACE`] was set, each with its allocation count.
-    static SITES: std::cell::RefCell<std::collections::HashMap<String, u64>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-}
-
-/// Record the allocating call site: the three innermost frames of this crate (the allocator and
-/// the harness excluded). Tracing is off while it records, so its own allocations are not counted.
-fn trace_site() {
-    if !TRACE.with(Cell::get) {
-        return;
-    }
-    TRACE.with(|t| t.set(false));
-    let trace = std::backtrace::Backtrace::force_capture().to_string();
-    let site = trace
-        .lines()
-        .filter_map(|line| line.trim().split_once(": ").map(|(_, name)| name))
-        .filter(|name| {
-            name.contains("busbar_plane_llm")
-                && !name.contains("alloc_gate::trace_site")
-                && !name.contains("ForwardAllocator")
-                && !name.contains("perf_harness")
-        })
-        .take(3)
-        .collect::<Vec<_>>()
-        .join(" <- ");
-    SITES.with(|s| *s.borrow_mut().entry(site).or_insert(0) += 1);
-    TRACE.with(|t| t.set(true));
-}
-
-/// Run `f` with every allocation's call site recorded; the sites, most allocations first.
-fn allocation_sites(f: impl FnOnce()) -> Vec<(String, u64)> {
-    SITES.with(|s| s.borrow_mut().clear());
-    TRACE.with(|t| t.set(true));
-    f();
-    TRACE.with(|t| t.set(false));
-    let mut sites: Vec<(String, u64)> = SITES.with(|s| s.borrow_mut().drain().collect());
-    sites.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-    sites
-}
-
-// SAFETY: forwards every allocation and layout unchanged to System; the counters are thread-local.
-unsafe impl GlobalAlloc for ForwardAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        trace_site();
-        FORWARD_ALLOCATIONS.with(|n| n.set(n.get() + 1));
-        FORWARD_ALLOCATED_BYTES.with(|n| n.set(n.get() + layout.size()));
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        FORWARD_ALLOCATIONS.with(|n| n.set(n.get() + 1));
-        FORWARD_ALLOCATED_BYTES.with(|n| n.set(n.get() + layout.size()));
-        unsafe { System.alloc_zeroed(layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        trace_site();
-        FORWARD_ALLOCATIONS.with(|n| n.set(n.get() + 1));
-        FORWARD_ALLOCATED_BYTES.with(|n| n.set(n.get() + size));
-        unsafe { System.realloc(ptr, layout, size) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-fn count_forward_allocations(run: impl FnOnce()) -> u64 {
-    let before = FORWARD_ALLOCATIONS.with(Cell::get);
-    run();
-    FORWARD_ALLOCATIONS.with(|n| n.get() - before)
-}
+use busbar_plugin_test::{Freed, Watch};
 
 #[global_allocator]
-static ALLOC: ForwardAllocator = ForwardAllocator;
+static ALLOC: Watch = Watch::new();
+
+/// What `run` allocated on this thread, counted while the watch is armed.
+fn measured(run: impl FnOnce()) -> Freed {
+    ALLOC.armed_here(b"", run)
+}
+
+/// How many allocations `run` made on this thread.
+fn count_forward_allocations(run: impl FnOnce()) -> u64 {
+    u64::try_from(measured(run).allocs).unwrap_or(u64::MAX)
+}
+
+/// How many bytes `run` allocated on this thread.
+fn allocated_bytes(run: impl FnOnce()) -> usize {
+    measured(run).alloc_bytes
+}
 
 /// The generation the served door holds: one openai far end, under a pool that names it.
 fn served_generation() -> crate::exchange::shaping::Shaping {
@@ -322,9 +263,9 @@ fn invalid_usage_diagnostic_allocations_do_not_scale_with_payload() {
         serde_json::json!({"x".repeat(4_000_000): false}),
     ] {
         let usage = serde_json::json!({"tokens": value});
-        let before = FORWARD_ALLOCATED_BYTES.with(Cell::get);
-        let error = billed_count(&usage, "tokens").unwrap_err();
-        let bytes = FORWARD_ALLOCATED_BYTES.with(|n| n.get() - before);
+        let mut error = None;
+        let bytes = allocated_bytes(|| error = Some(billed_count(&usage, "tokens").unwrap_err()));
+        let error = error.expect("the count is refused");
         assert!(bytes < 4096, "bounded diagnostic allocated {bytes} bytes");
         assert!(error.spelling.len() <= 67);
         assert!(error.spelling.ends_with('…'));
@@ -335,10 +276,9 @@ fn assert_shape_counts_without_payload_allocation(
     facts: &dyn busbar_contract::ir::facts::IrFacts,
     expected: busbar_contract::ir::facts::Shape,
 ) {
-    let before = FORWARD_ALLOCATED_BYTES.with(Cell::get);
-    let shape = std::hint::black_box(facts).shape();
-    let allocated = FORWARD_ALLOCATED_BYTES.with(|n| n.get() - before);
-    assert_eq!(shape, expected);
+    let mut shape = None;
+    let allocated = allocated_bytes(|| shape = Some(std::hint::black_box(facts).shape()));
+    assert_eq!(shape, Some(expected));
     assert!(
         allocated < 64 * 1024,
         "counting structured content allocated {allocated} bytes"
@@ -404,10 +344,14 @@ fn a_pristine_relay_shares_the_arrivals_body() {
     let arrived =
         crate::exchange::arrive::arrive("POST", "/v1/chat/completions", caller, &body, &shaping)
             .expect("arrives");
-    let before = FORWARD_ALLOCATED_BYTES.with(Cell::get);
-    let far = crate::exchange::attempt::build(HOST, &arrived, caller, &shaping, "gpt-4o", "gpt-4o")
-        .expect("the attempt is written");
-    let allocated = FORWARD_ALLOCATED_BYTES.with(|n| n.get() - before);
+    let mut far = None;
+    let allocated = allocated_bytes(|| {
+        far = Some(
+            crate::exchange::attempt::build(HOST, &arrived, caller, &shaping, "gpt-4o", "gpt-4o")
+                .expect("the attempt is written"),
+        );
+    });
+    let far = far.expect("the attempt is written");
     assert!(far.pristine);
     assert_eq!(far.body, body);
     assert_eq!(

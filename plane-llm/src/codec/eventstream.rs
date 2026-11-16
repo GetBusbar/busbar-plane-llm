@@ -37,11 +37,11 @@
 /// buffering.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+use crate::codec::diagnostics::diag_debug;
 use crate::codec::diagnostics::{
     EVENTSTREAM_EVENTTYPE_HEADER_OVERSIZE, EVENTSTREAM_EXCEPTIONTYPE_HEADER_OVERSIZE,
     EVENTSTREAM_FRAME_OVERSIZE,
 };
-use busbar_contract::diag_debug;
 
 /// Why a [`drain_frames_checked`] pass stopped. The egress reassembler (`StreamTranslate::feed`)
 /// keys off this explicit abandonment signal; inferring an abort from an emptied buffer is fragile,

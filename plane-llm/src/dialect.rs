@@ -1,5 +1,6 @@
-//! The six dialects' egress facts: the outbound auth style and its parameters, and the request
-//! and response head fields and query parameters busbar governs for each.
+//! The six dialects' egress facts: the credential scheme of each, and the request and response head
+//! fields and query parameters busbar governs for each. How a dialect's upstream expects a credential is
+//! declared, typed, in [`crate::describe::DIALECT_AUTH`].
 
 /// One dialect's egress facts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8,12 +9,6 @@ pub struct Dialect {
     pub name: &'static str,
     /// The egress-auth scheme that decorates a request to an upstream of this dialect.
     pub egress_scheme: &'static str,
-    /// The dialect's default outbound auth style (a member's style is its provider's `auth:`, else the
-    /// plane's default for its dialect): the style an auth plugin serves, stated in the plane tail's `dialect_auth`.
-    pub egress_style: &'static str,
-    /// The default style's parameters, a JSON object (`""`: none), stated in the tail's
-    /// `dialect_auth.params` and handed the auth plugin's `open_outbound` as settings at seal, under the provider's own.
-    pub egress_params: &'static str,
     /// The request headers busbar governs for this dialect (lower-case): its credential headers and
     /// tenant selectors (the forced options of `crate::options::catalogue`). A same-dialect route
     /// forwards every other client header unchanged; these never pass, as busbar's upstream credential
@@ -62,52 +57,11 @@ const OPENAI_GOVERNED: &[&str] = &[
     "openai-project",
 ];
 
-/// The `api-key` style's parameters for the dialect whose credentials come in families (its codec's
-/// `EgressScheme::Static`): an api key in `x-api-key` with leading whitespace trimmed, an oauth token
-/// as a bearer, the operator's own key in `x-api-key`, a passthrough caller's as a bearer.
-pub(crate) const KEY_FAMILY_PARAMS: &str = concat!(
-    r#"{"header":"x-api-key","#,
-    r#""families":[{"prefix":"sk-ant-api","header":"x-api-key","trim_start":true},"#,
-    r#"{"prefix":"sk-ant-oat"}],"#,
-    r#""own":{"header":"x-api-key"},"passthrough":{},"protocol":"anthropic"}"#,
-);
-
-/// The bearer-presented dialects' parameters (their codecs' `EgressScheme::Static` with no credential
-/// families; the operator's and a passthrough caller's credential both as a bearer), naming the
-/// dialect as the `protocol` a credential no header may carry is logged under (1.5.5's `protocol=`).
-pub(crate) const OPENAI_PARAMS: &str =
-    r#"{"families":[],"own":{},"passthrough":{},"protocol":"openai"}"#;
-/// [`OPENAI_PARAMS`] for the responses dialect.
-pub(crate) const RESPONSES_PARAMS: &str =
-    r#"{"families":[],"own":{},"passthrough":{},"protocol":"responses"}"#;
-/// [`OPENAI_PARAMS`] for the cohere dialect.
-pub(crate) const COHERE_PARAMS: &str =
-    r#"{"families":[],"own":{},"passthrough":{},"protocol":"cohere"}"#;
-/// The `x-goog-api-key` dialect's parameters (its codec's `EgressScheme::Static`): the operator's and
-/// a passthrough caller's credential verbatim in `x-goog-api-key`, under its `protocol`.
-pub(crate) const GEMINI_PARAMS: &str = concat!(
-    r#"{"families":[],"own":{"header":"x-goog-api-key"},"#,
-    r#""passthrough":{"header":"x-goog-api-key"},"protocol":"gemini"}"#,
-);
-
-/// The `sigv4` style's parameters for the signed dialect (its codec's `EgressScheme::SigV4`): the
-/// service and the region read from the provider's host by
-/// the codec's rule (`derive_sigv4_region`), else its default with the codec's warning.
-pub(crate) const SIGNED_PARAMS: &str = concat!(
-    r#"{"service":"bedrock","#,
-    r#""region":{"host_label_after":["bedrock-runtime","bedrock-runtime-fips","bedrock","bedrock-fips"],"#,
-    r#""default":"us-east-1","#,
-    r#""unread":"could not derive AWS region from Bedrock endpoint host; defaulting SigV4 scope to "#,
-    r#"us-east-1 (set a bedrock-runtime[-fips].<region>.amazonaws.com host)"}}"#,
-);
-
 /// The table, one row per dialect, in the order the codec crate declares them.
 pub const DIALECTS: &[Dialect] = &[
     Dialect {
         name: "anthropic",
         egress_scheme: "bearer",
-        egress_style: "api-key",
-        egress_params: KEY_FAMILY_PARAMS,
         governed_headers: &["authorization", "x-api-key"],
         governed_query: &[],
         governed_response_headers: &["anthropic-organization-id"],
@@ -116,8 +70,6 @@ pub const DIALECTS: &[Dialect] = &[
         name: "openai",
 
         egress_scheme: "bearer",
-        egress_style: "bearer",
-        egress_params: OPENAI_PARAMS,
         governed_headers: OPENAI_GOVERNED,
         governed_query: &[],
         governed_response_headers: OPENAI_GOVERNED_RESPONSE,
@@ -126,8 +78,6 @@ pub const DIALECTS: &[Dialect] = &[
         name: "gemini",
 
         egress_scheme: "bearer",
-        egress_style: "x-goog-api-key",
-        egress_params: GEMINI_PARAMS,
         governed_headers: &["authorization", "x-goog-api-key", "x-goog-user-project"],
         governed_query: &["key"],
         governed_response_headers: &[],
@@ -136,8 +86,6 @@ pub const DIALECTS: &[Dialect] = &[
         name: "bedrock",
 
         egress_scheme: "request-signature",
-        egress_style: "sigv4",
-        egress_params: SIGNED_PARAMS,
         governed_headers: &[
             "authorization",
             "x-amz-date",
@@ -150,8 +98,6 @@ pub const DIALECTS: &[Dialect] = &[
     Dialect {
         name: "responses",
         egress_scheme: "bearer",
-        egress_style: "bearer",
-        egress_params: RESPONSES_PARAMS,
         governed_headers: OPENAI_GOVERNED,
         governed_query: &[],
         governed_response_headers: OPENAI_GOVERNED_RESPONSE,
@@ -160,8 +106,6 @@ pub const DIALECTS: &[Dialect] = &[
         name: "cohere",
 
         egress_scheme: "bearer",
-        egress_style: "bearer",
-        egress_params: COHERE_PARAMS,
         governed_headers: &["authorization"],
         governed_query: &[],
         governed_response_headers: &[],
@@ -173,3 +117,24 @@ pub const DIALECTS: &[Dialect] = &[
 pub fn dialect(name: &str) -> Option<&'static Dialect> {
     DIALECTS.iter().find(|d| d.name == name)
 }
+
+/// The request head fields no far end is handed, whatever the dialect: hop-by-hop fields (the connection's,
+/// not the message's) and every credential carrier. Core strips them too; the plane never writes them.
+pub(crate) const NEVER_FORWARDED: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "authorization",
+    "proxy-authorization",
+    "proxy-authenticate",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "api-key",
+    "x-goog-api-key",
+    "x-amz-security-token",
+];

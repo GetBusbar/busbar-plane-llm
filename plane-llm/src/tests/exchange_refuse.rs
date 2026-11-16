@@ -10,8 +10,8 @@ use common::SevensHost;
 use std::path::PathBuf;
 
 use crate::exchange::arrive::envelope_for;
-use crate::exchange::refuse::{kernel_refusal, Rendered};
-use crate::refusal::reason;
+use crate::exchange::refuse::{core_refusal, Rendered};
+use busbar_plugin_abi::fail::{failed, refused};
 use serde_json::Value;
 
 fn golden() -> PathBuf {
@@ -107,10 +107,10 @@ fn an_unauthenticated_caller_reads_its_paths_dialect_in_vendor_terms() {
 
         let envelope = envelope_for(target_of(d));
         assert_eq!(envelope, d, "the path rule names {d}");
-        let r = kernel_refusal(
+        let r = core_refusal(
             HOST,
             envelope,
-            reason::UNAUTHENTICATED,
+            refused::R_AUTH_REQUIRED,
             status,
             "unauthenticated",
             0,
@@ -123,8 +123,8 @@ fn an_unauthenticated_caller_reads_its_paths_dialect_in_vendor_terms() {
 fn a_blocked_limit_reads_the_kernels_text_with_its_retry_advice() {
     for d in SIX {
         for (cond, code) in [
-            ("over_budget", 6),
-            ("over_budget_total", reason::OVER_BUDGET),
+            ("over_budget", refused::R_RATE_LIMITED),
+            ("over_budget_total", refused::R_BUDGET),
         ] {
             let cell = format!("llm__{d}__{d}__request__{cond}");
             let rec = owed(&cell);
@@ -134,7 +134,7 @@ fn a_blocked_limit_reads_the_kernels_text_with_its_retry_advice() {
             } else {
                 "You have exceeded your current quota (group 'broke-quota' budget per day exhausted). Please check your plan and billing details."
             };
-            let r = kernel_refusal(HOST, d, code, status, text, 30);
+            let r = core_refusal(HOST, d, code, status, text, 30);
             assert_matches(&cell, &r);
         }
     }
@@ -144,10 +144,10 @@ fn a_blocked_limit_reads_the_kernels_text_with_its_retry_advice() {
 fn every_member_down_reads_the_overloaded_answer() {
     for d in SIX {
         let cell = format!("llm__{d}__{d}__request__upstream_down");
-        let r = kernel_refusal(
+        let r = core_refusal(
             HOST,
             d,
-            reason::DESTINATION_UNREACHABLE,
+            failed::F_UNAVAILABLE,
             503,
             "The service is temporarily overloaded. Please retry shortly.",
             2,
@@ -159,10 +159,10 @@ fn every_member_down_reads_the_overloaded_answer() {
 #[test]
 fn a_model_no_rate_prices_reads_the_kernels_no_rate_text() {
     let cell = "http.crosscut__unknown-path__openai-suffix";
-    let r = kernel_refusal(
+    let r = core_refusal(
         HOST,
         "openai",
-        reason::NO_RATE,
+        refused::R_INVALID,
         400,
         "no configured rate for model 'nope'",
         0,
@@ -179,7 +179,7 @@ fn a_model_that_resolves_to_no_destination_reads_the_not_found_answer() {
         message,
         "The model 'nope' does not exist or you do not have access to it."
     );
-    let r = kernel_refusal(HOST, "openai", reason::NO_DESTINATION, 404, &message, 0);
+    let r = core_refusal(HOST, "openai", refused::R_NOT_FOUND, 404, &message, 0);
     let mut want = recorded("http.crosscut__unknown-path__bare");
     want["body"]["json"]["error"]["message"] = Value::String(message.clone());
     assert_eq!(r.status, 404);
@@ -265,7 +265,6 @@ fn an_unparseable_body_reads_the_dialects_400() {
 
 use crate::exchange::arrive::{Decline, Declined};
 use crate::exchange::refuse::{declined, model_not_found, render};
-use busbar_contract::abi::plane::RefusalCode;
 
 /// The google.rpc status word 1.5.5's gemini envelope paired with a status.
 fn grpc(status: u16) -> &'static str {
@@ -390,10 +389,10 @@ fn an_authentication_refusal_reads_each_vendors_own_sentence() {
         ("cohere", 401, "invalid api token"),
         ("some-future-proto", 401, "authentication failed"),
     ] {
-        let r = kernel_refusal(
+        let r = core_refusal(
             HOST,
             dialect,
-            reason::UNAUTHENTICATED,
+            refused::R_AUTH_REQUIRED,
             status,
             "unauthenticated",
             0,
@@ -405,10 +404,10 @@ fn an_authentication_refusal_reads_each_vendors_own_sentence() {
             "{dialect}"
         );
     }
-    let r = kernel_refusal(
+    let r = core_refusal(
         HOST,
         "bedrock",
-        reason::UNAUTHENTICATED,
+        refused::R_AUTH_REQUIRED,
         403,
         "unauthenticated",
         0,
@@ -429,10 +428,10 @@ fn an_authentication_refusal_reads_each_vendors_own_sentence() {
 fn a_bedrock_throttle_carries_both_amzn_fields_and_an_openai_refusal_neither() {
     for r in [
         render(HOST, "bedrock", 429, "rate_limit_error", "slow down", 0),
-        kernel_refusal(
+        core_refusal(
             HOST,
             "bedrock",
-            RefusalCode::RateLimited.code(),
+            refused::R_RATE_LIMITED,
             429,
             "slow down",
             0,
@@ -482,31 +481,31 @@ fn a_bedrock_refusals_errortype_is_its_body_type_for_every_kind() {
         (
             "invalid_request_error",
             400,
-            RefusalCode::NoRate.code(),
+            refused::R_INVALID,
             "ValidationException",
         ),
         (
             "rate_limit_error",
             429,
-            RefusalCode::RateLimited.code(),
+            refused::R_RATE_LIMITED,
             "ThrottlingException",
         ),
         (
             "permission_error",
             403,
-            RefusalCode::PoolNotPermitted.code(),
+            refused::R_DENIED,
             "AccessDeniedException",
         ),
         (
             "insufficient_quota",
             400,
-            RefusalCode::OverBudget.code(),
+            refused::R_BUDGET,
             "ServiceQuotaExceededException",
         ),
     ] {
         for r in [
             render(HOST, "bedrock", status, kind, "m", 0),
-            kernel_refusal(HOST, "bedrock", code, status, "m", 0),
+            core_refusal(HOST, "bedrock", code, status, "m", 0),
         ] {
             assert_eq!(value_of(&r, "x-amzn-errortype"), Some(expected), "{kind}");
             assert_eq!(body_of(&r)["__type"], expected, "{kind}");
@@ -517,19 +516,12 @@ fn a_bedrock_refusals_errortype_is_its_body_type_for_every_kind() {
     assert!(value_of(&r, "x-amzn-errortype").is_none());
 }
 
-/// The kernel answers a model that names no pool and no configured model with its class default
-/// (`NotFound`, 404: a policy refusal, never a server fault), which this plane does not restate.
+/// Core answers a model that names no route entry with R_NOT_FOUND and 404 (a policy refusal, never a
+/// server fault); this plane renders it with the status core chose.
 fn no_destination_status() -> u16 {
-    assert!(
-        !crate::refusal::REFUSAL_STATUSES
-            .iter()
-            .any(|r| r.reason == reason::NO_DESTINATION),
-        "the no-destination status is the kernel's class default, not a row"
-    );
     assert_eq!(
-        busbar_contract::abi::plane::reason_of(reason::NO_DESTINATION)
-            .map(busbar_contract::abi::plane::class_of),
-        Some(busbar_contract::abi::plane::RefusalClass::NotFound)
+        crate::refusal::status_for("openai", refused::R_NOT_FOUND, 404),
+        404
     );
     404
 }
@@ -544,10 +536,10 @@ fn unknown_model(target: &str, body: &[u8]) -> (String, Rendered) {
         .as_ref()
         .and_then(|p| p.model_not_found_message(&a.model));
     let message = model_not_found(&a.model, shaped.as_deref());
-    let r = kernel_refusal(
+    let r = core_refusal(
         HOST,
         a.dialect,
-        reason::NO_DESTINATION,
+        refused::R_NOT_FOUND,
         no_destination_status(),
         &message,
         0,
@@ -649,10 +641,10 @@ fn no_refusal_body_carries_the_router_prefix() {
 
 /// The kernel's pool refusal (the key may not reach the pool it named), as a dialect renders it.
 fn pool_not_permitted(dialect: &str) -> Rendered {
-    kernel_refusal(
+    core_refusal(
         HOST,
         dialect,
-        RefusalCode::PoolNotPermitted.code(),
+        refused::R_DENIED,
         403,
         "Your API key does not have permission to access this resource.",
         0,
@@ -922,51 +914,43 @@ fn every_decode_refusal_reads_the_released_bytes_in_every_dialect_and_none() {
 /// recorded answer.
 #[test]
 fn the_kernels_method_and_size_refusals_read_as_the_previous_release_answered() {
-    use busbar_contract::abi::plane::reason_code;
-    use busbar_contract::caps::ReasonCode;
     const METHOD: &str = "method not allowed for this resource";
     const OVERSIZED: &str = "request body exceeds the maximum allowed size";
     for (cell, target, reason, status, text) in [
         (
             "http.crosscut__wrong-method__GET-messages",
             "/v1/messages",
-            ReasonCode::MethodNotAllowed,
+            refused::R_UNSUPPORTED,
             405,
             METHOD,
         ),
         (
             "http.crosscut__413__anthropic",
             "/v1/messages",
-            ReasonCode::BodyTooLarge,
+            refused::R_INVALID,
             413,
             OVERSIZED,
         ),
         (
             "http.crosscut__413__openai",
             "/v1/chat/completions",
-            ReasonCode::BodyTooLarge,
+            refused::R_INVALID,
             413,
             OVERSIZED,
         ),
         (
             "http.crosscut__413__gemini-path",
             "/v1beta/models/m-gemini:generateContent",
-            ReasonCode::BodyTooLarge,
+            refused::R_INVALID,
             413,
             OVERSIZED,
         ),
     ] {
-        let r = kernel_refusal(
-            HOST,
-            envelope_for(target),
-            reason_code(reason),
-            status,
-            text,
-            0,
-        );
+        let r = core_refusal(HOST, envelope_for(target), reason, status, text, 0);
         assert_matches(cell, &r);
         assert!(
-            !String::from_utf8_lossy(&r.body).contains(reason.as_str()),
+            !String::from_utf8_lossy(&r.body).contains("method_not_allowed")
+                && !String::from_utf8_lossy(&r.body).contains("body_too_large"),
             "{cell}: the kernel's words, not the reason's"
         );
     }
@@ -981,25 +965,23 @@ fn the_kernels_method_and_size_refusals_read_as_the_previous_release_answered() 
 fn the_kernels_refusals_are_the_previous_releases_writing_in_every_dialect() {
     use crate::codec::protocol::{KIND_API_ERROR, KIND_INVALID_REQUEST, KIND_REQUEST_TOO_LARGE};
     use crate::exchange::refuse::render;
-    use busbar_contract::abi::plane::reason_code;
-    use busbar_contract::caps::ReasonCode;
     for d in SIX {
         for (reason, status, kind, text) in [
             (
-                ReasonCode::MethodNotAllowed,
+                refused::R_UNSUPPORTED,
                 405,
                 KIND_INVALID_REQUEST,
                 "method not allowed for this resource",
             ),
             (
-                ReasonCode::BodyTooLarge,
+                refused::R_INVALID,
                 413,
                 KIND_REQUEST_TOO_LARGE,
                 "request body exceeds the maximum allowed size",
             ),
-            (ReasonCode::Internal, 500, KIND_API_ERROR, "internal error"),
+            (failed::F_INTERNAL, 500, KIND_API_ERROR, "internal error"),
         ] {
-            let by_reason = kernel_refusal(HOST, d, reason_code(reason), status, text, 0);
+            let by_reason = core_refusal(HOST, d, reason, status, text, 0);
             let as_written = render(HOST, d, status, kind, text, 0);
             assert_eq!(by_reason, as_written, "{d} {reason}");
         }
@@ -1022,10 +1004,10 @@ fn authentication_before_arrival_uses_the_paths_declared_status() {
         } else {
             envelope_for(target_of(dialect))
         };
-        let rendered = kernel_refusal(
+        let rendered = core_refusal(
             HOST,
             envelope,
-            reason::UNAUTHENTICATED,
+            refused::R_AUTH_REQUIRED,
             401,
             "unauthenticated",
             0,
@@ -1046,15 +1028,15 @@ fn authentication_before_arrival_uses_the_paths_declared_status() {
 #[test]
 fn authentication_status_fallback_does_not_replace_other_refusal_statuses() {
     for dialect in ["gemini", "openai", "anthropic"] {
-        let frozen = kernel_refusal(HOST, dialect, reason::GROUP_FROZEN, 403, "group frozen", 0);
+        let frozen = core_refusal(HOST, dialect, refused::R_DENIED, 403, "group frozen", 0);
         assert_eq!(
             frozen.status, 403,
             "{dialect}: a non-authentication refusal is unchanged"
         );
-        let challenge = kernel_refusal(
+        let challenge = core_refusal(
             HOST,
             dialect,
-            reason::CHALLENGE_EXHAUSTED,
+            failed::F_UNAVAILABLE,
             503,
             "challenge exhausted",
             0,
@@ -1065,10 +1047,10 @@ fn authentication_status_fallback_does_not_replace_other_refusal_statuses() {
         );
     }
     for dialect in ["openai", "anthropic", "some-future-proto"] {
-        let explicit = kernel_refusal(
+        let explicit = core_refusal(
             HOST,
             dialect,
-            reason::UNAUTHENTICATED,
+            refused::R_AUTH_REQUIRED,
             418,
             "unauthenticated",
             0,

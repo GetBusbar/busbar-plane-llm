@@ -212,11 +212,11 @@ fn a_dialect_path_takes_post_only_and_an_unknown_path_is_not_found_first() {
 
 use crate::codec::cells::OperationHandler;
 use crate::exchange::attempt::build;
-use crate::exchange::refuse::{declined, kernel_refusal, model_not_found, render};
+use crate::exchange::refuse::{core_refusal, declined, model_not_found, render};
 use crate::exchange::reply::whole::{self, WholeCtx, WholeEnd};
 use crate::exchange::shaping::Shaping;
-use crate::refusal::reason;
 use busbar_contract::operation::OpVerb;
+use busbar_plugin_abi::fail::refused;
 use serde_json::json;
 
 /// The host the exchange is handed: a fixed entropy byte, so a dialect that mints a request id
@@ -382,18 +382,10 @@ fn the_adhoc_route_reaches_configured_models_only() {
     assert_eq!(a.model, "../secret");
     assert!(catalogue.lane("../secret").is_none(), "no far end to reach");
 
-    assert!(!crate::refusal::REFUSAL_STATUSES
-        .iter()
-        .any(|r| r.reason == reason::NO_DESTINATION));
-    assert_eq!(
-        busbar_contract::abi::plane::reason_of(reason::NO_DESTINATION)
-            .map(busbar_contract::abi::plane::class_of),
-        Some(busbar_contract::abi::plane::RefusalClass::NotFound)
-    );
-    let r = kernel_refusal(
+    let r = core_refusal(
         HOST,
         a.dialect,
-        reason::NO_DESTINATION,
+        refused::R_NOT_FOUND,
         404,
         &model_not_found(&a.model, None),
         0,
@@ -736,7 +728,7 @@ fn a_gemini_unknown_model_reads_geminis_versioned_sentence() {
             "models/no-such-model is not found for API version {version}, or is not supported for the task you are trying to perform."
         );
         assert_eq!(message, want, "{target}");
-        let r = kernel_refusal(HOST, "gemini", reason::NO_DESTINATION, 404, &message, 0);
+        let r = core_refusal(HOST, "gemini", refused::R_NOT_FOUND, 404, &message, 0);
         assert_eq!(r.status, 404);
         let body = body_json(&r.body);
         assert_eq!(body["error"]["message"], want.as_str(), "{target}");
@@ -1405,16 +1397,15 @@ fn a_hook_rewrite_splices_only_the_members_it_changes() {
 /// A hook's rewrite, as it crosses `project`.
 const HOOK_REWRITE: &[u8] = br#"{"messages":[{"role":"user","content":"compressed"}],"tools":[]}"#;
 
-/// The mark `project` states for `arrived` after `rewrite` was (or was not) applied to it.
-fn rewrite_mark(arrived: &mut Arrived, rewrite: &[u8]) -> u32 {
-    use crate::exchange::project::{apply_rewrite, rewrite_flags};
-    let applied = !rewrite.is_empty() && apply_rewrite(arrived, rewrite).is_some();
-    rewrite_flags(arrived, rewrite, applied)
+/// Whether `rewrite` applies to `arrived` (MIN-3: one that does not is REFUSED R_INVALID by the plane's
+/// `rewrite`, and core keeps the original request; the 1.5.5 "rewrite not applicable" mark is gone).
+fn rewrite_applies(arrived: &mut Arrived, rewrite: &[u8]) -> bool {
+    use crate::exchange::project::apply_rewrite;
+    !rewrite.is_empty() && apply_rewrite(arrived, rewrite).is_some()
 }
 
 #[test]
-fn a_rerank_and_an_embedding_state_that_a_rewrite_does_not_apply() {
-    use busbar_contract::abi::plane::PROJECT_REWRITE_NOT_APPLICABLE;
+fn a_rerank_and_an_embedding_refuse_a_rewrite_and_keep_their_body() {
     for (target, body, operation) in [
         (
             "/v2/rerank",
@@ -1429,31 +1420,22 @@ fn a_rerank_and_an_embedding_state_that_a_rewrite_does_not_apply() {
     ] {
         let mut arrived = ok(target, &json(), body);
         assert_eq!(arrived.operation, operation, "{target}");
-        assert_eq!(
-            rewrite_mark(&mut arrived, HOOK_REWRITE),
-            PROJECT_REWRITE_NOT_APPLICABLE,
-            "{target}: the rewrite does not apply, and the plane says so"
+        assert!(
+            !rewrite_applies(&mut arrived, HOOK_REWRITE),
+            "{target}: the rewrite does not apply, and the plane refuses it"
         );
         assert_eq!(
             arrived.body, body,
             "{target}: the body stands as the caller sent it"
         );
-        assert_eq!(
-            rewrite_mark(&mut arrived, b""),
-            0,
-            "{target}: no rewrite carried, nothing stated"
-        );
     }
 }
 
-/// A CHAT NEVER STATES THAT A REWRITE DOES NOT APPLY: a chat's rewrite is spliced into its
-/// conversation, and a chat whose rewrite could not be applied (a body with no messages container
-/// to splice it into, a rewrite that does not read) is the kernel's to REFUSE, never to forward
-/// un-rewritten, so the mark stays clear whatever kept the rewrite from applying.
+/// A CHAT'S REWRITE IS SPLICED INTO ITS CONVERSATION; one that cannot be placed (a body with no
+/// messages container, a rewrite that does not read) is refused and leaves the body as it was, never
+/// forwarded half-rewritten.
 #[test]
-fn a_chat_never_states_that_a_rewrite_does_not_apply() {
-    use crate::exchange::project::{apply_rewrite, rewrite_flags};
-
+fn a_chat_takes_a_rewrite_that_fits_and_refuses_one_that_does_not() {
     let mut chat = ok(
         "/v1/chat/completions",
         &json(),
@@ -1461,35 +1443,32 @@ fn a_chat_never_states_that_a_rewrite_does_not_apply() {
     );
     assert_eq!(chat.operation, OpVerb::CHAT);
     assert!(
-        apply_rewrite(&mut chat, HOOK_REWRITE).is_some(),
+        rewrite_applies(&mut chat, HOOK_REWRITE),
         "a chat's rewrite applies"
     );
-    assert_eq!(rewrite_flags(&chat, HOOK_REWRITE, true), 0, "applied");
 
-    let mut failed = ok(
-        "/v1/chat/completions",
-        &json(),
-        br#"{"model":"m0","prompt":"x"}"#,
-    );
+    let body = br#"{"model":"m0","prompt":"x"}"#;
+    let mut failed = ok("/v1/chat/completions", &json(), body);
     assert_eq!(failed.operation, OpVerb::CHAT);
     assert!(
-        apply_rewrite(&mut failed, HOOK_REWRITE).is_none(),
+        !rewrite_applies(&mut failed, HOOK_REWRITE),
         "no container: the splice cannot place the rewrite"
     );
     assert_eq!(
-        rewrite_flags(&failed, HOOK_REWRITE, false),
-        0,
-        "a chat whose rewrite failed to apply states no mark"
+        failed.body,
+        &body[..],
+        "the refused rewrite leaves the body"
     );
 
-    let mut unread = ok(
-        "/v1/chat/completions",
-        &json(),
-        br#"{"model":"m0","messages":[{"role":"user","content":"x"}]}"#,
+    let body = br#"{"model":"m0","messages":[{"role":"user","content":"x"}]}"#;
+    let mut unread = ok("/v1/chat/completions", &json(), body);
+    assert!(
+        !rewrite_applies(&mut unread, b"{not json"),
+        "a rewrite that does not read is refused"
     );
     assert_eq!(
-        rewrite_mark(&mut unread, b"{not json"),
-        0,
-        "a chat whose rewrite does not read states no mark"
+        unread.body,
+        &body[..],
+        "the refused rewrite leaves the body"
     );
 }

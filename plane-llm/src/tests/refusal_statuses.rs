@@ -1,41 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The plane's stated refusal reasons name the reasons they say they name.
+//! The statuses this plane's refusals wear where a dialect's vendor answers otherwise than core chose.
 
-use crate::refusal::reason;
-use busbar_contract::abi::plane::reason_of;
-
-#[test]
-fn every_stated_reason_code_is_the_reason_it_is_named_for() {
-    for (code, spelling) in [
-        (reason::UNAUTHENTICATED, "unauthenticated"),
-        (reason::OVER_BUDGET, "over_budget"),
-        (reason::DESTINATION_UNREACHABLE, "destination_unreachable"),
-        (reason::GROUP_FROZEN, "group_frozen"),
-        (reason::NO_RATE, "no_rate"),
-        (reason::NO_DESTINATION, "no_destination"),
-        (reason::SCHEME_NOT_DECLARED, "scheme_not_declared"),
-        (reason::CHALLENGE_EXHAUSTED, "challenge_exhausted"),
-        (reason::CURSOR_BUDGET, "cursor_budget"),
-        (reason::CREDENTIAL_BUDGET, "credential_budget"),
-    ] {
-        assert_eq!(
-            reason_of(code).map(|r| r.as_str()),
-            Some(spelling),
-            "code {code}"
-        );
-    }
-}
+use busbar_plugin_abi::fail::refused;
 
 /// THE BEDROCK QUOTA REFUSAL WEARS THE STATUS THE PLANE DECLARES (`codec/bedrock/refusals.json`,
-/// OWNER 2026-10-27): the stated row for bedrock `over_budget` is the declared table's status, so the
-/// 400 `ServiceQuotaExceededException` 1.5.5 answered is a 400 again, not the class default 429 under
-/// the restored exception.
+/// OWNER 2026-10-27): core's budget refusal renders in bedrock's envelope with the declared table's
+/// status, so the 400 `ServiceQuotaExceededException` 1.5.5 answered is a 400 again, not the 402 or 429
+/// core chose.
 #[test]
 fn the_bedrock_over_budget_status_is_the_declared_refusals() {
-    use crate::dialect::DIALECTS;
-    use crate::refusal::REFUSAL_STATUSES;
     let doc: serde_json::Value =
         serde_json::from_str(crate::codec::bedrock::REFUSALS_JSON).expect("parses");
     let declared = doc["refusals"]
@@ -48,17 +23,11 @@ fn the_bedrock_over_budget_status_is_the_declared_refusals() {
                 .is_some_and(|o| o.iter().any(|o| o == "over_budget_total"))
         })
         .expect("the over-budget refusal is declared");
-    let want = u32::try_from(declared["status"].as_u64().expect("a status")).expect("fits");
-    let bedrock = u32::try_from(
-        DIALECTS
-            .iter()
-            .position(|d| d.name == "bedrock")
-            .expect("bedrock"),
-    )
-    .expect("fits");
-    let stated = REFUSAL_STATUSES
-        .iter()
-        .find(|r| r.dialect == bedrock && r.reason == reason::OVER_BUDGET)
-        .map(|r| r.status);
-    assert_eq!(stated, Some(want));
+    let want = u16::try_from(declared["status"].as_u64().expect("a status")).expect("fits");
+    for chosen in [402, 429] {
+        assert_eq!(
+            crate::refusal::status_for("bedrock", refused::R_BUDGET, chosen),
+            want
+        );
+    }
 }
