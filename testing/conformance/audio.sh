@@ -80,7 +80,8 @@ subject_run() {
   # (testing/conformance/plugins) and dropped in beside this plane.
   local mem="${BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY:-}" sfile="${BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE:-}"
   local senv="${BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_ENV:-}" mem_pin="" sfile_pin="" senv_pin=""
-  for v in BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_ENV; do
+  local transport="${BUSBAR_CONFORMANCE_PACK_BUSBAR_TRANSPORT_HTTP:-}" transport_pin=""
+  for v in BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_ENV BUSBAR_CONFORMANCE_PACK_BUSBAR_TRANSPORT_HTTP; do
     [ -n "$fail" ] || [ -f "${!v:-}" ] || fail="$v names no file (ci/conformance.yml provides it for testing/conformance/plugins; see ci-reports/conformance-plugins.json)"
   done
   # Every pack is signed with the job's key (first-party to the harness build, so no allow_unsigned: a bad
@@ -94,11 +95,13 @@ subject_run() {
   if [ -z "$fail" ]; then
     cp "$mem" "$W/plugins/busbar-store-memory.tar.gz" && cp "$sfile" "$W/plugins/busbar-secret-file.tar.gz" \
       && cp "$senv" "$W/plugins/busbar-secret-env.tar.gz" \
+      && cp "$transport" "$W/plugins/busbar-transport-http.tar.gz" \
       || fail="the store and secret packs could not be dropped into $W/plugins"
   fi
   [ -n "$fail" ] || pin="$(sha <"$W/plugins/busbar-plane-llm.tar.gz")"
   [ -n "$fail" ] || { mem_pin="$(sha <"$W/plugins/busbar-store-memory.tar.gz")"; sfile_pin="$(sha <"$W/plugins/busbar-secret-file.tar.gz")"
-    senv_pin="$(sha <"$W/plugins/busbar-secret-env.tar.gz")"; }
+    senv_pin="$(sha <"$W/plugins/busbar-secret-env.tar.gz")"
+    transport_pin="$(sha <"$W/plugins/busbar-transport-http.tar.gz")"; }
 
   # the boot: one openai provider (the recording mock), one model, the keys auth chain, the memory store, the
   # file secret module and core's open admin chain on loopback (no admin-auth plugin: a plugin is tested alone), written in
@@ -131,6 +134,8 @@ plugins:
       sha256: "$sfile_pin"
     - url: "https://plugins.example/busbar-secret-env.tar.gz"
       sha256: "$senv_pin"
+    - url: "https://plugins.example/busbar-transport-http.tar.gz"
+      sha256: "$transport_pin"
 auth:
   chain:
     - keys

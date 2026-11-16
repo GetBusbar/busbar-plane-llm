@@ -87,7 +87,7 @@ shared_run() {
   done
   # The store and secret module the oracle's config names, packed by ci/conformance.yml from their newest
   # green dev packages (testing/conformance/plugins).
-  for v in BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_ENV; do
+  for v in BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_ENV BUSBAR_CONFORMANCE_PACK_BUSBAR_TRANSPORT_HTTP; do
     [ -n "$fail" ] || [ -f "${!v:-}" ] || fail="$v names no file (ci/conformance.yml provides it for testing/conformance/plugins; see ci-reports/conformance-plugins.json)"
   done
   [ -n "$fail" ] || [ -f "${BUSBAR_CHECKOUT:-}/testing/shadow-oracle/cells.json" ] \
@@ -131,6 +131,7 @@ shared_run() {
     "$BUSBAR_ORACLE_BIN" record --busbar-repo "$BUSBAR_CHECKOUT" --candidate-bin "$BUSBAR_TEST_HARNESS_BIN" \
       --plugin "$archive" --plugin "$BUSBAR_CONFORMANCE_PACK_BUSBAR_STORE_MEMORY" \
       --plugin "$BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_FILE" --plugin "$BUSBAR_CONFORMANCE_PACK_BUSBAR_SECRET_ENV" \
+      --plugin "$BUSBAR_CONFORMANCE_PACK_BUSBAR_TRANSPORT_HTTP" \
       --family llm --filter "^llm\\|.*\\|($kept)(@[^|]*)?\$" \
       --work-dir "$S/oracle" --out-dir "$D/recording" >"$D/record.log" 2>&1 || rec_rc=$?
     tail -n 3 "$D/record.log" >&2
