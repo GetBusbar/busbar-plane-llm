@@ -545,7 +545,7 @@ fn test_encode_frame_oversized_event_type_is_a_coded_debug_drop() {
         frame.is_empty(),
         "oversized :event-type still drops the frame"
     );
-    let banner = DIAG.banner().to_string();
+    let banner = format!("diag={}", DIAG.code);
     assert!(
         diagnostic_texts(&debug_cap)
             .iter()
@@ -582,7 +582,7 @@ fn test_encode_exception_frame_oversized_type_is_a_coded_debug_drop() {
         frame.is_empty(),
         "oversized :exception-type still drops the frame"
     );
-    let banner = DIAG.banner().to_string();
+    let banner = format!("diag={}", DIAG.code);
     assert!(
         diagnostic_texts(&debug_cap)
             .iter()

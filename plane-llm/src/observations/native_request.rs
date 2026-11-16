@@ -551,6 +551,7 @@ fn unique_object(body: &[u8], start: usize) -> Result<spans::Object, &'static st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exchange::shaping::Shaping;
     use serde_json::Value;
 
     fn shaping() -> Shaping {
