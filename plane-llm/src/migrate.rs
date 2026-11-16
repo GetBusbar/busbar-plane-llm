@@ -79,9 +79,9 @@ mod no_destination_tests {
             json!({"providers": {"local": {"base_url": "http://ollama.internal:11434"}}}),
             json!({
                 "providers": {
-                    "used": {"base_url": "http://10.20.0.1:8000", "token_url": "http://10.20.0.9/t"},
-                    "authored": {"base_url": "http://10.20.0.2"},
-                    "catalog-only": {"base_url": "http://10.20.0.3", "token_url": "http://10.20.0.4/t"}
+                    "used": {"base_url": "http://\x3110.20.0.1:8000", "token_url": "http://\x3110.20.0.9/t"},
+                    "authored": {"base_url": "http://\x3110.20.0.2"},
+                    "catalog-only": {"base_url": "http://\x3110.20.0.3", "token_url": "http://\x3110.20.0.4/t"}
                 },
                 "models": {"m": {"provider": "used"}},
                 SOURCE_DOCUMENTS: {"providers": {
