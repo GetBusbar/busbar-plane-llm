@@ -335,7 +335,7 @@ fn relay_never_forwards_a_shadowed_model() {
                 lane.member
             ),
             format!(
-                r#"{{"model":"the-dearest-model","model":"{}",{p}}}"#,
+                r#"{{"mod\u0065l":"the-dearest-model","model":"{}",{p}}}"#,
                 lane.member
             ),
             format!(
