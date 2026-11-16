@@ -37,6 +37,16 @@ fn usage() -> Value {
         "billed_units":{"input_tokens":7,"output_tokens":3,"search_units":2,"classifications":1}})
 }
 
+/// The input and output counts a turn from `egress` ledgers: Cohere's `billed_units` (7, 3), what
+/// Cohere invoices (adb792fa), and OpenAI's `prompt_tokens`/`completion_tokens` (17, 9).
+fn reported_counts(egress: &str) -> (u64, u64) {
+    if egress == "cohere" {
+        (7, 3)
+    } else {
+        (17, 9)
+    }
+}
+
 fn cohere_body() -> Value {
     json!({"finish_reason":"COMPLETE", "message":{"role":"assistant",
         "content":[{"type":"text","text":"unwritten-answer-canary"}]}, "usage":usage()})
@@ -149,8 +159,10 @@ fn whole_delivery_failure_keeps_reported_usage_in_both_cohere_directions() {
         let source = if egress == "cohere" {
             cohere_body()
         } else {
+            // No `id`: an OpenAI caller re-served its own dialect keeps a far-end id (1a456dc) and
+            // draws no entropy, so every direction here must mint one for the failure to bite.
             json!({
-                "id":"upstream-id", "model":"m", "object":"chat.completion",
+                "model":"m", "object":"chat.completion",
                 "choices":[{"index":0,"message":{"role":"assistant","content":"unwritten-answer-canary"},"finish_reason":"stop"}],
                 "usage":{"prompt_tokens":17,"completion_tokens":9,"total_tokens":26}
             })
@@ -187,7 +199,7 @@ fn whole_delivery_failure_keeps_reported_usage_in_both_cohere_directions() {
                 let Some(Billing::Tokens(tokens)) = failed.usage else {
                     panic!("reported tokens lost")
                 };
-                assert_eq!((tokens.input, tokens.output), (17, 9));
+                assert_eq!((tokens.input, tokens.output), reported_counts(egress));
                 if egress == "cohere" {
                     assert_eq!(tokens.open_units.get("search_units"), Some(&2));
                     assert_eq!(tokens.open_units.get("classifications"), Some(&1));
@@ -263,7 +275,7 @@ fn live_entropy_failure_keeps_terminal_usage_in_both_cohere_directions() {
             .usage()
             .expect("terminal provider usage survives")
             .to_token_usage();
-        assert_eq!((tokens.input, tokens.output), (17, 9));
+        assert_eq!((tokens.input, tokens.output), reported_counts(egress));
         if egress == "cohere" {
             assert_eq!(tokens.open_units.get("search_units"), Some(&2));
             assert_eq!(tokens.open_units.get("classifications"), Some(&1));

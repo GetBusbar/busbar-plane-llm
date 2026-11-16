@@ -108,18 +108,22 @@ const HOST: &dyn crate::codec::cells::CodecHost = &ForwardHost;
 
 /// A canned far-end chat completion (the 1.5.5 gate's upstream answer).
 const FAR_OK: &[u8] = br#"{"id":"chatcmpl-gate","object":"chat.completion","created":0,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+/// The same answer from a far end that states no completion id: re-streaming it to the caller must
+/// mint one (`chatcmpl-` plus 24 base62 characters) from the host's entropy.
+const FAR_OK_NO_ID: &[u8] = br#"{"object":"chat.completion","created":0,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
 
 /// ONE served forward, as the plane's door runs it for a unit: the arrival read off the caller's
 /// head and body, the far-end request the attempt writes for the member, and the far end's whole
 /// answer relayed back to the caller.
 fn one_forward(shaping: &crate::exchange::shaping::Shaping, body: &[u8]) -> u16 {
-    one_forward_with_host(shaping, body, HOST)
+    one_forward_with_host(shaping, body, HOST, FAR_OK)
 }
 
 fn one_forward_with_host(
     shaping: &crate::exchange::shaping::Shaping,
     body: &[u8],
     host: &dyn crate::codec::cells::CodecHost,
+    far_answer: &[u8],
 ) -> u16 {
     use crate::exchange::attempt::{build, stream_intent};
     use crate::exchange::reply::{At, Reply, ReplyCtx};
@@ -146,7 +150,7 @@ fn one_forward_with_host(
         now_s: 1_752_000_000,
         elapsed_ms: Some(1),
     };
-    let piece = reply.feed(host, &ctx, FAR_OK, true, at);
+    let piece = reply.feed(host, &ctx, far_answer, true, at);
     assert!(piece.done, "a whole answer ends on its last piece");
     piece.head.map_or(0, |h| h.status)
 }
@@ -205,6 +209,9 @@ fn small_and_4000_message_stream_requests_complete_successfully() {
     );
 }
 
+/// A same-dialect whole answer re-streamed to the caller keeps the far end's own id (1a456dc), so it
+/// needs no entropy; one the far end left without an id needs a minted one, and a failed draw
+/// refuses it (500) rather than publish an invented or partial identity.
 #[test]
 fn buffered_stream_synthesis_still_refuses_failed_entropy() {
     struct NoEntropy;
@@ -216,9 +223,17 @@ fn buffered_stream_synthesis_still_refuses_failed_entropy() {
             None
         }
     }
+    let shaping = served_generation();
+    let body = openai_stream_body(1);
     assert_eq!(
-        one_forward_with_host(&served_generation(), &openai_stream_body(1), &NoEntropy),
-        500
+        one_forward_with_host(&shaping, &body, &NoEntropy, FAR_OK_NO_ID),
+        500,
+        "an id that must be minted is refused when entropy fails"
+    );
+    assert_eq!(
+        one_forward_with_host(&shaping, &body, &NoEntropy, FAR_OK),
+        200,
+        "the far end's own id rides through and draws nothing"
     );
 }
 

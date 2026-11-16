@@ -54,5 +54,8 @@ getrandom = { workspace = true }
 busbar-contract = { workspace = true, features = ["test-seal"] }
 busbar-plugin-loader = { workspace = true, features = ["test-support"] }
 
+[package.metadata.busbar]
+build-script = "publishes the root cells, driver proofs and black-box case directory to the composition root through the links metadata"
+
 [package.metadata.busbar.test-contexts]
 inbound = [{ path = "tests/root_context/inbound.rs" }]

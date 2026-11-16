@@ -124,7 +124,7 @@ pub fn write_image_request(r: &crate::codec::ir::image::ImageReq) -> Bytes {
             invoke_drop(name);
         }
     }
-    Bytes::from(serde_json::to_vec(&body).unwrap_or_default())
+    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
 }
 
 /// IR to Titan image response wire ([`BedrockImage::write_response`]).
@@ -144,7 +144,7 @@ pub fn write_image_response(r: &crate::codec::ir::image::ImageResp) -> WireBody 
         images: Base64Images(&r.images),
     };
     WireBody::json(SlabBytes::from(
-        serde_json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::to_vec(&body).unwrap_or_default(),
     ))
 }
 
@@ -319,7 +319,7 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
     if r.normalize.is_some() {
         invoke_drop(super::NORMALIZE);
     }
-    Bytes::from(serde_json::to_vec(&body).unwrap_or_default())
+    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
 }
 
 /// IR to Titan embeddings response wire ([`BedrockEmbeddings::write_response`]).
@@ -340,7 +340,7 @@ pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
             .map(|u| crate::codec::usage_count::wire_token_count(u, "input", u.input)),
     };
     WireBody::json(SlabBytes::from(
-        serde_json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::to_vec(&body).unwrap_or_default(),
     ))
 }
 /// Bedrock rerank models (`cohere.rerank-*`, `amazon.rerank-*`) via `/model/{id}/invoke`:
@@ -391,7 +391,7 @@ pub fn write_rerank_request(r: &crate::codec::ir::rerank::RerankReq) -> Bytes {
     if r.return_documents.is_some() {
         invoke_drop(keys::RETURN_DOCUMENTS);
     }
-    Bytes::from(serde_json::to_vec(&body).unwrap_or_default())
+    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
 }
 
 /// IR to rerank response wire ([`BedrockRerank::write_response`]).
@@ -404,7 +404,7 @@ pub fn write_rerank_response(r: &crate::codec::ir::rerank::RerankResp) -> WireBo
         results: RerankResults(&r.results),
     };
     WireBody::json(SlabBytes::from(
-        serde_json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::to_vec(&body).unwrap_or_default(),
     ))
 }
 

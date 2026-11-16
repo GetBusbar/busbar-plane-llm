@@ -705,8 +705,9 @@ leaf_op! {
     ImageReqHandle = read_image_request,
     ImageRespHandle = read_image_response;
     // Buffer the same-protocol non-stream 2xx body so the default `extract_usage` runs this op's
-    // reader: a gpt-image-1 answer's reported tokens are recorded (never billed; see
-    // `ImageResp::billing`), and a per-image answer with no `usage` bills its `images` count.
+    // reader: a gpt-image-1 answer's reported tokens bill as `input` / `output` (a present
+    // unreadable count is refused; see `read_image_usage`), and an answer with no count-bearing
+    // `usage` bills its `images` count.
     fn taps_usage(&self) -> bool {
         true
     }
@@ -716,8 +717,7 @@ leaf_op! {
         body: &[u8],
     ) -> Option<Billing> {
         let value: Value = crate::codec::json::parse(body).ok()?;
-        let usage = read_image_usage(&value, &mut Vec::new())?;
-        crate::codec::ir::image::ImageResp { usage: Some(usage), ..Default::default() }.billing()
+        read_image_usage(&value).map(Billing::Tokens)
     }
 
 }
@@ -801,15 +801,13 @@ fn image_data_wire(img: &ImageOutput) -> ImageDataWire<'_> {
     }
 }
 
-/// The OpenAI image `usage` object: each side present when known, the total when both are.
+/// The OpenAI image `usage` object: each count as the billed-count seam writes it (a refused count
+/// is `null`, never 0).
 #[derive(Serialize)]
 struct ImageUsageWire {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    input_tokens: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    output_tokens: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    total_tokens: Option<u64>,
+    input_tokens: Value,
+    output_tokens: Value,
+    total_tokens: Value,
 }
 
 /// The OpenAI image answer, borrowed from the IR (members in the wire's key order).
@@ -829,9 +827,17 @@ pub fn write_image_response(r: &ImageResp) -> WireBody {
         created: r.created,
         data: SeqWire(&r.images, image_data_wire),
         usage: r.usage.as_ref().map(|u| ImageUsageWire {
-            input_tokens: u.input,
-            output_tokens: u.output,
-            total_tokens: u.input.zip(u.output).map(|(i, o)| i.saturating_add(o)),
+            input_tokens: crate::codec::usage_count::wire_token_count(
+                u,
+                busbar_contract::records::UNIT_INPUT,
+                u.input,
+            ),
+            output_tokens: crate::codec::usage_count::wire_token_count(
+                u,
+                busbar_contract::records::UNIT_OUTPUT,
+                u.output,
+            ),
+            total_tokens: crate::codec::usage_count::wire_token_total(u),
         }),
     };
     WireBody::json(SlabBytes::from(
@@ -1408,15 +1414,32 @@ pub fn read_image_request(
     })
 }
 
-fn read_image_usage(
-    v: &Value,
-    warnings: &mut Vec<String>,
-) -> Option<crate::codec::ir::image::ImageTokens> {
-    v.get(keys::USAGE)
-        .map(|u| crate::codec::ir::image::ImageTokens {
-            input: crate::codec::usage_count::recorded_count(u, keys::INPUT_TOKENS, warnings),
-            output: crate::codec::usage_count::recorded_count(u, keys::OUTPUT_TOKENS, warnings),
-        })
+/// A gpt-image-1 answer's `usage`, billed as `input` / `output` tokens through the crate's one
+/// billed-count seam ([`crate::codec::usage_count::token_usage`]): a present unreadable count is
+/// refused, never read as 0. `null` or absent is no usage; a non-object `usage` is refused, naming
+/// `usage`; an object with no input/output count and no refusal (`{}`, a lone `total_tokens`) is no
+/// usage, so the answer bills its image count instead (never a silent zero).
+fn read_image_usage(v: &Value) -> Option<busbar_contract::billing::TokenUsage> {
+    let usage = v.get(keys::USAGE).filter(|u| !u.is_null())?;
+    if !usage.is_object() {
+        let refusal = crate::codec::usage_count::unreadable(keys::USAGE, usage);
+        crate::codec::usage_count::refused_count(super::VENDOR_NAME, &refusal);
+        return Some(busbar_contract::billing::TokenUsage {
+            exact_counts: Some(BTreeMap::new()),
+            refused_counts: vec![refusal.to_string()],
+            ..Default::default()
+        });
+    }
+    let read = crate::codec::usage_count::token_usage(
+        super::VENDOR_NAME,
+        Some(usage),
+        &[
+            (keys::INPUT_TOKENS, busbar_contract::records::UNIT_INPUT),
+            (keys::OUTPUT_TOKENS, busbar_contract::records::UNIT_OUTPUT),
+        ],
+    )?;
+    let counted = read.exact_counts.as_ref().is_some_and(|e| !e.is_empty());
+    (counted || !read.refused_counts.is_empty()).then_some(read)
 }
 
 /// Wire -> concrete `ImageResp` parse, extracted from the `OperationHandler::read_response`
@@ -1449,23 +1472,18 @@ pub fn read_image_response(wire: &[u8]) -> Result<crate::codec::ir::image::Image
         })
         .collect::<Result<_, CodecError>>()?;
 
-    let mut warnings = Vec::new();
-    let usage = read_image_usage(&v, &mut warnings);
-
-    let cost_basis = if usage.is_none() {
-        Some(crate::codec::ir::image::CostBasis {
-            count: u32::try_from(images.len()).unwrap_or(u32::MAX),
-            ..Default::default()
-        })
-    } else {
-        None
-    };
+    // The provider bills a token-priced image as its output tokens: a stated count is the whole
+    // charge, so the image count bills only when no count-bearing `usage` was reported.
+    let usage = read_image_usage(&v);
+    let cost_basis = usage.is_none().then(|| crate::codec::ir::image::CostBasis {
+        count: u32::try_from(images.len()).unwrap_or(u32::MAX),
+        ..Default::default()
+    });
     Ok(ImageResp {
         created: v.get(super::CREATED).and_then(Value::as_u64),
         images,
         usage,
         cost_basis,
-        warnings,
         ..Default::default()
     })
 }

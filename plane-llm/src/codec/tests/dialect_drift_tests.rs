@@ -2,17 +2,14 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! THE DIALECT-HELPER DRIFT GUARD (#83a SD-3): the plane's own copies of the shared wire helpers
-//! answer exactly what the shared fixture `testing/plane-copies/dialect-helpers.json` records — the
+//! answer exactly what the shared fixture `plane-llm/tests/fixtures/plane-copies/dialect-helpers.json` records — the
 //! same constants, error codes, SSE frame probes, parses and writes, and `usage` strips.
 
 use super::*;
 
 fn fixture() -> serde_json::Value {
-    let path =
-        std::path::PathBuf::from(std::env::var_os("BUSBAR_CHECKOUT").expect(
-            "BUSBAR_CHECKOUT is unset: busbar's tree at .busbar-ref (plugin CI exports it)",
-        ))
-        .join("testing/plane-copies/dialect-helpers.json");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/plane-copies/dialect-helpers.json");
     serde_json::from_str(&std::fs::read_to_string(path).expect("fixture readable"))
         .expect("fixture is JSON")
 }

@@ -147,54 +147,48 @@ fn additive_sum_is_correct_when_exactly_one_term_is_float_spelled() {
     );
 }
 
-/// AN UNREADABLE IMAGE COUNT IS RECORDED AS UNKNOWN: THE ANSWER IS SERVED, THE COUNT NEVER 0.
+/// AN IMAGEN ANSWER'S `usageMetadata` IS NEVER A BILLING BASIS, READABLE OR NOT: THE ANSWER IS
+/// SERVED AND BILLED PER IMAGE. Owner call ACCEPT (image-billing): the counts were recorded as
+/// residual tokens (an unreadable one as unknown); now they are ignored and logged once.
 #[test]
-fn an_unreadable_image_count_is_recorded_as_unknown_and_the_answer_served() {
-    let wire = br#"{"predictions":[{"bytesBase64Encoded":"aGk="}],"usageMetadata":{"promptTokenCount":"27","candidatesTokenCount":5}}"#;
-    let resp = crate::codec::gemini::handler::read_image_response(wire)
-        .expect("the answer is served whatever its usage said, as in 1.5.5");
-    assert_eq!(resp.images.len(), 1, "the image is served");
-    assert_eq!(
-        resp.usage,
-        Some(crate::codec::ir::image::ImageTokens {
-            input: None,
-            output: Some(5),
-        }),
-        "the unreadable count is unknown, not 0; the readable one is read"
-    );
-    assert!(
-        resp.warnings.iter().any(|w| w.contains("promptTokenCount")),
-        "the unreadable field is named: {:?}",
-        resp.warnings
-    );
-    match resp.billing() {
-        Some(busbar_contract::billing::Billing::Tokens(t)) => {
-            assert_eq!((t.input, t.output), (0, 0), "image tokens never bill");
-            assert_eq!(
-                t.residual_units,
-                std::collections::BTreeMap::from([("image.output_tokens".to_string(), 5)]),
-                "the unknown count is left out of the record, never recorded as 0"
-            );
-        }
-        other => panic!("expected a zero token line, got {other:?}"),
-    }
-    let written: serde_json::Value =
-        serde_json::from_slice(&crate::codec::gemini::handler::write_image_response(&resp).bytes)
-            .unwrap();
-    assert!(
-        written.get("usageMetadata").is_none(),
-        "the Imagen body is `{{predictions}}` alone, as in 1.5.5; no usage (and so no 0) is written: {written}"
-    );
-
-    let ok = br#"{"predictions":[{"bytesBase64Encoded":"aGk="}],"usageMetadata":{"promptTokenCount":27.0,"candidatesTokenCount":5}}"#;
-    let resp = crate::codec::gemini::handler::read_image_response(ok)
-        .expect("a float-spelled count reads");
-    match resp.billing() {
-        Some(busbar_contract::billing::Billing::Tokens(t)) => {
-            assert_eq!((t.input, t.output), (0, 0));
-            assert_eq!(t.residual_units.get("image.input_tokens"), Some(&27));
-        }
-        other => panic!("expected a zero token line, got {other:?}"),
+fn an_imagen_usage_metadata_is_ignored_and_the_answer_billed_per_image() {
+    for wire in [
+        &br#"{"predictions":[{"bytesBase64Encoded":"aGk="}],"usageMetadata":{"promptTokenCount":"27","candidatesTokenCount":5}}"#[..],
+        &br#"{"predictions":[{"bytesBase64Encoded":"aGk="}],"usageMetadata":{"promptTokenCount":27.0,"candidatesTokenCount":5}}"#[..],
+    ] {
+        let (cap, subscriber) = crate::codec_diagnostics::warnings();
+        let resp = tracing::dispatcher::with_default(&subscriber, || {
+            crate::codec::gemini::handler::read_image_response(wire)
+        })
+        .expect("the answer is served whatever its usageMetadata said");
+        assert_eq!(resp.images.len(), 1, "the image is served");
+        assert_eq!(resp.usage, None, "usageMetadata is not read for billing");
+        assert!(
+            matches!(
+                resp.billing(),
+                Some(busbar_contract::billing::Billing::Images { count: 1, .. })
+            ),
+            "{:?}",
+            resp.billing()
+        );
+        assert_eq!(
+            crate::codec_diagnostics::diagnostic_texts(&cap)
+                .iter()
+                .filter(|e| e.contains(
+                    "usageMetadata on an Imagen :predict answer is not a billing basis"
+                ))
+                .count(),
+            1,
+            "the ignored member is noted once"
+        );
+        let written: serde_json::Value = serde_json::from_slice(
+            &crate::codec::gemini::handler::write_image_response(&resp).bytes,
+        )
+        .unwrap();
+        assert!(
+            written.get("usageMetadata").is_none(),
+            "the Imagen body is `{{predictions}}` alone, as in 1.5.5; no usage (and so no 0) is written: {written}"
+        );
     }
 }
 

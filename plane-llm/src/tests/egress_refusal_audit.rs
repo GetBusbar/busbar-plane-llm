@@ -62,10 +62,24 @@ const SETTINGS: &[u8] = br#"{
     },
     "pools": { "p": { "members": ["native-m", "plain-m"] }, "r": { "members": ["resp-m"] } }
 }"#;
-const CALLER: &[Field] = &[
+/// An Anthropic caller's head.
+const ANTHROPIC_CALLER: &[Field] = &[
     field(b"content-type", b"application/json"),
     field(b"anthropic-version", b"2023-06-01"),
 ];
+/// Any other dialect's caller head: no `anthropic-version`, whose header claim outranks the
+/// `/v1/chat/completions`, `/v1/responses` and Gemini path claims (`codec/anthropic/mod.rs`), so an
+/// OpenAI or Gemini caller sending it would be read as Anthropic and refused before any attempt.
+const CALLER: &[Field] = &[field(b"content-type", b"application/json")];
+
+/// The head a caller of the dialect `target` names sends.
+fn caller_for(target: &[u8]) -> &'static [Field] {
+    if target.ends_with(b"/v1/messages") {
+        ANTHROPIC_CALLER
+    } else {
+        CALLER
+    }
+}
 
 fn door() -> (Dispatcher, Plugin<Plane>) {
     let d = Dispatcher::new(
@@ -108,7 +122,8 @@ fn arrive(p: &Plugin<Plane>, unit: u64, target: &'static [u8], body: &'static [u
     let mut a: Frame<ArriveIn, ArriveOut> = Frame::new(z(), z());
     (a.input.head, a.out.head) = (in_head(), out_head());
     (a.input.unit, a.input.method, a.input.target) = (unit, text(b"POST"), text(target));
-    (a.input.fields, a.input.fields_len) = (CALLER.as_ptr(), CALLER.len());
+    let caller = caller_for(target);
+    (a.input.fields, a.input.fields_len) = (caller.as_ptr(), caller.len());
     a.input.body = octets(body);
     assert_eq!(
         p.call(slot::ARRIVE, &mut a).outcome,
@@ -172,12 +187,18 @@ fn attempt(p: &Plugin<Plane>, unit: u64, member: &'static [u8], pool: &'static [
 /// and exactly one `rejected` `egress.unrepresentable` row whose resource is `<reason> on
 /// <dialect> member <member>`.
 fn assert_refused(a: &Attempted, reason: &str, on: &str) {
+    assert_refused_as(a, reason, on, "invalid_request");
+}
+
+/// [`assert_refused`] for a caller whose dialect spells the invalid-request kind `wire_kind` (Gemini's
+/// error envelope states it as the `INVALID_ARGUMENT` status).
+fn assert_refused_as(a: &Attempted, reason: &str, on: &str, wire_kind: &str) {
     assert_eq!(a.outcome, Outcome::Ready, "{a:?}");
     assert_eq!(a.status, 400, "{a:?}");
     assert!(a.done && !a.to_far_end, "{a:?}");
     assert_eq!(a.verdict, VERDICT_NONE, "no failover strike: {a:?}");
     assert_ne!(a.verdict, VERDICT_RETRY);
-    assert!(a.emitted.contains("invalid_request"), "{a:?}");
+    assert!(a.emitted.contains(wire_kind), "{a:?}");
     assert_eq!(a.records.len(), 1, "{a:?}");
     let (kind, op, action, resource) = &a.records[0];
     assert_eq!((*kind, *op), (AUDIT_REJECTED, RECORD_AUDIT), "{a:?}");
@@ -243,10 +264,11 @@ fn schema_less_json_from_gemini_and_responses_is_refused_on_a_native_lane() {
         br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}],
             "generationConfig":{"responseMimeType":"application/json"}}"#,
     );
-    assert_refused(
+    assert_refused_as(
         &attempt(&p, 4, b"native-m", b"p"),
         SCHEMA_LESS,
         "on anthropic member native-m",
+        "INVALID_ARGUMENT",
     );
     arrive(
         &p,
