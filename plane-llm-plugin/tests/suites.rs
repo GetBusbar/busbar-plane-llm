@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The kind's conformance (IF section 14, through `busbar-plugin-test` only, no unsafe): the plane suite over the
+//! plugin's own static and, in CI, its release cdylib through admit (`BUSBAR_PLUGIN_CDYLIB`); the migrate suite
+//! (round 31: `open` is the migration, keyed on the plane's own `format` marker; a 1.5.5 bag carries no marker);
+//! and C-ERRORS' plane arm. The plane's own flows are `tests/flows.rs`.
+
+use busbar_plugin_abi::fail::refused;
+use busbar_plugin_abi::plane::AUTH_PRINCIPAL;
+use busbar_plugin_abi::types::{Bytes, Pair, Str};
+use busbar_plugin_test::errors;
+use busbar_plugin_test::fake_needs::FakeNeeds;
+use busbar_plugin_test::suites::{self, MigrateExpect, PlaneCase, PlaneIn};
+
+/// The canonical bag: format 2, every member defaulted.
+const CANONICAL: &[u8] = br#"{"format": 2}"#;
+
+/// The canonical bag every member written (what a converted bag reads back as).
+const CANONICAL_FULL: &[u8] = br#"{"format": 2,
+    "limits": {"default_max_tokens": 2048,
+               "reasoning_effort_budgets": {"minimal": 1024, "low": 100, "medium": 8192, "high": 16384}},
+    "webhooks": {"openai_responses": true},
+    "interactions": {"models": {}}}"#;
+
+/// What an operator wrote in 1.5.5: core's pools, providers and models beside the plane's own sections.
+const OLDER: &[u8] = br#"{
+    "pools": {"fast": {"members": ["haiku"]}},
+    "providers": {"anthropic": {"protocol": "anthropic", "base_url": "https://api.anthropic.com"}},
+    "models": {"haiku": {"provider": "anthropic"}},
+    "limits": {"default_max_tokens": 2048, "reasoning_effort_budgets": {"low": 100}, "max_inflight": 9},
+    "webhooks": {"openai_responses": true}}"#;
+
+const ANTHROPIC_HEAD: &[Pair<'static>] = &[
+    Pair {
+        name: Str::new("content-type"),
+        value: Bytes::new(b"application/json"),
+    },
+    Pair {
+        name: Str::new("anthropic-version"),
+        value: Bytes::new(b"2023-06-01"),
+    },
+];
+
+const fn req(route: u32, method: &'static str, path: &'static str) -> PlaneIn<'static> {
+    PlaneIn {
+        route,
+        flags: 0,
+        auth: AUTH_PRINCIPAL,
+        method,
+        path,
+        query: "",
+        headers: ANTHROPIC_HEAD,
+        identity: &[],
+        request_id: 1,
+        carrier: 0,
+        work: "",
+        ticket_record: &[],
+    }
+}
+
+/// The suite's member speaks the plane's first declared dialect (anthropic): a Messages answer.
+const MESSAGE: &[u8] = br#"{"id":"msg_1","type":"message","role":"assistant","model":"m",
+    "content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","stop_sequence":null,
+    "usage":{"input_tokens":3,"output_tokens":1}}"#;
+
+#[test]
+fn the_plane_suite() {
+    suites::plane(
+        &busbar_plane_llm::PLUGIN,
+        CANONICAL,
+        FakeNeeds::new(),
+        &[
+            // A Messages request served by a Messages member.
+            PlaneCase {
+                req: req(1, "POST", "/v1/messages"),
+                body:
+                    br#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+                upstream: &[&[MESSAGE]],
+                lookups: &[],
+                expect_status: 200,
+            },
+            // A body that does not read: answered by the plane, never forwarded.
+            PlaneCase {
+                req: req(1, "POST", "/v1/messages"),
+                body: b"{not json",
+                upstream: &[],
+                lookups: &[],
+                expect_status: 400,
+            },
+            // A listing is core's (ROUTE_CATALOG, render): a request on it is refused not-found.
+            PlaneCase {
+                req: req(8, "GET", "/v1/models"),
+                body: b"",
+                upstream: &[],
+                lookups: &[],
+                expect_status: 404,
+            },
+        ],
+    );
+}
+
+#[test]
+fn a_canonical_bag_opens_with_nothing_to_write_back() {
+    for bag in [CANONICAL, CANONICAL_FULL] {
+        suites::migrate(
+            &busbar_plane_llm::PLUGIN,
+            bag,
+            FakeNeeds::new(),
+            MigrateExpect::Settled {
+                config: None,
+                core_cfg: &[],
+            },
+        );
+    }
+}
+
+/// A 1.5.5 bag converts to the canonical one: core's sections dropped (core files them from its own
+/// configuration), the plane's shaping defaults lifted out of `limits`, its own sections kept; no CORE_CFG,
+/// no destination and no credential need (WBS r11 (c)).
+#[test]
+fn a_1_5_5_bag_converts_and_hands_core_nothing_of_its_own() {
+    suites::migrate(
+        &busbar_plane_llm::PLUGIN,
+        OLDER,
+        FakeNeeds::new(),
+        MigrateExpect::Settled {
+            config: Some(CANONICAL_FULL),
+            core_cfg: &[],
+        },
+    );
+}
+
+#[test]
+fn settings_newer_than_the_plugin_are_refused() {
+    suites::migrate(
+        &busbar_plane_llm::PLUGIN,
+        br#"{"format": 3}"#,
+        FakeNeeds::new(),
+        MigrateExpect::Refused(refused::R_VERSION),
+    );
+}
+
+#[test]
+fn the_declared_error_numbers_are_the_diagnostics_file() {
+    let file = errors::diagnostics(
+        include_bytes!("../../docs/diagnostics.json"),
+        "busbar-plane-llm",
+    )
+    .expect("docs/diagnostics.json is well formed");
+    assert_eq!(file, busbar_plane_llm::ERRORS);
+}
