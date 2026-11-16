@@ -22,6 +22,8 @@ path = "src/lib.rs"
 
 [dependencies]
 busbar-contract = { workspace = true }
+# The MIN-3 SDK (IF §15 rule 1): the one busbar crate a plugin names, beside the contract the old door still uses.
+busbar-plugin-abi = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 bytes = { workspace = true }
@@ -41,6 +43,8 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 busbar-kernel = { workspace = true }
+# The safe test host and the conformance suites (rule 1b).
+busbar-plugin-test = { workspace = true }
 # Refusal fixtures retain their independent normalization oracle.
 sonic-rs = { workspace = true }
 jsonschema = { workspace = true }
@@ -49,6 +53,9 @@ serde_json = { workspace = true, features = ["raw_value"] }
 getrandom = { workspace = true }
 busbar-contract = { workspace = true, features = ["test-seal"] }
 busbar-plugin-loader = { workspace = true, features = ["test-support"] }
+
+[package.metadata.busbar]
+build-script = "publishes the root cells, driver proofs and black-box case directory to the composition root through the links metadata"
 
 [package.metadata.busbar.test-contexts]
 inbound = [{ path = "tests/root_context/inbound.rs" }]

@@ -2,18 +2,15 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! THE EVENT-STREAM DRIFT GUARD: the plane's copy of the framing codec encodes every
-//! frame in the shared fixture `testing/plane-copies/eventstream-frames.json` byte for byte —
+//! frame in the shared fixture `plane-llm/tests/fixtures/plane-copies/eventstream-frames.json` byte for byte —
 //! prelude, headers, payload and both CRC-32s — and decodes the same frames back from their
 //! concatenation, including a trailing partial frame at every split and a malformed prelude.
 
 use super::*;
 
 fn fixture() -> serde_json::Value {
-    let path =
-        std::path::PathBuf::from(std::env::var_os("BUSBAR_CHECKOUT").expect(
-            "BUSBAR_CHECKOUT is unset: busbar's tree at .busbar-ref (plugin CI exports it)",
-        ))
-        .join("testing/plane-copies/eventstream-frames.json");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/plane-copies/eventstream-frames.json");
     serde_json::from_str(&std::fs::read_to_string(path).expect("fixture readable"))
         .expect("fixture is JSON")
 }

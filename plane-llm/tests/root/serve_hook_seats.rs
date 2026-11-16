@@ -865,23 +865,10 @@ pub(crate) async fn try_rig(instance: &'static str, opts: RigOpts<'_>) -> Result
             signing_file.display()
         ));
     }
-    let store_path = std::path::PathBuf::from(
-        std::env::var_os("BUSBAR_GOVERNANCE_TEST_STORE_PLUGIN")
-            .expect("the actual configured Store image"),
-    );
-    let statement = crate::root::loader::dispatch::rendering_of_library(&store_path)
-        .expect("the actual Store statement reads")
-        .expect("the actual Store states its contract");
-    let store_module = busbar_contract::abi::mechanism::rendering::read(&statement)
-        .expect("the actual Store statement is valid")
-        .name;
-    let store_settings =
-        std::env::var("BUSBAR_GOVERNANCE_TEST_STORE_SETTINGS").unwrap_or_else(|_| "{}".to_string());
-    let store_settings: serde_json::Value =
-        serde_json::from_str(&store_settings).expect("the actual Store settings are JSON");
-    yaml.push_str(&format!(
-        "store:\n  module: {store_module}\n  settings: {store_settings}\n"
-    ));
+    // The deployment's store is the process store (`process_store` below: core's in-tree
+    // in-memory backend), handed to the app build as its boot store; this section only names it.
+    // No sibling store plugin is built or loaded.
+    yaml.push_str("store:\n  module: memory\n  settings: {}\n");
     let deploy = busbar_kernel::config::deploy_from_yaml_str(&yaml).map_err(|e| e.to_string())?;
     let mut defs_yaml = String::new();
     for (i, (port, _)) in opts.members.iter().enumerate() {

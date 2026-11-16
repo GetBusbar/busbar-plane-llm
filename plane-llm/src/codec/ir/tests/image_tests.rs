@@ -24,20 +24,20 @@ fn geometry_conventions_are_parallel_not_collapsed() {
 #[test]
 fn billing_prefers_tokens_else_per_image() {
     let tokenized = ImageResp {
-        usage: Some(super::ImageTokens {
-            input: Some(5),
-            output: Some(272),
+        usage: Some(TokenUsage {
+            input: 5,
+            output: 272,
+            ..Default::default()
         }),
         ..Default::default()
     };
 
     match tokenized.billing() {
         Some(Billing::Tokens(t)) => {
-            assert_eq!((t.input, t.output), (0, 0));
-            assert_eq!(t.residual_units.get("image.input_tokens"), Some(&5));
-            assert_eq!(t.residual_units.get("image.output_tokens"), Some(&272));
+            assert_eq!((t.input, t.output), (5, 272));
+            assert!(t.residual_units.is_empty(), "{t:?}");
         }
-        other => panic!("expected a zero token line, got {other:?}"),
+        other => panic!("expected the stated tokens, got {other:?}"),
     }
 
     let per_image = ImageResp {

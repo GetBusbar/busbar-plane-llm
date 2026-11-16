@@ -1,44 +1,42 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE PLANE-CODE DRIFT GUARD (#83a O4): every code this plane defines is the published catalog's
-//! entry of the same number, field for field — number, class, slug, title, severity, summary, action,
-//! since and the retired flag.
+//! THE PLANE-CODE DRIFT GUARD (PLUGIN-ERROR-CODES r4, WP-P): this repo's own `docs/diagnostics.json` is
+//! the plane's catalog (hand-written, signed with the release), and every code the codec defines is its
+//! row of the same number, field for field: number, slug, title, summary, action, since and the retired
+//! flag. The declared list (`describe::ERRORS`) is the live numbers of that file, ascending.
 
 use super::DIAGNOSTICS;
 
-fn published() -> Vec<serde_json::Value> {
-    let checkout = std::env::var_os("BUSBAR_CHECKOUT")
-        .expect("BUSBAR_CHECKOUT is unset: busbar's tree at .busbar-ref (plugin CI exports it)");
-    let path = std::path::Path::new(&checkout).join("docs/diagnostics.json");
-    let text = std::fs::read_to_string(path).expect("docs/diagnostics.json is readable");
-    serde_json::from_str(&text).expect("docs/diagnostics.json is a JSON array")
+/// The repo's catalog, as written.
+const CATALOG: &str = include_str!("../../../../docs/diagnostics.json");
+
+fn catalog() -> Vec<serde_json::Value> {
+    serde_json::from_str(CATALOG).expect("docs/diagnostics.json is a JSON array")
 }
 
 #[test]
-fn every_plane_code_is_the_catalog_entry_of_its_number() {
-    let catalog = published();
+fn every_plane_code_is_the_catalog_row_of_its_number() {
+    let rows = catalog();
     for &d in DIAGNOSTICS {
-        let entry = catalog
+        let row = rows
             .iter()
             .find(|e| e["number"] == u64::from(d.code))
-            .unwrap_or_else(|| panic!("BUSBAR-{:04} is not in the published catalog", d.code));
-        let class = format!("{:?}", d.class).to_lowercase();
+            .unwrap_or_else(|| panic!("{} is not in docs/diagnostics.json", d.code));
         let ours = serde_json::json!({
-            "code": format!("BUSBAR-{:04}", d.code),
+            "code": format!("BUSBAR-busbar-plane-llm-{:04}", d.code),
             "number": d.code,
-            "class": class,
+            "plugin": "busbar-plane-llm",
             "slug": d.slug,
             "title": d.title,
-            "severity": d.severity.as_str(),
             "summary": d.summary,
             "action": d.action,
             "since": d.since,
             "retired": d.retired,
         });
         assert_eq!(
-            &ours, entry,
-            "BUSBAR-{:04} differs from the published catalog entry",
+            &ours, row,
+            "{} differs from its docs/diagnostics.json row",
             d.code
         );
     }
@@ -56,34 +54,27 @@ fn no_plane_code_is_listed_twice() {
     );
 }
 
-/// THE DOOR'S `declares.json` IS THE PLANE'S CATALOG: the declared section the host folds this plane's
-/// codes from (linked or dropped in) states exactly the entries [`DIAGNOSTICS`] holds, in order and
-/// field for field, beside the transport scheme the plane needs — so the catalogue the host renders
-/// from the declaration is the one this plane defines, and neither can drift from the other.
+/// THE DECLARED NUMBERS ARE THE CATALOG'S LIVE ONES: `describe::ERRORS` (what `d.errors` states) is
+/// strictly ascending and equals the non-retired numbers of `docs/diagnostics.json`, which are the
+/// codec's [`DIAGNOSTICS`] exactly.
 #[test]
-fn the_declares_file_states_the_catalog() {
+fn the_declared_errors_are_the_catalog_live_numbers() {
+    let live: Vec<u16> = catalog()
+        .iter()
+        .filter(|r| r["retired"] == false)
+        .map(|r| u16::try_from(r["number"].as_u64().unwrap()).unwrap())
+        .collect();
+    assert_eq!(crate::describe::ERRORS, live.as_slice());
+    assert!(crate::describe::ERRORS.windows(2).all(|w| w[0] < w[1]));
+    let mut codec: Vec<u16> = DIAGNOSTICS.iter().map(|d| d.code).collect();
+    codec.sort_unstable();
+    assert_eq!(codec, live, "the codec's catalog is the declared list");
+}
+
+/// `declares.json` carries the needs only: the diagnostics moved to `docs/diagnostics.json`.
+#[test]
+fn the_declares_file_holds_no_diagnostics() {
     let declared: serde_json::Value =
         serde_json::from_str(crate::DECLARES).expect("declares.json is JSON");
-    let want: Vec<serde_json::Value> = DIAGNOSTICS
-        .iter()
-        .map(|d| {
-            assert!(!d.retired, "a declared code is a live one");
-            serde_json::json!({
-                "code": d.code,
-                "slug": d.slug,
-                "title": d.title,
-                "severity": d.severity.as_str(),
-                "summary": d.summary,
-                "action": d.action,
-                "since": d.since,
-            })
-        })
-        .collect();
-    let whole = serde_json::json!({ "needs": ["http"], "diagnostics": want });
-    assert_eq!(
-        declared,
-        whole,
-        "declares.json drifted from the catalog; expected:\n{}",
-        serde_json::to_string_pretty(&whole).unwrap()
-    );
+    assert_eq!(declared, serde_json::json!({ "needs": ["http"] }));
 }

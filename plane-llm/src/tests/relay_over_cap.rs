@@ -58,7 +58,7 @@ fn a_body_past_the_usage_taps_cap_and_one_under_it_bill_reported_usage() {
         let _ = r.feed(HOST, piece);
     }
     assert!(
-        r.incurred_usage().is_none(),
+        r.incurred_usage(HOST).is_none(),
         "nothing incurred past the cap"
     );
     let end = r.end(HOST);

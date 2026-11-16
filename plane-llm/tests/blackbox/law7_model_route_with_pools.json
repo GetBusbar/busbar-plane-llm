@@ -102,7 +102,6 @@
   "vars": {
     "BUSBAR_ADMIN_TOKEN": "{admin_token}",
     "BUSBAR_CONFIG": "{dir}/config.yaml",
-    "BUSBAR_PROVIDERS": "{dir}/providers.yaml",
     "MOCK_KEY": "x"
   }
 }

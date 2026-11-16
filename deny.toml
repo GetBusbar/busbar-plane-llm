@@ -5,6 +5,9 @@
 # dependency-policy exceptions listed below.
 [graph]
 all-features = false
+# IF §15.0: dev-only crates are outside the judged graph; rule 11 proves separately that nothing
+# dev-only reaches the shipped artifact.
+exclude-dev = true
 
 [advisories]
 version = 2
@@ -167,8 +170,8 @@ deny = [
     { crate = "smallvec:>=2.0.0", reason = "busbar resolves smallvec to 1.16.1; a plugin may not pull a second version (OWNER 2026-10-02)" },
     { crate = "socket2:<0.6.0", reason = "busbar resolves socket2 to 0.6.4; a plugin may not pull a second version (OWNER 2026-10-02)" },
     { crate = "socket2:>=0.7.0", reason = "busbar resolves socket2 to 0.6.4; a plugin may not pull a second version (OWNER 2026-10-02)" },
-    { crate = "sonic-rs:<0.5.0", reason = "busbar resolves sonic-rs to 0.5.10; a plugin may not pull a second version (OWNER 2026-10-02)" },
-    { crate = "sonic-rs:>=0.6.0", reason = "busbar resolves sonic-rs to 0.5.10; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "sonic-rs:<0.5.0", reason = "busbar resolves sonic-rs to 0.5.11; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "sonic-rs:>=0.6.0", reason = "busbar resolves sonic-rs to 0.5.11; a plugin may not pull a second version (OWNER 2026-10-02)" },
     { crate = "syn:<2.0.0", reason = "busbar resolves syn to 2.0.117, 3.0.3; a plugin may not pull a second version (OWNER 2026-10-02)" },
     { crate = "syn:>=4.0.0", reason = "busbar resolves syn to 2.0.117, 3.0.3; a plugin may not pull a second version (OWNER 2026-10-02)" },
     { crate = "tar:<0.4.0", reason = "busbar resolves tar to 0.4.46; a plugin may not pull a second version (OWNER 2026-10-02)" },
@@ -227,4 +230,4 @@ skip = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = ["https://github.com/GetBusbar/busbar", "https://github.com/MattJackson/serde-saphyr", "https://github.com/MattJackson/granit-parser"]
+allow-git = ["https://github.com/GetBusbar/busbar", "https://github.com/MattJackson/serde-saphyr", "https://github.com/MattJackson/granit-parser", "https://github.com/MattJackson/aws-lc-sys", "https://github.com/MattJackson/jobserver-rs", "https://github.com/MattJackson/dunce", "https://github.com/MattJackson/fs_extra", "https://github.com/MattJackson/sonic-rs", "https://github.com/MattJackson/olpc-cjson"]

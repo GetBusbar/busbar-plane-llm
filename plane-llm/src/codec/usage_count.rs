@@ -243,7 +243,17 @@ fn bounded_spelling(value: &serde_json::Value) -> String {
     spelling
 }
 
+/// The refusal for a usage member present in a shape no count can be read from (a non-object
+/// `usage`), spelled as every other [`UnreadableCount`] is, bounded against a hostile body.
+pub fn unreadable(field: &'static str, value: &serde_json::Value) -> UnreadableCount {
+    UnreadableCount {
+        field,
+        spelling: bounded_spelling(value),
+    }
+}
+
 /// Read one billed count out of a usage object: absent is zero, unreadable is a refusal.
+#[cfg(test)]
 pub fn billed_count(
     usage: &serde_json::Value,
     field: &'static str,
@@ -270,30 +280,6 @@ pub fn billed_count_opt(
     match usage {
         Some(u) if u.get(field).is_some_and(|v| !v.is_null()) => billed_count(u, field).map(Some),
         _ => Ok(None),
-    }
-}
-
-/// A recorded count (one the ledger notes and never bills): absent or `null` is `Some(0)` (as
-/// [`billed_count`] reads it), a readable count is `Some(n)`, and a present unreadable one is
-/// unknown, `None`.
-pub fn recorded_count(
-    usage: &serde_json::Value,
-    field: &'static str,
-    warnings: &mut Vec<String>,
-) -> Option<u64> {
-    match billed_count(usage, field) {
-        Ok(n) => Some(n),
-        Err(unreadable) => {
-            ::tracing::warn!(
-                field = unreadable.field,
-                spelling = %unreadable.spelling,
-                "a recorded usage count is unreadable: recorded as unknown, never as 0"
-            );
-            // TODO(cold): a refused usage count is recorded with its reason.
-            let refusal = unreadable.to_string();
-            warnings.push(refusal);
-            None
-        }
     }
 }
 
@@ -461,7 +447,7 @@ fn recorded_optional(
 }
 
 /// The one usage reader. Walks a dialect's usage table over one wire usage object (`None` when
-/// absent) and builds the IR usage it states, each row under [`billed_count`]'s contract (absent is
+/// absent) and builds the IR usage it states, each row under the `billed_count` contract (absent is
 /// zero or `None`, readable is the count, present-but-unreadable is refused).
 pub fn read_usage(
     protocol: &'static str,

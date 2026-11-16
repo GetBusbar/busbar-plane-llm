@@ -1904,7 +1904,10 @@ slot!(
     /// `arrive`: the dialect, the operation and the op class of an arrival, kept with its unit by
     /// the kernel's key; a probe claim needs no principal; a declined arrival is refused with the
     /// its status and keeps its refusal for `refusal`.
-    Arrive, ArriveIn, ArriveOut, |instance, input, mut out| {
+    Arrive,
+    ArriveIn,
+    ArriveOut,
+    |instance, input, mut out| {
         let Some(door) = instance.get() else {
             return Outcome::Failed;
         };
@@ -1914,7 +1917,10 @@ slot!(
         let mut unit = UnitState::new(shaping);
         // Sized once, so no secret value is left behind in a buffer outgrown on the way.
         let (count, size) = input.fields().iter().fold((0, 0), |(count, size), field| {
-            (count + 1, size + field.name().bytes().len() + field.value().bytes().len())
+            (
+                count + 1,
+                size + field.name().bytes().len() + field.value().bytes().len(),
+            )
         });
         if let Ok(sized) = busbar_contract::secure::SecureVec::with_capacity(size) {
             unit.caller = sized;
@@ -1969,14 +1975,21 @@ slot!(
             let outcome = match result {
                 Ok(()) => Outcome::Ready,
                 Err(message) => {
-                    let declined=Declined {why:arrive::Decline::BodyParse,status:400,envelope:"gemini",kind:crate::codec::protocol::KIND_INVALID_REQUEST,message:message.into(),entry:None};
-                    out.set(|o|&o.refusal,declined.why.code());
-                    out.set(|o|&o.refusal_status,400);
-                    unit.declined=Some(declined);
+                    let declined = Declined {
+                        why: arrive::Decline::BodyParse,
+                        status: 400,
+                        envelope: "gemini",
+                        kind: crate::codec::protocol::KIND_INVALID_REQUEST,
+                        message: message.into(),
+                        entry: None,
+                    };
+                    out.set(|o| &o.refusal, declined.why.code());
+                    out.set(|o| &o.refusal_status, 400);
+                    unit.declined = Some(declined);
                     out.fail(Refusal::bare())
                 }
             };
-            guard(&door.units).hold(input.unit(),unit);
+            guard(&door.units).hold(input.unit(), unit);
             return outcome;
         }
         let caller = unit.caller_fields();
@@ -2021,7 +2034,10 @@ slot!(
                 // grant over that entry (the ad-hoc route's governance is judged before a misnamed
                 // provider is answered).
                 if let Some(entry) = &declined.entry {
-                    out.set(|o| &o.op_class, op_class_of(busbar_contract::operation::OpVerb::CHAT));
+                    out.set(
+                        |o| &o.op_class,
+                        op_class_of(busbar_contract::operation::OpVerb::CHAT),
+                    );
                     out.set(|o| &o.dialect, dialect_index(declined.envelope));
                     out.set(|o| &o.principal_need, PRINCIPAL_REQUIRED);
                     out.route(ROUTE_DIRECT, entry);
@@ -2036,23 +2052,36 @@ slot!(
 
 slot!(
     /// Read only original ownership after authentication and before normal route authorization.
-    AuthenticatedRoute, busbar_contract::abi::plane::AuthenticatedRouteIn, busbar_contract::abi::plane::AuthenticatedRouteOut, |instance,input,mut out| {
-        let Some(door)=instance.get() else {return Outcome::Failed;};
-        let key=input.unit();
-        let Some(mut unit)=guard(&door.units).take(key) else {return Outcome::Fault;};
-        guard(&door.units).bind(input.head().ticket(),key);
-        let result=native::authenticated(door,&mut unit,&input);
-        guard(&door.units).hold(key,unit);
+    AuthenticatedRoute,
+    busbar_contract::abi::plane::AuthenticatedRouteIn,
+    busbar_contract::abi::plane::AuthenticatedRouteOut,
+    |instance, input, mut out| {
+        let Some(door) = instance.get() else {
+            return Outcome::Failed;
+        };
+        let key = input.unit();
+        let Some(mut unit) = guard(&door.units).take(key) else {
+            return Outcome::Fault;
+        };
+        guard(&door.units).bind(input.head().ticket(), key);
+        let result = native::authenticated(door, &mut unit, &input);
+        guard(&door.units).hold(key, unit);
         match result {
-            std::task::Poll::Pending=>Outcome::Pending,
-            std::task::Poll::Ready(Err(_))=> {
-                out.set(|o|&o.refusal,1);out.set(|o|&o.refusal_status,404);Outcome::Refused
+            std::task::Poll::Pending => Outcome::Pending,
+            std::task::Poll::Ready(Err(_)) => {
+                out.set(|o| &o.refusal, 1);
+                out.set(|o| &o.refusal_status, 404);
+                Outcome::Refused
             }
-            std::task::Poll::Ready(Ok(entry))=> {
-                let mut buffer=input.entry_buf();buffer.extend(entry.as_bytes());
-                if !buffer.fits() {return Outcome::Fault;}
-                let (written,_)=buffer.settle(false);
-                out.set(|o|&o.entry_written,written as u32);out.set(|o|&o.route,ROUTE_DIRECT);
+            std::task::Poll::Ready(Ok(entry)) => {
+                let mut buffer = input.entry_buf();
+                buffer.extend(entry.as_bytes());
+                if !buffer.fits() {
+                    return Outcome::Fault;
+                }
+                let (written, _) = buffer.settle(false);
+                out.set(|o| &o.entry_written, written as u32);
+                out.set(|o| &o.route, ROUTE_DIRECT);
                 Outcome::Ready
             }
         }
@@ -2062,7 +2091,10 @@ slot!(
 slot!(
     /// `on_piece`: the plane's answer to the piece, computed once and delivered in host-sized
     /// chunks; a unit whose caller's reply is complete ends.
-    OnPiece, OnPieceIn, OnPieceOut, |instance, input, mut out| {
+    OnPiece,
+    OnPieceIn,
+    OnPieceOut,
+    |instance, input, mut out| {
         let Some(door) = instance.get() else {
             return Outcome::Failed;
         };
@@ -2091,7 +2123,12 @@ slot!(
             unit.units.clear();
             let answer = match native::piece(door, &mut unit, &input) {
                 Ok(native::PieceResult::Pending(bytes)) => {
-                    out.lease_secret(|o| &o.head.extensions, &door.leases, bytes, busbar_contract::abi::mechanism::call::BLOB_OCTETS);
+                    out.lease_secret(
+                        |o| &o.head.extensions,
+                        &door.leases,
+                        bytes,
+                        busbar_contract::abi::mechanism::call::BLOB_OCTETS,
+                    );
                     guard(&door.units).hold(key, unit);
                     return Outcome::Pending;
                 }
@@ -2109,8 +2146,8 @@ slot!(
             // its bytes reach the caller or the usage read, and no status on it re-opens the answer.
             // Only its place stands: a last one ends the answer.
             let trailers = input.from() == FROM_FAR_END && input.flags() & PIECE_FIELDS != 0;
-            let status = (input.flags() & PIECE_HAS_STATUS != 0 && !trailers)
-                .then_some(input.status_code());
+            let status =
+                (input.flags() & PIECE_HAS_STATUS != 0 && !trailers).then_some(input.status_code());
             let piece = PieceIn {
                 last: input.flags() & PIECE_LAST != 0,
                 cut: input.from() == FROM_FAR_END && input.flags() & PIECE_CUT != 0,
@@ -2148,7 +2185,10 @@ slot!(
 slot!(
     /// `refusal`: a declined arrival in its own envelope, else the kernel's refusal in the unit's
     /// dialect (or, before `arrive`, the dialect the target names). The unit ends.
-    RefusalSlot, RefusalIn, RefusalOut, |instance, input, mut out| {
+    RefusalSlot,
+    RefusalIn,
+    RefusalOut,
+    |instance, input, mut out| {
         let Some(door) = instance.get() else {
             return Outcome::Failed;
         };
@@ -2177,7 +2217,10 @@ slot!(
                             .path_model
                             .as_ref()
                             .and_then(|p| p.model_not_found_message(&a.model));
-                        std::borrow::Cow::Owned(refuse::model_not_found(&a.model, shaped.as_deref()))
+                        std::borrow::Cow::Owned(refuse::model_not_found(
+                            &a.model,
+                            shaped.as_deref(),
+                        ))
                     }
                     _ => String::from_utf8_lossy(input.text().bytes()),
                 };
@@ -2232,17 +2275,26 @@ slot!(
 
 slot!(
     /// `serve`: the plane publishes no admin route.
-    Serve, ServeIn, ServeOut, |_, _, _| { Outcome::Refused }
+    Serve,
+    ServeIn,
+    ServeOut,
+    |_, _, _| { Outcome::Refused }
 );
 
 slot!(
     /// `hydrate`: native records are read through authenticated request-driven lookup.
-    Hydrate, GenIn, OutHead, |_, _, _| { Outcome::Ready }
+    Hydrate,
+    GenIn,
+    OutHead,
+    |_, _, _| { Outcome::Ready }
 );
 
 slot!(
     /// `start`: the plane runs nothing of its own.
-    Start, GenIn, OutHead, |_, _, _| { Outcome::Ready }
+    Start,
+    GenIn,
+    OutHead,
+    |_, _, _| { Outcome::Ready }
 );
 
 slot!(
@@ -2251,7 +2303,10 @@ slot!(
     /// applied first (kept as the unit's request, so every attempt is written from it) and the
     /// rewritten body projected. A body the operation's reader refuses is projected off its raw JSON,
     /// and the unit goes on.
-    Project, ProjectIn, ProjectOut, |instance, input, mut out| {
+    Project,
+    ProjectIn,
+    ProjectOut,
+    |instance, input, mut out| {
         let Some(door) = instance.get() else {
             return Outcome::Failed;
         };
@@ -2302,7 +2357,13 @@ slot!(
         out.set(|o| &o.arena_written, aw as u64);
         out.set(|o| &o.arena_needed, and as u64);
         out.set(|o| &o.messages_needed, tnd as u32);
-        out.set(|o| &o.body, Span { offset: SPAN_ABSENT, ..Span::ZERO });
+        out.set(
+            |o| &o.body,
+            Span {
+                offset: SPAN_ABSENT,
+                ..Span::ZERO
+            },
+        );
         if short {
             if let Some(body) = original_body {
                 arrived.body = body;
@@ -2349,7 +2410,10 @@ slot!(
         }
         out.set(
             |o| &o.rewritten,
-            body.unwrap_or(Span { offset: SPAN_ABSENT, ..Span::ZERO }),
+            body.unwrap_or(Span {
+                offset: SPAN_ABSENT,
+                ..Span::ZERO
+            }),
         );
         Outcome::Ready
     }
@@ -2358,7 +2422,10 @@ slot!(
 slot!(
     /// `catalog`: a list-models catalog route's listing of the names the kernel hands it, in the
     /// envelope of the dialect the request names (`exchange::catalog`). Pure, and no unit exists.
-    CatalogSlot, CatalogIn, CatalogOut, |_instance, input, mut out| {
+    CatalogSlot,
+    CatalogIn,
+    CatalogOut,
+    |_instance, input, mut out| {
         let target = String::from_utf8_lossy(input.target().bytes());
         let path = target.split_once('?').map_or(&*target, |(p, _)| p);
         // The head fields back to back in one buffer that wipes on every drop path, each field's
