@@ -5,3 +5,4 @@
 busbar-store-memory   # store: { module: memory } (llm.sh's oracle config, audio.sh's boot)
 busbar-secret-file    # { file: ... } secrets: auth.signing_key, credentials.at_rest.key
 busbar-secret-env     # { env: ... } secrets: providers.<name>.api_key
+busbar-transport-http # the HTTP loopback provider used by every LLM and voice fixture
