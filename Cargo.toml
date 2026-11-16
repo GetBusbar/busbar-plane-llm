@@ -24,6 +24,11 @@ members = [
     "plane-llm-plugin",
 ]
 
+# SDK-SAFE-TEST-HOST §10.6 check 4: no member feature starts with `test` or forwards to a
+# contract test feature or a loader/facade feature (`dropped-in` is the packaging switch).
+[workspace.metadata.busbar]
+test-only-features = []
+
 [workspace.package]
 edition = "2021"
 rust-version = "1.98"
@@ -53,8 +58,10 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "2d9b116a0ba4233ae7c44d5f2a49d7160189e5ca" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "2d9b116a0ba4233ae7c44d5f2a49d7160189e5ca" }
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "787c4c5d6fd3a699d73f67c1f653a045cdb0a6a2" }
+busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "787c4c5d6fd3a699d73f67c1f653a045cdb0a6a2" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "787c4c5d6fd3a699d73f67c1f653a045cdb0a6a2" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "787c4c5d6fd3a699d73f67c1f653a045cdb0a6a2" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -133,7 +140,7 @@ url = "2"
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std", "ring"] }
 webpki-roots = "1"
 zeroize = "1"
-"busbar-kernel" = { "default-features" = false, "git" = "https://github.com/GetBusbar/busbar", "rev" = "2d9b116a0ba4233ae7c44d5f2a49d7160189e5ca" }
+"busbar-kernel" = { "default-features" = false, "git" = "https://github.com/GetBusbar/busbar", "rev" = "d1b8c0239e9c529a726f822cfdd9f6945714ad1f" }
 "metrics-exporter-prometheus" = { "default-features" = false, "version" = "0.18.3" }
 "serde_yaml" = { "package" = "serde_yaml_ng", "version" = "0.10" }
 "tikv-jemalloc-ctl" = "0.6"
