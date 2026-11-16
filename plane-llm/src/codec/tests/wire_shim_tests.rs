@@ -335,7 +335,8 @@ fn shim_strip_then_rewrite_model_keeps_the_model_cross_protocol() {
         caps: Default::default(),
         path_base: None,
     };
-    let relayed = crate::exchange::attempt::relay_request(far, "application/json", carried);
+    let relayed =
+        crate::exchange::attempt::relay_request(far, "application/json", carried).expect("relayed");
     assert_eq!(
         relayed.bytes.as_ref(),
         caller.as_slice(),

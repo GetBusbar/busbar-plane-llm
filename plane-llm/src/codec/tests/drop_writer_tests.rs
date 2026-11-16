@@ -940,7 +940,7 @@ fn cohere_bounds_same_dialect_request_relay_preserves_native_bytes() {
     };
     let (cap, cap_subscriber) = warnings();
     let relayed = tracing::dispatcher::with_default(&cap_subscriber, || {
-        crate::exchange::attempt::relay_request(far, "application/json", bytes)
+        crate::exchange::attempt::relay_request(far, "application/json", bytes).expect("relayed")
     });
     assert_eq!(relayed.bytes.as_ref(), bytes);
     assert!(relayed.pristine);
