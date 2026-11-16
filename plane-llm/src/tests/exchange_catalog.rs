@@ -65,8 +65,15 @@ fn the_names_are_rendered_in_the_order_the_kernel_hands_them() {
 /// flagged ROUTE_CATALOG so core answers it with `render(RENDER_CATALOG)` and no attempt.
 #[test]
 fn the_listing_paths_are_catalog_routes_on_get() {
-    use crate::describe::{GET, ROUTES};
+    use crate::describe::{id, GET, POST, ROUTES};
     use busbar_plugin_abi::plane::ROUTE_CATALOG;
+    let gemini = ROUTES
+        .iter()
+        .find(|r| r.id == id::GEMINI_STABLE)
+        .expect("the Gemini stable generation route");
+    assert_eq!(gemini.path, "/v1/models/{*rest}");
+    assert_eq!(gemini.methods, POST);
+    assert_eq!(gemini.flags & ROUTE_CATALOG, 0);
     for path in [PATH, BETA_PATH, "/v1/models/{*rest}"] {
         let route = ROUTES
             .iter()
