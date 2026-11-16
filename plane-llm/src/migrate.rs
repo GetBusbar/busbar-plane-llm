@@ -185,3 +185,29 @@ mod no_destination_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod no_credential_need_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// WBS r11 (c): `migrate` names no other plugin. The `jwt-bearer` provider's credential is
+    /// converted by the auth plugin that owns it (core's binding), never asked for by the plane, so
+    /// the plane answers no `MigrateCredential` and no `Review` need on any 1.5.5 provider shape,
+    /// and reads no `SOURCE_DOCUMENTS`.
+    #[test]
+    fn migrate_raises_no_credential_need_on_a_jwt_bearer_provider() {
+        let fixtures = [
+            json!({"providers": {"jwt": {"auth": "jwt-bearer", "api_key": {"env": "K"}}}}),
+            json!({"providers": {"p": {"api_key": {"env": "K"}}},
+                   busbar_contract::abi::sdk::migrate::SOURCE_DOCUMENTS: {"providers": {
+                       "authored": {"p": {"api_key": {"env": "K"}}}, "catalog": null}}}),
+        ];
+        for settings in fixtures {
+            let needs = LlmMigration::migrate(settings.clone(), "1.5.5").needs;
+            assert!(needs.is_empty(), "plane raised a need: {needs:?}");
+            let needs = LlmMigration::migrate_references(settings, "1.5.5").needs;
+            assert!(needs.is_empty(), "plane raised a need: {needs:?}");
+        }
+    }
+}
