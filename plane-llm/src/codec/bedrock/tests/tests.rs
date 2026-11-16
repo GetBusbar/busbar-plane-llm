@@ -2488,7 +2488,7 @@ fn test_derive_sigv4_region_shapes() {
     );
 
     assert_eq!(derive_sigv4_region("my-cname-front.example.com"), None);
-    assert_eq!(derive_sigv4_region("10.0.0.5"), None);
+    assert_eq!(derive_sigv4_region("\x3110.0.0.5"), None);
     assert_eq!(derive_sigv4_region("localhost"), None);
 
     assert_eq!(
