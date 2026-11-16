@@ -2,84 +2,71 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The OpenAI Responses webhook receiver, ported from the retiring engine crate's
-//! `openai_responses_webhook.rs` onto this plane: the plane's own
-//! `webhooks:` section switches it on, the auth kind verifies the sender, and the plane reads the
-//! delivery and acknowledges it.
+//! `openai_responses_webhook.rs` onto this plane: the instance's own `webhooks` member switches it
+//! on, core verifies the sender (the route is AUTH_SIGNED_INGRESS), and the plane reads the delivery
+//! and acknowledges it.
 
-use crate::exchange::webhook::{
-    ack, from_owned, is_receiver, read_event, Event, Webhooks, MALFORMED, PATH, SECTION,
-};
-use crate::plane_door::{claims, webhook_claims, STATEMENT};
-use busbar_contract::abi::mechanism::door::{SECTION_CONSUMED, SECTION_DECLARING};
-use busbar_contract::abi::plane::CLAIM_EXACT;
+use crate::exchange::webhook::{ack, is_receiver, read_event, Event, Webhooks, MALFORMED, PATH};
+use crate::migrate::settle;
 
-const ON: &[u8] = br#"{"webhooks":{"openai_responses":true}}"#;
+const ON: &[u8] = br#"{"format":2,"webhooks":{"openai_responses":true}}"#;
+
+fn webhooks(bag: &[u8]) -> Webhooks {
+    settle(bag).expect("the bag reads").settings.webhooks
+}
 
 #[test]
-fn the_receiver_is_off_unless_its_section_switches_it_on() {
-    assert_eq!(from_owned(b""), Ok(Webhooks::default()));
-    assert_eq!(from_owned(b"{}"), Ok(Webhooks::default()));
-    assert_eq!(
-        from_owned(br#"{"webhooks":{}}"#),
-        Ok(Webhooks::default()),
-        "a section that names no receiver switches none on"
-    );
-    assert_eq!(
-        from_owned(br#"{"webhooks":{"openai_responses":false}}"#),
-        Ok(Webhooks::default())
-    );
+fn the_receiver_is_off_unless_its_member_switches_it_on() {
+    for bag in [
+        &b""[..],
+        b"{}",
+        br#"{"format":2}"#,
+        br#"{"webhooks":{}}"#,
+        br#"{"format":2,"webhooks":{"openai_responses":false}}"#,
+        br#"{"format":2,"webhooks":null}"#,
+    ] {
+        assert_eq!(
+            webhooks(bag),
+            Webhooks::default(),
+            "{}",
+            String::from_utf8_lossy(bag)
+        );
+    }
+}
+
+#[test]
+fn switched_on_the_receiver_is_one_core_verified_post_route() {
+    assert!(webhooks(ON).openai_responses);
     assert!(
-        webhook_claims(Webhooks::default()).is_empty(),
-        "off: no claim beyond the plane's own, so the path answers what the previous release did"
+        webhooks(br#"{"webhooks":{"openai_responses":true}}"#).openai_responses,
+        "the 1.5.5 section converts with the switch kept"
     );
-    assert!(
-        claims().iter().all(|c| c.target != PATH),
-        "the plane's own claims never name the receiver's path"
-    );
-}
-
-#[test]
-fn switched_on_the_receiver_is_one_exact_post_claim_wearing_the_responses_dialect() {
-    let on = from_owned(ON).expect("the section reads");
-    assert!(on.openai_responses);
-    let claimed = webhook_claims(on);
-    assert_eq!(claimed.len(), 1);
-    let claim = &claimed[0];
-    assert_eq!((claim.verb.as_str(), claim.target.as_str()), ("POST", PATH));
-    assert_eq!(
-        claim.flags & CLAIM_EXACT,
-        CLAIM_EXACT,
-        "exact: it ranks above the fallback"
-    );
-    let responses = crate::dialect::DIALECTS
+    let routes: Vec<_> = crate::describe::ROUTES
         .iter()
-        .position(|d| d.name == "responses")
-        .expect("the plane serves the Responses dialect");
-    assert_eq!(usize::from(claim.refusal_dialect), responses);
-}
-
-#[test]
-fn a_section_that_does_not_read_is_refused_naming_it() {
-    let err = from_owned(br#"{"webhooks":{"openai_respones":true}}"#)
-        .expect_err("a misspelt receiver is refused, never silently off");
-    assert!(err.starts_with("`webhooks`: "), "{err}");
-    assert!(err.contains("unknown field `openai_respones`"), "{err}");
-    let err = from_owned(br#"{"webhooks":{"openai_responses":"yes"}}"#)
-        .expect_err("a wrong-typed switch is refused");
-    assert!(err.starts_with("`webhooks`: "), "{err}");
-}
-
-#[test]
-fn the_statement_owns_the_section_neither_declaring_nor_consumed() {
-    let statement = STATEMENT;
-    let sections = unsafe { statement.sections() };
-    let owned: Vec<&[u8]> = sections
-        .iter()
-        .filter(|s| s.flags & (SECTION_DECLARING | SECTION_CONSUMED) == 0)
-        // SAFETY: each `AbiStr` names a `'static` string of `len` bytes.
-        .map(|s| unsafe { std::slice::from_raw_parts(s.name.ptr(), s.name.len()) })
+        .filter(|r| r.path == PATH)
         .collect();
-    assert_eq!(owned, [SECTION.as_bytes(), b"interactions".as_slice()]);
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].methods, crate::describe::POST);
+    assert_eq!(
+        routes[0].auth,
+        busbar_plugin_abi::plane::AUTH_SIGNED_INGRESS
+    );
+}
+
+#[test]
+fn a_member_that_does_not_read_is_refused_naming_it() {
+    use busbar_plugin_abi::fail::refused;
+    for bag in [
+        &br#"{"format":2,"webhooks":{"openai_respones":true}}"#[..],
+        br#"{"webhooks":{"openai_respones":true}}"#,
+    ] {
+        let err = settle(bag).expect_err("a misspelt receiver is refused, never silently off");
+        assert_eq!(err.code(), refused::R_CONFIG);
+        assert!(err.text().contains("openai_respones"), "{}", err.text());
+    }
+    let err = settle(br#"{"format":2,"webhooks":{"openai_responses":"yes"}}"#)
+        .expect_err("a wrong-typed switch is refused");
+    assert_eq!(err.code(), refused::R_CONFIG);
 }
 
 #[test]

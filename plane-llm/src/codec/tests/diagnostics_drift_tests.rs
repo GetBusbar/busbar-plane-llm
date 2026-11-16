@@ -2,9 +2,9 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! THE PLANE-CODE DRIFT GUARD (PLUGIN-ERROR-CODES r4, WP-P): this repo's own `docs/diagnostics.json` is
-//! the plane's catalog (hand-written, signed with the release), and every code the codec defines is its
-//! row of the same number, field for field: number, slug, title, summary, action, since and the retired
-//! flag. The declared list (`describe::ERRORS`) is the live numbers of that file, ascending.
+//! the plane's catalog (hand-written, signed with the release): every row is spelled
+//! `BUSBAR-busbar-plane-llm-NNNN` for this plugin, and the numbers the codec defines and the plane
+//! declares (`describe::ERRORS`) are exactly its live rows, ascending. No text of a row is in the binary.
 
 use super::DIAGNOSTICS;
 
@@ -16,36 +16,28 @@ fn catalog() -> Vec<serde_json::Value> {
 }
 
 #[test]
-fn every_plane_code_is_the_catalog_row_of_its_number() {
-    let rows = catalog();
-    for &d in DIAGNOSTICS {
-        let row = rows
-            .iter()
-            .find(|e| e["number"] == u64::from(d.code))
-            .unwrap_or_else(|| panic!("{} is not in docs/diagnostics.json", d.code));
-        let ours = serde_json::json!({
-            "code": format!("BUSBAR-busbar-plane-llm-{:04}", d.code),
-            "number": d.code,
-            "plugin": "busbar-plane-llm",
-            "slug": d.slug,
-            "title": d.title,
-            "summary": d.summary,
-            "action": d.action,
-            "since": d.since,
-            "retired": d.retired,
-        });
+fn every_catalog_row_is_this_plugins_code_of_its_number() {
+    for row in catalog() {
+        let number = row["number"].as_u64().expect("a row states its number");
         assert_eq!(
-            &ours, row,
-            "{} differs from its docs/diagnostics.json row",
-            d.code
+            row["code"],
+            serde_json::json!(format!("BUSBAR-busbar-plane-llm-{number:04}")),
+            "row {number} is spelled for this plugin"
         );
+        assert_eq!(row["plugin"], "busbar-plane-llm");
+        for key in ["slug", "title", "summary", "action", "since"] {
+            assert!(
+                row[key].as_str().is_some_and(|text| !text.is_empty()),
+                "row {number} states its {key}"
+            );
+        }
     }
 }
 
 #[test]
 fn no_plane_code_is_listed_twice() {
     let mut codes: Vec<u16> = DIAGNOSTICS.iter().map(|d| d.code).collect();
-    codes.sort();
+    codes.sort_unstable();
     codes.dedup();
     assert_eq!(
         codes.len(),
@@ -66,15 +58,18 @@ fn the_declared_errors_are_the_catalog_live_numbers() {
         .collect();
     assert_eq!(crate::describe::ERRORS, live.as_slice());
     assert!(crate::describe::ERRORS.windows(2).all(|w| w[0] < w[1]));
-    let mut codec: Vec<u16> = DIAGNOSTICS.iter().map(|d| d.code).collect();
-    codec.sort_unstable();
+    let codec: Vec<u16> = DIAGNOSTICS.iter().map(|d| d.code).collect();
     assert_eq!(codec, live, "the codec's catalog is the declared list");
 }
 
-/// `declares.json` carries the needs only: the diagnostics moved to `docs/diagnostics.json`.
+/// A coded warn carries its bare number in `diag`, never a `BUSBAR-` spelling: core renders the code.
 #[test]
-fn the_declares_file_holds_no_diagnostics() {
-    let declared: serde_json::Value =
-        serde_json::from_str(crate::DECLARES).expect("declares.json is JSON");
-    assert_eq!(declared, serde_json::json!({ "needs": ["http"] }));
+fn a_coded_warn_carries_the_bare_number() {
+    let (cap, dispatch) = crate::codec_diagnostics::warnings();
+    tracing::dispatcher::with_default(&dispatch, || {
+        super::diag_warn!(super::IR_DROP_UNMODELED_KEYS, path = "x", "dropped");
+    });
+    let seen = cap.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].diag.as_deref(), Some("7085"));
 }

@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
-use busbar_contract::diagnostic::Diagnostic;
+use crate::codec::diagnostics::Diagnostic;
 use serde_json::{Map, Value};
 
 /// Which way a TRANSLATE attempt runs.
@@ -617,7 +617,7 @@ pub fn note(d: Dropped) {
     if !added {
         return;
     }
-    busbar_contract::diag_warn!(
+    crate::codec::diagnostics::diag_warn!(
         d.diag, direction = direction.as_str(), ingress = %ingress, egress = %egress,
         path = %d.path, "{}", d.message
     );

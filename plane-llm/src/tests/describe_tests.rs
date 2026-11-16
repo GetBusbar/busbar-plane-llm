@@ -63,7 +63,7 @@ fn only_the_webhook_receiver_is_core_verified_and_it_is_post_only() {
 #[test]
 fn there_is_one_typed_credential_row_per_dialect_in_dialect_order() {
     let rows: Vec<&str> = DIALECT_AUTH.iter().map(|(d, _)| *d).collect();
-    let declared: BTreeSet<&str> = DIALECTS.iter().map(|d| d.name).collect();
+    let declared: BTreeSet<&str> = dialect_words().collect();
     assert_eq!(rows.len(), declared.len());
     assert_eq!(rows.iter().copied().collect::<BTreeSet<_>>(), declared);
     for (dialect, presentation) in DIALECT_AUTH {
@@ -173,10 +173,11 @@ fn the_usage_classes_are_unique_well_formed_and_cover_every_class_the_codec_repo
 }
 
 /// The schema names exactly the plane-owned keys the 1.5.5 grammar had, minus `protocol` (core's), and
-/// is the closed object IF §8.6 provider keys require.
+/// is the closed object IF §8.6 provider keys require; the dialects' static options are its patterns.
 #[test]
 fn the_provider_schema_owns_the_entry_keys_but_protocol() {
-    let schema: serde_json::Value = serde_json::from_str(PROVIDER_SCHEMA).expect("a JSON schema");
+    let schema: serde_json::Value =
+        serde_json::from_str(&provider_schema()).expect("a JSON schema");
     assert_eq!(schema["type"], "object");
     assert_eq!(schema["additionalProperties"], false);
     let owned: BTreeSet<String> = schema["properties"]
@@ -185,19 +186,98 @@ fn the_provider_schema_owns_the_entry_keys_but_protocol() {
         .keys()
         .cloned()
         .collect();
-    let grammar: serde_json::Value = serde_json::from_str(crate::meta::PROVIDER_KEYS).unwrap();
-    let want: BTreeSet<String> = grammar["entry"]["keys"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|k| k["name"].as_str().unwrap().to_owned())
-        .filter(|n| n != "protocol")
-        .collect();
+    let want: BTreeSet<String> = [
+        "error_map",
+        "max_output_key",
+        "anthropic_adaptive_thinking",
+        "native_structured_output",
+        "model_capabilities",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
     assert_eq!(owned, want);
     assert!(!owned.contains("protocol"));
+    assert_eq!(schema["required"], serde_json::json!(["error_map"]));
     let row = &schema["properties"]["model_capabilities"]["items"];
     assert_eq!(
         row["additionalProperties"], false,
         "a capabilities row denies unknown keys"
     );
+}
+
+/// Every static option a dialect takes is a pattern of the schema, a head field in any case and a query
+/// parameter exactly, so a 1.5.5 provider block naming one still loads; a credential field matches none.
+#[test]
+fn every_dialect_option_is_a_provider_schema_pattern() {
+    let schema: serde_json::Value = serde_json::from_str(&provider_schema()).unwrap();
+    let patterns = schema["patternProperties"].as_object().unwrap();
+    let matches = |key: &str| {
+        patterns.keys().any(|pattern| {
+            let body = pattern.trim_start_matches('^').trim_end_matches('$');
+            // Each pattern is a sequence of `[Xx]` classes and literal characters.
+            let mut want = body.chars().peekable();
+            let mut got = key.chars();
+            loop {
+                match (want.next(), got.next()) {
+                    (None, None) => return true,
+                    (Some('['), Some(c)) => {
+                        let upper = want.next();
+                        let lower = want.next();
+                        let _close = want.next();
+                        if upper != Some(c) && lower != Some(c) {
+                            return false;
+                        }
+                    }
+                    (Some(w), Some(c)) if w == c => {}
+                    _ => return false,
+                }
+            }
+        })
+    };
+    for dialect in DIALECTS {
+        for option in crate::options::catalogue(dialect.name) {
+            assert!(matches(option.name), "{}", option.name);
+            if option.place == crate::options::Place::Header {
+                assert!(
+                    matches(&option.name.to_ascii_lowercase()),
+                    "{}",
+                    option.name
+                );
+                assert!(
+                    matches(&option.name.to_ascii_uppercase()),
+                    "{}",
+                    option.name
+                );
+            }
+        }
+    }
+    assert!(matches("api-version"));
+    assert!(!matches("API-VERSION"), "a query parameter matches exactly");
+    for credential in ["authorization", "x-api-key", "api_key", "base_url"] {
+        assert!(!matches(credential), "{credential}");
+    }
+}
+
+/// The InvokeModel envelope is a dialect word of its own, signed as bedrock is.
+#[test]
+fn the_invoke_envelope_is_declared_and_signed_as_bedrock() {
+    let words: Vec<&str> = dialect_words().collect();
+    assert!(words.contains(&crate::exchange::invoke::PROTOCOL));
+    assert_eq!(words.len(), DIALECTS.len() + 1);
+    let row = |d: &str| DIALECT_AUTH.iter().find(|(n, _)| *n == d).map(|(_, p)| *p);
+    assert_eq!(row(crate::exchange::invoke::PROTOCOL), row("bedrock"));
+}
+
+/// The 1.5.5 default routing score: the mean of a candidate's input and output token rates.
+#[test]
+fn only_the_input_and_output_token_classes_carry_an_expected_amount() {
+    for (class, _) in usage_classes() {
+        let expected = expected_units(class);
+        if class == "input" || class == "output" {
+            assert_eq!(expected, 0.5, "{class}");
+        } else {
+            assert!(expected.is_nan(), "{class}");
+        }
+    }
 }

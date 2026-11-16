@@ -7,7 +7,7 @@ use crate::codec::protocol::{
     KIND_INVALID_REQUEST, KIND_NOT_FOUND, KIND_OVERLOADED, KIND_PERMISSION, KIND_RATE_LIMIT,
     KIND_REQUEST_TOO_LARGE,
 };
-use busbar_contract::abi::plane::{class_of_word, reason_of, RefusalClass};
+use busbar_plugin_abi::fail::refused;
 use serde::Serialize;
 
 use super::decl;
@@ -83,25 +83,24 @@ pub fn render(
     }
 }
 
-/// The kind a kernel refusal wears, by its reason; an unknown reason by its status family.
+/// The kind a core refusal wears, by its generic code (IF §12.15: a REFUSAL carries an `R_*` or `F_*`
+/// code, the two families sharing numbers); a failure status (5xx), a body over core's cap (413, whatever
+/// the code) or an unknown code reads by its status.
 #[must_use]
-pub fn kind_of(reason: &str, status: u16) -> &'static str {
-    match class_of_word(reason) {
-        Some(RefusalClass::Unreadable | RefusalClass::Rejected) => KIND_INVALID_REQUEST,
-        Some(RefusalClass::Forbidden) => KIND_PERMISSION,
-        Some(RefusalClass::TooLarge) => KIND_REQUEST_TOO_LARGE,
-        Some(RefusalClass::Throttled | RefusalClass::Busy) => KIND_RATE_LIMIT,
-        Some(RefusalClass::QuotaExhausted) => KIND_INSUFFICIENT_QUOTA,
-        Some(RefusalClass::NotFound) => KIND_NOT_FOUND,
-        Some(RefusalClass::PlaneFault | RefusalClass::NodeFault) => KIND_API_ERROR,
-
-        Some(
-            RefusalClass::Unauthenticated
-            | RefusalClass::Unreachable
-            | RefusalClass::Unavailable
-            | RefusalClass::Timeout,
-        )
-        | None => kind_of_status(status),
+pub fn kind_of(code: u32, status: u16) -> &'static str {
+    if status >= 500 || status == 413 {
+        return kind_of_status(status);
+    }
+    match code {
+        refused::R_INVALID | refused::R_REPLAYED | refused::R_CONFIG => KIND_INVALID_REQUEST,
+        refused::R_DENIED
+        | refused::R_POLICY
+        | refused::R_NOT_TRUSTED
+        | refused::R_CONNECT_REQUIRED => KIND_PERMISSION,
+        refused::R_RATE_LIMITED => KIND_RATE_LIMIT,
+        refused::R_BUDGET => KIND_INSUFFICIENT_QUOTA,
+        refused::R_NOT_FOUND => KIND_NOT_FOUND,
+        _ => kind_of_status(status),
     }
 }
 
@@ -156,37 +155,21 @@ pub fn model_not_found(model: &str, shaped: Option<&str>) -> String {
     )
 }
 
-/// Whether a reason is an authentication refusal (its class is `Unauthenticated`): those answer in
-/// the dialect's own vendor terms.
-fn is_authentication(reason: &str) -> bool {
-    class_of_word(reason) == Some(RefusalClass::Unauthenticated)
-}
-
-/// RENDER A KERNEL REFUSAL in `envelope`'s dialect: `reason` is the reason's code on the plane ABI,
-/// `status` the status the kernel chose, `text` its message.
+/// RENDER A CORE REFUSAL in `envelope`'s dialect (IF §12.15): `code` is the REFUSAL's generic `R_*`/`F_*`
+/// code, `status` the status core chose, `text` its message. An authentication refusal answers in the
+/// dialect's own vendor terms and status ([`crate::refusal::status_for`]); every other refusal wears the
+/// kind its code reads as and core's words.
 #[must_use]
-pub fn kernel_refusal(
+pub fn core_refusal(
     host: &dyn crate::codec::cells::CodecHost,
     envelope: &str,
-    reason: u32,
+    code: u32,
     status: u16,
     text: &str,
     retry_after_s: u32,
 ) -> Rendered {
-    let spelling = reason_of(reason).map_or("", |r| r.as_str());
-    if is_authentication(spelling) {
-        // Before arrival the host may know only its default dialect. Once the path
-        // identifies this envelope, honor its explicitly declared authentication status.
-        let status = crate::dialect::DIALECTS
-            .iter()
-            .position(|d| d.name == envelope)
-            .and_then(|dialect| {
-                crate::refusal::REFUSAL_STATUSES.iter().find(|row| {
-                    row.reason == reason && usize::try_from(row.dialect).ok() == Some(dialect)
-                })
-            })
-            .and_then(|row| u16::try_from(row.status).ok())
-            .unwrap_or(status);
+    let status = crate::refusal::status_for(envelope, code, status);
+    if crate::refusal::is_authentication(code) && status < 500 {
         let d = decl(envelope);
         let kind = d.map_or(crate::codec::protocol::KIND_AUTHENTICATION, |d| {
             d.auth_failure_status_and_kind.1
@@ -198,7 +181,7 @@ pub fn kernel_refusal(
         host,
         envelope,
         status,
-        kind_of(spelling, status),
+        kind_of(code, status),
         text,
         retry_after_s,
     )

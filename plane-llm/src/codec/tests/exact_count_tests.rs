@@ -1,6 +1,6 @@
 use super::*;
 use crate::exchange::reply::Units;
-use crate::plane_door::counts;
+use crate::plane::usage_rows as counts;
 
 const TABLE: &[UsageCount] = &[
     (CountSlot::Input, CountRead::Zero(&["input"])),
@@ -26,7 +26,7 @@ fn exact_raw_decimal_reaches_the_live_abi_without_an_integer_projection() {
         let usage = ir.to_token_usage();
         assert!(usage.refused_counts.is_empty());
         let emitted = counts(&Units::of(Some(&usage), Default::default()));
-        let input = emitted.iter().find(|unit| unit.class == 0).unwrap();
+        let input = emitted.iter().find(|unit| unit.class == "input").unwrap();
         assert_eq!(input.count().unwrap(), Count::parse(raw).unwrap(), "{raw}");
         assert_eq!(
             ir.wire_count("input", ir.input_tokens).to_string(),
@@ -48,11 +48,11 @@ fn invalid_scale_and_store_overflow_are_explicit_refusals_without_a_floor() {
         assert!(!units.refused_counts.is_empty());
         assert!(!units.floor);
         let emitted = counts(&units);
-        assert!(emitted.iter().all(|unit| unit.class != 0));
+        assert!(emitted.iter().all(|unit| unit.class != "input"));
         assert_eq!(
             emitted
                 .iter()
-                .find(|unit| unit.class == 1)
+                .find(|unit| unit.class == "output")
                 .unwrap()
                 .count()
                 .unwrap(),

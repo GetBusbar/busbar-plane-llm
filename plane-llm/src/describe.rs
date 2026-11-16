@@ -27,7 +27,7 @@ pub const ERRORS: &[u16] = &[
 ];
 
 /// The JSON Schema of this instance's own settings (core validates the bag against it before `open`).
-pub(crate) const INSTANCE_SCHEMA: &str = include_str!("settings.schema.json");
+pub(crate) const INSTANCE_SCHEMA: &str = crate::settings::SCHEMA;
 
 /// The methods this plane implements beside the four every plane has (`request`, `upstream`, `piece`,
 /// `end`): `rewrite` (a hook's REWRITE of the conversation), `render` (a refusal or the model catalog in
@@ -41,9 +41,9 @@ pub(crate) const METHODS: u64 = plane::M_REQUEST
     | plane::M_PROBE;
 
 /// `RouteRec.methods` bits (the transport method encoding, IF §8.6 / §12.26).
-const GET: u32 = 1;
-const POST: u32 = 4;
-const DELETE: u32 = 32;
+pub(crate) const GET: u32 = 1;
+pub(crate) const POST: u32 = 4;
+pub(crate) const DELETE: u32 = 32;
 
 /// One route the plane serves: its id (`PlaneReq.route`), the methods, the `ROUTE_*` flags, the auth
 /// classes it may run under, the path pattern and, when its protocol presents the sender's credential
@@ -88,6 +88,10 @@ pub(crate) mod id {
     pub const INTERACTION: u32 = 13;
     /// Durable-work recovery polls of native Interactions (core delivers them, no client reaches it).
     pub const RECOVERY: u32 = 14;
+    /// Anthropic Messages on a named pool or model (`/<pool>/v1/messages`).
+    pub const NAMED: u32 = 15;
+    /// Anthropic Messages on an ad-hoc provider and model (`/<provider>/<model>/v1/messages`).
+    pub const ADHOC: u32 = 16;
 }
 
 /// The recovery poll route's path pattern: core delivers `request` here with RQ_RECOVERY and the work
@@ -117,7 +121,11 @@ pub(crate) const ROUTES: &[Route] = &[
         flags: plane::ROUTE_CATALOG,
         ..data(id::CATALOG_BETA, GET, "/v1beta/models")
     },
-    data(id::MODEL, GET, "/v1/models/{*rest}"),
+    Route {
+        // A listing of one name: core answers it with render(RENDER_CATALOG) over the names it shows.
+        flags: plane::ROUTE_CATALOG,
+        ..data(id::MODEL, GET, "/v1/models/{*rest}")
+    },
     Route {
         auth: plane::AUTH_SIGNED_INGRESS,
         ..data(id::WEBHOOK, POST, "/v1/llm/webhooks/openai")
@@ -132,6 +140,8 @@ pub(crate) const ROUTES: &[Route] = &[
         flags: plane::ROUTE_RECOVERY,
         ..data(id::RECOVERY, GET, RECOVERY_PATH)
     },
+    data(id::NAMED, POST, "/{pool}/v1/messages"),
+    data(id::ADHOC, POST, "/{provider}/{model}/v1/messages"),
 ];
 
 /// An ordinary data route: principal-authenticated, no flags, no credential header.
@@ -193,22 +203,35 @@ pub(crate) const DIALECT_AUTH: &[(&str, Presentation)] = &[
             families: &[],
         },
     ),
-    (
-        "bedrock",
-        Presentation::Sign {
-            service: "bedrock",
-            region_after: &[
-                "bedrock-runtime",
-                "bedrock-runtime-fips",
-                "bedrock",
-                "bedrock-fips",
-            ],
-            region_default: "us-east-1",
-        },
-    ),
+    ("bedrock", BEDROCK_SIGN),
     ("responses", BEARER),
     ("cohere", BEARER),
+    // A model served over Bedrock's InvokeModel envelope (`models.<m>.protocol: bedrock-invoke`) is signed
+    // exactly as Converse is.
+    (crate::exchange::invoke::PROTOCOL, BEDROCK_SIGN),
 ];
+
+/// Bedrock's request signature: service `bedrock`, the region read from the label after the runtime
+/// service label of the upstream host, else `us-east-1`.
+const BEDROCK_SIGN: Presentation = Presentation::Sign {
+    service: "bedrock",
+    region_after: &[
+        "bedrock-runtime",
+        "bedrock-runtime-fips",
+        "bedrock",
+        "bedrock-fips",
+    ],
+    region_default: "us-east-1",
+};
+
+/// The dialect words this image encodes (D_DIALECT): the six codec dialects and the InvokeModel envelope,
+/// which carries the anthropic dialect.
+pub(crate) fn dialect_words() -> impl Iterator<Item = &'static str> {
+    DIALECTS
+        .iter()
+        .map(|d| d.name)
+        .chain(std::iter::once(crate::exchange::invoke::PROTOCOL))
+}
 
 /// The bearer presentation: a header row naming nothing.
 const BEARER: Presentation = Presentation::Header {
@@ -245,11 +268,11 @@ pub(crate) fn usage_classes() -> impl Iterator<Item = (&'static str, u32)> {
         .chain(std::iter::once((FEE_CLASS, plane::UNIT_COUNT)))
 }
 
-/// The JSON Schema of the provider keys this plane owns in a resolved `providers:` entry (D_PROVIDER_SCHEMA;
-/// today's `PROVIDER_KEYS` minus `protocol`, which is core's). Core validates each entry's projection
-/// against it at config load and hands the result as `Target.provider`. `error_map` is required on the
-/// resolved entry (the shipped catalog supplies it); a `model_capabilities` row denies unknown keys.
-pub(crate) const PROVIDER_SCHEMA: &str = r#"{
+/// The provider keys this plane owns in a resolved `providers:` entry, as a JSON Schema (1.5.5's
+/// `PROVIDER_KEYS` minus `protocol`, which is core's). `error_map` is required on the resolved entry (the
+/// shipped catalog supplies it); a `model_capabilities` row denies unknown keys. [`provider_schema`] adds
+/// the dialects' static options to it.
+pub(crate) const PROVIDER_KEYS_SCHEMA: &str = r#"{
   "type": "object",
   "additionalProperties": false,
   "required": ["error_map"],
@@ -274,6 +297,69 @@ pub(crate) const PROVIDER_SCHEMA: &str = r#"{
     }}
   }
 }"#;
+
+/// The units of `class` one request is expected to use when the request states no EXPECT for it
+/// (`UsageClassRec.expected_units`; NaN = none, the class stays out of candidate cost recipes). The input
+/// and output token classes weigh one half each: a candidate's cost term is the mean of its input and
+/// output token rates, the 1.5.5 default routing score (its route cost weights, 0.5 each).
+#[must_use]
+pub(crate) fn expected_units(class: &str) -> f64 {
+    if class == TOKEN_CLASSES[0] || class == TOKEN_CLASSES[1] {
+        0.5
+    } else {
+        f64::NAN
+    }
+}
+
+/// The JSON Schema of the provider keys this plane owns in a resolved `providers:` entry
+/// (D_PROVIDER_SCHEMA, IF §8.6 provider keys): [`PROVIDER_KEYS_SCHEMA`] and every dialect's static
+/// options ([`crate::options`]), which an operator writes in the provider's block under the provider's
+/// own spelling (a head field matched without regard to case, a query parameter exactly). Core validates
+/// each entry's projection against it at config load and hands the result as `Target.provider`; the
+/// plane judges an option's value again for the member's dialect on each attempt.
+#[must_use]
+pub(crate) fn provider_schema() -> String {
+    use crate::options::{Check, Place};
+    use serde_json::{json, Map, Value};
+
+    let mut schema: Value =
+        serde_json::from_str(PROVIDER_KEYS_SCHEMA).unwrap_or_else(|_| json!({"type": "object"}));
+    let mut patterns = Map::new();
+    let token = "^[A-Za-z0-9._-]+$";
+    for dialect in DIALECTS {
+        for option in crate::options::catalogue(dialect.name) {
+            let name: String = match option.place {
+                Place::Header => option
+                    .name
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphabetic() {
+                            format!("[{}{}]", c.to_ascii_uppercase(), c.to_ascii_lowercase())
+                        } else {
+                            c.to_string()
+                        }
+                    })
+                    .collect(),
+                Place::Query => option.name.to_owned(),
+            };
+            let value = match option.check {
+                Check::Token => json!({"type": "string", "pattern": token}),
+                Check::Text => json!({"type": "string", "minLength": 1}),
+                Check::OneOf(words) => json!({"enum": words}),
+                Check::Seconds => json!({"type": "integer", "minimum": 0}),
+                Check::TokenList => json!({"anyOf": [
+                    {"type": "string", "minLength": 1},
+                    {"type": "array", "minItems": 1, "items": {"type": "string", "pattern": token}}
+                ]}),
+            };
+            patterns.insert(format!("^{name}$"), value);
+        }
+    }
+    if let Some(object) = schema.as_object_mut() {
+        object.insert("patternProperties".into(), Value::Object(patterns));
+    }
+    schema.to_string()
+}
 
 /// One describe item body: the fixed record, then its tail (text or nested records).
 fn body_of<T: Pod>(rec: &T, tail: &[u8]) -> Vec<u8> {
@@ -305,18 +391,18 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
             d.item(tag::D_ROUTE_CRED_HEADER, &body_of(&rec, header.as_bytes()));
         }
     }
-    for dialect in DIALECTS {
-        d.item_text(tag::D_DIALECT, dialect.name);
+    for dialect in dialect_words() {
+        d.item_text(tag::D_DIALECT, dialect);
     }
     for (class, unit) in usage_classes() {
         let rec = UsageClassRec {
             unit,
             _r: 0,
-            expected_units: f64::NAN,
+            expected_units: expected_units(class),
         };
         d.item(tag::D_USAGE_CLASS, &body_of(&rec, class.as_bytes()));
     }
-    d.item_text(tag::D_PROVIDER_SCHEMA, PROVIDER_SCHEMA);
+    d.item_text(tag::D_PROVIDER_SCHEMA, &provider_schema());
     for &(dialect, presentation) in DIALECT_AUTH {
         // A row that does not fit sets the Describe's own full flag; nothing to do here.
         d.item_nested(tag::D_DIALECT_AUTH, |w| {

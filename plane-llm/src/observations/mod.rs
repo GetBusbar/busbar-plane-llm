@@ -1,8 +1,8 @@
-//! Provider evidence adapters for host-owned observation settlement.
+//! Provider evidence adapters for core-owned observation settlement (IF §12.4).
 //!
-//! Native Interactions serving uses these adapters behind explicit model opt-in and durable
-//! host scope/record barriers. The hosted-tool reference adapter is nonshipping test code;
-//! no ownership or paid-create recovery is reconstructed from process memory alone.
+//! Native Interactions serving ([`crate::plane::native`]) uses these adapters behind explicit model
+//! opt-in and core's durable work and custody intents; no ownership or paid-create recovery is
+//! reconstructed from process memory alone.
 
 // busbar:request-path
 #![cfg_attr(
@@ -21,16 +21,9 @@
     )
 )]
 
-pub mod crossing;
-// No production evidence acquisition uses this reference model.
-#[cfg(test)]
-pub mod hosted;
 pub mod inline;
 pub mod interactions;
 mod json_view;
-pub mod lifecycle;
-pub mod lookup;
 pub mod native_request;
 pub mod native_stream;
 pub mod profiles;
-pub mod session;

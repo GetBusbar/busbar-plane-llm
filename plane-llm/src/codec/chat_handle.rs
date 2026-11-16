@@ -510,7 +510,8 @@ pub(crate) fn inspect_response_usage(
     let tapped = (|| {
         use crate::codec::cells::UsageTapFault;
         let Some(p) = super::proto_codec::protocol_for(ingress_protocol) else {
-            ::tracing::debug!(diag = %crate::codec::diagnostics::USAGE_TAP_UNKNOWN_PROTOCOL.banner(),
+            crate::codec::diagnostics::diag_debug!(
+                crate::codec::diagnostics::USAGE_TAP_UNKNOWN_PROTOCOL,
                 protocol = ingress_protocol,
                 "usage tap: unknown ingress protocol for a same-protocol 2xx body; \
                  billing 0 tokens for this request"
@@ -525,7 +526,7 @@ pub(crate) fn inspect_response_usage(
         let mut v = match crate::codec::json::parse::<Value>(body) {
             Ok(v) => v,
             Err(_e) => {
-                ::tracing::debug!(diag = %crate::codec::diagnostics::USAGE_TAP_BAD_JSON.banner(),
+                crate::codec::diagnostics::diag_debug!(crate::codec::diagnostics::USAGE_TAP_BAD_JSON,
                     protocol = ingress_protocol,
                     error = %crate::codec::json::parse_err_log(body.len()),
                     "usage tap: failed to parse a same-protocol 2xx body as JSON; \
@@ -545,7 +546,7 @@ pub(crate) fn inspect_response_usage(
                 if let Some(usage) = p.reader().recover_response_usage(&v) {
                     return Ok(Some(usage));
                 }
-                ::tracing::debug!(diag = %busbar_contract::diagnostic::USAGE_TAP_DECODE_FAILED.banner(),
+                ::tracing::debug!(
                     protocol = ingress_protocol,
                     error = ?e,
                     "usage tap: read_response failed to decode a same-protocol 2xx body; \

@@ -1,42 +1,58 @@
-//! The LLM plane: what bytes mean, for six dialects of one protocol, served through its door
-//! ([`plane_door::door`]) over the dialect codecs ([`codec`]).
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
 
-#![cfg_attr(not(test), forbid(unsafe_code))]
-#![cfg_attr(test, deny(unsafe_code))]
+//! THE LLM PLANE for busbar's `kind: plane` plugin family, on the MIN-3 plugin interface
+//! (`busbar_plugin_abi`, IF §8.6): what bytes mean for six dialects of one protocol (Anthropic
+//! Messages, OpenAI Chat Completions and Responses, Gemini, Bedrock, Cohere), over the dialect codecs
+//! ([`codec`]) and the sans-I/O exchange ([`exchange`]).
+//!
+//! A plane maps one protocol. It reports facts, wants and intents; it never routes, retries, prices,
+//! authenticates, holds a credential, owns a socket or keeps state across replicas: core does. So this
+//! crate holds no door, no pool walk and no lease: it reads one arrival and FORWARDs it with the wants
+//! core chooses candidates by, writes one upstream request per attempt for the member core chose
+//! (`Target`), classifies each answer for core's walk (ATTEMPT), relays it in the caller's dialect and
+//! states the far end's usage (USAGE). The instance's own settings and their 1.5.5 conversion are
+//! [`settings`] and [`migrate`]; the plugin is [`Llm`] ([`plane`]).
+
+#![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 #![deny(missing_docs)]
 
-#[allow(missing_docs)]
-mod codec;
 #[allow(
-    dead_code,
-    reason = "the SDK door that calls `describe` replaces `plane_door` in the follow-up step; until then the tables are read by their tests"
+    missing_docs,
+    reason = "the dialect codecs are crate-internal; their items document the wire, not an API"
 )]
+mod codec;
 mod describe;
 mod dialect;
 mod exchange;
-mod meta;
+mod host;
 mod migrate;
 mod observations;
 mod options;
-mod plane_door;
+mod plane;
 mod refusal;
+mod settings;
 
-/// THE PLANE'S DECLARED METADATA (`declares.json`): the `declares` section its signed tarball carries
-/// and the one the composition root reads for its linked door (`linked-declares`), one file for both
-/// — the transport scheme it needs and every code its catalog holds
-/// ([`codec::diagnostics::DIAGNOSTICS`]; a test holds the two equal), so the host's catalogue learns
-/// this plane's codes from its door's declaration whichever way the plane came in.
-pub const DECLARES: &str = include_str!("../declares.json");
+pub use describe::ERRORS;
+pub use plane::Llm;
+pub use settings::SCHEMA as SETTINGS_SCHEMA;
+
+busbar_plugin_abi::plugin!(Plane, Llm, former_names: "llm");
 
 #[cfg(test)]
-#[path = "../tests/support/codec_diagnostics.rs"]
+#[path = "tests/codec_diagnostics.rs"]
 mod codec_diagnostics;
 
-/// The validated entry and generated registration descriptor.
-pub use plane_door::{door, MACRO_DOOR};
+#[cfg(test)]
+#[path = "tests/common.rs"]
+mod common;
 
 #[cfg(test)]
-#[allow(unsafe_code)]
+#[path = "tests/settings_schema.rs"]
+mod settings_schema_tests;
+
+#[cfg(test)]
 #[path = "tests/alloc_gate.rs"]
 mod regression_alloc_gate;
 
@@ -117,7 +133,6 @@ mod regression_exchange_shaping;
 mod regression_exchange_user_agent;
 
 #[cfg(test)]
-#[allow(unsafe_code)]
 #[path = "tests/exchange_webhook.rs"]
 mod regression_exchange_webhook;
 
@@ -142,17 +157,8 @@ mod regression_hook_unknown_role_1_5_5;
 mod regression_llm_provider_regressions;
 
 #[cfg(test)]
-#[allow(unsafe_code)]
-#[path = "tests/plane_door.rs"]
-mod regression_plane_door;
-
-#[cfg(test)]
 #[path = "tests/provider_count_refusal.rs"]
 mod regression_provider_count_refusal;
-
-#[cfg(test)]
-#[path = "tests/provider_keys.rs"]
-mod regression_provider_keys;
 
 #[cfg(test)]
 #[path = "tests/provider_options.rs"]
@@ -161,10 +167,6 @@ mod regression_provider_options;
 #[cfg(test)]
 #[path = "tests/refusal_envelopes.rs"]
 mod regression_refusal_envelopes;
-
-#[cfg(test)]
-#[path = "tests/refusal_statuses.rs"]
-mod regression_refusal_statuses;
 
 #[cfg(test)]
 #[path = "tests/relay_decode_once.rs"]
@@ -181,10 +183,6 @@ mod regression_relay_over_cap_leaf_billing;
 #[cfg(test)]
 #[path = "tests/relay_over_cap_titan.rs"]
 mod regression_relay_over_cap_titan;
-
-#[cfg(test)]
-#[path = "tests/relay_shadowed_decision.rs"]
-mod regression_relay_shadowed_decision;
 
 #[cfg(test)]
 #[path = "tests/reported_model.rs"]
@@ -207,18 +205,9 @@ mod regression_truncated_usage_regressions;
 mod regression_whole_failure;
 
 #[cfg(test)]
-#[path = "../tests/common/mod.rs"]
-mod common;
-
-#[cfg(test)]
-#[allow(unsafe_code)]
-#[path = "tests/both_ways.rs"]
-mod regression_both_ways;
-
-#[cfg(test)]
 #[path = "tests/driver_private.rs"]
 mod regression_driver_private;
 
 #[cfg(test)]
-#[path = "tests/egress_refusal_audit.rs"]
-mod regression_egress_refusal_audit;
+#[path = "tests/refusal_statuses.rs"]
+mod regression_refusal_statuses;

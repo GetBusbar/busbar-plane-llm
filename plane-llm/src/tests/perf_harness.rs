@@ -2,17 +2,15 @@
 //! exchange on the hot paths (arrive, attempt build, whole answer, streamed relay and streamed
 //! translation). Each scenario prints one line; `BUSBAR_PERF_ITERS` raises the iteration count for a
 //! timing run (`cargo test --release --lib perf_harness -- --nocapture`) and `BUSBAR_PERF_ONLY`
-//! keeps the scenarios whose name holds it (a profile of one path); `BUSBAR_PERF_TRACE` prints each
-//! scenario's allocating call sites (a debug build names them best); the default keeps the
-//! ordinary test run cheap. Every scenario also asserts the answer it measures is a success.
+//! keeps the scenarios whose name holds it (a profile of one path); the default keeps the ordinary
+//! test run cheap. Allocations are counted by the test-support `Watch` ([`super::measured`]). Every
+//! scenario also asserts the answer it measures is a success.
 
-use super::{FORWARD_ALLOCATED_BYTES, FORWARD_ALLOCATIONS};
 use crate::codec::cells::CodecHost;
 use crate::exchange::attempt::{build, stream_intent};
 use crate::exchange::reply::{At, Reply, ReplyCtx};
 use crate::exchange::shaping::Shaping;
 use crate::exchange::{arrive::arrive, handler_of};
-use std::cell::Cell;
 use std::time::Instant;
 
 struct PerfHost;
@@ -67,21 +65,14 @@ fn measure(name: &str, mut f: impl FnMut()) {
     let mut min_allocs = u64::MAX;
     let mut min_bytes = usize::MAX;
     for _ in 0..n {
-        let a0 = FORWARD_ALLOCATIONS.with(Cell::get);
-        let b0 = FORWARD_ALLOCATED_BYTES.with(Cell::get);
         let t0 = Instant::now();
-        f();
+        let freed = super::measured(&mut f);
         let dt = t0.elapsed().as_nanos();
-        let a = FORWARD_ALLOCATIONS.with(|c| c.get() - a0);
-        let b = FORWARD_ALLOCATED_BYTES.with(|c| c.get() - b0);
+        let a = u64::try_from(freed.allocs).unwrap_or(u64::MAX);
+        let b = freed.alloc_bytes;
         times.push(dt);
         min_allocs = min_allocs.min(a);
         min_bytes = min_bytes.min(b);
-    }
-    if std::env::var("BUSBAR_PERF_TRACE").is_ok() {
-        for (site, n) in super::allocation_sites(&mut f).iter().take(40) {
-            println!("  {n:5} {site}");
-        }
     }
     times.sort();
     let p = |q: f64| times[((times.len() as f64 - 1.0) * q) as usize];

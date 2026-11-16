@@ -82,7 +82,7 @@ fn a_drop_warns_once_per_path_and_comes_back_for_the_audit() {
     assert!(
         diagnostic_texts(&cap)
             .iter()
-            .any(|event| event.contains("diag=BUSBAR-7085"))
+            .any(|event| event.contains("diag=7085"))
             && diagnostic_texts(&cap)
                 .iter()
                 .any(|event| event.contains("direction=request"))

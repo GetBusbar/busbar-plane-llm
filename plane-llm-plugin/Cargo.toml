@@ -12,28 +12,29 @@ description = "First-party signed kind:plane plugin cdylib: the llm plane, packa
 workspace = true
 
 [lib]
-# cdylib: the DROPPED-IN door (a signed tarball in `plugins/`), exporting `busbar_plugin_door`.
-# rlib: what `cargo test` links, and what makes `cargo test` emit the cdylib the conformance test
-# loads (a cdylib-only package builds a trivial test harness and never produces the library).
+# cdylib: the DROPPED-IN image (a signed tarball in `plugins/`). rlib: required so the test run emits the cdylib
+# artifact the suites open through admit (`BUSBAR_PLUGIN_CDYLIB`).
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# THE DROPPED-IN ENTRY: `export!` emits the one C symbol `busbar_plugin`, and ONLY the dropped-in cdylib may
+# export it (a busbar build that links this crate as a row must carry no entry symbol). OFF by default; CI's
+# release step builds the artifact with `--features dropped-in`.
+dropped-in = []
+
 [dependencies]
-# THE LOGIC, same repo: its `plane_door::door` is the door this image exports. A busbar build that
-# LINKS the plane names the logic crate, which exports no symbol.
+# THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-plane-llm = { path = "../plane-llm" }
-busbar-contract = { workspace = true }
+busbar-plugin-abi = { workspace = true }
 
 [dev-dependencies]
-# Ordinary Rust tests (`tests/conformance.rs`) load the linked door and
-# dlopens the built cdylib over busbar's REAL loader: dev-only, never in the shipped artifact. The
-# op-by-op both-ways script (`tests/both_ways.rs`, moved here with the crate from busbar's
-# crates/busbar-plane-llm/tests/conformance.rs) drives the same two doors through it.
-busbar-plugin-loader = { workspace = true , features = ["test-support"] }
+# The suites open this crate's own cdylib WITH the entry on.
+busbar-plane-llm-plugin = { path = ".", features = ["dropped-in"] }
+# The safe test host and the conformance suites (IF section 15.1b).
+busbar-plugin-test = { workspace = true }
+# The flows play core through the test host's plane port and its record encoders.
+busbar-plugin-loader = { workspace = true }
 serde_json = { workspace = true }
-
-# The translation-cap proof provisions the real door's host entropy service.
-getrandom = { workspace = true }
-busbar-contract = { workspace = true, features = ["test-seal"] }
 
 [package.metadata.busbar.test-artifacts]
 cdylib = ["BUSBAR_GOVERNANCE_TEST_PLANE_PLUGIN"]

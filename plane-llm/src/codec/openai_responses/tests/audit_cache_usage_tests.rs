@@ -34,18 +34,24 @@ fn split_cache_writes_are_disjoint_in_the_live_door_and_wire_totals() {
     let exact = token_usage.exact_counts.as_ref().unwrap();
     assert!(!exact.contains_key("cache_write"));
     assert!(!exact.contains_key("unitemized_tokens"));
-    let counts = crate::plane_door::counts(&crate::exchange::reply::Units::of(
+    let counts = crate::plane::usage_rows(&crate::exchange::reply::Units::of(
         Some(&token_usage),
         Default::default(),
     ));
-    // Historical classes and the request fee keep their indices; the new classes follow the fee.
-    assert_eq!(crate::plane_door::FEE_CLASS_INDEX, 19);
+    // The token classes come first, then each open class the far end counted, by name.
+    use crate::codec::ir::open_class::{CACHE_WRITE_12H_CLASS, CACHE_WRITE_30M_CLASS};
     assert_eq!(
         counts
             .iter()
             .map(|u| (u.class, u.amount))
             .collect::<Vec<_>>(),
-        vec![(0, 1000), (1, 10), (2, 4000), (20, 3000), (21, 4000)]
+        vec![
+            ("input", 1000),
+            ("output", 10),
+            ("cache_read", 4000),
+            (CACHE_WRITE_30M_CLASS, 3000),
+            (CACHE_WRITE_12H_CLASS, 4000)
+        ]
     );
     let restored = build_responses_usage(&usage);
     assert_eq!(restored["input_tokens"], 12000);

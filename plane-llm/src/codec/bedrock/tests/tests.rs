@@ -5660,7 +5660,7 @@ fn the_served_tier_is_read_and_written() {
 }
 
 #[test]
-fn the_tails_sigv4_parameters_restate_the_signing_scheme() {
+fn the_described_signature_row_restates_the_signing_scheme() {
     let Some(crate::codec::protocol::EgressScheme::SigV4 {
         service,
         region_of_host,
@@ -5670,24 +5670,22 @@ fn the_tails_sigv4_parameters_restate_the_signing_scheme() {
     else {
         panic!("the signing dialect declares a SigV4 scheme");
     };
-    let params: serde_json::Value =
-        serde_json::from_str(crate::dialect::SIGNED_PARAMS).expect("the parameters are JSON");
-    assert_eq!(params["service"], serde_json::json!(service));
-    // MIME belongs to the prepared request, not to signing-style parameters.
-    assert!(params.get("content_type").is_none());
-    assert_eq!(content_type, crate::codec::protocol::APPLICATION_JSON);
-    assert_eq!(
-        params["region"]["default"],
-        serde_json::json!(default_region)
-    );
-    let labels: Vec<&str> = params["region"]["host_label_after"]
-        .as_array()
-        .expect("the region is read after the service labels")
+    let Some(crate::describe::Presentation::Sign {
+        service: described,
+        region_after,
+        region_default,
+    }) = crate::describe::DIALECT_AUTH
         .iter()
-        .filter_map(serde_json::Value::as_str)
-        .collect();
-
-    for label in &labels {
+        .find(|(dialect, _)| *dialect == "bedrock")
+        .map(|(_, presentation)| *presentation)
+    else {
+        panic!("bedrock describes a request-signature presentation");
+    };
+    assert_eq!(described, service);
+    assert_eq!(region_default, default_region);
+    // MIME belongs to the prepared request, not to the signing presentation.
+    assert_eq!(content_type, crate::codec::protocol::APPLICATION_JSON);
+    for label in region_after {
         assert_eq!(
             region_of_host(&format!("{label}.eu-west-3.amazonaws.com")),
             Some("eu-west-3"),
@@ -5695,9 +5693,6 @@ fn the_tails_sigv4_parameters_restate_the_signing_scheme() {
         );
     }
     assert_eq!(region_of_host("runtime.eu-west-3.amazonaws.com"), None);
-    assert!(params["region"]["unread"]
-        .as_str()
-        .is_some_and(|w| w.contains("defaulting SigV4 scope to us-east-1")));
 }
 
 /// The production request translate steps (reader → egress seam → writer → shim strip), with the

@@ -8,8 +8,6 @@
 //! bytes on the served binary).
 
 use crate::exchange::catalog::{render_listing, BETA_PATH, PATH};
-use crate::plane_door::claims;
-use busbar_contract::abi::plane::{CLAIM_CATALOG, CLAIM_EXACT};
 
 fn head<'a>(pairs: &[(&'a str, &'a str)]) -> Vec<(&'a [u8], &'a [u8])> {
     pairs
@@ -63,24 +61,25 @@ fn the_names_are_rendered_in_the_order_the_kernel_hands_them() {
     assert_eq!(got, ["models/pool-b", "models/pool-a", "models/m"]);
 }
 
-/// THE CATALOG ROUTES ARE CLAIMED: `GET` on each listing path, exact, flagged `CLAIM_CATALOG` so
-/// the kernel answers it with no unit.
+/// THE CATALOG ROUTES ARE DECLARED: `GET` on each listing path and on the single-model lookup, each
+/// flagged ROUTE_CATALOG so core answers it with `render(RENDER_CATALOG)` and no attempt.
 #[test]
-fn the_listing_paths_are_exact_catalog_claims_on_get() {
-    let all = claims();
-    for path in [PATH, BETA_PATH] {
-        let claim = all
+fn the_listing_paths_are_catalog_routes_on_get() {
+    use crate::describe::{GET, ROUTES};
+    use busbar_plugin_abi::plane::ROUTE_CATALOG;
+    for path in [PATH, BETA_PATH, "/v1/models/{*rest}"] {
+        let route = ROUTES
             .iter()
-            .find(|c| c.verb == "GET" && c.target == path)
-            .unwrap_or_else(|| panic!("no claim for GET {path}"));
-        assert_eq!(
-            claim.flags & (CLAIM_EXACT | CLAIM_CATALOG),
-            CLAIM_EXACT | CLAIM_CATALOG,
-            "GET {path}"
-        );
+            .find(|r| r.path == path)
+            .unwrap_or_else(|| panic!("no route for GET {path}"));
+        assert_eq!(route.methods, GET, "{path}");
+        assert_eq!(route.flags & ROUTE_CATALOG, ROUTE_CATALOG, "GET {path}");
     }
     assert_eq!(
-        all.iter().filter(|c| c.flags & CLAIM_CATALOG != 0).count(),
+        ROUTES
+            .iter()
+            .filter(|r| r.flags & ROUTE_CATALOG != 0)
+            .count(),
         3,
         "two listing paths and the single-model lookup are catalogs"
     );
@@ -108,10 +107,4 @@ fn single_model_lookup_returns_only_a_caller_visible_model_object() {
         assert_eq!(body["error"]["code"], "model_not_found");
         assert!(!String::from_utf8(answer.body).unwrap().contains("visible"));
     }
-    let all = claims();
-    let claim = all
-        .iter()
-        .find(|c| c.verb == "GET" && c.target == "/v1/models/")
-        .unwrap();
-    assert_eq!(claim.flags & (CLAIM_EXACT | CLAIM_CATALOG), CLAIM_CATALOG);
 }
