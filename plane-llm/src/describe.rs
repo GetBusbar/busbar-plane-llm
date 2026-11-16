@@ -1,0 +1,373 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! WHAT THE PLANE DECLARES (IF §8.6 describe, MIN-3): its routes, the dialects it encodes and how each
+//! dialect's upstream expects a credential, the billable classes it may report, the provider keys it
+//! owns, and the error numbers its failures may carry. Every row is data in core's vocabulary: no
+//! style word, no auth plugin, no settings key and no JSON the plane wrote reaches an auth instance
+//! (§12.18), and the provider hosts are core's (no destination walk here).
+//!
+//! The tables are plain data so a test reads them without a host; [`describe`] writes them through the
+//! SDK's `Describe`, the one writer.
+
+use busbar_plugin_abi::plane::{self, tag, DaFamilyRec, RouteRec, UsageClassRec};
+use busbar_plugin_abi::plugin::Describe;
+use busbar_plugin_abi::records::{tag as rec, Pod, Reply, Writer};
+
+use crate::codec::ir::open_class::OPEN_CLASSES;
+use crate::dialect::DIALECTS;
+use crate::observations::profiles::CLASSES as TIER_CLASSES;
+
+/// The error numbers this plane's failures and log lines may carry (D_ERRORS): strictly ascending, the
+/// live rows of `docs/diagnostics.json` (a test holds the two equal). Core renders
+/// `BUSBAR-busbar-plane-llm-NNNN`; the texts live in the docs file, never in the binary.
+pub const ERRORS: &[u16] = &[
+    5001, 5002, 5003, 5004, 5010, 5011, 5012, 5013, 5014, 5015, 5016, 5017, 5018, 5025, 5027, 5028,
+    5030, 5031, 7078, 7079, 7080, 7081, 7082, 7083, 7084, 7085, 7086, 7088, 9004, 9005, 9006,
+];
+
+/// The JSON Schema of this instance's own settings (core validates the bag against it before `open`).
+pub(crate) const INSTANCE_SCHEMA: &str = include_str!("settings.schema.json");
+
+/// The methods this plane implements beside the four every plane has (`request`, `upstream`, `piece`,
+/// `end`): `rewrite` (a hook's REWRITE of the conversation), `render` (a refusal or the model catalog in
+/// the caller's dialect) and `probe` (a health probe of one member).
+pub(crate) const METHODS: u64 = plane::M_REQUEST
+    | plane::M_UPSTREAM
+    | plane::M_PIECE
+    | plane::M_END
+    | plane::M_REWRITE
+    | plane::M_RENDER
+    | plane::M_PROBE;
+
+/// `RouteRec.methods` bits (the transport method encoding, IF §8.6 / §12.26).
+const GET: u32 = 1;
+const POST: u32 = 4;
+const DELETE: u32 = 32;
+
+/// One route the plane serves: its id (`PlaneReq.route`), the methods, the `ROUTE_*` flags, the auth
+/// classes it may run under, the path pattern and, when its protocol presents the sender's credential
+/// in a header core's chain does not read by default, that header (D_ROUTE_CRED_HEADER).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Route {
+    pub id: u32,
+    pub methods: u32,
+    pub flags: u32,
+    pub auth: u32,
+    pub path: &'static str,
+    pub cred_header: Option<&'static str>,
+}
+
+/// The route ids, one per surface (what `request` switches on).
+pub(crate) mod id {
+    /// Anthropic Messages.
+    pub const MESSAGES: u32 = 1;
+    /// OpenAI chat completions.
+    pub const CHAT: u32 = 2;
+    /// OpenAI Responses.
+    pub const RESPONSES: u32 = 3;
+    /// Cohere v2 chat.
+    pub const COHERE: u32 = 4;
+    /// Gemini beta models (`:generateContent`, `:streamGenerateContent`, `:embedContent`, ...).
+    pub const GEMINI_BETA: u32 = 5;
+    /// Gemini stable models (`/v1/models/<model>:<action>`).
+    pub const GEMINI_STABLE: u32 = 6;
+    /// Bedrock Converse and ConverseStream.
+    pub const BEDROCK: u32 = 7;
+    /// `GET /v1/models`.
+    pub const CATALOG: u32 = 8;
+    /// `GET /v1beta/models`.
+    pub const CATALOG_BETA: u32 = 9;
+    /// `GET /v1/models/<model>` (OpenAI model retrieval over the caller-visible names).
+    pub const MODEL: u32 = 10;
+    /// The OpenAI Responses background-turn webhook receiver.
+    pub const WEBHOOK: u32 = 11;
+    /// Native Gemini Interactions create.
+    pub const INTERACTIONS: u32 = 12;
+    /// Native Gemini Interactions get, delete, cancel and stream by stored interaction id.
+    pub const INTERACTION: u32 = 13;
+    /// Durable-work recovery polls of native Interactions (core delivers them, no client reaches it).
+    pub const RECOVERY: u32 = 14;
+}
+
+/// The recovery poll route's path pattern: core delivers `request` here with RQ_RECOVERY and the work
+/// reference in `PlaneReq.work` (§12.24).
+pub(crate) const RECOVERY_PATH: &str = "/_busbar/llm/interactions/{*intent}";
+
+/// The routes, in id order. Models that are not configured answer a dialect refusal from `request`;
+/// the surface itself is always declared (core mounts what describe states, not what config enables).
+pub(crate) const ROUTES: &[Route] = &[
+    data(id::MESSAGES, POST, "/v1/messages"),
+    data(id::CHAT, POST, "/v1/chat/completions"),
+    data(id::RESPONSES, POST, "/v1/responses"),
+    data(id::COHERE, POST, "/v2/chat"),
+    data(id::GEMINI_BETA, POST, "/v1beta/models/{*rest}"),
+    data(id::GEMINI_STABLE, POST, "/v1/models/{*rest}"),
+    Route {
+        // A Bedrock caller signs each request with SigV4 in `authorization`: not a Standard Webhooks
+        // signature, so AUTH_PRINCIPAL with the credential header stated (§12.11 route credential header).
+        cred_header: Some("authorization"),
+        ..data(id::BEDROCK, POST, "/model/{*rest}")
+    },
+    Route {
+        flags: plane::ROUTE_CATALOG,
+        ..data(id::CATALOG, GET, "/v1/models")
+    },
+    Route {
+        flags: plane::ROUTE_CATALOG,
+        ..data(id::CATALOG_BETA, GET, "/v1beta/models")
+    },
+    data(id::MODEL, GET, "/v1/models/{*rest}"),
+    Route {
+        auth: plane::AUTH_SIGNED_INGRESS,
+        ..data(id::WEBHOOK, POST, "/v1/llm/webhooks/openai")
+    },
+    data(id::INTERACTIONS, POST, "/v1beta/interactions"),
+    data(
+        id::INTERACTION,
+        GET | POST | DELETE,
+        "/v1beta/interactions/{*rest}",
+    ),
+    Route {
+        flags: plane::ROUTE_RECOVERY,
+        ..data(id::RECOVERY, GET, RECOVERY_PATH)
+    },
+];
+
+/// An ordinary data route: principal-authenticated, no flags, no credential header.
+const fn data(id: u32, methods: u32, path: &'static str) -> Route {
+    Route {
+        id,
+        methods,
+        flags: 0,
+        auth: plane::AUTH_PRINCIPAL,
+        path,
+        cred_header: None,
+    }
+}
+
+/// How one dialect's upstream expects a credential, in core vocabulary only (IF §12.18).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Presentation {
+    /// `PRESENT_HEADER`: the operator's key in a header, with its families. All-empty = bearer.
+    Header {
+        /// DA_KEY_HEADER: the header the operator's key travels in (`None` = `Authorization: Bearer`).
+        key_header: Option<&'static str>,
+        /// DA_OWN_HEADER: the header for the operator's own key when it differs.
+        own_header: Option<&'static str>,
+        /// DA_PASSTHROUGH_HEADER: a passthrough caller's credential (`None` = bearer).
+        passthrough_header: Option<&'static str>,
+        /// DA_FAMILY: `(key prefix, header, trim_start)`; an empty header is a bearer.
+        families: &'static [(&'static str, &'static str, bool)],
+    },
+    /// `PRESENT_SIGN` (`request-signature`): the signing service, the DNS labels of the upstream host
+    /// after which the region label sits, and the region when none does.
+    Sign {
+        /// DA_SIGN_SERVICE.
+        service: &'static str,
+        /// DA_REGION_AFTER.
+        region_after: &'static [&'static str],
+        /// DA_REGION_DEFAULT.
+        region_default: &'static str,
+    },
+}
+
+/// One D_DIALECT_AUTH row: the dialect word and how its upstream expects a credential.
+pub(crate) const DIALECT_AUTH: &[(&str, Presentation)] = &[
+    (
+        "anthropic",
+        Presentation::Header {
+            key_header: Some("x-api-key"),
+            own_header: Some("x-api-key"),
+            passthrough_header: None,
+            families: &[("sk-ant-api", "x-api-key", true), ("sk-ant-oat", "", false)],
+        },
+    ),
+    ("openai", BEARER),
+    (
+        "gemini",
+        Presentation::Header {
+            key_header: Some("x-goog-api-key"),
+            own_header: Some("x-goog-api-key"),
+            passthrough_header: Some("x-goog-api-key"),
+            families: &[],
+        },
+    ),
+    (
+        "bedrock",
+        Presentation::Sign {
+            service: "bedrock",
+            region_after: &[
+                "bedrock-runtime",
+                "bedrock-runtime-fips",
+                "bedrock",
+                "bedrock-fips",
+            ],
+            region_default: "us-east-1",
+        },
+    ),
+    ("responses", BEARER),
+    ("cohere", BEARER),
+];
+
+/// The bearer presentation: a header row naming nothing.
+const BEARER: Presentation = Presentation::Header {
+    key_header: None,
+    own_header: None,
+    passthrough_header: None,
+    families: &[],
+};
+
+/// The class of the flat per-request fee: reported as 1 exactly where the fee is billed.
+pub(crate) const FEE_CLASS: &str = "per_request";
+
+/// The four token classes every dialect reports, in the order the ledger knows them.
+pub(crate) const TOKEN_CLASSES: [&str; 4] = ["input", "output", "cache_read", "cache_write"];
+
+/// The unit a class is counted in, by the family the codec files it under.
+fn unit_of(family: &str) -> u32 {
+    match family {
+        "token" => plane::UNIT_TOKENS,
+        "duration" => plane::UNIT_MILLISECONDS,
+        _ => plane::UNIT_COUNT,
+    }
+}
+
+/// Every billable class this plane may report: the four token classes, the open classes a far end
+/// counts beside them (each priced under `rate_card.<model>.units`), the native-Interactions tier
+/// classes and the request fee, as `(class, unit)`.
+pub(crate) fn usage_classes() -> impl Iterator<Item = (&'static str, u32)> {
+    TOKEN_CLASSES
+        .into_iter()
+        .map(|c| (c, plane::UNIT_TOKENS))
+        .chain(OPEN_CLASSES.iter().map(|&(c, family)| (c, unit_of(family))))
+        .chain(TIER_CLASSES.into_iter().map(|c| (c, plane::UNIT_TOKENS)))
+        .chain(std::iter::once((FEE_CLASS, plane::UNIT_COUNT)))
+}
+
+/// The JSON Schema of the provider keys this plane owns in a resolved `providers:` entry (D_PROVIDER_SCHEMA;
+/// today's `PROVIDER_KEYS` minus `protocol`, which is core's). Core validates each entry's projection
+/// against it at config load and hands the result as `Target.provider`. `error_map` is required on the
+/// resolved entry (the shipped catalog supplies it); a `model_capabilities` row denies unknown keys.
+pub(crate) const PROVIDER_SCHEMA: &str = r#"{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["error_map"],
+  "properties": {
+    "error_map": {"type": "object", "additionalProperties": {"type": "string"}},
+    "max_output_key": {"enum": ["max_tokens", "max_completion_tokens"]},
+    "anthropic_adaptive_thinking": {"type": "boolean"},
+    "native_structured_output": {"type": "boolean"},
+    "model_capabilities": {"type": "array", "items": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["models"],
+      "properties": {
+        "models": {"type": "array", "items": {"type": "string"}},
+        "max_output_key": {"enum": ["max_tokens", "max_completion_tokens"]},
+        "anthropic_adaptive_thinking": {"type": "boolean"},
+        "native_structured_output": {"type": "boolean"},
+        "reasoning_none": {"type": "boolean"},
+        "thinking_always_on": {"type": "boolean"},
+        "responses_cache_ttl": {"type": "boolean"}
+      }
+    }}
+  }
+}"#;
+
+/// One describe item body: the fixed record, then its tail (text or nested records).
+fn body_of<T: Pod>(rec: &T, tail: &[u8]) -> Vec<u8> {
+    let mut body = rec.as_bytes().to_vec();
+    body.extend_from_slice(tail);
+    body
+}
+
+/// Write everything the plane declares. A row that does not fit makes the whole answer FAILED F_LIMIT
+/// (the SDK's rule), never a short one.
+pub(crate) fn describe(d: &mut Describe<'_>) {
+    d.schema(INSTANCE_SCHEMA)
+        .methods(METHODS)
+        .facts(plane::FB_PROBES)
+        .errors(ERRORS);
+    for route in ROUTES {
+        let rec = RouteRec {
+            route: route.id,
+            methods: route.methods,
+            flags: route.flags,
+            auth: route.auth,
+        };
+        d.item(tag::D_ROUTE, &body_of(&rec, route.path.as_bytes()));
+        if let Some(header) = route.cred_header {
+            let rec = plane::RouteHeaderRec {
+                route: route.id,
+                _r: 0,
+            };
+            d.item(tag::D_ROUTE_CRED_HEADER, &body_of(&rec, header.as_bytes()));
+        }
+    }
+    for dialect in DIALECTS {
+        d.item_text(tag::D_DIALECT, dialect.name);
+    }
+    for (class, unit) in usage_classes() {
+        let rec = UsageClassRec {
+            unit,
+            _r: 0,
+            expected_units: f64::NAN,
+        };
+        d.item(tag::D_USAGE_CLASS, &body_of(&rec, class.as_bytes()));
+    }
+    d.item_text(tag::D_PROVIDER_SCHEMA, PROVIDER_SCHEMA);
+    for &(dialect, presentation) in DIALECT_AUTH {
+        // A row that does not fit sets the Describe's own full flag; nothing to do here.
+        d.item_nested(tag::D_DIALECT_AUTH, |w| {
+            w.put_text(rec::TEXT, dialect)?;
+            match presentation {
+                Presentation::Header {
+                    key_header,
+                    own_header,
+                    passthrough_header,
+                    families,
+                } => {
+                    w.put_text(rec::TEXT, "header")?;
+                    if let Some(h) = key_header {
+                        w.put_text(tag::DA_KEY_HEADER, h)?;
+                    }
+                    if let Some(h) = own_header {
+                        w.put_text(tag::DA_OWN_HEADER, h)?;
+                    }
+                    if let Some(h) = passthrough_header {
+                        w.put_text(tag::DA_PASSTHROUGH_HEADER, h)?;
+                    }
+                    for &(prefix, header, trim) in families {
+                        let head = DaFamilyRec {
+                            trim_start: u32::from(trim),
+                            _r: 0,
+                        };
+                        // DaFamilyRec, then the nested TEXT prefix and TEXT header (empty = bearer).
+                        let mut tail = Reply::new();
+                        tail.put_text(rec::TEXT, prefix)?;
+                        tail.put_text(rec::TEXT, header)?;
+                        w.put_pod_tail(tag::DA_FAMILY, &head, tail.as_bytes())?;
+                    }
+                    Ok(())
+                }
+                Presentation::Sign {
+                    service,
+                    region_after,
+                    region_default,
+                } => {
+                    w.put_text(rec::TEXT, "request-signature")?;
+                    w.put_text(tag::DA_SIGN_SERVICE, service)?;
+                    for label in region_after {
+                        w.put_text(tag::DA_REGION_AFTER, label)?;
+                    }
+                    w.put_text(tag::DA_REGION_DEFAULT, region_default)
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/describe_tests.rs"]
+mod tests;

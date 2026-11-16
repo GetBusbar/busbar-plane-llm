@@ -7,6 +7,11 @@
 
 #[allow(missing_docs)]
 mod codec;
+#[allow(
+    dead_code,
+    reason = "the SDK door that calls `describe` replaces `plane_door` in the follow-up step; until then the tables are read by their tests"
+)]
+mod describe;
 mod dialect;
 mod exchange;
 mod meta;
