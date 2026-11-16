@@ -77,7 +77,7 @@ fn the_listing_paths_are_catalog_routes_on_get() {
     for path in [PATH, BETA_PATH, "/v1/models/{*rest}"] {
         let route = ROUTES
             .iter()
-            .find(|r| r.path == path)
+            .find(|r| r.path == path && r.methods == GET)
             .unwrap_or_else(|| panic!("no route for GET {path}"));
         assert_eq!(route.methods, GET, "{path}");
         assert_eq!(route.flags & ROUTE_CATALOG, ROUTE_CATALOG, "GET {path}");
