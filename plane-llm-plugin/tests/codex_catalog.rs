@@ -250,6 +250,7 @@ fn codex_profiles_are_validated_before_a_generation_opens() {
         json!([{"alias":"m", "context_window":2147483648u64}]),
         json!([{"alias":"m", "context_window":8192.0}]),
         json!([{"alias":"m", "context_window":8192, "reasoning":true}]),
+        json!([{"alias":"m", "context_window":8192, "display_name":null}]),
     ] {
         let config = serde_json::to_vec(
             &json!({"format":3,"discovery":{"codex":{"version":1,"profiles":profiles}}}),

@@ -52,9 +52,17 @@ impl Default for Codex {
 #[serde(deny_unknown_fields)]
 struct Profile {
     alias: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "display_name",
+        skip_serializing_if = "Option::is_none"
+    )]
     display_name: Option<String>,
     context_window: u32,
+}
+
+fn display_name<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(de).map(Some)
 }
 
 fn valid_label(label: &str) -> bool {
@@ -338,3 +346,66 @@ const BASELINE: Baseline = Baseline {
     supports_reasoning_effort_updates: false,
     node_repl_disabled: true,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_admission_accepts_exactly_one_mib_and_refuses_one_byte_more() {
+        let size = |profiles: &[Profile]| {
+            let models = profiles
+                .iter()
+                .map(|profile| Descriptor::of(profile, MAX_PROFILES - 1))
+                .collect();
+            crate::codec::json::to_vec(&Catalog { models })
+                .unwrap()
+                .len()
+        };
+        let mut codex = Codex::default();
+        loop {
+            codex.profiles.push(Profile {
+                alias: format!("model-{}", codex.profiles.len()),
+                display_name: Some("x".to_owned()),
+                context_window: 8192,
+            });
+            if size(&codex.profiles) > MAX_CATALOG_BYTES {
+                codex.profiles.pop();
+                break;
+            }
+        }
+        let mut remaining = MAX_CATALOG_BYTES - size(&codex.profiles);
+        for profile in &mut codex.profiles {
+            let added = remaining.min(MAX_LABEL_BYTES - 1);
+            profile
+                .display_name
+                .as_mut()
+                .unwrap()
+                .push_str(&"x".repeat(added));
+            remaining -= added;
+            if remaining == 0 {
+                break;
+            }
+        }
+        assert_eq!(remaining, 0);
+        assert_eq!(size(&codex.profiles), MAX_CATALOG_BYTES);
+        codex
+            .admit()
+            .expect("the exact whole-catalog byte bound is admissible");
+        let label = codex
+            .profiles
+            .iter_mut()
+            .find_map(|profile| {
+                profile
+                    .display_name
+                    .as_mut()
+                    .filter(|name| name.len() < MAX_LABEL_BYTES)
+            })
+            .unwrap();
+        label.push('x');
+        assert_eq!(size(&codex.profiles), MAX_CATALOG_BYTES + 1);
+        let error = codex.admit().unwrap_err();
+        assert_eq!(error.code(), refused::R_CONFIG);
+        assert!(error.text().contains("1048576-byte"));
+    }
+}
