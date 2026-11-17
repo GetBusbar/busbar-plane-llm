@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The original 65 recorded statuses, through the actual root listener's sealed native renderer.
-//! This witnesses status selection and rendering, not execution of the recorded upstream exchanges.
+//! The original 65 recorded cases, with the bounded adopted spend-cap and unknown-route deltas.
+//! Declared routes use the sealed native renderer; the unknown route crosses the actual router.
+//! This does not claim execution of the recorded upstream exchanges.
 
 use busbar_contract::caps::ReasonCode;
 use busbar_kernel::guest::Matched;
@@ -35,7 +36,9 @@ fn recorded(cell: &str) -> u32 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_recorded_llm_refusal_wears_the_status_the_driver_chooses() {
     let (app, config, book, serving) = super::app(true).await;
-    let listener = super::actual_listener(app, &config, &book, true, serving.as_ref()).await;
+    let token = super::captured_key(&app).await;
+    let (listener, data, _) =
+        super::actual_listener_with_routers(app, &config, &book, true, serving.as_ref()).await;
     let render = listener
         .scope
         .as_ref()
@@ -80,14 +83,7 @@ async fn every_recorded_llm_refusal_wears_the_status_the_driver_chooses() {
     ] {
         cells.push((cell.into(), path, ReasonCode::BodyTooLarge));
     }
-    // The historical assertion selected the OpenAI dialect and NoRate. It did not
-    // execute unknown-path routing; that separate inbound assertion remains separate.
-    cells.push((
-        "http.crosscut__unknown-path__openai-suffix".into(),
-        "/v1/chat/completions",
-        ReasonCode::NoRate,
-    ));
-    assert_eq!(cells.len(), 65, "retain the entire historical census");
+    assert_eq!(cells.len(), 64, "retain every declared-route recording");
     let mut wrong = Vec::new();
     for (cell, path, reason) in &cells {
         let selected = match listener.guests.matched("POST", path, &[]) {
@@ -96,17 +92,35 @@ async fn every_recorded_llm_refusal_wears_the_status_the_driver_chooses() {
         };
         let rendered = render(&busbar_kernel::plane_routes::KernelRefusal {
             reason: *reason,
-            status: busbar_kernel::plane_driver::refusal_status(*reason),
+            status: u16::try_from(busbar_kernel::plane_driver::refusal_status(*reason))
+                .expect("the production HTTP status fits"),
             text: "the kernel refused the recorded condition",
             path,
             target: path,
             selected_line: Some(selected),
         })
         .unwrap_or_else(|| panic!("{cell}: the sealed actual claimant renders its refusal"));
-        let want = recorded(cell);
+        let rendered = busbar_kernel::inbound::Refusal::of(rendered);
+        let historical = recorded(cell);
+        // Owner-adopted HTTP disposition: only these two spend-cap statuses change.
+        // The immutable recordings remain evidence; no broad golden rewrite is used.
+        let want = match cell.as_str() {
+            "llm__anthropic__anthropic__request__over_budget_total" => {
+                assert_eq!(historical, 429, "the accepted baseline is explicit");
+                let body: serde_json::Value = serde_json::from_slice(&rendered.body)
+                    .expect("the actual Anthropic spend-cap refusal is JSON");
+                assert_eq!(body["error"]["type"], "invalid_request_error");
+                400
+            }
+            "llm__cohere__cohere__request__over_budget_total" => {
+                assert_eq!(historical, 429, "the accepted baseline is explicit");
+                402
+            }
+            _ => historical,
+        };
         if rendered.status != want {
             wrong.push(format!(
-                "{cell}: {reason:?} chose {}, 1.5.5 recorded {want}",
+                "{cell}: {reason:?} chose {}, adopted status {want} (1.5.5 {historical})",
                 rendered.status,
             ));
         }
@@ -118,4 +132,43 @@ async fn every_recorded_llm_refusal_wears_the_status_the_driver_chooses() {
         cells.len(),
         wrong.join("\n"),
     );
+
+    // Keep the 65th captured request, now on its actual unknown path. The adopted
+    // route contract rejects an unconfigured prefix before plane selection.
+    let (name, head, _) = super::crosscut("unknown-path")
+        .into_iter()
+        .find(|(name, _, _)| name == "http.crosscut__unknown-path__openai-suffix")
+        .expect("the complete census contains the captured suffix request");
+    assert_eq!(recorded(&name), 400, "the accepted baseline is explicit");
+    assert!(matches!(
+        listener.guests.matched("POST", &head.target, &[]),
+        Matched::NoRoute
+    ));
+    let response =
+        super::captured_router_crossing(data, &head, &super::captured_request(&name), &token).await;
+    assert_eq!(
+        response.status, 404,
+        "{name}: an unconfigured prefix is unknown"
+    );
+
+    // NoRate remains400 on a genuinely declared inference route. It no longer
+    // licenses arbitrary suffix matching to choose that route's renderer.
+    let path = "/v1/chat/completions";
+    let selected = match listener.guests.matched("POST", path, &[]) {
+        Matched::Line(line) => line,
+        _ => panic!("the actual OpenAI route is declared"),
+    };
+    let no_rate = render(&busbar_kernel::plane_routes::KernelRefusal {
+        reason: ReasonCode::NoRate,
+        status: u16::try_from(busbar_kernel::plane_driver::refusal_status(
+            ReasonCode::NoRate,
+        ))
+        .expect("the production HTTP status fits"),
+        text: "the selected model has no configured rate",
+        path,
+        target: path,
+        selected_line: Some(selected),
+    })
+    .expect("the declared route renders the real NoRate mapping");
+    assert_eq!(no_rate.status().as_u16(), 400);
 }

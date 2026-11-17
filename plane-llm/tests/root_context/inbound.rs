@@ -132,26 +132,59 @@ async fn actual_listener_with_routers(
     (listener, data, admin)
 }
 
-/// The historical source helper asserted this claim on every construction. Keep the
-/// assertion as its own proof so a route-contract failure does not mask the 65 statuses.
+/// Adopted route disposition: only actual declarations claim paths. Named/ad-hoc
+/// Anthropic patterns remain positive cases; arbitrary OpenAI suffixes do not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn actual_listener_retains_the_historical_post_root_fallback() {
+async fn actual_listener_claims_declared_paths_and_rejects_unknown_prefixes() {
+    use tower::ServiceExt as _;
+
     let (app, config, book, serving) = app(true).await;
-    let listener = actual_listener(app, &config, &book, true, serving.as_ref()).await;
-    let mounted = listener
-        .guests
-        .lines()
-        .iter()
-        .find(|line| {
-            matches!(&line.claimant, busbar_kernel::guest::Claimant::Plane(owner) if owner == "llm")
-                && line.route.methods & busbar_contract::abi::transport::route::METHOD_POST != 0
-                && line.route.path_form != busbar_contract::abi::transport::route::PATH_EXACT
-                && line.route.path == "/"
-        })
-        .expect("the actual native OPEN declares its historical POST root fallback");
-    assert!(
-        matches!(listener.guests.matched("POST", "/definitely/unknown", &[]),
-            Matched::Line(line) if std::ptr::eq(line, mounted)),
-        "the captured unknown path reaches the actual mounted fallback claim"
-    );
+    let (listener, data, _) =
+        actual_listener_with_routers(app, &config, &book, true, serving.as_ref()).await;
+    for (path, pattern) in [
+        ("/v1/messages", "/v1/messages"),
+        ("/v1/chat/completions", "/v1/chat/completions"),
+        ("/priced-context/v1/messages", "/{pool}/v1/messages"),
+        ("/wire/m0/v1/messages", "/{provider}/{model}/v1/messages"),
+    ] {
+        let line = match listener.guests.matched("POST", path, &[]) {
+            Matched::Line(line) => line,
+            _ => panic!("the actual native declaration must claim {path}"),
+        };
+        assert!(matches!(
+            &line.claimant,
+            busbar_kernel::guest::Claimant::Plane(owner) if owner == "llm"
+        ));
+        assert_eq!(line.route.path, pattern, "{path}: the exact declared owner");
+    }
+    for (path, fields) in [
+        ("/definitely/unknown", Vec::new()),
+        ("/x/v1/chat/completions", Vec::new()),
+        (
+            "/whatever",
+            vec![("anthropic-version", b"2023-06-01".as_slice())],
+        ),
+    ] {
+        assert!(
+            matches!(
+                listener.guests.matched("POST", path, &fields),
+                Matched::NoRoute
+            ),
+            "{path}: neither suffix nor headers may invent an LLM claim"
+        );
+        let mut request = axum::http::Request::builder().method("POST").uri(path);
+        for (name, value) in fields {
+            request = request.header(name, value);
+        }
+        let response = data
+            .clone()
+            .oneshot(request.body(axum::body::Body::empty()).expect("request"))
+            .await
+            .expect("the actual root router answers the unknown path");
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
 }
