@@ -337,6 +337,10 @@ impl std::fmt::Display for ParseErrLog {
 #[path = "tests/json_seam_tests.rs"]
 mod seam_tests;
 
+#[cfg(test)]
+#[path = "tests/json_golden_bytes_tests.rs"]
+mod golden_bytes_tests;
+
 // Validate duplicates independently without retaining or reserializing generated text.
 // Numeric visitors discard values; accounting always reads the original exact-number JSON.
 pub(crate) fn validate_unique_json(bytes: &[u8]) -> Result<(), serde_json::Error> {
