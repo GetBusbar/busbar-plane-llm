@@ -9,6 +9,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 description = "The LLM plane for busbar on the MIN-3 plugin interface: six dialects of one protocol mapped to facts, wants and intents; core routes, authenticates, retries and prices."
+# `build.rs` states this crate's driver proofs (`tests/on_driver`) under this `links` name, read by the
+# composition root as `DEP_BUSBAR_DOOR_CELLS_BUSBAR_PLANE_LLM_DRIVER`. Links no native library.
+links = "busbar-door-cells-busbar-plane-llm"
 
 [lints]
 workspace = true
@@ -50,3 +53,6 @@ jsonschema = { workspace = true }
 tracing-subscriber = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 getrandom = { workspace = true }
+
+[package.metadata.busbar]
+build-script = "publishes the driver proofs to the composition root through the links metadata"
