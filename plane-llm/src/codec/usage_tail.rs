@@ -108,7 +108,7 @@ pub fn isolate_tail_usage_object(tail: &[u8], key: &[u8]) -> Option<serde_json::
         let Some(end) = complete_value_end(tail, at) else {
             return if name == expected { None } else { found };
         };
-        if busbar_contract::json::parse::<serde::de::IgnoredAny>(&tail[at..end]).is_err() {
+        if busbar_contract::json::parse_foreign::<serde::de::IgnoredAny>(&tail[at..end]).is_err() {
             return if name == expected { None } else { found };
         }
         if name == expected {

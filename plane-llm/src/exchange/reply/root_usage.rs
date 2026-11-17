@@ -133,7 +133,9 @@ impl RootUsage {
         }
         if !self.scalar.is_empty() {
             if matches!(byte, b',' | b'}' | b']' | b' ' | b'\n' | b'\r' | b'\t') {
-                if busbar_contract::json::parse::<serde::de::IgnoredAny>(&self.scalar).is_err() {
+                if busbar_contract::json::parse_foreign::<serde::de::IgnoredAny>(&self.scalar)
+                    .is_err()
+                {
                     self.bad = true;
                     return;
                 }
