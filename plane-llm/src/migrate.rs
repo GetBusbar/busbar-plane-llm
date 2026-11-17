@@ -6,6 +6,7 @@
 //! knows the older shapes. It is keyed on the bag's own marker, `format`:
 //!
 //! - `format` = [`FORMAT`] (current): read as it is; nothing is written back (one marker read).
+//! - `format` = 2: validate the previous shape, preserve its fields and add empty Codex discovery.
 //! - no `format` (the 1.5.5 shape): the settings the old door was opened with, `{pools, providers,
 //!   models, limits, webhooks, interactions}`. `pools`, `providers` and `models` are core's own
 //!   configuration (core files them from its own sections, its candidate walk resolves the provider
@@ -89,6 +90,20 @@ pub fn settle(bag: &[u8]) -> Result<Settled, Fail> {
     };
     match object.get("format") {
         None => convert_155(value),
+        Some(Value::Number(n)) if n.as_u64() == Some(2) => {
+            // Validate precisely the previous shape before adding the empty discovery default.
+            if object.contains_key("discovery") {
+                return Err(config_refusal(
+                    "format 2 does not contain discovery settings",
+                ));
+            }
+            let settings = Settings::read_canonical(value)?;
+            let write_back = serde_json::to_vec(&settings.canonical()).map_err(config_refusal)?;
+            Ok(Settled {
+                settings,
+                write_back: Some(write_back),
+            })
+        }
         Some(Value::Number(n)) if n.as_u64() == Some(FORMAT) => Ok(Settled {
             settings: Settings::read_canonical(value)?,
             write_back: None,
@@ -159,11 +174,12 @@ mod tests {
         assert_eq!(
             written,
             json!({
-                "format": 2,
+                "format": 3,
                 "limits": {"default_max_tokens": 2048, "request_body_max_bytes": 1024,
                            "reasoning_effort_budgets": {"minimal": 1024, "low": 100, "medium": 8192, "high": 16384}},
                 "webhooks": {"openai_responses": true},
-                "interactions": {"models": {}}
+                "interactions": {"models": {}},
+                "discovery": {"codex": {"version": 1, "profiles": []}}
             })
         );
         assert_eq!(settled.settings.default_max_tokens, 2048);
@@ -209,7 +225,7 @@ mod tests {
 
     #[test]
     fn a_newer_format_is_refused_newer_and_an_unknown_one_unsupported() {
-        let newer = settle_json(&json!({"format": 3})).unwrap_err();
+        let newer = settle_json(&json!({"format": 4})).unwrap_err();
         assert_eq!(newer.code(), refused::R_VERSION);
         assert!(newer.text().starts_with("NEWER"));
         for format in [json!(1), json!("2"), json!(-1), json!(2.5)] {
@@ -230,5 +246,36 @@ mod tests {
             "account_namespace": "", "pricing_modes": ["standard"]}}}}))
         .unwrap_err();
         assert_eq!(bad.code(), refused::R_CONFIG);
+    }
+}
+
+#[cfg(test)]
+mod discovery_migration_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn format_two_preserves_its_fields_and_adds_empty_discovery_once() {
+        let old = json!({"format":2,"limits":{"default_max_tokens":23,"request_body_max_bytes":999,
+            "reasoning_effort_budgets":{"low":17}},"webhooks":{"openai_responses":true},
+            "interactions":{"models":{"entry":{"account_namespace":"acct","pricing_modes":["standard"]}}}});
+        let migrated = settle(&serde_json::to_vec(&old).unwrap()).unwrap();
+        let canonical = migrated.write_back.as_ref().expect("format 2 migrates");
+        let value: Value = serde_json::from_slice(canonical).unwrap();
+        assert_eq!(value["format"], 3);
+        assert_eq!(
+            value["discovery"],
+            json!({"codex":{"version":1,"profiles":[]}})
+        );
+        assert_eq!(value["interactions"], old["interactions"]);
+        assert_eq!(value["webhooks"], old["webhooks"]);
+        assert_eq!(value["limits"]["default_max_tokens"], 23);
+        assert_eq!(value["limits"]["request_body_max_bytes"], 999);
+        assert_eq!(value["limits"]["reasoning_effort_budgets"]["low"], 17);
+        let again = settle(canonical).unwrap();
+        assert!(again.write_back.is_none());
+        assert_eq!(migrated.settings, again.settings);
+        let error = settle(br#"{"format":2,"discovery":{}}"#).unwrap_err();
+        assert_eq!(error.code(), refused::R_CONFIG);
     }
 }

@@ -361,12 +361,50 @@ impl Plane for Llm {
                     Ok(())
                 }
                 plane::RENDER_CATALOG => {
+                    let selected =
+                        crate::discovery::selected(req.path.get(), req.query.get(), &fields);
+                    if let Err(message) = selected {
+                        let envelope = catalog::dialect(req.path.get(), &fields)
+                            .map_or("openai", |dialect| dialect.name);
+                        let rendered = refuse::render(
+                            &host,
+                            envelope,
+                            400,
+                            crate::codec::protocol::KIND_INVALID_REQUEST,
+                            message,
+                            0,
+                        );
+                        put_rendered(out, &rendered)?;
+                        return Ok(());
+                    }
                     let mut names = Vec::new();
                     for record in Records::new(arg.get()) {
                         let record = record?;
                         if record.tag == tag::CAT_MODEL {
                             names.push(record.text()?.to_owned());
                         }
+                    }
+                    if selected == Ok(true) {
+                        let rendered = match self.settings.discovery.codex.render(&names) {
+                            Ok(body) => Rendered {
+                                status: 200,
+                                fields: vec![
+                                    ("content-type".to_owned(), b"application/json".to_vec()),
+                                    ("cache-control".to_owned(), b"private, no-store".to_vec()),
+                                ],
+                                body,
+                            },
+                            Err(message) => refuse::render(
+                                &host,
+                                "openai",
+                                500,
+                                crate::codec::protocol::KIND_API_ERROR,
+                                message,
+                                0,
+                            ),
+                        };
+                        put_rendered(out, &rendered)?;
+                        return Ok(());
                     }
                     let listing = catalog::render_listing(req.path.get(), &fields, &names);
                     put_rendered(

@@ -272,3 +272,77 @@ fn codex_profiles_are_validated_before_a_generation_opens() {
     .unwrap();
     assert!(harness.open_plane("llm", &config).is_err());
 }
+
+#[test]
+fn codex_descriptor_matches_the_frozen_baseline_without_extra_capabilities() {
+    let plane = port(
+        br#"{"format":3,"discovery":{"codex":{"version":1,"profiles":[
+      {"alias":"coding-alias","display_name":"Coding model","context_window":32768}
+    ]}}}"#,
+    );
+    let expected: Value =
+        serde_json::from_str(include_str!("fixtures/codex-catalog-v1.json")).unwrap();
+    let answer = render(&*plane, "/v1/models", QUERY, &[], &["coding-alias"]);
+    assert_eq!(answer.json(), expected);
+}
+
+#[test]
+fn codex_profiles_enforce_utf8_bytes_and_whole_catalog_serialized_size() {
+    let harness = Harness::admit(&busbar_plane_llm::PLUGIN, FakeNeeds::new()).expect("admit");
+    let config = |profiles: Value| {
+        serde_json::to_vec(
+            &json!({"format":3,"discovery":{"codex":{"version":1,"profiles":profiles}}}),
+        )
+        .unwrap()
+    };
+    let valid_alias = "é".repeat(128);
+    let valid = config(json!([{"alias":valid_alias,"context_window":2147483647u32}]));
+    let plane = port(&valid);
+    let answer = render(&*plane, "/v1/models", QUERY, &[], &[&valid_alias]);
+    assert_eq!(answer.json()["models"][0]["context_window"], 2147483647u32);
+    for profile in [
+        json!({"alias":"é".repeat(129),"context_window":8192}),
+        json!({"alias":"m","display_name":"é".repeat(129),"context_window":8192}),
+        json!({"alias":"m","display_name":"\u{0085}","context_window":8192}),
+        json!({"alias":"m","display_name":"name ","context_window":8192}),
+    ] {
+        assert!(harness
+            .open_plane("llm", &config(json!([profile])))
+            .is_err());
+    }
+    // Below the count bound, but the full escaped descriptors exceed the byte bound.
+    let profiles: Vec<_> = (0..1000).map(|i| json!({
+        "alias":format!("model-{i}"), "display_name":"\\\"".repeat(128), "context_window":8192
+    })).collect();
+    assert!(harness.open_plane("llm", &config(json!(profiles))).is_err());
+    // A small admitted set remains fully serializable; malformed inventory is never guessed.
+    for name in ["", " m", "m\n"] {
+        let answer = render(&*plane, "/v1/models", QUERY, &[], &[name]);
+        assert_eq!(answer.status, Some(500));
+        assert!(answer.json().get("models").is_none());
+    }
+}
+
+#[test]
+fn codex_profile_keys_are_exact_and_generations_do_not_share_metadata() {
+    let first = port(PROFILES);
+    let second = port(br#"{"format":3}"#);
+    let names = ["GEMINI", "gemini", "claude-bedrock", "hidden"];
+    assert_eq!(
+        render(&*first, "/v1/models", QUERY, &[], &names).json()["models"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        render(&*second, "/v1/models", QUERY, &[], &names).json(),
+        json!({"models":[]})
+    );
+    // A different caller's visible inventory does not reuse the first caller's projection.
+    let restricted = render(&*first, "/v1/models", QUERY, &[], &["gemini"]);
+    assert_eq!(restricted.json()["models"].as_array().unwrap().len(), 1);
+    assert!(!String::from_utf8(restricted.body)
+        .unwrap()
+        .contains("Bedrock"));
+}
