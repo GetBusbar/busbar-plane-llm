@@ -70,11 +70,11 @@ fn rendered(
 fn native_core_refusals_keep_their_status_except_for_the_vendor_overrides() {
     let port = port(CANONICAL);
     for (dialect, route, path, auth_status, budget_status) in [
-        ("anthropic", 1, "/v1/messages", 401, 402),
-        ("openai", 2, "/v1/chat/completions", 401, 402),
-        ("gemini", 5, "/v1beta/models/m:generateContent", 400, 402),
+        ("anthropic", 1, "/v1/messages", 401, 400),
+        ("openai", 2, "/v1/chat/completions", 401, 429),
+        ("gemini", 5, "/v1beta/models/m:generateContent", 400, 429),
         ("bedrock", 7, "/model/m/converse", 403, 400),
-        ("responses", 3, "/v1/responses", 401, 402),
+        ("responses", 3, "/v1/responses", 401, 429),
         ("cohere", 4, "/v2/chat", 401, 402),
     ] {
         for (code, core_status, want) in [

@@ -157,8 +157,9 @@ pub fn model_not_found(model: &str, shaped: Option<&str>) -> String {
 
 /// RENDER A CORE REFUSAL in `envelope`'s dialect (IF §12.15): `code` is the REFUSAL's generic `R_*`/`F_*`
 /// code, `status` the status core chose, `text` its message. An authentication refusal answers in the
-/// dialect's own vendor terms and status ([`crate::refusal::status_for`]); every other refusal wears the
-/// kind its code reads as and core's words.
+/// dialect's own vendor terms and status ([`crate::refusal::status_for`]). An Anthropic operator-set
+/// spend cap is invalid_request_error; upstream payment failures keep their separate billing mapping.
+/// Other refusals wear the kind their code reads as and core's words.
 #[must_use]
 pub fn core_refusal(
     host: &dyn crate::codec::cells::CodecHost,
@@ -177,14 +178,12 @@ pub fn core_refusal(
         let message = d.map_or("authentication failed", |d| d.auth_failure_message);
         return render(host, envelope, status, kind, message, retry_after_s);
     }
-    render(
-        host,
-        envelope,
-        status,
-        kind_of(code, status),
-        text,
-        retry_after_s,
-    )
+    let kind = if envelope == "anthropic" && code == refused::R_BUDGET {
+        KIND_INVALID_REQUEST
+    } else {
+        kind_of(code, status)
+    };
+    render(host, envelope, status, kind, text, retry_after_s)
 }
 
 /// RENDER one of the plane's own arrival refusals. A 405 carries `Allow: POST` per RFC 9110.

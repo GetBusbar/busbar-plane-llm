@@ -38,6 +38,92 @@ fn dialect_codec(name: &str) -> &'static dyn crate::codec::protocol::DialectCode
 /// The constant-entropy handle the rendered-refusal tests hand the exchange and the codecs.
 const SEVENS: &dyn crate::codec::cells::CodecHost = &SevensHost;
 
+/// An operator's spend cap follows the caller's contract, independently of the core default.
+/// These are renderer inputs, not evidence that a live policy or listener produced the refusal.
+#[test]
+fn configured_spend_caps_have_native_status_and_body_without_invented_retry() {
+    use crate::exchange::refuse::core_refusal;
+    use busbar_plugin_abi::fail::refused;
+
+    for (dialect, status) in [
+        ("anthropic", 400),
+        ("openai", 429),
+        ("responses", 429),
+        ("gemini", 429),
+        ("cohere", 402),
+        ("bedrock", 400),
+    ] {
+        let result = core_refusal(
+            SEVENS,
+            dialect,
+            refused::R_BUDGET,
+            402,
+            "budget exhausted",
+            0,
+        );
+        assert_eq!(result.status, status, "{dialect}");
+        assert_eq!(head_value(&result.fields, "retry-after"), None, "{dialect}");
+        let body: serde_json::Value =
+            crate::codec::json::parse(&result.body).expect("JSON refusal");
+        match dialect {
+            "anthropic" => {
+                assert_eq!(body["error"]["type"], "invalid_request_error");
+                assert_eq!(body["error"]["message"], "budget exhausted");
+                assert_eq!(
+                    head_value(&result.fields, "request-id"),
+                    body["request_id"].as_str().map(str::as_bytes)
+                );
+            }
+            "openai" | "responses" => {
+                assert_eq!(body["error"]["type"], "insufficient_quota");
+                assert_eq!(body["error"]["code"], "insufficient_quota");
+                assert_eq!(body["error"]["message"], "budget exhausted");
+            }
+            "gemini" => {
+                assert_eq!(body["error"]["status"], "RESOURCE_EXHAUSTED");
+                assert_eq!(body["error"]["code"], 429);
+                assert_eq!(body["error"]["message"], "budget exhausted");
+            }
+            "bedrock" => {
+                assert_eq!(body["__type"], "ServiceQuotaExceededException");
+                assert_eq!(body["message"], "budget exhausted");
+                assert_eq!(
+                    head_value(&result.fields, "x-amzn-errortype"),
+                    Some(b"ServiceQuotaExceededException".as_slice())
+                );
+            }
+            _ => assert_eq!(body["message"], "budget exhausted"),
+        }
+        let throttle = core_refusal(
+            SEVENS,
+            dialect,
+            refused::R_RATE_LIMITED,
+            429,
+            "rate limit exceeded",
+            30,
+        );
+        assert_eq!(throttle.status, 429, "{dialect}");
+        assert_eq!(
+            head_value(&throttle.fields, "retry-after"),
+            Some(b"30".as_slice()),
+            "{dialect}"
+        );
+    }
+}
+
+#[test]
+fn anthropic_upstream_billing_error_remains_distinct_from_a_local_spend_cap() {
+    use crate::codec::protocol::KIND_INSUFFICIENT_QUOTA;
+    let body = dialect_codec("anthropic").write_error(
+        SEVENS,
+        402,
+        KIND_INSUFFICIENT_QUOTA,
+        "billing failed",
+    );
+    assert_eq!(body["error"]["type"], "billing_error");
+    assert_eq!(body["error"]["message"], "billing failed");
+}
+
 /// The value of the head field `name` (compared without case), if the refusal carries one.
 fn head_value<'a>(fields: &'a [(String, Vec<u8>)], name: &str) -> Option<&'a [u8]> {
     fields

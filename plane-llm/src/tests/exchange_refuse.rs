@@ -37,7 +37,11 @@ fn owed(cell: &str) -> Value {
     let mut want = recorded(cell);
 
     if cell == "llm__anthropic__anthropic__request__over_budget_total" {
-        want["body"]["json"]["error"]["type"] = Value::String("billing_error".into());
+        // Owner-delegated HTTP disposition: an operator-set spend cap is not a payment failure.
+        want["status"] = Value::from(400);
+        want["body"]["json"]["error"]["type"] = Value::String("invalid_request_error".into());
+    } else if cell == "llm__cohere__cohere__request__over_budget_total" {
+        want["status"] = Value::from(402);
     }
     want
 }
