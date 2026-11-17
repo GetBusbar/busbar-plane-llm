@@ -733,7 +733,7 @@ fn far_reported_failure(
 
 /// A JSON body that ends before its value does: the far end's transfer stopped short.
 fn cut_short(buf: &[u8]) -> bool {
-    serde_json::from_slice::<serde::de::IgnoredAny>(buf).is_err_and(|e| e.is_eof())
+    busbar_contract::json::parse::<serde::de::IgnoredAny>(buf).is_err_and(|e| e.is_eof())
 }
 
 fn bytes_or_nothing<'a>(out: Vec<u8>) -> Fed<'a> {
@@ -756,4 +756,27 @@ fn fault_unreadable(protocol: &str, delivered: usize) {
         "usage is present but unreadable on a delivered response; billing the floor estimate, \
          never 0"
     );
+}
+
+#[cfg(test)]
+mod cut_short_tests {
+    use super::cut_short;
+
+    #[test]
+    fn a_body_that_ends_before_its_value_is_cut_short() {
+        assert!(cut_short(b"[1,2"));
+        assert!(cut_short(b"{\"a\":"));
+    }
+
+    #[test]
+    fn a_complete_or_malformed_body_is_not_cut_short() {
+        assert!(!cut_short(b"{\"a\":1}"));
+        assert!(!cut_short(b"[1,}"));
+    }
+
+    #[test]
+    fn a_body_nested_beyond_the_depth_bound_is_refused_as_too_deep_not_cut_short() {
+        let deep = "[".repeat(10_000);
+        assert!(!cut_short(deep.as_bytes()));
+    }
 }
