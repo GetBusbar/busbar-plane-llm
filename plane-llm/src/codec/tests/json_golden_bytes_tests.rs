@@ -66,7 +66,10 @@ fn an_edited_object_is_still_written_in_key_order() {
         .as_object_mut()
         .expect("an object")
         .insert("a".to_owned(), Value::Null);
-    assert_eq!(to_string(&value).expect("writes"), r#"{"a":null,"c":2,"m":1}"#);
+    assert_eq!(
+        to_string(&value).expect("writes"),
+        r#"{"a":null,"c":2,"m":1}"#
+    );
 }
 
 #[test]
@@ -85,7 +88,8 @@ fn a_non_finite_float_is_written_as_null() {
 fn lone_surrogates_are_refused_and_a_pair_is_read() {
     assert!(parse::<Value>(br#"{"x":"\ud800"}"#).is_err());
     assert!(parse::<Value>(br#"{"x":"\udc00"}"#).is_err());
-    let pair = parse::<Value>(br#"{"x":"😀"}"#).expect("a pair is one scalar");
+    let text = format!("{{\"x\":\"{b}ud83d{b}ude00\"}}", b = char::from(92));
+    let pair = parse::<Value>(text.as_bytes()).expect("a pair is one scalar");
     assert_eq!(pair["x"].as_str(), Some("\u{1F600}"));
 }
 
