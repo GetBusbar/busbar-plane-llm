@@ -18,9 +18,31 @@ serving/accounting/secret-source/inbound-generation proofs still require their
 native core fixtures and production paths. The old refusal metadata table is
 gone; native rendering does not establish its invariant or the 65 historical
 recording comparisons. The remaining work is tracked by plane-llm issue #11.
-The old `links`/root/inbound metadata is not advertised while those consumers
-remain incompatible. No build or execution result is claimed by this source
-change; CI must execute the restored tests.
+No build or execution result is claimed by this source change; CI must execute
+the restored tests.
+
+## Native inbound source candidate (2026-11-17)
+
+`tests/root_context/inbound.rs` again declares the actual inbound source context.
+It consumes the root's retained `ServingFixture`, opens the native LLM over the
+same admitted Store, and publishes its actual listener plan. The source retains
+the generation's native admission and starts workers after publication. It does
+not reopen the Store, construct a substitute plane, or restore an old door ABI.
+
+`tests/root_context/refusals.rs` restores the complete 65-row historical status
+census through the real listener's sealed refusal callback. It checks kernel
+status selection and native rendering; it does not replay upstream exchanges.
+The historical POST-root fallback assertion is retained as a separate test so
+its contract dispute cannot conceal other results. No assertion is ignored or
+changed to accept the currently missing fallback.
+
+This source candidate requires the coordinated core inbound ownership change
+and native `PlaneFixture::served`/listener-refusal producers. Native Store
+bootstrap, provider/model configuration, and the disputed budget/fallback
+contracts remain integration prerequisites. The source has only been formatted;
+no red, green, restored-runtime, or root-gate completion is claimed. Legacy
+`links` and root-source metadata remain absent because the remaining root suites
+have not yet been ported. Issue #11 remains open.
 
 ## Earlier migration record
 

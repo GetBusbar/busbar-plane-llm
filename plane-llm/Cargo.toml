@@ -10,6 +10,9 @@ license.workspace = true
 publish.workspace = true
 description = "The LLM plane for busbar on the MIN-3 plugin interface: six dialects of one protocol mapped to facts, wants and intents; core routes, authenticates, retries and prices."
 
+[package.metadata.busbar.test-contexts]
+inbound = [{ path = "tests/root_context/inbound.rs" }]
+
 [lints]
 workspace = true
 
