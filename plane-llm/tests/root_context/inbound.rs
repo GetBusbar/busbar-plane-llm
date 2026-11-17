@@ -217,7 +217,9 @@ async fn actual_listener_with_routers(
 async fn actual_http_routes_claim_declared_paths_and_reject_unknown_prefixes() {
     use tower::ServiceExt as _;
 
-    let (app, config, book, serving) = app(true).await;
+    // Declaration and unknown-path routing need no configured upstream. The real
+    // native fixture opens the admitted plane with its default settings below.
+    let (app, config, book, serving) = app(false).await;
     let published = actual_http_plane(
         app,
         &config,

@@ -35,8 +35,11 @@ fn recorded(cell: &str) -> u32 {
 /// LEGACY `crates/busbar-llm/tests/llm_refusal_statuses.rs::every_recorded_llm_refusal_wears_the_status_the_driver_chooses`
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_recorded_llm_refusal_wears_the_status_the_driver_chooses() {
-    let (app, config, book, serving) = super::app(true).await;
-    let token = super::captured_key(&app).await;
+    // This status/render census never selects an upstream. Open the admitted plane
+    // with its actual default settings, without requiring a provider/model catalogue.
+    // The separate priced inbound cases retain their authoritative-card assertions.
+    let (app, config, book, serving) = super::app(false).await;
+    let token = super::actual_captured_key(&app).await;
     let published = super::actual_http_plane(
         app,
         &config,
