@@ -37,13 +37,17 @@ fn recorded(cell: &str) -> u32 {
 async fn every_recorded_llm_refusal_wears_the_status_the_driver_chooses() {
     let (app, config, book, serving) = super::app(true).await;
     let token = super::captured_key(&app).await;
-    let (listener, data, _) =
-        super::actual_listener_with_routers(app, &config, &book, true, serving.as_ref()).await;
-    let render = listener
-        .scope
+    let published = super::actual_http_plane(
+        app,
+        &config,
+        &book,
+        serving.as_ref().expect("the original native serving owner"),
+    )
+    .await;
+    let render = published
+        .refuse_by_path
         .as_ref()
-        .and_then(|scope| scope.refuse.as_ref())
-        .expect("the actual admitted LLM retains its sealed native refusal renderer");
+        .expect("the actual published LLM retains its sealed native refusal renderer");
     let mut cells = Vec::new();
     for (condition, reason) in [
         ("unauthenticated", ReasonCode::Unauthenticated),
@@ -86,7 +90,7 @@ async fn every_recorded_llm_refusal_wears_the_status_the_driver_chooses() {
     assert_eq!(cells.len(), 64, "retain every declared-route recording");
     let mut wrong = Vec::new();
     for (cell, path, reason) in &cells {
-        let selected = match listener.guests.matched("POST", path, &[]) {
+        let selected = match published.guests.matched("POST", path, &[]) {
             Matched::Line(line) => line,
             _ => panic!("{cell}: the actual native listener must mount {path}"),
         };
@@ -141,11 +145,16 @@ async fn every_recorded_llm_refusal_wears_the_status_the_driver_chooses() {
         .expect("the complete census contains the captured suffix request");
     assert_eq!(recorded(&name), 400, "the accepted baseline is explicit");
     assert!(matches!(
-        listener.guests.matched("POST", &head.target, &[]),
+        published.guests.matched("POST", &head.target, &[]),
         Matched::NoRoute
     ));
-    let response =
-        super::captured_router_crossing(data, &head, &super::captured_request(&name), &token).await;
+    let response = super::captured_router_crossing(
+        published.data.clone(),
+        &head,
+        &super::captured_request(&name),
+        &token,
+    )
+    .await;
     assert_eq!(
         response.status, 404,
         "{name}: an unconfigured prefix is unknown"
@@ -154,7 +163,7 @@ async fn every_recorded_llm_refusal_wears_the_status_the_driver_chooses() {
     // NoRate remains400 on a genuinely declared inference route. It no longer
     // licenses arbitrary suffix matching to choose that route's renderer.
     let path = "/v1/chat/completions";
-    let selected = match listener.guests.matched("POST", path, &[]) {
+    let selected = match published.guests.matched("POST", path, &[]) {
         Matched::Line(line) => line,
         _ => panic!("the actual OpenAI route is declared"),
     };
@@ -171,4 +180,5 @@ async fn every_recorded_llm_refusal_wears_the_status_the_driver_chooses() {
     })
     .expect("the declared route renders the real NoRate mapping");
     assert_eq!(no_rate.status().as_u16(), 400);
+    published.stop().await.expect("native workers settle");
 }

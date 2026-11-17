@@ -45,14 +45,13 @@ fn captured_rates(
     std::collections::BTreeMap::from([("priced-context".into(), entry)])
 }
 
-async fn actual_listener_with_routers(
-    app: Arc<busbar_kernel::state::App>,
-    config: &busbar_kernel::config::RootCfg,
+fn captured_billing(
+    app: &Arc<busbar_kernel::state::App>,
     book: &crate::root::durability::NodeBook,
-    with_llm: bool,
-    serving: Option<&crate::root::min3_boot::fixture::ServingFixture>,
-) -> (kin::Listener, axum::Router, axum::Router) {
-    use crate::root::serve::{ListenerPlan, Served};
+) -> (
+    Arc<crate::root::plane_node::NodeEndPost>,
+    busbar_kernel::plane_driver::port_billing::PortBilling,
+) {
     use busbar_kernel::plane_driver::port_billing::PortBilling;
     use busbar_kernel::plane_driver::{CoreAudit, EndPost, HookJournal, PlaneMoney};
 
@@ -75,29 +74,68 @@ async fn actual_listener_with_routers(
         Arc::new(CoreAudit),
     )
     .with_journal(Arc::clone(&post) as Arc<dyn HookJournal>);
+    (post, billing)
+}
+
+async fn captured_native_plane(
+    app: &Arc<busbar_kernel::state::App>,
+    config: &busbar_kernel::config::RootCfg,
+    serving: &crate::root::min3_boot::fixture::ServingFixture,
+) -> crate::root::min3_boot::fixture::PlaneFixture {
+    let core = app
+        .governance
+        .as_ref()
+        .expect("the admitted application Store owns governance")
+        .core_store_handle()
+        .expect("the App retains its one admitted Store");
+    let services =
+        crate::root::serve::compose(crate::root::connector::dest_judge(config), app, core, &[]);
+    serving
+        .plane(
+            config,
+            "llm",
+            app,
+            services
+                .kernel()
+                .expect("the actual root services are complete"),
+        )
+        .await
+        .expect("the native LLM opens over the App's exact Store and secret prefix")
+}
+
+/// Actual native HTTP publication for proofs that do not exercise physical transport framing.
+/// The owning root fixture retains the same admitted plane, routes and refusal callback.
+async fn actual_http_plane(
+    app: Arc<busbar_kernel::state::App>,
+    config: &busbar_kernel::config::RootCfg,
+    book: &crate::root::durability::NodeBook,
+    serving: &crate::root::min3_boot::fixture::ServingFixture,
+) -> crate::root::min3_boot::fixture::PublishedFixture {
+    let (post, billing) = captured_billing(&app, book);
+    captured_native_plane(&app, config, serving)
+        .await
+        .publish(app, post, billing, 32 * 1024 * 1024)
+        .expect("the actual root publishes native HTTP routes before starting workers")
+}
+
+async fn actual_listener_with_routers(
+    app: Arc<busbar_kernel::state::App>,
+    config: &busbar_kernel::config::RootCfg,
+    book: &crate::root::durability::NodeBook,
+    with_llm: bool,
+    serving: Option<&crate::root::min3_boot::fixture::ServingFixture>,
+) -> (kin::Listener, axum::Router, axum::Router) {
+    use crate::root::serve::{ListenerPlan, Served};
+
+    let (post, billing) = captured_billing(&app, book);
     let (served, workers) = if with_llm {
-        let core = governance
-            .core_store_handle()
-            .expect("the App retains its one admitted Store");
-        let services = crate::root::serve::compose(
-            crate::root::connector::dest_judge(config),
+        captured_native_plane(
             &app,
-            core,
-            &[],
-        );
-        serving
-            .expect("native LLM serving retains the original admission owner")
-            .plane(
-                config,
-                "llm",
-                &app,
-                services
-                    .kernel()
-                    .expect("the actual root services are complete"),
-            )
-            .await
-            .expect("the native LLM opens over the App's exact Store and secret prefix")
-            .served(&app, post, billing)
+            config,
+            serving.expect("native LLM serving retains the original admission owner"),
+        )
+        .await
+        .served(&app, post, billing)
     } else {
         (
             Served {
@@ -176,19 +214,24 @@ async fn actual_listener_with_routers(
 /// Adopted route disposition: only actual declarations claim paths. Named/ad-hoc
 /// Anthropic patterns remain positive cases; arbitrary OpenAI suffixes do not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn actual_listener_claims_declared_paths_and_rejects_unknown_prefixes() {
+async fn actual_http_routes_claim_declared_paths_and_reject_unknown_prefixes() {
     use tower::ServiceExt as _;
 
     let (app, config, book, serving) = app(true).await;
-    let (listener, data, _) =
-        actual_listener_with_routers(app, &config, &book, true, serving.as_ref()).await;
+    let published = actual_http_plane(
+        app,
+        &config,
+        &book,
+        serving.as_ref().expect("the original native serving owner"),
+    )
+    .await;
     for (path, pattern) in [
         ("/v1/messages", "/v1/messages"),
         ("/v1/chat/completions", "/v1/chat/completions"),
         ("/priced-context/v1/messages", "/{pool}/v1/messages"),
         ("/wire/m0/v1/messages", "/{provider}/{model}/v1/messages"),
     ] {
-        let line = match listener.guests.matched("POST", path, &[]) {
+        let line = match published.guests.matched("POST", path, &[]) {
             Matched::Line(line) => line,
             _ => panic!("the actual native declaration must claim {path}"),
         };
@@ -208,7 +251,7 @@ async fn actual_listener_claims_declared_paths_and_rejects_unknown_prefixes() {
     ] {
         assert!(
             matches!(
-                listener.guests.matched("POST", path, &fields),
+                published.guests.matched("POST", path, &fields),
                 Matched::NoRoute
             ),
             "{path}: neither suffix nor headers may invent an LLM claim"
@@ -217,7 +260,8 @@ async fn actual_listener_claims_declared_paths_and_rejects_unknown_prefixes() {
         for (name, value) in fields {
             request = request.header(name, value);
         }
-        let response = data
+        let response = published
+            .data
             .clone()
             .oneshot(request.body(axum::body::Body::empty()).expect("request"))
             .await
@@ -228,4 +272,5 @@ async fn actual_listener_claims_declared_paths_and_rejects_unknown_prefixes() {
             "{path}"
         );
     }
+    published.stop().await.expect("native workers settle");
 }
