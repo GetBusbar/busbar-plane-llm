@@ -1,5 +1,29 @@
 # LLM ordinary-test migration
 
+## Native source proof recovery (2026-11-17)
+
+`plane-llm-plugin/tests/source_proofs.rs` executes the plane-owned sources under
+`plane-llm/tests/on_driver`: 31 historical projection test identities and 12
+held/rewrite identities, plus 48 native refusal-render cases in one test. These
+use the admitted MIN-3 image through Harness and PlanePort. Projection checks
+read `PJ_*` facts and `CONVERSATION`; rewrite checks read the subsequent actual
+upstream body. The declared-dialect census also names the native `bedrock-invoke`
+envelope, which carries the Anthropic reasoning shape. No kernel policy is
+simulated in these helpers. This change adds no dependency or SDK pin.
+
+This is partial recovery of the sources removed by `60e8881`, not restoration
+of the kernel/root proof gate. Six access-amendment tests, the whole-content
+projection cap test, hook ordering/privacy/failure-policy tests, and root
+serving/accounting/secret-source/inbound-generation proofs still require their
+native core fixtures and production paths. The old refusal metadata table is
+gone; native rendering does not establish its invariant or the 65 historical
+recording comparisons. The remaining work is tracked by plane-llm issue #11.
+The old `links`/root/inbound metadata is not advertised while those consumers
+remain incompatible. No build or execution result is claimed by this source
+change; CI must execute the restored tests.
+
+## Earlier migration record
+
 Baseline d19e29ac319e7f9dc23e7da4a56ac25cde1bc203 (accepted b5b2129 lineage).
 SDK a35493a5e74cc935ff7dcc15c1af869290da91cb, peer pins, lockfile and public/policy pins
 remain unchanged. No test execution or runtime-equivalence claim accompanies this source change.
