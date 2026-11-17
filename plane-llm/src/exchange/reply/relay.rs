@@ -757,3 +757,26 @@ fn fault_unreadable(protocol: &str, delivered: usize) {
          never 0"
     );
 }
+
+#[cfg(test)]
+mod cut_short_tests {
+    use super::cut_short;
+
+    #[test]
+    fn a_body_that_ends_before_its_value_is_cut_short() {
+        assert!(cut_short(b"[1,2"));
+        assert!(cut_short(b"{\"a\":"));
+    }
+
+    #[test]
+    fn a_complete_or_malformed_body_is_not_cut_short() {
+        assert!(!cut_short(b"{\"a\":1}"));
+        assert!(!cut_short(b"[1,}"));
+    }
+
+    #[test]
+    fn a_body_nested_beyond_the_depth_bound_is_refused_as_too_deep_not_cut_short() {
+        let deep = "[".repeat(10_000);
+        assert!(!cut_short(deep.as_bytes()));
+    }
+}
