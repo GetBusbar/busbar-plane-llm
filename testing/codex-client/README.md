@@ -62,3 +62,30 @@ Primary contracts: official release assets
 [0.169.0](https://github.com/openai/codex/releases/tag/rust-v0.169.0), the pinned
 [app-server model-list tests](https://github.com/openai/codex/blob/d32063f96c2dff1dc96af839b3952abb6acfeda4/codex-rs/app-server/tests/suite/v2/model_list.rs)
 and [exec event schema](https://github.com/openai/codex/blob/d32063f96c2dff1dc96af839b3952abb6acfeda4/codex-rs/exec/src/exec_events.rs).
+
+## Actual-root source consumer contract
+
+The same implementation is available at `testing/codex-client/driver.rs` as:
+
+```rust
+pub fn run_client(binary: &Path, fixture_path: &Path, output: &Path) -> Result<()>;
+```
+
+The result error is `Send + Sync`, so an async actual-root fixture can call it
+through `spawn_blocking` after publishing its real AppHandle and HTTP routes.
+The fixture keeps its actual Store/Secret/Registry owners and serving workers
+alive until the client returns. It must not supply dummy kernel services or
+serve a hand-built replacement catalog.
+
+`prepare.sh <fresh-tool-directory>` prepares the official binaries without
+building the CLI example. Its `clients.json` lists each version, absolute binary
+path and archive/executable SHA256. Recheck the executable hash immediately
+before use. This supports the existing root fixture without a second driver
+implementation or a core dependency in the plugin.
+
+The real plane bag is in `plane-settings.json`; `expected-models.json` is only an
+assertion input. Configure all three actual aliases, allow the test principal to
+see `catalog-ci-a` and `catalog-ci-b`, and deny `catalog-ci-hidden`. The fixture
+must use core's real alias order/namespace and report any mismatch rather than
+normalizing client output to hide it. Both files are CI fixtures and make no
+claim about actual Gemini or Bedrock models.
