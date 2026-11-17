@@ -4,6 +4,47 @@
 #[path = "refusals.rs"]
 mod recorded_refusals;
 
+fn captured_plane(
+    plugins: &busbar_kernel::config::PluginsCfg,
+) -> busbar_plugin_loader::adapters::plane::PlaneDescribe {
+    use busbar_plugin_abi::records::{Records, Reply, Writer as _};
+
+    let described = crate::root::min3_boot::fixture::described(plugins, "busbar-plane-llm")
+        .expect("the actual admitted LLM image declares its vocabulary");
+    let mut frame = Reply::new();
+    for (tag, body) in &described.items {
+        frame
+            .put(*tag, body)
+            .expect("the actual described records fit");
+    }
+    busbar_plugin_loader::adapters::plane::decode_describe(
+        Records::new(frame.as_bytes()),
+        described.methods,
+        described.facts,
+    )
+    .expect("the production decoder reads the actual LLM declaration")
+}
+
+fn captured_rates(
+    plane: &busbar_plugin_loader::adapters::plane::PlaneDescribe,
+) -> std::collections::BTreeMap<String, busbar_kernel::config::RateEntryCfg> {
+    let mut entry = busbar_kernel::config::RateEntryCfg {
+        input_utok: 1.0,
+        ..Default::default()
+    };
+    let free = json::from_value(&json::json!(0)).expect("an exact explicit free unit price");
+    assert!(
+        !plane.usage_classes.is_empty(),
+        "the admitted LLM declares usage"
+    );
+    for class in &plane.usage_classes {
+        if !busbar_contract::records::RESERVED_UNITS.contains(&class.class.as_ref()) {
+            entry.units.insert(class.class.to_string(), free);
+        }
+    }
+    std::collections::BTreeMap::from([("priced-context".into(), entry)])
+}
+
 async fn actual_listener_with_routers(
     app: Arc<busbar_kernel::state::App>,
     config: &busbar_kernel::config::RootCfg,
