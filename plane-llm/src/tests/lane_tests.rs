@@ -345,3 +345,11 @@ fn native_static_probe_path_is_encoded_before_provider_query_options() {
         crate::exchange::attempt::wire_and_canonical_path(lane.path.as_deref().expect("static"));
     assert_eq!(request.target, wire);
 }
+
+#[test]
+fn native_path_base_probe_decline_is_preserved_with_or_without_static_path() {
+    for path in [None, Some("/fixed:invoke")] {
+        let lane = path_lane("anthropic", path, "/v1/projects/p/models", "{}");
+        assert!(crate::exchange::probe::request(&crate::common::TestHost, &lane).is_none());
+    }
+}
