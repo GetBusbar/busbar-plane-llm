@@ -13,15 +13,15 @@ use busbar_plugin_test::errors;
 use busbar_plugin_test::fake_needs::FakeNeeds;
 use busbar_plugin_test::suites::{self, MigrateExpect, PlaneCase, PlaneIn};
 
-/// The canonical bag: format 2, every member defaulted.
-const CANONICAL: &[u8] = br#"{"format": 2}"#;
+/// The canonical bag: format 3, every member defaulted.
+const CANONICAL: &[u8] = br#"{"format": 3}"#;
 
 /// The canonical bag every member written (what a converted bag reads back as).
-const CANONICAL_FULL: &[u8] = br#"{"format": 2,
+const CANONICAL_FULL: &[u8] = br#"{"format": 3,
     "limits": {"default_max_tokens": 2048,
                "reasoning_effort_budgets": {"minimal": 1024, "low": 100, "medium": 8192, "high": 16384}},
     "webhooks": {"openai_responses": true},
-    "interactions": {"models": {}}}"#;
+    "interactions": {"models": {}}, "discovery": {"codex": {"version":1,"profiles":[]}}}"#;
 
 /// What an operator wrote in 1.5.5: core's pools, providers and models beside the plane's own sections.
 const OLDER: &[u8] = br#"{
@@ -135,7 +135,7 @@ fn a_1_5_5_bag_converts_and_hands_core_nothing_of_its_own() {
 fn settings_newer_than_the_plugin_are_refused() {
     suites::migrate(
         &busbar_plane_llm::PLUGIN,
-        br#"{"format": 3}"#,
+        br#"{"format": 4}"#,
         FakeNeeds::new(),
         MigrateExpect::Refused(refused::R_VERSION),
     );

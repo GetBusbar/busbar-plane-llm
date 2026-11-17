@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "x-busbar-settings-profile": "integer-token-v1",
   "title": "llm plane instance settings",
-  "description": "The canonical bag (format 2) and the 1.5.5 shape `open` converts (no format; core's pools, providers and models sections are dropped by the conversion).",
+  "description": "The canonical format-3 plane settings, previous format 2, and the unversioned 1.5.5 shape. Codex profile uniqueness, UTF-8 byte limits, controls and aggregate encoded size are additionally checked by plugin admission.",
   "type": "object",
   "properties": {
     "format": {
@@ -35,10 +35,22 @@
                 {
                   "type": "object",
                   "properties": {
-                    "minimal": {"$ref": "#/$defs/budget", "default": 1024},
-                    "low": {"$ref": "#/$defs/budget", "default": 4096},
-                    "medium": {"$ref": "#/$defs/budget", "default": 8192},
-                    "high": {"$ref": "#/$defs/budget", "default": 16384}
+                    "minimal": {
+                      "$ref": "#/$defs/budget",
+                      "default": 1024
+                    },
+                    "low": {
+                      "$ref": "#/$defs/budget",
+                      "default": 4096
+                    },
+                    "medium": {
+                      "$ref": "#/$defs/budget",
+                      "default": 8192
+                    },
+                    "high": {
+                      "$ref": "#/$defs/budget",
+                      "default": 16384
+                    }
                   }
                 },
                 {
@@ -94,7 +106,8 @@
           "properties": {
             "models": {
               "type": "object",
-              "default": {},
+              "default": {
+              },
               "additionalProperties": {
                 "type": "object",
                 "properties": {
@@ -127,14 +140,71 @@
           "additionalProperties": false
         }
       ]
+    },
+    "discovery": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "codex": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "version",
+            "profiles"
+          ],
+          "properties": {
+            "version": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295,
+              "x-busbar-integer-token": "unsigned",
+              "description": "Version 1 is supported; unsupported versions receive R_VERSION at plugin admission."
+            },
+            "profiles": {
+              "type": "array",
+              "maxItems": 1024,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "alias",
+                  "context_window"
+                ],
+                "properties": {
+                  "alias": {
+                    "$ref": "#/$defs/catalogLabel"
+                  },
+                  "display_name": {
+                    "$ref": "#/$defs/catalogLabel"
+                  },
+                  "context_window": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 2147483647,
+                    "x-busbar-integer-token": "unsigned"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "if": {
-    "required": ["format"]
+    "required": [
+      "format"
+    ]
   },
   "then": {
     "propertyNames": {
-      "enum": ["format", "limits", "webhooks", "interactions"]
+      "enum": [
+        "format",
+        "limits",
+        "webhooks",
+        "interactions",
+        "discovery"
+      ]
     },
     "properties": {
       "limits": {
@@ -142,24 +212,57 @@
           {
             "type": "object",
             "propertyNames": {
-              "enum": ["default_max_tokens", "reasoning_effort_budgets", "request_body_max_bytes"]
+              "enum": [
+                "default_max_tokens",
+                "reasoning_effort_budgets",
+                "request_body_max_bytes"
+              ]
             },
             "properties": {
               "reasoning_effort_budgets": {
                 "anyOf": [
                   {
                     "type": "object",
-                    "propertyNames": {"enum": ["minimal", "low", "medium", "high"]}
+                    "propertyNames": {
+                      "enum": [
+                        "minimal",
+                        "low",
+                        "medium",
+                        "high"
+                      ]
+                    }
                   },
-                  {"type": "null"}
+                  {
+                    "type": "null"
+                  }
                 ]
               }
             }
           },
-          {"type": "null"}
+          {
+            "type": "null"
+          }
         ]
       }
-    }
+    },
+    "allOf": [
+      {
+        "if": {
+          "properties": {
+            "format": {
+              "const": 2
+            }
+          }
+        },
+        "then": {
+          "not": {
+            "required": [
+              "discovery"
+            ]
+          }
+        }
+      }
+    ]
   },
   "$defs": {
     "budget": {
@@ -174,6 +277,12 @@
           "type": "null"
         }
       ]
+    },
+    "catalogLabel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "description": "Admission requires 1–256 UTF-8 bytes, no Unicode controls or surrounding whitespace; alias comparison is exact."
     }
   }
 }
