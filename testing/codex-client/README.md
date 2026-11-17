@@ -47,10 +47,11 @@ provider compatibility, the website picker screenshot, or a live coding task.
 The assembled fixture must retain actual gateway selector/version/auth and
 upstream requests, exercise namespace/grant separation, denied/revoked access,
 and run the cache/failure matrix. Those cases and integration into the existing
-LLM job remain in progress. In particular the old core pin c2533b0d has no
-configured native-plane boot path; qualification requires the integrated,
-published S9 runtime and its concrete fixture, owned separately. Do not replace
-it with a fake catalog server or weaken the test to report success.
+LLM job remain in progress. The source-owned S9 fixture now publishes the actual
+AppHandle and data router, but native provider/model routing remains a separate
+producer dependency. Qualification requires the integrated, published runtime
+and its configured routing path. Do not replace it with a fake catalog server or
+weaken the test to report success.
 
 Live acceptance still requires exact actual Gemini and exact actual Claude via
 Amazon Bedrock, real refreshed picker screenshots and real coding edits with
@@ -89,3 +90,12 @@ see `catalog-ci-a` and `catalog-ci-b`, and deny `catalog-ci-hidden`. The fixture
 must use core's real alias order/namespace and report any mismatch rather than
 normalizing client output to hide it. Both files are CI fixtures and make no
 claim about actual Gemini or Bedrock models.
+
+The adopted upstream design keeps provider/model/pool policy in core. The LLM
+plane declares its provider-key schema and consumes the selected target; it does
+not declare an upstream registration path or own a second provider catalog.
+Adding URLs to the plane settings cannot establish correct member selection,
+wire-model mapping or credential custody. Actual coding qualification must wait
+for those admitted core targets, while catalog-only source proofs may run through
+the real published router. Neither is published-binary qualification until the
+assembled binary and package have executed it in CI.
