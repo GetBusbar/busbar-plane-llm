@@ -385,3 +385,16 @@ fn sse(out: &mut Vec<u8>, event: &str, data: &[u8]) {
 #[cfg(test)]
 #[path = "tests/audit_malformed_invoke_tests.rs"]
 mod audit_malformed_invoke_tests;
+
+#[cfg(test)]
+mod utf8_validity_tests {
+    use super::chunk_event;
+
+    #[test]
+    fn a_chunk_event_with_invalid_utf8_inside_a_string_is_refused() {
+        // `{"a":"\xff"}`, base64: DEP-3, the validity check reads every byte, skipped strings included.
+        assert!(chunk_event(br#"{"bytes":"eyJhIjoi/yJ9"}"#).is_none());
+        // The same event with a valid string is accepted.
+        assert!(chunk_event(br#"{"bytes":"eyJhIjoieCJ9"}"#).is_some());
+    }
+}

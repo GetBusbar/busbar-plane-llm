@@ -314,3 +314,18 @@ impl StopKeyScanner {
             .flatten()
     }
 }
+
+#[cfg(test)]
+mod utf8_validity_tests {
+    use super::isolate_tail_usage_object;
+
+    #[test]
+    fn an_earlier_root_value_with_invalid_utf8_inside_a_string_is_not_skipped_over() {
+        let mut tail = br#"{"x":""#.to_vec();
+        tail.push(0xff);
+        tail.extend_from_slice(br#"","usage":{"n":1}}"#);
+        assert!(isolate_tail_usage_object(&tail, br#""usage""#).is_none());
+        let ok = br#"{"x":"y","usage":{"n":1}}"#;
+        assert!(isolate_tail_usage_object(ok, br#""usage""#).is_some());
+    }
+}
