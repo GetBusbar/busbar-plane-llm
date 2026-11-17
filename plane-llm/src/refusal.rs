@@ -35,7 +35,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_per_dialect_statuses_are_the_1_5_5_ones() {
+    fn authentication_and_budget_follow_the_caller_contract() {
         for code in [
             refused::R_AUTH_REQUIRED,
             refused::R_BAD_CREDENTIAL,
@@ -47,7 +47,7 @@ mod tests {
             assert_eq!(status_for("openai", code, 401), 401);
         }
         assert_eq!(status_for("bedrock", refused::R_BUDGET, 402), 400);
-        assert_eq!(status_for("openai", refused::R_BUDGET, 402), 402);
+        assert_eq!(status_for("openai", refused::R_BUDGET, 402), 429);
         assert_eq!(status_for("bedrock", refused::R_RATE_LIMITED, 429), 429);
     }
 }
