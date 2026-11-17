@@ -733,7 +733,7 @@ fn far_reported_failure(
 
 /// A JSON body that ends before its value does: the far end's transfer stopped short.
 fn cut_short(buf: &[u8]) -> bool {
-    serde_json::from_slice::<serde::de::IgnoredAny>(buf).is_err_and(|e| e.is_eof())
+    busbar_contract::json::parse::<serde::de::IgnoredAny>(buf).is_err_and(|e| e.is_eof())
 }
 
 fn bytes_or_nothing<'a>(out: Vec<u8>) -> Fed<'a> {
