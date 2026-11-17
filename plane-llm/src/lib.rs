@@ -25,6 +25,7 @@
 mod codec;
 mod describe;
 mod dialect;
+mod discovery;
 mod exchange;
 mod host;
 mod migrate;

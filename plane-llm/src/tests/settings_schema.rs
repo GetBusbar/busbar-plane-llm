@@ -3,8 +3,9 @@
 
 //! THE INSTANCE SCHEMA (D_SCHEMA) AND `open` AGREE: core validates a bag against the schema before
 //! `open`, so every bag the schema admits must read (or, newer than this plugin, be refused R_VERSION by
-//! `open` itself), and every bag `open` refuses as unreadable must fail the schema. Both shapes are
-//! covered: the canonical bag (`format` 2) and the 1.5.5 bag `open` converts (no `format`; core's pools,
+//! `open` itself). Cross-record uniqueness and encoded byte bounds are additional admission checks.
+//! Structurally unreadable bags must fail the schema. The supported shapes are
+//! covered: the canonical bag (`format` 3) and the 1.5.5 bag `open` converts (no `format`; core's pools,
 //! providers and models sections ride along and are dropped).
 
 use serde_json::Value;
@@ -25,6 +26,27 @@ fn the_schema_and_open_agree_on_every_shape() {
     let validator = settings_profile::validator(&schema).expect("the schema compiles");
     for (source, accepted) in [
         // The canonical bag.
+        (r#"{"format":3}"#, true),
+        (r#"{"format":3,"discovery":{}}"#, true),
+        (
+            r#"{"format":3,"discovery":{"codex":{"version":1,"profiles":[]}}}"#,
+            true,
+        ),
+        (
+            r#"{"format":3,"discovery":{"codex":{"version":1,"profiles":[{"alias":"coding","context_window":32768}]}}}"#,
+            true,
+        ),
+        (r#"{"format":3,"discovery":null}"#, false),
+        (
+            r#"{"format":3,"discovery":{"codex":{"profiles":[]}}}"#,
+            false,
+        ),
+        (r#"{"format":3,"discovery":{"codex":{"version":1}}}"#, false),
+        (
+            r#"{"format":3,"discovery":{"codex":{"version":1,"profiles":[{"alias":"coding","context_window":0}]}}}"#,
+            false,
+        ),
+        (r#"{"format":2,"discovery":{}}"#, false),
         (r#"{"format":2}"#, true),
         (
             r#"{"format":2,"limits":{"default_max_tokens":50,"request_body_max_bytes":1024,"reasoning_effort_budgets":{"low":1}},"webhooks":{"openai_responses":true},"interactions":{"models":{}}}"#,
@@ -87,7 +109,7 @@ fn a_format_the_plugin_does_not_write_passes_the_schema_and_is_refused_by_open()
     use busbar_plugin_abi::fail::refused;
     let schema = schema();
     let validator = settings_profile::validator(&schema).expect("the schema compiles");
-    for (source, newer) in [(r#"{"format":3}"#, true), (r#"{"format":1}"#, false)] {
+    for (source, newer) in [(r#"{"format":4}"#, true), (r#"{"format":1}"#, false)] {
         let value: Value = serde_json::from_str(source).unwrap();
         assert!(validator.is_valid(&value), "{source}");
         let refusal = settle(source.as_bytes()).unwrap_err();
@@ -146,7 +168,10 @@ fn the_canonical_bag_names_only_the_planes_own_members() {
         .iter()
         .map(|n| n.as_str().expect("a name"))
         .collect();
-    assert_eq!(names, ["format", "limits", "webhooks", "interactions"]);
+    assert_eq!(
+        names,
+        ["format", "limits", "webhooks", "interactions", "discovery"]
+    );
     let written = settle(b"{}")
         .unwrap()
         .write_back
@@ -159,5 +184,8 @@ fn the_canonical_bag_names_only_the_planes_own_members() {
         .map(String::as_str)
         .collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["format", "interactions", "limits", "webhooks"]);
+    assert_eq!(
+        keys,
+        ["discovery", "format", "interactions", "limits", "webhooks"]
+    );
 }

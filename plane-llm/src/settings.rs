@@ -10,7 +10,7 @@
 //! The canonical bag:
 //!
 //! ```json
-//! {"format": 2,
+//! {"format": 3,
 //!  "limits": {"default_max_tokens": 4096,
 //!             "reasoning_effort_budgets": {"minimal": 1024, "low": 4096, "medium": 8192, "high": 16384},
 //!             "request_body_max_bytes": 33554432},
@@ -29,7 +29,7 @@ use crate::exchange::webhook::Webhooks;
 use crate::observations::native_request::NativeConfig;
 
 /// The settings format this plane writes and reads as current.
-pub const FORMAT: u64 = 2;
+pub const FORMAT: u64 = 3;
 
 /// The global output-token default when the settings name none.
 pub const DEFAULT_MAX_TOKENS: u32 = 4096;
@@ -54,6 +54,8 @@ pub struct Settings {
     pub webhooks: Webhooks,
     /// The models this instance serves native Interactions for (none enables nothing).
     pub native: NativeConfig,
+    /// The qualified discovery profiles projected over authorized names.
+    pub(crate) discovery: crate::discovery::Discovery,
 }
 
 impl Default for Settings {
@@ -64,6 +66,7 @@ impl Default for Settings {
             request_body_max_bytes: None,
             webhooks: Webhooks::default(),
             native: NativeConfig::default(),
+            discovery: crate::discovery::Discovery::default(),
         }
     }
 }
@@ -106,6 +109,8 @@ struct Canonical {
     webhooks: Option<Webhooks>,
     #[serde(default)]
     interactions: Option<NativeConfig>,
+    #[serde(default)]
+    discovery: crate::discovery::Discovery,
 }
 
 /// A refusal of the instance's settings, naming what does not read.
@@ -120,12 +125,14 @@ impl Settings {
     /// Read a canonical bag (one JSON object with `format` = [`FORMAT`]).
     pub fn read_canonical(value: Value) -> Result<Settings, Fail> {
         let canonical: Canonical = serde_json::from_value(value).map_err(config_refusal)?;
-        let settings = Settings::of_parts(
+        let mut settings = Settings::of_parts(
             canonical.limits.unwrap_or_default(),
             canonical.webhooks.unwrap_or_default(),
             canonical.interactions.unwrap_or_default(),
         );
         settings.native.validate_shape().map_err(config_refusal)?;
+        settings.discovery = canonical.discovery;
+        settings.discovery.codex.admit()?;
         Ok(settings)
     }
 
@@ -144,6 +151,7 @@ impl Settings {
             request_body_max_bytes: limits.request_body_max_bytes,
             webhooks,
             native,
+            discovery: crate::discovery::Discovery::default(),
         }
     }
 
@@ -163,6 +171,7 @@ impl Settings {
             "limits": limits,
             "webhooks": {"openai_responses": self.webhooks.openai_responses},
             "interactions": self.native,
+            "discovery": self.discovery,
         })
     }
 
@@ -188,6 +197,7 @@ mod tests {
                 openai_responses: true,
             },
             native: NativeConfig::default(),
+            discovery: crate::discovery::Discovery::default(),
         };
         let again = Settings::read_canonical(settings.canonical()).unwrap();
         assert_eq!(again, settings);
