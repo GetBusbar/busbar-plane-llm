@@ -110,6 +110,7 @@ fn route_parameters_read_what_this_plane_shapes_with_and_ignore_the_rest() {
     assert_eq!(
         params,
         Params {
+            path: None,
             default_max_tokens: Some(512),
             reasoning: true,
             prompt_caching: true,
@@ -131,6 +132,7 @@ fn a_targets_lane_carries_its_dialect_wire_model_base_and_parameters() {
     let mut view = target("anthropic", "claude-wire", "{}");
     view.base_path = "/proxy/";
     view.params = Params {
+        path: None,
         default_max_tokens: Some(1024),
         reasoning: true,
         prompt_caching: false,
