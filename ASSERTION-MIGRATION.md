@@ -29,17 +29,22 @@ same admitted Store, and publishes its actual listener plan. The source retains
 the generation's native admission and starts workers after publication. It does
 not reopen the Store, construct a substitute plane, or restore an old door ABI.
 
-`tests/root_context/refusals.rs` restores the complete 65-row historical status
-census through the real listener's sealed refusal callback. It checks kernel
-status selection and native rendering; it does not replay upstream exchanges.
-The historical POST-root fallback assertion is retained as a separate test so
-its contract dispute cannot conceal other results. No assertion is ignored or
-changed to accept the currently missing fallback.
+`tests/root_context/refusals.rs` restores the complete 65-row census:64 declared
+cases use the real listener's sealed refusal callback; the captured unknown
+OpenAI-prefix request crosses the actual router. The adopted HTTP disposition
+changes only Anthropic monetary spend exhaustion to400/invalid_request_error,
+Cohere monetary spend exhaustion to402, and an unconfigured prefix to404.
+Historical recordings remain immutable. NoRate400 remains asserted on a declared
+inference endpoint. Actual named/ad-hoc Anthropic patterns remain positive route
+cases; arbitrary suffixes, bare unknown paths and misleading Anthropic headers
+cannot create a claimant. These tests do not replay upstream exchanges.
 
 This source candidate requires the coordinated core inbound ownership change
-and native `PlaneFixture::served`/listener-refusal producers. Native Store
-bootstrap, provider/model configuration, and the disputed budget/fallback
-contracts remain integration prerequisites. The source has only been formatted;
+and native `PlaneFixture::served`/listener-refusal producers. SQLite staging now
+uses its real native stamp, and admitted image declarations supply the grammar,
+dialects and usage classes. Native physical-listener and provider/model resolver
+producers remain integration prerequisites. Audit/no-dial and a genuinely
+configured prefix require the complete serving cohort. The source has only been formatted;
 no red, green, restored-runtime, or root-gate completion is claimed. Legacy
 `links` and root-source metadata remain absent because the remaining root suites
 have not yet been ported. Issue #11 remains open.
