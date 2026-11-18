@@ -22,36 +22,47 @@
 )]
 
 use super::*;
+use crate::codec::json::write_into;
 use crate::codec::keys;
+use serde::Serialize;
+
+/// The envelope, its members declared in key order (a struct is written in declaration order).
+#[derive(Serialize)]
+struct Envelope<'a> {
+    error: ErrorBody<'a>,
+    request_id: Option<&'a str>,
+    #[serde(rename = "type")]
+    kind: &'a str,
+}
+
+#[derive(Serialize)]
+struct ErrorBody<'a> {
+    message: &'a str,
+    #[serde(rename = "type")]
+    kind: &'a str,
+}
 
 impl AnthropicWriter {
-    /// Build the native error envelope for a resolved `error.type`. Native bodies carry a top-level
-    /// `request_id`; busbar mints one since its absence is a tell.
-    pub(super) fn error_envelope(
+    /// Write the native error envelope for a resolved `error.type` onto `out`. Native bodies carry a
+    /// top-level `request_id`; busbar mints one since its absence is a tell (`null` when the host has
+    /// no entropy to mint it from).
+    pub(super) fn write_error_envelope(
         host: &dyn crate::codec::cells::CodecHost,
         error_type: &str,
         message: &str,
-    ) -> Value {
-        let mut envelope = Self::error_envelope_with_request_id(error_type, message, "");
-        envelope[super::REQUEST_ID] =
-            Self::envelope_request_id(host).map_or(Value::new(), |id| Value::from(id.as_str()));
-        envelope
-    }
-
-    /// The same envelope with the `request_id` supplied (see [`request_id_from_entropy`]), for a
-    /// caller that may not read a random source.
-    pub(crate) fn error_envelope_with_request_id(
-        error_type: &str,
-        message: &str,
-        request_id: &str,
-    ) -> Value {
-        json!({
-            (keys::TYPE): keys::ERROR_WORD,
-            (keys::ERROR_WORD): {
-                (keys::TYPE): error_type,
-                (keys::MESSAGE): message,
+        out: &mut Vec<u8>,
+    ) {
+        let request_id = Self::envelope_request_id(host);
+        write_into(
+            out,
+            &Envelope {
+                error: ErrorBody {
+                    message,
+                    kind: error_type,
+                },
+                request_id: request_id.as_deref(),
+                kind: keys::ERROR_WORD,
             },
-            (super::REQUEST_ID): request_id,
-        })
+        );
     }
 }

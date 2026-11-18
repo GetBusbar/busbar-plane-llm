@@ -245,7 +245,7 @@ impl AnthropicWriter {
         message: &str,
     ) -> Value {
         if status == STATUS_OVERLOADED || status == STATUS_ANTHROPIC_OVERLOADED {
-            return Self::error_envelope(host, ERR_TYPE_OVERLOADED, message);
+            return Self::envelope_tree(host, ERR_TYPE_OVERLOADED, message);
         }
         let anthropic_type = match kind {
             "invalid_request" | "bad_request" => ERR_TYPE_INVALID_REQUEST,
@@ -267,7 +267,18 @@ impl AnthropicWriter {
 
             other => other,
         };
-        Self::error_envelope(host, anthropic_type, message)
+        Self::envelope_tree(host, anthropic_type, message)
+    }
+
+    /// The native error envelope as the plane's tree, read back from the bytes `auth.rs` writes.
+    fn envelope_tree(
+        host: &dyn crate::codec::cells::CodecHost,
+        error_type: &str,
+        message: &str,
+    ) -> Value {
+        let mut bytes = Vec::new();
+        Self::write_error_envelope(host, error_type, message, &mut bytes);
+        crate::codec::json::parse::<Value>(&bytes).unwrap_or_default()
     }
 
     /// The request body written as the plane's tree.
@@ -757,7 +768,7 @@ impl AnthropicWriter {
                     stop_sequence
                         .as_deref()
                         .map(Value::from)
-                        .unwrap_or(Value::new()),
+                        .unwrap_or_default(),
                 );
 
                 delta_obj.insert(
@@ -869,7 +880,7 @@ impl AnthropicWriter {
                         resp.stop_detail.as_ref()
                     ))
                 })
-                .unwrap_or(Value::new()),
+                .unwrap_or_default(),
         );
 
         match &resp.stop_sequence {
