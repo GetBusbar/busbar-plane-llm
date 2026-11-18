@@ -418,7 +418,7 @@ fn test_gemini_read_response_events_function_call() {
                 delta: IrDelta::InputJsonDelta(json_str),
                 ..
             } => {
-                if let Ok(args) = serde_json::from_str::<Value>(json_str) {
+                if let Some(args) = tree::try_read((json_str).as_bytes()) {
                     if args.get("location").is_some() {
                         found_tool_args_delta = true;
                     }
@@ -448,7 +448,7 @@ fn openai_sse_chunks(bytes: &[u8]) -> Vec<Value> {
         if payload.is_empty() || payload == "[DONE]" {
             continue;
         }
-        if let Ok(v) = serde_json::from_str::<Value>(payload) {
+        if let Some(v) = tree::try_read((payload).as_bytes()) {
             chunks.push(v);
         }
     }
@@ -686,7 +686,7 @@ fn test_bedrock_ingress_ir_usage_carries_real_tokens() {
 
     assert!(!binary_out.is_empty(), "binary frames were emitted");
     assert!(
-        serde_json::from_slice::<Value>(&binary_out).is_err(),
+        tree::try_read(&binary_out).is_none(),
         "translator output is binary eventstream framing, not a JSON document"
     );
 

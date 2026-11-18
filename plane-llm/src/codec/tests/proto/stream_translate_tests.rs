@@ -133,7 +133,7 @@ fn test_all_protocols_stream_write_read_roundtrip_preserves_text_and_terminal() 
 /// two shapes `StreamTranslate`'s own output takes on the ingress side.
 fn encode_wire_frame(is_eventstream: bool, event_type: &str, data: &Value, out: &mut Vec<u8>) {
     if is_eventstream {
-        let payload = serde_json::to_vec(data).unwrap_or_default();
+        let payload = tree::bytes(data);
         out.extend_from_slice(&crate::codec::eventstream::encode_frame(
             event_type, &payload,
         ));
@@ -236,11 +236,7 @@ fn decode_wire_frames(is_eventstream: bool, bytes: &[u8]) -> Vec<(String, Value)
         let mut buf = bytes.to_vec();
         crate::codec::eventstream::drain_frames(&mut buf)
             .into_iter()
-            .filter_map(|(et, payload)| {
-                serde_json::from_slice::<Value>(&payload)
-                    .ok()
-                    .map(|d| (et, d))
-            })
+            .filter_map(|(et, payload)| tree::try_read(&payload).map(|d| (et, d)))
             .collect()
     } else {
         let mut frames = Vec::new();
@@ -255,7 +251,7 @@ fn decode_wire_frames(is_eventstream: bool, bytes: &[u8]) -> Vec<(String, Value)
             if data_str.is_empty() || data_str == SSE_DONE_SENTINEL {
                 continue;
             }
-            if let Ok(data) = serde_json::from_str::<Value>(&data_str) {
+            if let Some(data) = tree::try_read((&data_str).as_bytes()) {
                 frames.push((event_type.to_string(), data));
             }
         }
@@ -1277,7 +1273,7 @@ fn stream_gemini_multi_citation_without_anthropic_state_is_audited() {
         let Some(json) = line.strip_prefix("data:") else {
             continue;
         };
-        let Ok(body) = serde_json::from_str::<Value>(json.trim()) else {
+        let Some(body) = tree::try_read((json.trim()).as_bytes()) else {
             continue;
         };
         assert!(
@@ -1318,7 +1314,7 @@ fn stream_gemini_multi_citation_yields_separate_single_object_cohere_events() {
         let Some(json) = line.strip_prefix("data:") else {
             continue;
         };
-        let Ok(body) = serde_json::from_str::<Value>(json.trim()) else {
+        let Some(body) = tree::try_read((json.trim()).as_bytes()) else {
             continue;
         };
 

@@ -199,8 +199,7 @@ fn test_probe_body_valid_for_all_protocols() {
             .writer()
             .probe_body(crate::codec::test_host::HOST, "my-model");
         assert!(!body.is_empty(), "{name}: probe body must be non-empty");
-        let v: Value =
-            serde_json::from_slice(&body).unwrap_or_else(|e| panic!("{name}: invalid JSON: {e}"));
+        let v: Value = tree::try_read(&body).unwrap_or_else(|| panic!("{name}: invalid JSON"));
         assert!(v.is_object(), "{name}: probe body must be a JSON object");
     }
 }
@@ -2472,8 +2471,8 @@ mod ir_property_tests {
     fn assert_stripped_ok(input: &str) -> String {
         let out = crate::codec::dialect::strip_top_level_usage_member(input)
             .unwrap_or_else(|| panic!("expected a byte-level strip for: {input}"));
-        let parsed: Value = serde_json::from_str(&out)
-            .unwrap_or_else(|e| panic!("stripped output invalid: {e}: {out}"));
+        let parsed: Value = tree::try_read(out.as_bytes())
+            .unwrap_or_else(|| panic!("stripped output invalid: {out}"));
         assert!(
             parsed.get("usage").is_none(),
             "top-level usage must be gone: {out}"
