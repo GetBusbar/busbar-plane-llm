@@ -7,6 +7,7 @@
 //! scenario also asserts the answer it measures is a success.
 
 use crate::codec::cells::CodecHost;
+use crate::common::tree::{self, json};
 use crate::exchange::attempt::{build, stream_intent};
 use crate::exchange::reply::{At, Reply, ReplyCtx};
 use crate::exchange::shaping::Shaping;
@@ -33,7 +34,7 @@ const AT: At = At {
 };
 
 fn shaping() -> Shaping {
-    Shaping::from_settings(&serde_json::json!({
+    Shaping::from_settings(&tree::shared(&json!({
         "providers": {
             "oai": { "protocol": "openai", "base_url": "https://openai.invalid" },
             "ant": { "protocol": "anthropic", "base_url": "https://anthropic.invalid" }
@@ -43,7 +44,7 @@ fn shaping() -> Shaping {
             "claude": { "provider": "ant" }
         },
         "pools": { "p": { "members": ["gpt-4o"] }, "q": { "members": ["claude"] } }
-    }))
+    })))
     .expect("a well-formed generation reads")
 }
 

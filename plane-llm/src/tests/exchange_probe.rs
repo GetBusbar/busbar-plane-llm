@@ -5,16 +5,16 @@
 
 use crate::common;
 
+use crate::common::tree::{self, json, JsonValueTrait};
 use crate::exchange::probe::{probe_path, request};
 use crate::exchange::shaping::Shaping;
 use common::TestHost;
-use serde_json::json;
 
 /// The handle every codec call here is handed.
 const HOST: &dyn crate::codec::cells::CodecHost = &TestHost;
 
 fn shaping() -> Shaping {
-    Shaping::from_settings(&json!({
+    Shaping::from_settings(&tree::shared(&json!({
         "providers": {
             "oai": { "protocol": "openai", "base_url": "https://a" },
             "ant": { "protocol": "anthropic", "base_url": "https://b" },
@@ -32,7 +32,7 @@ fn shaping() -> Shaping {
             "res": { "provider": "res" }, "coh": { "provider": "coh" },
             "vtx": { "provider": "vtx" }, "fix": { "provider": "fix" }
         }
-    }))
+    })))
     .expect("reads")
 }
 
@@ -85,11 +85,11 @@ fn field_value<'a>(r: &'a crate::exchange::attempt::FarRequest, name: &str) -> &
 fn test_probe_sends_native_user_agent_and_accept_headers() {
     use crate::exchange::arrive::arrive;
     use crate::exchange::attempt::build;
-    let s = Shaping::from_settings(&json!({
+    let s = Shaping::from_settings(&tree::shared(&json!({
         "providers": { "ant": { "protocol": "anthropic", "base_url": "https://b" } },
         "models": { "claude": { "provider": "ant" } },
         "pools": { "p": { "members": ["claude"] } }
-    }))
+    })))
     .expect("reads");
     let lane = s.lane("claude").expect("lane");
     let probe = request(HOST, lane).expect("probed");
@@ -154,14 +154,14 @@ fn test_probe_signs_and_sends_same_encoded_path_for_reserved_chars() {
 fn a_probe_carries_the_lanes_static_fields_as_organic_traffic_does() {
     use crate::exchange::arrive::arrive;
     use crate::exchange::attempt::build;
-    let s = Shaping::from_settings(&json!({
+    let s = Shaping::from_settings(&tree::shared(&json!({
         "providers": {
             "ant": { "protocol": "anthropic", "base_url": "https://b" },
             "key": { "protocol": "anthropic", "base_url": "https://c", "auth": "api-key" }
         },
         "models": { "claude": { "provider": "ant" }, "keyed": { "provider": "key" } },
         "pools": { "p": { "members": ["claude"] }, "k": { "members": ["keyed"] } }
-    }))
+    })))
     .expect("reads");
     let head: Vec<(&[u8], &[u8])> =
         vec![(b"content-type".as_slice(), b"application/json".as_slice())];
@@ -195,7 +195,7 @@ fn a_probe_carries_the_lanes_static_fields_as_organic_traffic_does() {
 fn probes_apply_the_same_provider_options_as_organic_requests() {
     use crate::exchange::{arrive::arrive, attempt::build};
     use crate::options::Place;
-    let shaping = Shaping::from_settings(&json!({
+    let shaping = Shaping::from_settings(&tree::shared(&json!({
         "providers": {
             "azure": {"protocol":"openai", "base_url":"https://azure.invalid",
                 "path":"/azure/chat", "api-version":"2024-10-21", "OpenAI-Project":"project-1"},
@@ -210,14 +210,13 @@ fn probes_apply_the_same_provider_options_as_organic_requests() {
             "azure":{"provider":"azure"}, "anthropic":{"provider":"anthropic"},
             "google":{"provider":"google"}, "invoke":{"provider":"aws","protocol":"bedrock-invoke"}
         }
-    })).expect("configured native options read");
+    }))).expect("configured native options read");
     let caller: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
     for model in ["azure", "anthropic", "google", "invoke"] {
         let lane = shaping.lane(model).unwrap();
         let probe = request(HOST, lane).expect("probe");
-        let body = serde_json::to_vec(&json!({"model":model,"max_tokens":5,
-            "messages":[{"role":"user","content":"hi"}]}))
-        .unwrap();
+        let body = tree::bytes(&json!({"model":model,"max_tokens":5,
+            "messages":[{"role":"user","content":"hi"}]}));
         let arrived = arrive("POST", "/v1/messages", caller, &body, &()).unwrap();
         let organic = build(HOST, &arrived, caller, &shaping, "", model).unwrap();
         assert_eq!(probe.target, organic.target, "{model}");

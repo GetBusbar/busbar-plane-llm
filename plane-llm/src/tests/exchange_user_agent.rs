@@ -7,8 +7,8 @@
 
 use crate::common;
 
+use crate::common::tree::{self, json};
 use common::TestHost;
-use serde_json::json;
 
 use crate::exchange::arrive::arrive;
 use crate::exchange::attempt::{build, FarRequest};
@@ -18,7 +18,7 @@ use crate::exchange::shaping::Shaping;
 const HOST: &dyn crate::codec::cells::CodecHost = &TestHost;
 
 fn shaping() -> Shaping {
-    Shaping::from_settings(&json!({
+    Shaping::from_settings(&tree::shared(&json!({
         "providers": {
             "oai": { "protocol": "openai", "base_url": "https://api.example" },
             "ant": { "protocol": "anthropic", "base_url": "https://anthropic.example" },
@@ -30,7 +30,7 @@ fn shaping() -> Shaping {
             "gem": { "provider": "goo", "upstream_model": "gemini-pro" }
         },
         "pools": { "p": { "members": ["gpt", "claude", "gem"] } }
-    }))
+    })))
     .expect("reads")
 }
 
@@ -113,7 +113,7 @@ fn a_translated_far_end_sees_the_far_dialect_s_fingerprint_never_the_caller_s() 
 
 /// One member per far dialect, so every dialect's fingerprint is read off a request the plane builds.
 fn every_dialect() -> Shaping {
-    Shaping::from_settings(&json!({
+    Shaping::from_settings(&tree::shared(&json!({
         "providers": {
             "oai": { "protocol": "openai", "base_url": "https://api.example" },
             "ant": { "protocol": "anthropic", "base_url": "https://anthropic.example" },
@@ -131,7 +131,7 @@ fn every_dialect() -> Shaping {
             "command": { "provider": "coh" }
         },
         "pools": { "p": { "members": ["gpt", "claude", "gem", "bedrock-claude", "resp", "command"] } }
-    }))
+    })))
     .expect("reads")
 }
 

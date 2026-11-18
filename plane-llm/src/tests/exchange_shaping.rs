@@ -3,12 +3,11 @@
 
 //! The shaping tables, read from the settings object.
 
-use serde_json::json;
+use crate::common::tree::{self, json, JsonValueTrait, Value};
 
 use crate::codec::egress_prep::MaxOutputKey;
 use crate::exchange::settings::glob_match;
 use crate::exchange::shaping::*;
-use serde_json::Value;
 
 fn settings() -> Value {
     json!({
@@ -33,7 +32,7 @@ fn settings() -> Value {
 
 #[test]
 fn a_lane_carries_the_fields_that_shape_its_request() {
-    let s = Shaping::from_settings(&settings()).expect("reads");
+    let s = Shaping::from_settings(&tree::shared(&settings())).expect("reads");
     let gpt = s.lane("gpt").expect("gpt");
     assert_eq!(gpt.dialect, "openai");
     assert_eq!(gpt.wire_model(), "o1-mini");
@@ -52,7 +51,7 @@ fn a_lane_carries_the_fields_that_shape_its_request() {
 
 #[test]
 fn a_member_s_own_reasoning_wins_in_its_pool_only() {
-    let s = Shaping::from_settings(&settings()).expect("reads");
+    let s = Shaping::from_settings(&tree::shared(&settings())).expect("reads");
     assert_eq!(s.reasoning("main", "gpt"), Some(true));
     assert_eq!(s.reasoning("alt", "gpt"), Some(false));
     assert_eq!(s.reasoning("main", "claude"), Some(true));
@@ -63,22 +62,22 @@ fn a_member_s_own_reasoning_wins_in_its_pool_only() {
 fn a_generation_the_plane_cannot_serve_is_refused() {
     let mut v = settings();
     v["models"]["x"] = json!({ "provider": "nobody" });
-    assert!(Shaping::from_settings(&v)
+    assert!(Shaping::from_settings(&tree::shared(&v))
         .unwrap_err()
         .contains("unknown provider"));
     let mut v = settings();
     v["providers"]["oai"]["protocol"] = json!("klingon");
-    assert!(Shaping::from_settings(&v)
+    assert!(Shaping::from_settings(&tree::shared(&v))
         .unwrap_err()
         .contains("unknown protocol"));
     let mut v = settings();
     v["pools"]["alt"]["members"] = json!([{ "model": "gpt", "context_max": 9000 }]);
-    assert!(Shaping::from_settings(&v)
+    assert!(Shaping::from_settings(&tree::shared(&v))
         .unwrap_err()
         .contains("conflicting context_max"));
     let mut v = settings();
     v["pools"]["alt"]["members"] = json!(["ghost"]);
-    assert!(Shaping::from_settings(&v)
+    assert!(Shaping::from_settings(&tree::shared(&v))
         .unwrap_err()
         .contains("unknown model"));
 }
@@ -87,17 +86,17 @@ fn a_generation_the_plane_cannot_serve_is_refused() {
 #[test]
 fn a_pools_section_dealt_alone_names_no_unknown_model() {
     let dealt = json!({ "pools": { "op": { "members": [{ "model": "test-model" }] } } });
-    Shaping::from_settings(&dealt).expect("the dealt section alone reads");
+    Shaping::from_settings(&tree::shared(&dealt)).expect("the dealt section alone reads");
     let mut stated = dealt.clone();
     stated["models"] = json!({});
-    assert!(Shaping::from_settings(&stated)
+    assert!(Shaping::from_settings(&tree::shared(&stated))
         .unwrap_err()
         .contains("unknown model"));
 }
 
 #[test]
 fn empty_settings_are_an_empty_generation_with_the_defaults() {
-    let s = Shaping::from_settings(&json!({})).expect("reads");
+    let s = Shaping::from_settings(&tree::shared(&json!({}))).expect("reads");
     assert!(s.lanes.is_empty());
     assert_eq!(s.default_max_tokens, DEFAULT_MAX_TOKENS);
     assert_eq!(s.reasoning_budgets, DEFAULT_REASONING_BUDGETS);
@@ -108,15 +107,17 @@ fn empty_settings_are_an_empty_generation_with_the_defaults() {
 /// with, and the kernel's own 32 MiB default when it handed none.
 #[test]
 fn the_translate_cap_is_the_one_the_settings_carry_else_the_default() {
-    let s = Shaping::from_settings(&json!({ "limits": { "request_body_max_bytes": 131072 } }))
-        .expect("reads");
+    let s = Shaping::from_settings(&tree::shared(
+        &json!({ "limits": { "request_body_max_bytes": 131072 } }),
+    ))
+    .expect("reads");
     assert_eq!(s.translate_cap(), 131_072);
-    let s = Shaping::from_settings(&settings()).expect("reads");
+    let s = Shaping::from_settings(&tree::shared(&settings())).expect("reads");
     assert_eq!(
         s.translate_cap(),
         crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT
     );
-    let s = Shaping::from_settings(&json!({})).expect("reads");
+    let s = Shaping::from_settings(&tree::shared(&json!({}))).expect("reads");
     assert_eq!(
         s.translate_cap(),
         crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT
@@ -138,7 +139,7 @@ fn effective_reasoning_member_override_wins() {
     let mut v = settings();
 
     v["pools"]["quiet"] = json!({ "members": [ { "model": "claude", "reasoning": false } ] });
-    let s = Shaping::from_settings(&v).expect("reads");
+    let s = Shaping::from_settings(&tree::shared(&v)).expect("reads");
     assert_eq!(
         s.reasoning("main", "gpt"),
         Some(true),
@@ -183,7 +184,7 @@ fn effective_reasoning_member_override_wins() {
 fn a_models_protocol_overrides_its_providers_and_an_unknown_one_is_refused() {
     let mut v = settings();
     v["models"]["gpt-as-ant"] = json!({ "provider": "oai", "protocol": "anthropic" });
-    let s = Shaping::from_settings(&v).expect("reads");
+    let s = Shaping::from_settings(&tree::shared(&v)).expect("reads");
     assert_eq!(s.lane("gpt-as-ant").expect("the lane").dialect, "anthropic");
     assert_eq!(
         s.lane("gpt").expect("the sibling").dialect,
@@ -192,7 +193,7 @@ fn a_models_protocol_overrides_its_providers_and_an_unknown_one_is_refused() {
     );
     let mut v = settings();
     v["models"]["gpt"]["protocol"] = json!("klingon");
-    let refused = Shaping::from_settings(&v).unwrap_err();
+    let refused = Shaping::from_settings(&tree::shared(&v)).unwrap_err();
     assert!(
         refused.contains("model 'gpt' uses unknown protocol 'klingon'"),
         "{refused}"
@@ -208,8 +209,8 @@ fn an_empty_model_capabilities_reads_as_an_absent_one() {
     let mut empty = settings();
     empty["providers"]["ant"]["model_capabilities"] = json!([]);
     let (absent, empty) = (
-        Shaping::from_settings(&absent).expect("reads"),
-        Shaping::from_settings(&empty).expect("reads"),
+        Shaping::from_settings(&tree::shared(&absent)).expect("reads"),
+        Shaping::from_settings(&tree::shared(&empty)).expect("reads"),
     );
     assert_eq!(
         absent.lane("claude"),

@@ -1,6 +1,7 @@
 //! A refusal wears the dialect's own shape.
 
 use crate::common;
+use crate::common::tree::{self, JsonValueMutTrait, JsonValueTrait, Value};
 
 use common::SevensHost;
 
@@ -16,13 +17,13 @@ const DIALECTS: &[&str] = &[
 
 /// Drop the minted identifier from an envelope, so two envelopes can be compared on everything else.
 fn without_minted_id(bytes: &[u8]) -> String {
-    let Ok(mut value) = crate::codec::json::legacy::parse::<serde_json::Value>(bytes) else {
+    let Some(mut value) = tree::try_read(bytes) else {
         return String::from_utf8_lossy(bytes).into_owned();
     };
     if let Some(obj) = value.as_object_mut() {
-        obj.remove("request_id");
+        obj.remove(&"request_id");
     }
-    crate::codec::json::legacy::to_string(&value)
+    crate::codec::json::to_string(&value)
         .unwrap_or_else(|_| String::from_utf8_lossy(bytes).into_owned())
 }
 
@@ -63,8 +64,7 @@ fn configured_spend_caps_have_native_status_and_body_without_invented_retry() {
         );
         assert_eq!(result.status, status, "{dialect}");
         assert_eq!(head_value(&result.fields, "retry-after"), None, "{dialect}");
-        let body: serde_json::Value =
-            crate::codec::json::legacy::parse(&result.body).expect("JSON refusal");
+        let body: Value = tree::read(&result.body);
         match dialect {
             "anthropic" => {
                 assert_eq!(body["error"]["type"], "invalid_request_error");
@@ -155,8 +155,7 @@ fn test_anthropic_ingress_error_request_id_header_matches_body() {
         header_rid.starts_with("req_"),
         "request-id header carries the Anthropic req_ shape; got {header_rid}"
     );
-    let body: serde_json::Value =
-        crate::codec::json::legacy::parse(&rendered.body).expect("a refusal is a document");
+    let body: Value = tree::read(&rendered.body);
     assert_eq!(
         body["request_id"].as_str(),
         Some(header_rid.as_str()),
@@ -267,10 +266,9 @@ fn every_refusal_class_renders_byte_identically_on_both_paths() {
                 "{name} on the {dialect} wire is not the dialect's own envelope"
             );
 
-            let sent: serde_json::Value =
-                crate::codec::json::legacy::parse(&rendered.body).expect("a refusal is a document");
+            let sent: Value = tree::read(&rendered.body);
             let mut head = vec![("content-type".to_string(), b"application/json".to_vec())];
-            head.extend(codec.error_response_fields(SEVENS, kind, &sent));
+            head.extend(codec.error_response_fields(SEVENS, kind, &tree::shared(&sent)));
             if retry != 0 {
                 head.push(("retry-after".to_string(), b"30".to_vec()));
             }
@@ -287,8 +285,7 @@ fn every_refusal_class_renders_byte_identically_on_both_paths() {
     }
 
     let over = render(SEVENS, "openai", 429, KIND_INSUFFICIENT_QUOTA, "quota", 0);
-    let over: serde_json::Value =
-        crate::codec::json::legacy::parse(&over.body).expect("a document");
+    let over: Value = tree::read(&over.body);
     assert_eq!(over["error"]["type"], "insufficient_quota");
     assert_eq!(over["error"]["code"], "insufficient_quota");
     let ctx = render(
@@ -299,7 +296,7 @@ fn every_refusal_class_renders_byte_identically_on_both_paths() {
         "too long",
         0,
     );
-    let ctx: serde_json::Value = crate::codec::json::legacy::parse(&ctx.body).expect("a document");
+    let ctx: Value = tree::read(&ctx.body);
     assert_eq!(ctx["error"]["type"], "invalid_request_error");
     let no_pool = render(SEVENS, "openai", 404, KIND_NOT_FOUND, "no pool", 0);
     assert_eq!(no_pool.status, 404);

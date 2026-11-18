@@ -8,7 +8,7 @@
 //! covered: the canonical bag (`format` 3) and the 1.5.5 bag `open` converts (no `format`; core's pools,
 //! providers and models sections ride along and are dropped).
 
-use serde_json::Value;
+use crate::common::tree::{self, JsonContainerTrait, JsonValueTrait, Value};
 
 use crate::migrate::settle;
 use crate::settings::SCHEMA;
@@ -17,13 +17,14 @@ use crate::settings::SCHEMA;
 mod settings_profile;
 
 fn schema() -> Value {
-    serde_json::from_str(SCHEMA).expect("the schema is JSON")
+    tree::read_str(SCHEMA)
 }
 
 #[test]
 fn the_schema_and_open_agree_on_every_shape() {
     let schema = schema();
-    let validator = settings_profile::validator(&schema).expect("the schema compiles");
+    let validator =
+        settings_profile::validator(&tree::shared(&schema)).expect("the schema compiles");
     for (source, accepted) in [
         // The canonical bag.
         (r#"{"format":3}"#, true),
@@ -92,13 +93,17 @@ fn the_schema_and_open_agree_on_every_shape() {
         (r#"[]"#, false),
         (r#"null"#, false),
     ] {
-        let value: Value = serde_json::from_str(source).unwrap();
+        let value: Value = tree::read_str(source);
         assert_eq!(
             settle(source.as_bytes()).is_ok(),
             accepted,
             "open: {source}"
         );
-        assert_eq!(validator.is_valid(&value), accepted, "schema: {source}");
+        assert_eq!(
+            validator.is_valid(&tree::shared(&value)),
+            accepted,
+            "schema: {source}"
+        );
     }
 }
 
@@ -108,10 +113,11 @@ fn the_schema_and_open_agree_on_every_shape() {
 fn a_format_the_plugin_does_not_write_passes_the_schema_and_is_refused_by_open() {
     use busbar_plugin_abi::fail::refused;
     let schema = schema();
-    let validator = settings_profile::validator(&schema).expect("the schema compiles");
+    let validator =
+        settings_profile::validator(&tree::shared(&schema)).expect("the schema compiles");
     for (source, newer) in [(r#"{"format":4}"#, true), (r#"{"format":1}"#, false)] {
-        let value: Value = serde_json::from_str(source).unwrap();
-        assert!(validator.is_valid(&value), "{source}");
+        let value: Value = tree::read_str(source);
+        assert!(validator.is_valid(&tree::shared(&value)), "{source}");
         let refusal = settle(source.as_bytes()).unwrap_err();
         assert_eq!(refusal.code(), refused::R_VERSION, "{source}");
         assert_eq!(refusal.text().starts_with("NEWER"), newer, "{source}");
@@ -125,8 +131,8 @@ fn a_format_the_plugin_does_not_write_passes_the_schema_and_is_refused_by_open()
 fn the_integer_tokens_match_opens_parser() {
     let schema = schema();
     assert_eq!(schema["x-busbar-settings-profile"], "integer-token-v1");
-    let profile = settings_profile::validator(&schema).unwrap();
-    let standard = jsonschema::validator_for(&schema).unwrap();
+    let profile = settings_profile::validator(&tree::shared(&schema)).unwrap();
+    let standard = jsonschema::validator_for(&tree::shared(&schema)).unwrap();
     for (pointer, template) in [
         ("/properties/format", r#"{"format":TOKEN}"#),
         (
@@ -143,15 +149,22 @@ fn the_integer_tokens_match_opens_parser() {
         ),
     ] {
         assert_eq!(
-            schema.pointer(pointer).unwrap()["x-busbar-integer-token"],
+            tree::at(&schema, pointer).unwrap()["x-busbar-integer-token"],
             "unsigned",
             "{pointer}"
         );
         for (token, accepted) in [("2", true), ("2.0", false), ("2e0", false), ("2E+0", false)] {
             let text = template.replace("TOKEN", token);
-            let value: Value = serde_json::from_str(&text).unwrap();
-            assert!(standard.is_valid(&value), "a mathematical integer: {text}");
-            assert_eq!(profile.is_valid(&value), accepted, "profile: {text}");
+            let value: Value = tree::read_str(&text);
+            assert!(
+                standard.is_valid(&tree::shared(&value)),
+                "a mathematical integer: {text}"
+            );
+            assert_eq!(
+                profile.is_valid(&tree::shared(&value)),
+                accepted,
+                "profile: {text}"
+            );
             assert_eq!(settle(text.as_bytes()).is_ok(), accepted, "open: {text}");
         }
     }
@@ -176,12 +189,12 @@ fn the_canonical_bag_names_only_the_planes_own_members() {
         .unwrap()
         .write_back
         .expect("a 1.5.5 bag converts");
-    let written: Value = serde_json::from_slice(&written).unwrap();
+    let written: Value = tree::read(&written);
     let mut keys: Vec<&str> = written
         .as_object()
         .unwrap()
-        .keys()
-        .map(String::as_str)
+        .iter()
+        .map(|(key, _)| key)
         .collect();
     keys.sort();
     assert_eq!(
