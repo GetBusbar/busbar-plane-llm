@@ -598,7 +598,7 @@ impl ResponsesReader {
                                         signature,
                                         redacted: false,
                                         cache_control: None,
-                                        kind: super::slots::reasoning_kind(item),
+                                        kind: super::reasoning_kind_tree(item),
                                         signature_origin,
                                     }],
                                 });
@@ -686,7 +686,7 @@ impl ResponsesReader {
                     None => tool_val.get(keys::NAME).is_some(),
                 };
                 if !is_function {
-                    if let Some(hosted) = super::slots::read_hosted_tool(tool_val) {
+                    if let Some(hosted) = super::read_hosted_tool_tree(tool_val) {
                         hosted_tools.push(hosted);
                         continue;
                     }
@@ -975,7 +975,7 @@ impl ResponsesReader {
                                 index: idx,
 
                                 block: crate::codec::ir::IrBlockMeta::Thinking {
-                                    kind: data.get(ITEM).and_then(super::slots::reasoning_kind),
+                                    kind: data.get(ITEM).and_then(super::reasoning_kind_tree),
                                 },
                                 refusal: false,
                             });
@@ -1564,7 +1564,7 @@ impl ResponsesReader {
                                 signature,
                                 redacted: false,
                                 cache_control: None,
-                                kind: super::slots::reasoning_kind(item),
+                                kind: super::reasoning_kind_tree(item),
                                 signature_origin,
                             });
                             block_origins

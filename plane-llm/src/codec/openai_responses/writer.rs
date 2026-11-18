@@ -426,7 +426,7 @@ impl ResponsesWriter {
                                         json!(synthesize_item_id(host, ITEM_ID_PREFIX_RS)?),
                                     );
 
-                                    super::slots::insert_reasoning_text(&mut item, text, *kind);
+                                    super::write_reasoning_text_tree(&mut item, text, *kind);
                                     if let Some(sig) = emit_sig {
                                         item.insert(ENCRYPTED_CONTENT, json!(sig));
                                     }
@@ -515,7 +515,7 @@ impl ResponsesWriter {
         tools_arr.extend(
             req.hosted_tools
                 .iter()
-                .filter_map(super::slots::write_hosted_tool),
+                .filter_map(super::write_hosted_tool_tree),
         );
         let has_tools = !tools_arr.is_empty();
         if has_tools {
@@ -534,7 +534,7 @@ impl ResponsesWriter {
             } else {
                 out.insert(
                     keys::TOOL_CHOICE,
-                    super::slots::write_allowed_tools(names, req.tool_choice.as_ref()),
+                    super::write_allowed_tools_tree(names, req.tool_choice.as_ref()),
                 );
             }
         } else if let Some(tc) = &req.tool_choice {
@@ -969,7 +969,7 @@ impl ResponsesWriter {
                     let mut item_obj = Map::new();
                     item_obj.insert(keys::TYPE, json!(ITEM_TYPE_REASONING));
                     item_obj.insert(keys::ID, json!(item_id));
-                    super::slots::insert_reasoning_text(
+                    super::write_reasoning_text_tree(
                         &mut item_obj,
                         &text,
                         summary.then_some(crate::codec::ir::IrThinkingKind::Summary),
@@ -1395,7 +1395,7 @@ impl ResponsesWriter {
                         json!(synthesize_item_id(host, ITEM_ID_PREFIX_RS)?),
                     );
 
-                    super::slots::insert_reasoning_text(&mut item, text, *kind);
+                    super::write_reasoning_text_tree(&mut item, text, *kind);
                     if let Some(sig) = emit_sig {
                         item.insert(ENCRYPTED_CONTENT, json!(sig));
                     }

@@ -623,7 +623,7 @@ fn read_responses_tool_choice(
     let Some(val) = val else {
         return (None, None);
     };
-    if let Some((choice, names)) = slots::read_allowed_tools(val) {
+    if let Some((choice, names)) = read_allowed_tools_tree(val) {
         return (Some(choice), Some(names));
     }
     (read_responses_tool_choice_directive(val), None)
@@ -1100,7 +1100,7 @@ const STREAM_REROOT: crate::codec::drops::Reroot = crate::codec::drops::Reroot {
 /// `parse_image_url`), else an uploaded-file reference as the typed `FileId` source so the writer
 /// restores `file_id`.
 fn responses_input_image_block(item: &Value) -> Option<crate::codec::ir::IrBlock> {
-    let detail = slots::read_image_detail(item);
+    let detail = read_image_detail_tree(item);
     let image_url = item.get(keys::IMAGE_URL).and_then(|u| u.as_str());
     if let Some(url) = image_url.filter(|u| !u.is_empty()) {
         return Some(crate::codec::ir::IrBlock::Image {
@@ -2321,3 +2321,77 @@ fn wire_url_annotations(
 #[cfg(test)]
 #[path = "tests/number_lexeme_tests.rs"]
 mod number_lexeme_tests;
+
+// ---------------------------------------------------------------------------------------------------
+// Adapters between this dialect's tree code and the tree-free `slots.rs` (marked): a tree is written to
+// its bytes and read in place, or a fragment is written and read back as a tree. Bridges at the
+// marked-file boundary (design 2.5); #13 F4, which flips the dialect to bytes, deletes them.
+// ---------------------------------------------------------------------------------------------------
+
+/// `f` on the document a tree writes as.
+fn with_raw<T>(tree: &Value, f: impl FnOnce(crate::codec::wire::Raw<'_>) -> T) -> Option<T> {
+    let bytes = crate::codec::json::to_vec(tree).ok()?;
+    let raw = crate::codec::wire::document(&bytes).ok()?;
+    Some(f(raw))
+}
+
+fn read_image_detail_tree(item: &Value) -> Option<crate::codec::ir::IrImageDetail> {
+    with_raw(item, slots::read_image_detail).flatten()
+}
+
+fn reasoning_kind_tree(item: &Value) -> Option<crate::codec::ir::IrThinkingKind> {
+    with_raw(item, slots::reasoning_kind).flatten()
+}
+
+fn read_allowed_tools_tree(value: &Value) -> Option<(crate::codec::ir::IrToolChoice, Vec<String>)> {
+    with_raw(value, |raw| {
+        let mut names = Vec::new();
+        slots::read_allowed_tools(raw, &mut names).map(|choice| (choice, names))
+    })
+    .flatten()
+}
+
+fn read_hosted_tool_tree(tool: &Value) -> Option<crate::codec::ir::IrHostedTool> {
+    let mut scratch = crate::codec::wire::Scratch::default();
+    with_raw(tool, |raw| slots::read_hosted_tool(raw, &mut scratch)).flatten()
+}
+
+/// Write the `content` / `summary` members of a reasoning item into `item`.
+fn write_reasoning_text_tree(
+    item: &mut Map,
+    text: &str,
+    kind: Option<crate::codec::ir::IrThinkingKind>,
+) {
+    let mut bytes = Vec::new();
+    let mut obj = crate::codec::wire::Obj::open(&mut bytes);
+    slots::write_reasoning_text(text, kind, &mut obj);
+    obj.close();
+    if let Ok(fragment) = crate::codec::json::parse::<Value>(&bytes) {
+        for (member, value) in fragment.as_object().into_iter().flat_map(|o| o.iter()) {
+            item.insert(member, value.clone());
+        }
+    }
+}
+
+/// A hosted tool in Responses spelling, or `None` for a kind with no tool here.
+fn write_hosted_tool_tree(tool: &crate::codec::ir::IrHostedTool) -> Option<Value> {
+    let mut bytes = Vec::new();
+    let mut arr = crate::codec::wire::Arr::open(&mut bytes);
+    let wrote = slots::write_hosted_tool(tool, &mut arr);
+    arr.close();
+    if !wrote {
+        return None;
+    }
+    let written = crate::codec::json::parse::<Value>(&bytes).ok()?;
+    written.as_array()?.first().cloned()
+}
+
+/// The `allowed_tools` tool choice.
+fn write_allowed_tools_tree(
+    names: &[String],
+    choice: Option<&crate::codec::ir::IrToolChoice>,
+) -> Value {
+    let mut bytes = Vec::new();
+    slots::write_allowed_tools(names, choice, &mut bytes);
+    crate::codec::json::parse::<Value>(&bytes).unwrap_or_default()
+}
