@@ -1507,3 +1507,7 @@ fn wire_count(usage: &crate::codec::ir::IrUsage, class: &str, whole: u64) -> Val
 fn wire_total(usage: &crate::codec::ir::IrUsage, classes: &[&str], whole: u64) -> Value {
     legacy::to_contract(&usage.wire_total(classes, whole)).unwrap_or_default()
 }
+
+#[cfg(test)]
+#[path = "tests/embedding_bytes_tests.rs"]
+mod embedding_bytes_tests;
