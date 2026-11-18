@@ -19,8 +19,10 @@ mod ids;
 mod slots;
 mod usage;
 use crate::codec::dialect::ir_parse_error;
+use crate::codec::json::{legacy, Value};
 use crate::codec::keys;
 use blocks::*;
+use busbar_contract::json::{json, JsonContainerTrait, JsonValueTrait};
 use citations::*;
 use ids::*;
 pub use ids::{request_id_from_entropy, synth_anthropic_request_id};
@@ -472,11 +474,7 @@ const STASH_INSERT: &str = "insert";
 
 /// Scan a message's raw `content` array (before `read_blocks` parses it) for blocks the IR does
 /// not hold whole, pushing `{"m","i","block"}` entries (`i` is the raw index).
-fn stash_unmodeled_blocks(
-    msg_val: &serde_json::Value,
-    m: usize,
-    sink: &mut Vec<serde_json::Value>,
-) {
+fn stash_unmodeled_blocks(msg_val: &Value, m: usize, sink: &mut Vec<Value>) {
     let Some(content_arr) = msg_val.get(keys::CONTENT).and_then(|c| c.as_array()) else {
         return;
     };
@@ -489,11 +487,11 @@ fn stash_unmodeled_blocks(
         let document_needs_stash = block_type == BLOCK_TYPE_DOCUMENT
             && (block_val.get(keys::CONTEXT).is_some() || block_val.get(keys::CITATIONS).is_some());
         if !is_read_into_ir(block_val) {
-            sink.push(serde_json::json!({
+            sink.push(json!({
                 (keys::M): m, (keys::I): i, (keys::BLOCK): block_val, (STASH_INSERT): true
             }));
         } else if !is_modeled_anthropic_block_type(block_type) || document_needs_stash {
-            sink.push(serde_json::json!({ (keys::M): m, (keys::I): i, (keys::BLOCK): block_val }));
+            sink.push(json!({ (keys::M): m, (keys::I): i, (keys::BLOCK): block_val }));
         }
     }
 }
@@ -632,7 +630,7 @@ const MAX_ANTHROPIC_BLOCK_INDEX: u64 = 1023;
 
 /// A streaming event's `index`, bounded by `MAX_ANTHROPIC_BLOCK_INDEX`. `None` (the event is
 /// dropped) when it is missing or non-numeric; unlike the Bedrock reader, which defaults to 0.
-fn read_clamped_block_index(data: &serde_json::Value) -> Option<usize> {
+fn read_clamped_block_index(data: &Value) -> Option<usize> {
     data.get(keys::INDEX)
         .and_then(|i| i.as_u64())
         .filter(|index| *index <= MAX_ANTHROPIC_BLOCK_INDEX)
@@ -704,16 +702,16 @@ fn write_response_block(block: &crate::codec::ir::IrBlock) -> serde_json::Value 
 /// site that can carry a breakpoint (text/system blocks, tool definitions, tool_use/tool_result)
 /// so none is silently dropped.
 fn read_cache_control(
-    val: Option<&serde_json::Value>,
+    val: Option<&Value>,
 ) -> Result<Option<crate::codec::ir::CacheControl>, IrError> {
     let Some(cc_val) = val else { return Ok(None) };
     if cc_val.is_null() {
         return Ok(None);
     }
-    let Some(cc_obj) = cc_val.as_object() else {
+    if !cc_val.is_object() {
         return Err(ir_parse_error());
-    };
-    match cc_obj.get(keys::TYPE).and_then(|t| t.as_str()) {
+    }
+    match cc_val.get(keys::TYPE).and_then(|t| t.as_str()) {
         Some(CACHE_KIND_EPHEMERAL) => Ok(Some(crate::codec::ir::CacheControl {
             kind: crate::codec::ir::CacheKind::Ephemeral,
         })),
@@ -731,10 +729,8 @@ fn write_cache_control(cc: &crate::codec::ir::CacheControl) -> serde_json::Value
 }
 
 /// Normalize `tool_choice` (`{"type":"auto"|"any"|"tool"|"none","name"?}`) into the IR union:
-fn read_anthropic_tool_choice(
-    val: Option<&serde_json::Value>,
-) -> Option<crate::codec::ir::IrToolChoice> {
-    let obj = val?.as_object()?;
+fn read_anthropic_tool_choice(val: Option<&Value>) -> Option<crate::codec::ir::IrToolChoice> {
+    let obj = val.filter(|v| v.is_object())?;
     match obj.get(keys::TYPE).and_then(|t| t.as_str())? {
         keys::AUTO => Some(crate::codec::ir::IrToolChoice::Auto),
         keys::NONE_WORD => Some(crate::codec::ir::IrToolChoice::None),
@@ -795,14 +791,14 @@ fn write_anthropic_stop_reason(reason: crate::codec::ir::IrStopReason) -> &'stat
 /// `refusal` stop's `stop_details` becomes [`crate::codec::ir::IrStopDetail::Refusal`].
 fn read_anthropic_stop_detail(
     stop_reason: Option<&str>,
-    stop_details: Option<&serde_json::Value>,
+    stop_details: Option<&Value>,
 ) -> Option<crate::codec::ir::IrStopDetail> {
     match stop_reason? {
         STOP_MODEL_CONTEXT_WINDOW_EXCEEDED => {
             Some(crate::codec::ir::IrStopDetail::ContextWindowExceeded)
         }
         STOP_REFUSAL => {
-            let d = stop_details?.as_object()?;
+            let d = stop_details.filter(|d| d.is_object())?;
             if d.get(keys::TYPE).and_then(|t| t.as_str()) != Some(STOP_REFUSAL) {
                 return None;
             }
@@ -1130,13 +1126,11 @@ fn read_anthropic_effort_word(word: &str) -> Option<crate::codec::ir::IrReasonin
 /// `output_config.format` (or the deprecated `output_format`) to the typed IR directive. Only the
 /// `json_schema` form with an object schema is one; anything else yields `None` (the key still
 /// rides `extra` same-protocol).
-fn read_anthropic_output_format(
-    v: &serde_json::Value,
-) -> Option<crate::codec::ir::IrResponseFormat> {
+fn read_anthropic_output_format(v: &Value) -> Option<crate::codec::ir::IrResponseFormat> {
     if v.get(keys::TYPE).and_then(|t| t.as_str()) != Some(OUTPUT_FORMAT_JSON_SCHEMA) {
         return None;
     }
-    let schema = v.get(keys::SCHEMA).filter(|s| s.is_object())?.clone();
+    let schema = legacy::from_contract(v.get(keys::SCHEMA).filter(|s| s.is_object())?)?;
     Some(crate::codec::ir::IrResponseFormat::bare(true, Some(schema)))
 }
 

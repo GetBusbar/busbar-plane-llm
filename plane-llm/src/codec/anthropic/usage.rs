@@ -3,9 +3,11 @@
 
 //! Anthropic `usage` objects: the usage table and the buffered / `message_delta` usage writers.
 
-use super::IrError;
+use super::{IrError, Value};
+use crate::codec::json::legacy;
 use crate::codec::keys;
 use crate::codec::usage_count::{read_usage, CountRead, CountSlot, UsageCount};
+use busbar_contract::json::JsonValueTrait;
 
 /// Anthropic's usage counts, as data. The four totals come first, then the 5m/1h cache-creation
 /// tier split (slices of `cache_creation_input_tokens`, never additions to it), the separately
@@ -54,13 +56,16 @@ pub(super) const COUNT_LABEL: &str = super::VENDOR_NAME;
 /// A wire `usage` object (`None` when the frame carries none) to the IR usage: the [`USAGE`] table
 /// plus `usage.service_tier` (`standard`/`priority`/`batch`), a word rather than a count.
 pub(super) fn read_anthropic_usage(
-    usage_val: Option<&serde_json::Value>,
+    usage_val: Option<&Value>,
 ) -> Result<crate::codec::ir::IrUsage, IrError> {
-    let mut usage = read_usage(COUNT_LABEL, usage_val, USAGE)?;
+    // The shared count reader still takes the serde tree: a bridge at that boundary (#13 F4 deletes it).
+    let wire_usage = usage_val.and_then(legacy::from_contract);
+    let mut usage = read_usage(COUNT_LABEL, wire_usage.as_ref(), USAGE)?;
     // This provider field is an integer counter. Keep independently valid tokens when
     // the execution count is malformed; absent/null remains unknown, not zero.
     if usage_val
-        .and_then(|u| u.pointer("/server_tool_use/code_execution_requests"))
+        .and_then(|u| u.get(super::SERVER_TOOL_USE))
+        .and_then(|s| s.get("code_execution_requests"))
         .is_some_and(|v| !v.is_null() && v.as_u64().is_none())
     {
         usage.detail.code_execution_requests = None;

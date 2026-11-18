@@ -2594,7 +2594,7 @@ fn test_anthropic_reader_max_tokens_zero_yields_none() {
 #[test]
 fn test_anthropic_unknown_tool_choice_type_is_none() {
     assert_eq!(
-        read_anthropic_tool_choice(Some(&serde_json::json!({"type": "future_mode"}))),
+        read_anthropic_tool_choice(Some(&busbar_contract::json::json!({"type": "future_mode"}))),
         None
     );
 }
@@ -2602,7 +2602,7 @@ fn test_anthropic_unknown_tool_choice_type_is_none() {
 #[test]
 fn test_anthropic_tool_choice_tool_without_name_is_none() {
     assert_eq!(
-        read_anthropic_tool_choice(Some(&serde_json::json!({"type": "tool"}))),
+        read_anthropic_tool_choice(Some(&busbar_contract::json::json!({"type": "tool"}))),
         None
     );
 }
@@ -3516,6 +3516,7 @@ fn cache_control_on_tool_definition_round_trips() {
         "input_schema": {"type": "object", "properties": {}},
         "cache_control": {"type": CACHE_KIND_EPHEMERAL}
     });
+    let tool = crate::codec::json::legacy::to_contract(&tool).expect("the tool bridges");
     let ir = read_tool(&tool).expect("tool with cache_control parses");
     assert_eq!(ir.name, "get_weather");
     assert!(

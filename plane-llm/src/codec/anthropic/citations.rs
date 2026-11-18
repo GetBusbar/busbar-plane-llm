@@ -9,7 +9,7 @@ use crate::codec::keys;
 /// Map one raw citation object to a neutral [`crate::codec::ir::IrCitation`], keeping the source
 /// verbatim in `raw` so the Anthropic writer re-emits it byte-exact while a cross-protocol writer
 /// has the neutral coordinates.
-pub(super) fn read_citation(val: &serde_json::Value) -> crate::codec::ir::IrCitation {
+pub(super) fn read_citation(val: &Value) -> crate::codec::ir::IrCitation {
     let kind = val
         .get(keys::TYPE)
         .and_then(|v| v.as_str())
@@ -61,7 +61,7 @@ pub(super) fn read_citation(val: &serde_json::Value) -> crate::codec::ir::IrCita
         end_index,
         encrypted_index,
 
-        raw: Some(val.clone()),
+        raw: legacy::from_contract(val),
         ..Default::default()
     }
 }

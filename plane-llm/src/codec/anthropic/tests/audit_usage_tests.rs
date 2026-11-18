@@ -18,7 +18,9 @@ fn served_tier_preserves_unknown_and_reported_values_in_every_usage_envelope() {
         if let Some(tier) = reported {
             wire["service_tier"] = tier;
         }
-        let read = usage::read_anthropic_usage(Some(&wire)).expect("usage reads");
+        let read =
+            usage::read_anthropic_usage(crate::codec::json::legacy::to_contract(&wire).as_ref())
+                .expect("usage reads");
         let response = crate::codec::ir::IrResponse {
             role: crate::codec::ir::IrRole::Assistant,
             usage: read.clone(),

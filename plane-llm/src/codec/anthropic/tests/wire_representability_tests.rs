@@ -106,7 +106,8 @@ fn complete_document_citations_use_nullable_response_members_without_inventing_c
 fn a_retained_native_opaque_index_survives_without_a_synthetic_replacement() {
     let raw = json!({"type":"web_search_result_location", "cited_text":"Paris",
         "url":"https://atlas.example", "title":null, "encrypted_index":"opaque-native-index"});
-    assert_eq!(write_response_citation(&read_citation(&raw)), Some(raw));
+    let read = crate::codec::json::legacy::to_contract(&raw).expect("the citation bridges");
+    assert_eq!(write_response_citation(&read_citation(&read)), Some(raw));
     let mut citation = web();
     citation.title = None;
     citation.encrypted_index = Some("opaque-native-index".into());
