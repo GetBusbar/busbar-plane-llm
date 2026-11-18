@@ -2,13 +2,13 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use super::*;
+use crate::common::tree::{self, json, JsonValueTrait, Value};
 use crate::exchange::{
     arrive::arrive,
     attempt,
     reply::{At, Reply, ReplyCtx},
     shaping::Shaping,
 };
-use serde_json::json;
 
 const HOST: &dyn crate::codec::cells::CodecHost = crate::codec::test_host::HOST;
 
@@ -31,33 +31,30 @@ fn request() -> Value {
 
 #[test]
 fn cache_capability_matches_the_configured_upstream_version() {
-    let shape = Shaping::from_settings(&settings(true)).unwrap();
+    let shape = Shaping::from_settings(&tree::shared(&settings(true))).unwrap();
     assert!(shape.lane("selected").unwrap().caps.responses_cache_ttl);
     assert!(!shape.lane("legacy").unwrap().caps.responses_cache_ttl);
     assert!(!shape.lane("other").unwrap().caps.responses_cache_ttl);
     let mut bad = settings(true);
     bad["models"]["selected"]["protocol"] = json!("openai");
-    assert!(Shaping::from_settings(&bad)
+    assert!(Shaping::from_settings(&tree::shared(&bad))
         .unwrap_err()
         .contains("responses_cache_ttl"));
     bad = settings(true);
     bad["providers"]["p"]["model_capabilities"][0]["responses_cache_ttl"] = json!("yes");
-    assert!(Shaping::from_settings(&bad).is_err());
+    assert!(Shaping::from_settings(&tree::shared(&bad)).is_err());
 }
 
 #[test]
 fn declared_native_controls_preserve_lifetimes_breakpoints_and_prewarm() {
-    let shape = Shaping::from_settings(&settings(true)).unwrap();
+    let shape = Shaping::from_settings(&tree::shared(&settings(true))).unwrap();
     let body = request();
     let bytes = body.to_string();
     let arrival = arrive("POST", "/v1/responses", &[], bytes.as_bytes(), &()).unwrap();
     let result = attempt::build(HOST, &arrival, &[], &shape, "selected", "selected").unwrap();
     let mut expected = body;
     expected["model"] = json!("cache-v1");
-    assert_eq!(
-        serde_json::from_slice::<Value>(&result.body).unwrap(),
-        expected
-    );
+    assert_eq!(tree::read(&result.body), expected);
 }
 
 #[test]
@@ -65,7 +62,7 @@ fn native_and_cross_protocol_attempts_refuse_unsupported_cache_controls() {
     let body = request().to_string();
     let arrival = arrive("POST", "/v1/responses", &[], body.as_bytes(), &()).unwrap();
     for (required, member) in [(false, "selected"), (true, "legacy"), (true, "other")] {
-        let shape = Shaping::from_settings(&settings(required)).unwrap();
+        let shape = Shaping::from_settings(&tree::shared(&settings(required))).unwrap();
         let failure = attempt::build(HOST, &arrival, &[], &shape, member, member).unwrap_err();
         assert_eq!(failure.status, 400, "{member}");
         assert!(failure.message.contains("cache"));
@@ -89,7 +86,14 @@ fn malformed_or_unknown_controls_never_silently_degrade() {
         let mut body = request();
         body[OPTIONS] = options;
         assert!(
-            validate_request_bytes("responses", "responses", caps, Some(&body), &[]).is_err(),
+            validate_request_bytes(
+                "responses",
+                "responses",
+                caps,
+                Some(&tree::shared(&body)),
+                &[]
+            )
+            .is_err(),
             "{body}"
         );
     }
@@ -102,30 +106,53 @@ fn malformed_or_unknown_controls_never_silently_degrade() {
         let mut body = request();
         body["input"][0]["content"][0][BREAKPOINT] = point;
         assert!(
-            validate_request_bytes("responses", "responses", caps, Some(&body), &[]).is_err(),
+            validate_request_bytes(
+                "responses",
+                "responses",
+                caps,
+                Some(&tree::shared(&body)),
+                &[]
+            )
+            .is_err(),
             "{body}"
         );
     }
     let mut body = request();
     body[RETENTION] = json!("24h");
-    assert!(validate_request_bytes("responses", "responses", caps, Some(&body), &[]).is_err());
+    assert!(validate_request_bytes(
+        "responses",
+        "responses",
+        caps,
+        Some(&tree::shared(&body)),
+        &[]
+    )
+    .is_err());
     let schema = json!({"tools":[{"type":"function","parameters":{"properties":{"prompt_cache_breakpoint":{"type":"string"}}}}]});
-    assert!(
-        validate_request_bytes("responses", "openai", LaneCaps::NONE, Some(&schema), &[]).is_ok()
-    );
+    assert!(validate_request_bytes(
+        "responses",
+        "openai",
+        LaneCaps::NONE,
+        Some(&tree::shared(&schema)),
+        &[]
+    )
+    .is_ok());
     let retention = json!({"prompt_cache_retention":"24h"});
     assert!(validate_request_bytes(
         "responses",
         "responses",
         LaneCaps::NONE,
-        Some(&retention),
+        Some(&tree::shared(&retention)),
         &[]
     )
     .is_ok());
-    assert!(
-        validate_request_bytes("responses", "openai", LaneCaps::NONE, Some(&retention), &[])
-            .is_err()
-    );
+    assert!(validate_request_bytes(
+        "responses",
+        "openai",
+        LaneCaps::NONE,
+        Some(&tree::shared(&retention)),
+        &[]
+    )
+    .is_err());
 }
 
 fn response(split: bool) -> Value {
@@ -147,7 +174,7 @@ fn required_split_is_pinned_to_lane_on_native_and_translated_replies() {
         (false, false, false),
         (true, false, true),
     ] {
-        let shape = Shaping::from_settings(&settings(required)).unwrap();
+        let shape = Shaping::from_settings(&tree::shared(&settings(required))).unwrap();
         let path = if translated {
             "/v1/chat/completions"
         } else {
@@ -192,7 +219,7 @@ fn required_split_is_pinned_to_lane_on_native_and_translated_replies() {
 #[test]
 fn streamed_and_cut_replies_cannot_settle_an_unattributed_aggregate() {
     for cut in [false, true] {
-        let shape = Shaping::from_settings(&settings(true)).unwrap();
+        let shape = Shaping::from_settings(&tree::shared(&settings(true))).unwrap();
         let arrival = arrive(
             "POST",
             "/v1/responses",
@@ -241,7 +268,7 @@ fn streamed_and_cut_replies_cannot_settle_an_unattributed_aggregate() {
 fn escaped_control_names_cannot_bypass_native_validation() {
     let wire = br#"{"model":"selected","input":"hi","prompt_cache_\u006fptions":{"ttl":"12h"}}"#;
     assert!(validate_request_bytes("responses", "responses", LaneCaps::NONE, None, wire).is_err());
-    let shape = Shaping::from_settings(&settings(false)).unwrap();
+    let shape = Shaping::from_settings(&tree::shared(&settings(false))).unwrap();
     let arrival = arrive("POST", "/v1/responses", &[], wire, &()).unwrap();
     assert_eq!(
         attempt::build(HOST, &arrival, &[], &shape, "selected", "selected")

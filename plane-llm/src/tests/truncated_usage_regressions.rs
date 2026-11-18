@@ -1,12 +1,12 @@
 //! A native whole response cut by its transport bills only structurally proven root usage.
 
 use crate::codec::cells::CodecHost;
+use crate::common::tree::{self, json, Value};
 use crate::exchange::arrive::Arrived;
 use crate::exchange::attempt::StreamIntent;
 use crate::exchange::reply::{At, Piece, Reply, ReplyCtx};
 use crate::exchange::shaping::Lane;
 use busbar_contract::operation::OpVerb;
-use serde_json::{json, Value};
 
 struct Host;
 impl CodecHost for Host {
@@ -26,8 +26,8 @@ fn cut(protocol: &'static str, body: &[u8], chunk: usize, cap: usize) -> Piece<'
         operation: OpVerb::CHAT,
         model: "model".into(),
         content_type: "application/json".into(),
-        body: serde_json::to_vec(&request).unwrap().into(),
-        parsed: Some(request),
+        body: tree::bytes(&request).into(),
+        parsed: Some(tree::shared(&request)),
         path: "/v1/chat/completions".into(),
         query: None,
         path_model: None,
@@ -106,12 +106,11 @@ fn every_dialect_refuses_nested_usage_on_the_actual_transport_cut_path() {
 
 #[test]
 fn an_anthropic_tool_input_is_never_a_usage_report() {
-    let mut body = serde_json::to_vec(&json!({
+    let mut body = tree::bytes(&json!({
         "id":"msg_native", "type":"message", "role":"assistant", "model":"model",
         "content":[{"type":"tool_use", "id":"toolu_native", "name":"inspect",
             "input":{"usage":{"input_tokens":100000000,"output_tokens":100000000}}}]
-    }))
-    .unwrap();
+    }));
     body.pop();
     let piece = cut("anthropic", &body, 7, 4096);
     assert_eq!((piece.units.tokens_in, piece.units.tokens_out), (0, 0));

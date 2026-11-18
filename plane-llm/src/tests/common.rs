@@ -69,3 +69,57 @@ pub mod breaker {
         }
     }
 }
+
+/// The JSON trees the suites build and read: the plane's seam (the engine's facade), so a test names
+/// no other library. The dialect traits and the IR still hold `serde_json` trees until the shared
+/// types move to the facade; a test crosses to them through [`shared`] and back through [`own`].
+/// Both bridges, and nothing else here that names `serde_json`, go with that move.
+pub mod tree {
+    pub use crate::codec::json::{Map, Value};
+    pub use busbar_contract::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
+
+    /// The shared (`serde_json`) form of a facade tree: what a dialect trait method takes.
+    ///
+    /// # Panics
+    /// When `value` nests beyond the document bound.
+    #[must_use]
+    pub fn shared(value: &Value) -> serde_json::Value {
+        crate::codec::json::legacy::from_contract(value).expect("a tree within the bound")
+    }
+
+    /// The facade tree of a shared (`serde_json`) value: what a dialect trait method returned.
+    ///
+    /// # Panics
+    /// When `value` nests beyond the document bound.
+    #[must_use]
+    pub fn own(value: &serde_json::Value) -> Value {
+        crate::codec::json::legacy::to_contract(value).expect("a tree within the bound")
+    }
+
+    /// Read one document through the plane's seam.
+    ///
+    /// # Panics
+    /// When `bytes` is not one JSON document.
+    #[must_use]
+    pub fn read(bytes: &[u8]) -> Value {
+        crate::codec::json::parse::<Value>(bytes).expect("the bytes are one JSON document")
+    }
+
+    /// The text of `value`, through the plane's seam.
+    ///
+    /// # Panics
+    /// When `value` cannot be written.
+    #[must_use]
+    pub fn text<T: serde::Serialize + ?Sized>(value: &T) -> String {
+        crate::codec::json::to_string(value).expect("the value is written")
+    }
+
+    /// The bytes of `value`, through the plane's seam.
+    ///
+    /// # Panics
+    /// When `value` cannot be written.
+    #[must_use]
+    pub fn bytes<T: serde::Serialize + ?Sized>(value: &T) -> Vec<u8> {
+        crate::codec::json::to_vec(value).expect("the value is written")
+    }
+}
