@@ -41,7 +41,7 @@ fn negatives_and_non_numbers_are_refused() {
 
 #[test]
 fn exact_decimal_integer_parsing_has_no_binary_float_precision_ceiling() {
-    let raw = tree::read_str("9007199254740992.0");
+    let raw = tree::read_exact_str("9007199254740992.0");
     assert_eq!(
         read_count_u64(&tree::shared(&raw)),
         Some(9_007_199_254_740_992)

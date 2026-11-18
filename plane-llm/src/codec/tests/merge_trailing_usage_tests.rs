@@ -155,7 +155,7 @@ fn exact_trailing_usage_replaces_reported_zero_and_preserves_absent_input() {
         (CountSlot::Input, CountRead::Zero(&["input"])),
         (CountSlot::Output, CountRead::Zero(&["output"])),
     ];
-    let start = tree::read_str(r#"{"input":27.5,"output":27.1}"#);
+    let start = tree::read_exact_str(r#"{"input":27.5,"output":27.1}"#);
     let end = tree::read_str(r#"{"output":0}"#);
     let mut acc = read_usage("test", Some(&tree::shared(&start)), TABLE).unwrap();
     let trailing = read_usage("test", Some(&tree::shared(&end)), TABLE).unwrap();
