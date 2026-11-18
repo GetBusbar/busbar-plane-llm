@@ -32,5 +32,8 @@ fn json_string_serialization_preserves_unicode_and_escaping() {
         string.as_bytes(),
         crate::codec::json::to_vec(&value).unwrap()
     );
-    assert_eq!(serde_json::from_str::<Value>(&string).unwrap(), value);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&string).unwrap(),
+        value
+    );
 }
