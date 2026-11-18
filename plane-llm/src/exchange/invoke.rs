@@ -398,3 +398,52 @@ mod utf8_validity_tests {
         assert!(chunk_event(br#"{"bytes":"eyJhIjoieCJ9"}"#).is_some());
     }
 }
+
+/// DEPTH GOLDENS (REVIEW-A B1, DES-PLANE-JSON r3 §4.1), asserted against the reader in use today.
+#[cfg(test)]
+mod depth_golden_tests {
+    use super::{chunk_event, last_raw};
+
+    fn nested(depth: usize) -> String {
+        format!("{}{}", "[".repeat(depth), "]".repeat(depth))
+    }
+
+    /// `last_raw` reads its member at a total nesting of 127 and of 128 (the top-level object
+    /// counts as one), kept or skipped alike.
+    #[test]
+    fn last_raw_reads_a_member_at_depth_127_and_128() {
+        for inner in [126, 127] {
+            let kept = format!(r#"{{"a":{}}}"#, nested(inner));
+            assert_eq!(
+                last_raw(kept.as_bytes(), "a").map(|raw| raw.get().to_owned()),
+                Some(nested(inner)),
+                "kept at {}",
+                inner + 1
+            );
+            let skipped = format!(r#"{{"x":{},"a":"m"}}"#, nested(inner));
+            assert_eq!(
+                last_raw(skipped.as_bytes(), "a").map(|raw| raw.get().to_owned()),
+                Some(r#""m""#.to_owned()),
+                "skipped at {}",
+                inner + 1
+            );
+        }
+    }
+
+    /// A chunk's event passes its validity check up to depth 128 and is refused at 129 (the
+    /// facade's bound, which `parse_foreign` has applied since a60a9ff).
+    #[test]
+    fn a_chunk_event_is_valid_to_depth_128_and_refused_at_129() {
+        let chunk = |event: &str| {
+            format!(
+                r#"{{"bytes":"{}"}}"#,
+                busbar_contract::media::base64_encode(event.as_bytes())
+            )
+        };
+        for depth in [127, 128] {
+            let event = chunk_event(chunk(&nested(depth)).as_bytes()).expect("valid event");
+            assert_eq!(event.as_slice(), nested(depth).as_bytes(), "{depth}");
+        }
+        assert!(chunk_event(chunk(&nested(129)).as_bytes()).is_none());
+    }
+}

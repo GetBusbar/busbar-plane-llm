@@ -213,6 +213,10 @@ const fn decls<const N: usize>() -> [&'static crate::codec::protocol::ProtocolDe
 mod write_error_frame_tests;
 
 #[cfg(test)]
+#[path = "tests/json_error_text_goldens.rs"]
+mod json_error_text_goldens;
+
+#[cfg(test)]
 #[path = "tests/decode_native_tool_id_tests.rs"]
 mod decode_native_tool_id_tests;
 

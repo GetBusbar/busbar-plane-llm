@@ -144,3 +144,30 @@ fn the_contract_hand_off_keeps_the_bytes_both_ways() {
         );
     }
 }
+
+/// REVIEW-A B1: the duplicate-name check refuses the 128th container, as serde_json's recursion
+/// limit does today; the flip keeps it with the plane's own bound.
+#[test]
+fn the_duplicate_name_check_accepts_depth_127_and_refuses_128_and_beyond() {
+    assert!(validate_unique_json(nested(127).as_bytes()).is_ok());
+    assert!(validate_unique_json(nested(128).as_bytes()).is_err());
+    assert!(validate_unique_json(nested(129).as_bytes()).is_err());
+    let objects = format!("{}{{\"a\":1}}{}", "[".repeat(126), "]".repeat(126));
+    assert!(validate_unique_json(objects.as_bytes()).is_ok());
+    let objects = format!("{}{{\"a\":1}}{}", "[".repeat(127), "]".repeat(127));
+    assert!(validate_unique_json(objects.as_bytes()).is_err());
+}
+
+/// REVIEW-B B2: a stream aborts on a frame the duplicate-name check refuses as data (a repeated
+/// name) and relays one it refuses for its form (not JSON, not UTF-8, too deep).
+#[test]
+fn the_duplicate_name_check_tells_a_repeated_name_from_a_malformed_frame() {
+    let refused = |frame: &[u8]| validate_unique_json(frame).expect_err("refused");
+    assert!(refused(br#"{"type":"a","type":"b"}"#).is_data());
+    assert!(refused(br#"{"x":{"k":1,"k":2}}"#).is_data());
+    assert!(!refused(b"{\"type\":\"\xff\"}").is_data());
+    assert!(!refused(nested(128).as_bytes()).is_data());
+    assert!(!refused(br#"{"type":}"#).is_data());
+    assert!(!refused(br#"{"type":"a"} x"#).is_data());
+    assert!(!refused(br#"{"type":"#).is_data());
+}
