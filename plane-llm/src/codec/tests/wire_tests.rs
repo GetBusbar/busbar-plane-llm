@@ -620,3 +620,91 @@ fn a_nested_object_can_open_over_a_pass_through_object() {
         r#"{"a":1,"generationConfig":{"keep":true,"temperature":0.5}}"#
     );
 }
+
+mod carry_sink {
+    use crate::codec::carry::{
+        row, write_fields_into, Carried, CarrySink, Egress, Field, Slot, Table, ValueCodec,
+    };
+    use crate::codec::ir::{IrRequest, IrServiceTier};
+
+    const GROUP: &[Field] = &[
+        row(&["metadata"], Slot::Metadata, ValueCodec::Plain),
+        row(&["tier"], Slot::ServiceTier, ValueCodec::Plain),
+        row(&["text", "verbosity"], Slot::Verbosity, ValueCodec::Plain),
+        row(&["temperature"], Slot::Temperature, ValueCodec::Plain)
+            .clamp(0.0, 1.0, "clamped", false),
+        row(&["seed"], Slot::Seed, ValueCodec::Plain),
+        row(&["n"], Slot::N, ValueCodec::Plain),
+        row(&["stop"], Slot::Stop, ValueCodec::Plain).cap(2, "test"),
+        row(&["store"], Slot::Store, ValueCodec::Plain),
+    ];
+    const TABLE: Table = &[GROUP];
+
+    /// What a dialect's record is told, as text.
+    #[derive(Default)]
+    struct Told(Vec<String>);
+
+    impl CarrySink for Told {
+        fn put(&mut self, path: &[&'static str], value: Carried<'_>) -> bool {
+            let text = match value {
+                Carried::Bool(b) => format!("{b}"),
+                Carried::U64(n) => format!("{n}"),
+                Carried::I64(n) => format!("{n}"),
+                Carried::F64(n) => format!("{n}"),
+                Carried::Str(s) => s.to_owned(),
+                Carried::Strs(items) => items.join("|"),
+                Carried::Pairs(pairs) => pairs
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("&"),
+                Carried::Hook(_) => "hook".to_owned(),
+            };
+            self.0.push(format!("{}:{text}", path.join(".")));
+            true
+        }
+    }
+
+    #[test]
+    fn the_write_walk_hands_each_carried_value_to_the_record_in_table_order() {
+        let mut req = IrRequest::default();
+        req.metadata = Some(vec![("a".into(), "1".into())]);
+        req.service_tier = Some(IrServiceTier::Auto);
+        req.temperature = Some(1.5);
+        req.seed = Some(-7);
+        req.n = Some(3);
+        req.stop = vec!["x".into(), "y".into(), "z".into()];
+        req.store = Some(true);
+        let mut told = Told::default();
+        write_fields_into(TABLE, &req, Egress::default(), &mut told);
+        assert_eq!(
+            told.0,
+            [
+                "metadata:a=1",
+                "tier:auto",
+                "temperature:1",
+                "seed:-7",
+                "n:3",
+                "stop:x|y",
+                "store:true"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_request_tells_the_record_nothing() {
+        let mut told = Told::default();
+        write_fields_into(TABLE, &IrRequest::default(), Egress::default(), &mut told);
+        assert!(told.0.is_empty());
+    }
+}
+
+#[test]
+fn a_usage_count_out_is_the_number_its_tree_form_writes() {
+    use crate::codec::ir::IrUsage;
+    let usage = IrUsage::default();
+    assert_eq!(usage.wire_count_out("input", 5), NumOut::U64(5));
+    assert_eq!(usage.wire_count("input", 5), serde_json::json!(5));
+    assert_eq!(usage.wire_total_out(&["input"], 9), NumOut::U64(9));
+    assert_eq!(usage.wire_total(&["input"], 9), serde_json::json!(9));
+}
