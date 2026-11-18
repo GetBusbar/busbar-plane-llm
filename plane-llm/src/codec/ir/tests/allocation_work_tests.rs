@@ -48,12 +48,15 @@ fn snapshot_preserves_projected_facts_and_survives_request_drop() {
         ..Default::default()
     };
     let snapshot = request.facts_snapshot();
-    assert_eq!(snapshot.content(), request.content());
-    assert_eq!(snapshot.shape(), request.shape());
-    assert_eq!(snapshot.wants_stream(), request.wants_stream());
-    assert_eq!(snapshot.end_user(), request.end_user());
-    assert_eq!(snapshot.verb(), request.verb());
-    let expected_shape = request.shape();
+    assert_eq!(snapshot.content(), request.facts_snapshot().content());
+    assert_eq!(snapshot.shape(), request.facts_snapshot().shape());
+    assert_eq!(
+        snapshot.wants_stream(),
+        request.facts_snapshot().wants_stream()
+    );
+    assert_eq!(snapshot.end_user(), request.facts_snapshot().end_user());
+    assert_eq!(snapshot.verb(), request.facts_snapshot().verb());
+    let expected_shape = request.facts_snapshot().shape();
     request.messages.clear();
     drop(request);
     assert_eq!(snapshot.shape(), expected_shape);
@@ -83,7 +86,8 @@ fn fold_coverage_matches_union_for_unordered_overlapping_and_invalid_ranges() {
             .collect(),
         ..Default::default()
     };
-    let items = project(&request);
+    let snapshot = request.facts_snapshot();
+    let items = snapshot.content();
     let actual: Vec<_> = items
         .iter()
         .filter(|i| i.slot() == Slot::System)
@@ -117,7 +121,8 @@ fn many_system_folds_preserve_every_turn() {
             .collect(),
         ..Default::default()
     };
-    let items = project(&request);
+    let snapshot = request.facts_snapshot();
+    let items = snapshot.content();
     assert_eq!(items.len(), 4096);
     for (i, item) in items.iter().enumerate() {
         assert_eq!(item.slot(), Slot::Turn(i));

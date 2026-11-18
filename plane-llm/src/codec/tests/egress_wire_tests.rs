@@ -30,7 +30,10 @@ fn prep() -> EgressPrep {
 fn a_request() -> InvokeReqHandle {
     InvokeReqHandle(std::sync::Arc::new(InvokeReq {
         tool: "search".to_string(),
-        arguments: serde_json::json!({"q": "the caller's own words"}),
+        arguments: busbar_contract::secret_json::SecretJson::from_public(
+            &busbar_contract::json::json!({"q": "the caller's own words"}),
+        )
+        .expect("the arguments are one document"),
         extra: Default::default(),
     }))
 }
@@ -159,7 +162,9 @@ fn prepared_chat_wire(
         )
         .unwrap_or_else(|_| panic!("registered chat dialects must translate"));
     match translated.wire {
-        EgressWire::Json(value) => value,
+        EgressWire::Json(value) => {
+            crate::codec::json::from_contract(&value).expect("the written request reads")
+        }
         _ => panic!("the real chat writer must produce JSON"),
     }
 }

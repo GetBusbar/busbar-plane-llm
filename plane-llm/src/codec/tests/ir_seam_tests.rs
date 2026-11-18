@@ -549,7 +549,9 @@ fn bedrock_thinking_is_written_for_no_lane_model() {
     let write = |model: &str| {
         let mut h = crate::codec::chat_handle::ChatReqHandle(ir.clone(), Default::default());
         match h.write_egress_request(crate::codec::test_host::HOST, "bedrock", model) {
-            crate::codec::cells::EgressWire::Json(v) => v,
+            crate::codec::cells::EgressWire::Json(v) => {
+                crate::codec::json::from_contract(&v).expect("the written request reads")
+            }
             _ => panic!("chat writes JSON"),
         }
     };

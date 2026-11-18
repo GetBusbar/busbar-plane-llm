@@ -423,25 +423,34 @@ fn json_inner(
                 wire.bytes.as_slice().to_vec(),
             ),
         ),
-        TranslatedResponse::Json(mut translated) => {
-            if let Some(dialect) = decl(ctx.ingress).and_then(|d| d.dialect()) {
-                dialect.inject_response_metrics(&mut translated, ctx.elapsed_ms);
-            }
-            let answer = if ctx.json_array && ctx.wants_stream {
-                // The one-element array, serialized from the translated answer in place.
-                let body = crate::codec::json::to_vec(&[&translated]).unwrap_or_default();
-                Rendered {
-                    status,
-                    fields: head_field("content-type", APPLICATION_JSON.as_bytes())
-                        .into_iter()
-                        .collect(),
-                    body,
+        TranslatedResponse::Json(translated) => {
+            match crate::codec::json::from_contract(&translated) {
+                Some(mut translated) => {
+                    if let Some(dialect) = decl(ctx.ingress).and_then(|d| d.dialect()) {
+                        dialect.inject_response_metrics(&mut translated, ctx.elapsed_ms);
+                    }
+                    let answer = if ctx.json_array && ctx.wants_stream {
+                        // The one-element array, serialized from the translated answer in place.
+                        let body = crate::codec::json::to_vec(&[&translated]).unwrap_or_default();
+                        Rendered {
+                            status,
+                            fields: head_field("content-type", APPLICATION_JSON.as_bytes())
+                                .into_iter()
+                                .collect(),
+                            body,
+                        }
+                    } else {
+                        let body = crate::codec::json::to_vec(&translated).unwrap_or_default();
+                        delivered(host, ctx, status, APPLICATION_JSON.as_bytes(), body)
+                    };
+                    whole(WholeEnd::Delivered, usage, answer)
                 }
-            } else {
-                let body = crate::codec::json::to_vec(&translated).unwrap_or_default();
-                delivered(host, ctx, status, APPLICATION_JSON.as_bytes(), body)
-            };
-            whole(WholeEnd::Delivered, usage, answer)
+                None => whole(
+                    WholeEnd::NotTranslatable,
+                    usage,
+                    internal(host, ctx.ingress, 500),
+                ),
+            }
         }
         TranslatedResponse::Untranslatable => whole(
             WholeEnd::NotTranslatable,

@@ -15,7 +15,6 @@ use busbar_contract::ir::handle::sealed::Sealed;
 use busbar_contract::ir::handle::IrHandle;
 use busbar_contract::operation::OpVerb;
 use busbar_contract::SlabBytes;
-use serde_json::Value;
 
 /// A leaf dialect writer's request body as the contract's byte slab the handle hands the engine.
 fn slab(body: &[u8]) -> SlabBytes {
@@ -66,7 +65,7 @@ macro_rules! leaf_handles {
                 leaf_handles!(@prepare_model $req, self.0, egress_proto, model);
                 let bytes = super::leaf_codec::$write_req(egress_proto, &self.0);
                 leaf_handles!(@refuse $refuse bytes egress_proto);
-                match serde_json::from_slice::<Value>(&bytes) {
+                match busbar_contract::json::parse_value(&bytes) {
                     Ok(v) => EgressWire::Json(v),
                     Err(_) if self.0.model == model => EgressWire::Bytes(slab(&bytes)),
                     Err(_) => {
@@ -102,7 +101,7 @@ macro_rules! leaf_handles {
                 if wb.content_type.as_bytes() != crate::codec::protocol::APPLICATION_JSON.as_bytes() {
                     return TranslatedResponse::Typed(wb);
                 }
-                match serde_json::from_slice::<Value>(&wb.bytes) {
+                match busbar_contract::json::parse_value(&wb.bytes) {
                     Ok(v) => TranslatedResponse::Json(v),
                     Err(_) => TranslatedResponse::Typed(wb),
                 }
@@ -128,8 +127,9 @@ macro_rules! leaf_handles {
         }
     };
     (@response_echo TranscriptionRespHandle) => {
-        fn apply_request_echo(&mut self, request: &Value) {
-            if let Some(format) = request.get("response_format").and_then(Value::as_str) {
+        fn apply_request_echo(&mut self, request: &busbar_contract::json::Value) {
+            use busbar_contract::json::JsonValueTrait as _;
+            if let Some(format) = request.get("response_format").and_then(|f| f.as_str()) {
                 format.clone_into(self.0.response_format.get_or_insert_with(String::new));
             }
         }
