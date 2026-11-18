@@ -6,7 +6,7 @@
 use super::super::super::bedrock::handler::BedrockRequestHandler;
 use super::*;
 use crate::codec_diagnostics::{diagnostic_texts, warnings};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 fn cohere_wire() -> Vec<u8> {
     serde_json::to_vec(&json!({

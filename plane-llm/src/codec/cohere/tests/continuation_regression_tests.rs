@@ -169,7 +169,9 @@ fn crossing_citations_split_without_stale_raw_coordinates() {
     let mut blocks = vec![IrBlock::text("hello"), IrBlock::text("world")];
     attach_cohere_citations(
         &mut blocks,
-        read_cohere_citations(&json!([{"start":3,"end":8,"text":"lowor","sources":[]}])),
+        read_cohere_citations(
+            &busbar_contract::json::json!([{"start":3,"end":8,"text":"lowor","sources":[]}]),
+        ),
         &mut CohereCitationBudget::default(),
     )
     .unwrap();
@@ -177,8 +179,8 @@ fn crossing_citations_split_without_stale_raw_coordinates() {
     assert_eq!(
         wire,
         vec![
-            json!({"start":3,"end":5,"text":"lo","sources":[]}),
-            json!({"start":5,"end":8,"text":"wor","sources":[]})
+            busbar_contract::json::json!({"start":3,"end":5,"text":"lo","sources":[]}),
+            busbar_contract::json::json!({"start":5,"end":8,"text":"wor","sources":[]})
         ]
     );
 }

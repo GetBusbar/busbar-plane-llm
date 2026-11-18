@@ -156,7 +156,7 @@ fn unread_document_path(site: OriginSite) -> &'static str {
 }
 
 pub(super) fn read_blocks_with_origins(
-    arr: &[serde_json::Value],
+    arr: &[Value],
     site: OriginSite,
 ) -> Result<(Vec<crate::codec::ir::IrBlock>, Vec<BlockOrigin>), IrError> {
     let mut blocks = Vec::with_capacity(arr.len());
@@ -178,9 +178,12 @@ pub(super) fn read_blocks_with_origins(
 }
 
 pub(super) fn read_message_with_origins(
-    msg_val: &serde_json::Value,
+    msg_val: &Value,
 ) -> Result<(crate::codec::ir::IrMessage, Vec<BlockOrigin>), IrError> {
-    let obj = msg_val.as_object().ok_or_else(ir_parse_error)?;
+    if !msg_val.is_object() {
+        return Err(ir_parse_error());
+    }
+    let obj = msg_val;
 
     let role_str = obj.get(keys::ROLE).and_then(|v| v.as_str()).unwrap_or("");
     let role = match role_str {
@@ -190,9 +193,10 @@ pub(super) fn read_message_with_origins(
         _ => return Err(ir_parse_error()),
     };
 
-    let content_val = obj.get(keys::CONTENT).unwrap_or(&serde_json::Value::Null);
+    let null = Value::new();
+    let content_val = obj.get(keys::CONTENT).unwrap_or(&null);
 
-    if !content_val.is_null() && !content_val.is_string() && !content_val.is_array() {
+    if !content_val.is_null() && !content_val.is_str() && !content_val.is_array() {
         return Err(ir_parse_error());
     }
     let (content, origins) = if let Some(arr) = content_val.as_array() {
@@ -202,7 +206,7 @@ pub(super) fn read_message_with_origins(
             vec![crate::codec::ir::IrBlock::text(
                 content_val.as_str().unwrap_or("").to_string(),
             )],
-            vec![if content_val.is_string() {
+            vec![if content_val.is_str() {
                 string_origin(OriginSite::Message)
             } else {
                 BlockOrigin::default()
@@ -213,7 +217,7 @@ pub(super) fn read_message_with_origins(
     Ok((crate::codec::ir::IrMessage { role, content }, origins))
 }
 
-fn block_origin(value: &serde_json::Value, site: OriginSite) -> BlockOrigin {
+fn block_origin(value: &Value, site: OriginSite) -> BlockOrigin {
     let kind = value.get(keys::TYPE).and_then(|v| v.as_str());
     let source = match (site, kind) {
         (OriginSite::System, Some(keys::THINKING)) => &SYSTEM_THINKING,
@@ -241,10 +245,13 @@ fn block_origin(value: &serde_json::Value, site: OriginSite) -> BlockOrigin {
 include!("tests/blocks_read_block_helper.rs");
 
 pub(super) fn read_block_with_origin(
-    block_val: &serde_json::Value,
+    block_val: &Value,
     site: OriginSite,
 ) -> Result<(crate::codec::ir::IrBlock, BlockOrigin), IrError> {
-    let obj = block_val.as_object().ok_or_else(ir_parse_error)?;
+    if !block_val.is_object() {
+        return Err(ir_parse_error());
+    }
+    let obj = block_val;
 
     let block_type = obj.get(keys::TYPE).and_then(|v| v.as_str()).unwrap_or("");
 
@@ -308,8 +315,8 @@ pub(super) fn read_block_with_origin(
                 .to_string();
             let input = obj
                 .get(keys::INPUT)
-                .cloned()
-                .unwrap_or(serde_json::Value::Null);
+                .and_then(legacy::from_contract)
+                .unwrap_or_default();
             let cache_control = read_cache_control(obj.get(super::CACHE_CONTROL))?;
             Ok(crate::codec::ir::IrBlock::ToolUse {
                 id,
@@ -327,16 +334,17 @@ pub(super) fn read_block_with_origin(
                 .filter(|id| !id.is_empty())
                 .ok_or_else(ir_parse_error)?
                 .to_string();
-            let content_val = obj.get(keys::CONTENT).unwrap_or(&serde_json::Value::Null);
+            let null = Value::new();
+            let content_val = obj.get(keys::CONTENT).unwrap_or(&null);
             let content = if let Some(arr) = content_val.as_array() {
                 let (blocks, origins) = read_blocks_with_origins(arr, OriginSite::ToolResult)?;
                 origin.children = origins;
                 blocks
             } else {
-                if !content_val.is_null() && !content_val.is_string() {
+                if !content_val.is_null() && !content_val.is_str() {
                     return Err(ir_parse_error());
                 }
-                origin.children.push(if content_val.is_string() {
+                origin.children.push(if content_val.is_str() {
                     string_origin(OriginSite::ToolResult)
                 } else {
                     BlockOrigin::default()
@@ -367,14 +375,15 @@ pub(super) fn read_block_with_origin(
             let source = obj.get(keys::SOURCE).ok_or_else(ir_parse_error)?;
 
             let cache_control = read_cache_control(obj.get(super::CACHE_CONTROL))?;
-            if let Some(src_obj) = source.as_object() {
+            if source.is_object() {
+                let src_obj = source;
                 let src_type = src_obj.get(keys::TYPE).and_then(|v| v.as_str());
                 if src_type.is_some_and(|t| t != keys::URL && t != keys::BASE64) {
                     return Ok((
                         crate::codec::ir::IrBlock::Image {
                             source: crate::codec::ir::IrImageSource::Vendor {
                                 vendor: VENDOR_NAME,
-                                value: source.clone(),
+                                value: legacy::from_contract(source).unwrap_or_default(),
                             },
                             cache_control,
                             detail: None,
@@ -478,7 +487,7 @@ pub(super) fn read_block_with_origin(
                 },
                 _ => crate::codec::ir::IrImageSource::Vendor {
                     vendor: VENDOR_NAME,
-                    value: source.clone(),
+                    value: legacy::from_contract(source).unwrap_or_default(),
                 },
             };
             Ok(crate::codec::ir::IrBlock::Media {
@@ -529,7 +538,7 @@ pub(super) fn read_block_with_origin(
                 source,
                 title,
                 body,
-                obj.get(keys::CITATIONS).cloned(),
+                obj.get(keys::CITATIONS).and_then(legacy::from_contract),
                 cache_control,
             ))
         }
@@ -560,10 +569,11 @@ pub(super) fn read_block_with_origin(
 
 /// Whether [`read_block_with_origin`] reads `block_val` into the IR: a kind in [`BLOCK_KINDS`] that carries a
 /// payload.
-pub(super) fn is_read_into_ir(block_val: &serde_json::Value) -> bool {
-    let Some(obj) = block_val.as_object() else {
+pub(super) fn is_read_into_ir(block_val: &Value) -> bool {
+    if !block_val.is_object() {
         return true;
-    };
+    }
+    let obj = block_val;
     let kind = obj.get(keys::TYPE).and_then(|v| v.as_str()).unwrap_or("");
     BLOCK_KINDS.contains(&kind) && !(kind == BLOCK_TYPE_DOCUMENT && obj.get(keys::SOURCE).is_none())
 }
@@ -571,8 +581,11 @@ pub(super) fn is_read_into_ir(block_val: &serde_json::Value) -> bool {
 #[cfg(test)]
 include!("tests/blocks_read_blocks_helper.rs");
 
-pub(super) fn read_tool(tool_val: &serde_json::Value) -> Result<crate::codec::ir::IrTool, IrError> {
-    let obj = tool_val.as_object().ok_or_else(ir_parse_error)?;
+pub(super) fn read_tool(tool_val: &Value) -> Result<crate::codec::ir::IrTool, IrError> {
+    if !tool_val.is_object() {
+        return Err(ir_parse_error());
+    }
+    let obj = tool_val;
 
     let name = obj
         .get(keys::NAME)
@@ -584,8 +597,8 @@ pub(super) fn read_tool(tool_val: &serde_json::Value) -> Result<crate::codec::ir
         .and_then(|v| v.as_str().map(String::from));
     let input_schema = obj
         .get(keys::INPUT_SCHEMA)
-        .cloned()
-        .unwrap_or(serde_json::Value::Null);
+        .and_then(legacy::from_contract)
+        .unwrap_or_default();
     let cache_control = read_cache_control(obj.get(super::CACHE_CONTROL))?;
 
     let strict = obj.get(keys::STRICT).and_then(|v| v.as_bool());
@@ -594,7 +607,7 @@ pub(super) fn read_tool(tool_val: &serde_json::Value) -> Result<crate::codec::ir
         .get(keys::TYPE)
         .and_then(|v| v.as_str())
         .filter(|t| *t != TOOL_TYPE_CUSTOM)
-        .map(|_| tool_val.clone());
+        .and_then(|_| legacy::from_contract(tool_val));
 
     Ok(crate::codec::ir::IrTool {
         name,
@@ -610,9 +623,7 @@ pub(super) fn read_tool(tool_val: &serde_json::Value) -> Result<crate::codec::ir
 pub(super) const WEB_SEARCH_TOOL_RESULT: &str = "web_search_tool_result";
 
 /// Anthropic `web_search_tool_result` -> [`crate::codec::ir::IrBlock::HostedToolRecord`].
-fn read_web_search_tool_result(
-    obj: &serde_json::Map<String, serde_json::Value>,
-) -> crate::codec::ir::IrBlock {
+fn read_web_search_tool_result(obj: &Value) -> crate::codec::ir::IrBlock {
     let content = obj.get(keys::CONTENT);
     let results = content
         .and_then(|c| c.as_array())

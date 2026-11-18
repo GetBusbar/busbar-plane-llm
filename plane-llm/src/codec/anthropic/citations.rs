@@ -9,7 +9,7 @@ use crate::codec::keys;
 /// Map one raw citation object to a neutral [`crate::codec::ir::IrCitation`], keeping the source
 /// verbatim in `raw` so the Anthropic writer re-emits it byte-exact while a cross-protocol writer
 /// has the neutral coordinates.
-pub(super) fn read_citation(val: &serde_json::Value) -> crate::codec::ir::IrCitation {
+pub(super) fn read_citation(val: &Value) -> crate::codec::ir::IrCitation {
     let kind = val
         .get(keys::TYPE)
         .and_then(|v| v.as_str())
@@ -61,7 +61,7 @@ pub(super) fn read_citation(val: &serde_json::Value) -> crate::codec::ir::IrCita
         end_index,
         encrypted_index,
 
-        raw: Some(val.clone()),
+        raw: legacy::from_contract(val),
         ..Default::default()
     }
 }
@@ -83,14 +83,11 @@ pub(super) fn is_anthropic_citation_shape(raw: &serde_json::Value) -> bool {
 }
 
 /// Map a neutral [`crate::codec::ir::IrCitation`] to an Anthropic citation object. A present `raw`
-pub(super) fn write_citation(c: &crate::codec::ir::IrCitation) -> Option<serde_json::Value> {
+pub(super) fn write_citation(c: &crate::codec::ir::IrCitation) -> Option<Value> {
     write_citation_in_context(c, false)
 }
 
-fn write_citation_in_context(
-    c: &crate::codec::ir::IrCitation,
-    response: bool,
-) -> Option<serde_json::Value> {
+fn write_citation_in_context(c: &crate::codec::ir::IrCitation, response: bool) -> Option<Value> {
     let written = representable_citation(c, response);
     if written.is_none() {
         crate::codec::drops::writer_drop!(
@@ -103,9 +100,7 @@ fn write_citation_in_context(
     written
 }
 
-pub(super) fn write_response_citation(
-    c: &crate::codec::ir::IrCitation,
-) -> Option<serde_json::Value> {
+pub(super) fn write_response_citation(c: &crate::codec::ir::IrCitation) -> Option<Value> {
     let mut written = write_citation_in_context(c, true)?;
 
     if !c.raw.as_ref().is_some_and(is_anthropic_citation_shape)
@@ -117,27 +112,21 @@ pub(super) fn write_response_citation(
         written
             .as_object_mut()?
             .entry(keys::FILE_ID)
-            .or_insert(serde_json::Value::Null);
+            .or_insert(Value::new());
     }
     Some(written)
 }
 
-fn representable_citation(
-    c: &crate::codec::ir::IrCitation,
-    response: bool,
-) -> Option<serde_json::Value> {
+fn representable_citation(c: &crate::codec::ir::IrCitation, response: bool) -> Option<Value> {
     if let Some(raw) = &c.raw {
         if is_anthropic_citation_shape(raw) {
-            return Some(raw.clone());
+            return legacy::to_contract(raw);
         }
     }
-    let mut obj = serde_json::Map::new();
+    let mut obj = Map::new();
     let kind = c.kind.as_deref().unwrap_or(CITATION_TYPE_WEB_SEARCH);
-    obj.insert(keys::TYPE.to_string(), serde_json::json!(kind));
-    obj.insert(
-        super::CITED_TEXT.to_string(),
-        serde_json::json!(c.cited_text.as_ref()?),
-    );
+    obj.insert(keys::TYPE, json!(kind));
+    obj.insert(super::CITED_TEXT, json!(c.cited_text.as_ref()?));
     match kind {
         CITATION_TYPE_PAGE => document_location(
             c,
@@ -158,17 +147,11 @@ fn representable_citation(
             let index = c.document_index.filter(|index| *index >= 0)?;
             let start = c.start_index.filter(|index| *index >= 0)?;
             let end = c.end_index.filter(|index| *index > start)?;
-            obj.insert(keys::SOURCE.to_string(), serde_json::json!(c.url.as_ref()?));
-            obj.insert(keys::TITLE.to_string(), serde_json::json!(c.title));
-            obj.insert(
-                super::SEARCH_RESULT_INDEX.to_string(),
-                serde_json::json!(index),
-            );
-            obj.insert(
-                super::START_BLOCK_INDEX.to_string(),
-                serde_json::json!(start),
-            );
-            obj.insert(super::END_BLOCK_INDEX.to_string(), serde_json::json!(end));
+            obj.insert(keys::SOURCE, json!(c.url.as_ref()?));
+            obj.insert(keys::TITLE, json!(c.title));
+            obj.insert(super::SEARCH_RESULT_INDEX, json!(index));
+            obj.insert(super::START_BLOCK_INDEX, json!(start));
+            obj.insert(super::END_BLOCK_INDEX, json!(end));
         }
         CITATION_TYPE_WEB_SEARCH => {
             if c.title
@@ -181,12 +164,9 @@ fn representable_citation(
             if !response && url.is_empty() {
                 return None;
             }
-            obj.insert(keys::URL.to_string(), serde_json::json!(url));
-            obj.insert(keys::TITLE.to_string(), serde_json::json!(c.title));
-            obj.insert(
-                super::ENCRYPTED_INDEX.to_string(),
-                serde_json::json!(c.encrypted_index.as_ref()?),
-            );
+            obj.insert(keys::URL, json!(url));
+            obj.insert(keys::TITLE, json!(c.title));
+            obj.insert(super::ENCRYPTED_INDEX, json!(c.encrypted_index.as_ref()?));
         }
         CITATION_TYPE_CHAR => document_location(
             c,
@@ -197,14 +177,14 @@ fn representable_citation(
         )?,
         _ => return None,
     }
-    Some(serde_json::Value::Object(obj))
+    Some(Value::from(obj))
 }
 
 /// The members every Anthropic document-location variant shares — `document_index`,
 /// `document_title` — then its span under the variant's own start/end names (char, page or block).
 fn document_location(
     c: &crate::codec::ir::IrCitation,
-    obj: &mut serde_json::Map<String, serde_json::Value>,
+    obj: &mut Map,
     start_key: &str,
     end_key: &str,
     response: bool,
@@ -227,12 +207,9 @@ fn document_location(
     if start_key == super::START_BLOCK_INDEX && end <= start {
         return None;
     }
-    obj.insert(super::DOCUMENT_INDEX.to_string(), serde_json::json!(index));
-    obj.insert(
-        super::DOCUMENT_TITLE.to_string(),
-        serde_json::json!(c.title),
-    );
-    obj.insert(start_key.to_string(), serde_json::json!(start));
-    obj.insert(end_key.to_string(), serde_json::json!(end));
+    obj.insert(super::DOCUMENT_INDEX, json!(index));
+    obj.insert(super::DOCUMENT_TITLE, json!(c.title));
+    obj.insert(start_key, json!(start));
+    obj.insert(end_key, json!(end));
     Some(())
 }
