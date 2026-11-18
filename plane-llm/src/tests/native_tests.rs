@@ -7,6 +7,7 @@
 //! (WORK, OBS_SCOPE, LOOKUP, deferred FORWARD, OBSERVE) run in the plugin crate's `tests/flows.rs`.
 
 use super::*;
+use crate::common::tree::{self, json, JsonValueMutTrait, Value};
 use busbar_plugin_abi::records::Reply;
 
 fn record() -> Record {
@@ -26,13 +27,13 @@ fn record() -> Record {
 
 #[test]
 fn a_record_round_trips_and_refuses_a_member_it_does_not_know() {
-    let stored = serde_json::to_vec(&record()).unwrap();
-    let read: Record = serde_json::from_slice(&stored).unwrap();
+    let stored = tree::bytes(&record());
+    let read: Record = tree::read_as(&stored);
     assert_eq!(read, record());
-    let mut value: serde_json::Value = serde_json::from_slice(&stored).unwrap();
-    value["owner"] = serde_json::json!("someone");
+    let mut value: Value = tree::read(&stored);
+    value["owner"] = json!("someone");
     assert!(
-        serde_json::from_value::<Record>(value).is_err(),
+        serde_json::from_value::<Record>(tree::shared(&value)).is_err(),
         "a record carrying an unknown member is not trusted"
     );
     let mut early = serde_json::to_value(record()).unwrap();
@@ -138,12 +139,11 @@ fn a_failed_stream_ends_on_one_error_event() {
     let text = String::from_utf8(bytes).unwrap();
     assert!(text.starts_with("event: error\ndata: "));
     assert!(text.ends_with("\n\n"));
-    let data: serde_json::Value = serde_json::from_str(
+    let data: Value = tree::read_str(
         text.trim_end()
             .strip_prefix("event: error\ndata: ")
             .unwrap(),
-    )
-    .unwrap();
+    );
     assert_eq!(data["error"]["message"], "upstream failed");
     assert_eq!(data["event_type"], "error");
 }
@@ -153,7 +153,7 @@ fn a_failed_stream_ends_on_one_error_event() {
 fn the_fail_closed_answer_is_gemini_unavailable() {
     let r = unavailable("custody refused");
     assert_eq!(r.status, 503);
-    let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    let body: Value = tree::read(&r.body);
     assert_eq!(body["error"]["status"], "UNAVAILABLE");
     assert_eq!(body["error"]["code"], 503);
     assert_eq!(body["error"]["message"], "custody refused");
@@ -191,7 +191,7 @@ fn core_answers_read_their_work_scope_hit_and_receipts() {
             &[7; 32],
         )
         .unwrap();
-    let stored = serde_json::to_vec(&record()).unwrap();
+    let stored = tree::bytes(&record());
     let mut hit = b"ix/interaction-1".to_vec();
     hit.extend_from_slice(&stored);
     bytes

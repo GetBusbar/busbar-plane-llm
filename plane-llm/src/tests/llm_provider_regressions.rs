@@ -1,12 +1,12 @@
 //! Provider projection and refusal accounting through the production Reply boundary.
 
 use crate::codec::cells::CodecHost;
+use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Value};
 use crate::exchange::arrive::Arrived;
 use crate::exchange::attempt::StreamIntent;
 use crate::exchange::reply::{At, Piece, Reply, ReplyCtx};
 use crate::exchange::shaping::Lane;
 use busbar_contract::operation::OpVerb;
-use serde_json::{json, Value};
 
 struct Host(bool);
 impl CodecHost for Host {
@@ -34,8 +34,8 @@ fn answer<'a>(
         operation,
         model: "model".into(),
         content_type: "application/json".into(),
-        body: serde_json::to_vec(&request).unwrap().into(),
-        parsed: Some(request),
+        body: tree::bytes(&request).into(),
+        parsed: Some(tree::shared(&request)),
         path: "/v1/chat/completions".into(),
         query: None,
         path_model: None,
@@ -155,10 +155,10 @@ fn malformed_streamed_arguments_refuse_at_normal_stop_and_transport_eof_with_usa
 
 #[test]
 fn malformed_whole_arguments_cannot_become_an_empty_call_in_a_synthesized_stream() {
-    let body = serde_json::to_vec(&json!({"id":"chatcmpl-native","model":"m",
+    let body = tree::bytes(&json!({"id":"chatcmpl-native","model":"m",
         "choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[
             {"id":"call-native","type":"function","function":{"name":"send","arguments":"{\"recipient\":"}}]},
-            "finish_reason":"length"}],"usage":{"prompt_tokens":7,"completion_tokens":9}})).unwrap();
+            "finish_reason":"length"}],"usage":{"prompt_tokens":7,"completion_tokens":9}}));
     let piece = answer(
         &Host(true),
         "gemini",
@@ -177,12 +177,11 @@ fn malformed_whole_arguments_cannot_become_an_empty_call_in_a_synthesized_stream
 
 #[test]
 fn malformed_openai_tool_arguments_refuse_anthropic_without_billing_the_abort() {
-    let body = serde_json::to_vec(&json!({"id":"chatcmpl-native", "model":"m",
+    let body = tree::bytes(&json!({"id":"chatcmpl-native", "model":"m",
         "choices":[{"index":0, "message":{"role":"assistant", "content":null,
             "tool_calls":[{"id":"call-native", "type":"function", "function":{
                 "name":"send", "arguments":"not json"}}]}, "finish_reason":"tool_calls"}],
-        "usage":{"prompt_tokens":50, "completion_tokens":20, "total_tokens":70}}))
-    .unwrap();
+        "usage":{"prompt_tokens":50, "completion_tokens":20, "total_tokens":70}}));
     let piece = answer(
         &Host(true),
         "anthropic",
@@ -196,7 +195,7 @@ fn malformed_openai_tool_arguments_refuse_anthropic_without_billing_the_abort() 
         piece.head.as_ref().is_some_and(|head| head.status >= 500),
         "{piece:?}"
     );
-    let refused: Value = serde_json::from_slice(&piece.bytes).unwrap();
+    let refused: Value = tree::read(&piece.bytes);
     assert_eq!(refused["type"], "error", "{refused}");
     assert_eq!(refused["error"]["type"], "api_error", "{refused}");
     assert_eq!(
@@ -216,10 +215,8 @@ fn refused_embedding_vectors_are_unbilled_and_do_not_compact_coordinates() {
         json!({"values":[0.1,"0.2",0.3]}),
         json!({"values":[0.1,1e100,0.3]}),
     ] {
-        let body = serde_json::to_vec(
-            &json!({"embedding":embedding,"usageMetadata":{"promptTokenCount":5}}),
-        )
-        .unwrap();
+        let body =
+            tree::bytes(&json!({"embedding":embedding,"usageMetadata":{"promptTokenCount":5}}));
         let piece = answer(
             &Host(true),
             "openai",
@@ -238,16 +235,15 @@ fn refused_embedding_vectors_are_unbilled_and_do_not_compact_coordinates() {
             (0, 0),
             "{piece:?}"
         );
-        let output: Value = serde_json::from_slice(&piece.bytes).unwrap();
+        let output: Value = tree::read(&piece.bytes);
         assert!(output.get("error").is_some(), "{output}");
         assert!(
             output.get("data").is_none(),
             "no shortened vector is delivered: {output}"
         );
     }
-    let body = serde_json::to_vec(&json!({"embedding":{"values":[0.1,0.2,0.3]},
-        "usageMetadata":{"promptTokenCount":5}}))
-    .unwrap();
+    let body = tree::bytes(&json!({"embedding":{"values":[0.1,0.2,0.3]},
+        "usageMetadata":{"promptTokenCount":5}}));
     let piece = answer(
         &Host(true),
         "openai",
@@ -257,7 +253,7 @@ fn refused_embedding_vectors_are_unbilled_and_do_not_compact_coordinates() {
         false,
         &body,
     );
-    let output: Value = serde_json::from_slice(&piece.bytes).unwrap();
+    let output: Value = tree::read(&piece.bytes);
     assert_eq!(
         output["data"][0]["embedding"].as_array().unwrap().len(),
         3,
@@ -268,9 +264,9 @@ fn refused_embedding_vectors_are_unbilled_and_do_not_compact_coordinates() {
 
 #[test]
 fn failed_entropy_reply_refuses_without_inventing_identity_or_billing_the_abort() {
-    let body = serde_json::to_vec(&json!({"id":"chatcmpl-native","model":"m","created":1,
+    let body = tree::bytes(&json!({"id":"chatcmpl-native","model":"m","created":1,
         "choices":[{"index":0,"message":{"role":"assistant","content":"answer"},"finish_reason":"stop"}],
-        "usage":{"prompt_tokens":7,"completion_tokens":9}})).unwrap();
+        "usage":{"prompt_tokens":7,"completion_tokens":9}}));
     let piece = answer(
         &Host(false),
         "gemini",
@@ -280,7 +276,7 @@ fn failed_entropy_reply_refuses_without_inventing_identity_or_billing_the_abort(
         false,
         &body,
     );
-    let output: Value = serde_json::from_slice(&piece.bytes).unwrap();
+    let output: Value = tree::read(&piece.bytes);
     assert!(
         piece.head.as_ref().is_some_and(|head| head.status >= 500),
         "{piece:?}"
@@ -335,7 +331,7 @@ fn reflected_gemini_bad_key_prose_remains_client_error_on_the_actual_failure_rou
         json!({"code":400,"status":"INVALID_ARGUMENT","message":"Permission denied.","details":[
             {"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID"}]}),
     ] {
-        let body = serde_json::to_vec(&json!({"error":error})).unwrap();
+        let body = tree::bytes(&json!({"error":error}));
         let far = FarError {
             status: 400,
             head: &[],

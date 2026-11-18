@@ -76,6 +76,8 @@ pub mod breaker {
 /// Both bridges, and nothing else here that names `serde_json`, go with that move.
 pub mod tree {
     pub use crate::codec::json::{Map, Value};
+    /// The member of `value` at the JSON pointer `path`, as serde_json's `Value::pointer` reads it.
+    pub use busbar_contract::json::pointer as at;
     pub use busbar_contract::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
 
     /// The shared (`serde_json`) form of a facade tree: what a dialect trait method takes.
@@ -93,16 +95,42 @@ pub mod tree {
     /// When `value` nests beyond the document bound.
     #[must_use]
     pub fn own(value: &serde_json::Value) -> Value {
-        crate::codec::json::legacy::to_contract(value).expect("a tree within the bound")
+        read(&crate::codec::json::legacy::to_vec(value).expect("a tree within the bound"))
     }
 
-    /// Read one document through the plane's seam.
+    /// Read one document the way a typed field reads it, through the engine's reader: a number is a `u64`, an
+    /// `i64` or an `f64`, so a read tree compares by meaning with a built one (`json!(0.2)`). A suite that
+    /// pins a number's lexeme reads through [`crate::codec::json::parse`] instead.
     ///
     /// # Panics
     /// When `bytes` is not one JSON document.
     #[must_use]
-    pub fn read(bytes: &[u8]) -> Value {
-        crate::codec::json::parse::<Value>(bytes).expect("the bytes are one JSON document")
+    pub fn read(bytes: impl AsRef<[u8]>) -> Value {
+        busbar_contract::json::parse_typed(bytes.as_ref()).expect("the bytes are one JSON document")
+    }
+
+    /// [`read`], or `None` when the bytes are not one JSON document.
+    #[must_use]
+    pub fn try_read(bytes: impl AsRef<[u8]>) -> Option<Value> {
+        busbar_contract::json::parse_typed(bytes.as_ref()).ok()
+    }
+
+    /// Read one document from text through the plane's seam.
+    ///
+    /// # Panics
+    /// When `text` is not one JSON document.
+    #[must_use]
+    pub fn read_str(text: &str) -> Value {
+        read(text.as_bytes())
+    }
+
+    /// Read one document into a typed value (a derived `Deserialize`), through the engine's reader.
+    ///
+    /// # Panics
+    /// When `bytes` is not one such document.
+    #[must_use]
+    pub fn read_as<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> T {
+        busbar_contract::json::parse(bytes).expect("the bytes are one such document")
     }
 
     /// The text of `value`, through the plane's seam.

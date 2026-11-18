@@ -7,6 +7,7 @@
 //! `tests/flows.rs`.
 
 use super::*;
+use crate::common::tree::{self, json};
 use busbar_contract::upstream::{Disposition, StatusClass};
 use busbar_plugin_abi::records::Reply;
 
@@ -318,17 +319,17 @@ fn chat_declares_its_capabilities() {
     assert!(chat.streaming(), "chat streams");
     assert!(chat.taps_usage(), "chat bills tokens from the body");
     assert!(
-        chat.wants_stream(&serde_json::json!({"stream": true})),
+        chat.wants_stream(&tree::shared(&json!({"stream": true}))),
         "chat reads the stream boolean"
     );
-    assert!(!chat.wants_stream(&serde_json::json!({})));
-    assert!(!chat.wants_stream(&serde_json::json!({"stream": false})));
+    assert!(!chat.wants_stream(&tree::shared(&json!({}))));
+    assert!(!chat.wants_stream(&tree::shared(&json!({"stream": false}))));
     assert_eq!(
-        chat.body_affinity_key(&serde_json::json!({"system": "you are helpful"})),
+        chat.body_affinity_key(&tree::shared(&json!({"system": "you are helpful"}))),
         Some("you are helpful")
     );
     assert_eq!(
-        chat.body_affinity_key(&serde_json::json!({"system": ""})),
+        chat.body_affinity_key(&tree::shared(&json!({"system": ""}))),
         None
     );
 }

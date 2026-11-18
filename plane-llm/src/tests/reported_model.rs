@@ -12,13 +12,13 @@
 
 use crate::common;
 
+use crate::common::tree::{self, json, JsonValueTrait, Value};
 use crate::exchange::arrive::{Arrived, PathModel};
 use crate::exchange::attempt::StreamIntent;
 use crate::exchange::reply::{At, Reply, ReplyCtx};
 use crate::exchange::shaping::Lane;
 use busbar_contract::operation::OpVerb;
 use common::SevensHost;
-use serde_json::{json, Value};
 
 const BEDROCK_ARN: &str =
     "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123";
@@ -43,8 +43,8 @@ fn arrived(dialect: &'static str, asked: &str, stream: bool, json_array: bool) -
         operation: OpVerb::CHAT,
         model: asked.to_string(),
         content_type: "application/json".into(),
-        body: serde_json::to_vec(&request).unwrap().into(),
-        parsed: Some(request),
+        body: tree::bytes(&request).into(),
+        parsed: Some(tree::shared(&request)),
         path: String::new(),
         query: None,
         path_model: matches!(dialect, "gemini" | "bedrock").then_some(PathModel {
@@ -189,14 +189,13 @@ fn sse(events: &[(&str, Value)]) -> Vec<u8> {
 }
 
 fn cohere_whole() -> Vec<u8> {
-    serde_json::to_vec(&json!({
+    tree::bytes(&json!({
         "id": "c-1",
         "finish_reason": "COMPLETE",
         "message": {"role": "assistant", "content": [{"type": "text", "text": "Hi"}]},
         "usage": {"billed_units": {"input_tokens": 3, "output_tokens": 2},
             "tokens": {"input_tokens": 3, "output_tokens": 2}}
     }))
-    .unwrap()
 }
 
 fn cohere_stream() -> Vec<u8> {
@@ -237,13 +236,12 @@ fn cohere_failed_stream() -> Vec<u8> {
 }
 
 fn bedrock_whole() -> Vec<u8> {
-    serde_json::to_vec(&json!({
+    tree::bytes(&json!({
         "output": {"message": {"role": "assistant", "content": [{"text": "Hi"}]}},
         "stopReason": "end_turn",
         "usage": {"inputTokens": 3, "outputTokens": 2, "totalTokens": 5},
         "metrics": {"latencyMs": 10}
     }))
-    .unwrap()
 }
 
 fn bedrock_stream() -> Vec<u8> {
@@ -264,7 +262,7 @@ fn bedrock_stream() -> Vec<u8> {
     ] {
         out.extend(crate::codec::eventstream::encode_frame(
             event,
-            &serde_json::to_vec(&payload).unwrap(),
+            &tree::bytes(&payload),
         ));
     }
     out
@@ -283,7 +281,7 @@ fn gemini_answer(model_version: Option<&str>) -> Value {
 }
 
 fn gemini_whole(model_version: Option<&str>) -> Vec<u8> {
-    serde_json::to_vec(&gemini_answer(model_version)).unwrap()
+    tree::bytes(&gemini_answer(model_version))
 }
 
 fn gemini_stream(model_version: Option<&str>) -> Vec<u8> {
