@@ -4,9 +4,11 @@
 //! Cohere v2 protocol reader/writer implementation.
 
 use crate::codec::ir::IrStreamEvent;
+use crate::codec::json::{legacy, Value};
 use crate::codec::keys;
 use crate::codec::protocol::*;
 use busbar_contract::http::StatusCode;
+use busbar_contract::json::{json, JsonContainerTrait, JsonValueTrait};
 #[cfg(test)]
 use busbar_contract::upstream::CanonicalSignal;
 #[cfg(test)]
@@ -132,7 +134,7 @@ const PATH_UPSTREAM: &str = "/v2/chat";
 /// Read a Cohere v2 `message.citations[]` array into neutral IR citations. Cohere spells one
 /// `{"start", "end", "text", "type": "TEXT_CONTENT", "sources": [{"type": "document", "id",
 /// "document"}]}`.
-pub fn read_cohere_citations(citations: &serde_json::Value) -> Vec<crate::codec::ir::IrCitation> {
+pub fn read_cohere_citations(citations: &Value) -> Vec<crate::codec::ir::IrCitation> {
     let mut out = Vec::new();
     let Some(arr) = citations.as_array() else {
         return out;
@@ -173,7 +175,7 @@ pub fn read_cohere_citations(citations: &serde_json::Value) -> Vec<crate::codec:
             start_index: start,
             end_index: end,
             encrypted_index: None,
-            raw: Some(entry.clone()),
+            raw: legacy::from_contract(entry),
             ..Default::default()
         });
     }
@@ -712,7 +714,7 @@ const COHERE_TOOL_CHOICE_NONE: &str = "NONE";
 
 /// Preserve absent-index compatibility, but reject malformed or out-of-range identities
 /// rather than aliasing them to another tool call.
-fn cohere_frame_index(data: &serde_json::Value) -> Result<usize, IrError> {
+fn cohere_frame_index(data: &Value) -> Result<usize, IrError> {
     let Some(value) = data.get(keys::INDEX) else {
         return Ok(0);
     };
@@ -725,9 +727,7 @@ fn cohere_frame_index(data: &serde_json::Value) -> Result<usize, IrError> {
 
 /// Normalize Cohere v2's `tool_choice` (a top-level enum string) into the IR union so a forced
 /// directive survives the seam instead of degrading to `auto`.
-fn read_cohere_tool_choice(
-    val: Option<&serde_json::Value>,
-) -> Option<crate::codec::ir::IrToolChoice> {
+fn read_cohere_tool_choice(val: Option<&Value>) -> Option<crate::codec::ir::IrToolChoice> {
     match val?.as_str()? {
         COHERE_TOOL_CHOICE_REQUIRED => Some(crate::codec::ir::IrToolChoice::Required),
         COHERE_TOOL_CHOICE_NONE => Some(crate::codec::ir::IrToolChoice::None),
@@ -738,19 +738,19 @@ fn read_cohere_tool_choice(
 /// Read a Cohere v2 `response_format` into [`crate::codec::ir::IrResponseFormat`]. The only code that
 /// knows its shape: `{"type":"text"}`, `{"type":"json_object"}`, or `{"type":"json_object","json_schema":<schema>}`
 /// (the schema sits directly under `json_schema`, not under `.schema` as in OpenAI).
-fn read_cohere_response_format(
-    v: &serde_json::Value,
-) -> Option<crate::codec::ir::IrResponseFormat> {
-    let o = v.as_object()?;
-    match o.get(keys::TYPE).and_then(|t| t.as_str()) {
+fn read_cohere_response_format(v: &Value) -> Option<crate::codec::ir::IrResponseFormat> {
+    if !v.is_object() {
+        return None;
+    }
+    match v.get(keys::TYPE).and_then(|t| t.as_str()) {
         Some(keys::TEXT) => Some(crate::codec::ir::IrResponseFormat::bare(false, None)),
 
         Some(_) => Some(crate::codec::ir::IrResponseFormat::bare(
             true,
-            o.get(keys::JSON_SCHEMA)
+            v.get(keys::JSON_SCHEMA)
                 .filter(|s| s.is_object())
-                .cloned()
-                .or_else(|| o.get("schema").cloned()),
+                .or_else(|| v.get("schema"))
+                .and_then(legacy::from_contract),
         )),
         None => None,
     }
@@ -770,18 +770,16 @@ fn write_cohere_response_format(rf: &crate::codec::ir::IrResponseFormat) -> serd
 }
 
 /// Read Cohere v2's request `thinking` into the IR reasoning ask (see `read_request`):
-fn read_cohere_reasoning(
-    v: Option<&serde_json::Value>,
-) -> Option<crate::codec::ir::IrReasoningAsk> {
-    let t = v?.as_object()?;
+fn read_cohere_reasoning(v: Option<&Value>) -> Option<crate::codec::ir::IrReasoningAsk> {
+    let t = v.filter(|v| v.is_object())?;
     match t.get(keys::TYPE).and_then(|ty| ty.as_str()) {
         Some(keys::ENABLED) => {}
 
         Some(keys::DISABLED) => return Some(crate::codec::ir::IrReasoningAsk::Off),
         _ => return None,
     }
-    match t.get(TOKEN_BUDGET) {
-        None | Some(serde_json::Value::Null) => Some(crate::codec::ir::IrReasoningAsk::Dynamic),
+    match t.get(TOKEN_BUDGET).filter(|budget| !budget.is_null()) {
+        None => Some(crate::codec::ir::IrReasoningAsk::Dynamic),
         Some(b) => b
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())
@@ -813,7 +811,7 @@ fn write_cohere_reasoning(
 /// Read a Cohere v2 document (`{"id"?: "…", "data": {…}}`: a user content part's `document`, or an
 /// entry of top-level `documents`) into a document [`crate::codec::ir::IrBlock::Media`] (COH-04,
 /// IR-13).
-fn read_cohere_document(doc: &serde_json::Value) -> crate::codec::ir::IrBlock {
+fn read_cohere_document(doc: &Value) -> crate::codec::ir::IrBlock {
     let text_document = |text: &str, name: Option<&str>| crate::codec::ir::IrBlock::Media {
         kind: crate::codec::ir::IrMediaKind::Document,
         source: crate::codec::ir::IrImageSource::Base64 {
@@ -832,46 +830,43 @@ fn read_cohere_document(doc: &serde_json::Value) -> crate::codec::ir::IrBlock {
         .get(keys::ID)
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty());
-    match doc.get(keys::DATA) {
-        Some(serde_json::Value::String(text)) => text_document(text, id),
-        Some(serde_json::Value::Object(d)) => {
-            let title = d
-                .get(keys::TITLE)
-                .and_then(|t| t.as_str())
-                .filter(|s| !s.is_empty());
-            let name = title.or(id);
-            let plain = d.iter().all(|(k, v)| match k.as_str() {
-                keys::TEXT | keys::TITLE => v.is_string(),
+    let data = doc.get(keys::DATA);
+    if let Some(text) = data.and_then(|d| d.as_str()) {
+        return text_document(text, id);
+    }
+    if let Some(d) = data.filter(|d| d.is_object()) {
+        let title = d
+            .get(keys::TITLE)
+            .and_then(|t| t.as_str())
+            .filter(|s| !s.is_empty());
+        let name = title.or(id);
+        let plain = d.as_object().is_some_and(|members| {
+            members.iter().all(|(k, v)| match k {
+                keys::TEXT | keys::TITLE => v.is_str(),
                 _ => false,
-            });
-            match d.get(keys::TEXT).and_then(|t| t.as_str()) {
-                Some(text) if plain => text_document(text, name),
-                _ => text_document(
-                    &crate::codec::json::legacy::to_string(&serde_json::Value::Object(d.clone()))
-                        .unwrap_or_default(),
-                    name,
-                ),
-            }
-        }
-        _ => crate::codec::ir::IrBlock::Media {
-            kind: crate::codec::ir::IrMediaKind::Document,
-            source: crate::codec::ir::IrImageSource::Vendor {
-                vendor: VENDOR_NAME,
-                value: doc.clone(),
-            },
-            name: id.map(String::from),
-            cache_control: None,
-            citations: None,
-            context: None,
+            })
+        });
+        return match d.get(keys::TEXT).and_then(|t| t.as_str()) {
+            Some(text) if plain => text_document(text, name),
+            _ => text_document(&crate::codec::json::to_string(d).unwrap_or_default(), name),
+        };
+    }
+    crate::codec::ir::IrBlock::Media {
+        kind: crate::codec::ir::IrMediaKind::Document,
+        source: crate::codec::ir::IrImageSource::Vendor {
+            vendor: VENDOR_NAME,
+            value: legacy::from_contract(doc).unwrap_or_default(),
         },
+        name: id.map(String::from),
+        cache_control: None,
+        citations: None,
+        context: None,
     }
 }
 
 /// Read the `detail` of a Cohere v2 `image_url` object (`"auto"|"low"|"high"`) into the requested
 /// image fidelity (IR-08).
-fn read_cohere_image_detail(
-    image_url: Option<&serde_json::Value>,
-) -> Option<crate::codec::ir::IrImageDetail> {
+fn read_cohere_image_detail(image_url: Option<&Value>) -> Option<crate::codec::ir::IrImageDetail> {
     let word = image_url?.get(keys::DETAIL)?.as_str()?;
     let detail = crate::codec::ir::IrImageDetail::parse(word);
     if detail.is_none() {
@@ -887,15 +882,19 @@ fn read_cohere_image_detail(
 
 /// Read a Cohere v2 tool-result `document` part (`{"id"?: "…", "data": …}`) into the IR (the ANT-17
 /// follow-up).
-fn read_cohere_tool_result_document(doc: &serde_json::Value) -> crate::codec::ir::IrBlock {
+fn read_cohere_tool_result_document(doc: &Value) -> crate::codec::ir::IrBlock {
     match doc.get(keys::DATA) {
-        Some(serde_json::Value::String(text)) => crate::codec::ir::IrBlock::text(text.clone()),
-        Some(data) if !data.is_null() => crate::codec::ir::IrBlock::Json(data.clone()),
+        Some(data) if data.is_str() => {
+            crate::codec::ir::IrBlock::text(data.as_str().unwrap_or_default().to_string())
+        }
+        Some(data) if !data.is_null() => {
+            crate::codec::ir::IrBlock::Json(legacy::from_contract(data).unwrap_or_default())
+        }
         _ => crate::codec::ir::IrBlock::Media {
             kind: crate::codec::ir::IrMediaKind::Document,
             source: crate::codec::ir::IrImageSource::Vendor {
                 vendor: VENDOR_NAME,
-                value: doc.clone(),
+                value: legacy::from_contract(doc).unwrap_or_default(),
             },
             name: doc
                 .get(keys::ID)
@@ -938,7 +937,7 @@ fn write_cohere_document(
 
 /// Read one Cohere v2 `LogprobItem` (`{"text", "token_ids", "logprobs"}`) into
 /// [`crate::codec::ir::IrTokenLogprob`] (COH-13 / COH-14).
-fn read_cohere_logprob(item: &serde_json::Value) -> Option<crate::codec::ir::IrTokenLogprob> {
+fn read_cohere_logprob(item: &Value) -> Option<crate::codec::ir::IrTokenLogprob> {
     let text = item.get(keys::TEXT)?.as_str()?;
     let lps = item.get(keys::LOGPROBS)?.as_array()?;
     if lps.is_empty() {
@@ -1135,11 +1134,11 @@ fn cohere_close_text_slot(
 /// The `thinking` text a Cohere content object carries, when the object IS a thinking part: its
 /// `type` says so, or (a real Cohere `content-delta`, which carries no `type`) it has a `thinking`
 /// member and no `text` member.
-fn cohere_thinking_part(content: &serde_json::Value) -> Option<&str> {
-    let obj = content.as_object()?;
+fn cohere_thinking_part(content: &Value) -> Option<&str> {
+    let obj = content.is_object().then_some(content)?;
     let ty = obj.get(keys::TYPE).and_then(|t| t.as_str());
     let is_thinking = ty == Some(keys::THINKING)
-        || (ty.is_none() && obj.contains_key(keys::THINKING) && !obj.contains_key(keys::TEXT));
+        || (ty.is_none() && obj.get(keys::THINKING).is_some() && obj.get(keys::TEXT).is_none());
     is_thinking.then(|| {
         obj.get(keys::THINKING)
             .and_then(|t| t.as_str())
