@@ -29,10 +29,10 @@ fn a_json_schema_with_a_number_is_written_as_the_number() {
 }
 
 #[test]
-fn a_vendor_document_with_a_number_is_written_as_the_number() {
+fn a_vendor_tool_result_document_with_a_number_is_written_as_the_number() {
     let out = written(
-        br#"{"model":"m","messages":[{"role":"user","content":"q"}],"documents":[{"id":"d","data":72}]}"#,
+        br#"{"model":"m","messages":[{"role":"user","content":"q"},{"role":"assistant","tool_calls":[{"id":"t1","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"t1","content":[{"type":"document","document":{"id":"d","n":72}}]}]}"#,
     );
-    assert!(out.contains(r#""data":72"#), "{out}");
+    assert!(out.contains(r#""n":72"#), "{out}");
     assert!(!out.contains("serde_json"), "{out}");
 }
