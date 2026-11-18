@@ -12,12 +12,13 @@ use crate::codec::cells::{EgressCtx, WireBody};
 use crate::codec::ir::embeddings::{
     EmbInput, EmbeddingItem, EmbeddingsReq, EmbeddingsResp, EncFmt, VectorData,
 };
+use crate::codec::json::{Map, Value};
 use crate::codec::keys;
 use crate::codec::leaf_codec::LeafCodec;
+use busbar_contract::json::{json, JsonValueMutTrait, JsonValueTrait};
 use busbar_contract::operation::OpVerb;
 use busbar_contract::SlabBytes;
 use bytes::Bytes;
-use serde_json::{json, Value};
 
 /// Endpoint paths, on both the egress side (`upstream_path`) and the ingress match
 /// (`resolve_operation`), single-sourced so they cannot drift.
@@ -124,7 +125,7 @@ leaf_op! {
         body: &[u8],
     ) -> Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault>
     {
-        let value: Value = crate::codec::json::legacy::parse(body)
+        let value: serde_json::Value = crate::codec::json::legacy::parse(body)
             .map_err(|_| crate::codec::cells::UsageTapFault::Decode)?;
         Ok(read_embeddings_usage(&value))
     }
@@ -133,7 +134,7 @@ leaf_op! {
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Option<busbar_contract::billing::Billing> {
-        let value: Value = crate::codec::json::legacy::parse(body).ok()?;
+        let value: serde_json::Value = crate::codec::json::legacy::parse(body).ok()?;
         read_embeddings_usage(&value).map(busbar_contract::billing::Billing::Tokens)
     }
 
@@ -177,12 +178,14 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
     if let Some(t) = &r.truncate {
         body[TRUNCATE] = json!(t);
     }
-    Bytes::from(crate::codec::json::legacy::to_vec(&body).unwrap_or_default())
+    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
 }
 
 /// IR to Cohere v2 embed response wire ([`CohereEmbeddings::write_response`]).
+// Kept on serde_json: the plane's tree writes an f32 as the f64 it widens to (0.1 as 0.10000000149011612),
+// and `embedding_bytes_tests` pins the f32 text. It needs a no-tree writer (STATUS-o4.md, Lane seams).
 pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
-    let mut by_enc: std::collections::BTreeMap<EncFmt, Vec<(usize, Value)>> =
+    let mut by_enc: std::collections::BTreeMap<EncFmt, Vec<(usize, serde_json::Value)>> =
         std::collections::BTreeMap::new();
     for item in &r.embeddings {
         if item.vectors.is_empty() {
@@ -190,9 +193,9 @@ pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
         }
         for (enc, vd) in &item.vectors {
             let cell = match vd {
-                VectorData::Float(v) => json!(v),
-                VectorData::Base64(s) => json!(s),
-                VectorData::Int(v) => json!(v),
+                VectorData::Float(v) => serde_json::json!(v),
+                VectorData::Base64(s) => serde_json::json!(s),
+                VectorData::Int(v) => serde_json::json!(v),
             };
             by_enc.entry(*enc).or_default().push((item.index, cell));
         }
@@ -209,25 +212,28 @@ pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
         {
             return WireBody::json(SlabBytes::default());
         }
-        let vectors: Vec<&Value> = vals.iter().map(|(_, vector)| vector).collect();
-        emb.insert(cohere_embedding_type(enc).to_string(), json!(vectors));
+        let vectors: Vec<&serde_json::Value> = vals.iter().map(|(_, vector)| vector).collect();
+        emb.insert(
+            cohere_embedding_type(enc).to_string(),
+            serde_json::json!(vectors),
+        );
     }
 
     if emb.is_empty() {
-        emb.insert(FLOAT.to_string(), json!(Vec::<Vec<f32>>::new()));
+        emb.insert(FLOAT.to_string(), serde_json::json!(Vec::<Vec<f32>>::new()));
     }
-    let mut body = json!({
+    let mut body = serde_json::json!({
         "response_type": "embeddings_by_type",
         (EMBEDDINGS): emb,
     });
     if let Some(id) = &r.id {
-        body[keys::ID] = json!(id);
+        body[keys::ID] = serde_json::json!(id);
     }
     if let Some(texts) = &r.input_echo {
-        body[TEXTS] = json!(texts);
+        body[TEXTS] = serde_json::json!(texts);
     }
     if let Some(u) = &r.usage {
-        body[keys::META] = json!({ (keys::BILLED_UNITS): { (keys::INPUT_TOKENS): crate::codec::usage_count::wire_token_count(u, "input", u.input) } });
+        body[keys::META] = serde_json::json!({ (keys::BILLED_UNITS): { (keys::INPUT_TOKENS): crate::codec::usage_count::wire_token_count(u, "input", u.input) } });
     }
     WireBody::json(SlabBytes::from(
         crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
@@ -262,7 +268,7 @@ leaf_op! {
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Option<busbar_contract::billing::Billing> {
-        let value: Value = crate::codec::json::legacy::parse(body).ok()?;
+        let value: serde_json::Value = crate::codec::json::legacy::parse(body).ok()?;
         crate::codec::ir::rerank::RerankResp {
             search_units: crate::codec::rerank_wire::read_search_units(&value, super::VENDOR_NAME),
             exact_usage: crate::codec::rerank_wire::exact_usage(&value, super::VENDOR_NAME),
@@ -289,7 +295,7 @@ pub fn write_rerank_request(r: &crate::codec::ir::rerank::RerankReq) -> Bytes {
     if let Some(rd) = r.return_documents {
         body[keys::RETURN_DOCUMENTS] = json!(rd);
     }
-    Bytes::from(crate::codec::json::legacy::to_vec(&body).unwrap_or_default())
+    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
 }
 
 /// IR to Cohere v2 rerank response wire ([`CohereRerank::write_response`]).
@@ -316,12 +322,12 @@ pub fn write_rerank_response(r: &crate::codec::ir::rerank::RerankResp) -> WireBo
         .and_then(|u| u.exact_counts.as_ref())
         .and_then(|e| e.get(crate::codec::ir::rerank::SEARCH_UNITS_CLASS))
     {
-        body[keys::META] = serde_json::json!({(keys::BILLED_UNITS): {(keys::SEARCH_UNITS): exact}});
+        body[keys::META] = json!({(keys::BILLED_UNITS): {(keys::SEARCH_UNITS): exact}});
     } else if let Some(su) = r.search_units {
         body[keys::META] = json!({ (keys::BILLED_UNITS): { (keys::SEARCH_UNITS): su } });
     }
     WireBody::json(SlabBytes::from(
-        crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::to_vec(&body).unwrap_or_default(),
     ))
 }
 
@@ -334,11 +340,11 @@ pub fn read_embeddings_request(
     body: &[u8],
     _content_type: &str,
 ) -> Result<crate::codec::ir::embeddings::EmbeddingsReq, IngressReject> {
-    let wire: Value =
+    let wire: serde_json::Value =
         serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
     let texts = wire
         .get(TEXTS)
-        .and_then(Value::as_array)
+        .and_then(serde_json::Value::as_array)
         .ok_or_else(|| IngressReject::BadRequest("embed request requires `texts`".into()))?
         .iter()
         .map(|text| {
@@ -354,7 +360,7 @@ pub fn read_embeddings_request(
     }
     let encoding_formats = wire
         .get(EMBEDDING_TYPES)
-        .and_then(Value::as_array)
+        .and_then(serde_json::Value::as_array)
         .map(|a| {
             a.iter()
                 .filter_map(|x| x.as_str())
@@ -365,28 +371,30 @@ pub fn read_embeddings_request(
     Ok(crate::codec::ir::embeddings::EmbeddingsReq {
         model: wire
             .get(keys::MODEL)
-            .and_then(Value::as_str)
+            .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .to_string(),
         input: EmbInput::Text(texts),
         input_type: wire
             .get(INPUT_TYPE)
-            .and_then(Value::as_str)
+            .and_then(serde_json::Value::as_str)
             .map(str::to_string),
         dimensions: wire
             .get(OUTPUT_DIMENSION)
-            .and_then(Value::as_u64)
+            .and_then(serde_json::Value::as_u64)
             .and_then(|d| u32::try_from(d).ok()),
         truncate: wire
             .get(TRUNCATE)
-            .and_then(Value::as_str)
+            .and_then(serde_json::Value::as_str)
             .map(str::to_string),
         encoding_formats,
         ..Default::default()
     })
 }
 
-fn read_embeddings_usage(value: &Value) -> Option<busbar_contract::billing::TokenUsage> {
+fn read_embeddings_usage(
+    value: &serde_json::Value,
+) -> Option<busbar_contract::billing::TokenUsage> {
     crate::codec::usage_count::token_usage(
         super::VENDOR_NAME,
         value
@@ -400,15 +408,15 @@ fn read_embeddings_usage(value: &Value) -> Option<busbar_contract::billing::Toke
 pub fn read_embeddings_response(
     wire: &[u8],
 ) -> Result<crate::codec::ir::embeddings::EmbeddingsResp, CodecError> {
-    let v: Value =
+    let v: serde_json::Value =
         serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
 
     let malformed = || CodecError::Malformed("invalid Cohere embedding vector".into());
     let emb = v
         .get(EMBEDDINGS)
-        .and_then(Value::as_object)
+        .and_then(serde_json::Value::as_object)
         .ok_or_else(malformed)?;
-    let arrays: Vec<(EncFmt, &Vec<Value>)> = ALL_ENCODINGS
+    let arrays: Vec<(EncFmt, &Vec<serde_json::Value>)> = ALL_ENCODINGS
         .iter()
         .filter_map(|&e| emb.get(cohere_embedding_type(&e)).map(|value| (e, value)))
         .map(|(encoding, value)| {
@@ -466,7 +474,10 @@ pub fn read_embeddings_response(
 
     let usage = read_embeddings_usage(&v);
     Ok(EmbeddingsResp {
-        id: v.get(keys::ID).and_then(Value::as_str).map(str::to_string),
+        id: v
+            .get(keys::ID)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
         embeddings,
         usage,
         ..Default::default()
@@ -478,11 +489,11 @@ pub fn read_rerank_request(
     body: &[u8],
     _content_type: &str,
 ) -> Result<crate::codec::ir::rerank::RerankReq, IngressReject> {
-    let wire: Value =
+    let wire: serde_json::Value =
         serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
     let query = wire
         .get(keys::QUERY)
-        .and_then(Value::as_str)
+        .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_string();
     let documents = crate::codec::rerank_wire::read_documents(wire.get(keys::DOCUMENTS))
@@ -495,20 +506,22 @@ pub fn read_rerank_request(
     Ok(crate::codec::ir::rerank::RerankReq {
         model: wire
             .get(keys::MODEL)
-            .and_then(Value::as_str)
+            .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .to_string(),
         query,
         documents,
         top_n: wire
             .get(keys::TOP_N)
-            .and_then(Value::as_u64)
+            .and_then(serde_json::Value::as_u64)
             .and_then(|n| u32::try_from(n).ok()),
         max_tokens_per_doc: wire
             .get(MAX_TOKENS_PER_DOC)
-            .and_then(Value::as_u64)
+            .and_then(serde_json::Value::as_u64)
             .and_then(|n| u32::try_from(n).ok()),
-        return_documents: wire.get(keys::RETURN_DOCUMENTS).and_then(Value::as_bool),
+        return_documents: wire
+            .get(keys::RETURN_DOCUMENTS)
+            .and_then(serde_json::Value::as_bool),
         ..Default::default()
     })
 }
@@ -517,10 +530,13 @@ pub fn read_rerank_request(
 pub fn read_rerank_response(
     wire: &[u8],
 ) -> Result<crate::codec::ir::rerank::RerankResp, CodecError> {
-    let v: Value =
+    let v: serde_json::Value =
         serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
     Ok(crate::codec::ir::rerank::RerankResp {
-        id: v.get(keys::ID).and_then(Value::as_str).map(str::to_string),
+        id: v
+            .get(keys::ID)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
         results: crate::codec::rerank_wire::read_results(v.get(keys::RESULTS))
             .map_err(|message| CodecError::Malformed(message.into()))?,
 
