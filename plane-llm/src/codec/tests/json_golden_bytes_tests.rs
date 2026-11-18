@@ -102,3 +102,45 @@ fn indexing_a_value_answers_null_on_a_miss() {
     assert!(value["a"]["k"].is_null());
     assert!(parse::<Value>(b"[1]").expect("reads")["k"].is_null());
 }
+
+/// The hand-off to core's facade-typed IR seam (`to_contract`, `from_contract`) writes the same bytes
+/// the plane writes, both ways: number lexemes, key order at every depth, escapes. The flip (DES-PLANE-JSON
+/// r3 §4.3) deletes the write-and-reparse; these bytes must not move when it does.
+#[test]
+fn the_contract_hand_off_keeps_the_bytes_both_ways() {
+    let lexemes = [
+        "1.0",
+        "1e2",
+        "100e-2",
+        "-0",
+        "1e+400",
+        "9007199254740993",
+        "18446744073709551615",
+        "18446744073709551616",
+        "-9223372036854775809",
+    ];
+    let mut bodies: Vec<String> = lexemes
+        .iter()
+        .map(|lexeme| format!(r#"{{"n":{lexeme}}}"#))
+        .collect();
+    bodies.push(r#"{"B":0,"a":{"c":[{"y":2,"z":1}],"d":1},"b":[true,null,"x"]}"#.to_owned());
+    bodies.push(format!(
+        "{{\"s\":\"a{b}\"b{b}{b}c{b}n{b}u0001\"}}",
+        b = char::from(92)
+    ));
+    for body in &bodies {
+        let plane = parse::<Value>(body.as_bytes()).expect("reads");
+        let contract = to_contract(&plane).expect("crosses to the contract");
+        assert_eq!(
+            busbar_contract::json::to_vec(&contract).expect("the contract writes"),
+            body.as_bytes(),
+            "plane to contract: {body}"
+        );
+        let back = from_contract(&contract).expect("crosses back");
+        assert_eq!(
+            to_vec(&back).expect("writes"),
+            body.as_bytes(),
+            "contract to plane: {body}"
+        );
+    }
+}
