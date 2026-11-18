@@ -1607,3 +1607,7 @@ mod audit_usage_tests;
 #[cfg(test)]
 #[path = "tests/performance_regression_tests.rs"]
 mod performance_regression_tests;
+
+#[cfg(test)]
+#[path = "tests/number_lexeme_tests.rs"]
+mod number_lexeme_tests;

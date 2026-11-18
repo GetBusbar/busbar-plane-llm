@@ -1494,3 +1494,7 @@ mod citation_scaling_tests;
 #[cfg(test)]
 #[path = "tests/wire_index_tests.rs"]
 mod wire_index_tests;
+
+#[cfg(test)]
+#[path = "tests/number_lexeme_tests.rs"]
+mod number_lexeme_tests;
