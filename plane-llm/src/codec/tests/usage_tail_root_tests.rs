@@ -1,5 +1,5 @@
 use super::isolate_tail_usage_object;
-use serde_json::json;
+use crate::common::tree::{self, json};
 
 #[test]
 fn only_a_complete_response_root_member_can_supply_usage() {
@@ -25,7 +25,7 @@ fn only_a_complete_response_root_member_can_supply_usage() {
     ] {
         assert_eq!(
             isolate_tail_usage_object(bytes, b"\"usage\""),
-            Some(json!({"prompt_tokens":7}))
+            Some(tree::shared(&json!({"prompt_tokens":7})))
         );
     }
 }

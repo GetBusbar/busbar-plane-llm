@@ -6,19 +6,19 @@
 //! same constants, error codes, SSE frame probes, parses and writes, and `usage` strips.
 
 use super::*;
+use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Value};
 
-fn fixture() -> serde_json::Value {
+fn fixture() -> Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/plane-copies/dialect-helpers.json");
-    serde_json::from_str(&std::fs::read_to_string(path).expect("fixture readable"))
-        .expect("fixture is JSON")
+    tree::read_str(&std::fs::read_to_string(path).expect("fixture readable"))
 }
 
-fn rows(doc: &serde_json::Value, key: &str) -> Vec<serde_json::Value> {
-    doc[key].as_array().expect(key).clone()
+fn rows(doc: &Value, key: &str) -> Vec<Value> {
+    doc[key].as_array().expect(key).iter().cloned().collect()
 }
 
-fn bytes(v: &serde_json::Value) -> Vec<u8> {
+fn bytes(v: &Value) -> Vec<u8> {
     ::hex::decode(v.as_str().expect("hex string")).expect("hex")
 }
 
@@ -48,7 +48,7 @@ fn error_codes_and_prose_scans_agree() {
     let doc = fixture();
     for r in rows(&doc, "bearer_error_code") {
         let t = r["type"].as_str().expect("type");
-        assert_eq!(bearer_error_code(t), r["code"], "{t}");
+        assert_eq!(tree::own(&bearer_error_code(t)), r["code"], "{t}");
     }
     for r in rows(&doc, "context_length_prose_scan") {
         let t = r["text"].as_str().expect("text");
@@ -62,18 +62,14 @@ fn sse_probes_parses_and_writes_agree() {
     for r in rows(&doc, "sse_frames") {
         let frame = bytes(&r["frame_hex"]);
         assert_eq!(sse_event_type(&frame), r["event_type"], "{frame:?}");
-        assert_eq!(
-            serde_json::json!(parse_sse_frame(&frame)),
-            r["parsed"],
-            "{frame:?}"
-        );
+        assert_eq!(json!(parse_sse_frame(&frame)), r["parsed"], "{frame:?}");
     }
     for r in rows(&doc, "write_sse_frame") {
         let mut out = Vec::new();
         write_sse_frame(
             &mut out,
             r["event_type"].as_str().expect("event"),
-            &r["data"],
+            &tree::shared(&r["data"]),
         );
         assert_eq!(out, bytes(&r["frame_hex"]), "{}", r["event_type"]);
     }
@@ -83,16 +79,20 @@ fn sse_probes_parses_and_writes_agree() {
 fn value_projections_and_the_usage_strip_agree() {
     let doc = fixture();
     for r in rows(&doc, "tool_arguments_to_string") {
-        assert_eq!(tool_arguments_to_string(&r["input"]), r["arguments"]);
+        assert_eq!(
+            tool_arguments_to_string(&tree::shared(&r["input"])),
+            r["arguments"]
+        );
     }
     for r in rows(&doc, "rewrite_text_pairs") {
-        let messages = r["messages"].as_array().expect("messages");
-        assert_eq!(serde_json::json!(rewrite_text_pairs(messages)), r["pairs"]);
+        let messages = tree::shared(&r["messages"]);
+        let messages = messages.as_array().expect("messages");
+        assert_eq!(json!(rewrite_text_pairs(messages)), r["pairs"]);
     }
     for r in rows(&doc, "strip_top_level_usage_member") {
         let json = r["json"].as_str().expect("json");
         assert_eq!(
-            serde_json::json!(strip_top_level_usage_member(json)),
+            json!(strip_top_level_usage_member(json)),
             r["stripped"],
             "{json}"
         );

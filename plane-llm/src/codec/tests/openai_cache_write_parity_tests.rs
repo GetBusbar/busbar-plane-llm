@@ -14,9 +14,9 @@ use crate::codec::ir::{IrStreamEvent, StreamDecodeState};
 use crate::codec::openai_chat::OpenAiReader;
 use crate::codec::openai_responses::ResponsesReader;
 use crate::codec::proto_codec::ProtocolReader;
+use crate::common::tree::{self, json, Value};
 use busbar_contract::billing::TokenUsage;
 use busbar_contract::Count;
-use serde_json::{json, Value};
 
 /// The usage one OpenAI answer reports, spelled for Chat (`prompt_tokens`) and Responses
 /// (`input_tokens`) from one set of figures. `details` is the cache detail object.
@@ -41,7 +41,7 @@ fn chat_paths(usage: &Value) -> [TokenUsage; 3] {
         "usage": usage
     });
     let buffered = OpenAiReader
-        .read_response(crate::codec::test_host::HOST, &body)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&body))
         .expect("chat parses")
         .usage
         .to_token_usage();
@@ -53,7 +53,7 @@ fn chat_paths(usage: &Value) -> [TokenUsage; 3] {
         .read_response_events(
             crate::codec::test_host::HOST,
             "",
-            &chunk,
+            &tree::shared(&chunk),
             &mut StreamDecodeState::default(),
         )
         .into_iter()
@@ -76,7 +76,7 @@ fn responses_paths(usage: &Value) -> [TokenUsage; 3] {
         "model": "gpt-5.6", "output": [], "usage": usage
     });
     let buffered = ResponsesReader
-        .read_response(crate::codec::test_host::HOST, &body)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&body))
         .expect("responses parses")
         .usage
         .to_token_usage();
@@ -84,7 +84,7 @@ fn responses_paths(usage: &Value) -> [TokenUsage; 3] {
         .read_response_events(
             crate::codec::test_host::HOST,
             "response.completed",
-            &json!({ "response": body }),
+            &tree::shared(&json!({ "response": body })),
             &mut StreamDecodeState::default(),
         )
         .into_iter()
@@ -181,7 +181,7 @@ fn openai_chat_cache_write_partition_matches_responses() {
     }
 
     for split in [
-        Value::Null,
+        json!(null),
         json!({"ttl_30m_tokens": 8}),
         json!({"ttl_30m_tokens": 8, "ttl_12h_tokens": 13}),
     ] {
@@ -297,9 +297,9 @@ fn openai_chat_cache_write_partition_is_carried_not_dropped() {
         }
     });
     assert!(
-        carried.unmapped("", &body).is_empty(),
+        carried.unmapped("", &tree::shared(&body)).is_empty(),
         "the partition is carried, never dropped: {:?}",
-        carried.unmapped("", &body)
+        carried.unmapped("", &tree::shared(&body))
     );
     for path in [
         "usage.prompt_tokens_details.cache_write_tokens_details.ttl_30m_tokens",

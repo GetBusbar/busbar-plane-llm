@@ -5,6 +5,7 @@
 
 use super::merge_trailing_usage;
 use crate::codec::ir::IrUsage;
+use crate::common::tree::{self, JsonValueTrait};
 
 fn usage(i: u64, o: u64, cc: Option<u64>, cr: Option<u64>) -> IrUsage {
     IrUsage {
@@ -154,10 +155,10 @@ fn exact_trailing_usage_replaces_reported_zero_and_preserves_absent_input() {
         (CountSlot::Input, CountRead::Zero(&["input"])),
         (CountSlot::Output, CountRead::Zero(&["output"])),
     ];
-    let start = serde_json::from_str(r#"{"input":27.5,"output":27.1}"#).unwrap();
-    let end = serde_json::from_str(r#"{"output":0}"#).unwrap();
-    let mut acc = read_usage("test", Some(&start), TABLE).unwrap();
-    let trailing = read_usage("test", Some(&end), TABLE).unwrap();
+    let start = tree::read_str(r#"{"input":27.5,"output":27.1}"#);
+    let end = tree::read_str(r#"{"output":0}"#);
+    let mut acc = read_usage("test", Some(&tree::shared(&start)), TABLE).unwrap();
+    let trailing = read_usage("test", Some(&tree::shared(&end)), TABLE).unwrap();
     merge_trailing_usage(&mut acc, &trailing);
     let exact = acc.to_token_usage().exact_counts.unwrap();
     assert_eq!(exact["input"].to_decimal_string(), "27.5");

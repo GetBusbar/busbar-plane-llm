@@ -9,7 +9,9 @@ use crate::codec::translate::{TranslateCodec as _, TranslateReqInput};
 use crate::codec_diagnostics::{diagnostic_texts, warnings};
 use busbar_contract::operation::OpVerb;
 
-use serde_json::json;
+use crate::common::tree::{
+    self, json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Value,
+};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -49,11 +51,11 @@ fn drop_index_extra_aliases_keep_first_encounter_order() {
             holds: Holds::Items("parts[]", &["kept"]),
         },
     ];
-    let extra = json!({
+    let extra = tree::shared(&json!({
         "a": "private-a", "b": "private-b", "c": "private-c",
         "d": {"0": {"beta": 1, "kept": 2}, "1": {"beta": 3, "gamma": 4}},
         "zeta": "private-zeta"
-    });
+    }));
     assert_eq!(
         extra_paths(extra.as_object().unwrap(), PARKED, |_| false),
         ["zeta", "alpha", "parts[].beta", "parts[].gamma"]
@@ -169,7 +171,7 @@ fn request_with_unknown_keys(n: usize) -> Value {
     let object = body.as_object_mut().unwrap();
     for index in 0..n {
         object.insert(
-            format!("fixture_unknown_{index:06}"),
+            &format!("fixture_unknown_{index:06}"),
             json!("private fixture payload"),
         );
     }
@@ -194,8 +196,8 @@ fn drop_index_full_request_keeps_each_warning_and_audit_without_payload_values()
     assert!(wire
         .as_object()
         .unwrap()
-        .keys()
-        .all(|key| !key.starts_with("fixture_unknown_")));
+        .iter()
+        .all(|(key, _)| !key.starts_with("fixture_unknown_")));
     let (_, baseline, baseline_cap) =
         super::tests::translate("openai", "anthropic", &request_with_unknown_keys(0));
     assert!(baseline.is_empty());
@@ -265,7 +267,7 @@ fn drop_index_full_request_instruction_probe() {
         }
         _ => panic!("probe mode must be keys or blocks"),
     };
-    let encoded = serde_json::to_vec(&body).unwrap();
+    let encoded = tree::bytes(&body);
     assert!(encoded.len() < busbar_contract::transport::DEFAULT_REQUEST_BODY_MAX_BYTES);
     let handler = crate::codec::decl_of("openai")
         .unwrap()
@@ -277,7 +279,7 @@ fn drop_index_full_request_instruction_probe() {
     let output = tracing::subscriber::with_default(CountWarnings(warnings.clone()), || {
         handler.translate_request(
             crate::codec::test_host::HOST,
-            TranslateReqInput::Json(&body),
+            TranslateReqInput::Json(&tree::shared(&body)),
             Some("anthropic"),
             &super::tests::prep("openai"),
             "m",

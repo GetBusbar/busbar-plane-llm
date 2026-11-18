@@ -7,12 +7,18 @@
 //! declares (`describe::ERRORS`) are exactly its live rows, ascending. No text of a row is in the binary.
 
 use super::DIAGNOSTICS;
+use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Value};
 
 /// The repo's catalog, as written.
 const CATALOG: &str = include_str!("../../../../docs/diagnostics.json");
 
-fn catalog() -> Vec<serde_json::Value> {
-    serde_json::from_str(CATALOG).expect("docs/diagnostics.json is a JSON array")
+fn catalog() -> Vec<Value> {
+    tree::read_str(CATALOG)
+        .as_array()
+        .expect("the catalog is an array")
+        .iter()
+        .cloned()
+        .collect()
 }
 
 #[test]
@@ -21,7 +27,7 @@ fn every_catalog_row_is_this_plugins_code_of_its_number() {
         let number = row["number"].as_u64().expect("a row states its number");
         assert_eq!(
             row["code"],
-            serde_json::json!(format!("BUSBAR-busbar-plane-llm-{number:04}")),
+            json!(format!("BUSBAR-busbar-plane-llm-{number:04}")),
             "row {number} is spelled for this plugin"
         );
         assert_eq!(row["plugin"], "busbar-plane-llm");

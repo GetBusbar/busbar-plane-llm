@@ -5,6 +5,7 @@
 //! the shared fixture (moved with the host's copies when those were deleted, SD-8).
 
 use super::*;
+use crate::common::tree::{self};
 
 /// A TRUNCATED top-level object must be refused, not spliced.
 #[test]
@@ -29,7 +30,7 @@ fn a_closed_object_still_strips_and_stays_parseable() {
     let out = strip_top_level_usage_member(r#"{"a":1,"usage":{"x":1},"b":2}"#)
         .expect("a well-formed object still strips");
     assert_eq!(out, r#"{"a":1,"b":2}"#);
-    serde_json::from_str::<serde_json::Value>(&out).expect("the stripped object parses");
+    tree::read_str(&out);
 
     let first = strip_top_level_usage_member(r#"{"usage":null,"a":1}"#).expect("first member");
     assert_eq!(first, r#"{"a":1}"#);

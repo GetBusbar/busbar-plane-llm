@@ -6,11 +6,11 @@
 //! super::…` below reaches the private items it always did.
 
 use super::{billed_count, read_count_u64, SPELLING_BUDGET};
-use serde_json::json;
+use crate::common::tree::{self, json, JsonValueTrait, Value};
 
 #[test]
 fn a_float_spelled_integer_is_the_integer() {
-    assert_eq!(read_count_u64(&json!(27.0)), Some(27));
+    assert_eq!(read_count_u64(&tree::shared(&json!(27.0))), Some(27));
     assert_eq!(
         json!(27.0).as_u64(),
         None,
@@ -20,33 +20,36 @@ fn a_float_spelled_integer_is_the_integer() {
 
 #[test]
 fn a_plain_integer_still_reads_directly() {
-    assert_eq!(read_count_u64(&json!(27)), Some(27));
-    assert_eq!(read_count_u64(&json!(0)), Some(0));
+    assert_eq!(read_count_u64(&tree::shared(&json!(27))), Some(27));
+    assert_eq!(read_count_u64(&tree::shared(&json!(0))), Some(0));
 }
 
 #[test]
 fn a_fractional_count_is_refused_not_rounded() {
-    assert_eq!(read_count_u64(&json!(27.5)), None);
-    assert_eq!(read_count_u64(&json!(0.5)), None);
+    assert_eq!(read_count_u64(&tree::shared(&json!(27.5))), None);
+    assert_eq!(read_count_u64(&tree::shared(&json!(0.5))), None);
 }
 
 #[test]
 fn negatives_and_non_numbers_are_refused() {
-    assert_eq!(read_count_u64(&json!(-1)), None);
-    assert_eq!(read_count_u64(&json!(-1.0)), None);
-    assert_eq!(read_count_u64(&json!("27")), None);
-    assert_eq!(read_count_u64(&json!(null)), None);
-    assert_eq!(read_count_u64(&json!({})), None);
+    assert_eq!(read_count_u64(&tree::shared(&json!(-1))), None);
+    assert_eq!(read_count_u64(&tree::shared(&json!(-1.0))), None);
+    assert_eq!(read_count_u64(&tree::shared(&json!("27"))), None);
+    assert_eq!(read_count_u64(&tree::shared(&json!(null))), None);
+    assert_eq!(read_count_u64(&tree::shared(&json!({}))), None);
 }
 
 #[test]
 fn exact_decimal_integer_parsing_has_no_binary_float_precision_ceiling() {
-    let raw = serde_json::from_str("9007199254740992.0").unwrap();
-    assert_eq!(read_count_u64(&raw), Some(9_007_199_254_740_992));
-    assert_eq!(read_count_u64(&json!(1.0e30_f64)), None);
+    let raw = tree::read_str("9007199254740992.0");
+    assert_eq!(
+        read_count_u64(&tree::shared(&raw)),
+        Some(9_007_199_254_740_992)
+    );
+    assert_eq!(read_count_u64(&tree::shared(&json!(1.0e30_f64))), None);
 
     assert_eq!(
-        read_count_u64(&json!(9_007_199_254_740_993_u64)),
+        read_count_u64(&tree::shared(&json!(9_007_199_254_740_993_u64))),
         Some(9_007_199_254_740_993)
     );
 }
@@ -58,7 +61,7 @@ fn infinities_and_nan_are_refused() {
         inf.is_none(),
         "serde_json refuses non-finite numbers at construction"
     );
-    assert_eq!(read_count_u64(&json!(f64::MAX)), None);
+    assert_eq!(read_count_u64(&tree::shared(&json!(f64::MAX))), None);
 }
 
 /// THE DEFECT, STATED AS THE DIFFERENCE BETWEEN THE TWO SEAMS.
@@ -68,14 +71,14 @@ fn an_unreadable_count_was_a_silent_zero_and_is_now_a_refusal() {
 
     let old = usage
         .get("output_tokens")
-        .and_then(read_count_u64)
+        .and_then(|v| read_count_u64(&tree::shared(v)))
         .unwrap_or(0);
     assert_eq!(
         old, 0,
         "the defect: a count that would not read billed ZERO"
     );
 
-    let new = billed_count(&usage, "output_tokens");
+    let new = billed_count(&tree::shared(&usage), "output_tokens");
     let err = new.expect_err("a count that will not read must refuse, never default");
     assert_eq!(err.field, "output_tokens");
     assert!(err.to_string().contains("output_tokens"), "{err}");
@@ -88,22 +91,34 @@ fn an_unreadable_count_was_a_silent_zero_and_is_now_a_refusal() {
 #[test]
 fn an_absent_count_is_zero_and_stays_zero() {
     let usage = json!({ "prompt_tokens": 27 });
-    assert_eq!(billed_count(&usage, "completion_tokens"), Ok(0));
-    assert_eq!(billed_count(&json!({}), "prompt_tokens"), Ok(0));
+    assert_eq!(
+        billed_count(&tree::shared(&usage), "completion_tokens"),
+        Ok(0)
+    );
+    assert_eq!(
+        billed_count(&tree::shared(&json!({})), "prompt_tokens"),
+        Ok(0)
+    );
 }
 
 #[test]
 fn a_null_count_reads_as_absent_not_as_a_refusal() {
     let usage = json!({ "output_tokens": null });
-    assert_eq!(billed_count(&usage, "output_tokens"), Ok(0));
+    assert_eq!(billed_count(&tree::shared(&usage), "output_tokens"), Ok(0));
 }
 
 #[test]
 fn a_readable_count_is_the_count_however_it_was_spelled() {
-    assert_eq!(billed_count(&json!({ "n": 27 }), "n"), Ok(27));
+    assert_eq!(
+        billed_count(&tree::shared(&json!({ "n": 27 })), "n"),
+        Ok(27)
+    );
 
-    assert_eq!(billed_count(&json!({ "n": 27.0 }), "n"), Ok(27));
-    assert_eq!(billed_count(&json!({ "n": 0 }), "n"), Ok(0));
+    assert_eq!(
+        billed_count(&tree::shared(&json!({ "n": 27.0 })), "n"),
+        Ok(27)
+    );
+    assert_eq!(billed_count(&tree::shared(&json!({ "n": 0 })), "n"), Ok(0));
 }
 
 #[test]
@@ -118,7 +133,7 @@ fn everything_that_is_not_a_count_refuses_rather_than_defaulting() {
         json!({ "n": 1.0e30 }),
     ] {
         assert!(
-            billed_count(&bad, "n").is_err(),
+            billed_count(&tree::shared(&bad), "n").is_err(),
             "{bad} must refuse, not bill zero"
         );
     }
@@ -127,7 +142,8 @@ fn everything_that_is_not_a_count_refuses_rather_than_defaulting() {
 #[test]
 fn a_hostile_spelling_cannot_write_an_essay_into_the_refusal() {
     let long = "x".repeat(10_000);
-    let err = billed_count(&json!({ "n": long }), "n").expect_err("a string is not a count");
+    let err = billed_count(&tree::shared(&json!({ "n": long })), "n")
+        .expect_err("a string is not a count");
     assert!(
         err.spelling.chars().count() <= SPELLING_BUDGET + 1,
         "the quoted spelling is bounded, got {} chars",
@@ -349,7 +365,7 @@ fn no_dialect_reads_a_billed_count_field_with_a_bare_as_u64() {
 #[test]
 fn a_multi_byte_unreadable_spelling_refuses_rather_than_panicking() {
     let hostile = "é".repeat(40);
-    let err = billed_count(&json!({ "n": hostile }), "n")
+    let err = billed_count(&tree::shared(&json!({ "n": hostile })), "n")
         .expect_err("a string is not a count, however it is spelled");
     assert_eq!(err.field, "n");
     assert!(
@@ -369,14 +385,23 @@ fn a_multi_byte_unreadable_spelling_refuses_rather_than_panicking() {
 fn billed_count_opt_is_none_when_absent_and_refuses_when_unreadable() {
     use super::billed_count_opt;
     assert_eq!(billed_count_opt(None, "n"), Ok(None));
-    assert_eq!(billed_count_opt(Some(&json!({})), "n"), Ok(None));
-    assert_eq!(billed_count_opt(Some(&json!({ "n": null })), "n"), Ok(None));
-    assert_eq!(billed_count_opt(Some(&json!({ "n": 0 })), "n"), Ok(Some(0)));
     assert_eq!(
-        billed_count_opt(Some(&json!({ "n": 27.0 })), "n"),
+        billed_count_opt(Some(&tree::shared(&json!({}))), "n"),
+        Ok(None)
+    );
+    assert_eq!(
+        billed_count_opt(Some(&tree::shared(&json!({ "n": null }))), "n"),
+        Ok(None)
+    );
+    assert_eq!(
+        billed_count_opt(Some(&tree::shared(&json!({ "n": 0 }))), "n"),
+        Ok(Some(0))
+    );
+    assert_eq!(
+        billed_count_opt(Some(&tree::shared(&json!({ "n": 27.0 }))), "n"),
         Ok(Some(27))
     );
-    let err = billed_count_opt(Some(&json!({ "n": "27" })), "n")
+    let err = billed_count_opt(Some(&tree::shared(&json!({ "n": "27" }))), "n")
         .expect_err("a present, unreadable count is not absence");
     assert_eq!(err.field, "n");
 }
@@ -664,7 +689,7 @@ fn no_dialect_defaults_a_lenient_count_read() {
          input_tokens: u64_field(\"input_tokens\").unwrap_or(0),\n\
          x: u.get(\"output_tokens\").and_then(crate::codec::usage_count::read_count_u64).unwrap_or(0),\n\
          y: read_count_u64(&n).unwrap_or_default(),\n\
-         fn count_of(v: &Value) -> Option<u64> { v.get(\"n\").and_then(read_count_u64) }\n\
+         fn count_of(v: &Value) -> Option<u64> { v.get(\"n\").and_then(|v| read_count_u64(&tree::shared(v))) }\n\
          z: count_of(&v).map(|n| n * 2).unwrap_or(0),\n",
     );
     assert_eq!(
@@ -713,7 +738,7 @@ fn no_dialect_defaults_a_lenient_count_read() {
          cache_read_input_tokens: cached,\n\
          pub search_units: Option<u64>,\n\
          let IrUsageDetail { search_units, billed_classifications, .. } = d;\n\
-         reasoning_tokens: u.get(\"reasoning_tokens\").and_then(read_count_u64),\n",
+         reasoning_tokens: u.get(\"reasoning_tokens\").and_then(|v| read_count_u64(&tree::shared(v))),\n",
     );
     assert!(
         lenient_billed_fields(&is_fine_none).is_empty(),
@@ -810,10 +835,10 @@ fn unreadable_prefix_matches_json_escaping_and_utf8_boundaries() {
         "\n\t\"\\\u{0000}".repeat(100_000),
     ] {
         for value in [
-            serde_json::Value::String(text.clone()),
-            serde_json::json!({"value": text}),
-            serde_json::json!([text]),
-            serde_json::json!({text: false}),
+            json!(text.clone()),
+            json!({"value": text}),
+            json!([text]),
+            json!({text: false}),
         ] {
             let mut expected = value.to_string();
             if expected.len() > SPELLING_BUDGET {
@@ -824,7 +849,7 @@ fn unreadable_prefix_matches_json_escaping_and_utf8_boundaries() {
                 expected.truncate(end);
                 expected.push('…');
             }
-            assert_eq!(super::bounded_spelling(&value), expected);
+            assert_eq!(super::bounded_spelling(&tree::shared(&value)), expected);
         }
     }
 }

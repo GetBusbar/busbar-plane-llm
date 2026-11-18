@@ -109,6 +109,16 @@ pub mod tree {
         busbar_contract::json::parse_typed(bytes.as_ref()).expect("the bytes are one JSON document")
     }
 
+    /// Read one document keeping every number's lexeme as written (`1e2`, `0.0000001`, a 19-digit integer), through the
+    /// plane's seam. For a suite whose subject is the number's exact text.
+    ///
+    /// # Panics
+    /// When `text` is not one JSON document.
+    #[must_use]
+    pub fn read_exact_str(text: &str) -> Value {
+        crate::codec::json::parse::<Value>(text.as_bytes()).expect("the text is one JSON document")
+    }
+
     /// [`read`], or `None` when the bytes are not one JSON document.
     #[must_use]
     pub fn try_read(bytes: impl AsRef<[u8]>) -> Option<Value> {
@@ -149,6 +159,16 @@ pub mod tree {
     #[must_use]
     pub fn bytes_pretty<T: serde::Serialize + ?Sized>(value: &T) -> Vec<u8> {
         busbar_contract::json::to_vec_pretty(value).expect("the value is written")
+    }
+
+    /// The bytes of a shared (`serde_json`) tree, written as the shared types write it today (every number
+    /// lexeme as held). Goes with the shared types.
+    ///
+    /// # Panics
+    /// When `value` cannot be written.
+    #[must_use]
+    pub fn shared_bytes(value: &serde_json::Value) -> Vec<u8> {
+        crate::codec::json::legacy::to_vec(value).expect("the value is written")
     }
 
     /// The bytes of `value`, through the plane's seam.

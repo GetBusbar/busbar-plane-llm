@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 use super::*;
-use serde_json::json;
+use crate::common::tree::{self, json, JsonContainerTrait, Value};
 
 fn assert_bounds(paths: &[String]) {
     assert!(paths.len() <= MAX_DROP_PATHS);
@@ -51,11 +51,11 @@ fn drop_bounds_bytes_and_oversized_paths_are_not_retained() {
 
 #[test]
 fn drop_bounds_all_walk_collections_are_bounded_and_ordered() {
-    let body = Value::Object(
-        (0..10000)
-            .map(|n| (format!("unknown_{n:05}"), json!(1)))
-            .collect(),
-    );
+    let mut members = tree::Map::new();
+    for n in 0..10000 {
+        members.insert(&format!("unknown_{n:05}"), json!(1));
+    }
+    let body = json!(members);
     let carried = Carried {
         map: &[],
         code: &[],
@@ -63,14 +63,14 @@ fn drop_bounds_all_walk_collections_are_bounded_and_ordered() {
         reroot: None,
         defaults: &[],
     };
-    let paths = carried.unmapped("", &body);
+    let paths = carried.unmapped("", &tree::shared(&body));
     assert_bounds(&paths);
     assert_eq!(paths[0], "unknown_00000");
     assert_eq!(
-        extra_paths(body.as_object().unwrap(), &[], |_| false),
+        extra_paths(tree::shared(&body).as_object().unwrap(), &[], |_| false),
         paths
     );
-    assert_bounds(&carried.unmapped(&"x".repeat(MAX_DROP_PATH_BYTES + 1), &body));
+    assert_bounds(&carried.unmapped(&"x".repeat(MAX_DROP_PATH_BYTES + 1), &tree::shared(&body)));
     let grammar = Blocks {
         at: &["blocks[]"],
         tag: Some("type"),
@@ -78,9 +78,9 @@ fn drop_bounds_all_walk_collections_are_bounded_and_ordered() {
         companions: &[],
     };
     let body = json!({"blocks": (0..10000).map(|n| json!({"type": format!("unknown_{n}")})).collect::<Vec<_>>()});
-    assert_bounds(&grammar.unmodelled(&body));
+    assert_bounds(&grammar.unmodelled(&tree::shared(&body)));
     let mut visits = 0;
-    visit(&body, grammar.at, &mut |_| {
+    visit(&tree::shared(&body), grammar.at, &mut |_| {
         visits += 1;
         visits < MAX_DROP_PATHS
     });
@@ -100,7 +100,10 @@ fn drop_bounds_duplicate_paths_keep_first_encounter_order() {
         defaults: &[],
     };
     assert_eq!(
-        carried.unmapped("", &json!({"items": [{"z": 1}, {"a": 2}, {"z": 3}]})),
+        carried.unmapped(
+            "",
+            &tree::shared(&json!({"items": [{"z": 1}, {"a": 2}, {"z": 3}]}))
+        ),
         ["items[].z", "items[].a"]
     );
 }

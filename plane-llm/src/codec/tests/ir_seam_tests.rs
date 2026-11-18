@@ -5,7 +5,9 @@
 //! shared OpenAI annotation mapping keep.
 
 use crate::codec_diagnostics::{diagnostic_texts, warnings};
-use serde_json::{json, Value};
+use crate::common::tree::{
+    self, json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Value,
+};
 
 #[test]
 fn cohere_folded_documents_keep_their_distinct_drop_origins() {
@@ -25,7 +27,7 @@ fn cohere_folded_documents_keep_their_distinct_drop_origins() {
             ]}
         ]
     });
-    let request = cohere.reader().read_request(&body).unwrap();
+    let request = cohere.reader().read_request(&tree::shared(&body)).unwrap();
     let cloned = request.clone();
     assert_eq!(request, cloned);
     for request in [&request, &cloned] {
@@ -37,6 +39,7 @@ fn cohere_folded_documents_keep_their_distinct_drop_origins() {
             },
             || anthropic.writer().write_request(HOST, request),
         );
+        let out = tree::own(&out);
         assert_eq!(paths, ["documents[]", "messages[].content[].type=document"]);
         assert_eq!(
             out["messages"][0]["content"],
@@ -44,7 +47,7 @@ fn cohere_folded_documents_keep_their_distinct_drop_origins() {
         );
         assert_eq!(out["system"], json!([{"type":"text","text":"instruction"}]));
     }
-    let native = cohere.writer().write_request(HOST, &request);
+    let native = tree::own(&cohere.writer().write_request(HOST, &request));
     assert_eq!(native["documents"], json!([document.clone(), document]));
 }
 
@@ -59,10 +62,10 @@ fn cohere_tool_plan_and_thinking_parts_keep_their_distinct_drop_origins() {
         {"type":"thinking","thinking":"same thought"},
         {"type":"text","text":"answer"}
     ]);
-    let response = cohere.reader().read_response(HOST, &json!({
+    let response = cohere.reader().read_response(HOST, &tree::shared(&json!({
         "id":"r","message":{"role":"assistant","tool_plan":"same thought","content":content.clone()},
         "finish_reason":"COMPLETE","usage":{"tokens":{"input_tokens":3,"output_tokens":4}}
-    })).unwrap();
+    }))).unwrap();
     let (out, paths) = drops::scope(
         drops::Seam {
             direction: drops::Direction::Response,
@@ -71,6 +74,7 @@ fn cohere_tool_plan_and_thinking_parts_keep_their_distinct_drop_origins() {
         },
         || openai.writer().write_response(HOST, &response.clone()),
     );
+    let out = tree::own(&out);
     assert_eq!(
         paths,
         ["message.tool_plan", "message.content[].type=thinking"]
@@ -78,9 +82,9 @@ fn cohere_tool_plan_and_thinking_parts_keep_their_distinct_drop_origins() {
     assert_eq!(out["choices"][0]["message"]["content"], "answer");
     assert_eq!(out["usage"]["prompt_tokens"], 3);
     assert_eq!(out["usage"]["completion_tokens"], 4);
-    let request = cohere.reader().read_request(&json!({
+    let request = cohere.reader().read_request(&tree::shared(&json!({
         "model":"m","messages":[{"role":"assistant","tool_plan":"same thought","content":content}]
-    })).unwrap();
+    }))).unwrap();
     let (out, paths) = drops::scope(
         drops::Seam {
             direction: drops::Direction::Request,
@@ -89,6 +93,7 @@ fn cohere_tool_plan_and_thinking_parts_keep_their_distinct_drop_origins() {
         },
         || anthropic.writer().write_request(HOST, &request),
     );
+    let out = tree::own(&out);
     assert_eq!(
         paths,
         ["messages[].tool_plan", "messages[].content[].type=thinking"]
@@ -104,7 +109,7 @@ fn cohere_tool_result_children_keep_the_native_message_content_path() {
     use crate::codec::{drops, proto_codec::protocol_for, test_host::HOST};
     let cohere = protocol_for("cohere").unwrap();
     let anthropic = protocol_for("anthropic").unwrap();
-    let request = cohere.reader().read_request(&json!({
+    let request = cohere.reader().read_request(&tree::shared(&json!({
         "model":"m","messages":[
             {"role":"assistant","tool_calls":[{"id":"t","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
             {"role":"tool","tool_call_id":"t","content":[
@@ -113,7 +118,7 @@ fn cohere_tool_result_children_keep_the_native_message_content_path() {
                 {"type":"text","text":"after"}
             ]}
         ]
-    })).unwrap();
+    }))).unwrap();
     let (out, paths) = drops::scope(
         drops::Seam {
             direction: drops::Direction::Request,
@@ -122,6 +127,7 @@ fn cohere_tool_result_children_keep_the_native_message_content_path() {
         },
         || anthropic.writer().write_request(HOST, &request),
     );
+    let out = tree::own(&out);
     assert_eq!(paths, ["messages[].content[].type=document"]);
     assert_eq!(
         out["messages"][1]["content"][0]["content"],
@@ -208,21 +214,21 @@ fn streamed_writer_media_drops_reach_the_existing_audit_paths() {
         let frames: Vec<Value> = if ingress == "bedrock" {
             crate::codec::eventstream::drain_frames(&mut bytes)
                 .into_iter()
-                .map(|(_, payload)| serde_json::from_slice(&payload).unwrap())
+                .map(|(_, payload)| tree::read(&payload))
                 .collect()
         } else {
             std::str::from_utf8(&bytes)
                 .unwrap()
                 .lines()
                 .filter_map(|line| line.strip_prefix("data: "))
-                .map(|payload| serde_json::from_str(payload).unwrap())
+                .map(|payload| tree::read_str(payload))
                 .collect()
         };
         let after = frames
             .iter()
             .find(|value| {
-                value.pointer("/delta/text") == Some(&json!("after"))
-                    || value.pointer("/delta/message/content/text") == Some(&json!("after"))
+                tree::at(value, "/delta/text") == Some(&json!("after"))
+                    || tree::at(value, "/delta/message/content/text") == Some(&json!("after"))
             })
             .unwrap();
         assert_eq!(
@@ -275,7 +281,14 @@ fn bedrock_exception_ends_stream_index_lifetime() {
     use crate::codec::ir::{IrBlockMeta, IrDelta, IrStreamEvent};
     let protocol = crate::codec::proto_codec::protocol_for("bedrock").unwrap();
     let host = crate::codec::test_host::HOST;
-    let emit = |event: &IrStreamEvent| protocol.writer().write_response_events(host, event);
+    let emit = |event: &IrStreamEvent| -> Vec<(String, Value)> {
+        protocol
+            .writer()
+            .write_response_events(host, event)
+            .into_iter()
+            .map(|(name, frame)| (name, tree::own(&frame)))
+            .collect()
+    };
     emit(&stream_message_start("first"));
     emit(&IrStreamEvent::BlockStart {
         index: 5,
@@ -311,12 +324,14 @@ fn xresp(egress: &str, ingress: &'static str, body: &Value) -> Value {
     let ingress_p = crate::codec::proto_codec::protocol_for(ingress).expect("ingress dialect");
     let mut ir = egress_p
         .reader()
-        .read_response(crate::codec::test_host::HOST, body)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(body))
         .expect("egress reader accepts the body");
     crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir, ingress, 1_752_000_000);
-    ingress_p
-        .writer()
-        .write_response(crate::codec::test_host::HOST, &ir)
+    tree::own(
+        &ingress_p
+            .writer()
+            .write_response(crate::codec::test_host::HOST, &ir),
+    )
 }
 
 /// Every `url_citation` annotation anywhere in a written body, whichever OpenAI shape it has.
@@ -325,13 +340,14 @@ fn url_citations(v: &Value) -> Vec<Value> {
     let mut stack = vec![v];
     while let Some(n) = stack.pop() {
         match n {
-            Value::Object(m) => {
-                if m.get("type").and_then(Value::as_str) == Some("url_citation") {
-                    out.push(m.get("url_citation").cloned().unwrap_or_else(|| n.clone()));
+            n if n.is_object() => {
+                let m = n.as_object().expect("an object");
+                if n.get("type").and_then(|v| v.as_str()) == Some("url_citation") {
+                    out.push(n.get("url_citation").cloned().unwrap_or_else(|| n.clone()));
                 }
-                stack.extend(m.values());
+                stack.extend(m.iter().map(|(_, member)| member));
             }
-            Value::Array(a) => stack.extend(a.iter()),
+            n if n.is_array() => stack.extend(n.as_array().expect("an array").iter()),
             _ => {}
         }
     }
@@ -475,7 +491,7 @@ fn shr03_openai_file_id_is_read_from_either_openai_dialects_reference() {
     for vendor in crate::codec::url_citation_wire::FILES_API_VENDOR_TAGS {
         let src = IrImageSource::Vendor {
             vendor,
-            value: json!({"file_id": "file-abc"}),
+            value: tree::shared(&json!({"file_id": "file-abc"})),
         };
         assert_eq!(
             crate::codec::url_citation_wire::files_api_id(&src),
@@ -485,12 +501,12 @@ fn shr03_openai_file_id_is_read_from_either_openai_dialects_reference() {
     }
     let s3 = IrImageSource::Vendor {
         vendor: "bedrock",
-        value: json!({"file_id": "file-abc"}),
+        value: tree::shared(&json!({"file_id": "file-abc"})),
     };
     assert_eq!(crate::codec::url_citation_wire::files_api_id(&s3), None);
     let empty = IrImageSource::Vendor {
         vendor: "openai",
-        value: json!({"file_id": ""}),
+        value: tree::shared(&json!({"file_id": ""})),
     };
     assert_eq!(crate::codec::url_citation_wire::files_api_id(&empty), None);
 }
@@ -518,7 +534,7 @@ fn shr03_both_openai_readers_produce_a_reference_the_helper_resolves() {
         let ir = crate::codec::proto_codec::protocol_for(dialect)
             .expect("dialect")
             .reader()
-            .read_request(&body)
+            .read_request(&tree::shared(&body))
             .expect("read_request");
         let src = first_media_source(&ir);
         assert_eq!(
@@ -544,7 +560,7 @@ fn bedrock_thinking_is_written_for_no_lane_model() {
     let ir = crate::codec::proto_codec::protocol_for("anthropic")
         .expect("anthropic")
         .reader()
-        .read_request(&body)
+        .read_request(&tree::shared(&body))
         .expect("read");
     let write = |model: &str| {
         let mut h = crate::codec::chat_handle::ChatReqHandle(ir.clone(), Default::default());
@@ -563,8 +579,7 @@ fn bedrock_thinking_is_written_for_no_lane_model() {
     ] {
         let out = write(model);
         assert!(
-            out.pointer("/additionalModelRequestFields/thinking")
-                .is_none(),
+            tree::at(&tree::own(&out), "/additionalModelRequestFields/thinking").is_none(),
             "{model}: {out}"
         );
     }
@@ -587,7 +602,10 @@ fn overlapping_quotes_do_not_fabricate_an_annotation_span() {
             "ambiguous quote in {text:?}"
         );
         assert_eq!(
-            chat_url_annotations(text, 7, &citations),
+            chat_url_annotations(text, 7, &citations)
+                .iter()
+                .map(tree::own)
+                .collect::<Vec<_>>(),
             [json!({
                 "type": "url_citation",
                 "url_citation": {"url": "https://source.example", "title": "https://source.example"}
@@ -630,7 +648,9 @@ fn tail_usage_recovery_ignores_later_nonobject_members_named_usage() {
         );
         assert_eq!(
             isolate_tail_usage_object(tail.as_bytes(), b"\"usage\""),
-            Some(json!({"prompt_tokens":7,"completion_tokens":11}))
+            Some(tree::shared(
+                &json!({"prompt_tokens":7,"completion_tokens":11})
+            ))
         );
     }
     assert_eq!(
@@ -638,7 +658,7 @@ fn tail_usage_recovery_ignores_later_nonobject_members_named_usage() {
             br#"{"content":"received","usage": {"prompt_tokens":7},"other":true}"#,
             b"\"usage\""
         ),
-        Some(json!({"prompt_tokens":7}))
+        Some(tree::shared(&json!({"prompt_tokens":7})))
     );
     assert!(isolate_tail_usage_object(br#"{"metadata":{"usage":"echo"}}"#, b"\"usage\"").is_none());
 }
@@ -668,7 +688,7 @@ fn tail_usage_recovery_accepts_only_json_whitespace() {
             b"{\"usage\" \t\r\n: \t\r\n{\"prompt_tokens\":7}",
             b"\"usage\""
         ),
-        Some(json!({"prompt_tokens":7}))
+        Some(tree::shared(&json!({"prompt_tokens":7})))
     );
 }
 
@@ -681,8 +701,7 @@ fn rerank_readers_refuse_malformed_entries_without_compacting_indices() {
             json!(["first", 17, "last"]),
             json!(["first",{"other":"bad"},"last"]),
         ] {
-            let body = serde_json::to_vec(&json!({"model":"m","query":"q","documents":documents}))
-                .unwrap();
+            let body = tree::bytes(&json!({"model":"m","query":"q","documents":documents}));
             assert!(
                 (codec.read_request)(&body, "application/json").is_err(),
                 "{protocol} must refuse a document that would shift later result indices"
@@ -701,9 +720,7 @@ fn rerank_readers_refuse_malformed_entries_without_compacting_indices() {
             json!({"relevance_score":0.9}),
             json!({"index":-1,"relevance_score":0.9}),
         ] {
-            let body =
-                serde_json::to_vec(&json!({"results":[{"index":0,"relevance_score":1.0},result]}))
-                    .unwrap();
+            let body = tree::bytes(&json!({"results":[{"index":0,"relevance_score":1.0},result]}));
             assert!(
                 (codec.read_response)(&body).is_err(),
                 "{protocol} must refuse malformed ranking"
@@ -728,7 +745,7 @@ fn cohere_embeddings_keep_input_positions_or_refuse_the_request() {
         .as_ref()
         .unwrap();
     for texts in [json!(["first", 17, "last"]), json!(["first", null, "last"])] {
-        let body = serde_json::to_vec(&json!({"model":"m","texts":texts})).unwrap();
+        let body = tree::bytes(&json!({"model":"m","texts":texts}));
         assert!((codec.read_request)(&body, "application/json").is_err());
     }
     let good = (codec.read_request)(
@@ -758,7 +775,7 @@ fn cohere_embedding_vectors_never_shrink_or_wrap_malformed_cells() {
         json!({"int8":[[1,2147483648_i64]]}),
         json!({"uint8":[[1,-2147483649_i64]]}),
     ] {
-        let body = serde_json::to_vec(&json!({"embeddings":embeddings})).unwrap();
+        let body = tree::bytes(&json!({"embeddings":embeddings}));
         assert!(
             (codec.read_response)(&body).is_err(),
             "malformed embedding must not look valid"
@@ -808,7 +825,10 @@ fn cohere_requests_refuse_unpairable_or_malformed_tool_calls() {
     ] {
         let body = json!({"model":"m","messages":[{"role":"assistant","tool_calls":[call]}]});
         assert!(
-            protocol.reader().read_request(&body).is_err(),
+            protocol
+                .reader()
+                .read_request(&tree::shared(&body))
+                .is_err(),
             "malformed call must be refused: {body}"
         );
     }
@@ -818,17 +838,23 @@ fn cohere_requests_refuse_unpairable_or_malformed_tool_calls() {
         json!({"model":"m","messages":[{"role":"user","content":"q"}],"tools":[{"function":{}}]}),
     ] {
         assert!(
-            protocol.reader().read_request(&body).is_err(),
+            protocol
+                .reader()
+                .read_request(&tree::shared(&body))
+                .is_err(),
             "unpairable tool must be refused"
         );
     }
     let body = json!({"model":"m","messages":[
         {"role":"assistant","tool_calls":[{"id":"call","function":{"name":"f","arguments":"{\"x\":7}"}}]},
         {"role":"tool","tool_call_id":"call","content":"result"}]});
-    let request = protocol.reader().read_request(&body).unwrap();
+    let request = protocol
+        .reader()
+        .read_request(&tree::shared(&body))
+        .unwrap();
     assert!(
         matches!(&request.messages[0].content[0],crate::codec::ir::IrBlock::ToolUse {id,name,input,..}
-                    if id=="call" && name=="f" && input==&json!({"x":7}))
+                    if id=="call" && name=="f" && input==&tree::shared(&json!({"x":7})))
     );
     assert!(
         matches!(&request.messages[1].content[0],crate::codec::ir::IrBlock::ToolResult {tool_use_id,..}
@@ -861,13 +887,13 @@ fn unreadable_usage_attribution_warns_without_changing_billed_totals() {
                     "modalities":[{"modality":"audio","audio_tokens":"bad"}]});
     let (capture, capture_subscriber) = warnings();
     let usage = tracing::dispatcher::with_default(&capture_subscriber, || {
-        read_usage("test", Some(&body), &table)
+        read_usage("test", Some(&tree::shared(&body)), &table)
     })
     .unwrap();
     assert_eq!((usage.input_tokens, usage.output_tokens), (10, 20));
     assert_eq!(usage.detail.reasoning_tokens, None);
     assert_eq!(usage.detail.output_audio_tokens, None);
-    assert!(!refused_any(Some(&body), &table));
+    assert!(!refused_any(Some(&tree::shared(&body)), &table));
     assert!(diagnostic_texts(&capture)
         .iter()
         .any(|event| event.contains("reasoning_tokens")));
@@ -876,7 +902,7 @@ fn unreadable_usage_attribution_warns_without_changing_billed_totals() {
         .any(|event| event.contains("audio_tokens")));
     let body = json!({"input":10,"output":20,"reasoning_tokens":7,
                     "modalities":[{"modality":"audio","audio_tokens":0}]});
-    let usage = read_usage("test", Some(&body), &table).unwrap();
+    let usage = read_usage("test", Some(&tree::shared(&body)), &table).unwrap();
     assert_eq!((usage.input_tokens, usage.output_tokens), (10, 20));
     assert_eq!(usage.detail.reasoning_tokens, Some(7));
     assert_eq!(usage.detail.output_audio_tokens, Some(0));
@@ -891,11 +917,15 @@ fn cohere_requests_refuse_malformed_output_and_tool_controls() {
         json!({"max_tokens":"10"}),
     ] {
         let mut body = json!({"model":"m","messages":[{"role":"user","content":"q"}]});
-        body.as_object_mut()
-            .unwrap()
-            .extend(control.as_object().unwrap().clone());
+        body.as_object_mut().unwrap();
+        for (key, member) in control.as_object().unwrap().iter() {
+            body.as_object_mut().unwrap().insert(key, member.clone());
+        }
         assert!(
-            protocol.reader().read_request(&body).is_err(),
+            protocol
+                .reader()
+                .read_request(&tree::shared(&body))
+                .is_err(),
             "control must not disappear: {body}"
         );
     }
@@ -904,7 +934,7 @@ fn cohere_requests_refuse_malformed_output_and_tool_controls() {
         let body =
             json!({"model":"m","messages":[{"role":"user","content":"q"}],"tool_choice":value});
         let request = tracing::dispatcher::with_default(&capture_subscriber, || {
-            protocol.reader().read_request(&body)
+            protocol.reader().read_request(&tree::shared(&body))
         })
         .unwrap();
         assert_eq!(request.tool_choice, None);
@@ -914,15 +944,21 @@ fn cohere_requests_refuse_malformed_output_and_tool_controls() {
     }
     let optional = json!({"model":"m","messages":[{"role":"assistant","tool_calls":[
         {"id":"call","function":{"name":"f"}}]}],"tools":null,"max_tokens":null});
-    let request = protocol.reader().read_request(&optional).unwrap();
+    let request = protocol
+        .reader()
+        .read_request(&tree::shared(&optional))
+        .unwrap();
     assert_eq!(request.max_tokens, None);
     assert!(
         matches!(&request.messages[0].content[0],crate::codec::ir::IrBlock::ToolUse {input,..}
-                    if input==&json!({}))
+                    if input==&tree::shared(&json!({})))
     );
     let body = json!({"model":"m","messages":[{"role":"user","content":"q"}],
                     "max_tokens":10,"tool_choice":"NONE"});
-    let request = protocol.reader().read_request(&body).unwrap();
+    let request = protocol
+        .reader()
+        .read_request(&tree::shared(&body))
+        .unwrap();
     assert_eq!(request.max_tokens, Some(10));
     assert_eq!(
         request.tool_choice,
@@ -936,7 +972,7 @@ fn cohere_targeted_tool_degradation_is_visible() {
     let mut request = crate::codec::ir::IrRequest::default();
     request.tools.push(crate::codec::ir::IrTool {
         name: "chosen".into(),
-        input_schema: json!({"type":"object"}),
+        input_schema: tree::shared(&json!({"type":"object"})),
         description: None,
         cache_control: None,
         hosted: None,
@@ -1089,12 +1125,12 @@ fn distinct_dropped_block_kinds_have_distinct_audit_paths() {
     let request = crate::codec::proto_codec::protocol_for("anthropic")
         .unwrap()
         .reader()
-        .read_request(&json!({"model":"m", "max_tokens":32, "messages":[
+        .read_request(&tree::shared(&json!({"model":"m", "max_tokens":32, "messages":[
             {"role":"user", "content":[
                 {"type":"image", "source":{"type":"url", "url":"https://example.invalid/a.png"}},
                 {"type":"document", "source":{"type":"text", "media_type":"text/plain", "data":"document"}}
             ]}
-        ]}))
+        ]})))
         .unwrap();
     let (capture, capture_subscriber) = warnings();
     let (_, paths) = tracing::dispatcher::with_default(&capture_subscriber, || {
@@ -1224,19 +1260,22 @@ fn malformed_logprob_bytes_never_become_shortened_valid_tokens() {
             {"token":"bad top","logprob":-2.0,"bytes":[1,-1,2]},
             {"token":"valid top","logprob":-1.0,"bytes":[153]}]},
         {"token":"missing-logprob","bytes":[1]}]});
-    let entries =
-        tracing::dispatcher::with_default(&capture_subscriber, || read_token_logprobs(Some(&body)));
+    let entries = tracing::dispatcher::with_default(&capture_subscriber, || {
+        read_token_logprobs(Some(&tree::shared(&body)))
+    });
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].bytes.as_deref(), Some(&[226, 128][..]));
     assert_eq!(entries[0].top.len(), 1);
     assert_eq!(entries[0].top[0].bytes.as_deref(), Some(&[153][..]));
-    let written = write_token_logprobs(&entries);
+    let written = tree::own(&write_token_logprobs(&entries));
     assert_eq!(written["content"][0]["bytes"], json!([226, 128]));
     assert!(diagnostic_texts(&capture)
         .iter()
         .any(|event| event.contains("dropping malformed logprob entry")));
     let absent = json!({"content":[{"token":"hi","logprob":-0.5}]});
-    let written = write_token_logprobs(&read_token_logprobs(Some(&absent)));
+    let written = tree::own(&write_token_logprobs(&read_token_logprobs(Some(
+        &tree::shared(&absent),
+    ))));
     assert_eq!(
         written["content"][0]["bytes"],
         json!([104, 105]),
@@ -1265,7 +1304,9 @@ fn logprob_null_bytes_survive_independently_for_chosen_and_top_tokens() {
             if let Some(bytes) = top_bytes {
                 body["content"][0]["top_logprobs"][0]["bytes"] = bytes.clone();
             }
-            let written = write_token_logprobs(&read_token_logprobs(Some(&body)));
+            let written = tree::own(&write_token_logprobs(&read_token_logprobs(Some(
+                &tree::shared(&body),
+            ))));
             let expected_chosen = chosen_bytes.clone().unwrap_or_else(|| json!(b"<|x|>"));
             let expected_top = top_bytes.clone().unwrap_or_else(|| json!([195, 169]));
             assert_eq!(written["content"][0]["bytes"], expected_chosen);
@@ -1294,14 +1335,14 @@ fn chat_reader_and_writer_preserve_explicit_null_logprob_bytes() {
         "usage":{"prompt_tokens":17, "completion_tokens":9, "total_tokens":26}
     });
     let protocol = crate::codec::proto_codec::protocol_for("openai").unwrap();
-    let response = protocol.reader().read_response(host, &body).unwrap();
-    let written = protocol.writer().write_response(host, &response);
+    let response = protocol
+        .reader()
+        .read_response(host, &tree::shared(&body))
+        .unwrap();
+    let written = tree::own(&protocol.writer().write_response(host, &response));
     let chosen = &written["choices"][0]["logprobs"]["content"][0];
-    assert_eq!(chosen.get("bytes"), Some(&serde_json::Value::Null));
-    assert_eq!(
-        chosen["top_logprobs"][0].get("bytes"),
-        Some(&serde_json::Value::Null)
-    );
+    assert_eq!(chosen.get("bytes"), Some(&json!(null)));
+    assert_eq!(chosen["top_logprobs"][0].get("bytes"), Some(&json!(null)));
     assert_eq!(written["choices"][0]["message"]["content"], "<|x|>");
     assert_eq!(written["usage"]["prompt_tokens"], 17);
     assert_eq!(written["usage"]["completion_tokens"], 9);
@@ -1345,7 +1386,10 @@ fn bedrock_unrepresentable_document_names_use_the_existing_neutral_label() {
     }
     let body = json!({"messages":[{"role":"user","content":[{"document":{
         "name":"Q3 Report-(final)[2]","format":"pdf","source":{"bytes":"YQ=="}}}]}]});
-    let request = protocol.reader().read_request(&body).unwrap();
+    let request = protocol
+        .reader()
+        .read_request(&tree::shared(&body))
+        .unwrap();
     let written = protocol
         .writer()
         .write_request(crate::codec::test_host::HOST, &request);
@@ -1358,7 +1402,10 @@ fn bedrock_unrepresentable_document_names_use_the_existing_neutral_label() {
         "type":"file", "file":{"file_data":"data:application/pdf;base64,JVBERi0=", "filename":"spec.pdf"}
     }]}]});
     let openai = crate::codec::proto_codec::protocol_for("openai").unwrap();
-    let request = openai.reader().read_request(&native).unwrap();
+    let request = openai
+        .reader()
+        .read_request(&tree::shared(&native))
+        .unwrap();
     let (capture, capture_subscriber) = warnings();
     let (written, dropped) = tracing::dispatcher::with_default(&capture_subscriber, || {
         crate::codec::drops::scope(
@@ -1391,7 +1438,7 @@ fn cohere_writer_refuses_tools_and_citations_that_lose_ir_meaning() {
     let call = |id: &str, input: Value| IrBlock::ToolUse {
         id: id.into(),
         name: "f".into(),
-        input,
+        input: tree::shared(&input),
         cache_control: None,
         thought_signature: None,
     };
@@ -1456,7 +1503,10 @@ fn cohere_tool_validation_preserves_replayed_plans_and_grounding() {
             "tool_plan":"plan first","citations":[{"start":0,"end":6,"text":"answer",
             "sources":[{"type":"document","document":{"title":"source","url":"https://source.example"}}]}],
             "tool_calls":[{"id":"call","function":{"name":"f","arguments":"{}"}}]}]});
-        let request = protocol.reader().read_request(&body).unwrap();
+        let request = protocol
+            .reader()
+            .read_request(&tree::shared(&body))
+            .unwrap();
         let blocks = &request.messages[0].content;
         assert!(matches!(&blocks[0],IrBlock::Thinking {text,..} if text=="plan first"));
         let citations: Vec<_> = blocks
@@ -1483,7 +1533,7 @@ fn mapped_stream_index(frame: &(String, Value)) -> Option<u64> {
         .1
         .get("contentBlockIndex")
         .or_else(|| frame.1.get("index"))
-        .and_then(Value::as_u64)
+        .and_then(|v| v.as_u64())
 }
 
 fn stream_message_start(id: &str) -> crate::codec::ir::IrStreamEvent {
@@ -1503,10 +1553,13 @@ fn dropped_stream_media_does_not_reserve_a_wire_block_index() {
     for name in ["bedrock", "cohere"] {
         for leading_media in [false, true] {
             let protocol = crate::codec::proto_codec::protocol_for(name).unwrap();
-            let emit = |event: &IrStreamEvent| {
+            let emit = |event: &IrStreamEvent| -> Vec<(String, Value)> {
                 protocol
                     .writer()
                     .write_response_events(crate::codec::test_host::HOST, event)
+                    .into_iter()
+                    .map(|(name, frame)| (name, tree::own(&frame)))
+                    .collect()
             };
             emit(&stream_message_start("id"));
             let (capture, capture_subscriber) = warnings();
@@ -1570,8 +1623,8 @@ fn dropped_stream_media_does_not_reserve_a_wire_block_index() {
             let after = frames
                 .iter()
                 .find(|(_, value)| {
-                    value.pointer("/delta/text") == Some(&json!("after"))
-                        || value.pointer("/delta/message/content/text") == Some(&json!("after"))
+                    tree::at(value, "/delta/text") == Some(&json!("after"))
+                        || tree::at(value, "/delta/message/content/text") == Some(&json!("after"))
                 })
                 .unwrap();
             assert_eq!(
@@ -1585,9 +1638,8 @@ fn dropped_stream_media_does_not_reserve_a_wire_block_index() {
             let usage = frames
                 .iter()
                 .find_map(|(_, value)| {
-                    value
-                        .pointer("/usage/inputTokens")
-                        .or_else(|| value.pointer("/delta/usage/tokens/input_tokens"))
+                    tree::at(value, "/usage/inputTokens")
+                        .or_else(|| tree::at(value, "/delta/usage/tokens/input_tokens"))
                 })
                 .unwrap();
             assert_eq!(usage, &json!(u64::MAX));
@@ -1600,10 +1652,13 @@ fn stream_block_mapping_survives_reverse_closes_late_citations_and_clone() {
     use crate::codec::ir::{IrBlockMeta, IrCitation, IrDelta, IrStreamEvent};
     for name in ["bedrock", "cohere"] {
         let protocol = crate::codec::proto_codec::protocol_for(name).unwrap();
-        let emit = |event: &IrStreamEvent| {
+        let emit = |event: &IrStreamEvent| -> Vec<(String, Value)> {
             protocol
                 .writer()
                 .write_response_events(crate::codec::test_host::HOST, event)
+                .into_iter()
+                .map(|(name, frame)| (name, tree::own(&frame)))
+                .collect()
         };
         emit(&stream_message_start("id"));
         for (index, block) in [
@@ -1669,10 +1724,15 @@ fn stream_block_mapping_survives_reverse_closes_late_citations_and_clone() {
                 "{name} {frames:?}"
             );
         }
-        let frames = cloned.writer().write_response_events(
-            crate::codec::test_host::HOST,
-            &IrStreamEvent::BlockStop { index: 4 },
-        );
+        let frames: Vec<(String, Value)> = cloned
+            .writer()
+            .write_response_events(
+                crate::codec::test_host::HOST,
+                &IrStreamEvent::BlockStop { index: 4 },
+            )
+            .into_iter()
+            .map(|(name, frame)| (name, tree::own(&frame)))
+            .collect();
         assert_eq!(
             mapped_stream_index(&frames[0]),
             Some(2),
@@ -1686,10 +1746,13 @@ fn stream_index_reset_preserves_duplicate_start_identity_and_delta_only_calls() 
     use crate::codec::ir::{IrBlockMeta, IrDelta, IrStreamEvent};
     for name in ["bedrock", "cohere"] {
         let protocol = crate::codec::proto_codec::protocol_for(name).unwrap();
-        let emit = |event: &IrStreamEvent| {
+        let emit = |event: &IrStreamEvent| -> Vec<(String, Value)> {
             protocol
                 .writer()
                 .write_response_events(crate::codec::test_host::HOST, event)
+                .into_iter()
+                .map(|(name, frame)| (name, tree::own(&frame)))
+                .collect()
         };
         emit(&stream_message_start("first"));
         emit(&IrStreamEvent::BlockStart {
@@ -1738,13 +1801,18 @@ fn stream_index_reset_preserves_duplicate_start_identity_and_delta_only_calls() 
         });
         assert_eq!(mapped_stream_index(&frames[0]), Some(0));
         let direct = crate::codec::proto_codec::protocol_for(name).unwrap();
-        let frames = direct.writer().write_response_events(
-            crate::codec::test_host::HOST,
-            &IrStreamEvent::BlockDelta {
-                index: 17,
-                delta: IrDelta::TextDelta("direct".into()),
-            },
-        );
+        let frames: Vec<(String, Value)> = direct
+            .writer()
+            .write_response_events(
+                crate::codec::test_host::HOST,
+                &IrStreamEvent::BlockDelta {
+                    index: 17,
+                    delta: IrDelta::TextDelta("direct".into()),
+                },
+            )
+            .into_iter()
+            .map(|(name, frame)| (name, tree::own(&frame)))
+            .collect();
         assert_eq!(mapped_stream_index(&frames[0]), Some(17));
     }
 }
@@ -1766,22 +1834,23 @@ fn gemini_interleaved_media_keeps_dense_bedrock_and_cohere_text_indices() {
             for event in gemini.reader().read_response_events(
                 crate::codec::test_host::HOST,
                 "",
-                &body,
+                &tree::shared(&body),
                 &mut state,
             ) {
                 frames.extend(
                     target
                         .writer()
-                        .write_response_events(crate::codec::test_host::HOST, &event),
+                        .write_response_events(crate::codec::test_host::HOST, &event)
+                        .into_iter()
+                        .map(|(name, frame)| (name, tree::own(&frame))),
                 );
             }
         }
         let indices: Vec<_> = frames
             .iter()
             .filter(|(_, value)| {
-                value.pointer("/delta/text").is_some()
-                    || value
-                        .pointer("/delta/message/content/text")
+                tree::at(value, "/delta/text").is_some()
+                    || tree::at(value, "/delta/message/content/text")
                         .is_some_and(|value| value.as_str().is_some_and(|text| !text.is_empty()))
             })
             .filter_map(mapped_stream_index)
@@ -1800,9 +1869,8 @@ fn malformed_leaf_recovery_keeps_full_billing_variants() {
     for (_, handler) in handlers {
         let op = handler.operation_handler(OpVerb::RERANK).unwrap();
         for count in [0, 7, 9_223_372_036_854_u64] {
-            let malformed = serde_json::to_vec(&json!({"results":[{"index":0}],
-                "meta":{"billed_units":{"search_units":count}}}))
-            .unwrap();
+            let malformed = tree::bytes(&json!({"results":[{"index":0}],
+                "meta":{"billed_units":{"search_units":count}}}));
             assert!(op
                 .read_response(crate::codec::test_host::HOST, &malformed)
                 .is_err());
@@ -1814,9 +1882,8 @@ fn malformed_leaf_recovery_keeps_full_billing_variants() {
                 op.recover_response_billing(crate::codec::test_host::HOST, &malformed),
                 expected
             );
-            let valid = serde_json::to_vec(&json!({"results":[{"index":0,"relevance_score":0.9}],
-                "meta":{"billed_units":{"search_units":count}}}))
-            .unwrap();
+            let valid = tree::bytes(&json!({"results":[{"index":0,"relevance_score":0.9}],
+                "meta":{"billed_units":{"search_units":count}}}));
             assert_eq!(
                 op.read_response(crate::codec::test_host::HOST, &valid)
                     .unwrap()
@@ -1825,9 +1892,8 @@ fn malformed_leaf_recovery_keeps_full_billing_variants() {
             );
         }
         for count in [json!(null), json!("bad"), json!(u64::MAX)] {
-            let body = serde_json::to_vec(&json!({"results":[{"index":0}],
-                "meta":{"billed_units":{"search_units":count}}}))
-            .unwrap();
+            let body = tree::bytes(&json!({"results":[{"index":0}],
+                "meta":{"billed_units":{"search_units":count}}}));
             let recovered = op.recover_response_billing(crate::codec::test_host::HOST, &body);
             if count.is_null() {
                 assert_eq!(recovered, Some(Billing::Flat));
