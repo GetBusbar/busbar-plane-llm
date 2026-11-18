@@ -5,7 +5,7 @@
 
 use crate::common;
 
-use crate::common::tree::{self, json, JsonValueTrait};
+use crate::common::tree::{self, json};
 use crate::exchange::probe::{probe_path, request};
 use crate::exchange::shaping::Shaping;
 use common::TestHost;

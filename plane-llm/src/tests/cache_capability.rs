@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use super::*;
-use crate::common::tree::{self, json, JsonValueTrait, Value};
+use crate::common::tree::{self, json, Value};
 use crate::exchange::{
     arrive::arrive,
     attempt,

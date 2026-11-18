@@ -3,7 +3,7 @@
 
 //! The shaping tables, read from the settings object.
 
-use crate::common::tree::{self, json, JsonValueTrait, Value};
+use crate::common::tree::{self, json, Value};
 
 use crate::codec::egress_prep::MaxOutputKey;
 use crate::exchange::settings::glob_match;

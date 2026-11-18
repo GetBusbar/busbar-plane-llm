@@ -7,7 +7,7 @@
 //! (WORK, OBS_SCOPE, LOOKUP, deferred FORWARD, OBSERVE) run in the plugin crate's `tests/flows.rs`.
 
 use super::*;
-use crate::common::tree::{self, json, JsonValueMutTrait, Value};
+use crate::common::tree::{self, json, Value};
 use busbar_plugin_abi::records::Reply;
 
 fn record() -> Record {
