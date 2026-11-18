@@ -780,3 +780,17 @@ mod cut_short_tests {
         assert!(!cut_short(deep.as_bytes()));
     }
 }
+
+/// DEPTH GOLDEN (REVIEW-A B1): a body cut short at a nesting of 128 is still told cut short; at
+/// 129 it is refused as too deep first (the facade's bound in `parse_foreign`).
+#[cfg(test)]
+mod cut_short_depth_golden_tests {
+    use super::cut_short;
+
+    #[test]
+    fn a_body_cut_short_at_depth_128_is_cut_short_and_at_129_is_too_deep() {
+        assert!(cut_short("[".repeat(127).as_bytes()));
+        assert!(cut_short("[".repeat(128).as_bytes()));
+        assert!(!cut_short("[".repeat(129).as_bytes()));
+    }
+}

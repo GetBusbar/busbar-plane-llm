@@ -329,3 +329,27 @@ mod utf8_validity_tests {
         assert!(isolate_tail_usage_object(ok, br#""usage""#).is_some());
     }
 }
+
+/// DEPTH GOLDEN (REVIEW-A B1): an earlier root member is checked on its own, to the facade's
+/// bound of 128 (`parse_foreign`); one nested deeper ends the search.
+#[cfg(test)]
+mod depth_golden_tests {
+    use super::isolate_tail_usage_object;
+
+    fn nested(depth: usize) -> String {
+        format!("{}{}", "[".repeat(depth), "]".repeat(depth))
+    }
+
+    #[test]
+    fn an_earlier_root_member_is_read_past_to_depth_128_and_not_at_129() {
+        for depth in [127, 128] {
+            let tail = format!(r#"{{"x":{},"usage":{{"n":1}}}}"#, nested(depth));
+            assert!(
+                isolate_tail_usage_object(tail.as_bytes(), br#""usage""#).is_some(),
+                "{depth}"
+            );
+        }
+        let tail = format!(r#"{{"x":{},"usage":{{"n":1}}}}"#, nested(129));
+        assert!(isolate_tail_usage_object(tail.as_bytes(), br#""usage""#).is_none());
+    }
+}
