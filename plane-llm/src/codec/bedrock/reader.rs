@@ -169,19 +169,20 @@ fn normalize_error_identity(value: &str) -> Option<String> {
 
 impl ProtocolReader for BedrockReader {
     fn recover_truncated_usage(&self, tail: &[u8]) -> Option<busbar_contract::billing::TokenUsage> {
-        let v = super::super::usage_tail::isolate_tail_usage_object(tail, b"\"usage\"")?;
+        let v = legacy::to_contract(&super::super::usage_tail::isolate_tail_usage_object(
+            tail,
+            b"\"usage\"",
+        )?)?;
         if !TOKEN_USAGE_MEMBERS.iter().any(|k| v.get(*k).is_some()) {
             return None;
         }
         let mut usage = read_bedrock_usage(Some(&v)).ok()?;
         if let Some(trace) = super::super::usage_tail::isolate_tail_usage_object(tail, b"\"trace\"")
+            .and_then(|trace| legacy::to_contract(&trace))
         {
-            let mut holder = serde_json::Map::new();
-            holder.insert(TRACE.to_string(), trace);
-            apply_guardrail_usage(
-                &mut usage,
-                guardrail_units(&serde_json::Value::Object(holder)).ok()?,
-            );
+            let mut holder = Map::new();
+            holder.insert(TRACE, trace);
+            apply_guardrail_usage(&mut usage, guardrail_units(&Value::from(holder)).ok()?);
         }
         Some(usage.to_token_usage())
     }
@@ -200,7 +201,7 @@ impl ProtocolReader for BedrockReader {
         head: crate::codec::protocol::HeadFields<'_>,
         body: &[u8],
     ) -> busbar_contract::upstream::RawUpstreamError {
-        let json = crate::codec::json::legacy::parse::<serde_json::Value>(body).ok();
+        let json = crate::codec::json::parse::<Value>(body).ok();
         let provider_code = json
             .as_ref()
             .and_then(|json| json.get(keys::MESSAGE))
@@ -255,20 +256,94 @@ impl ProtocolReader for BedrockReader {
 
     fn read_request(
         &self,
-        body: &serde_json::Value,
+        wire: &serde_json::Value,
     ) -> Result<crate::codec::ir::IrRequest, IrError> {
-        let obj = body.as_object().ok_or_else(ir_parse_error)?;
+        // The caller's document read through the plane's tree; `wire` itself goes to the shared carry
+        // table that still takes the serde tree (a bridge at that boundary, #13 F4 deletes it).
+        let body = legacy::to_contract(wire).ok_or_else(ir_parse_error)?;
+        let wire_obj = wire.as_object().ok_or_else(ir_parse_error)?;
+        self.request_from(&body, wire_obj)
+    }
 
-        let mut extra = serde_json::Map::new();
-        crate::codec::carry::keep_unmodelled(super::map::REQUEST, obj, &mut extra);
+    fn read_response_events(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        _event_type: &str,
+        data: &serde_json::Value,
+        state: &mut crate::codec::ir::StreamDecodeState,
+    ) -> Vec<IrStreamEvent> {
+        match legacy::to_contract(data) {
+            Some(data) => self.events_from(&data, state),
+            None => Vec::new(),
+        }
+    }
 
-        let mut system_cache_points: Vec<serde_json::Value> = Vec::new();
-        let mut message_cache_points: Vec<serde_json::Value> = Vec::new();
+    fn read_response(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        body: &serde_json::Value,
+    ) -> Result<crate::codec::ir::IrResponse, IrError> {
+        self.answer_from(&legacy::to_contract(body).ok_or_else(ir_parse_error)?)
+    }
 
-        let mut system_guard_content: Vec<serde_json::Value> = Vec::new();
-        let mut message_guard_content: Vec<serde_json::Value> = Vec::new();
+    fn reads_eventstream_event(&self, event_type: &str) -> bool {
+        matches!(
+            event_type,
+            ET_MESSAGE_START
+                | ET_CONTENT_BLOCK_START
+                | ET_CONTENT_BLOCK_DELTA
+                | ET_CONTENT_BLOCK_STOP
+                | ET_MESSAGE_STOP
+        ) || self.same_proto_reads(event_type, &[])
+    }
 
-        let mut message_doc_video: Vec<serde_json::Value> = Vec::new();
+    /// `:event-type` is the `type` the reader dispatches on: usage rides only `metadata`, a failure
+    /// only the five modeled stream exceptions.
+    fn same_proto_reads(&self, event_type: &str, _payload: &[u8]) -> bool {
+        matches!(
+            event_type,
+            ET_METADATA
+                | super::INTERNAL_SERVER_EXCEPTION
+                | super::MODEL_STREAM_ERROR_EXCEPTION
+                | super::THROTTLING_EXCEPTION
+                | super::VALIDATION_EXCEPTION
+                | super::SERVICE_UNAVAILABLE_EXCEPTION
+        )
+    }
+
+    fn clone_box(&self) -> Box<dyn ProtocolReader> {
+        Box::new(self.clone())
+    }
+
+    fn grammar(&self) -> &'static crate::codec::drops::Grammar {
+        &GRAMMAR
+    }
+}
+
+impl BedrockReader {
+    /// A request read from the plane's tree of the caller's document (the trait's `read_request`).
+    fn request_from(
+        &self,
+        body: &Value,
+        wire_obj: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<crate::codec::ir::IrRequest, IrError> {
+        if !body.is_object() {
+            return Err(ir_parse_error());
+        }
+        let obj = body;
+
+        // The IR's unknown members are a serde map until #13 F4: the carry table fills it, and each member
+        // parked here is bridged in.
+        let mut extra = crate::codec::ir::IrRequest::default().extra;
+        crate::codec::carry::keep_unmodelled(super::map::REQUEST, wire_obj, &mut extra);
+
+        let mut system_cache_points: Vec<Value> = Vec::new();
+        let mut message_cache_points: Vec<Value> = Vec::new();
+
+        let mut system_guard_content: Vec<Value> = Vec::new();
+        let mut message_guard_content: Vec<Value> = Vec::new();
+
+        let mut message_doc_video: Vec<Value> = Vec::new();
 
         let signature_origin_here =
             bedrock_signature_origin(obj.get("model").and_then(|m| m.as_str()));
@@ -281,7 +356,7 @@ impl ProtocolReader for BedrockReader {
                     system_blocks.push(crate::codec::ir::IrBlock::text(text_val.to_string()));
                     block_origins.system.push(BlockOrigin::at(&SYSTEM_TEXT));
                 } else if let Some(cache_point) = sys_val.get(super::CACHE_POINT) {
-                    system_cache_points.push(serde_json::json!({
+                    system_cache_points.push(json!({
                         (keys::I): idx,
                         (keys::BLOCK): { (super::CACHE_POINT): cache_point.clone() },
                     }));
@@ -289,7 +364,7 @@ impl ProtocolReader for BedrockReader {
                     set_preceding_block_cache_control(&mut system_blocks);
                 } else if let Some(guard_content) = sys_val.get(super::GUARD_CONTENT) {
                     let modelled = guard_content_block(guard_content);
-                    system_guard_content.push(serde_json::json!({
+                    system_guard_content.push(json!({
                         (keys::I): idx,
                         (super::B): modelled.as_ref().map(|_| system_blocks.len()),
                         (keys::BLOCK): { (super::GUARD_CONTENT): guard_content.clone() },
@@ -346,8 +421,8 @@ impl ProtocolReader for BedrockReader {
                                 .to_string();
                             let input = tool_use
                                 .get(keys::INPUT)
-                                .cloned()
-                                .unwrap_or(serde_json::Value::Null);
+                                .and_then(legacy::from_contract)
+                                .unwrap_or_default();
 
                             msg_content.push(crate::codec::ir::IrBlock::ToolUse {
                                 id: tu_id,
@@ -380,7 +455,7 @@ impl ProtocolReader for BedrockReader {
                                         inner_origins.push(BlockOrigin::at(&RESULT_TEXT));
                                     } else if let Some(json_val) = inner_val.get(keys::JSON) {
                                         inner_content.push(crate::codec::ir::IrBlock::Json(
-                                            json_val.clone(),
+                                            legacy::from_contract(json_val).unwrap_or_default(),
                                         ));
                                         inner_origins.push(BlockOrigin::at(&RESULT_JSON));
                                     } else if let Some(image) = inner_val.get(keys::IMAGE) {
@@ -449,7 +524,7 @@ impl ProtocolReader for BedrockReader {
                             msg_content.push(read_bedrock_citations_content(cc));
                             msg_origins.push(BlockOrigin::at(&MESSAGE_CITATIONS));
                         } else if let Some(cache_point) = content_val.get(super::CACHE_POINT) {
-                            message_cache_points.push(serde_json::json!({
+                            message_cache_points.push(json!({
                                 (keys::M): msg_idx,
                                 (keys::I): block_idx,
                                 (keys::BLOCK): { (super::CACHE_POINT): cache_point.clone() },
@@ -458,7 +533,7 @@ impl ProtocolReader for BedrockReader {
                             set_preceding_block_cache_control(&mut msg_content);
                         } else if let Some(guard_content) = content_val.get(super::GUARD_CONTENT) {
                             let modelled = guard_content_block(guard_content);
-                            message_guard_content.push(serde_json::json!({
+                            message_guard_content.push(json!({
                                 (keys::M): msg_idx,
                                 (keys::I): block_idx,
                                 (super::B): modelled.as_ref().map(|_| msg_content.len()),
@@ -470,7 +545,7 @@ impl ProtocolReader for BedrockReader {
                                 msg_origins.push(BlockOrigin::at(&MESSAGE_GUARD));
                             }
                         } else if let Some(document) = content_val.get(keys::DOCUMENT) {
-                            message_doc_video.push(serde_json::json!({
+                            message_doc_video.push(json!({
                                 (keys::M): msg_idx,
                                 (keys::I): block_idx,
                                 (super::B): msg_content.len(),
@@ -483,7 +558,7 @@ impl ProtocolReader for BedrockReader {
                             ));
                             msg_origins.push(BlockOrigin::at(&MESSAGE_DOCUMENT));
                         } else if let Some(video) = content_val.get(super::VIDEO) {
-                            message_doc_video.push(serde_json::json!({
+                            message_doc_video.push(json!({
                                 (keys::M): msg_idx,
                                 (keys::I): block_idx,
                                 (super::B): msg_content.len(),
@@ -496,7 +571,7 @@ impl ProtocolReader for BedrockReader {
                             ));
                             msg_origins.push(BlockOrigin::at(&MESSAGE_VIDEO));
                         } else if let Some(sr) = content_val.get(super::SEARCH_RESULT_CAMEL) {
-                            message_doc_video.push(serde_json::json!({
+                            message_doc_video.push(json!({
                                 (keys::M): msg_idx,
                                 (keys::I): block_idx,
                                 (super::B): msg_content.len(),
@@ -517,11 +592,11 @@ impl ProtocolReader for BedrockReader {
         }
 
         let mut tools: Vec<crate::codec::ir::IrTool> = Vec::new();
-        if let Some(tool_config) = obj.get(keys::TOOL_CONFIG).and_then(|t| t.as_object()) {
+        if let Some(tool_config) = obj.get(keys::TOOL_CONFIG).filter(|t| t.is_object()) {
             if let Some(tools_arr) = tool_config.get(keys::TOOLS).and_then(|t| t.as_array()) {
                 for tool_val in tools_arr {
                     if let Some(tool_spec) =
-                        tool_val.get(super::TOOL_SPEC).and_then(|t| t.as_object())
+                        tool_val.get(super::TOOL_SPEC).filter(|t| t.is_object())
                     {
                         let name = tool_spec
                             .get(keys::NAME)
@@ -536,10 +611,10 @@ impl ProtocolReader for BedrockReader {
                             if let Some(input_schema) = tool_spec.get(super::INPUT_SCHEMA_CAMEL) {
                                 input_schema
                                     .get(keys::JSON)
-                                    .cloned()
-                                    .unwrap_or(serde_json::Value::Null)
+                                    .and_then(legacy::from_contract)
+                                    .unwrap_or_default()
                             } else {
-                                serde_json::Value::Null
+                                Default::default()
                             };
 
                         tools.push(crate::codec::ir::IrTool {
@@ -566,7 +641,10 @@ impl ProtocolReader for BedrockReader {
 
         let max_tokens = match obj.get(super::INFERENCE_CONFIG) {
             Some(config) => {
-                let config = config.as_object().ok_or_else(ir_parse_error)?;
+                let config = config
+                    .is_object()
+                    .then_some(config)
+                    .ok_or_else(ir_parse_error)?;
                 config
                     .get(super::MAX_TOKENS_CAMEL)
                     .map(|value| {
@@ -583,7 +661,7 @@ impl ProtocolReader for BedrockReader {
 
         let amrf = obj
             .get(super::ADDITIONAL_MODEL_REQUEST_FIELDS)
-            .and_then(|v| v.as_object());
+            .filter(|v| v.is_object());
         let mut top_k_was_camel = false;
         let top_k = amrf
             .and_then(|amrf| {
@@ -598,62 +676,39 @@ impl ProtocolReader for BedrockReader {
         top_k_was_camel &= top_k.is_some();
 
         if !system_cache_points.is_empty() || !message_cache_points.is_empty() {
-            let mut cache_points = serde_json::Map::new();
+            let mut cache_points = Map::new();
             if !system_cache_points.is_empty() {
-                cache_points.insert(
-                    keys::SYSTEM.to_string(),
-                    serde_json::Value::Array(system_cache_points),
-                );
+                cache_points.insert(keys::SYSTEM, Value::from(system_cache_points));
             }
             if !message_cache_points.is_empty() {
-                cache_points.insert(
-                    keys::MESSAGES.to_string(),
-                    serde_json::Value::Array(message_cache_points),
-                );
+                cache_points.insert(keys::MESSAGES, Value::from(message_cache_points));
             }
-            extra.insert(
-                CACHE_POINTS_SENTINEL.to_string(),
-                serde_json::Value::Object(cache_points),
-            );
+            park(&mut extra, CACHE_POINTS_SENTINEL, Value::from(cache_points));
         }
 
         if !system_guard_content.is_empty() || !message_guard_content.is_empty() {
-            let mut guard_content = serde_json::Map::new();
+            let mut guard_content = Map::new();
             if !system_guard_content.is_empty() {
-                guard_content.insert(
-                    keys::SYSTEM.to_string(),
-                    serde_json::Value::Array(system_guard_content),
-                );
+                guard_content.insert(keys::SYSTEM, Value::from(system_guard_content));
             }
             if !message_guard_content.is_empty() {
-                guard_content.insert(
-                    keys::MESSAGES.to_string(),
-                    serde_json::Value::Array(message_guard_content),
-                );
+                guard_content.insert(keys::MESSAGES, Value::from(message_guard_content));
             }
-            extra.insert(
-                GUARD_CONTENT_SENTINEL.to_string(),
-                serde_json::Value::Object(guard_content),
+            park(
+                &mut extra,
+                GUARD_CONTENT_SENTINEL,
+                Value::from(guard_content),
             );
         }
 
         if !message_doc_video.is_empty() {
-            let mut doc_video = serde_json::Map::new();
-            doc_video.insert(
-                keys::MESSAGES.to_string(),
-                serde_json::Value::Array(message_doc_video),
-            );
-            extra.insert(
-                DOC_VIDEO_SENTINEL.to_string(),
-                serde_json::Value::Object(doc_video),
-            );
+            let mut doc_video = Map::new();
+            doc_video.insert(keys::MESSAGES, Value::from(message_doc_video));
+            park(&mut extra, DOC_VIDEO_SENTINEL, Value::from(doc_video));
         }
 
         if top_k_was_camel {
-            extra.insert(
-                TOP_K_CAMEL_SENTINEL.to_string(),
-                serde_json::Value::Bool(true),
-            );
+            park(&mut extra, TOP_K_CAMEL_SENTINEL, Value::from(true));
         }
 
         let reasoning = None;
@@ -677,15 +732,14 @@ impl ProtocolReader for BedrockReader {
             extra,
             ..Default::default()
         };
-        crate::codec::carry::read_fields(super::map::REQUEST, obj, &mut ir);
+        crate::codec::carry::read_fields(super::map::REQUEST, wire_obj, &mut ir);
         Ok(ir)
     }
 
-    fn read_response_events(
+    /// One wire event to its IR events (the trait's `read_response_events`).
+    fn events_from(
         &self,
-        _host: &dyn crate::codec::cells::CodecHost,
-        _event_type: &str,
-        data: &serde_json::Value,
+        data: &Value,
         state: &mut crate::codec::ir::StreamDecodeState,
     ) -> Vec<IrStreamEvent> {
         let mut out: Vec<IrStreamEvent> = Vec::new();
@@ -717,10 +771,10 @@ impl ProtocolReader for BedrockReader {
                     })];
                 };
 
-                if let Some(start_obj) = data.get(keys::START).and_then(|s| s.as_object()) {
+                if let Some(start_obj) = data.get(keys::START).filter(|s| s.is_object()) {
                     if let Some(tool_use) = start_obj
                         .get(super::TOOL_USE_CAMEL)
-                        .and_then(|t| t.as_object())
+                        .filter(|t| t.is_object())
                     {
                         if state.started {
                             let tu_id = tool_use
@@ -745,7 +799,7 @@ impl ProtocolReader for BedrockReader {
                                 refusal: false,
                             });
                         }
-                    } else if start_obj.contains_key(super::REASONING_CONTENT)
+                    } else if start_obj.get(super::REASONING_CONTENT).is_some()
                         && state.started
                         && !state.thinking_block_open
                     {
@@ -758,7 +812,12 @@ impl ProtocolReader for BedrockReader {
                             block: crate::codec::ir::IrBlockMeta::Thinking { kind: None },
                             refusal: false,
                         });
-                    } else if start_obj.is_empty() && state.started && !state.text_block_open {
+                    } else if start_obj
+                        .as_object()
+                        .is_some_and(|members| members.is_empty())
+                        && state.started
+                        && !state.text_block_open
+                    {
                         state.text_block_open = true;
                         state
                             .block_origins
@@ -791,8 +850,8 @@ impl ProtocolReader for BedrockReader {
                     })];
                 };
 
-                if let Some(delta_obj) = data.get(keys::DELTA).and_then(|d| d.as_object()) {
-                    if delta_obj.contains_key(keys::TEXT) {
+                if let Some(delta_obj) = data.get(keys::DELTA).filter(|d| d.is_object()) {
+                    if delta_obj.get(keys::TEXT).is_some() {
                         let text_val = delta_obj
                             .get(keys::TEXT)
                             .and_then(|t| t.as_str())
@@ -819,7 +878,7 @@ impl ProtocolReader for BedrockReader {
                         }
                     } else if let Some(tool_use) = delta_obj
                         .get(super::TOOL_USE_CAMEL)
-                        .and_then(|t| t.as_object())
+                        .filter(|t| t.is_object())
                     {
                         if let Some(input_str) = tool_use.get(keys::INPUT).and_then(|i| i.as_str())
                         {
@@ -856,17 +915,17 @@ impl ProtocolReader for BedrockReader {
                         }
                     } else if let Some(reasoning) = delta_obj
                         .get(super::REASONING_CONTENT)
-                        .and_then(|r| r.as_object())
+                        .filter(|r| r.is_object())
                     {
                         if state.started && !state.thinking_block_open {
                             state.thinking_block_open = true;
 
-                            let block = if reasoning.contains_key(super::REDACTED_CONTENT) {
+                            let block = if reasoning.get(super::REDACTED_CONTENT).is_some() {
                                 crate::codec::ir::IrBlockMeta::RedactedThinking
                             } else {
                                 crate::codec::ir::IrBlockMeta::Thinking { kind: None }
                             };
-                            let origin = if reasoning.contains_key(super::REDACTED_CONTENT) {
+                            let origin = if reasoning.get(super::REDACTED_CONTENT).is_some() {
                                 &STREAM_REDACTED_DELTA
                             } else {
                                 &STREAM_REASONING_DELTA
@@ -1002,19 +1061,19 @@ impl ProtocolReader for BedrockReader {
         out
     }
 
-    fn read_response(
-        &self,
-        _host: &dyn crate::codec::cells::CodecHost,
-        body: &serde_json::Value,
-    ) -> Result<crate::codec::ir::IrResponse, IrError> {
-        let obj = body.as_object().ok_or_else(ir_parse_error)?;
+    /// A whole answer read from its document (the trait's `read_response`).
+    fn answer_from(&self, body: &Value) -> Result<crate::codec::ir::IrResponse, IrError> {
+        if !body.is_object() {
+            return Err(ir_parse_error());
+        }
+        let obj = body;
 
         for dropped in [
             super::TRACE,
             super::ADDITIONAL_MODEL_RESPONSE_FIELDS,
             "performanceConfig",
         ] {
-            if obj.contains_key(dropped) {
+            if obj.get(dropped).is_some() {
                 crate::codec::drops::writer_drop!(
                     crate::codec::drops::wire(dropped),
                     &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
@@ -1045,7 +1104,7 @@ impl ProtocolReader for BedrockReader {
                     block_origins.response.push(BlockOrigin::at(&RESPONSE_TEXT));
                 } else if let Some(tool_use) = block_val
                     .get(super::TOOL_USE_CAMEL)
-                    .and_then(|t| t.as_object())
+                    .filter(|t| t.is_object())
                 {
                     let tu_id = tool_use
                         .get(super::TOOL_USE_ID)
@@ -1059,8 +1118,8 @@ impl ProtocolReader for BedrockReader {
                         .to_string();
                     let input = tool_use
                         .get(keys::INPUT)
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null);
+                        .and_then(legacy::from_contract)
+                        .unwrap_or_default();
 
                     content.push(crate::codec::ir::IrBlock::ToolUse {
                         id: tu_id,
@@ -1161,39 +1220,6 @@ impl ProtocolReader for BedrockReader {
             ..Default::default()
         })
     }
-
-    fn reads_eventstream_event(&self, event_type: &str) -> bool {
-        matches!(
-            event_type,
-            ET_MESSAGE_START
-                | ET_CONTENT_BLOCK_START
-                | ET_CONTENT_BLOCK_DELTA
-                | ET_CONTENT_BLOCK_STOP
-                | ET_MESSAGE_STOP
-        ) || self.same_proto_reads(event_type, &[])
-    }
-
-    /// `:event-type` is the `type` the reader dispatches on: usage rides only `metadata`, a failure
-    /// only the five modeled stream exceptions.
-    fn same_proto_reads(&self, event_type: &str, _payload: &[u8]) -> bool {
-        matches!(
-            event_type,
-            ET_METADATA
-                | super::INTERNAL_SERVER_EXCEPTION
-                | super::MODEL_STREAM_ERROR_EXCEPTION
-                | super::THROTTLING_EXCEPTION
-                | super::VALIDATION_EXCEPTION
-                | super::SERVICE_UNAVAILABLE_EXCEPTION
-        )
-    }
-
-    fn clone_box(&self) -> Box<dyn ProtocolReader> {
-        Box::new(self.clone())
-    }
-
-    fn grammar(&self) -> &'static crate::codec::drops::Grammar {
-        &GRAMMAR
-    }
 }
 
 #[cfg(test)]
@@ -1203,3 +1229,10 @@ mod unreadable_count_refusal_tests;
 #[cfg(test)]
 #[path = "tests/reader_block_origin_tests.rs"]
 mod block_origin_tests;
+
+/// Park a member in the IR's unknown-members map (a serde map until #13 F4): bridged in.
+fn park(extra: &mut serde_json::Map<String, serde_json::Value>, name: &str, value: Value) {
+    if let Some(value) = legacy::from_contract(&value) {
+        extra.insert(name.to_string(), value);
+    }
+}

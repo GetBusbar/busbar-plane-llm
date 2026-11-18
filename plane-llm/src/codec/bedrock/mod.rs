@@ -21,6 +21,7 @@
 )]
 
 use crate::codec::ir::IrStreamEvent;
+use crate::codec::json::{legacy, Map, Value};
 use crate::codec::keys;
 use crate::codec::protocol::*;
 use crate::codec::protocol::{
@@ -28,6 +29,7 @@ use crate::codec::protocol::{
     ERR_TYPE_RATE_LIMIT,
 };
 use busbar_contract::http::{HeaderName, HeaderValue, StatusCode};
+use busbar_contract::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
 #[cfg(test)]
 use busbar_contract::upstream::CanonicalSignal;
 use busbar_contract::upstream::StatusClass;
@@ -621,9 +623,7 @@ const STREAM_DROPS: &[&str] = &[
 
 /// Read a Converse `reasoningContent` block into an IR `Thinking`, or `None` when it carries
 /// neither known member (a future union member is left undecoded, not mis-mapped).
-fn read_bedrock_reasoning_block(
-    reasoning: &serde_json::Value,
-) -> Option<crate::codec::ir::IrBlock> {
+fn read_bedrock_reasoning_block(reasoning: &Value) -> Option<crate::codec::ir::IrBlock> {
     if let Some(reasoning_text) = reasoning.get(REASONING_TEXT) {
         let text = reasoning_text
             .get(keys::TEXT)
@@ -661,20 +661,16 @@ fn read_bedrock_reasoning_block(
 
 /// Build a `{"reasoningContent": ...}` block from an IR `Thinking`; inverse of
 /// `read_bedrock_reasoning_block`.
-fn bedrock_reasoning_block(
-    text: &str,
-    signature: &Option<String>,
-    redacted: bool,
-) -> serde_json::Value {
+fn bedrock_reasoning_block(text: &str, signature: &Option<String>, redacted: bool) -> Value {
     if redacted {
-        return serde_json::json!({ (REASONING_CONTENT): { (REDACTED_CONTENT): text } });
+        return json!({ (REASONING_CONTENT): { (REDACTED_CONTENT): text } });
     }
-    let mut reasoning_text = serde_json::Map::new();
-    reasoning_text.insert(keys::TEXT.to_string(), serde_json::json!(text));
+    let mut reasoning_text = Map::new();
+    reasoning_text.insert(keys::TEXT, json!(text));
     if let Some(sig) = signature {
-        reasoning_text.insert(keys::SIGNATURE.to_string(), serde_json::json!(sig));
+        reasoning_text.insert(keys::SIGNATURE, json!(sig));
     }
-    serde_json::json!({ (REASONING_CONTENT): { (REASONING_TEXT): serde_json::Value::Object(reasoning_text) } })
+    json!({ (REASONING_CONTENT): { (REASONING_TEXT): Value::from(reasoning_text) } })
 }
 
 /// Build a Converse `image` block body (`{ "format", "source": { … } }`) from an `IrImageSource`,
@@ -685,26 +681,23 @@ fn bedrock_reasoning_block(
 ///   - `Vendor { vendor: "bedrock", value }` re-emits `source.s3Location` (`uri`/`bucketOwner`).
 ///   - `Url(_)` and a foreign `Vendor` (e.g. a Responses `file_id`) are dropped with a warn rather
 ///     than emitted as a corrupt `bytes` block.
-fn bedrock_image_block(source: &crate::codec::ir::IrImageSource) -> Option<serde_json::Value> {
+fn bedrock_image_block(source: &crate::codec::ir::IrImageSource) -> Option<Value> {
     match source {
         crate::codec::ir::IrImageSource::Vendor { vendor, value } if *vendor == VENDOR_NAME => {
             let s3_location = value
                 .get(S3_LOCATION)
-                .cloned()
-                .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
-            let mut block = serde_json::Map::new();
+                .and_then(legacy::to_contract)
+                .unwrap_or_else(Value::new_object);
+            let mut block = Map::new();
             if let Some(format_str) = value
                 .get(keys::FORMAT)
                 .and_then(|f| f.as_str())
                 .filter(|s| !s.is_empty())
             {
-                block.insert(keys::FORMAT.to_string(), serde_json::json!(format_str));
+                block.insert(keys::FORMAT, json!(format_str));
             }
-            block.insert(
-                keys::SOURCE.to_string(),
-                serde_json::json!({ (S3_LOCATION): s3_location }),
-            );
-            Some(serde_json::Value::Object(block))
+            block.insert(keys::SOURCE, json!({ (S3_LOCATION): s3_location }));
+            Some(Value::from(block))
         }
 
         crate::codec::ir::IrImageSource::Url(_)
@@ -729,7 +722,7 @@ fn bedrock_image_block(source: &crate::codec::ir::IrImageSource) -> Option<serde
                 );
                 return None;
             };
-            Some(serde_json::json!({
+            Some(json!({
                 (keys::FORMAT): format_str,
                 (keys::SOURCE): { (keys::BYTES): data }
             }))
@@ -743,7 +736,7 @@ const VENDOR_NAME: &str = "bedrock";
 
 /// A Converse `searchResult` block (`{source, title, content: [{text}], citations: {enabled}}`) to
 /// the search-result slot (`IrBlock::search_result`), shared with Anthropic `search_result`.
-fn read_bedrock_search_result(sr: &serde_json::Value) -> crate::codec::ir::IrBlock {
+fn read_bedrock_search_result(sr: &Value) -> crate::codec::ir::IrBlock {
     let source = sr.get(keys::SOURCE).and_then(|v| v.as_str()).unwrap_or("");
     let title = sr.get(keys::TITLE).and_then(|v| v.as_str()).unwrap_or("");
     let body = sr
@@ -761,33 +754,31 @@ fn read_bedrock_search_result(sr: &serde_json::Value) -> crate::codec::ir::IrBlo
         source,
         title,
         body,
-        sr.get(keys::CITATIONS).cloned(),
+        sr.get(keys::CITATIONS).and_then(legacy::from_contract),
         None,
     )
 }
 
 /// The search-result slot to a Converse `{"searchResult": {...}}` block (inverse of
 /// [`read_bedrock_search_result`]).
-fn write_bedrock_search_result(
-    sr: &crate::codec::ir::IrSearchResultParts<'_>,
-) -> serde_json::Value {
-    let mut obj = serde_json::Map::new();
-    obj.insert(keys::SOURCE.to_string(), serde_json::json!(sr.source));
-    obj.insert(keys::TITLE.to_string(), serde_json::json!(sr.title));
-    obj.insert(
-        keys::CONTENT.to_string(),
-        serde_json::json!([{ (keys::TEXT): sr.body }]),
-    );
+fn write_bedrock_search_result(sr: &crate::codec::ir::IrSearchResultParts<'_>) -> Value {
+    let mut obj = Map::new();
+    obj.insert(keys::SOURCE, json!(sr.source));
+    obj.insert(keys::TITLE, json!(sr.title));
+    obj.insert(keys::CONTENT, json!([{ (keys::TEXT): sr.body }]));
     if let Some(cfg) = sr.citations_config {
-        obj.insert(keys::CITATIONS.to_string(), cfg.clone());
+        obj.insert(
+            keys::CITATIONS,
+            legacy::to_contract(cfg).unwrap_or_default(),
+        );
     }
-    serde_json::json!({ (SEARCH_RESULT_CAMEL): obj })
+    json!({ (SEARCH_RESULT_CAMEL): obj })
 }
 
 /// Read a Converse `document` / `video` block body into an [`crate::codec::ir::IrBlock::Media`].
 fn bedrock_media_block(
     kind: crate::codec::ir::IrMediaKind,
-    value: &serde_json::Value,
+    value: &Value,
 ) -> crate::codec::ir::IrBlock {
     let format = value
         .get(keys::FORMAT)
@@ -816,10 +807,11 @@ fn bedrock_media_block(
 
             None => crate::codec::ir::IrImageSource::Vendor {
                 vendor: VENDOR_NAME,
-                value: serde_json::json!({
+                value: legacy::from_contract(&json!({
                     (keys::FORMAT): format,
-                    (keys::SOURCE): source.cloned().unwrap_or_else(|| serde_json::json!({})),
-                }),
+                    (keys::SOURCE): source.cloned().unwrap_or_else(|| json!({})),
+                }))
+                .unwrap_or_default(),
             },
         },
     };
@@ -849,7 +841,7 @@ fn bedrock_media_block(
 }
 
 /// Inline text of a `DocumentSource` that carries text, not bytes: `text`, or `content[]` `{text}`
-fn bedrock_document_text(source: Option<&serde_json::Value>) -> Option<std::borrow::Cow<'_, str>> {
+fn bedrock_document_text(source: Option<&Value>) -> Option<std::borrow::Cow<'_, str>> {
     let source = source?;
     if let Some(t) = source.get(keys::TEXT).and_then(|t| t.as_str()) {
         return Some(std::borrow::Cow::Borrowed(t));
@@ -951,7 +943,7 @@ fn bedrock_media_content_block(
     name: Option<&str>,
     citations: Option<bool>,
     context: Option<&str>,
-) -> Option<serde_json::Value> {
+) -> Option<Value> {
     let (wire_key, format) = match kind {
         crate::codec::ir::IrMediaKind::Document => {
             (keys::DOCUMENT, bedrock_document_format(source)?)
@@ -971,10 +963,10 @@ fn bedrock_media_content_block(
     };
     let wire_source = match source {
         crate::codec::ir::IrImageSource::Base64 { data, .. } => {
-            serde_json::json!({ (keys::BYTES): data })
+            json!({ (keys::BYTES): data })
         }
         crate::codec::ir::IrImageSource::Vendor { vendor, value } if *vendor == VENDOR_NAME => {
-            value.get(keys::SOURCE).unwrap_or(value).clone()
+            legacy::to_contract(value.get(keys::SOURCE).unwrap_or(value)).unwrap_or_default()
         }
         crate::codec::ir::IrImageSource::Url(_)
         | crate::codec::ir::IrImageSource::UrlWithMime { .. }
@@ -1001,8 +993,8 @@ fn bedrock_media_content_block(
         }
         _ => format,
     };
-    let mut block = serde_json::Map::new();
-    block.insert(keys::FORMAT.to_string(), serde_json::json!(format));
+    let mut block = Map::new();
+    block.insert(keys::FORMAT, json!(format));
 
     if kind == crate::codec::ir::IrMediaKind::Document {
         let usable = name.filter(|name| {
@@ -1026,10 +1018,7 @@ fn bedrock_media_content_block(
                 "replacing an unrepresentable Bedrock document name with the existing neutral attachment label"
             );
         }
-        block.insert(
-            keys::NAME.to_string(),
-            serde_json::json!(usable.unwrap_or("attachment")),
-        );
+        block.insert(keys::NAME, json!(usable.unwrap_or("attachment")));
     } else if name.is_some() {
         crate::codec::drops::writer_drop!(
             crate::codec::drops::member("name"),
@@ -1038,17 +1027,14 @@ fn bedrock_media_content_block(
             "dropping video attachment name on Bedrock egress: VideoBlock carries only format and source"
         );
     }
-    block.insert(keys::SOURCE.to_string(), wire_source);
+    block.insert(keys::SOURCE, wire_source);
 
     if kind == crate::codec::ir::IrMediaKind::Document {
         if let Some(c) = context {
-            block.insert(keys::CONTEXT.to_string(), serde_json::json!(c));
+            block.insert(keys::CONTEXT, json!(c));
         }
         if let Some(enabled) = citations {
-            block.insert(
-                keys::CITATIONS.to_string(),
-                serde_json::json!({ (keys::ENABLED): enabled }),
-            );
+            block.insert(keys::CITATIONS, json!({ (keys::ENABLED): enabled }));
         }
     } else if citations.is_some() || context.is_some() {
         crate::codec::drops::writer_drop!(
@@ -1059,7 +1045,7 @@ fn bedrock_media_content_block(
              document block only"
         );
     }
-    Some(serde_json::json!({ wire_key: serde_json::Value::Object(block) }))
+    Some(json!({ wire_key: Value::from(block) }))
 }
 
 /// Mime type to Converse's closed `DocumentFormat` union, or `None` (drop with a warn).
@@ -1123,15 +1109,13 @@ fn bedrock_video_format(source: &crate::codec::ir::IrImageSource) -> Option<&'st
 
 /// Build a Converse prompt-cache marker (`{"cachePoint": {"type": "default"}}`): everything before
 /// it in the same array is cached as a prefix.
-fn bedrock_cache_point() -> serde_json::Value {
-    serde_json::json!({ (CACHE_POINT): { (keys::TYPE): "default" } })
+fn bedrock_cache_point() -> Value {
+    json!({ (CACHE_POINT): { (keys::TYPE): "default" } })
 }
 
 /// Read `outputConfig.textFormat` (`{type: "json_schema", structure: {jsonSchema: {schema, name,
 /// description}}}`) into [`crate::codec::ir::IrResponseFormat`] (BED-08).
-fn read_bedrock_response_format(
-    body: &serde_json::Map<String, serde_json::Value>,
-) -> Option<crate::codec::ir::IrResponseFormat> {
+fn read_bedrock_response_format(body: &Value) -> Option<crate::codec::ir::IrResponseFormat> {
     let tf = body.get(OUTPUT_CONFIG_CAMEL)?.get(TEXT_FORMAT)?;
     if tf.get(keys::TYPE).and_then(|t| t.as_str()) != Some(keys::JSON_SCHEMA) {
         return None;
@@ -1159,25 +1143,22 @@ fn bedrock_text_format_representable(rf: &crate::codec::ir::IrResponseFormat) ->
     rf.json && rf.schema.is_some()
 }
 
-fn write_bedrock_text_format(rf: &crate::codec::ir::IrResponseFormat) -> Option<serde_json::Value> {
+fn write_bedrock_text_format(rf: &crate::codec::ir::IrResponseFormat) -> Option<Value> {
     if !rf.json {
         return None;
     }
     let schema = rf.schema.as_ref()?;
-    let mut js = serde_json::Map::new();
-    js.insert(
-        keys::SCHEMA.to_string(),
-        serde_json::json!(schema.to_string()),
-    );
+    let mut js = Map::new();
+    js.insert(keys::SCHEMA, json!(schema.to_string()));
     if let Some(n) = rf.name.as_deref().filter(|s| !s.is_empty()) {
-        js.insert(keys::NAME.to_string(), serde_json::json!(n));
+        js.insert(keys::NAME, json!(n));
     }
     if let Some(d) = rf.description.as_deref().filter(|s| !s.is_empty()) {
-        js.insert(keys::DESCRIPTION.to_string(), serde_json::json!(d));
+        js.insert(keys::DESCRIPTION, json!(d));
     }
-    Some(serde_json::json!({
+    Some(json!({
         (keys::TYPE): keys::JSON_SCHEMA,
-        (STRUCTURE): { (JSON_SCHEMA_CAMEL): serde_json::Value::Object(js) }
+        (STRUCTURE): { (JSON_SCHEMA_CAMEL): Value::from(js) }
     }))
 }
 
@@ -1207,9 +1188,9 @@ fn set_preceding_block_cache_control(blocks: &mut [crate::codec::ir::IrBlock]) {
 
 /// Splice captured `cachePoint` blocks back into a written content array at the original absolute
 /// positions, reconstructing the native ordering on a same-protocol passthrough.
-fn splice_cache_points(arr: &mut Vec<serde_json::Value>, entries: &[serde_json::Value]) {
+fn splice_cache_points(arr: &mut Vec<Value>, entries: &[Value]) {
     // Keyed by `(index, arrival order)`: ordered by index at insertion, ties in stash order.
-    let mut pending: std::collections::BTreeMap<(usize, usize), serde_json::Value> =
+    let mut pending: std::collections::BTreeMap<(usize, usize), Value> =
         std::collections::BTreeMap::new();
     for entry in entries {
         let Some(idx) = entry.get(keys::I).and_then(|v| v.as_u64()) else {
@@ -1239,11 +1220,8 @@ fn splice_cache_points(arr: &mut Vec<serde_json::Value>, entries: &[serde_json::
 }
 
 /// Concatenate two optional `{ "i", "block" }` slices (e.g. the `cachePoint` and `guardContent`
-fn merge_marker_entries(
-    a: Option<&Vec<serde_json::Value>>,
-    b: Option<&Vec<serde_json::Value>>,
-) -> Vec<serde_json::Value> {
-    let mut out: Vec<serde_json::Value> = Vec::new();
+fn merge_marker_entries(a: Option<&[Value]>, b: Option<&[Value]>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
     if let Some(entries) = a {
         out.extend_from_slice(entries);
     }
@@ -1300,7 +1278,7 @@ pub(crate) fn derive_sigv4_region(host: &str) -> Option<&str> {
 }
 
 /// Read a Converse `image` block into an `IrBlock::Image`, or `None` when it has no usable source.
-fn read_bedrock_image_block(image: &serde_json::Value) -> Option<crate::codec::ir::IrBlock> {
+fn read_bedrock_image_block(image: &Value) -> Option<crate::codec::ir::IrBlock> {
     let format_str = image
         .get(keys::FORMAT)
         .and_then(|f| f.as_str())
@@ -1326,10 +1304,11 @@ fn read_bedrock_image_block(image: &serde_json::Value) -> Option<crate::codec::i
             return Some(crate::codec::ir::IrBlock::Image {
                 source: crate::codec::ir::IrImageSource::Vendor {
                     vendor: VENDOR_NAME,
-                    value: serde_json::json!({
+                    value: legacy::from_contract(&json!({
                         (keys::FORMAT): format_str,
                         (S3_LOCATION): s3_location.clone(),
-                    }),
+                    }))
+                    .unwrap_or_default(),
                 },
                 cache_control: None,
                 detail: None,
@@ -1342,7 +1321,7 @@ fn read_bedrock_image_block(image: &serde_json::Value) -> Option<crate::codec::i
 
 /// A `guardContent` block's content (BED-02): `{text: {text, qualifiers}}` is prompt text and
 /// `{image: {format, source}}` a prompt image.
-fn guard_content_block(guard: &serde_json::Value) -> Option<crate::codec::ir::IrBlock> {
+fn guard_content_block(guard: &Value) -> Option<crate::codec::ir::IrBlock> {
     if let Some(t) = guard
         .get(keys::TEXT)
         .and_then(|t| t.get(keys::TEXT))
@@ -1356,7 +1335,7 @@ fn guard_content_block(guard: &serde_json::Value) -> Option<crate::codec::ir::Ir
 /// IR indices of the blocks the reader modelled out of a stashed wire block (the `b` member of a
 /// `guardContent` / `document` / `video` record), for one message (`Some(m)`) or `system` (`None`).
 fn stashed_ir_indices<'a>(
-    stashes: impl IntoIterator<Item = Option<&'a Vec<serde_json::Value>>>,
+    stashes: impl IntoIterator<Item = Option<&'a [Value]>>,
     msg: Option<usize>,
 ) -> std::collections::BTreeSet<usize> {
     stashes
@@ -1371,13 +1350,13 @@ fn stashed_ir_indices<'a>(
 
 /// Normalize Converse `toolConfig.toolChoice` into the IR union: `{"auto":{}}` to `Auto`,
 /// `{"any":{}}` to `Required`, `{"tool":{"name":"X"}}` to `Tool{name:"X"}`.
-fn read_bedrock_tool_choice(
-    tool_config: Option<&serde_json::Value>,
-) -> Option<crate::codec::ir::IrToolChoice> {
-    let tc = tool_config?.get(TOOL_CHOICE_CAMEL)?.as_object()?;
-    if tc.contains_key(keys::AUTO) {
+fn read_bedrock_tool_choice(tool_config: Option<&Value>) -> Option<crate::codec::ir::IrToolChoice> {
+    let tc = tool_config?
+        .get(TOOL_CHOICE_CAMEL)
+        .filter(|t| t.is_object())?;
+    if tc.get(keys::AUTO).is_some() {
         Some(crate::codec::ir::IrToolChoice::Auto)
-    } else if tc.contains_key(keys::ANY) {
+    } else if tc.get(keys::ANY).is_some() {
         Some(crate::codec::ir::IrToolChoice::Required)
     } else if let Some(tool) = tc.get(keys::TOOL) {
         tool.get(keys::NAME).and_then(|n| n.as_str()).map(|name| {
@@ -1392,10 +1371,10 @@ fn read_bedrock_tool_choice(
 
 /// Emit the IR tool-choice union in Bedrock's `toolChoice` shape. `IrToolChoice::None` gives
 /// `None` (Converse has no "don't call a tool", so `toolChoice` is omitted).
-fn write_bedrock_tool_choice(tc: &crate::codec::ir::IrToolChoice) -> Option<serde_json::Value> {
+fn write_bedrock_tool_choice(tc: &crate::codec::ir::IrToolChoice) -> Option<Value> {
     match tc {
-        crate::codec::ir::IrToolChoice::Auto => Some(serde_json::json!({(keys::AUTO): {}})),
-        crate::codec::ir::IrToolChoice::Required => Some(serde_json::json!({(keys::ANY): {}})),
+        crate::codec::ir::IrToolChoice::Auto => Some(json!({(keys::AUTO): {}})),
+        crate::codec::ir::IrToolChoice::Required => Some(json!({(keys::ANY): {}})),
         crate::codec::ir::IrToolChoice::Tool { name } => {
             tracing::warn!(
                 "emitting toolChoice.tool (force a SPECIFIC tool) on Bedrock egress: this directive \
@@ -1403,7 +1382,7 @@ fn write_bedrock_tool_choice(tc: &crate::codec::ir::IrToolChoice) -> Option<serd
                  not Claude will reject it; the writer has no way to know which model this request \
                  targets"
             );
-            Some(serde_json::json!({(keys::TOOL): {(keys::NAME): name}}))
+            Some(json!({(keys::TOOL): {(keys::NAME): name}}))
         }
         crate::codec::ir::IrToolChoice::None => None,
     }
@@ -1454,13 +1433,11 @@ fn bedrock_signature_origin(model: Option<&str>) -> Option<crate::codec::ir::IrS
 
 /// Converse `requestMetadata` (string to string) to the typed [`crate::codec::ir::IrRequest::metadata`]
 /// (IR-03).
-fn read_bedrock_request_metadata(
-    body: &serde_json::Map<String, serde_json::Value>,
-) -> Option<Vec<(String, String)>> {
+fn read_bedrock_request_metadata(body: &Value) -> Option<Vec<(String, String)>> {
     let m = body.get(FIELD_REQUEST_METADATA)?.as_object()?;
     Some(
         m.iter()
-            .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+            .filter_map(|(k, v)| v.as_str().map(|v| (k.to_string(), v.to_string())))
             .collect(),
     )
 }
@@ -1483,8 +1460,8 @@ fn bedrock_request_metadata_fits(s: &str, min: usize) -> bool {
 /// The typed [`crate::codec::ir::IrRequest::metadata`] to `requestMetadata` (IR-03). An entry
 /// Converse would reject (pattern, length, or past the 16-entry cap) is dropped with a warn and the
 /// rest kept, so one bad entry does not cost a 400.
-fn write_bedrock_request_metadata(pairs: &[(String, String)]) -> Option<serde_json::Value> {
-    let mut out = serde_json::Map::new();
+fn write_bedrock_request_metadata(pairs: &[(String, String)]) -> Option<Value> {
+    let mut out = Map::new();
     for (k, v) in pairs {
         if !bedrock_request_metadata_fits(k, 1) || !bedrock_request_metadata_fits(v, 0) {
             crate::codec::drops::writer_drop!(
@@ -1495,7 +1472,7 @@ fn write_bedrock_request_metadata(pairs: &[(String, String)]) -> Option<serde_js
                  values are at most 256 characters of [a-zA-Z0-9 whitespace :_@$#=/+,-.]");
             continue;
         }
-        if out.len() == REQUEST_METADATA_MAX_ENTRIES && !out.contains_key(k) {
+        if out.len() == REQUEST_METADATA_MAX_ENTRIES && out.get(k).is_none() {
             crate::codec::drops::writer_drop!(
                 crate::codec::drops::METADATA,
                 &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
@@ -1504,9 +1481,9 @@ fn write_bedrock_request_metadata(pairs: &[(String, String)]) -> Option<serde_js
                  most 16 entries");
             continue;
         }
-        out.insert(k.clone(), serde_json::json!(v));
+        out.insert(k, json!(v));
     }
-    (!out.is_empty()).then_some(serde_json::Value::Object(out))
+    (!out.is_empty()).then_some(Value::from(out))
 }
 
 /// The refinement a stopReason states beyond its coarse IR reason (IR-16, BED-10):
@@ -1588,7 +1565,13 @@ const USAGE: &[UsageCount] = &[
 const BEDROCK_USAGE_IDENTITY: &str = "bedrock.usage";
 
 /// A Converse `usage` object (`None` when absent) to IR usage through [`USAGE`].
-fn read_bedrock_usage(
+fn read_bedrock_usage(usage_obj: Option<&Value>) -> Result<crate::codec::ir::IrUsage, IrError> {
+    // The shared count readers take the serde tree: the whole function is a bridge at that boundary.
+    let usage_obj = usage_obj.and_then(legacy::from_contract);
+    read_bedrock_usage_serde(usage_obj.as_ref())
+}
+
+fn read_bedrock_usage_serde(
     usage_obj: Option<&serde_json::Value>,
 ) -> Result<crate::codec::ir::IrUsage, IrError> {
     let mut ir = crate::codec::usage_count::read_usage(VENDOR_NAME, usage_obj, USAGE)?;
@@ -1623,9 +1606,7 @@ const GUARDRAIL_OUTPUT_ASSESSMENTS: &str = "outputAssessments";
 const GUARDRAIL_INVOCATION_METRICS: &str = "invocationMetrics";
 
 /// Read every guardrail policy-unit count a turn reports, by the open class each is ledgered under.
-fn guardrail_units(
-    holder: &serde_json::Value,
-) -> Result<busbar_contract::billing::TokenUsage, IrError> {
+fn guardrail_units(holder: &Value) -> Result<busbar_contract::billing::TokenUsage, IrError> {
     let mut units = busbar_contract::billing::TokenUsage {
         exact_counts: Some(Default::default()),
         ..Default::default()
@@ -1633,22 +1614,22 @@ fn guardrail_units(
     let Some(guardrail) = holder.get(TRACE).and_then(|t| t.get(GUARDRAIL)) else {
         return Ok(units);
     };
-    let usage_of = |a: &serde_json::Value| {
+    let usage_of = |a: &Value| {
         a.get(GUARDRAIL_INVOCATION_METRICS)
             .and_then(|m| m.get(keys::USAGE))
-            .cloned()
+            .and_then(legacy::from_contract)
     };
     let input = guardrail
         .get(GUARDRAIL_INPUT_ASSESSMENT)
         .and_then(|m| m.as_object())
         .into_iter()
-        .flat_map(|m| m.values())
+        .flat_map(|m| m.iter().map(|(_, v)| v))
         .filter_map(usage_of);
     let output = guardrail
         .get(GUARDRAIL_OUTPUT_ASSESSMENTS)
         .and_then(|m| m.as_object())
         .into_iter()
-        .flat_map(|m| m.values())
+        .flat_map(|m| m.iter().map(|(_, v)| v))
         .filter_map(|v| v.as_array())
         .flatten()
         .filter_map(usage_of);
@@ -1708,20 +1689,19 @@ fn apply_guardrail_usage(
 }
 
 /// The tier that served a Converse answer (`serviceTier.type`), as `IrUsageDetail::service_tier`.
-fn read_served_tier(answer: &serde_json::Value) -> Option<String> {
-    crate::codec::carry::read_word(
-        map::WORDS_SERVICE_TIER,
-        answer
-            .get(SERVICE_TIER_CAMEL)
-            .and_then(|t| t.get(keys::TYPE)),
-    )
+fn read_served_tier(answer: &Value) -> Option<String> {
+    let word = answer
+        .get(SERVICE_TIER_CAMEL)
+        .and_then(|t| t.get(keys::TYPE))
+        .and_then(legacy::from_contract);
+    crate::codec::carry::read_word(map::WORDS_SERVICE_TIER, word.as_ref())
 }
 
 /// The `serviceTier` member for `usage`'s served tier, when the dialect has a word for it.
-fn served_tier_member(usage: &crate::codec::ir::IrUsage) -> Option<serde_json::Value> {
+fn served_tier_member(usage: &crate::codec::ir::IrUsage) -> Option<Value> {
     let tier = usage.detail.service_tier.as_deref()?;
     let word = crate::codec::carry::word_out(map::WORDS_SERVICE_TIER, tier)?;
-    Some(serde_json::json!({ (keys::TYPE): word }))
+    Some(json!({ (keys::TYPE): word }))
 }
 
 /// The `CacheTTL` enum's values, as the service model spells them.
@@ -1731,39 +1711,33 @@ const CACHE_TTL_1H: &str = "1h";
 /// Write the IR's per-TTL cache-write split onto a Converse `usage` object (inverse of the
 /// `cacheDetails` rows in [`USAGE`]), 1h before 5m, only for tiers the IR carries: the spec says
 /// `cacheDetails` is empty if no cache creation occurred, so no split means no member.
-fn write_cache_details(
-    usage_obj: &mut serde_json::Map<String, serde_json::Value>,
-    usage: &crate::codec::ir::IrUsage,
-) {
+fn write_cache_details(usage_obj: &mut Map, usage: &crate::codec::ir::IrUsage) {
     let mut details = Vec::new();
     if let Some(v) = usage.detail.cache_creation_1h_input_tokens {
-        details.push(serde_json::json!({ (TTL): CACHE_TTL_1H, (INPUT_TOKENS_CAMEL): v }));
+        details.push(json!({ (TTL): CACHE_TTL_1H, (INPUT_TOKENS_CAMEL): v }));
     }
     if let Some(v) = usage.detail.cache_creation_5m_input_tokens {
-        details.push(serde_json::json!({ (TTL): CACHE_TTL_5M, (INPUT_TOKENS_CAMEL): v }));
+        details.push(json!({ (TTL): CACHE_TTL_5M, (INPUT_TOKENS_CAMEL): v }));
     }
     if !details.is_empty() {
-        usage_obj.insert(CACHE_DETAILS.to_string(), serde_json::Value::Array(details));
+        usage_obj.insert(CACHE_DETAILS, Value::from(details));
     }
 }
 
 /// Write the IR's cache token fields onto a Converse `usage` object (inverse of the cache rows in
 /// [`USAGE`]): `cacheWriteInputTokens` from `cache_creation_input_tokens`, `cacheReadInputTokens`
 /// from `cache_read_input_tokens`, only when `Some`.
-fn write_cache_usage(
-    usage_obj: &mut serde_json::Map<String, serde_json::Value>,
-    usage: &crate::codec::ir::IrUsage,
-) {
+fn write_cache_usage(usage_obj: &mut Map, usage: &crate::codec::ir::IrUsage) {
     if let Some(ccit) = usage.cache_creation_input_tokens {
         usage_obj.insert(
-            CACHE_WRITE_INPUT_TOKENS.to_string(),
-            usage.wire_count("cache_write", ccit),
+            CACHE_WRITE_INPUT_TOKENS,
+            wire_count(usage, "cache_write", ccit),
         );
     }
     if let Some(crit) = usage.cache_read_input_tokens {
         usage_obj.insert(
-            CACHE_READ_INPUT_TOKENS.to_string(),
-            usage.wire_count("cache_read", crit),
+            CACHE_READ_INPUT_TOKENS,
+            wire_count(usage, "cache_read", crit),
         );
     }
 
@@ -1773,7 +1747,7 @@ fn write_cache_usage(
             ("cache_write", CACHE_WRITE_INPUT_TOKENS),
         ] {
             if let Some(count) = exact.get(class) {
-                usage_obj.insert(field.to_owned(), serde_json::json!(count));
+                usage_obj.insert(field, json!(count));
             }
         }
     }
@@ -1785,7 +1759,7 @@ fn write_cache_usage(
 const MAX_CONTENT_BLOCK_INDEX: u64 = 1023;
 
 /// Read a bounded stream block identity without aliasing malformed indices to live blocks.
-fn read_content_block_index(data: &serde_json::Value) -> Option<usize> {
+fn read_content_block_index(data: &Value) -> Option<usize> {
     let index = match data.get(CONTENT_BLOCK_INDEX) {
         Some(value) => value.as_u64()?,
         None => 0,
@@ -1832,7 +1806,12 @@ impl super::proto_codec::StreamFraming for BedrockStreamFraming {
         if event_type != ET_METADATA {
             return;
         }
-        ensure_metrics(data, elapsed_ms);
+        if let Some(mut tree) = legacy::to_contract(data) {
+            ensure_metrics(&mut tree, elapsed_ms);
+            if let Some(updated) = legacy::from_contract(&tree) {
+                *data = updated;
+            }
+        }
     }
 
     fn on_combined_stop_delta(
@@ -1994,11 +1973,12 @@ pub fn bedrock_response_to_eventstream(
     let mut out: Vec<u8> = Vec::new();
 
     let push = |ev: &IrStreamEvent, out: &mut Vec<u8>| {
-        for (event_type, mut payload) in writer.write_response_events(host, ev) {
+        for (event_type, payload) in writer.write_response_events(host, ev) {
+            let mut payload = legacy::to_contract(&payload).unwrap_or_default();
             if event_type == ET_METADATA {
                 ensure_metrics(&mut payload, elapsed_ms);
             }
-            if let Ok(bytes) = crate::codec::json::legacy::to_vec(&payload) {
+            if let Ok(bytes) = crate::codec::json::to_vec(&payload) {
                 out.extend_from_slice(&crate::codec::eventstream::encode_frame(
                     &event_type,
                     &bytes,
@@ -2172,17 +2152,14 @@ pub fn bedrock_response_to_eventstream(
 }
 
 /// A `metrics` object carrying `latencyMs`, the one member the Converse `metrics` shape has.
-fn metrics_object(latency_ms: u64) -> serde_json::Value {
-    let mut metrics = serde_json::Map::new();
-    metrics.insert(
-        FIELD_LATENCY_MS.to_string(),
-        serde_json::Value::from(latency_ms),
-    );
-    serde_json::Value::Object(metrics)
+fn metrics_object(latency_ms: u64) -> Value {
+    let mut metrics = Map::new();
+    metrics.insert(FIELD_LATENCY_MS, Value::from(latency_ms));
+    Value::from(metrics)
 }
 
 /// True when `value` already has an integer `metrics.latencyMs` (the upstream's own, preferred).
-fn has_valid_metrics(value: &serde_json::Value) -> bool {
+fn has_valid_metrics(value: &Value) -> bool {
     value
         .get(FIELD_METRICS)
         .and_then(|m| m.get(FIELD_LATENCY_MS))
@@ -2191,15 +2168,12 @@ fn has_valid_metrics(value: &serde_json::Value) -> bool {
 
 /// Ensure a Converse JSON object carries `metrics.latencyMs`. An upstream `metrics` is kept;
 /// otherwise busbar's measured latency is written.
-pub fn ensure_metrics(value: &mut serde_json::Value, elapsed_ms: Option<u64>) {
+pub fn ensure_metrics(value: &mut Value, elapsed_ms: Option<u64>) {
     if has_valid_metrics(value) {
         return;
     }
     if let Some(obj) = value.as_object_mut() {
-        obj.insert(
-            FIELD_METRICS.to_string(),
-            metrics_object(elapsed_ms.unwrap_or(0)),
-        );
+        obj.insert(FIELD_METRICS, metrics_object(elapsed_ms.unwrap_or(0)));
     }
 }
 
@@ -2256,9 +2230,7 @@ const ACTION_BLOCKED: &str = "BLOCKED";
 
 /// A guardrail trace's content-policy filters to IR safety verdicts: one per filter that
 /// `detected` or blocked, `type` as the category.
-fn read_guardrail_verdicts(
-    trace: Option<&serde_json::Value>,
-) -> Vec<crate::codec::ir::IrSafetyVerdict> {
+fn read_guardrail_verdicts(trace: Option<&Value>) -> Vec<crate::codec::ir::IrSafetyVerdict> {
     let Some(g) = trace.and_then(|t| t.get(GUARDRAIL)) else {
         return Vec::new();
     };
@@ -2266,12 +2238,12 @@ fn read_guardrail_verdicts(
         .get(GUARDRAIL_INPUT_ASSESSMENT)
         .and_then(|m| m.as_object())
         .into_iter()
-        .flat_map(|m| m.values());
+        .flat_map(|m| m.iter().map(|(_, v)| v));
     let output = g
         .get(GUARDRAIL_OUTPUT_ASSESSMENTS)
         .and_then(|m| m.as_object())
         .into_iter()
-        .flat_map(|m| m.values())
+        .flat_map(|m| m.iter().map(|(_, v)| v))
         .filter_map(|a| a.as_array())
         .flatten();
     input
@@ -2311,3 +2283,29 @@ mod audit_malformed_response_tests;
 #[cfg(test)]
 #[path = "tests/audit_performance_tests.rs"]
 mod audit_performance_tests;
+
+/// The IR's wire count of a usage class, as the plane's tree (the IR hands it as a serde tree: a bridge at
+/// that boundary, #13 F4 deletes it).
+fn wire_count(usage: &crate::codec::ir::IrUsage, class: &str, whole: u64) -> Value {
+    legacy::to_contract(&usage.wire_count(class, whole)).unwrap_or_default()
+}
+
+/// As [`wire_count`], for a total over several classes.
+fn wire_total(usage: &crate::codec::ir::IrUsage, classes: &[&str], whole: u64) -> Value {
+    legacy::to_contract(&usage.wire_total(classes, whole)).unwrap_or_default()
+}
+
+/// A tree the converted writers built (the plane's), as the serde tree the tests' literals are written in:
+/// the same document, so every assertion keeps its expected value (a bridge, #13 F4 deletes it).
+#[cfg(test)]
+fn ser(value: &Value) -> serde_json::Value {
+    legacy::from_contract(value).expect("the tree bridges")
+}
+
+#[cfg(test)]
+#[path = "tests/number_lexeme_tests.rs"]
+mod number_lexeme_tests;
+
+#[cfg(test)]
+#[path = "tests/bridge_number_tests.rs"]
+mod bridge_number_tests;

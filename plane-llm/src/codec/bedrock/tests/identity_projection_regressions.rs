@@ -22,7 +22,7 @@ fn search_source_without_coordinates_never_invents_web_or_index() {
             write_bedrock_citation(&citation)
         })
         .unwrap();
-        assert_eq!(out, json!({"source":"opaque:source#7"}));
+        assert_eq!(ser(&out), json!({"source":"opaque:source#7"}));
         assert!(!diagnostic_texts(&cap)
             .iter()
             .any(|event| event.contains("union")));
@@ -34,8 +34,9 @@ fn web_and_document_location_controls_preserve_existing_semantics() {
         json!({"location":{"web":{"url":"https://source.invalid/","domain":"source.invalid"}},"title":"Web","sourceContent":[{"text":"quoted"}]}),
         json!({"location":{"documentChar":{"documentIndex":4,"start":3,"end":9}},"title":"Doc","sourceContent":[{"text":"quoted"}]}),
     ] {
-        let ir = read_bedrock_citation(&citation);
-        assert_eq!(write_bedrock_citation(&ir), Some(citation));
+        let ir =
+            read_bedrock_citation(&crate::codec::json::legacy::to_contract(&citation).unwrap());
+        assert_eq!(write_bedrock_citation(&ir).map(|w| ser(&w)), Some(citation));
     }
 }
 #[test]

@@ -1054,7 +1054,7 @@ fn test_bedrock_image_block_empty_subtype_is_dropped() {
     })
     .expect("jpeg must emit a block");
     assert_eq!(
-        jpeg.pointer("/format").and_then(|f| f.as_str()),
+        ser(&jpeg).pointer("/format").and_then(|f| f.as_str()),
         Some("jpeg")
     );
 
@@ -2914,17 +2914,17 @@ fn test_bedrock_image_block_s3_vendor() {
     };
     let block = bedrock_image_block(&source).expect("bedrock vendor ref must emit a block");
     assert_eq!(
-        block.pointer("/format").and_then(|f| f.as_str()),
+        ser(&block).pointer("/format").and_then(|f| f.as_str()),
         Some("png")
     );
     assert_eq!(
-        block
+        ser(&block)
             .pointer("/source/s3Location/uri")
             .and_then(|v| v.as_str()),
         Some("s3://bk/i.png")
     );
     assert_eq!(
-        block
+        ser(&block)
             .pointer("/source/s3Location/bucketOwner")
             .and_then(|v| v.as_str()),
         Some("111122223333")
@@ -3302,19 +3302,19 @@ fn test_no_cache_point_no_sentinel() {
 /// past it.
 #[test]
 fn test_splice_cache_points_out_of_range_does_not_panic() {
-    let mut arr = vec![serde_json::json!({"text": "only block"})];
+    let mut arr = vec![busbar_contract::json::json!({"text": "only block"})];
     let entries = vec![
-        serde_json::json!({"i": 999, "block": {"cachePoint": {"type": "default"}}}),
+        busbar_contract::json::json!({"i": 999, "block": {"cachePoint": {"type": "default"}}}),
         // Missing fields are skipped, not panicked on.
-        serde_json::json!({"block": {"cachePoint": {"type": "default"}}}),
-        serde_json::json!({"i": 0}),
+        busbar_contract::json::json!({"block": {"cachePoint": {"type": "default"}}}),
+        busbar_contract::json::json!({"i": 0}),
     ];
     splice_cache_points(&mut arr, &entries);
 
     assert_eq!(arr.len(), 2);
     assert_eq!(
-        arr[1].pointer("/cachePoint"),
-        Some(&serde_json::json!({"type": "default"}))
+        arr[1].get("cachePoint"),
+        Some(&busbar_contract::json::json!({"type": "default"}))
     );
 }
 
@@ -4930,7 +4930,7 @@ fn test_malformed_media_type_warns_and_drops() {
     })
     .expect("jpeg must emit a block");
     assert_eq!(
-        jpeg.pointer("/format").and_then(|v| v.as_str()),
+        ser(&jpeg).pointer("/format").and_then(|v| v.as_str()),
         Some("jpeg")
     );
 }
