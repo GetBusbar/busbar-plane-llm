@@ -7,7 +7,7 @@
 //! (WORK, OBS_SCOPE, LOOKUP, deferred FORWARD, OBSERVE) run in the plugin crate's `tests/flows.rs`.
 
 use super::*;
-use crate::common::tree::{self, json, Value};
+use crate::common::tree::{self, json, JsonValueMutTrait, Value};
 use busbar_plugin_abi::records::Reply;
 
 fn record() -> Record {
@@ -33,14 +33,14 @@ fn a_record_round_trips_and_refuses_a_member_it_does_not_know() {
     let mut value: Value = tree::read(&stored);
     value["owner"] = json!("someone");
     assert!(
-        serde_json::from_value::<Record>(tree::shared(&value)).is_err(),
+        busbar_contract::json::from_value::<Record>(&value).is_err(),
         "a record carrying an unknown member is not trusted"
     );
-    let mut early = serde_json::to_value(record()).unwrap();
+    let mut early = busbar_contract::json::to_value(&record()).unwrap();
     let object = early.as_object_mut().unwrap();
-    object.remove("id");
-    object.remove("intent");
-    let early: Record = serde_json::from_value(early).unwrap();
+    object.remove(&"id");
+    object.remove(&"intent");
+    let early: Record = busbar_contract::json::from_value(&early).unwrap();
     assert!(
         early.id.is_empty() && early.intent.is_empty(),
         "a run the provider has not yet named reads with no id"

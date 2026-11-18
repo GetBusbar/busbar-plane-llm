@@ -1352,8 +1352,7 @@ mod rehomed_answers {
         }
 
         fn json(&self) -> Value {
-            serde_json::from_slice(&self.body)
-                .unwrap_or_else(|err| panic!("a JSON body ({err}): {}", self.text()))
+            tree::try_read(&self.body).unwrap_or_else(|| panic!("a JSON body: {}", self.text()))
         }
 
         /// How many head fields are named `name`.
@@ -3450,8 +3449,7 @@ mod rehomed_metering {
         }
 
         fn json(&self) -> Value {
-            serde_json::from_slice(&self.body)
-                .unwrap_or_else(|err| panic!("a JSON body ({err}): {}", self.text()))
+            tree::try_read(&self.body).unwrap_or_else(|| panic!("a JSON body: {}", self.text()))
         }
 
         /// The first head field named `name`, as text.
