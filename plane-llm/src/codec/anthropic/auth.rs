@@ -31,10 +31,10 @@ impl AnthropicWriter {
         host: &dyn crate::codec::cells::CodecHost,
         error_type: &str,
         message: &str,
-    ) -> serde_json::Value {
+    ) -> Value {
         let mut envelope = Self::error_envelope_with_request_id(error_type, message, "");
-        envelope[super::REQUEST_ID] = Self::envelope_request_id(host)
-            .map_or(serde_json::Value::Null, serde_json::Value::String);
+        envelope[super::REQUEST_ID] =
+            Self::envelope_request_id(host).map_or(Value::new(), |id| Value::from(id.as_str()));
         envelope
     }
 
@@ -44,8 +44,8 @@ impl AnthropicWriter {
         error_type: &str,
         message: &str,
         request_id: &str,
-    ) -> serde_json::Value {
-        serde_json::json!({
+    ) -> Value {
+        json!({
             (keys::TYPE): keys::ERROR_WORD,
             (keys::ERROR_WORD): {
                 (keys::TYPE): error_type,

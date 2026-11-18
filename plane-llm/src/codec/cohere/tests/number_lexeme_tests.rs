@@ -5,7 +5,7 @@
 //! in a tool call's arguments, reaches core with the spelling the caller wrote (`1e2` stays `1e2`, `-0` stays
 //! `-0`, `1E5` stays `1E5`). These are the Cohere dialect's per-path pins (rule 5 of the lane plan): bytes in
 //! through the chat operation, the dialect's reader and writer, the document core receives, written back out.
-//! Red while any step of the path (the bytes read in `chat_handle`, the dialect's reader and writer, the
+//! Marked `llm13-red` (the designer's rule 8: run with `--run-ignored only` for the red proof). Red while any step of the path (the bytes read in `chat_handle`, the dialect's reader and writer, the
 //! IR's pass-through members) holds the document in serde_json, whose scanner rewrites `1e2` as `1e+2` and
 //! `-0` as `0`; green when the path is the engine's facade end to end.
 
@@ -15,6 +15,7 @@ use crate::codec::chat_handle::ChatOperation;
 const LEXEMES: [&str; 3] = ["1e2", "-0", "1E5"];
 
 #[test]
+#[ignore = "llm13-red: cohere keeps a caller's number lexeme; green at F4"]
 fn a_request_number_reaches_core_as_the_caller_wrote_it() {
     for lexeme in LEXEMES {
         let body = format!(
@@ -43,6 +44,7 @@ fn a_request_number_reaches_core_as_the_caller_wrote_it() {
 }
 
 #[test]
+#[ignore = "llm13-red: cohere keeps a caller's number lexeme; green at F4"]
 fn a_response_number_reaches_core_as_the_caller_wrote_it() {
     for lexeme in LEXEMES {
         let body = format!(

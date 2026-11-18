@@ -19,10 +19,10 @@ mod ids;
 mod slots;
 mod usage;
 use crate::codec::dialect::ir_parse_error;
-use crate::codec::json::{legacy, Value};
+use crate::codec::json::{legacy, Map, Value};
 use crate::codec::keys;
 use blocks::*;
-use busbar_contract::json::{json, JsonContainerTrait, JsonValueTrait};
+use busbar_contract::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
 use citations::*;
 use ids::*;
 pub use ids::{request_id_from_entropy, synth_anthropic_request_id};
@@ -53,10 +53,10 @@ const ANTHROPIC_PING_SSE_FRAME: &[u8] = b"event: ping\ndata: {\"type\":\"ping\"}
 /// Anthropic's `GET /v1/models` envelope: `model` objects in a single complete page
 /// (`data`, `has_more: false`, `first_id`, `last_id`).
 fn models_list_envelope(names: &[&str]) -> serde_json::Value {
-    let data: Vec<serde_json::Value> = names
+    let data: Vec<Value> = names
         .iter()
         .map(|id| {
-            serde_json::json!({
+            json!({
                 (keys::TYPE): keys::MODEL,
                 (keys::ID): id,
                 "display_name": id,
@@ -67,12 +67,13 @@ fn models_list_envelope(names: &[&str]) -> serde_json::Value {
             })
         })
         .collect();
-    serde_json::json!({
+    let envelope = json!({
         (keys::DATA): data,
         "has_more": false,
         "first_id": names.first(),
         "last_id": names.last(),
-    })
+    });
+    legacy::from_contract(&envelope).unwrap_or_default()
 }
 
 /// Router detection: the `anthropic-version`/`anthropic-beta` headers (2), the `x-api-key`
@@ -437,11 +438,11 @@ fn anthropic_image_media_type(media_type: &str) -> Option<&'static str> {
 
 /// `document.source` for inline bytes, by mime: a PDF rides the `base64` source; `text/*` rides the
 /// `text` source as decoded text (`media_type: "text/plain"`) since the IR carries it base64.
-fn inline_document_source(media_type: &str, data: &str) -> Option<serde_json::Value> {
+fn inline_document_source(media_type: &str, data: &str) -> Option<Value> {
     #[cfg(test)]
     DOCUMENT_PREPARATIONS.with(|count| count.set(count.get() + 1));
     if media_type.eq_ignore_ascii_case(DOCUMENT_MIME_PDF) {
-        return Some(serde_json::json!({
+        return Some(json!({
             (keys::TYPE): keys::BASE64,
             (MEDIA_TYPE): DOCUMENT_MIME_PDF,
             (keys::DATA): data,
@@ -454,7 +455,7 @@ fn inline_document_source(media_type: &str, data: &str) -> Option<serde_json::Va
     if is_text {
         let bytes = busbar_contract::media::base64_decode(data)?;
         let text = std::str::from_utf8(&bytes).ok()?;
-        return Some(serde_json::json!({
+        return Some(json!({
             (keys::TYPE): keys::TEXT,
             (MEDIA_TYPE): DOCUMENT_MIME_TEXT_PLAIN,
             (keys::DATA): text,
@@ -676,21 +677,19 @@ fn warn_hosted_record_dropped() {
 /// [`write_block`] plus the members the published response block schemas require and a request
 /// block must not carry: `text` gets `citations: null`, `tool_use` gets `caller: {"type":"direct"}`,
 /// `thinking` gets `signature: ""` (matching the `content_block_start` seed).
-fn write_response_block(block: &crate::codec::ir::IrBlock) -> serde_json::Value {
+fn write_response_block(block: &crate::codec::ir::IrBlock) -> Value {
     let mut val = write_block_in_context(block, true);
     if let Some(obj) = val.as_object_mut() {
-        match obj.get(keys::TYPE).and_then(|t| t.as_str()) {
+        match obj.get(&keys::TYPE).and_then(|t| t.as_str()) {
             Some(keys::TEXT) => {
-                obj.entry(keys::CITATIONS)
-                    .or_insert(serde_json::Value::Null);
+                obj.entry(keys::CITATIONS).or_insert(Value::new());
             }
             Some(STOP_TOOL_USE) => {
                 obj.entry(W_CALLER)
-                    .or_insert_with(|| serde_json::json!({ (keys::TYPE): DIRECT }));
+                    .or_insert_with(|| json!({ (keys::TYPE): DIRECT }));
             }
             Some(keys::THINKING) => {
-                obj.entry(keys::SIGNATURE)
-                    .or_insert_with(|| serde_json::json!(""));
+                obj.entry(keys::SIGNATURE).or_insert_with(|| json!(""));
             }
             _ => {}
         }
@@ -720,10 +719,10 @@ fn read_cache_control(
     }
 }
 
-fn write_cache_control(cc: &crate::codec::ir::CacheControl) -> serde_json::Value {
+fn write_cache_control(cc: &crate::codec::ir::CacheControl) -> Value {
     match cc.kind {
         crate::codec::ir::CacheKind::Ephemeral => {
-            serde_json::json!({(keys::TYPE): CACHE_KIND_EPHEMERAL})
+            json!({(keys::TYPE): CACHE_KIND_EPHEMERAL})
         }
     }
 }
@@ -746,13 +745,13 @@ fn read_anthropic_tool_choice(val: Option<&Value>) -> Option<crate::codec::ir::I
     }
 }
 
-fn write_anthropic_tool_choice(tc: &crate::codec::ir::IrToolChoice) -> serde_json::Value {
+fn write_anthropic_tool_choice(tc: &crate::codec::ir::IrToolChoice) -> Value {
     match tc {
-        crate::codec::ir::IrToolChoice::Auto => serde_json::json!({(keys::TYPE): keys::AUTO}),
-        crate::codec::ir::IrToolChoice::None => serde_json::json!({(keys::TYPE): keys::NONE_WORD}),
-        crate::codec::ir::IrToolChoice::Required => serde_json::json!({(keys::TYPE): keys::ANY}),
+        crate::codec::ir::IrToolChoice::Auto => json!({(keys::TYPE): keys::AUTO}),
+        crate::codec::ir::IrToolChoice::None => json!({(keys::TYPE): keys::NONE_WORD}),
+        crate::codec::ir::IrToolChoice::Required => json!({(keys::TYPE): keys::ANY}),
         crate::codec::ir::IrToolChoice::Tool { name } => {
-            serde_json::json!({(keys::TYPE): keys::TOOL, (keys::NAME): name})
+            json!({(keys::TYPE): keys::TOOL, (keys::NAME): name})
         }
     }
 }
@@ -833,7 +832,7 @@ fn write_anthropic_stop_reason_detailed(
 fn write_anthropic_stop_details(
     reason: Option<crate::codec::ir::IrStopReason>,
     detail: Option<&crate::codec::ir::IrStopDetail>,
-) -> serde_json::Value {
+) -> Value {
     match (reason.map(write_anthropic_stop_reason), detail) {
         (
             Some(STOP_REFUSAL),
@@ -841,28 +840,28 @@ fn write_anthropic_stop_details(
                 category,
                 explanation,
             }),
-        ) => serde_json::json!({
+        ) => json!({
             (keys::TYPE): STOP_REFUSAL,
             (CATEGORY): category,
             (EXPLANATION): explanation,
         }),
-        _ => serde_json::Value::Null,
+        _ => Value::new(),
     }
 }
 
-fn write_block(block: &crate::codec::ir::IrBlock) -> serde_json::Value {
+fn write_block(block: &crate::codec::ir::IrBlock) -> Value {
     write_block_in_context(block, false)
 }
 
-fn write_block_in_context(block: &crate::codec::ir::IrBlock, response: bool) -> serde_json::Value {
+fn write_block_in_context(block: &crate::codec::ir::IrBlock, response: bool) -> Value {
     write_block_prepared(block, response, None)
 }
 
 fn write_block_prepared(
     block: &crate::codec::ir::IrBlock,
     response: bool,
-    prepared_document: Option<serde_json::Value>,
-) -> serde_json::Value {
+    prepared_document: Option<Value>,
+) -> Value {
     if let Some(sr) = block.as_search_result() {
         return write_search_result(&sr, block);
     }
@@ -873,19 +872,19 @@ fn write_block_prepared(
             citations,
             refusal: _,
         } => {
-            let mut obj = serde_json::Map::new();
-            obj.insert(keys::TYPE.to_string(), serde_json::json!(keys::TEXT));
-            obj.insert(keys::TEXT.to_string(), serde_json::json!(text));
+            let mut obj = Map::new();
+            obj.insert(keys::TYPE, json!(keys::TEXT));
+            obj.insert(keys::TEXT, json!(text));
             if let Some(cc) = cache_control {
                 let cc_val = match cc.kind {
                     crate::codec::ir::CacheKind::Ephemeral => {
-                        serde_json::json!({(keys::TYPE): CACHE_KIND_EPHEMERAL})
+                        json!({(keys::TYPE): CACHE_KIND_EPHEMERAL})
                     }
                 };
-                obj.insert(CACHE_CONTROL.to_string(), cc_val);
+                obj.insert(CACHE_CONTROL, cc_val);
             }
             if !citations.is_empty() {
-                let arr: Vec<serde_json::Value> = citations
+                let arr: Vec<Value> = citations
                     .iter()
                     .filter_map(|citation| {
                         if response {
@@ -896,10 +895,10 @@ fn write_block_prepared(
                     })
                     .collect();
                 if !arr.is_empty() {
-                    obj.insert(keys::CITATIONS.to_string(), serde_json::Value::Array(arr));
+                    obj.insert(keys::CITATIONS, Value::from(arr));
                 }
             }
-            serde_json::Value::Object(obj)
+            Value::from(obj)
         }
 
         crate::codec::ir::IrBlock::Thinking {
@@ -908,16 +907,13 @@ fn write_block_prepared(
             cache_control,
             ..
         } => {
-            let mut obj = serde_json::Map::new();
-            obj.insert(
-                keys::TYPE.to_string(),
-                serde_json::json!(BLOCK_TYPE_REDACTED_THINKING),
-            );
-            obj.insert(keys::DATA.to_string(), serde_json::json!(text));
+            let mut obj = Map::new();
+            obj.insert(keys::TYPE, json!(BLOCK_TYPE_REDACTED_THINKING));
+            obj.insert(keys::DATA, json!(text));
             if let Some(cc) = cache_control {
-                obj.insert(CACHE_CONTROL.to_string(), write_cache_control(cc));
+                obj.insert(CACHE_CONTROL, write_cache_control(cc));
             }
-            serde_json::Value::Object(obj)
+            Value::from(obj)
         }
         crate::codec::ir::IrBlock::Thinking {
             text,
@@ -927,16 +923,16 @@ fn write_block_prepared(
             kind: _,
             signature_origin: _,
         } => {
-            let mut obj = serde_json::Map::new();
-            obj.insert(keys::TYPE.to_string(), serde_json::json!(keys::THINKING));
-            obj.insert(keys::THINKING.to_string(), serde_json::json!(text));
+            let mut obj = Map::new();
+            obj.insert(keys::TYPE, json!(keys::THINKING));
+            obj.insert(keys::THINKING, json!(text));
             if let Some(sig) = signature {
-                obj.insert(keys::SIGNATURE.to_string(), serde_json::json!(sig));
+                obj.insert(keys::SIGNATURE, json!(sig));
             }
             if let Some(cc) = cache_control {
-                obj.insert(CACHE_CONTROL.to_string(), write_cache_control(cc));
+                obj.insert(CACHE_CONTROL, write_cache_control(cc));
             }
-            serde_json::Value::Object(obj)
+            Value::from(obj)
         }
         crate::codec::ir::IrBlock::ToolUse {
             id,
@@ -946,15 +942,15 @@ fn write_block_prepared(
 
             thought_signature: _,
         } => {
-            let mut obj = serde_json::Map::new();
-            obj.insert(keys::TYPE.to_string(), serde_json::json!(STOP_TOOL_USE));
-            obj.insert(keys::ID.to_string(), serde_json::json!(id));
-            obj.insert(keys::NAME.to_string(), serde_json::json!(name));
-            obj.insert(keys::INPUT.to_string(), input.clone());
+            let mut obj = Map::new();
+            obj.insert(keys::TYPE, json!(STOP_TOOL_USE));
+            obj.insert(keys::ID, json!(id));
+            obj.insert(keys::NAME, json!(name));
+            obj.insert(keys::INPUT, legacy::to_contract(input).unwrap_or_default());
             if let Some(cc) = cache_control {
-                obj.insert(CACHE_CONTROL.to_string(), write_cache_control(cc));
+                obj.insert(CACHE_CONTROL, write_cache_control(cc));
             }
-            serde_json::Value::Object(obj)
+            Value::from(obj)
         }
         crate::codec::ir::IrBlock::ToolResult {
             tool_use_id,
@@ -962,13 +958,13 @@ fn write_block_prepared(
             is_error,
             cache_control,
         } => {
-            let mut obj = serde_json::Map::new();
-            obj.insert(keys::TYPE.to_string(), serde_json::json!(TOOL_RESULT));
-            obj.insert(TOOL_USE_ID.to_string(), serde_json::json!(tool_use_id));
+            let mut obj = Map::new();
+            obj.insert(keys::TYPE, json!(TOOL_RESULT));
+            obj.insert(TOOL_USE_ID, json!(tool_use_id));
             if content.is_empty() {
-                obj.insert(keys::CONTENT.to_string(), serde_json::json!(""));
+                obj.insert(keys::CONTENT, json!(""));
             } else {
-                let kept: Vec<serde_json::Value> = content
+                let kept: Vec<Value> = content
                     .iter()
                     .enumerate()
                     .filter_map(|(index, b)| crate::codec::drops::with_child_origin(index, || {
@@ -978,27 +974,29 @@ fn write_block_prepared(
                             return None;
                         }
                         Some(match b {
-                        crate::codec::ir::IrBlock::Json(v) => serde_json::json!({
+                        crate::codec::ir::IrBlock::Json(v) => json!({
                             (keys::TYPE): keys::TEXT,
-                            (keys::TEXT): crate::codec::json::legacy::to_string(v).unwrap_or_default(),
+                            (keys::TEXT): legacy::to_contract(v)
+                                .and_then(|v| crate::codec::json::to_string(&v).ok())
+                                .unwrap_or_default(),
                         }),
                         other => write_block_prepared(other, false, prepared_document),
                         })
                     }))
                     .collect();
                 if kept.is_empty() {
-                    obj.insert(keys::CONTENT.to_string(), serde_json::json!(""));
+                    obj.insert(keys::CONTENT, json!(""));
                 } else {
-                    obj.insert(keys::CONTENT.to_string(), serde_json::Value::Array(kept));
+                    obj.insert(keys::CONTENT, Value::from(kept));
                 }
             }
             if *is_error {
-                obj.insert(IS_ERROR.to_string(), serde_json::Value::Bool(true));
+                obj.insert(IS_ERROR, Value::from(true));
             }
             if let Some(cc) = cache_control {
-                obj.insert(CACHE_CONTROL.to_string(), write_cache_control(cc));
+                obj.insert(CACHE_CONTROL, write_cache_control(cc));
             }
-            serde_json::Value::Object(obj)
+            Value::from(obj)
         }
         crate::codec::ir::IrBlock::Image {
             source,
@@ -1008,11 +1006,11 @@ fn write_block_prepared(
             let mut img = match source {
                 crate::codec::ir::IrImageSource::Url(url)
                 | crate::codec::ir::IrImageSource::UrlWithMime { url, .. } => {
-                    serde_json::json!({ (keys::TYPE): keys::IMAGE, (keys::SOURCE): { (keys::TYPE): keys::URL, (keys::URL): url } })
+                    json!({ (keys::TYPE): keys::IMAGE, (keys::SOURCE): { (keys::TYPE): keys::URL, (keys::URL): url } })
                 }
                 crate::codec::ir::IrImageSource::Base64 { media_type, data } => {
                     match anthropic_image_media_type(media_type) {
-                        Some(wire_media_type) => serde_json::json!({
+                        Some(wire_media_type) => json!({
                             (keys::TYPE): keys::IMAGE,
                             (keys::SOURCE): { (keys::TYPE): keys::BASE64, (MEDIA_TYPE): wire_media_type, (keys::DATA): data }
                         }),
@@ -1024,7 +1022,7 @@ fn write_block_prepared(
                                 "dropping image block on Anthropic egress: media_type is not one of \
                                  image/{{jpeg,png,gif,webp}}, the only set Anthropic accepts — \
                                  emitting it verbatim would 400 the backend");
-                            serde_json::json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): "" })
+                            json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): "" })
                         }
                     }
                 }
@@ -1032,15 +1030,15 @@ fn write_block_prepared(
                 crate::codec::ir::IrImageSource::Vendor { vendor, value }
                     if *vendor == VENDOR_NAME =>
                 {
-                    serde_json::json!({ (keys::TYPE): keys::IMAGE, (keys::SOURCE): value })
+                    json!({ (keys::TYPE): keys::IMAGE, (keys::SOURCE): value })
                 }
                 crate::codec::ir::IrImageSource::Vendor { .. } => {
-                    serde_json::json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): "" })
+                    json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): "" })
                 }
             };
             if let Some(cc) = cache_control {
                 if let Some(obj) = img.as_object_mut() {
-                    obj.insert(CACHE_CONTROL.to_string(), write_cache_control(cc));
+                    obj.insert(CACHE_CONTROL, write_cache_control(cc));
                 }
             }
             img
@@ -1062,48 +1060,46 @@ fn write_block_prepared(
                      content block and NO audio or video block, so this attachment has no native \
                      slot; it is NOT emitted"
                 );
-                return serde_json::json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): "" });
+                return json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): "" });
             }
             let src = match source {
                 crate::codec::ir::IrImageSource::Url(url)
                 | crate::codec::ir::IrImageSource::UrlWithMime { url, .. } => {
-                    serde_json::json!({ (keys::TYPE): keys::URL, (keys::URL): url })
+                    json!({ (keys::TYPE): keys::URL, (keys::URL): url })
                 }
                 crate::codec::ir::IrImageSource::Base64 { media_type, data } => {
                     match prepared_document.or_else(|| inline_document_source(media_type, data)) {
                         Some(src) => src,
                         None => {
-                            return serde_json::json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): "" });
+                            return json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): "" });
                         }
                     }
                 }
 
-                crate::codec::ir::IrImageSource::Vendor { value, .. } => value.clone(),
+                crate::codec::ir::IrImageSource::Vendor { value, .. } => {
+                    legacy::to_contract(value).unwrap_or_default()
+                }
             };
-            let mut doc =
-                serde_json::json!({ (keys::TYPE): BLOCK_TYPE_DOCUMENT, (keys::SOURCE): src });
+            let mut doc = json!({ (keys::TYPE): BLOCK_TYPE_DOCUMENT, (keys::SOURCE): src });
             if let Some(obj) = doc.as_object_mut() {
                 if let Some(n) = name {
-                    obj.insert(keys::TITLE.to_string(), serde_json::json!(n));
+                    obj.insert(keys::TITLE, json!(n));
                 }
 
                 if let Some(c) = context {
-                    obj.insert(keys::CONTEXT.to_string(), serde_json::json!(c));
+                    obj.insert(keys::CONTEXT, json!(c));
                 }
                 if let Some(enabled) = citations {
-                    obj.insert(
-                        keys::CITATIONS.to_string(),
-                        serde_json::json!({ (keys::ENABLED): enabled }),
-                    );
+                    obj.insert(keys::CITATIONS, json!({ (keys::ENABLED): enabled }));
                 }
                 if let Some(cc) = cache_control {
-                    obj.insert(CACHE_CONTROL.to_string(), write_cache_control(cc));
+                    obj.insert(CACHE_CONTROL, write_cache_control(cc));
                 }
             }
             doc
         }
         crate::codec::ir::IrBlock::Json(_) | crate::codec::ir::IrBlock::HostedToolRecord { .. } => {
-            serde_json::json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): "" })
+            json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): "" })
         }
     }
 }
@@ -1136,34 +1132,40 @@ fn read_anthropic_output_format(v: &Value) -> Option<crate::codec::ir::IrRespons
 
 /// Close every object schema (`additionalProperties: false`) in place. Anthropic rejects a
 /// structured-output schema without it, while OpenAI accepts an open object in non-strict mode.
-fn close_object_schemas(schema: &mut serde_json::Value) {
-    let Some(obj) = schema.as_object_mut() else {
+fn close_object_schemas(schema: &mut Value) {
+    if !schema.is_object() {
         return;
-    };
-    let is_object = obj.contains_key(keys::PROPERTIES)
-        || match obj.get(keys::TYPE) {
-            Some(serde_json::Value::String(t)) => t == keys::OBJECT,
-            Some(serde_json::Value::Array(ts)) => ts.iter().any(|t| t == keys::OBJECT),
-            _ => false,
+    }
+    let is_object = schema.get(keys::PROPERTIES).is_some()
+        || match schema.get(keys::TYPE) {
+            Some(t) if t.is_str() => t.as_str() == Some(keys::OBJECT),
+            Some(ts) => ts
+                .as_array()
+                .is_some_and(|ts| ts.iter().any(|t| t.as_str() == Some(keys::OBJECT))),
+            None => false,
         };
-    if is_object && obj.get(keys::ADDITIONAL_PROPERTIES) != Some(&serde_json::Value::Bool(false)) {
-        obj.insert(
-            keys::ADDITIONAL_PROPERTIES.to_string(),
-            serde_json::Value::Bool(false),
-        );
+    if is_object
+        && schema
+            .get(keys::ADDITIONAL_PROPERTIES)
+            .and_then(|v| v.as_bool())
+            != Some(false)
+    {
+        schema[keys::ADDITIONAL_PROPERTIES] = Value::from(false);
     }
     for key in [keys::PROPERTIES, "$defs", "definitions"] {
-        if let Some(map) = obj.get_mut(key).and_then(|v| v.as_object_mut()) {
-            map.values_mut().for_each(close_object_schemas);
+        if let Some(members) = schema.get_mut(key).and_then(|v| v.as_object_mut()) {
+            members
+                .iter_mut()
+                .for_each(|(_, member)| close_object_schemas(member));
         }
     }
     for key in ["anyOf", "allOf", "oneOf", "prefixItems"] {
-        if let Some(arr) = obj.get_mut(key).and_then(|v| v.as_array_mut()) {
+        if let Some(arr) = schema.get_mut(key).and_then(|v| v.as_array_mut()) {
             arr.iter_mut().for_each(close_object_schemas);
         }
     }
     for key in ["items", "not"] {
-        if let Some(sub) = obj.get_mut(key) {
+        if let Some(sub) = schema.get_mut(key) {
             close_object_schemas(sub);
         }
     }
@@ -1172,7 +1174,7 @@ fn close_object_schemas(schema: &mut serde_json::Value) {
 /// Request-side attachment filter shared by a message's content and a `tool_result`'s content.
 fn attachment_is_sendable(
     block: &crate::codec::ir::IrBlock,
-    prepared_document: &mut Option<serde_json::Value>,
+    prepared_document: &mut Option<Value>,
 ) -> bool {
     match block {
         crate::codec::ir::IrBlock::Image { source, .. } => match source {
@@ -1253,36 +1255,36 @@ fn attachment_is_sendable(
 fn write_search_result(
     sr: &crate::codec::ir::IrSearchResultParts<'_>,
     block: &crate::codec::ir::IrBlock,
-) -> serde_json::Value {
-    let mut obj = serde_json::Map::new();
+) -> Value {
+    let mut obj = Map::new();
+    obj.insert(keys::TYPE, json!(BLOCK_TYPE_SEARCH_RESULT));
+    obj.insert(keys::SOURCE, json!(sr.source));
+    obj.insert(keys::TITLE, json!(sr.title));
     obj.insert(
-        keys::TYPE.to_string(),
-        serde_json::json!(BLOCK_TYPE_SEARCH_RESULT),
-    );
-    obj.insert(keys::SOURCE.to_string(), serde_json::json!(sr.source));
-    obj.insert(keys::TITLE.to_string(), serde_json::json!(sr.title));
-    obj.insert(
-        keys::CONTENT.to_string(),
-        serde_json::json!([{ (keys::TYPE): keys::TEXT, (keys::TEXT): sr.body }]),
+        keys::CONTENT,
+        json!([{ (keys::TYPE): keys::TEXT, (keys::TEXT): sr.body }]),
     );
     if let Some(cfg) = sr.citations_config {
-        obj.insert(keys::CITATIONS.to_string(), cfg.clone());
+        obj.insert(
+            keys::CITATIONS,
+            legacy::to_contract(cfg).unwrap_or_default(),
+        );
     }
     if let crate::codec::ir::IrBlock::Text {
         cache_control: Some(cc),
         ..
     } = block
     {
-        obj.insert(CACHE_CONTROL.to_string(), write_cache_control(cc));
+        obj.insert(CACHE_CONTROL, write_cache_control(cc));
     }
-    serde_json::Value::Object(obj)
+    Value::from(obj)
 }
 
 fn write_message(
     msg: &crate::codec::ir::IrMessage,
     stash: Option<&MessageStash<'_>>,
     origins: &[crate::codec::ir::IrBlockOrigin],
-) -> serde_json::Value {
+) -> Value {
     let role_str = match msg.role {
         crate::codec::ir::IrRole::User => keys::USER,
         crate::codec::ir::IrRole::Assistant => keys::ASSISTANT,
@@ -1296,17 +1298,17 @@ fn write_message(
 
     let mut inserts = stash.into_iter().flat_map(|s| s.inserts.iter()).peekable();
     let mut raw = 0usize;
-    let mut blocks: Vec<serde_json::Value> = Vec::with_capacity(msg.content.len());
+    let mut blocks: Vec<Value> = Vec::with_capacity(msg.content.len());
     for (block_index, block) in msg.content.iter().enumerate() {
         while inserts.peek().is_some_and(|((at, _), _)| *at <= raw) {
             if let Some((_, b)) = inserts.next() {
-                blocks.push((*b).clone());
+                blocks.extend(legacy::to_contract(b));
             }
             raw += 1;
         }
         let i = raw;
         raw += 1;
-        let written: Option<serde_json::Value> = crate::codec::drops::with_block_origin(
+        let written: Option<Value> = crate::codec::drops::with_block_origin(
             origins.get(block_index),
             || 'block: {
                 if let crate::codec::ir::IrBlock::Thinking {
@@ -1347,7 +1349,7 @@ fn write_message(
                 }
 
                 if let Some(original) = stash.and_then(|s| s.replacements.get(&i)) {
-                    break 'block Some((*original).clone());
+                    break 'block legacy::to_contract(original);
                 }
                 if let crate::codec::ir::IrBlock::HostedToolRecord { .. } = block {
                     warn_hosted_record_dropped();
@@ -1358,7 +1360,7 @@ fn write_message(
         );
         blocks.extend(written);
     }
-    blocks.extend(inserts.map(|(_, b)| (*b).clone()));
+    blocks.extend(inserts.filter_map(|(_, b)| legacy::to_contract(b)));
     if dropped_unsigned_thinking > 0 && !crate::codec::drops::is_open() {
         crate::codec::drops::writer_drop!(
             crate::codec::drops::THINKING,
@@ -1369,13 +1371,13 @@ fn write_message(
         );
     }
 
-    let content_val: serde_json::Value = serde_json::Value::Array(blocks);
-    serde_json::json!({ (keys::ROLE): role_str, (keys::CONTENT): content_val })
+    let content_val: Value = Value::from(blocks);
+    json!({ (keys::ROLE): role_str, (keys::CONTENT): content_val })
 }
 
 /// Project one IR tool onto `tools[]`. `None` for a hosted tool that is not Anthropic-defined (a
 /// Responses `{"type":"web_search"}` has no `name`); as a function tool it would 400.
-fn write_tool(tool: &crate::codec::ir::IrTool) -> Option<serde_json::Value> {
+fn write_tool(tool: &crate::codec::ir::IrTool) -> Option<Value> {
     if let Some(hosted) = &tool.hosted {
         let anthropic_shaped = hosted
             .get(keys::TYPE)
@@ -1383,7 +1385,7 @@ fn write_tool(tool: &crate::codec::ir::IrTool) -> Option<serde_json::Value> {
             .is_some_and(|t| t != TOOL_TYPE_CUSTOM)
             && hosted.get(keys::NAME).and_then(|n| n.as_str()).is_some();
         if anthropic_shaped {
-            return Some(hosted.clone());
+            return legacy::to_contract(hosted);
         }
         crate::codec::drops::writer_drop!(
             crate::codec::drops::TOOLS,
@@ -1394,20 +1396,23 @@ fn write_tool(tool: &crate::codec::ir::IrTool) -> Option<serde_json::Value> {
         );
         return None;
     }
-    let mut obj = serde_json::Map::new();
-    obj.insert(keys::NAME.to_string(), serde_json::json!(tool.name));
+    let mut obj = Map::new();
+    obj.insert(keys::NAME, json!(tool.name));
     if let Some(desc) = &tool.description {
-        obj.insert(keys::DESCRIPTION.to_string(), serde_json::json!(desc));
+        obj.insert(keys::DESCRIPTION, json!(desc));
     }
-    obj.insert(keys::INPUT_SCHEMA.to_string(), tool.input_schema.clone());
+    obj.insert(
+        keys::INPUT_SCHEMA,
+        legacy::to_contract(&tool.input_schema).unwrap_or_default(),
+    );
     if let Some(cc) = &tool.cache_control {
-        obj.insert(CACHE_CONTROL.to_string(), write_cache_control(cc));
+        obj.insert(CACHE_CONTROL, write_cache_control(cc));
     }
 
     if let Some(strict) = tool.strict {
-        obj.insert(keys::STRICT.to_string(), serde_json::json!(strict));
+        obj.insert(keys::STRICT, json!(strict));
     }
-    Some(serde_json::Value::Object(obj))
+    Some(Value::from(obj))
 }
 
 /// Anthropic writer implementation.
@@ -1476,15 +1481,12 @@ include!("tests/mod_anthropic_writer_helper.rs");
 
 impl AnthropicWriter {
     /// Only blocks with an Anthropic projection consume a native content index.
-    fn compact_frames(
-        &self,
-        mut frames: Vec<(String, serde_json::Value)>,
-    ) -> Vec<(String, serde_json::Value)> {
+    fn compact_frames(&self, mut frames: Vec<(String, Value)>) -> Vec<(String, Value)> {
         let mut stream = self.stream.lock();
         for (event, frame) in &mut frames {
             let Some(index) = frame
                 .get(keys::INDEX)
-                .and_then(serde_json::Value::as_u64)
+                .and_then(Value::as_u64)
                 .and_then(|index| usize::try_from(index).ok())
             else {
                 continue;
@@ -1494,7 +1496,7 @@ impl AnthropicWriter {
                 stream.wire_indices.insert(index, next);
             }
             if let Some(wire_index) = stream.wire_indices.get(&index) {
-                frame[keys::INDEX] = serde_json::json!(wire_index);
+                frame[keys::INDEX] = json!(wire_index);
             }
         }
         frames

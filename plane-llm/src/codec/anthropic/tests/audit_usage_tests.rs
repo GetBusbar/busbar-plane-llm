@@ -4,7 +4,10 @@ use super::*;
 fn served_tier_preserves_unknown_and_reported_values_in_every_usage_envelope() {
     use serde_json::{json, Value};
 
-    assert_eq!(usage::write_usage_object(None)["service_tier"], Value::Null);
+    assert_eq!(
+        ser(&usage::write_usage_object(None))["service_tier"],
+        Value::Null
+    );
     for (reported, expected) in [
         (None, Value::Null),
         (Some(Value::Null), Value::Null),
@@ -40,7 +43,7 @@ fn served_tier_preserves_unknown_and_reported_values_in_every_usage_envelope() {
                 },
             )
             .expect("message start");
-        let delta = usage::write_message_delta_usage(&read);
+        let delta = ser(&usage::write_message_delta_usage(&read));
         for full in [&buffered["usage"], &start.1["message"]["usage"]] {
             assert_eq!(full["service_tier"], expected, "{wire}");
             assert_eq!(full["input_tokens"], 7);
