@@ -12,10 +12,10 @@ use crate::codec::cells::{EgressCtx, WireBody};
 use crate::codec::ir::embeddings::{
     EmbInput, EmbeddingItem, EmbeddingsReq, EmbeddingsResp, EncFmt, VectorData,
 };
-use crate::codec::json::{Map, Value};
+use crate::codec::json::Value;
 use crate::codec::keys;
 use crate::codec::leaf_codec::LeafCodec;
-use busbar_contract::json::{json, JsonValueMutTrait, JsonValueTrait};
+use busbar_contract::json::json;
 use busbar_contract::operation::OpVerb;
 use busbar_contract::SlabBytes;
 use bytes::Bytes;
