@@ -969,7 +969,7 @@ impl StreamFraming for OpenAiStreamFraming {
     /// finish_reason: null}]}`) with the latched identity replayed onto it, as its `Map` would lay
     /// it out. Neither the tool-call remap nor the usage un-fold touches such a chunk.
     fn write_text_chunk(&mut self, key: &'static str, text: &str, out: &mut Vec<u8>) -> bool {
-        use crate::codec::json::write_into;
+        use crate::codec::json::legacy::write_into;
         out.extend_from_slice(b"data: ");
         let identity = self.chunk_identity.as_ref();
         let choices = |out: &mut Vec<u8>, sorted: bool| {
@@ -997,7 +997,7 @@ impl StreamFraming for OpenAiStreamFraming {
             write_into(out, value);
         };
         out.push(b'{');
-        if crate::codec::json::map_keys_sorted() {
+        if crate::codec::json::legacy::map_keys_sorted() {
             choices(out, true);
             if let Some(identity) = identity {
                 member(out, CREATED, &identity.created);

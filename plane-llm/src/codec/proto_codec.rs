@@ -517,7 +517,7 @@ pub trait ProtocolWriter: Send + Sync {
     fn probe_body(&self, host: &dyn crate::codec::cells::CodecHost, model: &str) -> Vec<u8> {
         let mut body = self.probe_request(host);
         let _ = self.rewrite_model_if_needed(&mut body, model);
-        crate::codec::json::to_vec(&body).unwrap_or_default()
+        crate::codec::json::legacy::to_vec(&body).unwrap_or_default()
     }
 
     /// Build the per-stream framing state for this protocol as an ingress (client-facing) writer.

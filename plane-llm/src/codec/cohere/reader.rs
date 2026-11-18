@@ -63,7 +63,7 @@ impl ProtocolReader for CohereReader {
         status: StatusCode,
         body: &[u8],
     ) -> busbar_contract::upstream::RawUpstreamError {
-        let json = crate::codec::json::parse::<serde_json::Value>(body).ok();
+        let json = crate::codec::json::legacy::parse::<serde_json::Value>(body).ok();
         let provider_code = json
             .as_ref()
             .and_then(|j| j.get(keys::MESSAGE))
@@ -370,7 +370,7 @@ impl ProtocolReader for CohereReader {
                                 None | Some(serde_json::Value::Null) => serde_json::json!({}),
                                 Some(value) => {
                                     let arguments = value.as_str().ok_or_else(ir_parse_error)?;
-                                    crate::codec::json::parse_str(arguments)
+                                    crate::codec::json::legacy::parse_str(arguments)
                                         .map_err(|_| ir_parse_error())?
                                 }
                             };
@@ -415,10 +415,10 @@ impl ProtocolReader for CohereReader {
                                     } else if bo.contains_key(keys::DOCUMENT) {
                                         None
                                     } else {
-                                        crate::codec::json::to_string(b).ok()
+                                        crate::codec::json::legacy::to_string(b).ok()
                                     }
                                 } else {
-                                    crate::codec::json::to_string(b).ok()
+                                    crate::codec::json::legacy::to_string(b).ok()
                                 };
                                 if let Some(text) = text {
                                     content_text.push_str(&text);
@@ -447,8 +447,8 @@ impl ProtocolReader for CohereReader {
                         } else if let Some(s) = content_val.as_str() {
                             content_text.push_str(s);
                         } else {
-                            content_text =
-                                crate::codec::json::to_string(content_val).unwrap_or_default();
+                            content_text = crate::codec::json::legacy::to_string(content_val)
+                                .unwrap_or_default();
                         }
                     }
                     if !content_text.is_empty() {
@@ -1160,7 +1160,7 @@ impl ProtocolReader for CohereReader {
                         .get(keys::ARGUMENTS)
                         .and_then(|v| v.as_str())
                         .unwrap_or("{}");
-                    let input = crate::codec::json::parse_str(arguments)
+                    let input = crate::codec::json::legacy::parse_str(arguments)
                         .unwrap_or_else(|_| serde_json::Value::String(arguments.to_string()));
                     {
                         block_origins

@@ -61,7 +61,7 @@ impl ProtocolWriter for ResponsesWriter {
         if self.started.swap(true, Ordering::Relaxed) {
             return;
         }
-        let Ok(value) = crate::codec::json::parse_str::<serde_json::Value>(data) else {
+        let Ok(value) = crate::codec::json::legacy::parse_str::<serde_json::Value>(data) else {
             return;
         };
         let lifecycle = value

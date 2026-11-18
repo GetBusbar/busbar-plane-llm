@@ -124,7 +124,7 @@ leaf_op! {
         body: &[u8],
     ) -> Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault>
     {
-        let value: Value = crate::codec::json::parse(body)
+        let value: Value = crate::codec::json::legacy::parse(body)
             .map_err(|_| crate::codec::cells::UsageTapFault::Decode)?;
         Ok(read_embeddings_usage(&value))
     }
@@ -133,7 +133,7 @@ leaf_op! {
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Option<busbar_contract::billing::Billing> {
-        let value: Value = crate::codec::json::parse(body).ok()?;
+        let value: Value = crate::codec::json::legacy::parse(body).ok()?;
         read_embeddings_usage(&value).map(busbar_contract::billing::Billing::Tokens)
     }
 
@@ -177,7 +177,7 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
     if let Some(t) = &r.truncate {
         body[TRUNCATE] = json!(t);
     }
-    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
+    Bytes::from(crate::codec::json::legacy::to_vec(&body).unwrap_or_default())
 }
 
 /// IR to Cohere v2 embed response wire ([`CohereEmbeddings::write_response`]).
@@ -230,7 +230,7 @@ pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
         body[keys::META] = json!({ (keys::BILLED_UNITS): { (keys::INPUT_TOKENS): crate::codec::usage_count::wire_token_count(u, "input", u.input) } });
     }
     WireBody::json(SlabBytes::from(
-        crate::codec::json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
     ))
 }
 
@@ -262,7 +262,7 @@ leaf_op! {
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Option<busbar_contract::billing::Billing> {
-        let value: Value = crate::codec::json::parse(body).ok()?;
+        let value: Value = crate::codec::json::legacy::parse(body).ok()?;
         crate::codec::ir::rerank::RerankResp {
             search_units: crate::codec::rerank_wire::read_search_units(&value, super::VENDOR_NAME),
             exact_usage: crate::codec::rerank_wire::exact_usage(&value, super::VENDOR_NAME),
@@ -289,7 +289,7 @@ pub fn write_rerank_request(r: &crate::codec::ir::rerank::RerankReq) -> Bytes {
     if let Some(rd) = r.return_documents {
         body[keys::RETURN_DOCUMENTS] = json!(rd);
     }
-    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
+    Bytes::from(crate::codec::json::legacy::to_vec(&body).unwrap_or_default())
 }
 
 /// IR to Cohere v2 rerank response wire ([`CohereRerank::write_response`]).
@@ -321,7 +321,7 @@ pub fn write_rerank_response(r: &crate::codec::ir::rerank::RerankResp) -> WireBo
         body[keys::META] = json!({ (keys::BILLED_UNITS): { (keys::SEARCH_UNITS): su } });
     }
     WireBody::json(SlabBytes::from(
-        crate::codec::json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
     ))
 }
 

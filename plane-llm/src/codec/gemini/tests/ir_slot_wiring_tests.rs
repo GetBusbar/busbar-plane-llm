@@ -419,7 +419,8 @@ fn ir09_gemini_zero_budget_disables_reasoning_across_dialects() {
             let EgressWire::Json(wire) = translated.wire else {
                 panic!("{dialect} request must be JSON");
             };
-            let wire = crate::codec::json::from_contract(&wire).expect("the written request reads");
+            let wire = crate::codec::json::legacy::from_contract(&wire)
+                .expect("the written request reads");
             assert_eq!(
                 wire.pointer(pointer).and_then(Value::as_str),
                 explicit_off.then_some(off),

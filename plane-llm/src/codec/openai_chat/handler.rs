@@ -168,7 +168,7 @@ leaf_op! {
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Option<Billing> {
-        let value: Value = crate::codec::json::parse(body).ok()?;
+        let value: Value = crate::codec::json::legacy::parse(body).ok()?;
         parse_transcription_usage(body, value.get(keys::USAGE)?).ok().flatten()
     }
     fn egress_request_content_type(&self) -> &'static str {
@@ -449,7 +449,7 @@ pub fn write_transcription_response(r: &TranscriptionResp) -> WireBody {
         words: SeqWire(&r.words, word_wire),
     };
     WireBody::json(SlabBytes::from(
-        crate::codec::json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
     ))
 }
 
@@ -515,7 +515,7 @@ pub fn write_speech_request(r: &SpeechReq) -> Bytes {
         speed: r.speed,
         voice: &r.timbre,
     };
-    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
+    Bytes::from(crate::codec::json::legacy::to_vec(&body).unwrap_or_default())
 }
 
 /// IR → openai speech (TTS) response wire (the body of [`OpenAiSpeech::write_response`], moved behind
@@ -559,7 +559,7 @@ leaf_op! {
         _ingress: &str,
         body: &[u8],
     ) -> Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault> {
-        let value: Value = crate::codec::json::parse(body)
+        let value: Value = crate::codec::json::legacy::parse(body)
             .map_err(|_| crate::codec::cells::UsageTapFault::Decode)?;
         Ok(read_embeddings_usage(&value))
     }
@@ -568,7 +568,7 @@ leaf_op! {
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Option<busbar_contract::billing::Billing> {
-        let value: Value = crate::codec::json::parse(body).ok()?;
+        let value: Value = crate::codec::json::legacy::parse(body).ok()?;
         read_embeddings_usage(&value).map(busbar_contract::billing::Billing::Tokens)
     }
 
@@ -622,7 +622,7 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
         model: &r.model,
         user: r.user.as_deref(),
     };
-    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
+    Bytes::from(crate::codec::json::legacy::to_vec(&body).unwrap_or_default())
 }
 
 /// One embedding vector on the wire: floats, base64 text, or integers.
@@ -691,7 +691,7 @@ pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
         }),
     };
     WireBody::json(SlabBytes::from(
-        crate::codec::json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
     ))
 }
 
@@ -716,7 +716,7 @@ leaf_op! {
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Option<Billing> {
-        let value: Value = crate::codec::json::parse(body).ok()?;
+        let value: Value = crate::codec::json::legacy::parse(body).ok()?;
         read_image_usage(&value).map(Billing::Tokens)
     }
 
@@ -779,7 +779,7 @@ pub fn write_image_request(r: &ImageReq) -> Bytes {
         style: r.style.as_deref(),
         user: r.user.as_deref(),
     };
-    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
+    Bytes::from(crate::codec::json::legacy::to_vec(&body).unwrap_or_default())
 }
 
 /// One `data` entry of an OpenAI image answer (members in the wire's key order).
@@ -841,7 +841,7 @@ pub fn write_image_response(r: &ImageResp) -> WireBody {
         }),
     };
     WireBody::json(SlabBytes::from(
-        crate::codec::json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
     ))
 }
 
@@ -867,7 +867,7 @@ fn write_moderation_request(r: &ModerationReq) -> Bytes {
         input: ModerationInputWire(&r.input),
         model: &r.model,
     };
-    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
+    Bytes::from(crate::codec::json::legacy::to_vec(&body).unwrap_or_default())
 }
 
 /// One OpenAI moderation result, borrowed from the IR (members in the wire's key order).
@@ -907,7 +907,7 @@ fn write_moderation_response(r: &ModerationResp) -> WireBody {
         results: SeqWire(&r.results, moderation_result_wire),
     };
     WireBody::json(SlabBytes::from(
-        crate::codec::json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
     ))
 }
 

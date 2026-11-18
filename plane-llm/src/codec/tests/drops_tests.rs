@@ -316,7 +316,7 @@ pub(super) fn translate(
     let EgressWire::Json(wire) = out.wire else {
         panic!("{ingress} -> {egress}: a chat request writes JSON");
     };
-    let wire = crate::codec::json::from_contract(&wire).expect("the written request reads");
+    let wire = crate::codec::json::legacy::from_contract(&wire).expect("the written request reads");
     (wire, out.dropped_controls, cap)
 }
 

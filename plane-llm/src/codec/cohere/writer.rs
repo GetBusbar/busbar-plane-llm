@@ -186,7 +186,7 @@ impl ProtocolWriter for CohereWriter {
                             crate::codec::ir::IrBlock::Text { text, .. } => Some(text.clone()),
 
                             crate::codec::ir::IrBlock::Json(v) => {
-                                crate::codec::json::to_string(v).ok()
+                                crate::codec::json::legacy::to_string(v).ok()
                             }
                             _ => None,
                         }));
@@ -907,7 +907,8 @@ impl ProtocolWriter for CohereWriter {
                 } => {
                     let bad_arguments = match input {
                         serde_json::Value::String(arguments) => {
-                            crate::codec::json::parse_str::<serde_json::Value>(arguments).is_err()
+                            crate::codec::json::legacy::parse_str::<serde_json::Value>(arguments)
+                                .is_err()
                         }
                         _ => false,
                     };

@@ -97,7 +97,7 @@ fn assert_divergences(proto: &str, dir: &str, want: &Value, got: &Value, allowed
         unexpected.is_empty(),
         "{proto} {dir}: NEW round-trip divergence(s) this protocol did not have before.\n  \
          {unexpected:#?}\nRound-tripped body:\n{}",
-        crate::codec::json::to_string(got).unwrap_or_default()
+        crate::codec::json::legacy::to_string(got).unwrap_or_default()
     );
     assert!(
         fixed.is_empty(),

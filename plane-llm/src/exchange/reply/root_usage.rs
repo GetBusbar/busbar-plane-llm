@@ -416,7 +416,7 @@ impl RootUsage {
                     if let Some(bytes) = child.finish() {
                         self.output_bytes = self.output_bytes.saturating_add(bytes.len());
                         if self.output_bytes <= self.cap && self.output_items.len() < 4096 {
-                            match crate::codec::json::parse::<Value>(&bytes) {
+                            match crate::codec::json::legacy::parse::<Value>(&bytes) {
                                 Ok(value) => self.output_items.push(value),
                                 Err(_) => self.output_bad = true,
                             }
@@ -469,7 +469,7 @@ impl RootUsage {
                         .as_ref()
                         .is_some_and(|name| self.ambiguous.contains(name))
                         || !unique);
-                match crate::codec::json::parse::<Value>(&self.capture) {
+                match crate::codec::json::legacy::parse::<Value>(&self.capture) {
                     Ok(value) => {
                         if let Some(name) = self.name.take() {
                             self.values

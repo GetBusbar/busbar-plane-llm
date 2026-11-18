@@ -88,7 +88,7 @@ pub struct StreamTranslate {
     /// The model a cross-protocol stream reports when the far end names none: the name the caller
     /// sent ([`StreamTranslate::set_reported_model`]). Never set on a same-protocol stream.
     reported_model: Option<String>,
-    /// Test-only: counts frames that reached the `crate::codec::json::parse_str` DOM parse in the
+    /// Test-only: counts frames that reached the `crate::codec::json::legacy::parse_str` DOM parse in the
     /// SSE loop, proving the same-proto read probe elides the parse for frames with no usage or
     /// failure.
     #[cfg(test)]
@@ -740,7 +740,7 @@ impl StreamTranslate {
             if self.ingress_eventstream {
                 self.framing
                     .inject_streaming_metrics(&out_et, &mut out_data, elapsed_ms);
-                let payload = crate::codec::json::to_vec(&out_data).unwrap_or_default();
+                let payload = crate::codec::json::legacy::to_vec(&out_data).unwrap_or_default();
 
                 out.extend_from_slice(&crate::codec::eventstream::encode_frame(&out_et, &payload));
             } else {
@@ -992,7 +992,8 @@ impl StreamTranslate {
             if !self.same_proto {
                 #[cfg(test)]
                 self.decode_calls.set(self.decode_calls.get() + 1);
-                let Ok(mut value) = crate::codec::json::parse_str::<serde_json::Value>(&data)
+                let Ok(mut value) =
+                    crate::codec::json::legacy::parse_str::<serde_json::Value>(&data)
                 else {
                     self.abort();
                     break;
@@ -1016,7 +1017,8 @@ impl StreamTranslate {
             if reads {
                 #[cfg(test)]
                 self.decode_calls.set(self.decode_calls.get() + 1);
-                let Ok(mut value) = crate::codec::json::parse_str::<serde_json::Value>(&data)
+                let Ok(mut value) =
+                    crate::codec::json::legacy::parse_str::<serde_json::Value>(&data)
                 else {
                     continue;
                 };
@@ -1032,7 +1034,8 @@ impl StreamTranslate {
             let edit = self.framing.same_proto_edit(data.as_bytes());
             if edit == SameProtoEdit::Keep
                 || (!reads
-                    && crate::codec::json::parse_str::<serde::de::IgnoredAny>(&data).is_err())
+                    && crate::codec::json::legacy::parse_str::<serde::de::IgnoredAny>(&data)
+                        .is_err())
             {
                 continue;
             }

@@ -127,7 +127,7 @@ impl ProtocolReader for OpenAiReader {
         body: &[u8],
     ) -> busbar_contract::upstream::RawUpstreamError {
         // TODO(cold): an upstream error body is parsed into the DOM, on the non-2xx answer only.
-        let json = crate::codec::json::parse::<serde_json::Value>(body).ok();
+        let json = crate::codec::json::legacy::parse::<serde_json::Value>(body).ok();
         let error_obj = json
             .as_ref()
             .and_then(|j| j.get(keys::ERROR_WORD))

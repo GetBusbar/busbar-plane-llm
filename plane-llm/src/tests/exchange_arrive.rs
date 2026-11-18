@@ -129,7 +129,7 @@ fn gemini_names_its_model_and_stream_in_the_url() {
     assert_eq!((a.dialect, a.model.as_str()), ("gemini", "gemini-pro"));
     let pm = a.path_model.expect("a path model");
     assert!(pm.stream && pm.json_array);
-    let v: Value = crate::codec::json::parse(&a.body).expect("spliced JSON");
+    let v: Value = crate::codec::json::legacy::parse(&a.body).expect("spliced JSON");
     assert_eq!(v["model"], "gemini-pro");
     assert_eq!(v["stream"], true);
     let (key, value) = crate::codec::gemini::STREAM_QUERY;
@@ -237,7 +237,7 @@ impl crate::codec::cells::CodecHost for FixedHost {
 const HOST: &dyn crate::codec::cells::CodecHost = &FixedHost;
 
 fn body_json(bytes: &[u8]) -> Value {
-    crate::codec::json::parse(bytes).expect("JSON")
+    crate::codec::json::legacy::parse(bytes).expect("JSON")
 }
 
 /// The caller's rendered refusal for a declined arrival, as JSON.

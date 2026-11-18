@@ -88,7 +88,7 @@ fn the_wire_model_is_written_when_it_differs() {
     );
     let r = build(HOST, &a, &h, &shaping(), "p", "gpt-alias").expect("built");
     assert!(!r.pristine);
-    let v: Value = crate::codec::json::parse(&r.body).expect("json");
+    let v: Value = crate::codec::json::legacy::parse(&r.body).expect("json");
     assert_eq!(v["model"], "gpt-4o");
 
     let a = arrived(
@@ -114,7 +114,7 @@ fn a_cross_dialect_request_is_written_in_the_far_ends_dialect() {
     let r = build(HOST, &a, &h, &shaping(), "p", "claude").expect("built");
     assert!(!r.pristine);
     assert_eq!(r.target, "/v1/messages");
-    let v: Value = crate::codec::json::parse(&r.body).expect("json");
+    let v: Value = crate::codec::json::legacy::parse(&r.body).expect("json");
     assert_eq!(v["model"], "claude");
     assert_eq!(
         v["max_tokens"], 321,
@@ -232,7 +232,7 @@ fn a_same_dialect_unknown_body_member_goes_out() {
         r#"{"model":"gpt-alias","messages":[],"x_vendor_flag":true}"#,
     );
     let r = build(HOST, &a, &h, &shaping(), "p", "gpt-alias").expect("built");
-    let v: Value = crate::codec::json::parse(&r.body).expect("json");
+    let v: Value = crate::codec::json::legacy::parse(&r.body).expect("json");
     assert_eq!(v["model"], "gpt-4o", "the mapped model");
     assert_eq!(v["x_vendor_flag"], true, "the unknown member, unchanged");
 }
@@ -256,7 +256,7 @@ fn a_body_model_callers_smuggled_router_key_never_reaches_the_far_end() {
     );
     let r = build(HOST, &a, &h, &shaping(), "p", "gpt").expect("built");
     assert!(!r.pristine, "the router key is a governed member");
-    let v: Value = crate::codec::json::parse(&r.body).expect("json");
+    let v: Value = crate::codec::json::legacy::parse(&r.body).expect("json");
     assert!(v.get("__busbar_gemini_json_array").is_none(), "{v}");
     assert_eq!(
         v["stream"], true,
@@ -273,7 +273,7 @@ fn a_translated_route_drops_a_member_the_far_dialect_cannot_carry() {
         r#"{"model":"claude","messages":[{"role":"user","content":"hi"}],"x_vendor_flag":true}"#,
     );
     let r = build(HOST, &a, &h, &shaping(), "p", "claude").expect("built");
-    let v: Value = crate::codec::json::parse(&r.body).expect("json");
+    let v: Value = crate::codec::json::legacy::parse(&r.body).expect("json");
     assert!(v.get("x_vendor_flag").is_none());
 }
 
@@ -638,7 +638,7 @@ fn one_lane(
 }
 
 fn far_json(r: &FarRequest) -> Value {
-    crate::codec::json::parse(&r.body).expect("the far body is JSON")
+    crate::codec::json::legacy::parse(&r.body).expect("the far body is JSON")
 }
 
 /// Rehomes `crates/busbar-llm/src/engine/tests/client_header_forwarding_tests.rs::same_dialect_anthropic_forwards_every_client_header`.
@@ -1700,7 +1700,7 @@ fn count_of(haystack: &[u8], needle: &[u8]) -> usize {
 fn an_existing_stream_options_is_set_in_place_never_duplicated() {
     let body = br#"{"model":"gpt-4o","stream":true,"stream_options":{"include_usage":false},"messages":[]}"#;
     let out = try_inject_stream_include_usage(body.to_vec()).expect("asked");
-    let v: Value = crate::codec::json::parse(&out).expect("still JSON");
+    let v: Value = crate::codec::json::legacy::parse(&out).expect("still JSON");
     assert_eq!(
         v.pointer("/stream_options/include_usage"),
         Some(&json!(true))
@@ -1719,7 +1719,7 @@ fn an_existing_stream_options_is_set_in_place_never_duplicated() {
         r#"{"model":"gpt","stream":true,"stream_options":{"include_usage":false},"messages":[]}"#,
     );
     let r = build(HOST, &a, &h, &shaping(), "p", "gpt").expect("built");
-    let v: Value = crate::codec::json::parse(&r.body).expect("still JSON");
+    let v: Value = crate::codec::json::legacy::parse(&r.body).expect("still JSON");
     assert_eq!(
         v.pointer("/stream_options/include_usage"),
         Some(&json!(true))
@@ -1732,7 +1732,7 @@ fn an_existing_stream_options_is_set_in_place_never_duplicated() {
 fn the_usage_ask_lands_behind_mixed_leading_whitespace() {
     let out = try_inject_stream_include_usage(b"  \n\t{\"model\":\"m\",\"stream\":true}".to_vec())
         .expect("asked");
-    let v: Value = crate::codec::json::parse(&out).expect("valid JSON");
+    let v: Value = crate::codec::json::legacy::parse(&out).expect("valid JSON");
     assert_eq!(
         v.pointer("/stream_options/include_usage"),
         Some(&json!(true))
@@ -1744,7 +1744,7 @@ fn the_usage_ask_lands_behind_mixed_leading_whitespace() {
 #[test]
 fn an_empty_object_gains_the_ask_and_a_non_object_passes() {
     let out = try_inject_stream_include_usage(b"{}".to_vec()).expect("asked");
-    let v: Value = crate::codec::json::parse(&out).expect("valid JSON");
+    let v: Value = crate::codec::json::legacy::parse(&out).expect("valid JSON");
     assert_eq!(
         v.pointer("/stream_options/include_usage"),
         Some(&json!(true)),
@@ -1766,7 +1766,7 @@ fn an_all_whitespace_body_passes_the_injector_untouched() {
 fn an_existing_false_is_overwritten_and_its_siblings_kept() {
     let body = br#"{"model":"gpt-4o","stream":true,"stream_options":{"include_usage":false,"foo":1},"messages":[]}"#;
     let out = try_inject_stream_include_usage(body.to_vec()).expect("asked");
-    let v: Value = crate::codec::json::parse(&out).expect("valid JSON");
+    let v: Value = crate::codec::json::legacy::parse(&out).expect("valid JSON");
     assert_eq!(
         v.pointer("/stream_options/include_usage"),
         Some(&json!(true)),
@@ -1782,7 +1782,7 @@ fn a_caller_already_opted_in_stays_opted_in() {
         br#"{"stream":true,"stream_options":{"include_usage":true}}"#.to_vec(),
     )
     .expect("asked");
-    let v: Value = crate::codec::json::parse(&out).expect("valid JSON");
+    let v: Value = crate::codec::json::legacy::parse(&out).expect("valid JSON");
     assert_eq!(
         v.pointer("/stream_options/include_usage"),
         Some(&json!(true))
@@ -1835,7 +1835,7 @@ fn a_cross_dialect_request_lifts_the_system_turn_out_of_the_messages() {
         r#"{"model":"claude","messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}]}"#,
     );
     let r = build(HOST, &a, &h, &shaping(), "p", "claude").expect("built");
-    let v: Value = crate::codec::json::parse(&r.body).expect("json");
+    let v: Value = crate::codec::json::legacy::parse(&r.body).expect("json");
     assert!(v.get("system").is_some(), "{v}");
     let messages = v["messages"].as_array().expect("messages");
     assert!(!messages.iter().any(|m| m["role"] == "system"), "{v}");
@@ -1861,7 +1861,7 @@ fn an_omitted_max_tokens_is_filled_and_an_explicit_one_is_kept() {
     let sent = |model: &str, body: &str| -> Value {
         let a = arrived("/v1/chat/completions", &h, body);
         let r = build(HOST, &a, &h, &shaping, "p", model).expect("built");
-        crate::codec::json::parse(&r.body).expect("json")
+        crate::codec::json::legacy::parse(&r.body).expect("json")
     };
     let omitted = sent(
         "bare",

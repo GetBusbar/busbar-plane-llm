@@ -4328,7 +4328,7 @@ mod rehomed_metering {
                 for (event, payload) in frames {
                     body.extend(crate::codec::eventstream::encode_frame(
                         event,
-                        &crate::codec::json::to_vec(&payload).expect("frame JSON"),
+                        &crate::codec::json::legacy::to_vec(&payload).expect("frame JSON"),
                     ));
                 }
                 (EVENTSTREAM, body)

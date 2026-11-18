@@ -172,7 +172,7 @@ pub fn client_fault_kind(class: StatusClass) -> &'static str {
 /// `None` when the body is not JSON or names none.
 #[must_use]
 pub fn extract_error_message(bytes: &[u8]) -> Option<String> {
-    let v: Value = crate::codec::json::parse(bytes).ok()?;
+    let v: Value = crate::codec::json::legacy::parse(bytes).ok()?;
     v.get("error")
         .and_then(|e| e.get("message"))
         .and_then(|m| m.as_str())
@@ -219,8 +219,8 @@ pub fn mid_stream_error_bytes(
         .or_else(|| dialect.write_error_frame(host, &err));
     match frame {
         Some((event_type, data)) => {
-            let data = crate::codec::json::to_string(&data).unwrap_or_else(|_| {
-                crate::codec::json::to_string(&super::super::refuse::agnostic_envelope(
+            let data = crate::codec::json::legacy::to_string(&data).unwrap_or_else(|_| {
+                crate::codec::json::legacy::to_string(&super::super::refuse::agnostic_envelope(
                     KIND_API_ERROR,
                     message,
                 ))
@@ -241,7 +241,7 @@ pub fn mid_stream_error_bytes(
 #[must_use]
 pub fn agnostic_stream_error_frame(message: &str) -> Vec<u8> {
     let envelope = super::super::refuse::agnostic_envelope(KIND_API_ERROR, message);
-    let data = crate::codec::json::to_string(&envelope).unwrap_or_default();
+    let data = crate::codec::json::legacy::to_string(&envelope).unwrap_or_default();
     // TODO(cold): the cut stream's one error frame; build it in the central cold module.
     format!("data: {data}\n\n").into_bytes()
 }

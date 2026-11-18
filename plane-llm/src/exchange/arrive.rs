@@ -358,7 +358,7 @@ fn body_arrival(
     let parsed = if handled.is_ok()
         && (media_type.eq_ignore_ascii_case("application/json") || media_type.is_empty())
     {
-        match crate::codec::json::parse::<Value>(body) {
+        match crate::codec::json::legacy::parse::<Value>(body) {
             Ok(v) => Some(v),
             Err(_) => {
                 return Err(declined(
@@ -606,7 +606,7 @@ fn path_model_arrival(
 ) -> Result<Arrived, Declined> {
     let refuse =
         |why, message: &'static str| Err(declined(why, 400, proto, KIND_INVALID_REQUEST, message));
-    let mut v: Value = match crate::codec::json::parse(body) {
+    let mut v: Value = match crate::codec::json::legacy::parse(body) {
         Ok(v) => v,
         Err(_) => {
             return refuse(

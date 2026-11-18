@@ -1294,7 +1294,7 @@ fn put_projection(out: &mut Out<'_>, arrived: &Arrived) -> Result<(), Fail> {
     if let (Some(system), Some(object)) = (view.system.as_deref(), conversation.as_object_mut()) {
         object.insert("system".into(), serde_json::Value::from(system));
     }
-    let bytes = crate::codec::json::to_vec(&conversation)
+    let bytes = crate::codec::json::legacy::to_vec(&conversation)
         .map_err(|_| Fail::failed(busbar_plugin_abi::fail::failed::F_INTERNAL))?;
     out.put(rtag::CONVERSATION, &bytes)?;
     Ok(())

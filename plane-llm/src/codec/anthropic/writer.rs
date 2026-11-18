@@ -5,7 +5,7 @@ impl ProtocolWriter for AnthropicWriter {
     /// The `content_block_delta` frame the writer makes for a text delta, its block index the wire
     /// index the stream assigned it, laid out as its `Map` would lay it out.
     fn write_text_delta_sse(&self, index: usize, text: &str, out: &mut Vec<u8>) -> bool {
-        use crate::codec::json::write_into;
+        use crate::codec::json::legacy::write_into;
         let wire = self
             .stream
             .lock()
@@ -14,7 +14,7 @@ impl ProtocolWriter for AnthropicWriter {
             .copied()
             .unwrap_or(index);
         out.extend_from_slice(b"event: content_block_delta\ndata: ");
-        if crate::codec::json::map_keys_sorted() {
+        if crate::codec::json::legacy::map_keys_sorted() {
             out.extend_from_slice(br#"{"delta":{"text":"#);
             write_into(out, text);
             out.extend_from_slice(br#","type":"text_delta"},"index":"#);
@@ -855,7 +855,7 @@ impl ProtocolWriter for AnthropicWriter {
                     }
                     crate::codec::ir::IrBlock::Json(v) => Some(serde_json::json!({
                         (keys::TYPE): keys::TEXT,
-                        (keys::TEXT): crate::codec::json::to_string(v).unwrap_or_default(),
+                        (keys::TEXT): crate::codec::json::legacy::to_string(v).unwrap_or_default(),
                         (keys::CITATIONS): null,
                     })),
                     crate::codec::ir::IrBlock::HostedToolRecord { .. } => {

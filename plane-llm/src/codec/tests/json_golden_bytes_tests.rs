@@ -67,7 +67,7 @@ fn an_edited_object_is_still_written_in_key_order() {
     value
         .as_object_mut()
         .expect("an object")
-        .insert("a".to_owned(), Value::Null);
+        .insert("a", Value::new_null());
     assert_eq!(
         to_string(&value).expect("writes"),
         r#"{"a":null,"c":2,"m":1}"#
@@ -82,7 +82,7 @@ fn the_last_of_duplicate_members_is_the_one_kept() {
 
 #[test]
 fn a_non_finite_float_is_written_as_null() {
-    let value = serde_json::json!({"x": f64::NAN, "y": f64::INFINITY});
+    let value = busbar_contract::json::json!({"x": f64::NAN, "y": f64::INFINITY});
     assert_eq!(to_string(&value).expect("writes"), r#"{"x":null,"y":null}"#);
 }
 

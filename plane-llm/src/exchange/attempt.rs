@@ -686,7 +686,7 @@ fn translate_into<'a>(
     t.dropped_controls = translated.dropped_controls;
     let mut body = match translated.wire {
         EgressWire::Json(written) => {
-            crate::codec::json::from_contract(&written).ok_or_else(|| internal(envelope))?
+            crate::codec::json::legacy::from_contract(&written).ok_or_else(|| internal(envelope))?
         }
         EgressWire::Bytes(b) => {
             return Ok(Translated {
@@ -709,7 +709,7 @@ fn translate_into<'a>(
             dc.reshape_for_path_base(&mut body);
         }
     }
-    let bytes = crate::codec::json::to_vec(&body).map_err(|_| internal(envelope))?;
+    let bytes = crate::codec::json::legacy::to_vec(&body).map_err(|_| internal(envelope))?;
     Ok(Translated {
         bytes: Cow::Owned(bytes),
         pristine: false,

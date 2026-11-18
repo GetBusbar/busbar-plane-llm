@@ -847,7 +847,7 @@ fn read_cohere_document(doc: &serde_json::Value) -> crate::codec::ir::IrBlock {
             match d.get(keys::TEXT).and_then(|t| t.as_str()) {
                 Some(text) if plain => text_document(text, name),
                 _ => text_document(
-                    &crate::codec::json::to_string(&serde_json::Value::Object(d.clone()))
+                    &crate::codec::json::legacy::to_string(&serde_json::Value::Object(d.clone()))
                         .unwrap_or_default(),
                     name,
                 ),

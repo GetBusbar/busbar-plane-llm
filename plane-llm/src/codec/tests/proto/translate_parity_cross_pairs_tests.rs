@@ -16,7 +16,7 @@ const FIXED_NOW: u64 = 1_752_000_000;
 fn translate_request(ingress: &'static str, egress: &str, body: &str) -> Vec<u8> {
     let ingress_p = crate::codec::proto_codec::protocol_for(ingress).expect("ingress protocol");
     let egress_p = crate::codec::proto_codec::protocol_for(egress).expect("egress protocol");
-    let v: Value = crate::codec::json::parse(body.as_bytes()).expect("valid corpus JSON");
+    let v: Value = crate::codec::json::legacy::parse(body.as_bytes()).expect("valid corpus JSON");
     let mut req = ingress_p.reader().read_request(&v).expect("reads");
     crate::codec::chat_handle::chat_prepare_for_egress(
         &mut req,
@@ -40,7 +40,7 @@ fn translate_request(ingress: &'static str, egress: &str, body: &str) -> Vec<u8>
     egress_p
         .writer()
         .rewrite_model_if_needed(&mut out, LANE_MODEL);
-    crate::codec::json::to_vec(&out).expect("serializes")
+    crate::codec::json::legacy::to_vec(&out).expect("serializes")
 }
 
 #[test]
@@ -60,7 +60,7 @@ fn req_openai_to_responses_preserves_literal_number_marker_schema_const() {
         assert!(text.contains(r#""x":{"const":{"$serde_json::private::Number":"27"}}"#));
         assert!(text.contains(r#""n":{"const":27.0000000000000001}"#));
         assert!(text.contains(r#""large":{"const":9007199254740993}"#));
-        let output: Value = crate::codec::json::parse(&wire).unwrap();
+        let output: Value = crate::codec::json::legacy::parse(&wire).unwrap();
         let constant = output
             .pointer("/tools/0/parameters/properties/x/const")
             .unwrap();
@@ -168,7 +168,7 @@ fn normalize_ingress_ids(ingress: &str, out: &mut Value) {
 fn translate_response(egress: &str, ingress: &'static str, body: &str) -> Vec<u8> {
     let egress_p = crate::codec::proto_codec::protocol_for(egress).expect("egress protocol");
     let ingress_p = crate::codec::proto_codec::protocol_for(ingress).expect("ingress protocol");
-    let v: Value = crate::codec::json::parse(body.as_bytes()).expect("valid corpus JSON");
+    let v: Value = crate::codec::json::legacy::parse(body.as_bytes()).expect("valid corpus JSON");
     let mut resp = egress_p
         .reader()
         .read_response(crate::codec::test_host::HOST, &v)
@@ -181,7 +181,7 @@ fn translate_response(egress: &str, ingress: &'static str, body: &str) -> Vec<u8
         .writer()
         .inject_response_metrics(&mut out, Some(123));
     normalize_ingress_ids(ingress, &mut out);
-    crate::codec::json::to_vec(&out).expect("serializes")
+    crate::codec::json::legacy::to_vec(&out).expect("serializes")
 }
 
 /// OpenAI Chat REQUEST bodies (client=openai): plain, sampling+system+tools+strict, attachments.

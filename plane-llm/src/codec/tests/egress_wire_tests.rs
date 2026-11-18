@@ -163,7 +163,7 @@ fn prepared_chat_wire(
         .unwrap_or_else(|_| panic!("registered chat dialects must translate"));
     match translated.wire {
         EgressWire::Json(value) => {
-            crate::codec::json::from_contract(&value).expect("the written request reads")
+            crate::codec::json::legacy::from_contract(&value).expect("the written request reads")
         }
         _ => panic!("the real chat writer must produce JSON"),
     }

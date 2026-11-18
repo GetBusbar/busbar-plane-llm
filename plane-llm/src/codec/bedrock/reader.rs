@@ -200,7 +200,7 @@ impl ProtocolReader for BedrockReader {
         head: crate::codec::protocol::HeadFields<'_>,
         body: &[u8],
     ) -> busbar_contract::upstream::RawUpstreamError {
-        let json = crate::codec::json::parse::<serde_json::Value>(body).ok();
+        let json = crate::codec::json::legacy::parse::<serde_json::Value>(body).ok();
         let provider_code = json
             .as_ref()
             .and_then(|json| json.get(keys::MESSAGE))
