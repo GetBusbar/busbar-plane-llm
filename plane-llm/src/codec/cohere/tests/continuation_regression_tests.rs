@@ -179,8 +179,8 @@ fn crossing_citations_split_without_stale_raw_coordinates() {
     assert_eq!(
         wire,
         vec![
-            json!({"start":3,"end":5,"text":"lo","sources":[]}),
-            json!({"start":5,"end":8,"text":"wor","sources":[]})
+            busbar_contract::json::json!({"start":3,"end":5,"text":"lo","sources":[]}),
+            busbar_contract::json::json!({"start":5,"end":8,"text":"wor","sources":[]})
         ]
     );
 }

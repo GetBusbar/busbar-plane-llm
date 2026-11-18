@@ -24,8 +24,93 @@ impl ProtocolWriter for CohereWriter {
         _model: &str,
         _caps: &crate::codec::egress_prep::LaneCaps,
     ) -> serde_json::Value {
-        let mut out = serde_json::Map::new();
-        let mut messages_arr: Vec<serde_json::Value> = Vec::new();
+        legacy::from_contract(&self.request_tree(req)).unwrap_or_default()
+    }
+
+    fn write_response_event(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        ev: &IrStreamEvent,
+    ) -> Option<(String, serde_json::Value)> {
+        self.event_tree(host, ev)
+            .map(|(event, tree)| (event, legacy::from_contract(&tree).unwrap_or_default()))
+    }
+
+    fn write_response_events(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        ev: &IrStreamEvent,
+    ) -> Vec<(String, serde_json::Value)> {
+        self.events_tree(host, ev)
+            .into_iter()
+            .map(|(event, tree)| (event, legacy::from_contract(&tree).unwrap_or_default()))
+            .collect()
+    }
+
+    fn write_response(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        resp: &crate::codec::ir::IrResponse,
+    ) -> serde_json::Value {
+        let tree = self
+            .response_tree(host, resp)
+            .unwrap_or_else(|_| self.failure_tree(host));
+        legacy::from_contract(&tree).unwrap_or_default()
+    }
+
+    fn try_write_response_events(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        ev: &IrStreamEvent,
+    ) -> Result<Vec<(String, serde_json::Value)>, IrError> {
+        self.try_events_tree(host, ev).map(|frames| {
+            frames
+                .into_iter()
+                .map(|(event, tree)| (event, legacy::from_contract(&tree).unwrap_or_default()))
+                .collect()
+        })
+    }
+
+    fn try_write_response(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        resp: &crate::codec::ir::IrResponse,
+    ) -> Result<serde_json::Value, IrError> {
+        self.response_tree(host, resp)
+            .map(|tree| legacy::from_contract(&tree).unwrap_or_default())
+    }
+
+    /// NATIVE Cohere v2 error envelope. The Cohere v2 chat API conveys the error *category* via the
+    /// HTTP status (400/401/404/429/5xx) and carries only a human-readable `{"message": <detail>}`
+    /// body — it has no typed `error.type`/`code` field the way OpenAI/Anthropic do.
+    fn write_error(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        _status: u16,
+        _kind: &str,
+        message: &str,
+    ) -> serde_json::Value {
+        legacy::from_contract(&json!({
+            (keys::MESSAGE): message,
+        }))
+        .unwrap_or_default()
+    }
+
+    fn clone_box(&self) -> Box<dyn ProtocolWriter> {
+        Box::new(self.clone())
+    }
+}
+
+impl CohereWriter {
+    /// The failure body as the plane's tree.
+    fn failure_tree(&self, host: &dyn crate::codec::cells::CodecHost) -> Value {
+        legacy::to_contract(&self.encoding_failure(host)).unwrap_or_default()
+    }
+
+    /// The request body written as the plane's tree.
+    fn request_tree(&self, req: &crate::codec::ir::IrRequest) -> Value {
+        let mut out = Map::new();
+        let mut messages_arr: Vec<Value> = Vec::new();
 
         let system_text: String = req
             .system
@@ -51,12 +136,10 @@ impl ProtocolWriter for CohereWriter {
             .collect::<Vec<_>>()
             .join("\n");
         if !system_text.is_empty() {
-            messages_arr.push(
-                serde_json::json!({ (keys::ROLE): keys::SYSTEM, (keys::CONTENT): system_text }),
-            );
+            messages_arr.push(json!({ (keys::ROLE): keys::SYSTEM, (keys::CONTENT): system_text }));
         }
 
-        let mut documents: Vec<serde_json::Value> = Vec::new();
+        let mut documents: Vec<Value> = Vec::new();
         for (message_index, msg) in req.messages.iter().enumerate() {
             let _message_origins = req
                 .block_origins
@@ -72,7 +155,7 @@ impl ProtocolWriter for CohereWriter {
                 crate::codec::ir::IrRole::Tool => keys::TOOL,
             };
 
-            let mut parts: Vec<serde_json::Value> = Vec::new();
+            let mut parts: Vec<Value> = Vec::new();
             let mut has_image = false;
             for (block_index, b) in msg.content.iter().enumerate() {
                 let _block_origin =
@@ -80,25 +163,20 @@ impl ProtocolWriter for CohereWriter {
 
                 match b {
                     crate::codec::ir::IrBlock::Text { text, .. } => {
-                        parts.push(
-                            serde_json::json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): text }),
-                        );
+                        parts.push(json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): text }));
                     }
 
                     crate::codec::ir::IrBlock::Image { source, detail, .. } => {
                         match super::super::ir_encode::image_url_from_ir(source) {
                             Some(url) => {
                                 has_image = true;
-                                let mut image_url = serde_json::Map::new();
-                                image_url.insert(keys::URL.to_string(), serde_json::json!(url));
+                                let mut image_url = Map::new();
+                                image_url.insert(keys::URL, json!(url));
 
                                 if let Some(d) = detail {
-                                    image_url.insert(
-                                        keys::DETAIL.to_string(),
-                                        serde_json::json!(d.as_str()),
-                                    );
+                                    image_url.insert(keys::DETAIL, json!(d.as_str()));
                                 }
-                                parts.push(serde_json::json!({
+                                parts.push(json!({
                                     (keys::TYPE): keys::IMAGE_URL, (keys::IMAGE_URL): image_url
                                 }));
                             }
@@ -144,11 +222,11 @@ impl ProtocolWriter for CohereWriter {
                 })
                 .collect();
 
-            let content_val: Option<serde_json::Value> = match text_blocks.as_slice() {
-                _ if has_image => Some(serde_json::Value::Array(parts)),
+            let content_val: Option<Value> = match text_blocks.as_slice() {
+                _ if has_image => Some(Value::from(parts)),
                 [] => None,
-                [single] => Some(serde_json::Value::String((*single).clone())),
-                _ => Some(serde_json::Value::Array(parts)),
+                [single] => Some(Value::from(single.as_str())),
+                _ => Some(Value::from(parts)),
             };
 
             let has_tool_result = msg
@@ -169,29 +247,27 @@ impl ProtocolWriter for CohereWriter {
                         ..
                     } = block
                     {
-                        let mut tool_result_obj = serde_json::Map::new();
+                        let mut tool_result_obj = Map::new();
+                        tool_result_obj.insert(keys::ROLE, json!(keys::TOOL));
                         tool_result_obj
-                            .insert(keys::ROLE.to_string(), serde_json::json!(keys::TOOL));
-                        tool_result_obj.insert(
-                            keys::TOOL_CALL_ID.to_string(),
-                            serde_json::Value::String(tool_use_id.clone()),
-                        );
+                            .insert(keys::TOOL_CALL_ID, Value::from(tool_use_id.as_str()));
                         let mut text_parts: Vec<String> =
                             if fold_text_into_tool && !emitted_tool_result {
                                 text_blocks.iter().map(|text| (*text).clone()).collect()
                             } else {
                                 Vec::new()
                             };
-                        text_parts.extend(content.iter().filter_map(|b| match b {
-                            crate::codec::ir::IrBlock::Text { text, .. } => Some(text.clone()),
+                        text_parts.extend(content.iter().filter_map(|b| {
+                            match b {
+                                crate::codec::ir::IrBlock::Text { text, .. } => Some(text.clone()),
 
-                            crate::codec::ir::IrBlock::Json(v) => {
-                                crate::codec::json::legacy::to_string(v).ok()
+                                crate::codec::ir::IrBlock::Json(v) => legacy::to_contract(v)
+                                    .and_then(|v| crate::codec::json::to_string(&v).ok()),
+                                _ => None,
                             }
-                            _ => None,
                         }));
 
-                        let mut doc_parts: Vec<serde_json::Value> = Vec::new();
+                        let mut doc_parts: Vec<Value> = Vec::new();
                         for (block_index, b) in content.iter().enumerate() {
                             let _block_origin = crate::codec::drops::child_scope(block_index);
 
@@ -215,7 +291,7 @@ impl ProtocolWriter for CohereWriter {
                                 crate::codec::ir::IrImageSource::Vendor { vendor, value }
                                     if *vendor == VENDOR_NAME =>
                                 {
-                                    doc_parts.push(serde_json::json!({
+                                    doc_parts.push(json!({
                                         (keys::TYPE): keys::DOCUMENT,
                                         (keys::DOCUMENT): value
                                     }));
@@ -233,49 +309,50 @@ impl ProtocolWriter for CohereWriter {
 
                         let joined = text_parts.join("");
                         let content_value = if doc_parts.is_empty() {
-                            serde_json::Value::String(joined)
+                            Value::from(joined.as_str())
                         } else {
-                            let mut parts: Vec<serde_json::Value> = Vec::new();
+                            let mut parts: Vec<Value> = Vec::new();
                             if !joined.is_empty() {
-                                parts.push(serde_json::json!({(keys::TYPE): keys::TEXT, (keys::TEXT): joined}));
+                                parts.push(json!({(keys::TYPE): keys::TEXT, (keys::TEXT): joined}));
                             }
                             parts.extend(doc_parts);
-                            serde_json::Value::Array(parts)
+                            Value::from(parts)
                         };
-                        tool_result_obj.insert(keys::CONTENT.to_string(), content_value);
-                        messages_arr.push(serde_json::Value::Object(tool_result_obj));
+                        tool_result_obj.insert(keys::CONTENT, content_value);
+                        messages_arr.push(Value::from(tool_result_obj));
                         emitted_tool_result = true;
                     }
                 }
                 if carrier_is_user {
                     if let Some(user_content) = content_val {
-                        let mut user_obj = serde_json::Map::new();
-                        user_obj.insert(keys::ROLE.to_string(), serde_json::json!(keys::USER));
-                        user_obj.insert(keys::CONTENT.to_string(), user_content);
-                        messages_arr.push(serde_json::Value::Object(user_obj));
+                        let mut user_obj = Map::new();
+                        user_obj.insert(keys::ROLE, json!(keys::USER));
+                        user_obj.insert(keys::CONTENT, user_content);
+                        messages_arr.push(Value::from(user_obj));
                     }
                 } else if !emitted_tool_result && !text_blocks.is_empty() {
-                    let mut tool_obj = serde_json::Map::new();
-                    tool_obj.insert(keys::ROLE.to_string(), serde_json::json!(keys::TOOL));
+                    let mut tool_obj = Map::new();
+                    tool_obj.insert(keys::ROLE, json!(keys::TOOL));
                     tool_obj.insert(
-                        keys::CONTENT.to_string(),
-                        serde_json::Value::String(
+                        keys::CONTENT,
+                        Value::from(
                             text_blocks
                                 .iter()
                                 .map(|t| t.as_str())
                                 .collect::<Vec<&str>>()
-                                .join(""),
+                                .join("")
+                                .as_str(),
                         ),
                     );
-                    messages_arr.push(serde_json::Value::Object(tool_obj));
+                    messages_arr.push(Value::from(tool_obj));
                 }
                 continue;
             }
 
-            let mut msg_obj = serde_json::Map::new();
-            msg_obj.insert(keys::ROLE.to_string(), serde_json::json!(role_str));
+            let mut msg_obj = Map::new();
+            msg_obj.insert(keys::ROLE, json!(role_str));
             if let Some(content_val) = content_val {
-                msg_obj.insert(keys::CONTENT.to_string(), content_val);
+                msg_obj.insert(keys::CONTENT, content_val);
             }
 
             if msg.role == crate::codec::ir::IrRole::Assistant {
@@ -298,36 +375,36 @@ impl ProtocolWriter for CohereWriter {
                 if has_tool_calls {
                     let plan: String = thinking.concat();
                     if !plan.is_empty() {
-                        msg_obj.insert(TOOL_PLAN.to_string(), serde_json::json!(plan));
+                        msg_obj.insert(TOOL_PLAN, json!(plan));
                     }
                 } else if !thinking.is_empty() {
-                    let mut parts: Vec<serde_json::Value> = thinking
+                    let mut parts: Vec<Value> = thinking
                         .iter()
-                        .map(|t| serde_json::json!({ (keys::TYPE): keys::THINKING, (keys::THINKING): t }))
+                        .map(|t| json!({ (keys::TYPE): keys::THINKING, (keys::THINKING): t }))
                         .collect();
-                    match msg_obj.remove(keys::CONTENT) {
-                        Some(serde_json::Value::String(text)) => {
-                            parts.push(
-                                serde_json::json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): text }),
-                            );
+                    match msg_obj.remove(&keys::CONTENT) {
+                        Some(content) if content.is_str() => {
+                            let text = content.as_str().unwrap_or_default();
+                            parts.push(json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): text }));
                         }
-                        Some(serde_json::Value::Array(rest)) => parts.extend(rest),
-                        _ => {}
+                        Some(content) => {
+                            if let Some(rest) = content.as_array() {
+                                parts.extend(rest.iter().cloned());
+                            }
+                        }
+                        None => {}
                     }
-                    msg_obj.insert(keys::CONTENT.to_string(), serde_json::Value::Array(parts));
+                    msg_obj.insert(keys::CONTENT, Value::from(parts));
                 }
             }
 
             let msg_citations = write_cohere_citations(&msg.content);
             if !msg_citations.is_empty() {
-                msg_obj.insert(
-                    keys::CITATIONS.to_string(),
-                    serde_json::Value::Array(msg_citations),
-                );
+                msg_obj.insert(keys::CITATIONS, Value::from(msg_citations));
             }
 
             if msg.role == crate::codec::ir::IrRole::Assistant {
-                let mut tool_calls_arr: Vec<serde_json::Value> = Vec::new();
+                let mut tool_calls_arr: Vec<Value> = Vec::new();
                 for (block_index, block) in msg.content.iter().enumerate() {
                     let _block_origin =
                         crate::codec::drops::block_scope(_message_origins.get(block_index));
@@ -337,24 +414,18 @@ impl ProtocolWriter for CohereWriter {
                     } = block
                     {
                         let args_str = crate::codec::dialect::tool_arguments_to_string(input);
-                        tool_calls_arr.push(serde_json::json!({ (keys::ID): id, (keys::TYPE): keys::FUNCTION, (keys::FUNCTION): { (keys::NAME): name, (keys::ARGUMENTS): args_str }}));
+                        tool_calls_arr.push(json!({ (keys::ID): id, (keys::TYPE): keys::FUNCTION, (keys::FUNCTION): { (keys::NAME): name, (keys::ARGUMENTS): args_str }}));
                     }
                 }
                 if !tool_calls_arr.is_empty() {
-                    msg_obj.insert(
-                        keys::TOOL_CALLS.to_string(),
-                        serde_json::Value::Array(tool_calls_arr),
-                    );
+                    msg_obj.insert(keys::TOOL_CALLS, Value::from(tool_calls_arr));
                 }
             }
 
-            messages_arr.push(serde_json::Value::Object(msg_obj));
+            messages_arr.push(Value::from(msg_obj));
         }
 
-        out.insert(
-            keys::MESSAGES.to_string(),
-            serde_json::Value::Array(messages_arr),
-        );
+        out.insert(keys::MESSAGES, Value::from(messages_arr));
 
         let tools: Vec<&crate::codec::ir::IrTool> = match &req.allowed_tools {
             Some(allowed) => req
@@ -367,33 +438,30 @@ impl ProtocolWriter for CohereWriter {
         let strict: Vec<Option<bool>> = tools.iter().map(|t| t.strict).collect();
         match strict.first() {
             Some(Some(first)) if strict.iter().all(|s| *s == Some(*first)) => {
-                out.insert(STRICT_TOOLS.to_string(), serde_json::json!(first));
+                out.insert(STRICT_TOOLS, json!(first));
             }
             _ => super::super::ir_encode::warn_dropped_tool_strict(&req.tools, VENDOR_NAME),
         }
         if !tools.is_empty() {
-            let mut tools_arr: Vec<serde_json::Value> = Vec::new();
+            let mut tools_arr: Vec<Value> = Vec::new();
             for tool in &tools {
-                let mut func_obj = serde_json::Map::new();
-                func_obj.insert(keys::NAME.to_string(), serde_json::json!(tool.name));
+                let mut func_obj = Map::new();
+                func_obj.insert(keys::NAME, json!(tool.name));
                 if let Some(desc) = &tool.description {
-                    func_obj.insert(keys::DESCRIPTION.to_string(), serde_json::json!(desc));
+                    func_obj.insert(keys::DESCRIPTION, json!(desc));
                 }
                 let params = if !tool.input_schema.is_null() {
-                    tool.input_schema.clone()
+                    legacy::to_contract(&tool.input_schema).unwrap_or_default()
                 } else {
-                    serde_json::json!({})
+                    json!({})
                 };
-                func_obj.insert(keys::PARAMETERS.to_string(), params);
-                let mut tool_obj = serde_json::Map::new();
-                tool_obj.insert(keys::TYPE.to_string(), serde_json::json!(keys::FUNCTION));
-                tool_obj.insert(
-                    keys::FUNCTION.to_string(),
-                    serde_json::Value::Object(func_obj),
-                );
-                tools_arr.push(serde_json::Value::Object(tool_obj));
+                func_obj.insert(keys::PARAMETERS, params);
+                let mut tool_obj = Map::new();
+                tool_obj.insert(keys::TYPE, json!(keys::FUNCTION));
+                tool_obj.insert(keys::FUNCTION, Value::from(func_obj));
+                tools_arr.push(Value::from(tool_obj));
             }
-            out.insert(keys::TOOLS.to_string(), serde_json::Value::Array(tools_arr));
+            out.insert(keys::TOOLS, Value::from(tools_arr));
         }
 
         if let Some(tc) = &req.tool_choice {
@@ -423,7 +491,7 @@ impl ProtocolWriter for CohereWriter {
                     crate::codec::ir::IrToolChoice::Auto => None,
                 };
                 if let Some(s) = v {
-                    out.insert(keys::TOOL_CHOICE.to_string(), serde_json::json!(s));
+                    out.insert(keys::TOOL_CHOICE, json!(s));
                 }
             }
         }
@@ -450,34 +518,42 @@ impl ProtocolWriter for CohereWriter {
         );
 
         if let Some(max_tokens) = req.max_tokens {
-            out.insert(keys::MAX_TOKENS.to_string(), serde_json::json!(max_tokens));
+            out.insert(keys::MAX_TOKENS, json!(max_tokens));
         }
 
+        // The carry table writes into the shared serde map: it fills its own, which joins `out` here
+        // (a bridge at that boundary, #13 F4 deletes it).
+        let mut carried = Default::default();
         crate::codec::carry::write_fields(
             super::map::REQUEST,
             req,
             crate::codec::carry::Egress::default(),
-            &mut out,
+            &mut carried,
         );
+        for (key, value) in &carried {
+            if let Some(value) = legacy::to_contract(value) {
+                out.insert(key, value);
+            }
+        }
 
         if let Some(logprobs) = req.logprobs {
-            out.insert(keys::LOGPROBS.to_string(), serde_json::json!(logprobs));
+            out.insert(keys::LOGPROBS, json!(logprobs));
         }
 
         if let Some(response_format) = &req.response_format {
             out.insert(
-                keys::RESPONSE_FORMAT.to_string(),
+                keys::RESPONSE_FORMAT,
                 write_cohere_response_format(response_format),
             );
         }
 
         if req.stream {
-            out.insert(keys::STREAM.to_string(), serde_json::json!(true));
+            out.insert(keys::STREAM, json!(true));
         }
 
         if let Some(ask) = req.reasoning {
             out.insert(
-                keys::THINKING.to_string(),
+                keys::THINKING,
                 write_cohere_reasoning(
                     ask,
                     req.reasoning_budgets
@@ -486,29 +562,29 @@ impl ProtocolWriter for CohereWriter {
             );
         }
         for (key, value) in &req.extra {
-            out.insert(key.clone(), value.clone());
+            out.insert(key, legacy::to_contract(value).unwrap_or_default());
         }
 
         if !documents.is_empty() {
-            match out.get_mut(keys::DOCUMENTS).and_then(|d| d.as_array_mut()) {
-                Some(existing) => existing.extend(documents),
+            match out.get_mut(&keys::DOCUMENTS).and_then(|d| d.as_array_mut()) {
+                Some(existing) => documents
+                    .into_iter()
+                    .for_each(|document| existing.push(document)),
                 None => {
-                    out.insert(
-                        keys::DOCUMENTS.to_string(),
-                        serde_json::Value::Array(documents),
-                    );
+                    out.insert(keys::DOCUMENTS, Value::from(documents));
                 }
             }
         }
 
-        serde_json::Value::Object(out)
+        Value::from(out)
     }
 
-    fn write_response_event(
+    /// One stream event written as the plane's tree (event name, data).
+    fn event_tree(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         ev: &IrStreamEvent,
-    ) -> Option<(String, serde_json::Value)> {
+    ) -> Option<(String, Value)> {
         match ev {
             IrStreamEvent::MessageStart { role, id, .. } => {
                 self.begin_stream();
@@ -526,11 +602,11 @@ impl ProtocolWriter for CohereWriter {
                         .unwrap_or_else(|| synthesize_cohere_id(host))
                 }) {
                     Ok(id) => id,
-                    Err(_) => return Some((String::new(), self.encoding_failure(host))),
+                    Err(_) => return Some((String::new(), self.failure_tree(host))),
                 };
                 Some((
                     "".to_string(),
-                    serde_json::json!({
+                    json!({
                         (keys::ID): id,
                         (keys::TYPE): ET_MESSAGE_START,
                         (keys::DELTA): { (keys::MESSAGE): { (keys::ROLE): cohere_role } }
@@ -547,7 +623,7 @@ impl ProtocolWriter for CohereWriter {
                     let index = self.mark_text_open(*index);
                     Some((
                         "".to_string(),
-                        serde_json::json!({
+                        json!({
                             (keys::TYPE): ET_CONTENT_START,
                             (keys::INDEX): index,
                             (keys::DELTA): {
@@ -563,7 +639,7 @@ impl ProtocolWriter for CohereWriter {
                     let index = self.mark_tool_open(*index);
                     Some((
                         "".to_string(),
-                        serde_json::json!({
+                        json!({
                             (keys::TYPE): ET_TOOL_CALL_START,
                             (keys::INDEX): index,
                             (keys::DELTA): {
@@ -583,7 +659,7 @@ impl ProtocolWriter for CohereWriter {
                     let index = self.mark_text_open(*index);
                     Some((
                         "".to_string(),
-                        serde_json::json!({
+                        json!({
                             (keys::TYPE): ET_CONTENT_START,
                             (keys::INDEX): index,
                             (keys::DELTA): {
@@ -608,7 +684,7 @@ impl ProtocolWriter for CohereWriter {
                 match delta {
                     crate::codec::ir::IrDelta::TextDelta(text) => Some((
                         "".to_string(),
-                        serde_json::json!({
+                        json!({
                             (keys::TYPE): ET_CONTENT_DELTA,
                             (keys::INDEX): index,
                             (keys::DELTA): { (keys::MESSAGE): { (keys::CONTENT): { (keys::TEXT): text } } }
@@ -617,7 +693,7 @@ impl ProtocolWriter for CohereWriter {
 
                     crate::codec::ir::IrDelta::InputJsonDelta(args) => Some((
                         "".to_string(),
-                        serde_json::json!({
+                        json!({
                             (keys::TYPE): ET_TOOL_CALL_DELTA,
                             (keys::INDEX): index,
                             (keys::DELTA): {
@@ -630,7 +706,7 @@ impl ProtocolWriter for CohereWriter {
 
                     crate::codec::ir::IrDelta::ThinkingDelta(text) => Some((
                         "".to_string(),
-                        serde_json::json!({
+                        json!({
                             (keys::TYPE): ET_CONTENT_DELTA,
                             (keys::INDEX): index,
                             (keys::DELTA): { (keys::MESSAGE): { (keys::CONTENT): { (keys::THINKING): text } } }
@@ -653,20 +729,20 @@ impl ProtocolWriter for CohereWriter {
                         let c = cits.first()?;
                         let span = self.citation_span(ir_index, c);
                         let Some(citation) = write_cohere_citation(c, span) else {
-                            return self.write_response_event(
+                            return self.event_tree(
                                 host,
                                 &IrStreamEvent::Error(response_projection_error()),
                             );
                         };
                         let Some(index) = self.next_citation_index() else {
-                            return self.write_response_event(
+                            return self.event_tree(
                                 host,
                                 &IrStreamEvent::Error(response_projection_error()),
                             );
                         };
                         Some((
                             "".to_string(),
-                            serde_json::json!({
+                            json!({
                                 (keys::TYPE): ET_CITATION_START,
                                 (keys::INDEX): index,
                                 (keys::DELTA): {
@@ -689,12 +765,12 @@ impl ProtocolWriter for CohereWriter {
                 if self.take_tool_open(*index) {
                     Some((
                         "".to_string(),
-                        serde_json::json!({ (keys::TYPE): ET_TOOL_CALL_END, (keys::INDEX): wire_index }),
+                        json!({ (keys::TYPE): ET_TOOL_CALL_END, (keys::INDEX): wire_index }),
                     ))
                 } else if self.take_text_open(*index) {
                     Some((
                         "".to_string(),
-                        serde_json::json!({ (keys::TYPE): ET_CONTENT_END, (keys::INDEX): wire_index }),
+                        json!({ (keys::TYPE): ET_CONTENT_END, (keys::INDEX): wire_index }),
                     ))
                 } else {
                     None
@@ -711,10 +787,10 @@ impl ProtocolWriter for CohereWriter {
                     .map(write_cohere_stop_reason)
                     .unwrap_or(COHERE_FINISH_COMPLETE);
 
-                let mut usage_obj = serde_json::json!({
+                let mut usage_obj = json!({
                     (keys::TOKENS): {
-                        (keys::INPUT_TOKENS): usage.wire_total(&["input", "cache_read", "cache_write"], cohere_prompt_tokens(usage)),
-                        (keys::OUTPUT_TOKENS): usage.wire_count("output", usage.output_tokens)
+                        (keys::INPUT_TOKENS): wire_total(usage, &["input", "cache_read", "cache_write"], cohere_prompt_tokens(usage)),
+                        (keys::OUTPUT_TOKENS): wire_count(usage, "output", usage.output_tokens)
                     }
                 });
 
@@ -722,40 +798,37 @@ impl ProtocolWriter for CohereWriter {
                     usage.cache_read_input_tokens.filter(|n| *n > 0),
                     usage_obj.as_object_mut(),
                 ) {
-                    uo.insert(keys::CACHED_TOKENS.to_string(), serde_json::json!(cached));
+                    uo.insert(keys::CACHED_TOKENS, json!(cached));
                 }
 
-                let mut billed_units = serde_json::Map::new();
+                let mut billed_units = Map::new();
                 if let Some(v) = usage.detail.billed_input_tokens {
-                    billed_units.insert(keys::INPUT_TOKENS.to_string(), serde_json::json!(v));
+                    billed_units.insert(keys::INPUT_TOKENS, json!(v));
                 }
                 if let Some(v) = usage.detail.billed_output_tokens {
-                    billed_units.insert(keys::OUTPUT_TOKENS.to_string(), serde_json::json!(v));
+                    billed_units.insert(keys::OUTPUT_TOKENS, json!(v));
                 }
                 if let Some(su) = usage.detail.search_units {
-                    billed_units.insert(keys::SEARCH_UNITS.to_string(), serde_json::json!(su));
+                    billed_units.insert(keys::SEARCH_UNITS, json!(su));
                 }
                 if let Some(v) = usage.detail.billed_classifications {
-                    billed_units.insert(CLASSIFICATIONS.to_string(), serde_json::json!(v));
+                    billed_units.insert(CLASSIFICATIONS, json!(v));
                 }
                 if let Some(exact) = &usage.detail.exact_counts {
                     for class in ["search_units", "classifications"] {
                         if let Some(n) = exact.get(class) {
-                            billed_units.insert(class.to_owned(), serde_json::json!(n));
+                            billed_units.insert(class, json!(n));
                         }
                     }
                 }
                 if !billed_units.is_empty() {
                     if let Some(uo) = usage_obj.as_object_mut() {
-                        uo.insert(
-                            keys::BILLED_UNITS.to_string(),
-                            serde_json::Value::Object(billed_units),
-                        );
+                        uo.insert(keys::BILLED_UNITS, Value::from(billed_units));
                     }
                 }
                 Some((
                     "".to_string(),
-                    serde_json::json!({
+                    json!({
                         (keys::TYPE): ET_MESSAGE_END,
                         (keys::DELTA): {
                             (keys::FINISH_REASON): cohere_finish_reason,
@@ -782,7 +855,7 @@ impl ProtocolWriter for CohereWriter {
                 }
                 Some((
                     "".to_string(),
-                    serde_json::json!({
+                    json!({
                         (keys::TYPE): ET_MESSAGE_END,
                         (keys::DELTA): {
                             (keys::FINISH_REASON): finish_reason,
@@ -796,11 +869,12 @@ impl ProtocolWriter for CohereWriter {
         }
     }
 
-    fn write_response_events(
+    /// One stream event to its frames, as the plane's trees.
+    fn events_tree(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         ev: &IrStreamEvent,
-    ) -> Vec<(String, serde_json::Value)> {
+    ) -> Vec<(String, Value)> {
         if let IrStreamEvent::BlockDelta {
             index,
             delta: crate::codec::ir::IrDelta::CitationsDelta(cits),
@@ -811,7 +885,7 @@ impl ProtocolWriter for CohereWriter {
                 .any(|citation| !self.stream_citation_representable(*index, citation))
             {
                 return self
-                    .write_response_event(host, &IrStreamEvent::Error(response_projection_error()))
+                    .event_tree(host, &IrStreamEvent::Error(response_projection_error()))
                     .into_iter()
                     .collect();
             }
@@ -822,7 +896,7 @@ impl ProtocolWriter for CohereWriter {
                     index: *index,
                     delta: crate::codec::ir::IrDelta::CitationsDelta(vec![c.clone()]),
                 };
-                if let Some(start) = self.write_response_event(host, &one) {
+                if let Some(start) = self.event_tree(host, &one) {
                     if start.1[keys::TYPE] != ET_CITATION_START {
                         frames.push(start);
                         break;
@@ -831,29 +905,21 @@ impl ProtocolWriter for CohereWriter {
                     frames.push(start);
                     frames.push((
                         "".to_string(),
-                        serde_json::json!({ (keys::TYPE): ET_CITATION_END, (keys::INDEX): citation_index }),
+                        json!({ (keys::TYPE): ET_CITATION_END, (keys::INDEX): citation_index }),
                     ));
                 }
             }
             return frames;
         }
-        self.write_response_event(host, ev).into_iter().collect()
+        self.event_tree(host, ev).into_iter().collect()
     }
 
-    fn write_response(
-        &self,
-        host: &dyn crate::codec::cells::CodecHost,
-        resp: &crate::codec::ir::IrResponse,
-    ) -> serde_json::Value {
-        self.try_write_response(host, resp)
-            .unwrap_or_else(|_| self.encoding_failure(host))
-    }
-
-    fn try_write_response_events(
+    /// As `events_tree`, refusing what the dialect cannot project.
+    fn try_events_tree(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         ev: &IrStreamEvent,
-    ) -> Result<Vec<(String, serde_json::Value)>, IrError> {
+    ) -> Result<Vec<(String, Value)>, IrError> {
         match ev {
             IrStreamEvent::BlockStart {
                 block: crate::codec::ir::IrBlockMeta::ToolUse { id, name },
@@ -885,17 +951,17 @@ impl ProtocolWriter for CohereWriter {
                     .unwrap_or_else(|| synthesize_cohere_id(host))
             })?;
         }
-        Ok(self.write_response_events(host, ev))
+        Ok(self.events_tree(host, ev))
     }
 
-    fn try_write_response(
+    fn response_tree(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         resp: &crate::codec::ir::IrResponse,
-    ) -> Result<serde_json::Value, IrError> {
-        let mut out = serde_json::Map::new();
-        let mut content_arr: Vec<serde_json::Value> = Vec::new();
-        let mut tool_calls_arr: Vec<serde_json::Value> = Vec::new();
+    ) -> Result<Value, IrError> {
+        let mut out = Map::new();
+        let mut content_arr: Vec<Value> = Vec::new();
+        let mut tool_calls_arr: Vec<Value> = Vec::new();
 
         for (block_index, block) in resp.content.iter().enumerate() {
             let _block_origin =
@@ -907,8 +973,7 @@ impl ProtocolWriter for CohereWriter {
                 } => {
                     let bad_arguments = match input {
                         serde_json::Value::String(arguments) => {
-                            crate::codec::json::legacy::parse_str::<serde_json::Value>(arguments)
-                                .is_err()
+                            crate::codec::json::parse_str::<Value>(arguments).is_err()
                         }
                         _ => false,
                     };
@@ -932,15 +997,14 @@ impl ProtocolWriter for CohereWriter {
 
             match block {
                 crate::codec::ir::IrBlock::Text { text, .. } => {
-                    content_arr
-                        .push(serde_json::json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): text }));
+                    content_arr.push(json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): text }));
                 }
                 crate::codec::ir::IrBlock::ToolUse {
                     id, name, input, ..
                 } => {
                     let args_str = crate::codec::dialect::tool_arguments_to_string(input);
 
-                    tool_calls_arr.push(serde_json::json!({ (keys::ID): id, (keys::TYPE): keys::FUNCTION, (keys::FUNCTION): { (keys::NAME): name, (keys::ARGUMENTS): args_str }}));
+                    tool_calls_arr.push(json!({ (keys::ID): id, (keys::TYPE): keys::FUNCTION, (keys::FUNCTION): { (keys::NAME): name, (keys::ARGUMENTS): args_str }}));
                 }
 
                 crate::codec::ir::IrBlock::Thinking {
@@ -950,7 +1014,7 @@ impl ProtocolWriter for CohereWriter {
                 } => {
                     if !text.is_empty() {
                         content_arr
-                            .push(serde_json::json!({ (keys::TYPE): keys::THINKING, (keys::THINKING): text }));
+                            .push(json!({ (keys::TYPE): keys::THINKING, (keys::THINKING): text }));
                     }
                 }
                 crate::codec::ir::IrBlock::Thinking { .. } => {}
@@ -977,18 +1041,19 @@ impl ProtocolWriter for CohereWriter {
             );
         }
 
-        let mut tokens_map = serde_json::Map::new();
+        let mut tokens_map = Map::new();
 
         tokens_map.insert(
-            keys::INPUT_TOKENS.to_string(),
-            resp.usage.wire_total(
+            keys::INPUT_TOKENS,
+            wire_total(
+                &resp.usage,
                 &["input", "cache_read", "cache_write"],
                 cohere_prompt_tokens(&resp.usage),
             ),
         );
         tokens_map.insert(
-            keys::OUTPUT_TOKENS.to_string(),
-            resp.usage.wire_count("output", resp.usage.output_tokens),
+            keys::OUTPUT_TOKENS,
+            wire_count(&resp.usage, "output", resp.usage.output_tokens),
         );
 
         let id = resp
@@ -997,101 +1062,58 @@ impl ProtocolWriter for CohereWriter {
             .filter(|id| !id.is_empty())
             .map(Ok)
             .unwrap_or_else(|| synthesize_cohere_id(host))?;
-        out.insert(keys::ID.to_string(), serde_json::Value::String(id));
+        out.insert(keys::ID, Value::from(id.as_str()));
 
         if let Some(ref model) = resp.model {
-            out.insert(keys::MODEL.to_string(), serde_json::json!(model));
+            out.insert(keys::MODEL, json!(model));
         }
-        out.insert(
-            keys::FINISH_REASON.to_string(),
-            serde_json::json!(cohere_finish_reason),
-        );
+        out.insert(keys::FINISH_REASON, json!(cohere_finish_reason));
 
-        let mut message_obj = serde_json::Map::new();
-        message_obj.insert(keys::ROLE.to_string(), serde_json::json!(keys::ASSISTANT));
-        message_obj.insert(
-            keys::CONTENT.to_string(),
-            serde_json::Value::Array(content_arr),
-        );
+        let mut message_obj = Map::new();
+        message_obj.insert(keys::ROLE, json!(keys::ASSISTANT));
+        message_obj.insert(keys::CONTENT, Value::from(content_arr));
 
         let citations_arr = write_cohere_citations(&resp.content);
         if !citations_arr.is_empty() {
-            message_obj.insert(
-                keys::CITATIONS.to_string(),
-                serde_json::Value::Array(citations_arr),
-            );
+            message_obj.insert(keys::CITATIONS, Value::from(citations_arr));
         }
         if !tool_calls_arr.is_empty() {
-            message_obj.insert(
-                keys::TOOL_CALLS.to_string(),
-                serde_json::Value::Array(tool_calls_arr),
-            );
+            message_obj.insert(keys::TOOL_CALLS, Value::from(tool_calls_arr));
         }
-        out.insert(
-            keys::MESSAGE.to_string(),
-            serde_json::Value::Object(message_obj),
-        );
+        out.insert(keys::MESSAGE, Value::from(message_obj));
 
-        let mut usage_map = serde_json::Map::new();
-        usage_map.insert(
-            keys::TOKENS.to_string(),
-            serde_json::Value::Object(tokens_map),
-        );
+        let mut usage_map = Map::new();
+        usage_map.insert(keys::TOKENS, Value::from(tokens_map));
 
         if let Some(cached) = resp.usage.cache_read_input_tokens.filter(|n| *n > 0) {
-            usage_map.insert(keys::CACHED_TOKENS.to_string(), serde_json::json!(cached));
+            usage_map.insert(keys::CACHED_TOKENS, json!(cached));
         }
 
-        let mut billed_units = serde_json::Map::new();
+        let mut billed_units = Map::new();
         if let Some(v) = resp.usage.detail.billed_input_tokens {
-            billed_units.insert(keys::INPUT_TOKENS.to_string(), serde_json::json!(v));
+            billed_units.insert(keys::INPUT_TOKENS, json!(v));
         }
         if let Some(v) = resp.usage.detail.billed_output_tokens {
-            billed_units.insert(keys::OUTPUT_TOKENS.to_string(), serde_json::json!(v));
+            billed_units.insert(keys::OUTPUT_TOKENS, json!(v));
         }
         if let Some(su) = resp.usage.detail.search_units {
-            billed_units.insert(keys::SEARCH_UNITS.to_string(), serde_json::json!(su));
+            billed_units.insert(keys::SEARCH_UNITS, json!(su));
         }
         if let Some(v) = resp.usage.detail.billed_classifications {
-            billed_units.insert(CLASSIFICATIONS.to_string(), serde_json::json!(v));
+            billed_units.insert(CLASSIFICATIONS, json!(v));
         }
         if let Some(exact) = &resp.usage.detail.exact_counts {
             for class in ["search_units", "classifications"] {
                 if let Some(n) = exact.get(class) {
-                    billed_units.insert(class.to_owned(), serde_json::json!(n));
+                    billed_units.insert(class, json!(n));
                 }
             }
         }
         if !billed_units.is_empty() {
-            usage_map.insert(
-                keys::BILLED_UNITS.to_string(),
-                serde_json::Value::Object(billed_units),
-            );
+            usage_map.insert(keys::BILLED_UNITS, Value::from(billed_units));
         }
-        out.insert(
-            keys::USAGE.to_string(),
-            serde_json::Value::Object(usage_map),
-        );
+        out.insert(keys::USAGE, Value::from(usage_map));
 
-        Ok(serde_json::Value::Object(out))
-    }
-
-    /// NATIVE Cohere v2 error envelope. The Cohere v2 chat API conveys the error *category* via the
-    /// HTTP status (400/401/404/429/5xx) and carries only a human-readable `{"message": <detail>}`
-    /// body — it has no typed `error.type`/`code` field the way OpenAI/Anthropic do.
-    fn write_error(
-        &self,
-        _host: &dyn crate::codec::cells::CodecHost,
-        _status: u16,
-        _kind: &str,
-        message: &str,
-    ) -> serde_json::Value {
-        serde_json::json!({
-            (keys::MESSAGE): message,
-        })
-    }
-
-    fn clone_box(&self) -> Box<dyn ProtocolWriter> {
-        Box::new(self.clone())
+        Ok(Value::from(out))
     }
 }

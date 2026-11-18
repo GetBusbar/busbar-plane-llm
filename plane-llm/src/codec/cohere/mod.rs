@@ -4,11 +4,11 @@
 //! Cohere v2 protocol reader/writer implementation.
 
 use crate::codec::ir::IrStreamEvent;
-use crate::codec::json::{legacy, Value};
+use crate::codec::json::{legacy, Map, Value};
 use crate::codec::keys;
 use crate::codec::protocol::*;
 use busbar_contract::http::StatusCode;
-use busbar_contract::json::{json, JsonContainerTrait, JsonValueTrait};
+use busbar_contract::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
 #[cfg(test)]
 use busbar_contract::upstream::CanonicalSignal;
 #[cfg(test)]
@@ -245,6 +245,8 @@ impl CohereCitationBudget {
 
 // Count owned allocations conservatively once, without serializing or copying the source.
 fn cohere_citation_cost(citation: &crate::codec::ir::IrCitation) -> Result<usize, IrError> {
+    // Walks the IR's own `raw` member, still a serde tree until #13 F4: serde names stay here, without
+    // a copy of it (the budget exists to bound that copy).
     fn value_cost(
         value: &serde_json::Value,
         budget: &mut CohereCitationBudget,
@@ -383,24 +385,24 @@ fn attach_cohere_citations(
 fn write_cohere_citation(
     c: &crate::codec::ir::IrCitation,
     span: Option<(i64, i64)>,
-) -> Option<serde_json::Value> {
+) -> Option<Value> {
     if let Some(raw) = &c.raw {
         if raw.get(keys::START).is_some() || raw.get(SOURCES).is_some() {
-            let mut raw = raw.clone();
+            let mut raw = legacy::to_contract(raw)?;
             if let (Some(object), Some((start, end))) = (raw.as_object_mut(), span) {
-                object.insert(keys::START.to_string(), serde_json::json!(start));
-                object.insert(keys::END.to_string(), serde_json::json!(end));
+                object.insert(keys::START, json!(start));
+                object.insert(keys::END, json!(end));
                 if let Some(text) = &c.cited_text {
-                    object.insert(keys::TEXT.to_string(), serde_json::json!(text));
+                    object.insert(keys::TEXT, json!(text));
                 }
             }
             return Some(raw);
         }
     }
-    let mut obj = serde_json::Map::new();
+    let mut obj = Map::new();
     if let Some((start, end)) = span {
-        obj.insert(keys::START.to_string(), serde_json::json!(start));
-        obj.insert(keys::END.to_string(), serde_json::json!(end));
+        obj.insert(keys::START, json!(start));
+        obj.insert(keys::END, json!(end));
     } else if c.start_index.is_some() || c.end_index.is_some() {
         crate::codec::drops::writer_drop!(
             crate::codec::drops::member("citations"),
@@ -410,19 +412,19 @@ fn write_cohere_citation(
         );
     }
     if let Some(t) = &c.cited_text {
-        obj.insert(keys::TEXT.to_string(), serde_json::json!(t));
+        obj.insert(keys::TEXT, json!(t));
     }
-    let mut source = serde_json::Map::new();
+    let mut source = Map::new();
     if let Some(u) = &c.url {
-        source.insert(keys::URL.to_string(), serde_json::json!(u));
+        source.insert(keys::URL, json!(u));
     }
     if let Some(t) = &c.title {
-        source.insert(keys::TITLE.to_string(), serde_json::json!(t));
+        source.insert(keys::TITLE, json!(t));
     }
     if !source.is_empty() {
         obj.insert(
-            SOURCES.to_string(),
-            serde_json::json!([{ (keys::TYPE): keys::DOCUMENT, (keys::DOCUMENT): serde_json::Value::Object(source) }]),
+            SOURCES,
+            json!([{ (keys::TYPE): keys::DOCUMENT, (keys::DOCUMENT): Value::from(source) }]),
         );
     }
     if obj.is_empty() {
@@ -434,12 +436,12 @@ fn write_cohere_citation(
         );
         None
     } else {
-        Some(serde_json::Value::Object(obj))
+        Some(Value::from(obj))
     }
 }
 
 /// Cohere citations address the concatenated answer, while IR offsets are local to a text block.
-fn write_cohere_citations(blocks: &[crate::codec::ir::IrBlock]) -> Vec<serde_json::Value> {
+fn write_cohere_citations(blocks: &[crate::codec::ir::IrBlock]) -> Vec<Value> {
     let mut base = 0usize;
     let mut out = Vec::new();
     for block in blocks {
@@ -757,15 +759,15 @@ fn read_cohere_response_format(v: &Value) -> Option<crate::codec::ir::IrResponse
 }
 
 /// Project [`crate::codec::ir::IrResponseFormat`] into Cohere v2's `response_format`; the only code that builds it.
-fn write_cohere_response_format(rf: &crate::codec::ir::IrResponseFormat) -> serde_json::Value {
+fn write_cohere_response_format(rf: &crate::codec::ir::IrResponseFormat) -> Value {
     if !rf.json {
-        return serde_json::json!({ (keys::TYPE): keys::TEXT });
+        return json!({ (keys::TYPE): keys::TEXT });
     }
     match &rf.schema {
         Some(schema) => {
-            serde_json::json!({ (keys::TYPE): keys::JSON_OBJECT, (keys::JSON_SCHEMA): schema })
+            json!({ (keys::TYPE): keys::JSON_OBJECT, (keys::JSON_SCHEMA): schema })
         }
-        None => serde_json::json!({ (keys::TYPE): keys::JSON_OBJECT }),
+        None => json!({ (keys::TYPE): keys::JSON_OBJECT }),
     }
 }
 
@@ -790,20 +792,17 @@ fn read_cohere_reasoning(v: Option<&Value>) -> Option<crate::codec::ir::IrReason
 /// Project the IR reasoning ask into Cohere v2's `thinking`, inverse of [`read_cohere_reasoning`]. A
 /// numeric budget is emitted as is and an effort word goes through the operator's effort-budget
 /// table; `Dynamic` is Cohere's own budget-less `{type:"enabled"}`, needing no table guess.
-fn write_cohere_reasoning(
-    ask: crate::codec::ir::IrReasoningAsk,
-    table: [u32; 4],
-) -> serde_json::Value {
+fn write_cohere_reasoning(ask: crate::codec::ir::IrReasoningAsk, table: [u32; 4]) -> Value {
     match ask {
         crate::codec::ir::IrReasoningAsk::Off => {
-            serde_json::json!({ (keys::TYPE): keys::DISABLED })
+            json!({ (keys::TYPE): keys::DISABLED })
         }
 
         other => match other.to_budget(table) {
             Some(budget) => {
-                serde_json::json!({ (keys::TYPE): keys::ENABLED, (TOKEN_BUDGET): budget })
+                json!({ (keys::TYPE): keys::ENABLED, (TOKEN_BUDGET): budget })
             }
-            None => serde_json::json!({ (keys::TYPE): keys::ENABLED }),
+            None => json!({ (keys::TYPE): keys::ENABLED }),
         },
     }
 }
@@ -912,10 +911,10 @@ fn read_cohere_tool_result_document(doc: &Value) -> crate::codec::ir::IrBlock {
 fn write_cohere_document(
     source: &crate::codec::ir::IrImageSource,
     name: Option<&str>,
-) -> Option<serde_json::Value> {
+) -> Option<Value> {
     match source {
         crate::codec::ir::IrImageSource::Vendor { vendor, value } if *vendor == VENDOR_NAME => {
-            Some(value.clone())
+            legacy::to_contract(value)
         }
         crate::codec::ir::IrImageSource::Base64 { media_type, data }
             if media_type
@@ -924,12 +923,12 @@ fn write_cohere_document(
         {
             let bytes = busbar_contract::media::base64_decode(data)?;
             let text = std::str::from_utf8(&bytes).ok()?;
-            let mut d = serde_json::Map::new();
-            d.insert(keys::TEXT.to_string(), serde_json::json!(text));
+            let mut d = Map::new();
+            d.insert(keys::TEXT, json!(text));
             if let Some(n) = name.filter(|s| !s.is_empty()) {
-                d.insert(keys::TITLE.to_string(), serde_json::json!(n));
+                d.insert(keys::TITLE, json!(n));
             }
-            Some(serde_json::json!({ (keys::DATA): serde_json::Value::Object(d) }))
+            Some(json!({ (keys::DATA): Value::from(d) }))
         }
         _ => None,
     }
@@ -1497,3 +1496,14 @@ mod wire_index_tests;
 #[cfg(test)]
 #[path = "tests/number_lexeme_tests.rs"]
 mod number_lexeme_tests;
+
+/// The IR's wire count of a usage class, as the plane's tree (the IR hands it as a serde tree: a bridge at
+/// that boundary, #13 F4 deletes it).
+fn wire_count(usage: &crate::codec::ir::IrUsage, class: &str, whole: u64) -> Value {
+    legacy::to_contract(&usage.wire_count(class, whole)).unwrap_or_default()
+}
+
+/// As [`wire_count`], for a total over several classes.
+fn wire_total(usage: &crate::codec::ir::IrUsage, classes: &[&str], whole: u64) -> Value {
+    legacy::to_contract(&usage.wire_total(classes, whole)).unwrap_or_default()
+}
