@@ -20,33 +20,40 @@ fn a_value_read_accepts_depth_127_and_128_and_refuses_129() {
     assert!(parse::<Value>(nested(10_000).as_bytes()).is_err());
 }
 
+/// The seam's own bound (`MAX_JSON_DEPTH`, 128) is the only depth limit: serde_json skips an ignored value without its
+/// recursion limit, so a validity read accepts what a `Value` read accepts.
 #[test]
-fn a_validity_read_accepts_depth_127_and_refuses_128_and_beyond() {
+fn a_validity_read_accepts_depth_127_and_128_and_refuses_129() {
     assert!(parse::<serde::de::IgnoredAny>(nested(127).as_bytes()).is_ok());
-    assert!(parse::<serde::de::IgnoredAny>(nested(128).as_bytes()).is_err());
+    assert!(parse::<serde::de::IgnoredAny>(nested(128).as_bytes()).is_ok());
     assert!(parse::<serde::de::IgnoredAny>(nested(129).as_bytes()).is_err());
 }
 
+/// What the seam writes back for each number lexeme today (serde_json 1.0.151, `arbitrary_precision`): digits are kept,
+/// an exponent is written lower-case with its sign (`1e2` -> `1e+2`, `1E5` -> `1e+5`) and an integer minus zero loses its
+/// sign (`-0` -> `0`). These three are the lexemes the facade switch (busbar-plane-llm#13) must keep as written; the
+/// hand-off tests below hold that open defect.
 #[test]
-fn number_lexemes_are_written_back_byte_for_byte() {
-    for lexeme in [
-        "1.0",
-        "1e2",
-        "100e-2",
-        "-0",
-        "-0.0",
-        "1e+400",
-        "1E5",
-        "0.1000000000000000000001",
-        "9007199254740993",
-        "18446744073709551615",
-        "18446744073709551616",
-        "-9223372036854775809",
+fn number_lexemes_are_written_back_as_the_seam_writes_them_today() {
+    for (lexeme, written) in [
+        ("1.0", "1.0"),
+        ("1e2", "1e+2"),
+        ("100e-2", "100e-2"),
+        ("-0", "0"),
+        ("-0.0", "-0.0"),
+        ("1e+400", "1e+400"),
+        ("1E5", "1e+5"),
+        ("0.1000000000000000000001", "0.1000000000000000000001"),
+        ("9007199254740993", "9007199254740993"),
+        ("18446744073709551615", "18446744073709551615"),
+        ("18446744073709551616", "18446744073709551616"),
+        ("-9223372036854775809", "-9223372036854775809"),
     ] {
         let body = format!(r#"{{"n":{lexeme}}}"#);
+        let want = format!(r#"{{"n":{written}}}"#);
         let value = parse::<Value>(body.as_bytes()).expect("reads");
-        assert_eq!(to_vec(&value).expect("writes"), body.as_bytes(), "{lexeme}");
-        assert_eq!(to_string(&value).expect("writes"), body, "{lexeme}");
+        assert_eq!(to_vec(&value).expect("writes"), want.as_bytes(), "{lexeme}");
+        assert_eq!(to_string(&value).expect("writes"), want, "{lexeme}");
     }
 }
 
