@@ -1,4 +1,5 @@
 use super::*;
+use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Value};
 use busbar_contract::http::StatusCode;
 
 /// The cached streaming-CT set aggregated from the writer vtable must be exactly the SSE +
@@ -87,14 +88,10 @@ fn test_write_error_default_envelope_is_valid_json() {
         "model 'x' not found",
     );
 
-    let serialized = serde_json::to_string(&v).expect("write_error output must serialize");
-    let reparsed: serde_json::Value =
-        serde_json::from_str(&serialized).expect("write_error output must be valid JSON");
-    assert_eq!(
-        reparsed["error"]["message"],
-        serde_json::json!("model 'x' not found")
-    );
-    assert_eq!(reparsed["error"]["type"], serde_json::json!("not_found"));
+    let serialized = tree::text(&v);
+    let reparsed: Value = tree::read_str(&serialized);
+    assert_eq!(reparsed["error"]["message"], json!("model 'x' not found"));
+    assert_eq!(reparsed["error"]["type"], json!("not_found"));
 }
 
 /// Conformance (`synth_anthropic_request_id`): the synthesized `request-id` header value must
@@ -202,7 +199,7 @@ fn test_probe_body_valid_for_all_protocols() {
             .writer()
             .probe_body(crate::codec::test_host::HOST, "my-model");
         assert!(!body.is_empty(), "{name}: probe body must be non-empty");
-        let v: serde_json::Value =
+        let v: Value =
             serde_json::from_slice(&body).unwrap_or_else(|e| panic!("{name}: invalid JSON: {e}"));
         assert!(v.is_object(), "{name}: probe body must be a JSON object");
     }
@@ -233,7 +230,7 @@ fn test_requires_max_tokens_per_protocol() {
 /// map to a Thinking block (ahead of the answer) so it survives translation to Anthropic.
 #[test]
 fn test_openai_reasoning_content_maps_to_thinking() {
-    let body = serde_json::json!({
+    let body = json!({
         "choices": [{
             "message": {
                 "role": "assistant",
@@ -245,7 +242,7 @@ fn test_openai_reasoning_content_maps_to_thinking() {
         "usage": {"prompt_tokens": 5, "completion_tokens": 7}
     });
     let ir = OpenAiReader
-        .read_response(crate::codec::test_host::HOST, &body)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&body))
         .expect("read_response");
     assert!(
         matches!(ir.content.first(), Some(crate::codec::ir::IrBlock::Thinking { text, .. }) if text == "step 1: think; step 2: answer"),
@@ -279,18 +276,18 @@ fn test_openai_streaming_reasoning_blocks() {
     ev.extend(reader.read_response_events(
         crate::codec::test_host::HOST,
         "",
-        &serde_json::json!({"choices":[{"delta":{"reasoning_content":"mulling"}}]}),
+        &tree::shared(&json!({"choices":[{"delta":{"reasoning_content":"mulling"}}]})),
         &mut st,
     ));
     ev.extend(reader.read_response_events(
         crate::codec::test_host::HOST,
         "",
-        &serde_json::json!({"choices":[{"delta":{"content":"answer"}}]}),
+        &tree::shared(&json!({"choices":[{"delta":{"content":"answer"}}]})),
         &mut st,
     ));
     ev.extend(reader.read_response_events(crate::codec::test_host::HOST,
             "",
-            &serde_json::json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}),
+            &tree::shared(&json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}})),
             &mut st,
         ));
 
@@ -349,7 +346,7 @@ fn test_openai_streaming_no_reasoning_text_index_zero() {
     let ev = reader.read_response_events(
         crate::codec::test_host::HOST,
         "",
-        &serde_json::json!({"choices":[{"delta":{"content":"hi"}}]}),
+        &tree::shared(&json!({"choices":[{"delta":{"content":"hi"}}]})),
         &mut st,
     );
     assert!(
@@ -365,8 +362,8 @@ fn test_openai_streaming_no_reasoning_text_index_zero() {
     );
 }
 
-fn rich_fixture() -> serde_json::Value {
-    serde_json::json!({
+fn rich_fixture() -> Value {
+    json!({
         "system": [{"type": "text", "text": "You are a helpful assistant.", "cache_control": {"type": "ephemeral"}}],
         "messages": [
             {"role": "user", "content": [{"type": "text", "text": "What is the weather?"}, {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="}}]},
@@ -383,7 +380,7 @@ fn rich_fixture() -> serde_json::Value {
 
 #[test]
 fn test_openai_tool_schema_translates_to_anthropic() {
-    let openai_body = serde_json::json!({
+    let openai_body = json!({
         "model": "x",
         "max_tokens": 200,
         "messages": [{"role": "user", "content": "weather in Paris?"}],
@@ -401,7 +398,7 @@ fn test_openai_tool_schema_translates_to_anthropic() {
         }]
     });
     let ir = OpenAiReader
-        .read_request(&openai_body)
+        .read_request(&tree::shared(&openai_body))
         .expect("openai read_request");
     assert_eq!(ir.tools.len(), 1);
     assert_eq!(
@@ -434,11 +431,12 @@ fn test_roundtrip_identity() {
     let writer = protocol.writer();
     let j = rich_fixture();
     let ir = reader
-        .read_request(&j)
+        .read_request(&tree::shared(&j))
         .expect("read_request should succeed");
     let roundtrip = writer.write_request(crate::codec::test_host::HOST, &ir);
     assert_eq!(
-        roundtrip, j,
+        tree::any(&roundtrip),
+        tree::any(&j),
         "round-trip must be byte-identical on representable subset"
     );
 }
@@ -451,7 +449,7 @@ fn test_signature_verbatim() {
     let writer = protocol.writer();
     let j = rich_fixture();
     let ir = reader
-        .read_request(&j)
+        .read_request(&tree::shared(&j))
         .expect("read_request should succeed");
     let mut found_thinking = false;
     for msg in &ir.messages {
@@ -503,7 +501,7 @@ fn test_cache_control_preserved() {
     let writer = protocol.writer();
     let j = rich_fixture();
     let ir = reader
-        .read_request(&j)
+        .read_request(&tree::shared(&j))
         .expect("read_request should succeed");
     assert!(!ir.system.is_empty());
 
@@ -550,7 +548,7 @@ fn cache_breakpoints_gated_by_lane_capability_on_bedrock() {
     assert!(crate::codec::decl_of("bedrock").is_some_and(|d| d.cache_markers_model_gated));
     assert!(crate::codec::decl_of("anthropic").is_some_and(|d| !d.cache_markers_model_gated));
 
-    let body = serde_json::json!({
+    let body = json!({
         "model": "claude", "max_tokens": 64,
         "system": [{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}],
         "messages": [{"role": "user", "content": [
@@ -572,10 +570,12 @@ fn cache_breakpoints_gated_by_lane_capability_on_bedrock() {
         cache_control_cap: None,
         lane_caps: Default::default(),
     };
-    let contains_cache_point =
-        |wire: &serde_json::Value| serde_json::to_string(wire).unwrap().contains("cachePoint");
+    let contains_cache_point = |wire: &Value| tree::text(wire).contains("cachePoint");
 
-    let ir = anthropic.reader().read_request(&body).unwrap();
+    let ir = anthropic
+        .reader()
+        .read_request(&tree::shared(&body))
+        .unwrap();
     let mut req = ir;
     crate::codec::chat_handle::chat_prepare_for_egress(&mut req, &prep(false));
     let ir = req;
@@ -583,11 +583,14 @@ fn cache_breakpoints_gated_by_lane_capability_on_bedrock() {
         .writer()
         .write_request(crate::codec::test_host::HOST, &ir);
     assert!(
-        !contains_cache_point(&wire),
+        !contains_cache_point(&tree::own(&wire)),
         "an unasserted lane must never receive a cachePoint (Nova 400s on it): {wire}"
     );
 
-    let ir = anthropic.reader().read_request(&body).unwrap();
+    let ir = anthropic
+        .reader()
+        .read_request(&tree::shared(&body))
+        .unwrap();
     let mut req = ir;
     crate::codec::chat_handle::chat_prepare_for_egress(&mut req, &prep(true));
     let ir = req;
@@ -595,7 +598,7 @@ fn cache_breakpoints_gated_by_lane_capability_on_bedrock() {
         .writer()
         .write_request(crate::codec::test_host::HOST, &ir);
     assert!(
-        contains_cache_point(&wire),
+        contains_cache_point(&tree::own(&wire)),
         "an asserted lane keeps its cache markers: {wire}"
     );
 }
@@ -608,7 +611,7 @@ fn test_extra_passthrough() {
     let writer = protocol.writer();
     let j = rich_fixture();
     let ir = reader
-        .read_request(&j)
+        .read_request(&tree::shared(&j))
         .expect("read_request should succeed");
 
     assert!(!ir.extra.contains_key("top_p"));
@@ -619,12 +622,14 @@ fn test_extra_passthrough() {
 
 #[test]
 fn test_cross_protocol_openai_top_p_to_anthropic() {
-    let body = serde_json::json!({
+    let body = json!({
         "model":"gpt-x",
         "messages":[{"role":"user","content":"hi"}],
         "top_p":0.81
     });
-    let mut ir = OpenAiReader.read_request(&body).expect("openai parses");
+    let mut ir = OpenAiReader
+        .read_request(&tree::shared(&body))
+        .expect("openai parses");
     assert_eq!(ir.top_p, Some(0.81));
     ir.extra.clear();
     let out = anthropic_writer().write_request(crate::codec::test_host::HOST, &ir);
@@ -637,40 +642,41 @@ fn test_cross_protocol_openai_top_p_to_anthropic() {
 
 #[test]
 fn test_cross_protocol_gemini_stop_sequences_to_openai_stop() {
-    let body = serde_json::json!({
+    let body = json!({
         "model":"gemini-x",
         "contents":[{"role":"user","parts":[{"text":"hi"}]}],
         "generationConfig":{"stopSequences":["STOP","END"]}
     });
-    let mut ir = GeminiReader.read_request(&body).expect("gemini parses");
+    let mut ir = GeminiReader
+        .read_request(&tree::shared(&body))
+        .expect("gemini parses");
     assert_eq!(ir.stop, vec!["STOP".to_string(), "END".to_string()]);
     ir.extra.clear();
     let out = openai_writer().write_request(crate::codec::test_host::HOST, &ir);
     assert_eq!(
-        out.get("stop"),
-        Some(&serde_json::json!(["STOP", "END"])),
+        out.get("stop").map(tree::own).as_ref(),
+        Some(&json!(["STOP", "END"])),
         "gemini stopSequences must translate to openai stop across the seam; got {out}"
     );
 }
 
 #[test]
 fn test_cross_protocol_anthropic_top_k_to_gemini() {
-    let body = serde_json::json!({
+    let body = json!({
         "model":"claude-x",
         "messages":[{"role":"user","content":"hi"}],
         "max_tokens":16,
         "top_k":40
     });
     let mut ir = AnthropicReader
-        .read_request(&body)
+        .read_request(&tree::shared(&body))
         .expect("anthropic parses");
     assert_eq!(ir.top_k, Some(40));
     ir.extra.clear();
     let writer = GeminiWriter;
     let out = writer.write_request(crate::codec::test_host::HOST, &ir);
     assert_eq!(
-        out.pointer("/generationConfig/topK")
-            .and_then(|v| v.as_u64()),
+        tree::at(&tree::own(&out), "/generationConfig/topK").and_then(|v| v.as_u64()),
         Some(40),
         "anthropic top_k must translate to gemini generationConfig.topK; got {out}"
     );
@@ -678,14 +684,14 @@ fn test_cross_protocol_anthropic_top_k_to_gemini() {
 
 #[test]
 fn test_cross_protocol_top_k_dropped_for_openai_target() {
-    let body = serde_json::json!({
+    let body = json!({
         "model":"claude-x",
         "messages":[{"role":"user","content":"hi"}],
         "max_tokens":16,
         "top_k":40
     });
     let mut ir = AnthropicReader
-        .read_request(&body)
+        .read_request(&tree::shared(&body))
         .expect("anthropic parses");
     ir.extra.clear();
     let out = openai_writer().write_request(crate::codec::test_host::HOST, &ir);
@@ -740,7 +746,7 @@ fn test_stream_roundtrip_identity() {
     let reader = AnthropicReader;
     let writer = AnthropicWriter;
 
-    let data = serde_json::json!({
+    let data = json!({
         "message": {
             "role": "assistant",
             "usage": {
@@ -751,7 +757,11 @@ fn test_stream_roundtrip_identity() {
             }
         }
     });
-    let ev = reader.read_response_event(crate::codec::test_host::HOST, "message_start", &data);
+    let ev = reader.read_response_event(
+        crate::codec::test_host::HOST,
+        "message_start",
+        &tree::shared(&data),
+    );
     assert!(ev.is_some());
     if let Some(e) = ev {
         let (et, out) = writer
@@ -775,12 +785,14 @@ fn test_stream_roundtrip_identity() {
             .map(|v| v.is_null())
             .unwrap_or(false));
         assert_eq!(
-            msg.get("usage").and_then(|u| u.get("input_tokens")),
-            Some(&serde_json::json!(10))
+            tree::own(msg)
+                .get("usage")
+                .and_then(|u| u.get("input_tokens")),
+            Some(&json!(10))
         );
     }
 
-    let data = serde_json::json!({
+    let data = json!({
         "type": "content_block_start",
         "index": 0,
         "content_block": {
@@ -791,17 +803,20 @@ fn test_stream_roundtrip_identity() {
             "caller": {"type": "direct"}
         }
     });
-    let ev =
-        reader.read_response_event(crate::codec::test_host::HOST, "content_block_start", &data);
+    let ev = reader.read_response_event(
+        crate::codec::test_host::HOST,
+        "content_block_start",
+        &tree::shared(&data),
+    );
     assert!(ev.is_some());
     if let Some(e) = ev {
         assert_eq!(
             writer.write_response_event(crate::codec::test_host::HOST, &e),
-            Some(("content_block_start".to_string(), data))
+            Some(("content_block_start".to_string(), tree::shared(&data)))
         );
     }
 
-    let data = serde_json::json!({
+    let data = json!({
         "type": "content_block_delta",
         "index": 0,
         "delta": {
@@ -809,17 +824,20 @@ fn test_stream_roundtrip_identity() {
             "text": "hello"
         }
     });
-    let ev =
-        reader.read_response_event(crate::codec::test_host::HOST, "content_block_delta", &data);
+    let ev = reader.read_response_event(
+        crate::codec::test_host::HOST,
+        "content_block_delta",
+        &tree::shared(&data),
+    );
     assert!(ev.is_some());
     if let Some(e) = ev {
         assert_eq!(
             writer.write_response_event(crate::codec::test_host::HOST, &e),
-            Some(("content_block_delta".to_string(), data))
+            Some(("content_block_delta".to_string(), tree::shared(&data)))
         );
     }
 
-    let data = serde_json::json!({
+    let data = json!({
         "type": "content_block_delta",
         "index": 1,
         "delta": {
@@ -827,17 +845,20 @@ fn test_stream_roundtrip_identity() {
             "thinking": "I need to think"
         }
     });
-    let ev =
-        reader.read_response_event(crate::codec::test_host::HOST, "content_block_delta", &data);
+    let ev = reader.read_response_event(
+        crate::codec::test_host::HOST,
+        "content_block_delta",
+        &tree::shared(&data),
+    );
     assert!(ev.is_some());
     if let Some(e) = ev {
         assert_eq!(
             writer.write_response_event(crate::codec::test_host::HOST, &e),
-            Some(("content_block_delta".to_string(), data))
+            Some(("content_block_delta".to_string(), tree::shared(&data)))
         );
     }
 
-    let data = serde_json::json!({
+    let data = json!({
         "type": "content_block_delta",
         "index": 2,
         "delta": {
@@ -845,17 +866,20 @@ fn test_stream_roundtrip_identity() {
             "partial_json": "{\"loc"
         }
     });
-    let ev =
-        reader.read_response_event(crate::codec::test_host::HOST, "content_block_delta", &data);
+    let ev = reader.read_response_event(
+        crate::codec::test_host::HOST,
+        "content_block_delta",
+        &tree::shared(&data),
+    );
     assert!(ev.is_some());
     if let Some(e) = ev {
         assert_eq!(
             writer.write_response_event(crate::codec::test_host::HOST, &e),
-            Some(("content_block_delta".to_string(), data))
+            Some(("content_block_delta".to_string(), tree::shared(&data)))
         );
     }
 
-    let data = serde_json::json!({
+    let data = json!({
         "type": "content_block_delta",
         "index": 1,
         "delta": {
@@ -863,27 +887,34 @@ fn test_stream_roundtrip_identity() {
             "signature": "sig_abc123xyz"
         }
     });
-    let ev =
-        reader.read_response_event(crate::codec::test_host::HOST, "content_block_delta", &data);
+    let ev = reader.read_response_event(
+        crate::codec::test_host::HOST,
+        "content_block_delta",
+        &tree::shared(&data),
+    );
     assert!(ev.is_some());
     if let Some(e) = ev {
         assert_eq!(
             writer.write_response_event(crate::codec::test_host::HOST, &e),
-            Some(("content_block_delta".to_string(), data))
+            Some(("content_block_delta".to_string(), tree::shared(&data)))
         );
     }
 
-    let data = serde_json::json!({ "type": "content_block_stop", "index": 0 });
-    let ev = reader.read_response_event(crate::codec::test_host::HOST, "content_block_stop", &data);
+    let data = json!({ "type": "content_block_stop", "index": 0 });
+    let ev = reader.read_response_event(
+        crate::codec::test_host::HOST,
+        "content_block_stop",
+        &tree::shared(&data),
+    );
     assert!(ev.is_some());
     if let Some(e) = ev {
         assert_eq!(
             writer.write_response_event(crate::codec::test_host::HOST, &e),
-            Some(("content_block_stop".to_string(), data))
+            Some(("content_block_stop".to_string(), tree::shared(&data)))
         );
     }
 
-    let data = serde_json::json!({
+    let data = json!({
         "type": "message_delta",
         "delta": {
             "container": null,
@@ -900,22 +931,30 @@ fn test_stream_roundtrip_identity() {
             "server_tool_use": null
         }
     });
-    let ev = reader.read_response_event(crate::codec::test_host::HOST, "message_delta", &data);
+    let ev = reader.read_response_event(
+        crate::codec::test_host::HOST,
+        "message_delta",
+        &tree::shared(&data),
+    );
     assert!(ev.is_some());
     if let Some(e) = ev {
         assert_eq!(
             writer.write_response_event(crate::codec::test_host::HOST, &e),
-            Some(("message_delta".to_string(), data))
+            Some(("message_delta".to_string(), tree::shared(&data)))
         );
     }
 
-    let data = serde_json::json!({ "type": "message_stop" });
-    let ev = reader.read_response_event(crate::codec::test_host::HOST, "message_stop", &data);
+    let data = json!({ "type": "message_stop" });
+    let ev = reader.read_response_event(
+        crate::codec::test_host::HOST,
+        "message_stop",
+        &tree::shared(&data),
+    );
     assert!(ev.is_some());
     if let Some(e) = ev {
         assert_eq!(
             writer.write_response_event(crate::codec::test_host::HOST, &e),
-            Some(("message_stop".to_string(), data))
+            Some(("message_stop".to_string(), tree::shared(&data)))
         );
     }
 }
@@ -925,7 +964,7 @@ fn test_split_usage_never_collapses() {
     let reader = AnthropicReader;
     let writer = AnthropicWriter;
 
-    let data = serde_json::json!({
+    let data = json!({
         "delta": { "stop_reason": "end_turn" },
         "usage": {
             "input_tokens": 100,
@@ -936,7 +975,11 @@ fn test_split_usage_never_collapses() {
     });
 
     let ev = reader
-        .read_response_event(crate::codec::test_host::HOST, "message_delta", &data)
+        .read_response_event(
+            crate::codec::test_host::HOST,
+            "message_delta",
+            &tree::shared(&data),
+        )
         .expect("should parse");
     if let crate::codec::ir::IrStreamEvent::MessageDelta {
         stop_reason: _,
@@ -1005,7 +1048,7 @@ fn test_signature_delta_verbatim() {
     let writer = AnthropicWriter;
 
     let sig = "sig_abc123xyz_signature_for_thinking";
-    let data = serde_json::json!({
+    let data = json!({
         "index": 0,
         "delta": {
             "type": "signature_delta",
@@ -1014,7 +1057,11 @@ fn test_signature_delta_verbatim() {
     });
 
     let ev = reader
-        .read_response_event(crate::codec::test_host::HOST, "content_block_delta", &data)
+        .read_response_event(
+            crate::codec::test_host::HOST,
+            "content_block_delta",
+            &tree::shared(&data),
+        )
         .expect("should parse");
     if let crate::codec::ir::IrStreamEvent::BlockDelta { index: _, delta } = ev {
         if let crate::codec::ir::IrDelta::SignatureDelta(s) = delta {
@@ -1046,12 +1093,16 @@ fn test_signature_delta_verbatim() {
 #[test]
 fn test_ping_returns_none() {
     let reader = AnthropicReader;
-    let data = serde_json::json!({});
-    let result = reader.read_response_event(crate::codec::test_host::HOST, "ping", &data);
+    let data = json!({});
+    let result =
+        reader.read_response_event(crate::codec::test_host::HOST, "ping", &tree::shared(&data));
     assert!(result.is_none());
 
-    let result =
-        reader.read_response_event(crate::codec::test_host::HOST, "unknown_event_type", &data);
+    let result = reader.read_response_event(
+        crate::codec::test_host::HOST,
+        "unknown_event_type",
+        &tree::shared(&data),
+    );
     assert!(result.is_none());
 }
 
@@ -1061,7 +1112,7 @@ fn test_openai_request_roundtrip_identity() {
     let reader = protocol.reader();
     let writer = protocol.writer();
 
-    let j = serde_json::json!({
+    let j = json!({
         "model": "gpt-4",
         "messages": [
             {"role": "system", "content": "You are a helpful assistant."},
@@ -1077,7 +1128,7 @@ fn test_openai_request_roundtrip_identity() {
     });
 
     let ir = reader
-        .read_request(&j)
+        .read_request(&tree::shared(&j))
         .expect("read_request should succeed");
     let roundtrip = writer.write_request(crate::codec::test_host::HOST, &ir);
 
@@ -1092,22 +1143,13 @@ fn test_openai_request_roundtrip_identity() {
             .and_then(|v| v.as_array())
             .map(|a| a.len())
     );
+    assert_eq!(tree::own(&roundtrip).get("max_tokens"), j.get("max_tokens"));
     assert_eq!(
-        roundtrip.as_object().unwrap().get("max_tokens"),
-        j.as_object().unwrap().get("max_tokens")
+        tree::own(&roundtrip).get("temperature"),
+        j.get("temperature")
     );
-    assert_eq!(
-        roundtrip.as_object().unwrap().get("temperature"),
-        j.as_object().unwrap().get("temperature")
-    );
-    assert_eq!(
-        roundtrip.as_object().unwrap().get("stream"),
-        j.as_object().unwrap().get("stream")
-    );
-    assert_eq!(
-        roundtrip.as_object().unwrap().get("top_p"),
-        j.as_object().unwrap().get("top_p")
-    );
+    assert_eq!(tree::own(&roundtrip).get("stream"), j.get("stream"));
+    assert_eq!(tree::own(&roundtrip).get("top_p"), j.get("top_p"));
 
     let msgs = roundtrip
         .get("messages")
@@ -1137,10 +1179,7 @@ fn test_openai_request_roundtrip_identity() {
     );
 }
 
-fn assert_written_openai_tool_arguments(
-    roundtrip: &serde_json::Value,
-    expected: &serde_json::Value,
-) {
+fn assert_written_openai_tool_arguments(roundtrip: &Value, expected: &Value) {
     let messages = roundtrip["messages"]
         .as_array()
         .expect("the writer emits messages");
@@ -1160,16 +1199,12 @@ fn assert_written_openai_tool_arguments(
     let function = call["function"]
         .as_object()
         .expect("the emitted tool call has a function");
-    assert_eq!(
-        function.get("name"),
-        Some(&serde_json::json!("get_weather"))
-    );
+    assert_eq!(function.get(&"name"), Some(&json!("get_weather")));
     let arguments = function
-        .get("arguments")
+        .get(&"arguments")
         .and_then(|value| value.as_str())
         .expect("the emitted function arguments are a JSON string");
-    let parsed: serde_json::Value =
-        serde_json::from_str(arguments).expect("arguments parse as JSON");
+    let parsed: Value = tree::read_str(arguments);
     assert_eq!(
         &parsed, expected,
         "the writer preserves the parsed arguments"
@@ -1182,7 +1217,7 @@ fn test_openai_tool_call_arguments_string_to_value() {
     let reader = protocol.reader();
     let writer = protocol.writer();
 
-    let j = serde_json::json!({
+    let j = json!({
         "model": "gpt-4",
         "messages": [
             {"role": "assistant", "tool_calls": [{"id": "call_123", "type": "function", "function": {"name": "get_weather", "arguments": "{\"location\":\"San Francisco\"}"}}]}
@@ -1190,7 +1225,7 @@ fn test_openai_tool_call_arguments_string_to_value() {
     });
 
     let ir = reader
-        .read_request(&j)
+        .read_request(&tree::shared(&j))
         .expect("read_request should succeed");
 
     let mut found_tool_use = false;
@@ -1205,8 +1240,8 @@ fn test_openai_tool_call_arguments_string_to_value() {
                     assert_eq!(id, "call_123");
                     assert_eq!(name, "get_weather");
 
-                    match input {
-                        serde_json::Value::Object(_) => {}
+                    match tree::own(input) {
+                        o if o.is_object() => {}
                         _ => panic!("arguments should parse to Object"),
                     }
                 }
@@ -1220,7 +1255,7 @@ fn test_openai_tool_call_arguments_string_to_value() {
     let crate::codec::ir::IrBlock::ToolUse { input, .. } = &ir.messages[0].content[0] else {
         panic!("expected the parsed ToolUse block");
     };
-    assert_written_openai_tool_arguments(&roundtrip, input);
+    assert_written_openai_tool_arguments(&tree::own(&roundtrip), &tree::own(input));
 }
 
 #[test]
@@ -1270,7 +1305,7 @@ fn test_protocol_clone_works() {
 /// the IR — unread, it vanishes on any Cohere→X hop — but as REASONING, not as visible text.
 #[test]
 fn cohere_read_response_surfaces_tool_plan_as_reasoning_not_visible_text() {
-    let body = serde_json::json!({
+    let body = json!({
         "message": {
             "tool_plan": "First I will check the weather.",
             "tool_calls": [{"id": "t1", "function": {"name": "get_weather", "arguments": "{\"city\":\"SF\"}"}}]
@@ -1278,7 +1313,7 @@ fn cohere_read_response_surfaces_tool_plan_as_reasoning_not_visible_text() {
         "finish_reason": "COMPLETE"
     });
     let ir = CohereReader
-        .read_response(crate::codec::test_host::HOST, &body)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&body))
         .expect("cohere read_response");
     assert!(
         matches!(ir.content.first(), Some(crate::codec::ir::IrBlock::Thinking { text, .. }) if text == "First I will check the weather."),
@@ -1311,7 +1346,7 @@ fn string_args_writers_emit_raw_tool_args_verbatim() {
             thought_signature: None,
             id: "call_1".into(),
             name: "do_it".into(),
-            input: serde_json::Value::String(raw.into()),
+            input: tree::shared(&json!(raw)),
             cache_control: None,
         }],
         stop_reason: Some(crate::codec::ir::IrStopReason::ToolUse),
@@ -1359,7 +1394,7 @@ fn string_args_writers_emit_raw_tool_args_verbatim() {
     let crate::codec::ir::IrBlock::ToolUse { input, .. } = &mut valid.content[0] else {
         panic!("tool call fixture")
     };
-    *input = serde_json::Value::String(valid_raw.into());
+    *input = tree::shared(&json!(valid_raw));
     let coh = coh_w
         .try_write_response(crate::codec::test_host::HOST, &valid)
         .unwrap();
@@ -1402,14 +1437,14 @@ fn cohere_tool_ids_pass_through_verbatim_no_decode() {
 /// pins byte-for-byte output rather than a behavior change.
 #[test]
 fn write_sse_frame_pins_both_framings_byte_for_byte() {
-    let data = serde_json::json!({"a": 1});
+    let data = json!({"a": 1});
 
     let mut out = Vec::new();
-    crate::codec::dialect::write_sse_frame(&mut out, "x", &data);
+    crate::codec::dialect::write_sse_frame(&mut out, "x", &tree::shared(&data));
     assert_eq!(out, b"event: x\ndata: {\"a\":1}\n\n");
 
     let mut out = Vec::new();
-    crate::codec::dialect::write_sse_frame(&mut out, "", &data);
+    crate::codec::dialect::write_sse_frame(&mut out, "", &tree::shared(&data));
     assert_eq!(out, b"data: {\"a\":1}\n\n");
 }
 
@@ -1418,8 +1453,8 @@ mod ir_property_tests {
     use super::*;
 
     /// Rich canonical Anthropic fixture with natural values only (0.7, "hello", 10, "call_123").
-    fn anthropic_rich_fixture() -> serde_json::Value {
-        serde_json::json!({
+    fn anthropic_rich_fixture() -> Value {
+        json!({
             "system": [
                 {
                     "type": "text",
@@ -1496,7 +1531,7 @@ mod ir_property_tests {
         let j = anthropic_rich_fixture();
 
         let ir = reader
-            .read_request(&j)
+            .read_request(&tree::shared(&j))
             .expect("read_request should succeed");
 
         assert!(!ir.system.is_empty());
@@ -1549,12 +1584,9 @@ mod ir_property_tests {
                         found_tool_use = true;
                         assert_eq!(id, "call_123");
                         assert_eq!(name, "get_weather");
-                        match input {
-                            serde_json::Value::Object(obj) => {
-                                assert_eq!(
-                                    obj.get("location"),
-                                    Some(&serde_json::json!("San Francisco"))
-                                );
+                        match tree::own(input) {
+                            obj if obj.is_object() => {
+                                assert_eq!(obj.get("location"), Some(&json!("San Francisco")));
                             }
                             _ => panic!("input should be Object"),
                         }
@@ -1618,7 +1650,7 @@ mod ir_property_tests {
         let j = anthropic_rich_fixture();
 
         let ir = reader
-            .read_request(&j)
+            .read_request(&tree::shared(&j))
             .expect("read_request should succeed");
 
         let roundtrip_json = writer.write_request(crate::codec::test_host::HOST, &ir);
@@ -1631,7 +1663,7 @@ mod ir_property_tests {
 
     #[test]
     fn test_anthropic_request_empty_minimal() {
-        let j = serde_json::json!({
+        let j = json!({
             "messages": [{"role": "user", "content": "hi"}]
         });
         let protocol =
@@ -1640,7 +1672,7 @@ mod ir_property_tests {
         let writer = protocol.writer();
 
         let ir = reader
-            .read_request(&j)
+            .read_request(&tree::shared(&j))
             .expect("read_request should succeed");
 
         assert!(ir.system.is_empty());
@@ -1665,8 +1697,8 @@ mod ir_property_tests {
     }
 
     /// Canonical OpenAI fixture with natural values only.
-    fn openai_rich_fixture() -> serde_json::Value {
-        serde_json::json!({
+    fn openai_rich_fixture() -> Value {
+        json!({
             "model": "gpt-4",
             "messages": [
                 {"role": "system", "content": "You are a helpful assistant."},
@@ -1719,7 +1751,7 @@ mod ir_property_tests {
         let j = openai_rich_fixture();
 
         let ir = reader
-            .read_request(&j)
+            .read_request(&tree::shared(&j))
             .expect("read_request should succeed");
 
         assert!(!ir.system.is_empty());
@@ -1791,7 +1823,7 @@ mod ir_property_tests {
         let j = openai_rich_fixture();
 
         let ir = reader
-            .read_request(&j)
+            .read_request(&tree::shared(&j))
             .expect("read_request should succeed");
         let roundtrip = writer.write_request(crate::codec::test_host::HOST, &ir);
 
@@ -1847,7 +1879,7 @@ mod ir_property_tests {
         let reader = protocol.reader();
         let writer = protocol.writer();
 
-        let j = serde_json::json!({
+        let j = json!({
             "model": "gpt-4",
             "messages": [
                 {
@@ -1867,7 +1899,7 @@ mod ir_property_tests {
         });
 
         let ir = reader
-            .read_request(&j)
+            .read_request(&tree::shared(&j))
             .expect("read_request should succeed");
 
         let mut found_tool_use = false;
@@ -1881,13 +1913,10 @@ mod ir_property_tests {
                         found_tool_use = true;
                         assert_eq!(id, "call_123");
                         assert_eq!(name, "get_weather");
-                        match input {
-                            serde_json::Value::Object(obj) => {
-                                assert_eq!(
-                                    obj.get("location"),
-                                    Some(&serde_json::json!("San Francisco"))
-                                );
-                                assert_eq!(obj.get("unit"), Some(&serde_json::json!("celsius")));
+                        match tree::own(input) {
+                            obj if obj.is_object() => {
+                                assert_eq!(obj.get("location"), Some(&json!("San Francisco")));
+                                assert_eq!(obj.get("unit"), Some(&json!("celsius")));
                             }
                             _ => panic!("arguments should parse to Object Value"),
                         }
@@ -1901,7 +1930,7 @@ mod ir_property_tests {
         let crate::codec::ir::IrBlock::ToolUse { input, .. } = &ir.messages[0].content[0] else {
             panic!("expected the parsed ToolUse block");
         };
-        assert_written_openai_tool_arguments(&roundtrip, input);
+        assert_written_openai_tool_arguments(&tree::own(&roundtrip), &tree::own(input));
     }
 
     #[test]
@@ -1909,7 +1938,7 @@ mod ir_property_tests {
         let reader = AnthropicReader;
         let writer = AnthropicWriter;
 
-        let data = serde_json::json!({
+        let data = json!({
             "message": {
                 "role": "assistant",
                 "usage": {
@@ -1920,7 +1949,11 @@ mod ir_property_tests {
                 }
             }
         });
-        let ev = reader.read_response_event(crate::codec::test_host::HOST, "message_start", &data);
+        let ev = reader.read_response_event(
+            crate::codec::test_host::HOST,
+            "message_start",
+            &tree::shared(&data),
+        );
         assert!(ev.is_some());
         if let Some(e) = ev {
             let (et, out) = writer
@@ -1944,13 +1977,14 @@ mod ir_property_tests {
                 .map(|v| v.is_null())
                 .unwrap_or(false));
             assert_eq!(
-                msg.get("usage")
+                tree::own(msg)
+                    .get("usage")
                     .and_then(|u| u.get("cache_read_input_tokens")),
-                Some(&serde_json::json!(15))
+                Some(&json!(15))
             );
         }
 
-        let data = serde_json::json!({
+        let data = json!({
             "type": "content_block_start",
             "index": 0,
             "content_block": {
@@ -1961,17 +1995,20 @@ mod ir_property_tests {
                 "caller": {"type": "direct"}
             }
         });
-        let ev =
-            reader.read_response_event(crate::codec::test_host::HOST, "content_block_start", &data);
+        let ev = reader.read_response_event(
+            crate::codec::test_host::HOST,
+            "content_block_start",
+            &tree::shared(&data),
+        );
         assert!(ev.is_some());
         if let Some(e) = ev {
             assert_eq!(
                 writer.write_response_event(crate::codec::test_host::HOST, &e),
-                Some(("content_block_start".to_string(), data))
+                Some(("content_block_start".to_string(), tree::shared(&data)))
             );
         }
 
-        let text_data = serde_json::json!({
+        let text_data = json!({
             "type": "content_block_delta",
             "index": 0,
             "delta": {"type": "text_delta", "text": "hello"}
@@ -1979,17 +2016,17 @@ mod ir_property_tests {
         let ev = reader.read_response_event(
             crate::codec::test_host::HOST,
             "content_block_delta",
-            &text_data,
+            &tree::shared(&text_data),
         );
         assert!(ev.is_some());
         if let Some(e) = ev {
             assert_eq!(
                 writer.write_response_event(crate::codec::test_host::HOST, &e),
-                Some(("content_block_delta".to_string(), text_data))
+                Some(("content_block_delta".to_string(), tree::shared(&text_data)))
             );
         }
 
-        let thinking_data = serde_json::json!({
+        let thinking_data = json!({
             "type": "content_block_delta",
             "index": 1,
             "delta": {"type": "thinking_delta", "thinking": "I need to think"}
@@ -1997,17 +2034,20 @@ mod ir_property_tests {
         let ev = reader.read_response_event(
             crate::codec::test_host::HOST,
             "content_block_delta",
-            &thinking_data,
+            &tree::shared(&thinking_data),
         );
         assert!(ev.is_some());
         if let Some(e) = ev {
             assert_eq!(
                 writer.write_response_event(crate::codec::test_host::HOST, &e),
-                Some(("content_block_delta".to_string(), thinking_data))
+                Some((
+                    "content_block_delta".to_string(),
+                    tree::shared(&thinking_data)
+                ))
             );
         }
 
-        let json_data = serde_json::json!({
+        let json_data = json!({
             "type": "content_block_delta",
             "index": 2,
             "delta": {"type": "input_json_delta", "partial_json": "{\"loc"}
@@ -2015,17 +2055,17 @@ mod ir_property_tests {
         let ev = reader.read_response_event(
             crate::codec::test_host::HOST,
             "content_block_delta",
-            &json_data,
+            &tree::shared(&json_data),
         );
         assert!(ev.is_some());
         if let Some(e) = ev {
             assert_eq!(
                 writer.write_response_event(crate::codec::test_host::HOST, &e),
-                Some(("content_block_delta".to_string(), json_data))
+                Some(("content_block_delta".to_string(), tree::shared(&json_data)))
             );
         }
 
-        let sig_data = serde_json::json!({
+        let sig_data = json!({
             "type": "content_block_delta",
             "index": 1,
             "delta": {"type": "signature_delta", "signature": "sig_thinking_xyz"}
@@ -2033,28 +2073,31 @@ mod ir_property_tests {
         let ev = reader.read_response_event(
             crate::codec::test_host::HOST,
             "content_block_delta",
-            &sig_data,
+            &tree::shared(&sig_data),
         );
         assert!(ev.is_some());
         if let Some(e) = ev {
             assert_eq!(
                 writer.write_response_event(crate::codec::test_host::HOST, &e),
-                Some(("content_block_delta".to_string(), sig_data))
+                Some(("content_block_delta".to_string(), tree::shared(&sig_data)))
             );
         }
 
-        let data = serde_json::json!({"type": "content_block_stop", "index": 0});
-        let ev =
-            reader.read_response_event(crate::codec::test_host::HOST, "content_block_stop", &data);
+        let data = json!({"type": "content_block_stop", "index": 0});
+        let ev = reader.read_response_event(
+            crate::codec::test_host::HOST,
+            "content_block_stop",
+            &tree::shared(&data),
+        );
         assert!(ev.is_some());
         if let Some(e) = ev {
             assert_eq!(
                 writer.write_response_event(crate::codec::test_host::HOST, &e),
-                Some(("content_block_stop".to_string(), data))
+                Some(("content_block_stop".to_string(), tree::shared(&data)))
             );
         }
 
-        let data = serde_json::json!({
+        let data = json!({
             "type": "message_delta",
             "delta": {
                 "container": null,
@@ -2071,7 +2114,11 @@ mod ir_property_tests {
                 "server_tool_use": null
             }
         });
-        let ev = reader.read_response_event(crate::codec::test_host::HOST, "message_delta", &data);
+        let ev = reader.read_response_event(
+            crate::codec::test_host::HOST,
+            "message_delta",
+            &tree::shared(&data),
+        );
         assert!(ev.is_some());
         if let Some(e) = ev {
             if let crate::codec::ir::IrStreamEvent::MessageDelta { stop_sequence, .. } = &e {
@@ -2081,11 +2128,11 @@ mod ir_property_tests {
             }
             assert_eq!(
                 writer.write_response_event(crate::codec::test_host::HOST, &e),
-                Some(("message_delta".to_string(), data))
+                Some(("message_delta".to_string(), tree::shared(&data)))
             );
         }
 
-        let data = serde_json::json!({
+        let data = json!({
             "type": "message_delta",
             "delta": {
                 "container": null,
@@ -2102,7 +2149,11 @@ mod ir_property_tests {
                 "server_tool_use": null
             }
         });
-        let ev = reader.read_response_event(crate::codec::test_host::HOST, "message_delta", &data);
+        let ev = reader.read_response_event(
+            crate::codec::test_host::HOST,
+            "message_delta",
+            &tree::shared(&data),
+        );
         assert!(ev.is_some());
         if let Some(e) = ev {
             if let crate::codec::ir::IrStreamEvent::MessageDelta { stop_sequence, .. } = &e {
@@ -2112,24 +2163,32 @@ mod ir_property_tests {
             }
             assert_eq!(
                 writer.write_response_event(crate::codec::test_host::HOST, &e),
-                Some(("message_delta".to_string(), data))
+                Some(("message_delta".to_string(), tree::shared(&data)))
             );
         }
 
-        let data = serde_json::json!({"type": "message_stop"});
-        let ev = reader.read_response_event(crate::codec::test_host::HOST, "message_stop", &data);
+        let data = json!({"type": "message_stop"});
+        let ev = reader.read_response_event(
+            crate::codec::test_host::HOST,
+            "message_stop",
+            &tree::shared(&data),
+        );
         assert!(ev.is_some());
         if let Some(e) = ev {
             assert_eq!(
                 writer.write_response_event(crate::codec::test_host::HOST, &e),
-                Some(("message_stop".to_string(), data))
+                Some(("message_stop".to_string(), tree::shared(&data)))
             );
         }
 
-        let data = serde_json::json!({
+        let data = json!({
             "error": {"type": "invalid_request_error"}
         });
-        let ev = reader.read_response_event(crate::codec::test_host::HOST, "error", &data);
+        let ev = reader.read_response_event(
+            crate::codec::test_host::HOST,
+            "error",
+            &tree::shared(&data),
+        );
         assert!(ev.is_some());
     }
 
@@ -2137,7 +2196,7 @@ mod ir_property_tests {
     fn test_split_usage_decode_all_fields_distinct() {
         let reader = AnthropicReader;
 
-        let data = serde_json::json!({
+        let data = json!({
             "delta": {"stop_reason": "end_turn"},
             "usage": {
                 "input_tokens": 100,
@@ -2148,7 +2207,11 @@ mod ir_property_tests {
         });
 
         let ev = reader
-            .read_response_event(crate::codec::test_host::HOST, "message_delta", &data)
+            .read_response_event(
+                crate::codec::test_host::HOST,
+                "message_delta",
+                &tree::shared(&data),
+            )
             .expect("should parse message_delta");
 
         if let crate::codec::ir::IrStreamEvent::MessageDelta {
@@ -2179,7 +2242,7 @@ mod ir_property_tests {
         let writer = AnthropicWriter;
 
         let sig = "sig_thinking_abc123xyz";
-        let data = serde_json::json!({
+        let data = json!({
             "index": 0,
             "delta": {
                 "type": "signature_delta",
@@ -2188,7 +2251,11 @@ mod ir_property_tests {
         });
 
         let ev = reader
-            .read_response_event(crate::codec::test_host::HOST, "content_block_delta", &data)
+            .read_response_event(
+                crate::codec::test_host::HOST,
+                "content_block_delta",
+                &tree::shared(&data),
+            )
             .expect("should parse");
 
         if let crate::codec::ir::IrStreamEvent::BlockDelta { index: _, delta } = ev {
@@ -2405,7 +2472,7 @@ mod ir_property_tests {
     fn assert_stripped_ok(input: &str) -> String {
         let out = crate::codec::dialect::strip_top_level_usage_member(input)
             .unwrap_or_else(|| panic!("expected a byte-level strip for: {input}"));
-        let parsed: serde_json::Value = serde_json::from_str(&out)
+        let parsed: Value = serde_json::from_str(&out)
             .unwrap_or_else(|e| panic!("stripped output invalid: {e}: {out}"));
         assert!(
             parsed.get("usage").is_none(),
@@ -2439,7 +2506,7 @@ mod ir_property_tests {
     fn strip_usage_whitespace_variants() {
         let input = "{ \"id\" : \"x\" , \"usage\" : null , \"model\":\"m\" }";
         let out = assert_stripped_ok(input);
-        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let parsed: Value = tree::read_str(&out);
         assert_eq!(parsed.get("id").and_then(|v| v.as_str()), Some("x"));
         assert_eq!(parsed.get("model").and_then(|v| v.as_str()), Some("m"));
     }
@@ -2456,7 +2523,7 @@ mod ir_property_tests {
     fn strip_usage_only_member() {
         let input = r#"{"usage":null}"#;
         let out = assert_stripped_ok(input);
-        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let parsed: Value = tree::read_str(&out);
         assert!(parsed.as_object().unwrap().is_empty());
     }
 
@@ -2474,7 +2541,7 @@ mod ir_property_tests {
     fn strip_usage_string_content_plus_real_key() {
         let input = r#"{"choices":[{"delta":{"content":"see \"usage\":null here"}}],"usage":null}"#;
         let out = assert_stripped_ok(input);
-        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let parsed: Value = tree::read_str(&out);
         assert_eq!(
             parsed["choices"][0]["delta"]["content"].as_str(),
             Some("see \"usage\":null here"),

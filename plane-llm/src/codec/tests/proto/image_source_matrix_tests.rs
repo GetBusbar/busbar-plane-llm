@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::codec::ir::{IrBlock, IrImageSource, IrMessage, IrRole};
+use crate::common::tree::{self, json, JsonValueTrait};
 
 fn req_with_image(source: IrImageSource) -> crate::codec::ir::IrRequest {
     crate::codec::ir::IrRequest {
@@ -25,25 +26,17 @@ fn req_with_image(source: IrImageSource) -> crate::codec::ir::IrRequest {
 fn foreign_vendor_image_ref_never_corrupts_any_writer() {
     let foreign = IrImageSource::Vendor {
         vendor: "responses",
-        value: serde_json::json!({ "file_id": "file-x" }),
+        value: tree::shared(&json!({ "file_id": "file-x" })),
     };
     let req = req_with_image(foreign);
     let cohere = CohereWriter;
     let gemini = GeminiWriter;
     let bedrock = BedrockWriter;
-    let o =
-        serde_json::to_string(&openai_writer().write_request(crate::codec::test_host::HOST, &req))
-            .unwrap();
-    let a = serde_json::to_string(
-        &anthropic_writer().write_request(crate::codec::test_host::HOST, &req),
-    )
-    .unwrap();
-    let g =
-        serde_json::to_string(&gemini.write_request(crate::codec::test_host::HOST, &req)).unwrap();
-    let b =
-        serde_json::to_string(&bedrock.write_request(crate::codec::test_host::HOST, &req)).unwrap();
-    let c =
-        serde_json::to_string(&cohere.write_request(crate::codec::test_host::HOST, &req)).unwrap();
+    let o = tree::text(&openai_writer().write_request(crate::codec::test_host::HOST, &req));
+    let a = tree::text(&anthropic_writer().write_request(crate::codec::test_host::HOST, &req));
+    let g = tree::text(&gemini.write_request(crate::codec::test_host::HOST, &req));
+    let b = tree::text(&bedrock.write_request(crate::codec::test_host::HOST, &req));
+    let c = tree::text(&cohere.write_request(crate::codec::test_host::HOST, &req));
     for (name, wire) in [
         ("openai", o),
         ("anthropic", a),
@@ -106,7 +99,7 @@ fn base64_image_projects_intact_on_every_writer() {
             cohere.write_request(crate::codec::test_host::HOST, &req),
         ),
     ] {
-        let s = serde_json::to_string(&wire).unwrap();
+        let s = tree::text(&wire);
         assert!(
             s.contains("QUJD"),
             "{name} writer must carry the base64 payload to the wire intact: {s}"

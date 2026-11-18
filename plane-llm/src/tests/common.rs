@@ -152,6 +152,37 @@ pub mod tree {
         crate::codec::json::to_string(value).expect("the value is written")
     }
 
+    /// A tree of either kind (a shared `serde_json` value a dialect returned, or a facade tree), as the facade's,
+    /// so a suite compares what a dialect returned with what it built by meaning without a bridge at every line.
+    pub trait ToTree {
+        /// The facade tree.
+        fn to_tree(&self) -> Value;
+    }
+
+    impl ToTree for Value {
+        fn to_tree(&self) -> Value {
+            self.clone()
+        }
+    }
+
+    impl ToTree for serde_json::Value {
+        fn to_tree(&self) -> Value {
+            own(self)
+        }
+    }
+
+    impl<T: ToTree + ?Sized> ToTree for &T {
+        fn to_tree(&self) -> Value {
+            (**self).to_tree()
+        }
+    }
+
+    /// [`ToTree::to_tree`] of `value`.
+    #[must_use]
+    pub fn any(value: &(impl ToTree + ?Sized)) -> Value {
+        value.to_tree()
+    }
+
     /// The pretty-printed bytes of `value`, through the engine's writer.
     ///
     /// # Panics

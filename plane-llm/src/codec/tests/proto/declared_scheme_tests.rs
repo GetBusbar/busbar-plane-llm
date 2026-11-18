@@ -7,34 +7,34 @@
 //! presented by the host's egress-auth unit and never passes through this plane.
 
 use crate::codec::protocol::{CredentialHeader, EgressScheme, ProtocolDecl};
+use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Value};
 
-fn fixture() -> serde_json::Value {
-    serde_json::from_str(include_str!("fixtures/declared-credentials.json"))
-        .expect("fixture is JSON")
+fn fixture() -> Value {
+    tree::read_str(include_str!("fixtures/declared-credentials.json"))
 }
 
-fn presentation(h: &CredentialHeader) -> serde_json::Value {
+fn presentation(h: &CredentialHeader) -> Value {
     match h {
-        CredentialHeader::Bearer => serde_json::json!({"bearer": true}),
+        CredentialHeader::Bearer => json!({"bearer": true}),
         CredentialHeader::Raw { header, trim_start } => {
-            serde_json::json!({"header": header, "trim_start": trim_start})
+            json!({"header": header, "trim_start": trim_start})
         }
     }
 }
 
 /// A declared scheme's DATA, in the fixture's spelling (the region function is compared by its
 /// answers, below).
-fn describe(scheme: &EgressScheme) -> serde_json::Value {
+fn describe(scheme: &EgressScheme) -> Value {
     match scheme {
         EgressScheme::Static {
             families,
             own,
             passthrough,
-        } => serde_json::json!({
+        } => json!({
             "kind": "static",
             "families": families
                 .iter()
-                .map(|f| serde_json::json!({"prefix": f.prefix, "presented_as": presentation(&f.presented_as)}))
+                .map(|f| json!({"prefix": f.prefix, "presented_as": presentation(&f.presented_as)}))
                 .collect::<Vec<_>>(),
             "own": presentation(own),
             "passthrough": presentation(passthrough),
@@ -44,7 +44,7 @@ fn describe(scheme: &EgressScheme) -> serde_json::Value {
             default_region,
             content_type,
             ..
-        } => serde_json::json!({
+        } => json!({
             "kind": "sigv4",
             "service": service,
             "default_region": default_region,

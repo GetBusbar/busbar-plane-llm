@@ -1,10 +1,11 @@
 use super::*;
 use crate::codec::ir::{IrBlockMeta, IrDelta, IrRole, IrStreamEvent};
 use crate::codec_diagnostics::{debug_diagnostics, diagnostic_texts, warnings};
+use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Value};
 
 #[test]
 fn test_gemini_read_response_decode() {
-    let j = serde_json::json!({
+    let j = json!({
         "candidates": [{
             "content": {
                 "role": "model",
@@ -23,7 +24,7 @@ fn test_gemini_read_response_decode() {
 
     let reader = GeminiReader;
     let resp = reader
-        .read_response(crate::codec::test_host::HOST, &j)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&j))
         .expect("should parse");
 
     assert_eq!(resp.content.len(), 2);
@@ -39,12 +40,9 @@ fn test_gemini_read_response_decode() {
     } = &resp.content[1]
     {
         assert_eq!(name, "get_weather");
-        match input {
-            serde_json::Value::Object(obj) => {
-                assert_eq!(
-                    obj.get("location"),
-                    Some(&serde_json::json!("San Francisco"))
-                );
+        match tree::own(input) {
+            obj if obj.is_object() => {
+                assert_eq!(obj.get("location"), Some(&json!("San Francisco")));
             }
             _ => panic!("input should be Object"),
         }
@@ -63,7 +61,7 @@ fn test_gemini_read_response_decode() {
 
 #[test]
 fn test_gemini_read_write_response_roundtrip() {
-    let j = serde_json::json!({
+    let j = json!({
         "candidates": [{
             "content": {
                 "role": "model",
@@ -81,16 +79,20 @@ fn test_gemini_read_write_response_roundtrip() {
     let writer = GeminiWriter;
 
     let ir = reader
-        .read_response(crate::codec::test_host::HOST, &j)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&j))
         .expect("should parse");
     let roundtrip = writer.write_response(crate::codec::test_host::HOST, &ir);
 
-    assert_eq!(roundtrip, j, "whole-response round-trip must be identical");
+    assert_eq!(
+        tree::any(&roundtrip),
+        tree::any(&j),
+        "whole-response round-trip must be identical"
+    );
 }
 
 #[test]
 fn test_gemini_same_protocol_minimal_response_omits_synthesized_identity() {
-    let j = serde_json::json!({
+    let j = json!({
         "candidates": [{
             "content": {"role": "model", "parts": [{"text": "Hi"}]},
             "finishReason": "STOP"
@@ -104,7 +106,7 @@ fn test_gemini_same_protocol_minimal_response_omits_synthesized_identity() {
     let reader = GeminiReader;
     let writer = GeminiWriter;
     let ir = reader
-        .read_response(crate::codec::test_host::HOST, &j)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&j))
         .expect("should parse");
 
     assert_eq!(ir.id, None, "no responseId in the minimal native body");
@@ -122,7 +124,8 @@ fn test_gemini_same_protocol_minimal_response_omits_synthesized_identity() {
     );
 
     assert_eq!(
-        out, j,
+        tree::any(&out),
+        tree::any(&j),
         "Gemini→Gemini minimal response roundtrip must remain byte-identical"
     );
 }
@@ -130,17 +133,23 @@ fn test_gemini_same_protocol_minimal_response_omits_synthesized_identity() {
 #[test]
 fn test_singular_read_response_event_delegates_for_fanout_protocols() {
     let reader = GeminiReader;
-    let chunk = serde_json::json!({
+    let chunk = json!({
         "candidates": [{
             "content": {"role": "model", "parts": [{"text": "Hello"}]},
             "finishReason": null
         }]
     });
 
-    let singular = reader.read_response_event(crate::codec::test_host::HOST, "", &chunk);
+    let singular =
+        reader.read_response_event(crate::codec::test_host::HOST, "", &tree::shared(&chunk));
     let mut st = crate::codec::ir::StreamDecodeState::default();
     let plural_first = reader
-        .read_response_events(crate::codec::test_host::HOST, "", &chunk, &mut st)
+        .read_response_events(
+            crate::codec::test_host::HOST,
+            "",
+            &tree::shared(&chunk),
+            &mut st,
+        )
         .into_iter()
         .next();
     assert!(
@@ -152,12 +161,17 @@ fn test_singular_read_response_event_delegates_for_fanout_protocols() {
         "default singular must equal the fan-out's first event"
     );
 
-    let empty = serde_json::json!({});
+    let empty = json!({});
     let mut st2 = crate::codec::ir::StreamDecodeState::default();
     assert_eq!(
-        GeminiReader.read_response_event(crate::codec::test_host::HOST, "", &empty),
+        GeminiReader.read_response_event(crate::codec::test_host::HOST, "", &tree::shared(&empty)),
         GeminiReader
-            .read_response_events(crate::codec::test_host::HOST, "", &empty, &mut st2)
+            .read_response_events(
+                crate::codec::test_host::HOST,
+                "",
+                &tree::shared(&empty),
+                &mut st2
+            )
             .into_iter()
             .next(),
         "default singular must track the fan-out's first event on any input"
@@ -169,21 +183,21 @@ fn test_gemini_read_response_events_stream_fanout() {
     let reader = GeminiReader;
     let mut state = crate::codec::ir::StreamDecodeState::default();
 
-    let chunk1 = serde_json::json!({
+    let chunk1 = json!({
         "candidates": [{
             "content": {"role": "model", "parts": [{"text": "Hello"}]},
             "finishReason": null
         }]
     });
 
-    let chunk2 = serde_json::json!({
+    let chunk2 = json!({
         "candidates": [{
             "content": {"role": "model", "parts": [{"text": ", world!"}]},
             "finishReason": null
         }]
     });
 
-    let chunk3 = serde_json::json!({
+    let chunk3 = json!({
         "candidates": [{
             "content": {"role": "model", "parts": []},
             "finishReason": "STOP"
@@ -200,7 +214,7 @@ fn test_gemini_read_response_events_stream_fanout() {
         events.extend(reader.read_response_events(
             crate::codec::test_host::HOST,
             "",
-            &chunk,
+            &tree::shared(&chunk),
             &mut state,
         ));
     }
@@ -341,14 +355,14 @@ fn test_gemini_read_response_events_function_call() {
     let reader = GeminiReader;
     let mut state = crate::codec::ir::StreamDecodeState::default();
 
-    let chunk1 = serde_json::json!({
+    let chunk1 = json!({
         "candidates": [{
             "content": {"role": "model", "parts": [{"text": "Let me check"}]},
             "finishReason": null
         }]
     });
 
-    let chunk2 = serde_json::json!({
+    let chunk2 = json!({
         "candidates": [{
             "content": {
                 "role": "model",
@@ -361,7 +375,7 @@ fn test_gemini_read_response_events_function_call() {
         }]
     });
 
-    let chunk3 = serde_json::json!({
+    let chunk3 = json!({
         "candidates": [{
             "content": {"role": "model", "parts": []},
             "finishReason": "STOP"
@@ -378,7 +392,7 @@ fn test_gemini_read_response_events_function_call() {
         events.extend(reader.read_response_events(
             crate::codec::test_host::HOST,
             "",
-            &chunk,
+            &tree::shared(&chunk),
             &mut state,
         ));
     }
@@ -404,7 +418,7 @@ fn test_gemini_read_response_events_function_call() {
                 delta: IrDelta::InputJsonDelta(json_str),
                 ..
             } => {
-                if let Ok(args) = serde_json::from_str::<serde_json::Value>(json_str) {
+                if let Ok(args) = serde_json::from_str::<Value>(json_str) {
                     if args.get("location").is_some() {
                         found_tool_args_delta = true;
                     }
@@ -423,7 +437,7 @@ fn test_gemini_read_response_events_function_call() {
 
 /// Helper: split a concatenated OpenAI SSE byte stream into its per-frame JSON chunk objects
 /// (skipping the `[DONE]` sentinel and any keepalive).
-fn openai_sse_chunks(bytes: &[u8]) -> Vec<serde_json::Value> {
+fn openai_sse_chunks(bytes: &[u8]) -> Vec<Value> {
     let text = std::str::from_utf8(bytes).expect("openai SSE is utf-8");
     let mut chunks = Vec::new();
     for frame in text.split("\n\n") {
@@ -434,7 +448,7 @@ fn openai_sse_chunks(bytes: &[u8]) -> Vec<serde_json::Value> {
         if payload.is_empty() || payload == "[DONE]" {
             continue;
         }
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) {
+        if let Ok(v) = serde_json::from_str::<Value>(payload) {
             chunks.push(v);
         }
     }
@@ -614,19 +628,19 @@ fn test_bedrock_to_bedrock_stream_roundtrips_stop_and_metadata() {
         .iter()
         .find(|(et, _)| et == "metadata")
         .expect("metadata frame");
-    let mv: serde_json::Value = serde_json::from_slice(&meta.1).expect("valid metadata JSON");
+    let mv: Value = tree::read(&meta.1);
     assert_eq!(
-        mv.pointer("/usage/inputTokens").and_then(|x| x.as_u64()),
+        tree::at(&mv, "/usage/inputTokens").and_then(|x| x.as_u64()),
         Some(7),
         "usage inputTokens; got {mv}"
     );
     assert_eq!(
-        mv.pointer("/usage/outputTokens").and_then(|x| x.as_u64()),
+        tree::at(&mv, "/usage/outputTokens").and_then(|x| x.as_u64()),
         Some(3),
         "usage outputTokens; got {mv}"
     );
     assert!(
-        mv.pointer("/metrics/latencyMs")
+        tree::at(&mv, "/metrics/latencyMs")
             .and_then(|x| x.as_u64())
             .is_some(),
         "metadata must carry a real metrics.latencyMs; got {mv}"
@@ -636,7 +650,7 @@ fn test_bedrock_to_bedrock_stream_roundtrips_stop_and_metadata() {
         .iter()
         .find(|(et, _)| et == "messageStop")
         .expect("messageStop frame");
-    let sv: serde_json::Value = serde_json::from_slice(&stop.1).expect("valid messageStop JSON");
+    let sv: Value = tree::read(&stop.1);
     assert_eq!(
         sv.get("stopReason").and_then(|x| x.as_str()),
         Some("end_turn"),
@@ -672,7 +686,7 @@ fn test_bedrock_ingress_ir_usage_carries_real_tokens() {
 
     assert!(!binary_out.is_empty(), "binary frames were emitted");
     assert!(
-        serde_json::from_slice::<serde_json::Value>(&binary_out).is_err(),
+        serde_json::from_slice::<Value>(&binary_out).is_err(),
         "translator output is binary eventstream framing, not a JSON document"
     );
 
@@ -690,11 +704,13 @@ fn test_bedrock_ingress_ir_usage_carries_real_tokens() {
 /// tools) which both warn.
 #[test]
 fn gemini_cached_content_warns_naming_truncation_and_billing() {
-    let body = serde_json::json!({
+    let body = json!({
         "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
         "cachedContent": "projects/p/locations/l/cachedContents/c"
     });
-    let ir = GeminiReader.read_request(&body).expect("parses");
+    let ir = GeminiReader
+        .read_request(&tree::shared(&body))
+        .expect("parses");
     assert_eq!(
         ir.extra.get("cachedContent").and_then(|v| v.as_str()),
         Some("projects/p/locations/l/cachedContents/c"),
@@ -744,10 +760,12 @@ fn gemini_cached_content_warns_naming_truncation_and_billing() {
         diagnostic_texts(&cap)
     );
 
-    let body2 = serde_json::json!({
+    let body2 = json!({
         "contents": [{"role": "user", "parts": [{"text": "hi"}]}]
     });
-    let ir2 = GeminiReader.read_request(&body2).expect("parses");
+    let ir2 = GeminiReader
+        .read_request(&tree::shared(&body2))
+        .expect("parses");
     let (cap2, cap2_subscriber) = debug_diagnostics();
     let subscriber2 = cap2_subscriber.clone();
     let mut req2 = ir2;
@@ -773,7 +791,7 @@ fn gemini_citation_byte_indices_convert_to_characters() {
     let byte_start = text.find("wörld").unwrap() as i64;
     let byte_end = byte_start + "wörld".len() as i64;
 
-    let body = serde_json::json!({
+    let body = json!({
         "candidates": [{
             "content": {"role": "model", "parts": [{"text": text}]},
             "finishReason": "STOP",
@@ -787,7 +805,7 @@ fn gemini_citation_byte_indices_convert_to_characters() {
         }]
     });
     let ir = GeminiReader
-        .read_response(crate::codec::test_host::HOST, &body)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&body))
         .expect("parses");
     let citations = ir
         .content

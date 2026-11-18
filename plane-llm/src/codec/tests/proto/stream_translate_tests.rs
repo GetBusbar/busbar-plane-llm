@@ -1,5 +1,8 @@
 use super::*;
 use crate::codec::ir::{IrBlockMeta, IrStreamEvent};
+use crate::common::tree::{
+    self, json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Map, Value,
+};
 use busbar_contract::http::StatusCode;
 
 /// The canonical IR text stream: start → open text block → `text` delta → close → terminal delta
@@ -59,12 +62,13 @@ fn test_all_protocols_stream_write_read_roundtrip_preserves_text_and_terminal() 
     ] {
         let name = proto.name_static().to_string();
 
-        let frames: Vec<(String, serde_json::Value)> = events
+        let frames: Vec<(String, Value)> = events
             .iter()
             .filter_map(|ev| {
                 proto
                     .writer()
                     .write_response_event(crate::codec::test_host::HOST, ev)
+                    .map(|(name, frame)| (name, tree::own(&frame)))
             })
             .collect();
         assert!(
@@ -78,14 +82,13 @@ fn test_all_protocols_stream_write_read_roundtrip_preserves_text_and_terminal() 
             let mut data = data.clone();
             if !et.is_empty() {
                 if let Some(obj) = data.as_object_mut() {
-                    obj.entry("type")
-                        .or_insert_with(|| serde_json::Value::String(et.clone()));
+                    obj.entry("type").or_insert_with(|| json!(et.clone()));
                 }
             }
             decoded.extend(proto.reader().read_response_events(
                 crate::codec::test_host::HOST,
                 et,
-                &data,
+                &tree::shared(&data),
                 &mut state,
             ));
         }
@@ -128,19 +131,14 @@ fn test_all_protocols_stream_write_read_roundtrip_preserves_text_and_terminal() 
 /// transport: binary AWS event-stream framing (bedrock) or blank-line-terminated SSE (everyone
 /// else) — the two transports `StreamTranslate::feed` actually decodes on the egress side, and the
 /// two shapes `StreamTranslate`'s own output takes on the ingress side.
-fn encode_wire_frame(
-    is_eventstream: bool,
-    event_type: &str,
-    data: &serde_json::Value,
-    out: &mut Vec<u8>,
-) {
+fn encode_wire_frame(is_eventstream: bool, event_type: &str, data: &Value, out: &mut Vec<u8>) {
     if is_eventstream {
         let payload = serde_json::to_vec(data).unwrap_or_default();
         out.extend_from_slice(&crate::codec::eventstream::encode_frame(
             event_type, &payload,
         ));
     } else {
-        write_sse_frame(out, event_type, data);
+        write_sse_frame(out, event_type, &tree::shared(data));
     }
 }
 
@@ -171,14 +169,15 @@ fn emit_via_framing(
     framing: &mut dyn StreamFraming,
     is_es: bool,
     et: &str,
-    mut data: serde_json::Value,
+    data: Value,
     out: &mut Vec<u8>,
 ) {
-    if let Some(trailing) = framing.on_egress_chunk(&mut data) {
-        encode_wire_frame(is_es, et, &data, out);
-        encode_wire_frame(is_es, et, &trailing, out);
+    let mut chunk = tree::shared(&data);
+    if let Some(trailing) = framing.on_egress_chunk(&mut chunk) {
+        encode_wire_frame(is_es, et, &tree::own(&chunk), out);
+        encode_wire_frame(is_es, et, &tree::own(&trailing), out);
     } else {
-        encode_wire_frame(is_es, et, &data, out);
+        encode_wire_frame(is_es, et, &tree::own(&chunk), out);
     }
 }
 
@@ -206,7 +205,7 @@ fn encode_ir_events_as_wire(
                         .writer()
                         .write_response_event(crate::codec::test_host::HOST, sub)
                     {
-                        emit_via_framing(framing.as_mut(), is_es, &et, data, &mut out);
+                        emit_via_framing(framing.as_mut(), is_es, &et, tree::own(&data), &mut out);
                     }
                 }
                 continue;
@@ -216,7 +215,7 @@ fn encode_ir_events_as_wire(
             .writer()
             .write_response_event(crate::codec::test_host::HOST, ev)
         {
-            emit_via_framing(framing.as_mut(), is_es, &et, data, &mut out);
+            emit_via_framing(framing.as_mut(), is_es, &et, tree::own(&data), &mut out);
         }
     }
     if let Some(flush) = framing.on_finish() {
@@ -224,7 +223,7 @@ fn encode_ir_events_as_wire(
             .writer()
             .write_response_event(crate::codec::test_host::HOST, &flush)
         {
-            emit_via_framing(framing.as_mut(), is_es, &et, data, &mut out);
+            emit_via_framing(framing.as_mut(), is_es, &et, tree::own(&data), &mut out);
         }
     }
     out
@@ -232,13 +231,13 @@ fn encode_ir_events_as_wire(
 
 /// Decode wire bytes (as produced by a protocol's own writer, OR by `StreamTranslate::feed`/
 /// `finish` on the INGRESS side) back into `(event_type, json)` frames, for both transports.
-fn decode_wire_frames(is_eventstream: bool, bytes: &[u8]) -> Vec<(String, serde_json::Value)> {
+fn decode_wire_frames(is_eventstream: bool, bytes: &[u8]) -> Vec<(String, Value)> {
     if is_eventstream {
         let mut buf = bytes.to_vec();
         crate::codec::eventstream::drain_frames(&mut buf)
             .into_iter()
             .filter_map(|(et, payload)| {
-                serde_json::from_slice::<serde_json::Value>(&payload)
+                serde_json::from_slice::<Value>(&payload)
                     .ok()
                     .map(|d| (et, d))
             })
@@ -256,7 +255,7 @@ fn decode_wire_frames(is_eventstream: bool, bytes: &[u8]) -> Vec<(String, serde_
             if data_str.is_empty() || data_str == SSE_DONE_SENTINEL {
                 continue;
             }
-            if let Ok(data) = serde_json::from_str::<serde_json::Value>(&data_str) {
+            if let Ok(data) = serde_json::from_str::<Value>(&data_str) {
                 frames.push((event_type.to_string(), data));
             }
         }
@@ -321,14 +320,13 @@ fn test_all_protocol_pairs_stream_translate_roundtrip_preserves_text_and_termina
                 let mut data = data;
                 if !et.is_empty() {
                     if let Some(obj) = data.as_object_mut() {
-                        obj.entry("type")
-                            .or_insert_with(|| serde_json::Value::String(et.clone()));
+                        obj.entry("type").or_insert_with(|| json!(et.clone()));
                     }
                 }
                 decoded.extend(ingress_proto.reader().read_response_events(
                     crate::codec::test_host::HOST,
                     &et,
-                    &data,
+                    &tree::shared(&data),
                     &mut state,
                 ));
             }
@@ -463,8 +461,8 @@ fn test_all_protocols_nonstream_write_read_roundtrip_preserves_text() {
 
 /// Build a minimal native assistant response body for `proto` carrying `usage` verbatim. Used to
 /// drive read→IR→write and assert usage re-emission fidelity.
-fn native_response_with_usage(name: &str, usage: serde_json::Value) -> serde_json::Value {
-    use serde_json::json;
+fn native_response_with_usage(name: &str, usage: Value) -> Value {
+    use crate::common::tree::json;
     match name {
         "anthropic" => json!({
             "id": "msg_1", "type": "message", "role": "assistant",
@@ -505,7 +503,7 @@ fn native_response_with_usage(name: &str, usage: serde_json::Value) -> serde_jso
 /// semantically identical to the native wire (same field names, numbers, nesting, presence).
 #[test]
 fn a2_roundtrip_usage_fidelity_with_cache() {
-    use serde_json::json;
+    use crate::common::tree::json;
 
     {
         let p = protocol_for("openai").unwrap();
@@ -515,7 +513,7 @@ fn a2_roundtrip_usage_fidelity_with_cache() {
         );
         let ir = p
             .reader()
-            .read_response(crate::codec::test_host::HOST, &native)
+            .read_response(crate::codec::test_host::HOST, &tree::shared(&native))
             .unwrap();
         assert_eq!(ir.usage.input_tokens, 95, "openai: uncached input");
         assert_eq!(ir.usage.cache_read_input_tokens, Some(5));
@@ -523,14 +521,17 @@ fn a2_roundtrip_usage_fidelity_with_cache() {
             .writer()
             .write_response(crate::codec::test_host::HOST, &ir);
         assert_eq!(
-            out["usage"]["prompt_tokens"],
-            json!(100),
+            tree::any(&out["usage"]["prompt_tokens"]),
+            tree::any(&json!(100)),
             "openai: prompt_total reconstructed"
         );
-        assert_eq!(out["usage"]["completion_tokens"], json!(10));
         assert_eq!(
-            out["usage"]["prompt_tokens_details"]["cached_tokens"],
-            json!(5)
+            tree::any(&out["usage"]["completion_tokens"]),
+            tree::any(&json!(10))
+        );
+        assert_eq!(
+            tree::any(&out["usage"]["prompt_tokens_details"]["cached_tokens"]),
+            tree::any(&json!(5))
         );
     }
 
@@ -542,7 +543,7 @@ fn a2_roundtrip_usage_fidelity_with_cache() {
         );
         let ir = p
             .reader()
-            .read_response(crate::codec::test_host::HOST, &native)
+            .read_response(crate::codec::test_host::HOST, &tree::shared(&native))
             .unwrap();
         assert_eq!(ir.usage.input_tokens, 120, "gemini: uncached input");
         assert_eq!(ir.usage.cache_read_input_tokens, Some(30));
@@ -550,13 +551,22 @@ fn a2_roundtrip_usage_fidelity_with_cache() {
             .writer()
             .write_response(crate::codec::test_host::HOST, &ir);
         assert_eq!(
-            out["usageMetadata"]["promptTokenCount"],
-            json!(150),
+            tree::any(&out["usageMetadata"]["promptTokenCount"]),
+            tree::any(&json!(150)),
             "gemini: prompt_total reconstructed"
         );
-        assert_eq!(out["usageMetadata"]["candidatesTokenCount"], json!(20));
-        assert_eq!(out["usageMetadata"]["cachedContentTokenCount"], json!(30));
-        assert_eq!(out["usageMetadata"]["totalTokenCount"], json!(170));
+        assert_eq!(
+            tree::any(&out["usageMetadata"]["candidatesTokenCount"]),
+            tree::any(&json!(20))
+        );
+        assert_eq!(
+            tree::any(&out["usageMetadata"]["cachedContentTokenCount"]),
+            tree::any(&json!(30))
+        );
+        assert_eq!(
+            tree::any(&out["usageMetadata"]["totalTokenCount"]),
+            tree::any(&json!(170))
+        );
     }
 
     {
@@ -567,7 +577,7 @@ fn a2_roundtrip_usage_fidelity_with_cache() {
         );
         let ir = p
             .reader()
-            .read_response(crate::codec::test_host::HOST, &native)
+            .read_response(crate::codec::test_host::HOST, &tree::shared(&native))
             .unwrap();
         assert_eq!(ir.usage.input_tokens, 36, "responses: uncached input");
         assert_eq!(ir.usage.cache_read_input_tokens, Some(64));
@@ -575,14 +585,17 @@ fn a2_roundtrip_usage_fidelity_with_cache() {
             .writer()
             .write_response(crate::codec::test_host::HOST, &ir);
         assert_eq!(
-            out["usage"]["input_tokens"],
-            json!(100),
+            tree::any(&out["usage"]["input_tokens"]),
+            tree::any(&json!(100)),
             "responses: input_total reconstructed"
         );
-        assert_eq!(out["usage"]["output_tokens"], json!(10));
         assert_eq!(
-            out["usage"]["input_tokens_details"]["cached_tokens"],
-            json!(64)
+            tree::any(&out["usage"]["output_tokens"]),
+            tree::any(&json!(10))
+        );
+        assert_eq!(
+            tree::any(&out["usage"]["input_tokens_details"]["cached_tokens"]),
+            tree::any(&json!(64))
         );
     }
 
@@ -594,7 +607,7 @@ fn a2_roundtrip_usage_fidelity_with_cache() {
         );
         let ir = p
             .reader()
-            .read_response(crate::codec::test_host::HOST, &native)
+            .read_response(crate::codec::test_host::HOST, &tree::shared(&native))
             .unwrap();
         assert_eq!(
             ir.usage.input_tokens, 100,
@@ -606,12 +619,18 @@ fn a2_roundtrip_usage_fidelity_with_cache() {
             .writer()
             .write_response(crate::codec::test_host::HOST, &ir);
         assert_eq!(
-            out["usage"]["input_tokens"],
-            json!(100),
+            tree::any(&out["usage"]["input_tokens"]),
+            tree::any(&json!(100)),
             "anthropic: input re-emitted verbatim"
         );
-        assert_eq!(out["usage"]["cache_read_input_tokens"], json!(5000));
-        assert_eq!(out["usage"]["cache_creation_input_tokens"], json!(2000));
+        assert_eq!(
+            tree::any(&out["usage"]["cache_read_input_tokens"]),
+            tree::any(&json!(5000))
+        );
+        assert_eq!(
+            tree::any(&out["usage"]["cache_creation_input_tokens"]),
+            tree::any(&json!(2000))
+        );
     }
 
     {
@@ -622,7 +641,7 @@ fn a2_roundtrip_usage_fidelity_with_cache() {
         );
         let ir = p
             .reader()
-            .read_response(crate::codec::test_host::HOST, &native)
+            .read_response(crate::codec::test_host::HOST, &tree::shared(&native))
             .unwrap();
         assert_eq!(
             ir.usage.input_tokens, 100,
@@ -634,12 +653,18 @@ fn a2_roundtrip_usage_fidelity_with_cache() {
             .writer()
             .write_response(crate::codec::test_host::HOST, &ir);
         assert_eq!(
-            out["usage"]["inputTokens"],
-            json!(100),
+            tree::any(&out["usage"]["inputTokens"]),
+            tree::any(&json!(100)),
             "bedrock: input re-emitted verbatim"
         );
-        assert_eq!(out["usage"]["cacheReadInputTokens"], json!(5000));
-        assert_eq!(out["usage"]["cacheWriteInputTokens"], json!(2000));
+        assert_eq!(
+            tree::any(&out["usage"]["cacheReadInputTokens"]),
+            tree::any(&json!(5000))
+        );
+        assert_eq!(
+            tree::any(&out["usage"]["cacheWriteInputTokens"]),
+            tree::any(&json!(2000))
+        );
     }
 }
 
@@ -648,7 +673,7 @@ fn a2_roundtrip_usage_fidelity_with_cache() {
 /// `input_tokens_details` / `cache_read_input_tokens`).
 #[test]
 fn a2_roundtrip_usage_fidelity_no_cache_emits_no_cache_object() {
-    use serde_json::json;
+    use crate::common::tree::json;
 
     {
         let p = protocol_for("openai").unwrap();
@@ -658,14 +683,17 @@ fn a2_roundtrip_usage_fidelity_no_cache_emits_no_cache_object() {
         );
         let ir = p
             .reader()
-            .read_response(crate::codec::test_host::HOST, &native)
+            .read_response(crate::codec::test_host::HOST, &tree::shared(&native))
             .unwrap();
         assert_eq!(ir.usage.input_tokens, 12);
         assert_eq!(ir.usage.cache_read_input_tokens, None);
         let out = p
             .writer()
             .write_response(crate::codec::test_host::HOST, &ir);
-        assert_eq!(out["usage"]["prompt_tokens"], json!(12));
+        assert_eq!(
+            tree::any(&out["usage"]["prompt_tokens"]),
+            tree::any(&json!(12))
+        );
         assert!(
             out["usage"].get("prompt_tokens_details").is_none(),
             "no spurious details: {out}"
@@ -680,13 +708,16 @@ fn a2_roundtrip_usage_fidelity_no_cache_emits_no_cache_object() {
         );
         let ir = p
             .reader()
-            .read_response(crate::codec::test_host::HOST, &native)
+            .read_response(crate::codec::test_host::HOST, &tree::shared(&native))
             .unwrap();
         assert_eq!(ir.usage.cache_read_input_tokens, None);
         let out = p
             .writer()
             .write_response(crate::codec::test_host::HOST, &ir);
-        assert_eq!(out["usageMetadata"]["promptTokenCount"], json!(12));
+        assert_eq!(
+            tree::any(&out["usageMetadata"]["promptTokenCount"]),
+            tree::any(&json!(12))
+        );
         assert!(
             out["usageMetadata"]
                 .get("cachedContentTokenCount")
@@ -703,22 +734,25 @@ fn a2_roundtrip_usage_fidelity_no_cache_emits_no_cache_object() {
         );
         let ir = p
             .reader()
-            .read_response(crate::codec::test_host::HOST, &native)
+            .read_response(crate::codec::test_host::HOST, &tree::shared(&native))
             .unwrap();
         assert_eq!(ir.usage.cache_read_input_tokens, None);
         let out = p
             .writer()
             .write_response(crate::codec::test_host::HOST, &ir);
-        assert_eq!(out["usage"]["input_tokens"], json!(12));
+        assert_eq!(
+            tree::any(&out["usage"]["input_tokens"]),
+            tree::any(&json!(12))
+        );
 
         assert_eq!(
-            out["usage"]["input_tokens_details"]["cached_tokens"],
-            json!(0),
+            tree::any(&out["usage"]["input_tokens_details"]["cached_tokens"]),
+            tree::any(&json!(0)),
             "required details present with 0 when no cache: {out}"
         );
         assert_eq!(
-            out["usage"]["total_tokens"],
-            json!(16),
+            tree::any(&out["usage"]["total_tokens"]),
+            tree::any(&json!(16)),
             "total_tokens required: {out}"
         );
     }
@@ -731,20 +765,26 @@ fn a2_roundtrip_usage_fidelity_no_cache_emits_no_cache_object() {
         );
         let ir = p
             .reader()
-            .read_response(crate::codec::test_host::HOST, &native)
+            .read_response(crate::codec::test_host::HOST, &tree::shared(&native))
             .unwrap();
         assert_eq!(ir.usage.cache_read_input_tokens, None);
         let out = p
             .writer()
             .write_response(crate::codec::test_host::HOST, &ir);
-        assert_eq!(out["usage"]["input_tokens"], json!(12));
+        assert_eq!(
+            tree::any(&out["usage"]["input_tokens"]),
+            tree::any(&json!(12))
+        );
 
         assert_eq!(
-            out["usage"]["cache_read_input_tokens"],
-            json!(0),
+            tree::any(&out["usage"]["cache_read_input_tokens"]),
+            tree::any(&json!(0)),
             "required cache counter present as 0 when no cache: {out}"
         );
-        assert_eq!(out["usage"]["cache_creation_input_tokens"], json!(0));
+        assert_eq!(
+            tree::any(&out["usage"]["cache_creation_input_tokens"]),
+            tree::any(&json!(0))
+        );
     }
 
     {
@@ -753,12 +793,15 @@ fn a2_roundtrip_usage_fidelity_no_cache_emits_no_cache_object() {
             native_response_with_usage("bedrock", json!({"inputTokens": 12, "outputTokens": 4}));
         let ir = p
             .reader()
-            .read_response(crate::codec::test_host::HOST, &native)
+            .read_response(crate::codec::test_host::HOST, &tree::shared(&native))
             .unwrap();
         let out = p
             .writer()
             .write_response(crate::codec::test_host::HOST, &ir);
-        assert_eq!(out["usage"]["inputTokens"], json!(12));
+        assert_eq!(
+            tree::any(&out["usage"]["inputTokens"]),
+            tree::any(&json!(12))
+        );
         assert!(
             out["usage"].get("cacheReadInputTokens").is_none(),
             "no spurious cache field: {out}"
@@ -774,7 +817,7 @@ fn a2_roundtrip_usage_fidelity_no_cache_emits_no_cache_object() {
         );
         let ir = p
             .reader()
-            .read_response(crate::codec::test_host::HOST, &native)
+            .read_response(crate::codec::test_host::HOST, &tree::shared(&native))
             .unwrap();
         assert_eq!(ir.usage.input_tokens, 12);
         assert_eq!(ir.usage.cache_read_input_tokens, None);
@@ -786,7 +829,7 @@ fn a2_roundtrip_usage_fidelity_no_cache_emits_no_cache_object() {
 /// (prompt_total + output).
 #[test]
 fn a2_billing_parity_and_fix() {
-    use serde_json::json;
+    use crate::common::tree::json;
 
     {
         let p = protocol_for("openai").unwrap();
@@ -796,7 +839,7 @@ fn a2_billing_parity_and_fix() {
         );
         let ir = p
             .reader()
-            .read_response(crate::codec::test_host::HOST, &native)
+            .read_response(crate::codec::test_host::HOST, &tree::shared(&native))
             .unwrap();
 
         assert_eq!(
@@ -813,7 +856,7 @@ fn a2_billing_parity_and_fix() {
         );
         let ir = p
             .reader()
-            .read_response(crate::codec::test_host::HOST, &native)
+            .read_response(crate::codec::test_host::HOST, &tree::shared(&native))
             .unwrap();
         assert_eq!(
             ir.usage.billable_tokens(),
@@ -829,7 +872,7 @@ fn a2_billing_parity_and_fix() {
         );
         let ir = p
             .reader()
-            .read_response(crate::codec::test_host::HOST, &native)
+            .read_response(crate::codec::test_host::HOST, &tree::shared(&native))
             .unwrap();
         assert_eq!(
             ir.usage.billable_tokens(),
@@ -846,7 +889,7 @@ fn a2_billing_parity_and_fix() {
         );
         let ir = p
             .reader()
-            .read_response(crate::codec::test_host::HOST, &native)
+            .read_response(crate::codec::test_host::HOST, &tree::shared(&native))
             .unwrap();
         assert_eq!(
             ir.usage.billable_tokens(),
@@ -863,7 +906,7 @@ fn a2_billing_parity_and_fix() {
         );
         let ir = p
             .reader()
-            .read_response(crate::codec::test_host::HOST, &native)
+            .read_response(crate::codec::test_host::HOST, &tree::shared(&native))
             .unwrap();
         assert_eq!(
             ir.usage.billable_tokens(),
@@ -899,7 +942,7 @@ fn a2_billing_parity_and_fix() {
         let native = native_response_with_usage(name, usage);
         let ir = p
             .reader()
-            .read_response(crate::codec::test_host::HOST, &native)
+            .read_response(crate::codec::test_host::HOST, &tree::shared(&native))
             .unwrap();
         assert_eq!(
             ir.usage.billable_tokens(),
@@ -913,7 +956,7 @@ fn a2_billing_parity_and_fix() {
 /// `cache_creation_input_tokens`, which is part of the OpenAI-family TOTAL prompt count.
 #[test]
 fn a2_cross_protocol_cache_creation_included_in_prompt_total() {
-    use serde_json::json;
+    use crate::common::tree::json;
     let anth = protocol_for("anthropic").unwrap();
     let native = native_response_with_usage(
         "anthropic",
@@ -921,7 +964,7 @@ fn a2_cross_protocol_cache_creation_included_in_prompt_total() {
     );
     let ir = anth
         .reader()
-        .read_response(crate::codec::test_host::HOST, &native)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&native))
         .unwrap();
     assert_eq!(ir.usage.input_tokens, 11);
     assert_eq!(ir.usage.cache_read_input_tokens, Some(20));
@@ -932,19 +975,22 @@ fn a2_cross_protocol_cache_creation_included_in_prompt_total() {
         .writer()
         .write_response(crate::codec::test_host::HOST, &ir);
     assert_eq!(
-        o["usage"]["prompt_tokens"],
-        json!(71),
+        tree::any(&o["usage"]["prompt_tokens"]),
+        tree::any(&json!(71)),
         "openai prompt_total includes cache_creation"
     );
-    assert_eq!(o["usage"]["total_tokens"], json!(76));
+    assert_eq!(
+        tree::any(&o["usage"]["total_tokens"]),
+        tree::any(&json!(76))
+    );
 
     let g = protocol_for("gemini")
         .unwrap()
         .writer()
         .write_response(crate::codec::test_host::HOST, &ir);
     assert_eq!(
-        g["usageMetadata"]["promptTokenCount"],
-        json!(71),
+        tree::any(&g["usageMetadata"]["promptTokenCount"]),
+        tree::any(&json!(71)),
         "gemini prompt_total includes cache_creation"
     );
 
@@ -953,8 +999,8 @@ fn a2_cross_protocol_cache_creation_included_in_prompt_total() {
         .writer()
         .write_response(crate::codec::test_host::HOST, &ir);
     assert_eq!(
-        r["usage"]["input_tokens"],
-        json!(71),
+        tree::any(&r["usage"]["input_tokens"]),
+        tree::any(&json!(71)),
         "responses input_total includes cache_creation"
     );
 
@@ -964,7 +1010,7 @@ fn a2_cross_protocol_cache_creation_included_in_prompt_total() {
 /// (f) UNDERFLOW edge case: a hostile/odd upstream where cached > prompt must NOT underflow.
 #[test]
 fn a2_cached_exceeds_prompt_saturates_to_zero() {
-    use serde_json::json;
+    use crate::common::tree::json;
 
     let p = protocol_for("openai").unwrap();
     let native = native_response_with_usage(
@@ -973,7 +1019,7 @@ fn a2_cached_exceeds_prompt_saturates_to_zero() {
     );
     let ir = p
         .reader()
-        .read_response(crate::codec::test_host::HOST, &native)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&native))
         .unwrap();
     assert_eq!(
         ir.usage.input_tokens, 0,
@@ -988,7 +1034,7 @@ fn a2_cached_exceeds_prompt_saturates_to_zero() {
     );
     let irg = pg
         .reader()
-        .read_response(crate::codec::test_host::HOST, &gnative)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&gnative))
         .unwrap();
     assert_eq!(
         irg.usage.input_tokens, 0,
@@ -1002,7 +1048,7 @@ fn a2_cached_exceeds_prompt_saturates_to_zero() {
     );
     let irr = pr
         .reader()
-        .read_response(crate::codec::test_host::HOST, &rnative)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&rnative))
         .unwrap();
     assert_eq!(
         irr.usage.input_tokens, 0,
@@ -1021,8 +1067,7 @@ fn test_gemini_json_array_framer_basic() {
     out.extend_from_slice(&f.feed(b"data: {\"candi"));
     out.extend_from_slice(&f.feed(b"dates\":[{\"index\":1}]}\n\n"));
     out.extend_from_slice(&f.finish());
-    let parsed: serde_json::Value =
-        serde_json::from_slice(&out).expect("framer output must be a valid JSON array");
+    let parsed: Value = tree::read(&out);
     let arr = parsed.as_array().expect("must be an array");
     assert_eq!(arr.len(), 2, "two chunks → two array elements");
     assert_eq!(arr[0]["candidates"][0]["index"], 0);
@@ -1049,8 +1094,7 @@ fn test_gemini_json_array_framer_empty_and_done() {
 fn test_finish_with_server_error_through_trait_object_is_gemini_500_internal() {
     let mut framer: Box<dyn ArrayStreamFramer> = Box::new(gemini::GeminiJsonArrayFramer::new());
     let out = framer.finish_with_server_error("boom");
-    let parsed: serde_json::Value =
-        serde_json::from_slice(&out).expect("server-error body must parse as a JSON array");
+    let parsed: Value = tree::read(&out);
     let arr = parsed.as_array().expect("array");
     assert_eq!(arr.len(), 1, "empty stream → single trailing error element");
     assert_eq!(arr[0]["error"]["code"], 500);
@@ -1065,8 +1109,7 @@ fn test_gemini_json_array_framer_finish_with_error_closes_array() {
     let mut f = GeminiJsonArrayFramer::new();
     let mut out = f.feed(b"data: {\"candidates\":[{\"index\":0}]}\n\n");
     out.extend_from_slice(&f.finish_with_error(500, "INTERNAL", "boom"));
-    let parsed: serde_json::Value =
-        serde_json::from_slice(&out).expect("error-terminated body must parse as JSON array");
+    let parsed: Value = tree::read(&out);
     let arr = parsed.as_array().expect("array");
     assert_eq!(arr.len(), 2, "one chunk + one trailing error element");
     assert_eq!(arr[1]["error"]["code"], 500);
@@ -1074,7 +1117,7 @@ fn test_gemini_json_array_framer_finish_with_error_closes_array() {
 
     let mut g = GeminiJsonArrayFramer::new();
     let only = g.finish_with_error(503, "UNAVAILABLE", "x");
-    let pv: serde_json::Value = serde_json::from_slice(&only).expect("parses");
+    let pv: Value = tree::read(&only);
     assert_eq!(pv.as_array().expect("array").len(), 1);
 }
 
@@ -1090,8 +1133,7 @@ fn test_gemini_json_array_framer_finish_signals_abort() {
     pre.extend_from_slice(&huge);
     let _ = f.feed(&pre);
     let out = f.finish();
-    let parsed: serde_json::Value =
-        serde_json::from_slice(&out).expect("aborted finish must still parse as JSON array");
+    let parsed: Value = tree::read(&out);
     let arr = parsed.as_array().expect("array");
     assert!(
         arr.iter().any(|el| el.get("error").is_some()),
@@ -1126,8 +1168,7 @@ fn test_gemini_json_array_surfaces_upstream_translate_abort() {
     );
 
     out.extend_from_slice(&framer.finish_for_translate(st.aborted()));
-    let parsed: serde_json::Value = serde_json::from_slice(&out)
-        .expect("aborted-translate finish must still parse as a JSON array");
+    let parsed: Value = tree::read(&out);
     let arr = parsed.as_array().expect("array");
     assert!(
             arr.iter().any(|el| el.get("error").is_some()),
@@ -1139,7 +1180,7 @@ fn test_gemini_json_array_surfaces_upstream_translate_abort() {
     let mut clean_out = clean_framer.feed(&clean_st.feed(crate::codec::test_host::HOST, chunk));
     let _ = clean_st.finish(crate::codec::test_host::HOST);
     clean_out.extend_from_slice(&clean_framer.finish_for_translate(clean_st.aborted()));
-    let clean: serde_json::Value = serde_json::from_slice(&clean_out).expect("clean finish parses");
+    let clean: Value = tree::read(&clean_out);
     assert!(
         clean
             .as_array()
@@ -1236,7 +1277,7 @@ fn stream_gemini_multi_citation_without_anthropic_state_is_audited() {
         let Some(json) = line.strip_prefix("data:") else {
             continue;
         };
-        let Ok(body) = serde_json::from_str::<serde_json::Value>(json.trim()) else {
+        let Ok(body) = serde_json::from_str::<Value>(json.trim()) else {
             continue;
         };
         assert!(
@@ -1244,11 +1285,11 @@ fn stream_gemini_multi_citation_without_anthropic_state_is_audited() {
             "no SSE event body may be a JSON array (a native Anthropic SDK crashes on it): {body}"
         );
         assert_ne!(
-            body.pointer("/delta/type").and_then(|t| t.as_str()),
+            tree::at(&body, "/delta/type").and_then(|t| t.as_str()),
             Some("citations_delta"),
             "unrepresentable source cannot become a native citation: {body}"
         );
-        if let Some(delta) = body.pointer("/delta/text").and_then(|text| text.as_str()) {
+        if let Some(delta) = tree::at(&body, "/delta/text").and_then(|text| text.as_str()) {
             answer.push_str(delta);
         }
     }
@@ -1272,12 +1313,12 @@ fn stream_gemini_multi_citation_yields_separate_single_object_cohere_events() {
     out.extend_from_slice(&st.finish(crate::codec::test_host::HOST));
     let text = String::from_utf8(out).expect("cohere SSE is utf-8");
 
-    let mut citation_bodies: Vec<serde_json::Value> = Vec::new();
+    let mut citation_bodies: Vec<Value> = Vec::new();
     for line in text.lines() {
         let Some(json) = line.strip_prefix("data:") else {
             continue;
         };
-        let Ok(body) = serde_json::from_str::<serde_json::Value>(json.trim()) else {
+        let Ok(body) = serde_json::from_str::<Value>(json.trim()) else {
             continue;
         };
 
@@ -1286,8 +1327,7 @@ fn stream_gemini_multi_citation_yields_separate_single_object_cohere_events() {
             "no SSE event body may be a JSON array: {body}"
         );
         if body.get("type").and_then(|t| t.as_str()) == Some("citation-start") {
-            let citations = body
-                .pointer("/delta/message/citations")
+            let citations = tree::at(&body, "/delta/message/citations")
                 .expect("a citation-start carries delta.message.citations");
 
             assert!(
@@ -1308,7 +1348,7 @@ fn stream_gemini_multi_citation_yields_separate_single_object_cohere_events() {
     let urls: Vec<String> = citation_bodies
         .iter()
         .filter_map(|b| {
-            b.pointer("/delta/message/citations/sources/0/document/url")
+            tree::at(&b, "/delta/message/citations/sources/0/document/url")
                 .and_then(|u| u.as_str())
                 .map(|s| s.to_string())
         })
@@ -1350,8 +1390,8 @@ fn stream_anthropic_single_citations_project_to_valid_gemini_citation_metadata()
         let (_, body) = writer
             .write_response_event(crate::codec::test_host::HOST, &mk(url))
             .expect("each single-citation delta emits a Gemini citationMetadata chunk");
-        let sources = body
-            .pointer("/candidates/0/citationMetadata/citationSources")
+        let body = tree::own(&body);
+        let sources = tree::at(&body, "/candidates/0/citationMetadata/citationSources")
             .and_then(|s| s.as_array())
             .expect("a valid Gemini chunk carries candidate-level citationSources[]");
         assert_eq!(sources.len(), 1, "one citation per delta → one source");
@@ -1594,13 +1634,13 @@ fn test_bedrock_reader_emits_delta_before_stop_for_anthropic_ingress() {
     events.extend(reader.read_response_events(
         crate::codec::test_host::HOST,
         "",
-        &serde_json::json!({"type": "messageStop", "stopReason": "end_turn"}),
+        &tree::shared(&json!({"type": "messageStop", "stopReason": "end_turn"})),
         &mut state,
     ));
     events.extend(reader.read_response_events(
         crate::codec::test_host::HOST,
         "",
-        &serde_json::json!({"type": "metadata", "usage": {"inputTokens": 5, "outputTokens": 2}}),
+        &tree::shared(&json!({"type": "metadata", "usage": {"inputTokens": 5, "outputTokens": 2}})),
         &mut state,
     ));
 
@@ -1751,14 +1791,13 @@ fn openai_egress_without_include_usage_emits_no_usage_chunk() {
         if data.trim() == "[DONE]" {
             continue;
         }
-        let v: serde_json::Value = crate::codec::json::legacy::parse(data.as_bytes())
-            .expect("each SSE chunk is valid JSON");
+        let v: Value = tree::read(data.as_bytes());
         assert!(
             v.get("usage").is_none(),
             "an opted-out client must receive NO usage object; got:\n{data}"
         );
         assert!(
-            v.pointer("/choices")
+            tree::at(&v, "/choices")
                 .and_then(|c| c.as_array())
                 .map(|a| !a.is_empty())
                 .unwrap_or(true),
@@ -1812,12 +1851,10 @@ fn openai_egress_multi_tool_stream_uses_0_based_tool_call_indices() {
     let mut opens: Vec<(String, i64)> = Vec::new();
     let mut all_indices: Vec<i64> = Vec::new();
     for data in out.lines().filter_map(|l| l.strip_prefix("data: ")) {
-        let Ok(v) = crate::codec::json::legacy::parse::<serde_json::Value>(data.as_bytes()) else {
+        let Ok(v) = crate::codec::json::parse::<Value>(data.as_bytes()) else {
             continue;
         };
-        let Some(calls) = v
-            .pointer("/choices/0/delta/tool_calls")
-            .and_then(|c| c.as_array())
+        let Some(calls) = tree::at(&v, "/choices/0/delta/tool_calls").and_then(|c| c.as_array())
         else {
             continue;
         };
@@ -1827,7 +1864,7 @@ fn openai_egress_multi_tool_stream_uses_0_based_tool_call_indices() {
                 .and_then(|i| i.as_i64())
                 .expect("tool_call index");
             all_indices.push(idx);
-            if let Some(name) = c.pointer("/function/name").and_then(|n| n.as_str()) {
+            if let Some(name) = tree::at(&c, "/function/name").and_then(|n| n.as_str()) {
                 opens.push((name.to_string(), idx));
             }
         }
@@ -1976,21 +2013,20 @@ fn test_translate_anthropic_egress_to_bedrock_ingress_binary_frames() {
         .iter()
         .find(|(et, _)| et == "metadata")
         .expect("a metadata frame");
-    let mv: serde_json::Value =
-        serde_json::from_slice(&meta.1).expect("valid metadata JSON payload");
+    let mv: Value = tree::read(&meta.1);
     assert_eq!(
-        mv.pointer("/usage/inputTokens").and_then(|x| x.as_u64()),
+        tree::at(&mv, "/usage/inputTokens").and_then(|x| x.as_u64()),
         Some(5),
         "metadata usage inputTokens round-trips; got {mv}"
     );
     assert_eq!(
-        mv.pointer("/usage/outputTokens").and_then(|x| x.as_u64()),
+        tree::at(&mv, "/usage/outputTokens").and_then(|x| x.as_u64()),
         Some(2),
         "metadata usage outputTokens round-trips; got {mv}"
     );
 
     assert!(
-        mv.pointer("/metrics/latencyMs")
+        tree::at(&mv, "/metrics/latencyMs")
             .and_then(|x| x.as_u64())
             .is_some(),
         "metadata must carry a real metrics.latencyMs; got {mv}"
@@ -2000,9 +2036,9 @@ fn test_translate_anthropic_egress_to_bedrock_ingress_binary_frames() {
         .iter()
         .find(|(et, _)| et == "contentBlockDelta")
         .expect("a contentBlockDelta frame");
-    let v: serde_json::Value = serde_json::from_slice(&delta.1).expect("valid JSON payload");
+    let v: Value = tree::read(&delta.1);
     assert_eq!(
-        v.pointer("/delta/text").and_then(|x| x.as_str()),
+        tree::at(&v, "/delta/text").and_then(|x| x.as_str()),
         Some("Hi"),
         "delta text round-trips; got {v}"
     );
@@ -2059,9 +2095,9 @@ fn test_translate_anthropic_text_to_bedrock_ingress_has_no_content_block_start()
         .iter()
         .find(|(et, _)| et == "contentBlockDelta")
         .expect("a contentBlockDelta frame");
-    let v: serde_json::Value = serde_json::from_slice(&delta.1).expect("valid JSON payload");
+    let v: Value = tree::read(&delta.1);
     assert_eq!(
-        v.pointer("/delta/text").and_then(|x| x.as_str()),
+        tree::at(&v, "/delta/text").and_then(|x| x.as_str()),
         Some("Hello")
     );
 }
@@ -2105,9 +2141,9 @@ fn test_translate_anthropic_reasoning_to_bedrock_ingress_uses_delta_not_start() 
     let reasoning_text: String = frames
         .iter()
         .filter(|(et, _)| et == "contentBlockDelta")
-        .filter_map(|(_, body)| serde_json::from_slice::<serde_json::Value>(body).ok())
+        .filter_map(|(_, body)| tree::try_read(body))
         .filter_map(|v| {
-            v.pointer("/delta/reasoningContent/text")
+            tree::at(&v, "/delta/reasoningContent/text")
                 .and_then(|x| x.as_str())
                 .map(|s| s.to_string())
         })
@@ -2119,10 +2155,9 @@ fn test_translate_anthropic_reasoning_to_bedrock_ingress_uses_delta_not_start() 
     let has_signature = frames
         .iter()
         .filter(|(et, _)| et == "contentBlockDelta")
-        .filter_map(|(_, body)| serde_json::from_slice::<serde_json::Value>(body).ok())
+        .filter_map(|(_, body)| tree::try_read(body))
         .any(|v| {
-            v.pointer("/delta/reasoningContent/signature")
-                .and_then(|x| x.as_str())
+            tree::at(&v, "/delta/reasoningContent/signature").and_then(|x| x.as_str())
                 == Some("sig-xyz")
         });
     assert!(
@@ -2175,15 +2210,14 @@ fn test_translate_anthropic_egress_to_bedrock_ingress_tool_call() {
         .iter()
         .find(|(et, _)| et == "contentBlockStart")
         .expect("a contentBlockStart frame");
-    let v: serde_json::Value = serde_json::from_slice(&start.1).expect("valid JSON payload");
+    let v: Value = tree::read(&start.1);
     assert_eq!(
-        v.pointer("/start/toolUse/name").and_then(|x| x.as_str()),
+        tree::at(&v, "/start/toolUse/name").and_then(|x| x.as_str()),
         Some("get_weather"),
         "toolUse name round-trips; got {v}"
     );
 
-    let emitted_tool_id = v
-        .pointer("/start/toolUse/toolUseId")
+    let emitted_tool_id = tree::at(&v, "/start/toolUse/toolUseId")
         .and_then(|x| x.as_str())
         .expect("toolUseId present");
     assert!(
@@ -2200,9 +2234,9 @@ fn test_translate_anthropic_egress_to_bedrock_ingress_tool_call() {
         .iter()
         .find(|(et, _)| et == "contentBlockDelta")
         .expect("a contentBlockDelta frame");
-    let dv: serde_json::Value = serde_json::from_slice(&delta.1).expect("valid JSON payload");
+    let dv: Value = tree::read(&delta.1);
     assert!(
-        dv.pointer("/delta/toolUse/input").is_some(),
+        tree::at(&dv, "/delta/toolUse/input").is_some(),
         "tool input delta round-trips through the binary encoder; got {dv}"
     );
 }
@@ -2215,8 +2249,8 @@ fn cohere_stream_truncated_tool_call_is_closed_before_message_stop() {
     let mut t = StreamTranslate::new("anthropic", "cohere").expect("anthropic ingress translator");
     let mut out = String::new();
     for frame in [
-        serde_json::json!({"type": "message-start", "id": "run-1"}),
-        serde_json::json!({
+        json!({"type": "message-start", "id": "run-1"}),
+        json!({
             "type": "tool-call-start",
             "index": 0,
             "delta": {"message": {"tool_calls": {
@@ -2225,14 +2259,14 @@ fn cohere_stream_truncated_tool_call_is_closed_before_message_stop() {
                 "function": {"name": "get_weather", "arguments": ""}
             }}}
         }),
-        serde_json::json!({
+        json!({
             "type": "tool-call-delta",
             "index": 0,
             "delta": {"message": {"tool_calls": {
                 "function": {"arguments": "{\"city\":\"SF\"}"}
             }}}
         }),
-        serde_json::json!({
+        json!({
             "type": "message-end",
             "delta": {"finish_reason": "COMPLETE", "usage": {"tokens": {"input_tokens": 3, "output_tokens": 4}}}
         }),
@@ -2360,8 +2394,8 @@ fn cohere_truncated_tool_call_survives_gemini_ingress() {
     let mut t = StreamTranslate::new("gemini", "cohere").expect("gemini ingress translator");
     let mut out = String::new();
     for frame in [
-        serde_json::json!({"type": "message-start", "id": "run-1"}),
-        serde_json::json!({
+        json!({"type": "message-start", "id": "run-1"}),
+        json!({
             "type": "tool-call-start",
             "index": 0,
             "delta": {"message": {"tool_calls": {
@@ -2370,7 +2404,7 @@ fn cohere_truncated_tool_call_survives_gemini_ingress() {
                 "function": {"name": "get_weather", "arguments": "{\"city\":\"SF\"}"}
             }}}
         }),
-        serde_json::json!({
+        json!({
             "type": "message-end",
             "delta": {"finish_reason": "COMPLETE", "usage": {"tokens": {"input_tokens": 3, "output_tokens": 4}}}
         }),
@@ -2602,11 +2636,11 @@ fn anthropic_image_stream_to_bedrock_ingress_has_no_orphan_content_block_stop() 
     let started: std::collections::BTreeSet<u64> = frames
         .iter()
         .filter(|(et, _)| et == "contentBlockStart")
-        .filter_map(|(_, payload)| serde_json::from_slice::<serde_json::Value>(payload).ok())
+        .filter_map(|(_, payload)| tree::try_read(payload))
         .filter_map(|v| v.get("contentBlockIndex").and_then(|i| i.as_u64()))
         .collect();
     for (et, payload) in frames.iter().filter(|(et, _)| et == "contentBlockStop") {
-        let v: serde_json::Value = serde_json::from_slice(payload).expect("valid JSON payload");
+        let v: Value = tree::read(payload);
         let idx = v
             .get("contentBlockIndex")
             .and_then(|i| i.as_u64())
@@ -2662,7 +2696,7 @@ fn test_translate_error_to_bedrock_ingress_is_exception_frame() {
     assert_eq!(total_len, raw.len(), "total_len matches the bytes emitted");
 
     let payload = &raw[12 + headers_len..total_len - 4];
-    let v: serde_json::Value = serde_json::from_slice(payload).expect("valid JSON payload");
+    let v: Value = tree::read(payload);
     assert!(
         v.get("message").and_then(|m| m.as_str()).is_some(),
         "exception frame carries a JSON message body; got {v}"
@@ -2711,11 +2745,10 @@ fn test_translate_to_gemini_tool_call_single_functioncall_part() {
     out.push_str(&String::from_utf8(t.finish(crate::codec::test_host::HOST)).unwrap());
 
     let payloads = data_payloads(&out);
-    let func_parts: Vec<&serde_json::Value> = payloads
+    let func_parts: Vec<&Value> = payloads
         .iter()
         .filter_map(|p| {
-            p.pointer("/candidates/0/content/parts")
-                .and_then(|parts| parts.as_array())
+            tree::at(&p, "/candidates/0/content/parts").and_then(|parts| parts.as_array())
         })
         .flatten()
         .filter_map(|part| part.get("functionCall"))
@@ -2728,12 +2761,12 @@ fn test_translate_to_gemini_tool_call_single_functioncall_part() {
         );
     let func = func_parts[0];
     assert_eq!(
-        func.pointer("/name").and_then(|n| n.as_str()),
+        tree::at(&func, "/name").and_then(|n| n.as_str()),
         Some("get_weather"),
         "the single functionCall part must carry the name; got:\n{out}"
     );
     assert_eq!(
-        func.pointer("/args/city").and_then(|c| c.as_str()),
+        tree::at(&func, "/args/city").and_then(|c| c.as_str()),
         Some("SF"),
         "the single functionCall part must carry the args; got:\n{out}"
     );
@@ -2788,12 +2821,12 @@ fn test_translate_bedrock_eventstream_split_chunks() {
 }
 
 /// Collect the JSON payloads of all `data:` lines (excluding `[DONE]`).
-fn data_payloads(out: &str) -> Vec<serde_json::Value> {
+fn data_payloads(out: &str) -> Vec<Value> {
     out.lines()
         .filter_map(|l| l.strip_prefix("data:"))
         .map(|s| s.trim())
         .filter(|s| *s != "[DONE]")
-        .filter_map(|s| serde_json::from_str(s).ok())
+        .filter_map(|s| tree::try_read(s))
         .collect()
 }
 
@@ -2818,17 +2851,15 @@ fn test_translate_anthropic_egress_to_openai_ingress() {
     );
     let payloads = data_payloads(&out);
     assert!(
-        payloads.iter().any(|p| p
-            .pointer("/choices/0/delta/content")
-            .and_then(|v| v.as_str())
-            == Some("hi")),
+        payloads.iter().any(
+            |p| tree::at(&p, "/choices/0/delta/content").and_then(|v| v.as_str()) == Some("hi")
+        ),
         "translated content 'hi' missing; got {out}"
     );
     assert!(
-        payloads.iter().any(|p| p
-            .pointer("/choices/0/finish_reason")
-            .and_then(|v| v.as_str())
-            == Some("stop")),
+        payloads.iter().any(
+            |p| tree::at(&p, "/choices/0/finish_reason").and_then(|v| v.as_str()) == Some("stop")
+        ),
         "finish_reason 'stop' missing; got {out}"
     );
     assert!(
@@ -2893,7 +2924,7 @@ fn test_translate_anthropic_egress_to_gemini_ingress_preserves_input_tokens() {
 
     let usage = payloads
         .iter()
-        .find_map(|p| p.pointer("/usageMetadata"))
+        .find_map(|p| tree::at(&p, "/usageMetadata"))
         .unwrap_or_else(|| panic!("no usageMetadata in translated stream; got {out}"));
     assert_eq!(
         usage.get("promptTokenCount").and_then(|v| v.as_u64()),
@@ -2913,28 +2944,26 @@ fn test_anthropic_stream_usage_roundtrips_input_and_output_tokens() {
     let writer = AnthropicWriter;
     let mut state = crate::codec::ir::StreamDecodeState::default();
 
-    let start_in = serde_json::json!({
+    let start_in = json!({
         "type":"message_start",
         "message":{"role":"assistant","usage":{"input_tokens":42,"output_tokens":0}}
     });
     let start_evs = reader.read_response_events(
         crate::codec::test_host::HOST,
         "message_start",
-        &start_in,
+        &tree::shared(&start_in),
         &mut state,
     );
     let (_et, start_out) = writer
         .write_response_event(crate::codec::test_host::HOST, &start_evs[0])
         .expect("message_start writes");
     assert_eq!(
-        start_out
-            .pointer("/message/usage/input_tokens")
-            .and_then(|v| v.as_u64()),
+        tree::at(&tree::own(&start_out), "/message/usage/input_tokens").and_then(|v| v.as_u64()),
         Some(42),
         "message_start must round-trip input_tokens"
     );
 
-    let delta_in = serde_json::json!({
+    let delta_in = json!({
         "type":"message_delta",
         "delta":{"stop_reason":"end_turn"},
         "usage":{"output_tokens":7}
@@ -2942,16 +2971,14 @@ fn test_anthropic_stream_usage_roundtrips_input_and_output_tokens() {
     let delta_evs = reader.read_response_events(
         crate::codec::test_host::HOST,
         "message_delta",
-        &delta_in,
+        &tree::shared(&delta_in),
         &mut state,
     );
     let (_et, delta_out) = writer
         .write_response_event(crate::codec::test_host::HOST, &delta_evs[0])
         .expect("message_delta writes");
     assert_eq!(
-        delta_out
-            .pointer("/usage/output_tokens")
-            .and_then(|v| v.as_u64()),
+        tree::at(&tree::own(&delta_out), "/usage/output_tokens").and_then(|v| v.as_u64()),
         Some(7),
         "message_delta must round-trip output_tokens"
     );
@@ -2985,15 +3012,13 @@ fn test_translate_anthropic_egress_to_cohere_ingress() {
 
     assert!(
         payloads.iter().any(|p| p["type"] == "content-delta"
-            && p.pointer("/delta/message/content/text")
-                .and_then(|v| v.as_str())
-                == Some("hi")),
+            && tree::at(&p, "/delta/message/content/text").and_then(|v| v.as_str()) == Some("hi")),
         "missing cohere content-delta carrying 'hi'; got {out}"
     );
 
     assert!(
         payloads.iter().any(|p| p["type"] == "message-end"
-            && p.pointer("/delta/finish_reason").and_then(|v| v.as_str()) == Some("COMPLETE")),
+            && tree::at(&p, "/delta/finish_reason").and_then(|v| v.as_str()) == Some("COMPLETE")),
         "missing cohere message-end COMPLETE; got {out}"
     );
 }
@@ -3052,7 +3077,7 @@ fn responses_ingress_terminal_error_continues_the_live_stream_identity() {
     let created_id = payloads
         .iter()
         .find(|p| p.get("type").and_then(|v| v.as_str()) == Some("response.created"))
-        .and_then(|p| p.pointer("/response/id"))
+        .and_then(|p| tree::at(&p, "/response/id"))
         .and_then(|v| v.as_str())
         .expect("response.created carries the stream's response id")
         .to_string();
@@ -3079,7 +3104,7 @@ fn responses_ingress_terminal_error_continues_the_live_stream_identity() {
         "the failure event must CONTINUE the stream's sequence (last {last_seq}), got {seq}: {data}"
     );
     assert_eq!(
-        data.pointer("/response/id").and_then(|v| v.as_str()),
+        tree::at(&tree::own(&data), "/response/id").and_then(|v| v.as_str()),
         Some(created_id.as_str()),
         "the failure event must carry the id the stream opened on: {data}"
     );
@@ -3112,8 +3137,7 @@ fn test_translate_openai_include_usage_egress_to_bedrock_ingress_single_metadata
         "a native ConverseStream emits exactly ONE metadata frame; got {}",
         metadata.len()
     );
-    let md: serde_json::Value =
-        serde_json::from_slice(&metadata[0].1).expect("metadata payload is JSON");
+    let md: Value = tree::read(&metadata[0].1);
     assert_eq!(
         md["usage"]["inputTokens"], 7,
         "metadata must carry the REAL input tokens, not a zero frame; got {md}"
@@ -3190,8 +3214,7 @@ fn test_translate_openai_no_include_usage_egress_to_bedrock_ingress_emits_metada
         frames.iter().map(|(et, _)| et.as_str()).collect::<Vec<_>>()
     );
 
-    let md: serde_json::Value =
-        serde_json::from_slice(&metadata[0].1).expect("metadata payload is JSON");
+    let md: Value = tree::read(&metadata[0].1);
     assert_eq!(md["usage"]["inputTokens"], 0);
     assert_eq!(md["usage"]["outputTokens"], 0);
 
@@ -3258,7 +3281,7 @@ fn test_translate_tool_call_fidelity() {
     let emitted = data_payloads(&out)
         .into_iter()
         .find_map(|p| {
-            p.pointer("/content_block/id")
+            tree::at(&p, "/content_block/id")
                 .and_then(|v| v.as_str())
                 .map(String::from)
         })
@@ -3398,9 +3421,9 @@ fn test_parse_sse_frame_concatenates_multiple_data_lines() {
     assert_eq!(et, "e");
     assert_eq!(data, "{\"a\":1,\n\"b\":2}");
 
-    let v: serde_json::Value = serde_json::from_str(&data).expect("joined data parses");
-    assert_eq!(v.get("a"), Some(&serde_json::json!(1)));
-    assert_eq!(v.get("b"), Some(&serde_json::json!(2)));
+    let v: Value = tree::read_str(&data);
+    assert_eq!(v.get("a"), Some(&json!(1)));
+    assert_eq!(v.get("b"), Some(&json!(2)));
 }
 
 /// A frame carrying only an `event:` line (no `data:`) must return None.
@@ -3533,7 +3556,7 @@ fn test_sse_ingress_overflow_abort_emits_native_error_frame() {
         .find_map(|l| l.strip_prefix("data:"))
         .map(|s| s.trim())
         .expect("error frame carries a data: line");
-    let v: serde_json::Value = serde_json::from_str(data_line).expect("error frame data: is JSON");
+    let v: Value = tree::read_str(data_line);
     assert_eq!(
         v.get("type").and_then(|x| x.as_str()),
         Some("error"),
@@ -3612,7 +3635,7 @@ fn test_feed_large_frame_many_chunks() {
 
 #[test]
 fn test_anthropic_read_response_decode() {
-    let data = serde_json::json!({
+    let data = json!({
         "role": "assistant",
         "content": [{"type": "text", "text": "hi"}],
         "stop_reason": "end_turn",
@@ -3626,7 +3649,7 @@ fn test_anthropic_read_response_decode() {
 
     let reader = AnthropicReader;
     let resp = reader
-        .read_response(crate::codec::test_host::HOST, &data)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&data))
         .expect("should parse");
 
     assert_eq!(resp.role, crate::codec::ir::IrRole::Assistant);
@@ -3645,7 +3668,7 @@ fn test_anthropic_read_response_decode() {
 
 #[test]
 fn test_openai_read_response_decode() {
-    let data = serde_json::json!({
+    let data = json!({
         "choices": [{
             "message": {"role": "assistant", "content": "hi"},
             "finish_reason": "stop"
@@ -3658,7 +3681,7 @@ fn test_openai_read_response_decode() {
 
     let reader = OpenAiReader;
     let resp = reader
-        .read_response(crate::codec::test_host::HOST, &data)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&data))
         .expect("should parse");
 
     assert_eq!(resp.role, crate::codec::ir::IrRole::Assistant);
@@ -3677,7 +3700,7 @@ fn test_openai_read_response_decode() {
 
 #[test]
 fn test_cross_protocol_openai_to_anthropic() {
-    let openai_data = serde_json::json!({
+    let openai_data = json!({
         "choices": [{
             "message": {"role": "assistant", "content": "hi"},
             "finish_reason": "stop"
@@ -3689,7 +3712,7 @@ fn test_cross_protocol_openai_to_anthropic() {
     });
 
     let ir_resp = OpenAiReader
-        .read_response(crate::codec::test_host::HOST, &openai_data)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&openai_data))
         .expect("OpenAI read");
     let anthropic_json = anthropic_writer().write_response(crate::codec::test_host::HOST, &ir_resp);
 
@@ -3716,7 +3739,7 @@ fn test_cross_protocol_openai_to_anthropic() {
 
 #[test]
 fn test_cross_protocol_anthropic_to_openai() {
-    let anthropic_data = serde_json::json!({
+    let anthropic_data = json!({
         "role": "assistant",
         "content": [{"type": "text", "text": "hi"}],
         "stop_reason": "end_turn",
@@ -3729,7 +3752,10 @@ fn test_cross_protocol_anthropic_to_openai() {
     });
 
     let ir_resp = AnthropicReader
-        .read_response(crate::codec::test_host::HOST, &anthropic_data)
+        .read_response(
+            crate::codec::test_host::HOST,
+            &tree::shared(&anthropic_data),
+        )
         .expect("Anthropic read");
     let openai_json = openai_writer().write_response(crate::codec::test_host::HOST, &ir_resp);
 
@@ -3757,7 +3783,7 @@ fn test_cross_protocol_anthropic_to_openai() {
 
 #[test]
 fn test_cross_protocol_tool_use_response() {
-    let openai_data = serde_json::json!({
+    let openai_data = json!({
         "choices": [{
             "message": {
                 "role": "assistant",
@@ -3776,7 +3802,7 @@ fn test_cross_protocol_tool_use_response() {
     });
 
     let ir_resp = OpenAiReader
-        .read_response(crate::codec::test_host::HOST, &openai_data)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&openai_data))
         .expect("OpenAI read");
 
     assert_eq!(ir_resp.content.len(), 1);
@@ -3786,9 +3812,9 @@ fn test_cross_protocol_tool_use_response() {
     {
         assert_eq!(id, "call_1");
         assert_eq!(name, "f");
-        match input {
-            serde_json::Value::Object(obj) => {
-                assert_eq!(obj.get("x"), Some(&serde_json::json!(1)));
+        match tree::own(input) {
+            obj if obj.is_object() => {
+                assert_eq!(obj.get("x"), Some(&json!(1)));
             }
             _ => panic!("input should be Object"),
         }
@@ -3812,9 +3838,9 @@ fn test_cross_protocol_tool_use_response() {
         assert_eq!(first_block.get("name").and_then(|v| v.as_str()), Some("f"));
 
         if let Some(input_val) = first_block.get("input") {
-            match input_val {
-                serde_json::Value::Object(obj) => {
-                    assert_eq!(obj.get("x"), Some(&serde_json::json!(1)));
+            match tree::own(input_val) {
+                obj if obj.is_object() => {
+                    assert_eq!(obj.get("x"), Some(&json!(1)));
                 }
                 _ => panic!("input should be Object"),
             }
@@ -3915,7 +3941,7 @@ fn test_tool_id_remap_response_round_trip_through_seam() {
     let mut ir = OpenAiReader
         .read_response(
             crate::codec::test_host::HOST,
-            &serde_json::json!({
+            &tree::shared(&json!({
                 "choices": [{
                     "message": {
                         "role": "assistant",
@@ -3928,7 +3954,7 @@ fn test_tool_id_remap_response_round_trip_through_seam() {
                     "finish_reason": "tool_calls"
                 }],
                 "usage": {"prompt_tokens": 5, "completion_tokens": 3}
-            }),
+            })),
         )
         .expect("OpenAI read");
     ToolIdRemap::default().remap_response("anthropic", &mut ir);
@@ -3990,7 +4016,7 @@ fn test_tool_id_remap_event_reshapes_block_start() {
 
 #[test]
 fn test_same_protocol_roundtrip_idempotence() {
-    let original_data = serde_json::json!({
+    let original_data = json!({
         "id": "msg_01TestRoundtripIdempotence",
         "type": "message",
         "role": "assistant",
@@ -4013,7 +4039,7 @@ fn test_same_protocol_roundtrip_idempotence() {
     let writer = AnthropicWriter;
 
     let ir1 = reader
-        .read_response(crate::codec::test_host::HOST, &original_data)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&original_data))
         .expect("first read");
 
     let written_json = writer.write_response(crate::codec::test_host::HOST, &ir1);
@@ -4027,7 +4053,7 @@ fn test_same_protocol_roundtrip_idempotence() {
 
 #[test]
 fn test_gemini_decode() {
-    let j = serde_json::json!({
+    let j = json!({
         "systemInstruction": {
             "parts": [{"text": "You are a helpful assistant."}]
         },
@@ -4065,7 +4091,7 @@ fn test_gemini_decode() {
 
     let reader = GeminiReader;
     let ir = reader
-        .read_request(&j)
+        .read_request(&tree::shared(&j))
         .expect("read_request should succeed");
 
     assert_eq!(ir.system.len(), 1);
@@ -4158,7 +4184,7 @@ fn test_gemini_decode() {
 
 #[test]
 fn test_gemini_roundtrip_identity() {
-    let j = serde_json::json!({
+    let j = json!({
         "model": "gemini-pro",
         "systemInstruction": {"parts": [{"text": "You are a helpful assistant."}]},
         "contents": [
@@ -4173,11 +4199,15 @@ fn test_gemini_roundtrip_identity() {
     let writer = GeminiWriter;
 
     let ir = reader
-        .read_request(&j)
+        .read_request(&tree::shared(&j))
         .expect("read_request should succeed");
     let roundtrip = writer.write_request(crate::codec::test_host::HOST, &ir);
 
-    assert_eq!(roundtrip, j, "round-trip must be byte-identical");
+    assert_eq!(
+        tree::any(&roundtrip),
+        tree::any(&j),
+        "round-trip must be byte-identical"
+    );
 }
 
 #[test]
@@ -4188,10 +4218,12 @@ fn test_gemini_protocol_resolves() {
     let reader = proto.reader();
     let writer = proto.writer();
 
-    let j = serde_json::json!({
+    let j = json!({
         "contents": [{"role": "user", "parts": [{"text": "test"}]}]
     });
-    let ir = reader.read_request(&j).expect("reader should parse");
+    let ir = reader
+        .read_request(&tree::shared(&j))
+        .expect("reader should parse");
     assert_eq!(ir.messages.len(), 1);
 
     let output = writer.write_request(crate::codec::test_host::HOST, &ir);
@@ -4321,8 +4353,7 @@ fn same_proto_openai_opted_out_strips_trailing_usage_chunk() {
         if data.trim() == "[DONE]" {
             continue;
         }
-        let v: serde_json::Value = crate::codec::json::legacy::parse(data.as_bytes())
-            .expect("each SSE chunk is valid JSON");
+        let v: Value = tree::read(data.as_bytes());
         let usage_obj = v.get("usage").is_some_and(|u| u.is_object());
         let choices_empty = v
             .get("choices")
@@ -4369,8 +4400,7 @@ fn same_proto_openai_opted_in_keeps_trailing_usage_chunk() {
             if data.trim() == "[DONE]" {
                 return false;
             }
-            let v: serde_json::Value =
-                crate::codec::json::legacy::parse(data.as_bytes()).expect("valid JSON");
+            let v: Value = tree::read(data.as_bytes());
             v.get("usage").is_some_and(|u| u.is_object())
                 && v.get("choices")
                     .and_then(|c| c.as_array())
@@ -4412,8 +4442,7 @@ fn same_proto_openai_opted_out_strips_usage_from_every_chunk() {
         if data.trim() == "[DONE]" {
             continue;
         }
-        let v: serde_json::Value = crate::codec::json::legacy::parse(data.as_bytes())
-            .expect("each SSE chunk is valid JSON");
+        let v: Value = tree::read(data.as_bytes());
         assert!(
             v.get("usage").is_none(),
             "opted-out client must see NO `usage` key on any chunk; got:\n{data}"
@@ -4506,8 +4535,7 @@ fn same_proto_openai_opted_out_preserves_usage_text_in_content() {
         if data.trim() == "[DONE]" {
             continue;
         }
-        let v: serde_json::Value =
-            crate::codec::json::legacy::parse(data.as_bytes()).expect("valid JSON");
+        let v: Value = tree::read(data.as_bytes());
 
         assert!(
             v.get("usage").is_none(),
@@ -4671,9 +4699,7 @@ fn fold_path_merges_trailing_usage_detail_sub_buckets_end_to_end() {
         .find(|(ev, _)| ev == "response.completed")
         .map(|(_, json)| json)
         .expect("the responses stream ends with response.completed");
-    let usage = completed
-        .pointer("/response/usage")
-        .expect("response.completed carries usage");
+    let usage = tree::at(&completed, "/response/usage").expect("response.completed carries usage");
     assert_eq!(usage["input_tokens"], 10, "{usage}");
     assert_eq!(usage["output_tokens"], 20, "{usage}");
     assert_eq!(
@@ -4692,7 +4718,7 @@ fn test_buffered_as_stream_remaps_tool_ids_exactly_once() {
         content: vec![crate::codec::ir::IrBlock::ToolUse {
             id: "call_abc".to_string(),
             name: "get_weather".to_string(),
-            input: serde_json::json!({"city": "Paris"}),
+            input: tree::shared(&json!({"city": "Paris"})),
             cache_control: None,
             thought_signature: None,
         }],
@@ -4736,7 +4762,7 @@ fn test_buffered_as_stream_remaps_tool_ids_exactly_once() {
     let emitted = data_payloads(&out)
         .into_iter()
         .find_map(|p| {
-            p.pointer("/content_block/id")
+            tree::at(&p, "/content_block/id")
                 .and_then(|v| v.as_str())
                 .map(String::from)
         })
@@ -4817,7 +4843,7 @@ fn a_translated_stream_into_responses_carries_the_host_clock_created_at() {
     let stamps: Vec<u64> = text
         .lines()
         .filter_map(|l| l.strip_prefix("data: "))
-        .filter_map(|d| serde_json::from_str::<serde_json::Value>(d).ok())
+        .filter_map(|d| tree::try_read(d))
         .filter_map(|v| v["response"]["created_at"].as_u64())
         .collect();
     assert!(
@@ -4841,7 +4867,7 @@ fn an_anthropic_tool_call_id_reaches_an_openai_client_remapped_and_unleaked() {
     let ir_resp = AnthropicReader
         .read_response(
             crate::codec::test_host::HOST,
-            &serde_json::json!({
+            &tree::shared(&json!({
                 "id": "msg_x",
                 "type": "message",
                 "role": "assistant",
@@ -4854,7 +4880,7 @@ fn an_anthropic_tool_call_id_reaches_an_openai_client_remapped_and_unleaked() {
                 "model": "claude-3",
                 "stop_reason": "tool_use",
                 "usage": {"input_tokens": 3, "output_tokens": 2}
-            }),
+            })),
         )
         .expect("anthropic read");
     let mut ir_resp = ir_resp;
@@ -4863,14 +4889,14 @@ fn an_anthropic_tool_call_id_reaches_an_openai_client_remapped_and_unleaked() {
         .expect("openai")
         .writer()
         .write_response(crate::codec::test_host::HOST, &ir_resp);
-    let tool_id = body
-        .pointer("/choices/0/message/tool_calls/0/id")
+    let body = tree::own(&body);
+    let tool_id = tree::at(&body, "/choices/0/message/tool_calls/0/id")
         .and_then(|s| s.as_str())
         .unwrap_or_else(|| panic!("expected an OpenAI tool_calls id in: {body}"))
         .to_string();
     assert!(tool_id.starts_with("call_"), "{tool_id}");
     assert_ne!(tool_id, "toolu_origRAW123");
-    let bytes = serde_json::to_vec(&body).expect("serializes");
+    let bytes = tree::bytes(&body);
     assert!(
         !bytes
             .windows("toolu_origRAW123".len())

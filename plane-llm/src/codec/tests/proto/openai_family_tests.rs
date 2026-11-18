@@ -3,6 +3,7 @@
 
 //! Tests for `crates/busbar-core/src/proto/openai_family.rs`.
 
+use crate::common::tree::{self, json, Value};
 use busbar_contract::http::StatusCode;
 use busbar_contract::upstream::StatusClass;
 
@@ -97,12 +98,12 @@ fn context_length_prose_scan_precise_no_false_positive() {
 fn bearer_error_code_mirrors_native_type_code_pairing() {
     use super::bearer_error_code as code;
     assert_eq!(
-        code(crate::codec::protocol::KIND_AUTHENTICATION),
-        serde_json::Value::String("invalid_api_key".to_string())
+        tree::any(&code(crate::codec::protocol::KIND_AUTHENTICATION)),
+        tree::any(&json!("invalid_api_key".to_string()))
     );
     assert_eq!(
-        code(crate::codec::protocol::KIND_INSUFFICIENT_QUOTA),
-        serde_json::Value::String("insufficient_quota".to_string())
+        tree::any(&code(crate::codec::protocol::KIND_INSUFFICIENT_QUOTA)),
+        tree::any(&json!("insufficient_quota".to_string()))
     );
 
     for t in [
@@ -113,8 +114,15 @@ fn bearer_error_code_mirrors_native_type_code_pairing() {
         crate::codec::framework::KIND_SERVER_ERROR,
         crate::codec::protocol::KIND_API_ERROR,
     ] {
-        assert_eq!(code(t), serde_json::Value::Null, "{t} must emit code:null");
+        assert_eq!(
+            tree::any(&code(t)),
+            tree::any(&json!(null)),
+            "{t} must emit code:null"
+        );
     }
 
-    assert_eq!(code("some_future_error_type"), serde_json::Value::Null);
+    assert_eq!(
+        tree::any(&code("some_future_error_type")),
+        tree::any(&json!(null))
+    );
 }

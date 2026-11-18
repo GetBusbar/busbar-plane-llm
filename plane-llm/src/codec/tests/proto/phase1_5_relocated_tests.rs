@@ -4,6 +4,7 @@
 //! PURE-DIALECT unit tests RELOCATED here from `busbar-core`.
 
 use super::*;
+use crate::common::tree::{self, json, Value};
 
 use busbar_contract::ir::facts::IrFacts;
 
@@ -49,34 +50,36 @@ fn test_synth_amzn_request_id_is_uuid_v4() {
 /// or a non-string yields no usable blob.
 #[test]
 fn responses_reasoning_reader_rejects_malformed_encrypted_content() {
-    let empty_string: serde_json::Value =
-        serde_json::json!({"type": "reasoning", "encrypted_content": ""});
-    assert!(openai_responses::read_reasoning_encrypted_content(&empty_string).is_none());
+    let empty_string: Value = json!({"type": "reasoning", "encrypted_content": ""});
+    assert!(
+        openai_responses::read_reasoning_encrypted_content(&tree::shared(&empty_string)).is_none()
+    );
 
-    let non_string: serde_json::Value =
-        serde_json::json!({"type": "reasoning", "encrypted_content": 123});
-    assert!(openai_responses::read_reasoning_encrypted_content(&non_string).is_none());
+    let non_string: Value = json!({"type": "reasoning", "encrypted_content": 123});
+    assert!(
+        openai_responses::read_reasoning_encrypted_content(&tree::shared(&non_string)).is_none()
+    );
 }
 
 /// A single text-bearing reasoning part (in EITHER `content[]` or `summary[]` alone) must come
 /// through the reader's own walk still BORROWED.
 #[test]
 fn responses_single_part_reasoning_text_borrows() {
-    let content_only = serde_json::json!({
+    let content_only = json!({
         "type": "reasoning",
         "content": [{"type": "reasoning_text", "text": "one part"}]
     });
     assert!(matches!(
-        openai_responses::read_reasoning_text(&content_only),
+        openai_responses::read_reasoning_text(&tree::shared(&content_only)),
         std::borrow::Cow::Borrowed(_)
     ));
 
-    let summary_only = serde_json::json!({
+    let summary_only = json!({
         "type": "reasoning",
         "summary": [{"type": "summary_text", "text": "just a summary"}]
     });
     assert!(matches!(
-        openai_responses::read_reasoning_text(&summary_only),
+        openai_responses::read_reasoning_text(&tree::shared(&summary_only)),
         std::borrow::Cow::Borrowed(_)
     ));
 }
@@ -85,7 +88,7 @@ fn responses_single_part_reasoning_text_borrows() {
 /// content-array-then-summary-array, with NO separator (the deliberate separator-less concat).
 #[test]
 fn responses_multi_part_reasoning_text_concatenates() {
-    let item = serde_json::json!({
+    let item = json!({
         "type": "reasoning",
         "content": [
             {"type": "reasoning_text", "text": "first "},
@@ -93,6 +96,7 @@ fn responses_multi_part_reasoning_text_concatenates() {
         ],
         "summary": [{"type": "summary_text", "text": "third"}]
     });
+    let item = tree::shared(&item);
     let t = openai_responses::read_reasoning_text(&item);
     assert!(matches!(t, std::borrow::Cow::Owned(_)));
     assert_eq!(t.as_ref(), "first second third");
@@ -199,11 +203,10 @@ fn every_known_protocol_has_a_declared_reasoning_wire_shape() {
         let p = protocol_for(proto)
             .unwrap_or_else(|| panic!("'{proto}' is in KNOWN_PROTOCOLS but is not registered"));
 
-        let empty: serde_json::Value =
-            serde_json::json!({"messages": [], "contents": [], "input": []});
+        let empty: Value = json!({"messages": [], "contents": [], "input": []});
         let ir = p
             .reader()
-            .read_request(&empty)
+            .read_request(&tree::shared(&empty))
             .unwrap_or_else(|e| panic!("'{proto}' cannot read an empty conversation: {e:?}"));
         let shape = ir.facts_snapshot().shape();
         assert_eq!(
