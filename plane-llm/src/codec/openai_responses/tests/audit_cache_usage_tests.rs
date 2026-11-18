@@ -53,7 +53,7 @@ fn split_cache_writes_are_disjoint_in_the_live_door_and_wire_totals() {
             (CACHE_WRITE_12H_CLASS, 4000)
         ]
     );
-    let restored = build_responses_usage(&usage);
+    let restored = ser(&build_responses_usage(&usage));
     assert_eq!(restored["input_tokens"], 12000);
     assert_eq!(restored["total_tokens"], 12010);
     assert_eq!(
@@ -80,7 +80,7 @@ fn split_cache_writes_preserve_explicit_zero_and_fractional_exact_counts() {
     let usage = read_responses_usage(Some(&wire), None).unwrap();
     assert_eq!(usage.detail.cache_creation_30m_input_tokens, Some(0));
     assert_eq!(
-        build_responses_usage(&usage)["input_tokens_details"]["cache_write_tokens_details"]
+        ser(&build_responses_usage(&usage))["input_tokens_details"]["cache_write_tokens_details"]
             ["ttl_30m_tokens"],
         0
     );
@@ -89,7 +89,7 @@ fn split_cache_writes_preserve_explicit_zero_and_fractional_exact_counts() {
     let usage = read_responses_usage(Some(&wire), None).unwrap();
     assert!(usage.detail.refused_counts.is_empty());
     assert_eq!(
-        build_responses_usage(&usage)["input_tokens_details"],
+        ser(&build_responses_usage(&usage))["input_tokens_details"],
         wire["input_tokens_details"]
     );
 }
@@ -122,7 +122,7 @@ fn invalid_cache_partitions_are_unresolved_without_cheap_fallback() {
             ["output"]
         );
         assert_eq!(
-            build_responses_usage(&usage)["input_tokens"],
+            ser(&build_responses_usage(&usage))["input_tokens"],
             serde_json::Value::Null
         );
     }

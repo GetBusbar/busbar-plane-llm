@@ -25,9 +25,7 @@ use super::*;
 
 /// IR-08. `input_image.detail` → the IR detail. An unknown word is dropped with a warn rather than
 /// coerced onto a fidelity the caller did not ask for.
-pub(super) fn read_image_detail(
-    item: &serde_json::Value,
-) -> Option<crate::codec::ir::IrImageDetail> {
+pub(super) fn read_image_detail(item: &Value) -> Option<crate::codec::ir::IrImageDetail> {
     let word = item.get(keys::DETAIL).and_then(|d| d.as_str())?;
     let detail = crate::codec::ir::IrImageDetail::parse(word);
     if detail.is_none() {
@@ -44,7 +42,7 @@ pub(super) fn read_image_detail(
 
 /// IR-17. Which reasoning array a Responses `reasoning` item filled: `content[]` alone is full
 /// reasoning, `summary[]` alone a summary.
-pub(super) fn reasoning_kind(item: &serde_json::Value) -> Option<crate::codec::ir::IrThinkingKind> {
+pub(super) fn reasoning_kind(item: &Value) -> Option<crate::codec::ir::IrThinkingKind> {
     let has_text = |key: &str| {
         item.get(key).and_then(|a| a.as_array()).is_some_and(|arr| {
             arr.iter().any(|p| {
@@ -63,20 +61,20 @@ pub(super) fn reasoning_kind(item: &serde_json::Value) -> Option<crate::codec::i
 
 /// IR-17 writer half: the `summary` / `content` members of a written `reasoning` item. A `Summary`
 pub(super) fn insert_reasoning_text(
-    item: &mut serde_json::Map<String, serde_json::Value>,
+    item: &mut Map,
     text: &str,
     kind: Option<crate::codec::ir::IrThinkingKind>,
 ) {
     if kind == Some(crate::codec::ir::IrThinkingKind::Summary) {
         item.insert(
-            SUMMARY.to_string(),
-            serde_json::json!([{ (keys::TYPE): SUMMARY_TEXT, (keys::TEXT): text }]),
+            SUMMARY,
+            json!([{ (keys::TYPE): SUMMARY_TEXT, (keys::TEXT): text }]),
         );
     } else {
-        item.insert(SUMMARY.to_string(), serde_json::Value::Array(Vec::new()));
+        item.insert(SUMMARY, Value::new_array());
         item.insert(
-            keys::CONTENT.to_string(),
-            serde_json::json!([{ (keys::TYPE): CONTENT_TYPE_REASONING_TEXT, (keys::TEXT): text }]),
+            keys::CONTENT,
+            json!([{ (keys::TYPE): CONTENT_TYPE_REASONING_TEXT, (keys::TEXT): text }]),
         );
     }
 }
@@ -94,7 +92,7 @@ pub(super) fn own_signature(origin: Option<crate::codec::ir::IrSignatureOrigin>)
 /// `(tool_choice, allowed_tools)` pair: the listed function tool names, and `Auto` (`mode:"auto"` or
 /// absent) / `Required` (`mode:"required"`).
 pub(super) fn read_allowed_tools(
-    o: &serde_json::Map<String, serde_json::Value>,
+    o: &Value,
 ) -> Option<(crate::codec::ir::IrToolChoice, Vec<String>)> {
     if o.get(keys::TYPE).and_then(|t| t.as_str()) != Some(keys::ALLOWED_TOOLS) {
         return None;
@@ -132,17 +130,17 @@ pub(super) fn read_allowed_tools(
 pub(super) fn write_allowed_tools(
     names: &[String],
     choice: Option<&crate::codec::ir::IrToolChoice>,
-) -> serde_json::Value {
+) -> Value {
     let mode = if choice == Some(&crate::codec::ir::IrToolChoice::Required) {
         keys::REQUIRED
     } else {
         keys::AUTO
     };
-    let tools: Vec<serde_json::Value> = names
+    let tools: Vec<Value> = names
         .iter()
-        .map(|n| serde_json::json!({ (keys::TYPE): keys::FUNCTION, (keys::NAME): n }))
+        .map(|n| json!({ (keys::TYPE): keys::FUNCTION, (keys::NAME): n }))
         .collect();
-    serde_json::json!({ (keys::TYPE): keys::ALLOWED_TOOLS, (keys::MODE): mode, (keys::TOOLS): tools })
+    json!({ (keys::TYPE): keys::ALLOWED_TOOLS, (keys::MODE): mode, (keys::TOOLS): tools })
 }
 
 /// The members a Responses `web_search` tool carries that the IR models.
@@ -155,20 +153,25 @@ const WEB_SEARCH_KEYS: [&str; 4] = [
 
 /// IR-11. A Responses hosted tool the IR models neutrally: `web_search` / `web_search_preview` to
 /// `WebSearch`, `code_interpreter` on an auto container to `CodeExecution`.
-pub(super) fn read_hosted_tool(tool: &serde_json::Value) -> Option<crate::codec::ir::IrHostedTool> {
-    let obj = tool.as_object()?;
+pub(super) fn read_hosted_tool(tool: &Value) -> Option<crate::codec::ir::IrHostedTool> {
+    let members = tool.as_object()?;
+    let obj = tool;
     match obj.get(keys::TYPE).and_then(|t| t.as_str())? {
         keys::WEB_SEARCH | "web_search_preview" => {
-            if obj.keys().any(|k| !WEB_SEARCH_KEYS.contains(&k.as_str())) {
+            if members.iter().any(|(k, _)| !WEB_SEARCH_KEYS.contains(&k)) {
                 return None;
             }
             let mut search = crate::codec::ir::IrWebSearch::default();
             if let Some(filters) = obj.get(FILTERS).filter(|f| !f.is_null()) {
-                let fobj = filters.as_object()?;
-                if fobj.keys().any(|k| k != keys::ALLOWED_DOMAINS) {
+                if !filters.is_object()
+                    || filters
+                        .as_object()?
+                        .iter()
+                        .any(|(k, _)| k != keys::ALLOWED_DOMAINS)
+                {
                     return None;
                 }
-                search.allowed_domains = fobj
+                search.allowed_domains = filters
                     .get(keys::ALLOWED_DOMAINS)
                     .and_then(|d| d.as_array())
                     .map(|arr| {
@@ -179,6 +182,8 @@ pub(super) fn read_hosted_tool(tool: &serde_json::Value) -> Option<crate::codec:
                     .unwrap_or_default();
             }
             if let Some(loc) = obj.get(keys::USER_LOCATION).filter(|l| !l.is_null()) {
+                // The IR's member reader takes the serde tree (a bridge at that boundary, #13 F4 deletes it).
+                let loc = legacy::from_contract(loc)?;
                 search.user_location = Some(crate::codec::ir::IrUserLocation::read_members(
                     loc.as_object()?,
                 ));
@@ -194,39 +199,40 @@ pub(super) fn read_hosted_tool(tool: &serde_json::Value) -> Option<crate::codec:
                 c.get(keys::TYPE).and_then(|t| t.as_str()) == Some(keys::AUTO)
                     && c.as_object().is_some_and(|co| co.len() == 1)
             });
-            (auto_container && obj.len() == 2)
+            (auto_container && members.len() == 2)
                 .then_some(crate::codec::ir::IrHostedTool::CodeExecution)
         }
 
-        keys::CUSTOM => crate::codec::ir::IrCustomTool::read_members(obj, &[keys::TYPE])
-            .map(crate::codec::ir::IrHostedTool::Custom),
+        keys::CUSTOM => {
+            let serde_members = legacy::from_contract(obj)?;
+            crate::codec::ir::IrCustomTool::read_members(serde_members.as_object()?, &[keys::TYPE])
+                .map(crate::codec::ir::IrHostedTool::Custom)
+        }
         _ => None,
     }
 }
 
 /// IR-11 writer half: a neutral hosted tool in Responses spelling, or `None` for a kind with no tool
 /// here (`WebFetch`), dropped with a warn.
-pub(super) fn write_hosted_tool(
-    tool: &crate::codec::ir::IrHostedTool,
-) -> Option<serde_json::Value> {
+pub(super) fn write_hosted_tool(tool: &crate::codec::ir::IrHostedTool) -> Option<Value> {
     match tool {
         crate::codec::ir::IrHostedTool::WebSearch(search) => {
-            let mut out = serde_json::Map::new();
-            out.insert(keys::TYPE.to_string(), serde_json::json!(keys::WEB_SEARCH));
+            let mut out = Map::new();
+            out.insert(keys::TYPE, json!(keys::WEB_SEARCH));
             if !search.allowed_domains.is_empty() {
                 out.insert(
-                    FILTERS.to_string(),
-                    serde_json::json!({ (keys::ALLOWED_DOMAINS): search.allowed_domains }),
+                    FILTERS,
+                    json!({ (keys::ALLOWED_DOMAINS): search.allowed_domains }),
                 );
             }
             if let Some(loc) = &search.user_location {
-                out.insert(keys::USER_LOCATION.to_string(), loc.write_flat());
+                out.insert(
+                    keys::USER_LOCATION,
+                    legacy::to_contract(&loc.write_flat()).unwrap_or_default(),
+                );
             }
             if let Some(size) = search.search_context_size {
-                out.insert(
-                    keys::SEARCH_CONTEXT_SIZE.to_string(),
-                    serde_json::json!(size.as_str()),
-                );
+                out.insert(keys::SEARCH_CONTEXT_SIZE, json!(size.as_str()));
             }
             if search.max_uses.is_some() || !search.blocked_domains.is_empty() {
                 crate::codec::drops::writer_drop!(
@@ -237,9 +243,9 @@ pub(super) fn write_hosted_tool(
                      `blocked_domains`; dropping them and keeping the tool (lossy-by-target)"
                 );
             }
-            Some(serde_json::Value::Object(out))
+            Some(Value::from(out))
         }
-        crate::codec::ir::IrHostedTool::CodeExecution => Some(serde_json::json!({
+        crate::codec::ir::IrHostedTool::CodeExecution => Some(json!({
             (keys::TYPE): CODE_INTERPRETER,
             (keys::CONTAINER): { (keys::TYPE): keys::AUTO }
         })),
@@ -255,10 +261,12 @@ pub(super) fn write_hosted_tool(
         }
 
         crate::codec::ir::IrHostedTool::Custom(c) => {
-            let mut out = serde_json::Map::new();
-            out.insert(keys::TYPE.to_string(), serde_json::json!(keys::CUSTOM));
-            out.extend(c.write_members());
-            Some(serde_json::Value::Object(out))
+            let mut out = Map::new();
+            out.insert(keys::TYPE, json!(keys::CUSTOM));
+            for (key, member) in c.write_members() {
+                out.insert(&key, legacy::to_contract(&member).unwrap_or_default());
+            }
+            Some(Value::from(out))
         }
     }
 }
