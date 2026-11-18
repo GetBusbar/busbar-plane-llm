@@ -32,8 +32,8 @@ busbar-plugin-abi = { workspace = true }
 busbar-plane-llm-plugin = { path = ".", features = ["dropped-in"] }
 # The safe test host and the conformance suites (IF section 15.1b).
 busbar-plugin-test = { workspace = true }
-# The flows play core through the test host's plane port and its record encoders.
-busbar-plugin-loader = { workspace = true }
+# The flows play core through the host plane port and its record codecs (busbar-ports).
+busbar-ports = { workspace = true }
 serde_json = { workspace = true }
 
 [package.metadata.busbar.test-artifacts]

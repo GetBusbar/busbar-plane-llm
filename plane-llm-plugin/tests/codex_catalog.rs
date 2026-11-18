@@ -9,10 +9,10 @@ use std::sync::Arc;
 use busbar_plugin_abi::plane as p;
 use busbar_plugin_abi::records::Reply;
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
-use busbar_plugin_loader::encode::plane::encode_catalog;
-use busbar_plugin_loader::ports::plane::{PlaneIn, PlaneOut, PlanePort};
 use busbar_plugin_test::fake_needs::FakeNeeds;
 use busbar_plugin_test::suites::harness::Harness;
+use busbar_ports::codec::plane::encode_catalog;
+use busbar_ports::plane::{PlaneIn, PlaneOut, PlanePort};
 use serde_json::{json, Value};
 
 const QUERY: &str = "catalog=codex&client_version=0.169.0";
