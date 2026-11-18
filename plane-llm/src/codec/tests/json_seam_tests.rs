@@ -177,10 +177,15 @@ fn the_one_pass_reader_matches_the_contract_reader() {
         };
         match (&ours, &theirs) {
             (Ok(a), Ok(b)) => {
-                assert_eq!(a, b, "{}", String::from_utf8_lossy(doc));
+                assert_eq!(
+                    Some(a),
+                    crate::codec::json::from_contract(b).as_ref(),
+                    "{}",
+                    String::from_utf8_lossy(doc)
+                );
                 assert_eq!(
                     to_vec(a).unwrap(),
-                    to_vec(b).unwrap(),
+                    busbar_contract::json::to_vec(b).unwrap(),
                     "{}",
                     String::from_utf8_lossy(doc)
                 );

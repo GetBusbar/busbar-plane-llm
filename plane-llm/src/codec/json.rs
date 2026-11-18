@@ -23,11 +23,8 @@ pub trait JsonDocument: Sized {
 impl JsonDocument for Value {
     fn parse_json(bytes: &[u8], depth: usize) -> Result<Self, serde_json::Error> {
         // serde_json's own recursion limit refuses the 128th nested container; a document that deep
-        // (and still within the plane's bound) takes the contract's container-by-container reader.
-        if depth >= SERDE_RECURSION_LIMIT {
-            return busbar_contract::spans::parse_value(bytes);
-        }
-        exact::parse(bytes)
+        // (and still within the plane's bound, measured by `parse`) is read with that limit lifted.
+        exact::parse(bytes, depth >= SERDE_RECURSION_LIMIT)
     }
 }
 
@@ -92,8 +89,13 @@ mod exact {
     use serde_json::{Map, Number, Value};
     use std::fmt;
 
-    pub(super) fn parse(bytes: &[u8]) -> Result<Value, serde_json::Error> {
+    /// `deep`: the document nests as deep as serde_json's recursion limit, its nesting already
+    /// measured within the plane's bound, so the limit is lifted for this one read.
+    pub(super) fn parse(bytes: &[u8], deep: bool) -> Result<Value, serde_json::Error> {
         let mut de = serde_json::Deserializer::from_slice(bytes);
+        if deep {
+            de.disable_recursion_limit();
+        }
         let value = ExactSeed.deserialize(&mut de)?;
         de.end()?;
         Ok(value)
@@ -285,6 +287,24 @@ pub fn to_string<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, serd
         return serde_json::to_string(value);
     }
     serde_json::to_string(&KeyOrdered(&serde_json::to_value(value)?))
+}
+
+/// The contract's tree of a plane document. Core's IR-handle seam (`EgressWire::Json`,
+/// `TranslatedResponse::Json`, `IrHandle::apply_request_echo`) carries the facade's
+/// `busbar_contract::json::Value`; this plane's codecs build serde_json trees until
+/// busbar-plane-llm#13 moves them onto the facade. The document crosses as its own bytes, so
+/// every number keeps its lexeme and every object its key order. `None`: it does not serialize, or
+/// nests past the contract's bound.
+#[must_use]
+pub fn to_contract(value: &Value) -> Option<busbar_contract::json::Value> {
+    busbar_contract::json::parse_value(&to_vec(value).ok()?).ok()
+}
+
+/// This plane's tree of a contract document, read back through [`parse`] (exact numbers, the
+/// plane's nesting bound): the inverse of [`to_contract`]. `None`: it does not read.
+#[must_use]
+pub fn from_contract(value: &busbar_contract::json::Value) -> Option<Value> {
+    parse(&busbar_contract::json::to_vec(value).ok()?).ok()
 }
 
 /// A document written with every object's members in key order, whatever order its map holds them

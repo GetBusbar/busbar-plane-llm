@@ -7,7 +7,7 @@
 
 pub mod audio;
 pub mod embeddings;
-/// `impl IrFacts for IrRequest` + `project` — relocated with the concrete chat IR (G6 A4b).
+/// `IrRequest::facts_snapshot` + `project` — relocated with the concrete chat IR (G6 A4b).
 mod facts_impl;
 pub mod image;
 pub mod moderation;
@@ -16,7 +16,7 @@ pub mod rerank;
 /// IR-18: the busbar signature-provenance envelope for client carriers with no origin field.
 pub mod sig_envelope;
 #[cfg(test)]
-pub use facts_impl::project;
+pub(crate) use facts_impl::project;
 
 /// The concrete chat IR TYPES, split to `types.rs` so busbar-core can `#[path]`-share them
 /// (G6 A4b).

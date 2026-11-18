@@ -642,7 +642,7 @@ fn translate_into<'a>(
         let bytes = match translated.wire {
             EgressWire::Bytes(b) => Cow::Owned(b.as_slice().to_vec()),
             EgressWire::Json(v) => {
-                Cow::Owned(crate::codec::json::to_vec(&v).map_err(|_| internal(envelope))?)
+                Cow::Owned(busbar_contract::json::to_vec(&v).map_err(|_| internal(envelope))?)
             }
             EgressWire::Unrepresentable { reason } => {
                 return Err(translate_reject(
@@ -685,7 +685,9 @@ fn translate_into<'a>(
         .map_err(|e| translate_reject(envelope, e))?;
     t.dropped_controls = translated.dropped_controls;
     let mut body = match translated.wire {
-        EgressWire::Json(written) => written,
+        EgressWire::Json(written) => {
+            crate::codec::json::from_contract(&written).ok_or_else(|| internal(envelope))?
+        }
         EgressWire::Bytes(b) => {
             return Ok(Translated {
                 bytes: Cow::Owned(b.as_slice().to_vec()),

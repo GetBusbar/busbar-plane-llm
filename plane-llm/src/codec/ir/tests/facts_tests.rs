@@ -26,7 +26,8 @@ fn req(system: Vec<IrBlock>, messages: Vec<IrMessage>) -> IrRequest {
 
 /// The flat rendering a consumer builds: system text, then one `(role, joined text)` per turn.
 fn flatten(r: &IrRequest) -> (Option<String>, Vec<(&'static str, String)>) {
-    let items = project(r);
+    let snapshot = r.facts_snapshot();
+    let items = snapshot.content();
     let sys: Vec<String> = items
         .iter()
         .filter(|i| i.slot() == Slot::System)
@@ -95,7 +96,8 @@ fn every_opaque_reasoning_shape_projects_the_marker_and_never_its_payload() {
 
     for (name, block, payload) in shapes {
         let r = req(Vec::new(), vec![turn(IrRole::Assistant, vec![block])]);
-        let items = project(&r);
+        let snapshot = r.facts_snapshot();
+        let items = snapshot.content();
         assert_eq!(items.len(), 1, "{name}: one block, one item");
         assert!(
             matches!(items[0], ContentItem::Opaque { .. }),
@@ -180,7 +182,7 @@ fn a_turn_with_no_projectable_content_still_appears() {
          vanishing — a hook told there are two turns where the provider sees three has been told \
          the request is something it is not"
     );
-    assert_eq!(r.shape().turn_count, 3);
+    assert_eq!(r.facts_snapshot().shape().turn_count, 3);
 }
 
 /// Tool-call ARGUMENTS and tool-result CONTENT are projected, attributed to the turn that carried
@@ -212,7 +214,8 @@ fn tool_arguments_and_results_carry_the_turn_they_belong_to() {
             ),
         ],
     );
-    let items = project(&r);
+    let snapshot = r.facts_snapshot();
+    let items = snapshot.content();
     let slots: Vec<Slot> = items.iter().map(ContentItem::slot).collect();
     assert_eq!(
         slots,
@@ -248,7 +251,7 @@ fn the_system_prompt_is_its_own_slot_and_never_a_turn() {
     assert_eq!(system.as_deref(), Some("one\ntwo"));
     assert_eq!(turns, vec![("user", "hi".to_string())]);
     assert_eq!(
-        r.shape().turn_count,
+        r.facts_snapshot().shape().turn_count,
         1,
         "the system prompt does not inflate the turn count"
     );
@@ -260,7 +263,11 @@ fn the_system_prompt_is_its_own_slot_and_never_a_turn() {
 fn an_absent_system_prompt_projects_no_system_items() {
     let r = req(Vec::new(), vec![turn(IrRole::User, vec![text("hi")])]);
     assert_eq!(flatten(&r).0, None);
-    assert!(project(&r).iter().all(|i| i.slot() != Slot::System));
+    assert!(r
+        .facts_snapshot()
+        .content()
+        .iter()
+        .all(|i| i.slot() != Slot::System));
 }
 
 /// # THE TRIPWIRE THAT IS NOW A STRUCTURAL FACT
@@ -294,13 +301,15 @@ fn text_chars_is_exactly_what_a_content_granted_hook_is_shown() {
             ),
         ],
     );
-    let shown: usize = project(&r)
+    let shown: usize = r
+        .facts_snapshot()
+        .content()
         .iter()
         .map(|i| i.screenable_text().chars().count())
         .sum();
-    assert_eq!(r.shape().text_chars, shown);
+    assert_eq!(r.facts_snapshot().shape().text_chars, shown);
     assert_eq!(
-        r.shape().text_chars,
+        r.facts_snapshot().shape().text_chars,
         6 + 5 + 5 + OPAQUE_CONTENT_MARKER.chars().count(),
         "system + both text blocks + the marker standing in for the opaque one; the media-only \
          turn's empty entry contributes nothing"
@@ -319,17 +328,11 @@ fn the_shape_signals_come_from_the_normalized_ir() {
         user: Some("alice".to_string()),
         ..IrRequest::default()
     };
-    assert_eq!(r.shape().max_tokens, Some(128));
-    assert!(!r.shape().has_tools);
-    assert!(r.wants_stream());
-    assert_eq!(r.end_user(), Some("alice"));
-    assert_eq!(r.verb(), OpVerb::CHAT);
-    assert_eq!(
-        r.content(),
-        project(&r),
-        "the family-blind seam and the family's own walk are the SAME projection — the trait is \
-         where a second protocol family plugs in, never a second answer for this one"
-    );
+    assert_eq!(r.facts_snapshot().shape().max_tokens, Some(128));
+    assert!(!r.facts_snapshot().shape().has_tools);
+    assert!(r.facts_snapshot().wants_stream());
+    assert_eq!(r.facts_snapshot().end_user(), Some("alice"));
+    assert_eq!(r.facts_snapshot().verb(), OpVerb::CHAT);
 }
 
 /// The marker is BYTE-IDENTICAL to the one the raw-body projection substitutes today.
@@ -353,7 +356,8 @@ fn a_structured_tool_result_member_is_projected_as_data() {
             }],
         )],
     );
-    let items = project(&r);
+    let snapshot = r.facts_snapshot();
+    let items = snapshot.content();
     assert_eq!(items.len(), 1);
     assert!(matches!(
         items[0],
@@ -438,7 +442,7 @@ fn screening_digest_framing_prevents_a_concatenation_collision() {
 /// The VARIANT is part of a piece's identity. A `Text` body that happens to equal a `Data`
 #[test]
 fn screening_digest_distinguishes_variants_with_identical_text() {
-    let value = serde_json::json!({"a": 1});
+    let value = busbar_contract::json::json!({"a": 1});
     let serialized = value.to_string();
     let text = ContentItem::Text {
         author: "user",
@@ -449,7 +453,7 @@ fn screening_digest_distinguishes_variants_with_identical_text() {
         author: "user",
         slot: Slot::Turn(0),
         label: "args",
-        value: &value,
+        value: DataRef::Tree(&value),
     };
 
     assert_eq!(text.screenable_text(), data.screenable_text());
@@ -492,10 +496,10 @@ fn shape_counts_hosted_tool_declarations() {
     request
         .hosted_tools
         .push(crate::codec::ir::IrHostedTool::CodeExecution);
-    assert!(request.shape().has_tools);
-    assert_eq!(request.shape().tool_count, 1);
+    assert!(request.facts_snapshot().shape().has_tools);
+    assert_eq!(request.facts_snapshot().shape().tool_count, 1);
     request
         .hosted_tools
         .push(crate::codec::ir::IrHostedTool::WebSearch(Default::default()));
-    assert_eq!(request.shape().tool_count, 2);
+    assert_eq!(request.facts_snapshot().shape().tool_count, 2);
 }

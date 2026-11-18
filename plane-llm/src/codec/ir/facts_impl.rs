@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! `impl IrFacts for IrRequest` and its `project` helper: the chat IR's projection. The neutral
+//! The chat IR's projection: [`IrRequest::facts_snapshot`] and its `project` walk. The neutral
 //! `IrFacts` trait and `Shape`/`ContentItem`/`Slot` stay in `busbar_contract::ir::facts`.
+//! Structured content (tool arguments, structured tool-result members) is projected as canonical
+//! text in custody ([`SecretJson`], `DataRef::Text`), never as a tree borrowed from the IR, so the
+//! projection is owned and the snapshot is the one projection of a chat request.
 
 use super::{IrBlock, IrRequest, IrRole};
 use busbar_contract::ir::facts::{
-    ContentItem, IrFacts, Shape, Slot, LABEL_JSON, LABEL_REASONING, OPAQUE_CONTENT_MARKER,
+    ContentItem, DataRef, IrFacts, Shape, Slot, LABEL_JSON, LABEL_REASONING, OPAQUE_CONTENT_MARKER,
 };
 use busbar_contract::operation::OpVerb;
+use busbar_contract::secret_json::SecretJson;
+use busbar_contract::secure::SecureVec;
 use std::borrow::Cow;
 
 // Own only the projection. Opaque media and provider carry never enter a facts snapshot.
@@ -19,7 +24,8 @@ struct FactsSnapshot {
     items: Vec<OwnedItem>,
 }
 
-enum OwnedItem {
+/// One projected item, owned by the snapshot that shows it.
+pub(crate) enum OwnedItem {
     Text {
         author: &'static str,
         slot: Slot,
@@ -29,7 +35,7 @@ enum OwnedItem {
         author: &'static str,
         slot: Slot,
         label: String,
-        value: serde_json::Value,
+        value: SecretJson,
     },
     Opaque {
         author: &'static str,
@@ -56,7 +62,7 @@ impl OwnedItem {
                 author,
                 slot: *slot,
                 label,
-                value,
+                value: DataRef::Text(value),
             },
             Self::Opaque {
                 author,
@@ -73,6 +79,31 @@ impl OwnedItem {
     }
 }
 
+/// A structured payload as projected content: its canonical text taken into custody (written
+/// straight into a `SecureVec`, so no plain copy of it is made). A payload that cannot be taken in
+/// (one nested past the contract's bound, or an allocation refused) cannot be read, so it is shown
+/// as the marker that stands for unreadable content, never as its bytes.
+fn data(author: &'static str, slot: Slot, label: &str, value: &serde_json::Value) -> OwnedItem {
+    let mut text = SecureVec::new();
+    let held = serde_json::to_writer(&mut text, value)
+        .ok()
+        .and_then(|()| SecretJson::from_secure(text).ok());
+    match held {
+        Some(value) => OwnedItem::Data {
+            author,
+            slot,
+            label: label.to_owned(),
+            value,
+        },
+        None => OwnedItem::Opaque {
+            author,
+            slot,
+            label: LABEL_JSON,
+            marker: OPAQUE_CONTENT_MARKER,
+        },
+    }
+}
+
 impl IrRequest {
     pub(crate) fn facts_snapshot(&self) -> impl IrFacts + Send + Sync + use<> {
         FactsSnapshot {
@@ -85,38 +116,7 @@ impl IrRequest {
                 max_tokens: self.max_tokens,
                 ..Shape::EMPTY
             },
-            items: project(self)
-                .into_iter()
-                .map(|item| match item {
-                    ContentItem::Text { author, slot, text } => OwnedItem::Text {
-                        author,
-                        slot,
-                        text: text.into_owned(),
-                    },
-                    ContentItem::Data {
-                        author,
-                        slot,
-                        label,
-                        value,
-                    } => OwnedItem::Data {
-                        author,
-                        slot,
-                        label: label.to_owned(),
-                        value: value.clone(),
-                    },
-                    ContentItem::Opaque {
-                        author,
-                        slot,
-                        label,
-                        marker,
-                    } => OwnedItem::Opaque {
-                        author,
-                        slot,
-                        label,
-                        marker,
-                    },
-                })
-                .collect(),
+            items: project(self),
         }
     }
 }
@@ -141,39 +141,9 @@ impl IrFacts for FactsSnapshot {
     }
 }
 
-impl IrFacts for IrRequest {
-    fn verb(&self) -> OpVerb {
-        OpVerb::CHAT
-    }
-
-    fn wants_stream(&self) -> bool {
-        self.stream
-    }
-
-    fn end_user(&self) -> Option<&str> {
-        self.user.as_deref()
-    }
-
-    fn shape(&self) -> Shape {
-        let (text_chars, system_chars) = Shape::counts_over(&project(self));
-        Shape {
-            turn_count: self.messages.len() + self.system_turns_folded,
-            has_tools: !self.tools.is_empty() || !self.hosted_tools.is_empty(),
-            tool_count: self.tools.len() + self.hosted_tools.len(),
-            text_chars,
-            system_chars,
-            max_tokens: self.max_tokens,
-        }
-    }
-
-    fn content(&self) -> Vec<ContentItem<'_>> {
-        project(self)
-    }
-}
-
 /// The projection: walk one chat-family IR request into the flat, ordered, protocol-blind item
 /// stream.
-pub fn project(req: &IrRequest) -> Vec<ContentItem<'_>> {
+pub(crate) fn project(req: &IrRequest) -> Vec<OwnedItem> {
     let mut out = Vec::new();
     if req.system_folds.is_empty() {
         walk(
@@ -229,14 +199,14 @@ pub fn project(req: &IrRequest) -> Vec<ContentItem<'_>> {
 }
 
 /// One conversation turn at index `i`, under the empty-turn rule (see [`project`]).
-fn turn<'a>(blocks: &'a [IrBlock], author: &'static str, i: usize, out: &mut Vec<ContentItem<'a>>) {
+fn turn(blocks: &[IrBlock], author: &'static str, i: usize, out: &mut Vec<OwnedItem>) {
     let before = out.len();
     walk(blocks, author, Some(i), Slot::Turn(i), out);
     if out.len() == before {
-        out.push(ContentItem::Text {
+        out.push(OwnedItem::Text {
             author,
             slot: Slot::Turn(i),
-            text: Cow::Borrowed(""),
+            text: String::new(),
         });
     }
 }
@@ -255,42 +225,39 @@ fn author_of(role: IrRole) -> &'static str {
 
 /// One level of the block walk. `turn` is `None` for the system slot, where a tool call or result
 /// has no turn to be attributed to and keeps the slot it was reached through.
-fn walk<'a>(
-    blocks: &'a [IrBlock],
+fn walk(
+    blocks: &[IrBlock],
     author: &'static str,
     turn: Option<usize>,
     slot: Slot,
-    out: &mut Vec<ContentItem<'a>>,
+    out: &mut Vec<OwnedItem>,
 ) {
     for b in blocks {
         match b {
-            IrBlock::Text { text, .. } => out.push(ContentItem::Text {
+            IrBlock::Text { text, .. } => out.push(OwnedItem::Text {
                 author,
                 slot,
-                text: Cow::Borrowed(text.as_str()),
+                text: text.clone(),
             }),
             IrBlock::Thinking { text, .. } => {
                 if b.is_opaque() {
-                    out.push(ContentItem::Opaque {
+                    out.push(OwnedItem::Opaque {
                         author,
                         slot,
                         label: LABEL_REASONING,
                         marker: OPAQUE_CONTENT_MARKER,
                     });
                 } else {
-                    out.push(ContentItem::Text {
+                    out.push(OwnedItem::Text {
                         author,
                         slot,
-                        text: Cow::Borrowed(text.as_str()),
+                        text: text.clone(),
                     });
                 }
             }
-            IrBlock::ToolUse { name, input, .. } => out.push(ContentItem::Data {
-                author,
-                slot: turn.map_or(slot, Slot::ToolArgs),
-                label: name.as_str(),
-                value: input,
-            }),
+            IrBlock::ToolUse { name, input, .. } => {
+                out.push(data(author, turn.map_or(slot, Slot::ToolArgs), name, input))
+            }
             IrBlock::ToolResult { content, .. } => walk(
                 content,
                 author,
@@ -302,12 +269,7 @@ fn walk<'a>(
             IrBlock::Image { .. } | IrBlock::Media { .. } => {}
 
             IrBlock::HostedToolRecord { .. } => {}
-            IrBlock::Json(v) => out.push(ContentItem::Data {
-                author,
-                slot,
-                label: LABEL_JSON,
-                value: v,
-            }),
+            IrBlock::Json(v) => out.push(data(author, slot, LABEL_JSON, v)),
         }
     }
 }

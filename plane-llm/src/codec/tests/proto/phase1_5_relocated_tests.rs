@@ -205,7 +205,7 @@ fn every_known_protocol_has_a_declared_reasoning_wire_shape() {
             .reader()
             .read_request(&empty)
             .unwrap_or_else(|e| panic!("'{proto}' cannot read an empty conversation: {e:?}"));
-        let shape = ir.shape();
+        let shape = ir.facts_snapshot().shape();
         assert_eq!(
             shape.turn_count, 0,
             "'{proto}' invented turns for an empty conversation"

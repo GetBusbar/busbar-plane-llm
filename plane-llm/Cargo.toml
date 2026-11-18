@@ -29,7 +29,9 @@ busbar-plugin-abi = { workspace = true }
 # under `busbar_contract::abi` at runtime.
 busbar-contract = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true, features = ["raw_value"] }
+# `unbounded_depth`: the JSON seam reads a body at the plane's own nesting bound (`MAX_JSON_DEPTH`, measured
+# before the read), one container past serde_json's default recursion limit.
+serde_json = { workspace = true, features = ["raw_value", "unbounded_depth"] }
 bytes = { workspace = true }
 # The event-stream frame checksum (CRC-32/ISO-HDLC) and the synthesized-id hex codec.
 crc32fast = { workspace = true }

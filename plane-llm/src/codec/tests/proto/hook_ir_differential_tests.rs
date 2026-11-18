@@ -85,7 +85,8 @@ fn ir_view(f: &Fixture) -> Result<View, String> {
 fn project_ir(ir: &IrRequest) -> View {
     let mut system_pieces: Vec<String> = Vec::new();
     let mut turns: Vec<(String, Vec<String>)> = Vec::new();
-    for item in crate::codec::ir::project(ir) {
+    let snapshot = ir.facts_snapshot();
+    for item in snapshot.content() {
         let piece = item.screenable_text().into_owned();
         match item.slot().turn_index() {
             None => system_pieces.push(piece),
@@ -98,7 +99,7 @@ fn project_ir(ir: &IrRequest) -> View {
             }
         }
     }
-    let shape = ir.shape();
+    let shape = snapshot.shape();
     View {
         system: Some(system_pieces.join("\n")).filter(|s| !s.is_empty()),
         turns: turns
@@ -108,7 +109,7 @@ fn project_ir(ir: &IrRequest) -> View {
 
         text_chars: shape.text_chars,
         max_tokens: shape.max_tokens,
-        end_user: ir.end_user().map(str::to_string),
+        end_user: snapshot.end_user().map(str::to_string),
     }
 }
 

@@ -380,7 +380,12 @@ impl IrHandle for ChatReqHandle {
                     warn_dropped_image_details(&self.0);
                 }
                 match writer.try_write_request_for_lane(host, &self.0, model, &self.1) {
-                    Ok(value) => EgressWire::Json(value),
+                    Ok(value) => match crate::codec::json::to_contract(&value) {
+                        Some(value) => EgressWire::Json(value),
+                        None => EgressWire::Unrepresentable {
+                            reason: "request encoding failed".into(),
+                        },
+                    },
                     Err(error) => EgressWire::Unrepresentable {
                         reason: error
                             .provider_signal
@@ -405,8 +410,8 @@ impl IrHandle for ChatRespHandle {
         chat_prepare_for_ingress(&mut self.0, ingress_protocol, now_epoch);
     }
 
-    fn apply_request_echo(&mut self, ingress_request_body: &Value) {
-        self.0.request_echo = Some(ingress_request_body.clone());
+    fn apply_request_echo(&mut self, ingress_request_body: &busbar_contract::json::Value) {
+        self.0.request_echo = crate::codec::json::from_contract(ingress_request_body);
     }
     /// Fill-only: names `model` (the name the caller sent, on a cross-protocol answer) when the far
     /// end's answer named none or an empty one. A model the far end reports is never overwritten.
@@ -458,9 +463,15 @@ impl IrHandle for ChatRespHandle {
         }
 
         match super::proto_codec::protocol_for(ingress_protocol) {
-            Some(p) => match p.writer().try_write_response(host, &self.0) {
-                Ok(value) => TranslatedResponse::Json(value),
-                Err(_) => TranslatedResponse::Untranslatable,
+            Some(p) => match p
+                .writer()
+                .try_write_response(host, &self.0)
+                .ok()
+                .as_ref()
+                .and_then(crate::codec::json::to_contract)
+            {
+                Some(value) => TranslatedResponse::Json(value),
+                None => TranslatedResponse::Untranslatable,
             },
             None => TranslatedResponse::IngressUnsupported,
         }

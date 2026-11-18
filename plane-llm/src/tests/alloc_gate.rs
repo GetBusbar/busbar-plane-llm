@@ -321,7 +321,7 @@ fn request_and_snapshot_shape_stream_large_structured_content_counts() {
         system_chars: data_chars + 2,
         max_tokens: Some(123),
     };
-    assert_shape_counts_without_payload_allocation(&request, expected);
+    assert_shape_counts_without_payload_allocation(&request.facts_snapshot(), expected);
     let handle = ChatReqHandle(request, Default::default());
     let snapshot = handle.facts();
     drop(handle);
