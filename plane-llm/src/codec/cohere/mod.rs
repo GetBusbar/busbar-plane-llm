@@ -765,7 +765,7 @@ fn write_cohere_response_format(rf: &crate::codec::ir::IrResponseFormat) -> Valu
     }
     match &rf.schema {
         Some(schema) => {
-            json!({ (keys::TYPE): keys::JSON_OBJECT, (keys::JSON_SCHEMA): schema })
+            json!({ (keys::TYPE): keys::JSON_OBJECT, (keys::JSON_SCHEMA): legacy::to_contract(schema).unwrap_or_default() })
         }
         None => json!({ (keys::TYPE): keys::JSON_OBJECT }),
     }
@@ -1511,3 +1511,7 @@ fn wire_total(usage: &crate::codec::ir::IrUsage, classes: &[&str], whole: u64) -
 #[cfg(test)]
 #[path = "tests/embedding_bytes_tests.rs"]
 mod embedding_bytes_tests;
+
+#[cfg(test)]
+#[path = "tests/bridge_number_tests.rs"]
+mod bridge_number_tests;

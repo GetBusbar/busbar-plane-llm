@@ -293,7 +293,7 @@ impl CohereWriter {
                                 {
                                     doc_parts.push(json!({
                                         (keys::TYPE): keys::DOCUMENT,
-                                        (keys::DOCUMENT): value
+                                        (keys::DOCUMENT): legacy::to_contract(value).unwrap_or_default()
                                     }));
                                 }
                                 _ => crate::codec::drops::writer_drop!(

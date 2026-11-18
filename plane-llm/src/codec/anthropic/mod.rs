@@ -1030,7 +1030,7 @@ fn write_block_prepared(
                 crate::codec::ir::IrImageSource::Vendor { vendor, value }
                     if *vendor == VENDOR_NAME =>
                 {
-                    json!({ (keys::TYPE): keys::IMAGE, (keys::SOURCE): value })
+                    json!({ (keys::TYPE): keys::IMAGE, (keys::SOURCE): legacy::to_contract(value).unwrap_or_default() })
                 }
                 crate::codec::ir::IrImageSource::Vendor { .. } => {
                     json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): "" })
@@ -1607,3 +1607,7 @@ mod performance_regression_tests;
 #[cfg(test)]
 #[path = "tests/number_lexeme_tests.rs"]
 mod number_lexeme_tests;
+
+#[cfg(test)]
+#[path = "tests/bridge_number_tests.rs"]
+mod bridge_number_tests;
