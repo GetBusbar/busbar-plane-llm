@@ -5,7 +5,8 @@
 //!
 //! The original golden files remain evidence of the pre-optimization translate pipeline. These
 //! tests require the same JSON types, members, string values, array ordering and exact numbers.
-//! Whitespace, object-key order, equivalent string escapes and equal decimal spellings may differ.
+//! Semantically, whitespace, object-key order, equivalent string escapes and equal decimal spellings may differ;
+//! since #13 F1 each golden is also asserted byte for byte (they are exactly what the writers write today).
 //! Numeric comparison never rounds through binary floating point; an unclassifiable difference
 //! fails with a diagnostic. Unmodified relay, signatures and framing have separate byte tests.
 //!
@@ -64,6 +65,17 @@ pub(super) fn check_golden(name: &str, actual: &[u8]) {
             String::from_utf8_lossy(actual),
         );
     }
+    // Exact bytes too (busbar-plane-llm#13 F1): every golden is byte-identical to what its translate
+    // path writes today (measured on all 118 at f4e9378), so this pins what the semantic comparison
+    // lets move: member order at every depth and every number's spelling through each dialect's
+    // writer. A lane that rewrites a writer (borrowed structs written in declaration order, the
+    // facade's writer) cannot change a byte unnoticed; a deliberate wire change re-blesses.
+    assert!(
+        expected == actual,
+        "translate output bytes moved for {name} (semantically equal)\n--- golden ---\n{}\n--- actual ---\n{}",
+        String::from_utf8_lossy(&expected),
+        String::from_utf8_lossy(actual),
+    );
 }
 
 /// The production REQUEST translate steps for the anthropic→openai lane, byte-for-byte.
