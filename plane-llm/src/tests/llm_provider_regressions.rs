@@ -300,8 +300,8 @@ fn reflected_gemini_bad_key_prose_remains_client_error_on_the_actual_failure_rou
         "invalid api key",
         "api key has expired",
     ] {
-        let body = serde_json::to_vec(&json!({"error":{"code":400,"status":"INVALID_ARGUMENT",
-            "message":format!("Invalid JSON payload received. Unknown name \"{phrase}\" at 'contents[0]': Cannot find field.")}})).unwrap();
+        let body = tree::bytes(&json!({"error":{"code":400,"status":"INVALID_ARGUMENT",
+            "message":format!("Invalid JSON payload received. Unknown name \"{phrase}\" at 'contents[0]': Cannot find field.")}}));
         for error_map in [&default_map, &auth_map] {
             let judged = judge(
                 &Host(true),

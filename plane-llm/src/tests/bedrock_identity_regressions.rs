@@ -350,7 +350,7 @@ fn anthropic_response(citation: Value) -> Value {
 }
 #[test]
 fn bedrock_search_source_crosses_to_anthropic_with_span_text_and_usage() {
-    let body = serde_json::to_vec(&bedrock_response(bedrock_citation())).unwrap();
+    let body = tree::bytes(&bedrock_response(bedrock_citation()));
     let (whole, cap) = translate("anthropic", "bedrock", OpVerb::CHAT, &body);
     let out: Value = tree::read(&whole.answer.body);
     assert_eq!(
@@ -366,7 +366,7 @@ fn bedrock_search_source_crosses_to_anthropic_with_span_text_and_usage() {
 }
 #[test]
 fn anthropic_search_source_crosses_to_bedrock_without_union_conflict() {
-    let body = serde_json::to_vec(&anthropic_response(anthropic_citation())).unwrap();
+    let body = tree::bytes(&anthropic_response(anthropic_citation()));
     let (whole, cap) = translate("bedrock", "anthropic", OpVerb::CHAT, &body);
     let out: Value = tree::read(&whole.answer.body);
     assert_eq!(
@@ -396,7 +396,7 @@ fn native_images_and_citation_responses_retain_literal_bytes() {
         (OpVerb::IMAGE, b"{ \"images\" : [\"QQ==\"] }".to_vec()),
         (
             OpVerb::CHAT,
-            serde_json::to_vec_pretty(&bedrock_response(bedrock_citation())).unwrap(),
+            tree::bytes_pretty(&bedrock_response(bedrock_citation())),
         ),
     ] {
         let arrived = Arrived {

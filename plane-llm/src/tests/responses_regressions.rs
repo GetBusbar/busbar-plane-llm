@@ -104,7 +104,7 @@ fn frames(body: &[u8]) -> Vec<Value> {
         .split("\n\n")
         .filter_map(|frame| {
             let (_, data) = crate::codec::dialect::parse_sse_frame(frame.as_bytes())?;
-            serde_json::from_str(&data).ok()
+            tree::try_read(data.as_bytes())
         })
         .collect()
 }
@@ -267,7 +267,7 @@ fn responses_body(annotations: Value) -> Value {
 #[test]
 fn native_file_annotations_survive_synthesis_on_every_finalized_surface() {
     let annotations = file_annotations();
-    let far = serde_json::to_vec(&responses_body(annotations.clone())).unwrap();
+    let far = tree::bytes(&responses_body(annotations.clone()));
     for chunk in [1, far.len()] {
         let observed = reply("responses", "responses", true, false, &far, chunk);
         assert!(observed.synthesized);

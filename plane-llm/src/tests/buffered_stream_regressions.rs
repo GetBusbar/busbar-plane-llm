@@ -90,7 +90,7 @@ fn frames(body: &[u8]) -> Vec<Value> {
         .split("\n\n")
         .filter_map(|frame| {
             let (_, data) = crate::codec::dialect::parse_sse_frame(frame.as_bytes())?;
-            tree::try_read(data.as_ref())
+            tree::try_read(data.as_bytes())
         })
         .collect()
 }

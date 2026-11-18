@@ -149,14 +149,13 @@ fn frames(body: &[u8]) -> Vec<Value> {
         .split("\n\n")
         .filter_map(|frame| {
             let (_, data) = crate::codec::dialect::parse_sse_frame(frame.as_bytes())?;
-            serde_json::from_str(&data).ok()
+            tree::try_read(data.as_bytes())
         })
         .collect()
 }
 
 fn whole(body: &[u8]) -> Value {
-    serde_json::from_slice(body)
-        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(body)))
+    tree::try_read(body).unwrap_or_else(|| panic!("not JSON: {}", String::from_utf8_lossy(body)))
 }
 
 /// The model a whole answer in `ingress` reports.

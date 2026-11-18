@@ -142,6 +142,15 @@ pub mod tree {
         crate::codec::json::to_string(value).expect("the value is written")
     }
 
+    /// The pretty-printed bytes of `value`, through the engine's writer.
+    ///
+    /// # Panics
+    /// When `value` cannot be written.
+    #[must_use]
+    pub fn bytes_pretty<T: serde::Serialize + ?Sized>(value: &T) -> Vec<u8> {
+        busbar_contract::json::to_vec_pretty(value).expect("the value is written")
+    }
+
     /// The bytes of `value`, through the plane's seam.
     ///
     /// # Panics

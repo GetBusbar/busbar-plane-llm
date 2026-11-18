@@ -136,7 +136,7 @@ fn json_frames(bytes: &[u8]) -> Vec<Value> {
         .split("\n\n")
         .filter_map(|raw| {
             let (_, data) = crate::codec::dialect::parse_sse_frame(raw.as_bytes())?;
-            serde_json::from_str(&data).ok()
+            tree::try_read(data.as_bytes())
         })
         .collect()
 }
