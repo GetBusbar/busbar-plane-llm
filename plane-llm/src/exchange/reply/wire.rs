@@ -289,13 +289,14 @@ pub fn token_usage_of(usage: &Option<Billing>) -> Option<TokenUsage> {
 /// Return the non-token usage counts by open class.
 #[must_use]
 pub fn open_units_of(usage: &Option<Billing>) -> BTreeMap<String, u64> {
-    use crate::codec::ir::open_class::{add, AUDIO_MS_CLASS, IMAGES_CLASS};
+    use crate::codec::ir::open_class::{add, AUDIO_MS_CLASS, CHARACTERS_CLASS, IMAGES_CLASS};
     let mut open = BTreeMap::new();
     match usage {
         Some(Billing::Counted { class, count }) => {
             open.insert(class.clone(), *count);
         }
         Some(Billing::Images { count, .. }) => add(&mut open, IMAGES_CLASS, u64::from(*count)),
+        Some(Billing::Characters { count }) => add(&mut open, CHARACTERS_CLASS, *count),
         Some(Billing::Duration { seconds }) => {
             let ms = seconds.micros().max(0) / 1_000;
             add(
@@ -304,10 +305,7 @@ pub fn open_units_of(usage: &Option<Billing>) -> BTreeMap<String, u64> {
                 u64::try_from(ms).unwrap_or(u64::MAX),
             );
         }
-        Some(Billing::Tokens(_))
-        | Some(Billing::Characters { .. })
-        | Some(Billing::Flat)
-        | None => {}
+        Some(Billing::Tokens(_)) | Some(Billing::Flat) | None => {}
     }
     open
 }

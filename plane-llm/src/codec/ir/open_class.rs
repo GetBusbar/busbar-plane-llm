@@ -50,6 +50,11 @@ pub const IMAGES_CLASS: &str = "images";
 /// millisecond, integer only.
 pub const AUDIO_MS_CLASS: &str = "audio_ms";
 
+/// The characters of a speech request's `input` (tts-1/-hd meter by input characters, not bytes; the
+/// v1.5.5 `SpeechReq` meter, `Billing::Characters`), stated when the far end's answer counts nothing
+/// itself.
+pub const CHARACTERS_CLASS: &str = "characters";
+
 /// Bedrock guardrail `invocationMetrics.usage.automatedReasoningPolicies`.
 pub(crate) const GUARDRAIL_AUTOMATED_REASONING_POLICIES_CLASS: &str =
     "guardrail_automated_reasoning_policies";
@@ -159,10 +164,11 @@ pub const OPEN_CLASSES: &[(&str, &str)] = &[
     (RESPONSES_TOOL_CLASSES[12], COUNT),
     (RESPONSES_TOOL_CLASSES[13], COUNT),
     (RESPONSES_TOOL_CLASSES[14], COUNT),
+    (CHARACTERS_CLASS, COUNT),
 ];
 
 /// The number of [`OPEN_CLASSES`], for the const tables that state them one by one.
-pub const OPEN_CLASS_COUNT: usize = 33;
+pub const OPEN_CLASS_COUNT: usize = 34;
 const _: () = assert!(OPEN_CLASSES.len() == OPEN_CLASS_COUNT);
 
 /// Bedrock's guardrail usage counts (`GuardrailUsage`), each with the open class it is ledgered

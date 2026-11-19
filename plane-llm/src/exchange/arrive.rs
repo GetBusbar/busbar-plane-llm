@@ -112,8 +112,8 @@ pub struct Arrived {
     pub body: bytes::Bytes,
     /// The body as JSON, when it is JSON.
     pub parsed: Option<Value>,
-    /// The request path.
-    #[cfg(test)]
+    /// The request path (a same-dialect relay keeps it where the dialect serves one operation on two
+    /// paths: [`super::attempt::caller_operation_path`]).
     pub path: String,
     /// The query, without its `?`.
     pub query: Option<String>,
@@ -398,7 +398,6 @@ fn body_arrival(
         content_type: ct,
         body: bytes::Bytes::copy_from_slice(body),
         parsed,
-        #[cfg(test)]
         path: path.to_string(),
         query: query.map(str::to_string),
         path_model: None,
@@ -587,7 +586,7 @@ pub fn splice_path_facts(
 #[allow(clippy::too_many_arguments)]
 fn path_model_arrival(
     proto: &'static str,
-    _path: &str,
+    path: &str,
     query: Option<&str>,
     fields: HeadFields<'_>,
     body: &[u8],
@@ -647,8 +646,7 @@ fn path_model_arrival(
         content_type: content_type(fields),
         body: spliced.into(),
         parsed: Some(v),
-        #[cfg(test)]
-        path: _path.to_string(),
+        path: path.to_string(),
         query: query.map(str::to_string),
         path_model: Some(facts),
     })

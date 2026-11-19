@@ -408,6 +408,7 @@ impl Reply {
         let Some(transcoder) = self.invoke.as_mut() else {
             let mut piece = self.read(host, ctx, bytes, last, at);
             super::cache::enforce_usage(ctx, &mut piece);
+            speech_characters(ctx, &mut piece);
             return piece;
         };
         let framed = transcoder.feed(bytes);
@@ -666,6 +667,44 @@ impl Reply {
                 class: j.signal.map(|s| s.class),
             }),
         )
+    }
+}
+
+/// THE SPEECH REQUEST-SEAM METER (v1.5.5 `SpeechReq` billing, `Billing::Characters`): a speech answer
+/// delivered whole and counting nothing itself (tts-1 answers bare audio) bills the characters of the
+/// caller's `input`, read from the arrival by its own dialect's speech reader. An answer that counts
+/// its own units (a token-metered voice) keeps them; a failed or unfinished answer bills nothing here.
+fn speech_characters(ctx: &ReplyCtx<'_>, piece: &mut Piece<'_>) {
+    use busbar_contract::operation::OpVerb;
+    let u = &piece.units;
+    let counted = u.tokens_in != 0
+        || u.tokens_out != 0
+        || u.cache_read != 0
+        || u.cache_write != 0
+        || !u.open.is_empty()
+        || u.exact_counts.as_ref().is_some_and(|e| !e.is_empty());
+    if ctx.arrived.operation != OpVerb::SPEECH
+        || !piece.done
+        || piece.verdict != Verdict::Ok
+        || piece.fault.is_some()
+        || counted
+    {
+        return;
+    }
+    let Some(request) = super::decl(ctx.arrived.dialect)
+        .and_then(|d| d.handler)
+        .and_then(|rh| rh.operation_handler(OpVerb::SPEECH))
+        .and_then(|h| {
+            h.read_request(&ctx.arrived.body, &ctx.arrived.content_type)
+                .ok()
+        })
+    else {
+        return;
+    };
+    let open = wire::open_units_of(&request.billing());
+    if !open.is_empty() {
+        piece.units.exact_counts = None;
+        piece.units.open = open;
     }
 }
 

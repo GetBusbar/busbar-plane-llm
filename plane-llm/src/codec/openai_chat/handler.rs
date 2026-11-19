@@ -33,7 +33,11 @@ const PATH_CHAT_COMPLETIONS: &str = "/v1/chat/completions";
 const PATH_EMBEDDINGS: &str = "/v1/embeddings";
 const PATH_MODERATIONS: &str = "/v1/moderations";
 const PATH_IMAGES_GENERATIONS: &str = "/v1/images/generations";
-const PATH_AUDIO_TRANSCRIPTIONS: &str = "/v1/audio/transcriptions";
+pub(crate) const PATH_AUDIO_TRANSCRIPTIONS: &str = "/v1/audio/transcriptions";
+/// Translation into English: the transcription form on its own path. It reads as TRANSCRIPTION, so
+/// the egress table names only the transcription path; a same-dialect relay keeps this one
+/// (`exchange::attempt::caller_operation_path`), as v1.5.5 did, so the member translates.
+pub(crate) const PATH_AUDIO_TRANSLATIONS: &str = "/v1/audio/translations";
 const PATH_AUDIO_SPEECH: &str = "/v1/audio/speech";
 /// Egress-only (OpenAI ships no rerank surface; the arm is unreachable in practice).
 const PATH_RERANK: &str = "/v1/rerank";
@@ -91,7 +95,7 @@ impl RequestHandler for OpenAiRequestHandler {
         } else if path.contains("/v1/images/") {
             Some(OpVerb::IMAGE)
         } else if path.ends_with(PATH_AUDIO_TRANSCRIPTIONS)
-            || path.ends_with("/v1/audio/translations")
+            || path.ends_with(PATH_AUDIO_TRANSLATIONS)
         {
             Some(OpVerb::TRANSCRIPTION)
         } else if path.ends_with(PATH_AUDIO_SPEECH) {

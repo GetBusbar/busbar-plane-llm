@@ -733,6 +733,23 @@ pub fn upstream_path(lane: &Lane, operation: OpVerb, stream: bool) -> Option<Str
     })
 }
 
+/// The far end's path for a same-dialect relay of an operation its dialect serves on two paths: the
+/// caller's own. OpenAI's `/v1/audio/translations` reads as TRANSCRIPTION, whose egress path is
+/// `/v1/audio/transcriptions`; v1.5.5 kept the caller's path to an OpenAI far end ("the path is
+/// preserved to the upstream"), so the member translates rather than transcribes. A provider's fixed
+/// path, and every other relay, keep `path`.
+pub(crate) fn caller_operation_path(arrived: &Arrived, lane: &Lane, path: String) -> String {
+    use crate::codec::openai_chat::handler::{PATH_AUDIO_TRANSCRIPTIONS, PATH_AUDIO_TRANSLATIONS};
+    let keeps = arrived.operation == OpVerb::TRANSCRIPTION
+        && arrived.dialect == lane.dialect
+        && lane.path.is_none()
+        && arrived.path.ends_with(PATH_AUDIO_TRANSLATIONS);
+    match path.strip_suffix(PATH_AUDIO_TRANSCRIPTIONS) {
+        Some(base) if keeps => format!("{base}{PATH_AUDIO_TRANSLATIONS}"),
+        _ => path,
+    }
+}
+
 #[cfg(test)]
 fn path_is_uri_unreserved(path: &str) -> bool {
     path.bytes().all(|b| {
@@ -1174,6 +1191,7 @@ pub fn build(
     let body = inject_stream_usage(ingress, lane, &intent, body_is_json, body)?;
     let path = upstream_path(lane, arrived.operation, intent.wants_stream)
         .ok_or_else(|| internal(ingress))?;
+    let path = caller_operation_path(arrived, lane, path);
     let mut target = wire_path(path);
     if ingress == lane.dialect {
         if let Some(t) = arrived
