@@ -116,3 +116,58 @@ fn single_model_lookup_returns_only_a_caller_visible_model_object() {
         assert!(!String::from_utf8(answer.body).unwrap().contains("visible"));
     }
 }
+
+/// v1.5.5 LIST SHAPE, PER DIALECT, WITH NAMES: each model object carries exactly the fields the
+/// previous release answered (anthropic: type, id, display_name, created_at; gemini: name,
+/// displayName, supportedGenerationMethods; openai: id, object, created, owned_by).
+#[test]
+fn model_catalog_list_shape_is_the_previous_releases_per_dialect() {
+    let names = ["pool-a".to_string(), "m1".to_string()];
+    let anthropic = render_listing(PATH, &head(&[("anthropic-version", "2023-06-01")]), &names);
+    assert_eq!(
+        String::from_utf8(anthropic.body).unwrap(),
+        concat!(
+            r#"{"data":[{"created_at":"1970-01-01T00:00:00Z","display_name":"pool-a","id":"pool-a","type":"model"},"#,
+            r#"{"created_at":"1970-01-01T00:00:00Z","display_name":"m1","id":"m1","type":"model"}],"#,
+            r#""first_id":"pool-a","has_more":false,"last_id":"m1"}"#
+        )
+    );
+    let gemini = render_listing(BETA_PATH, &head(&[]), &names);
+    let value: Value = tree::read(&gemini.body);
+    assert_eq!(
+        value["models"][0],
+        json!({"name": "models/pool-a", "displayName": "pool-a",
+               "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]})
+    );
+    let openai = render_listing(PATH, &head(&[]), &names);
+    let value: Value = tree::read(&openai.body);
+    assert_eq!(value["object"], "list");
+    assert_eq!(
+        value["data"][1],
+        json!({"id": "m1", "object": "model", "created": 0, "owned_by": "busbar"})
+    );
+}
+
+/// A SCOPED KEY NEVER SEES A MODEL IT CANNOT CALL: the plane renders only the names the kernel
+/// lists for the caller; a name not handed over appears in no dialect's list and its lookup is a
+/// 404 that does not echo any listed name.
+#[test]
+fn model_catalog_never_renders_a_name_the_kernel_did_not_hand_over() {
+    let shown = ["allowed".to_string()];
+    for (path, pairs) in [
+        (PATH, vec![]),
+        (PATH, vec![("anthropic-version", "2023-06-01")]),
+        (PATH, vec![("x-goog-api-key", "k")]),
+        (BETA_PATH, vec![]),
+    ] {
+        let text = String::from_utf8(render_listing(path, &head(&pairs), &shown).body).unwrap();
+        assert!(text.contains("allowed"), "{path} {pairs:?}");
+        assert!(!text.contains("secret-pool"), "{path} {pairs:?}");
+    }
+    let lookup = render_listing("/v1/models/secret-pool", &[], &shown);
+    assert_eq!(lookup.status, 404);
+    let text = String::from_utf8(lookup.body).unwrap();
+    assert!(!text.contains("allowed") && !text.contains("secret-pool"));
+    let empty = render_listing("/v1/models/allowed", &[], &[]);
+    assert_eq!(empty.status, 404);
+}
