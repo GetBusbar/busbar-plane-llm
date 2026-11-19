@@ -1998,7 +1998,7 @@ pub fn bedrock_response_to_eventstream(
             if event_type == ET_METADATA {
                 ensure_metrics(&mut payload, elapsed_ms);
             }
-            if let Ok(bytes) = crate::codec::json::to_vec(&payload) {
+            if let Ok(bytes) = crate::codec::json::legacy::to_vec(&payload) {
                 out.extend_from_slice(&crate::codec::eventstream::encode_frame(
                     &event_type,
                     &bytes,

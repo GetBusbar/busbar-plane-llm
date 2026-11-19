@@ -721,7 +721,7 @@ fn far_reported_failure(
     protocol: &str,
     buf: &[u8],
 ) -> bool {
-    let Ok(v) = crate::codec::json::parse::<Value>(buf) else {
+    let Ok(v) = crate::codec::json::legacy::parse::<Value>(buf) else {
         return false;
     };
     crate::codec::proto_codec::protocol_for(protocol).is_some_and(|p| {

@@ -12,13 +12,27 @@ use crate::codec::egress_prep::{LaneCaps, MaxOutputKey};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::shaping::{
-    sections, Lane, Member, Shaping, DEFAULT_MAX_TOKENS, DEFAULT_PROTOCOL,
-    DEFAULT_REASONING_BUDGETS,
-};
-use super::webhook::{Webhooks, SECTION};
+use super::shaping::{Lane, Member, Shaping, DEFAULT_MAX_TOKENS, DEFAULT_REASONING_BUDGETS};
+use super::webhook::Webhooks;
 use crate::codec::DECLS;
 use crate::options::{self, SetOption};
+
+/// The dialect a provider speaks when it names none.
+const DEFAULT_PROTOCOL: &str = "anthropic";
+/// The member of the settings that switches the webhook receivers on.
+const SECTION: &str = "webhooks";
+
+/// The settings sections the tables read: the declaring one and the ones read beside it.
+mod sections {
+    /// The pools: the plane's own section.
+    pub const POOLS: &str = "pools";
+    /// The providers.
+    pub const PROVIDERS: &str = "providers";
+    /// The models.
+    pub const MODELS: &str = "models";
+    /// The limits.
+    pub const LIMITS: &str = "limits";
+}
 
 /// The provider `auth:` overrides that present under a scheme of their own, not the dialect's, so
 /// carry none of its static fields.
@@ -283,7 +297,6 @@ impl Shaping {
             section(settings, sections::MODELS)?.unwrap_or_default();
         let limits: Option<LimitsCfg> = section(settings, sections::LIMITS)?;
         let mut pools: BTreeMap<String, Vec<Member>> = BTreeMap::new();
-        let mut affinity_headers: BTreeMap<String, String> = BTreeMap::new();
         let mut context: BTreeMap<String, Option<usize>> = BTreeMap::new();
         if let Some(Value::Object(sec)) = settings.get(sections::POOLS) {
             for (name, pool) in sec {
@@ -321,7 +334,6 @@ impl Shaping {
                              session affinity cannot key on a credential"
                         ));
                     }
-                    affinity_headers.insert(name.clone(), h.to_string());
                 }
             }
         }
@@ -400,7 +412,6 @@ impl Shaping {
         Ok(Shaping {
             lanes,
             pools,
-            affinity_headers,
             default_max_tokens: limits
                 .as_ref()
                 .and_then(|l| l.default_max_tokens)

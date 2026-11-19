@@ -24,9 +24,6 @@ use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-/// The member of the instance's settings that switches the receivers on.
-pub const SECTION: &str = "webhooks";
-
 /// The path the OpenAI Responses receiver answers on: exact, POST only.
 pub const PATH: &str = "/v1/llm/webhooks/openai";
 

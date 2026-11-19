@@ -242,7 +242,9 @@ pub trait TranslateCodec: OperationHandler {
                 let mut ir = self.read_response(host, bytes)?;
                 let usage = ir.billing();
                 ir.fill_response_model_if_absent(lane_model);
-                if let Some(body) = ingress_request_body.and_then(crate::codec::json::to_contract) {
+                if let Some(body) =
+                    ingress_request_body.and_then(crate::codec::json::legacy::to_contract)
+                {
                     ir.apply_request_echo(&body);
                 }
                 if !same_protocol {
@@ -294,7 +296,7 @@ pub(crate) fn write_response_ir(
 ) -> (Option<Billing>, TranslatedResponse) {
     let usage = ir.billing();
     ir.fill_response_model_if_absent(lane_model);
-    if let Some(body) = ingress_request_body.and_then(crate::codec::json::to_contract) {
+    if let Some(body) = ingress_request_body.and_then(crate::codec::json::legacy::to_contract) {
         ir.apply_request_echo(&body);
     }
     ir.apply_translate_cap(translate_cap);

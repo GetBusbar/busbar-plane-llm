@@ -54,8 +54,9 @@ pub fn render(
     message: &str,
     retry_after_s: u32,
 ) -> Rendered {
-    let agnostic =
-        || crate::codec::json::to_vec(&agnostic_envelope(kind, message)).unwrap_or_default();
+    let agnostic = || {
+        crate::codec::json::legacy::to_vec(&agnostic_envelope(kind, message)).unwrap_or_default()
+    };
     let mut fields = vec![(
         "content-type".to_string(),
         APPLICATION_JSON.as_bytes().to_vec(),
@@ -64,7 +65,7 @@ pub fn render(
         Some(di) => {
             let written = di.write_error(host, status, kind, message);
             fields.extend(di.error_response_fields(host, kind, &written));
-            crate::codec::json::to_vec(&written).unwrap_or_else(|_| agnostic())
+            crate::codec::json::legacy::to_vec(&written).unwrap_or_else(|_| agnostic())
         }
         None => agnostic(),
     };

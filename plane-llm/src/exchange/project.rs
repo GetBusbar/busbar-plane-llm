@@ -298,7 +298,10 @@ pub fn apply_rewrite_keeping(
     let mut set = Vec::new();
     for (key, value) in obj.iter() {
         if before.get(key) != Some(value) {
-            set.push((key.as_str(), crate::codec::json::to_vec(value).ok()?));
+            set.push((
+                key.as_str(),
+                crate::codec::json::legacy::to_vec(value).ok()?,
+            ));
         }
     }
     let mut edits: Vec<spans::Edit<'_>> = set

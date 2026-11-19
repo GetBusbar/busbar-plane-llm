@@ -1751,8 +1751,8 @@ fn openai_egress_without_include_usage_emits_no_usage_chunk() {
         if data.trim() == "[DONE]" {
             continue;
         }
-        let v: serde_json::Value =
-            crate::codec::json::parse(data.as_bytes()).expect("each SSE chunk is valid JSON");
+        let v: serde_json::Value = crate::codec::json::legacy::parse(data.as_bytes())
+            .expect("each SSE chunk is valid JSON");
         assert!(
             v.get("usage").is_none(),
             "an opted-out client must receive NO usage object; got:\n{data}"
@@ -1812,7 +1812,7 @@ fn openai_egress_multi_tool_stream_uses_0_based_tool_call_indices() {
     let mut opens: Vec<(String, i64)> = Vec::new();
     let mut all_indices: Vec<i64> = Vec::new();
     for data in out.lines().filter_map(|l| l.strip_prefix("data: ")) {
-        let Ok(v) = crate::codec::json::parse::<serde_json::Value>(data.as_bytes()) else {
+        let Ok(v) = crate::codec::json::legacy::parse::<serde_json::Value>(data.as_bytes()) else {
             continue;
         };
         let Some(calls) = v
@@ -4321,8 +4321,8 @@ fn same_proto_openai_opted_out_strips_trailing_usage_chunk() {
         if data.trim() == "[DONE]" {
             continue;
         }
-        let v: serde_json::Value =
-            crate::codec::json::parse(data.as_bytes()).expect("each SSE chunk is valid JSON");
+        let v: serde_json::Value = crate::codec::json::legacy::parse(data.as_bytes())
+            .expect("each SSE chunk is valid JSON");
         let usage_obj = v.get("usage").is_some_and(|u| u.is_object());
         let choices_empty = v
             .get("choices")
@@ -4370,7 +4370,7 @@ fn same_proto_openai_opted_in_keeps_trailing_usage_chunk() {
                 return false;
             }
             let v: serde_json::Value =
-                crate::codec::json::parse(data.as_bytes()).expect("valid JSON");
+                crate::codec::json::legacy::parse(data.as_bytes()).expect("valid JSON");
             v.get("usage").is_some_and(|u| u.is_object())
                 && v.get("choices")
                     .and_then(|c| c.as_array())
@@ -4412,8 +4412,8 @@ fn same_proto_openai_opted_out_strips_usage_from_every_chunk() {
         if data.trim() == "[DONE]" {
             continue;
         }
-        let v: serde_json::Value =
-            crate::codec::json::parse(data.as_bytes()).expect("each SSE chunk is valid JSON");
+        let v: serde_json::Value = crate::codec::json::legacy::parse(data.as_bytes())
+            .expect("each SSE chunk is valid JSON");
         assert!(
             v.get("usage").is_none(),
             "opted-out client must see NO `usage` key on any chunk; got:\n{data}"
@@ -4506,7 +4506,8 @@ fn same_proto_openai_opted_out_preserves_usage_text_in_content() {
         if data.trim() == "[DONE]" {
             continue;
         }
-        let v: serde_json::Value = crate::codec::json::parse(data.as_bytes()).expect("valid JSON");
+        let v: serde_json::Value =
+            crate::codec::json::legacy::parse(data.as_bytes()).expect("valid JSON");
 
         assert!(
             v.get("usage").is_none(),
@@ -4547,7 +4548,7 @@ fn anthropic_cross_protocol_stream_emits_ping_after_message_start() {
 }
 
 /// On the Anthropic same-proto verbatim path, only the two usage-bearing event types
-/// (`message_start`, `message_delta`) plus `error` may reach the `crate::codec::json::parse_str` DOM parse —
+/// (`message_start`, `message_delta`) plus `error` may reach the `crate::codec::json::legacy::parse_str` DOM parse —
 /// every other frame (here, five `content_block_delta`s and a `content_block_start`/`_stop` pair) must
 /// skip it entirely, because the Anthropic reader is stateless and the framing seams it would feed are
 /// constant-false defaults for this egress.

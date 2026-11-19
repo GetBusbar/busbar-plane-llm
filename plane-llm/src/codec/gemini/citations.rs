@@ -177,7 +177,7 @@ pub(super) fn read_gemini_streamed_citations(
             state.retain(bytes);
             break;
         }
-        let Ok(key) = crate::codec::json::to_string(&identity) else {
+        let Ok(key) = crate::codec::json::legacy::to_string(&identity) else {
             state.overflowed = true;
             break;
         };

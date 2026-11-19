@@ -297,9 +297,9 @@ fn every_protocol_serves_chat_via_its_request_handler() {
         );
     }
     let mut stated: Vec<&str> = crate::dialect::DIALECTS.iter().map(|d| d.name).collect();
-    stated.sort_unstable();
+    stated.sort();
     let mut shipped = SHIPPED_DIALECTS.to_vec();
-    shipped.sort_unstable();
+    shipped.sort();
     assert_eq!(
         stated, shipped,
         "the plane states exactly the six shipped dialects"

@@ -10,7 +10,7 @@ fn rejects_pathologically_nested_input_without_overflow() {
     let depth = 1_000_000usize;
     let s = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
     assert!(
-        parse::<serde_json::Value>(s.as_bytes()).is_err(),
+        parse::<Value>(s.as_bytes()).is_err(),
         "deeply-nested body must be rejected"
     );
     assert!(exceeds_max_depth(s.as_bytes(), MAX_JSON_DEPTH));
@@ -20,7 +20,7 @@ fn rejects_pathologically_nested_input_without_overflow() {
 fn accepts_realistic_depth_and_counts_correctly() {
     let body = br#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hi [bracket] {brace} in a string is not depth"}]}]}"#;
     assert!(!exceeds_max_depth(body, MAX_JSON_DEPTH));
-    assert!(parse::<serde_json::Value>(body).is_ok());
+    assert!(parse::<Value>(body).is_ok());
     assert!(!exceeds_max_depth(br#"{"k":"[[[[[[[[[[ {{{{{{ ]]]]]"}"#, 8));
     let at_limit = format!("{}{}", "[".repeat(128), "]".repeat(128));
     assert!(!exceeds_max_depth(at_limit.as_bytes(), MAX_JSON_DEPTH));
@@ -37,8 +37,8 @@ fn exact_numeric_ingress_preserves_original_decimal_spelling() {
     ] {
         let body = format!(r#"{{"count":{raw}}}"#);
         for value in [
-            parse::<serde_json::Value>(body.as_bytes()).unwrap(),
-            parse_str::<serde_json::Value>(&body).unwrap(),
+            parse::<Value>(body.as_bytes()).unwrap(),
+            parse_str::<Value>(&body).unwrap(),
         ] {
             assert_eq!(value["count"].to_string(), raw);
         }
@@ -55,7 +55,7 @@ fn exact_numbers_serialize_as_json_numbers() {
         "1e+400",
     ] {
         let body = format!(r#"{{"count":{raw}}}"#);
-        let value = parse::<serde_json::Value>(body.as_bytes()).unwrap();
+        let value = parse::<Value>(body.as_bytes()).unwrap();
         assert_eq!(to_vec(&value).unwrap(), body.as_bytes());
         assert_eq!(to_string(&value).unwrap(), body);
     }
@@ -230,21 +230,23 @@ fn parse_err_log_renders_the_same_log_text() {
 /// maps (`preserve_order`, unified across the binary); the seam must write key order regardless.
 #[test]
 fn objects_serialize_in_key_order_whatever_order_they_were_built_in() {
-    let mut inner = serde_json::Map::new();
-    inner.insert("type".into(), Value::from("text"));
-    inner.insert("text".into(), Value::from("ping"));
-    let mut message = serde_json::Map::new();
-    message.insert("role".into(), Value::from("user"));
-    message.insert("content".into(), Value::Array(vec![Value::Object(inner)]));
-    let mut body = serde_json::Map::new();
-    body.insert(
-        "messages".into(),
-        Value::Array(vec![Value::Object(message)]),
-    );
-    body.insert("max_tokens".into(), Value::from(4096));
-    body.insert("stream".into(), Value::from(false));
-    body.insert("model".into(), Value::from("m-cap"));
-    let body = Value::Object(body);
+    let one = |item: Value| {
+        let mut array = busbar_contract::json::Array::new();
+        array.push(item);
+        Value::from(array)
+    };
+    let mut inner = Map::new();
+    inner.insert("type", Value::from("text"));
+    inner.insert("text", Value::from("ping"));
+    let mut message = Map::new();
+    message.insert("role", Value::from("user"));
+    message.insert("content", one(Value::from(inner)));
+    let mut body = Map::new();
+    body.insert("messages", one(Value::from(message)));
+    body.insert("max_tokens", Value::from(4096));
+    body.insert("stream", Value::from(false));
+    body.insert("model", Value::from("m-cap"));
+    let body = Value::from(body);
     let expected = r#"{"max_tokens":4096,"messages":[{"content":[{"text":"ping","type":"text"}],"role":"user"}],"model":"m-cap","stream":false}"#;
     assert_eq!(to_string(&body).unwrap(), expected);
     assert_eq!(to_vec(&body).unwrap(), expected.as_bytes());

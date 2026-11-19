@@ -20,10 +20,12 @@ fn a_value_read_accepts_depth_127_and_128_and_refuses_129() {
     assert!(parse::<Value>(nested(10_000).as_bytes()).is_err());
 }
 
+/// The seam's own bound (`MAX_JSON_DEPTH`, 128) is the only depth limit: serde_json skips an ignored value without its
+/// recursion limit, so a validity read accepts what a `Value` read accepts.
 #[test]
-fn a_validity_read_accepts_depth_127_and_refuses_128_and_beyond() {
+fn a_validity_read_accepts_depth_127_and_128_and_refuses_129() {
     assert!(parse::<serde::de::IgnoredAny>(nested(127).as_bytes()).is_ok());
-    assert!(parse::<serde::de::IgnoredAny>(nested(128).as_bytes()).is_err());
+    assert!(parse::<serde::de::IgnoredAny>(nested(128).as_bytes()).is_ok());
     assert!(parse::<serde::de::IgnoredAny>(nested(129).as_bytes()).is_err());
 }
 
@@ -65,7 +67,7 @@ fn an_edited_object_is_still_written_in_key_order() {
     value
         .as_object_mut()
         .expect("an object")
-        .insert("a".to_owned(), Value::Null);
+        .insert("a", Value::new_null());
     assert_eq!(
         to_string(&value).expect("writes"),
         r#"{"a":null,"c":2,"m":1}"#
@@ -80,7 +82,7 @@ fn the_last_of_duplicate_members_is_the_one_kept() {
 
 #[test]
 fn a_non_finite_float_is_written_as_null() {
-    let value = serde_json::json!({"x": f64::NAN, "y": f64::INFINITY});
+    let value = busbar_contract::json::json!({"x": f64::NAN, "y": f64::INFINITY});
     assert_eq!(to_string(&value).expect("writes"), r#"{"x":null,"y":null}"#);
 }
 

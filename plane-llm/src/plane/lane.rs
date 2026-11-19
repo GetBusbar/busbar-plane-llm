@@ -308,7 +308,6 @@ pub fn shaping_of(lane: Lane, settings: &Settings) -> Shaping {
     Shaping {
         lanes,
         pools: BTreeMap::new(),
-        affinity_headers: BTreeMap::new(),
         default_max_tokens: settings.default_max_tokens,
         reasoning_budgets: settings.reasoning_budgets,
         request_body_max_bytes: settings.request_body_max_bytes,

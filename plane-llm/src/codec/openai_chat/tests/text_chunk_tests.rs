@@ -50,7 +50,7 @@ fn a_hand_framed_text_delta_matches_the_written_chunk() {
         Some(serde_json::json!({"id": "chatcmpl-1", "created": 17, "model": "m-1"})),
         Some(serde_json::json!({"id": "chatcmpl-2", "created": 1_752_000_000_u64})),
         Some(
-            crate::codec::json::parse::<serde_json::Value>(
+            crate::codec::json::legacy::parse::<serde_json::Value>(
                 concat!(
                     r#"{"id":"c\"3","created":18446744073709551617,"model":"m"#,
                     "\\u00e9",

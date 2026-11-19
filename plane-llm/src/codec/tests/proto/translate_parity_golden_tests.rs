@@ -5,17 +5,18 @@
 //!
 //! The original golden files remain evidence of the pre-optimization translate pipeline. These
 //! tests require the same JSON types, members, string values, array ordering and exact numbers.
-//! Whitespace, object-key order, equivalent string escapes and equal decimal spellings may differ.
+//! Semantically, whitespace, object-key order, equivalent string escapes and equal decimal spellings may differ;
+//! since #13 F1 each golden is also asserted byte for byte (they are exactly what the writers write today).
 //! Numeric comparison never rounds through binary floating point; an unclassifiable difference
 //! fails with a diagnostic. Unmodified relay, signatures and framing have separate byte tests.
 //!
 //! The harness replays the same step list the production seams run:
 //!   * REQUEST  (`translate_request_cross_protocol`, JSON branch): parse → anthropic
 //!     `read_request` → `IrReq::prepare_for_egress` → openai `write_request` →
-//!     `strip_router_shim_keys` → `rewrite_model_if_needed` → `crate::codec::json::to_vec`.
+//!     `strip_router_shim_keys` → `rewrite_model_if_needed` → `crate::codec::json::legacy::to_vec`.
 //!   * RESPONSE (proxy engine buffered cross-protocol branch): parse → openai `read_response` →
 //!     `IrResp::prepare_for_ingress` → anthropic `write_response` → `inject_response_metrics` →
-//!     `crate::codec::json::to_vec`.
+//!     `crate::codec::json::legacy::to_vec`.
 //!
 //! The one nondeterministic output field — the anthropic writer's synthesized `id`
 //! (`msg_01<24 base62>`) on the response side — is shape-asserted and then NORMALIZED to a fixed
@@ -64,6 +65,17 @@ pub(super) fn check_golden(name: &str, actual: &[u8]) {
             String::from_utf8_lossy(actual),
         );
     }
+    // Exact bytes too (busbar-plane-llm#13 F1): every golden is byte-identical to what its translate
+    // path writes today (measured on all 118 at f4e9378), so this pins what the semantic comparison
+    // lets move: member order at every depth and every number's spelling through each dialect's
+    // writer. A lane that rewrites a writer (borrowed structs written in declaration order, the
+    // facade's writer) cannot change a byte unnoticed; a deliberate wire change re-blesses.
+    assert!(
+        expected == actual,
+        "translate output bytes moved for {name} (semantically equal)\n--- golden ---\n{}\n--- actual ---\n{}",
+        String::from_utf8_lossy(&expected),
+        String::from_utf8_lossy(actual),
+    );
 }
 
 /// The production REQUEST translate steps for the anthropic→openai lane, byte-for-byte.
@@ -72,7 +84,7 @@ fn translate_request_a2o(body: &str) -> Vec<u8> {
         crate::codec::proto_codec::protocol_for("anthropic").expect("anthropic protocol");
     let openai = crate::codec::proto_codec::protocol_for("openai").expect("openai protocol");
     let v: serde_json::Value =
-        crate::codec::json::parse(body.as_bytes()).expect("valid corpus JSON");
+        crate::codec::json::legacy::parse(body.as_bytes()).expect("valid corpus JSON");
     let ir = anthropic.reader().read_request(&v).expect("reads");
     let mut req = ir;
     crate::codec::chat_handle::chat_prepare_for_egress(
@@ -98,7 +110,7 @@ fn translate_request_a2o(body: &str) -> Vec<u8> {
     openai
         .writer()
         .rewrite_model_if_needed(&mut out, LANE_MODEL);
-    crate::codec::json::to_vec(&out).expect("serializes")
+    crate::codec::json::legacy::to_vec(&out).expect("serializes")
 }
 
 /// The production RESPONSE translate steps for the openai→anthropic lane, byte-for-byte, with the
@@ -108,7 +120,7 @@ fn translate_response_o2a(body: &str) -> Vec<u8> {
         crate::codec::proto_codec::protocol_for("anthropic").expect("anthropic protocol");
     let openai = crate::codec::proto_codec::protocol_for("openai").expect("openai protocol");
     let v: serde_json::Value =
-        crate::codec::json::parse(body.as_bytes()).expect("valid corpus JSON");
+        crate::codec::json::legacy::parse(body.as_bytes()).expect("valid corpus JSON");
     let ir = openai
         .reader()
         .read_response(crate::codec::test_host::HOST, &v)
@@ -136,7 +148,7 @@ fn translate_response_o2a(body: &str) -> Vec<u8> {
         "synthesized anthropic id must keep the native msg_01<24 base62> shape, got {id:?}"
     );
     obj.insert("id".to_string(), serde_json::json!(FIXED_ID));
-    crate::codec::json::to_vec(&out).expect("serializes")
+    crate::codec::json::legacy::to_vec(&out).expect("serializes")
 }
 
 /// Corpus of representative anthropic REQUEST bodies (the ingress dialect): plain chat, multi-turn

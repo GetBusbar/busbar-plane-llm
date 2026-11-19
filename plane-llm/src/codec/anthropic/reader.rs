@@ -41,7 +41,7 @@ impl ProtocolReader for AnthropicReader {
         body: &[u8],
     ) -> busbar_contract::upstream::RawUpstreamError {
         let (provider_code, structured_type) =
-            match crate::codec::json::parse::<serde_json::Value>(body) {
+            match crate::codec::json::legacy::parse::<serde_json::Value>(body) {
                 Ok(json) => {
                     let error = json.get(keys::ERROR_WORD);
                     let provider_code = error

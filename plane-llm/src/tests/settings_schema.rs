@@ -183,7 +183,7 @@ fn the_canonical_bag_names_only_the_planes_own_members() {
         .keys()
         .map(String::as_str)
         .collect();
-    keys.sort_unstable();
+    keys.sort();
     assert_eq!(
         keys,
         ["discovery", "format", "interactions", "limits", "webhooks"]

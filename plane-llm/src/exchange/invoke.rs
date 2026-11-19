@@ -163,7 +163,7 @@ fn envelope(kind: &str, message: &str) -> Vec<u8> {
         error: EnvelopeError { message, kind },
         kind: "error",
     };
-    crate::codec::json::to_vec(&envelope).unwrap_or_default()
+    crate::codec::json::legacy::to_vec(&envelope).unwrap_or_default()
 }
 
 /// A refused answer's body, re-stated in the Anthropic dialect's error envelope from Bedrock's

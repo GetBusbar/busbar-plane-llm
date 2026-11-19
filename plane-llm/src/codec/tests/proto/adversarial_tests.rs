@@ -467,7 +467,7 @@ fn bedrock_huge_content_block_index_is_rejected() {
 }
 
 /// The MAX_JSON_DEPTH floor rejects a pathologically-nested body at the PARSE boundary
-/// (`crate::codec::json::parse`) — the single seam every ingress body crosses before a
+/// (`crate::codec::json::legacy::parse`) — the single seam every ingress body crosses before a
 /// `serde_json::Value` (and therefore any reader recursion, re-serialize, or recursive drop) can be
 /// built.
 #[test]
@@ -482,7 +482,7 @@ fn overdeep_nested_body_rejected_at_parse_before_any_reader() {
         s.push(']');
     }
     s.push('}');
-    let parsed = crate::codec::json::parse::<serde_json::Value>(s.as_bytes());
+    let parsed = crate::codec::json::legacy::parse::<serde_json::Value>(s.as_bytes());
     assert!(
         parsed.is_err(),
         "a body nested past MAX_JSON_DEPTH must be rejected at the parse boundary, before any Value/reader"
@@ -490,15 +490,15 @@ fn overdeep_nested_body_rejected_at_parse_before_any_reader() {
 
     let ok_body =
         br#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}"#;
-    let value =
-        crate::codec::json::parse::<serde_json::Value>(ok_body).expect("shallow body parses");
+    let value = crate::codec::json::legacy::parse::<serde_json::Value>(ok_body)
+        .expect("shallow body parses");
     assert!(
         value.is_object(),
         "the shallow control body must parse into an object"
     );
     for name in DIALECTS {
         let body_bytes = serde_json::to_vec(&valid_request_body(name, "hi")).expect("serialize");
-        let native = crate::codec::json::parse::<serde_json::Value>(&body_bytes)
+        let native = crate::codec::json::legacy::parse::<serde_json::Value>(&body_bytes)
             .unwrap_or_else(|e| panic!("{name}: a shallow native body must parse: {e:?}"));
         let ir = protocol_for(name)
             .expect("dialect")

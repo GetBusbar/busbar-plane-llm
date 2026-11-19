@@ -19,7 +19,7 @@ fn cross_proto_usage(ingress: &str, egress: &str, frames: &[&[u8]]) -> (u64, u64
 /// Decode a NON-STREAM body through `proto`'s reader (the same-proto non-stream billing path #4:
 fn nonstream_usage(proto: &str, body: &[u8]) -> (u64, u64) {
     let p = protocol_for(proto).expect("known proto");
-    let v: serde_json::Value = crate::codec::json::parse(body).expect("json body");
+    let v: serde_json::Value = crate::codec::json::legacy::parse(body).expect("json body");
     let ir = p
         .reader()
         .read_response(crate::codec::test_host::HOST, &v)
@@ -84,7 +84,7 @@ fn buffered_billing_and_stream_tap_agree_on_cohere_billed_units() {
     use busbar_contract::ir::handle::IrHandle;
 
     let body = br#"{"id":"c1","finish_reason":"COMPLETE","message":{"role":"assistant","content":[{"type":"text","text":"hi"}]},"usage":{"billed_units":{"input_tokens":120,"output_tokens":50},"tokens":{"input_tokens":100,"output_tokens":40}}}"#;
-    let v: serde_json::Value = crate::codec::json::parse(body).expect("json body");
+    let v: serde_json::Value = crate::codec::json::legacy::parse(body).expect("json body");
     let ir = protocol_for("cohere")
         .expect("known proto")
         .reader()

@@ -84,8 +84,8 @@ pub fn extract_usage(
     body: &[u8],
     protocol: &'static str,
 ) -> Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault> {
-    let value: Value =
-        crate::codec::json::parse(body).map_err(|_| crate::codec::cells::UsageTapFault::Decode)?;
+    let value: Value = crate::codec::json::legacy::parse(body)
+        .map_err(|_| crate::codec::cells::UsageTapFault::Decode)?;
     Ok(crate::codec::usage_count::token_usage(
         protocol,
         value

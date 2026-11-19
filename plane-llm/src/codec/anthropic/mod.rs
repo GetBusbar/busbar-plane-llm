@@ -984,7 +984,7 @@ fn write_block_prepared(
                         Some(match b {
                         crate::codec::ir::IrBlock::Json(v) => serde_json::json!({
                             (keys::TYPE): keys::TEXT,
-                            (keys::TEXT): crate::codec::json::to_string(v).unwrap_or_default(),
+                            (keys::TEXT): crate::codec::json::legacy::to_string(v).unwrap_or_default(),
                         }),
                         other => write_block_prepared(other, false, prepared_document),
                         })

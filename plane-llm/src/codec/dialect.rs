@@ -238,7 +238,7 @@ pub fn sse_event_type(frame: &[u8]) -> &str {
 pub fn tool_arguments_to_string(input: &serde_json::Value) -> String {
     match input {
         serde_json::Value::String(s) => s.clone(),
-        other => crate::codec::json::to_string(other).unwrap_or_else(|_| {
+        other => crate::codec::json::legacy::to_string(other).unwrap_or_else(|_| {
             // TODO(cold): an unserializable tool input renders as the empty object.
             "{}".to_string()
         }),
@@ -308,7 +308,7 @@ pub fn write_sse_frame(out: &mut Vec<u8>, event_type: &str, data: &serde_json::V
         out.push(b'\n');
     }
     out.extend_from_slice(b"data: ");
-    crate::codec::json::write_into(out, data);
+    crate::codec::json::legacy::write_into(out, data);
     out.extend_from_slice(b"\n\n");
 }
 

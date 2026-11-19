@@ -1178,7 +1178,7 @@ fn empty_object_if_absent(args: Option<&serde_json::Value>) -> serde_json::Value
 /// must be a JSON object).
 fn coerce_tool_args(input: &serde_json::Value) -> serde_json::Value {
     let candidate: serde_json::Value = match input.as_str() {
-        Some(s) => crate::codec::json::parse_str(s).unwrap_or_else(|_| input.clone()),
+        Some(s) => crate::codec::json::legacy::parse_str(s).unwrap_or_else(|_| input.clone()),
         None => input.clone(),
     };
     wrap_tool_args(candidate)
@@ -1189,7 +1189,7 @@ fn coerce_tool_args(input: &serde_json::Value) -> serde_json::Value {
 fn coerce_owned_tool_args(input: serde_json::Value) -> serde_json::Value {
     let parsed = input
         .as_str()
-        .and_then(|s| crate::codec::json::parse_str::<serde_json::Value>(s).ok());
+        .and_then(|s| crate::codec::json::legacy::parse_str::<serde_json::Value>(s).ok());
     wrap_tool_args(parsed.unwrap_or(input))
 }
 

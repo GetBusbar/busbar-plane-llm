@@ -124,7 +124,7 @@ pub fn write_image_request(r: &crate::codec::ir::image::ImageReq) -> Bytes {
             invoke_drop(name);
         }
     }
-    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
+    Bytes::from(crate::codec::json::legacy::to_vec(&body).unwrap_or_default())
 }
 
 /// IR to Titan image response wire ([`BedrockImage::write_response`]).
@@ -144,7 +144,7 @@ pub fn write_image_response(r: &crate::codec::ir::image::ImageResp) -> WireBody 
         images: Base64Images(&r.images),
     };
     WireBody::json(SlabBytes::from(
-        crate::codec::json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
     ))
 }
 
@@ -270,7 +270,7 @@ leaf_op! {
         _ingress: &str,
         body: &[u8],
     ) -> Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault> {
-        let value: Value = crate::codec::json::parse(body)
+        let value: Value = crate::codec::json::legacy::parse(body)
             .map_err(|_| crate::codec::cells::UsageTapFault::Decode)?;
         Ok(read_embeddings_usage(&value))
     }
@@ -279,7 +279,7 @@ leaf_op! {
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Option<busbar_contract::billing::Billing> {
-        let value: Value = crate::codec::json::parse(body).ok()?;
+        let value: Value = crate::codec::json::legacy::parse(body).ok()?;
         read_embeddings_usage(&value).map(busbar_contract::billing::Billing::Tokens)
     }
 
@@ -319,7 +319,7 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
     if r.normalize.is_some() {
         invoke_drop(super::NORMALIZE);
     }
-    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
+    Bytes::from(crate::codec::json::legacy::to_vec(&body).unwrap_or_default())
 }
 
 /// IR to Titan embeddings response wire ([`BedrockEmbeddings::write_response`]).
@@ -340,7 +340,7 @@ pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
             .map(|u| crate::codec::usage_count::wire_token_count(u, "input", u.input)),
     };
     WireBody::json(SlabBytes::from(
-        crate::codec::json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
     ))
 }
 /// Bedrock rerank models (`cohere.rerank-*`, `amazon.rerank-*`) via `/model/{id}/invoke`:
@@ -369,7 +369,7 @@ leaf_op! {
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Option<busbar_contract::billing::Billing> {
-        let value: Value = crate::codec::json::parse(body).ok()?;
+        let value: Value = crate::codec::json::legacy::parse(body).ok()?;
         crate::codec::ir::rerank::RerankResp {
             search_units: crate::codec::rerank_wire::read_search_units(&value, super::VENDOR_NAME),
             exact_usage: crate::codec::rerank_wire::exact_usage(&value, super::VENDOR_NAME),
@@ -391,7 +391,7 @@ pub fn write_rerank_request(r: &crate::codec::ir::rerank::RerankReq) -> Bytes {
     if r.return_documents.is_some() {
         invoke_drop(keys::RETURN_DOCUMENTS);
     }
-    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
+    Bytes::from(crate::codec::json::legacy::to_vec(&body).unwrap_or_default())
 }
 
 /// IR to rerank response wire ([`BedrockRerank::write_response`]).
@@ -404,7 +404,7 @@ pub fn write_rerank_response(r: &crate::codec::ir::rerank::RerankResp) -> WireBo
         results: RerankResults(&r.results),
     };
     WireBody::json(SlabBytes::from(
-        crate::codec::json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
     ))
 }
 

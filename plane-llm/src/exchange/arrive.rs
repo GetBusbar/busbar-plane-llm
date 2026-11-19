@@ -47,15 +47,6 @@ impl Decline {
     pub const fn code(self) -> u32 {
         self as u32
     }
-
-    /// The arrival names an action its dialect has that this plane does not serve: a resolved
-    /// operation with no handler, or a path-model URL naming no served model and action
-    /// (`REFUSED_UNSUPPORTED_ACTION`, counted by the root as a refusal of a read request, like an
-    /// unsupported action or malformed path).
-    #[must_use]
-    pub const fn unsupported_action(self) -> bool {
-        matches!(self, Decline::UnsupportedOperation | Decline::PathNotFound)
-    }
 }
 
 /// A refused arrival: what is answered, in the dialect envelope it is answered in.
@@ -358,7 +349,7 @@ fn body_arrival(
     let parsed = if handled.is_ok()
         && (media_type.eq_ignore_ascii_case("application/json") || media_type.is_empty())
     {
-        match crate::codec::json::parse::<Value>(body) {
+        match crate::codec::json::legacy::parse::<Value>(body) {
             Ok(v) => Some(v),
             Err(_) => {
                 return Err(declined(
@@ -606,7 +597,7 @@ fn path_model_arrival(
 ) -> Result<Arrived, Declined> {
     let refuse =
         |why, message: &'static str| Err(declined(why, 400, proto, KIND_INVALID_REQUEST, message));
-    let mut v: Value = match crate::codec::json::parse(body) {
+    let mut v: Value = match crate::codec::json::legacy::parse(body) {
         Ok(v) => v,
         Err(_) => {
             return refuse(
