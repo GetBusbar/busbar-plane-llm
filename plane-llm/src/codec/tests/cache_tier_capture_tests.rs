@@ -48,7 +48,7 @@ use crate::codec::ir::{IrStreamEvent, StreamDecodeState};
 use crate::codec::openai_chat::OpenAiReader;
 use crate::codec::openai_responses::ResponsesReader;
 use crate::codec::proto_codec::{ProtocolReader, ProtocolWriter};
-use serde_json::{json, Value};
+use crate::common::tree::{self, json, JsonValueMutTrait, JsonValueTrait, Value};
 
 /// Pull the usage off the one `MessageDelta` a terminal stream frame must emit.
 fn terminal_usage(events: &[IrStreamEvent]) -> &crate::codec::ir::IrUsage {
@@ -80,8 +80,8 @@ fn oracle_cell_body(cell: &str) -> Value {
         .join(format!("{cell}.json"));
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("recorded oracle cell {} is missing ({e})", path.display()));
-    let cell: Value = serde_json::from_str(&text).expect("a recorded cell is JSON");
-    cell.pointer("/body/json")
+    let cell: Value = tree::read_str(&text);
+    tree::at(&cell, "/body/json")
         .unwrap_or_else(|| panic!("recorded cell has no /body/json: {cell}"))
         .clone()
 }
@@ -107,16 +107,16 @@ fn with_member(body: &Value, pointer: &str, value: Value) -> Value {
     let (last, parents) = parts.split_last().expect("a non-empty pointer");
     let mut cursor = &mut out;
     for p in parents {
-        cursor = cursor
-            .as_object_mut()
-            .expect("a JSON object on the path")
-            .entry((*p).to_string())
-            .or_insert_with(|| json!({}));
+        let members = cursor.as_object_mut().expect("a JSON object on the path");
+        if members.get(p).is_none() {
+            members.insert(p, json!({}));
+        }
+        cursor = members.get_mut(p).expect("the member was just ensured");
     }
     cursor
         .as_object_mut()
         .expect("a JSON object at the leaf's parent")
-        .insert((*last).to_string(), value);
+        .insert(last, value);
     out
 }
 
@@ -126,7 +126,7 @@ fn without_billed_units(body: &Value) -> Value {
     out["usage"]
         .as_object_mut()
         .expect("a usage object")
-        .remove("billed_units");
+        .remove(&"billed_units");
     out
 }
 
@@ -136,17 +136,17 @@ fn without_billed_units(body: &Value) -> Value {
 fn bedrock_recorded_no_cache_turn_invents_no_ttl_split() {
     let body = oracle_cell_body("llm__bedrock__bedrock__request__ok");
     assert!(
-        body.pointer("/usage/inputTokens").is_some(),
+        tree::at(&body, "/usage/inputTokens").is_some(),
         "the recorded bedrock cell must carry a Converse usage object: {body}"
     );
     assert!(
-        body.pointer("/usage/cacheDetails").is_none(),
+        tree::at(&body, "/usage/cacheDetails").is_none(),
         "this recording is the NO-CACHE turn the tier test varies from; if it ever starts \
          carrying cacheDetails, use it directly instead of the varied copy: {body}"
     );
 
     let ir = BedrockReader
-        .read_response(crate::codec::test_host::HOST, &body)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&body))
         .expect("bedrock parses");
     assert_eq!(
         ir.usage.detail.cache_creation_5m_input_tokens, None,
@@ -173,7 +173,7 @@ fn bedrock_cache_details_ttl_split_reaches_the_ir_and_the_wire() {
     );
 
     let ir = BedrockReader
-        .read_response(crate::codec::test_host::HOST, &body)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&body))
         .expect("bedrock parses");
     assert_eq!(
         ir.usage.cache_creation_input_tokens,
@@ -194,7 +194,7 @@ fn bedrock_cache_details_ttl_split_reaches_the_ir_and_the_wire() {
     let w = BedrockWriter;
     let out = w.write_response(crate::codec::test_host::HOST, &ir);
     assert_eq!(
-        out.pointer("/usage/cacheDetails"),
+        tree::at(&tree::own(&out), "/usage/cacheDetails"),
         Some(&json!([
             {"ttl": "1h", "inputTokens": 20},
             {"ttl": "5m", "inputTokens": 10}
@@ -210,14 +210,14 @@ fn bedrock_cache_details_ride_the_stream_metadata_frame() {
     let events = BedrockReader.read_response_events(
         crate::codec::test_host::HOST,
         "",
-        &json!({
+        &tree::shared(&json!({
             "type": "metadata",
             "usage": {
                 "inputTokens": 11, "outputTokens": 7,
                 "cacheWriteInputTokens": 30,
                 "cacheDetails": [{"ttl": "1h", "inputTokens": 20}, {"ttl": "5m", "inputTokens": 10}]
             }
-        }),
+        })),
         &mut state,
     );
     let usage = terminal_usage(&events);
@@ -238,18 +238,18 @@ fn bedrock_cache_details_ride_the_stream_metadata_frame() {
 #[test]
 fn cohere_recorded_raw_body_reads_without_inventing_a_cache_read() {
     let raw = conformance_raw_body("selftest-recording", "llm__cohere__cohere__request__ok");
-    let body: Value = serde_json::from_str(&raw).expect("the recorded raw body is JSON");
+    let body: Value = tree::read_str(&raw);
     assert!(
-        body.pointer("/usage/tokens/input_tokens").is_some(),
+        tree::at(&body, "/usage/tokens/input_tokens").is_some(),
         "the recorded cohere body must carry the raw `tokens` bucket: {body}"
     );
     assert!(
-        body.pointer("/usage/billed_units/input_tokens").is_some(),
+        tree::at(&body, "/usage/billed_units/input_tokens").is_some(),
         "the recorded cohere body must carry the separately-metered `billed_units` bucket: {body}"
     );
 
     let ir = CohereReader
-        .read_response(crate::codec::test_host::HOST, &body)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&body))
         .expect("cohere parses");
     assert_eq!(
         ir.usage.cache_read_input_tokens, None,
@@ -262,21 +262,19 @@ fn cohere_recorded_raw_body_reads_without_inventing_a_cache_read() {
 #[test]
 fn cohere_cached_tokens_split_from_the_input() {
     let raw = conformance_raw_body("selftest-recording", "llm__cohere__cohere__request__ok");
-    let recorded: Value = serde_json::from_str(&raw).expect("the recorded raw body is JSON");
-    let reported_input = recorded
-        .pointer("/usage/tokens/input_tokens")
-        .and_then(Value::as_u64)
+    let recorded: Value = tree::read_str(&raw);
+    let reported_input = tree::at(&recorded, "/usage/tokens/input_tokens")
+        .and_then(|v| v.as_u64())
         .expect("the recording states an input total");
 
     let body = with_member(&recorded, "/usage/cached_tokens", json!(4));
-    let reported_billed = recorded
-        .pointer("/usage/billed_units/input_tokens")
-        .and_then(Value::as_u64)
+    let reported_billed = tree::at(&recorded, "/usage/billed_units/input_tokens")
+        .and_then(|v| v.as_u64())
         .expect("the recording states a billed input");
 
     // The billed turn: the billed input is the whole prompt (Cohere prices no cache tier).
     let billed = CohereReader
-        .read_response(crate::codec::test_host::HOST, &body)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&body))
         .expect("cohere parses");
     assert_eq!(billed.usage.input_tokens, reported_billed, "{billed:?}");
     assert_eq!(billed.usage.cache_read_input_tokens, None, "{billed:?}");
@@ -291,7 +289,7 @@ fn cohere_cached_tokens_split_from_the_input() {
     // The raw turn (no billed_units): the cache hit splits off the raw input.
     let body = without_billed_units(&body);
     let ir = CohereReader
-        .read_response(crate::codec::test_host::HOST, &body)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&body))
         .expect("cohere parses");
     assert_eq!(
         ir.usage.cache_read_input_tokens,
@@ -329,10 +327,10 @@ fn cohere_cached_tokens_split_on_the_stream_terminal() {
         let events = CohereReader.read_response_events(
             crate::codec::test_host::HOST,
             "",
-            &json!({
+            &tree::shared(&json!({
                 "type": "message-end",
                 "delta": {"finish_reason": "COMPLETE", "usage": usage}
-            }),
+            })),
             &mut state,
         );
         terminal_usage(&events).clone()
@@ -377,10 +375,10 @@ fn cohere_cached_tokens_split_on_the_stream_terminal() {
 #[test]
 fn cohere_truncated_recovery_bills_the_same_bucket_as_the_buffered_path() {
     let raw = conformance_raw_body("selftest-recording", "llm__cohere__cohere__request__ok");
-    let recorded: Value = serde_json::from_str(&raw).expect("the recorded raw body is JSON");
+    let recorded: Value = tree::read_str(&raw);
     assert_eq!(
-        recorded.pointer("/usage/billed_units/input_tokens"),
-        recorded.pointer("/usage/tokens/input_tokens"),
+        tree::at(&recorded, "/usage/billed_units/input_tokens"),
+        tree::at(&recorded, "/usage/tokens/input_tokens"),
         "the recording has the two buckets EQUAL, which is why this test must make them differ"
     );
 
@@ -391,12 +389,12 @@ fn cohere_truncated_recovery_bills_the_same_bucket_as_the_buffered_path() {
     );
 
     let buffered = CohereReader
-        .read_response(crate::codec::test_host::HOST, &body)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&body))
         .expect("cohere parses")
         .usage
         .to_token_usage();
 
-    let tail = serde_json::to_vec(&body).expect("serializes");
+    let tail = tree::bytes(&body);
     let recovered = CohereReader
         .recover_truncated_usage(&tail)
         .expect("the usage object is recoverable from the tail");
@@ -418,13 +416,12 @@ fn cohere_truncated_recovery_bills_the_same_bucket_as_the_buffered_path() {
 fn responses_recorded_body_carries_the_cache_write_member() {
     let body = oracle_cell_body("llm__responses__responses__request__ok");
     assert!(
-        body.pointer("/usage/input_tokens_details/cache_write_tokens")
-            .is_some(),
+        tree::at(&body, "/usage/input_tokens_details/cache_write_tokens").is_some(),
         "the recorded Responses cell must carry input_tokens_details.cache_write_tokens: {body}"
     );
 
     let ir = ResponsesReader
-        .read_response(crate::codec::test_host::HOST, &body)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&body))
         .expect("responses parses");
     assert_eq!(
         ir.usage.cache_creation_input_tokens,
@@ -436,9 +433,8 @@ fn responses_recorded_body_carries_the_cache_write_member() {
 #[test]
 fn responses_cache_write_tokens_split_from_the_input() {
     let recorded = oracle_cell_body("llm__responses__responses__request__ok");
-    let reported_input = recorded
-        .pointer("/usage/input_tokens")
-        .and_then(Value::as_u64)
+    let reported_input = tree::at(&recorded, "/usage/input_tokens")
+        .and_then(|v| v.as_u64())
         .expect("the recording states an input total");
 
     let body = with_member(
@@ -452,7 +448,7 @@ fn responses_cache_write_tokens_split_from_the_input() {
     );
 
     let ir = ResponsesReader
-        .read_response(crate::codec::test_host::HOST, &body)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&body))
         .expect("responses parses");
     assert_eq!(
         ir.usage.cache_creation_input_tokens,
@@ -490,7 +486,7 @@ fn responses_cache_write_tokens_split_on_the_stream_terminal() {
     let events = ResponsesReader.read_response_events(
         crate::codec::test_host::HOST,
         "response.completed",
-        &json!({
+        &tree::shared(&json!({
             "type": "response.completed",
             "sequence_number": 1,
             "response": {
@@ -502,7 +498,7 @@ fn responses_cache_write_tokens_split_on_the_stream_terminal() {
                     "output_tokens_details": {"reasoning_tokens": 0}
                 }
             }
-        }),
+        })),
         &mut state,
     );
     let usage = terminal_usage(&events);
@@ -529,17 +525,17 @@ fn responses_cache_write_tokens_split_on_the_stream_terminal() {
 fn openai_chat_recorded_body_invents_no_cache_write() {
     let body = oracle_cell_body("llm__openai__openai__request__ok");
     assert!(
-        body.pointer("/usage/prompt_tokens").is_some(),
+        tree::at(&body, "/usage/prompt_tokens").is_some(),
         "the recorded chat cell must carry a CompletionUsage object: {body}"
     );
     assert!(
-        body.pointer("/usage/prompt_tokens_details").is_none(),
+        tree::at(&body, "/usage/prompt_tokens_details").is_none(),
         "this recording reports NO prompt_tokens_details at all; if it ever starts to, use it \
          directly instead of the varied copy: {body}"
     );
 
     let ir = OpenAiReader
-        .read_response(crate::codec::test_host::HOST, &body)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&body))
         .expect("chat parses");
     assert_eq!(
         ir.usage.cache_creation_input_tokens, None,
@@ -552,9 +548,8 @@ fn openai_chat_recorded_body_invents_no_cache_write() {
 #[test]
 fn openai_chat_cache_write_tokens_split_from_the_input() {
     let recorded = oracle_cell_body("llm__openai__openai__request__ok");
-    let reported_prompt = recorded
-        .pointer("/usage/prompt_tokens")
-        .and_then(Value::as_u64)
+    let reported_prompt = tree::at(&recorded, "/usage/prompt_tokens")
+        .and_then(|v| v.as_u64())
         .expect("the recording states a prompt total");
 
     let body = with_member(
@@ -568,7 +563,7 @@ fn openai_chat_cache_write_tokens_split_from_the_input() {
     );
 
     let ir = OpenAiReader
-        .read_response(crate::codec::test_host::HOST, &body)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&body))
         .expect("chat parses");
     assert_eq!(
         ir.usage.cache_creation_input_tokens,
@@ -605,14 +600,14 @@ fn openai_chat_cache_write_tokens_ride_the_usage_chunk_split_from_the_input() {
     let events = OpenAiReader.read_response_events(
         crate::codec::test_host::HOST,
         "",
-        &json!({
+        &tree::shared(&json!({
             "id": "chatcmpl-oracle", "object": "chat.completion.chunk", "created": 0,
             "model": "m", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
             "usage": {
                 "prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18,
                 "prompt_tokens_details": {"cached_tokens": 2, "cache_write_tokens": 6}
             }
-        }),
+        })),
         &mut state,
     );
     let usage = terminal_usage(&events);
@@ -637,16 +632,15 @@ fn openai_chat_cache_write_tokens_ride_the_usage_chunk_split_from_the_input() {
 #[test]
 fn cohere_billed_input_and_cache_read_never_exceed_the_reported_total() {
     let raw = conformance_raw_body("selftest-recording", "llm__cohere__cohere__request__ok");
-    let recorded: Value = serde_json::from_str(&raw).expect("the recorded raw body is JSON");
-    let reported_input = recorded
-        .pointer("/usage/billed_units/input_tokens")
-        .and_then(Value::as_u64)
+    let recorded: Value = tree::read_str(&raw);
+    let reported_input = tree::at(&recorded, "/usage/billed_units/input_tokens")
+        .and_then(|v| v.as_u64())
         .expect("the recording states a billed input, the invoiced total");
 
     let body = with_member(&recorded, "/usage/cached_tokens", json!(4));
 
     let ir = CohereReader
-        .read_response(crate::codec::test_host::HOST, &body)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&body))
         .expect("cohere parses");
     assert!(
         ir.usage.detail.billed_input_tokens.is_some(),
@@ -681,7 +675,7 @@ fn the_billed_netting_does_not_touch_a_dialect_without_billed_units() {
         json!(2),
     );
     let ir = ResponsesReader
-        .read_response(crate::codec::test_host::HOST, &body)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&body))
         .expect("responses parses");
     assert_eq!(
         ir.usage.detail.billed_input_tokens, None,
@@ -696,9 +690,8 @@ fn the_billed_netting_does_not_touch_a_dialect_without_billed_units() {
         ledgered.input
             + ledgered.cache_read.unwrap_or(0)
             + ledgered.cache_creation.unwrap_or(0),
-        recorded
-            .pointer("/usage/input_tokens")
-            .and_then(Value::as_u64)
+        tree::at(&recorded, "/usage/input_tokens")
+            .and_then(|v| v.as_u64())
             .expect("stated input"),
         "and the three input-side lanes still reconstruct the provider's stated total: {ledgered:?}"
     );

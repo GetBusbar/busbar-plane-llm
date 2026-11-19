@@ -4,6 +4,7 @@
 //! CROSS-PROTOCOL extra-key round-trip tests, RELOCATED here from `busbar-core`'s `proxy/tests/`
 
 use super::*;
+use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait};
 
 /// Structural class fix: on a CROSS-protocol request hop the source-protocol-only passthrough
 /// keys swept into `IrRequest.extra` (e.g. OpenAI `logit_bias`) must NOT reach the foreign
@@ -11,7 +12,7 @@ use super::*;
 /// `write_request`; this mirrors that exact sequence (reader → clear → writer).
 #[test]
 fn cross_protocol_strips_source_only_extra_keys() {
-    let body = serde_json::json!({
+    let body = json!({
         "model": "gpt-4o",
         "messages": [{"role": "user", "content": "hi"}],
         "max_tokens": 16,
@@ -20,7 +21,10 @@ fn cross_protocol_strips_source_only_extra_keys() {
         "logit_bias": {"50256": -100}
     });
     let openai = Protocol::openai();
-    let mut ir = openai.reader().read_request(&body).expect("read");
+    let mut ir = openai
+        .reader()
+        .read_request(&tree::shared(&body))
+        .expect("read");
 
     assert!(ir.extra.contains_key("logit_bias"));
     assert!(!ir.extra.contains_key("logprobs"));
@@ -48,18 +52,21 @@ fn cross_protocol_strips_source_only_extra_keys() {
         .writer()
         .write_request(crate::codec::test_host::HOST, &ir);
     assert_eq!(
-        gout["generationConfig"]["responseLogprobs"],
-        serde_json::json!(true),
+        tree::any(&gout["generationConfig"]["responseLogprobs"]),
+        tree::any(&json!(true)),
         "the logprobs ask must carry to Gemini as responseLogprobs"
     );
-    assert_eq!(gout["generationConfig"]["logprobs"], serde_json::json!(5));
+    assert_eq!(
+        tree::any(&gout["generationConfig"]["logprobs"]),
+        tree::any(&json!(5))
+    );
 }
 
 /// SAME-protocol openai→openai must still carry `logprobs` (now via the first-class IR field
 /// rather than `extra`) and the genuinely-unmapped `logit_bias` (still via `extra`).
 #[test]
 fn same_protocol_passthrough_preserves_extra_keys() {
-    let body = serde_json::json!({
+    let body = json!({
         "model": "gpt-4o",
         "messages": [{"role": "user", "content": "hi"}],
         "logprobs": true,
@@ -67,20 +74,23 @@ fn same_protocol_passthrough_preserves_extra_keys() {
         "n": 3
     });
     let openai = Protocol::openai();
-    let ir = openai.reader().read_request(&body).expect("read");
+    let ir = openai
+        .reader()
+        .read_request(&tree::shared(&body))
+        .expect("read");
 
     let out = openai
         .writer()
         .write_request(crate::codec::test_host::HOST, &ir);
     let obj = out.as_object().expect("object body");
     assert_eq!(
-        obj.get("logprobs"),
-        Some(&serde_json::json!(true)),
+        obj.get("logprobs").map(tree::own).as_ref(),
+        Some(&json!(true)),
         "same-protocol openai→openai must preserve logprobs"
     );
     assert_eq!(
-        obj.get("logit_bias"),
-        Some(&serde_json::json!({"50256": -100}))
+        obj.get("logit_bias").map(tree::own).as_ref(),
+        Some(&json!({"50256": -100}))
     );
-    assert_eq!(obj.get("n"), Some(&serde_json::json!(3)));
+    assert_eq!(obj.get("n").map(tree::own).as_ref(), Some(&json!(3)));
 }

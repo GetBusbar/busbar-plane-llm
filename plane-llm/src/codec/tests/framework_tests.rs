@@ -6,6 +6,7 @@
 //! under its name.
 
 use super::{duration_seconds_to_wire, head_field, ImageOutput};
+use crate::common::tree::{self, json};
 use busbar_contract::Count;
 
 /// A 64-bit xorshift, so the sweep draws from integers and the proof of exactness does not itself
@@ -45,10 +46,8 @@ fn the_wire_rendering_is_the_same_double_the_text_used_to_parse_to() {
         );
 
         assert_eq!(
-            serde_json::to_string(&serde_json::json!({ "seconds": rendered }))
-                .expect("a finite number serializes"),
-            serde_json::to_string(&serde_json::json!({ "seconds": parsed }))
-                .expect("a finite number serializes"),
+            tree::text(&json!({ "seconds": rendered })),
+            tree::text(&json!({ "seconds": parsed })),
         );
     };
 

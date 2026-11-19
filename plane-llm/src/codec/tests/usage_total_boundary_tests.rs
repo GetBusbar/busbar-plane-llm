@@ -3,8 +3,8 @@
 
 use crate::codec::ir::{IrStreamEvent, IrUsage, StreamDecodeState};
 use crate::codec::proto_codec::protocol_for;
+use crate::common::tree::{self, json, JsonValueTrait, Value};
 use busbar_contract::billing::TokenUsage;
-use serde_json::{json, Value};
 
 fn read_paths(protocol: &str, input: u64, output: u64, total: u64) -> (Vec<IrUsage>, TokenUsage) {
     let codec = protocol_for(protocol).expect("the fixture dialect exists");
@@ -35,14 +35,14 @@ fn read_paths(protocol: &str, input: u64, output: u64, total: u64) -> (Vec<IrUsa
         )
     };
     let buffered = reader
-        .read_response(crate::codec::test_host::HOST, &body)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&body))
         .expect("read the complete response")
         .usage;
     let streamed = reader
         .read_response_events(
             crate::codec::test_host::HOST,
             event,
-            &chunk,
+            &tree::shared(&chunk),
             &mut StreamDecodeState::default(),
         )
         .into_iter()
@@ -112,7 +112,7 @@ fn absent_unreadable_or_refused_totals_do_not_invent_a_billed_gap() {
         json!({"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": "19"}),
         json!({"prompt_tokens": "11", "completion_tokens": 7, "total_tokens": 19}),
     ] {
-        let input = if usage["prompt_tokens"].is_string() {
+        let input = if usage["prompt_tokens"].is_str() {
             0
         } else {
             11
@@ -124,7 +124,7 @@ fn absent_unreadable_or_refused_totals_do_not_invent_a_billed_gap() {
         });
         let ir = codec
             .reader()
-            .read_response(crate::codec::test_host::HOST, &body)
+            .read_response(crate::codec::test_host::HOST, &tree::shared(&body))
             .expect("read the control");
         assert!(ir.usage.detail.usage_identity_note.is_none());
         assert_billed(&ir.usage.to_token_usage(), input, 7, 0);

@@ -3,6 +3,7 @@
 
 //! The statuses this plane's refusals wear where a dialect's vendor answers otherwise than core chose.
 
+use crate::common::tree::{self, JsonContainerTrait, JsonValueTrait, Value};
 use busbar_plugin_abi::fail::refused;
 
 /// THE BEDROCK QUOTA REFUSAL WEARS THE STATUS THE PLANE DECLARES (`codec/bedrock/refusals.json`,
@@ -11,8 +12,7 @@ use busbar_plugin_abi::fail::refused;
 /// core chose.
 #[test]
 fn the_bedrock_over_budget_status_is_the_declared_refusals() {
-    let doc: serde_json::Value =
-        serde_json::from_str(crate::codec::bedrock::REFUSALS_JSON).expect("parses");
+    let doc: Value = tree::read_str(crate::codec::bedrock::REFUSALS_JSON);
     let declared = doc["refusals"]
         .as_array()
         .expect("rows")

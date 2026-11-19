@@ -1,12 +1,12 @@
 //! Whole provider reports are checked before bounded delivery and before an oversized body completes.
 
 use crate::codec::cells::CodecHost;
+use crate::common::tree::{self, json};
 use crate::exchange::arrive::Arrived;
 use crate::exchange::attempt::StreamIntent;
 use crate::exchange::reply::{At, Reply, ReplyCtx};
 use crate::exchange::shaping::Lane;
 use busbar_contract::operation::OpVerb;
-use serde_json::json;
 
 struct Host;
 impl CodecHost for Host {
@@ -26,8 +26,8 @@ fn with_reply(cap: usize, check: impl FnOnce(&mut Reply, &ReplyCtx<'_>)) {
         operation: OpVerb::CHAT,
         model: "model".into(),
         content_type: "application/json".into(),
-        body: serde_json::to_vec(&request).unwrap().into(),
-        parsed: Some(request),
+        body: tree::bytes(&request).into(),
+        parsed: Some(tree::shared(&request)),
         path: "/v1/chat/completions".into(),
         query: None,
         path_model: None,

@@ -5,6 +5,7 @@
 //! core would refuse at `add` is caught here first.
 
 use super::*;
+use crate::common::tree::{self, json, JsonContainerTrait, Value};
 use std::collections::BTreeSet;
 
 /// A describe TEXT: at most 128 bytes of `[A-Za-z0-9._-]`.
@@ -176,15 +177,14 @@ fn the_usage_classes_are_unique_well_formed_and_cover_every_class_the_codec_repo
 /// is the closed object IF §8.6 provider keys require; the dialects' static options are its patterns.
 #[test]
 fn the_provider_schema_owns_the_entry_keys_but_protocol() {
-    let schema: serde_json::Value =
-        serde_json::from_str(&provider_schema()).expect("a JSON schema");
+    let schema: Value = tree::read_str(&provider_schema());
     assert_eq!(schema["type"], "object");
     assert_eq!(schema["additionalProperties"], false);
     let owned: BTreeSet<String> = schema["properties"]
         .as_object()
         .unwrap()
-        .keys()
-        .cloned()
+        .iter()
+        .map(|(key, _)| key.to_string())
         .collect();
     let want: BTreeSet<String> = [
         "error_map",
@@ -198,7 +198,7 @@ fn the_provider_schema_owns_the_entry_keys_but_protocol() {
     .collect();
     assert_eq!(owned, want);
     assert!(!owned.contains("protocol"));
-    assert_eq!(schema["required"], serde_json::json!(["error_map"]));
+    assert_eq!(schema["required"], json!(["error_map"]));
     let row = &schema["properties"]["model_capabilities"]["items"];
     assert_eq!(
         row["additionalProperties"], false,
@@ -210,10 +210,10 @@ fn the_provider_schema_owns_the_entry_keys_but_protocol() {
 /// parameter exactly, so a 1.5.5 provider block naming one still loads; a credential field matches none.
 #[test]
 fn every_dialect_option_is_a_provider_schema_pattern() {
-    let schema: serde_json::Value = serde_json::from_str(&provider_schema()).unwrap();
+    let schema: Value = tree::read_str(&provider_schema());
     let patterns = schema["patternProperties"].as_object().unwrap();
     let matches = |key: &str| {
-        patterns.keys().any(|pattern| {
+        patterns.iter().any(|(pattern, _)| {
             let body = pattern.trim_start_matches('^').trim_end_matches('$');
             // Each pattern is a sequence of `[Xx]` classes and literal characters.
             let mut want = body.chars().peekable();

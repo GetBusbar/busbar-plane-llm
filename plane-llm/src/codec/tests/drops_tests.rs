@@ -13,7 +13,7 @@ use crate::codec::translate::{TranslateCodec as _, TranslateReqInput};
 use crate::codec_diagnostics::{diagnostic_texts, warnings, DiagnosticEvents};
 use busbar_contract::operation::OpVerb;
 
-use serde_json::{json, Value};
+use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Value};
 
 const SEAM: Seam<'static> = Seam {
     direction: Direction::Request,
@@ -226,7 +226,7 @@ fn the_block_walker_names_what_the_grammar_does_not_model() {
         {"content": [{"type": "document"}]}
     ]});
     assert_eq!(
-        TAGGED.unmodelled(&body),
+        TAGGED.unmodelled(&tree::shared(&body)),
         ["messages[].content[].type=document", "messages[].content[]"],
         "each kind once; a non-object block is the reader's to refuse, never a drop"
     );
@@ -240,7 +240,7 @@ fn the_block_walker_names_what_the_grammar_does_not_model() {
         {"text": "a", "thought": true}, {"thought": true, "executableCode": {}}
     ]}}]});
     assert_eq!(
-        KEYED.unmodelled(&body),
+        KEYED.unmodelled(&tree::shared(&body)),
         ["candidates[].content.parts[].executableCode"]
     );
 }
@@ -265,13 +265,13 @@ fn parked_members_are_named_as_the_reader_declares_them() {
             holds: Holds::Items("messages[]", &["__marker"]),
         },
     ];
-    let extra = json!({
+    let extra = tree::shared(&json!({
         "__hint": true,
         "__names": {"0": "alice"},
         "config": {"carried": 1, "mapped": 2, "lost": 3},
         "__extras": {"0": {"audio": {}, "__marker": "f"}},
         "logit_bias": {}
-    });
+    }));
     let paths = extra_paths(extra.as_object().unwrap(), PARKED, |p| {
         p == ["config", "mapped"]
     });
@@ -304,7 +304,7 @@ pub(super) fn translate(
     let out = tracing::dispatcher::with_default(&cap_subscriber, || {
         handler.translate_request(
             crate::codec::test_host::HOST,
-            TranslateReqInput::Json(body),
+            TranslateReqInput::Json(&tree::shared(body)),
             Some(egress),
             &p,
             "m",
@@ -317,7 +317,7 @@ pub(super) fn translate(
         panic!("{ingress} -> {egress}: a chat request writes JSON");
     };
     let wire = crate::codec::json::legacy::from_contract(&wire).expect("the written request reads");
-    (wire, out.dropped_controls, cap)
+    (tree::own(&wire), out.dropped_controls, cap)
 }
 
 fn request_drops(
@@ -500,7 +500,7 @@ fn answer(egress: &str, ingress: &str, body: &Value) -> (String, Vec<String>, Di
         elapsed_ms: None,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
     };
-    let bytes = serde_json::to_vec(body).unwrap();
+    let bytes = tree::bytes(body);
     let (cap, cap_subscriber) = warnings();
     let whole = tracing::dispatcher::with_default(&cap_subscriber, || {
         crate::exchange::reply::whole::translate(crate::codec::test_host::HOST, &ctx, 200, &bytes)
@@ -720,10 +720,10 @@ fn the_answer_walk_names_the_shallowest_uncarried_member() {
     let answer = json!({"id": "m", "content": [{"type": "x", "deep": 1}], "container": {"id": "c"},
         "usage": {"input_tokens": 1, "output_tokens_details": {"t": 1}}, "stop_details": null});
     assert_eq!(
-        carried.unmapped("", &answer),
+        carried.unmapped("", &tree::shared(&answer)),
         vec!["container", "usage.output_tokens_details"]
     );
-    let frame = |v: Value| carried.unmapped("", &v);
+    let frame = |v: Value| carried.unmapped("", &tree::shared(&v));
     assert!(frame(json!({"type": "message_start", "message": {"anything": 1}})).is_empty());
     assert!(frame(json!({"type": "ping"})).is_empty());
     assert_eq!(frame(json!({"type": "zz", "a": 1})), vec!["type=zz"]);
@@ -748,7 +748,7 @@ fn the_answer_walk_names_the_shallowest_uncarried_member() {
     assert_eq!(
         keyed.unmapped(
             "contentBlockDelta",
-            &json!({"delta": {"text": "a", "zz": 1}})
+            &tree::shared(&json!({"delta": {"text": "a", "zz": 1}}))
         ),
         vec!["contentBlockDelta.delta.zz"]
     );
@@ -763,15 +763,15 @@ fn an_echoed_request_default_names_no_drop_and_a_caller_set_value_still_does() {
     let echoed = json!({"id": "resp_1", "object": "response", "status": "completed",
         "output": [], "tools": [], "tool_choice": "auto", "parallel_tool_calls": true});
     assert!(
-        carried.unmapped("", &echoed).is_empty(),
+        carried.unmapped("", &tree::shared(&echoed)).is_empty(),
         "an echoed default is no control the caller set: {:?}",
-        carried.unmapped("", &echoed)
+        carried.unmapped("", &tree::shared(&echoed))
     );
     let set = json!({"id": "resp_1", "object": "response", "status": "completed",
         "output": [],
         "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}],
         "tool_choice": "required", "parallel_tool_calls": false});
-    let mut named = carried.unmapped("", &set);
+    let mut named = carried.unmapped("", &tree::shared(&set));
     named.sort();
     assert_eq!(named, vec!["parallel_tool_calls", "tool_choice", "tools"]);
 }
@@ -828,14 +828,13 @@ fn the_answer_walk_names_only_true_drops_over_the_golden_corpus() {
             continue;
         }
         let far = dialect(name.as_bytes()[7]);
-        let Ok(body) = serde_json::from_slice::<Value>(&std::fs::read(dir.join(&name)).unwrap())
-        else {
+        let Some(body) = tree::try_read(&std::fs::read(dir.join(&name)).unwrap()) else {
             continue;
         };
         let carried = crate::codec::proto_codec::with_reader(far, |r| r.grammar().response_carried)
             .flatten()
             .expect("an answer map");
-        let mut named = carried.unmapped("", &body);
+        let mut named = carried.unmapped("", &tree::shared(&body));
         named.sort();
         let true_drops: &[&str] = match far {
             "responses" => &[
@@ -859,11 +858,10 @@ fn the_answer_walk_names_only_true_drops_over_the_golden_corpus() {
                         && crate::codec::openai_responses::ANSWER_DEFAULTS
                             .iter()
                             .any(|(k, d)| {
-                                *k == *p && serde_json::from_str::<Value>(d).is_ok_and(|d| d == *v)
+                                *k == *p && tree::try_read((d).as_bytes()).is_some_and(|d| d == *v)
                             })
                 };
-                body.pointer(&pointer)
-                    .is_some_and(|v| !v.is_null() && !echoed(v))
+                tree::at(&body, &pointer).is_some_and(|v| !v.is_null() && !echoed(v))
             })
             .collect();
         assert_eq!(named, expected, "{name}");
@@ -879,16 +877,16 @@ fn anthropic_web_fetch_usage_is_carried_without_hiding_unknown_siblings() {
             .flatten()
             .expect("Anthropic response map");
     for count in [0, 3] {
-        let mut body = serde_json::json!({
+        let mut body = json!({
             "usage": {"server_tool_use": {"web_fetch_requests": count}}
         });
         assert!(
-            carried.unmapped("", &body).is_empty(),
+            carried.unmapped("", &tree::shared(&body)).is_empty(),
             "the usage reader and writer both carry web fetch count {count}"
         );
-        body["usage"]["server_tool_use"]["unknown_counter"] = serde_json::json!("private payload");
+        body["usage"]["server_tool_use"]["unknown_counter"] = json!("private payload");
         assert_eq!(
-            carried.unmapped("", &body),
+            carried.unmapped("", &tree::shared(&body)),
             ["usage.server_tool_use.unknown_counter"],
             "only the declared count is carried; unknown siblings remain named without values"
         );
@@ -990,7 +988,7 @@ fn egress_dropped_controls_reports_the_right_controls_per_dialect() {
     let ir = protocol_for("openai")
         .unwrap()
         .reader()
-        .read_request(&body)
+        .read_request(&tree::shared(&body))
         .expect("openai body must parse to IR");
     let default_lane = crate::codec::chat_handle::ChatReqHandle(ir.clone(), Default::default());
     // JSON output mode on Anthropic is carried or REFUSED (the writer's `Err`), never dropped.
@@ -1087,7 +1085,7 @@ fn native_reader_omissions_keep_known_source_containers_without_an_ir_block() {
             || {
                 protocol
                     .reader()
-                    .read_response(crate::codec::test_host::HOST, &body)
+                    .read_response(crate::codec::test_host::HOST, &tree::shared(&body))
             },
         );
         let response = response.expect("native omission remains readable");

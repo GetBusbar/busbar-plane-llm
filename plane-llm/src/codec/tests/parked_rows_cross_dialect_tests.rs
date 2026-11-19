@@ -6,14 +6,14 @@
 //! `safety_identifier`, `prompt_cache_key`.
 
 use crate::codec::proto_codec::protocol_for;
-use serde_json::{json, Value};
+use crate::common::tree::{self, json, JsonValueTrait, Value};
 
 /// `ingress` reader → the cross-protocol seam (clears `extra`) → `egress` writer.
 fn cross(ingress: &str, egress: &str, body: &Value) -> Value {
     let mut req = protocol_for(ingress)
         .expect("ingress")
         .reader()
-        .read_request(body)
+        .read_request(&tree::shared(body))
         .expect("read");
     crate::codec::chat_handle::chat_prepare_for_egress(
         &mut req,
@@ -31,10 +31,12 @@ fn cross(ingress: &str, egress: &str, body: &Value) -> Value {
         },
     );
     assert!(req.extra.is_empty(), "the seam clears extra");
-    protocol_for(egress)
-        .expect("egress")
-        .writer()
-        .write_request(crate::codec::test_host::HOST, &req)
+    tree::own(
+        &protocol_for(egress)
+            .expect("egress")
+            .writer()
+            .write_request(crate::codec::test_host::HOST, &req),
+    )
 }
 
 const MOVED: [&str; 5] = [
@@ -114,7 +116,7 @@ fn anthropic_parked_service_tier_crosses_as_its_slot_or_drops() {
         for egress in ["openai", "responses"] {
             let out = cross("anthropic", egress, &body(tier));
             assert_eq!(
-                out.get("service_tier").and_then(Value::as_str),
+                out.get("service_tier").and_then(|v| v.as_str()),
                 openai,
                 "{tier} {egress}: {out}"
             );
@@ -168,7 +170,7 @@ fn gemini_service_tier_and_store_cross_both_ways() {
     ] {
         let out = cross("openai", "gemini", &openai(tier));
         assert_eq!(
-            out.get("serviceTier").and_then(Value::as_str),
+            out.get("serviceTier").and_then(|v| v.as_str()),
             gemini_word,
             "{tier}: {out}"
         );
@@ -186,12 +188,14 @@ fn gemini_service_tier_same_dialect_keeps_the_raw_word() {
         let req = protocol_for("gemini")
             .expect("gemini")
             .reader()
-            .read_request(&body)
+            .read_request(&tree::shared(&body))
             .expect("read");
-        let out = protocol_for("gemini")
-            .expect("gemini")
-            .writer()
-            .write_request(crate::codec::test_host::HOST, &req);
+        let out = tree::own(
+            &protocol_for("gemini")
+                .expect("gemini")
+                .writer()
+                .write_request(crate::codec::test_host::HOST, &req),
+        );
         assert_eq!(out.get("serviceTier"), Some(&json!(tier)), "{out}");
         assert_eq!(out.get("store"), Some(&json!(false)), "{out}");
     }
@@ -207,7 +211,7 @@ fn bedrock_output_config_effort_crosses_as_the_reasoning_ask() {
     let mut req = protocol_for("bedrock")
         .expect("bedrock")
         .reader()
-        .read_request(&body)
+        .read_request(&tree::shared(&body))
         .expect("read");
     req.extra.clear();
     let adaptive = crate::codec::egress_prep::LaneCaps {
@@ -224,22 +228,21 @@ fn bedrock_output_config_effort_crosses_as_the_reasoning_ask() {
             &adaptive,
         );
     assert_eq!(
-        out.pointer("/output_config/effort"),
+        tree::at(&tree::own(&out), "/output_config/effort"),
         Some(&json!("high")),
         "{out}"
     );
     assert_eq!(
-        out.pointer("/thinking/type"),
+        tree::at(&tree::own(&out), "/thinking/type"),
         Some(&json!("adaptive")),
         "{out}"
     );
     let out = cross("bedrock", "anthropic", &body);
     assert!(
-        out.pointer("/thinking/budget_tokens")
-            .is_some_and(Value::is_u64),
+        tree::at(&out, "/thinking/budget_tokens").is_some_and(Value::is_u64),
         "a lane without adaptive thinking takes the effort as a budget: {out}"
     );
-    assert!(out.pointer("/output_config/effort").is_none(), "{out}");
+    assert!(tree::at(&out, "/output_config/effort").is_none(), "{out}");
 
     let low = json!({"messages": [{"role": "user", "content": [{"text": "hi"}]}],
                      "outputConfig": {"effort": "low"}});
@@ -249,14 +252,17 @@ fn bedrock_output_config_effort_crosses_as_the_reasoning_ask() {
                           {"thinking": {"type": "enabled", "budget_tokens": 2048}}});
     let out = cross("bedrock", "anthropic", &both);
     assert_eq!(
-        out.pointer("/thinking"),
-        cross("bedrock", "anthropic", &low).pointer("/thinking"),
+        tree::at(&tree::own(&tree::shared(&out)), "/thinking"),
+        tree::at(
+            &tree::own(&tree::shared(&cross("bedrock", "anthropic", &low))),
+            "/thinking"
+        ),
         "{out}"
     );
     assert_ne!(
-        out.pointer("/thinking/budget_tokens"),
+        tree::at(&out, "/thinking/budget_tokens"),
         Some(&json!(2048)),
         "{out}"
     );
-    assert!(out.pointer("/output_config/effort").is_none(), "{out}");
+    assert!(tree::at(&out, "/output_config/effort").is_none(), "{out}");
 }

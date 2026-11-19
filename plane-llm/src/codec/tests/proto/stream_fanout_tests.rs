@@ -1,6 +1,6 @@
 use super::*;
 use crate::codec::ir::{IrBlockMeta, IrDelta, IrRole, IrStreamEvent, IrUsage, StreamDecodeState};
-use serde_json::json;
+use crate::common::tree::{self, json};
 
 #[test]
 fn test_openai_read_fanout_text() {
@@ -16,7 +16,7 @@ fn test_openai_read_fanout_text() {
         events.extend(reader.read_response_events(
             crate::codec::test_host::HOST,
             "",
-            &chunk,
+            &tree::shared(&chunk),
             &mut st,
         ));
     }
@@ -89,7 +89,7 @@ fn test_openai_read_fanout_tool_call() {
         events.extend(reader.read_response_events(
             crate::codec::test_host::HOST,
             "",
-            &chunk,
+            &tree::shared(&chunk),
             &mut st,
         ));
     }
@@ -148,7 +148,7 @@ fn openai_sparse_tool_index_does_not_collide_text_onto_tool_block() {
         events.extend(reader.read_response_events(
             crate::codec::test_host::HOST,
             "",
-            &chunk,
+            &tree::shared(&chunk),
             &mut st,
         ));
     }
@@ -215,7 +215,7 @@ fn openai_tool_index_zero_after_text_does_not_collide() {
         events.extend(reader.read_response_events(
             crate::codec::test_host::HOST,
             "",
-            &chunk,
+            &tree::shared(&chunk),
             &mut st,
         ));
     }
@@ -243,7 +243,7 @@ fn openai_sparse_tool_indices_are_dense_from_zero() {
     let mut st = StreamDecodeState::default();
     let events = reader.read_response_events(crate::codec::test_host::HOST,
         "",
-        &json!({"choices":[{"delta":{"tool_calls":[{"index":5,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":""}}]}}]}),
+        &tree::shared(&json!({"choices":[{"delta":{"tool_calls":[{"index":5,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":""}}]}}]})),
         &mut st,
     );
     let tool_index = events.iter().find_map(|e| match e {
@@ -280,7 +280,7 @@ fn openai_tool_after_finish_chunk_claims_a_fresh_index() {
         events.extend(reader.read_response_events(
             crate::codec::test_host::HOST,
             "",
-            &chunk,
+            &tree::shared(&chunk),
             &mut st,
         ));
     }
@@ -334,12 +334,12 @@ fn test_openai_read_fanout_cached_tokens() {
     events.extend(reader.read_response_events(
         crate::codec::test_host::HOST,
         "",
-        &json!({"choices":[{"delta":{"content":"hi"}}]}),
+        &tree::shared(&json!({"choices":[{"delta":{"content":"hi"}}]})),
         &mut st,
     ));
     events.extend(reader.read_response_events(crate::codec::test_host::HOST,
             "",
-            &json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":7}}}),
+            &tree::shared(&json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":7}}})),
             &mut st,
         ));
     let usage = events
@@ -371,12 +371,15 @@ fn test_anthropic_read_events_wraps_singular() {
     let mut st = StreamDecodeState::default();
     let data =
         json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}});
-    let single =
-        reader.read_response_event(crate::codec::test_host::HOST, "content_block_delta", &data);
+    let single = reader.read_response_event(
+        crate::codec::test_host::HOST,
+        "content_block_delta",
+        &tree::shared(&data),
+    );
     let plural = reader.read_response_events(
         crate::codec::test_host::HOST,
         "content_block_delta",
-        &data,
+        &tree::shared(&data),
         &mut st,
     );
     assert_eq!(
@@ -387,7 +390,12 @@ fn test_anthropic_read_events_wraps_singular() {
     assert_eq!(plural.len(), 1);
 
     assert_eq!(
-        reader.read_response_events(crate::codec::test_host::HOST, "ping", &json!({}), &mut st),
+        reader.read_response_events(
+            crate::codec::test_host::HOST,
+            "ping",
+            &tree::shared(&json!({})),
+            &mut st
+        ),
         Vec::<IrStreamEvent>::new()
     );
 }

@@ -11,7 +11,7 @@ use crate::codec::translate::{TranslateCodec as _, TranslateReqInput};
 use crate::codec_diagnostics::{diagnostic_texts, warnings, DiagnosticEvents};
 use busbar_contract::operation::OpVerb;
 
-use serde_json::{json, Value};
+use crate::common::tree::{self, json, JsonValueTrait, Value};
 
 /// Translate `body` from `ingress` onto `egress`: what the seam audits, and the warns.
 fn translate(ingress: &str, egress: &str, body: &Value) -> (Vec<String>, DiagnosticEvents) {
@@ -25,7 +25,7 @@ fn translate(ingress: &str, egress: &str, body: &Value) -> (Vec<String>, Diagnos
     let out = tracing::dispatcher::with_default(&cap_subscriber, || {
         handler.translate_request(
             crate::codec::test_host::HOST,
-            TranslateReqInput::Json(body),
+            TranslateReqInput::Json(&tree::shared(body)),
             Some(egress),
             &prep,
             "m",
@@ -53,7 +53,7 @@ fn answer(egress: &str, ingress: &str, body: &Value) -> (Vec<String>, Diagnostic
         elapsed_ms: None,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
     };
-    let bytes = serde_json::to_vec(body).unwrap();
+    let bytes = tree::bytes(body);
     let (cap, cap_subscriber) = warnings();
     let whole = tracing::dispatcher::with_default(&cap_subscriber, || {
         crate::exchange::reply::whole::translate(crate::codec::test_host::HOST, &ctx, 200, &bytes)
@@ -282,7 +282,7 @@ fn refused_natively(ingress: &str, egress: &str, body: &Value) {
     let prep = prep(ingress);
     let out = handler.translate_request(
         crate::codec::test_host::HOST,
-        TranslateReqInput::Json(body),
+        TranslateReqInput::Json(&tree::shared(body)),
         Some(egress),
         &prep,
         "m",
@@ -320,7 +320,7 @@ fn bedrock_drops_an_image_format_it_has_no_member_for_never_png() {
         "7085",
         "dropping image block on Bedrock egress",
     );
-    let content = wire.pointer("/messages/0/content").expect("content");
+    let content = tree::at(&wire, "/messages/0/content").expect("content");
     assert!(
         !content.to_string().contains("\"image\""),
         "no image block reaches Bedrock: {content}"
@@ -342,7 +342,7 @@ fn bedrock_carries_an_image_format_that_maps() {
         let (wire, audited, _) =
             translate_body("anthropic", "bedrock", &anthropic_image(json!(mt)));
         assert_eq!(
-            wire.pointer("/messages/0/content/1/image/format"),
+            tree::at(&wire, "/messages/0/content/1/image/format"),
             Some(&json!(want)),
             "{mt}: {wire}"
         );
@@ -791,7 +791,7 @@ fn cohere_bounds_direct_writer_diagnostics_name_the_actual_parameter_and_values(
             let ir = protocol_for("openai")
                 .unwrap()
                 .reader()
-                .read_request(&body)
+                .read_request(&tree::shared(&body))
                 .unwrap();
             let (cap, cap_subscriber) = warnings();
             let wire = tracing::dispatcher::with_default(&cap_subscriber, || {
@@ -800,7 +800,11 @@ fn cohere_bounds_direct_writer_diagnostics_name_the_actual_parameter_and_values(
                     .writer()
                     .write_request(crate::codec::test_host::HOST, &ir)
             });
-            assert_eq!(wire, cohere_bounds_wire(parameter, clamped), "{body}");
+            assert_eq!(
+                tree::own(&wire),
+                cohere_bounds_wire(parameter, clamped),
+                "{body}"
+            );
             let warnings = diagnostic_texts(&cap);
             assert_eq!(warnings.len(), 1, "{body}: {warnings:?}");
             let warning = &warnings[0];
@@ -822,7 +826,7 @@ fn cohere_bounds_temperature_diagnostic_keeps_its_compatibility_fields() {
     let ir = protocol_for("openai")
         .unwrap()
         .reader()
-        .read_request(&body)
+        .read_request(&tree::shared(&body))
         .unwrap();
     let (cap, cap_subscriber) = warnings();
     let wire = tracing::dispatcher::with_default(&cap_subscriber, || {
@@ -831,7 +835,7 @@ fn cohere_bounds_temperature_diagnostic_keeps_its_compatibility_fields() {
             .writer()
             .write_request(crate::codec::test_host::HOST, &ir)
     });
-    assert_eq!(wire, cohere_bounds_wire("temperature", 1.0));
+    assert_eq!(tree::own(&wire), cohere_bounds_wire("temperature", 1.0));
     let warnings = diagnostic_texts(&cap);
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     for field in [
@@ -853,7 +857,7 @@ fn cohere_bounds_other_temperature_rows_keep_legacy_diagnostic_fields() {
     let ir = protocol_for("openai")
         .unwrap()
         .reader()
-        .read_request(&body)
+        .read_request(&tree::shared(&body))
         .unwrap();
     for dialect in ["anthropic", "bedrock"] {
         let (cap, cap_subscriber) = warnings();
@@ -868,7 +872,7 @@ fn cohere_bounds_other_temperature_rows_keep_legacy_diagnostic_fields() {
         } else {
             &wire["temperature"]
         };
-        assert_eq!(temperature, &json!(1.0), "{dialect}: {wire}");
+        assert_eq!(tree::own(temperature), json!(1.0), "{dialect}: {wire}");
         let warnings = diagnostic_texts(&cap);
         assert_eq!(warnings.len(), 1, "{dialect}: {warnings:?}");
         for field in ["requested_temperature=1.8", "clamped_temperature=1"] {

@@ -6,6 +6,7 @@
 //! citations a STREAMED Cohere or Responses upstream sent; its buffered answers kept them.
 
 use super::*;
+use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Value};
 
 /// These URL sources have a native representation without an Anthropic encrypted search index.
 const CITING_CLIENTS: [&str; 4] = ["bedrock", "gemini", "responses", "cohere"];
@@ -14,16 +15,16 @@ const TEXT: &str = "The sky is blue. It scatters.";
 const URL_A: &str = "https://example.com/sky";
 const URL_B: &str = "https://example.org/rayleigh";
 
-fn sse(frames: &[(&str, serde_json::Value)]) -> Vec<u8> {
+fn sse(frames: &[(&str, Value)]) -> Vec<u8> {
     let mut out = Vec::new();
     for (et, data) in frames {
-        write_sse_frame(&mut out, et, data);
+        write_sse_frame(&mut out, et, &tree::shared(data));
     }
     out
 }
 
-fn responses_annotations() -> serde_json::Value {
-    serde_json::json!([
+fn responses_annotations() -> Value {
+    json!([
         {"type": "url_citation", "url": URL_A, "title": "Why the sky is blue",
          "start_index": 0, "end_index": 15},
         {"type": "url_citation", "url": URL_B, "title": "Rayleigh scattering",
@@ -31,8 +32,8 @@ fn responses_annotations() -> serde_json::Value {
     ])
 }
 
-fn responses_buffered() -> serde_json::Value {
-    serde_json::json!({
+fn responses_buffered() -> Value {
+    json!({
         "id": "resp_cit", "object": "response", "created_at": 1_720_000_000_u64,
         "model": "gpt-4o", "status": "completed",
         "output": [{
@@ -44,33 +45,32 @@ fn responses_buffered() -> serde_json::Value {
 }
 
 fn responses_stream() -> Vec<u8> {
-    let item =
-        serde_json::json!({"type": "message", "id": "msg_1", "role": "assistant", "content": []});
-    let mut frames: Vec<(&str, serde_json::Value)> = vec![
+    let item = json!({"type": "message", "id": "msg_1", "role": "assistant", "content": []});
+    let mut frames: Vec<(&str, Value)> = vec![
         (
             "response.created",
-            serde_json::json!({"type": "response.created",
+            json!({"type": "response.created",
             "response": {"id": "resp_cit", "created_at": 1_720_000_000_u64, "model": "gpt-4o"}}),
         ),
         (
             "response.output_item.added",
-            serde_json::json!({"type": "response.output_item.added",
+            json!({"type": "response.output_item.added",
             "output_index": 0, "item": item}),
         ),
         (
             "response.content_part.added",
-            serde_json::json!({"type": "response.content_part.added",
+            json!({"type": "response.content_part.added",
             "output_index": 0, "content_index": 0,
             "part": {"type": "output_text", "text": "", "annotations": []}}),
         ),
         (
             "response.output_text.delta",
-            serde_json::json!({"type": "response.output_text.delta",
+            json!({"type": "response.output_text.delta",
             "output_index": 0, "content_index": 0, "delta": "The sky is blue. "}),
         ),
         (
             "response.output_text.delta",
-            serde_json::json!({"type": "response.output_text.delta",
+            json!({"type": "response.output_text.delta",
             "output_index": 0, "content_index": 0, "delta": "It scatters."}),
         ),
     ];
@@ -82,48 +82,48 @@ fn responses_stream() -> Vec<u8> {
     {
         frames.push((
             "response.output_text.annotation.added",
-            serde_json::json!({
+            json!({
             "type": "response.output_text.annotation.added", "item_id": "msg_1",
             "output_index": 0, "content_index": 0, "annotation_index": i, "annotation": a}),
         ));
     }
     frames.push((
         "response.output_text.done",
-        serde_json::json!({"type": "response.output_text.done",
+        json!({"type": "response.output_text.done",
         "output_index": 0, "content_index": 0, "text": TEXT}),
     ));
     frames.push((
         "response.content_part.done",
-        serde_json::json!({"type": "response.content_part.done",
+        json!({"type": "response.content_part.done",
         "output_index": 0, "content_index": 0,
         "part": {"type": "output_text", "text": TEXT, "annotations": responses_annotations()}}),
     ));
     frames.push((
         "response.output_item.done",
-        serde_json::json!({"type": "response.output_item.done",
+        json!({"type": "response.output_item.done",
         "output_index": 0, "item": responses_buffered()["output"][0].clone()}),
     ));
     frames.push((
         "response.completed",
-        serde_json::json!({"type": "response.completed",
+        json!({"type": "response.completed",
         "response": responses_buffered()}),
     ));
     sse(&frames)
 }
 
-fn cohere_citations() -> [serde_json::Value; 2] {
+fn cohere_citations() -> [Value; 2] {
     [
-        serde_json::json!({"start": 0, "end": 15, "text": "The sky is blue", "type": "TEXT_CONTENT",
+        json!({"start": 0, "end": 15, "text": "The sky is blue", "type": "TEXT_CONTENT",
             "sources": [{"type": "document", "id": "doc:0",
                          "document": {"title": "Why the sky is blue", "url": URL_A}}]}),
-        serde_json::json!({"start": 17, "end": 29, "text": "It scatters", "type": "TEXT_CONTENT",
+        json!({"start": 17, "end": 29, "text": "It scatters", "type": "TEXT_CONTENT",
             "sources": [{"type": "document", "id": "doc:1",
                          "document": {"title": "Rayleigh scattering", "url": URL_B}}]}),
     ]
 }
 
-fn cohere_buffered() -> serde_json::Value {
-    serde_json::json!({
+fn cohere_buffered() -> Value {
+    json!({
         "id": "c1", "finish_reason": "COMPLETE",
         "message": {"role": "assistant", "content": [{"type": "text", "text": TEXT}],
                     "citations": cohere_citations()},
@@ -134,26 +134,26 @@ fn cohere_buffered() -> serde_json::Value {
 fn cohere_stream() -> Vec<u8> {
     let [a, b] = cohere_citations();
     let frames = [
-        serde_json::json!({"type": "message-start", "id": "c1",
+        json!({"type": "message-start", "id": "c1",
                            "delta": {"message": {"role": "assistant"}}}),
-        serde_json::json!({"type": "content-start", "index": 0,
+        json!({"type": "content-start", "index": 0,
                            "delta": {"message": {"content": {"type": "text", "text": ""}}}}),
-        serde_json::json!({"type": "content-delta", "index": 0,
+        json!({"type": "content-delta", "index": 0,
                            "delta": {"message": {"content": {"text": "The sky is blue. "}}}}),
-        serde_json::json!({"type": "content-delta", "index": 0,
+        json!({"type": "content-delta", "index": 0,
                            "delta": {"message": {"content": {"text": "It scatters."}}}}),
-        serde_json::json!({"type": "citation-start", "index": 0,
+        json!({"type": "citation-start", "index": 0,
                            "delta": {"message": {"citations": a}}}),
-        serde_json::json!({"type": "citation-end", "index": 0}),
-        serde_json::json!({"type": "citation-start", "index": 1,
+        json!({"type": "citation-end", "index": 0}),
+        json!({"type": "citation-start", "index": 1,
                            "delta": {"message": {"citations": b}}}),
-        serde_json::json!({"type": "citation-end", "index": 1}),
-        serde_json::json!({"type": "content-end", "index": 0}),
-        serde_json::json!({"type": "message-end",
+        json!({"type": "citation-end", "index": 1}),
+        json!({"type": "content-end", "index": 0}),
+        json!({"type": "message-end",
                            "delta": {"finish_reason": "COMPLETE",
                                      "usage": {"tokens": {"input_tokens": 5, "output_tokens": 7}}}}),
     ];
-    let named: Vec<(&str, serde_json::Value)> = frames
+    let named: Vec<(&str, Value)> = frames
         .iter()
         .map(|f| (f["type"].as_str().unwrap(), f.clone()))
         .collect();
@@ -187,14 +187,14 @@ fn streamed_wire(upstream: &str, client: &str, upstream_bytes: &[u8]) -> Vec<u8>
 
 /// The client's buffered body: upstream reader → IR → client writer; a same-dialect hop is a
 /// verbatim passthrough, exactly as on the stream.
-fn buffered_wire(upstream: &str, client: &str, upstream_body: &serde_json::Value) -> Vec<u8> {
+fn buffered_wire(upstream: &str, client: &str, upstream_body: &Value) -> Vec<u8> {
     if upstream == client {
         return upstream_body.to_string().into_bytes();
     }
     let ir = protocol_for(upstream)
         .expect("upstream dialect")
         .reader()
-        .read_response(crate::codec::test_host::HOST, upstream_body)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(upstream_body))
         .unwrap_or_else(|e| panic!("{upstream}: buffered read: {e:?}"));
     protocol_for(client)
         .expect("client dialect")
@@ -204,7 +204,7 @@ fn buffered_wire(upstream: &str, client: &str, upstream_body: &serde_json::Value
         .into_bytes()
 }
 
-fn assert_carriage(upstream: &str, stream: &[u8], body: &serde_json::Value) {
+fn assert_carriage(upstream: &str, stream: &[u8], body: &Value) {
     for client in CITING_CLIENTS {
         let buffered = carried(&buffered_wire(upstream, client, body));
         let streamed = carried(&streamed_wire(upstream, client, stream));
@@ -222,7 +222,7 @@ fn assert_carriage(upstream: &str, stream: &[u8], body: &serde_json::Value) {
     let ir = protocol_for(upstream)
         .unwrap()
         .reader()
-        .read_response(crate::codec::test_host::HOST, body)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(body))
         .unwrap();
     let (buffered, dropped) = crate::codec::drops::scope(
         crate::codec::drops::Seam {
@@ -264,7 +264,7 @@ fn assert_carriage(upstream: &str, stream: &[u8], body: &serde_json::Value) {
     let answer: String = text
         .lines()
         .filter_map(|line| line.strip_prefix("data: "))
-        .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+        .filter_map(|data| tree::try_read(data))
         .filter_map(|frame| frame["delta"]["text"].as_str().map(str::to_owned))
         .collect();
     assert_eq!(answer, TEXT, "{text}");

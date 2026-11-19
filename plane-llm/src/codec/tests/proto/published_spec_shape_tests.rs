@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::codec::ir::{IrBlock, IrResponse, IrTokenLogprob, IrUsage};
+use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait};
 
 /// A minimal assistant response carrying `text`, the given stop reason and the given logprobs —
 /// the smallest IR a writer will project into a full native response body.
@@ -44,8 +45,8 @@ fn openai_logprobs_object_carries_the_required_refusal_member() {
         "the content member must stay a token array: {out}"
     );
     assert_eq!(
-        out.get("refusal"),
-        Some(&serde_json::Value::Null),
+        out.get("refusal").map(tree::own).as_ref(),
+        Some(&json!(null)),
         "logprobs requires both content and refusal; refusal is null when the model did not \
          refuse: {out}"
     );
@@ -70,9 +71,8 @@ fn responses_part_logprobs_stay_a_bare_array_after_the_refusal_member_lands() {
 
     let writer = openai_responses::ResponsesWriter;
     let wire = writer.write_response(crate::codec::test_host::HOST, &ir);
-    let part = wire
-        .pointer("/output/0/content/0")
-        .expect("an output_text content part");
+    let wire = tree::own(&wire);
+    let part = tree::at(&wire, "/output/0/content/0").expect("an output_text content part");
     let lp = part
         .get("logprobs")
         .expect("supplied token logprobs must survive");
@@ -94,8 +94,8 @@ fn responses_part_logprobs_stay_a_bare_array_after_the_refusal_member_lands() {
 fn buffered_openai_choice_finish_reason_is_never_null() {
     let ir = resp(None, Vec::new(), "oracle-marker");
     let wire = openai_chat::openai_writer().write_response(crate::codec::test_host::HOST, &ir);
-    let fr = wire
-        .pointer("/choices/0/finish_reason")
+    let wire = tree::own(&wire);
+    let fr = tree::at(&wire, "/choices/0/finish_reason")
         .expect("finish_reason is a required member of a buffered choice");
     assert_eq!(
         fr.as_str(),
@@ -120,8 +120,8 @@ fn streamed_openai_chunk_finish_reason_stays_nullable() {
         )
         .expect("a text delta produces a chunk");
     assert_eq!(
-        ev.1.pointer("/choices/0/finish_reason"),
-        Some(&serde_json::Value::Null),
+        tree::at(&tree::own(&ev.1), "/choices/0/finish_reason"),
+        Some(&json!(null)),
         "an intermediate chat.completion.chunk carries finish_reason null: {}",
         ev.1
     );
@@ -273,7 +273,7 @@ fn anthropic_error_type_stays_inside_the_published_union() {
         "budget exhausted",
     );
     assert_eq!(
-        quota.pointer("/error/type").and_then(|v| v.as_str()),
+        tree::at(&tree::own(&quota), "/error/type").and_then(|v| v.as_str()),
         Some("billing_error"),
         "billing exhaustion maps to the union's billing token: {quota}"
     );
@@ -284,7 +284,7 @@ fn anthropic_error_type_stays_inside_the_published_union() {
         "too many tokens",
     );
     assert_eq!(
-        ctx.pointer("/error/type").and_then(|v| v.as_str()),
+        tree::at(&tree::own(&ctx), "/error/type").and_then(|v| v.as_str()),
         Some("invalid_request_error"),
         "a context overflow is a request the model cannot accept: {ctx}"
     );
@@ -295,7 +295,7 @@ fn anthropic_error_type_stays_inside_the_published_union() {
         "slow down",
     );
     assert_eq!(
-        ok.pointer("/error/type").and_then(|v| v.as_str()),
+        tree::at(&tree::own(&ok), "/error/type").and_then(|v| v.as_str()),
         Some("rate_limit_error"),
         "the already-correct mappings must not move: {ok}"
     );
@@ -323,12 +323,12 @@ fn responses_output_item_added_seeds_the_required_arguments_member() {
         .map(|(_, v)| v)
         .expect("a tool-call BlockStart opens an output item");
     assert_eq!(
-        added.pointer("/item/arguments").and_then(|v| v.as_str()),
+        tree::at(&tree::own(added), "/item/arguments").and_then(|v| v.as_str()),
         Some(""),
         "arguments is required on a function_call item and opens empty: {added}"
     );
     assert_eq!(
-        added.pointer("/item/type").and_then(|v| v.as_str()),
+        tree::at(&tree::own(added), "/item/type").and_then(|v| v.as_str()),
         Some("function_call"),
         "the item type must not move: {added}"
     );

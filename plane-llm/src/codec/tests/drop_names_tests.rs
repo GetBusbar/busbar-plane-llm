@@ -14,7 +14,7 @@ use crate::codec::translate::{TranslateCodec as _, TranslateReqInput};
 use crate::codec_diagnostics::{diagnostic_texts, warnings, DiagnosticEvents};
 use busbar_contract::operation::OpVerb;
 
-use serde_json::{json, Value};
+use crate::common::tree::{self, json, Value};
 
 /// The seam's gates for the test: closed (`false`) gates drop the reasoning ask and the cache
 /// breakpoints.
@@ -54,7 +54,7 @@ fn translate(
     let out = tracing::dispatcher::with_default(&cap_subscriber, || {
         handler.translate_request(
             crate::codec::test_host::HOST,
-            TranslateReqInput::Json(body),
+            TranslateReqInput::Json(&tree::shared(body)),
             Some(egress),
             &prep,
             "m",

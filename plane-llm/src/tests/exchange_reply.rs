@@ -6,11 +6,13 @@
 
 use foldhash::{HashMap, HashMapExt as _};
 
+use crate::common::tree::{
+    self, json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Value,
+};
 use crate::exchange::reply::failure::{auth_failure, judge, normalize, relay_verbatim, FarError};
 use crate::exchange::reply::wire::head_field;
 use busbar_contract::operation::OpVerb;
 use busbar_contract::upstream::{Disposition, RawUpstreamError, StatusClass};
-use serde_json::Value;
 
 /// The codec host these tests hand the plane: a FIXED entropy source and the system clock in whole
 /// seconds.
@@ -195,7 +197,7 @@ fn a_far_end_error_is_judged_for_every_pair() {
                     Some(b"application/json".as_slice())
                 );
             } else {
-                let v: Value = serde_json::from_slice(&j.answer.body).expect("JSON");
+                let v: Value = tree::read(&j.answer.body);
                 assert!(
                     v.to_string().contains("bad things"),
                     "{ingress}<-{egress}: {v}"
@@ -398,7 +400,7 @@ fn a_whole_answer_is_delivered_in_the_callers_dialect() {
                     Some(b"application/json".as_slice()),
                     "{ingress}<-{egress} {name}"
                 );
-                let _: Value = serde_json::from_slice(&w.answer.body).expect("a JSON answer");
+                let _: Value = tree::read(&w.answer.body);
                 assert!(w.usage.is_some(), "{ingress}<-{egress} {name}: usage");
                 checked += 1;
             }
@@ -448,8 +450,8 @@ fn a_json_array_caller_reads_a_one_element_array() {
         .expect("an openai answer");
     let w = whole::translate(HOST, &ctx("gemini", "openai", true, true), 200, &body);
     assert_eq!(w.end, WholeEnd::Delivered);
-    let v: Value = serde_json::from_slice(&w.answer.body).expect("JSON");
-    assert_eq!(v.as_array().map(Vec::len), Some(1), "{v}");
+    let v: Value = tree::read(&w.answer.body);
+    assert_eq!(v.as_array().map(|items| items.len()), Some(1), "{v}");
     assert_eq!(w.answer.fields.len(), 1, "{:?}", w.answer.fields);
 }
 
@@ -663,7 +665,7 @@ fn a_json_array_caller_reads_its_stream_as_one_array() {
     let mut ctx = relay_ctx("gemini", "gemini", true);
     ctx.json_array = true;
     let out = relay_all(&mut Relay::new(ctx), &far, 11);
-    let v: Value = serde_json::from_slice(&out).expect("one JSON array");
+    let v: Value = tree::read(&out);
     assert!(v.as_array().is_some_and(|a| !a.is_empty()), "{v}");
     assert_eq!(
         relay::content_type("gemini", "gemini", true, true),
@@ -702,15 +704,15 @@ fn lane(dialect: &'static str) -> Lane {
 }
 
 fn arrival(dialect: &'static str, stream: bool) -> Arrived {
-    let body = serde_json::json!({"model": "p", "stream": stream,
+    let body = json!({"model": "p", "stream": stream,
         "messages": [{"role": "user", "content": "hi"}]});
     Arrived {
         dialect,
         operation: OpVerb::CHAT,
         model: "p".to_string(),
         content_type: "application/json".to_string(),
-        body: serde_json::to_vec(&body).unwrap().into(),
-        parsed: Some(body),
+        body: tree::bytes(&body).into(),
+        parsed: Some(tree::shared(&body)),
         path: "/v1/chat/completions".to_string(),
         query: None,
         path_model: None,
@@ -797,7 +799,7 @@ fn a_reply_takes_a_whole_answer_whole() {
     assert!(last.done);
     assert_eq!(last.verdict, Verdict::Ok);
     assert!(last.units.tokens_in > 0 && last.units.tokens_out > 0);
-    let v: Value = serde_json::from_slice(&last.bytes).expect("JSON");
+    let v: Value = tree::read(&last.bytes);
     assert_eq!(v["object"], "chat.completion", "{v}");
 }
 
@@ -1136,28 +1138,28 @@ fn a_translated_responses_refusal_keeps_its_text_usage_and_has_no_drop() {
     let events = [
         (
             "response.created",
-            serde_json::json!({"type":"response.created", "response":{
+            json!({"type":"response.created", "response":{
             "id":"resp-refusal", "object":"response", "created_at":1, "model":"m-1",
             "status":"in_progress", "output":[]}}),
         ),
         (
             "response.refusal.delta",
-            serde_json::json!({"type":"response.refusal.delta",
+            json!({"type":"response.refusal.delta",
             "item_id":"m1", "output_index":0, "content_index":0, "delta":"no", "sequence_number":1}),
         ),
         (
             "response.refusal.delta",
-            serde_json::json!({"type":"response.refusal.delta",
+            json!({"type":"response.refusal.delta",
             "item_id":"m1", "output_index":0, "content_index":0, "delta":" thanks", "sequence_number":2}),
         ),
         (
             "response.refusal.done",
-            serde_json::json!({"type":"response.refusal.done",
+            json!({"type":"response.refusal.done",
             "item_id":"m1", "output_index":0, "content_index":0, "refusal":"no thanks", "sequence_number":3}),
         ),
         (
             "response.completed",
-            serde_json::json!({"type":"response.completed", "sequence_number":4,
+            json!({"type":"response.completed", "sequence_number":4,
             "response":{"id":"resp-refusal", "object":"response", "created_at":1, "model":"m-1",
                 "status":"completed", "output":[{"type":"message", "id":"m1", "role":"assistant",
                     "status":"completed", "content":[{"type":"refusal", "refusal":"no thanks"}]}],
@@ -1184,22 +1186,19 @@ fn a_translated_responses_refusal_keeps_its_text_usage_and_has_no_drop() {
         .lines()
         .filter_map(|line| line.strip_prefix("data: "))
         .filter(|data| *data != "[DONE]")
-        .map(|data| serde_json::from_str(data).expect("each Chat data frame is valid JSON"))
+        .map(|data| tree::read_str(data))
         .collect();
     let refusal: String = chunks
         .iter()
-        .filter_map(|chunk| {
-            chunk
-                .pointer("/choices/0/delta/refusal")
-                .and_then(Value::as_str)
-        })
+        .filter_map(|chunk| tree::at(&chunk, "/choices/0/delta/refusal").and_then(Value::as_str))
         .collect();
     assert_eq!(refusal, "no thanks", "{text}");
     assert!(
-        chunks.iter().all(|chunk| chunk
-            .pointer("/choices/0/delta/content")
-            .and_then(Value::as_str)
-            .is_none_or(str::is_empty)),
+        chunks
+            .iter()
+            .all(|chunk| tree::at(&chunk, "/choices/0/delta/content")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)),
         "{text}"
     );
     assert!(end.dropped.is_empty(), "{:?}", end.dropped);
@@ -1226,11 +1225,11 @@ mod rehomed_answers {
 
     use crate::codec::eventstream;
     use crate::common::breaker::{breaker_fault, FAULT_HARD, FAULT_TRANSIENT};
+    use crate::common::tree::json;
     use crate::exchange::arrive::PathModel;
     use crate::exchange::attempt::StreamIntent;
     use crate::exchange::reply::{failure, wire, Piece};
     use busbar_contract::upstream::CanonicalSignal;
-    use serde_json::json;
 
     const SSE_HEAD: &[(&[u8], &[u8])] = &[(b"content-type", b"text/event-stream")];
     const EVENTSTREAM: &str = "application/vnd.amazon.eventstream";
@@ -1277,8 +1276,8 @@ mod rehomed_answers {
             operation: OpVerb::CHAT,
             model: "p".to_string(),
             content_type: "application/json".to_string(),
-            body: serde_json::to_vec(&request).expect("JSON").into(),
-            parsed: Some(request),
+            body: tree::bytes(&request).into(),
+            parsed: Some(tree::shared(&request)),
             path: String::new(),
             query: None,
             path_model: matches!(dialect, "gemini" | "bedrock").then_some(PathModel {
@@ -1353,8 +1352,7 @@ mod rehomed_answers {
         }
 
         fn json(&self) -> Value {
-            serde_json::from_slice(&self.body)
-                .unwrap_or_else(|err| panic!("a JSON body ({err}): {}", self.text()))
+            tree::try_read(&self.body).unwrap_or_else(|| panic!("a JSON body: {}", self.text()))
         }
 
         /// How many head fields are named `name`.
@@ -1432,7 +1430,7 @@ mod rehomed_answers {
     fn sse_payloads(text: &str) -> Vec<Value> {
         sse_frames(text)
             .into_iter()
-            .filter_map(|(_, data)| serde_json::from_str(&data).ok())
+            .filter_map(|(_, data)| tree::try_read(&data))
             .collect()
     }
 
@@ -1457,14 +1455,13 @@ mod rehomed_answers {
 
     /// A chat completion of `text`, as a far end of the chat dialect answers it whole.
     fn chat_completion(text: &str) -> Vec<u8> {
-        serde_json::to_vec(&json!({
+        tree::bytes(&json!({
             "id": "chatcmpl-ok", "object": "chat.completion", "created": 1_234_567_890,
             "model": "glm-4.5",
             "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
                 "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 7, "completion_tokens": 3}
         }))
-        .expect("JSON")
     }
 
     /// A binary event-stream body decoded: its frames' event names and whatever bytes were left.
@@ -1487,18 +1484,20 @@ mod rehomed_answers {
 
     /// `dialect`'s own error envelope for `status`, `kind` and `message`, written by its codec.
     fn own_envelope(dialect: &str, status: u16, kind: &str, message: &str) -> Value {
-        crate::codec::DECLS
-            .iter()
-            .find(|decl| decl.name == dialect)
-            .and_then(|decl| decl.dialect())
-            .expect("the dialect has a codec")
-            .write_error(HOST, status, kind, message)
+        tree::own(
+            &crate::codec::DECLS
+                .iter()
+                .find(|decl| decl.name == dialect)
+                .and_then(|decl| decl.dialect())
+                .expect("the dialect has a codec")
+                .write_error(HOST, status, kind, message),
+        )
     }
 
     /// An envelope with the request id its writer mints taken out.
     fn without_minted_id(mut envelope: Value) -> Value {
         if let Some(obj) = envelope.as_object_mut() {
-            obj.remove("request_id");
+            obj.remove(&"request_id");
         }
         envelope
     }
@@ -1676,7 +1675,7 @@ mod rehomed_answers {
 
     #[test]
     fn a_same_dialect_whole_answer_to_a_stream_ask_is_the_callers_stream() {
-        let response = serde_json::to_vec(&json!({
+        let response = tree::bytes(&json!({
             "id": "resp_ok", "object": "response", "status": "completed", "model": "m-1",
             "created_at": 0, "error": null, "incomplete_details": null, "instructions": null,
             "metadata": null, "parallel_tool_calls": true, "temperature": null, "top_p": null,
@@ -1685,8 +1684,7 @@ mod rehomed_answers {
                         "status": "completed",
                         "content": [{"type": "output_text", "text": "hi", "annotations": []}]}],
             "usage": {"input_tokens": 7, "output_tokens": 3, "total_tokens": 10}
-        }))
-        .expect("JSON");
+        }));
         for (dialect, body, last) in [
             ("openai", chat_completion("hi"), "data: [DONE]"),
             ("responses", response, "response.completed"),
@@ -1846,7 +1844,7 @@ mod rehomed_answers {
             );
             for rendered in [relayed, judged.answer] {
                 assert_eq!(rendered.status, status);
-                let envelope: Value = serde_json::from_slice(&rendered.body).expect("JSON");
+                let envelope: Value = tree::read(&rendered.body);
                 assert_eq!(envelope["error"]["type"], kind, "{status}: {envelope}");
                 assert_eq!(envelope["error"]["message"], "nope", "{status}: {envelope}");
             }
@@ -1883,14 +1881,13 @@ mod rehomed_answers {
     fn test_cross_protocol_response_carries_ingress_ct_and_native_id() {
         let (arrived, lane) = ask("anthropic", "openai", false);
         let ctx = reply_ctx(&arrived, &lane, false);
-        let body = serde_json::to_vec(&json!({
+        let body = tree::bytes(&json!({
             "id": "chatcmpl-LEAK123", "object": "chat.completion", "created": 1_234_567_890,
             "system_fingerprint": "fp_backend", "model": "glm-4.5",
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hi"},
                 "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 7, "completion_tokens": 3}
-        }))
-        .expect("JSON");
+        }));
         let read = answer(&ctx, 200, JSON_HEAD, &[&body], false);
         assert_eq!(read.status, 200);
         assert_eq!(
@@ -2062,7 +2059,7 @@ mod rehomed_answers {
             field(&answered.answer.fields, "content-type"),
             Some(b"application/json".as_slice())
         );
-        let array: Value = serde_json::from_slice(&answered.answer.body).expect("JSON");
+        let array: Value = tree::read(&answered.answer.body);
         let elements = array.as_array().expect("an array");
         assert_eq!(elements.len(), 1, "{array}");
         assert!(elements[0].get("candidates").is_some(), "{array}");
@@ -2386,7 +2383,7 @@ mod rehomed_answers {
             .into_iter()
             .find(|(event, _)| event == "message_start")
             .unwrap_or_else(|| panic!("a message_start: {text}"));
-        let event: Value = serde_json::from_str(&data).expect("JSON");
+        let event: Value = tree::read_str(&data);
         let message = &event["message"];
         assert!(
             message["id"]
@@ -2560,12 +2557,9 @@ mod rehomed_answers {
             .into_iter()
             .find(|(event, _)| event == "response.failed")
             .unwrap_or_else(|| panic!("a response.failed frame: {text}"));
-        let failed: Value = serde_json::from_str(&data).expect("JSON");
+        let failed: Value = tree::read_str(&data);
         assert_eq!(failed["response"]["status"], "failed", "{failed}");
-        assert!(
-            failed["response"]["error"]["message"].is_string(),
-            "{failed}"
-        );
+        assert!(failed["response"]["error"]["message"].is_str(), "{failed}");
         assert!(failed.get("error").is_none(), "{failed}");
     }
 
@@ -2668,8 +2662,7 @@ mod rehomed_answers {
         ] {
             assert!(headers.contains(needle), "{needle}: {headers}");
         }
-        let payload: Value =
-            serde_json::from_slice(&bytes[12 + headers_len..len - 4]).expect("a JSON payload");
+        let payload: Value = tree::read(&bytes[12 + headers_len..len - 4]);
         assert_eq!(payload["message"], "connection reset by peer");
     }
 
@@ -2687,7 +2680,7 @@ mod rehomed_answers {
                 .lines()
                 .find_map(|line| line.strip_prefix("data: "))
                 .expect("a data line");
-            let frame: Value = serde_json::from_str(data).expect("JSON");
+            let frame: Value = tree::read_str(data);
             let cohere_end = frame["type"] == "message-end"
                 && frame["delta"]["finish_reason"]
                     .as_str()
@@ -2710,8 +2703,8 @@ mod rehomed_answers {
             .lines()
             .find_map(|line| line.strip_prefix("data: "))
             .expect("a data line");
-        let frame: Value = serde_json::from_str(data).expect("JSON");
-        assert!(frame["error"]["message"].is_string(), "{frame}");
+        let frame: Value = tree::read_str(data);
+        assert!(frame["error"]["message"].is_str(), "{frame}");
 
         let text = String::from_utf8(wire::mid_stream_error_bytes(
             HOST,
@@ -2726,9 +2719,9 @@ mod rehomed_answers {
             .lines()
             .find_map(|line| line.strip_prefix("data: "))
             .expect("a data line");
-        let frame: Value = serde_json::from_str(data).expect("JSON");
+        let frame: Value = tree::read_str(data);
         assert_eq!(frame["response"]["status"], "failed", "{frame}");
-        assert!(frame["response"]["error"]["message"].is_string(), "{frame}");
+        assert!(frame["response"]["error"]["message"].is_str(), "{frame}");
         assert!(frame.get("error").is_none(), "{frame}");
     }
 
@@ -2789,8 +2782,7 @@ mod rehomed_answers {
         );
         assert!(!text.contains("event:"), "{text}");
         let frame: Value =
-            serde_json::from_str(text.trim_start_matches("data: ").trim_end_matches("\n\n"))
-                .expect("JSON");
+            tree::read_str(text.trim_start_matches("data: ").trim_end_matches("\n\n"));
         assert_eq!(frame["error"]["type"], "api_error", "{frame}");
         assert_eq!(frame["error"]["message"], "upstream vanished", "{frame}");
         assert_eq!(
@@ -3069,7 +3061,7 @@ mod rehomed_answers {
                             Some(b"application/json".as_slice()),
                             "{caller}<-{far} {status}"
                         );
-                        let envelope: Value = serde_json::from_slice(&relayed.body).expect("JSON");
+                        let envelope: Value = tree::read(&relayed.body);
                         assert_eq!(
                             without_minted_id(envelope),
                             without_minted_id(own_envelope(caller, status, kind, "slow down")),
@@ -3124,16 +3116,16 @@ const S6_RESPONSE_MEMBERS: &[&str] = &[
 fn without_run_ids(frame: &[u8]) -> (Vec<u8>, Value) {
     let text = std::str::from_utf8(frame).expect("text");
     let (event, data) = text.split_once("\ndata: ").expect("an event and its data");
-    let mut v: Value = serde_json::from_str(data.trim_end()).expect("JSON");
+    let mut v: Value = tree::read_str(data.trim_end());
     if let Some(top) = v.as_object_mut() {
-        top.remove("sequence_number");
+        top.remove(&"sequence_number");
     }
     if let Some(r) = v.get_mut("response").and_then(Value::as_object_mut) {
-        r.remove("id");
-        r.remove("created_at");
-        r.remove("model");
+        r.remove(&"id");
+        r.remove(&"created_at");
+        r.remove(&"model");
         for member in S6_RESPONSE_MEMBERS {
-            r.remove(*member);
+            r.remove(member);
         }
     }
     (event.as_bytes().to_vec(), v)
@@ -3143,7 +3135,7 @@ fn without_run_ids(frame: &[u8]) -> (Vec<u8>, Value) {
 fn assert_run_ids(frame: &[u8]) {
     let text = std::str::from_utf8(frame).expect("text");
     let (_, data) = text.split_once("\ndata: ").expect("an event and its data");
-    let v: Value = serde_json::from_str(data.trim_end()).expect("JSON");
+    let v: Value = tree::read_str(data.trim_end());
     assert!(v["sequence_number"].is_u64(), "S-2 numbers the frame: {v}");
     let r = &v["response"];
     assert!(
@@ -3208,9 +3200,9 @@ fn a_stream_cut_after_its_first_byte_ends_in_1_5_5s_bytes_for_every_caller_diale
 fn a_responses_stream_that_fails_bills_no_tokens_and_agrees_with_its_buffered_twin() {
     let mut arrived = arrival("responses", true);
     arrived.path = "/v1/responses".to_string();
-    let body = serde_json::json!({"model": "p", "stream": true, "input": "hi"});
-    arrived.body = serde_json::to_vec(&body).unwrap().into();
-    arrived.parsed = Some(body);
+    let body = json!({"model": "p", "stream": true, "input": "hi"});
+    arrived.body = tree::bytes(&body).into();
+    arrived.parsed = Some(tree::shared(&body));
     let lane = lane("responses");
     let ctx = ReplyCtx {
         arrived: &arrived,
@@ -3241,9 +3233,9 @@ fn a_responses_stream_that_fails_bills_no_tokens_and_agrees_with_its_buffered_tw
     let arrived = {
         let mut a = arrival("responses", false);
         a.path = "/v1/responses".to_string();
-        let body = serde_json::json!({"model": "p", "input": "hi"});
-        a.body = serde_json::to_vec(&body).unwrap().into();
-        a.parsed = Some(body);
+        let body = json!({"model": "p", "input": "hi"});
+        a.body = tree::bytes(&body).into();
+        a.parsed = Some(tree::shared(&body));
         a
     };
     let ctx = ReplyCtx {
@@ -3270,9 +3262,9 @@ fn a_responses_stream_that_fails_bills_no_tokens_and_agrees_with_its_buffered_tw
 fn a_responses_streams_top_level_error_event_fails_the_exchange_without_changing_native_bytes() {
     let mut arrived = arrival("responses", true);
     arrived.path = "/v1/responses".to_string();
-    let body = serde_json::json!({"model": "p", "stream": true, "input": "hi"});
-    arrived.body = serde_json::to_vec(&body).unwrap().into();
-    arrived.parsed = Some(body);
+    let body = json!({"model": "p", "stream": true, "input": "hi"});
+    arrived.body = tree::bytes(&body).into();
+    arrived.parsed = Some(tree::shared(&body));
     let lane = lane("responses");
     let ctx = ReplyCtx {
         arrived: &arrived,
@@ -3309,10 +3301,10 @@ mod rehomed_metering {
     use std::borrow::Cow;
 
     use crate::common::breaker::{breaker_fault, FAULT_NONE, FAULT_TRANSIENT};
+    use crate::common::tree::json;
     use crate::exchange::arrive::PathModel;
     use crate::exchange::attempt::StreamIntent;
     use crate::exchange::reply::{Piece, Units};
-    use serde_json::json;
 
     const SSE_HEAD: &[(&[u8], &[u8])] = &[(b"content-type", b"text/event-stream")];
     const EVENTSTREAM: &str = "application/vnd.amazon.eventstream";
@@ -3351,10 +3343,10 @@ mod rehomed_metering {
             content_type: "application/json".to_string(),
             body: request
                 .as_ref()
-                .map(|body| serde_json::to_vec(body).expect("JSON"))
+                .map(|body| tree::bytes(body))
                 .unwrap_or_default()
                 .into(),
-            parsed: request,
+            parsed: request.as_ref().map(tree::shared),
             path: String::new(),
             query: None,
             path_model: matches!(dialect, "gemini" | "bedrock").then_some(PathModel {
@@ -3457,8 +3449,7 @@ mod rehomed_metering {
         }
 
         fn json(&self) -> Value {
-            serde_json::from_slice(&self.body)
-                .unwrap_or_else(|err| panic!("a JSON body ({err}): {}", self.text()))
+            tree::try_read(&self.body).unwrap_or_else(|| panic!("a JSON body: {}", self.text()))
         }
 
         /// The first head field named `name`, as text.
@@ -3515,13 +3506,12 @@ mod rehomed_metering {
 
     /// A cohere whole chat body with `finish_reason`, reporting 10 in / 5 out.
     fn cohere_body(finish_reason: &str) -> Vec<u8> {
-        serde_json::to_vec(&json!({
+        tree::bytes(&json!({
             "id": "c-1",
             "finish_reason": finish_reason,
             "message": {"role": "assistant", "content": [{"type": "text", "text": "x"}]},
             "usage": {"tokens": {"input_tokens": 10, "output_tokens": 5}}
         }))
-        .expect("JSON")
     }
 
     /// A gemini event stream: a text chunk, then the terminal chunk with `finish_reason`,
@@ -3918,7 +3908,7 @@ mod rehomed_metering {
         let text = read.text();
         let output_tokens = text.split("\n\n").find_map(|frame| {
             let data = frame.lines().find_map(|line| line.strip_prefix("data: "))?;
-            let v: Value = serde_json::from_str(data).ok()?;
+            let v: Value = tree::try_read(data)?;
             (v["type"] == "message_delta").then(|| v["usage"]["output_tokens"].as_i64())?
         });
         assert_eq!(output_tokens, Some(400), "{text}");
@@ -3996,14 +3986,13 @@ mod rehomed_metering {
         let (arrived, lane) = ask("anthropic", "openai", false);
         let ctx = reply_ctx_capped(&arrived, &lane, CAP);
         let huge = "x".repeat(CAP + 1024);
-        let body = serde_json::to_vec(&json!({
+        let body = tree::bytes(&json!({
             "id": "chatcmpl-huge", "object": "chat.completion", "created": 1_234_567_890,
             "model": "gpt-4o",
             "choices": [{"index": 0, "message": {"role": "assistant", "content": huge},
                 "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 5, "completion_tokens": 999_999}
-        }))
-        .expect("JSON");
+        }));
         let pieces: Vec<&[u8]> = body.chunks(512).collect();
         let read = answer(&ctx, 200, JSON_HEAD, &pieces, false);
         assert_eq!(read.status, 500, "{}", read.text());
@@ -4161,10 +4150,9 @@ mod rehomed_metering {
                         );
                         assert!(!text.contains("event:"), "{what}: {text}");
                         assert_eq!(text.matches("\n\n").count(), 1, "{what}: {text}");
-                        let data: Value = serde_json::from_str(
+                        let data: Value = tree::read_str(
                             text.trim_start_matches("data: ").trim_end_matches("\n\n"),
-                        )
-                        .expect("JSON");
+                        );
                         if caller == "cohere" {
                             assert_eq!(data["type"], "message-end", "{what}: {data}");
                             assert!(
@@ -4192,7 +4180,7 @@ mod rehomed_metering {
     fn sse(frames: &[(&str, Value)]) -> Vec<u8> {
         let mut out = Vec::new();
         for (event, data) in frames {
-            crate::codec::dialect::write_sse_frame(&mut out, event, data);
+            crate::codec::dialect::write_sse_frame(&mut out, event, &tree::shared(data));
         }
         out
     }
@@ -4442,7 +4430,7 @@ mod rehomed_metering {
             assert_eq!(frames[0].0, "response.created", "{label}: {text}");
             let (last_event, last_data) = frames.last().expect("a terminal frame");
             assert_eq!(last_event, "response.completed", "{label}: {text}");
-            let completed: Value = serde_json::from_str(last_data).expect("JSON");
+            let completed: Value = tree::read_str(last_data);
             assert_eq!(completed["type"], "response.completed", "{label}");
             assert!(
                 completed["sequence_number"].is_u64(),
@@ -4469,7 +4457,7 @@ mod rehomed_metering {
                 "{label}"
             );
             for (event, data) in &frames {
-                let payload: Value = serde_json::from_str(data).expect("JSON");
+                let payload: Value = tree::read_str(data);
                 assert_eq!(payload["type"], event.as_str(), "{label}");
             }
         }
@@ -4875,7 +4863,7 @@ fn an_openai_whole_answer_reads_as_an_anthropic_message_naming_the_serving_model
     let w = whole::translate(HOST, &ctx("anthropic", "openai", false, false), 200, far);
     assert_eq!(w.end, WholeEnd::Delivered, "{:?}", w.refused);
     assert_eq!(w.answer.status, 200);
-    let got: Value = serde_json::from_slice(&w.answer.body).expect("anthropic JSON");
+    let got: Value = tree::read(&w.answer.body);
     assert_eq!(got["type"], "message", "{got}");
     assert_eq!(got["content"][0]["type"], "text", "{got}");
     assert_eq!(got["content"][0]["text"], "hi", "{got}");
@@ -4976,26 +4964,26 @@ fn malformed_rerank_retains_full_billing_variants_and_units() {
     // Count uses six decimal places in a signed 64-bit ledger column. The largest whole
     // count is 9_223_372_036_854; out-of-range numbers and strings carry explicit refusals.
     for (value, counted, refused) in [
-        (Some(serde_json::json!(7)), Some(7), false),
-        (Some(serde_json::json!(0)), Some(0), false),
+        (Some(json!(7)), Some(7), false),
+        (Some(json!(0)), Some(0), false),
         (
-            Some(serde_json::json!(9_223_372_036_854_u64)),
+            Some(json!(9_223_372_036_854_u64)),
             Some(9_223_372_036_854),
             false,
         ),
-        (Some(serde_json::json!(9_223_372_036_855_u64)), None, true),
-        (Some(serde_json::json!(u64::MAX)), None, true),
+        (Some(json!(9_223_372_036_855_u64)), None, true),
+        (Some(json!(u64::MAX)), None, true),
         (None, None, false),
-        (Some(serde_json::json!("7")), None, true),
+        (Some(json!("7")), None, true),
     ] {
-        let mut far = serde_json::json!({"results":[{"index":0,"relevance_score":"malformed"}]});
+        let mut far = json!({"results":[{"index":0,"relevance_score":"malformed"}]});
         if let Some(value) = &value {
-            far["meta"] = serde_json::json!({"billed_units":{"search_units":value}});
+            far["meta"] = json!({"billed_units":{"search_units":value}});
         }
 
         let mut context = ctx("bedrock", "cohere", false, false);
         context.operation = OpVerb::RERANK;
-        let failed = whole::translate(HOST, &context, 200, &serde_json::to_vec(&far).unwrap());
+        let failed = whole::translate(HOST, &context, 200, &tree::bytes(&far));
         assert_eq!(failed.end, WholeEnd::NotTranslatable);
         assert_eq!(failed.answer.status, 500);
         assert!(failed.refused.is_some());
@@ -5025,8 +5013,8 @@ fn malformed_rerank_retains_full_billing_variants_and_units() {
         assert_eq!(units.open.get("search_units").copied(), counted);
         assert!(!units.floor);
         assert_eq!(units.refused_counts.len(), usize::from(refused));
-        far["results"][0]["relevance_score"] = serde_json::json!(0.75);
-        let success = whole::translate(HOST, &context, 200, &serde_json::to_vec(&far).unwrap());
+        far["results"][0]["relevance_score"] = json!(0.75);
+        let success = whole::translate(HOST, &context, 200, &tree::bytes(&far));
         assert_eq!(success.end, WholeEnd::Delivered);
         assert_eq!(success.usage, Some(expected));
     }
@@ -5134,10 +5122,8 @@ fn failed_responses_preserve_same_dialect_refunds_and_cross_dialect_reported_wor
         let mut arrived = arrival(ingress, false);
         if ingress == "responses" {
             arrived.path = "/v1/responses".into();
-            arrived.parsed = Some(serde_json::json!({"model":"p","input":"hi"}));
-            arrived.body = serde_json::to_vec(arrived.parsed.as_ref().unwrap())
-                .unwrap()
-                .into();
+            arrived.parsed = Some(tree::shared(&json!({"model":"p","input":"hi"})));
+            arrived.body = tree::bytes(arrived.parsed.as_ref().unwrap()).into();
         }
         let lane = lane("responses");
         let reply_ctx = ReplyCtx {
@@ -5346,15 +5332,15 @@ mod stream_identity {
     /// A streamed chat arrival of `dialect`, in that dialect's own request shape.
     fn streamed(dialect: &'static str) -> Arrived {
         let body = match dialect {
-            "anthropic" => serde_json::json!({"model": "p", "max_tokens": 64, "stream": true,
+            "anthropic" => json!({"model": "p", "max_tokens": 64, "stream": true,
                 "messages": [{"role": "user", "content": "hi"}]}),
-            "responses" => serde_json::json!({"model": "p", "stream": true, "input": "hi"}),
-            _ => serde_json::json!({"model": "p", "stream": true,
+            "responses" => json!({"model": "p", "stream": true, "input": "hi"}),
+            _ => json!({"model": "p", "stream": true,
                 "messages": [{"role": "user", "content": "hi"}]}),
         };
         let mut arrived = arrival(dialect, true);
-        arrived.body = serde_json::to_vec(&body).unwrap().into();
-        arrived.parsed = Some(body);
+        arrived.body = tree::bytes(&body).into();
+        arrived.parsed = Some(tree::shared(&body));
         arrived.path = match dialect {
             "anthropic" => "/v1/messages",
             "responses" => "/v1/responses",
@@ -5408,7 +5394,7 @@ mod stream_identity {
             .lines()
             .filter_map(|line| line.strip_prefix("data: "))
             .filter(|data| *data != "[DONE]")
-            .map(|data| serde_json::from_str(data).expect("JSON data"))
+            .map(|data| tree::read_str(data))
             .collect()
     }
 
@@ -5523,8 +5509,8 @@ mod stream_identity {
         assert_eq!(r["model"], "served-m", "{failed}");
         assert_eq!(r["created_at"], 1_690_000_000u64, "{failed}");
         assert_eq!(failed["sequence_number"], 2, "{failed}");
-        assert_eq!(r["temperature"], Value::Null, "{failed}");
-        assert_eq!(r["top_p"], Value::Null, "{failed}");
+        assert_eq!(r["temperature"], json!(null), "{failed}");
+        assert_eq!(r["top_p"], json!(null), "{failed}");
         assert!(
             r.get("temperature").is_some() && r.get("top_p").is_some(),
             "{failed}"

@@ -4,12 +4,12 @@ use crate::codec::cells::CodecHost;
 use crate::codec::ir::{IrStreamEvent, StreamDecodeState};
 use crate::codec::proto_codec::protocol_for;
 use crate::codec::proto_stream::StreamTranslate;
+use crate::common::tree::{self, json, JsonValueTrait, Value};
 use crate::exchange::arrive::Arrived;
 use crate::exchange::attempt::StreamIntent;
 use crate::exchange::reply::{At, Fault, Piece, Reply, ReplyCtx, Verdict};
 use crate::exchange::shaping::Lane;
 use busbar_contract::operation::OpVerb;
-use serde_json::{json, Value};
 
 struct Host;
 impl CodecHost for Host {
@@ -57,7 +57,12 @@ fn reader_events(event: &str, data: &Value) -> Vec<IrStreamEvent> {
     protocol_for("anthropic")
         .unwrap()
         .reader()
-        .read_response_events(&Host, event, data, &mut StreamDecodeState::default())
+        .read_response_events(
+            &Host,
+            event,
+            &tree::shared(data),
+            &mut StreamDecodeState::default(),
+        )
 }
 
 fn check_start_recovery(ingress: &str) {
@@ -131,7 +136,7 @@ fn json_frames(bytes: &[u8]) -> Vec<Value> {
         .split("\n\n")
         .filter_map(|raw| {
             let (_, data) = crate::codec::dialect::parse_sse_frame(raw.as_bytes())?;
-            serde_json::from_str(&data).ok()
+            tree::try_read(data.as_bytes())
         })
         .collect()
 }
@@ -473,8 +478,8 @@ impl Context {
                 operation: OpVerb::CHAT,
                 model: "model".into(),
                 content_type: "application/json".into(),
-                body: serde_json::to_vec(&request).unwrap().into(),
-                parsed: Some(request),
+                body: tree::bytes(&request).into(),
+                parsed: Some(tree::shared(&request)),
                 path: "/v1/chat/completions".into(),
                 query: None,
                 path_model: None,

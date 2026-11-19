@@ -7,20 +7,19 @@ use crate::codec_diagnostics;
 use crate::common;
 use codec_diagnostics::{diagnostic_texts, warnings};
 
+use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Map, Value};
 use common::TestHost;
-use serde_json::json;
 
 use crate::exchange::arrive::arrive;
 use crate::exchange::arrive::Arrived;
 use crate::exchange::attempt::*;
 use crate::exchange::shaping::Shaping;
-use serde_json::Value;
 
 /// The handle every codec call here is handed.
 const HOST: &dyn crate::codec::cells::CodecHost = &TestHost;
 
 fn shaping() -> Shaping {
-    Shaping::from_settings(&json!({
+    Shaping::from_settings(&tree::shared(&json!({
         "providers": {
             "oai": { "protocol": "openai", "base_url": "https://api.example" },
             "ant": { "protocol": "anthropic", "base_url": "https://anthropic.example" },
@@ -39,7 +38,7 @@ fn shaping() -> Shaping {
             "fixed": { "provider": "fixed" }
         },
         "pools": { "p": { "members": ["gpt", "claude"] } }
-    }))
+    })))
     .expect("reads")
 }
 
@@ -88,7 +87,7 @@ fn the_wire_model_is_written_when_it_differs() {
     );
     let r = build(HOST, &a, &h, &shaping(), "p", "gpt-alias").expect("built");
     assert!(!r.pristine);
-    let v: Value = crate::codec::json::legacy::parse(&r.body).expect("json");
+    let v: Value = tree::read(&r.body);
     assert_eq!(v["model"], "gpt-4o");
 
     let a = arrived(
@@ -114,7 +113,7 @@ fn a_cross_dialect_request_is_written_in_the_far_ends_dialect() {
     let r = build(HOST, &a, &h, &shaping(), "p", "claude").expect("built");
     assert!(!r.pristine);
     assert_eq!(r.target, "/v1/messages");
-    let v: Value = crate::codec::json::legacy::parse(&r.body).expect("json");
+    let v: Value = tree::read(&r.body);
     assert_eq!(v["model"], "claude");
     assert_eq!(
         v["max_tokens"], 321,
@@ -232,7 +231,7 @@ fn a_same_dialect_unknown_body_member_goes_out() {
         r#"{"model":"gpt-alias","messages":[],"x_vendor_flag":true}"#,
     );
     let r = build(HOST, &a, &h, &shaping(), "p", "gpt-alias").expect("built");
-    let v: Value = crate::codec::json::legacy::parse(&r.body).expect("json");
+    let v: Value = tree::read(&r.body);
     assert_eq!(v["model"], "gpt-4o", "the mapped model");
     assert_eq!(v["x_vendor_flag"], true, "the unknown member, unchanged");
 }
@@ -256,7 +255,7 @@ fn a_body_model_callers_smuggled_router_key_never_reaches_the_far_end() {
     );
     let r = build(HOST, &a, &h, &shaping(), "p", "gpt").expect("built");
     assert!(!r.pristine, "the router key is a governed member");
-    let v: Value = crate::codec::json::legacy::parse(&r.body).expect("json");
+    let v: Value = tree::read(&r.body);
     assert!(v.get("__busbar_gemini_json_array").is_none(), "{v}");
     assert_eq!(
         v["stream"], true,
@@ -273,7 +272,7 @@ fn a_translated_route_drops_a_member_the_far_dialect_cannot_carry() {
         r#"{"model":"claude","messages":[{"role":"user","content":"hi"}],"x_vendor_flag":true}"#,
     );
     let r = build(HOST, &a, &h, &shaping(), "p", "claude").expect("built");
-    let v: Value = crate::codec::json::legacy::parse(&r.body).expect("json");
+    let v: Value = tree::read(&r.body);
     assert!(v.get("x_vendor_flag").is_none());
 }
 
@@ -451,7 +450,7 @@ fn a_history_with_a_custom_tool_call_relays_byte_identical() {
 /// `OpenAI-Project` options (forced) ride every far request, and a caller's own never do.
 #[test]
 fn the_providers_tenant_goes_out_and_the_callers_does_not() {
-    let shaping = Shaping::from_settings(&json!({
+    let shaping = Shaping::from_settings(&tree::shared(&json!({
         "providers": {
             "oai": {
                 "protocol": "openai",
@@ -462,7 +461,7 @@ fn the_providers_tenant_goes_out_and_the_callers_does_not() {
         },
         "models": { "gpt": { "provider": "oai" } },
         "pools": { "p": { "members": ["gpt"] } }
-    }))
+    })))
     .expect("reads");
     let h = head(&[
         ("content-type", "application/json"),
@@ -616,29 +615,29 @@ fn one_lane(
     wire: Option<&str>,
     provider_extra: &[(&str, &str)],
 ) -> Shaping {
-    let mut provider = serde_json::Map::new();
-    provider.insert("protocol".into(), json!(dialect));
-    provider.insert("base_url".into(), json!("https://far.example"));
+    let mut provider = Map::new();
+    provider.insert("protocol", json!(dialect));
+    provider.insert("base_url", json!("https://far.example"));
     for (k, v) in provider_extra {
-        provider.insert((*k).to_string(), json!(v));
+        provider.insert(*k, json!(v));
     }
-    let mut model = serde_json::Map::new();
-    model.insert("provider".into(), json!("far"));
+    let mut model = Map::new();
+    model.insert("provider", json!("far"));
     if let Some(w) = wire {
-        model.insert("upstream_model".into(), json!(w));
+        model.insert("upstream_model", json!(w));
     }
-    let mut models = serde_json::Map::new();
-    models.insert(member.to_string(), Value::Object(model));
-    Shaping::from_settings(&json!({
-        "providers": { "far": Value::Object(provider) },
-        "models": Value::Object(models),
+    let mut models = Map::new();
+    models.insert(member, json!(model));
+    Shaping::from_settings(&tree::shared(&json!({
+        "providers": { "far": json!(provider) },
+        "models": json!(models),
         "pools": { "p": { "members": [member] } }
-    }))
+    })))
     .expect("reads")
 }
 
 fn far_json(r: &FarRequest) -> Value {
-    crate::codec::json::legacy::parse(&r.body).expect("the far body is JSON")
+    tree::read(&r.body)
 }
 
 /// Rehomes `crates/busbar-llm/src/engine/tests/client_header_forwarding_tests.rs::same_dialect_anthropic_forwards_every_client_header`.
@@ -772,14 +771,14 @@ fn the_tenant_comes_from_config_on_every_route_and_never_from_the_caller() {
     let r = build(HOST, &a, &h, &s, "p", "test-model").expect("built");
     assert_eq!(seen(&r), (None, None), "openai lane, no tenant configured");
 
-    let refused = Shaping::from_settings(&json!({
+    let refused = Shaping::from_settings(&tree::shared(&json!({
         "providers": { "far": {
             "protocol": "anthropic",
             "OpenAI-Organization": "org-cfg"
         } },
         "models": { "test-model": { "provider": "far" } },
         "pools": { "p": { "members": ["test-model"] } }
-    }))
+    })))
     .expect_err("an anthropic provider takes no OpenAI selector");
     assert!(
         refused.contains("unknown key `OpenAI-Organization`"),
@@ -896,10 +895,10 @@ fn every_far_end_reads_its_native_sdks_accept() {
             assert_eq!(field(&r, "accept"), [want], "{dialect} stream {stream}");
         }
     }
-    let refused = Shaping::from_settings(&json!({
+    let refused = Shaping::from_settings(&tree::shared(&json!({
         "providers": { "far": { "protocol": "mystery", "base_url": "https://far.example" } },
         "models": { "m-1": { "provider": "far" } }
-    }));
+    })));
     assert!(refused.is_err(), "an unknown dialect is never a lane");
 }
 
@@ -917,13 +916,13 @@ fn an_openai_callers_source_only_keys_never_reach_an_anthropic_far_end() {
     let v = far_json(&r);
     let obj = v.as_object().expect("an object");
     for key in ["logprobs", "top_logprobs", "n"] {
-        assert!(!obj.contains_key(key), "{key} leaked: {v}");
+        assert!(!obj.contains_key(&key), "{key} leaked: {v}");
     }
-    assert!(obj.contains_key("messages"), "{v}");
+    assert!(obj.contains_key(&"messages"), "{v}");
 }
 
 fn openai_ok_body() -> Vec<u8> {
-    serde_json::to_vec(&json!({
+    tree::bytes(&json!({
         "id": "chatcmpl-x",
         "object": "chat.completion",
         "model": "glm-4.5",
@@ -934,11 +933,10 @@ fn openai_ok_body() -> Vec<u8> {
         }],
         "usage": {"prompt_tokens": 5, "completion_tokens": 3}
     }))
-    .expect("JSON")
 }
 
 fn anthropic_ok_body() -> Vec<u8> {
-    serde_json::to_vec(&json!({
+    tree::bytes(&json!({
         "id": "msg_x",
         "type": "message",
         "role": "assistant",
@@ -947,7 +945,6 @@ fn anthropic_ok_body() -> Vec<u8> {
         "stop_reason": "end_turn",
         "usage": {"input_tokens": 5, "output_tokens": 3}
     }))
-    .expect("JSON")
 }
 
 fn whole_ctx<'a>(a: &'a Arrived, egress: &'a str, model: &'a str) -> WholeCtx<'a> {
@@ -1070,7 +1067,7 @@ fn an_unsupported_sub_operation_is_a_404_naming_the_operation_and_the_model() {
     assert_eq!(refused.kind, "not_found_error");
     let r = crate::exchange::refuse::answered(HOST, &refused);
     assert_eq!(r.status, 404);
-    let v: Value = serde_json::from_slice(&r.body).expect("JSON");
+    let v: Value = tree::read(&r.body);
     let detail = v["error"]["message"].as_str().unwrap_or_default();
     assert!(
         detail.contains("image") && detail.contains("dall-e-2"),
@@ -1089,7 +1086,7 @@ fn a_bad_request_reject_is_the_generic_400() {
     assert_eq!(refused.status, 400);
     let r = crate::exchange::refuse::answered(HOST, &refused);
     assert_eq!(r.status, 400);
-    let v: Value = serde_json::from_slice(&r.body).expect("JSON");
+    let v: Value = tree::read(&r.body);
     assert_eq!(
         v["error"]["message"].as_str(),
         Some("We could not process the content of your request.")
@@ -1219,7 +1216,7 @@ fn multi_input_embeddings_to_gemini_embed_the_first() {
     assert_eq!(a.operation, OpVerb::EMBEDDINGS);
     let r = build(HOST, &a, &h, &s, "p", "text-embedding-004").expect("forwarded, not refused");
     assert_eq!(
-        far_json(&r).pointer("/content/parts/0/text"),
+        tree::at(&far_json(&r), "/content/parts/0/text"),
         Some(&json!("alpha"))
     );
 }
@@ -1616,12 +1613,11 @@ fn a_huge_body_is_written_like_a_small_one() {
     let h = head(&[("content-type", "application/json")]);
     let big = "x".repeat(300 * 1024);
     for content in [big.as_str(), "hi"] {
-        let body = serde_json::to_string(&json!({
+        let body = tree::text(&json!({
             "model": "gpt-4o",
             "messages": [{"role": "user", "content": content}],
             "max_tokens": 16,
-        }))
-        .expect("JSON");
+        }));
         assert!(content.len() < 1024 || body.len() >= 128 * 1024);
         let a = arrived("/v1/chat/completions", &h, &body);
         for dialect in ["openai", "anthropic"] {
@@ -1629,12 +1625,10 @@ fn a_huge_body_is_written_like_a_small_one() {
             let r = build(HOST, &a, &h, &s, "p", "gpt-4o")
                 .unwrap_or_else(|e| panic!("{dialect} {}: {e:?}", content.len()));
             let v = far_json(&r);
-            let carried = v
-                .pointer("/messages/0/content")
+            let carried = tree::at(&v, "/messages/0/content")
                 .map(|content_value| match content_value {
-                    Value::String(text) => text.len(),
-                    other => other
-                        .pointer("/0/text")
+                    _ if content_value.is_str() => content_value.as_str().map_or(0, str::len),
+                    other => tree::at(&other, "/0/text")
                         .and_then(Value::as_str)
                         .map_or(0, str::len),
                 })
@@ -1700,9 +1694,9 @@ fn count_of(haystack: &[u8], needle: &[u8]) -> usize {
 fn an_existing_stream_options_is_set_in_place_never_duplicated() {
     let body = br#"{"model":"gpt-4o","stream":true,"stream_options":{"include_usage":false},"messages":[]}"#;
     let out = try_inject_stream_include_usage(body.to_vec()).expect("asked");
-    let v: Value = crate::codec::json::legacy::parse(&out).expect("still JSON");
+    let v: Value = tree::read(&out);
     assert_eq!(
-        v.pointer("/stream_options/include_usage"),
+        tree::at(&v, "/stream_options/include_usage"),
         Some(&json!(true))
     );
     assert_eq!(
@@ -1719,9 +1713,9 @@ fn an_existing_stream_options_is_set_in_place_never_duplicated() {
         r#"{"model":"gpt","stream":true,"stream_options":{"include_usage":false},"messages":[]}"#,
     );
     let r = build(HOST, &a, &h, &shaping(), "p", "gpt").expect("built");
-    let v: Value = crate::codec::json::legacy::parse(&r.body).expect("still JSON");
+    let v: Value = tree::read(&r.body);
     assert_eq!(
-        v.pointer("/stream_options/include_usage"),
+        tree::at(&v, "/stream_options/include_usage"),
         Some(&json!(true))
     );
     assert_eq!(count_of(&r.body, br#""stream_options""#), 1);
@@ -1732,21 +1726,21 @@ fn an_existing_stream_options_is_set_in_place_never_duplicated() {
 fn the_usage_ask_lands_behind_mixed_leading_whitespace() {
     let out = try_inject_stream_include_usage(b"  \n\t{\"model\":\"m\",\"stream\":true}".to_vec())
         .expect("asked");
-    let v: Value = crate::codec::json::legacy::parse(&out).expect("valid JSON");
+    let v: Value = tree::read(&out);
     assert_eq!(
-        v.pointer("/stream_options/include_usage"),
+        tree::at(&v, "/stream_options/include_usage"),
         Some(&json!(true))
     );
-    assert_eq!(v.pointer("/model"), Some(&json!("m")));
+    assert_eq!(tree::at(&v, "/model"), Some(&json!("m")));
 }
 
 /// Rehomes `crates/busbar-llm/src/engine/engine_tests/inject_include_usage_tests.rs::injector_falls_back_on_empty_or_non_object`.
 #[test]
 fn an_empty_object_gains_the_ask_and_a_non_object_passes() {
     let out = try_inject_stream_include_usage(b"{}".to_vec()).expect("asked");
-    let v: Value = crate::codec::json::legacy::parse(&out).expect("valid JSON");
+    let v: Value = tree::read(&out);
     assert_eq!(
-        v.pointer("/stream_options/include_usage"),
+        tree::at(&v, "/stream_options/include_usage"),
         Some(&json!(true)),
         "{v}"
     );
@@ -1766,13 +1760,13 @@ fn an_all_whitespace_body_passes_the_injector_untouched() {
 fn an_existing_false_is_overwritten_and_its_siblings_kept() {
     let body = br#"{"model":"gpt-4o","stream":true,"stream_options":{"include_usage":false,"foo":1},"messages":[]}"#;
     let out = try_inject_stream_include_usage(body.to_vec()).expect("asked");
-    let v: Value = crate::codec::json::legacy::parse(&out).expect("valid JSON");
+    let v: Value = tree::read(&out);
     assert_eq!(
-        v.pointer("/stream_options/include_usage"),
+        tree::at(&v, "/stream_options/include_usage"),
         Some(&json!(true)),
         "{v}"
     );
-    assert_eq!(v.pointer("/stream_options/foo"), Some(&json!(1)), "{v}");
+    assert_eq!(tree::at(&v, "/stream_options/foo"), Some(&json!(1)), "{v}");
 }
 
 /// Rehomes `crates/busbar-llm/src/engine/engine_tests/inject_include_usage_tests.rs::keeps_existing_true`.
@@ -1782,9 +1776,9 @@ fn a_caller_already_opted_in_stays_opted_in() {
         br#"{"stream":true,"stream_options":{"include_usage":true}}"#.to_vec(),
     )
     .expect("asked");
-    let v: Value = crate::codec::json::legacy::parse(&out).expect("valid JSON");
+    let v: Value = tree::read(&out);
     assert_eq!(
-        v.pointer("/stream_options/include_usage"),
+        tree::at(&v, "/stream_options/include_usage"),
         Some(&json!(true))
     );
 
@@ -1835,7 +1829,7 @@ fn a_cross_dialect_request_lifts_the_system_turn_out_of_the_messages() {
         r#"{"model":"claude","messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}]}"#,
     );
     let r = build(HOST, &a, &h, &shaping(), "p", "claude").expect("built");
-    let v: Value = crate::codec::json::legacy::parse(&r.body).expect("json");
+    let v: Value = tree::read(&r.body);
     assert!(v.get("system").is_some(), "{v}");
     let messages = v["messages"].as_array().expect("messages");
     assert!(!messages.iter().any(|m| m["role"] == "system"), "{v}");
@@ -1848,20 +1842,20 @@ fn a_cross_dialect_request_lifts_the_system_turn_out_of_the_messages() {
 /// default.
 #[test]
 fn an_omitted_max_tokens_is_filled_and_an_explicit_one_is_kept() {
-    let shaping = Shaping::from_settings(&json!({
+    let shaping = Shaping::from_settings(&tree::shared(&json!({
         "providers": { "ant": { "protocol": "anthropic", "base_url": "https://anthropic.example" } },
         "models": {
             "bare": { "provider": "ant" },
             "defaulted": { "provider": "ant", "default_max_tokens": 1234 }
         },
         "pools": { "p": { "members": ["bare", "defaulted"] } }
-    }))
+    })))
     .expect("reads");
     let h = head(&[("content-type", "application/json")]);
     let sent = |model: &str, body: &str| -> Value {
         let a = arrived("/v1/chat/completions", &h, body);
         let r = build(HOST, &a, &h, &shaping, "p", model).expect("built");
-        crate::codec::json::legacy::parse(&r.body).expect("json")
+        tree::read(&r.body)
     };
     let omitted = sent(
         "bare",

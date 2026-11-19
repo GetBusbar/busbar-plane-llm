@@ -8,13 +8,13 @@ use crate::codec::ir::{IrStreamEvent, StreamDecodeState};
 use crate::codec::proto_codec::protocol_for;
 use crate::codec::proto_stream::StreamTranslate;
 use crate::common::breaker::{breaker_fault, FAULT_TRANSIENT};
+use crate::common::tree::{self, json, Value};
 use crate::exchange::arrive::Arrived;
 use crate::exchange::attempt::StreamIntent;
 use crate::exchange::reply::{At, Fault, Reply, ReplyCtx, Units, Verdict};
 use crate::exchange::shaping::Lane;
 use busbar_contract::operation::OpVerb;
 use busbar_contract::upstream::StatusClass;
-use serde_json::{json, Value};
 
 struct Host;
 impl CodecHost for Host {
@@ -54,9 +54,11 @@ fn assert_error(event: IrStreamEvent, class: StatusClass, signal: Option<&str>) 
 #[test]
 fn singular_reader_retains_the_missing_container_error_marker() {
     let protocol = protocol_for("anthropic").unwrap();
-    let event = protocol
-        .reader()
-        .read_response_event(&Host, "error", &json!({"type":"error"}));
+    let event = protocol.reader().read_response_event(
+        &Host,
+        "error",
+        &tree::shared(&json!({"type":"error"})),
+    );
     assert_error(
         event.expect("recognized error marker is a failure"),
         StatusClass::ServerError,
@@ -72,7 +74,7 @@ fn plural_reader_retains_exactly_one_error_without_synthetic_content() {
         .read_response_events(
             &Host,
             "error",
-            &json!({"type":"error"}),
+            &tree::shared(&json!({"type":"error"})),
             &mut StreamDecodeState::default(),
         );
     assert_eq!(events.len(), 1, "recognized error marker is a failure");
@@ -221,8 +223,8 @@ impl Context {
                 operation: OpVerb::CHAT,
                 model: "model".into(),
                 content_type: "application/json".into(),
-                body: serde_json::to_vec(&request).unwrap().into(),
-                parsed: Some(request),
+                body: tree::bytes(&request).into(),
+                parsed: Some(tree::shared(&request)),
                 path: "/v1/chat/completions".into(),
                 query: None,
                 path_model: None,
@@ -337,7 +339,7 @@ fn all_existing_named_error_classes_and_signals_are_preserved() {
             .read_response_event(
                 &Host,
                 "error",
-                &json!({"type":"error","error":{"type":signal}}),
+                &tree::shared(&json!({"type":"error","error":{"type":signal}})),
             )
             .unwrap();
         assert_error(event, class, Some(signal));
@@ -347,7 +349,7 @@ fn all_existing_named_error_classes_and_signals_are_preserved() {
 #[test]
 fn present_null_empty_scalar_and_typeless_containers_keep_their_existing_mapping() {
     for container in [
-        Value::Null,
+        json!(null),
         json!({}),
         json!(7),
         json!("scalar"),
@@ -359,7 +361,11 @@ fn present_null_empty_scalar_and_typeless_containers_keep_their_existing_mapping
         let event = protocol_for("anthropic")
             .unwrap()
             .reader()
-            .read_response_event(&Host, "error", &json!({"type":"error","error":container}))
+            .read_response_event(
+                &Host,
+                "error",
+                &tree::shared(&json!({"type":"error","error":container})),
+            )
             .unwrap();
         assert_error(event, StatusClass::ClientError, None);
     }
@@ -372,11 +378,16 @@ fn unknown_ping_and_unnamed_events_do_not_invent_failures_from_body_tokens() {
         let protocol = protocol_for("anthropic").unwrap();
         assert!(protocol
             .reader()
-            .read_response_event(&Host, event_type, &data)
+            .read_response_event(&Host, event_type, &tree::shared(&data))
             .is_none());
         assert!(protocol
             .reader()
-            .read_response_events(&Host, event_type, &data, &mut StreamDecodeState::default(),)
+            .read_response_events(
+                &Host,
+                event_type,
+                &tree::shared(&data),
+                &mut StreamDecodeState::default(),
+            )
             .is_empty());
         let mut translate = stream("anthropic");
         let native = frame(event_type, data);

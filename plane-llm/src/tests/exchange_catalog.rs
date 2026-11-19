@@ -7,6 +7,7 @@
 //! previous release answered (the oracle's `neutrality|models-empty|surface` cell holds the same
 //! bytes on the served binary).
 
+use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Value};
 use crate::exchange::catalog::{render_listing, BETA_PATH, PATH};
 
 fn head<'a>(pairs: &[(&'a str, &'a str)]) -> Vec<(&'a [u8], &'a [u8])> {
@@ -51,7 +52,7 @@ fn an_empty_listing_is_the_previous_releases_bytes_in_each_dialect() {
 fn the_names_are_rendered_in_the_order_the_kernel_hands_them() {
     let names = ["pool-b".to_string(), "pool-a".to_string(), "m".to_string()];
     let rendered = render_listing(BETA_PATH, &head(&[]), &names);
-    let value: serde_json::Value = serde_json::from_slice(&rendered.body).expect("JSON");
+    let value: Value = tree::read(&rendered.body);
     let got: Vec<&str> = value["models"]
         .as_array()
         .expect("a models array")
@@ -101,16 +102,16 @@ fn single_model_lookup_returns_only_a_caller_visible_model_object() {
     ] {
         let answer = render_listing(path, &[], &names);
         assert_eq!(answer.status, 200);
-        let body: serde_json::Value = serde_json::from_slice(&answer.body).unwrap();
+        let body: Value = tree::read(&answer.body);
         assert_eq!(
             body,
-            serde_json::json!({"id": id, "object": "model", "created": 0, "owned_by": "busbar"})
+            json!({"id": id, "object": "model", "created": 0, "owned_by": "busbar"})
         );
     }
     for path in ["/v1/models/hidden", "/v1/models/"] {
         let answer = render_listing(path, &[], &names);
         assert_eq!(answer.status, 404);
-        let body: serde_json::Value = serde_json::from_slice(&answer.body).unwrap();
+        let body: Value = tree::read(&answer.body);
         assert_eq!(body["error"]["code"], "model_not_found");
         assert!(!String::from_utf8(answer.body).unwrap().contains("visible"));
     }

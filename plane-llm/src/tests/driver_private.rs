@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Private assertions split out of the assembled driver fixtures.
 
-use serde_json::{json, Value};
+use crate::common::tree::{self, json, JsonValueTrait, Value};
 
 /// The chat-completions caller's own spelling of busbar's overloaded 503 kind, read off the plane's
 /// own refusal renderer, so the test pins "the same kind as every other busbar 503" and no literal.
@@ -23,7 +23,7 @@ fn overloaded_kind_on_chat_completions() -> String {
         "x",
         0,
     );
-    let v: Value = serde_json::from_slice(&rendered.body).expect("a refusal is JSON");
+    let v: Value = tree::read(&rendered.body);
     v["error"]["type"].as_str().unwrap_or_default().to_string()
 }
 
@@ -66,9 +66,9 @@ fn applied(target: &str, body: &[u8], rewrite: &Value) -> Option<Value> {
     let head: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
     let mut arrived = arrive("POST", target, head, body, &()).expect("the body arrives");
     let before = arrived.body.clone();
-    let rewrite = serde_json::to_vec(rewrite).expect("serializes");
+    let rewrite = tree::bytes(rewrite);
     match apply_rewrite(&mut arrived, &rewrite) {
-        Some(bytes) => Some(serde_json::from_slice(&bytes).expect("the rewritten body is JSON")),
+        Some(bytes) => Some(tree::read(&bytes)),
         None => {
             assert_eq!(
                 arrived.body, before,
