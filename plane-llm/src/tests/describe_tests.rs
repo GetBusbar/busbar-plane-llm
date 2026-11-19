@@ -342,3 +342,11 @@ fn every_route_states_a_record_that_fits_its_class() {
         }
     }
 }
+
+#[test]
+fn session_ceiling_is_stated_as_300_seconds() {
+    // D_SESSION_CEILING_S (0x019C) is a U64Rec in whole seconds; the LLM plane states 300 s.
+    assert_eq!(tag::D_SESSION_CEILING_S, 0x019C);
+    let body = session_ceiling_item();
+    assert_eq!(body, 300u64.to_le_bytes().to_vec());
+}
