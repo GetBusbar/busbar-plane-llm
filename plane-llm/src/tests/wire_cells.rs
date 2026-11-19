@@ -28,7 +28,7 @@ use crate::codec::protocol::{
     KIND_RATE_LIMIT,
 };
 use crate::codec::test_host::HOST;
-use crate::common::tree::{self, json, JsonValueTrait};
+use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait};
 use busbar_contract::http::StatusCode;
 
 const CELLS: &str = include_str!("../../tests/fixtures/wire-cells/cells.json");
