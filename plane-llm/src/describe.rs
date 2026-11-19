@@ -418,11 +418,10 @@ const SESSION_CEILING_S: u64 = 300;
 
 /// The body of the `D_SESSION_CEILING_S` item: a U64Rec of whole seconds.
 pub(crate) fn session_ceiling_item() -> Vec<u8> {
-    busbar_plugin_abi::records::U64Rec {
+    let rec = busbar_plugin_abi::records::U64Rec {
         value: SESSION_CEILING_S,
-    }
-    .as_bytes()
-    .to_vec()
+    };
+    body_of(&rec, &[])
 }
 
 /// Write everything the plane declares. A row that does not fit makes the whole answer FAILED F_LIMIT
