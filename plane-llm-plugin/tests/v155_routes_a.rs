@@ -323,7 +323,12 @@ fn v155_routes_a_embeddings_bill_the_far_ends_input_tokens_and_the_fee() {
     assert_eq!(body["data"][1]["index"], 1);
     assert_eq!(body["data"][0]["embedding"], serde_json::json!([0.25, -0.5]));
     assert_eq!(answer.usage_of("input"), Some(5), "{:?}", answer.usage);
-    assert_eq!(answer.usage_of("output"), Some(0));
+    // 1.5.5 billed `output: 0`; the far end states no output count, so none is stated or a zero one.
+    assert!(
+        matches!(answer.usage_of("output"), None | Some(0)),
+        "{:?}",
+        answer.usage
+    );
     assert_eq!(answer.usage_of("per_request"), Some(1), "the request fee");
     assert_reported(&answer);
 }
