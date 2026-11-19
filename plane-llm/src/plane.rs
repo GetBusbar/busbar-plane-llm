@@ -749,7 +749,6 @@ impl Llm {
             passthrough: false,
             translate_cap,
         };
-        let mut pieces: Vec<Piece<'_>> = Vec::new();
         if flags & plane::P_HEAD != 0 {
             let head = head_of(bytes)?;
             relay.far_status = head.status;
@@ -765,13 +764,15 @@ impl Llm {
             return Ok(());
         };
         let last = flags & plane::P_END != 0;
-        if flags & plane::P_ERROR != 0 {
+        // The one piece this call answers with. Its bytes are lent from core's own (`bytes`) whenever the reply
+        // relays them unchanged, and are written to `out` from there: no copy of a relayed chunk is kept.
+        let piece = if flags & plane::P_ERROR != 0 {
             // The far end failed after its head (the bytes are core's REFUSAL): the answer is cut.
             let mut cut = reply.cut(host, &ctx, true);
             if matches!(cut.fault, Some(Fault::Transient(_))) && relay.responded {
                 cut.fault = None;
             }
-            pieces.push(cut);
+            cut
         } else if flags & plane::P_BODY != 0 || last {
             let body = if flags & plane::P_BODY != 0 && flags & plane::P_HEAD == 0 {
                 bytes
@@ -788,31 +789,14 @@ impl Llm {
             } else {
                 At::default()
             };
-            pieces.push(reply.feed(host, &ctx, body, last, time));
-        }
+            reply.feed(host, &ctx, body, last, time)
+        } else {
+            return Ok(());
+        };
         let dialect = lane.dialect;
         let status = relay.far_status;
         let retry_after = relay.retry_after_s;
-        for piece in pieces {
-            let owned = piece_owned(piece);
-            write_piece(relay, owned, dialect, status, retry_after, out)?;
-        }
-        Ok(())
-    }
-}
-
-/// A piece with its bytes owned, so the relay state it borrowed from may be written to.
-fn piece_owned(piece: Piece<'_>) -> Piece<'static> {
-    Piece {
-        head: piece.head,
-        bytes: Cow::Owned(piece.bytes.into_owned()),
-        units: piece.units,
-        verdict: piece.verdict,
-        fault: piece.fault,
-        done: piece.done,
-        dropped: piece.dropped,
-        synthesized: piece.synthesized,
-        tap_fault: piece.tap_fault,
+        write_piece(relay, piece, dialect, status, retry_after, out)
     }
 }
 
@@ -897,7 +881,7 @@ fn fault_reason(fault: Option<&Fault>, status: u16) -> String {
 /// for the caller should the walk end on it); everything else reaches the client.
 fn write_piece(
     relay: &mut Relay,
-    piece: Piece<'static>,
+    piece: Piece<'_>,
     dialect: &'static str,
     status: u16,
     retry_after_s: u64,
@@ -965,8 +949,13 @@ fn write_piece(
         out.put(tag::BODY, &piece.bytes)?;
     }
     if !units_empty(&piece.units) {
-        relay.units = Some(piece.units);
-        put_usage(out, relay.units.as_ref(), relay.fee)?;
+        // USAGE is cumulative and core keeps the last value per class: a piece that states the totals already
+        // written (every chunk after a stream's first usage report does) writes nothing again. The head's
+        // piece always writes, because the fee row begins with it.
+        if piece.head.is_some() || relay.units.as_ref() != Some(&piece.units) {
+            relay.units = Some(piece.units);
+            put_usage(out, relay.units.as_ref(), relay.fee)?;
+        }
     } else if relay.fee && piece.head.is_some() {
         put_usage(out, relay.units.as_ref(), relay.fee)?;
     }
@@ -1091,8 +1080,9 @@ pub(crate) struct UsageRow {
     pub source: u32,
 }
 
+#[cfg(test)]
 impl UsageRow {
-    /// The row's amount as an exact count.
+    /// The row's amount as an exact count (the tests compare rows as counts).
     pub(crate) fn count(&self) -> Result<busbar_contract::Count, busbar_contract::CountError> {
         busbar_contract::Count::from_stored(i128::from(self.amount), self.scale)
     }
