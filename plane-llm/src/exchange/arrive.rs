@@ -47,15 +47,6 @@ impl Decline {
     pub const fn code(self) -> u32 {
         self as u32
     }
-
-    /// The arrival names an action its dialect has that this plane does not serve: a resolved
-    /// operation with no handler, or a path-model URL naming no served model and action
-    /// (`REFUSED_UNSUPPORTED_ACTION`, counted by the root as a refusal of a read request, like an
-    /// unsupported action or malformed path).
-    #[must_use]
-    pub const fn unsupported_action(self) -> bool {
-        matches!(self, Decline::UnsupportedOperation | Decline::PathNotFound)
-    }
 }
 
 /// A refused arrival: what is answered, in the dialect envelope it is answered in.
