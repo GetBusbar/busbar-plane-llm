@@ -115,6 +115,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "async-trait"
+version = "0.1.92"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82f6aeea286b8eb4dd3431a1be1b59d290ace00f5bfd8e2a159bc2a05e2c1667"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.3",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -210,6 +221,7 @@ checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 [[package]]
 name = "busbar-artifact-metadata"
 version = "1.6.0"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=f17d33a021fe7f3673a69e3e98050c4a72a23ae9#f17d33a021fe7f3673a69e3e98050c4a72a23ae9"
 dependencies = [
  "busbar-json",
  "serde",
@@ -219,6 +231,7 @@ dependencies = [
 [[package]]
 name = "busbar-artifact-verifier"
 version = "1.6.0"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=f17d33a021fe7f3673a69e3e98050c4a72a23ae9#f17d33a021fe7f3673a69e3e98050c4a72a23ae9"
 dependencies = [
  "busbar-artifact-metadata",
  "busbar-crypto",
@@ -236,13 +249,14 @@ dependencies = [
 [[package]]
 name = "busbar-contract"
 version = "1.6.0"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=f17d33a021fe7f3673a69e3e98050c4a72a23ae9#f17d33a021fe7f3673a69e3e98050c4a72a23ae9"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
  "busbar-artifact-metadata",
  "busbar-count",
  "busbar-crypto",
  "busbar-json",
- "busbar-seal",
  "busbar-secure",
  "bytes",
  "ciborium",
@@ -266,6 +280,8 @@ dependencies = [
  "subtle",
  "time",
  "tracing",
+ "tracing-core",
+ "tracing-log",
  "windows-sys 0.61.2",
  "zeroize",
 ]
@@ -273,6 +289,7 @@ dependencies = [
 [[package]]
 name = "busbar-count"
 version = "1.6.0"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=f17d33a021fe7f3673a69e3e98050c4a72a23ae9#f17d33a021fe7f3673a69e3e98050c4a72a23ae9"
 dependencies = [
  "serde",
  "sonic-rs",
@@ -281,6 +298,7 @@ dependencies = [
 [[package]]
 name = "busbar-crypto"
 version = "1.6.0"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=f17d33a021fe7f3673a69e3e98050c4a72a23ae9#f17d33a021fe7f3673a69e3e98050c4a72a23ae9"
 dependencies = [
  "busbar-crypto-backend",
  "dimpl",
@@ -293,6 +311,7 @@ dependencies = [
 [[package]]
 name = "busbar-crypto-backend"
 version = "1.6.0"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=f17d33a021fe7f3673a69e3e98050c4a72a23ae9#f17d33a021fe7f3673a69e3e98050c4a72a23ae9"
 dependencies = [
  "aws-lc-rs",
  "curve25519-dalek",
@@ -307,6 +326,7 @@ dependencies = [
 [[package]]
 name = "busbar-ffi"
 version = "1.6.0"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=f17d33a021fe7f3673a69e3e98050c4a72a23ae9#f17d33a021fe7f3673a69e3e98050c4a72a23ae9"
 dependencies = [
  "libloading",
  "loom",
@@ -317,11 +337,20 @@ dependencies = [
 [[package]]
 name = "busbar-json"
 version = "1.6.0"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=f17d33a021fe7f3673a69e3e98050c4a72a23ae9#f17d33a021fe7f3673a69e3e98050c4a72a23ae9"
 dependencies = [
  "busbar-count",
- "memchr",
  "serde",
  "sonic-rs",
+]
+
+[[package]]
+name = "busbar-kernel-breaker"
+version = "1.6.0"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=f17d33a021fe7f3673a69e3e98050c4a72a23ae9#f17d33a021fe7f3673a69e3e98050c4a72a23ae9"
+dependencies = [
+ "busbar-contract",
+ "foldhash",
 ]
 
 [[package]]
@@ -362,6 +391,7 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-abi"
 version = "1.6.0"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=f17d33a021fe7f3673a69e3e98050c4a72a23ae9#f17d33a021fe7f3673a69e3e98050c4a72a23ae9"
 dependencies = [
  "aho-corasick",
  "arc-swap",
@@ -379,12 +409,14 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-loader"
 version = "1.6.0"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=f17d33a021fe7f3673a69e3e98050c4a72a23ae9#f17d33a021fe7f3673a69e3e98050c4a72a23ae9"
 dependencies = [
  "arc-swap",
  "busbar-artifact-metadata",
  "busbar-artifact-verifier",
  "busbar-contract",
  "busbar-ffi",
+ "busbar-kernel-breaker",
  "busbar-plugin-abi",
  "busbar-ports",
  "flate2",
@@ -402,16 +434,15 @@ dependencies = [
  "tokio",
  "tracing",
  "windows-sys 0.61.2",
- "zerocopy",
  "zeroize",
 ]
 
 [[package]]
 name = "busbar-plugin-test"
 version = "1.6.0"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=f17d33a021fe7f3673a69e3e98050c4a72a23ae9#f17d33a021fe7f3673a69e3e98050c4a72a23ae9"
 dependencies = [
  "busbar-contract",
- "busbar-ffi",
  "busbar-plugin-abi",
  "busbar-plugin-loader",
  "busbar-ports",
@@ -423,20 +454,17 @@ dependencies = [
 [[package]]
 name = "busbar-ports"
 version = "1.6.0"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=f17d33a021fe7f3673a69e3e98050c4a72a23ae9#f17d33a021fe7f3673a69e3e98050c4a72a23ae9"
 dependencies = [
  "busbar-contract",
- "busbar-ffi",
  "busbar-plugin-abi",
  "zeroize",
 ]
 
 [[package]]
-name = "busbar-seal"
-version = "1.6.0"
-
-[[package]]
 name = "busbar-secure"
 version = "1.6.0"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=f17d33a021fe7f3673a69e3e98050c4a72a23ae9#f17d33a021fe7f3673a69e3e98050c4a72a23ae9"
 dependencies = [
  "zeroize",
 ]
@@ -2488,11 +2516,3 @@ name = "zmij"
 version = "1.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8848ee67ecc8aedbaf3e4122217aff892639231befc6a1b58d29fff4c2cabaa"
-
-[[patch.unused]]
-name = "busbar-kernel"
-version = "1.6.0"
-
-[[patch.unused]]
-name = "busbar-kernel"
-version = "1.6.0"
