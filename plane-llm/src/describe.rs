@@ -16,8 +16,8 @@ use busbar_plugin_abi::records::{tag as rec, Pod, Reply, Writer};
 
 use crate::codec::ir::open_class::OPEN_CLASSES;
 use crate::dialect::DIALECTS;
-use crate::route_record::{self, Admission};
 use crate::observations::profiles::CLASSES as TIER_CLASSES;
+use crate::route_record::{self, Admission};
 
 /// The error numbers this plane's failures and log lines may carry (D_ERRORS): strictly ascending, the
 /// live rows of `docs/diagnostics.json` (a test holds the two equal). Core renders
