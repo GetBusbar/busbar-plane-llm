@@ -1233,9 +1233,14 @@ fn a_probe_states_whether_the_member_answered() {
 fn piece(flight: &mut Flight, flags: u32, bytes: &[u8]) -> Told {
     let port = Arc::clone(&flight.port);
     let mut told = Told::default();
-    port.piece(flight.session(), p::FROM_UPSTREAM, 0, flags, bytes, &mut |out| {
-        told.take(out)
-    })
+    port.piece(
+        flight.session(),
+        p::FROM_UPSTREAM,
+        0,
+        flags,
+        bytes,
+        &mut |out| told.take(out),
+    )
     .unwrap_or_else(|error| panic!("flows: piece(FROM_UPSTREAM): {}", why(&error)));
     told
 }
@@ -1288,7 +1293,10 @@ fn a_translated_stream_states_its_usage_when_it_moves_not_on_every_chunk() {
     writes.push(last.usage);
 
     // The caller read the whole answer, in its own dialect.
-    assert!(text.contains("Hel") && text.contains("lo") && text.contains(" there"), "{text}");
+    assert!(
+        text.contains("Hel") && text.contains("lo") && text.contains(" there"),
+        "{text}"
+    );
 
     // The token rows of each piece that wrote any (the fee row rides with them and never moves).
     let tokens: Vec<Vec<(String, u64, u32, u32)>> = writes
@@ -1301,7 +1309,10 @@ fn a_translated_stream_states_its_usage_when_it_moves_not_on_every_chunk() {
         })
         .filter(|rows| !rows.is_empty())
         .collect();
-    assert!(!tokens.is_empty(), "the stream stated its usage: {writes:?}");
+    assert!(
+        !tokens.is_empty(),
+        "the stream stated its usage: {writes:?}"
+    );
     for pair in tokens.windows(2) {
         assert_ne!(
             pair[0], pair[1],
