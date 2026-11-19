@@ -411,6 +411,20 @@ fn body_of<T: Pod>(rec: &T, tail: &[u8]) -> Vec<u8> {
     body
 }
 
+/// The session ceiling this plane states, in whole seconds (D_SESSION_CEILING_S): the owner's decision
+/// "llm 300 s" (PLAN-MECHANICS.md; merge/ENGINE-OPEN-3-PM.md). The engine enforces exactly this value and
+/// borrows no number of its own.
+const SESSION_CEILING_S: u64 = 300;
+
+/// The body of the `D_SESSION_CEILING_S` item: a U64Rec of whole seconds.
+pub(crate) fn session_ceiling_item() -> Vec<u8> {
+    busbar_plugin_abi::records::U64Rec {
+        value: SESSION_CEILING_S,
+    }
+    .as_bytes()
+    .to_vec()
+}
+
 /// Write everything the plane declares. A row that does not fit makes the whole answer FAILED F_LIMIT
 /// (the SDK's rule), never a short one.
 pub(crate) fn describe(d: &mut Describe<'_>) {
@@ -418,6 +432,7 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
         .methods(METHODS)
         .facts(plane::FB_PROBES)
         .errors(ERRORS);
+    d.item(tag::D_SESSION_CEILING_S, &session_ceiling_item());
     for route in ROUTES {
         let rec = RouteRec {
             route: route.id,
