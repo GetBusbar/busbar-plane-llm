@@ -47,7 +47,7 @@
 use super::known_protocols;
 use crate::codec::ir::IrRequest;
 use crate::common::tree::{self, json, Value};
-use busbar_contract::ir::facts::IrFacts;
+use crate::sdk::ir::facts::IrFacts;
 
 /// One request, as seen by ONE of the two implementations.
 ///
@@ -541,7 +541,7 @@ fn every_opaque_shape_projects_the_marker_and_never_the_bytes() {
         let v = ir_view(&f).expect("the reader accepts this body");
         assert_eq!(
             v.turns[0].1,
-            busbar_contract::ir::facts::OPAQUE_CONTENT_MARKER,
+            crate::sdk::ir::facts::OPAQUE_CONTENT_MARKER,
             "{name}: an opaque shape must read as the marker, never as an empty turn"
         );
         assert!(

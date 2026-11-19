@@ -4,8 +4,8 @@
 //! Audio IRs, two opposite operations in one module:
 
 use crate::codec::framework::MediaBlob;
+use crate::sdk::ir::SourceScopedExtra;
 use busbar_contract::billing::Billing;
-use busbar_contract::ir::SourceScopedExtra;
 
 /// A word with start/end offsets (seconds).
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -44,10 +44,10 @@ pub struct TranscriptionReq {
     pub extra: SourceScopedExtra,
 }
 
-/// The transcription family's walk, this IR's answer to [`busbar_contract::ir::facts::IrFacts`]. The
-/// audio blob is binary and unscreenable: one [`busbar_contract::ir::facts::ContentItem::Opaque`]
+/// The transcription family's walk, this IR's answer to [`crate::sdk::ir::facts::IrFacts`]. The
+/// audio blob is binary and unscreenable: one [`crate::sdk::ir::facts::ContentItem::Opaque`]
 /// (present, never silently empty).
-impl busbar_contract::ir::facts::IrFacts for TranscriptionReq {
+impl crate::sdk::ir::facts::IrFacts for TranscriptionReq {
     fn verb(&self) -> busbar_contract::operation::OpVerb {
         busbar_contract::operation::OpVerb::TRANSCRIPTION
     }
@@ -60,12 +60,12 @@ impl busbar_contract::ir::facts::IrFacts for TranscriptionReq {
         None
     }
 
-    fn shape(&self) -> busbar_contract::ir::facts::Shape {
+    fn shape(&self) -> crate::sdk::ir::facts::Shape {
         super::one_turn_shape(self)
     }
 
-    fn content(&self) -> Vec<busbar_contract::ir::facts::ContentItem<'_>> {
-        use busbar_contract::ir::facts::{ContentItem, Slot, OPAQUE_CONTENT_MARKER};
+    fn content(&self) -> Vec<crate::sdk::ir::facts::ContentItem<'_>> {
+        use crate::sdk::ir::facts::{ContentItem, Slot, OPAQUE_CONTENT_MARKER};
         use std::borrow::Cow;
         let mut out = Vec::new();
         if self.audio.is_some() {
@@ -135,10 +135,10 @@ impl SpeechReq {
     }
 }
 
-/// The speech family's walk, this IR's answer to [`busbar_contract::ir::facts::IrFacts`]. Every caller
-/// free-text field is a [`busbar_contract::ir::facts::ContentItem::Text`]: the `input`, the
+/// The speech family's walk, this IR's answer to [`crate::sdk::ir::facts::IrFacts`]. Every caller
+/// free-text field is a [`crate::sdk::ir::facts::ContentItem::Text`]: the `input`, the
 /// `instructions` style prompt (forwarded verbatim by both writers), and each multi-speaker name.
-impl busbar_contract::ir::facts::IrFacts for SpeechReq {
+impl crate::sdk::ir::facts::IrFacts for SpeechReq {
     fn verb(&self) -> busbar_contract::operation::OpVerb {
         busbar_contract::operation::OpVerb::SPEECH
     }
@@ -151,12 +151,12 @@ impl busbar_contract::ir::facts::IrFacts for SpeechReq {
         None
     }
 
-    fn shape(&self) -> busbar_contract::ir::facts::Shape {
+    fn shape(&self) -> crate::sdk::ir::facts::Shape {
         super::one_turn_shape(self)
     }
 
-    fn content(&self) -> Vec<busbar_contract::ir::facts::ContentItem<'_>> {
-        use busbar_contract::ir::facts::{ContentItem, Slot};
+    fn content(&self) -> Vec<crate::sdk::ir::facts::ContentItem<'_>> {
+        use crate::sdk::ir::facts::{ContentItem, Slot};
         use std::borrow::Cow;
         let mut out = Vec::new();
         out.push(ContentItem::Text {

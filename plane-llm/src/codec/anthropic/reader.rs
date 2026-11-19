@@ -42,7 +42,7 @@ impl ProtocolReader for AnthropicReader {
         &self,
         status: StatusCode,
         body: &[u8],
-    ) -> busbar_contract::upstream::RawUpstreamError {
+    ) -> crate::sdk::upstream::RawUpstreamError {
         let (provider_code, structured_type) = match crate::codec::json::parse::<Value>(body) {
             Ok(json) => {
                 let error = json.get(keys::ERROR_WORD);
@@ -77,7 +77,7 @@ impl ProtocolReader for AnthropicReader {
             }
         });
 
-        busbar_contract::upstream::RawUpstreamError {
+        crate::sdk::upstream::RawUpstreamError {
             http_status: status.as_u16(),
             provider_code,
             structured_type,

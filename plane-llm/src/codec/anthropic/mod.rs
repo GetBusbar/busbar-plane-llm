@@ -33,9 +33,9 @@ use usage::*;
 use crate::codec::ir::IrUsage;
 use crate::codec::ir::{IrBlockMeta, IrDelta, IrStreamEvent};
 use crate::codec::protocol::*;
-use busbar_contract::http::StatusCode;
 #[cfg(test)]
-use busbar_contract::upstream::CanonicalSignal;
+use crate::sdk::upstream::CanonicalSignal;
+use busbar_contract::http::StatusCode;
 use busbar_contract::upstream::StatusClass;
 
 use super::proto_codec::*;

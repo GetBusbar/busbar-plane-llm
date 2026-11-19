@@ -37,14 +37,14 @@ macro_rules! leaf_op {
                 &self,
                 body: &[u8],
                 content_type: &str,
-            ) -> Result<Box<dyn busbar_contract::ir::handle::IrHandle>, crate::codec::cells::IngressReject>
+            ) -> Result<Box<dyn crate::sdk::ir::handle::IrHandle>, crate::codec::cells::IngressReject>
             {
                 Ok(Box::new($crate::codec::leaf_handles::$req($read_req(body, content_type)?)))
             }
             fn read_response(
                 &self,_host: &dyn crate::codec::cells::CodecHost,
                 wire: &[u8],
-            ) -> Result<Box<dyn busbar_contract::ir::handle::IrHandle>, crate::codec::cells::CodecError>
+            ) -> Result<Box<dyn crate::sdk::ir::handle::IrHandle>, crate::codec::cells::CodecError>
             {
                 Ok(Box::new($crate::codec::leaf_handles::$resp($read_resp(wire)?)))
             }

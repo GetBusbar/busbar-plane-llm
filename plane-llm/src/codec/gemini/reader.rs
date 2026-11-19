@@ -96,7 +96,7 @@ impl ProtocolReader for GeminiReader {
         &self,
         status: StatusCode,
         body: &[u8],
-    ) -> busbar_contract::upstream::RawUpstreamError {
+    ) -> crate::sdk::upstream::RawUpstreamError {
         // TODO(cold): a far-end error body is read into the DOM once, on the error path.
         let json = crate::codec::json::legacy::parse::<serde_json::Value>(body).ok();
         let error_obj = json
@@ -185,7 +185,7 @@ impl ProtocolReader for GeminiReader {
             }
         };
 
-        busbar_contract::upstream::RawUpstreamError {
+        crate::sdk::upstream::RawUpstreamError {
             http_status,
             provider_code,
             structured_type,

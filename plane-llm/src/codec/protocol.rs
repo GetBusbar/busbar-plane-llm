@@ -8,17 +8,18 @@ use crate::codec::cells::CodecHost;
 #[path = "tests/auth_descriptors.rs"]
 mod auth_descriptors;
 #[cfg(test)]
-pub use auth_descriptors::{CredentialFamily, CredentialHeader, EgressScheme, IngressAuth};
+pub use crate::sdk::auth_egress::EgressAuthHeaders;
+pub use crate::sdk::protocol::{IrError, EGRESS_UA_DEFAULT, KIND_NOT_FOUND, TEXT_EVENT_STREAM};
 #[cfg(test)]
-pub use busbar_contract::auth_egress::EgressAuthHeaders;
+pub use auth_descriptors::{CredentialFamily, CredentialHeader, EgressScheme, IngressAuth};
 use busbar_contract::operation::OpVerb;
 pub use busbar_contract::protocol::{
-    find_frame_terminator, sse_line_spans, HeadFields, IrError, SseFrames, APPLICATION_JSON,
-    DISPOSITION_CONTEXT_LENGTH, EGRESS_UA_DEFAULT, ERR_TYPE_API_ERROR, ERR_TYPE_AUTHENTICATION,
+    find_frame_terminator, sse_line_spans, HeadFields, SseFrames, APPLICATION_JSON,
+    DISPOSITION_CONTEXT_LENGTH, ERR_TYPE_API_ERROR, ERR_TYPE_AUTHENTICATION,
     ERR_TYPE_INSUFFICIENT_QUOTA, ERR_TYPE_INVALID_REQUEST, ERR_TYPE_NOT_FOUND, ERR_TYPE_PERMISSION,
     ERR_TYPE_RATE_LIMIT, ERR_TYPE_REQUEST_TOO_LARGE, KIND_API_ERROR, KIND_AUTHENTICATION,
-    KIND_INSUFFICIENT_QUOTA, KIND_INVALID_REQUEST, KIND_NOT_FOUND, KIND_OVERLOADED,
-    KIND_PERMISSION, KIND_RATE_LIMIT, KIND_REQUEST_TOO_LARGE, TEXT_EVENT_STREAM,
+    KIND_INSUFFICIENT_QUOTA, KIND_INVALID_REQUEST, KIND_OVERLOADED, KIND_PERMISSION,
+    KIND_RATE_LIMIT, KIND_REQUEST_TOO_LARGE,
 };
 
 /// How tightly a protocol CLAIMS an inbound request, for the generic detection fold. A LOWER value
@@ -79,12 +80,12 @@ pub trait DialectCodec: Send + Sync {
     fn write_response_exception(
         &self,
         host: &dyn CodecHost,
-        err: &busbar_contract::upstream::CanonicalSignal,
+        err: &crate::sdk::upstream::CanonicalSignal,
     ) -> Option<(String, String)>;
     fn write_error_frame(
         &self,
         host: &dyn CodecHost,
-        err: &busbar_contract::upstream::CanonicalSignal,
+        err: &crate::sdk::upstream::CanonicalSignal,
     ) -> Option<(String, serde_json::Value)>;
     fn inject_response_metrics(&self, value: &mut serde_json::Value, elapsed_ms: Option<u64>);
     /// The head fields this dialect's error response carries beside its body, given the built

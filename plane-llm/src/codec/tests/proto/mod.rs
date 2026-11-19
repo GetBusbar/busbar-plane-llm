@@ -68,7 +68,8 @@ pub fn array_stream_shim_keys() -> &'static [&'static str] {
 pub use crate::exchange::shaping::DEFAULT_MAX_TOKENS;
 
 pub use crate::codec::protocol::{ArrayStreamFramer, DialectCodec};
-pub use busbar_contract::upstream::{CanonicalSignal, StatusClass};
+pub use crate::sdk::upstream::CanonicalSignal;
+pub use busbar_contract::upstream::StatusClass;
 
 #[path = "adversarial_tests.rs"]
 mod adversarial_tests;

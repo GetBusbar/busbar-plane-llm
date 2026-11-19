@@ -1603,7 +1603,7 @@ fn stream_error_uses_enumerated_openai_type() {
         ),
     ];
     for (class, want) in cases {
-        let ev = IrStreamEvent::Error(busbar_contract::upstream::CanonicalSignal {
+        let ev = IrStreamEvent::Error(crate::sdk::upstream::CanonicalSignal {
             class,
             provider_signal: Some("boom".to_string()),
             retry_after: None,
@@ -2153,7 +2153,7 @@ fn stream_usage_on_finish_chunk_still_captured() {
 
 #[test]
 fn stream_error_envelope_includes_null_code_and_param() {
-    let ev = IrStreamEvent::Error(busbar_contract::upstream::CanonicalSignal {
+    let ev = IrStreamEvent::Error(crate::sdk::upstream::CanonicalSignal {
         class: busbar_contract::upstream::StatusClass::RateLimit,
         provider_signal: Some("slow down".to_string()),
         retry_after: None,
@@ -2177,7 +2177,7 @@ fn stream_error_envelope_includes_null_code_and_param() {
 
 #[test]
 fn stream_error_shape_matches_write_error_shape() {
-    let ev = IrStreamEvent::Error(busbar_contract::upstream::CanonicalSignal {
+    let ev = IrStreamEvent::Error(crate::sdk::upstream::CanonicalSignal {
         class: busbar_contract::upstream::StatusClass::Auth,
         provider_signal: Some("nope".to_string()),
         retry_after: None,

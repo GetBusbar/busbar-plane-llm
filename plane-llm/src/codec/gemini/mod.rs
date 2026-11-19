@@ -29,9 +29,9 @@ use crate::codec::protocol::{
     ERR_TYPE_AUTHENTICATION, ERR_TYPE_INVALID_REQUEST, ERR_TYPE_NOT_FOUND, ERR_TYPE_PERMISSION,
     ERR_TYPE_RATE_LIMIT,
 };
-use busbar_contract::http::StatusCode;
 #[cfg(test)]
-use busbar_contract::upstream::CanonicalSignal;
+use crate::sdk::upstream::CanonicalSignal;
+use busbar_contract::http::StatusCode;
 use busbar_contract::upstream::StatusClass;
 
 use super::proto_codec::*;

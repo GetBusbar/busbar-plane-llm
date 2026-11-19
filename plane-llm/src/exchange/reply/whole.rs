@@ -313,7 +313,7 @@ fn json_inner(
     same_protocol: bool,
     rv: &Value,
 ) -> Result<Option<Whole>, String> {
-    use busbar_contract::ir::handle::IrHandle as _;
+    use crate::sdk::ir::handle::IrHandle as _;
 
     let checked = crate::codec::proto_codec::CheckedEntropy::new(host);
     let decoded = (ctx.operation == OpVerb::CHAT)

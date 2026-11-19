@@ -28,10 +28,10 @@ use crate::codec::protocol::{
     ERR_TYPE_AUTHENTICATION, ERR_TYPE_INVALID_REQUEST, ERR_TYPE_NOT_FOUND, ERR_TYPE_PERMISSION,
     ERR_TYPE_RATE_LIMIT,
 };
+#[cfg(test)]
+use crate::sdk::upstream::CanonicalSignal;
 use busbar_contract::http::{HeaderName, HeaderValue, StatusCode};
 use busbar_contract::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
-#[cfg(test)]
-use busbar_contract::upstream::CanonicalSignal;
 use busbar_contract::upstream::StatusClass;
 
 use super::proto_codec::*;

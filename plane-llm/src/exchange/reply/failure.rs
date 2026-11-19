@@ -4,8 +4,9 @@
 
 use crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH;
 use crate::codec::protocol::{HeadFields, KIND_AUTHENTICATION};
+use crate::sdk::upstream::{CanonicalSignal, RawUpstreamError};
 use busbar_contract::operation::OpVerb;
-use busbar_contract::upstream::{CanonicalSignal, Disposition, RawUpstreamError, StatusClass};
+use busbar_contract::upstream::{Disposition, StatusClass};
 
 use super::super::decl;
 use super::super::refuse::{render, Rendered};

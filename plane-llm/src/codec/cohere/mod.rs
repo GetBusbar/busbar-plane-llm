@@ -7,10 +7,10 @@ use crate::codec::ir::IrStreamEvent;
 use crate::codec::json::{legacy, Map, Value};
 use crate::codec::keys;
 use crate::codec::protocol::*;
+#[cfg(test)]
+use crate::sdk::upstream::CanonicalSignal;
 use busbar_contract::http::StatusCode;
 use busbar_contract::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
-#[cfg(test)]
-use busbar_contract::upstream::CanonicalSignal;
 #[cfg(test)]
 use busbar_contract::upstream::StatusClass;
 

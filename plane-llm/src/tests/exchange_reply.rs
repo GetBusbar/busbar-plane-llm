@@ -11,8 +11,9 @@ use crate::common::tree::{
 };
 use crate::exchange::reply::failure::{auth_failure, judge, normalize, relay_verbatim, FarError};
 use crate::exchange::reply::wire::head_field;
+use crate::sdk::upstream::RawUpstreamError;
 use busbar_contract::operation::OpVerb;
-use busbar_contract::upstream::{Disposition, RawUpstreamError, StatusClass};
+use busbar_contract::upstream::{Disposition, StatusClass};
 
 /// The codec host these tests hand the plane: a FIXED entropy source and the system clock in whole
 /// seconds.
@@ -1229,7 +1230,7 @@ mod rehomed_answers {
     use crate::exchange::arrive::PathModel;
     use crate::exchange::attempt::StreamIntent;
     use crate::exchange::reply::{failure, wire, Piece};
-    use busbar_contract::upstream::CanonicalSignal;
+    use crate::sdk::upstream::CanonicalSignal;
 
     const SSE_HEAD: &[(&[u8], &[u8])] = &[(b"content-type", b"text/event-stream")];
     const EVENTSTREAM: &str = "application/vnd.amazon.eventstream";

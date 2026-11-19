@@ -6,7 +6,7 @@
 use super::*;
 use crate::common::tree::{self, json, Value};
 
-use busbar_contract::ir::facts::IrFacts;
+use crate::sdk::ir::facts::IrFacts;
 
 /// UUID-v4 shape checker — a private copy of the core auth suite's helper (which stays in core for
 /// its other callers), so the relocated `synth_amzn_request_id` shape test carries its own oracle.

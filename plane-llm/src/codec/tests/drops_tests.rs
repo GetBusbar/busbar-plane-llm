@@ -974,7 +974,7 @@ fn every_drop_list_is_sorted_for_the_walks_search() {
 
 #[test]
 fn egress_dropped_controls_reports_the_right_controls_per_dialect() {
-    use busbar_contract::ir::handle::IrHandle as _;
+    use crate::sdk::ir::handle::IrHandle as _;
     let body = json!({
         "model": "gpt-4o",
         "messages": [{"role": "user", "content": "hi"}],

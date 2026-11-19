@@ -34,6 +34,7 @@ mod options;
 mod plane;
 mod refusal;
 mod route_record;
+mod sdk;
 mod settings;
 
 pub use describe::ERRORS;

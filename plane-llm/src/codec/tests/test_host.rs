@@ -7,7 +7,8 @@
 
 use crate::codec::cells::CodecHost;
 use crate::common::tree::{self, JsonContainerTrait, JsonValueTrait, Value};
-use busbar_contract::upstream::{CanonicalSignal, RawUpstreamError, StatusClass};
+use crate::sdk::upstream::{CanonicalSignal, RawUpstreamError};
+use busbar_contract::upstream::StatusClass;
 
 /// THE TEST HOST'S [`CodecHost`]: the OS CSPRNG and the system clock in whole seconds — the services
 /// the kernel hands a codec, read the way the kernel reads them.
@@ -58,7 +59,7 @@ pub fn classified(raw: &RawUpstreamError) -> CanonicalSignal {
 }
 
 /// Every `ContentItem`'s screenable text, in order — the exact strings a `prompt: ro` gate is shown.
-pub fn screened(items: &[busbar_contract::ir::facts::ContentItem<'_>]) -> Vec<String> {
+pub fn screened(items: &[crate::sdk::ir::facts::ContentItem<'_>]) -> Vec<String> {
     items
         .iter()
         .map(|i| i.screenable_text().into_owned())

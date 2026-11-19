@@ -9,10 +9,10 @@ use crate::codec::ir::embeddings::{EmbeddingsReq, EmbeddingsResp};
 use crate::codec::ir::image::{ImageReq, ImageResp};
 use crate::codec::ir::moderation::{ModerationReq, ModerationResp};
 use crate::codec::ir::rerank::{RerankReq, RerankResp};
+use crate::sdk::ir::facts::IrFacts;
+use crate::sdk::ir::handle::sealed::Sealed;
+use crate::sdk::ir::handle::IrHandle;
 use busbar_contract::billing::Billing;
-use busbar_contract::ir::facts::IrFacts;
-use busbar_contract::ir::handle::sealed::Sealed;
-use busbar_contract::ir::handle::IrHandle;
 use busbar_contract::operation::OpVerb;
 use busbar_contract::SlabBytes;
 

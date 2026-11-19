@@ -6,7 +6,7 @@
 use crate::codec::chat_handle::ChatReqHandle;
 use crate::codec::ir::{IrBlock, IrImageDetail, IrImageSource, IrMessage, IrRequest, IrRole};
 use crate::codec_diagnostics::{diagnostic_texts, warnings};
-use busbar_contract::ir::handle::IrHandle;
+use crate::sdk::ir::handle::IrHandle;
 
 const LINE: &str = "dropping image_url.detail: no cross-protocol carrier exists for this \
                     cost/latency hint (not even on a same-protocol OpenAI round-trip)";

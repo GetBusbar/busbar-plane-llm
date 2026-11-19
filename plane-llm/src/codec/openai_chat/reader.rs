@@ -125,7 +125,7 @@ impl ProtocolReader for OpenAiReader {
         &self,
         status: StatusCode,
         body: &[u8],
-    ) -> busbar_contract::upstream::RawUpstreamError {
+    ) -> crate::sdk::upstream::RawUpstreamError {
         // TODO(cold): an upstream error body is parsed into the DOM, on the non-2xx answer only.
         let json = crate::codec::json::legacy::parse::<serde_json::Value>(body).ok();
         let error_obj = json
@@ -162,7 +162,7 @@ impl ProtocolReader for OpenAiReader {
             }
         });
 
-        busbar_contract::upstream::RawUpstreamError {
+        crate::sdk::upstream::RawUpstreamError {
             http_status: status.as_u16(),
             provider_code,
             structured_type,

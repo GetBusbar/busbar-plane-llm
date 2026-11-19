@@ -28,7 +28,7 @@ fn an_error_map_warning_allows_synchronous_subscriber_reentry() {
     tracing::subscriber::with_default(Reentrant(count.clone()), || {
         let mut map = foldhash::HashMap::default();
         map.insert("fixture".into(), VALUE.to_string());
-        let mut raw = busbar_contract::upstream::RawUpstreamError::from_status(503);
+        let mut raw = crate::sdk::upstream::RawUpstreamError::from_status(503);
         raw.provider_code = Some("fixture".to_string());
         let signal = crate::exchange::reply::failure::normalize(503, &raw, &map);
         assert_eq!(

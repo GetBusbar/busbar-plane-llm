@@ -18,8 +18,8 @@
     )
 )]
 
+use crate::sdk::ir::facts::{ContentItem, IrFacts, Shape, Slot};
 use busbar_contract::hooks::RewriteReply;
-use busbar_contract::ir::facts::{ContentItem, IrFacts, Shape, Slot};
 use busbar_contract::operation::OpVerb;
 use serde_json::Value;
 

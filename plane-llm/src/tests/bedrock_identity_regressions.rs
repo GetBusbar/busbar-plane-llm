@@ -4,9 +4,9 @@ use crate::exchange::reply::{
     failure::{judge, FarError},
     whole::{self, WholeCtx, WholeEnd},
 };
+use crate::sdk::codec::CodecHost;
 use busbar_contract::{
     billing::Billing,
-    codec::CodecHost,
     operation::OpVerb,
     protocol::HeadFields,
     upstream::{Disposition, StatusClass},

@@ -4,8 +4,8 @@
 //! Image-generation IR, cross-protocol across OpenAI, Gemini, Bedrock. One operation with an `op`
 
 use crate::codec::framework::ImageOutput;
+use crate::sdk::ir::SourceScopedExtra;
 use busbar_contract::billing::{Billing, TokenUsage};
-use busbar_contract::ir::SourceScopedExtra;
 
 /// Which image operation. Support is non-uniform per model → unsupported `(op, model)` = 404.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -64,11 +64,11 @@ pub struct ImageReq {
     pub extra: SourceScopedExtra,
 }
 
-/// The image family's walk, this IR's answer to [`busbar_contract::ir::facts::IrFacts`]. A struct has
+/// The image family's walk, this IR's answer to [`crate::sdk::ir::facts::IrFacts`]. A struct has
 /// no field exhaustiveness check, so every caller-text field is enumerated by hand and the
 /// `image_projection_covers_every_text_field` test fails if a new `String` field lacks a projection
 /// decision.
-impl busbar_contract::ir::facts::IrFacts for ImageReq {
+impl crate::sdk::ir::facts::IrFacts for ImageReq {
     fn verb(&self) -> busbar_contract::operation::OpVerb {
         busbar_contract::operation::OpVerb::IMAGE
     }
@@ -81,12 +81,12 @@ impl busbar_contract::ir::facts::IrFacts for ImageReq {
         self.user.as_deref()
     }
 
-    fn shape(&self) -> busbar_contract::ir::facts::Shape {
+    fn shape(&self) -> crate::sdk::ir::facts::Shape {
         super::one_turn_shape(self)
     }
 
-    fn content(&self) -> Vec<busbar_contract::ir::facts::ContentItem<'_>> {
-        use busbar_contract::ir::facts::{ContentItem, Slot, OPAQUE_CONTENT_MARKER};
+    fn content(&self) -> Vec<crate::sdk::ir::facts::ContentItem<'_>> {
+        use crate::sdk::ir::facts::{ContentItem, Slot, OPAQUE_CONTENT_MARKER};
         use std::borrow::Cow;
         let mut out = Vec::new();
         if let Some(p) = &self.prompt {

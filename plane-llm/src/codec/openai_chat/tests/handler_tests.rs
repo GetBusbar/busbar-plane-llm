@@ -214,7 +214,7 @@ fn transcription_part_content_type_is_case_insensitive() {
 
 #[test]
 fn invalid_base64_transcription_is_unrepresentable_before_dispatch() {
-    use busbar_contract::ir::handle::IrHandle;
+    use crate::sdk::ir::handle::IrHandle;
     let mut handle = crate::codec::leaf_handles::TranscriptionReqHandle(TranscriptionReq {
         model: "m".into(),
         audio: Some(MediaBlob {
@@ -234,7 +234,7 @@ fn invalid_base64_transcription_is_unrepresentable_before_dispatch() {
 #[test]
 fn invalid_or_missing_speech_audio_refuses_both_writes_and_keeps_exact_billing() {
     use crate::codec::cells::TranslatedResponse;
-    use busbar_contract::ir::handle::IrHandle;
+    use crate::sdk::ir::handle::IrHandle;
     let billing = Billing::Tokens(busbar_contract::billing::TokenUsage {
         input: 17,
         output: 9,
@@ -453,7 +453,7 @@ fn transcription_egress_field_keeps_crlf_inside_its_multipart_value() {
 #[test]
 fn a_transcription_whose_audio_carries_the_delimiter_is_refused_at_the_seam() {
     use crate::codec::cells::EgressWire;
-    use busbar_contract::ir::handle::IrHandle;
+    use crate::sdk::ir::handle::IrHandle;
     let smuggled = b"RIFF\r\n------busbaraudioMIME\r\nContent-Disposition: form-data; \
                      name=\"model\"\r\n\r\nwhisper-large-v3\r\n";
     let mut handle = crate::codec::leaf_handles::TranscriptionReqHandle(

@@ -4,8 +4,8 @@
 //! Embeddings IR, cross-protocol across OpenAI, Cohere, Gemini, Bedrock (not Anthropic: no embeddings
 //! API).
 
+use crate::sdk::ir::SourceScopedExtra;
 use busbar_contract::billing::{Billing, TokenUsage};
-use busbar_contract::ir::SourceScopedExtra;
 use std::collections::BTreeMap;
 
 /// Output vector encoding. Also the KEY into [`EmbeddingItem::vectors`], so multi-encoding responses
@@ -65,9 +65,9 @@ pub struct EmbeddingsReq {
     pub extra: SourceScopedExtra,
 }
 
-/// The embeddings family's walk, this IR's answer to [`busbar_contract::ir::facts::IrFacts`], the
+/// The embeddings family's walk, this IR's answer to [`crate::sdk::ir::facts::IrFacts`], the
 /// family-blind seam the shared pipeline (hook/gate/tap) reads a request through.
-impl busbar_contract::ir::facts::IrFacts for EmbeddingsReq {
+impl crate::sdk::ir::facts::IrFacts for EmbeddingsReq {
     fn verb(&self) -> busbar_contract::operation::OpVerb {
         busbar_contract::operation::OpVerb::EMBEDDINGS
     }
@@ -80,12 +80,12 @@ impl busbar_contract::ir::facts::IrFacts for EmbeddingsReq {
         self.user.as_deref()
     }
 
-    fn shape(&self) -> busbar_contract::ir::facts::Shape {
+    fn shape(&self) -> crate::sdk::ir::facts::Shape {
         super::one_turn_shape(self)
     }
 
-    fn content(&self) -> Vec<busbar_contract::ir::facts::ContentItem<'_>> {
-        use busbar_contract::ir::facts::{ContentItem, Slot, OPAQUE_CONTENT_MARKER};
+    fn content(&self) -> Vec<crate::sdk::ir::facts::ContentItem<'_>> {
+        use crate::sdk::ir::facts::{ContentItem, Slot, OPAQUE_CONTENT_MARKER};
         use std::borrow::Cow;
         let mut out = Vec::new();
         match &self.input {

@@ -20,12 +20,10 @@
     )
 )]
 
+pub use crate::sdk::codec::{CodecHost, EgressWire, TranslatedResponse, UsageTapFault, WireBody};
+use crate::sdk::ir::handle::IrHandle;
 use busbar_contract::billing::{Billing, TokenUsage};
-pub use busbar_contract::codec::{
-    CodecError, CodecHost, EgressWire, TranslatedResponse, UsageTapFault, WireBody,
-    TRANSLATE_BODY_MAX_BYTES_DEFAULT,
-};
-use busbar_contract::ir::handle::IrHandle;
+pub use busbar_contract::codec::{CodecError, TRANSLATE_BODY_MAX_BYTES_DEFAULT};
 use busbar_contract::operation::OpVerb;
 use serde_json::Value;
 

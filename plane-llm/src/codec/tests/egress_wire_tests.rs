@@ -8,9 +8,9 @@
 use crate::codec::cells::{CodecError, EgressWire, IngressReject, OperationHandler};
 use crate::codec::egress_prep::EgressPrep;
 use crate::codec::translate::{TranslateCodec, TranslateReqInput, TranslateReqReject};
-use busbar_contract::ir::handle::IrHandle;
-use busbar_contract::ir::invoke::InvokeReq;
-use busbar_contract::ir::neutral_handles::InvokeReqHandle;
+use crate::sdk::ir::handle::IrHandle;
+use crate::sdk::ir::invoke::InvokeReq;
+use crate::sdk::ir::neutral_handles::InvokeReqHandle;
 
 fn prep() -> EgressPrep {
     EgressPrep {
@@ -30,7 +30,7 @@ fn prep() -> EgressPrep {
 fn a_request() -> InvokeReqHandle {
     InvokeReqHandle(std::sync::Arc::new(InvokeReq {
         tool: "search".to_string(),
-        arguments: busbar_contract::secret_json::SecretJson::from_public(
+        arguments: crate::sdk::secret_json::SecretJson::from_public(
             &busbar_contract::json::json!({"q": "the caller's own words"}),
         )
         .expect("the arguments are one document"),

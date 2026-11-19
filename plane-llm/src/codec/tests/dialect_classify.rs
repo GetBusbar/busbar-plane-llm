@@ -6,8 +6,9 @@
 
 use crate::codec::keys;
 use crate::common::tree::{JsonValueTrait, Value};
+use crate::sdk::upstream::CanonicalSignal;
 use busbar_contract::http::StatusCode;
-use busbar_contract::upstream::{CanonicalSignal, StatusClass};
+use busbar_contract::upstream::StatusClass;
 
 /// The anthropic reader's classifier.
 pub(crate) fn anthropic(status: StatusCode, body: &[u8]) -> CanonicalSignal {

@@ -26,7 +26,7 @@ fn rerank_resp_billing_counts_search_units_as_an_open_class() {
     );
 }
 
-use busbar_contract::ir::facts::{ContentItem, IrFacts};
+use crate::sdk::ir::facts::{ContentItem, IrFacts};
 use busbar_contract::operation::OpVerb;
 
 #[test]

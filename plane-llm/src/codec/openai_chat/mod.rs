@@ -16,7 +16,7 @@ use crate::codec::dialect::{bearer_error_code, context_length_prose_scan};
 use crate::codec::framework::{ERR_TYPE_OVERLOADED, ERR_TYPE_SERVER_ERROR};
 use crate::codec::protocol::*;
 #[cfg(test)]
-use busbar_contract::upstream::CanonicalSignal;
+use crate::sdk::upstream::CanonicalSignal;
 use busbar_contract::upstream::StatusClass;
 
 use super::proto_codec::*;

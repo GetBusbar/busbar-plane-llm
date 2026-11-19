@@ -44,7 +44,7 @@ fn billing_maps_token_usage_or_none() {
     assert!(EmbeddingsResp::default().billing().is_none());
 }
 
-use busbar_contract::ir::facts::{ContentItem, IrFacts, OPAQUE_CONTENT_MARKER};
+use crate::sdk::ir::facts::{ContentItem, IrFacts, OPAQUE_CONTENT_MARKER};
 use busbar_contract::operation::OpVerb;
 
 use crate::codec::test_host::screened;

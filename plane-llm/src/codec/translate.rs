@@ -11,8 +11,8 @@ use crate::codec::cells::{
     CodecError, EgressWire, IngressReject, OperationHandler, TranslatedResponse,
 };
 use crate::codec::egress_prep::EgressPrep;
+use crate::sdk::ir::facts::IrFacts;
 use busbar_contract::billing::Billing;
-use busbar_contract::ir::facts::IrFacts;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -202,7 +202,7 @@ pub trait TranslateCodec: OperationHandler {
     ///   - read (`read_response` / `read_response_value`, `Err` is [`CodecError`]), capture the
     ///     billable usage from the pre-`prepare_for_ingress` IR, fill the serving model from
     ///     `lane_model` iff the upstream body carried none
-    ///     ([`busbar_contract::ir::handle::IrHandle::fill_response_model_if_absent`]), then
+    ///     ([`crate::sdk::ir::handle::IrHandle::fill_response_model_if_absent`]), then
     ///     `prepare_for_ingress`;
     ///   - JSON, wants-stream: `wrap_buffered_as_stream` `Some` gives [`TranslatedResponse::StreamFrames`];
     ///   - JSON: ingress absent gives [`TranslatedResponse::IngressUnsupported`]; else
@@ -283,7 +283,7 @@ pub trait TranslateCodec: OperationHandler {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_response_ir(
     host: &dyn crate::codec::cells::CodecHost,
-    ir: &mut dyn busbar_contract::ir::handle::IrHandle,
+    ir: &mut dyn crate::sdk::ir::handle::IrHandle,
     ingress_serves_op: bool,
     ingress_protocol: &str,
     same_protocol: bool,

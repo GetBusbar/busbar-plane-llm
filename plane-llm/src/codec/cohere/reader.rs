@@ -66,7 +66,7 @@ impl ProtocolReader for CohereReader {
         &self,
         status: StatusCode,
         body: &[u8],
-    ) -> busbar_contract::upstream::RawUpstreamError {
+    ) -> crate::sdk::upstream::RawUpstreamError {
         let json = crate::codec::json::parse::<Value>(body).ok();
         let provider_code = json
             .as_ref()
@@ -88,7 +88,7 @@ impl ProtocolReader for CohereReader {
             provider_code
         };
 
-        busbar_contract::upstream::RawUpstreamError {
+        crate::sdk::upstream::RawUpstreamError {
             http_status: status.as_u16(),
             provider_code,
             structured_type,

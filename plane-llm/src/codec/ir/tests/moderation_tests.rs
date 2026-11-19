@@ -40,7 +40,7 @@ fn request_holds_mixed_text_and_image_inputs() {
     assert_eq!(req.input.len(), 2);
 }
 
-use busbar_contract::ir::facts::{ContentItem, IrFacts, OPAQUE_CONTENT_MARKER};
+use crate::sdk::ir::facts::{ContentItem, IrFacts, OPAQUE_CONTENT_MARKER};
 use busbar_contract::operation::OpVerb;
 
 #[test]

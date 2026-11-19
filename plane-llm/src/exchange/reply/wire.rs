@@ -9,8 +9,9 @@ use crate::codec::protocol::{
     HeadFields, ProtocolDecl, KIND_API_ERROR, KIND_AUTHENTICATION, KIND_INVALID_REQUEST,
     KIND_OVERLOADED, KIND_PERMISSION, KIND_RATE_LIMIT,
 };
+use crate::sdk::upstream::CanonicalSignal;
 use busbar_contract::billing::{Billing, TokenUsage};
-use busbar_contract::upstream::{CanonicalSignal, StatusClass};
+use busbar_contract::upstream::StatusClass;
 use serde_json::Value;
 
 use crate::codec::wire_shim::TRUNCATED_TAIL_BYTES_PER_TOKEN;

@@ -551,7 +551,7 @@ fn shr03_both_openai_readers_produce_a_reference_the_helper_resolves() {
 /// did not bill.
 #[test]
 fn bedrock_thinking_is_written_for_no_lane_model() {
-    use busbar_contract::ir::handle::IrHandle;
+    use crate::sdk::ir::handle::IrHandle;
     let body = json!({
         "model": "claude-x", "max_tokens": 8192,
         "thinking": {"type": "enabled", "budget_tokens": 4096},
@@ -1434,7 +1434,7 @@ fn bedrock_unrepresentable_document_names_use_the_existing_neutral_label() {
 fn cohere_writer_refuses_tools_and_citations_that_lose_ir_meaning() {
     use crate::codec::chat_handle::ChatRespHandle;
     use crate::codec::ir::{IrBlock, IrCitation, IrResponse, IrUsage};
-    use busbar_contract::{codec::TranslatedResponse, ir::handle::IrHandle};
+    use crate::sdk::{codec::TranslatedResponse, ir::handle::IrHandle};
     let call = |id: &str, input: Value| IrBlock::ToolUse {
         id: id.into(),
         name: "f".into(),

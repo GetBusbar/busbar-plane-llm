@@ -278,8 +278,8 @@ fn invalid_usage_diagnostic_allocations_do_not_scale_with_payload() {
 }
 
 fn assert_shape_counts_without_payload_allocation(
-    facts: &dyn busbar_contract::ir::facts::IrFacts,
-    expected: busbar_contract::ir::facts::Shape,
+    facts: &dyn crate::sdk::ir::facts::IrFacts,
+    expected: crate::sdk::ir::facts::Shape,
 ) {
     let mut shape = None;
     let allocated = allocated_bytes(|| shape = Some(std::hint::black_box(facts).shape()));
@@ -294,8 +294,8 @@ fn assert_shape_counts_without_payload_allocation(
 fn request_and_snapshot_shape_stream_large_structured_content_counts() {
     use crate::codec::chat_handle::ChatReqHandle;
     use crate::codec::ir::{IrBlock, IrMessage, IrRequest, IrRole};
-    use busbar_contract::ir::facts::Shape;
-    use busbar_contract::ir::handle::IrHandle;
+    use crate::sdk::ir::facts::Shape;
+    use crate::sdk::ir::handle::IrHandle;
 
     // Unicode, escaped control characters, quotes and nested data must count exactly as
     // screenable_text does, without allocating its multi-megabyte serialized String.

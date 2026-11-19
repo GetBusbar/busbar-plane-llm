@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! Shared wire bodies, neutral IR outcomes, usage faults and explicit host services.
+//!
+//! Moved from `busbar_contract::codec` (busbar 6a5b41305b^): the engine names none of these, so
+//! they live with the one plane that does. `CodecError` and `TRANSLATE_BODY_MAX_BYTES_DEFAULT`
+//! stay in the contract.
+
+use busbar_contract::bounded::SlabBytes;
+use busbar_contract::http;
+use busbar_contract::json::Value;
+
+/// A serialized wire body plus the content type its producer chose for it. The engine relays both without
+#[derive(Debug)]
+pub struct WireBody {
+    /// Serialized payload bytes in the caller-owned slab.
+    pub bytes: SlabBytes,
+    /// Media type selected by the payload producer.
+    pub content_type: http::HeaderValue,
+}
+
+impl WireBody {
+    /// JSON body — the common case.
+    pub fn json(bytes: SlabBytes) -> Self {
+        Self {
+            bytes,
+            content_type: http::HeaderValue::from_static(
+                busbar_contract::protocol::APPLICATION_JSON,
+            ),
+        }
+    }
+    /// A body with an explicit content-type (e.g. audio speech). Falls back to octet-stream if the
+    pub fn typed(bytes: SlabBytes, content_type: &str) -> Self {
+        let content_type = http::HeaderValue::from_str(content_type)
+            .unwrap_or_else(|_| http::HeaderValue::from_static("application/octet-stream"));
+        Self {
+            bytes,
+            content_type,
+        }
+    }
+}
+
+/// The egress request wire a hop produced: a JSON `Value` still to be shim/model-shaped by the
+#[derive(Debug)]
+pub enum EgressWire {
+    /// A JSON egress body the router still post-shapes (shim-key strip, model rewrite, path-base).
+    Json(Value),
+    /// A final egress body a non-JSON wire already serialized.
+    Bytes(SlabBytes),
+    /// NO egress body could be written, and `reason` says why. The loud arm: a handle that cannot
+    Unrepresentable {
+        /// Why the requested representation cannot carry this payload.
+        reason: String,
+    },
+}
+
+/// The neutral outcome of a non-stream cross-protocol response translation. Mirrors every exit of the
+#[derive(Debug)]
+pub enum TranslatedResponse {
+    /// A JSON ingress body (`application/json`) the caller still post-processes (native response-metrics
+    Json(Value),
+    /// A final ingress body + its own content-type (a non-JSON ingress wire — speech audio — or the
+    Typed(WireBody),
+    /// Synthesized native stream frames (a wants-stream ingress answered by a BUFFERED upstream —
+    StreamFrames(Vec<u8>),
+    /// JSON path only: the ingress protocol does not serve this operation → the caller renders the 404
+    IngressUnsupported,
+    /// Opaque path only: the egress read succeeded but the ingress handler is absent, so no client body
+    Untranslatable,
+}
+
+/// A USAGE-TAP FAULT: why a cell's usage tap could not read a same-protocol 2xx body, so the request
+/// billed 0 tokens. It is DATA the tap returns (a plane codec's error result): the plane carries it
+/// out beside the units it reports. It carries only the shape: no port, no latch and no static, so
+/// a codec reaches no host to report it and holds nothing that counts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageTapFault {
+    /// The cell's own reader refused the body (`decode`).
+    Decode,
+    /// The body is not JSON (`bad_json`).
+    BadJson,
+    /// The caller's dialect is not one the tap reads (`unknown_protocol`).
+    UnknownProtocol,
+}
+
+/// THE HOST SERVICES A CODEC READS — the handle a codec is HANDED, never a port it reaches.
+///
+/// A codec that mints a random wire identifier, or stamps a creation time the answer it is writing
+/// does not carry, reads the HOST's entropy and the HOST's wall clock through the `&dyn CodecHost`
+/// its caller passes down the codec call graph: a plane hands one over the host services it was
+/// given at open. This is only the shape: it holds no state, so there is no process-wide port here
+/// to arm, and a codec with no handle has nothing to call.
+pub trait CodecHost: Sync {
+    /// Fill `out` with fresh bytes from the host's CSPRNG and answer `true`, or answer `false` when
+    fn fill_entropy(&self, out: &mut [u8]) -> bool;
+
+    /// The host's wall clock, whole seconds since the Unix epoch, or `None` when the host holds no
+    fn wall_clock_now(&self) -> Option<u64>;
+
+    /// The host's MONOTONIC clock, nanoseconds from an origin fixed for the process's life (the
+    fn monotonic_ns(&self) -> Option<u64> {
+        None
+    }
+}
