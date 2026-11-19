@@ -1228,3 +1228,93 @@ fn a_probe_states_whether_the_member_answered() {
         assert_eq!(last.probe_ok, Some(ok), "{status}");
     }
 }
+
+/// One piece of a far end's answer, fed alone: what the plane told core for it.
+fn piece(flight: &mut Flight, flags: u32, bytes: &[u8]) -> Told {
+    let port = Arc::clone(&flight.port);
+    let mut told = Told::default();
+    port.piece(flight.session(), p::FROM_UPSTREAM, 0, flags, bytes, &mut |out| {
+        told.take(out)
+    })
+    .unwrap_or_else(|error| panic!("flows: piece(FROM_UPSTREAM): {}", why(&error)));
+    told
+}
+
+/// USAGE is cumulative and core keeps the last value per class, so a translated stream states its usage when
+/// the far end first reports it and again when it moves: never the same totals again on every chunk between.
+#[test]
+fn a_translated_stream_states_its_usage_when_it_moves_not_on_every_chunk() {
+    let port = port(CANONICAL);
+    let mut flight = Flight::open(
+        &port,
+        route::CHAT,
+        "POST",
+        "/v1/chat/completions",
+        JSON,
+        br#"{"model":"claude","max_tokens":64,"stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}"#,
+    );
+    assert!(flight.told.stream, "the caller asked for a stream");
+    let attempt = flight.upstream(0, "anthropic", "claude-wire", "an", "{}");
+    assert!(attempt.attempts.is_empty(), "{:?}", attempt.attempts);
+
+    let mut head = Reply::new();
+    encode_upstream_head(
+        &mut head,
+        200,
+        &pairs(&[("content-type", "text/event-stream")]),
+        None,
+        None,
+    )
+    .expect("a head fits");
+    let chunks: [&[u8]; 5] = [
+        b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-wire\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+        b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}\n\n",
+        b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"lo\"}}\n\n",
+        b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" there\"}}\n\n",
+        b"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":5}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    ];
+
+    let mut writes: Vec<Vec<(String, u64, u32, u32)>> = Vec::new();
+    let mut text = String::new();
+    let first = piece(&mut flight, p::P_HEAD, head.as_bytes());
+    writes.push(first.usage);
+    for chunk in chunks {
+        let told = piece(&mut flight, p::P_BODY, chunk);
+        text.push_str(&told.text());
+        writes.push(told.usage);
+    }
+    let last = piece(&mut flight, p::P_END, &[]);
+    text.push_str(&last.text());
+    writes.push(last.usage);
+
+    // The caller read the whole answer, in its own dialect.
+    assert!(text.contains("Hel") && text.contains("lo") && text.contains(" there"), "{text}");
+
+    // The token rows of each piece that wrote any (the fee row rides with them and never moves).
+    let tokens: Vec<Vec<(String, u64, u32, u32)>> = writes
+        .iter()
+        .map(|rows| {
+            rows.iter()
+                .filter(|(class, ..)| class != "per_request")
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .filter(|rows| !rows.is_empty())
+        .collect();
+    assert!(!tokens.is_empty(), "the stream stated its usage: {writes:?}");
+    for pair in tokens.windows(2) {
+        assert_ne!(
+            pair[0], pair[1],
+            "a piece wrote the totals the piece before it had already written: {writes:?}"
+        );
+    }
+
+    // What core bills is the last value per class.
+    let mut all = Told::default();
+    all.usage = writes.into_iter().flatten().collect();
+    let end = flight.end();
+    all.usage.extend(end.usage);
+    assert_eq!(all.usage_of("input"), Some(10));
+    assert_eq!(all.usage_of("output"), Some(5));
+    assert_eq!(all.usage_of("per_request"), Some(1), "the request fee");
+}
