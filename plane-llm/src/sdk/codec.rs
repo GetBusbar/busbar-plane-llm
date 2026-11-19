@@ -84,6 +84,20 @@ pub enum UsageTapFault {
     UnknownProtocol,
 }
 
+// The labels the tap faults are counted under; this plane's tests read them.
+#[cfg(test)]
+impl UsageTapFault {
+    /// The `reason` label the kernel counts the fault under.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            UsageTapFault::Decode => "decode",
+            UsageTapFault::BadJson => "bad_json",
+            UsageTapFault::UnknownProtocol => "unknown_protocol",
+        }
+    }
+}
+
 /// THE HOST SERVICES A CODEC READS — the handle a codec is HANDED, never a port it reaches.
 ///
 /// A codec that mints a random wire identifier, or stamps a creation time the answer it is writing

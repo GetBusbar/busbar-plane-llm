@@ -137,7 +137,7 @@ impl Client {
     fn finished_exec(&mut self) -> Result<Vec<Value>> {
         self.stdin.take();
         let deadline = Instant::now() + TIMEOUT;
-        let mut events = Vec::new();
+        let mut events: Vec<Value> = Vec::new();
         let mut bytes = 0usize;
         loop {
             let left = deadline

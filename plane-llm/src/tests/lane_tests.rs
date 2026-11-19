@@ -275,7 +275,8 @@ fn native_route_path_precedes_defaults_and_base_without_changing_body_shaping() 
         );
         let request = attempt_for(lane, "");
         assert_eq!(request.target, expected, "{dialect} {path:?} {base}");
-        let body: serde_json::Value = crate::codec::json::parse(&request.body).expect("body");
+        let body: serde_json::Value =
+            crate::codec::json::legacy::parse(&request.body).expect("body");
         if dialect == "anthropic" && !base.is_empty() {
             assert!(body.get("model").is_none());
             assert_eq!(body["anthropic_version"], "vertex-2023-10-16");
@@ -336,7 +337,8 @@ fn native_static_probe_path_is_encoded_before_provider_query_options() {
         let request =
             crate::exchange::probe::request(&crate::common::TestHost, &lane).expect("probe");
         assert_eq!(request.target, expected);
-        let body: serde_json::Value = crate::codec::json::parse(&request.body).expect("body");
+        let body: serde_json::Value =
+            crate::codec::json::legacy::parse(&request.body).expect("body");
         assert_eq!(body["model"], "wire-model");
     }
     let lane = path_lane("bedrock", Some("/model/wire:1/invoke?trace=one"), "", "{}");
