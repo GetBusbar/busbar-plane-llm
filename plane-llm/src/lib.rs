@@ -214,3 +214,7 @@ mod regression_driver_private;
 #[cfg(test)]
 #[path = "tests/refusal_statuses.rs"]
 mod regression_refusal_statuses;
+
+#[cfg(test)]
+#[path = "tests/wire_cells.rs"]
+mod wire_cells;
