@@ -13,6 +13,9 @@ description = "The LLM plane for busbar on the MIN-3 plugin interface: six diale
 # composition root as `DEP_BUSBAR_DOOR_CELLS_BUSBAR_PLANE_LLM_DRIVER`. Links no native library.
 links = "busbar-door-cells-busbar-plane-llm"
 
+[package.metadata.busbar.test-contexts]
+inbound = [{ path = "tests/root_context/inbound.rs" }]
+
 [lints]
 workspace = true
 

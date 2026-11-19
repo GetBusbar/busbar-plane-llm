@@ -18,9 +18,36 @@ serving/accounting/secret-source/inbound-generation proofs still require their
 native core fixtures and production paths. The old refusal metadata table is
 gone; native rendering does not establish its invariant or the 65 historical
 recording comparisons. The remaining work is tracked by plane-llm issue #11.
-The old `links`/root/inbound metadata is not advertised while those consumers
-remain incompatible. No build or execution result is claimed by this source
-change; CI must execute the restored tests.
+No build or execution result is claimed by this source change; CI must execute
+the restored tests.
+
+## Native inbound source candidate (2026-11-17)
+
+`tests/root_context/inbound.rs` again declares the actual inbound source context.
+It consumes the root's retained `ServingFixture`, opens the native LLM over the
+same admitted Store, and publishes its actual listener plan. The source retains
+the generation's native admission and starts workers after publication. It does
+not reopen the Store, construct a substitute plane, or restore an old door ABI.
+
+`tests/root_context/refusals.rs` restores the complete 65-row census:64 declared
+cases use the real listener's sealed refusal callback; the captured unknown
+OpenAI-prefix request crosses the actual router. The adopted HTTP disposition
+changes only Anthropic monetary spend exhaustion to400/invalid_request_error,
+Cohere monetary spend exhaustion to402, and an unconfigured prefix to404.
+Historical recordings remain immutable. NoRate400 remains asserted on a declared
+inference endpoint. Actual named/ad-hoc Anthropic patterns remain positive route
+cases; arbitrary suffixes, bare unknown paths and misleading Anthropic headers
+cannot create a claimant. These tests do not replay upstream exchanges.
+
+This source candidate requires the coordinated core inbound ownership change
+and native `PlaneFixture::served`/listener-refusal producers. SQLite staging now
+uses its real native stamp, and admitted image declarations supply the grammar,
+dialects and usage classes. Native physical-listener and provider/model resolver
+producers remain integration prerequisites. Audit/no-dial and a genuinely
+configured prefix require the complete serving cohort. The source has only been formatted;
+no red, green, restored-runtime, or root-gate completion is claimed. Legacy
+`links` and root-source metadata remain absent because the remaining root suites
+have not yet been ported. Issue #11 remains open.
 
 ## Earlier migration record
 
