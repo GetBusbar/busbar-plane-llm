@@ -22,11 +22,11 @@
 //! The streamed outcomes (`ok_stream*`) are checked on the whole-answer path only: the stream event
 //! translation is not driven here.
 
+use crate::codec::proto_codec::protocol_for;
 use crate::codec::protocol::{
     KIND_API_ERROR, KIND_AUTHENTICATION, KIND_INVALID_REQUEST, KIND_OVERLOADED, KIND_PERMISSION,
     KIND_RATE_LIMIT,
 };
-use crate::codec::proto_codec::protocol_for;
 use crate::codec::test_host::HOST;
 use crate::common::tree::{self, json, JsonValueTrait};
 use busbar_contract::http::StatusCode;
@@ -58,17 +58,23 @@ fn marker_answer(dialect: &str) -> serde_json::Value {
             "message": {"content": "oracle-marker", "role": "assistant"}}],
             "created": 0, "id": "chatcmpl-oracle", "model": "m", "object": "chat.completion",
             "usage": {"completion_tokens": 7, "prompt_tokens": 11, "total_tokens": 18}}),
-        "responses" => json!({"created_at": 0, "id": "resp_oracle", "model": "m", "object": "response",
+        "responses" => {
+            json!({"created_at": 0, "id": "resp_oracle", "model": "m", "object": "response",
             "output": [{"content": [{"annotations": [], "text": "oracle-marker", "type": "output_text"}],
                 "id": "msg_oracle", "role": "assistant", "status": "completed", "type": "message"}],
             "status": "completed",
-            "usage": {"input_tokens": 11, "output_tokens": 7, "total_tokens": 18}}),
-        "gemini" => json!({"candidates": [{"content": {"parts": [{"text": "oracle-marker"}], "role": "model"},
+            "usage": {"input_tokens": 11, "output_tokens": 7, "total_tokens": 18}})
+        }
+        "gemini" => {
+            json!({"candidates": [{"content": {"parts": [{"text": "oracle-marker"}], "role": "model"},
             "finishReason": "STOP", "index": 0}], "modelVersion": "m",
-            "usageMetadata": {"candidatesTokenCount": 7, "promptTokenCount": 11, "totalTokenCount": 18}}),
-        "bedrock" => json!({"metrics": {}, "output": {"message": {"content": [{"text": "oracle-marker"}],
+            "usageMetadata": {"candidatesTokenCount": 7, "promptTokenCount": 11, "totalTokenCount": 18}})
+        }
+        "bedrock" => {
+            json!({"metrics": {}, "output": {"message": {"content": [{"text": "oracle-marker"}],
             "role": "assistant"}}, "stopReason": "end_turn",
-            "usage": {"inputTokens": 11, "outputTokens": 7, "totalTokens": 18}}),
+            "usage": {"inputTokens": 11, "outputTokens": 7, "totalTokens": 18}})
+        }
         "cohere" => json!({"finish_reason": "COMPLETE", "id": "cohere-oracle",
             "message": {"content": [{"text": "oracle-marker", "type": "text"}], "role": "assistant"},
             "usage": {"billed_units": {"input_tokens": 11, "output_tokens": 7},
@@ -81,7 +87,9 @@ fn marker_answer(dialect: &str) -> serde_json::Value {
 fn overloaded_body(dialect: &str) -> Vec<u8> {
     let text = "The service is temporarily overloaded. Please retry shortly.";
     let body = match dialect {
-        "anthropic" => json!({"error": {"message": text, "type": "overloaded_error"}, "type": "error"}),
+        "anthropic" => {
+            json!({"error": {"message": text, "type": "overloaded_error"}, "type": "error"})
+        }
         "openai" | "responses" => {
             json!({"error": {"code": null, "message": text, "param": null, "type": "server_error"}})
         }
@@ -138,7 +146,11 @@ fn answer_hop(
         .writer()
         .try_write_response(HOST, &ir)
         .map_err(|e| format!("{ingress} answer not writable: {e:?}"))?;
-    Ok((written.to_string(), ir.usage.input_tokens, ir.usage.output_tokens))
+    Ok((
+        written.to_string(),
+        ir.usage.input_tokens,
+        ir.usage.output_tokens,
+    ))
 }
 
 fn expect(what: &str, text: &str, needle: &str) -> Result<(), String> {
@@ -163,9 +175,15 @@ fn ok_cell(ingress: &str, egress: &str) -> Result<(), String> {
     let request = request_hop(ingress, egress, &ping_request(ingress))?;
     expect(&format!("{ingress}->{egress} request"), &request, "ping")?;
     let (answer, input, output) = answer_hop(ingress, egress, &marker_answer(egress))?;
-    expect(&format!("{egress}->{ingress} answer"), &answer, "oracle-marker")?;
+    expect(
+        &format!("{egress}->{ingress} answer"),
+        &answer,
+        "oracle-marker",
+    )?;
     if (input, output) != (11, 7) {
-        return Err(format!("{egress}->{ingress} billed {input}/{output}, not 11/7"));
+        return Err(format!(
+            "{egress}->{ingress} billed {input}/{output}, not 11/7"
+        ));
     }
     Ok(())
 }
@@ -185,10 +203,12 @@ fn special_cell(outcome: &str, ingress: &str, egress: &str) -> Result<(), String
         }
         // The Vertex tool-use prompt term beside `promptTokenCount` is part of the billed input.
         "ok_tool_use_tokens" => {
-            let answer = tree::shared(&json!({"candidates": [{"content": {"parts": [{"text": "oracle-marker"}],
+            let answer = tree::shared(
+                &json!({"candidates": [{"content": {"parts": [{"text": "oracle-marker"}],
                 "role": "model"}, "finishReason": "STOP", "index": 0}],
                 "usageMetadata": {"candidatesTokenCount": 7, "promptTokenCount": 18,
-                    "toolUsePromptTokenCount": 32, "totalTokenCount": 57}}));
+                    "toolUsePromptTokenCount": 32, "totalTokenCount": 57}}),
+            );
             let (out, input, _) = answer_hop(ingress, egress, &answer)?;
             expect("gemini answer", &out, "oracle-marker")?;
             if input != 50 {
@@ -198,13 +218,15 @@ fn special_cell(outcome: &str, ingress: &str, egress: &str) -> Result<(), String
         }
         // A URL citation on the answer's text survives the answer seam.
         "ok_citation" => {
-            let answer = tree::shared(&json!({"id": "resp_oracle", "model": "m", "object": "response",
+            let answer = tree::shared(
+                &json!({"id": "resp_oracle", "model": "m", "object": "response",
                 "output": [{"content": [{"annotations": [{"type": "url_citation",
                     "url": "https://example.com/a", "title": "t", "start_index": 0, "end_index": 6}],
                     "text": "oracle-marker", "type": "output_text"}],
                     "id": "msg_oracle", "role": "assistant", "status": "completed", "type": "message"}],
                 "status": "completed",
-                "usage": {"input_tokens": 11, "output_tokens": 7, "total_tokens": 18}}));
+                "usage": {"input_tokens": 11, "output_tokens": 7, "total_tokens": 18}}),
+            );
             let (out, _, _) = answer_hop(ingress, egress, &answer)?;
             expect("responses answer", &out, "https://example.com/a")
         }
@@ -221,9 +243,11 @@ fn check(cell: &tree::Value) -> Result<(), String> {
         return Err("op is not chat".to_owned());
     }
     match outcome.as_str() {
-        "ok" | "ok_stream" | "ok_stream_whole_answer" | "ok_stream_array" | "ok_stream_array_whole_answer" => {
-            ok_cell(&ingress, &egress)
-        }
+        "ok"
+        | "ok_stream"
+        | "ok_stream_whole_answer"
+        | "ok_stream_array"
+        | "ok_stream_array_whole_answer" => ok_cell(&ingress, &egress),
         "ok_cachepoint_document" | "ok_tool_use_tokens" | "ok_citation" => {
             special_cell(&outcome, &ingress, &egress)
         }
@@ -231,13 +255,21 @@ fn check(cell: &tree::Value) -> Result<(), String> {
             if crate::codec::json::parse::<tree::Value>(b"{\"model\": ").is_ok() {
                 return Err("truncated JSON was read as a document".to_owned());
             }
-            envelope(&ingress, 400, KIND_INVALID_REQUEST, "We could not parse the JSON body of your request.")
+            envelope(
+                &ingress,
+                400,
+                KIND_INVALID_REQUEST,
+                "We could not parse the JSON body of your request.",
+            )
         }
         "unauthenticated" => envelope(&ingress, 401, KIND_AUTHENTICATION, "invalid credential"),
         "out_of_scope" => envelope(&ingress, 403, KIND_PERMISSION, "credential lacks the scope"),
-        "over_budget" | "over_budget_total" => {
-            envelope(&ingress, 429, KIND_RATE_LIMIT, "budget exhausted for bucket group:oracle@day")
-        }
+        "over_budget" | "over_budget_total" => envelope(
+            &ingress,
+            429,
+            KIND_RATE_LIMIT,
+            "budget exhausted for bucket group:oracle@day",
+        ),
         "upstream_down" => {
             let raw = protocol_for(&egress)
                 .ok_or("egress dialect not registered")?
@@ -246,11 +278,19 @@ fn check(cell: &tree::Value) -> Result<(), String> {
             if raw.http_status != 503 {
                 return Err(format!("{egress} 503 read as {}", raw.http_status));
             }
-            envelope(&ingress, 503, KIND_OVERLOADED, "The service is temporarily overloaded.")
+            envelope(
+                &ingress,
+                503,
+                KIND_OVERLOADED,
+                "The service is temporarily overloaded.",
+            )
         }
-        "stream_upstream_error" | "stream_upstream_cut" => {
-            envelope(&ingress, 502, KIND_API_ERROR, "the upstream failed part way through the stream")
-        }
+        "stream_upstream_error" | "stream_upstream_cut" => envelope(
+            &ingress,
+            502,
+            KIND_API_ERROR,
+            "the upstream failed part way through the stream",
+        ),
         other => Err(format!("outcome {other} is not known to this test")),
     }
 }
@@ -258,21 +298,39 @@ fn check(cell: &tree::Value) -> Result<(), String> {
 #[test]
 fn wire_cells_the_196_llm_wire_cells_hold_against_the_codec() {
     let doc = tree::read_str(CELLS);
-    let cells = doc.get("cells").and_then(|c| c.as_array()).expect("cells array");
+    let cells = doc
+        .get("cells")
+        .and_then(|c| c.as_array())
+        .expect("cells array");
     let mut checked = 0usize;
     let mut failed = Vec::new();
     for cell in cells {
-        assert_eq!(cell.get("family").and_then(|v| v.as_str()), Some("llm.wire"));
-        let id = cell.get("id").and_then(|v| v.as_str()).expect("cell id").to_owned();
+        assert_eq!(
+            cell.get("family").and_then(|v| v.as_str()),
+            Some("llm.wire")
+        );
+        let id = cell
+            .get("id")
+            .and_then(|v| v.as_str())
+            .expect("cell id")
+            .to_owned();
         checked += 1;
         if let Err(why) = check(cell) {
             failed.push(format!("{id}: {why}"));
         }
     }
-    println!("wire_cells: {checked} cells checked, {} failed", failed.len());
+    println!(
+        "wire_cells: {checked} cells checked, {} failed",
+        failed.len()
+    );
     for f in &failed {
         println!("wire_cells FAIL {f}");
     }
     assert_eq!(checked, 196, "the cells counted");
-    assert!(failed.is_empty(), "{} of {checked} cells fail:\n{}", failed.len(), failed.join("\n"));
+    assert!(
+        failed.is_empty(),
+        "{} of {checked} cells fail:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
 }
