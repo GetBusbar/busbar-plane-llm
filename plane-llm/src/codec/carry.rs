@@ -135,6 +135,11 @@ impl Hook {
         }
     }
 
+    /// Whether the hook writes a member for `req`.
+    fn applies(self, req: &IrRequest) -> bool {
+        self.write(req).is_some()
+    }
+
     fn write(self, req: &IrRequest) -> Option<Value> {
         use crate::codec::openai_chat::slots;
         match self {
@@ -250,31 +255,30 @@ pub type Table = &'static [&'static [Field]];
 impl Slot {
     /// The slot's neutral JSON value, `None` when the request does not carry it.
     fn get(self, r: &IrRequest) -> Option<Value> {
+        self.value(r).map(Carried::to_value)
+    }
+
+    /// The slot's neutral value as the request holds it, borrowed; `None` when the request does not
+    /// carry it.
+    fn value(self, r: &IrRequest) -> Option<Carried<'_>> {
         match self {
-            Slot::Metadata => r.metadata.as_ref().map(|pairs| {
-                Value::Object(
-                    pairs
-                        .iter()
-                        .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-                        .collect(),
-                )
-            }),
-            Slot::ServiceTier => r.service_tier.map(|t| Value::from(t.as_str())),
-            Slot::Store => r.store.map(Value::from),
-            Slot::SafetyIdentifier => r.safety_identifier.clone().map(Value::from),
-            Slot::PromptCacheKey => r.prompt_cache_key.clone().map(Value::from),
-            Slot::Verbosity => r.verbosity.map(|v| Value::from(v.as_str())),
+            Slot::Metadata => r.metadata.as_deref().map(Carried::Pairs),
+            Slot::ServiceTier => r.service_tier.map(|t| Carried::Str(t.as_str())),
+            Slot::Store => r.store.map(Carried::Bool),
+            Slot::SafetyIdentifier => r.safety_identifier.as_deref().map(Carried::Str),
+            Slot::PromptCacheKey => r.prompt_cache_key.as_deref().map(Carried::Str),
+            Slot::Verbosity => r.verbosity.map(|v| Carried::Str(v.as_str())),
             Slot::OutputModalities | Slot::WebSearch => None,
-            Slot::Temperature => r.temperature.map(Value::from),
-            Slot::TopP => r.top_p.map(Value::from),
-            Slot::TopK => r.top_k.map(Value::from),
-            Slot::FrequencyPenalty => r.frequency_penalty.map(Value::from),
-            Slot::PresencePenalty => r.presence_penalty.map(Value::from),
-            Slot::Seed => r.seed.map(Value::from),
-            Slot::N => r.n.map(Value::from),
-            Slot::Stop => (!r.stop.is_empty()).then(|| Value::from(r.stop.clone())),
+            Slot::Temperature => r.temperature.map(Carried::F64),
+            Slot::TopP => r.top_p.map(Carried::F64),
+            Slot::TopK => r.top_k.map(|n| Carried::U64(u64::from(n))),
+            Slot::FrequencyPenalty => r.frequency_penalty.map(Carried::F64),
+            Slot::PresencePenalty => r.presence_penalty.map(Carried::F64),
+            Slot::Seed => r.seed.map(Carried::I64),
+            Slot::N => r.n.map(|n| Carried::U64(u64::from(n))),
+            Slot::Stop => (!r.stop.is_empty()).then_some(Carried::Strs(&r.stop)),
             Slot::ReasoningEffort => match r.reasoning {
-                Some(IrReasoningAsk::Effort(e)) => Some(Value::from(e.as_str())),
+                Some(IrReasoningAsk::Effort(e)) => Some(Carried::Str(e.as_str())),
                 _ => None,
             },
             Slot::CustomTool | Slot::Structure => None,
@@ -393,8 +397,12 @@ pub fn word_in(words: &[Word], wire: &str) -> Option<&'static str> {
 }
 
 /// The neutral word for the wire member `v` (absent, or not a string → `None`).
-pub fn read_word(words: &[Word], v: Option<&Value>) -> Option<String> {
-    word_in(words, v?.as_str()?).map(String::from)
+pub fn read_word<'a, J: crate::codec::wire::Json<'a>>(
+    words: &[Word],
+    v: Option<J>,
+) -> Option<String> {
+    let text = v?.text()?;
+    word_in(words, &text).map(String::from)
 }
 
 /// The wire word for neutral word `neutral` (the first row), if the dialect has one.
@@ -518,10 +526,113 @@ pub fn clamp(v: f64, min: f64, max: f64) -> (f64, bool) {
 /// the row's modifiers (a dropped row is omitted with its warn, a clamp applied and warned when it
 /// changed the value, a list capped).
 pub fn write_fields(table: Table, req: &IrRequest, egress: Egress, out: &mut Map<String, Value>) {
+    write_fields_into(table, req, egress, &mut MapSink { out, req });
+}
+
+/// A value a row carries to a dialect's request record, as the request holds it.
+#[derive(Clone, Copy)]
+pub enum Carried<'a> {
+    /// A flag.
+    Bool(bool),
+    /// An unsigned count.
+    U64(u64),
+    /// A signed number.
+    I64(i64),
+    /// A real number.
+    F64(f64),
+    /// Text (a word, or the caller's string).
+    Str(&'a str),
+    /// A list of strings (the stop sequences, already capped).
+    Strs(&'a [String]),
+    /// An object of string values (`metadata`), as pairs.
+    Pairs(&'a [(String, String)]),
+    /// A member the named hook writes in the dialect's own code (the record asks the hook).
+    Hook(Hook),
+}
+
+impl Carried<'_> {
+    /// The neutral JSON value ([`Carried::Hook`] has none here: the hook writes it).
+    fn to_value(self) -> Value {
+        match self {
+            Carried::Bool(b) => Value::from(b),
+            Carried::U64(n) => Value::from(n),
+            Carried::I64(n) => Value::from(n),
+            Carried::F64(n) => Value::from(n),
+            Carried::Str(s) => Value::from(s),
+            Carried::Strs(items) => Value::from(items.to_vec()),
+            Carried::Pairs(pairs) => Value::Object(
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                    .collect(),
+            ),
+            Carried::Hook(_) => Value::Null,
+        }
+    }
+
+    /// The value as a number, when it is one.
+    fn number(self) -> Option<f64> {
+        match self {
+            Carried::F64(n) => Some(n),
+            Carried::U64(n) => Some(n as f64),
+            Carried::I64(n) => Some(n as f64),
+            _ => None,
+        }
+    }
+}
+
+/// A dialect's request record, as the carry table writes to it.
+pub trait CarrySink {
+    /// Set the member at `path` (a row's wire path). False: this record has no such member.
+    fn put(&mut self, path: &[&'static str], value: Carried<'_>) -> bool;
+}
+
+/// The tree sink: each value written into a map at its path (the write walk as it was).
+struct MapSink<'m> {
+    out: &'m mut Map<String, Value>,
+    req: &'m IrRequest,
+}
+
+impl CarrySink for MapSink<'_> {
+    fn put(&mut self, path: &[&'static str], value: Carried<'_>) -> bool {
+        let value = match value {
+            Carried::Hook(hook) => match hook.write(self.req) {
+                Some(value) => value,
+                None => return false,
+            },
+            other => other.to_value(),
+        };
+        put(self.out, path, value);
+        true
+    }
+}
+
+/// The wire value of `f` for `req` before any modifier, as the request holds it.
+fn carried_of<'a>(f: &Field, req: &'a IrRequest) -> Option<Carried<'a>> {
+    match f.codec {
+        ValueCodec::Plain => f.slot.value(req),
+        ValueCodec::Words(words) => match f.slot.value(req) {
+            Some(Carried::Str(neutral)) => word_out(words, neutral).map(Carried::Str),
+            _ => None,
+        },
+        ValueCodec::Hook(hook) => Some(Carried::Hook(hook)),
+        ValueCodec::Prim(_) => None,
+    }
+}
+
+/// The write walk: emit every slot of `table` that `req` carries into `sink` at its wire path
+/// through the row's modifiers (a dropped row is omitted with its warn, a clamp applied and warned
+/// when it changed the value, a list capped).
+pub fn write_fields_into(table: Table, req: &IrRequest, egress: Egress, sink: &mut dyn CarrySink) {
     for f in rows(table) {
-        let Some(mut v) = value_of(f, req) else {
+        let Some(mut v) = carried_of(f, req) else {
             continue;
         };
+        if let (Carried::Hook(hook), Some(_)) = (v, &f.drop_if) {
+            if !hook.applies(req) {
+                continue;
+            }
+        }
         if let Some(d) = &f.drop_if {
             if match d.when {
                 Cond::Thinking => egress.thinking,
@@ -530,7 +641,7 @@ pub fn write_fields(table: Table, req: &IrRequest, egress: Egress, out: &mut Map
                 continue;
             }
         }
-        if let (Some(c), Some(n)) = (&f.clamp, v.as_f64()) {
+        if let (Some(c), Some(n)) = (&f.clamp, v.number()) {
             let (clamped, changed) = clamp(n, c.min, c.max);
 
             let at = crate::codec::drops::member(f.slot.name());
@@ -584,16 +695,13 @@ pub fn write_fields(table: Table, req: &IrRequest, egress: Egress, out: &mut Map
                     clamped
                 );
             }
-            v = Value::from(clamped);
+            v = Carried::F64(clamped);
         }
-        if let (Some((cap, label)), Some(items)) = (f.cap, v.as_array()) {
-            let items: Vec<String> = items
-                .iter()
-                .filter_map(|i| i.as_str().map(String::from))
-                .collect();
-            v = Value::from(crate::codec::ir::clamp_stop(&items, cap, label));
+        if let (Some((cap, label)), Carried::Strs(items)) = (f.cap, v) {
+            let kept = crate::codec::ir::stop_cap(items, cap, label);
+            v = Carried::Strs(&items[..kept]);
         }
-        put(out, f.path, v);
+        sink.put(f.path, v);
     }
 }
 

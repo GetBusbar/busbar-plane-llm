@@ -141,11 +141,11 @@ pub fn read_stop_sequences(val: Option<&Value>) -> Vec<String> {
     }
 }
 
-/// Truncate `stop` to the egress vendor's published cap (vendors 400 on more). Warns only when it
-/// truncates.
-pub fn clamp_stop(stop: &[String], cap: usize, proto: &'static str) -> Vec<String> {
+/// How many of `stop` the egress vendor's published cap keeps (vendors 400 on more). Warns only when
+/// it truncates.
+pub fn stop_cap(stop: &[String], cap: usize, proto: &'static str) -> usize {
     if stop.len() <= cap {
-        return stop.to_vec();
+        return stop.len();
     }
     let provided = stop.len();
 
@@ -158,7 +158,7 @@ pub fn clamp_stop(stop: &[String], cap: usize, proto: &'static str) -> Vec<Strin
              {provided}, so {dropped} were dropped"
         ),
     ));
-    stop[..cap].to_vec()
+    cap
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1153,29 +1153,53 @@ pub struct UsageIdentityNote {
     pub identity: &'static str,
 }
 
+/// A decided number as the tree spells it.
+fn num_value(n: crate::codec::wire::NumOut) -> serde_json::Value {
+    use crate::codec::wire::NumOut;
+    match n {
+        NumOut::U64(n) => serde_json::Value::from(n),
+        NumOut::I64(n) => serde_json::Value::from(n),
+        NumOut::F64(n) => serde_json::Value::from(n),
+        NumOut::Count(count) => serde_json::json!(count),
+        NumOut::Null => serde_json::Value::Null,
+    }
+}
+
 impl IrUsage {
     /// Exact JSON rendering of one normalized billed class; compatibility values are used only
     /// for a legacy producer. Unknown/refused exact counts remain null, never invented zero.
     pub fn wire_count(&self, class: &str, whole: u64) -> serde_json::Value {
+        num_value(self.wire_count_out(class, whole))
+    }
+
+    /// [`IrUsage::wire_count`] as the number a writer writes (no tree).
+    pub fn wire_count_out(&self, class: &str, whole: u64) -> crate::codec::wire::NumOut {
+        use crate::codec::wire::NumOut;
         match &self.detail.exact_counts {
             Some(exact) => crate::codec::usage_count::exact_class(exact, class).map_or_else(
                 || {
                     if self.detail.refused_counts.is_empty() {
-                        serde_json::Value::from(0)
+                        NumOut::U64(0)
                     } else {
-                        serde_json::Value::Null
+                        NumOut::Null
                     }
                 },
-                |n| serde_json::json!(n),
+                NumOut::Count,
             ),
-            None => serde_json::Value::from(whole),
+            None => NumOut::U64(whole),
         }
     }
 
     /// Exact aggregate for wire dialects whose input includes caches or whose usage has a total.
     pub fn wire_total(&self, classes: &[&str], whole: u64) -> serde_json::Value {
+        num_value(self.wire_total_out(classes, whole))
+    }
+
+    /// [`IrUsage::wire_total`] as the number a writer writes (no tree).
+    pub fn wire_total_out(&self, classes: &[&str], whole: u64) -> crate::codec::wire::NumOut {
+        use crate::codec::wire::NumOut;
         if !self.detail.refused_counts.is_empty() {
-            return serde_json::Value::Null;
+            return NumOut::Null;
         }
         match &self.detail.exact_counts {
             Some(exact) => {
@@ -1184,9 +1208,9 @@ impl IrUsage {
                         .iter()
                         .filter_map(|c| crate::codec::usage_count::exact_class(exact, c)),
                 );
-                total.map_or(serde_json::Value::Null, |n| serde_json::json!(n))
+                total.map_or(NumOut::Null, NumOut::Count)
             }
-            None => serde_json::Value::from(whole),
+            None => NumOut::U64(whole),
         }
     }
 

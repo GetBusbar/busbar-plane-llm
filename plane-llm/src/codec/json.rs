@@ -27,6 +27,10 @@ pub use busbar_contract::json::Value;
 
 pub mod legacy;
 
+pub use busbar_contract::json::Deserializer;
+
+use crate::codec::wire::{self, Canon, Raw, Scratch, Str};
+
 /// The document forms the seam reads: the tree, or validity alone without building one.
 pub trait JsonDocument: Sized {
     /// Read `bytes` as this form.
@@ -127,6 +131,148 @@ fn within_bound(value: &Value) -> bool {
         }
     }
     true
+}
+
+/// Pass-through JSON as the IR owns it: canonical text (members in name order, the last of a
+/// repeated name, strings re-escaped, every number's lexeme verbatim), built once when it is read.
+/// A writer copies it; a writer that merges it with its own members reads them in order for free.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawJson(Box<[u8]>);
+
+impl RawJson {
+    /// `value` respelled into the allocation the IR keeps; `None` when it could not be read.
+    #[must_use]
+    pub fn capture(value: Raw<'_>, scratch: &mut Scratch) -> Option<RawJson> {
+        let mut out = Vec::with_capacity(value.bytes().len());
+        wire::respell(value, &mut out, scratch).then(|| Self(out.into_boxed_slice()))
+    }
+
+    /// JSON carried inside a JSON string (OpenAI `arguments`): the string is decoded into
+    /// `scratch.text`, checked by [`wire::document`], then captured; `None` when it is not one
+    /// document.
+    #[must_use]
+    pub fn capture_embedded(text: Str<'_>, scratch: &mut Scratch) -> Option<RawJson> {
+        let mut decoded = core::mem::take(&mut scratch.text);
+        decoded.clear();
+        decoded.extend(text.decoded());
+        let kept = wire::document(&decoded).ok().and_then(|document| {
+            let mut out = Vec::with_capacity(decoded.len());
+            wire::respell(document, &mut out, scratch).then(|| Self(out.into_boxed_slice()))
+        });
+        scratch.text = decoded;
+        kept
+    }
+
+    /// The text, as a value a writer copies.
+    #[must_use]
+    pub fn canon(&self) -> Canon<'_> {
+        Canon::from_canonical(&self.0)
+    }
+
+    /// The text `null`.
+    #[must_use]
+    pub fn null() -> RawJson {
+        Self(Box::from(b"null".as_slice()))
+    }
+
+    /// The text `{}`.
+    #[must_use]
+    pub fn empty_object() -> RawJson {
+        Self(Box::from(b"{}".as_slice()))
+    }
+
+    /// For unmarked dialects that still hold a tree: `value` in the plane's spelling.
+    #[must_use]
+    pub fn from_tree(value: &Value) -> RawJson {
+        let bytes = to_vec(value).unwrap_or_default();
+        let mut scratch = Scratch::default();
+        wire::document(&bytes)
+            .ok()
+            .and_then(|document| Self::capture(document, &mut scratch))
+            .unwrap_or_else(Self::null)
+    }
+
+    /// For unmarked dialects that still hold a tree: the value as the plane's tree.
+    #[must_use]
+    pub fn to_tree(&self) -> Value {
+        parse::<Value>(&self.0).unwrap_or_default()
+    }
+}
+
+/// Tests only: a tree compares with its text by meaning.
+impl PartialEq<Value> for RawJson {
+    fn eq(&self, other: &Value) -> bool {
+        self.to_tree() == *other
+    }
+}
+
+impl From<Value> for RawJson {
+    fn from(value: Value) -> Self {
+        Self::from_tree(&value)
+    }
+}
+
+/// The IR's unknown top-level members: an ordered map, so a writer reads them in wire order.
+pub type Extra = std::collections::BTreeMap<std::borrow::Cow<'static, str>, RawJson>;
+
+/// [`wire::Json`] over the plane's own tree.
+mod tree_reads {
+    use super::Value;
+    use crate::codec::wire::{Json, Kind};
+    use busbar_contract::json::{JsonContainerTrait, JsonType, JsonValueTrait};
+
+    impl<'a> Json<'a> for &'a Value {
+        type Elems = std::slice::Iter<'a, Value>;
+
+        fn kind(self) -> Kind {
+            match JsonValueTrait::get_type(self) {
+                JsonType::Null => Kind::Null,
+                JsonType::Boolean => Kind::Bool,
+                JsonType::Number => Kind::Number,
+                JsonType::String => Kind::String,
+                JsonType::Object => Kind::Object,
+                JsonType::Array => Kind::Array,
+            }
+        }
+
+        fn member(self, key: &str) -> Option<Self> {
+            JsonValueTrait::get(self, key)
+        }
+
+        fn elems(self) -> Self::Elems {
+            JsonContainerTrait::as_array(self)
+                .map_or(&[][..], |items| &items[..])
+                .iter()
+        }
+
+        fn as_bool(self) -> Option<bool> {
+            JsonValueTrait::as_bool(self)
+        }
+
+        fn as_u64(self) -> Option<u64> {
+            JsonValueTrait::as_u64(self)
+        }
+
+        fn as_i64(self) -> Option<i64> {
+            JsonValueTrait::as_i64(self)
+        }
+
+        fn as_f64(self) -> Option<f64> {
+            JsonValueTrait::as_f64(self)
+        }
+
+        fn lexeme(self) -> Option<&'a str> {
+            None
+        }
+
+        fn text_is(self, want: &str) -> bool {
+            JsonValueTrait::as_str(self) == Some(want)
+        }
+
+        fn text(self) -> Option<std::borrow::Cow<'a, str>> {
+            JsonValueTrait::as_str(self).map(std::borrow::Cow::Borrowed)
+        }
+    }
 }
 
 /// Sanitized one-line parse-error description for operator logs, never the raw library `Display`,

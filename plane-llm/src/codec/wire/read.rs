@@ -1,0 +1,698 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! Reading a document where it lies: [`document`] checks a body once, [`Raw`] is one value of it as
+//! spelled, [`Str`] and [`Num`] are the two scalars that keep their spelling. Nothing here builds a
+//! tree or allocates (but [`Str::decode`], the one way a reader makes a `String`).
+
+use super::canon::{each_sorted, Scratch};
+use crate::codec::json;
+use busbar_contract::spans::{scan, value_end};
+use std::borrow::Cow;
+
+/// Why a body was refused before anything read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// The body is not UTF-8.
+    NotUtf8,
+    /// The body nests deeper than [`json::MAX_JSON_DEPTH`].
+    TooDeep,
+    /// The body is not one JSON document.
+    NotJson,
+}
+
+/// Check one document once. After this every span taken from it is valid UTF-8, valid JSON and
+/// nested no deeper than [`json::MAX_JSON_DEPTH`]. No reader checks again. Returns the document's
+/// one value, outer whitespace removed.
+///
+/// # Errors
+/// [`Refused`], in the order: not UTF-8, too deep, not one JSON document.
+pub fn document(bytes: &[u8]) -> Result<Raw<'_>, Refused> {
+    if core::str::from_utf8(bytes).is_err() {
+        return Err(Refused::NotUtf8);
+    }
+    if busbar_contract::json::exceeds_max_depth(bytes, json::MAX_JSON_DEPTH) {
+        return Err(Refused::TooDeep);
+    }
+    json::parse::<serde::de::IgnoredAny>(bytes).map_err(|_| Refused::NotJson)?;
+    let start = past_ws(bytes, 0);
+    let end = value_end(bytes, start).ok_or(Refused::NotJson)?;
+    bytes.get(start..end).map(Raw).ok_or(Refused::NotJson)
+}
+
+/// What a value is, by its first byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// `null`
+    Null,
+    /// `true` or `false`
+    Bool,
+    /// A number.
+    Number,
+    /// A string.
+    String,
+    /// An array.
+    Array,
+    /// An object.
+    Object,
+}
+
+/// One JSON value where it lies in the caller's bytes: first byte to last byte, as spelled.
+#[derive(Clone, Copy)]
+pub struct Raw<'a>(&'a [u8]);
+
+impl<'a> Raw<'a> {
+    /// The value `bytes` holds, taken as it lies (the caller has checked it: [`document`], or a
+    /// span of one).
+    pub(crate) const fn new(bytes: &'a [u8]) -> Self {
+        Self(bytes)
+    }
+
+    /// The value's bytes, as spelled.
+    #[must_use]
+    pub const fn bytes(self) -> &'a [u8] {
+        self.0
+    }
+
+    /// What the value is.
+    #[must_use]
+    pub fn kind(self) -> Kind {
+        match self.0.first() {
+            Some(b'{') => Kind::Object,
+            Some(b'[') => Kind::Array,
+            Some(b'"') => Kind::String,
+            Some(b't' | b'f') => Kind::Bool,
+            Some(b'n') | None => Kind::Null,
+            Some(_) => Kind::Number,
+        }
+    }
+
+    /// Whether the value is `null`.
+    #[must_use]
+    pub fn is_null(self) -> bool {
+        self.kind() == Kind::Null
+    }
+
+    /// Whether the value is an object.
+    #[must_use]
+    pub fn is_object(self) -> bool {
+        self.kind() == Kind::Object
+    }
+
+    /// Whether the value is an array.
+    #[must_use]
+    pub fn is_array(self) -> bool {
+        self.kind() == Kind::Array
+    }
+
+    /// Whether the value is a string.
+    #[must_use]
+    pub fn is_string(self) -> bool {
+        self.kind() == Kind::String
+    }
+
+    /// Whether the value is a number.
+    #[must_use]
+    pub fn is_number(self) -> bool {
+        self.kind() == Kind::Number
+    }
+
+    /// The boolean, when the value is one.
+    #[must_use]
+    pub fn as_bool(self) -> Option<bool> {
+        match self.0 {
+            b"true" => Some(true),
+            b"false" => Some(false),
+            _ => None,
+        }
+    }
+
+    /// The string, when the value is one.
+    #[must_use]
+    pub fn str(self) -> Option<Str<'a>> {
+        self.is_string().then_some(Str(self.0))
+    }
+
+    /// The number, when the value is one.
+    #[must_use]
+    pub fn num(self) -> Option<Num<'a>> {
+        if self.is_number() {
+            core::str::from_utf8(self.0).ok().map(Num)
+        } else {
+            None
+        }
+    }
+
+    /// The lexeme parsed as the type (`str::parse`), which is how the tree read it. `-0` reads as 0
+    /// (today's tree reads it so); a lexeme with a fraction or an exponent is no `u64`.
+    #[must_use]
+    pub fn as_u64(self) -> Option<u64> {
+        let lexeme = self.num()?.lexeme();
+        if lexeme == "-0" {
+            return Some(0);
+        }
+        lexeme.parse().ok()
+    }
+
+    /// As [`Raw::as_u64`], for an `i64`.
+    #[must_use]
+    pub fn as_i64(self) -> Option<i64> {
+        self.num()?.lexeme().parse().ok()
+    }
+
+    /// As [`Raw::as_u64`], for an `f64`; `None` when it is not finite.
+    #[must_use]
+    pub fn as_f64(self) -> Option<f64> {
+        self.num()?
+            .lexeme()
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+    }
+
+    /// The value of the LAST member named `key` (a tree kept the last). `None` unless an object.
+    #[must_use]
+    pub fn member(self, key: &str) -> Option<Raw<'a>> {
+        let mut found = None;
+        scan(self.0, 0, |m| {
+            if m.is(key) {
+                found = self.0.get(m.value_start..m.value_end).map(Raw);
+            }
+        })?;
+        found
+    }
+
+    /// [`Raw::member`] for N names in ONE pass over the object. Use this, not N calls of `member`.
+    #[must_use]
+    pub fn pick<const N: usize>(self, keys: [&str; N]) -> [Option<Raw<'a>>; N] {
+        let mut found = [None; N];
+        let walked = scan(self.0, 0, |m| {
+            for (slot, key) in found.iter_mut().zip(keys.iter()) {
+                if m.is(key) {
+                    *slot = self.0.get(m.value_start..m.value_end).map(Raw);
+                }
+            }
+        });
+        if walked.is_none() {
+            return [None; N];
+        }
+        found
+    }
+
+    /// [`Raw::member`] along a path (`at(&["usageMetadata", "totalTokenCount"])`).
+    #[must_use]
+    pub fn at(self, path: &[&str]) -> Option<Raw<'a>> {
+        let mut at = self;
+        for key in path {
+            at = at.member(key)?;
+        }
+        Some(at)
+    }
+
+    /// The elements in order. Empty unless an array.
+    #[must_use]
+    pub fn elems(self) -> Elems<'a> {
+        Elems::new(self.0)
+    }
+
+    /// Each member a tree would hold (the last of a repeated name), in name order, which is the
+    /// order a tree iterated in. `each` returns false to stop. False when not an object, or stopped.
+    pub fn each_member(
+        self,
+        scratch: &mut Scratch,
+        mut each: impl FnMut(Str<'a>, Raw<'a>, &mut Scratch) -> bool,
+    ) -> bool {
+        each_sorted(self.0, scratch, |key, value, sc| {
+            each(Str(key), Raw(value), sc)
+        })
+    }
+
+    /// Whether two values are one tree value (a string by its characters, an object by its names, the
+    /// last of a repeat, and their values, an array by its elements, a number by its mantissa and
+    /// exponent). Replaces `a == b` on trees.
+    #[must_use]
+    pub fn same(self, other: Raw<'_>) -> bool {
+        same(self.0, other.0)
+    }
+}
+
+impl core::fmt::Debug for Raw<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&String::from_utf8_lossy(self.0))
+    }
+}
+
+/// A JSON string where it lies, quotes included, escapes not decoded.
+#[derive(Clone, Copy)]
+pub struct Str<'a>(&'a [u8]);
+
+impl<'a> Str<'a> {
+    /// The string `bytes` holds, quotes included.
+    pub(super) const fn new(bytes: &'a [u8]) -> Self {
+        Self(bytes)
+    }
+
+    /// The string as spelled, quotes included.
+    #[must_use]
+    pub const fn bytes(self) -> &'a [u8] {
+        self.0
+    }
+
+    /// Whether the decoded text equals `want`.
+    #[must_use]
+    pub fn is(self, want: &str) -> bool {
+        Unescaped::of(self.0).eq(want.bytes())
+    }
+
+    /// Whether the decoded text is empty.
+    #[must_use]
+    pub fn is_empty(self) -> bool {
+        self.0.len() <= 2
+    }
+
+    /// Whether the decoded text starts with `prefix`.
+    #[must_use]
+    pub fn starts_with(self, prefix: &str) -> bool {
+        let mut text = self.decoded();
+        prefix.bytes().all(|b| text.next() == Some(b))
+    }
+
+    /// The text itself when it spells no escape.
+    #[must_use]
+    pub fn plain(self) -> Option<&'a str> {
+        let inner = self.0.get(1..self.0.len().saturating_sub(1))?;
+        if inner.contains(&b'\\') {
+            return None;
+        }
+        core::str::from_utf8(inner).ok()
+    }
+
+    /// The decoded bytes.
+    #[must_use]
+    pub fn decoded(self) -> Unescaped<'a> {
+        Unescaped::of(self.0)
+    }
+
+    /// The decoded bytes against `other`.
+    #[must_use]
+    pub fn cmp_str(self, other: &str) -> core::cmp::Ordering {
+        Unescaped::of(self.0).cmp(other.bytes())
+    }
+
+    /// The text as the IR owns it: decoded once, straight from the body into the allocation the IR
+    /// keeps. The ONLY way a marked reader makes a `String`.
+    #[must_use]
+    pub fn decode(self) -> String {
+        let mut reader = json::Deserializer::from_slice(self.0);
+        <String as serde::Deserialize>::deserialize(&mut reader).unwrap_or_default()
+    }
+
+    /// The decoded text appended to a buffer the caller owns (an IR field, the op's buffer).
+    pub fn decode_into(self, text: &mut String) {
+        if let Some(plain) = self.plain() {
+            text.push_str(plain);
+            return;
+        }
+        let mut bytes = self.decoded();
+        let mut piece = [0u8; 4];
+        while let Some(first) = bytes.next() {
+            let want = match first {
+                0xC0..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xFF => 4,
+                _ => 1,
+            };
+            piece[0] = first;
+            for slot in piece.iter_mut().take(want).skip(1) {
+                *slot = bytes.next().unwrap_or(0);
+            }
+            if let Some(chars) = piece.get(..want).and_then(|b| core::str::from_utf8(b).ok()) {
+                text.push_str(chars);
+            }
+        }
+    }
+}
+
+impl core::fmt::Debug for Str<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&String::from_utf8_lossy(self.0))
+    }
+}
+
+/// A number where it lies: its lexeme. Written back byte for byte.
+#[derive(Clone, Copy)]
+pub struct Num<'a>(&'a str);
+
+impl<'a> Num<'a> {
+    /// The number as spelled.
+    #[must_use]
+    pub const fn lexeme(self) -> &'a str {
+        self.0
+    }
+}
+
+impl core::fmt::Debug for Num<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+/// The reading trait. Shared helpers that both tree dialects and span dialects call become generic
+/// over it, so there is one implementation and no second copy of the logic.
+pub trait Json<'a>: Copy {
+    /// The elements of an array of this kind.
+    type Elems: Iterator<Item = Self>;
+    /// What the value is.
+    fn kind(self) -> Kind;
+    /// The value of the last member named `key`.
+    fn member(self, key: &str) -> Option<Self>;
+    /// The elements in order; empty unless an array.
+    fn elems(self) -> Self::Elems;
+    /// The boolean.
+    fn as_bool(self) -> Option<bool>;
+    /// The number as a `u64`.
+    fn as_u64(self) -> Option<u64>;
+    /// The number as an `i64`.
+    fn as_i64(self) -> Option<i64>;
+    /// The number as an `f64`.
+    fn as_f64(self) -> Option<f64>;
+    /// A number as spelled; `None` where the representation holds no lexeme to borrow (the tree
+    /// impls: a tree's numbers are read through the typed accessors).
+    fn lexeme(self) -> Option<&'a str>;
+    /// Whether the value is the string `want`.
+    fn text_is(self, want: &str) -> bool;
+    /// The string, borrowed unless it spells an escape.
+    fn text(self) -> Option<Cow<'a, str>>;
+}
+
+impl<'a> Json<'a> for Raw<'a> {
+    type Elems = Elems<'a>;
+
+    fn kind(self) -> Kind {
+        Raw::kind(self)
+    }
+
+    fn member(self, key: &str) -> Option<Self> {
+        Raw::member(self, key)
+    }
+
+    fn elems(self) -> Elems<'a> {
+        Raw::elems(self)
+    }
+
+    fn as_bool(self) -> Option<bool> {
+        Raw::as_bool(self)
+    }
+
+    fn as_u64(self) -> Option<u64> {
+        Raw::as_u64(self)
+    }
+
+    fn as_i64(self) -> Option<i64> {
+        Raw::as_i64(self)
+    }
+
+    fn as_f64(self) -> Option<f64> {
+        Raw::as_f64(self)
+    }
+
+    fn lexeme(self) -> Option<&'a str> {
+        self.num().map(Num::lexeme)
+    }
+
+    fn text_is(self, want: &str) -> bool {
+        self.str().is_some_and(|text| text.is(want))
+    }
+
+    fn text(self) -> Option<Cow<'a, str>> {
+        let text = self.str()?;
+        Some(match text.plain() {
+            Some(plain) => Cow::Borrowed(plain),
+            None => Cow::Owned(text.decode()),
+        })
+    }
+}
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+/// The escape `serde_json` writes for `byte` inside a string, in `buf`: its length, or `None` for a
+/// byte written as it is.
+pub(super) fn escape(byte: u8, buf: &mut [u8; 6]) -> Option<usize> {
+    let short = match byte {
+        b'"' => b'"',
+        b'\\' => b'\\',
+        0x08 => b'b',
+        0x0c => b'f',
+        b'\n' => b'n',
+        b'\r' => b'r',
+        b'\t' => b't',
+        0..=0x1f => {
+            *buf = [
+                b'\\',
+                b'u',
+                b'0',
+                b'0',
+                HEX[usize::from(byte >> 4)],
+                HEX[usize::from(byte & 0x0f)],
+            ];
+            return Some(6);
+        }
+        _ => return None,
+    };
+    buf[0] = b'\\';
+    buf[1] = short;
+    Some(2)
+}
+
+/// The bytes of a JSON string, its escapes decoded, read where it is written.
+pub struct Unescaped<'a> {
+    raw: &'a [u8],
+    at: usize,
+    queue: [u8; 4],
+    next: usize,
+    len: usize,
+}
+
+impl<'a> Unescaped<'a> {
+    /// The string `quoted` writes, quotes included.
+    pub(super) fn of(quoted: &'a [u8]) -> Self {
+        Self {
+            raw: quoted
+                .get(1..quoted.len().saturating_sub(1))
+                .unwrap_or_default(),
+            at: 0,
+            queue: [0; 4],
+            next: 0,
+            len: 0,
+        }
+    }
+
+    fn hex4(&mut self) -> Option<u32> {
+        let digits = self.raw.get(self.at..self.at + 4)?;
+        let mut value = 0;
+        for &digit in digits {
+            value = value * 16 + char::from(digit).to_digit(16)?;
+        }
+        self.at += 4;
+        Some(value)
+    }
+
+    /// The first byte of the character a `\u` escape names (its digits next), the rest queued.
+    fn unicode(&mut self) -> Option<u8> {
+        let mut scalar = self.hex4()?;
+        if (0xD800..0xDC00).contains(&scalar)
+            && self.raw.get(self.at..self.at + 2) == Some(b"\\u".as_slice())
+        {
+            let resume = self.at;
+            self.at += 2;
+            match self.hex4() {
+                Some(low) if (0xDC00..0xE000).contains(&low) => {
+                    scalar = 0x1_0000 + ((scalar - 0xD800) << 10) + (low - 0xDC00);
+                }
+                _ => self.at = resume,
+            }
+        }
+        let n = char::from_u32(scalar)
+            .unwrap_or('\u{FFFD}')
+            .encode_utf8(&mut self.queue)
+            .len();
+        self.len = n;
+        self.next = 1;
+        Some(self.queue[0])
+    }
+}
+
+impl Iterator for Unescaped<'_> {
+    type Item = u8;
+
+    fn next(&mut self) -> Option<u8> {
+        if self.next < self.len {
+            let byte = self.queue[self.next];
+            self.next += 1;
+            return Some(byte);
+        }
+        let byte = *self.raw.get(self.at)?;
+        self.at += 1;
+        if byte != b'\\' {
+            return Some(byte);
+        }
+        let escaped = *self.raw.get(self.at)?;
+        self.at += 1;
+        Some(match escaped {
+            b'b' => 0x08,
+            b'f' => 0x0c,
+            b'n' => b'\n',
+            b'r' => b'\r',
+            b't' => b'\t',
+            b'u' => return self.unicode(),
+            other => other,
+        })
+    }
+}
+
+/// Whether two member names, as written, are one name.
+pub(super) fn key_is(a: &[u8], b: &[u8]) -> bool {
+    a == b || Unescaped::of(a).eq(Unescaped::of(b))
+}
+
+pub(super) fn past_ws(b: &[u8], mut at: usize) -> usize {
+    while matches!(b.get(at), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+        at += 1;
+    }
+    at
+}
+
+/// Where the last member of `object` named as `raw_key` (as written) has its value.
+fn last_value(object: &[u8], raw_key: &[u8]) -> Option<(usize, usize)> {
+    let mut found = None;
+    scan(object, 0, |m| {
+        if key_is(m.raw_key, raw_key) {
+            found = Some((m.value_start, m.value_end));
+        }
+    })?;
+    found
+}
+
+/// How many names `object` holds, a repeated one counted once.
+fn distinct_keys(object: &[u8]) -> Option<usize> {
+    let mut count = 0;
+    let mut sound = true;
+    scan(object, 0, |m| match last_value(object, m.raw_key) {
+        Some((at, _)) if at == m.value_start => count += 1,
+        Some(_) => {}
+        None => sound = false,
+    })?;
+    sound.then_some(count)
+}
+
+/// The elements of an array, in order, where they lie.
+#[derive(Clone)]
+pub struct Elems<'a> {
+    b: &'a [u8],
+    at: usize,
+    done: bool,
+}
+
+impl<'a> Elems<'a> {
+    /// The elements of `b`; none when it is no array.
+    pub(super) fn new(b: &'a [u8]) -> Self {
+        let open = past_ws(b, 0);
+        let is_array = b.get(open) == Some(&b'[');
+        Self {
+            b,
+            at: open + 1,
+            done: !is_array,
+        }
+    }
+}
+
+impl<'a> Iterator for Elems<'a> {
+    type Item = Raw<'a>;
+
+    fn next(&mut self) -> Option<Raw<'a>> {
+        if self.done {
+            return None;
+        }
+        let start = past_ws(self.b, self.at);
+        if self.b.get(start) == Some(&b']') {
+            self.done = true;
+            return None;
+        }
+        let Some(end) = value_end(self.b, start) else {
+            self.done = true;
+            return None;
+        };
+        let after = past_ws(self.b, end);
+        match self.b.get(after) {
+            Some(b',') => self.at = after + 1,
+            Some(b']') => self.at = after,
+            _ => self.done = true,
+        }
+        self.b.get(start..end).map(Raw)
+    }
+}
+
+fn is_number(first: u8) -> bool {
+    first == b'-' || first.is_ascii_digit()
+}
+
+/// A number's mantissa as written, and its exponent: whether it is negative, and its digits.
+type NumberParts<'n> = (&'n [u8], Option<(bool, &'n [u8])>);
+
+fn number_parts(number: &[u8]) -> NumberParts<'_> {
+    match number.iter().position(|c| matches!(c, b'e' | b'E')) {
+        None => (number, None),
+        Some(at) => {
+            let rest = &number[at + 1..];
+            let (negative, digits) = match rest.first() {
+                Some(b'-') => (true, &rest[1..]),
+                Some(b'+') => (false, &rest[1..]),
+                _ => (false, rest),
+            };
+            (&number[..at], Some((negative, digits)))
+        }
+    }
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.first(), b.first()) {
+        (Some(b'"'), Some(b'"')) => Unescaped::of(a).eq(Unescaped::of(b)),
+        (Some(b'{'), Some(b'{')) => same_objects(a, b),
+        (Some(b'['), Some(b'[')) => same_arrays(a, b),
+        (Some(&x), Some(&y)) if is_number(x) && is_number(y) => number_parts(a) == number_parts(b),
+        _ => false,
+    }
+}
+
+fn same_arrays(a: &[u8], b: &[u8]) -> bool {
+    let (mut x, mut y) = (Elems::new(a), Elems::new(b));
+    loop {
+        match (x.next(), y.next()) {
+            (None, None) => return true,
+            (Some(p), Some(q)) if same(p.0, q.0) => {}
+            _ => return false,
+        }
+    }
+}
+
+fn same_objects(a: &[u8], b: &[u8]) -> bool {
+    let mut equal = true;
+    let walked = scan(a, 0, |m| {
+        if !equal {
+            return;
+        }
+        match last_value(a, m.raw_key) {
+            Some((at, end)) if at == m.value_start => match last_value(b, m.raw_key) {
+                Some((other, other_end)) => equal = same(&a[at..end], &b[other..other_end]),
+                None => equal = false,
+            },
+            Some(_) => {}
+            None => equal = false,
+        }
+    });
+    let (names_a, names_b) = (distinct_keys(a), distinct_keys(b));
+    walked.is_some() && equal && names_a.is_some() && names_a == names_b
+}

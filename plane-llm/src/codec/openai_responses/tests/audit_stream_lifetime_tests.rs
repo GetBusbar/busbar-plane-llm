@@ -36,10 +36,10 @@ fn finalized_items_consume_aggregate_budget_before_cloning() {
     let writer = ResponsesWriter;
     writer.store_translate_cap(8);
     writer
-        .record_output_item(0, &serde_json::json!("abc"))
+        .record_output_item(0, &busbar_contract::json::json!("abc"))
         .unwrap();
     assert!(writer
-        .record_output_item(1, &serde_json::json!("def"))
+        .record_output_item(1, &busbar_contract::json::json!("def"))
         .is_err());
     assert_eq!(writer.stream().output_items.len(), 1);
     assert_eq!(writer.stream().finalized_bytes, 5);

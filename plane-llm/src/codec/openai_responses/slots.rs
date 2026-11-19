@@ -22,19 +22,28 @@
 )]
 
 use super::*;
+use crate::codec::json::legacy;
+use crate::codec::wire::{Arr, Obj, Raw, Scratch, Str};
 
 /// IR-08. `input_image.detail` → the IR detail. An unknown word is dropped with a warn rather than
 /// coerced onto a fidelity the caller did not ask for.
-pub(super) fn read_image_detail(
-    item: &serde_json::Value,
-) -> Option<crate::codec::ir::IrImageDetail> {
-    let word = item.get(keys::DETAIL).and_then(|d| d.as_str())?;
-    let detail = crate::codec::ir::IrImageDetail::parse(word);
+pub(super) fn read_image_detail(item: Raw<'_>) -> Option<crate::codec::ir::IrImageDetail> {
+    use crate::codec::ir::IrImageDetail as D;
+    let word = item.member(keys::DETAIL)?.str()?;
+    let detail = if word.is("auto") {
+        Some(D::Auto)
+    } else if word.is("low") {
+        Some(D::Low)
+    } else if word.is("high") {
+        Some(D::High)
+    } else {
+        None
+    };
     if detail.is_none() {
         crate::codec::drops::writer_drop!(
             crate::codec::drops::wire("input[].content[].detail"),
             &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-            [detail = word,],
+            [detail = word.plain().unwrap_or(""),],
             "dropping unknown input_image.detail on Responses ir parse: the word is not one of \
              auto/low/high; the image survives, its detail hint does not"
         );
@@ -44,13 +53,13 @@ pub(super) fn read_image_detail(
 
 /// IR-17. Which reasoning array a Responses `reasoning` item filled: `content[]` alone is full
 /// reasoning, `summary[]` alone a summary.
-pub(super) fn reasoning_kind(item: &serde_json::Value) -> Option<crate::codec::ir::IrThinkingKind> {
+pub(super) fn reasoning_kind(item: Raw<'_>) -> Option<crate::codec::ir::IrThinkingKind> {
     let has_text = |key: &str| {
-        item.get(key).and_then(|a| a.as_array()).is_some_and(|arr| {
-            arr.iter().any(|p| {
-                p.get(keys::TEXT)
-                    .and_then(|t| t.as_str())
-                    .is_some_and(|t| !t.is_empty())
+        item.member(key).is_some_and(|arr| {
+            arr.elems().any(|part| {
+                part.member(keys::TEXT)
+                    .and_then(Raw::str)
+                    .is_some_and(|text| !text.is_empty())
             })
         })
     };
@@ -61,23 +70,33 @@ pub(super) fn reasoning_kind(item: &serde_json::Value) -> Option<crate::codec::i
     }
 }
 
-/// IR-17 writer half: the `summary` / `content` members of a written `reasoning` item. A `Summary`
-pub(super) fn insert_reasoning_text(
-    item: &mut serde_json::Map<String, serde_json::Value>,
+/// IR-17 writer half: the `content` / `summary` members of a written `reasoning` item, in key order. A
+/// `Summary` fills `summary[]` alone; everything else is full reasoning: `content[]` with an empty
+/// `summary[]`.
+pub(super) fn write_reasoning_text(
     text: &str,
     kind: Option<crate::codec::ir::IrThinkingKind>,
+    obj: &mut Obj<'_, '_>,
 ) {
     if kind == Some(crate::codec::ir::IrThinkingKind::Summary) {
-        item.insert(
-            SUMMARY.to_string(),
-            serde_json::json!([{ (keys::TYPE): SUMMARY_TEXT, (keys::TEXT): text }]),
-        );
+        if let Some(mut summary) = obj.arr(SUMMARY) {
+            let mut part = summary.obj();
+            part.str(keys::TEXT, text);
+            part.str(keys::TYPE, SUMMARY_TEXT);
+            part.close();
+            summary.close();
+        }
     } else {
-        item.insert(SUMMARY.to_string(), serde_json::Value::Array(Vec::new()));
-        item.insert(
-            keys::CONTENT.to_string(),
-            serde_json::json!([{ (keys::TYPE): CONTENT_TYPE_REASONING_TEXT, (keys::TEXT): text }]),
-        );
+        if let Some(mut content) = obj.arr(keys::CONTENT) {
+            let mut part = content.obj();
+            part.str(keys::TEXT, text);
+            part.str(keys::TYPE, CONTENT_TYPE_REASONING_TEXT);
+            part.close();
+            content.close();
+        }
+        if let Some(summary) = obj.arr(SUMMARY) {
+            summary.close();
+        }
     }
 }
 
@@ -91,40 +110,46 @@ pub(super) fn own_signature(origin: Option<crate::codec::ir::IrSignatureOrigin>)
 }
 
 /// IR-10 (RSP-15). The Responses `tool_choice:{type:"allowed_tools", mode, tools:[…]}` form to the IR
-/// `(tool_choice, allowed_tools)` pair: the listed function tool names, and `Auto` (`mode:"auto"` or
-/// absent) / `Required` (`mode:"required"`).
+/// `(tool_choice, allowed_tools)` pair: the listed function tool names pushed on `into`, and `Auto`
+/// (`mode:"auto"` or absent) / `Required` (`mode:"required"`).
 pub(super) fn read_allowed_tools(
-    o: &serde_json::Map<String, serde_json::Value>,
-) -> Option<(crate::codec::ir::IrToolChoice, Vec<String>)> {
-    if o.get(keys::TYPE).and_then(|t| t.as_str()) != Some(keys::ALLOWED_TOOLS) {
+    o: Raw<'_>,
+    into: &mut Vec<String>,
+) -> Option<crate::codec::ir::IrToolChoice> {
+    if !o
+        .member(keys::TYPE)
+        .and_then(Raw::str)
+        .is_some_and(|t| t.is(keys::ALLOWED_TOOLS))
+    {
         return None;
     }
-    let choice = match o.get(keys::MODE).and_then(|m| m.as_str()) {
-        Some(keys::REQUIRED) => crate::codec::ir::IrToolChoice::Required,
-        _ => crate::codec::ir::IrToolChoice::Auto,
-    };
-    let mut names = Vec::new();
-    for t in o
-        .get(keys::TOOLS)
-        .and_then(|t| t.as_array())
-        .into_iter()
-        .flatten()
+    let choice = if o
+        .member(keys::MODE)
+        .and_then(Raw::str)
+        .is_some_and(|m| m.is(keys::REQUIRED))
     {
+        crate::codec::ir::IrToolChoice::Required
+    } else {
+        crate::codec::ir::IrToolChoice::Auto
+    };
+    for tool in o.member(keys::TOOLS).into_iter().flat_map(Raw::elems) {
+        let [kind, name] = tool.pick([keys::TYPE, keys::NAME]);
+        let kind = kind.and_then(Raw::str);
         match (
-            t.get(keys::TYPE).and_then(|v| v.as_str()),
-            t.get(keys::NAME).and_then(|v| v.as_str()),
+            kind.is_some_and(|k| k.is(keys::FUNCTION)),
+            name.and_then(Raw::str),
         ) {
-            (Some(keys::FUNCTION), Some(name)) => names.push(name.to_string()),
-            (kind, _) => crate::codec::drops::writer_drop!(
+            (true, Some(name)) => into.push(name.decode()),
+            _ => crate::codec::drops::writer_drop!(
                 crate::codec::drops::wire("tool_choice.tools[]"),
                 &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                [tool_type = kind.unwrap_or(""),],
+                [tool_type = kind.and_then(Str::plain).unwrap_or(""),],
                 "dropping a non-function entry from a Responses allowed_tools tool_choice on ir \
                  parse: the IR subset names function tools only"
             ),
         }
     }
-    Some((choice, names))
+    Some(choice)
 }
 
 /// IR-10 writer half: the subset as the Responses `allowed_tools` tool choice. `Required` →
@@ -132,17 +157,26 @@ pub(super) fn read_allowed_tools(
 pub(super) fn write_allowed_tools(
     names: &[String],
     choice: Option<&crate::codec::ir::IrToolChoice>,
-) -> serde_json::Value {
+    out: &mut Vec<u8>,
+) {
     let mode = if choice == Some(&crate::codec::ir::IrToolChoice::Required) {
         keys::REQUIRED
     } else {
         keys::AUTO
     };
-    let tools: Vec<serde_json::Value> = names
-        .iter()
-        .map(|n| serde_json::json!({ (keys::TYPE): keys::FUNCTION, (keys::NAME): n }))
-        .collect();
-    serde_json::json!({ (keys::TYPE): keys::ALLOWED_TOOLS, (keys::MODE): mode, (keys::TOOLS): tools })
+    let mut obj = Obj::open(out);
+    obj.str(keys::MODE, mode);
+    if let Some(mut tools) = obj.arr(keys::TOOLS) {
+        for name in names {
+            let mut tool = tools.obj();
+            tool.str(keys::NAME, name);
+            tool.str(keys::TYPE, keys::FUNCTION);
+            tool.close();
+        }
+        tools.close();
+    }
+    obj.str(keys::TYPE, keys::ALLOWED_TOOLS);
+    obj.close();
 }
 
 /// The members a Responses `web_search` tool carries that the IR models.
@@ -153,81 +187,126 @@ const WEB_SEARCH_KEYS: [&str; 4] = [
     keys::SEARCH_CONTEXT_SIZE,
 ];
 
-/// IR-11. A Responses hosted tool the IR models neutrally: `web_search` / `web_search_preview` to
-/// `WebSearch`, `code_interpreter` on an auto container to `CodeExecution`.
-pub(super) fn read_hosted_tool(tool: &serde_json::Value) -> Option<crate::codec::ir::IrHostedTool> {
-    let obj = tool.as_object()?;
-    match obj.get(keys::TYPE).and_then(|t| t.as_str())? {
-        keys::WEB_SEARCH | "web_search_preview" => {
-            if obj.keys().any(|k| !WEB_SEARCH_KEYS.contains(&k.as_str())) {
-                return None;
-            }
-            let mut search = crate::codec::ir::IrWebSearch::default();
-            if let Some(filters) = obj.get(FILTERS).filter(|f| !f.is_null()) {
-                let fobj = filters.as_object()?;
-                if fobj.keys().any(|k| k != keys::ALLOWED_DOMAINS) {
-                    return None;
-                }
-                search.allowed_domains = fobj
-                    .get(keys::ALLOWED_DOMAINS)
-                    .and_then(|d| d.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|d| d.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-            }
-            if let Some(loc) = obj.get(keys::USER_LOCATION).filter(|l| !l.is_null()) {
-                search.user_location = Some(crate::codec::ir::IrUserLocation::read_members(
-                    loc.as_object()?,
-                ));
-            }
-            if let Some(size) = obj.get(keys::SEARCH_CONTEXT_SIZE).filter(|s| !s.is_null()) {
-                search.search_context_size =
-                    Some(crate::codec::ir::IrVerbosity::parse(size.as_str()?)?);
-            }
-            Some(crate::codec::ir::IrHostedTool::WebSearch(search))
-        }
-        CODE_INTERPRETER => {
-            let auto_container = obj.get(keys::CONTAINER).is_some_and(|c| {
-                c.get(keys::TYPE).and_then(|t| t.as_str()) == Some(keys::AUTO)
-                    && c.as_object().is_some_and(|co| co.len() == 1)
-            });
-            (auto_container && obj.len() == 2)
-                .then_some(crate::codec::ir::IrHostedTool::CodeExecution)
-        }
+/// The members of the custom tool the IR models, beside its `type`.
+const CUSTOM_KEYS: [&str; 4] = [keys::NAME, keys::DESCRIPTION, keys::FORMAT, keys::TYPE];
 
-        keys::CUSTOM => crate::codec::ir::IrCustomTool::read_members(obj, &[keys::TYPE])
-            .map(crate::codec::ir::IrHostedTool::Custom),
-        _ => None,
+/// How many members the object `value` holds (the last of a repeated name, as a tree counts), and
+/// whether any is named outside `allowed`.
+fn members_within(value: Raw<'_>, allowed: &[&str], sc: &mut Scratch) -> Option<usize> {
+    let mut count = 0usize;
+    let mut foreign = false;
+    value.each_member(sc, |key, _, _| {
+        count += 1;
+        foreign = foreign || !allowed.iter().any(|name| key.is(name));
+        !foreign
+    });
+    (!foreign).then_some(count)
+}
+
+/// The `low` / `medium` / `high` word of a verbosity.
+fn verbosity(word: Str<'_>) -> Option<crate::codec::ir::IrVerbosity> {
+    use crate::codec::ir::IrVerbosity as V;
+    if word.is("low") {
+        Some(V::Low)
+    } else if word.is("medium") {
+        Some(V::Medium)
+    } else if word.is("high") {
+        Some(V::High)
+    } else {
+        None
     }
 }
 
-/// IR-11 writer half: a neutral hosted tool in Responses spelling, or `None` for a kind with no tool
-/// here (`WebFetch`), dropped with a warn.
-pub(super) fn write_hosted_tool(
-    tool: &crate::codec::ir::IrHostedTool,
-) -> Option<serde_json::Value> {
+/// IR-11. A Responses hosted tool the IR models neutrally: `web_search` / `web_search_preview` to
+/// `WebSearch`, `code_interpreter` on an auto container to `CodeExecution`, a `custom` tool.
+pub(super) fn read_hosted_tool(
+    tool: Raw<'_>,
+    sc: &mut Scratch,
+) -> Option<crate::codec::ir::IrHostedTool> {
+    if !tool.is_object() {
+        return None;
+    }
+    let kind = tool.member(keys::TYPE)?.str()?;
+    if kind.is(keys::WEB_SEARCH) || kind.is("web_search_preview") {
+        members_within(tool, &WEB_SEARCH_KEYS, sc)?;
+        let [filters, location, size] =
+            tool.pick([FILTERS, keys::USER_LOCATION, keys::SEARCH_CONTEXT_SIZE]);
+        let mut search = crate::codec::ir::IrWebSearch::default();
+        if let Some(filters) = filters.filter(|f| !f.is_null()) {
+            if !filters.is_object() {
+                return None;
+            }
+            members_within(filters, &[keys::ALLOWED_DOMAINS], sc)?;
+            for domain in filters
+                .member(keys::ALLOWED_DOMAINS)
+                .into_iter()
+                .flat_map(Raw::elems)
+            {
+                if let Some(domain) = domain.str() {
+                    search.allowed_domains.push(domain.decode());
+                }
+            }
+        }
+        if let Some(location) = location.filter(|l| !l.is_null()) {
+            if !location.is_object() {
+                return None;
+            }
+            let [city, region, country, timezone] = location.pick(USER_LOCATION_MEMBERS);
+            let word = |member: Option<Raw<'_>>| member.and_then(Raw::str).map(Str::decode);
+            search.user_location = Some(crate::codec::ir::IrUserLocation {
+                city: word(city),
+                region: word(region),
+                country: word(country),
+                timezone: word(timezone),
+            });
+        }
+        if let Some(size) = size.filter(|s| !s.is_null()) {
+            search.search_context_size = Some(verbosity(size.str()?)?);
+        }
+        Some(crate::codec::ir::IrHostedTool::WebSearch(search))
+    } else if kind.is(CODE_INTERPRETER) {
+        let auto_container = tool.member(keys::CONTAINER).is_some_and(|container| {
+            container
+                .member(keys::TYPE)
+                .and_then(Raw::str)
+                .is_some_and(|t| t.is(keys::AUTO))
+                && container.is_object()
+                && members_within(container, &[keys::TYPE], sc) == Some(1)
+        });
+        let members = members_within(tool, &[keys::TYPE, keys::CONTAINER], sc);
+        (auto_container && members == Some(2))
+            .then_some(crate::codec::ir::IrHostedTool::CodeExecution)
+    } else if kind.is(keys::CUSTOM) {
+        members_within(tool, &CUSTOM_KEYS, sc)?;
+        let [name, description, format] = tool.pick([keys::NAME, keys::DESCRIPTION, keys::FORMAT]);
+        let name = name?.str().filter(|n| !n.is_empty())?.decode();
+        let description = match description {
+            None => None,
+            Some(d) if d.is_null() => None,
+            Some(d) => Some(d.str()?.decode()),
+        };
+        // The IR holds a custom tool's grammar as a shared serde tree until #13 F4 (design 2.5).
+        let format = format.filter(|f| !f.is_null()).map(legacy::tree);
+        Some(crate::codec::ir::IrHostedTool::Custom(
+            crate::codec::ir::IrCustomTool {
+                name,
+                description,
+                format,
+            },
+        ))
+    } else {
+        None
+    }
+}
+
+/// The string members of an `approximate` user location, as the IR names them.
+const USER_LOCATION_MEMBERS: [&str; 4] = ["city", "region", "country", "timezone"];
+
+/// IR-11 writer half: a neutral hosted tool in Responses spelling written as the next element of `arr`, or
+/// nothing (and `false`) for a kind with no tool here (`WebFetch`), dropped with a warn.
+pub(super) fn write_hosted_tool(tool: &crate::codec::ir::IrHostedTool, arr: &mut Arr<'_>) -> bool {
     match tool {
         crate::codec::ir::IrHostedTool::WebSearch(search) => {
-            let mut out = serde_json::Map::new();
-            out.insert(keys::TYPE.to_string(), serde_json::json!(keys::WEB_SEARCH));
-            if !search.allowed_domains.is_empty() {
-                out.insert(
-                    FILTERS.to_string(),
-                    serde_json::json!({ (keys::ALLOWED_DOMAINS): search.allowed_domains }),
-                );
-            }
-            if let Some(loc) = &search.user_location {
-                out.insert(keys::USER_LOCATION.to_string(), loc.write_flat());
-            }
-            if let Some(size) = search.search_context_size {
-                out.insert(
-                    keys::SEARCH_CONTEXT_SIZE.to_string(),
-                    serde_json::json!(size.as_str()),
-                );
-            }
             if search.max_uses.is_some() || !search.blocked_domains.is_empty() {
                 crate::codec::drops::writer_drop!(
                     crate::codec::drops::TOOLS,
@@ -237,12 +316,55 @@ pub(super) fn write_hosted_tool(
                      `blocked_domains`; dropping them and keeping the tool (lossy-by-target)"
                 );
             }
-            Some(serde_json::Value::Object(out))
+            let mut obj = arr.obj();
+            if !search.allowed_domains.is_empty() {
+                if let Some(mut filters) = obj.obj(FILTERS) {
+                    if let Some(mut domains) = filters.arr(keys::ALLOWED_DOMAINS) {
+                        for domain in &search.allowed_domains {
+                            domains.str(domain);
+                        }
+                        domains.close();
+                    }
+                    filters.close();
+                }
+            }
+            if let Some(size) = search.search_context_size {
+                obj.str(keys::SEARCH_CONTEXT_SIZE, size.as_str());
+            }
+            obj.str(keys::TYPE, keys::WEB_SEARCH);
+            if let Some(location) = &search.user_location {
+                if let Some(mut loc) = obj.obj(keys::USER_LOCATION) {
+                    let words = [
+                        ("city", &location.city),
+                        ("country", &location.country),
+                        ("region", &location.region),
+                        ("timezone", &location.timezone),
+                    ];
+                    for (name, word) in words {
+                        if let Some(word) = word {
+                            loc.str(name, word);
+                        }
+                    }
+                    loc.str(
+                        keys::TYPE,
+                        crate::codec::ir::IrUserLocation::TYPE_APPROXIMATE,
+                    );
+                    loc.close();
+                }
+            }
+            obj.close();
+            true
         }
-        crate::codec::ir::IrHostedTool::CodeExecution => Some(serde_json::json!({
-            (keys::TYPE): CODE_INTERPRETER,
-            (keys::CONTAINER): { (keys::TYPE): keys::AUTO }
-        })),
+        crate::codec::ir::IrHostedTool::CodeExecution => {
+            let mut obj = arr.obj();
+            if let Some(mut container) = obj.obj(keys::CONTAINER) {
+                container.str(keys::TYPE, keys::AUTO);
+                container.close();
+            }
+            obj.str(keys::TYPE, CODE_INTERPRETER);
+            obj.close();
+            true
+        }
         crate::codec::ir::IrHostedTool::WebFetch(_) => {
             crate::codec::drops::writer_drop!(
                 crate::codec::drops::TOOLS,
@@ -251,14 +373,20 @@ pub(super) fn write_hosted_tool(
                 "responses writer: /v1/responses has no hosted URL-fetch tool; dropping it \
                  (lossy-by-target)"
             );
-            None
+            false
         }
-
-        crate::codec::ir::IrHostedTool::Custom(c) => {
-            let mut out = serde_json::Map::new();
-            out.insert(keys::TYPE.to_string(), serde_json::json!(keys::CUSTOM));
-            out.extend(c.write_members());
-            Some(serde_json::Value::Object(out))
+        crate::codec::ir::IrHostedTool::Custom(custom) => {
+            let mut obj = arr.obj();
+            if let Some(description) = &custom.description {
+                obj.str(keys::DESCRIPTION, description);
+            }
+            if let Some(format) = &custom.format {
+                legacy::put(obj.key(keys::FORMAT), format);
+            }
+            obj.str(keys::NAME, &custom.name);
+            obj.str(keys::TYPE, keys::CUSTOM);
+            obj.close();
+            true
         }
     }
 }

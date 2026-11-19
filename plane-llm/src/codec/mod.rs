@@ -113,6 +113,8 @@ pub mod eventstream;
 
 /// The plane's own depth-guarded JSON seam.
 pub mod json;
+/// JSON read and written where it lies, with no tree (design `DESIGN-plane-llm.md` 1.3, step W0).
+pub mod wire;
 
 /// Byte-level member splices: how a relayed body's governed members are edited.
 pub mod json_splice;
@@ -284,3 +286,8 @@ mod carry_probe_tests;
 #[cfg(test)]
 #[path = "tests/usage_tap_count_tests.rs"]
 mod usage_tap_count_tests;
+
+/// `codec::wire`: reading a document where it lies, writing one in key order, pass-through text.
+#[cfg(test)]
+#[path = "tests/wire_tests.rs"]
+mod wire_tests;

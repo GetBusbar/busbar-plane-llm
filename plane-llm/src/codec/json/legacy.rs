@@ -332,3 +332,97 @@ impl serde::Serialize for KeyOrdered<'_> {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------------
+// Bridges for the marked files (design 2.5). A marked file names no tree type; until F4 flips the IR
+// these three are where it meets a shared serde tree. All greppable by `legacy::`; F4 deletes them.
+// ---------------------------------------------------------------------------------------------------
+
+/// The shared (serde) tree of a value read in place; `Value::Null` when it cannot be read. At F4
+/// each call becomes `RawJson::capture(raw, scratch).unwrap_or_else(RawJson::null)`.
+#[must_use]
+pub fn tree(raw: crate::codec::wire::Raw<'_>) -> Value {
+    parse::<Value>(raw.bytes()).unwrap_or(Value::Null)
+}
+
+/// Write a shared tree's bytes (today's bytes) into the buffer a member was begun in
+/// (`legacy::put(obj.key(K), value)`); nothing when the member's name was won by a pass-through
+/// member. At F4 each call becomes `obj.canon(K, value.canon())`.
+pub fn put(out: Option<&mut Vec<u8>>, value: &Value) {
+    if let Some(out) = out {
+        write_into(out, value);
+    }
+}
+
+/// An object over the IR's unknown top-level members: the map is written to `scratch.text` as
+/// canonical text (members in name order, today's spelling) and the object opened over it. At F4 it
+/// becomes `Obj::open_over_extra`.
+pub fn open_over_extra<'o, 'r>(
+    out: &'o mut Vec<u8>,
+    extra: &'r serde_json::Map<String, Value>,
+    skip: &'r [&'r str],
+    clash: crate::codec::wire::Clash,
+    scratch: &'r mut crate::codec::wire::Scratch,
+) -> crate::codec::wire::Obj<'o, 'r> {
+    scratch.text.clear();
+    write_into(&mut scratch.text, extra);
+    let scratch: &'r crate::codec::wire::Scratch = scratch;
+    crate::codec::wire::Obj::open_over(
+        out,
+        crate::codec::wire::Canon::from_canonical(&scratch.text),
+        skip,
+        clash,
+    )
+}
+
+impl<'a> crate::codec::wire::Json<'a> for &'a Value {
+    type Elems = std::slice::Iter<'a, Value>;
+
+    fn kind(self) -> crate::codec::wire::Kind {
+        use crate::codec::wire::Kind;
+        match self {
+            Value::Null => Kind::Null,
+            Value::Bool(_) => Kind::Bool,
+            Value::Number(_) => Kind::Number,
+            Value::String(_) => Kind::String,
+            Value::Array(_) => Kind::Array,
+            Value::Object(_) => Kind::Object,
+        }
+    }
+
+    fn member(self, key: &str) -> Option<Self> {
+        Value::get(self, key)
+    }
+
+    fn elems(self) -> Self::Elems {
+        Value::as_array(self).map_or(&[][..], Vec::as_slice).iter()
+    }
+
+    fn as_bool(self) -> Option<bool> {
+        Value::as_bool(self)
+    }
+
+    fn as_u64(self) -> Option<u64> {
+        Value::as_u64(self)
+    }
+
+    fn as_i64(self) -> Option<i64> {
+        Value::as_i64(self)
+    }
+
+    fn as_f64(self) -> Option<f64> {
+        Value::as_f64(self)
+    }
+
+    fn lexeme(self) -> Option<&'a str> {
+        None
+    }
+
+    fn text_is(self, want: &str) -> bool {
+        Value::as_str(self) == Some(want)
+    }
+
+    fn text(self) -> Option<std::borrow::Cow<'a, str>> {
+        Value::as_str(self).map(std::borrow::Cow::Borrowed)
+    }
+}
