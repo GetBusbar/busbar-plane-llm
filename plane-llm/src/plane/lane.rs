@@ -176,9 +176,12 @@ impl ProviderKeys {
 }
 
 /// The route parameters (`Target.params`) this plane reads: the model's own request-shaping switches,
-/// where core states them (`default_max_tokens`, `reasoning`, `prompt_caching`, `context_max`).
+/// where core states them (`default_max_tokens`, `reasoning`, `prompt_caching`, `context_max`), and
+/// the validated full static request path (`path`, raw UTF-8 including any query).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Params {
+pub struct Params<'a> {
+    /// The configured static path, before wire encoding and caller/provider query precedence.
+    pub path: Option<&'a str>,
     /// The model's own output-token default.
     pub default_max_tokens: Option<u32>,
     /// Whether the model takes reasoning.
@@ -189,15 +192,20 @@ pub struct Params {
     pub context_max: Option<usize>,
 }
 
-impl Params {
+impl<'a> Params<'a> {
     /// Read the pairs core handed; an unknown name is another plane's or core's and is ignored, a value
     /// that does not read is ignored (core validated the route's configuration).
-    pub fn read<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> Params {
+    pub fn read(pairs: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> Params<'a> {
         let mut params = Params::default();
         for (name, value) in pairs {
             let Ok(value) = std::str::from_utf8(value) else {
                 continue;
             };
+            if name == "path" {
+                // Keep the configured bytes: whitespace in a path is encoded by the existing writer.
+                params.path = Some(value);
+                continue;
+            }
             let value = value.trim();
             match name {
                 "default_max_tokens" => params.default_max_tokens = value.parse().ok(),
@@ -224,7 +232,7 @@ pub struct TargetView<'a> {
     /// `Target.provider`.
     pub provider: &'a str,
     /// `Target.params`, read.
-    pub params: Params,
+    pub params: Params<'a>,
 }
 
 /// Why an attempt's far end cannot be served by this plane: the member is declined, never dialled.
@@ -276,7 +284,7 @@ pub fn of_target(
         model: asked.to_owned(),
         provider: target.upstream.to_owned(),
         dialect: decl.name,
-        path: None,
+        path: target.params.path.map(str::to_owned),
         path_base: (!base.is_empty()).then(|| base.to_owned()),
         options,
         upstream_model: (wire != asked).then(|| wire.to_owned()),
