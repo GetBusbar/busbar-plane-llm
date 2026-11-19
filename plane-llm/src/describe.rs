@@ -16,6 +16,7 @@ use busbar_plugin_abi::records::{tag as rec, Pod, Reply, Writer};
 
 use crate::codec::ir::open_class::OPEN_CLASSES;
 use crate::dialect::DIALECTS;
+use crate::route_record::{self, Admission};
 use crate::observations::profiles::CLASSES as TIER_CLASSES;
 
 /// The error numbers this plane's failures and log lines may carry (D_ERRORS): strictly ascending, the
@@ -56,6 +57,8 @@ pub(crate) struct Route {
     pub auth: u32,
     pub path: &'static str,
     pub cred_header: Option<&'static str>,
+    /// The route's record: scope, money, caller state, challenge (`route_record`).
+    pub admission: Admission,
 }
 
 /// The route ids, one per surface (what `request` switches on).
@@ -92,6 +95,22 @@ pub(crate) mod id {
     pub const NAMED: u32 = 15;
     /// Anthropic Messages on an ad-hoc provider and model (`/<provider>/<model>/v1/messages`).
     pub const ADHOC: u32 = 16;
+    /// OpenAI embeddings.
+    pub const EMBEDDINGS: u32 = 17;
+    /// OpenAI moderations.
+    pub const MODERATIONS: u32 = 18;
+    /// OpenAI image generation.
+    pub const IMAGES: u32 = 19;
+    /// OpenAI audio transcription.
+    pub const TRANSCRIPTIONS: u32 = 20;
+    /// OpenAI audio translation (transcription into English).
+    pub const TRANSLATIONS: u32 = 21;
+    /// OpenAI speech synthesis.
+    pub const SPEECH: u32 = 22;
+    /// Cohere v2 embeddings.
+    pub const COHERE_EMBED: u32 = 23;
+    /// Cohere v2 rerank.
+    pub const COHERE_RERANK: u32 = 24;
 }
 
 /// The recovery poll route's path pattern: core delivers `request` here with RQ_RECOVERY and the work
@@ -115,19 +134,28 @@ pub(crate) const ROUTES: &[Route] = &[
     },
     Route {
         flags: plane::ROUTE_CATALOG,
+        // Core builds the list of what the key may see among its pools; no money moves.
+        admission: Admission::listing(KIND_POOL),
         ..data(id::CATALOG, GET, "/v1/models")
     },
     Route {
         flags: plane::ROUTE_CATALOG,
+        // Core builds the list of what the key may see among its pools; no money moves.
+        admission: Admission::listing(KIND_POOL),
         ..data(id::CATALOG_BETA, GET, "/v1beta/models")
     },
     Route {
         // A listing of one name: core answers it with render(RENDER_CATALOG) over the names it shows.
         flags: plane::ROUTE_CATALOG,
+        // Core builds the list of what the key may see among its pools; no money moves.
+        admission: Admission::listing(KIND_POOL),
         ..data(id::MODEL, GET, "/v1/models/{*rest}")
     },
     Route {
         auth: plane::AUTH_SIGNED_INGRESS,
+        // The sender's signature admits it; no key is judged and no unit is opened here (the
+        // turn it reports was billed when it was accepted).
+        admission: Admission::free(),
         ..data(id::WEBHOOK, POST, "/v1/llm/webhooks/openai")
     },
     data(id::INTERACTIONS, POST, "/v1beta/interactions"),
@@ -142,9 +170,23 @@ pub(crate) const ROUTES: &[Route] = &[
     },
     data(id::NAMED, POST, "/{pool}/v1/messages"),
     data(id::ADHOC, POST, "/{provider}/{model}/v1/messages"),
+    // The one-shot operations of the OpenAI and Cohere dialects. Each names a model in its body
+    // (or its multipart form), walks core's pools and opens a unit, exactly as chat does.
+    data(id::EMBEDDINGS, POST, "/v1/embeddings"),
+    data(id::MODERATIONS, POST, "/v1/moderations"),
+    data(id::IMAGES, POST, "/v1/images/generations"),
+    data(id::TRANSCRIPTIONS, POST, "/v1/audio/transcriptions"),
+    data(id::TRANSLATIONS, POST, "/v1/audio/translations"),
+    data(id::SPEECH, POST, "/v1/audio/speech"),
+    data(id::COHERE_EMBED, POST, "/v2/embed"),
+    data(id::COHERE_RERANK, POST, "/v2/rerank"),
 ];
 
-/// An ordinary data route: principal-authenticated, no flags, no credential header.
+/// The scope kind core owns: a key's pools, walked by core.
+pub(crate) const KIND_POOL: &str = "pool";
+
+/// An ordinary data route: principal-authenticated, no flags, no credential header; the model it
+/// names is judged against the key's pools in core's walk, and it opens a unit.
 const fn data(id: u32, methods: u32, path: &'static str) -> Route {
     Route {
         id,
@@ -153,6 +195,7 @@ const fn data(id: u32, methods: u32, path: &'static str) -> Route {
         auth: plane::AUTH_PRINCIPAL,
         path,
         cred_header: None,
+        admission: Admission::walk(KIND_POOL),
     }
 }
 
@@ -383,6 +426,14 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
             auth: route.auth,
         };
         d.item(tag::D_ROUTE, &body_of(&rec, route.path.as_bytes()));
+        // The route's record: every route states it, so none can be mounted unadmitted.
+        d.item(
+            route_record::D_ROUTE_ADMISSION,
+            &route.admission.item(route.id),
+        );
+        if let Some(challenge) = route.admission.challenge_item(route.id) {
+            d.item(route_record::D_ROUTE_CHALLENGE, &challenge);
+        }
         if let Some(header) = route.cred_header {
             let rec = plane::RouteHeaderRec {
                 route: route.id,

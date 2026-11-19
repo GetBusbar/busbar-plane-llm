@@ -33,6 +33,7 @@ mod observations;
 mod options;
 mod plane;
 mod refusal;
+mod route_record;
 mod settings;
 
 pub use describe::ERRORS;
