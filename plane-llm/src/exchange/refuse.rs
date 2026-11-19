@@ -1,11 +1,9 @@
 //! A refusal, rendered: the status, head fields and body the caller reads, in the dialect envelope
 //! the previous release answered in.
 
-use crate::codec::framework::KIND_TIMEOUT;
 use crate::codec::protocol::{
-    APPLICATION_JSON, KIND_API_ERROR, KIND_AUTHENTICATION, KIND_INSUFFICIENT_QUOTA,
-    KIND_INVALID_REQUEST, KIND_NOT_FOUND, KIND_OVERLOADED, KIND_PERMISSION, KIND_RATE_LIMIT,
-    KIND_REQUEST_TOO_LARGE,
+    APPLICATION_JSON, KIND_API_ERROR, KIND_INSUFFICIENT_QUOTA, KIND_INVALID_REQUEST,
+    KIND_NOT_FOUND, KIND_OVERLOADED, KIND_PERMISSION, KIND_RATE_LIMIT, KIND_REQUEST_TOO_LARGE,
 };
 use busbar_plugin_abi::fail::refused;
 use serde::Serialize;
@@ -114,34 +112,6 @@ fn kind_of_status(status: u16) -> &'static str {
         413 => KIND_REQUEST_TOO_LARGE,
         _ => KIND_INVALID_REQUEST,
     }
-}
-
-/// The kind a hook's refusal wears, by the status the hook chose (the previous release's
-/// `reject_kind_for_status`): 429 a rate limit, 408 a timeout, the 503 of a load-bearing hook that
-/// could not answer overloaded (retryable), any status with no natural kind an invalid request.
-#[must_use]
-pub(crate) fn gate_kind(status: u16) -> &'static str {
-    match status {
-        401 => KIND_AUTHENTICATION,
-        403 => KIND_PERMISSION,
-        404 => KIND_NOT_FOUND,
-        408 => KIND_TIMEOUT,
-        429 => KIND_RATE_LIMIT,
-        503 => KIND_OVERLOADED,
-        _ => KIND_INVALID_REQUEST,
-    }
-}
-
-/// RENDER A HOOK'S REFUSAL in `envelope`'s dialect: the hook's own status and words, as the
-/// kernel's hook engine clamped and sanitised them.
-#[must_use]
-pub fn gate_refusal(
-    host: &dyn crate::codec::cells::CodecHost,
-    envelope: &str,
-    status: u16,
-    text: &str,
-) -> Rendered {
-    render(host, envelope, status, gate_kind(status), text, 0)
 }
 
 /// The sentence the previous release answered a model with when it named no pool and no configured

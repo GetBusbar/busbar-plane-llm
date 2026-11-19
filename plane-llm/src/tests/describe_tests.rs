@@ -281,3 +281,64 @@ fn only_the_input_and_output_token_classes_carry_an_expected_amount() {
         }
     }
 }
+
+/// THE EIGHT v1.5.5 ENDPOINTS ARE DECLARED (inbound gap G5): embeddings, moderations, images, the
+/// three audio operations, Cohere embed and rerank. Each is a POST a principal calls, walks core's
+/// pools and opens a unit, as chat does. The codec already serves each path; without its route
+/// core never mounts it.
+#[test]
+fn the_eight_one_shot_endpoints_are_declared() {
+    use crate::route_record::{Admission, Callers, Money, Scope};
+    let wanted = [
+        "/v1/embeddings",
+        "/v1/moderations",
+        "/v1/images/generations",
+        "/v1/audio/transcriptions",
+        "/v1/audio/translations",
+        "/v1/audio/speech",
+        "/v2/embed",
+        "/v2/rerank",
+    ];
+    for path in wanted {
+        let route = ROUTES
+            .iter()
+            .find(|route| route.path == path)
+            .unwrap_or_else(|| panic!("{path} is not declared"));
+        assert_eq!(route.methods, POST, "{path}");
+        assert_eq!(route.flags, 0, "{path}");
+        assert_eq!(route.auth, plane::AUTH_PRINCIPAL, "{path}");
+        assert_eq!(
+            route.admission,
+            Admission {
+                scope: Scope::Walk("pool"),
+                money: Money::Unit,
+                callers: Callers::Shared,
+                challenge: None,
+            },
+            "{path}"
+        );
+    }
+}
+
+/// EVERY ROUTE STATES ITS RECORD, and the record agrees with the route's class and callers: a
+/// listing walks the key's pools and moves no money; the signed webhook states scope none and
+/// money none; every other route walks `pool` with a unit. No route keeps state per caller.
+#[test]
+fn every_route_states_a_record_that_fits_its_class() {
+    use crate::route_record::{Callers, Money, Scope};
+    for route in ROUTES {
+        assert_eq!(route.admission.callers, Callers::Shared, "{}", route.path);
+        assert_eq!(route.admission.challenge, None, "{}", route.path);
+        if route.flags & plane::ROUTE_CATALOG != 0 {
+            assert_eq!(route.admission.scope, Scope::Walk("pool"), "{}", route.path);
+            assert_eq!(route.admission.money, Money::None, "{}", route.path);
+        } else if route.auth == plane::AUTH_SIGNED_INGRESS {
+            assert_eq!(route.admission.scope, Scope::None, "{}", route.path);
+            assert_eq!(route.admission.money, Money::None, "{}", route.path);
+        } else {
+            assert_eq!(route.auth, plane::AUTH_PRINCIPAL, "{}", route.path);
+            assert_eq!(route.admission.scope, Scope::Walk("pool"), "{}", route.path);
+            assert_eq!(route.admission.money, Money::Unit, "{}", route.path);
+        }
+    }
+}
