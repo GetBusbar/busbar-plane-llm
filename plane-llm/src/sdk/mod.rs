@@ -7,7 +7,6 @@
 //! host/plugin boundary.
 
 #[cfg(test)]
-pub mod auth_egress;
 pub mod codec;
 pub mod ir;
 pub mod protocol;

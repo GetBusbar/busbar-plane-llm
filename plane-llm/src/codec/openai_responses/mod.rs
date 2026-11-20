@@ -78,15 +78,6 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     streaming_content_type: Some(crate::codec::protocol::TEXT_EVENT_STREAM),
     array_stream_shim_key: None,
     native_tool_id_prefix: Some("call_"),
-    #[cfg(test)]
-    ingress_auth: IngressAuth::Bearer,
-
-    #[cfg(test)]
-    egress_auth_headers: None,
-    #[cfg(test)]
-    egress_auth_lane_constant: false,
-    #[cfg(test)]
-    egress_scheme: Some(EgressScheme::bearer()),
     stream_usage_requires_opt_in: false,
     requires_max_tokens: false,
     #[cfg(test)]

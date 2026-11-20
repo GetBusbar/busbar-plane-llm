@@ -111,34 +111,6 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     array_stream_shim_key: None,
 
     native_tool_id_prefix: Some("toolu_"),
-    #[cfg(test)]
-    ingress_auth: IngressAuth::Bearer,
-
-    #[cfg(test)]
-    egress_auth_headers: None,
-    #[cfg(test)]
-    egress_auth_lane_constant: false,
-    #[cfg(test)]
-    egress_scheme: Some(EgressScheme::Static {
-        families: &[
-            CredentialFamily {
-                prefix: CRED_PREFIX_API_KEY,
-                presented_as: CredentialHeader::Raw {
-                    header: HDR_X_API_KEY,
-                    trim_start: true,
-                },
-            },
-            CredentialFamily {
-                prefix: CRED_PREFIX_OAUTH,
-                presented_as: CredentialHeader::Bearer,
-            },
-        ],
-        own: CredentialHeader::Raw {
-            header: HDR_X_API_KEY,
-            trim_start: false,
-        },
-        passthrough: CredentialHeader::Bearer,
-    }),
     stream_usage_requires_opt_in: false,
     requires_max_tokens: true,
     #[cfg(test)]
@@ -604,15 +576,10 @@ const CITATION_TYPE_SEARCH_RESULT: &str = keys::SEARCH_RESULT_LOCATION;
 /// The sole valid `cache_control.type` Anthropic exposes today.
 const CACHE_KIND_EPHEMERAL: &str = "ephemeral";
 
-/// Header names used when attaching Anthropic credentials to upstream requests.
+/// The header an Anthropic client presents its key in (the ingress claim reads it), and the pinned
+/// API-version header.
 const HDR_X_API_KEY: &str = "x-api-key";
 const HDR_ANTHROPIC_VERSION: &str = "anthropic-version";
-
-/// Credential prefix strings used to classify a raw key into its native Anthropic scheme.
-#[cfg(test)]
-const CRED_PREFIX_API_KEY: &str = "sk-ant-api";
-#[cfg(test)]
-const CRED_PREFIX_OAUTH: &str = "sk-ant-oat";
 
 /// The upstream path this writer targets on the Anthropic Messages API.
 const PATH_UPSTREAM: &str = "/v1/messages";

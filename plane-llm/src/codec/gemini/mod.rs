@@ -155,15 +155,6 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     array_stream_shim_key: Some(GEMINI_JSON_ARRAY_SHIM_KEY),
 
     native_tool_id_prefix: None,
-    #[cfg(test)]
-    ingress_auth: IngressAuth::Bearer,
-
-    #[cfg(test)]
-    egress_auth_headers: None,
-    #[cfg(test)]
-    egress_auth_lane_constant: false,
-    #[cfg(test)]
-    egress_scheme: Some(EgressScheme::header(FIELD_X_GOOG_API_KEY)),
 
     stream_usage_requires_opt_in: false,
     requires_max_tokens: false,

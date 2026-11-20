@@ -4,14 +4,7 @@
 //! LLM dialect declarations and computed codec facade.
 
 use crate::codec::cells::CodecHost;
-#[cfg(test)]
-#[path = "tests/auth_descriptors.rs"]
-mod auth_descriptors;
-#[cfg(test)]
-pub use crate::sdk::auth_egress::EgressAuthHeaders;
 pub use crate::sdk::protocol::{IrError, EGRESS_UA_DEFAULT, KIND_NOT_FOUND, TEXT_EVENT_STREAM};
-#[cfg(test)]
-pub use auth_descriptors::{CredentialFamily, CredentialHeader, EgressScheme, IngressAuth};
 use busbar_contract::operation::OpVerb;
 pub use busbar_contract::protocol::{
     find_frame_terminator, sse_line_spans, HeadFields, SseFrames, APPLICATION_JSON,
@@ -132,22 +125,6 @@ pub struct ProtocolDecl {
     /// This protocol's NATIVE tool-call id prefix, or `None` when it carries no tool id on the wire
     pub native_tool_id_prefix: Option<&'static str>,
 
-    /// Which inbound auth scheme this protocol's clients present.
-    #[cfg(test)]
-    pub ingress_auth: IngressAuth,
-
-    /// This protocol's NATIVE egress credential-header builder, or `None` for a protocol whose
-    #[cfg(test)]
-    pub egress_auth_headers: Option<EgressAuthHeaders>,
-
-    /// Whether [`Self::egress_auth_headers`]'s output is LANE-CONSTANT: a pure function of the
-    #[cfg(test)]
-    pub egress_auth_lane_constant: bool,
-
-    /// This protocol's DECLARED egress scheme, which the kernel's egress-auth unit presents the
-    #[cfg(test)]
-    pub egress_scheme: Option<EgressScheme>,
-
     /// Whether a STREAMING response on this protocol reports token usage only when the request
     pub stream_usage_requires_opt_in: bool,
 
@@ -231,12 +208,6 @@ impl ProtocolDecl {
     #[must_use]
     pub fn claim_over(&self, path: &str, fields: HeadFields<'_>) -> Option<ClaimStrength> {
         (self.claims?)(fields, path)
-    }
-
-    /// True when this protocol authenticates INBOUND requests with SigV4 rather than a bearer
-    #[cfg(test)]
-    pub fn uses_sigv4_ingress_auth(&self) -> bool {
-        matches!(self.ingress_auth, IngressAuth::SigV4)
     }
 
     /// This protocol's neutral computed-codec facade ([`DialectCodec`]) — the 4th seam the

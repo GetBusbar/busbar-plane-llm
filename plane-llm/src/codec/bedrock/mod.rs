@@ -216,20 +216,6 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     array_stream_shim_key: None,
 
     native_tool_id_prefix: Some("tooluse_"),
-    #[cfg(test)]
-    ingress_auth: IngressAuth::SigV4,
-
-    #[cfg(test)]
-    egress_auth_headers: None,
-    #[cfg(test)]
-    egress_auth_lane_constant: false,
-    #[cfg(test)]
-    egress_scheme: Some(EgressScheme::SigV4 {
-        service: VENDOR_NAME,
-        region_of_host: declared_sigv4_region,
-        default_region: "us-east-1",
-        content_type: crate::codec::protocol::APPLICATION_JSON,
-    }),
 
     stream_usage_requires_opt_in: false,
     requires_max_tokens: false,
@@ -1229,52 +1215,6 @@ fn merge_marker_entries(a: Option<&[Value]>, b: Option<&[Value]>) -> Vec<Value> 
         out.extend_from_slice(entries);
     }
     out
-}
-
-/// The declared SigV4 region of an upstream `host` ([`EgressScheme::SigV4`]'s `region_of_host`):
-#[cfg(test)]
-fn declared_sigv4_region(host: &str) -> Option<&str> {
-    let region = derive_sigv4_region(host);
-    if region.is_none() {
-        tracing::warn!(host = %host, "could not derive AWS region from Bedrock endpoint host; defaulting SigV4 scope to us-east-1 (set a bedrock-runtime[-fips].<region>.amazonaws.com host)");
-    }
-    region
-}
-
-/// Derive the AWS region for the SigV4 scope from a Bedrock endpoint host. A bare
-/// `strip_prefix("bedrock-runtime.")` signs for the wrong region on non-vanilla endpoints, which
-/// AWS rejects as a 403 `SignatureDoesNotMatch`.
-#[cfg(test)]
-pub(crate) fn derive_sigv4_region(host: &str) -> Option<&str> {
-    fn looks_like_region(label: &str) -> bool {
-        let parts: Vec<&str> = label.split('-').collect();
-
-        if parts.len() < 3 || parts.iter().any(|p| p.is_empty()) {
-            return false;
-        }
-        let Some((last, leading)) = parts.split_last() else {
-            return false;
-        };
-        last.bytes().all(|x| x.is_ascii_digit())
-            && leading
-                .iter()
-                .all(|p| p.bytes().all(|x| x.is_ascii_alphabetic()))
-    }
-
-    let labels: Vec<&str> = host.split('.').collect();
-    for (i, label) in labels.iter().enumerate() {
-        if matches!(
-            *label,
-            "bedrock-runtime" | "bedrock-runtime-fips" | VENDOR_NAME | "bedrock-fips"
-        ) {
-            if let Some(next) = labels.get(i + 1) {
-                if looks_like_region(next) {
-                    return Some(next);
-                }
-            }
-        }
-    }
-    None
 }
 
 /// Read a Converse `image` block into an `IrBlock::Image`, or `None` when it has no usable source.
