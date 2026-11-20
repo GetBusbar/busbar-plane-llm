@@ -511,9 +511,10 @@ fn no_client_header_leaves_egress_unchanged() {
 
     let a = arrived("/v1/messages", &none, &body.replace("claude", "claude-key"));
     let r = build(HOST, &a, &none, &shaping(), "p", "claude-key").expect("built");
-    assert!(
-        field(&r, "anthropic-version").is_empty(),
-        "an api-key override declares no static field"
+    assert_eq!(
+        field(&r, "anthropic-version"),
+        [b"2023-06-01".as_slice()],
+        "a lane whose provider binds its own credential still speaks the pinned version (core presents the credential)"
     );
     let a = arrived(
         "/v1/messages",

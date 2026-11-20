@@ -17,7 +17,7 @@ use busbar_plugin_abi::records::{tag as rec, Pod, Reply, Writer};
 use crate::codec::ir::open_class::OPEN_CLASSES;
 use crate::dialect::DIALECTS;
 use crate::observations::profiles::CLASSES as TIER_CLASSES;
-use crate::route_record::{self, Admission};
+use crate::route_record::{self, Admission, Money};
 
 /// The error numbers this plane's failures and log lines may carry (D_ERRORS): strictly ascending, the
 /// live rows of `docs/diagnostics.json` (a test holds the two equal). Core renders
@@ -119,6 +119,8 @@ pub(crate) mod id {
     pub const ADMIN_POOLS: u32 = 25;
     /// The admin view of the plane's models (ROUTE_ADMIN `GET /models`).
     pub const ADMIN_MODELS: u32 = 26;
+    /// Anthropic token count (`POST /v1/messages/count_tokens`).
+    pub const COUNT_TOKENS: u32 = 27;
 }
 
 /// The recovery poll route's path pattern: core delivers `request` here with RQ_RECOVERY and the work
@@ -193,6 +195,16 @@ pub(crate) const ROUTES: &[Route] = &[
     // mount and runs its admin chain (ROUTE_ADMIN); no money moves.
     admin(id::ADMIN_POOLS, "/pools"),
     admin(id::ADMIN_MODELS, "/models"),
+    Route {
+        // Beside Messages, for the same callers: its body's model is walked and judged under the key's
+        // pools exactly as chat's, but no unit opens (Anthropic does not bill a count; the plane states
+        // no usage for it).
+        admission: Admission {
+            money: Money::None,
+            ..Admission::walk(KIND_POOL)
+        },
+        ..data(id::COUNT_TOKENS, POST, "/v1/messages/count_tokens")
+    },
 ];
 
 /// The walk kind this plane declares (ARCH D5): a key's pools, walked by core; a key is granted them

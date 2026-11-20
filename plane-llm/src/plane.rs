@@ -183,6 +183,8 @@ struct Relay {
     responded: bool,
     /// The client's response is complete (END written).
     ended: bool,
+    /// The route opens a unit (its admission moves money): only then are usage and the fee stated.
+    bills: bool,
     /// The request fee was incurred: the client's answer opened under a success status.
     fee: bool,
     /// The far end's last cumulative units.
@@ -562,6 +564,7 @@ impl Llm {
                 started: None,
                 responded: false,
                 ended: false,
+                bills: route_bills(req.route),
                 fee: false,
                 units: None,
                 failure: None,
@@ -969,13 +972,14 @@ fn write_piece(
         if !relay.responded {
             put_respond(out, head.status, &head.fields)?;
             relay.responded = true;
-            relay.fee |= (200..=299).contains(&head.status);
+            relay.fee |= relay.bills && (200..=299).contains(&head.status);
         }
     }
     if !piece.bytes.is_empty() && relay.responded {
         out.put(tag::BODY, &piece.bytes)?;
     }
-    if !units_empty(&piece.units) {
+    // A route that moves no money states no usage: no unit is open to carry it.
+    if relay.bills && !units_empty(&piece.units) {
         // USAGE is cumulative and core keeps the last value per class: a piece that states the totals already
         // written (every chunk after a stream's first usage report does) writes nothing again. The head's
         // piece always writes, because the fee row begins with it.
@@ -1061,6 +1065,14 @@ fn target_of(req: &PlaneReq<'_>) -> String {
         target.push_str(query);
         target
     }
+}
+
+/// Whether `route` opens a unit: every route but one this plane declares moving no money (a route it
+/// does not declare keeps billing, so no request escapes its unit by its id).
+fn route_bills(route: u32) -> bool {
+    !describe::ROUTES
+        .iter()
+        .any(|r| r.id == route && r.admission.money == crate::route_record::Money::None)
 }
 
 /// Whether `units` states nothing.

@@ -70,7 +70,7 @@ fn the_schema_and_open_agree_on_every_shape() {
         (r#"{"format":2,"discovery":{}}"#, false),
         (r#"{"format":2}"#, true),
         (
-            r#"{"format":2,"limits":{"default_max_tokens":50,"request_body_max_bytes":1024,"reasoning_effort_budgets":{"low":1}},"webhooks":{"openai_responses":true},"interactions":{"models":{}}}"#,
+            r#"{"format":2,"limits":{"default_max_tokens":50,"request_body_max_bytes":1024,"reasoning_effort_budgets":{"low":2048}},"webhooks":{"openai_responses":true},"interactions":{"models":{}}}"#,
             true,
         ),
         (
@@ -165,7 +165,7 @@ fn the_integer_tokens_match_opens_parser() {
         ),
         (
             "/$defs/budget/anyOf/0",
-            r#"{"limits":{"reasoning_effort_budgets":{"high":TOKEN}}}"#,
+            r#"{"limits":{"reasoning_effort_budgets":{"minimal":TOKEN}}}"#,
         ),
     ] {
         assert_eq!(
@@ -203,7 +203,14 @@ fn the_canonical_bag_names_only_the_planes_own_members() {
         .collect();
     assert_eq!(
         names,
-        ["format", "limits", "pools", "webhooks", "interactions", "discovery"]
+        [
+            "format",
+            "limits",
+            "pools",
+            "webhooks",
+            "interactions",
+            "discovery"
+        ]
     );
     let written = settle(b"{}")
         .unwrap()

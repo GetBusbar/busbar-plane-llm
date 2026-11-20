@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
+use crate::codec::anthropic::handler as count;
 use crate::codec::cells::{EgressCtx, EgressWire, IngressReject, OperationHandler};
 use crate::codec::egress_prep::EgressPrep;
 use crate::codec::protocol::{
@@ -1157,6 +1158,18 @@ pub fn build(
 ) -> Result<FarRequest, Answer> {
     let ingress = arrived.dialect;
     let lane = shaping.lane(member).ok_or_else(|| internal(ingress))?;
+    if arrived.operation == count::COUNT_TOKENS && !count::counts_tokens(lane) {
+        // A count goes only where the far end counts it; no member's dialect stands in for it.
+        return Err(Answer {
+            audit: Some("token count needs an anthropic member at its own messages path".into()),
+            ..answer(
+                ingress,
+                400,
+                KIND_INVALID_REQUEST,
+                count::NO_COUNTING_MEMBER,
+            )
+        });
+    }
     let handler = decl(ingress)
         .and_then(|d| d.handler)
         .and_then(|rh| rh.operation_handler(arrived.operation))

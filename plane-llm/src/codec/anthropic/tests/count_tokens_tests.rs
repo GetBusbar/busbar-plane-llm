@@ -30,7 +30,8 @@ const HEAD: &[(&[u8], &[u8])] = &[
 ];
 
 /// A count request as the Anthropic SDK writes it: no `max_tokens`, odd spacing and key order kept.
-const BODY: &str = r#"{"messages": [{"role":"user","content":"hello"}], "model":"claude", "system":"be brief"}"#;
+const BODY: &str =
+    r#"{"messages": [{"role":"user","content":"hello"}], "model":"claude", "system":"be brief"}"#;
 
 fn shaping() -> Shaping {
     Shaping::from_settings(&tree::shared(&json!({
@@ -68,7 +69,11 @@ fn count_tokens_resolves_to_its_own_operation_beside_messages() {
     assert_eq!(op.name(), "count_tokens");
     assert!(h.operation_handler(op).is_some(), "Anthropic serves it");
     assert_eq!(h.resolve_operation("/v1/messages", b""), Some(OpVerb::CHAT));
-    for path in ["/v1/messages/count_tokens/x", "/v1/messages/count", "/v1/count_tokens"] {
+    for path in [
+        "/v1/messages/count_tokens/x",
+        "/v1/messages/count",
+        "/v1/count_tokens",
+    ] {
         assert_eq!(h.resolve_operation(path, b""), None, "{path}");
     }
 }
@@ -91,7 +96,10 @@ fn count_tokens_requires_a_model_and_answers_in_the_anthropic_shape() {
     let a = arrived(BODY);
     assert_eq!(a.dialect, "anthropic");
     assert_eq!(a.operation.name(), "count_tokens");
-    assert_eq!(a.model, "claude", "the body's model names the pool or model core walks");
+    assert_eq!(
+        a.model, "claude",
+        "the body's model names the pool or model core walks"
+    );
 }
 
 #[test]
@@ -116,7 +124,11 @@ fn count_tokens_goes_to_the_members_count_path_with_its_wire_model() {
         .filter(|(n, _)| n == "anthropic-beta")
         .map(|(_, v)| v.as_slice())
         .collect();
-    assert_eq!(beta, [&b"token-counting-2024-11-01"[..]], "the caller's beta is relayed");
+    assert_eq!(
+        beta,
+        [&b"token-counting-2024-11-01"[..]],
+        "the caller's beta is relayed"
+    );
 }
 
 #[test]

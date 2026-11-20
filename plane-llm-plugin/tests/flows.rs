@@ -471,7 +471,10 @@ fn a_token_count_is_relayed_unchanged_never_billed_and_refused_where_no_member_c
     assert_eq!(last.audits[0].0, p::AUDIT_REJECTED);
     assert_eq!(last.audits[0].1, "egress.unrepresentable");
     let end = flight.end();
-    assert!(last.usage.is_empty() && end.usage.is_empty(), "nothing is billed");
+    assert!(
+        last.usage.is_empty() && end.usage.is_empty(),
+        "nothing is billed"
+    );
 }
 
 // ---- F-RELAY-MODEL: a relay never forwards a shadowed decision ----

@@ -186,8 +186,8 @@ fn a_probe_carries_the_lanes_static_fields_as_organic_traffic_does() {
     };
     assert_eq!(has(&keyed), has(&keyed_organic));
     assert!(
-        !has(&keyed),
-        "an api-key override's declaration carries no static field"
+        has(&keyed),
+        "a lane whose provider binds its own credential still speaks the pinned version"
     );
 }
 

@@ -347,9 +347,55 @@ fn every_route_states_a_record_that_fits_its_class() {
         } else {
             assert_eq!(route.auth, plane::AUTH_PRINCIPAL, "{}", route.path);
             assert_eq!(route.admission.scope, Scope::Walk("pool"), "{}", route.path);
-            assert_eq!(route.admission.money, Money::Unit, "{}", route.path);
+            // The token count alone walks without a unit: Anthropic does not bill a count.
+            let money = if route.id == id::COUNT_TOKENS {
+                Money::None
+            } else {
+                Money::Unit
+            };
+            assert_eq!(route.admission.money, money, "{}", route.path);
         }
     }
+}
+
+/// THE TOKEN COUNT IS DECLARED beside Messages: the same method, callers and caller class, the key's
+/// pools walked under `pool` (an ungranted model is refused before any dial), and no unit.
+#[test]
+fn the_count_tokens_route_is_declared_beside_messages_without_a_unit() {
+    use crate::route_record::{Admission, Callers, Money, Scope};
+    let find = |path: &str| {
+        ROUTES
+            .iter()
+            .find(|r| r.path == path)
+            .unwrap_or_else(|| panic!("{path} is not declared"))
+    };
+    let messages = find("/v1/messages");
+    let count = find("/v1/messages/count_tokens");
+    assert_eq!(count.id, id::COUNT_TOKENS);
+    assert_eq!(
+        (
+            count.methods,
+            count.flags,
+            count.caller,
+            count.auth,
+            count.cred_header
+        ),
+        (
+            messages.methods,
+            messages.flags,
+            messages.caller,
+            messages.auth,
+            messages.cred_header
+        )
+    );
+    assert_eq!(
+        count.admission,
+        Admission {
+            scope: Scope::Walk("pool"),
+            money: Money::None,
+            callers: Callers::Shared,
+        }
+    );
 }
 
 #[test]

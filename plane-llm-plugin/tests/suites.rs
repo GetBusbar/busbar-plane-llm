@@ -13,22 +13,25 @@ use busbar_plugin_test::errors;
 use busbar_plugin_test::fake_needs::FakeNeeds;
 use busbar_plugin_test::suites::{self, MigrateExpect, PlaneCase, PlaneIn};
 
-/// The canonical bag: format 3, every member defaulted.
-const CANONICAL: &[u8] = br#"{"format": 3}"#;
+/// The canonical bag: format 4, every member defaulted.
+const CANONICAL: &[u8] = br#"{"format": 4}"#;
 
 /// The canonical bag every member written (what a converted bag reads back as).
-const CANONICAL_FULL: &[u8] = br#"{"format": 3,
-    "limits": {"default_max_tokens": 2048,
-               "reasoning_effort_budgets": {"minimal": 1024, "low": 100, "medium": 8192, "high": 16384}},
+const CANONICAL_FULL: &[u8] = br#"{"format": 4,
+    "pools": {"fast": {"members": ["haiku"]},
+              "models": {"haiku": {"provider": "anthropic"}},
+              "limits": {"default_max_tokens": 2048,
+                         "reasoning_effort_budgets": {"minimal": 1024, "low": 2048, "medium": 8192, "high": 16384}}},
     "webhooks": {"openai_responses": true},
     "interactions": {"models": {}}, "discovery": {"codex": {"version":1,"profiles":[]}}}"#;
 
-/// What an operator wrote in 1.5.5: core's pools, providers and models beside the plane's own sections.
+/// What an operator wrote in 1.5.5: pools, providers and models beside the plane's own sections (the
+/// pools, models and the plane's limits keys move into its `pools:` block; providers are core's).
 const OLDER: &[u8] = br#"{
     "pools": {"fast": {"members": ["haiku"]}},
     "providers": {"anthropic": {"protocol": "anthropic", "base_url": "https://api.anthropic.com"}},
     "models": {"haiku": {"provider": "anthropic"}},
-    "limits": {"default_max_tokens": 2048, "reasoning_effort_budgets": {"low": 100}, "max_inflight": 9},
+    "limits": {"default_max_tokens": 2048, "reasoning_effort_budgets": {"low": 2048}, "max_inflight": 9},
     "webhooks": {"openai_responses": true}}"#;
 
 const ANTHROPIC_HEAD: &[Pair<'static>] = &[
@@ -135,7 +138,7 @@ fn a_1_5_5_bag_converts_and_hands_core_nothing_of_its_own() {
 fn settings_newer_than_the_plugin_are_refused() {
     suites::migrate(
         &busbar_plane_llm::PLUGIN,
-        br#"{"format": 4}"#,
+        br#"{"format": 5}"#,
         FakeNeeds::new(),
         MigrateExpect::Refused(refused::R_VERSION),
     );

@@ -206,7 +206,7 @@ mod tests {
             "providers": {"anthropic": {"protocol": "anthropic", "api_key": {"env": "K"}}},
             "models": {"haiku": {"provider": "anthropic"}},
             "limits": {"default_max_tokens": 2048, "request_body_max_bytes": 1024,
-                       "reasoning_effort_budgets": {"low": 100}, "max_inflight": 9},
+                       "reasoning_effort_budgets": {"low": 2048}, "max_inflight": 9},
             "webhooks": {"openai_responses": true}
         }))
         .unwrap();
@@ -220,7 +220,7 @@ mod tests {
                     "fast": {"members": ["haiku"]},
                     "models": {"haiku": {"provider": "anthropic"}},
                     "limits": {"default_max_tokens": 2048, "request_body_max_bytes": 1024,
-                               "reasoning_effort_budgets": {"minimal": 1024, "low": 100, "medium": 8192, "high": 16384}}
+                               "reasoning_effort_budgets": {"minimal": 1024, "low": 2048, "medium": 8192, "high": 16384}}
                 },
                 "webhooks": {"openai_responses": true},
                 "interactions": {"models": {}},
@@ -302,7 +302,7 @@ mod discovery_migration_tests {
     #[test]
     fn format_two_preserves_its_fields_and_adds_empty_discovery_once() {
         let old = json!({"format":2,"limits":{"default_max_tokens":23,"request_body_max_bytes":999,
-            "reasoning_effort_budgets":{"low":17}},"webhooks":{"openai_responses":true},
+            "reasoning_effort_budgets":{"low":2048}},"webhooks":{"openai_responses":true},
             "interactions":{"models":{"entry":{"account_namespace":"acct","pricing_modes":["standard"]}}}});
         let migrated = settle(&serde_json::to_vec(&old).unwrap()).unwrap();
         let canonical = migrated.write_back.as_ref().expect("format 2 migrates");
@@ -318,7 +318,7 @@ mod discovery_migration_tests {
         assert_eq!(value["pools"]["limits"]["request_body_max_bytes"], 999);
         assert_eq!(
             value["pools"]["limits"]["reasoning_effort_budgets"]["low"],
-            17
+            2048
         );
         let again = settle(canonical).unwrap();
         assert!(again.write_back.is_none());
