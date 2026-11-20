@@ -1482,6 +1482,16 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
         if !billed.is_empty() {
             faults.push(fault(4, format!("the refusal billed {billed:?}")));
         }
+        if !faults.is_empty() {
+            println!(
+                "XDIALECT-PLANE-SEEN llm {} {} read {:?} {} audit {:?}",
+                cell.label(),
+                cell.case,
+                read.status,
+                String::from_utf8_lossy(&read.body),
+                read.audit
+            );
+        }
         return (faults, None);
     }
 
@@ -1593,10 +1603,18 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
         },
     };
     let mut far_head = Reply::new();
-    let far_pairs_store = vec![(
+    let mut far_pairs_store = vec![(
         "content-type".to_owned(),
         far_content_type.as_bytes().to_vec(),
     )];
+    if let Some(extra) = answer["headers"].as_object() {
+        for (name, value) in extra {
+            far_pairs_store.push((
+                name.clone(),
+                value.as_str().unwrap_or("").as_bytes().to_vec(),
+            ));
+        }
+    }
     encode_upstream_head(&mut far_head, status, &pairs(&far_pairs_store), None, None)
         .expect("a head fits");
     let mut read = Told {
@@ -1618,6 +1636,19 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
     }
     if fed.is_ok() {
         fed = feed(&mut flight, p::P_END, &[]);
+    }
+    if fed.is_ok() && read.status.is_none() {
+        // The member failed and core's walk found no other: the caller reads the failure the plane
+        // classified, in its own dialect.
+        let mut exhausted = Reply::new();
+        encode_refusal(&mut exhausted, 503, refused::R_NO_ROUTE, "no member served")
+            .expect("a refusal fits");
+        fed = flight
+            .piece(p::FROM_CORE, p::P_EXHAUSTED, exhausted.as_bytes())
+            .map(|told| {
+                let taken = std::mem::take(&mut read);
+                read = taken.and(told);
+            });
     }
     let read = read.and(flight.end());
     if let Err(why) = fed {
@@ -1662,14 +1693,20 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
                 match serde_json::from_slice::<Value>(&read.body) {
                     Err(_) => faults.push(fault(3, "the caller's answer is not JSON")),
                     Ok(body) => {
-                        if let Err(why) =
-                            table
-                                .shapes
-                                .check(&cell.caller, &cell.op, MessageKind::Answer, &body)
-                        {
+                        // A failed far end's answer is read in the caller's error shape.
+                        let kind = if want_status >= 400 {
+                            MessageKind::Error
+                        } else {
+                            MessageKind::Answer
+                        };
+                        if let Err(why) = table.shapes.check(&cell.caller, &cell.op, kind, &body) {
                             faults.push(fault(
                                 3,
-                                format!("the caller reads no {} answer: {why}", cell.caller),
+                                format!(
+                                    "the caller reads no {} {}: {why}",
+                                    cell.caller,
+                                    kind.word()
+                                ),
                             ));
                         }
                         content = side["content"]
@@ -1900,6 +1937,16 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
             6,
             format!("the unit billed {usage:?}; the case bills {want:?}"),
         ));
+    }
+    if !faults.is_empty() {
+        // What the cell saw, for the one who reads the failure.
+        println!(
+            "XDIALECT-PLANE-SEEN llm {} {} sent {upstream_env} audit {:?} read {}",
+            cell.label(),
+            cell.case,
+            read.audit,
+            String::from_utf8_lossy(&read.body)
+        );
     }
     (faults, Some(Served { content, usage }))
 }

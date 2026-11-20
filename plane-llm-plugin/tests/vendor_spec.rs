@@ -65,6 +65,7 @@ use busbar_ports::plane::{
 use busbar_ports::PortError;
 use serde_json::{json, Value};
 
+#[path = "vendor_spec/readers.rs"]
 mod readers;
 
 // ---------------------------------------------------------------------------------------------------
