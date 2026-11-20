@@ -71,3 +71,20 @@ openai	responses	chat	whole	chat_tools	2	the far end is sent no responses reques
 openai	responses	chat	whole	chat_tools	4	fact `tool` reached responses as {"description":"The weather in a city.","name":"get_weath	XD-2-FIX-RESPONSES-STRICT
 responses	gemini	chat	stream	chat_gemini_tool_prompt_stream	4	fact `sse` was not carried: gemini has nothing at /query/alt	XD-2-GEMINI-SSE
 responses	gemini	chat	stream	chat_text_stream	4	fact `sse` was not carried: gemini has nothing at /query/alt	XD-2-GEMINI-SSE
+anthropic	responses	chat	whole	chat_image	2	the far end is sent no responses request: openai-openapi-91cc0564.yaml [schema]#/component	XD-2-FIX-RESPONSES-IMAGE-DETAIL
+anthropic	responses	chat	whole	chat_image	4	fact `image` reached responses as {"image_url":"data:image/png;base64,iVBORw0KGgo=","type"	XD-2-FIX-RESPONSES-IMAGE-DETAIL
+bedrock	responses	chat	whole	chat_image	2	the far end is sent no responses request: openai-openapi-91cc0564.yaml [schema]#/component	XD-2-FIX-RESPONSES-IMAGE-DETAIL
+bedrock	responses	chat	whole	chat_image	4	fact `image` reached responses as {"image_url":"data:image/png;base64,iVBORw0KGgo=","type"	XD-2-FIX-RESPONSES-IMAGE-DETAIL
+cohere	responses	chat	whole	chat_image	2	the far end is sent no responses request: openai-openapi-91cc0564.yaml [schema]#/component	XD-2-FIX-RESPONSES-IMAGE-DETAIL
+cohere	responses	chat	whole	chat_image	4	fact `image` reached responses as {"image_url":"data:image/png;base64,iVBORw0KGgo=","type"	XD-2-FIX-RESPONSES-IMAGE-DETAIL
+gemini	responses	chat	whole	chat_image	2	the far end is sent no responses request: openai-openapi-91cc0564.yaml [schema]#/component	XD-2-FIX-RESPONSES-IMAGE-DETAIL
+gemini	responses	chat	whole	chat_image	4	fact `image` reached responses as {"image_url":"data:image/png;base64,iVBORw0KGgo=","type"	XD-2-FIX-RESPONSES-IMAGE-DETAIL
+openai	anthropic	chat	whole	cx_logprobs	4	fact `logprobs` is dropped but the unit carries no `egress.control_unrepresentable` audit 	XD-2-FIX-LOGPROBS-AUDIT
+openai	anthropic	chat	whole	cx_logprobs	4	fact `top_logprobs` is dropped but the unit carries no `egress.control_unrepresentable` au	XD-2-FIX-LOGPROBS-AUDIT
+openai	bedrock	chat	whole	cx_logprobs	4	fact `logprobs` is dropped but the unit carries no `egress.control_unrepresentable` audit 	XD-2-FIX-LOGPROBS-AUDIT
+openai	bedrock	chat	whole	cx_logprobs	4	fact `top_logprobs` is dropped but the unit carries no `egress.control_unrepresentable` au	XD-2-FIX-LOGPROBS-AUDIT
+openai	cohere	chat	whole	cx_logprobs	4	fact `top_logprobs` is dropped but the unit carries no `egress.control_unrepresentable` au	XD-2-FIX-LOGPROBS-AUDIT
+openai	responses	chat	whole	chat_image	2	the far end is sent no responses request: openai-openapi-91cc0564.yaml [schema]#/component	XD-2-FIX-RESPONSES-IMAGE-DETAIL
+openai	responses	chat	whole	chat_image	4	fact `image` reached responses as {"image_url":"data:image/png;base64,iVBORw0KGgo=","type"	XD-2-FIX-RESPONSES-IMAGE-DETAIL
+responses	cohere	chat	whole	chat_image	4	fact `image` reached cohere as {"image_url":{"detail":"auto","url":"data:image/png;base64,	XD-2-FIX-RESPONSES-IMAGE-DETAIL
+responses	openai	chat	whole	chat_image	4	fact `image` reached openai as {"image_url":{"detail":"auto","url":"data:image/png;base64,	XD-2-FIX-RESPONSES-IMAGE-DETAIL

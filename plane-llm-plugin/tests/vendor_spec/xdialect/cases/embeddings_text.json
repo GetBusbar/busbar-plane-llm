@@ -117,8 +117,7 @@
               ]
             },
             "usageMetadata": {
-              "promptTokenCount": 4,
-              "totalTokenCount": 4
+              "promptTokenCount": 4
             }
           }
         }
