@@ -5,9 +5,9 @@ use crate::exchange::reply::{
     whole::{self, WholeCtx, WholeEnd},
 };
 use crate::sdk::codec::CodecHost;
+use crate::sdk::operation::OpVerb;
 use busbar_contract::{
     billing::Billing,
-    operation::OpVerb,
     protocol::HeadFields,
     upstream::{Disposition, StatusClass},
 };

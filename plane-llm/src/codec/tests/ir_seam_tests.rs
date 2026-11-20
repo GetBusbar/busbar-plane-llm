@@ -1050,7 +1050,8 @@ fn bedrock_video_names_never_become_unsupported_wire_members() {
 #[test]
 fn leaf_usage_taps_preserve_exact_counts_when_the_payload_is_malformed() {
     use crate::codec::cells::RequestHandler;
-    use busbar_contract::{operation::OpVerb, Count};
+    use crate::sdk::operation::OpVerb;
+    use busbar_contract::Count;
     let cohere = crate::codec::cohere::handler::CohereRequestHandler;
     let bedrock = crate::codec::bedrock::handler::BedrockRequestHandler;
     let handlers: [(&str, &dyn RequestHandler); 2] = [("cohere", &cohere), ("bedrock", &bedrock)];
@@ -1862,7 +1863,8 @@ fn gemini_interleaved_media_keeps_dense_bedrock_and_cohere_text_indices() {
 #[test]
 fn malformed_leaf_recovery_keeps_full_billing_variants() {
     use crate::codec::cells::RequestHandler;
-    use busbar_contract::{billing::Billing, operation::OpVerb};
+    use crate::sdk::operation::OpVerb;
+    use busbar_contract::billing::Billing;
     let cohere = crate::codec::cohere::handler::CohereRequestHandler;
     let bedrock = crate::codec::bedrock::handler::BedrockRequestHandler;
     let handlers: [(&str, &dyn RequestHandler); 2] = [("cohere", &cohere), ("bedrock", &bedrock)];
