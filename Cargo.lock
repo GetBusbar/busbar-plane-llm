@@ -335,6 +335,7 @@ version = "1.6.0"
 source = "git+https://github.com/GetBusbar/busbar.git?rev=2d21c13a157cfdb806b490c0b692d1f50ca34b35#2d21c13a157cfdb806b490c0b692d1f50ca34b35"
 dependencies = [
  "busbar-count",
+ "jsonschema",
  "memchr",
  "serde",
  "sonic-rs",
