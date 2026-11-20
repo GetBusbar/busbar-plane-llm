@@ -28,13 +28,13 @@ use crate::codec::dialect::{parse_sse_frame, write_sse_frame, SSE_DONE_SENTINEL}
 use crate::codec::ir::{IrDelta, IrStreamEvent, StreamDecodeState};
 use crate::codec::proto_codec::{protocol_for, Protocol, StreamFraming};
 use crate::codec::proto_stream::{response_to_ir_events, StreamTranslate};
-use crate::codec::protocol::{find_frame_terminator, ArrayStreamFramer};
+use crate::codec::protocol::find_frame_terminator;
 use crate::codec::protocol::{
     KIND_API_ERROR, KIND_AUTHENTICATION, KIND_INVALID_REQUEST, KIND_OVERLOADED, KIND_PERMISSION,
     KIND_RATE_LIMIT,
 };
 use crate::codec::test_host::HOST;
-use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait};
+use crate::common::tree::{self, json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
 use busbar_contract::http::StatusCode;
 
 const CELLS: &str = include_str!("../../tests/fixtures/wire-cells/cells.json");

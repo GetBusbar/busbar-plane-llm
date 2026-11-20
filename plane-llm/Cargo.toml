@@ -59,5 +59,10 @@ tracing-subscriber = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 getrandom = { workspace = true }
 
+# The wipe proofs' own binary (`tests/invoke_request_wipe.rs`) runs on the allocator the busbar binary ships
+# this plane under, so its freed-memory scan sees what production leaves behind.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tikv-jemallocator = { workspace = true }
+
 [package.metadata.busbar]
 build-script = "publishes the driver proofs to the composition root through the links metadata"

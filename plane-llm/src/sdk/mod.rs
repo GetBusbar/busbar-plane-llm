@@ -17,6 +17,4 @@ pub mod upstream;
 #[path = "tests/secret_json_canonical.rs"]
 mod secret_json_canonical;
 
-#[cfg(test)]
-#[path = "tests/invoke_request_wipe.rs"]
-mod invoke_request_wipe;
+// The wipe proofs (`tests/invoke_request_wipe.rs`) are their own test binary, on the shipped allocator.
