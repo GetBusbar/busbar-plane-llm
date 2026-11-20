@@ -37,11 +37,21 @@ fn the_routes_follow_the_describe_rules() {
         } else if r.flags & plane::ROUTE_CATALOG != 0 {
             assert_eq!(special, 0);
             assert_eq!(r.methods, GET, "a catalog route is a listing");
+        } else if r.flags & plane::ROUTE_ADMIN != 0 {
+            assert_eq!(
+                r.flags,
+                plane::ROUTE_ADMIN,
+                "ROUTE_ADMIN combines with no bit"
+            );
+            assert_eq!(r.methods, GET, "an admin view is GET only");
+            assert_eq!(
+                r.auth,
+                plane::AUTH_OPERATOR,
+                "an admin route is AUTH_OPERATOR"
+            );
+            assert!(r.cred_header.is_none());
         }
-        assert_eq!(
-            r.flags & (plane::ROUTE_ADMIN | plane::ROUTE_LINE | plane::ROUTE_UPGRADE),
-            0
-        );
+        assert_eq!(r.flags & (plane::ROUTE_LINE | plane::ROUTE_UPGRADE), 0);
         assert!(r.path.starts_with('/'));
         if let Some(h) = r.cred_header {
             assert!(r.auth & (plane::AUTH_PRINCIPAL | plane::AUTH_OPTIONAL) != 0);
@@ -330,7 +340,8 @@ fn every_route_states_a_record_that_fits_its_class() {
         if route.flags & plane::ROUTE_CATALOG != 0 {
             assert_eq!(route.admission.scope, Scope::Walk("pool"), "{}", route.path);
             assert_eq!(route.admission.money, Money::None, "{}", route.path);
-        } else if route.auth == plane::AUTH_SIGNED_INGRESS {
+        } else if route.auth == plane::AUTH_SIGNED_INGRESS || route.flags & plane::ROUTE_ADMIN != 0
+        {
             assert_eq!(route.admission.scope, Scope::None, "{}", route.path);
             assert_eq!(route.admission.money, Money::None, "{}", route.path);
         } else {
@@ -385,4 +396,26 @@ fn every_route_states_the_caller_class_its_mask_means() {
         };
         assert_eq!(r.caller, class, "route {}", r.id);
     }
+}
+
+/// THE ADMIN VIEWS (ARCH D4): `/pools` and `/models` are the plane's ROUTE_ADMIN routes, and the OpenAPI
+/// fragment covers exactly them and states no `security` (core adds its admin auth).
+#[test]
+fn the_admin_views_are_declared_with_their_fragment() {
+    let admin: BTreeSet<&str> = ROUTES
+        .iter()
+        .filter(|r| r.flags & plane::ROUTE_ADMIN != 0)
+        .map(|r| r.path)
+        .collect();
+    assert_eq!(admin, BTreeSet::from(["/models", "/pools"]));
+    let fragment: Value = tree::read_str(ADMIN_OPENAPI);
+    let paths: BTreeSet<&str> = fragment
+        .as_object()
+        .expect("an object")
+        .iter()
+        .map(|(key, _)| key)
+        .filter(|key| *key != "components")
+        .collect();
+    assert_eq!(paths, admin);
+    assert!(!ADMIN_OPENAPI.contains("\"security\""));
 }

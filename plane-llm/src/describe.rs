@@ -500,7 +500,7 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
             route: route.id,
             class: route.caller,
         };
-        d.item(tag::D_ROUTE_CALLER, caller.as_bytes());
+        d.item(tag::D_ROUTE_CALLER, &body_of(&caller, &[]));
         // The route's record: every route states it, so none can be mounted unadmitted.
         d.item(
             route_record::D_ROUTE_ADMISSION,
