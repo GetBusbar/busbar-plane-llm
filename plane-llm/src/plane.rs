@@ -398,8 +398,8 @@ impl Plane for Llm {
                     let mut names = Vec::new();
                     for record in Records::new(arg.get()) {
                         let record = record?;
-                        // CAT_MEMBER, or the older CAT_MODEL core sends until its catalog reader moves.
-                        if record.tag == tag::CAT_MEMBER || record.tag == tag::CAT_MODEL {
+                        // One CAT_MEMBER per granted member (the retired CAT_MODEL is not read).
+                        if record.tag == tag::CAT_MEMBER {
                             names.push(record.text()?.to_owned());
                         }
                     }
