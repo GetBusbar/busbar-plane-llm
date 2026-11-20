@@ -238,18 +238,19 @@ fn lane_options(
         .collect()
 }
 
-/// A pool member, bare (`model-name`) or rich (`{ model, reasoning, context_max, … }`).
+/// A pool member, bare (`model-name`) or rich (`{ name | model, reasoning, context_max, … }`): its
+/// model read as the block's judge reads it ([`crate::pools::member_model`]).
 fn member(v: &Value) -> Option<(Member, Option<usize>)> {
+    let model = crate::pools::member_model(v)?.to_string();
     match v {
-        Value::String(s) => Some((
+        Value::String(_) => Some((
             Member {
-                model: s.clone(),
+                model,
                 reasoning: None,
             },
             None,
         )),
         Value::Object(o) => {
-            let model = o.get("model")?.as_str()?.to_string();
             let reasoning = o.get("reasoning").and_then(Value::as_bool);
             let context_max = o
                 .get("context_max")
