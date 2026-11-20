@@ -67,6 +67,12 @@ fn no_declared_path_continues_below_a_catch_all() {
     for r in ROUTES.iter().filter(|r| r.path.starts_with("/model/")) {
         assert_eq!(r.cred_header, Some("authorization"), "{}", r.path);
         assert_eq!(r.methods, POST, "{}", r.path);
+        assert_eq!(
+            r.states_usage,
+            !r.path.ends_with("/count-tokens"),
+            "Bedrock bills no token count: {}",
+            r.path
+        );
     }
 }
 

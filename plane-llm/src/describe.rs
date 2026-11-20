@@ -85,7 +85,7 @@ pub(crate) mod id {
     pub const GEMINI_BETA: u32 = 5;
     /// Gemini stable models (`/v1/models/<model>:<action>`).
     pub const GEMINI_STABLE: u32 = 6;
-    /// Bedrock Converse and ConverseStream.
+    /// Bedrock InvokeModel (`/model/{model}/invoke`).
     pub const BEDROCK: u32 = 7;
     /// `GET /v1/models`.
     pub const CATALOG: u32 = 8;
@@ -131,6 +131,10 @@ pub(crate) mod id {
     pub const BEDROCK_CONVERSE: u32 = 28;
     /// Bedrock ConverseStream (`/model/{model}/converse-stream`).
     pub const BEDROCK_CONVERSE_STREAM: u32 = 29;
+    /// Bedrock InvokeModelWithResponseStream (`/model/{model}/invoke-with-response-stream`).
+    pub const BEDROCK_INVOKE_STREAM: u32 = 30;
+    /// Bedrock CountTokens (`/model/{model}/count-tokens`).
+    pub const BEDROCK_COUNT_TOKENS: u32 = 31;
 }
 
 /// The label facts this plane declares (D_FACT_KEY, FK_LABEL) and states in each request answer: the
@@ -161,14 +165,33 @@ pub(crate) const ROUTES: &[Route] = &[
         span: Some("gemini_ingress"),
         ..data(id::GEMINI_STABLE, POST, "/v1/models/{*rest}")
     },
+    // Bedrock's runtime operations, each declared explicitly (core's router refuses a `/model/{*rest}`
+    // catch-all beside any `/model/{model}/<op>` path). A Bedrock caller signs each request with SigV4 in
+    // `authorization`: not a Standard Webhooks signature, so AUTH_PRINCIPAL with the credential header
+    // stated (§12.11 route credential header). The two operations the documented spans name carry them.
     Route {
-        // A Bedrock caller signs each request with SigV4 in `authorization`: not a Standard Webhooks
-        // signature, so AUTH_PRINCIPAL with the credential header stated (§12.11 route credential header).
         cred_header: Some("authorization"),
-        ..data(id::BEDROCK, POST, "/model/{*rest}")
+        ..data(id::BEDROCK, POST, "/model/{model}/invoke")
     },
-    // The two operations the documented spans name get their own routes (one span per route); the
-    // rest of `/model/...` (invoke and its stream) stays on the route above.
+    Route {
+        cred_header: Some("authorization"),
+        ..data(
+            id::BEDROCK_INVOKE_STREAM,
+            POST,
+            "/model/{model}/invoke-with-response-stream",
+        )
+    },
+    Route {
+        // Bedrock does not bill a token count: the unit counts the request and seals its audit record,
+        // and nothing is priced (as Anthropic's count).
+        cred_header: Some("authorization"),
+        states_usage: false,
+        ..data(
+            id::BEDROCK_COUNT_TOKENS,
+            POST,
+            "/model/{model}/count-tokens",
+        )
+    },
     Route {
         cred_header: Some("authorization"),
         span: Some("bedrock_converse"),
