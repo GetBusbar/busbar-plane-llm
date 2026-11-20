@@ -290,6 +290,29 @@ const fn admin(id: u32, path: &'static str) -> Route {
 /// the instance's admin mount. It states no `security`: core adds its configured admin auth.
 pub(crate) const ADMIN_OPENAPI: &str = include_str!("admin_openapi.json");
 
+/// Where this plane's registration members sit in its `pools:` block (D_UPSTREAM_PATH): every model is one
+/// member. Core consumes its own connection fields of each before the plane reads the block.
+pub(crate) const MEMBER_PATH: &str = "/models/*";
+
+/// Where this plane's member groups sit in its `pools:` block (D_GROUP_PATH): every pool is a top-level
+/// entry. The block's reserved keys (`models`, `limits`, core's own words) carry no group setting.
+pub(crate) const GROUP_PATH: &str = "/*";
+
+/// The 1.5.5 names of this plane's billable classes (D_LEGACY_CLASS): the stored usage columns, the API
+/// members and the rate-card fields, each with the class it now is. Core's migrate reads only this map.
+pub(crate) const LEGACY_CLASSES: &[(&str, &str)] = &[
+    ("tokens_input", "input"),
+    ("tokens_output", "output"),
+    ("tokens_cache_read", "cache_read"),
+    ("tokens_cache_write", "cache_write"),
+    ("tokens_cache_creation", "cache_write"),
+    ("input_utok", "input"),
+    ("output_utok", "output"),
+    ("cache_read_utok", "cache_read"),
+    ("cache_write_utok", "cache_write"),
+    ("per_request_fee", FEE_CLASS),
+];
+
 /// The legacy (1.5.5) root keys core's migrate moves into this plane's block (D_ADOPTS_ROOT), as
 /// `(from, into)` dotted paths. `limits.request_body_max_bytes` is not one: it stays core's inbound
 /// body cap as well (the 1.5.5 value is copied into `pools.limits`, never moved).
@@ -542,6 +565,14 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
         d.item_nested(tag::D_ADOPTS_ROOT, |w| {
             w.put_text(tag::AR_FROM, from)?;
             w.put_text(tag::AR_INTO, into)
+        });
+    }
+    d.upstream_path(MEMBER_PATH);
+    d.item_text(tag::D_GROUP_PATH, GROUP_PATH);
+    for &(from, class) in LEGACY_CLASSES {
+        d.item_nested(tag::D_LEGACY_CLASS, |w| {
+            w.put_text(tag::LG_FROM, from)?;
+            w.put_text(tag::LG_CLASS, class)
         });
     }
     d.item(tag::D_SESSION_CEILING_S, &session_ceiling_item());

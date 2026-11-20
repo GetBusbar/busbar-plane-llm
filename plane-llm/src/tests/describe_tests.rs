@@ -510,3 +510,28 @@ fn the_documented_spans_are_stated() {
         assert!(charset(name));
     }
 }
+
+/// Every 1.5.5 usage column, API member and rate-card field maps to a class this plane declares, and
+/// every token class has its 1.5.5 names.
+#[test]
+fn every_legacy_name_maps_to_a_declared_class() {
+    let classes: BTreeSet<&str> = usage_classes().map(|(class, _)| class).collect();
+    let froms: BTreeSet<&str> = LEGACY_CLASSES.iter().map(|(from, _)| *from).collect();
+    assert_eq!(
+        froms.len(),
+        LEGACY_CLASSES.len(),
+        "a legacy name is listed twice"
+    );
+    assert!(LEGACY_CLASSES.len() <= 64);
+    for (from, class) in LEGACY_CLASSES {
+        assert!(classes.contains(class), "{from} -> {class}");
+    }
+    for token in TOKEN_CLASSES {
+        assert!(
+            LEGACY_CLASSES.iter().any(|(_, class)| *class == token),
+            "{token} has its 1.5.5 names"
+        );
+    }
+    assert_eq!(MEMBER_PATH, "/models/*");
+    assert_eq!(GROUP_PATH, "/*");
+}
