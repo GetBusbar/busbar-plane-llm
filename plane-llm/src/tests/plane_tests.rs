@@ -333,3 +333,17 @@ fn chat_declares_its_capabilities() {
         None
     );
 }
+
+/// THE TOKEN COUNT MOVES NO MONEY on the unit it opens (owner ruling, 19 Nov): core counts it against
+/// the request limits and audits it, but Anthropic bills nothing for a count, so the plane states no
+/// usage and no request fee for it. Messages on the same unit admission still bill; a route this plane
+/// never declared keeps billing (fail-closed: an unknown route is never served free).
+#[test]
+fn count_tokens_states_no_usage_and_no_fee_on_the_unit_it_opens() {
+    assert!(!route_bills(id::COUNT_TOKENS), "a count is never billed");
+    assert!(route_bills(id::MESSAGES), "a message bills");
+    assert!(route_bills(id::NAMED) && route_bills(id::MODERATIONS));
+    assert!(!route_bills(id::CATALOG), "a listing opens no unit");
+    let undeclared = describe::ROUTES.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+    assert!(route_bills(undeclared), "an undeclared route keeps billing");
+}

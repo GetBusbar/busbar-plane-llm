@@ -347,21 +347,19 @@ fn every_route_states_a_record_that_fits_its_class() {
         } else {
             assert_eq!(route.auth, plane::AUTH_PRINCIPAL, "{}", route.path);
             assert_eq!(route.admission.scope, Scope::Walk("pool"), "{}", route.path);
-            // The token count alone walks without a unit: Anthropic does not bill a count.
-            let money = if route.id == id::COUNT_TOKENS {
-                Money::None
-            } else {
-                Money::Unit
-            };
-            assert_eq!(route.admission.money, money, "{}", route.path);
+            // The token count included: a unit opens, so core counts it against the request limits.
+            assert_eq!(route.admission.money, Money::Unit, "{}", route.path);
         }
     }
 }
 
-/// THE TOKEN COUNT IS DECLARED beside Messages: the same method, callers and caller class, the key's
-/// pools walked under `pool` (an ungranted model is refused before any dial), and no unit.
+/// THE TOKEN COUNT IS DECLARED beside Messages and governed as one (owner ruling, 19 Nov): the same
+/// method, callers and caller class, the key's pools walked under `pool` (an ungranted model is refused
+/// before any dial), and the same admission: a unit opens, so core admits the count against the key's
+/// and its groups' request limits and seals its one audit record. No money moves on it: the plane states
+/// no usage and no request fee for a count (`plane_tests`).
 #[test]
-fn the_count_tokens_route_is_declared_beside_messages_without_a_unit() {
+fn the_count_tokens_route_is_declared_beside_messages_and_admitted_as_one() {
     use crate::route_record::{Admission, Callers, Money, Scope};
     let find = |path: &str| {
         ROUTES
@@ -392,10 +390,11 @@ fn the_count_tokens_route_is_declared_beside_messages_without_a_unit() {
         count.admission,
         Admission {
             scope: Scope::Walk("pool"),
-            money: Money::None,
+            money: Money::Unit,
             callers: Callers::Shared,
         }
     );
+    assert_eq!(count.admission, messages.admission);
 }
 
 #[test]

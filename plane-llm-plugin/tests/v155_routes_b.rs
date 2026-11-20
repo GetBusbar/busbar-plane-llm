@@ -58,8 +58,10 @@ fn audio_form(model: &str, extra: &[(&str, &str)]) -> Vec<u8> {
     body.extend_from_slice(b"\r\n");
     for (name, value) in extra {
         body.extend_from_slice(
-            format!("--v155b\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
-                .as_bytes(),
+            format!(
+                "--v155b\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
         );
     }
     body.extend_from_slice(b"--v155b--\r\n");
@@ -360,7 +362,10 @@ fn v155_routes_b_transcription_reads_the_form_relays_the_audio_and_bills_its_sec
 
     let attempt = flight.upstream("openai", "whisper-wire", "oa");
     let sent = sent_to(&attempt, "/v1/audio/transcriptions");
-    assert!(holds(&sent, AUDIO), "the audio bytes reach the member untouched");
+    assert!(
+        holds(&sent, AUDIO),
+        "the audio bytes reach the member untouched"
+    );
     assert!(
         holds(&sent, b"name=\"model\"\r\n\r\nwhisper-wire\r\n"),
         "the member's wire model: {}",
@@ -473,7 +478,11 @@ fn v155_routes_b_audio_form_without_a_model_is_refused_unbilled() {
             flight.told.text()
         );
         let all = Told::default().and(flight.end());
-        assert!(all.usage.is_empty(), "{path}: nothing billed: {:?}", all.usage);
+        assert!(
+            all.usage.is_empty(),
+            "{path}: nothing billed: {:?}",
+            all.usage
+        );
     }
 }
 
@@ -504,7 +513,11 @@ fn v155_routes_b_a_refused_transcription_bills_nothing() {
     };
     assert_eq!(last.status, Some(400), "{}", last.text());
     let all = last.and(flight.end());
-    assert_eq!(all.usage_of("per_request"), None, "no fee for a failed request");
+    assert_eq!(
+        all.usage_of("per_request"),
+        None,
+        "no fee for a failed request"
+    );
     assert_eq!(all.usage_of("audio_ms"), None);
 }
 
@@ -535,7 +548,10 @@ fn v155_routes_b_speech_relays_binary_audio_and_bills_its_characters() {
     let answer = flight.feed(200, &[("content-type", "audio/mpeg")], AUDIO);
     assert_eq!(answer.status, Some(200), "{}", answer.text());
     assert!(answer.ended);
-    assert_eq!(answer.body, AUDIO, "the audio reaches the caller byte for byte");
+    assert_eq!(
+        answer.body, AUDIO,
+        "the audio reaches the caller byte for byte"
+    );
     assert_eq!(answer.header("content-type").as_deref(), Some("audio/mpeg"));
     let all = answer.and(flight.end());
     assert_eq!(
@@ -605,7 +621,12 @@ fn v155_routes_b_cohere_embed_relays_and_bills_its_input_tokens() {
             "texts":["hello","world"],"meta":{"api_version":{"version":"2"},"billed_units":{"input_tokens":4}}}"#,
     );
     assert_eq!(answer.status, Some(200), "{}", answer.text());
-    assert_eq!(answer.json()["embeddings"]["float"][1][0], 0.3, "{}", answer.text());
+    assert_eq!(
+        answer.json()["embeddings"]["float"][1][0],
+        0.3,
+        "{}",
+        answer.text()
+    );
     let all = answer.and(flight.end());
     assert_eq!(all.usage_of("input"), Some(4), "{:?}", all.usage);
     assert_eq!(all.usage_of("per_request"), Some(1));
@@ -661,9 +682,18 @@ fn v155_routes_b_cohere_without_a_model_is_refused_unbilled() {
     ] {
         let flight = Flight::open(&port, route, "POST", path, JSON, body);
         assert!(!flight.told.forward, "{path}: not forwarded");
-        assert_eq!(flight.told.status, Some(400), "{path}: {}", flight.told.text());
+        assert_eq!(
+            flight.told.status,
+            Some(400),
+            "{path}: {}",
+            flight.told.text()
+        );
         let all = Told::default().and(flight.end());
-        assert!(all.usage.is_empty(), "{path}: nothing billed: {:?}", all.usage);
+        assert!(
+            all.usage.is_empty(),
+            "{path}: nothing billed: {:?}",
+            all.usage
+        );
     }
 }
 
@@ -713,7 +743,12 @@ fn v155_routes_b_a_get_is_not_allowed() {
     ] {
         let flight = Flight::open(&port, route, "GET", path, JSON, b"");
         assert!(!flight.told.forward, "{path}");
-        assert_eq!(flight.told.status, Some(405), "{path}: {}", flight.told.text());
+        assert_eq!(
+            flight.told.status,
+            Some(405),
+            "{path}: {}",
+            flight.told.text()
+        );
         let all = Told::default().and(flight.end());
         assert!(all.usage.is_empty(), "{path}: {:?}", all.usage);
     }

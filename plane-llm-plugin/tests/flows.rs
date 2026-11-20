@@ -180,11 +180,24 @@ impl Flight {
         head: &[(&'static str, &'static str)],
         body: &[u8],
     ) -> Flight {
+        Flight::open_as(port, route, AUTH_PRINCIPAL, method, path, head, body)
+    }
+
+    /// One arrival core admitted under the AUTH_* class `auth`.
+    fn open_as(
+        port: &Arc<dyn PlanePort>,
+        route: u32,
+        auth: u32,
+        method: &str,
+        path: &str,
+        head: &[(&'static str, &'static str)],
+        body: &[u8],
+    ) -> Flight {
         let heads = pairs(head);
         let req = PlaneIn {
             route,
             flags: 0,
-            auth: AUTH_PRINCIPAL,
+            auth,
             method,
             path,
             query: "",
@@ -1179,11 +1192,12 @@ fn native_interactions_are_refused_until_a_model_is_opted_in() {
 }
 
 #[test]
-fn the_webhook_receiver_serves_nothing_until_switched_on_and_refuses_what_does_not_read() {
+fn the_openai_webhook_receiver_serves_nothing_until_switched_on_and_refuses_what_does_not_read() {
     let off = port(CANONICAL);
-    let flight = Flight::open(
+    let flight = Flight::open_as(
         &off,
         route::WEBHOOK,
+        p::AUTH_SIGNED_INGRESS,
         "POST",
         "/v1/llm/webhooks/openai",
         JSON,
@@ -1192,9 +1206,10 @@ fn the_webhook_receiver_serves_nothing_until_switched_on_and_refuses_what_does_n
     assert_eq!(flight.told.status, Some(404));
     let _ = flight.end();
     let on = port(br#"{"format": 2, "webhooks": {"openai_responses": true}}"#);
-    let flight = Flight::open(
+    let flight = Flight::open_as(
         &on,
         route::WEBHOOK,
+        p::AUTH_SIGNED_INGRESS,
         "POST",
         "/v1/llm/webhooks/openai",
         JSON,
@@ -1202,6 +1217,75 @@ fn the_webhook_receiver_serves_nothing_until_switched_on_and_refuses_what_does_n
     );
     assert_eq!(flight.told.status, Some(400), "{}", flight.told.text());
     let _ = flight.end();
+}
+
+/// SIGNED INGRESS (COMPLIANCE L3): OpenAI signs each delivery per Standard Webhooks (webhook-id,
+/// webhook-timestamp, webhook-signature over id.timestamp.body); core verifies that signature over the
+/// exact body and claims the webhook-id against replay before the plane sees a byte. The plane serves
+/// a delivery only when core says it applied AUTH_SIGNED_INGRESS to this request.
+const DELIVERY: &[u8] =
+    br#"{"id":"evt_1","type":"response.completed","created_at":1719000000,"data":{"id":"resp_abc"}}"#;
+
+#[test]
+fn an_openai_webhook_delivery_core_verified_as_signed_is_acknowledged() {
+    let on = port(br#"{"format": 2, "webhooks": {"openai_responses": true}}"#);
+    let flight = Flight::open_as(
+        &on,
+        route::WEBHOOK,
+        p::AUTH_SIGNED_INGRESS,
+        "POST",
+        "/v1/llm/webhooks/openai",
+        JSON,
+        DELIVERY,
+    );
+    assert_eq!(flight.told.status, Some(200), "{}", flight.told.text());
+    assert!(
+        !flight.told.forward,
+        "a delivery is answered here, never forwarded"
+    );
+    assert_eq!(
+        flight.told.text(),
+        r#"{"received":true,"response_id":"resp_abc","type":"response.completed"}"#
+    );
+    let _ = flight.end();
+}
+
+#[test]
+fn an_openai_webhook_delivery_core_did_not_verify_as_signed_is_refused_401_and_never_acknowledged()
+{
+    let on = port(br#"{"format": 2, "webhooks": {"openai_responses": true}}"#);
+    for auth in [
+        0,
+        AUTH_PRINCIPAL,
+        p::AUTH_OPTIONAL,
+        p::AUTH_PUBLIC,
+        p::AUTH_TICKET,
+        p::AUTH_OPERATOR,
+        AUTH_PRINCIPAL | p::AUTH_SIGNED_INGRESS,
+    ] {
+        let flight = Flight::open_as(
+            &on,
+            route::WEBHOOK,
+            auth,
+            "POST",
+            "/v1/llm/webhooks/openai",
+            JSON,
+            DELIVERY,
+        );
+        assert_eq!(
+            flight.told.status,
+            Some(401),
+            "auth {auth}: {}",
+            flight.told.text()
+        );
+        assert!(!flight.told.forward, "auth {auth}");
+        assert!(
+            !flight.told.text().contains("received"),
+            "auth {auth}: an unverified delivery is never acknowledged: {}",
+            flight.told.text()
+        );
+        let _ = flight.end();
+    }
 }
 
 fn render(port: &Arc<dyn PlanePort>, path: &str, what: u32, arg: &[u8]) -> Told {

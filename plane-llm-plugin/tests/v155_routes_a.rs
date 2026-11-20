@@ -269,7 +269,10 @@ fn assert_sent_to(attempt: &Told, path: &str) {
     assert!(attempt.attempts.is_empty(), "{:?}", attempt.attempts);
     assert_eq!(attempt.up_method.as_deref(), Some("POST"));
     assert!(
-        attempt.up_path.as_deref().is_some_and(|p| p.ends_with(path)),
+        attempt
+            .up_path
+            .as_deref()
+            .is_some_and(|p| p.ends_with(path)),
         "{:?}",
         attempt.up_path
     );
@@ -278,7 +281,9 @@ fn assert_sent_to(attempt: &Told, path: &str) {
 /// Every stated count is the far end's report.
 fn assert_reported(told: &Told) {
     assert!(
-        told.usage.iter().all(|(_, _, source)| *source == p::SRC_REPORTED),
+        told.usage
+            .iter()
+            .all(|(_, _, source)| *source == p::SRC_REPORTED),
         "{:?}",
         told.usage
     );
@@ -304,7 +309,10 @@ fn v155_routes_a_embeddings_bill_the_far_ends_input_tokens_and_the_fee() {
     let attempt = flight.upstream("openai", "text-embedding-3-small");
     assert_sent_to(&attempt, EMBEDDINGS_PATH);
     let sent = attempt.sent();
-    assert_eq!(sent["model"], "text-embedding-3-small", "the member's wire model");
+    assert_eq!(
+        sent["model"], "text-embedding-3-small",
+        "the member's wire model"
+    );
     assert_eq!(sent["input"], serde_json::json!(["alpha", "beta"]));
 
     let answer = answered(
@@ -321,7 +329,10 @@ fn v155_routes_a_embeddings_bill_the_far_ends_input_tokens_and_the_fee() {
     assert_eq!(body["object"], "list", "{}", answer.text());
     assert_eq!(body["data"][0]["object"], "embedding");
     assert_eq!(body["data"][1]["index"], 1);
-    assert_eq!(body["data"][0]["embedding"], serde_json::json!([0.25, -0.5]));
+    assert_eq!(
+        body["data"][0]["embedding"],
+        serde_json::json!([0.25, -0.5])
+    );
     assert_eq!(answer.usage_of("input"), Some(5), "{:?}", answer.usage);
     // 1.5.5 billed `output: 0`; the far end states no output count, so none is stated or a zero one.
     assert!(
@@ -476,10 +487,19 @@ fn v155_routes_a_images_bill_per_image_without_a_usage_object() {
     assert_eq!(answer.status, Some(200), "{}", answer.text());
     assert!(answer.ended);
     let body = answer.json();
-    assert_eq!(body["data"][0]["url"], "https://images.example/1", "{}", answer.text());
+    assert_eq!(
+        body["data"][0]["url"],
+        "https://images.example/1",
+        "{}",
+        answer.text()
+    );
     assert_eq!(body["data"][1]["url"], "https://images.example/2");
     assert_eq!(answer.usage_of("images"), Some(2), "{:?}", answer.usage);
-    assert_eq!(answer.usage_of("input"), None, "no token count was reported");
+    assert_eq!(
+        answer.usage_of("input"),
+        None,
+        "no token count was reported"
+    );
     assert_eq!(answer.usage_of("per_request"), Some(1), "the request fee");
     assert_reported(&answer);
 }
@@ -510,7 +530,11 @@ fn v155_routes_a_images_bill_reported_tokens_instead_of_the_count() {
     assert_eq!(answer.json()["data"][0]["b64_json"], "aGVsbG8=");
     assert_eq!(answer.usage_of("input"), Some(12), "{:?}", answer.usage);
     assert_eq!(answer.usage_of("output"), Some(272));
-    assert_eq!(answer.usage_of("images"), None, "the count never bills beside tokens");
+    assert_eq!(
+        answer.usage_of("images"),
+        None,
+        "the count never bills beside tokens"
+    );
     assert_eq!(answer.usage_of("per_request"), Some(1));
     assert_reported(&answer);
 }
@@ -529,7 +553,12 @@ fn v155_routes_a_a_request_without_a_model_or_with_the_wrong_method_is_refused_u
     ] {
         let flight = Flight::open(&port, route, "POST", path, body);
         assert!(!flight.told.forward, "{path}: forwarded without a model");
-        assert_eq!(flight.told.status, Some(400), "{path}: {}", flight.told.text());
+        assert_eq!(
+            flight.told.status,
+            Some(400),
+            "{path}: {}",
+            flight.told.text()
+        );
         assert_eq!(
             flight.told.json()["error"]["type"],
             "invalid_request_error",
@@ -541,7 +570,12 @@ fn v155_routes_a_a_request_without_a_model_or_with_the_wrong_method_is_refused_u
 
         let flight = Flight::open(&port, route, "GET", path, "");
         assert!(!flight.told.forward, "{path}: GET forwarded");
-        assert_eq!(flight.told.status, Some(405), "{path}: {}", flight.told.text());
+        assert_eq!(
+            flight.told.status,
+            Some(405),
+            "{path}: {}",
+            flight.told.text()
+        );
         let end = flight.end();
         assert!(end.usage.is_empty(), "{path}: {:?}", end.usage);
     }
@@ -552,8 +586,16 @@ fn v155_routes_a_a_request_without_a_model_or_with_the_wrong_method_is_refused_u
 fn v155_routes_a_a_failed_far_end_bills_nothing() {
     let port = port();
     for (route, path, body) in [
-        (EMBEDDINGS, EMBEDDINGS_PATH, r#"{"model":"emb","input":"alpha"}"#),
-        (MODERATIONS, MODERATIONS_PATH, r#"{"model":"mod","input":"hi"}"#),
+        (
+            EMBEDDINGS,
+            EMBEDDINGS_PATH,
+            r#"{"model":"emb","input":"alpha"}"#,
+        ),
+        (
+            MODERATIONS,
+            MODERATIONS_PATH,
+            r#"{"model":"mod","input":"hi"}"#,
+        ),
         (IMAGES, IMAGES_PATH, r#"{"model":"img","prompt":"x"}"#),
     ] {
         let mut flight = Flight::open(&port, route, "POST", path, body);
@@ -572,7 +614,11 @@ fn v155_routes_a_a_failed_far_end_bills_nothing() {
             all.status
         );
         let end = flight.end();
-        assert_eq!(end.usage_of("per_request"), None, "{path}: no fee for a failure");
+        assert_eq!(
+            end.usage_of("per_request"),
+            None,
+            "{path}: no fee for a failure"
+        );
         assert_eq!(end.usage_of("input"), None, "{path}");
         assert_eq!(end.usage_of("images"), None, "{path}");
     }
