@@ -52,6 +52,11 @@ pub struct Event<'a> {
     pub response_id: Cow<'a, str>,
 }
 
+/// Why a delivery was refused (401): core did not admit it as signed ingress, so its signature over
+/// the body was never verified and it is never acknowledged.
+pub const UNVERIFIED: &str =
+    "the OpenAI webhook receiver accepts only a delivery whose signature was verified";
+
 /// Why a delivery's body was refused (400): it is not a JSON object, or a field the receiver reads
 /// is absent or wrong-typed.
 pub const MALFORMED: &str =
