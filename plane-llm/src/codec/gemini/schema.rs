@@ -160,7 +160,7 @@ fn write_gemini_nullable_types(schema: &mut serde_json::Value) {
             return None;
         };
         let non_null = match (first.as_str()?, second.as_str()?) {
-            ("null", other) | (other, "null") => other,
+            ("null", other) | (other, "null") if other != "null" => other,
             _ => return None,
         };
         gemini_type(non_null)
