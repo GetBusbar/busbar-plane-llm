@@ -11,7 +11,8 @@
 # scripts/mock-spec.json.gz, started with the arguments of scripts/mock), so Steady also validates the engine's egress
 # request against the spec. The SDK sends a fixed `x-api-key` (tests/conftest.py) and clears ANTHROPIC_* from the
 # environment, so the credential goes in through a harness proxy (the pinned nginx image) that rewrites x-api-key to a
-# caller key minted at run time. The pool `claude-opus-5-5` is the model the tests send.
+# caller key minted at run time, granted exactly the pools of the models the tests send (claude-opus-5-5 and the
+# SDK's DEPRECATED_MODELS, which test_deprecated_model_warning sends).
 # Three legs, as every suite: CONTROL (the judge against its own mock), NEGATIVE CONTROL (a peer that answers 404 to
 # every call, which must grade red), SUBJECT (the judge through the proxy to the engine). Counts are the first pytest
 # run of the judge's script (the selected files); the script's own extra mcp run is not part of the count.
@@ -30,7 +31,7 @@ export PATH="/srv/eb/conformance/uv/bin:$PATH" UV_CACHE_DIR="/srv/eb/conformance
 uv python install 3.14 > "$CONFORMANCE_OUT/interpreter-install.log" 2>&1
 uv python uninstall 3.15 >> "$CONFORMANCE_OUT/interpreter-install.log" 2>&1 || true
 export UV_PYTHON_DOWNLOADS=never
-MOCK=4010; PROXY=$((TP_PORT_BASE + 10)); DATA=$TP_PORT_BASE; ADMIN=$((TP_PORT_BASE + 1)); PEER=$((TP_PORT_BASE + 11))
+MOCK=$((TP_PORT_BASE + 12)); PROXY=$((TP_PORT_BASE + 10)); DATA=$TP_PORT_BASE; ADMIN=$((TP_PORT_BASE + 1)); PEER=$((TP_PORT_BASE + 11))
 
 sd="$TP_W/steady"; mkdir -p "$sd"
 cp "$SDK/scripts/mock-lock.json" "$sd/package-lock.json"
@@ -43,8 +44,15 @@ TP_PIDS="$TP_PIDS $!"
 tp_wait_http "http://127.0.0.1:$MOCK/_x-steady/health" 60 || tp_die "the SDK's mock server did not come up (log $CONFORMANCE_OUT/steady.log)"
 
 
+# The 5 parametrizations of test_path_params_retrieve (sync loose/strict, async loose/strict/aiohttp) raise in the
+# client before any request (an empty model_id), so they pass against the 404 peer and judge no server: they are
+# deselected by node id on all three legs (a selection argument, not an edit of the judge; card CF-ANTH-RERUN).
+# `-rA` only asks pytest to name every case in its summary (busbar-conformance reads the legs case by case).
+DESELECT=(--deselect tests/api_resources/test_models.py::TestModels::test_path_params_retrieve
+  --deselect tests/api_resources/test_models.py::TestAsyncModels::test_path_params_retrieve)
+
 leg() { # leg <name> <base url>: the judge's own command, one run
-  ( cd "$SDK" && TEST_API_BASE_URL="$2" UV_PYTHON='>=3.14.0' ./scripts/test tests/api_resources/test_messages.py tests/api_resources/test_models.py ) \
+  ( cd "$SDK" && TEST_API_BASE_URL="$2" UV_PYTHON='>=3.14.0' ./scripts/test tests/api_resources/test_messages.py tests/api_resources/test_models.py -rA "${DESELECT[@]}" ) \
     > "$CONFORMANCE_OUT/$1.log" 2>&1 || true
   read -r P F S T <<< "$(tp_pytest_count "$CONFORMANCE_OUT/$1.log")"
   tp_result "$1" "$P" "$F" "$T" "$CONFORMANCE_OUT/$1.log"
@@ -55,6 +63,24 @@ leg control "http://127.0.0.1:$MOCK"
 tp_nginx_404 "$PEER"
 leg negative "http://127.0.0.1:$PEER"
 
+# The models the tests send: claude-opus-5-5, and every name of the SDK's own DEPRECATED_MODELS table (read from the
+# pinned source; test_deprecated_model_warning sends each one). Each is a pool of one lane at the mock that sends that
+# same model id upstream, and the caller key is granted exactly these pools.
+MODELS=$( { echo claude-opus-5-5; sed -n '/^DEPRECATED_MODELS = {/,/^}/p' "$SDK/src/anthropic/resources/messages/messages.py" \
+  | sed -nE 's/^ +"([^"]+)": .*/\1/p'; } | sort -u)
+[ "$(printf '%s\n' "$MODELS" | wc -l)" -gt 1 ] || tp_die "the SDK's DEPRECATED_MODELS table was not read"
+lanes=""; pools=""; grant=""
+for m in $MODELS; do
+  lanes="$lanes
+  $m-lane:
+    provider: anthropic
+    max_concurrent: 50
+    upstream_model: \"$m\""
+  pools="$pools
+  \"$m\":
+    members: [{ model: $m-lane }]"
+  grant="$grant${grant:+,}\"$m\""
+done
 tp_engine anthropic "$DATA" "$ADMIN" \
   "anthropic:
   protocol: anthropic
@@ -63,17 +89,11 @@ tp_engine anthropic "$DATA" "$ADMIN" \
   "providers:
   anthropic:
     api_key: none
-models:
-  opus-lane:
-    provider: anthropic
-    max_concurrent: 50
-    upstream_model: claude-opus-5-5
-pools:
-  claude-opus-5-5:
-    members: [{ model: opus-lane }]
+models:$lanes
+pools:$pools
 llm:
   insecure_transport: { accept: plaintext, reason: \"loopback conformance upstream\" }"
-KEY=$(tp_mint "$ADMIN" '{"name":"conformance","group":"conformance"}')
+KEY=$(tp_mint "$ADMIN" "{\"name\":\"conformance\",\"group\":\"conformance\",\"allowed_pools\":[$grant]}")
 [ -n "$KEY" ] || tp_die "the admin API minted no caller key"
 nconf="$TP_W/nginx-subject.conf"
 ( umask 077
@@ -110,8 +130,8 @@ if [ "$control_F" -ne 0 ] || [ "$control_P" -eq 0 ]; then
   tp_verdict fail true "the control (the judge against its own mock) did not pass: $control_P passed $control_F failed"
 elif [ "$negative_P" -ne 0 ]; then
   tp_verdict fail true "the negative control (a peer answering 404) was not red: $negative_P passed"
-elif [ "$subject_F" -ne 0 ] || [ "$subject_T" -ne "$control_T" ]; then
-  tp_verdict fail true "subject $subject_P of $subject_T passed ($subject_F failed), control $control_P of $control_T"
+elif [ "$subject_F" -ne 0 ] || [ "$subject_S" -ne 0 ] || [ "$subject_T" -ne "$control_T" ]; then
+  tp_verdict fail true "subject $subject_P of $subject_T passed ($subject_F failed, $subject_S skipped), control $control_P of $control_T"
 else
   tp_verdict pass true "subject $subject_P of $subject_T passed"
 fi

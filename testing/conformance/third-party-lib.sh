@@ -121,14 +121,14 @@ tp_result() { # tp_result <leg> <passed> <failed> <total> <log>: one line per le
   printf 'JUDGE\t%s\t%s\tpassed=%s\tfailed=%s\ttotal=%s\tlog=%s\n' "$TP_SUITE" "$1" "$2" "$3" "$4" "$5" | tee -a "$CONFORMANCE_OUT/result.tsv"
 }
 
-tp_pytest_count() { # tp_pytest_count <log>: "<passed> <failed+errors> <skipped> <total>" of the first pytest summary line
+tp_pytest_count() { # tp_pytest_count <log>: "<passed> <failed+errors> <skipped> <total>" of the first pytest summary line (deselected ids did not run: not in the total)
   local line p f s e x
   line=$(sed 's/\x1b\[[0-9;]*m//g' "$1" | grep -E '^=+ .* in [0-9.]+s' | head -1 || true)
   p=$(printf '%s' "$line" | grep -oE '[0-9]+ passed' | grep -oE '[0-9]+' || true)
   f=$(printf '%s' "$line" | grep -oE '[0-9]+ failed' | grep -oE '[0-9]+' || true)
   e=$(printf '%s' "$line" | grep -oE '[0-9]+ errors?' | grep -oE '[0-9]+' || true)
   s=$(printf '%s' "$line" | grep -oE '[0-9]+ skipped' | grep -oE '[0-9]+' || true)
-  x=$(printf '%s' "$line" | grep -oE '[0-9]+ (xfailed|xpassed|deselected)' | grep -oE '[0-9]+' | paste -sd+ - || true)
+  x=$(printf '%s' "$line" | grep -oE '[0-9]+ (xfailed|xpassed)' | grep -oE '[0-9]+' | paste -sd+ - || true)
   p=${p:-0}; f=$(( ${f:-0} + ${e:-0} )); s=${s:-0}
   echo "$p $f $s $(( p + f + s + ${x:-0} ))"
 }
