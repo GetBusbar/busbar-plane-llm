@@ -399,10 +399,13 @@
       }
     },
     {
-      "id": "additional_fields",
+      "id": "top_k",
       "on": "request",
       "at": {
-        "bedrock": "/body/additionalModelRequestFields"
+        "bedrock": "/body/additionalModelRequestFields/top_k",
+        "anthropic": "/body/top_k",
+        "cohere": "/body/k",
+        "gemini": "/body/generationConfig/topK"
       }
     },
     {
@@ -458,43 +461,19 @@
   },
   "dropped": [
     {
-      "fact": "additional_fields",
-      "caller": "bedrock",
-      "upstream": "anthropic",
-      "doc": "docs/protocols.md",
-      "says": "| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` | dropped at seam |",
-      "audit": "egress.control_unrepresentable"
-    },
-    {
-      "fact": "additional_fields",
+      "fact": "top_k",
       "caller": "bedrock",
       "upstream": "openai",
       "doc": "docs/protocols.md",
-      "says": "| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` | dropped at seam |",
+      "says": "| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` |",
       "audit": "egress.control_unrepresentable"
     },
     {
-      "fact": "additional_fields",
+      "fact": "top_k",
       "caller": "bedrock",
       "upstream": "responses",
       "doc": "docs/protocols.md",
-      "says": "| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` | dropped at seam |",
-      "audit": "egress.control_unrepresentable"
-    },
-    {
-      "fact": "additional_fields",
-      "caller": "bedrock",
-      "upstream": "gemini",
-      "doc": "docs/protocols.md",
-      "says": "| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` | dropped at seam |",
-      "audit": "egress.control_unrepresentable"
-    },
-    {
-      "fact": "additional_fields",
-      "caller": "bedrock",
-      "upstream": "cohere",
-      "doc": "docs/protocols.md",
-      "says": "| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` | dropped at seam |",
+      "says": "| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` |",
       "audit": "egress.control_unrepresentable"
     },
     {
@@ -502,7 +481,7 @@
       "caller": "bedrock",
       "upstream": "anthropic",
       "doc": "docs/protocols.md",
-      "says": "| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` | dropped at seam |",
+      "says": "| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` |",
       "audit": "egress.control_unrepresentable"
     },
     {
@@ -510,7 +489,7 @@
       "caller": "bedrock",
       "upstream": "openai",
       "doc": "docs/protocols.md",
-      "says": "| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` | dropped at seam |",
+      "says": "| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` |",
       "audit": "egress.control_unrepresentable"
     },
     {
@@ -518,7 +497,7 @@
       "caller": "bedrock",
       "upstream": "responses",
       "doc": "docs/protocols.md",
-      "says": "| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` | dropped at seam |",
+      "says": "| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` |",
       "audit": "egress.control_unrepresentable"
     },
     {
@@ -526,7 +505,7 @@
       "caller": "bedrock",
       "upstream": "gemini",
       "doc": "docs/protocols.md",
-      "says": "| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` | dropped at seam |",
+      "says": "| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` |",
       "audit": "egress.control_unrepresentable"
     },
     {
@@ -534,7 +513,7 @@
       "caller": "bedrock",
       "upstream": "cohere",
       "doc": "docs/protocols.md",
-      "says": "| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` | dropped at seam |",
+      "says": "| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` |",
       "audit": "egress.control_unrepresentable"
     },
     {
@@ -542,7 +521,7 @@
       "caller": "bedrock",
       "upstream": "anthropic",
       "doc": "docs/protocols.md",
-      "says": "| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` | dropped at seam |",
+      "says": "| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` |",
       "audit": "egress.control_unrepresentable"
     },
     {
@@ -550,7 +529,7 @@
       "caller": "bedrock",
       "upstream": "openai",
       "doc": "docs/protocols.md",
-      "says": "| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` | dropped at seam |",
+      "says": "| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` |",
       "audit": "egress.control_unrepresentable"
     },
     {
@@ -558,7 +537,7 @@
       "caller": "bedrock",
       "upstream": "responses",
       "doc": "docs/protocols.md",
-      "says": "| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` | dropped at seam |",
+      "says": "| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` |",
       "audit": "egress.control_unrepresentable"
     },
     {
@@ -566,7 +545,7 @@
       "caller": "bedrock",
       "upstream": "gemini",
       "doc": "docs/protocols.md",
-      "says": "| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` | dropped at seam |",
+      "says": "| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` |",
       "audit": "egress.control_unrepresentable"
     },
     {
@@ -574,7 +553,7 @@
       "caller": "bedrock",
       "upstream": "cohere",
       "doc": "docs/protocols.md",
-      "says": "| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` | dropped at seam |",
+      "says": "| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` |",
       "audit": "egress.control_unrepresentable"
     }
   ]

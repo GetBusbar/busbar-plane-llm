@@ -388,7 +388,12 @@
       "on": "request",
       "at": {
         "openai": "/body/logprobs",
-        "gemini": "/body/generationConfig/responseLogprobs"
+        "gemini": "/body/generationConfig/responseLogprobs",
+        "cohere": "/body/logprobs",
+        "responses": "/body/include/0"
+      },
+      "value": {
+        "responses": "message.output_text.logprobs"
       }
     },
     {
@@ -396,7 +401,8 @@
       "on": "request",
       "at": {
         "openai": "/body/top_logprobs",
-        "gemini": "/body/generationConfig/logprobs"
+        "gemini": "/body/generationConfig/logprobs",
+        "responses": "/body/top_logprobs"
       }
     }
   ],
@@ -448,23 +454,7 @@
     {
       "fact": "logprobs",
       "caller": "openai",
-      "upstream": "responses",
-      "doc": "docs/protocols.md",
-      "says": "| OpenAI | `logprobs`, `top_logprobs` | **carried to Gemini**",
-      "audit": "egress.control_unrepresentable"
-    },
-    {
-      "fact": "logprobs",
-      "caller": "openai",
       "upstream": "bedrock",
-      "doc": "docs/protocols.md",
-      "says": "| OpenAI | `logprobs`, `top_logprobs` | **carried to Gemini**",
-      "audit": "egress.control_unrepresentable"
-    },
-    {
-      "fact": "logprobs",
-      "caller": "openai",
-      "upstream": "cohere",
       "doc": "docs/protocols.md",
       "says": "| OpenAI | `logprobs`, `top_logprobs` | **carried to Gemini**",
       "audit": "egress.control_unrepresentable"
@@ -473,14 +463,6 @@
       "fact": "top_logprobs",
       "caller": "openai",
       "upstream": "anthropic",
-      "doc": "docs/protocols.md",
-      "says": "| OpenAI | `logprobs`, `top_logprobs` | **carried to Gemini**",
-      "audit": "egress.control_unrepresentable"
-    },
-    {
-      "fact": "top_logprobs",
-      "caller": "openai",
-      "upstream": "responses",
       "doc": "docs/protocols.md",
       "says": "| OpenAI | `logprobs`, `top_logprobs` | **carried to Gemini**",
       "audit": "egress.control_unrepresentable"

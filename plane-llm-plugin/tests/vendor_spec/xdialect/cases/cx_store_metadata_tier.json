@@ -390,21 +390,28 @@
       "id": "store",
       "on": "request",
       "at": {
-        "openai": "/body/store"
+        "openai": "/body/store",
+        "gemini": "/body/store",
+        "responses": "/body/store"
       }
     },
     {
       "id": "metadata",
       "on": "request",
       "at": {
-        "openai": "/body/metadata"
+        "openai": "/body/metadata",
+        "responses": "/body/metadata",
+        "gemini": "/body/labels",
+        "bedrock": "/body/requestMetadata"
       }
     },
     {
       "id": "service_tier",
       "on": "request",
       "at": {
-        "openai": "/body/service_tier"
+        "openai": "/body/service_tier",
+        "anthropic": "/body/service_tier",
+        "responses": "/body/service_tier"
       }
     }
   ],
@@ -450,23 +457,7 @@
       "caller": "openai",
       "upstream": "anthropic",
       "doc": "docs/protocols.md",
-      "says": "| OpenAI | `store`, `metadata`, `service_tier` | dropped at seam |",
-      "audit": "egress.control_unrepresentable"
-    },
-    {
-      "fact": "store",
-      "caller": "openai",
-      "upstream": "responses",
-      "doc": "docs/protocols.md",
-      "says": "| OpenAI | `store`, `metadata`, `service_tier` | dropped at seam |",
-      "audit": "egress.control_unrepresentable"
-    },
-    {
-      "fact": "store",
-      "caller": "openai",
-      "upstream": "gemini",
-      "doc": "docs/protocols.md",
-      "says": "| OpenAI | `store`, `metadata`, `service_tier` | dropped at seam |",
+      "says": "| OpenAI | `store`, `metadata`, `service_tier` | carried where the target has",
       "audit": "egress.control_unrepresentable"
     },
     {
@@ -474,7 +465,7 @@
       "caller": "openai",
       "upstream": "bedrock",
       "doc": "docs/protocols.md",
-      "says": "| OpenAI | `store`, `metadata`, `service_tier` | dropped at seam |",
+      "says": "| OpenAI | `store`, `metadata`, `service_tier` | carried where the target has",
       "audit": "egress.control_unrepresentable"
     },
     {
@@ -482,7 +473,7 @@
       "caller": "openai",
       "upstream": "cohere",
       "doc": "docs/protocols.md",
-      "says": "| OpenAI | `store`, `metadata`, `service_tier` | dropped at seam |",
+      "says": "| OpenAI | `store`, `metadata`, `service_tier` | carried where the target has",
       "audit": "egress.control_unrepresentable"
     },
     {
@@ -490,31 +481,7 @@
       "caller": "openai",
       "upstream": "anthropic",
       "doc": "docs/protocols.md",
-      "says": "| OpenAI | `store`, `metadata`, `service_tier` | dropped at seam |",
-      "audit": "egress.control_unrepresentable"
-    },
-    {
-      "fact": "metadata",
-      "caller": "openai",
-      "upstream": "responses",
-      "doc": "docs/protocols.md",
-      "says": "| OpenAI | `store`, `metadata`, `service_tier` | dropped at seam |",
-      "audit": "egress.control_unrepresentable"
-    },
-    {
-      "fact": "metadata",
-      "caller": "openai",
-      "upstream": "gemini",
-      "doc": "docs/protocols.md",
-      "says": "| OpenAI | `store`, `metadata`, `service_tier` | dropped at seam |",
-      "audit": "egress.control_unrepresentable"
-    },
-    {
-      "fact": "metadata",
-      "caller": "openai",
-      "upstream": "bedrock",
-      "doc": "docs/protocols.md",
-      "says": "| OpenAI | `store`, `metadata`, `service_tier` | dropped at seam |",
+      "says": "| OpenAI | `store`, `metadata`, `service_tier` | carried where the target has",
       "audit": "egress.control_unrepresentable"
     },
     {
@@ -522,23 +489,7 @@
       "caller": "openai",
       "upstream": "cohere",
       "doc": "docs/protocols.md",
-      "says": "| OpenAI | `store`, `metadata`, `service_tier` | dropped at seam |",
-      "audit": "egress.control_unrepresentable"
-    },
-    {
-      "fact": "service_tier",
-      "caller": "openai",
-      "upstream": "anthropic",
-      "doc": "docs/protocols.md",
-      "says": "| OpenAI | `store`, `metadata`, `service_tier` | dropped at seam |",
-      "audit": "egress.control_unrepresentable"
-    },
-    {
-      "fact": "service_tier",
-      "caller": "openai",
-      "upstream": "responses",
-      "doc": "docs/protocols.md",
-      "says": "| OpenAI | `store`, `metadata`, `service_tier` | dropped at seam |",
+      "says": "| OpenAI | `store`, `metadata`, `service_tier` | carried where the target has",
       "audit": "egress.control_unrepresentable"
     },
     {
@@ -546,7 +497,7 @@
       "caller": "openai",
       "upstream": "gemini",
       "doc": "docs/protocols.md",
-      "says": "| OpenAI | `store`, `metadata`, `service_tier` | dropped at seam |",
+      "says": "| OpenAI | `store`, `metadata`, `service_tier` | carried where the target has",
       "audit": "egress.control_unrepresentable"
     },
     {
@@ -554,7 +505,7 @@
       "caller": "openai",
       "upstream": "bedrock",
       "doc": "docs/protocols.md",
-      "says": "| OpenAI | `store`, `metadata`, `service_tier` | dropped at seam |",
+      "says": "| OpenAI | `store`, `metadata`, `service_tier` | carried where the target has",
       "audit": "egress.control_unrepresentable"
     },
     {
@@ -562,7 +513,7 @@
       "caller": "openai",
       "upstream": "cohere",
       "doc": "docs/protocols.md",
-      "says": "| OpenAI | `store`, `metadata`, `service_tier` | dropped at seam |",
+      "says": "| OpenAI | `store`, `metadata`, `service_tier` | carried where the target has",
       "audit": "egress.control_unrepresentable"
     }
   ]

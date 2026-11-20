@@ -389,7 +389,10 @@
       "id": "labels",
       "on": "request",
       "at": {
-        "gemini": "/body/labels"
+        "gemini": "/body/labels",
+        "bedrock": "/body/requestMetadata",
+        "openai": "/body/metadata",
+        "responses": "/body/metadata"
       }
     }
   ],
@@ -435,31 +438,7 @@
       "caller": "gemini",
       "upstream": "anthropic",
       "doc": "docs/protocols.md",
-      "says": "| Gemini | `labels` | dropped at seam |",
-      "audit": "egress.control_unrepresentable"
-    },
-    {
-      "fact": "labels",
-      "caller": "gemini",
-      "upstream": "openai",
-      "doc": "docs/protocols.md",
-      "says": "| Gemini | `labels` | dropped at seam |",
-      "audit": "egress.control_unrepresentable"
-    },
-    {
-      "fact": "labels",
-      "caller": "gemini",
-      "upstream": "responses",
-      "doc": "docs/protocols.md",
-      "says": "| Gemini | `labels` | dropped at seam |",
-      "audit": "egress.control_unrepresentable"
-    },
-    {
-      "fact": "labels",
-      "caller": "gemini",
-      "upstream": "bedrock",
-      "doc": "docs/protocols.md",
-      "says": "| Gemini | `labels` | dropped at seam |",
+      "says": "| Gemini | `labels` | carried to Bedrock",
       "audit": "egress.control_unrepresentable"
     },
     {
@@ -467,7 +446,7 @@
       "caller": "gemini",
       "upstream": "cohere",
       "doc": "docs/protocols.md",
-      "says": "| Gemini | `labels` | dropped at seam |",
+      "says": "| Gemini | `labels` | carried to Bedrock",
       "audit": "egress.control_unrepresentable"
     }
   ]

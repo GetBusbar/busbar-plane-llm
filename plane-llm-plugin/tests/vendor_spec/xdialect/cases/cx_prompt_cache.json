@@ -410,10 +410,16 @@
       }
     },
     {
-      "id": "prompt_cache_retention",
+      "id": "openai_retention",
       "on": "request",
       "at": {
-        "openai": "/body/prompt_cache_retention",
+        "openai": "/body/prompt_cache_retention"
+      }
+    },
+    {
+      "id": "responses_retention",
+      "on": "request",
+      "at": {
         "responses": "/body/prompt_cache_retention"
       }
     }
@@ -456,67 +462,83 @@
   },
   "dropped": [
     {
-      "fact": "prompt_cache_retention",
+      "fact": "openai_retention",
       "caller": "openai",
       "upstream": "anthropic",
       "doc": "docs/protocols.md",
-      "says": "| OpenAI, Responses | `prompt_cache_options` (`ttl`, `mode: implicit`, `comparison_response_id`), `prompt_cache_retention`",
+      "says": "| OpenAI, Responses | `prompt_cache_options`",
       "audit": "egress.control_unrepresentable"
     },
     {
-      "fact": "prompt_cache_retention",
+      "fact": "openai_retention",
+      "caller": "openai",
+      "upstream": "responses",
+      "doc": "docs/protocols.md",
+      "says": "| OpenAI, Responses | `prompt_cache_options`",
+      "audit": "egress.control_unrepresentable"
+    },
+    {
+      "fact": "openai_retention",
       "caller": "openai",
       "upstream": "gemini",
       "doc": "docs/protocols.md",
-      "says": "| OpenAI, Responses | `prompt_cache_options` (`ttl`, `mode: implicit`, `comparison_response_id`), `prompt_cache_retention`",
+      "says": "| OpenAI, Responses | `prompt_cache_options`",
       "audit": "egress.control_unrepresentable"
     },
     {
-      "fact": "prompt_cache_retention",
+      "fact": "openai_retention",
       "caller": "openai",
       "upstream": "bedrock",
       "doc": "docs/protocols.md",
-      "says": "| OpenAI, Responses | `prompt_cache_options` (`ttl`, `mode: implicit`, `comparison_response_id`), `prompt_cache_retention`",
+      "says": "| OpenAI, Responses | `prompt_cache_options`",
       "audit": "egress.control_unrepresentable"
     },
     {
-      "fact": "prompt_cache_retention",
+      "fact": "openai_retention",
       "caller": "openai",
       "upstream": "cohere",
       "doc": "docs/protocols.md",
-      "says": "| OpenAI, Responses | `prompt_cache_options` (`ttl`, `mode: implicit`, `comparison_response_id`), `prompt_cache_retention`",
+      "says": "| OpenAI, Responses | `prompt_cache_options`",
       "audit": "egress.control_unrepresentable"
     },
     {
-      "fact": "prompt_cache_retention",
+      "fact": "responses_retention",
       "caller": "responses",
       "upstream": "anthropic",
       "doc": "docs/protocols.md",
-      "says": "| OpenAI, Responses | `prompt_cache_options` (`ttl`, `mode: implicit`, `comparison_response_id`), `prompt_cache_retention`",
+      "says": "| OpenAI, Responses | `prompt_cache_options`",
       "audit": "egress.control_unrepresentable"
     },
     {
-      "fact": "prompt_cache_retention",
+      "fact": "responses_retention",
+      "caller": "responses",
+      "upstream": "openai",
+      "doc": "docs/protocols.md",
+      "says": "| OpenAI, Responses | `prompt_cache_options`",
+      "audit": "egress.control_unrepresentable"
+    },
+    {
+      "fact": "responses_retention",
       "caller": "responses",
       "upstream": "gemini",
       "doc": "docs/protocols.md",
-      "says": "| OpenAI, Responses | `prompt_cache_options` (`ttl`, `mode: implicit`, `comparison_response_id`), `prompt_cache_retention`",
+      "says": "| OpenAI, Responses | `prompt_cache_options`",
       "audit": "egress.control_unrepresentable"
     },
     {
-      "fact": "prompt_cache_retention",
+      "fact": "responses_retention",
       "caller": "responses",
       "upstream": "bedrock",
       "doc": "docs/protocols.md",
-      "says": "| OpenAI, Responses | `prompt_cache_options` (`ttl`, `mode: implicit`, `comparison_response_id`), `prompt_cache_retention`",
+      "says": "| OpenAI, Responses | `prompt_cache_options`",
       "audit": "egress.control_unrepresentable"
     },
     {
-      "fact": "prompt_cache_retention",
+      "fact": "responses_retention",
       "caller": "responses",
       "upstream": "cohere",
       "doc": "docs/protocols.md",
-      "says": "| OpenAI, Responses | `prompt_cache_options` (`ttl`, `mode: implicit`, `comparison_response_id`), `prompt_cache_retention`",
+      "says": "| OpenAI, Responses | `prompt_cache_options`",
       "audit": "egress.control_unrepresentable"
     }
   ]

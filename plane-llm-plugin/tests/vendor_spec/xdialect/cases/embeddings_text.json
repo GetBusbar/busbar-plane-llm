@@ -115,6 +115,10 @@
                 0.5,
                 0.25
               ]
+            },
+            "usageMetadata": {
+              "promptTokenCount": 4,
+              "totalTokenCount": 4
             }
           }
         }

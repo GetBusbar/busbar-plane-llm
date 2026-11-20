@@ -257,6 +257,24 @@ fn openapi_reading(value: &mut Value) {
     }
 }
 
+/// The one requirement a pinned document contradicts itself on, struck as `vendor_spec.rs` strikes it:
+/// Cohere's `EmbedByTypeResponse` lists `api_version` among its required members yet declares no
+/// such member (every `/v2/embed` example carries it as `meta.api_version`, where `ApiMeta` defines
+/// it).
+fn amend(document: &str, said: &mut Value) {
+    if document != "cohere-openapi.yaml" {
+        return;
+    }
+    let embed = &mut said["components"]["schemas"]["EmbedByTypeResponse"];
+    assert!(
+        embed["properties"].get("api_version").is_none(),
+        "{document}: EmbedByTypeResponse declares no api_version member"
+    );
+    if let Some(required) = embed["required"].as_array_mut() {
+        required.retain(|name| name != "api_version");
+    }
+}
+
 /// A document as its reader says it in JSON Schema.
 fn read_as(reader: &str, document: Value) -> Value {
     match reader {
@@ -326,7 +344,8 @@ impl Shapes {
                     .unwrap_or_else(|e| panic!("shapes.tsv:{}: {e}", row.line));
                 let document: Value =
                     serde_json::from_str(&tree.to_string()).expect("a document is JSON");
-                let said = read_as(&row.reader, document);
+                let mut said = read_as(&row.reader, document);
+                amend(&row.document, &mut said);
                 let said_bytes = serde_json::to_vec(&said).expect("JSON");
                 (said, said_bytes)
             });

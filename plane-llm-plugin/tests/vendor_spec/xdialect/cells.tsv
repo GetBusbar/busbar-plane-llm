@@ -171,11 +171,11 @@ openai	gemini	moderation	whole	moderation_text	refused	404 not_found_error This 
 openai	bedrock	moderation	whole	moderation_text	refused	404 not_found_error This model does not support that operation.	egress.unrepresentable
 openai	cohere	moderation	whole	moderation_text	refused	404 not_found_error This model does not support that operation.	egress.unrepresentable
 anthropic	anthropic	count_tokens	whole	count_tokens_text	served	-	-
-anthropic	openai	count_tokens	whole	count_tokens_text	refused	404 not_found_error This model does not support that operation.	egress.unrepresentable
-anthropic	responses	count_tokens	whole	count_tokens_text	refused	404 not_found_error This model does not support that operation.	egress.unrepresentable
-anthropic	gemini	count_tokens	whole	count_tokens_text	refused	404 not_found_error This model does not support that operation.	egress.unrepresentable
+anthropic	openai	count_tokens	whole	count_tokens_text	refused	400 invalid_request_error This model's pool has no member that counts tokens.	egress.unrepresentable
+anthropic	responses	count_tokens	whole	count_tokens_text	refused	400 invalid_request_error This model's pool has no member that counts tokens.	egress.unrepresentable
+anthropic	gemini	count_tokens	whole	count_tokens_text	refused	400 invalid_request_error This model's pool has no member that counts tokens.	egress.unrepresentable
 anthropic	bedrock	count_tokens	whole	count_tokens_text	refused	400 invalid_request_error This model's pool has no member that counts tokens.	egress.unrepresentable
-anthropic	cohere	count_tokens	whole	count_tokens_text	refused	404 not_found_error This model does not support that operation.	egress.unrepresentable
+anthropic	cohere	count_tokens	whole	count_tokens_text	refused	400 invalid_request_error This model's pool has no member that counts tokens.	egress.unrepresentable
 openai	anthropic	chat	whole	cx_logprobs	served	-	-
 openai	openai	chat	whole	cx_logprobs	served	-	-
 openai	responses	chat	whole	cx_logprobs	served	-	-
