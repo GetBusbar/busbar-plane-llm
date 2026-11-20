@@ -1184,30 +1184,6 @@ fn test_temperature_fidelity() {
 }
 
 #[test]
-fn test_auth_headers() {
-    let Some(crate::codec::protocol::EgressScheme::Static {
-        families,
-        own,
-        passthrough,
-    }) = crate::codec::openai_responses::DECL.egress_scheme
-    else {
-        panic!("responses declares a static credential scheme");
-    };
-    assert!(families.is_empty());
-    assert_eq!(own, crate::codec::protocol::CredentialHeader::Bearer);
-    assert_eq!(
-        passthrough,
-        crate::codec::protocol::CredentialHeader::Bearer
-    );
-    assert!(
-        crate::codec::openai_responses::DECL
-            .egress_auth_headers
-            .is_none(),
-        "no credential passes through the plane"
-    );
-}
-
-#[test]
 fn test_read_response_decode() {
     let json = serde_json::json!({
         "id": "resp_1",

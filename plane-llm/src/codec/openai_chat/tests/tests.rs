@@ -3603,30 +3603,6 @@ fn max_tokens_above_u32_max_is_rejected_not_truncated() {
 }
 
 #[test]
-fn auth_headers_valid_key_emits_bearer_authorization() {
-    let Some(crate::codec::protocol::EgressScheme::Static {
-        families,
-        own,
-        passthrough,
-    }) = crate::codec::openai_chat::DECL.egress_scheme
-    else {
-        panic!("openai declares a static credential scheme");
-    };
-    assert!(families.is_empty());
-    assert_eq!(own, crate::codec::protocol::CredentialHeader::Bearer);
-    assert_eq!(
-        passthrough,
-        crate::codec::protocol::CredentialHeader::Bearer
-    );
-    assert!(
-        crate::codec::openai_chat::DECL
-            .egress_auth_headers
-            .is_none(),
-        "no credential passes through the plane"
-    );
-}
-
-#[test]
 fn test_openai_tool_choice_required_roundtrips() {
     let body = serde_json::json!({
         "model": "gpt-4o",

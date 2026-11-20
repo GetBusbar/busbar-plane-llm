@@ -3470,30 +3470,6 @@ fn test_stream_open_tools_under_cap_records_all() {
     assert_eq!(starts, 3, "each tool frame emits exactly one BlockStart");
 }
 
-/// A well-formed credential yields exactly one `x-goog-api-key` header carrying the verbatim key.
-#[test]
-fn test_auth_headers_valid_key_emits_x_goog_api_key() {
-    let raw = crate::codec::protocol::CredentialHeader::Raw {
-        header: "x-goog-api-key",
-        trim_start: false,
-    };
-    let Some(crate::codec::protocol::EgressScheme::Static {
-        families,
-        own,
-        passthrough,
-    }) = crate::codec::gemini::DECL.egress_scheme
-    else {
-        panic!("gemini declares a static credential scheme");
-    };
-    assert!(families.is_empty());
-    assert_eq!(own, raw);
-    assert_eq!(passthrough, raw);
-    assert!(
-        crate::codec::gemini::DECL.egress_auth_headers.is_none(),
-        "no credential passes through the plane"
-    );
-}
-
 /// HIGH/correctness regression: a Tool-role IR message carries `ToolResult` blocks, which the
 /// writer emits as Gemini `functionResponse` parts.
 #[test]

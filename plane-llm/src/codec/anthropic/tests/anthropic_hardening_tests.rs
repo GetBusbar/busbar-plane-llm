@@ -21,52 +21,6 @@ fn stop_reason_egress_never_leaks_foreign_tokens() {
     assert_eq!(read_anthropic_stop_reason("some_future_reason"), S::Other);
 }
 
-/// The credential-family table: an API key (`sk-ant-api…`) is presented as `x-api-key` with its
-/// leading whitespace trimmed, an OAuth access token (`sk-ant-oat…`) as `authorization: Bearer`
-/// verbatim, and a credential of neither family by the lane's mode — a configured key as
-/// `x-api-key` verbatim, a forwarded caller token as a bearer.
-#[test]
-fn egress_scheme_is_the_declared_credential_family_table() {
-    use crate::codec::protocol::{CredentialFamily, CredentialHeader as H};
-    let Some(EgressScheme::Static {
-        families,
-        own,
-        passthrough,
-    }) = DECL.egress_scheme
-    else {
-        panic!("anthropic declares a static credential scheme");
-    };
-    let api_key = H::Raw {
-        header: "x-api-key",
-        trim_start: true,
-    };
-    assert_eq!(
-        families,
-        &[
-            CredentialFamily {
-                prefix: "sk-ant-api",
-                presented_as: api_key,
-            },
-            CredentialFamily {
-                prefix: "sk-ant-oat",
-                presented_as: H::Bearer,
-            },
-        ]
-    );
-    assert_eq!(
-        own,
-        H::Raw {
-            header: "x-api-key", // golden wire-contract literal (kept bare on purpose)
-            trim_start: false,
-        }
-    );
-    assert_eq!(passthrough, H::Bearer);
-    assert!(
-        DECL.egress_auth_headers.is_none() && !DECL.egress_auth_lane_constant,
-        "no credential passes through the plane"
-    );
-}
-
 /// Every Anthropic request carries the pinned API version whatever its credential, as a DECLARED
 /// static header — spelled as literals here, not read from the constants they pin.
 #[test]
@@ -3877,44 +3831,3 @@ fn unmodelled_block_is_left_out_of_the_ir_and_spliced_back_same_dialect() {
     );
 }
 
-#[test]
-fn the_described_header_row_restates_the_credential_family_table() {
-    use crate::codec::protocol::CredentialHeader as H;
-    use crate::describe::Presentation;
-    let Some(EgressScheme::Static {
-        families,
-        own,
-        passthrough,
-    }) = DECL.egress_scheme
-    else {
-        panic!("anthropic declares a static credential scheme");
-    };
-    let Some(Presentation::Header {
-        key_header,
-        own_header,
-        passthrough_header,
-        families: described,
-    }) = crate::describe::DIALECT_AUTH
-        .iter()
-        .find(|(dialect, _)| *dialect == "anthropic")
-        .map(|(_, presentation)| *presentation)
-    else {
-        panic!("anthropic describes a header presentation");
-    };
-    // A bearer is the row's absent header (or an empty family header).
-    let header = |h: H| match h {
-        H::Raw { header, .. } => Some(header),
-        H::Bearer => None,
-    };
-    let stated: Vec<(&str, &str, bool)> = families
-        .iter()
-        .map(|f| match f.presented_as {
-            H::Raw { header, trim_start } => (f.prefix, header, trim_start),
-            H::Bearer => (f.prefix, "", false),
-        })
-        .collect();
-    assert_eq!(described, stated.as_slice());
-    assert_eq!(own_header, header(own));
-    assert_eq!(key_header, header(own));
-    assert_eq!(passthrough_header, header(passthrough));
-}

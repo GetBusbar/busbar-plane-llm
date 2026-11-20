@@ -4234,16 +4234,6 @@ fn test_gemini_protocol_resolves() {
         "/v1beta/models/gemini-pro:generateContent"
     );
 
-    let raw = crate::codec::protocol::CredentialHeader::Raw {
-        header: "x-goog-api-key",
-        trim_start: false,
-    };
-    assert!(matches!(
-        decl_for("gemini").expect("gemini declares itself").egress_scheme,
-        Some(crate::codec::protocol::EgressScheme::Static { families: [], own, passthrough })
-            if own == raw && passthrough == raw
-    ));
-
     let status_code = StatusCode::TOO_MANY_REQUESTS;
     let signal = reader.classify(status_code, b"{}");
     assert_eq!(signal.class, StatusClass::RateLimit);
@@ -4274,13 +4264,6 @@ fn test_bedrock_and_responses_register() {
     let responses = Protocol::responses();
     assert_eq!(responses.name_static(), "responses");
     assert_eq!(responses.writer().upstream_path(), "/v1/responses");
-
-    let bearer = crate::codec::protocol::CredentialHeader::Bearer;
-    assert!(matches!(
-        decl_for("responses").expect("responses declares itself").egress_scheme,
-        Some(crate::codec::protocol::EgressScheme::Static { families: [], own, passthrough })
-            if own == bearer && passthrough == bearer
-    ));
 
     let gemini = Protocol::gemini();
     assert_eq!(

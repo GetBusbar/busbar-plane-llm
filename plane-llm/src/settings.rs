@@ -163,7 +163,7 @@ impl Settings {
         } else {
             lift_previous(value)?
         };
-        let canonical: Canonical = serde_json::from_value(value).map_err(config_refusal)?;
+        let mut canonical: Canonical = serde_json::from_value(value).map_err(config_refusal)?;
         let (block, limits) = Block::read(canonical.pools.unwrap_or(Value::Null))?;
         let native = canonical.interactions.unwrap_or_default();
         native.validate_shape().map_err(config_refusal)?;

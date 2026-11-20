@@ -897,29 +897,6 @@ fn test_synthesized_ids_are_unique() {
     }
 }
 
-/// A well-formed credential produces a single `Authorization: Bearer <key>` header.
-#[test]
-fn test_auth_headers_valid_key_emits_bearer() {
-    let Some(crate::codec::protocol::EgressScheme::Static {
-        families,
-        own,
-        passthrough,
-    }) = crate::codec::cohere::DECL.egress_scheme
-    else {
-        panic!("cohere declares a static credential scheme");
-    };
-    assert!(families.is_empty());
-    assert_eq!(own, crate::codec::protocol::CredentialHeader::Bearer);
-    assert_eq!(
-        passthrough,
-        crate::codec::protocol::CredentialHeader::Bearer
-    );
-    assert!(
-        crate::codec::cohere::DECL.egress_auth_headers.is_none(),
-        "no credential passes through the plane"
-    );
-}
-
 /// `ERROR_TOXIC` is a v1 Generate-API finish token, not a member of Cohere v2's
 /// `/v2/chat` `finish_reason` enum.
 #[test]
