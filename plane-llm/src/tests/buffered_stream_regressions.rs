@@ -78,7 +78,7 @@ fn reply_from<'a>(
             wants_stream,
             client_include_usage: include_usage,
         },
-        passthrough: false,
+        caller_owned: false,
         translate_cap: 1024 * 1024,
     };
     Reply::new(&Host, &ctx, 200, head).feed(&Host, &ctx, body, true, At::default())

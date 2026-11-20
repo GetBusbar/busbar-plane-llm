@@ -113,7 +113,7 @@ fn reply(arrived: &Arrived, lane: &Lane, ask: Ask, far: &[u8]) -> Vec<u8> {
             wants_stream: ask.wants_stream,
             client_include_usage: true,
         },
-        passthrough: false,
+        caller_owned: false,
         translate_cap: 1024 * 1024,
     };
     let content_type: &[u8] = match (ask.far_stream, lane.dialect) {

@@ -30,9 +30,10 @@ pub struct ReplyCtx<'a> {
     pub lane: &'a Lane,
     /// The caller's stream intent.
     pub intent: StreamIntent,
-    /// The far end was reached with the caller's own credential (the kernel's fact): its 401 and
-    /// 403 are the caller's own, relayed unjudged.
-    pub passthrough: bool,
+    /// The member is the caller's own (core's fact on the Target: it reached the member on the caller's
+    /// behalf, not the deployment's): its 401 and 403 are the caller's own, relayed unjudged, and never
+    /// mark the member down for everyone.
+    pub caller_owned: bool,
     /// The translation cap the plane enforces ([`super::shaping::Shaping::translate_cap`]): a whole
     /// answer past it is refused, a same-dialect copy kept for usage keeps its tail within it, and a
     /// writer bounds what it accumulates there.
@@ -644,7 +645,7 @@ impl Reply {
             ctx.lane.dialect,
             ctx.arrived.operation,
             &ctx.lane.error_map,
-            ctx.passthrough,
+            ctx.caller_owned,
             &far,
         );
         let verdict = match j.disposition {

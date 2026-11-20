@@ -256,7 +256,7 @@ impl Context {
                 wants_stream: true,
                 client_include_usage: true,
             },
-            passthrough: false,
+            caller_owned: false,
             translate_cap: 1024 * 1024,
         }
     }

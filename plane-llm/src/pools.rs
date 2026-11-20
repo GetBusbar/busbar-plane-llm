@@ -215,7 +215,9 @@ fn judge_model(name: &str, model: &Model, refusals: &mut Refusals) {
     if model.provider.trim().is_empty() {
         invalid(
             refusals,
-            format!("model '{name}' names no provider; set `provider:` to a connection-library entry"),
+            format!(
+                "model '{name}' names no provider; set `provider:` to a connection-library entry"
+            ),
         );
     }
     if model.default_max_tokens == Some(0) {
@@ -362,7 +364,11 @@ fn member_model(member: &Value) -> Option<&str> {
     }
 }
 
-fn judge_pools(raw: &Map<String, Value>, models: &BTreeMap<String, Model>, refusals: &mut Refusals) {
+fn judge_pools(
+    raw: &Map<String, Value>,
+    models: &BTreeMap<String, Model>,
+    refusals: &mut Refusals,
+) {
     // A model maps to one lane, so it states one context window across every pool it is a member of.
     let mut context: BTreeMap<&str, u64> = BTreeMap::new();
     for (pool, entry) in raw.iter().filter(|(name, _)| is_pool_key(name)) {

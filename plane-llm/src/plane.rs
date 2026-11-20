@@ -746,7 +746,7 @@ impl Llm {
             arrived: &relay.arrived,
             lane,
             intent: relay.intent,
-            passthrough: false,
+            caller_owned: false,
             translate_cap,
         };
         if flags & plane::P_HEAD != 0 {

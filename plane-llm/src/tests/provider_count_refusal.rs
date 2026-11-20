@@ -53,7 +53,7 @@ fn with_reply(cap: usize, check: impl FnOnce(&mut Reply, &ReplyCtx<'_>)) {
         arrived: &arrived,
         lane: &lane,
         intent: StreamIntent::default(),
-        passthrough: false,
+        caller_owned: false,
         translate_cap: cap,
     };
     let mut reply = Reply::new(&Host, &ctx, 200, &[(b"content-type", b"application/json")]);

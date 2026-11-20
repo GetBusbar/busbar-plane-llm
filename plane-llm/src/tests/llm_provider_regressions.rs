@@ -64,7 +64,7 @@ fn answer<'a>(
             wants_stream: stream,
             client_include_usage: false,
         },
-        passthrough: false,
+        caller_owned: false,
         translate_cap: 4096,
     };
     let content_type: &[u8] = if upstream_stream {

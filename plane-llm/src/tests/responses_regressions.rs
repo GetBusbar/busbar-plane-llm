@@ -68,7 +68,7 @@ fn reply(
             wants_stream,
             client_include_usage: true,
         },
-        passthrough: false,
+        caller_owned: false,
         translate_cap: 1024 * 1024,
     };
     let content_type: &[u8] = if far_stream {

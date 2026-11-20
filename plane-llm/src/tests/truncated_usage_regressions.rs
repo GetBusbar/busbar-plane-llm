@@ -53,7 +53,7 @@ fn cut(protocol: &'static str, body: &[u8], chunk: usize, cap: usize) -> Piece<'
         arrived: &arrived,
         lane: &lane,
         intent: StreamIntent::default(),
-        passthrough: false,
+        caller_owned: false,
         translate_cap: cap,
     };
     let mut reply = Reply::new(&Host, &ctx, 200, &[(b"content-type", b"application/json")]);

@@ -192,7 +192,7 @@ fn required_split_is_pinned_to_lane_on_native_and_translated_replies() {
             arrived: &arrival,
             lane: shape.lane("selected").unwrap(),
             intent: attempt::StreamIntent::default(),
-            passthrough: false,
+            caller_owned: false,
             translate_cap: 65536,
         };
         let mut reply = Reply::new(HOST, &ctx, 200, &[(b"content-type", b"application/json")]);
@@ -235,7 +235,7 @@ fn streamed_and_cut_replies_cannot_settle_an_unattributed_aggregate() {
                 wants_stream: true,
                 client_include_usage: false,
             },
-            passthrough: false,
+            caller_owned: false,
             translate_cap: 65536,
         };
         let mut reply = Reply::new(HOST, &ctx, 200, &[(b"content-type", b"text/event-stream")]);

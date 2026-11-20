@@ -58,7 +58,7 @@ fn a_native_text_format_survives_a_gemini_transcription_reply() {
             arrived: &arrived,
             lane: shaping.lane("model").unwrap(),
             intent: StreamIntent::default(),
-            passthrough: false,
+            caller_owned: false,
             translate_cap: 4096,
         };
         let far = tree::bytes(
@@ -126,7 +126,7 @@ fn format_echo_uses_the_same_bounded_named_fields_as_transcription_decoding() {
             arrived: &arrived,
             lane: shaping.lane("model").unwrap(),
             intent: StreamIntent::default(),
-            passthrough: false,
+            caller_owned: false,
             translate_cap: 4096,
         };
         let far = br#"{"candidates":[{"content":{"role":"model","parts":[{"text":"hello"}]}}]}"#;

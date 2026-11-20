@@ -434,7 +434,7 @@ fn native_images_and_citation_responses_retain_literal_bytes() {
                 wants_stream: false,
                 client_include_usage: false,
             },
-            passthrough: false,
+            caller_owned: false,
             translate_cap: 65536,
         };
         let (cap, cap_subscriber) = warnings();

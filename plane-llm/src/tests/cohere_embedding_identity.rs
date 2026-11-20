@@ -50,7 +50,7 @@ fn answer<'a>(ingress: &'static str, egress: &'static str, body: &'a [u8]) -> Pi
             wants_stream: false,
             client_include_usage: false,
         },
-        passthrough: ingress == egress,
+        caller_owned: ingress == egress,
         translate_cap: 4096,
     };
     Reply::new(

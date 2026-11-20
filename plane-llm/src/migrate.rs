@@ -316,7 +316,10 @@ mod discovery_migration_tests {
         assert_eq!(value["webhooks"], old["webhooks"]);
         assert_eq!(value["pools"]["limits"]["default_max_tokens"], 23);
         assert_eq!(value["pools"]["limits"]["request_body_max_bytes"], 999);
-        assert_eq!(value["pools"]["limits"]["reasoning_effort_budgets"]["low"], 17);
+        assert_eq!(
+            value["pools"]["limits"]["reasoning_effort_budgets"]["low"],
+            17
+        );
         let again = settle(canonical).unwrap();
         assert!(again.write_back.is_none());
         assert_eq!(migrated.settings, again.settings);

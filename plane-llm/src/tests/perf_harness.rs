@@ -126,7 +126,7 @@ fn exchange_at(
         intent: handler_of(&arrived)
             .map(|h| stream_intent(h, arrived.parsed.as_ref()))
             .unwrap_or_default(),
-        passthrough: false,
+        caller_owned: false,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
     };
     let mut reply = Reply::new(HOST, &ctx, 200, far_head);

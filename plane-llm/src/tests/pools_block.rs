@@ -48,8 +48,7 @@ fn block() -> Value {
 }
 
 fn refusal_of(block: Value) -> busbar_plugin_abi::fail::Fail {
-    settle(&bag(&json!({"format": 4, "pools": block})))
-        .expect_err("the plane refuses the block")
+    settle(&bag(&json!({"format": 4, "pools": block}))).expect_err("the plane refuses the block")
 }
 
 /// The whole block arrives and validates in-plane: the plane serves with its `limits`, and the block
@@ -58,14 +57,25 @@ fn refusal_of(block: Value) -> busbar_plugin_abi::fail::Fail {
 fn the_whole_pools_block_arrives_and_validates_in_plane() {
     let given = block();
     let settled = settle(&bag(&json!({"format": 4, "pools": given}))).expect("the block reads");
-    assert_eq!(settled.write_back, None, "a current bag is not written back");
+    assert_eq!(
+        settled.write_back, None,
+        "a current bag is not written back"
+    );
     let settings = settled.settings;
     assert_eq!(settings.default_max_tokens, 2048);
     assert_eq!(settings.reasoning_budgets, [1, 2, 3, 4]);
     let canonical = settings.canonical();
     assert_eq!(canonical["format"], json!(4));
-    assert_eq!(canonical["pools"], block(), "nothing in the block is dropped");
-    assert_eq!(canonical.get("limits"), None, "limits live inside the block");
+    assert_eq!(
+        canonical["pools"],
+        block(),
+        "nothing in the block is dropped"
+    );
+    assert_eq!(
+        canonical.get("limits"),
+        None,
+        "limits live inside the block"
+    );
 }
 
 /// The 1.5.5 bag: `models` and `limits` are kept under `pools:` with the pools (today they were

@@ -271,7 +271,7 @@ fn a_streamed_answer_meters_the_carried_dialects_usage() {
         arrived: &a,
         lane,
         intent: stream_intent(handler_of(&a).expect("a handler"), a.parsed.as_ref()),
-        passthrough: false,
+        caller_owned: false,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
     };
     let head: &[(&[u8], &[u8])] = &[(b"content-type", invoke::EVENTSTREAM.as_bytes())];
