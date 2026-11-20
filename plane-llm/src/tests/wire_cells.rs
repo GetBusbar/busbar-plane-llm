@@ -344,10 +344,12 @@ fn stream_cell(ingress: &str, egress: &str, whole: bool, array: bool) -> Result<
     let what = format!("{egress}->{ingress} stream");
     let ingress_proto = protocol_for(ingress).ok_or("ingress dialect not registered")?;
     let egress_proto = protocol_for(egress).ok_or("egress dialect not registered")?;
-    let ir = egress_proto
+    let mut ir = egress_proto
         .reader()
         .read_response(HOST, &marker_answer(egress))
         .map_err(|e| format!("{egress} answer refused: {e:?}"))?;
+    // The caller opted into streamed usage (an OpenAI stream carries none otherwise).
+    ir.request_echo = Some(serde_json::json!({"stream_options": {"include_usage": true}}));
     let ingress_es = ingress_proto
         .decl()
         .is_some_and(|d| d.ingress_is_eventstream);
