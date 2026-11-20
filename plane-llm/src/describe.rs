@@ -17,7 +17,7 @@ use busbar_plugin_abi::records::{tag as rec, Pod, Reply, Writer};
 use crate::codec::ir::open_class::OPEN_CLASSES;
 use crate::dialect::DIALECTS;
 use crate::observations::profiles::CLASSES as TIER_CLASSES;
-use crate::route_record::{self, Admission, Money};
+use crate::route_record::{self, Admission};
 
 /// The error numbers this plane's failures and log lines may carry (D_ERRORS): strictly ascending, the
 /// live rows of `docs/diagnostics.json` (a test holds the two equal). Core renders
@@ -65,6 +65,10 @@ pub(crate) struct Route {
     pub span: Option<&'static str>,
     /// The route's record: scope, money and caller state (`route_record`).
     pub admission: Admission,
+    /// On a route that opens a unit, the plane states the far end's usage and the request fee. `false`
+    /// only where the far end bills nothing for the answer (Anthropic's token count): the unit still
+    /// counts the request against the key's limits and is audited, and nothing is priced.
+    pub states_usage: bool,
 }
 
 /// The route ids, one per surface (what `request` switches on).
@@ -239,13 +243,11 @@ pub(crate) const ROUTES: &[Route] = &[
     admin(id::ADMIN_POOLS, "/pools"),
     admin(id::ADMIN_MODELS, "/models"),
     Route {
-        // Beside Messages, for the same callers: its body's model is walked and judged under the key's
-        // pools exactly as chat's, but no unit opens (Anthropic does not bill a count; the plane states
-        // no usage for it).
-        admission: Admission {
-            money: Money::None,
-            ..Admission::walk(KIND_POOL)
-        },
+        // Beside Messages, for the same callers and with the same admission (owner ruling, 19 Nov): its
+        // body's model is walked and judged under the key's pools exactly as chat's, and the unit it opens
+        // counts it against the request limits and seals its audit record. Anthropic does not bill a
+        // count, so the plane states no usage and no request fee on that unit: nothing is priced.
+        states_usage: false,
         ..data(id::COUNT_TOKENS, POST, "/v1/messages/count_tokens")
     },
 ];
@@ -267,6 +269,7 @@ const fn data(id: u32, methods: u32, path: &'static str) -> Route {
         cred_header: None,
         span: None,
         admission: Admission::walk(KIND_POOL),
+        states_usage: true,
     }
 }
 
@@ -283,6 +286,7 @@ const fn admin(id: u32, path: &'static str) -> Route {
         cred_header: None,
         span: None,
         admission: Admission::free(),
+        states_usage: false,
     }
 }
 

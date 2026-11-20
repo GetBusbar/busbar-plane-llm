@@ -183,7 +183,8 @@ struct Relay {
     responded: bool,
     /// The client's response is complete (END written).
     ended: bool,
-    /// The route opens a unit (its admission moves money): only then are usage and the fee stated.
+    /// The route opens a unit and its far end bills the answer (`route_bills`): only then are usage
+    /// and the fee stated.
     bills: bool,
     /// The request fee was incurred: the client's answer opened under a success status.
     fee: bool,
@@ -991,7 +992,8 @@ fn write_piece(
     if !piece.bytes.is_empty() && relay.responded {
         out.put(tag::BODY, &piece.bytes)?;
     }
-    // A route that moves no money states no usage: no unit is open to carry it.
+    // A route that bills nothing states no usage: no unit is open to carry it, or (the token count)
+    // its unit is counted but never priced.
     if relay.bills && !units_empty(&piece.units) {
         // USAGE is cumulative and core keeps the last value per class: a piece that states the totals already
         // written (every chunk after a stream's first usage report does) writes nothing again. The head's
@@ -1080,12 +1082,14 @@ fn target_of(req: &PlaneReq<'_>) -> String {
     }
 }
 
-/// Whether `route` opens a unit: every route but one this plane declares moving no money (a route it
-/// does not declare keeps billing, so no request escapes its unit by its id).
+/// Whether the plane states usage and the request fee on `route`: a declared route that opens a unit and
+/// whose far end bills its answer (not the token count, whose unit is counted but never priced). A route
+/// this plane does not declare keeps billing, so no request escapes its unit by its id.
 fn route_bills(route: u32) -> bool {
-    !describe::ROUTES
+    describe::ROUTES
         .iter()
-        .any(|r| r.id == route && r.admission.money == crate::route_record::Money::None)
+        .find(|r| r.id == route)
+        .is_none_or(|r| r.admission.money == crate::route_record::Money::Unit && r.states_usage)
 }
 
 /// Whether `units` states nothing.
