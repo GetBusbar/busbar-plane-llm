@@ -465,3 +465,48 @@ fn the_admin_views_are_declared_with_their_fragment() {
     assert_eq!(paths, admin);
     assert!(!ADMIN_OPENAPI.contains("\"security\""));
 }
+
+/// THE DOCUMENTED SPANS ARE STATED (observability.md, request-path spans): `named`, `adhoc`,
+/// `gemini_ingress`, `bedrock_converse` and `bedrock_converse_stream` each on their route, the Anthropic
+/// Messages route none, and the two label facts `ingress` and `op` are declared (FK_LABEL) so core's
+/// `forward` span keeps its four documented fields.
+#[test]
+fn the_documented_spans_are_stated() {
+    let spans: Vec<(&str, &str)> = ROUTES
+        .iter()
+        .filter_map(|r| r.span.map(|s| (r.path, s)))
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            ("/v1beta/models/{*rest}", "gemini_ingress"),
+            ("/v1/models/{*rest}", "gemini_ingress"),
+            ("/model/{model}/converse", "bedrock_converse"),
+            ("/model/{model}/converse-stream", "bedrock_converse_stream"),
+            ("/{pool}/v1/messages", "named"),
+            ("/{provider}/{model}/v1/messages", "adhoc"),
+        ]
+    );
+    for r in ROUTES.iter().filter(|r| r.path == "/v1/messages") {
+        assert!(r.span.is_none(), "a route read as Anthropic states no span");
+    }
+    for r in ROUTES {
+        if let Some(name) = r.span {
+            assert!(
+                name.len() <= 32
+                    && name.starts_with(|c: char| c.is_ascii_lowercase())
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+                "{name}"
+            );
+            assert!(!matches!(name, "forward" | "forward_once"), "{name}");
+        }
+    }
+    let labels: Vec<(u32, &str)> = LABEL_FACTS.to_vec();
+    assert_eq!(labels, [(0x300, "ingress"), (0x301, "op")]);
+    for (key, name) in labels {
+        assert!((plane::FACT_KEY_FIRST..=plane::FACT_KEY_LAST).contains(&key));
+        assert!(charset(name));
+    }
+}

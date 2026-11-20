@@ -528,6 +528,8 @@ impl Llm {
         if !arrived.model.is_empty() {
             out.put_fact_text(plane::W_MEMBER, &arrived.model)?;
         }
+        out.put_fact_text(crate::describe::FACT_INGRESS, arrived.dialect)?;
+        out.put_fact_text(crate::describe::FACT_OP, arrived.operation.name())?;
         if intent.wants_stream {
             out.put_fact(plane::W_STREAM, 1)?;
         }

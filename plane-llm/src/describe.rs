@@ -61,6 +61,8 @@ pub(crate) struct Route {
     pub auth: u32,
     pub path: &'static str,
     pub cred_header: Option<&'static str>,
+    /// The entry span core opens around an arrival on this route (D_ROUTE_SPAN), when the plane states one.
+    pub span: Option<&'static str>,
     /// The route's record: scope, money and caller state (`route_record`).
     pub admission: Admission,
 }
@@ -121,7 +123,20 @@ pub(crate) mod id {
     pub const ADMIN_MODELS: u32 = 26;
     /// Anthropic token count (`POST /v1/messages/count_tokens`).
     pub const COUNT_TOKENS: u32 = 27;
+    /// Bedrock Converse (`/model/{model}/converse`).
+    pub const BEDROCK_CONVERSE: u32 = 28;
+    /// Bedrock ConverseStream (`/model/{model}/converse-stream`).
+    pub const BEDROCK_CONVERSE_STREAM: u32 = 29;
 }
+
+/// The label facts this plane declares (D_FACT_KEY, FK_LABEL) and states in each request answer: the
+/// dialect the caller spoke and the operation it asked for. Core copies them, opaque, into the
+/// attributes of its `forward` span.
+pub(crate) const LABEL_FACTS: &[(u32, &str)] = &[(FACT_INGRESS, "ingress"), (FACT_OP, "op")];
+/// The fact key of `ingress`.
+pub(crate) const FACT_INGRESS: u32 = plane::FACT_KEY_FIRST;
+/// The fact key of `op`.
+pub(crate) const FACT_OP: u32 = plane::FACT_KEY_FIRST + 1;
 
 /// The recovery poll route's path pattern: core delivers `request` here with RQ_RECOVERY and the work
 /// reference in `PlaneReq.work` (§12.24).
@@ -134,13 +149,35 @@ pub(crate) const ROUTES: &[Route] = &[
     data(id::CHAT, POST, "/v1/chat/completions"),
     data(id::RESPONSES, POST, "/v1/responses"),
     data(id::COHERE, POST, "/v2/chat"),
-    data(id::GEMINI_BETA, POST, "/v1beta/models/{*rest}"),
-    data(id::GEMINI_STABLE, POST, "/v1/models/{*rest}"),
+    Route {
+        span: Some("gemini_ingress"),
+        ..data(id::GEMINI_BETA, POST, "/v1beta/models/{*rest}")
+    },
+    Route {
+        span: Some("gemini_ingress"),
+        ..data(id::GEMINI_STABLE, POST, "/v1/models/{*rest}")
+    },
     Route {
         // A Bedrock caller signs each request with SigV4 in `authorization`: not a Standard Webhooks
         // signature, so AUTH_PRINCIPAL with the credential header stated (§12.11 route credential header).
         cred_header: Some("authorization"),
         ..data(id::BEDROCK, POST, "/model/{*rest}")
+    },
+    // The two operations the documented spans name get their own routes (one span per route); the
+    // rest of `/model/...` (invoke and its stream) stays on the route above.
+    Route {
+        cred_header: Some("authorization"),
+        span: Some("bedrock_converse"),
+        ..data(id::BEDROCK_CONVERSE, POST, "/model/{model}/converse")
+    },
+    Route {
+        cred_header: Some("authorization"),
+        span: Some("bedrock_converse_stream"),
+        ..data(
+            id::BEDROCK_CONVERSE_STREAM,
+            POST,
+            "/model/{model}/converse-stream",
+        )
     },
     Route {
         flags: plane::ROUTE_CATALOG,
@@ -179,8 +216,14 @@ pub(crate) const ROUTES: &[Route] = &[
         flags: plane::ROUTE_RECOVERY,
         ..data(id::RECOVERY, GET, RECOVERY_PATH)
     },
-    data(id::NAMED, POST, "/{pool}/v1/messages"),
-    data(id::ADHOC, POST, "/{provider}/{model}/v1/messages"),
+    Route {
+        span: Some("named"),
+        ..data(id::NAMED, POST, "/{pool}/v1/messages")
+    },
+    Route {
+        span: Some("adhoc"),
+        ..data(id::ADHOC, POST, "/{provider}/{model}/v1/messages")
+    },
     // The one-shot operations of the OpenAI and Cohere dialects. Each names a model in its body
     // (or its multipart form), walks core's pools and opens a unit, exactly as chat does.
     data(id::EMBEDDINGS, POST, "/v1/embeddings"),
@@ -222,6 +265,7 @@ const fn data(id: u32, methods: u32, path: &'static str) -> Route {
         auth: plane::AUTH_PRINCIPAL,
         path,
         cred_header: None,
+        span: None,
         admission: Admission::walk(KIND_POOL),
     }
 }
@@ -237,6 +281,7 @@ const fn admin(id: u32, path: &'static str) -> Route {
         auth: plane::AUTH_OPERATOR,
         path,
         cred_header: None,
+        span: None,
         admission: Admission::free(),
     }
 }
@@ -500,6 +545,13 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
         });
     }
     d.item(tag::D_SESSION_CEILING_S, &session_ceiling_item());
+    for &(key, name) in LABEL_FACTS {
+        let rec = plane::KeyDeclRec {
+            key,
+            flags: plane::FK_TEXT | plane::FK_LABEL,
+        };
+        d.item(tag::D_FACT_KEY, &body_of(&rec, name.as_bytes()));
+    }
     for route in ROUTES {
         let rec = RouteRec {
             route: route.id,
@@ -524,6 +576,13 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
                 _r: 0,
             };
             d.item(tag::D_ROUTE_CRED_HEADER, &body_of(&rec, header.as_bytes()));
+        }
+        if let Some(span) = route.span {
+            let rec = plane::RouteHeaderRec {
+                route: route.id,
+                _r: 0,
+            };
+            d.item(tag::D_ROUTE_SPAN, &body_of(&rec, span.as_bytes()));
         }
     }
     for dialect in dialect_words() {
