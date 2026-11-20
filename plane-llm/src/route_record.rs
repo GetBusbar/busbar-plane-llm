@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The record every route states (plane kind, route record): what the key is judged against,
-//! whether money moves and whether the route keeps state per caller. Every field is stated for
-//! every route; nothing is a default. Core refuses a plane whose route leaves one out, so a route
-//! cannot be declared without its admission. Who may call a route is core configuration, never
-//! this record.
+//! The record every route states (plane kind, route record): what the key is judged against and
+//! whether money moves. Every field is stated for every route; nothing is a default. Core refuses
+//! a plane whose route leaves one out, so a route cannot be declared without its admission. Who
+//! may call a route is core configuration, never this record.
 //!
-//! This file is the same in every plane: it is the wire layout, not the plane's choices. The
-//! choices are the plane's route table.
+//! The wire layout is shared by every plane; this plane states only the forms its routes use.
 
 /// `D_ROUTE_ADMISSION`: four little-endian words (route, scope, money, callers), then the walk
 /// kind as text (empty when the scope has no walk).
@@ -16,11 +14,10 @@ pub(crate) const D_ROUTE_ADMISSION: u16 = 0x019A;
 
 const SCOPE_NONE: u32 = 1;
 const SCOPE_WALK: u32 = 2;
-const SCOPE_SELECTED: u32 = 4;
 const MONEY_NONE: u32 = 1;
 const MONEY_UNIT: u32 = 2;
+/// No route of this plane keeps state per caller: the callers word is always "shared".
 const CALLERS_SHARED: u32 = 1;
-const CALLERS_DISTINCT: u32 = 2;
 
 /// What the key is judged against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,11 +26,6 @@ pub(crate) enum Scope {
     None,
     /// The name the plane hands core's walk is judged under this kind.
     Walk(&'static str),
-    /// The plane selects finer resources from the request (the route's `D_ROUTE_RESOURCES`
-    /// kinds) and core judges each.
-    Selected,
-    /// Both.
-    WalkAndSelected(&'static str),
 }
 
 /// Whether money moves on the route.
@@ -44,20 +36,11 @@ pub(crate) enum Money {
     Unit,
 }
 
-/// Whether the route keeps state per caller.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Callers {
-    Shared,
-    /// Not served where the chain can yield a subject its callers share (`anonymous`).
-    Distinct,
-}
-
 /// One route's admission, as its plane states it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Admission {
     pub scope: Scope,
     pub money: Money,
-    pub callers: Callers,
 }
 
 impl Admission {
@@ -66,7 +49,6 @@ impl Admission {
         Self {
             scope: Scope::Walk(kind),
             money: Money::Unit,
-            callers: Callers::Shared,
         }
     }
 
@@ -75,16 +57,6 @@ impl Admission {
         Self {
             scope: Scope::Walk(kind),
             money: Money::None,
-            callers: Callers::Shared,
-        }
-    }
-
-    /// A principal's request judged against nothing, with a unit.
-    pub(crate) const fn principal() -> Self {
-        Self {
-            scope: Scope::None,
-            money: Money::Unit,
-            callers: Callers::Shared,
         }
     }
 
@@ -93,13 +65,7 @@ impl Admission {
         Self {
             scope: Scope::None,
             money: Money::None,
-            callers: Callers::Shared,
         }
-    }
-
-    pub(crate) const fn distinct(mut self) -> Self {
-        self.callers = Callers::Distinct;
-        self
     }
 
     /// The body of this route's `D_ROUTE_ADMISSION` item.
@@ -107,19 +73,13 @@ impl Admission {
         let (scope, kind) = match self.scope {
             Scope::None => (SCOPE_NONE, ""),
             Scope::Walk(kind) => (SCOPE_WALK, kind),
-            Scope::Selected => (SCOPE_SELECTED, ""),
-            Scope::WalkAndSelected(kind) => (SCOPE_WALK | SCOPE_SELECTED, kind),
         };
         let money = match self.money {
             Money::None => MONEY_NONE,
             Money::Unit => MONEY_UNIT,
         };
-        let callers = match self.callers {
-            Callers::Shared => CALLERS_SHARED,
-            Callers::Distinct => CALLERS_DISTINCT,
-        };
         let mut body = Vec::with_capacity(16 + kind.len());
-        for word in [route, scope, money, callers] {
+        for word in [route, scope, money, CALLERS_SHARED] {
             body.extend_from_slice(&word.to_le_bytes());
         }
         body.extend_from_slice(kind.as_bytes());
@@ -143,7 +103,5 @@ mod tests {
         assert_eq!(free.len(), 16);
         assert_eq!(&free[4..8], &SCOPE_NONE.to_le_bytes());
         assert_eq!(&free[8..12], &MONEY_NONE.to_le_bytes());
-        let stateful = Admission::walk("member").distinct().item(2);
-        assert_eq!(&stateful[12..16], &CALLERS_DISTINCT.to_le_bytes());
     }
 }

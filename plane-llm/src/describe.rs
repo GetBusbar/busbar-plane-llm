@@ -49,9 +49,11 @@ pub(crate) const DELETE: u32 = 32;
 
 /// One route the plane serves: its id (`PlaneReq.route`), the methods, the `ROUTE_*` flags, the caller
 /// class it admits (D_ROUTE_CALLER: a credential holder or a signed sender; which auth instances verify
-/// it is core configuration), the older auth mask core reads until its consumers read the class, the
-/// path pattern and, when its protocol presents the sender's credential in a header core's chain does
-/// not read by default, that header (D_ROUTE_CRED_HEADER, until core binds the carrier by config).
+/// it is core configuration), the older auth mask (0 on every route a class alone describes: the loader
+/// gives such a route the mask its class stands for; only the webhook receiver still states one, until
+/// core serves a signed sender through the route's bound instances), the path pattern and, when its
+/// protocol presents the sender's credential in a header core's chain does not read by default, that
+/// header (D_ROUTE_CRED_HEADER, until core binds the carrier by config).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Route {
     pub id: u32,
@@ -63,7 +65,7 @@ pub(crate) struct Route {
     pub cred_header: Option<&'static str>,
     /// The entry span core opens around an arrival on this route (D_ROUTE_SPAN), when the plane states one.
     pub span: Option<&'static str>,
-    /// The route's record: scope, money and caller state (`route_record`).
+    /// The route's record: scope and money (`route_record`).
     pub admission: Admission,
     /// On a route that opens a unit, the plane states the far end's usage and the request fee. `false`
     /// only where the far end bills nothing for the answer (Anthropic's token count): the unit still
@@ -227,6 +229,9 @@ pub(crate) const ROUTES: &[Route] = &[
     },
     Route {
         caller: plane::CALLER_SIGNED,
+        // The one route that still states a mask: in phase 1 the loader reads a bare CALLER_SIGNED as a
+        // principal, and core verifies a signed sender itself only under this mask, so dropping it waits
+        // for core to serve the signed class through the route's bound auth instances.
         auth: plane::AUTH_SIGNED_INGRESS,
         // The sender's signature admits it; no key is judged and no unit is opened here (the
         // turn it reports was billed when it was accepted).
@@ -279,15 +284,15 @@ pub(crate) const ROUTES: &[Route] = &[
 /// under `allowed_pools`.
 pub(crate) const KIND_POOL: &str = "pool";
 
-/// An ordinary data route: principal-authenticated, no flags, no credential header; the model it
-/// names is judged against the key's pools in core's walk, and it opens a unit.
+/// An ordinary data route: a credential holder's (its class alone, no mask), no flags, no credential
+/// header; the model it names is judged against the key's pools in core's walk, and it opens a unit.
 const fn data(id: u32, methods: u32, path: &'static str) -> Route {
     Route {
         id,
         methods,
         flags: 0,
         caller: plane::CALLER_HOLDER,
-        auth: plane::AUTH_PRINCIPAL,
+        auth: 0,
         path,
         cred_header: None,
         span: None,
@@ -296,15 +301,15 @@ const fn data(id: u32, methods: u32, path: &'static str) -> Route {
     }
 }
 
-/// An admin view: a GET under the instance's admin mount, a credential holder's (core runs its admin
-/// chain), judged against nothing and moving no money.
+/// An admin view: a GET under the instance's admin mount, a credential holder's (its class alone, no
+/// mask: core runs its admin chain because of ROUTE_ADMIN), judged against nothing and moving no money.
 const fn admin(id: u32, path: &'static str) -> Route {
     Route {
         id,
         methods: GET,
         flags: plane::ROUTE_ADMIN,
         caller: plane::CALLER_HOLDER,
-        auth: plane::AUTH_OPERATOR,
+        auth: 0,
         path,
         cred_header: None,
         span: None,
