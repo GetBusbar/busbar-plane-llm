@@ -76,6 +76,55 @@ fn no_declared_path_continues_below_a_catch_all() {
     }
 }
 
+/// Whether two distinct route patterns collide in core's router, by core's own rule
+/// (ROUTE-CONFLICT-REFUSE, `port_routes::patterns_conflict`): walking segment by segment, equal
+/// literals continue, differing literals or a literal beside a parameter or catch-all diverge, and two
+/// parameters of different names, a parameter beside a catch-all, or two catch-alls collide.
+fn patterns_conflict(a: &str, b: &str) -> bool {
+    let catch_all = |s: &str| s.starts_with("{*") && s.ends_with('}');
+    let param = |s: &str| s.starts_with('{') && s.ends_with('}') && !catch_all(s);
+    for (x, y) in a.split('/').zip(b.split('/')) {
+        let literal = |s: &str| !catch_all(s) && !param(s);
+        if literal(x) && literal(y) {
+            if x != y {
+                return false;
+            }
+        } else if literal(x) || literal(y) {
+            return false;
+        } else if param(x) && param(y) {
+            if x != y {
+                return true;
+            }
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+/// CORE MOUNTS THE WHOLE DECLARED TABLE: core refuses a plane at admission when two routes of one
+/// mounted surface (data, admin, recovery) collide in its router (BUSBAR-9007 "route pattern
+/// /{pool}/v1/messages conflicts with /{provider}/{model}/v1/messages"); one pattern declared twice
+/// collides only when the routes share a method.
+#[test]
+fn no_two_declared_routes_conflict_in_core_s_router() {
+    let surface = |r: &Route| r.flags & (plane::ROUTE_ADMIN | plane::ROUTE_RECOVERY);
+    for (i, a) in ROUTES.iter().enumerate() {
+        for b in ROUTES[i + 1..].iter().filter(|b| surface(b) == surface(a)) {
+            let clash = if a.path == b.path {
+                a.methods & b.methods != 0
+            } else {
+                patterns_conflict(a.path, b.path)
+            };
+            assert!(!clash, "route pattern {} conflicts with {}", a.path, b.path);
+        }
+    }
+    // The 1.5.5 convenience surfaces keep their paths; they share their first segment's name.
+    let paths: BTreeSet<&str> = ROUTES.iter().map(|r| r.path).collect();
+    assert!(paths.contains("/{name}/v1/messages"));
+    assert!(paths.contains("/{name}/{model}/v1/messages"));
+}
+
 #[test]
 fn the_routes_follow_the_describe_rules() {
     let ids: BTreeSet<u32> = ROUTES.iter().map(|r| r.id).collect();
