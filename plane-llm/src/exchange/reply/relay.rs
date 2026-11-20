@@ -229,13 +229,10 @@ impl Relay {
 
     /// Open with the known operation so chat classification and billing share one decode.
     #[must_use]
-    pub fn new_for_operation(
-        ctx: RelayCtx<'_>,
-        operation: busbar_contract::operation::OpVerb,
-    ) -> Self {
+    pub fn new_for_operation(ctx: RelayCtx<'_>, operation: crate::sdk::operation::OpVerb) -> Self {
         let mut relay = Self::new(ctx);
-        relay.chat_usage = operation == busbar_contract::operation::OpVerb::CHAT;
-        relay.image_usage = operation == busbar_contract::operation::OpVerb::IMAGE;
+        relay.chat_usage = operation == crate::sdk::operation::OpVerb::CHAT;
+        relay.image_usage = operation == crate::sdk::operation::OpVerb::IMAGE;
         relay
     }
 

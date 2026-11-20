@@ -15,8 +15,8 @@ use crate::codec::ir::embeddings::{
 use crate::codec::json::Value;
 use crate::codec::keys;
 use crate::codec::leaf_codec::LeafCodec;
+use crate::sdk::operation::OpVerb;
 use busbar_contract::json::json;
-use busbar_contract::operation::OpVerb;
 use busbar_contract::SlabBytes;
 use bytes::Bytes;
 

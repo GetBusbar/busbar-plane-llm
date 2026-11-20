@@ -61,9 +61,9 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     codec: dialect_codec!(VENDOR_NAME),
     handler: Some(&handler::CohereRequestHandler),
     verbs: &[
-        busbar_contract::operation::OpVerb::CHAT,
-        busbar_contract::operation::OpVerb::EMBEDDINGS,
-        busbar_contract::operation::OpVerb::RERANK,
+        crate::sdk::operation::OpVerb::CHAT,
+        crate::sdk::operation::OpVerb::EMBEDDINGS,
+        crate::sdk::operation::OpVerb::RERANK,
     ],
     #[cfg(test)]
     head_keys: super::proto_codec::LLM_CHAT_HEAD_KEYS,

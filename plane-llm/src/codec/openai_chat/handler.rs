@@ -17,7 +17,7 @@ use crate::codec::leaf_codec::LeafCodec;
 #[cfg(test)]
 use crate::codec::cells::OperationHandler;
 use crate::codec::cells::{EgressCtx, WireBody};
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 use busbar_contract::SlabBytes;
 use bytes::Bytes;
 use serde::Serialize;

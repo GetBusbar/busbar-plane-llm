@@ -3,9 +3,9 @@
 
 //! `ir::facts` — THE ONE PROJECTION. What the shared pipeline is allowed to know about a request,
 
+use crate::sdk::operation::OpVerb;
 use crate::sdk::secret_json::SecretJson;
 use busbar_contract::json::Value;
-use busbar_contract::operation::OpVerb;
 use busbar_contract::secure::SecureVec;
 use std::borrow::Cow;
 

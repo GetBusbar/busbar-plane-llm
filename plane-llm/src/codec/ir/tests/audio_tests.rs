@@ -60,7 +60,7 @@ fn speech_carries_binary_out_and_char_or_token_billing() {
 }
 
 use crate::sdk::ir::facts::{ContentItem, IrFacts, OPAQUE_CONTENT_MARKER};
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 
 use crate::codec::test_host::screened;
 

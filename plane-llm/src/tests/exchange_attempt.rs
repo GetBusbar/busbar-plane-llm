@@ -595,7 +595,7 @@ fn a_same_dialect_callers_accept_never_replaces_busbars_own() {
 use crate::codec::cells::IngressReject;
 use crate::exchange::reply::whole::{self, WholeCtx, WholeEnd};
 use crate::exchange::shaping::Lane;
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 
 /// The six dialects a far end speaks.
 const DIALECTS: [&str; 6] = [

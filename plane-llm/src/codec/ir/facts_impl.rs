@@ -11,8 +11,8 @@ use super::{IrBlock, IrRequest, IrRole};
 use crate::sdk::ir::facts::{
     ContentItem, DataRef, IrFacts, Shape, Slot, LABEL_JSON, LABEL_REASONING, OPAQUE_CONTENT_MARKER,
 };
+use crate::sdk::operation::OpVerb;
 use crate::sdk::secret_json::SecretJson;
-use busbar_contract::operation::OpVerb;
 use busbar_contract::secure::SecureVec;
 use std::borrow::Cow;
 

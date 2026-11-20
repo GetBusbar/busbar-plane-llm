@@ -14,7 +14,7 @@ use crate::exchange::handler_of;
 use crate::exchange::invoke::{self, Transcoder};
 use crate::exchange::reply::{At, Reply, ReplyCtx, Verdict};
 use crate::exchange::shaping::Shaping;
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 use common::TestHost;
 
 /// The handle every codec call here is handed.

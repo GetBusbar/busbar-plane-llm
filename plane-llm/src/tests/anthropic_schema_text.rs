@@ -7,7 +7,7 @@ use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Value}
 use crate::exchange::attempt::{translate_request, Translation};
 use crate::exchange::refuse::answered;
 use crate::exchange::shaping::FarShape;
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 use common::SevensHost;
 
 fn hop<'a>(ingress: &str, egress: &'static str, body: &Value, raw: &'a [u8]) -> Translation<'a> {

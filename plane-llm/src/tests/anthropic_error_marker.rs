@@ -13,7 +13,7 @@ use crate::exchange::arrive::Arrived;
 use crate::exchange::attempt::StreamIntent;
 use crate::exchange::reply::{At, Fault, Reply, ReplyCtx, Units, Verdict};
 use crate::exchange::shaping::Lane;
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 use busbar_contract::upstream::StatusClass;
 
 struct Host;

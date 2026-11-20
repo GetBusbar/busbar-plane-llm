@@ -69,8 +69,8 @@ pub struct ImageReq {
 /// `image_projection_covers_every_text_field` test fails if a new `String` field lacks a projection
 /// decision.
 impl crate::sdk::ir::facts::IrFacts for ImageReq {
-    fn verb(&self) -> busbar_contract::operation::OpVerb {
-        busbar_contract::operation::OpVerb::IMAGE
+    fn verb(&self) -> crate::sdk::operation::OpVerb {
+        crate::sdk::operation::OpVerb::IMAGE
     }
 
     fn wants_stream(&self) -> bool {

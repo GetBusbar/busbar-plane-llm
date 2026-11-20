@@ -19,7 +19,7 @@
 )]
 
 use crate::sdk::ir::facts::{ContentItem, IrFacts, Shape, Slot};
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 use serde_json::Value;
 
 use super::arrive::Arrived;

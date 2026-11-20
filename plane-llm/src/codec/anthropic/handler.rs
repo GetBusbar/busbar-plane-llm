@@ -6,7 +6,7 @@
 
 use crate::codec::cells::EgressCtx;
 use crate::codec::cells::RequestHandler;
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 
 /// Endpoint paths — each appears on BOTH the egress side (`upstream_path`) and the ingress match
 /// (`resolve_operation`); single-sourced so the two sides cannot drift.

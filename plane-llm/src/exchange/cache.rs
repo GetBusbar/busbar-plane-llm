@@ -152,7 +152,7 @@ fn ttl(value: &Value) -> Result<(), String> {
 /// The response's model name and the caller's requested lifetime cannot relax this requirement.
 pub fn enforce_usage(ctx: &super::reply::ReplyCtx<'_>, piece: &mut super::reply::Piece<'_>) {
     if !ctx.lane.caps.responses_cache_ttl
-        || ctx.arrived.operation != busbar_contract::operation::OpVerb::CHAT
+        || ctx.arrived.operation != crate::sdk::operation::OpVerb::CHAT
     {
         return;
     }

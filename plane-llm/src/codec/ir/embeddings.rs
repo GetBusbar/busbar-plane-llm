@@ -68,8 +68,8 @@ pub struct EmbeddingsReq {
 /// The embeddings family's walk, this IR's answer to [`crate::sdk::ir::facts::IrFacts`], the
 /// family-blind seam the shared pipeline (hook/gate/tap) reads a request through.
 impl crate::sdk::ir::facts::IrFacts for EmbeddingsReq {
-    fn verb(&self) -> busbar_contract::operation::OpVerb {
-        busbar_contract::operation::OpVerb::EMBEDDINGS
+    fn verb(&self) -> crate::sdk::operation::OpVerb {
+        crate::sdk::operation::OpVerb::EMBEDDINGS
     }
 
     fn wants_stream(&self) -> bool {

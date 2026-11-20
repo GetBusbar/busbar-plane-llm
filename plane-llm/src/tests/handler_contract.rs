@@ -1,5 +1,5 @@
 use crate::codec::cells::{CodecError, EgressCtx, IngressReject, OperationHandler, RequestHandler};
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 
 struct NoopModeration;
 impl OperationHandler for NoopModeration {

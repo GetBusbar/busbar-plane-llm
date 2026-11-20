@@ -10,7 +10,7 @@
 
 use crate::common::tree::{self, json, JsonValueTrait, Value};
 use crate::exchange::reply::whole::{translate, WholeCtx, WholeEnd};
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 
 /// The caller's own request, in its dialect, asking to stream.
 fn request(ingress: &str) -> Value {

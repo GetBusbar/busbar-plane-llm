@@ -6,9 +6,9 @@
 //! path (`busbar_contract::ir` is `sdk::ir`, and so on) and its tests; nothing here crosses the
 //! host/plugin boundary.
 
-#[cfg(test)]
 pub mod codec;
 pub mod ir;
+pub mod operation;
 pub mod protocol;
 pub mod secret_json;
 pub mod upstream;

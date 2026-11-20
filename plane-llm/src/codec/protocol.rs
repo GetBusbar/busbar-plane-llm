@@ -4,8 +4,8 @@
 //! LLM dialect declarations and computed codec facade.
 
 use crate::codec::cells::CodecHost;
+use crate::sdk::operation::OpVerb;
 pub use crate::sdk::protocol::{IrError, EGRESS_UA_DEFAULT, KIND_NOT_FOUND, TEXT_EVENT_STREAM};
-use busbar_contract::operation::OpVerb;
 pub use busbar_contract::protocol::{
     find_frame_terminator, sse_line_spans, HeadFields, SseFrames, APPLICATION_JSON,
     DISPOSITION_CONTEXT_LENGTH, ERR_TYPE_API_ERROR, ERR_TYPE_AUTHENTICATION,

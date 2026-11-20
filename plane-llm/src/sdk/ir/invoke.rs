@@ -4,8 +4,8 @@
 //! THE INVOKE IR data — the `OpVerb::INVOKE` request/response pair.
 
 use super::SourceScopedExtra;
+use crate::sdk::operation::OpVerb;
 use crate::sdk::secret_json::SecretJson;
-use busbar_contract::operation::OpVerb;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use zeroize::Zeroize as _;

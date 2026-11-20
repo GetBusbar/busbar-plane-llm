@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::sdk::ir::facts::{ContentItem, IrFacts};
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 
 /// A subscription target: an opaque resource URI the IR carries verbatim.
 const TARGET: &str = "resource://inbox";

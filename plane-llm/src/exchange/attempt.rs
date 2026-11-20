@@ -10,7 +10,7 @@ use crate::codec::protocol::{
     HeadFields, ProtocolDecl, APPLICATION_JSON, KIND_API_ERROR, KIND_INVALID_REQUEST,
     KIND_NOT_FOUND,
 };
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 use serde_json::Value;
 
 use super::arrive::Arrived;

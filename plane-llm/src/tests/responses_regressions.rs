@@ -7,7 +7,7 @@ use crate::exchange::arrive::Arrived;
 use crate::exchange::attempt::{build, StreamIntent};
 use crate::exchange::reply::{At, Reply, ReplyCtx};
 use crate::exchange::shaping::{Lane, Shaping};
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 use common::SevensHost;
 
 fn arrived(dialect: &'static str, request: Value) -> Arrived {

@@ -676,7 +676,7 @@ impl Reply {
 /// caller's `input`, read from the arrival by its own dialect's speech reader. An answer that counts
 /// its own units (a token-metered voice) keeps them; a failed or unfinished answer bills nothing here.
 fn speech_characters(ctx: &ReplyCtx<'_>, piece: &mut Piece<'_>) {
-    use busbar_contract::operation::OpVerb;
+    use crate::sdk::operation::OpVerb;
     let u = &piece.units;
     let counted = u.tokens_in != 0
         || u.tokens_out != 0
@@ -717,8 +717,7 @@ fn whole_piece<'a>(
     far_head: HeadFields<'_>,
     at: At,
 ) -> (Piece<'a>, bool) {
-    let multipart_echo = (ctx.arrived.operation
-        == busbar_contract::operation::OpVerb::TRANSCRIPTION)
+    let multipart_echo = (ctx.arrived.operation == crate::sdk::operation::OpVerb::TRANSCRIPTION)
         .then(|| {
             super::multipart::multipart_field(
                 &ctx.arrived.content_type,

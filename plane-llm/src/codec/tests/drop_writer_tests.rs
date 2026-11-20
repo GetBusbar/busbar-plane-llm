@@ -9,7 +9,7 @@ use super::tests::{prep, translate as translate_body};
 use crate::codec::proto_codec::protocol_for;
 use crate::codec::translate::{TranslateCodec as _, TranslateReqInput};
 use crate::codec_diagnostics::{diagnostic_texts, warnings, DiagnosticEvents};
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 
 use crate::common::tree::{self, json, JsonValueTrait, Value};
 

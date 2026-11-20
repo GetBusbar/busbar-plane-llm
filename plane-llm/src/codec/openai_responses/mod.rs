@@ -72,7 +72,7 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     name: VENDOR_NAME,
     codec: dialect_codec!(VENDOR_NAME),
     handler: Some(&handler::ResponsesRequestHandler),
-    verbs: &[busbar_contract::operation::OpVerb::CHAT],
+    verbs: &[crate::sdk::operation::OpVerb::CHAT],
     #[cfg(test)]
     head_keys: super::proto_codec::LLM_CHAT_HEAD_KEYS,
     streaming_content_type: Some(crate::codec::protocol::TEXT_EVENT_STREAM),

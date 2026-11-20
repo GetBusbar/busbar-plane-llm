@@ -4,7 +4,7 @@
 //! THE SUBSCRIBE IR data — the `OpVerb::SUBSCRIBE` request/response pair.
 
 use super::SourceScopedExtra;
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 use serde_json::Value;
 
 /// WHICH WAY THE REGISTRATION MOVES. Not a boolean: `subscribe: false` reads as "this is not a

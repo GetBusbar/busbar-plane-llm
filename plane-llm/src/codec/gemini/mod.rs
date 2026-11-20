@@ -143,11 +143,11 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     codec: dialect_codec!(COUNT_LABEL),
     handler: Some(&handler::GeminiRequestHandler),
     verbs: &[
-        busbar_contract::operation::OpVerb::CHAT,
-        busbar_contract::operation::OpVerb::EMBEDDINGS,
-        busbar_contract::operation::OpVerb::IMAGE,
-        busbar_contract::operation::OpVerb::TRANSCRIPTION,
-        busbar_contract::operation::OpVerb::SPEECH,
+        crate::sdk::operation::OpVerb::CHAT,
+        crate::sdk::operation::OpVerb::EMBEDDINGS,
+        crate::sdk::operation::OpVerb::IMAGE,
+        crate::sdk::operation::OpVerb::TRANSCRIPTION,
+        crate::sdk::operation::OpVerb::SPEECH,
     ],
     #[cfg(test)]
     head_keys: super::proto_codec::LLM_CHAT_HEAD_KEYS,

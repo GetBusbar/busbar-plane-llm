@@ -48,8 +48,8 @@ pub struct TranscriptionReq {
 /// audio blob is binary and unscreenable: one [`crate::sdk::ir::facts::ContentItem::Opaque`]
 /// (present, never silently empty).
 impl crate::sdk::ir::facts::IrFacts for TranscriptionReq {
-    fn verb(&self) -> busbar_contract::operation::OpVerb {
-        busbar_contract::operation::OpVerb::TRANSCRIPTION
+    fn verb(&self) -> crate::sdk::operation::OpVerb {
+        crate::sdk::operation::OpVerb::TRANSCRIPTION
     }
 
     fn wants_stream(&self) -> bool {
@@ -139,8 +139,8 @@ impl SpeechReq {
 /// free-text field is a [`crate::sdk::ir::facts::ContentItem::Text`]: the `input`, the
 /// `instructions` style prompt (forwarded verbatim by both writers), and each multi-speaker name.
 impl crate::sdk::ir::facts::IrFacts for SpeechReq {
-    fn verb(&self) -> busbar_contract::operation::OpVerb {
-        busbar_contract::operation::OpVerb::SPEECH
+    fn verb(&self) -> crate::sdk::operation::OpVerb {
+        crate::sdk::operation::OpVerb::SPEECH
     }
 
     fn wants_stream(&self) -> bool {

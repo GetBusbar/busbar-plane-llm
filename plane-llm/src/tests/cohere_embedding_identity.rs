@@ -10,7 +10,7 @@ use crate::exchange::arrive::Arrived;
 use crate::exchange::attempt::StreamIntent;
 use crate::exchange::reply::{At, Piece, Reply, ReplyCtx};
 use crate::exchange::shaping::Lane;
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 use common::SevensHost;
 
 fn answer<'a>(ingress: &'static str, egress: &'static str, body: &'a [u8]) -> Piece<'a> {

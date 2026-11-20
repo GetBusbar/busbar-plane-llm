@@ -14,7 +14,7 @@ use crate::exchange::project::{project, HookView};
 fn arrived(dialect: &'static str, body: &[u8], parsed: Option<Value>) -> Arrived {
     Arrived {
         dialect,
-        operation: busbar_contract::operation::OpVerb::EMBEDDINGS,
+        operation: crate::sdk::operation::OpVerb::EMBEDDINGS,
         model: "m0".to_string(),
         content_type: "application/json".to_string(),
         body: body.to_vec().into(),
@@ -41,7 +41,7 @@ fn absent_semantics_hold_for_opless_and_bodyless() {
 
 fn chat_view(dialect: &'static str, value: Value) -> HookView {
     let mut request = arrived(dialect, &tree::bytes(&value), Some(value.clone()));
-    request.operation = busbar_contract::operation::OpVerb::CHAT;
+    request.operation = crate::sdk::operation::OpVerb::CHAT;
     project(&request)
 }
 

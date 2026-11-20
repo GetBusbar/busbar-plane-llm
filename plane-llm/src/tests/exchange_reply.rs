@@ -11,8 +11,8 @@ use crate::common::tree::{
 };
 use crate::exchange::reply::failure::{auth_failure, judge, normalize, relay_verbatim, FarError};
 use crate::exchange::reply::wire::head_field;
+use crate::sdk::operation::OpVerb;
 use crate::sdk::upstream::RawUpstreamError;
-use busbar_contract::operation::OpVerb;
 use busbar_contract::upstream::{Disposition, StatusClass};
 
 /// The codec host these tests hand the plane: a FIXED entropy source and the system clock in whole

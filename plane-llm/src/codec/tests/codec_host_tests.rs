@@ -185,7 +185,7 @@ fn buffered_entropy_failure_is_not_http_success_and_retains_executed_usage() {
             let ctx = WholeCtx {
                 ingress,
                 egress,
-                operation: busbar_contract::operation::OpVerb::CHAT,
+                operation: crate::sdk::operation::OpVerb::CHAT,
                 model: "m",
                 wants_stream,
                 json_array: false,

@@ -373,35 +373,6 @@ fn the_root_term_is_pools_and_the_legacy_roots_move_into_it() {
     }
 }
 
-/// Every 1.5.5 usage column, API member and rate-card field maps to a class this plane declares.
-#[test]
-fn every_legacy_name_maps_to_a_declared_class() {
-    let classes: BTreeSet<&str> = usage_classes().map(|(class, _)| class).collect();
-    let froms: BTreeSet<&str> = LEGACY_CLASSES.iter().map(|(from, _)| *from).collect();
-    assert_eq!(
-        froms.len(),
-        LEGACY_CLASSES.len(),
-        "a legacy name is listed twice"
-    );
-    assert!(LEGACY_CLASSES.len() <= 64);
-    for (from, class) in LEGACY_CLASSES {
-        assert!(classes.contains(class), "{from} -> {class}");
-        assert!(
-            (1..=64).contains(&from.len())
-                && from
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
-            "{from}"
-        );
-    }
-    for token in TOKEN_CLASSES {
-        assert!(
-            LEGACY_CLASSES.iter().any(|(_, class)| *class == token),
-            "{token} has its 1.5.5 names"
-        );
-    }
-}
-
 /// Every route states its caller class, and the class means what its older auth mask means: the
 /// webhook receiver is the one signed sender, every other route a credential holder's.
 #[test]

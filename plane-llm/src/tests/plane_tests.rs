@@ -270,7 +270,7 @@ const SHIPPED_DIALECTS: [&str; 6] = [
 /// (moved from the deleted door's tests).
 #[test]
 fn registry_resolves_openai_and_its_moderation_handler() {
-    use busbar_contract::operation::OpVerb;
+    use crate::sdk::operation::OpVerb;
     let handler = decl_named("openai")
         .and_then(|d| d.handler)
         .expect("the shipped protocol's handler is registered");
@@ -286,7 +286,7 @@ fn registry_resolves_openai_and_its_moderation_handler() {
 /// (moved from the deleted door's tests).
 #[test]
 fn every_protocol_serves_chat_via_its_request_handler() {
-    use busbar_contract::operation::OpVerb;
+    use crate::sdk::operation::OpVerb;
     for proto in SHIPPED_DIALECTS {
         let handler = decl_named(proto)
             .and_then(|d| d.handler)
@@ -311,7 +311,7 @@ fn every_protocol_serves_chat_via_its_request_handler() {
 /// (moved from the deleted door's tests).
 #[test]
 fn chat_declares_its_capabilities() {
-    use busbar_contract::operation::OpVerb;
+    use crate::sdk::operation::OpVerb;
     let chat = decl_named("openai")
         .and_then(|d| d.handler)
         .and_then(|h| h.operation_handler(OpVerb::CHAT))

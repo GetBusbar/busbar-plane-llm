@@ -73,7 +73,7 @@ macro_rules! dialect_identity {
         }
         fn operation_handler(
             &self,
-            op: busbar_contract::operation::OpVerb,
+            op: crate::sdk::operation::OpVerb,
         ) -> Option<&dyn crate::codec::cells::OperationHandler> {
             crate::codec::framework::cell_of(CELLS, op)
         }

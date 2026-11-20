@@ -14,8 +14,8 @@ use crate::codec::ir::{IrReasoningAsk, IrRequest, IrResponse};
 use crate::sdk::ir::facts::IrFacts;
 use crate::sdk::ir::handle::sealed::Sealed;
 use crate::sdk::ir::handle::IrHandle;
+use crate::sdk::operation::OpVerb;
 use busbar_contract::billing::Billing;
-use busbar_contract::operation::OpVerb;
 use busbar_contract::SlabBytes;
 use serde_json::Value;
 

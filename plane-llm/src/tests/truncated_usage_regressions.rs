@@ -6,7 +6,7 @@ use crate::exchange::arrive::Arrived;
 use crate::exchange::attempt::StreamIntent;
 use crate::exchange::reply::{At, Piece, Reply, ReplyCtx};
 use crate::exchange::shaping::Lane;
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 
 struct Host;
 impl CodecHost for Host {

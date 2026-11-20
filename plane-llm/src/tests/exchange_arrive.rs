@@ -217,7 +217,7 @@ use crate::exchange::attempt::build;
 use crate::exchange::refuse::{core_refusal, declined, model_not_found, render};
 use crate::exchange::reply::whole::{self, WholeCtx, WholeEnd};
 use crate::exchange::shaping::Shaping;
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 use busbar_plugin_abi::fail::refused;
 
 /// The host the exchange is handed: a fixed entropy byte, so a dialect that mints a request id

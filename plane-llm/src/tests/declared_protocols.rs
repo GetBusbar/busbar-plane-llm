@@ -1,6 +1,6 @@
 use crate::codec::protocol::ProtocolDecl;
 use crate::common::tree::{self, JsonContainerTrait, JsonValueTrait, Value};
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 use std::sync::LazyLock;
 
 static FIXTURE: LazyLock<Value> =

@@ -7,7 +7,7 @@ use super::*;
 use crate::codec::cells::EgressWire;
 use crate::codec::translate::{TranslateCodec as _, TranslateReqInput};
 use crate::codec_diagnostics::{diagnostic_texts, warnings};
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 
 use crate::common::tree::{
     self, json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Value,

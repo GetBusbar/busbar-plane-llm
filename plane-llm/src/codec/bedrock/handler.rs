@@ -10,7 +10,7 @@ use crate::codec::ir::embeddings::{
 };
 use crate::codec::keys;
 use crate::codec::leaf_codec::LeafCodec;
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 use busbar_contract::SlabBytes;
 use bytes::Bytes;
 use serde_json::Value;
