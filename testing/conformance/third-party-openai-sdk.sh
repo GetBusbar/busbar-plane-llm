@@ -106,6 +106,17 @@ for m in $MODELS; do
     members: [{ model: $m-lane }]"
   grant="$grant${grant:+,}\"$m\""
 done
+# The OpenAI API lets moderations, images generations and responses omit `model`; plane-llm routes such a request only
+# to an operator-named default (docs/configuration.md `default_models`, CF8-LLM-MODEL-OPTIONAL). Each default is the
+# pool of the model the judge's own all_params case sends for that operation, so nothing is invented and the key already
+# holds it. TP_DEFAULT_MODELS=0 leaves it out for a binary whose plane-llm predates `default_models` (it refuses the key).
+if [ "${TP_DEFAULT_MODELS:-1}" = 1 ]; then
+  pools="$pools
+  default_models:
+    moderations: \"omni-moderation-2024-09-26\"
+    images_generations: \"gpt-image-2.5-flare\"
+    responses: \"gpt-6-astra\""
+fi
 # PROVIDER-SIDE PATH MAP (PM ruling, 20 Nov; card CF8-LLM-BASEURL-V1): the plane sends /v1/<operation> under any
 # base_url while the SDK's Steady serves its spec at the root, so the pinned nginx maps /v1/<path> to /<path> between
 # the engine and Steady. Bodies, headers and answers pass unchanged; the client-facing subject is untouched. Disclosed
