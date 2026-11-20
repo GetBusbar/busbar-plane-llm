@@ -596,17 +596,17 @@ Two things can happen to a field on a cross-protocol hop:
 | OpenAI | `logprobs`, `top_logprobs` | **carried to Gemini** (`responseLogprobs`/`logprobs`), and the response data comes back in the caller's shape, streaming included; dropped toward backends with no logprobs concept (Anthropic, Bedrock) | per-token probabilities work across the OpenAI/Gemini pair |
 | OpenAI | `logit_bias` | dropped at seam | token steering unavailable (token IDs are tokenizer-specific anyway) |
 | OpenAI | `store`, `metadata`, `service_tier` | dropped at seam | bookkeeping and tier hints only |
-| OpenAI | `stream_options` | dropped at seam | usage-in-stream hint lost |
+| OpenAI | `stream_options` | honoured by Busbar, not forwarded: the caller's stream states usage as `include_usage` asks, and each far end is asked for its usage in its own dialect | nothing changes for the caller (the cross-dialect table's `cx_stream_options` case holds it) |
 | OpenAI | `seed`, `frequency_penalty`, `presence_penalty` | IR-carried; dropped by targets without the knob (e.g. Anthropic) | sampling reproducibility/penalties unavailable on that backend |
 | Anthropic | `top_k` | IR-carried; dropped by targets without the knob (e.g. OpenAI) | top-k sampling unavailable on that backend |
 | Anthropic | `thinking.budget_tokens` | **carried when the target lane declares `reasoning: true`** (straight number copy to Gemini `thinkingBudget`; bucketized to OpenAI effort words) | thinking budgets cross protocols, gated by operator config |
-| Anthropic | `metadata`, `service_tier` | dropped at seam | bookkeeping and tier hints only |
+| Anthropic | `metadata.user_id`, `service_tier` | carried to OpenAI and Responses (`user`, `service_tier`); dropped at seam elsewhere (recorded as a degraded control) | end-user attribution and tier hints reach only the OpenAI dialects |
 | Gemini | `safetySettings` | dropped at seam | the target backend applies its own safety defaults; Gemini harm categories mean nothing elsewhere |
 | Gemini | `cachedContent` | dropped at seam | the cache reference only exists at Google; the full prompt is reprocessed |
 | Gemini | `thinkingConfig.thinkingBudget` | **carried when the target lane declares `reasoning: true`** (number copy to Anthropic; effort word to OpenAI; `-1` dynamic projects as medium) | thinking budgets cross protocols, gated by operator config |
 | Gemini | other unmodeled `generationConfig` sub-fields | dropped at seam | provider-specific generation tweaks lost (`responseSchema`/`responseMimeType` are NOT in this list; structured output is IR-mapped) |
 | Gemini | `labels` | dropped at seam | billing labels lost |
-| Cohere | `documents` | dropped at seam (with `warn!`) | RAG grounding gone; the backend answers from model knowledge alone |
+| Cohere | `documents` | carried as `text/plain` document attachments ahead of the turn (Anthropic `document`, OpenAI `file`, Responses `input_file`, Gemini `inlineData`, Bedrock `document`) | the grounding passages reach the backend; Cohere's own citation of them does not |
 | Cohere | `citation_options`, `safety_mode` | dropped at seam | citations and safety mode fall back to backend defaults |
 | Bedrock | `guardrailConfig` | dropped at seam | guardrails are AWS account resources; no other backend can apply one |
 | Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` | dropped at seam | model-specific escape hatches lost |

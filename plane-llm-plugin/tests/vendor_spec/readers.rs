@@ -36,6 +36,12 @@ fn discovery_schema(schema: &Value) -> Value {
         let mut required = Vec::new();
         for (name, property) in properties {
             said.insert(name.clone(), discovery_schema(property));
+            // proto3 JSON: a parser accepts the proto field name as well as its lowerCamelCase
+            // JSON name (`inline_data` for `inlineData`).
+            let proto_name = proto_field_name(name);
+            if proto_name != *name {
+                said.insert(proto_name, discovery_schema(property));
+            }
             if property.get("required").and_then(Value::as_bool) == Some(true) {
                 required.push(json!(name));
             }
@@ -57,6 +63,20 @@ fn discovery_schema(schema: &Value) -> Value {
         out.insert("items".into(), discovery_schema(items));
     }
     Value::Object(out)
+}
+
+/// The proto field name of a lowerCamelCase JSON name (`inlineData` is `inline_data`).
+fn proto_field_name(json_name: &str) -> String {
+    let mut out = String::with_capacity(json_name.len() + 4);
+    for c in json_name.chars() {
+        if c.is_ascii_uppercase() {
+            out.push('_');
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Every schema of a discovery document, said in JSON Schema under `$defs`.

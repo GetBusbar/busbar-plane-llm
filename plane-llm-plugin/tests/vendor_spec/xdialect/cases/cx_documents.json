@@ -34,6 +34,8 @@
           "status": 200,
           "content_type": "application/json",
           "body": {
+            "container": null,
+            "stop_details": null,
             "id": "msg_xd",
             "type": "message",
             "role": "assistant",
@@ -41,12 +43,23 @@
             "content": [
               {
                 "type": "text",
-                "text": "Teal."
+                "text": "Teal.",
+                "citations": null
               }
             ],
             "stop_reason": "end_turn",
             "stop_sequence": null,
             "usage": {
+              "cache_creation": {
+                "ephemeral_1h_input_tokens": 0,
+                "ephemeral_5m_input_tokens": 0
+              },
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0,
+              "inference_geo": null,
+              "output_tokens_details": null,
+              "server_tool_use": null,
+              "service_tier": null,
               "input_tokens": 11,
               "output_tokens": 7
             }
@@ -128,6 +141,7 @@
             "usage": {
               "input_tokens": 11,
               "input_tokens_details": {
+                "cache_write_tokens": 0,
                 "cached_tokens": 0
               },
               "output_tokens": 7,
@@ -264,39 +278,6 @@
       }
     },
     {
-      "id": "prompt",
-      "on": "request",
-      "at": {
-        "anthropic": "/body/messages/0/content/0",
-        "openai": "/body/messages/0/content/0",
-        "responses": "/body/input/0/content/0",
-        "gemini": "/body/contents/0/parts/0",
-        "bedrock": "/body/messages/0/content/0",
-        "cohere": "/body/messages/0/content"
-      },
-      "value": {
-        "anthropic": {
-          "type": "text",
-          "text": "Name a colour."
-        },
-        "openai": {
-          "type": "text",
-          "text": "Name a colour."
-        },
-        "responses": {
-          "type": "input_text",
-          "text": "Name a colour."
-        },
-        "gemini": {
-          "text": "Name a colour."
-        },
-        "bedrock": {
-          "text": "Name a colour."
-        },
-        "cohere": "Name a colour."
-      }
-    },
-    {
       "id": "output_cap",
       "on": "request",
       "at": {
@@ -368,7 +349,83 @@
       "id": "documents",
       "on": "request",
       "at": {
-        "cohere": "/body/documents"
+        "cohere": "/body/documents",
+        "anthropic": "/body/messages/0/content/0",
+        "openai": "/body/messages/0/content/0",
+        "responses": "/body/input/0/content/0",
+        "gemini": "/body/contents/0/parts/0",
+        "bedrock": "/body/messages/0/content/0"
+      },
+      "value": {
+        "cohere": [
+          "Paris is in France."
+        ],
+        "anthropic": {
+          "source": {
+            "data": "Paris is in France.",
+            "media_type": "text/plain",
+            "type": "text"
+          },
+          "type": "document"
+        },
+        "openai": {
+          "file": {
+            "file_data": "data:text/plain;base64,UGFyaXMgaXMgaW4gRnJhbmNlLg=="
+          },
+          "type": "file"
+        },
+        "responses": {
+          "file_data": "data:text/plain;base64,UGFyaXMgaXMgaW4gRnJhbmNlLg==",
+          "type": "input_file"
+        },
+        "gemini": {
+          "inlineData": {
+            "data": "UGFyaXMgaXMgaW4gRnJhbmNlLg==",
+            "mimeType": "text/plain"
+          }
+        },
+        "bedrock": {
+          "document": {
+            "format": "txt",
+            "name": "attachment",
+            "source": {
+              "bytes": "UGFyaXMgaXMgaW4gRnJhbmNlLg=="
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "prompt",
+      "on": "request",
+      "at": {
+        "cohere": "/body/messages/0/content",
+        "anthropic": "/body/messages/0/content/1",
+        "openai": "/body/messages/0/content/1",
+        "responses": "/body/input/0/content/1",
+        "gemini": "/body/contents/0/parts/1",
+        "bedrock": "/body/messages/0/content/1"
+      },
+      "value": {
+        "cohere": "Name a colour.",
+        "anthropic": {
+          "type": "text",
+          "text": "Name a colour."
+        },
+        "openai": {
+          "type": "text",
+          "text": "Name a colour."
+        },
+        "responses": {
+          "type": "input_text",
+          "text": "Name a colour."
+        },
+        "gemini": {
+          "text": "Name a colour."
+        },
+        "bedrock": {
+          "text": "Name a colour."
+        }
       }
     }
   ],
@@ -407,47 +464,5 @@
   "units": {
     "input": 11,
     "output": 7
-  },
-  "dropped": [
-    {
-      "fact": "documents",
-      "caller": "cohere",
-      "upstream": "anthropic",
-      "doc": "docs/protocols.md",
-      "says": "| Cohere | `documents` | dropped at seam (with `warn!`) |",
-      "audit": "egress.control_unrepresentable"
-    },
-    {
-      "fact": "documents",
-      "caller": "cohere",
-      "upstream": "openai",
-      "doc": "docs/protocols.md",
-      "says": "| Cohere | `documents` | dropped at seam (with `warn!`) |",
-      "audit": "egress.control_unrepresentable"
-    },
-    {
-      "fact": "documents",
-      "caller": "cohere",
-      "upstream": "responses",
-      "doc": "docs/protocols.md",
-      "says": "| Cohere | `documents` | dropped at seam (with `warn!`) |",
-      "audit": "egress.control_unrepresentable"
-    },
-    {
-      "fact": "documents",
-      "caller": "cohere",
-      "upstream": "gemini",
-      "doc": "docs/protocols.md",
-      "says": "| Cohere | `documents` | dropped at seam (with `warn!`) |",
-      "audit": "egress.control_unrepresentable"
-    },
-    {
-      "fact": "documents",
-      "caller": "cohere",
-      "upstream": "bedrock",
-      "doc": "docs/protocols.md",
-      "says": "| Cohere | `documents` | dropped at seam (with `warn!`) |",
-      "audit": "egress.control_unrepresentable"
-    }
-  ]
+  }
 }

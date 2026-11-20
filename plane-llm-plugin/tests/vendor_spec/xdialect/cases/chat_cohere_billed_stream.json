@@ -385,6 +385,25 @@
         "bedrock": "/body/inferenceConfig/maxTokens",
         "cohere": "/body/max_tokens"
       }
+    },
+    {
+      "id": "sse",
+      "on": "request",
+      "at": {
+        "gemini": "/query/alt",
+        "anthropic": "@route",
+        "openai": "@route",
+        "responses": "@route",
+        "bedrock": "@route",
+        "cohere": "@route"
+      },
+      "value": {
+        "anthropic": "sse",
+        "openai": "sse",
+        "responses": "sse",
+        "bedrock": "sse",
+        "cohere": "sse"
+      }
     }
   ],
   "set": {
@@ -401,8 +420,7 @@
       },
       {
         "at": "/query/alt",
-        "value": "sse",
-        "why": "a Gemini stream is asked for as server-sent events"
+        "why": "a Gemini stream may be asked for as server-sent events"
       }
     ]
   },

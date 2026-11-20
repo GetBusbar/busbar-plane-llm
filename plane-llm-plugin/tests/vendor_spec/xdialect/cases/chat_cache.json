@@ -171,6 +171,8 @@
           "status": 200,
           "content_type": "application/json",
           "body": {
+            "container": null,
+            "stop_details": null,
             "id": "msg_xd",
             "type": "message",
             "role": "assistant",
@@ -178,16 +180,25 @@
             "content": [
               {
                 "type": "text",
-                "text": "Teal."
+                "text": "Teal.",
+                "citations": null
               }
             ],
             "stop_reason": "end_turn",
             "stop_sequence": null,
             "usage": {
-              "input_tokens": 11,
-              "output_tokens": 7,
+              "cache_creation": {
+                "ephemeral_1h_input_tokens": 0,
+                "ephemeral_5m_input_tokens": 0
+              },
               "cache_creation_input_tokens": 5,
-              "cache_read_input_tokens": 3
+              "cache_read_input_tokens": 3,
+              "inference_geo": null,
+              "output_tokens_details": null,
+              "server_tool_use": null,
+              "service_tier": null,
+              "input_tokens": 11,
+              "output_tokens": 7
             }
           }
         },

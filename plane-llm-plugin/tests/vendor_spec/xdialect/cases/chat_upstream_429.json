@@ -175,7 +175,8 @@
             "error": {
               "type": "rate_limit_error",
               "message": "Slow down."
-            }
+            },
+            "request_id": "req_xd"
           }
         }
       }

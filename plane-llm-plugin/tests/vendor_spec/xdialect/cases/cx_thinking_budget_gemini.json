@@ -22,9 +22,10 @@
             }
           ],
           "generationConfig": {
-            "maxOutputTokens": 64,
+            "maxOutputTokens": 2048,
             "thinkingConfig": {
-              "thinkingBudget": 1024
+              "thinkingBudget": 1024,
+              "includeThoughts": true
             }
           }
         },
@@ -41,6 +42,8 @@
           "status": 200,
           "content_type": "application/json",
           "body": {
+            "container": null,
+            "stop_details": null,
             "id": "msg_xd",
             "type": "message",
             "role": "assistant",
@@ -48,12 +51,23 @@
             "content": [
               {
                 "type": "text",
-                "text": "Teal."
+                "text": "Teal.",
+                "citations": null
               }
             ],
             "stop_reason": "end_turn",
             "stop_sequence": null,
             "usage": {
+              "cache_creation": {
+                "ephemeral_1h_input_tokens": 0,
+                "ephemeral_5m_input_tokens": 0
+              },
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0,
+              "inference_geo": null,
+              "output_tokens_details": null,
+              "server_tool_use": null,
+              "service_tier": null,
               "input_tokens": 11,
               "output_tokens": 7
             }
@@ -135,6 +149,7 @@
             "usage": {
               "input_tokens": 11,
               "input_tokens_details": {
+                "cache_write_tokens": 0,
                 "cached_tokens": 0
               },
               "output_tokens": 7,
@@ -375,8 +390,32 @@
       "id": "thinking_budget",
       "on": "request",
       "at": {
+        "anthropic": "/body/thinking/budget_tokens",
         "gemini": "/body/generationConfig/thinkingConfig/thinkingBudget",
-        "anthropic": "/body/thinking/budget_tokens"
+        "cohere": "/body/thinking/token_budget",
+        "openai": "/body/reasoning_effort",
+        "responses": "/body/reasoning/effort"
+      },
+      "value": {
+        "openai": "low",
+        "responses": "low"
+      }
+    },
+    {
+      "id": "thinking_type",
+      "on": "request",
+      "at": {
+        "gemini": "/body/generationConfig/thinkingConfig/includeThoughts",
+        "anthropic": "/body/thinking/type",
+        "cohere": "/body/thinking/type",
+        "openai": "@route",
+        "responses": "@route"
+      },
+      "value": {
+        "anthropic": "enabled",
+        "cohere": "enabled",
+        "openai": true,
+        "responses": true
       }
     }
   ],
@@ -420,31 +459,15 @@
     {
       "fact": "thinking_budget",
       "caller": "gemini",
-      "upstream": "openai",
-      "doc": "docs/protocols.md",
-      "says": "| Gemini | `thinkingConfig.thinkingBudget` | **carried when the target lane declares",
-      "audit": "egress.control_unrepresentable"
-    },
-    {
-      "fact": "thinking_budget",
-      "caller": "gemini",
-      "upstream": "responses",
-      "doc": "docs/protocols.md",
-      "says": "| Gemini | `thinkingConfig.thinkingBudget` | **carried when the target lane declares",
-      "audit": "egress.control_unrepresentable"
-    },
-    {
-      "fact": "thinking_budget",
-      "caller": "gemini",
       "upstream": "bedrock",
       "doc": "docs/protocols.md",
       "says": "| Gemini | `thinkingConfig.thinkingBudget` | **carried when the target lane declares",
       "audit": "egress.control_unrepresentable"
     },
     {
-      "fact": "thinking_budget",
+      "fact": "thinking_type",
       "caller": "gemini",
-      "upstream": "cohere",
+      "upstream": "bedrock",
       "doc": "docs/protocols.md",
       "says": "| Gemini | `thinkingConfig.thinkingBudget` | **carried when the target lane declares",
       "audit": "egress.control_unrepresentable"

@@ -211,11 +211,78 @@ struct Shapes {
     by: BTreeMap<(String, String, MessageKind), Vec<SchemaShape>>,
 }
 
-/// What a reader makes of a pointer: the converted document and the pointer into it.
-fn converted(reader: &str, document: &Value, pointer: &str) -> (Value, String) {
+/// An OpenAPI document read as OpenAPI means it, before its schemas are compiled as JSON Schema:
+/// `nullable: true` (OpenAPI 3.0's keyword, which OpenAI's 3.1 document still writes) is a `null`
+/// type beside the stated one, and a `oneOf` with a `discriminator` holds the one branch the
+/// discriminator names (`anyOf`: OpenAI's and Cohere's unions list branches that overlap on every
+/// member but the discriminator's, which JSON Schema's `oneOf` alone would refuse as ambiguous).
+fn openapi_reading(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(openapi_reading),
+        Value::Object(members) => {
+            members.values_mut().for_each(openapi_reading);
+            if members.contains_key("discriminator") {
+                if let Some(branches) = members.remove("oneOf") {
+                    members.insert("anyOf".into(), branches);
+                }
+            }
+            if members.get("nullable").and_then(Value::as_bool) == Some(true) {
+                members.remove("nullable");
+                match members.get_mut("type") {
+                    Some(Value::String(kind)) => {
+                        let kind = kind.clone();
+                        members.insert("type".into(), json!([kind, "null"]));
+                    }
+                    Some(Value::Array(kinds)) => {
+                        if !kinds.iter().any(|k| k == "null") {
+                            kinds.push(json!("null"));
+                        }
+                    }
+                    _ => {
+                        let rest = std::mem::take(members);
+                        members.insert(
+                            "anyOf".into(),
+                            json!([{"type": "null"}, Value::Object(rest)]),
+                        );
+                    }
+                }
+                if let Some(Value::Array(choices)) = members.get_mut("enum") {
+                    if !choices.iter().any(Value::is_null) {
+                        choices.push(Value::Null);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A document as its reader says it in JSON Schema.
+fn read_as(reader: &str, document: Value) -> Value {
     match reader {
-        "discovery" => {
-            let mut defs = readers::discovery_schemas(document);
+        "schema" => {
+            let mut read = document;
+            openapi_reading(&mut read);
+            read
+        }
+        "discovery" => readers::discovery_schemas(&document),
+        "smithy" => readers::botocore_schemas(&document),
+        other => panic!("no reader `{other}`"),
+    }
+}
+
+/// Where a row's pointer enters its reader's document, and the one-member envelope a `discovery`
+/// pointer may name (AIP-193 wraps an error's `Status` in `error`).
+fn entered(reader: &str, pointer: &str, said: &Value) -> (Option<Value>, String) {
+    match reader {
+        "schema" => (None, pointer.to_owned()),
+        "smithy" => {
+            let name = pointer
+                .strip_prefix("#/shapes/")
+                .unwrap_or_else(|| panic!("a smithy pointer is #/shapes/<Name>: {pointer}"));
+            (None, format!("#/$defs/{name}"))
+        }
+        _ => {
             let (wrap, at) = match pointer.split_once('=') {
                 Some((member, at)) => (Some(member.trim().to_owned()), at.trim()),
                 None => (None, pointer),
@@ -223,61 +290,53 @@ fn converted(reader: &str, document: &Value, pointer: &str) -> (Value, String) {
             let name = at
                 .strip_prefix("#/schemas/")
                 .unwrap_or_else(|| panic!("a discovery pointer is #/schemas/<Name>: {pointer}"));
-            match wrap {
-                None => (defs, format!("#/$defs/{name}")),
-                Some(member) => {
-                    // AIP-193's HTTP/1.1+JSON error: the message wrapped in one member, its `status`
-                    // the google.rpc.Code name beside the message's own members.
-                    defs["$defs"][name]["properties"]["status"] = json!({"type": "string"});
-                    let mut properties = Map::new();
-                    properties.insert(member.clone(), json!({ "$ref": format!("#/$defs/{name}") }));
-                    defs["$defs"]["__envelope"] = json!({
-                        "type": "object",
-                        "properties": Value::Object(properties),
-                        "required": [member],
-                        "additionalProperties": false,
-                    });
-                    (defs, "#/$defs/__envelope".to_owned())
-                }
-            }
+            let Some(member) = wrap else {
+                return (None, format!("#/$defs/{name}"));
+            };
+            // AIP-193's HTTP/1.1+JSON error: the message wrapped in one member, its `status` the
+            // google.rpc.Code name beside the message's own members.
+            let mut defs = said.clone();
+            defs["$defs"][name]["properties"]["status"] = json!({"type": "string"});
+            let mut properties = Map::new();
+            properties.insert(member.clone(), json!({ "$ref": format!("#/$defs/{name}") }));
+            defs["$defs"]["__envelope"] = json!({
+                "type": "object",
+                "properties": Value::Object(properties),
+                "required": [member],
+                "additionalProperties": false,
+            });
+            (Some(defs), "#/$defs/__envelope".to_owned())
         }
-        "smithy" => {
-            let name = pointer
-                .strip_prefix("#/shapes/")
-                .unwrap_or_else(|| panic!("a smithy pointer is #/shapes/<Name>: {pointer}"));
-            (
-                readers::botocore_schemas(document),
-                format!("#/$defs/{name}"),
-            )
-        }
-        other => panic!("no reader `{other}`"),
     }
 }
 
 impl Shapes {
     fn load(vendor_spec: &Path, rows: &[spec::ShapeRow]) -> Shapes {
-        let mut documents: BTreeMap<String, (Vec<u8>, Option<Value>)> = BTreeMap::new();
+        let mut documents: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut read: BTreeMap<(String, String), (Value, Vec<u8>)> = BTreeMap::new();
         let mut by: BTreeMap<(String, String, MessageKind), Vec<SchemaShape>> = BTreeMap::new();
         for row in rows {
-            let (bytes, tree) = documents.entry(row.document.clone()).or_insert_with(|| {
-                let bytes = spec::pinned(&vendor_spec.join(&row.document), &row.sha256)
-                    .unwrap_or_else(|e| panic!("shapes.tsv:{}: {e}", row.line));
-                (bytes, None)
+            let bytes = documents.entry(row.document.clone()).or_insert_with(|| {
+                spec::pinned(&vendor_spec.join(&row.document), &row.sha256)
+                    .unwrap_or_else(|e| panic!("shapes.tsv:{}: {e}", row.line))
             });
-            let shape = match row.reader.as_str() {
-                "schema" => spec::schema(&row.document, bytes, &row.pointer)
-                    .unwrap_or_else(|e| panic!("shapes.tsv:{}: {e}", row.line)),
-                reader => {
-                    let document = tree.get_or_insert_with(|| {
-                        serde_json::from_slice(bytes)
-                            .expect("a discovery or botocore document is JSON")
-                    });
-                    let (said, at) = converted(reader, document, &row.pointer);
-                    let label = format!("{}#{} ({reader})", row.document, row.pointer);
-                    spec::schema(&label, &serde_json::to_vec(&said).expect("JSON"), &at)
-                        .unwrap_or_else(|e| panic!("shapes.tsv:{}: {e}", row.line))
-                }
-            };
+            let key = (row.document.clone(), row.reader.clone());
+            let (said, said_bytes) = read.entry(key).or_insert_with(|| {
+                let tree = spec::tree(&row.document, bytes)
+                    .unwrap_or_else(|e| panic!("shapes.tsv:{}: {e}", row.line));
+                let document: Value =
+                    serde_json::from_str(&tree.to_string()).expect("a document is JSON");
+                let said = read_as(&row.reader, document);
+                let said_bytes = serde_json::to_vec(&said).expect("JSON");
+                (said, said_bytes)
+            });
+            let (wrapped, at) = entered(&row.reader, &row.pointer, said);
+            let label = format!("{} [{}]", row.document, row.reader);
+            let shape = match wrapped {
+                None => spec::schema(&label, said_bytes, &at),
+                Some(doc) => spec::schema(&label, &serde_json::to_vec(&doc).expect("JSON"), &at),
+            }
+            .unwrap_or_else(|e| panic!("shapes.tsv:{}: {e}", row.line));
             by.entry((row.dialect.clone(), row.op.clone(), row.kind))
                 .or_default()
                 .push(shape);
@@ -745,7 +804,7 @@ impl Told {
                 action, resource, ..
             } => self.audit.push((action.to_owned(), resource.to_owned())),
             PlaneOut::Usage { class, amount, .. } => {
-                *self.usage.entry(class.to_owned()).or_insert(0) += amount;
+                self.usage.insert(class.to_owned(), amount);
             }
             _ => {}
         }
@@ -759,7 +818,7 @@ impl Told {
         self.declined.extend(later.declined);
         self.audit.extend(later.audit);
         for (class, amount) in later.usage {
-            *self.usage.entry(class).or_insert(0) += amount;
+            self.usage.insert(class, amount);
         }
         self
     }
@@ -1242,7 +1301,7 @@ fn envelope(
 /// A value the SDK read (the contract's JSON tree), as this file's tree.
 macro_rules! contract {
     ($value:expr) => {
-        serde_json::to_value($value).expect("a contract value is JSON")
+        serde_json::from_str::<Value>(&($value).to_string()).expect("a contract value is JSON")
     };
 }
 

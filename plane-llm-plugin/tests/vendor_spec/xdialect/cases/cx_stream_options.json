@@ -54,6 +54,8 @@
               "data": {
                 "type": "message_start",
                 "message": {
+                  "container": null,
+                  "stop_details": null,
                   "id": "msg_xd",
                   "type": "message",
                   "role": "assistant",
@@ -62,6 +64,16 @@
                   "stop_reason": null,
                   "stop_sequence": null,
                   "usage": {
+                    "cache_creation": {
+                      "ephemeral_1h_input_tokens": 0,
+                      "ephemeral_5m_input_tokens": 0
+                    },
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "inference_geo": null,
+                    "output_tokens_details": null,
+                    "server_tool_use": null,
+                    "service_tier": null,
                     "input_tokens": 11,
                     "output_tokens": 1
                   }
@@ -75,7 +87,8 @@
                 "index": 0,
                 "content_block": {
                   "type": "text",
-                  "text": ""
+                  "text": "",
+                  "citations": null
                 }
               }
             },
@@ -113,10 +126,17 @@
               "data": {
                 "type": "message_delta",
                 "delta": {
+                  "container": null,
+                  "stop_details": null,
                   "stop_reason": "end_turn",
                   "stop_sequence": null
                 },
                 "usage": {
+                  "cache_creation_input_tokens": null,
+                  "cache_read_input_tokens": null,
+                  "input_tokens": null,
+                  "output_tokens_details": null,
+                  "server_tool_use": null,
                   "output_tokens": 7
                 }
               }
@@ -130,6 +150,9 @@
           ]
         },
         "content": "/delta/text"
+      },
+      "whole": {
+        "answer": {}
       }
     },
     "openai": {
@@ -405,6 +428,7 @@
                   "usage": {
                     "input_tokens": 11,
                     "input_tokens_details": {
+                      "cache_write_tokens": 0,
                       "cached_tokens": 0
                     },
                     "output_tokens": 7,
@@ -717,7 +741,29 @@
       "id": "stream_options",
       "on": "request",
       "at": {
-        "openai": "/body/stream_options"
+        "openai": "/body/stream_options",
+        "anthropic": "@route",
+        "responses": "@route",
+        "gemini": "@route",
+        "bedrock": "@route",
+        "cohere": "@route"
+      },
+      "value": {
+        "anthropic": {
+          "include_usage": true
+        },
+        "responses": {
+          "include_usage": true
+        },
+        "gemini": {
+          "include_usage": true
+        },
+        "bedrock": {
+          "include_usage": true
+        },
+        "cohere": {
+          "include_usage": true
+        }
       }
     }
   ],
@@ -735,55 +781,12 @@
       },
       {
         "at": "/query/alt",
-        "value": "sse",
-        "why": "a Gemini stream is asked for as server-sent events"
+        "why": "a Gemini stream may be asked for as server-sent events"
       }
     ]
   },
   "units": {
     "input": 11,
     "output": 7
-  },
-  "dropped": [
-    {
-      "fact": "stream_options",
-      "caller": "openai",
-      "upstream": "anthropic",
-      "doc": "docs/protocols.md",
-      "says": "| OpenAI | `stream_options` | dropped at seam |",
-      "audit": "egress.control_unrepresentable"
-    },
-    {
-      "fact": "stream_options",
-      "caller": "openai",
-      "upstream": "responses",
-      "doc": "docs/protocols.md",
-      "says": "| OpenAI | `stream_options` | dropped at seam |",
-      "audit": "egress.control_unrepresentable"
-    },
-    {
-      "fact": "stream_options",
-      "caller": "openai",
-      "upstream": "gemini",
-      "doc": "docs/protocols.md",
-      "says": "| OpenAI | `stream_options` | dropped at seam |",
-      "audit": "egress.control_unrepresentable"
-    },
-    {
-      "fact": "stream_options",
-      "caller": "openai",
-      "upstream": "bedrock",
-      "doc": "docs/protocols.md",
-      "says": "| OpenAI | `stream_options` | dropped at seam |",
-      "audit": "egress.control_unrepresentable"
-    },
-    {
-      "fact": "stream_options",
-      "caller": "openai",
-      "upstream": "cohere",
-      "doc": "docs/protocols.md",
-      "says": "| OpenAI | `stream_options` | dropped at seam |",
-      "audit": "egress.control_unrepresentable"
-    }
-  ]
+  }
 }
