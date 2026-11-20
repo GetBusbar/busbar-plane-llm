@@ -1068,15 +1068,16 @@ fn a_request_no_member_can_carry_is_refused_unspent_and_audited_with_its_reason(
             on: "on anthropic member plain-m",
             kind: "invalid_request",
         },
-        // Prompt-cache controls, across dialects and within one.
+        // Prompt-cache controls, across dialects and within one. Across dialects a control drops with
+        // a warn, except an opt-out whose drop would bill what the request declined.
         Egress {
             route: route::RESPONSES,
             path: "/v1/responses",
-            body: r#"{"model":"p","input":"hi","prompt_cache_retention":"24h"}"#,
+            body: r#"{"model":"p","input":"hi","prompt_cache_options":{"prewarm":true}}"#,
             dialect: "anthropic",
             member: "plain-m",
             keys: "{}",
-            reason: "prompt cache lifetime controls cannot cross protocol dialects",
+            reason: "prompt_cache_options.prewarm cannot cross protocol dialects: the far end would generate and bill output the request opted out of",
             on: "on anthropic member plain-m",
             kind: "invalid_request",
         },
