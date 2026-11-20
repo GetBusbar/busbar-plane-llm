@@ -1,4 +1,4 @@
-# plane-llm configuration: `models`, `rate_card`, `limits` and the model-specific pool settings
+# plane-llm configuration: `models`, `rate_card`, `limits`, `default_models` and the model-specific pool settings
 
 This page is the model plane's half of the configuration reference. The plane declares the root
 term `pools:`; Busbar core hands the whole block to the plane and judges none of it. What core
@@ -232,6 +232,56 @@ When a member returns a context-length error, Busbar:
 
 Members without `context_max` set are always eligible for context-length failover (their capacity is unknown; Busbar treats unknown as potentially unlimited).
 
+
+---
+
+## `default_models`
+
+Optional. The OpenAI API makes the request body's `model` optional on three operations and lets the
+server choose: `POST /v1/moderations`, `POST /v1/images/generations` and `POST /v1/responses`. Busbar
+never chooses a model you did not name. With no entry for an operation, a request whose body has no
+`model` is refused, as before: `400` `invalid_request_error`, `Missing required parameter: 'model'.`,
+nothing is forwarded and nothing is billed. An entry under `default_models` (a key of the `pools:`
+block, beside `models` and `limits`) names the model or pool that such a request is routed to:
+
+```yaml
+pools:
+  models:
+    omni-moderation-latest: { provider: openai }
+    gpt-image-1:            { provider: openai }
+    gpt-4o:                 { provider: openai }
+  general:
+    members:
+      - model: gpt-4o
+  default_models:
+    moderations: omni-moderation-latest   # POST /v1/moderations
+    images_generations: gpt-image-1       # POST /v1/images/generations
+    responses: general                    # POST /v1/responses (a pool is allowed)
+```
+
+A model-less request is then served **exactly as if its body had named that model or pool**:
+
+- **Grants still apply.** The key's `allowed_pools` is judged against the default's name. A key
+  that is not granted it gets the same `403` as a body naming it would. A default never widens access.
+- **Same routing, pricing and usage.** The pool walk, failover, budgets, `max_requests`, the rate
+  card entry and the usage recorded are those of the named model. The far end gets the member's wire
+  model (`upstream_model`) in the body, as for any request.
+- **Exactly these three operations.** No other operation takes a default: a model-less chat
+  completion, embedding, transcription or Anthropic/Gemini/Bedrock request is still refused.
+- **Only when `model` is absent.** A body that names a model keeps it. A `model` written as `""`,
+  `null` or a non-string is malformed, not absent, so it is still refused.
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `moderations` | string | unset (model-less request refused) | The model or pool for `POST /v1/moderations`. |
+| `images_generations` | string | unset (model-less request refused) | The model or pool for `POST /v1/images/generations`. |
+| `responses` | string | unset (model-less request refused) | The model or pool for `POST /v1/responses`. |
+
+Each name must be a model of `models` or a pool of the block. Startup, `--validate` and
+`PUT /config/settings` refuse a name that is neither, an empty name, or any other key under
+`default_models`, so a wrong default shows up when the config is loaded, not on the first
+model-less request. A 1.5.5 pool named `default_models` (written with `members`) is renamed
+`default_models_pool` on upgrade, with a report line, and is never read as this setting.
 
 ---
 

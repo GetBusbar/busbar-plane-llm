@@ -14,7 +14,7 @@
 //! - `limits`: the request-shaping defaults this plane applies (`default_max_tokens`,
 //!   `reasoning_effort_budgets`, `request_body_max_bytes`).
 //! - the plane's other own settings ([`SETTINGS`]): the bag's marker `format`, `webhooks`,
-//!   `interactions` and `discovery` ([`crate::settings`] reads them).
+//!   `interactions`, `discovery` and `default_models` ([`crate::settings`] reads them).
 //! - the words core reserves at the top of every plane section ([`CORE_RESERVED`]): core's, never read
 //!   here.
 //! - every other key is a pool: a member group whose `members` name models of this block. The member
@@ -47,9 +47,18 @@ pub const WEBHOOKS: &str = "webhooks";
 pub const INTERACTIONS: &str = "interactions";
 /// The block's key holding the discovery profiles.
 pub const DISCOVERY: &str = "discovery";
+/// The block's key holding, per operation whose specification makes `model` optional, the model or
+/// pool a request whose body names none is routed to ([`crate::settings::DefaultModels`]).
+pub const DEFAULT_MODELS: &str = "default_models";
 /// The plane's own settings that are keys of the block beside `models` and `limits` (the bag IS the
 /// block): no pool is named one of these.
-pub const SETTINGS: &[&str] = &[FORMAT_KEY, WEBHOOKS, INTERACTIONS, DISCOVERY];
+pub const SETTINGS: &[&str] = &[
+    FORMAT_KEY,
+    WEBHOOKS,
+    INTERACTIONS,
+    DISCOVERY,
+    DEFAULT_MODELS,
+];
 /// The key that makes an entry of the block a pool: its member list (core's group rule).
 pub const MEMBERS: &str = "members";
 

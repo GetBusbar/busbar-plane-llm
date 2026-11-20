@@ -125,6 +125,13 @@ pub struct Arrived {
 pub trait Catalogue {
     /// The provider serving `model`, when a configured model of that name exists.
     fn provider_of(&self, model: &str) -> Option<&str>;
+
+    /// The model or pool the operator configured for this arrival's route when its JSON body has no
+    /// `model` member (`default_models`, on the routes whose specification makes `model` optional):
+    /// read as if the body had named it. `None` (the default) keeps the missing-model refusal.
+    fn default_model(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// No catalogue: every ad-hoc route is taken as asked.
@@ -282,7 +289,7 @@ pub fn arrive(
                 model
             }
         };
-        return body_arrival(proto, path, query, fields, body, Some(hint));
+        return body_arrival(proto, path, query, fields, body, Some(hint), None);
     }
     let Some(proto) = detect(path, fields) else {
         return Err(no_resource(path));
@@ -307,12 +314,21 @@ pub fn arrive(
     match proto {
         PROTO_GEMINI => gemini_arrival(path, query, fields, body),
         PROTO_BEDROCK => bedrock_arrival(path, query, fields, body),
-        _ => body_arrival(proto, path, query, fields, body, None),
+        _ => body_arrival(
+            proto,
+            path,
+            query,
+            fields,
+            body,
+            None,
+            catalogue.default_model(),
+        ),
     }
 }
 
 /// A body-model arrival: the operation off the path and body, then the arrival step (the body
-/// read), then the decode step (the handler, then the model ladder).
+/// read), then the decode step (the handler, then the model ladder). `default_model` is read only for
+/// a JSON object with no `model` member: a `model` written empty, null or not a string stays refused.
 fn body_arrival(
     proto: &'static str,
     path: &str,
@@ -320,6 +336,7 @@ fn body_arrival(
     fields: HeadFields<'_>,
     body: &[u8],
     model_hint: Option<String>,
+    default_model: Option<&str>,
 ) -> Result<Arrived, Declined> {
     let rh = decl(proto).and_then(|d| d.handler);
     let Some(operation) = rh.and_then(|rh| rh.resolve_operation(path, body)) else {
@@ -373,11 +390,13 @@ fn body_arrival(
         {
             super::multipart::multipart_model(&ct, body)
         }
-        None => parsed
-            .as_ref()
-            .and_then(|v| v.get("model"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        None => match parsed.as_ref().and_then(|v| v.get("model")) {
+            Some(named) => named.as_str().map(str::to_string),
+            None if parsed.as_ref().is_some_and(Value::is_object) => {
+                default_model.map(str::to_string)
+            }
+            None => None,
+        },
     };
     let model = match model {
         Some(m) if !m.is_empty() => m,
@@ -552,7 +571,15 @@ fn bedrock_arrival(
                 "InvokeModel body is not a supported operation (expected inputText or textToImageParams).",
             ));
         };
-        return body_arrival(PROTO_BEDROCK, path, query, fields, body, Some(model_id));
+        return body_arrival(
+            PROTO_BEDROCK,
+            path,
+            query,
+            fields,
+            body,
+            Some(model_id),
+            None,
+        );
     }
     Err(no_resource(path))
 }

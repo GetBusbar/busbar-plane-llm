@@ -22,7 +22,8 @@
 //!  "smart": {"members": ["claude"]},
 //!  "webhooks": {"openai_responses": false},
 //!  "interactions": {"models": {"<model>": {"account_namespace": "acct", "pricing_modes": ["standard"]}}},
-//!  "discovery": {"codex": {"version": 1, "profiles": []}}}
+//!  "discovery": {"codex": {"version": 1, "profiles": []}},
+//!  "default_models": {"moderations": "claude", "images_generations": "claude", "responses": "smart"}}
 //! ```
 //!
 //! Every key is optional. Older shapes are converted by [`crate::migrate`]; this module reads the
@@ -30,7 +31,7 @@
 
 use busbar_plugin_abi::fail::{refused, Fail};
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::exchange::webhook::Webhooks;
@@ -65,6 +66,8 @@ pub struct Settings {
     pub native: NativeConfig,
     /// The qualified discovery profiles projected over authorized names.
     pub(crate) discovery: crate::discovery::Discovery,
+    /// The operator's default model per model-optional operation (none configured = none applied).
+    pub default_models: DefaultModels,
     /// The plane's root block (`pools:`), read and judged.
     pub(crate) pools: Block,
 }
@@ -78,8 +81,74 @@ impl Default for Settings {
             webhooks: Webhooks::default(),
             native: NativeConfig::default(),
             discovery: crate::discovery::Discovery::default(),
+            default_models: DefaultModels::default(),
             pools: Block::default(),
         }
+    }
+}
+
+/// The `default_models` member of the block: for each operation whose OpenAI specification makes the
+/// body's `model` optional (`POST /v1/moderations`, `POST /v1/images/generations`, `POST
+/// /v1/responses`), the model or pool of this block a request whose JSON body has no `model` member is
+/// routed to, exactly as if the body had named it (core's grant, admission, walk and pricing all judge
+/// that name). An operation left unset keeps the refusal `Missing required parameter: 'model'.`: the
+/// plane never chooses a model the operator did not name, and no other operation takes a default.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DefaultModels {
+    /// `POST /v1/moderations`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderations: Option<String>,
+    /// `POST /v1/images/generations`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images_generations: Option<String>,
+    /// `POST /v1/responses`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responses: Option<String>,
+}
+
+impl DefaultModels {
+    /// The default for the plane route `route` (a [`crate::describe::id`]), when the operator
+    /// configured one for it.
+    #[must_use]
+    pub fn for_route(&self, route: u32) -> Option<&str> {
+        use crate::describe::id;
+        match route {
+            id::MODERATIONS => self.moderations.as_deref(),
+            id::IMAGES => self.images_generations.as_deref(),
+            id::RESPONSES => self.responses.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Every configured default, as `(operation key, name)`.
+    fn named(&self) -> impl Iterator<Item = (&'static str, &str)> + '_ {
+        [
+            ("moderations", &self.moderations),
+            ("images_generations", &self.images_generations),
+            ("responses", &self.responses),
+        ]
+        .into_iter()
+        .filter_map(|(operation, name)| name.as_deref().map(|name| (operation, name)))
+    }
+
+    /// Each default must name a model or a pool of the block: a name nothing serves is refused at load,
+    /// never discovered on the first model-less request.
+    fn judge(&self, block: &Block) -> Result<(), Fail> {
+        for (operation, name) in self.named() {
+            let served =
+                block.models.contains_key(name) || block.raw.get(name).is_some_and(pools::is_pool);
+            if !served {
+                return Err(config_refusal(format_args!(
+                    "`{}.{operation}` names '{name}', which is no model or pool of the `{}:` block; \
+                     name one of them, or remove the entry to keep refusing a request that names no \
+                     model",
+                    pools::DEFAULT_MODELS,
+                    pools::ROOT_TERM
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -151,9 +220,13 @@ impl Settings {
             .unwrap_or_default();
         let mut discovery =
             own::<crate::discovery::Discovery>(&mut block, pools::DISCOVERY)?.unwrap_or_default();
+        let default_models = own::<Option<DefaultModels>>(&mut block, pools::DEFAULT_MODELS)?
+            .flatten()
+            .unwrap_or_default();
         let (block, limits) = Block::read(block)?;
         native.validate_shape().map_err(config_refusal)?;
         discovery.codex.admit()?;
+        default_models.judge(&block)?;
         Ok(Settings {
             default_max_tokens: limits.default_max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             reasoning_budgets: pools::resolve_budgets(
@@ -163,6 +236,7 @@ impl Settings {
             webhooks,
             native,
             discovery,
+            default_models,
             pools: block,
         })
     }
@@ -187,6 +261,9 @@ impl Settings {
         );
         block.insert(pools::INTERACTIONS.into(), json!(self.native));
         block.insert(pools::DISCOVERY.into(), json!(self.discovery));
+        if self.default_models != DefaultModels::default() {
+            block.insert(pools::DEFAULT_MODELS.into(), json!(self.default_models));
+        }
         Value::Object(block)
     }
 
@@ -213,11 +290,96 @@ mod tests {
             },
             native: NativeConfig::default(),
             discovery: crate::discovery::Discovery::default(),
+            default_models: DefaultModels::default(),
             pools: Block::default(),
         };
         let again = Settings::read(settings.canonical()).unwrap();
         assert_eq!(again, settings);
         assert_eq!(again.canonical(), settings.canonical());
+        assert_eq!(
+            settings.canonical().get(pools::DEFAULT_MODELS),
+            None,
+            "no default configured, none written"
+        );
+    }
+
+    /// CF8-LLM-MODEL-OPTIONAL: `default_models` names, per model-optional operation, a model or a pool
+    /// of the block; it reads, maps each plane route to its own default only, and writes back whole.
+    #[test]
+    fn default_models_read_map_their_routes_and_write_back() {
+        use crate::describe::id;
+        let block = json!({
+            "format": 5,
+            "models": {"mod": {"provider": "oa"}, "img": {"provider": "oa"}},
+            "smart": {"members": ["img"]},
+            "default_models": {"moderations": "mod", "images_generations": "img", "responses": "smart"}
+        });
+        let settings = Settings::read(block.clone()).expect("the defaults read");
+        let defaults = &settings.default_models;
+        assert_eq!(defaults.for_route(id::MODERATIONS), Some("mod"));
+        assert_eq!(defaults.for_route(id::IMAGES), Some("img"));
+        assert_eq!(defaults.for_route(id::RESPONSES), Some("smart"));
+        for route in [
+            id::CHAT,
+            id::MESSAGES,
+            id::EMBEDDINGS,
+            id::TRANSCRIPTIONS,
+            id::COHERE,
+        ] {
+            assert_eq!(
+                defaults.for_route(route),
+                None,
+                "route {route} takes no default"
+            );
+        }
+        assert_eq!(
+            settings.pools.pools_view(),
+            json!({"pools": {"smart": {"members": ["img"]}}}),
+            "`default_models` is no pool"
+        );
+        let canonical = settings.canonical();
+        assert_eq!(
+            canonical[pools::DEFAULT_MODELS],
+            block[pools::DEFAULT_MODELS]
+        );
+        assert_eq!(Settings::read(canonical).unwrap(), settings);
+
+        let unset = Settings::read(json!({"format": 5, "models": {"mod": {"provider": "oa"}}}))
+            .expect("no defaults read");
+        assert_eq!(unset.default_models, DefaultModels::default());
+        for route in [id::MODERATIONS, id::IMAGES, id::RESPONSES] {
+            assert_eq!(
+                unset.default_models.for_route(route),
+                None,
+                "never invented"
+            );
+        }
+    }
+
+    /// A default that names nothing the block serves, an operation the specification does not make
+    /// model-optional, or a default that is no name is refused at load (R_CONFIG), naming the entry.
+    #[test]
+    fn a_default_model_nothing_serves_or_an_operation_without_one_is_refused() {
+        for (defaults, names) in [
+            (json!({"moderations": "missing"}), "missing"),
+            (json!({"responses": ""}), "responses"),
+            (json!({"chat": "mod"}), "chat"),
+            (json!({"embeddings": "mod"}), "embeddings"),
+            (json!({"moderations": 7}), "default_models"),
+        ] {
+            let refused = Settings::read(json!({
+                "format": 5,
+                "models": {"mod": {"provider": "oa"}},
+                "default_models": defaults
+            }))
+            .expect_err("refused");
+            assert_eq!(refused.code(), refused::R_CONFIG, "{defaults}");
+            assert!(
+                refused.text().contains(names),
+                "{defaults}: {}",
+                refused.text()
+            );
+        }
     }
 
     /// ROOT-TERM-CUT G1: core hands the plane its `pools:` block AS the bag (no wrapper member): the

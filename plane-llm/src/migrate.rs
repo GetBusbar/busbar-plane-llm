@@ -12,7 +12,8 @@
 //!   `per_request_fee` as `fees.per_request`) or as an operator wrote it without a marker. It reads as the
 //!   current block, every key kept as written, and the current block is written back through
 //!   `Open::settled`. A 1.5.5 pool named like a key the plane reads itself in the block ([`BLOCK_WORDS`]:
-//!   `models`, `limits` and the plane's own settings `format`, `webhooks`, `interactions`, `discovery`),
+//!   `models`, `limits` and the plane's own settings `format`, `webhooks`, `interactions`, `discovery`,
+//!   `default_models`),
 //!   told apart by being written as a pool (a `members` list), is renamed, never refused: `<name>_pool`
 //!   (`<name>_pool_2`, ... when that is taken), keeping every word it was written with, with one report
 //!   line ([`Settled::report`]). An effort word of `limits.reasoning_effort_budgets` other than the
@@ -33,7 +34,7 @@ use busbar_plugin_abi::fail::{refused, Fail};
 use serde_json::{json, Map, Value};
 
 use crate::pools::{
-    self, DISCOVERY, FORMAT_KEY, INTERACTIONS, LIMITS, MODELS, ROOT_TERM, WEBHOOKS,
+    self, DEFAULT_MODELS, DISCOVERY, FORMAT_KEY, INTERACTIONS, LIMITS, MODELS, ROOT_TERM, WEBHOOKS,
 };
 use crate::settings::{config_refusal, Settings, FORMAT};
 
@@ -45,6 +46,7 @@ const BLOCK_WORDS: &[&str] = &[
     WEBHOOKS,
     INTERACTIONS,
     DISCOVERY,
+    DEFAULT_MODELS,
 ];
 /// The members of a format-4 bag (the block under `pools`).
 const FORMAT_4_MEMBERS: &[&str] = &[FORMAT_KEY, ROOT_TERM, WEBHOOKS, INTERACTIONS, DISCOVERY];
@@ -365,6 +367,47 @@ mod tests {
         assert_eq!(
             written(&settled)["limits_pool_2"],
             json!({"members": ["haiku"]})
+        );
+    }
+
+    /// CF8-LLM-MODEL-OPTIONAL: `default_models` is a key the plane reads itself, so a 1.5.5 pool of that
+    /// name is renamed and reported (never read as the setting, so no default appears from it); the
+    /// setting written as a setting converts as written.
+    #[test]
+    fn a_1_5_5_pool_named_default_models_is_renamed_never_read_as_a_default() {
+        let settled = settle_json(&json!({
+            "models": {"haiku": {"provider": "anthropic"}},
+            "default_models": {"members": ["haiku"]}
+        }))
+        .unwrap();
+        assert_eq!(settled.report.len(), 1, "{:?}", settled.report);
+        assert!(
+            settled.report[0].contains("`default_models_pool`"),
+            "{:?}",
+            settled.report
+        );
+        assert_eq!(
+            settled.settings.default_models,
+            crate::settings::DefaultModels::default(),
+            "a pool is never taken for a default"
+        );
+        assert_eq!(
+            written(&settled)["default_models_pool"],
+            json!({"members": ["haiku"]})
+        );
+        let settled = settle_json(&json!({
+            "models": {"haiku": {"provider": "anthropic"}},
+            "default_models": {"moderations": "haiku"}
+        }))
+        .unwrap();
+        assert!(settled.report.is_empty(), "{:?}", settled.report);
+        assert_eq!(
+            settled.settings.default_models.moderations.as_deref(),
+            Some("haiku")
+        );
+        assert_eq!(
+            written(&settled)["default_models"],
+            json!({"moderations": "haiku"})
         );
     }
 

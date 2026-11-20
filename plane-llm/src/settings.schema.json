@@ -67,6 +67,16 @@
           "$ref": "#/$defs/pool"
         }
       ]
+    },
+    "default_models": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/defaultModels"
+        },
+        {
+          "$ref": "#/$defs/pool"
+        }
+      ]
     }
   },
   "if": {
@@ -112,6 +122,9 @@
         },
         "discovery": {
           "$ref": "#/$defs/discovery"
+        },
+        "default_models": {
+          "$ref": "#/$defs/defaultModels"
         }
       }
     },
@@ -456,6 +469,33 @@
           }
         }
       }
+    },
+    "defaultModels": {
+      "description": "Per operation whose OpenAI specification makes the body's `model` optional, the model or pool of this block a request whose JSON body has no `model` member is routed to, as if the body had named it. Unset: that request is refused (400 Missing required parameter). The name must be a model or pool of the block (judged by the plane).",
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "moderations": {
+              "$ref": "#/$defs/defaultModel"
+            },
+            "images_generations": {
+              "$ref": "#/$defs/defaultModel"
+            },
+            "responses": {
+              "$ref": "#/$defs/defaultModel"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "defaultModel": {
+      "type": "string",
+      "minLength": 1
     },
     "budget": {
       "anyOf": [

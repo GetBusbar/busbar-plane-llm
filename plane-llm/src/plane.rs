@@ -203,12 +203,19 @@ impl Relay {
     }
 }
 
-/// The plane checks no catalogue at the door: which models and providers exist is core's.
-struct NoCatalogue;
+/// The plane checks no catalogue at the door (which models and providers exist is core's); it knows
+/// only the operator's default model for the arrival's route (`default_models`), when configured.
+struct NoCatalogue<'a> {
+    default_model: Option<&'a str>,
+}
 
-impl Catalogue for NoCatalogue {
+impl Catalogue for NoCatalogue<'_> {
     fn provider_of(&self, _model: &str) -> Option<&str> {
         None
+    }
+
+    fn default_model(&self) -> Option<&str> {
+        self.default_model
     }
 }
 
@@ -515,7 +522,10 @@ impl Llm {
         let target = target_of(req);
         let arrival = {
             let fields = caller.fields();
-            arrive::arrive(req.method.get(), &target, &fields, body, &NoCatalogue)
+            let door = NoCatalogue {
+                default_model: self.settings.default_models.for_route(req.route),
+            };
+            arrive::arrive(req.method.get(), &target, &fields, body, &door)
         };
         let arrived = match arrival {
             Ok(arrived) => arrived,
