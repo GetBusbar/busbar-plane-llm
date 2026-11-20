@@ -61,6 +61,10 @@ mod settings_schema_tests;
 mod pools_block;
 
 #[cfg(test)]
+#[path = "tests/model_names_no_protocol.rs"]
+mod model_names_no_protocol;
+
+#[cfg(test)]
 #[path = "tests/alloc_gate.rs"]
 mod regression_alloc_gate;
 
