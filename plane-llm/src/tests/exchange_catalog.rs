@@ -118,8 +118,11 @@ fn single_model_lookup_returns_only_a_caller_visible_model_object() {
 }
 
 /// v1.5.5 LIST SHAPE, PER DIALECT, WITH NAMES: each model object carries exactly the fields the
-/// previous release answered (anthropic: type, id, display_name, created_at; gemini: name,
-/// displayName, supportedGenerationMethods; openai: id, object, created, owned_by).
+/// previous release answered (gemini: name,
+/// displayName, supportedGenerationMethods; openai: id, object, created, owned_by). ANTHROPIC is the
+/// one deliberate difference (PM decision, 19 Nov 2026 ~21:25): it answers the 1.5.5 members plus the
+/// three required nullable members of the Anthropic `ModelInfo` schema (capabilities,
+/// max_input_tokens, max_tokens) as explicit nulls, because spec conformance outranks byte parity.
 #[test]
 fn model_catalog_list_shape_is_the_previous_releases_per_dialect() {
     let names = ["pool-a".to_string(), "m1".to_string()];
@@ -127,8 +130,8 @@ fn model_catalog_list_shape_is_the_previous_releases_per_dialect() {
     assert_eq!(
         String::from_utf8(anthropic.body).unwrap(),
         concat!(
-            r#"{"data":[{"created_at":"1970-01-01T00:00:00Z","display_name":"pool-a","id":"pool-a","type":"model"},"#,
-            r#"{"created_at":"1970-01-01T00:00:00Z","display_name":"m1","id":"m1","type":"model"}],"#,
+            r#"{"data":[{"capabilities":null,"created_at":"1970-01-01T00:00:00Z","display_name":"pool-a","id":"pool-a","max_input_tokens":null,"max_tokens":null,"type":"model"},"#,
+            r#"{"capabilities":null,"created_at":"1970-01-01T00:00:00Z","display_name":"m1","id":"m1","max_input_tokens":null,"max_tokens":null,"type":"model"}],"#,
             r#""first_id":"pool-a","has_more":false,"last_id":"m1"}"#
         )
     );
