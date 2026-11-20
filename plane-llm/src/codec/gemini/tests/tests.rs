@@ -4701,7 +4701,7 @@ fn test_response_format_round_trips_native_gemini() {
     );
     assert_eq!(
         gc.pointer("/responseSchema/properties/x/type"),
-        Some(&serde_json::json!("string")),
+        Some(&serde_json::json!("STRING")),
         "responseSchema must round-trip: {wire}"
     );
 }
@@ -4734,7 +4734,7 @@ fn test_response_format_maps_to_gemini_and_sanitizes_schema() {
     );
     assert_eq!(
         gc.pointer("/responseSchema/type"),
-        Some(&serde_json::json!("object"))
+        Some(&serde_json::json!("OBJECT"))
     );
     assert!(
         gc.pointer("/responseSchema/$schema").is_none(),
@@ -4967,11 +4967,11 @@ fn test_write_request_strips_rejected_schema_keywords() {
         "boolean additionalProperties is accepted by Gemini and must survive: {wire}"
     );
 
-    assert_eq!(params.get("type"), Some(&serde_json::json!("object")));
+    assert_eq!(params.get("type"), Some(&serde_json::json!("OBJECT")));
     assert_eq!(params.get("required"), Some(&serde_json::json!(["loc"])));
     assert_eq!(
         params.pointer("/properties/loc/type"),
-        Some(&serde_json::json!("string"))
+        Some(&serde_json::json!("STRING"))
     );
 
     assert_eq!(
@@ -4981,7 +4981,7 @@ fn test_write_request_strips_rejected_schema_keywords() {
     );
     assert_eq!(
         params.pointer("/properties/nested/type"),
-        Some(&serde_json::json!("object"))
+        Some(&serde_json::json!("OBJECT"))
     );
 }
 
@@ -4993,10 +4993,10 @@ fn test_sanitize_gemini_schema_preserves_clean_and_walks_arrays() {
         "anyOf": [{"type": "string"}, {"type": "number", "$comment": "drop me"}]
     });
     let out = sanitize_gemini_schema(&clean);
-    assert_eq!(out.get("type"), Some(&serde_json::json!("object")));
+    assert_eq!(out.get("type"), Some(&serde_json::json!("OBJECT")));
     assert_eq!(
         out.pointer("/anyOf/0/type"),
-        Some(&serde_json::json!("string"))
+        Some(&serde_json::json!("STRING"))
     );
     assert!(
         out.pointer("/anyOf/1/$comment").is_none(),
@@ -5004,7 +5004,7 @@ fn test_sanitize_gemini_schema_preserves_clean_and_walks_arrays() {
     );
     assert_eq!(
         out.pointer("/anyOf/1/type"),
-        Some(&serde_json::json!("number"))
+        Some(&serde_json::json!("NUMBER"))
     );
 }
 
@@ -5058,7 +5058,7 @@ fn test_sanitize_gemini_schema_keeps_user_properties_named_like_keywords() {
     );
     assert_eq!(
         out.pointer("/properties/examples/items/type"),
-        Some(&serde_json::json!("string")),
+        Some(&serde_json::json!("STRING")),
         "the property's own schema is otherwise preserved verbatim: {out}"
     );
 }
@@ -5091,17 +5091,17 @@ fn test_sanitize_gemini_schema_inlines_nested_ref_against_defs() {
 
     assert_eq!(
         out.pointer("/properties/address/type"),
-        Some(&serde_json::json!("object")),
+        Some(&serde_json::json!("OBJECT")),
         "a $ref'd nested model must be inlined into a real typed object, not collapsed to {{}}: {out}"
     );
     assert_eq!(
         out.pointer("/properties/address/properties/street/type"),
-        Some(&serde_json::json!("string")),
+        Some(&serde_json::json!("STRING")),
         "the referenced model's own properties must survive inlining: {out}"
     );
     assert_eq!(
         out.pointer("/properties/address/properties/zip/type"),
-        Some(&serde_json::json!("string"))
+        Some(&serde_json::json!("STRING"))
     );
     assert_eq!(
         out.pointer("/properties/address/required"),
