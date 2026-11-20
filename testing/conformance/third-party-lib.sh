@@ -24,7 +24,7 @@ tp_setup() { # tp_setup <suite id>
   TP_SUITE=$1
   : "${CONFORMANCE_OUT:?the evidence directory}" "${BUSBAR_BIN:?the busbar binary under test}"
   [ -x "$BUSBAR_BIN" ] || tp_die "$BUSBAR_BIN is not an executable file"
-  mkdir -p "$CONFORMANCE_OUT" "$TP_HOME/src"
+  mkdir -p "$CONFORMANCE_OUT"; mkdir -p "$TP_HOME/src" 2> /dev/null || true  # absent off the conformance machine: tp_source then reads the staged bundle
   TP_W="$CONFORMANCE_OUT/work"; mkdir -p "$TP_W"
   TP_CONTAINERS=""; TP_PIDS=""
   trap tp_cleanup EXIT
@@ -43,6 +43,14 @@ tp_stage_git() { # tp_stage_git <dir> <url> <commit>: the pinned revision, unmod
   [ "$(git -C "$d" rev-parse HEAD)" = "$s" ] || { git -C "$d" fetch -q origin "$s" || true; git -C "$d" checkout -q "$s"; }
   [ "$(git -C "$d" rev-parse HEAD)" = "$s" ] || tp_die "$d is not at $s"
   git -C "$d" diff --quiet || tp_die "$d has edits to tracked files: a third-party suite is not ours to edit"
+}
+
+tp_source() { # tp_source <bundle> <dir> <url> <commit>: the pinned source dir on stdout. The CI job's staged bundle
+  # (busbar-release ci/instruments.tsv row of the suite: $TP_INSTRUMENTS/<bundle>/{src,revision}, fetched by commit
+  # outside the forge's git rules) when it is at <commit>; else the conformance machine's clone (tp_stage_git).
+  local s="${TP_INSTRUMENTS:-/opt/busbar-conformance}/$1"
+  if [ -d "$s/src" ] && [ "$(cat "$s/revision" 2> /dev/null)" = "$4" ]; then printf '%s\n' "$s/src"; return 0; fi
+  tp_stage_git "$2" "$3" "$4" >&2 && printf '%s\n' "$2"
 }
 
 tp_wait_http() { # tp_wait_http <url> <seconds>: any HTTP status counts as up
