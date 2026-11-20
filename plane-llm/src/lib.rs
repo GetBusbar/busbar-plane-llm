@@ -56,6 +56,10 @@ mod common;
 mod settings_schema_tests;
 
 #[cfg(test)]
+#[path = "tests/pools_block.rs"]
+mod pools_block;
+
+#[cfg(test)]
 #[path = "tests/alloc_gate.rs"]
 mod regression_alloc_gate;
 

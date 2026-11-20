@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Suite llm-anthropic-sdk: the third-party judge for the Anthropic dialect, run AS ITS AUTHORS PROVIDE IT on the
+# conformance build machine (line `conf`, /srv/eb/conformance). Third-party suites are exempt from the no-Python
+# rule only there; this launcher is never run on a developer's Mac.
+#
+# Judge: anthropics/anthropic-sdk-python v2.11.0 (bf5a883fbb7b31eedeed348c9056a61e8574ff90, MIT; Stainless), its own
+#   UV_PYTHON='>=3.14.0' ./scripts/test tests/api_resources/test_messages.py tests/api_resources/test_models.py
+# with TEST_API_BASE_URL pointed at the address under test (loose and strict response validation, sync and async).
+# Its upstream is the SDK's own mock server (Steady @stdy/cli 0.22.2 from scripts/mock-lock.json, serving
+# scripts/mock-spec.json.gz, started with the arguments of scripts/mock), so Steady also validates the engine's egress
+# request against the spec. The SDK sends a fixed `x-api-key` (tests/conftest.py) and clears ANTHROPIC_* from the
+# environment, so the credential goes in through a harness proxy (the pinned nginx image) that rewrites x-api-key to a
+# caller key minted at run time. The pool `claude-opus-5-5` is the model the tests send.
+# Three legs, as every suite: CONTROL (the judge against its own mock), NEGATIVE CONTROL (a peer that answers 404 to
+# every call, which must grade red), SUBJECT (the judge through the proxy to the engine). Counts are the first pytest
+# run of the judge's script (the selected files); the script's own extra mcp run is not part of the count.
+# The mock is started here with the script's own steps, not by scripts/mock, because that script ends with a recursive
+# forced delete of its temporary directory.
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$here/third-party-lib.sh"
+tp_setup "${CONFORMANCE_SUITE:-llm-anthropic-sdk}"
+
+SDK="$TP_HOME/src/anthropic-sdk"
+tp_stage_git "$SDK" https://github.com/anthropics/anthropic-sdk-python bf5a883fbb7b31eedeed348c9056a61e8574ff90
+export PATH="/srv/eb/conformance/uv/bin:$PATH" UV_CACHE_DIR="/srv/eb/conformance/uv/cache"
+# the judge asks for an interpreter >= 3.14.0; with none installed uv fetches the newest, on which the SDK's pinned wheels do not build
+# 3.15 has no wheels for the pinned dependencies, so only 3.14 is installed in this uv home and no download is allowed
+uv python install 3.14 > "$CONFORMANCE_OUT/interpreter-install.log" 2>&1
+uv python uninstall 3.15 >> "$CONFORMANCE_OUT/interpreter-install.log" 2>&1 || true
+export UV_PYTHON_DOWNLOADS=never
+MOCK=4010; PROXY=$((TP_PORT_BASE + 10)); DATA=$TP_PORT_BASE; ADMIN=$((TP_PORT_BASE + 1)); PEER=$((TP_PORT_BASE + 11))
+
+sd="$TP_W/steady"; mkdir -p "$sd"
+cp "$SDK/scripts/mock-lock.json" "$sd/package-lock.json"
+echo '{"dependencies":{"@stdy/cli":"0.22.2"}}' > "$sd/package.json"
+( cd "$sd" && npm ci --ignore-scripts --no-audit --no-fund --loglevel=error )
+gunzip -c "$SDK/scripts/mock-spec.json.gz" > "$sd/spec.json"
+"$sd/node_modules/.bin/steady" --host 127.0.0.1 -p "$MOCK" --validator-query-array-format=brackets --validator-form-array-format=brackets \
+  --validator-query-object-format=brackets --validator-form-object-format=brackets "$sd/spec.json" > "$CONFORMANCE_OUT/steady.log" 2>&1 &
+TP_PIDS="$TP_PIDS $!"
+tp_wait_http "http://127.0.0.1:$MOCK/_x-steady/health" 60 || tp_die "the SDK's mock server did not come up (log $CONFORMANCE_OUT/steady.log)"
+
+
+leg() { # leg <name> <base url>: the judge's own command, one run
+  ( cd "$SDK" && TEST_API_BASE_URL="$2" UV_PYTHON='>=3.14.0' ./scripts/test tests/api_resources/test_messages.py tests/api_resources/test_models.py ) \
+    > "$CONFORMANCE_OUT/$1.log" 2>&1 || true
+  read -r P F S T <<< "$(tp_pytest_count "$CONFORMANCE_OUT/$1.log")"
+  tp_result "$1" "$P" "$F" "$T" "$CONFORMANCE_OUT/$1.log"
+  eval "$1_P=$P $1_F=$F $1_S=$S $1_T=$T"
+}
+
+leg control "http://127.0.0.1:$MOCK"
+tp_nginx_404 "$PEER"
+leg negative "http://127.0.0.1:$PEER"
+
+tp_engine anthropic "$DATA" "$ADMIN" \
+  "anthropic:
+  protocol: anthropic
+  base_url: \"http://127.0.0.1:$MOCK\"
+  error_map: {}" \
+  "providers:
+  anthropic:
+    api_key: none
+models:
+  opus-lane:
+    provider: anthropic
+    max_concurrent: 50
+    upstream_model: claude-opus-5-5
+pools:
+  claude-opus-5-5:
+    members: [{ model: opus-lane }]
+llm:
+  insecure_transport: { accept: plaintext, reason: \"loopback conformance upstream\" }"
+KEY=$(tp_mint "$ADMIN" '{"name":"conformance","group":"conformance"}')
+[ -n "$KEY" ] || tp_die "the admin API minted no caller key"
+nconf="$TP_W/nginx-subject.conf"
+( umask 077
+  cat > "$nconf" << EOF
+worker_processes 1;
+pid /tmp/nginx-anthropic-$PROXY.pid;
+events { worker_connections 256; }
+http {
+  access_log off;
+  server {
+    listen 127.0.0.1:$PROXY;
+    location / {
+      proxy_pass http://127.0.0.1:$DATA;
+      proxy_http_version 1.1;
+      proxy_set_header Host \$http_host;
+      proxy_set_header x-api-key "$KEY";
+      proxy_set_header Authorization "Bearer $KEY";
+      proxy_set_header Connection "";
+      proxy_buffering off;
+      proxy_request_buffering off;
+      proxy_read_timeout 120s;
+    }
+  }
+}
+EOF
+)
+tp_nginx subject "$nconf"
+tp_wait_http "http://127.0.0.1:$PROXY/" 30 || tp_die "the harness proxy did not come up"
+leg subject "http://127.0.0.1:$PROXY"
+docker logs "tp-engine-anthropic-$DATA" > "$CONFORMANCE_OUT/engine.log" 2>&1 || true
+if grep -rqF "$KEY" "$CONFORMANCE_OUT"/*.log 2> /dev/null; then tp_die "the caller key appears in a log"; fi
+
+if [ "$control_F" -ne 0 ] || [ "$control_P" -eq 0 ]; then
+  tp_verdict fail true "the control (the judge against its own mock) did not pass: $control_P passed $control_F failed"
+elif [ "$negative_P" -ne 0 ]; then
+  tp_verdict fail true "the negative control (a peer answering 404) was not red: $negative_P passed"
+elif [ "$subject_F" -ne 0 ] || [ "$subject_T" -ne "$control_T" ]; then
+  tp_verdict fail true "subject $subject_P of $subject_T passed ($subject_F failed), control $control_P of $control_T"
+else
+  tp_verdict pass true "subject $subject_P of $subject_T passed"
+fi
+echo "JUDGE-DONE $TP_SUITE subject=$subject_P/$subject_T control=$control_P/$control_T log=$CONFORMANCE_OUT/subject.log"

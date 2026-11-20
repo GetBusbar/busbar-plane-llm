@@ -883,15 +883,12 @@ fn decode_query_name(name: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
-/// The egress scheme of a dialect whose far end checks a request signature.
-const SIGNED_SCHEME: &str = "request-signature";
-
 /// The far end's target with the caller's own query on a same-dialect attempt (busbar is invisible to
 /// upstreams): each caller parameter in the caller's order and spelling, except those the dialect
 /// governs ([`governed_query`]) and those the target already sets (busbar's stream framing).
 #[must_use]
 pub fn with_caller_query(dialect: &str, target: &str, caller_query: &str) -> Option<String> {
-    if crate::dialect::dialect(dialect).is_some_and(|d| d.egress_scheme == SIGNED_SCHEME) {
+    if crate::dialect::dialect(dialect).is_some_and(|d| d.fixed_target) {
         return None;
     }
     let key = |pair: &str| {
@@ -972,7 +969,7 @@ pub fn with_option_query(lane: &Lane, target: String) -> String {
         .filter(|o| o.place == Place::Query)
         .peekable();
     if opts.peek().is_none()
-        || crate::dialect::dialect(lane.dialect).is_some_and(|d| d.egress_scheme == SIGNED_SCHEME)
+        || crate::dialect::dialect(lane.dialect).is_some_and(|d| d.fixed_target)
     {
         return target;
     }

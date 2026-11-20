@@ -6,3 +6,6 @@ llm-bedrock	bash testing/conformance/llm.sh
 llm-cohere	bash testing/conformance/llm.sh
 voice-transcribe	bash testing/conformance/audio.sh transcribe
 voice-tts	bash testing/conformance/audio.sh tts
+llm-anthropic-sdk	bash testing/conformance/third-party-anthropic.sh
+llm-cohere-sdk	bash testing/conformance/third-party-cohere.sh
+voice-openai-realtime-secrets	bash testing/conformance/third-party-realtime.sh

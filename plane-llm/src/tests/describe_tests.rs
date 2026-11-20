@@ -313,7 +313,6 @@ fn the_eight_one_shot_endpoints_are_declared() {
                 scope: Scope::Walk("pool"),
                 money: Money::Unit,
                 callers: Callers::Shared,
-                challenge: None,
             },
             "{path}"
         );
@@ -328,7 +327,6 @@ fn every_route_states_a_record_that_fits_its_class() {
     use crate::route_record::{Callers, Money, Scope};
     for route in ROUTES {
         assert_eq!(route.admission.callers, Callers::Shared, "{}", route.path);
-        assert_eq!(route.admission.challenge, None, "{}", route.path);
         if route.flags & plane::ROUTE_CATALOG != 0 {
             assert_eq!(route.admission.scope, Scope::Walk("pool"), "{}", route.path);
             assert_eq!(route.admission.money, Money::None, "{}", route.path);

@@ -56,7 +56,7 @@ static SPEECH: OpenAiSpeech = OpenAiSpeech;
 
 /// OPENAI'S ROW OF THE SUPPORT MATRIX — the verbs this protocol speaks, as data. A verb absent from
 /// this table is the standard no-handler 404, which is what the enumerated `None` arm used to say:
-/// OpenAI ships no rerank surface, and the protocol-surface verbs are MCP's and A2A's, so the pair
+/// OpenAI ships no rerank surface, and a verb this dialect does not speak has no row, so the pair
 /// is unrepresentable rather than refused at runtime.
 static CELLS: &[crate::codec::cells::Cell] = &[
     (OpVerb::CHAT, &CHAT),

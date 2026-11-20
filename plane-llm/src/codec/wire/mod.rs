@@ -9,7 +9,7 @@
 //! ([`Obj`], [`Arr`], the `put_*` functions). Pass-through JSON is carried as text in the plane's own
 //! spelling ([`Canon`], [`respell`]), never as a tree.
 //!
-//! This module is a port of `busbar-plane-decisions` `doc.rs` (0499c23) with two changes: a number's
+//! Two properties are deliberate: a number's
 //! lexeme is written verbatim (the defect of busbar-plane-llm#13 is a tree that rewrites `1e2` to
 //! `1e+2`), and the buffers a re-spelling uses are a [`Scratch`] the caller holds for one exchange,
 //! allocated when the work starts and released when it ends (owner ruling 2026-11-18: no pool and no

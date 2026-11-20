@@ -35,7 +35,7 @@ static EMB: CohereEmbeddings = CohereEmbeddings;
 static RERANK: CohereRerank = CohereRerank;
 
 /// Cohere's row of the support matrix, as data. A verb absent from it is the standard no-handler
-/// 404: Cohere has no moderation/image/audio surface, and the protocol-surface verbs are MCP's and A2A's.
+/// 404: Cohere has no moderation/image/audio surface, and no other verb is one this dialect speaks.
 static CELLS: &[crate::codec::cells::Cell] = &[
     (OpVerb::CHAT, &CHAT),
     (OpVerb::EMBEDDINGS, &EMB),

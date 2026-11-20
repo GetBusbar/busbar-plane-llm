@@ -57,7 +57,7 @@ pub(crate) struct Route {
     pub auth: u32,
     pub path: &'static str,
     pub cred_header: Option<&'static str>,
-    /// The route's record: scope, money, caller state, challenge (`route_record`).
+    /// The route's record: scope, money and caller state (`route_record`).
     pub admission: Admission,
 }
 
@@ -445,9 +445,6 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
             route_record::D_ROUTE_ADMISSION,
             &route.admission.item(route.id),
         );
-        if let Some(challenge) = route.admission.challenge_item(route.id) {
-            d.item(route_record::D_ROUTE_CHALLENGE, &challenge);
-        }
         if let Some(header) = route.cred_header {
             let rec = plane::RouteHeaderRec {
                 route: route.id,

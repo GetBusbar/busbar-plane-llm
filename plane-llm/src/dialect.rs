@@ -1,14 +1,15 @@
-//! The six dialects' egress facts: the credential scheme of each, and the request and response head
-//! fields and query parameters busbar governs for each. How a dialect's upstream expects a credential is
-//! declared, typed, in [`crate::describe::DIALECT_AUTH`].
+//! The six dialects' egress facts: whether a dialect's request target takes added query parameters,
+//! and the request and response head fields and query parameters busbar governs for each.
 
 /// One dialect's egress facts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Dialect {
     /// The dialect's registry name, the same string the codec crate answers to.
     pub name: &'static str,
-    /// The egress-auth scheme that decorates a request to an upstream of this dialect.
-    pub egress_scheme: &'static str,
+    /// The dialect's request target is exactly the target the plane writes: its far end reads no
+    /// query parameter beyond the path (Bedrock's runtime API), so neither a caller's query nor a
+    /// provider's query option is added to it.
+    pub fixed_target: bool,
     /// The request headers busbar governs for this dialect (lower-case): its credential headers and
     /// tenant selectors (the forced options of `crate::options::catalogue`). A same-dialect route
     /// forwards every other client header unchanged; these never pass, as busbar's upstream credential
@@ -61,31 +62,28 @@ const OPENAI_GOVERNED: &[&str] = &[
 pub const DIALECTS: &[Dialect] = &[
     Dialect {
         name: "anthropic",
-        egress_scheme: "bearer",
+        fixed_target: false,
         governed_headers: &["authorization", "x-api-key"],
         governed_query: &[],
         governed_response_headers: &["anthropic-organization-id"],
     },
     Dialect {
         name: "openai",
-
-        egress_scheme: "bearer",
+        fixed_target: false,
         governed_headers: OPENAI_GOVERNED,
         governed_query: &[],
         governed_response_headers: OPENAI_GOVERNED_RESPONSE,
     },
     Dialect {
         name: "gemini",
-
-        egress_scheme: "bearer",
+        fixed_target: false,
         governed_headers: &["authorization", "x-goog-api-key", "x-goog-user-project"],
         governed_query: &["key"],
         governed_response_headers: &[],
     },
     Dialect {
         name: "bedrock",
-
-        egress_scheme: "request-signature",
+        fixed_target: true,
         governed_headers: &[
             "authorization",
             "x-amz-date",
@@ -97,15 +95,14 @@ pub const DIALECTS: &[Dialect] = &[
     },
     Dialect {
         name: "responses",
-        egress_scheme: "bearer",
+        fixed_target: false,
         governed_headers: OPENAI_GOVERNED,
         governed_query: &[],
         governed_response_headers: OPENAI_GOVERNED_RESPONSE,
     },
     Dialect {
         name: "cohere",
-
-        egress_scheme: "bearer",
+        fixed_target: false,
         governed_headers: &["authorization"],
         governed_query: &[],
         governed_response_headers: &[],

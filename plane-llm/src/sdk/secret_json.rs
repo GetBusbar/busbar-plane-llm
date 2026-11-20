@@ -103,8 +103,8 @@ impl SecretJson {
         Ok(Self::adopt(out, view.depth()))
     }
 
-    /// The canonical text of a public tree: for fixtures, and for a plugin that builds its
-    /// arguments from a plain tree of its own (plane-mcp until plane-mcp#25). Never for text that
+    /// The canonical text of a public tree: for fixtures, and for a caller that builds its
+    /// arguments from a plain tree of its own. Never for text that
     /// arrived in custody; that is [`Self::from_secure`].
     ///
     /// # Errors

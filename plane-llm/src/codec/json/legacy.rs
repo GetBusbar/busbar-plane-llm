@@ -308,8 +308,8 @@ pub fn from_contract(value: &busbar_contract::json::Value) -> Option<Value> {
 /// A document written with every object's members in key order, whatever order its map holds them
 /// in. 1.5.5 wrote every body this plane serializes so: its `serde_json` maps were key-ordered.
 /// `serde_json`'s `preserve_order` feature turns every map in the build into an insertion-ordered
-/// one, and Cargo unifies features across a binary, so any crate linked beside this plane (the
-/// default distribution's A2A plane enables it) would otherwise reorder the members of every
+/// one, and Cargo unifies features across a binary, so a crate linked beside this plane that enables it
+/// would otherwise reorder the members of every
 /// translated request and answer this plane writes. Writing the order here keeps the plane's bytes
 /// independent of the feature set it is linked with.
 struct KeyOrdered<'a>(&'a Value);
