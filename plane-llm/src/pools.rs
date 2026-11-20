@@ -98,9 +98,10 @@ const MAX_DURATION_MS: u64 = 30 * 365 * 86_400 * 1_000;
 /// model or pool of that name would be reachable by no caller through `/<name>/v1/messages`.
 const RESERVED_ROUTE_SEGMENTS: &[&str] = &["admin", "api"];
 
-/// One model of the block (the 1.5.5 `models.<name>` entry, unchanged).
+/// One model of the block: the 1.5.5 `models.<name>` entry, unchanged, which names its connection-library
+/// entry (`provider:`), or a model that writes its connection inline (an unnamed entry, DESIGN-REFINE
+/// PROVIDERS question 1).
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct Model {
     /// Opaque configured selected-rate identity.
     #[serde(default)]
@@ -108,9 +109,13 @@ pub(crate) struct Model {
     /// Lifetime request cap; `-1` (the default) is unlimited.
     #[serde(default = "unlimited")]
     pub max_requests: i64,
-    /// The connection-library entry this model is served through.
-    pub provider: String,
-    /// The model's dialect when it differs from its provider's.
+    /// The connection-library entry this model is served through; `None` = the model writes its
+    /// connection inline.
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// The dialect of an inline model's connection (the unnamed entry's `protocol`). A model naming
+    /// `provider:` states none: the dialect is the entry's ([`judge_model`]; [`crate::migrate`] drops a
+    /// restated one).
     #[serde(default, alias = "dialect")]
     pub protocol: Option<String>,
     /// In-flight cap; absent = unbounded.
@@ -131,6 +136,30 @@ pub(crate) struct Model {
     /// The operator states the model takes model-gated prompt-cache markers.
     #[serde(default)]
     pub prompt_caching: Option<bool>,
+    /// Every other key. An inline model's connection keys are core's (destination, credential and its
+    /// style's settings, TLS, consent) and its plane keys are the unnamed entry's, judged by core against
+    /// [`crate::describe::provider_schema`]; neither is read here. A model naming `provider:` takes none
+    /// (the 1.5.5 entry denied unknown fields).
+    #[serde(flatten)]
+    pub connection: Map<String, Value>,
+}
+
+/// The key a model names its connection-library entry by.
+pub(crate) const PROVIDER: &str = "provider";
+/// The key naming the dialect of an inline model's connection, and its alias.
+pub(crate) const PROTOCOL: &[&str] = &["protocol", "dialect"];
+
+/// The dialect words this plane speaks, for a refusal: "`a`, `b`, ...".
+fn plane_words() -> String {
+    crate::describe::dialect_words()
+        .map(|word| format!("`{word}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Whether `word` is one of this plane's dialect words (D_DIALECT).
+pub(crate) fn speaks(word: &str) -> bool {
+    crate::describe::dialect_words().any(|own| own == word)
 }
 
 fn unlimited() -> i64 {
@@ -284,13 +313,52 @@ fn read_models(value: Option<&Value>, refusals: &mut Refusals) -> BTreeMap<Strin
 
 fn judge_model(name: &str, model: &Model, refusals: &mut Refusals) {
     let invalid = |refusals: &mut Refusals, text: String| refusals.push(error::MODEL_INVALID, text);
-    if model.provider.trim().is_empty() {
-        invalid(
+    match (model.provider.as_deref(), model.protocol.as_deref()) {
+        (Some(provider), _) if provider.trim().is_empty() => invalid(
             refusals,
             format!(
                 "model '{name}' names no provider; set `provider:` to a connection-library entry"
             ),
-        );
+        ),
+        // A restated word of this plane was dropped by the migration (core judged it against the entry);
+        // any other word can never be the entry's: only an entry this plane owns is referenced here.
+        (Some(provider), Some(word)) => invalid(
+            refusals,
+            format!(
+                "model '{name}' names `providers.{provider}` and states protocol `{word}`, which this \
+                 plane does not speak: a model naming `provider:` states no `protocol`, the dialect is \
+                 the entry's. To serve it in another dialect, add a second `providers:` entry with that \
+                 `protocol` (the same destination and credential) and name it here"
+            ),
+        ),
+        (Some(_), None) => {
+            if let Some(key) = model.connection.keys().next() {
+                invalid(
+                    refusals,
+                    format!(
+                        "model '{name}' does not read: unknown field `{key}`; a model naming \
+                         `provider:` takes its connection from that entry"
+                    ),
+                );
+            }
+        }
+        (None, None) => invalid(
+            refusals,
+            format!(
+                "model '{name}' names no provider and states no `protocol`; set `provider:` to a \
+                 connection-library entry, or write the connection inline with `protocol:` one of {}",
+                plane_words()
+            ),
+        ),
+        (None, Some(word)) if !speaks(word) => invalid(
+            refusals,
+            format!(
+                "model '{name}' writes its connection inline with protocol `{word}`, which this plane \
+                 does not speak; state one of {}",
+                plane_words()
+            ),
+        ),
+        (None, Some(_)) => {}
     }
     if model.default_max_tokens == Some(0) {
         invalid(

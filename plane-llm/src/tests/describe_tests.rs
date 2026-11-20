@@ -323,7 +323,8 @@ fn the_usage_classes_are_unique_well_formed_and_cover_every_class_the_codec_repo
     }
 }
 
-/// The schema names exactly the plane-owned keys the 1.5.5 grammar had, minus `protocol` (core's), and
+/// The schema names exactly the plane-owned keys the 1.5.5 grammar had, minus `protocol` (core's), plus
+/// `path` and `path_base` (how this plane composes its request path; core composes none), and
 /// is the closed object IF §8.6 provider keys require; the dialects' static options are its patterns.
 #[test]
 fn the_provider_schema_owns_the_entry_keys_but_protocol() {
@@ -337,6 +338,8 @@ fn the_provider_schema_owns_the_entry_keys_but_protocol() {
         .map(|(key, _)| key.to_string())
         .collect();
     let want: BTreeSet<String> = [
+        "path",
+        "path_base",
         "error_map",
         "max_output_key",
         "anthropic_adaptive_thinking",

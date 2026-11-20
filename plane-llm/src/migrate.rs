@@ -6,7 +6,11 @@
 //! knows the older shapes. The bag IS the plane's `pools:` block (ROOT-TERM-CUT G1), and it is keyed on
 //! the block's own marker, `format`:
 //!
-//! - `format` = [`FORMAT`] (current): read as it is; nothing is written back (one marker read).
+//! - `format` = [`FORMAT`] (current): read as it is; nothing is written back (one marker read), unless a
+//!   model restates its entry's protocol beside `provider:` (a 1.6-dev shape, below).
+//! - on every path: a 1.6-dev `models.<m>.protocol` beside `provider:` in one of this plane's words is
+//!   dropped with one report line (the dialect is the entry's; core refused a different word), and the
+//!   block is written back.
 //! - no `format`: the block as core hands it from a 1.5.5 config (core's migrate has moved the 1.5.5
 //!   roots this plane adopts into it: `models`, the plane's `limits` keys, `rate_card`,
 //!   `per_request_fee` as `fees.per_request`) or as an operator wrote it without a marker. It reads as the
@@ -99,11 +103,21 @@ pub fn settle(bag: &[u8]) -> Result<Settled, Fail> {
         Some(entry) => entry.as_u64().map_or(Marker::Unreadable, Marker::Format),
     };
     match marker {
-        Marker::Format(FORMAT) => Ok(Settled {
-            settings: Settings::read(Value::Object(object))?,
-            write_back: None,
-            report: Vec::new(),
-        }),
+        Marker::Format(FORMAT) => {
+            let mut object = object;
+            let mut report = Vec::new();
+            drop_restated_protocols(&mut object, &mut report);
+            let settings = Settings::read(Value::Object(object))?;
+            if report.is_empty() {
+                Ok(Settled {
+                    settings,
+                    write_back: None,
+                    report,
+                })
+            } else {
+                written_back(settings, report)
+            }
+        }
         Marker::Block => from_block(object),
         Marker::Format(4) => from_format_4(object),
         Marker::Format(format @ (2 | 3)) => {
@@ -194,8 +208,47 @@ fn from_block(mut block: Map<String, Value>) -> Result<Settled, Fail> {
             ));
         }
     }
+    drop_restated_protocols(&mut block, &mut report);
     block.insert(FORMAT_KEY.into(), json!(FORMAT));
     written_back(Settings::read(Value::Object(block))?, report)
+}
+
+/// The 1.6-dev `models.<m>.protocol` beside `provider:` (DESIGN-REFINE PROVIDERS question 1, flag 1): the
+/// dialect is the entry's, so a model naming an entry states none. 1.5.5 had no such key, so no 1.5.5
+/// block holds one. Core has judged a restated word against the entry before any plane opens (a different
+/// word is its refusal, naming both words and the fix: a second `providers:` entry), so a word of this
+/// plane beside `provider:` is the entry's own: it is dropped, with one report line. A word this plane
+/// does not speak is left for [`crate::pools`] to refuse. The plane reads the dialect off each attempt's
+/// `Target`, never this key, so dropping it changes no request.
+fn drop_restated_protocols(block: &mut Map<String, Value>, report: &mut Vec<String>) {
+    let Some(models) = block.get_mut(MODELS).and_then(Value::as_object_mut) else {
+        return;
+    };
+    for (name, model) in models.iter_mut() {
+        let Some(model) = model.as_object_mut() else {
+            continue;
+        };
+        let Some(provider) = model
+            .get(pools::PROVIDER)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        for key in pools::PROTOCOL {
+            let restated = model
+                .get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(pools::speaks);
+            if restated {
+                model.remove(*key);
+                report.push(format!(
+                    "`{ROOT_TERM}.{MODELS}.{name}.{key}` restates the protocol of `providers.{provider}`, \
+                     which states it; a model naming `provider:` states no protocol, so it is dropped"
+                ));
+            }
+        }
+    }
 }
 
 /// A format-4 bag as the block (see the module doc). Every key of a format-4 block other than `models`,
@@ -224,6 +277,7 @@ fn from_format_4(mut bag: Map<String, Value>) -> Result<Settled, Fail> {
             block.insert(word.into(), setting);
         }
     }
+    drop_restated_protocols(&mut block, &mut report);
     block.insert(FORMAT_KEY.into(), json!(FORMAT));
     written_back(Settings::read(Value::Object(block))?, report)
 }

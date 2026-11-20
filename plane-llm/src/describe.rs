@@ -472,7 +472,12 @@ pub(crate) fn usage_classes() -> impl Iterator<Item = (&'static str, u32)> {
 }
 
 /// The provider keys this plane owns in a resolved `providers:` entry, as a JSON Schema (1.5.5's
-/// `PROVIDER_KEYS` minus `protocol`, which is core's). No key is required: `error_map` is optional and an
+/// `PROVIDER_KEYS` minus `protocol`, which is core's, plus `path` and `path_base`, which 1.5.5 judged in
+/// core: how a dialect composes its request path is this plane's, and core composes none (DESIGN-REFINE
+/// PROVIDERS flag 8). Each begins with `/`, 1.5.5's rule: it is appended to the destination verbatim, so
+/// one that does not would fuse into the host. `path` is the full static request path (the model and the
+/// stream intent do not change it); `path_base` replaces the dialect's version prefix and keeps the model
+/// in the path. No key is required: `error_map` is optional and an
 /// entry without one maps no provider code (docs/providers.md and docs/configuration.md: "no", default
 /// `{}`; 1.5.5's catalog read defaulted it the same way). A `model_capabilities` row denies unknown keys.
 /// [`provider_schema`] adds the dialects' static options to it.
@@ -480,6 +485,8 @@ pub(crate) const PROVIDER_KEYS_SCHEMA: &str = r#"{
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "path": {"type": "string", "pattern": "^/"},
+    "path_base": {"type": "string", "pattern": "^/"},
     "error_map": {"type": "object", "additionalProperties": {"type": "string"}},
     "max_output_key": {"enum": ["max_tokens", "max_completion_tokens"]},
     "anthropic_adaptive_thinking": {"type": "boolean"},
