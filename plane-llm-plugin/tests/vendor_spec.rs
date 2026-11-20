@@ -388,8 +388,66 @@ fn token(name: &str) -> String {
     name.replace('~', "~0").replace('/', "~1")
 }
 
+/// Cohere's document as published, but for one requirement it contradicts itself on:
+/// `EmbedByTypeResponse` lists `api_version` among its required members yet declares no such
+/// member, and every `/v2/embed` response example the document gives carries the API version only
+/// as `meta.api_version`, where `ApiMeta` defines it (as Cohere's service answers). That one
+/// `required` entry is struck; everything else is read as published.
+fn cohere_document() -> Vec<u8> {
+    let tree = spec::tree(COHERE_NAME, COHERE).unwrap_or_else(|e| panic!("{}", e.why()));
+    let mut doc: Value = serde_json::to_value(&tree).expect("the document as a JSON tree");
+    let embed = &mut doc["components"]["schemas"]["EmbedByTypeResponse"];
+    assert!(
+        embed["properties"].get("api_version").is_none(),
+        "{COHERE_NAME}: EmbedByTypeResponse declares no api_version member"
+    );
+    assert!(
+        embed["properties"]["meta"].is_object(),
+        "{COHERE_NAME}: EmbedByTypeResponse carries meta (ApiMeta.api_version)"
+    );
+    let required = embed["required"]
+        .as_array_mut()
+        .expect("EmbedByTypeResponse lists its required members");
+    let before = required.len();
+    required.retain(|name| name != "api_version");
+    assert_eq!(
+        required.len() + 1,
+        before,
+        "{COHERE_NAME}: EmbedByTypeResponse requires api_version"
+    );
+    serde_json::to_vec(&doc).expect("JSON")
+}
+
 fn cohere(pointer: &str) -> Shape {
-    Shape::of(COHERE_NAME, COHERE, pointer)
+    Shape::of(
+        "cohere-openapi.yaml (EmbedByTypeResponse.required without api_version)",
+        &cohere_document(),
+        pointer,
+    )
+}
+
+/// RFC 3986 `%XX` decoding of a request target.
+fn decoded(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes
+            .get(i + 1..i + 3)
+            .and_then(|h| core::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (bytes[i], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The JSON request body Cohere's document declares for `POST path`.
@@ -908,6 +966,17 @@ impl Flight {
 
     /// Core's walk reached a member speaking `dialect`, sent `model`.
     fn upstream(&mut self, dialect: &str, model: &str) -> Told {
+        let told = self.attempt(dialect, model);
+        assert!(
+            told.attempts.is_empty(),
+            "the {dialect} member is not declined: {:?}",
+            told.attempts
+        );
+        told
+    }
+
+    /// Core's walk reached a member speaking `dialect`: what the plane told core, declined or not.
+    fn attempt(&mut self, dialect: &str, model: &str) -> Told {
         let target = TargetIn {
             attempt: 0,
             flags: 0,
@@ -923,11 +992,6 @@ impl Flight {
         let mut told = Told::default();
         port.upstream(self.session(), &target, &mut |out| told.take(out))
             .unwrap_or_else(|error| panic!("upstream: {}", why(&error)));
-        assert!(
-            told.attempts.is_empty(),
-            "the {dialect} member is not declined: {:?}",
-            told.attempts
-        );
         told
     }
 
@@ -992,6 +1056,35 @@ fn exchange(
     let answer = flight.feed(status, head, events);
     let answer = answer.and(flight.end());
     (sent, answer)
+}
+
+/// What a caller finally reads for `call`: the plane's answer at the door, or, when the arrival is
+/// forwarded, the answer core's walk ends on once the `dialect` member was tried.
+fn finally_read(port: &Arc<dyn PlanePort>, call: &Call, dialect: &str) -> Told {
+    let mut flight = Flight::open(port, call);
+    let door = std::mem::take(&mut flight.told);
+    if door.status.is_some() {
+        return door.and(flight.end());
+    }
+    assert!(
+        door.forward,
+        "{}: neither answered nor forwarded",
+        call.path
+    );
+    let tried = flight.attempt(dialect, "wire-model");
+    let last = if tried.up_body.is_some() {
+        flight.feed(
+            400,
+            JSON_HEAD,
+            &[br#"{"type":"error","error":{"type":"invalid_request_error","message":"bad"}}"#],
+        )
+    } else {
+        Told::default()
+    };
+    door.and(tried)
+        .and(last)
+        .and(flight.exhausted())
+        .and(flight.end())
 }
 
 /// Core renders `what` (`arg`) for a caller of `path` on `route`.
@@ -1798,7 +1891,9 @@ fn native_interactions_are_the_documents_resource_and_stream_events() {
 // (b) The requests the plane writes to a Gemini, Bedrock or Cohere far end.
 
 /// `models.generateContent` and `models.streamGenerateContent`: an OpenAI chat request reaches a
-/// Gemini member as a `GenerateContentRequest`, at the document's path.
+/// Gemini member as a `GenerateContentRequest`, at the document's path once `%XX`-decoded (the plane
+/// writes every reserved byte of a far end's path as `%XX`, `:` included, as 1.5.5 did and as
+/// `exchange_attempt` pins).
 #[test]
 fn gemini_egress_requests_are_generate_content_requests() {
     let shape = gemini("GenerateContentRequest");
@@ -1812,7 +1907,7 @@ fn gemini_egress_requests_are_generate_content_requests() {
             &post(route::CHAT, "/v1/chat/completions", &openai_chat(stream)),
         );
         let sent = flight.upstream("gemini", "gemini-wire");
-        let path = sent.up_path.clone().unwrap_or_default();
+        let path = decoded(sent.up_path.as_deref().unwrap_or_default());
         assert!(
             path.contains(&format!("/models/gemini-wire{action}")),
             "the document's path for {action}: {path}"
@@ -1842,7 +1937,7 @@ fn gemini_egress_embeddings_are_embed_content_requests() {
     assert!(
         sent.up_path
             .as_deref()
-            .is_some_and(|p| p.ends_with(":embedContent")),
+            .is_some_and(|p| decoded(p).ends_with(":embedContent")),
         "{:?}",
         sent.up_path
     );
@@ -1966,7 +2061,7 @@ fn gemini_refusals_are_the_aip_193_error_for_their_status() {
 fn gemini_failures_are_the_aip_193_error_for_their_status() {
     let port = port(CANONICAL);
     for body in [&b"{not json"[..], br#"{"contents": 3}"#] {
-        let flight = Flight::open(
+        let read = finally_read(
             &port,
             &Call {
                 route: route::GEMINI_BETA,
@@ -1975,12 +2070,12 @@ fn gemini_failures_are_the_aip_193_error_for_their_status() {
                 query: "",
                 body: body.to_vec(),
             },
+            "anthropic",
         );
-        let status = flight.told.status.expect("answered at the door");
-        if let Err(why) = gemini_error(status, &flight.told.body) {
+        let status = read.status.expect("the caller is answered");
+        if let Err(why) = gemini_error(status, &read.body) {
             panic!("{}: {why}", String::from_utf8_lossy(body));
         }
-        let _ = flight.end();
     }
     for (status, far) in [
         (
@@ -2062,7 +2157,7 @@ fn bedrock_refusals_are_converse_exceptions_with_their_defined_status() {
 fn bedrock_failures_are_converse_exceptions_with_their_defined_status() {
     let port = port(CANONICAL);
     for body in [&b"{not json"[..], br#"{"messages": 3}"#] {
-        let flight = Flight::open(
+        let read = finally_read(
             &port,
             &Call {
                 route: route::BEDROCK_CONVERSE,
@@ -2071,12 +2166,12 @@ fn bedrock_failures_are_converse_exceptions_with_their_defined_status() {
                 query: "",
                 body: body.to_vec(),
             },
+            "anthropic",
         );
-        let status = flight.told.status.expect("answered at the door");
-        if let Err(why) = bedrock_error(status, &flight.told.headers, &flight.told.body) {
+        let status = read.status.expect("the caller is answered");
+        if let Err(why) = bedrock_error(status, &read.headers, &read.body) {
             panic!("{}: {why}", String::from_utf8_lossy(body));
         }
-        let _ = flight.end();
     }
     for (status, far) in [
         (

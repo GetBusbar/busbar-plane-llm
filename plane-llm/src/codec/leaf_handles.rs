@@ -96,7 +96,8 @@ macro_rules! leaf_handles {
                 if !serves_op {
                     return TranslatedResponse::IngressUnsupported;
                 }
-                let wb = super::leaf_codec::$write_resp(ingress_proto, &self.0);
+                let filled = leaf_handles!(@fill $resp, _host, ingress_proto, &self.0);
+                let wb = super::leaf_codec::$write_resp(ingress_proto, filled.as_ref().unwrap_or(&self.0));
                 leaf_handles!(@refuse_response $resp_refuse wb);
                 if wb.content_type.as_bytes() != crate::codec::protocol::APPLICATION_JSON.as_bytes() {
                     return TranslatedResponse::Typed(wb);
@@ -115,7 +116,8 @@ macro_rules! leaf_handles {
                 if !serves_op {
                     return TranslatedResponse::Untranslatable;
                 }
-                let wb = super::leaf_codec::$write_resp(ingress_proto, &self.0);
+                let filled = leaf_handles!(@fill $resp, _host, ingress_proto, &self.0);
+                let wb = super::leaf_codec::$write_resp(ingress_proto, filled.as_ref().unwrap_or(&self.0));
                 leaf_handles!(@refuse_response $resp_refuse wb);
                 TranslatedResponse::Typed(wb)
             }
@@ -132,6 +134,21 @@ macro_rules! leaf_handles {
             if let Some(format) = request.get("response_format").and_then(|f| f.as_str()) {
                 format.clone_into(self.0.response_format.get_or_insert_with(String::new));
             }
+        }
+    };
+    (@fill EmbeddingsRespHandle, $host:ident, $proto:ident, $ir:expr) => {
+        super::cohere::handler::embeddings_response_with_id($host, $proto, $ir)
+    };
+    (@fill $other:ident, $host:ident, $proto:ident, $ir:expr) => {
+        None
+    };
+    (@response_echo EmbeddingsRespHandle) => {
+        fn apply_request_echo(&mut self, request: &busbar_contract::json::Value) {
+            use busbar_contract::json::JsonValueTrait as _;
+            // Gemini's `:batchEmbedContents` request is `requests[]`; its answer is the batch shape.
+            self.0.batched = request
+                .get(crate::codec::gemini::FIELD_REQUESTS)
+                .is_some_and(|r| r.is_array());
         }
     };
     (@response_echo $other:ident) => {};
