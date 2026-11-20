@@ -1,12 +1,10 @@
 use crate::codec::protocol::ProtocolDecl;
-use busbar_contract::operation::OpVerb;
-use serde_json::Value;
+use crate::common::tree::{self, JsonContainerTrait, JsonValueTrait, Value};
+use crate::sdk::operation::OpVerb;
 use std::sync::LazyLock;
 
-static FIXTURE: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../../tests/fixtures/linked_protocols.json"))
-        .expect("the linked-protocols fixture is JSON")
-});
+static FIXTURE: LazyLock<Value> =
+    LazyLock::new(|| tree::read_str(include_str!("../../tests/fixtures/linked_protocols.json")));
 
 fn linked_decls() -> Vec<&'static ProtocolDecl> {
     crate::codec::DECLS.to_vec()

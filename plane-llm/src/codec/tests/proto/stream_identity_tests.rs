@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::codec::ir::{IrRole, IrStreamEvent};
+use crate::common::tree::{self, JsonValueTrait, Value};
 
 /// A `MessageStart` naming `id`, as an Anthropic-ingress duplicate would deliver it.
 fn start(id: &str) -> IrStreamEvent {
@@ -18,10 +19,9 @@ fn start(id: &str) -> IrStreamEvent {
 }
 
 /// The id each writer stamps on its opening frame, at that dialect's own JSON pointer.
-fn opening_id(frame: &serde_json::Value, pointer: &str) -> String {
-    frame
-        .pointer(pointer)
-        .and_then(serde_json::Value::as_str)
+fn opening_id(frame: &Value, pointer: &str) -> String {
+    tree::at(&frame, pointer)
+        .and_then(|v| v.as_str())
         .unwrap_or_else(|| panic!("no id at {pointer} in {frame}"))
         .to_string()
 }
@@ -35,7 +35,10 @@ fn two_starts<W: ProtocolWriter>(w: &W, pointer: &str) -> (String, String) {
     let two = w
         .write_response_event(crate::codec::test_host::HOST, &start("id_second"))
         .expect("frame");
-    (opening_id(&one.1, pointer), opening_id(&two.1, pointer))
+    (
+        opening_id(&tree::own(&one.1), pointer),
+        opening_id(&tree::own(&two.1), pointer),
+    )
 }
 
 #[test]
@@ -138,5 +141,8 @@ fn two_starts_stripped<W: ProtocolWriter>(
     let two = w
         .write_response_event(crate::codec::test_host::HOST, &ev())
         .expect("frame");
-    (opening_id(&one.1, pointer), opening_id(&two.1, pointer))
+    (
+        opening_id(&tree::own(&one.1), pointer),
+        opening_id(&tree::own(&two.1), pointer),
+    )
 }

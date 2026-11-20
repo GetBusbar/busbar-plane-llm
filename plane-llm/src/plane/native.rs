@@ -583,7 +583,7 @@ impl Native {
             .or_else(|| self.record.as_ref().map(|r| r.model.as_str()))
             .unwrap_or_default();
         if !model.is_empty() {
-            out.put_fact_text(plane::W_MODEL, model)?;
+            out.put_fact_text(plane::W_MEMBER, model)?;
         }
         if streaming {
             out.put_fact(plane::W_STREAM, 1)?;
@@ -895,8 +895,8 @@ impl Native {
         let mut request = if let Some(create) = &self.create {
             // The new run's record names the member that serves it and the model it was sent.
             if let Some(record) = self.record.as_mut() {
-                record.upstream = view.upstream.to_owned();
-                record.wire_model = lane.wire_model().to_owned();
+                view.upstream.clone_into(&mut record.upstream);
+                lane.wire_model().clone_into(&mut record.wire_model);
             }
             let predecessor = self.found.as_ref().map(Record::binding).transpose()?;
             let continuation = match (&self.found, &predecessor) {
@@ -1033,7 +1033,7 @@ impl Native {
         }
         if matches!(self.op, Operation::Delete { .. }) {
             if let Some(mut record) = self.record.clone() {
-                record.state = "deleted".to_owned();
+                "deleted".clone_into(&mut record.state);
                 put_store(out, &key(KEY_INTERACTION, &record.id), &record)?;
             }
             return self.answer(out, &rendered);
@@ -1074,7 +1074,7 @@ impl Native {
             if record.id == id {
                 return Ok(());
             }
-            record.id = id.to_owned();
+            id.clone_into(&mut record.id);
             let record = record.clone();
             put_store(out, &key(KEY_INTERACTION, id), &record)?;
             put_store(out, &key(KEY_INTENT, &record.intent), &record)?;
@@ -1143,7 +1143,7 @@ impl Native {
             && answers.receipts.iter().all(|s| *s == plane::OBS_ACCEPTED);
         if accepted && self.settles {
             if let Some(mut record) = self.record.clone() {
-                record.state = "final".to_owned();
+                "final".clone_into(&mut record.state);
                 put_store(out, &key(KEY_INTERACTION, &record.id), &record)?;
                 if !record.intent.is_empty() {
                     put_store(out, &key(KEY_INTENT, &record.intent), &record)?;

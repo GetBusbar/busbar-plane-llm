@@ -67,8 +67,8 @@ fn variation_op_needs_no_prompt() {
     assert!(req.prompt.is_none());
 }
 
-use busbar_contract::ir::facts::{ContentItem, IrFacts, OPAQUE_CONTENT_MARKER};
-use busbar_contract::operation::OpVerb;
+use crate::sdk::ir::facts::{ContentItem, IrFacts, OPAQUE_CONTENT_MARKER};
+use crate::sdk::operation::OpVerb;
 
 use crate::codec::test_host::screened;
 

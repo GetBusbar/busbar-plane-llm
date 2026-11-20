@@ -1,13 +1,13 @@
 //! Request format custody through the multipart arrival, actual attempt and whole reply.
 
 use crate::codec::cells::CodecHost;
+use crate::common::tree::{self, json};
 use crate::exchange::{
     arrive::arrive,
     attempt::{build, StreamIntent},
     reply::{At, Reply, ReplyCtx},
     shaping::Shaping,
 };
-use serde_json::json;
 
 struct Host;
 impl CodecHost for Host {
@@ -30,8 +30,8 @@ fn multipart(format: &str) -> Vec<u8> {
 }
 
 fn shaping(protocol: &str) -> Shaping {
-    Shaping::from_settings(&json!({"providers":{"provider":{"protocol":protocol,"base_url":"https://provider.invalid"}},
-        "models":{"model":{"provider":"provider"}}})).unwrap()
+    Shaping::from_settings(&tree::shared(&json!({"providers":{"provider":{"protocol":protocol,"base_url":"https://provider.invalid"}},
+        "models":{"model":{"provider":"provider"}}}))).unwrap()
 }
 
 #[test]
@@ -58,14 +58,13 @@ fn a_native_text_format_survives_a_gemini_transcription_reply() {
             arrived: &arrived,
             lane: shaping.lane("model").unwrap(),
             intent: StreamIntent::default(),
-            passthrough: false,
+            caller_owned: false,
             translate_cap: 4096,
         };
-        let far = serde_json::to_vec(
+        let far = tree::bytes(
             &json!({"candidates":[{"content":{"role":"model","parts":[{"text":text}]}}],
             "usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":3}}),
-        )
-        .unwrap();
+        );
         let mut reply = Reply::new(&Host, &ctx, 200, &[(b"content-type", b"application/json")]);
         let piece = reply.feed(&Host, &ctx, &far, true, At::default());
         let head = piece.head.unwrap();
@@ -127,7 +126,7 @@ fn format_echo_uses_the_same_bounded_named_fields_as_transcription_decoding() {
             arrived: &arrived,
             lane: shaping.lane("model").unwrap(),
             intent: StreamIntent::default(),
-            passthrough: false,
+            caller_owned: false,
             translate_cap: 4096,
         };
         let far = br#"{"candidates":[{"content":{"role":"model","parts":[{"text":"hello"}]}}]}"#;

@@ -3,11 +3,12 @@
 
 //! A TURN WHOSE ROLE NO READER KNOWS is screened and the request goes on, as in 1.5.5.
 
+use crate::common::tree::{self, json, Value};
 use crate::exchange::arrive::arrive;
 use crate::exchange::project::project;
 
-fn arrived(target: &str, body: &serde_json::Value) -> crate::exchange::arrive::Arrived {
-    let bytes = serde_json::to_vec(body).expect("body serializes");
+fn arrived(target: &str, body: &Value) -> crate::exchange::arrive::Arrived {
+    let bytes = tree::bytes(body);
     let fields: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
     arrive("POST", target, fields, &bytes, &()).expect("the request arrives")
 }
@@ -16,7 +17,7 @@ fn arrived(target: &str, body: &serde_json::Value) -> crate::exchange::arrive::A
 /// the request with a 400 wherever a hook was bound.
 #[test]
 fn an_unknown_role_is_screened_under_its_own_role_and_every_turn_is_kept() {
-    let body = serde_json::json!({
+    let body = json!({
         "model": "m0",
         "messages": [
             {"role": "wizard", "content": "hi"},
@@ -47,7 +48,7 @@ fn an_unknown_role_is_screened_under_its_own_role_and_every_turn_is_kept() {
 /// block-array turn joined by newline, tools counted and the end user read from `user`.
 #[test]
 fn a_refused_body_keeps_the_system_prompt_blocks_tools_and_end_user() {
-    let body = serde_json::json!({
+    let body = json!({
         "model": "m0",
         "system": [{"type": "text", "text": "SYS"}],
         "user": "alice",

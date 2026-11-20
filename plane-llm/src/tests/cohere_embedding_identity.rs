@@ -5,13 +5,13 @@ use crate::common;
 use crate::codec::cohere::handler::write_embeddings_response;
 use crate::codec::ir::embeddings::{EmbeddingItem, EmbeddingsResp, EncFmt, VectorData};
 use crate::codec::openai_chat::handler::read_embeddings_response;
+use crate::common::tree::{self, json, JsonValueTrait, Value};
 use crate::exchange::arrive::Arrived;
 use crate::exchange::attempt::StreamIntent;
 use crate::exchange::reply::{At, Piece, Reply, ReplyCtx};
 use crate::exchange::shaping::Lane;
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 use common::SevensHost;
-use serde_json::{json, Value};
 
 fn answer<'a>(ingress: &'static str, egress: &'static str, body: &'a [u8]) -> Piece<'a> {
     let request = json!({"model":"model","texts":["A","B"],"input_type":"search_document"});
@@ -20,8 +20,8 @@ fn answer<'a>(ingress: &'static str, egress: &'static str, body: &'a [u8]) -> Pi
         operation: OpVerb::EMBEDDINGS,
         model: "model".into(),
         content_type: "application/json".into(),
-        body: serde_json::to_vec(&request).unwrap().into(),
-        parsed: Some(request),
+        body: tree::bytes(&request).into(),
+        parsed: Some(tree::shared(&request)),
         path: "/v2/embed".into(),
         query: None,
         path_model: None,
@@ -50,7 +50,7 @@ fn answer<'a>(ingress: &'static str, egress: &'static str, body: &'a [u8]) -> Pi
             wants_stream: false,
             client_include_usage: false,
         },
-        passthrough: ingress == egress,
+        caller_owned: ingress == egress,
         translate_cap: 4096,
     };
     Reply::new(
@@ -72,9 +72,8 @@ fn answer<'a>(ingress: &'static str, egress: &'static str, body: &'a [u8]) -> Pi
 }
 
 fn openai(data: Value) -> Vec<u8> {
-    serde_json::to_vec(&json!({"object":"list","model":"model","data":data,
+    tree::bytes(&json!({"object":"list","model":"model","data":data,
         "usage":{"prompt_tokens":17,"total_tokens":17}}))
-    .unwrap()
 }
 
 #[test]
@@ -91,7 +90,7 @@ fn actual_openai_reader_to_cohere_writer_orders_by_explicit_index() {
             vec![1, 0]
         );
         let wire = write_embeddings_response(&ir);
-        let body: Value = serde_json::from_slice(&wire.bytes).unwrap();
+        let body: Value = tree::read(&wire.bytes);
         assert_eq!(body["embeddings"][encoding], json!([a, b]));
         assert_eq!(body["meta"]["billed_units"]["input_tokens"], 17);
     }
@@ -107,7 +106,7 @@ fn production_reply_preserves_reordered_vectors_and_reported_billing() {
         let piece = answer("cohere", "openai", &raw);
         assert_eq!(piece.head.as_ref().unwrap().status, 200);
         assert!(piece.done);
-        let body: Value = serde_json::from_slice(&piece.bytes).unwrap();
+        let body: Value = tree::read(&piece.bytes);
         assert_eq!(body["embeddings"][encoding], json!([a, b]));
         assert_eq!((piece.units.tokens_in, piece.units.tokens_out), (17, 0));
     }
@@ -150,7 +149,7 @@ fn all_six_encodings_share_the_same_dense_input_order() {
         ..Default::default()
     };
     let wire = write_embeddings_response(&response);
-    let body: Value = serde_json::from_slice(&wire.bytes).unwrap();
+    let body: Value = tree::read(&wire.bytes);
     for (_, name) in ENCODINGS {
         let expected = if name == "float" {
             json!([[1.0], [2.0]])
@@ -177,7 +176,7 @@ fn disjoint_encoding_items_at_the_same_index_remain_losslessly_representable() {
         ..Default::default()
     };
     let wire = write_embeddings_response(&response);
-    let body: Value = serde_json::from_slice(&wire.bytes).unwrap();
+    let body: Value = tree::read(&wire.bytes);
     assert_eq!(body["embeddings"]["float"], json!([[1.0], [2.0]]));
     assert_eq!(body["embeddings"]["int8"], json!([[1], [2]]));
 }
@@ -231,23 +230,21 @@ fn missing_encoding_coverage_and_empty_vector_items_refuse_without_placeholders(
         assert!(write_embeddings_response(&response).bytes.is_empty());
     }
     let empty = write_embeddings_response(&EmbeddingsResp::default());
-    let body: Value = serde_json::from_slice(&empty.bytes).unwrap();
+    let body: Value = tree::read(&empty.bytes);
     assert_eq!(body["embeddings"], json!({"float":[]}));
 }
 
 #[test]
 fn production_refusal_is_native_and_does_not_bill_a_translation_abort() {
     for indices in [vec![0_u64, 0], vec![0, 2], vec![1], vec![u64::MAX]] {
-        let raw = openai(Value::Array(
-            indices
-                .iter()
-                .map(|&index| json!({"index":index,"embedding":[1.0]}))
-                .collect(),
-        ));
+        let raw = openai(json!(indices
+            .iter()
+            .map(|&index| json!({"index":index,"embedding":[1.0]}))
+            .collect::<Vec<_>>()));
         let piece = answer("cohere", "openai", &raw);
         assert_eq!(piece.head.as_ref().unwrap().status, 500, "{indices:?}");
-        let body: Value = serde_json::from_slice(&piece.bytes).unwrap();
-        assert!(body["message"].is_string(), "native Cohere error: {body}");
+        let body: Value = tree::read(&piece.bytes);
+        assert!(body["message"].is_str(), "native Cohere error: {body}");
         assert!(body.get("embeddings").is_none());
         assert_eq!((piece.units.tokens_in, piece.units.tokens_out), (0, 0));
     }

@@ -278,7 +278,7 @@ impl ProtocolWriter for GeminiWriter {
                             _ => None,
                         });
                         let payload: serde_json::Value = match json_values.next() {
-                            None => crate::codec::json::parse_str(&response_text)
+                            None => crate::codec::json::legacy::parse_str(&response_text)
                                 .unwrap_or_else(|_| serde_json::json!(response_text)),
                             Some(first) if response_text.is_empty() => match json_values.next() {
                                 None => first.clone(),
@@ -1377,7 +1377,7 @@ impl GeminiWriter {
         } else if tool.args.is_empty() {
             Ok(serde_json::json!({}))
         } else {
-            crate::codec::json::parse_str::<serde_json::Value>(&tool.args)
+            crate::codec::json::legacy::parse_str::<serde_json::Value>(&tool.args)
                 .map_err(|_| stream_tool_error("malformed streamed tool arguments"))
         }
         .map(|args| {

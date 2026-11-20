@@ -375,7 +375,7 @@ pub fn encode_exception_frame(exception_type: &str, message: &str) -> Vec<u8> {
         message: &'a str,
     }
     const FALLBACK_BODY: &[u8] = b"{\"message\":\"An internal server error occurred.\"}";
-    let payload = crate::codec::json::to_vec(&ExceptionBody { message });
+    let payload = crate::codec::json::legacy::to_vec(&ExceptionBody { message });
     let payload = payload.as_deref().unwrap_or(FALLBACK_BODY);
 
     let mut frame = frame_open();

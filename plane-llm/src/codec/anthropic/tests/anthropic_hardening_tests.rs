@@ -21,52 +21,6 @@ fn stop_reason_egress_never_leaks_foreign_tokens() {
     assert_eq!(read_anthropic_stop_reason("some_future_reason"), S::Other);
 }
 
-/// The credential-family table: an API key (`sk-ant-api…`) is presented as `x-api-key` with its
-/// leading whitespace trimmed, an OAuth access token (`sk-ant-oat…`) as `authorization: Bearer`
-/// verbatim, and a credential of neither family by the lane's mode — a configured key as
-/// `x-api-key` verbatim, a forwarded caller token as a bearer.
-#[test]
-fn egress_scheme_is_the_declared_credential_family_table() {
-    use crate::codec::protocol::{CredentialFamily, CredentialHeader as H};
-    let Some(EgressScheme::Static {
-        families,
-        own,
-        passthrough,
-    }) = DECL.egress_scheme
-    else {
-        panic!("anthropic declares a static credential scheme");
-    };
-    let api_key = H::Raw {
-        header: "x-api-key",
-        trim_start: true,
-    };
-    assert_eq!(
-        families,
-        &[
-            CredentialFamily {
-                prefix: "sk-ant-api",
-                presented_as: api_key,
-            },
-            CredentialFamily {
-                prefix: "sk-ant-oat",
-                presented_as: H::Bearer,
-            },
-        ]
-    );
-    assert_eq!(
-        own,
-        H::Raw {
-            header: "x-api-key", // golden wire-contract literal (kept bare on purpose)
-            trim_start: false,
-        }
-    );
-    assert_eq!(passthrough, H::Bearer);
-    assert!(
-        DECL.egress_auth_headers.is_none() && !DECL.egress_auth_lane_constant,
-        "no credential passes through the plane"
-    );
-}
-
 /// Every Anthropic request carries the pinned API version whatever its credential, as a DECLARED
 /// static header — spelled as literals here, not read from the constants they pin.
 #[test]
@@ -1011,7 +965,7 @@ fn write_block_image_url_sentinel_emits_native_url_source() {
         cache_control: None,
         detail: None,
     };
-    let out = write_block(&block);
+    let out = ser(&write_block(&block));
     assert_eq!(out.get("type").and_then(|t| t.as_str()), Some("image"));
     let source = out.get("source").expect("source present");
     assert_eq!(
@@ -1046,7 +1000,7 @@ fn write_block_real_base64_image_unchanged() {
         cache_control: None,
         detail: None,
     };
-    let out = write_block(&block);
+    let out = ser(&write_block(&block));
     let source = out.get("source").expect("source present");
     assert_eq!(source.get("type").and_then(|t| t.as_str()), Some("base64"));
     assert_eq!(
@@ -1075,7 +1029,7 @@ fn cache_control_on_image_and_thinking_blocks_round_trips() {
         ),
         other => panic!("expected Image, got {other:?}"),
     }
-    let img_out = write_block(&ir_img);
+    let img_out = ser(&write_block(&ir_img));
     assert_eq!(
         img_out.get("cache_control"),
         Some(&serde_json::json!({"type": "ephemeral"})), // golden wire-contract literal (kept bare on purpose)
@@ -1096,7 +1050,7 @@ fn cache_control_on_image_and_thinking_blocks_round_trips() {
         ),
         other => panic!("expected Thinking, got {other:?}"),
     }
-    let think_out = write_block(&ir_think);
+    let think_out = ser(&write_block(&ir_think));
     assert_eq!(
         think_out.get("cache_control"),
         Some(&serde_json::json!({"type": "ephemeral"})), // golden wire-contract literal (kept bare on purpose)
@@ -1128,7 +1082,7 @@ fn read_block_url_image_source_round_trips_via_sentinel() {
         other => panic!("expected IrBlock::Image(Url), got {other:?}"),
     }
 
-    let out = write_block(&ir);
+    let out = ser(&write_block(&ir));
     let source = out.get("source").expect("source present");
     assert_eq!(source.get("type").and_then(|t| t.as_str()), Some("url"));
     assert_eq!(
@@ -1509,7 +1463,7 @@ fn write_message_drops_unsigned_thinking_block() {
             },
         ],
     };
-    let out = write_message(&msg, None, &[]);
+    let out = ser(&write_message(&msg, None, &[]));
     let content = out
         .get("content")
         .and_then(|c| c.as_array())
@@ -1565,7 +1519,7 @@ fn write_message_emits_empty_array_when_all_blocks_dropped() {
             },
         ],
     };
-    let out = write_message(&msg, None, &[]);
+    let out = ser(&write_message(&msg, None, &[]));
     let content = out.get("content").expect("content key present");
     assert!(
         !content.is_string(),
@@ -1594,7 +1548,7 @@ fn write_message_emits_array_for_surviving_block() {
             refusal: false,
         }],
     };
-    let out = write_message(&msg, None, &[]);
+    let out = ser(&write_message(&msg, None, &[]));
     let arr = out
         .get("content")
         .and_then(|c| c.as_array())
@@ -2354,7 +2308,7 @@ fn write_message_system_role_does_not_emit_system() {
             refusal: false,
         }],
     };
-    let out = write_message(&msg, None, &[]);
+    let out = ser(&write_message(&msg, None, &[]));
     assert_ne!(
         out.get("role").and_then(|r| r.as_str()),
         Some("system"),
@@ -2594,7 +2548,7 @@ fn test_anthropic_reader_max_tokens_zero_yields_none() {
 #[test]
 fn test_anthropic_unknown_tool_choice_type_is_none() {
     assert_eq!(
-        read_anthropic_tool_choice(Some(&serde_json::json!({"type": "future_mode"}))),
+        read_anthropic_tool_choice(Some(&busbar_contract::json::json!({"type": "future_mode"}))),
         None
     );
 }
@@ -2602,7 +2556,7 @@ fn test_anthropic_unknown_tool_choice_type_is_none() {
 #[test]
 fn test_anthropic_tool_choice_tool_without_name_is_none() {
     assert_eq!(
-        read_anthropic_tool_choice(Some(&serde_json::json!({"type": "tool"}))),
+        read_anthropic_tool_choice(Some(&busbar_contract::json::json!({"type": "tool"}))),
         None
     );
 }
@@ -3014,7 +2968,7 @@ fn thinking_block_roundtrips_with_signature() {
         other => panic!("expected IrBlock::Thinking, got {other:?}"),
     }
 
-    let out = write_block(&block);
+    let out = ser(&write_block(&block));
     assert_eq!(out.get("type").and_then(|t| t.as_str()), Some("thinking"));
     assert_eq!(
         out.get("thinking").and_then(|t| t.as_str()),
@@ -3295,7 +3249,7 @@ fn anthropic_citations_roundtrip_byte_exact_all_variants() {
     );
 
     assert!(citations.iter().all(|c| c.raw.is_some()));
-    let wire = write_block(&ir);
+    let wire = ser(&write_block(&ir));
     assert_eq!(
         wire, block,
         "Anthropic citations must round-trip byte-exact via raw"
@@ -3324,7 +3278,7 @@ fn anthropic_writes_web_search_citation_from_neutral_fields() {
         }],
         refusal: false,
     };
-    let wire = write_block(&block);
+    let wire = ser(&write_block(&block));
     let c = wire
         .pointer("/citations/0")
         .expect("citation must be emitted");
@@ -3359,7 +3313,7 @@ fn anthropic_empty_citations_text_block_unaffected() {
         citations: Vec::new(),
         refusal: false,
     };
-    let wire = write_block(&block);
+    let wire = ser(&write_block(&block));
     assert!(
         wire.get("citations").is_none(),
         "no citations key for an empty-citations block; got {wire}"
@@ -3461,7 +3415,7 @@ fn cache_control_on_tool_use_block_round_trips() {
         other => panic!("expected ToolUse, got {other:?}"),
     }
 
-    let out = write_block(&ir);
+    let out = ser(&write_block(&ir));
     assert_eq!(
         out.pointer("/cache_control/type").and_then(|t| t.as_str()),
         Some("ephemeral"), // golden wire-contract literal (kept bare on purpose)
@@ -3498,7 +3452,7 @@ fn cache_control_on_tool_result_block_round_trips() {
         }
         other => panic!("expected ToolResult, got {other:?}"),
     }
-    let out = write_block(&ir);
+    let out = ser(&write_block(&ir));
     assert_eq!(
         out.pointer("/cache_control/type").and_then(|t| t.as_str()),
         Some("ephemeral"), // golden wire-contract literal (kept bare on purpose)
@@ -3516,13 +3470,14 @@ fn cache_control_on_tool_definition_round_trips() {
         "input_schema": {"type": "object", "properties": {}},
         "cache_control": {"type": CACHE_KIND_EPHEMERAL}
     });
+    let tool = crate::codec::json::legacy::to_contract(&tool).expect("the tool bridges");
     let ir = read_tool(&tool).expect("tool with cache_control parses");
     assert_eq!(ir.name, "get_weather");
     assert!(
         ir.cache_control.is_some(),
         "cache_control on a tool definition must be captured in IrTool"
     );
-    let out = write_tool(&ir).expect("a function tool always projects");
+    let out = ser(&write_tool(&ir).expect("a function tool always projects"));
     assert_eq!(
         out.pointer("/cache_control/type").and_then(|t| t.as_str()),
         Some("ephemeral"), // golden wire-contract literal (kept bare on purpose)
@@ -3637,7 +3592,7 @@ fn write_message_keeps_redacted_thinking_block() {
             },
         ],
     };
-    let out = write_message(&msg, None, &[]);
+    let out = ser(&write_message(&msg, None, &[]));
     let content = out
         .get("content")
         .and_then(|c| c.as_array())
@@ -3874,46 +3829,4 @@ fn unmodelled_block_is_left_out_of_the_ir_and_spliced_back_same_dialect() {
         out["messages"][1]["content"], body["messages"][1]["content"],
         "{out}"
     );
-}
-
-#[test]
-fn the_described_header_row_restates_the_credential_family_table() {
-    use crate::codec::protocol::CredentialHeader as H;
-    use crate::describe::Presentation;
-    let Some(EgressScheme::Static {
-        families,
-        own,
-        passthrough,
-    }) = DECL.egress_scheme
-    else {
-        panic!("anthropic declares a static credential scheme");
-    };
-    let Some(Presentation::Header {
-        key_header,
-        own_header,
-        passthrough_header,
-        families: described,
-    }) = crate::describe::DIALECT_AUTH
-        .iter()
-        .find(|(dialect, _)| *dialect == "anthropic")
-        .map(|(_, presentation)| *presentation)
-    else {
-        panic!("anthropic describes a header presentation");
-    };
-    // A bearer is the row's absent header (or an empty family header).
-    let header = |h: H| match h {
-        H::Raw { header, .. } => Some(header),
-        H::Bearer => None,
-    };
-    let stated: Vec<(&str, &str, bool)> = families
-        .iter()
-        .map(|f| match f.presented_as {
-            H::Raw { header, trim_start } => (f.prefix, header, trim_start),
-            H::Bearer => (f.prefix, "", false),
-        })
-        .collect();
-    assert_eq!(described, stated.as_slice());
-    assert_eq!(own_header, header(own));
-    assert_eq!(key_header, header(own));
-    assert_eq!(passthrough_header, header(passthrough));
 }

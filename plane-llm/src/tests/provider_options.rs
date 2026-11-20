@@ -6,8 +6,8 @@
 
 use crate::common;
 
+use crate::common::tree::{self, json, Value};
 use common::TestHost;
-use serde_json::{json, Value};
 
 use crate::dialect::DIALECTS;
 use crate::exchange::arrive::{arrive, Arrived};
@@ -31,7 +31,7 @@ fn settings(block: Value, model_protocol: Option<&str>) -> Value {
 }
 
 fn load(block: Value) -> Result<Shaping, String> {
-    Shaping::from_settings(&settings(block, None))
+    Shaping::from_settings(&tree::shared(&settings(block, None)))
 }
 
 fn head(pairs: &[(&'static str, &'static str)]) -> Vec<(&'static [u8], &'static [u8])> {
@@ -183,7 +183,7 @@ fn an_auth_field_is_refused() {
             e,
             format!(
                 "providers.far: `{key}` is a credential or auth field and cannot be set \
-                 statically; busbar presents the provider's `api_key` under its `auth` style"
+                 statically; core presents the provider's credential"
             ),
             "{dialect}"
         );
@@ -335,8 +335,11 @@ fn bedrock_invoke_headers_reach_only_invoke_models() {
         "base_url": "https://bedrock-runtime.us-east-1.amazonaws.com",
         "X-Amzn-Bedrock-Trace": "ENABLED"
     });
-    let invoke =
-        Shaping::from_settings(&settings(block.clone(), Some("bedrock-invoke"))).expect("reads");
+    let invoke = Shaping::from_settings(&tree::shared(&settings(
+        block.clone(),
+        Some("bedrock-invoke"),
+    )))
+    .expect("reads");
     assert_eq!(invoke.lane("m").expect("lane").options.len(), 1);
     let r = send(
         &invoke,
@@ -346,6 +349,6 @@ fn bedrock_invoke_headers_reach_only_invoke_models() {
     );
     assert_eq!(field(&r, "x-amzn-bedrock-trace"), [b"ENABLED".as_slice()]);
 
-    let converse = Shaping::from_settings(&settings(block, None)).expect("reads");
+    let converse = Shaping::from_settings(&tree::shared(&settings(block, None))).expect("reads");
     assert!(converse.lane("m").expect("lane").options.is_empty());
 }

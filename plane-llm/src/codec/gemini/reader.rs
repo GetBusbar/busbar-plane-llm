@@ -96,9 +96,9 @@ impl ProtocolReader for GeminiReader {
         &self,
         status: StatusCode,
         body: &[u8],
-    ) -> busbar_contract::upstream::RawUpstreamError {
+    ) -> crate::sdk::upstream::RawUpstreamError {
         // TODO(cold): a far-end error body is read into the DOM once, on the error path.
-        let json = crate::codec::json::parse::<serde_json::Value>(body).ok();
+        let json = crate::codec::json::legacy::parse::<serde_json::Value>(body).ok();
         let error_obj = json
             .as_ref()
             .and_then(|j| j.get(keys::ERROR_WORD))
@@ -185,7 +185,7 @@ impl ProtocolReader for GeminiReader {
             }
         };
 
-        busbar_contract::upstream::RawUpstreamError {
+        crate::sdk::upstream::RawUpstreamError {
             http_status,
             provider_code,
             structured_type,
@@ -315,8 +315,9 @@ impl ProtocolReader for GeminiReader {
                                 .cloned()
                                 .unwrap_or(serde_json::Value::Null);
 
-                            let response_text = crate::codec::json::to_string(&response_val)
-                                .unwrap_or_else(|_| "unknown".to_string());
+                            let response_text =
+                                crate::codec::json::legacy::to_string(&response_val)
+                                    .unwrap_or_else(|_| "unknown".to_string());
 
                             let tool_use_id =
                                 call_ledger.pair_response(gemini_call_id(func_resp), &name);
@@ -785,8 +786,8 @@ impl ProtocolReader for GeminiReader {
                                         refusal: false,
                                     });
 
-                                    let args_str =
-                                        crate::codec::json::to_string(&args).unwrap_or_default();
+                                    let args_str = crate::codec::json::legacy::to_string(&args)
+                                        .unwrap_or_default();
                                     out.push(IrStreamEvent::BlockDelta {
                                         index: ir_idx,
                                         delta: crate::codec::ir::IrDelta::InputJsonDelta(args_str),

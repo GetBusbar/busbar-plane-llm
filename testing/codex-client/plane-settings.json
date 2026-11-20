@@ -1,0 +1,13 @@
+{
+  "format": 3,
+  "discovery": {
+    "codex": {
+      "version": 1,
+      "profiles": [
+        {"alias": "catalog-ci-a", "display_name": "Catalog CI A", "context_window": 32768},
+        {"alias": "catalog-ci-b", "display_name": "Catalog CI B", "context_window": 32768},
+        {"alias": "catalog-ci-hidden", "display_name": "Hidden", "context_window": 32768}
+      ]
+    }
+  }
+}

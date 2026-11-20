@@ -8,9 +8,9 @@
 //! of the same dialect do. A cross-dialect re-stream still carries the caller-dialect identity the
 //! writer mints (the controls T6/T6b).
 
+use crate::common::tree::{self, json, JsonValueTrait, Value};
 use crate::exchange::reply::whole::{translate, WholeCtx, WholeEnd};
-use busbar_contract::operation::OpVerb;
-use serde_json::{json, Value};
+use crate::sdk::operation::OpVerb;
 
 /// The caller's own request, in its dialect, asking to stream.
 fn request(ingress: &str) -> Value {
@@ -35,12 +35,12 @@ fn restream(ingress: &str, egress: &str, body: &Value) -> Vec<Value> {
         model: "",
         wants_stream: true,
         json_array: false,
-        request: Some(&req),
+        request: Some(&tree::shared(&req)),
         now_s: 1_700_000_000,
         elapsed_ms: None,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
     };
-    let bytes = serde_json::to_vec(body).unwrap();
+    let bytes = tree::bytes(body);
     let w = translate(crate::codec::test_host::HOST, &ctx, 200, &bytes);
     assert_eq!(
         w.end,
@@ -57,7 +57,7 @@ fn restream(ingress: &str, egress: &str, body: &Value) -> Vec<Value> {
         .filter_map(|line| line.strip_prefix("data:"))
         .map(str::trim)
         .filter(|data| !data.is_empty() && *data != "[DONE]")
-        .map(|data| serde_json::from_str(data).expect("every data frame is JSON"))
+        .map(|data| tree::read_str(data))
         .collect();
     assert!(
         !frames.is_empty(),

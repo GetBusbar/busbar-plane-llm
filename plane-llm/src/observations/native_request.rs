@@ -121,7 +121,7 @@ pub fn prepare_create(
     let body = if pristine {
         body
     } else {
-        let model = crate::codec::json::to_vec(&lane.wire_model())
+        let model = crate::codec::json::legacy::to_vec(&lane.wire_model())
             .map_err(|_| "cannot encode selected native model")?;
         spans::apply_top(&body, &[Edit::Set("model", Cow::Borrowed(&model))])
             .ok_or("cannot splice selected native model")?
@@ -261,7 +261,7 @@ pub fn final_text_profile(body: &[u8]) -> Result<(), &'static str> {
     }
     // Apply the shared depth bound before the recursive typed parser. Typed structs
     // also reject duplicate keys instead of allowing last-wins accounting evidence.
-    crate::codec::json::parse::<serde::de::IgnoredAny>(body)
+    crate::codec::json::legacy::parse::<serde::de::IgnoredAny>(body)
         .map_err(|_| "malformed native final snapshot")?;
     let snapshot: TextSnapshot =
         serde_json::from_slice(body).map_err(|_| "unsupported native final snapshot shape")?;
@@ -823,7 +823,7 @@ mod tests {
             }),
         )
         .unwrap();
-        let value: Value = crate::codec::json::parse(&request.body).unwrap();
+        let value: Value = crate::codec::json::legacy::parse(&request.body).unwrap();
         assert_eq!(value["service_tier"], "standard");
         assert_eq!(value["previous_interaction_id"], "run-1");
         let mut other = original.clone();

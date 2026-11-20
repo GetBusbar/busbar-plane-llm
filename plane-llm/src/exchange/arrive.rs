@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 
 use crate::codec::protocol::{HeadFields, KIND_INVALID_REQUEST, KIND_NOT_FOUND};
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 use serde_json::Value;
 
 use super::decl;
@@ -46,15 +46,6 @@ impl Decline {
     #[must_use]
     pub const fn code(self) -> u32 {
         self as u32
-    }
-
-    /// The arrival names an action its dialect has that this plane does not serve: a resolved
-    /// operation with no handler, or a path-model URL naming no served model and action
-    /// (`REFUSED_UNSUPPORTED_ACTION`, counted by the root as a refusal of a read request, like an
-    /// unsupported action or malformed path).
-    #[must_use]
-    pub const fn unsupported_action(self) -> bool {
-        matches!(self, Decline::UnsupportedOperation | Decline::PathNotFound)
     }
 }
 
@@ -121,8 +112,8 @@ pub struct Arrived {
     pub body: bytes::Bytes,
     /// The body as JSON, when it is JSON.
     pub parsed: Option<Value>,
-    /// The request path.
-    #[cfg(test)]
+    /// The request path (a same-dialect relay keeps it where the dialect serves one operation on two
+    /// paths: [`super::attempt::caller_operation_path`]).
     pub path: String,
     /// The query, without its `?`.
     pub query: Option<String>,
@@ -134,6 +125,13 @@ pub struct Arrived {
 pub trait Catalogue {
     /// The provider serving `model`, when a configured model of that name exists.
     fn provider_of(&self, model: &str) -> Option<&str>;
+
+    /// The model or pool the operator configured for this arrival's route when its JSON body has no
+    /// `model` member (`default_models`, on the routes whose specification makes `model` optional):
+    /// read as if the body had named it. `None` (the default) keeps the missing-model refusal.
+    fn default_model(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// No catalogue: every ad-hoc route is taken as asked.
@@ -291,7 +289,7 @@ pub fn arrive(
                 model
             }
         };
-        return body_arrival(proto, path, query, fields, body, Some(hint));
+        return body_arrival(proto, path, query, fields, body, Some(hint), None);
     }
     let Some(proto) = detect(path, fields) else {
         return Err(no_resource(path));
@@ -316,12 +314,21 @@ pub fn arrive(
     match proto {
         PROTO_GEMINI => gemini_arrival(path, query, fields, body),
         PROTO_BEDROCK => bedrock_arrival(path, query, fields, body),
-        _ => body_arrival(proto, path, query, fields, body, None),
+        _ => body_arrival(
+            proto,
+            path,
+            query,
+            fields,
+            body,
+            None,
+            catalogue.default_model(),
+        ),
     }
 }
 
 /// A body-model arrival: the operation off the path and body, then the arrival step (the body
-/// read), then the decode step (the handler, then the model ladder).
+/// read), then the decode step (the handler, then the model ladder). `default_model` is read only for
+/// a JSON object with no `model` member: a `model` written empty, null or not a string stays refused.
 fn body_arrival(
     proto: &'static str,
     path: &str,
@@ -329,6 +336,7 @@ fn body_arrival(
     fields: HeadFields<'_>,
     body: &[u8],
     model_hint: Option<String>,
+    default_model: Option<&str>,
 ) -> Result<Arrived, Declined> {
     let rh = decl(proto).and_then(|d| d.handler);
     let Some(operation) = rh.and_then(|rh| rh.resolve_operation(path, body)) else {
@@ -358,7 +366,7 @@ fn body_arrival(
     let parsed = if handled.is_ok()
         && (media_type.eq_ignore_ascii_case("application/json") || media_type.is_empty())
     {
-        match crate::codec::json::parse::<Value>(body) {
+        match crate::codec::json::legacy::parse::<Value>(body) {
             Ok(v) => Some(v),
             Err(_) => {
                 return Err(declined(
@@ -382,11 +390,13 @@ fn body_arrival(
         {
             super::multipart::multipart_model(&ct, body)
         }
-        None => parsed
-            .as_ref()
-            .and_then(|v| v.get("model"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        None => match parsed.as_ref().and_then(|v| v.get("model")) {
+            Some(named) => named.as_str().map(str::to_string),
+            None if parsed.as_ref().is_some_and(Value::is_object) => {
+                default_model.map(str::to_string)
+            }
+            None => None,
+        },
     };
     let model = match model {
         Some(m) if !m.is_empty() => m,
@@ -407,7 +417,6 @@ fn body_arrival(
         content_type: ct,
         body: bytes::Bytes::copy_from_slice(body),
         parsed,
-        #[cfg(test)]
         path: path.to_string(),
         query: query.map(str::to_string),
         path_model: None,
@@ -562,7 +571,15 @@ fn bedrock_arrival(
                 "InvokeModel body is not a supported operation (expected inputText or textToImageParams).",
             ));
         };
-        return body_arrival(PROTO_BEDROCK, path, query, fields, body, Some(model_id));
+        return body_arrival(
+            PROTO_BEDROCK,
+            path,
+            query,
+            fields,
+            body,
+            Some(model_id),
+            None,
+        );
     }
     Err(no_resource(path))
 }
@@ -596,7 +613,7 @@ pub fn splice_path_facts(
 #[allow(clippy::too_many_arguments)]
 fn path_model_arrival(
     proto: &'static str,
-    _path: &str,
+    path: &str,
     query: Option<&str>,
     fields: HeadFields<'_>,
     body: &[u8],
@@ -606,7 +623,7 @@ fn path_model_arrival(
 ) -> Result<Arrived, Declined> {
     let refuse =
         |why, message: &'static str| Err(declined(why, 400, proto, KIND_INVALID_REQUEST, message));
-    let mut v: Value = match crate::codec::json::parse(body) {
+    let mut v: Value = match crate::codec::json::legacy::parse(body) {
         Ok(v) => v,
         Err(_) => {
             return refuse(
@@ -656,8 +673,7 @@ fn path_model_arrival(
         content_type: content_type(fields),
         body: spliced.into(),
         parsed: Some(v),
-        #[cfg(test)]
-        path: _path.to_string(),
+        path: path.to_string(),
         query: query.map(str::to_string),
         path_model: Some(facts),
     })

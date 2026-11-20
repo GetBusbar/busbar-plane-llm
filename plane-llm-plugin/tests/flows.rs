@@ -39,6 +39,7 @@ mod route {
     pub const CATALOG: u32 = 8;
     pub const WEBHOOK: u32 = 11;
     pub const INTERACTIONS: u32 = 12;
+    pub const COUNT_TOKENS: u32 = 27;
 }
 
 const CANONICAL: &[u8] = br#"{"format": 2}"#;
@@ -72,7 +73,7 @@ impl Told {
             PlaneOut::Body(bytes) => self.body.extend_from_slice(bytes),
             PlaneOut::End => self.ended = true,
             PlaneOut::Forward { .. } => self.forward = true,
-            PlaneOut::Want(code, FactRef::Text(model)) if code == p::W_MODEL => {
+            PlaneOut::Want(code, FactRef::Text(model)) if code == p::W_MEMBER => {
                 self.model = Some(model.to_owned());
             }
             PlaneOut::Want(code, FactRef::U(n)) if code == p::W_STREAM => self.stream = n == 1,
@@ -179,11 +180,24 @@ impl Flight {
         head: &[(&'static str, &'static str)],
         body: &[u8],
     ) -> Flight {
+        Flight::open_as(port, route, AUTH_PRINCIPAL, method, path, head, body)
+    }
+
+    /// One arrival core admitted under the AUTH_* class `auth`.
+    fn open_as(
+        port: &Arc<dyn PlanePort>,
+        route: u32,
+        auth: u32,
+        method: &str,
+        path: &str,
+        head: &[(&'static str, &'static str)],
+        body: &[u8],
+    ) -> Flight {
         let heads = pairs(head);
         let req = PlaneIn {
             route,
             flags: 0,
-            auth: AUTH_PRINCIPAL,
+            auth,
             method,
             path,
             query: "",
@@ -389,6 +403,90 @@ fn a_throttled_member_is_retried_by_core_and_written_when_the_walk_ends_on_it() 
         end.usage_of("per_request"),
         None,
         "no fee for a failed request"
+    );
+}
+
+/// `POST /v1/messages/count_tokens` (Anthropic conformance): forwarded on the body's model, sent to the
+/// Anthropic member's own count path with its wire model, and the provider's count relayed unchanged.
+/// Anthropic does not bill a count, so no USAGE is stated (not even the request fee). A member of another
+/// dialect is declined, and a walk that ends there reads the Anthropic 400 naming why, audited once.
+#[test]
+fn a_token_count_is_relayed_unchanged_never_billed_and_refused_where_no_member_counts() {
+    const COUNT: &[u8] = br#"{"model":"claude","messages":[{"role":"user","content":"hi"}]}"#;
+    let port = port(CANONICAL);
+    let open = || {
+        Flight::open(
+            &port,
+            route::COUNT_TOKENS,
+            "POST",
+            "/v1/messages/count_tokens",
+            ANTHROPIC_HEAD,
+            COUNT,
+        )
+    };
+    let mut flight = open();
+    assert!(
+        flight.told.forward,
+        "the count is forwarded: {:?} {}",
+        flight.told.status,
+        flight.told.text()
+    );
+    assert_eq!(flight.told.model.as_deref(), Some("claude"));
+    assert!(!flight.told.stream);
+
+    let attempt = flight.upstream(0, "anthropic", "claude-wire", "an", "{}");
+    assert!(attempt.attempts.is_empty(), "{:?}", attempt.attempts);
+    assert_eq!(attempt.up_method.as_deref(), Some("POST"));
+    assert_eq!(
+        attempt.up_path.as_deref(),
+        Some("/v1/messages/count_tokens")
+    );
+    let sent: Value =
+        serde_json::from_slice(attempt.up_body.as_deref().expect("a body")).expect("JSON");
+    assert_eq!(sent["model"], "claude-wire", "the member's wire model");
+    assert!(sent.get("max_tokens").is_none(), "nothing is added");
+
+    let far: &[u8] = br#"{"input_tokens": 12}"#;
+    let answer = flight.feed(200, JSON, far);
+    assert_eq!(answer.status, Some(200));
+    assert!(answer.ended);
+    assert_eq!(answer.body, far, "the provider's count, byte for byte");
+    let last = flight.end();
+    assert!(
+        answer.usage.is_empty() && last.usage.is_empty(),
+        "a count is never billed: {:?} {:?}",
+        answer.usage,
+        last.usage
+    );
+
+    let mut flight = open();
+    let attempt = flight.upstream(0, "openai", "gpt", "oa", "{}");
+    assert!(attempt.up_body.is_none() && attempt.up_method.is_none());
+    assert_eq!(attempt.attempts.len(), 1, "{:?}", attempt.attempts);
+    assert_eq!(
+        (attempt.attempts[0].0, attempt.attempts[0].1),
+        (p::ATT_DECLINE, p::FC_CLIENT)
+    );
+    let last = flight.exhausted();
+    assert_eq!(last.status, Some(400));
+    assert!(last.ended);
+    let body = last.json();
+    assert_eq!(body["type"], "error", "{}", last.text());
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("no member that counts tokens")),
+        "{}",
+        last.text()
+    );
+    assert_eq!(last.audits.len(), 1, "{:?}", last.audits);
+    assert_eq!(last.audits[0].0, p::AUDIT_REJECTED);
+    assert_eq!(last.audits[0].1, "egress.unrepresentable");
+    let end = flight.end();
+    assert!(
+        last.usage.is_empty() && end.usage.is_empty(),
+        "nothing is billed"
     );
 }
 
@@ -970,15 +1068,16 @@ fn a_request_no_member_can_carry_is_refused_unspent_and_audited_with_its_reason(
             on: "on anthropic member plain-m",
             kind: "invalid_request",
         },
-        // Prompt-cache controls, across dialects and within one.
+        // Prompt-cache controls, across dialects and within one. Across dialects a control drops with
+        // a warn, except an opt-out whose drop would bill what the request declined.
         Egress {
             route: route::RESPONSES,
             path: "/v1/responses",
-            body: r#"{"model":"p","input":"hi","prompt_cache_retention":"24h"}"#,
+            body: r#"{"model":"p","input":"hi","prompt_cache_options":{"prewarm":true}}"#,
             dialect: "anthropic",
             member: "plain-m",
             keys: "{}",
-            reason: "prompt cache lifetime controls cannot cross protocol dialects",
+            reason: "prompt_cache_options.prewarm cannot cross protocol dialects: the far end would generate and bill output the request opted out of",
             on: "on anthropic member plain-m",
             kind: "invalid_request",
         },
@@ -1094,11 +1193,12 @@ fn native_interactions_are_refused_until_a_model_is_opted_in() {
 }
 
 #[test]
-fn the_webhook_receiver_serves_nothing_until_switched_on_and_refuses_what_does_not_read() {
+fn the_openai_webhook_receiver_serves_nothing_until_switched_on_and_refuses_what_does_not_read() {
     let off = port(CANONICAL);
-    let flight = Flight::open(
+    let flight = Flight::open_as(
         &off,
         route::WEBHOOK,
+        p::AUTH_SIGNED_INGRESS,
         "POST",
         "/v1/llm/webhooks/openai",
         JSON,
@@ -1107,9 +1207,10 @@ fn the_webhook_receiver_serves_nothing_until_switched_on_and_refuses_what_does_n
     assert_eq!(flight.told.status, Some(404));
     let _ = flight.end();
     let on = port(br#"{"format": 2, "webhooks": {"openai_responses": true}}"#);
-    let flight = Flight::open(
+    let flight = Flight::open_as(
         &on,
         route::WEBHOOK,
+        p::AUTH_SIGNED_INGRESS,
         "POST",
         "/v1/llm/webhooks/openai",
         JSON,
@@ -1117,6 +1218,75 @@ fn the_webhook_receiver_serves_nothing_until_switched_on_and_refuses_what_does_n
     );
     assert_eq!(flight.told.status, Some(400), "{}", flight.told.text());
     let _ = flight.end();
+}
+
+/// SIGNED INGRESS (COMPLIANCE L3): OpenAI signs each delivery per Standard Webhooks (webhook-id,
+/// webhook-timestamp, webhook-signature over id.timestamp.body); core verifies that signature over the
+/// exact body and claims the webhook-id against replay before the plane sees a byte. The plane serves
+/// a delivery only when core says it applied AUTH_SIGNED_INGRESS to this request.
+const DELIVERY: &[u8] =
+    br#"{"id":"evt_1","type":"response.completed","created_at":1719000000,"data":{"id":"resp_abc"}}"#;
+
+#[test]
+fn an_openai_webhook_delivery_core_verified_as_signed_is_acknowledged() {
+    let on = port(br#"{"format": 2, "webhooks": {"openai_responses": true}}"#);
+    let flight = Flight::open_as(
+        &on,
+        route::WEBHOOK,
+        p::AUTH_SIGNED_INGRESS,
+        "POST",
+        "/v1/llm/webhooks/openai",
+        JSON,
+        DELIVERY,
+    );
+    assert_eq!(flight.told.status, Some(200), "{}", flight.told.text());
+    assert!(
+        !flight.told.forward,
+        "a delivery is answered here, never forwarded"
+    );
+    assert_eq!(
+        flight.told.text(),
+        r#"{"received":true,"response_id":"resp_abc","type":"response.completed"}"#
+    );
+    let _ = flight.end();
+}
+
+#[test]
+fn an_openai_webhook_delivery_core_did_not_verify_as_signed_is_refused_401_and_never_acknowledged()
+{
+    let on = port(br#"{"format": 2, "webhooks": {"openai_responses": true}}"#);
+    for auth in [
+        0,
+        AUTH_PRINCIPAL,
+        p::AUTH_OPTIONAL,
+        p::AUTH_PUBLIC,
+        p::AUTH_TICKET,
+        p::AUTH_OPERATOR,
+        AUTH_PRINCIPAL | p::AUTH_SIGNED_INGRESS,
+    ] {
+        let flight = Flight::open_as(
+            &on,
+            route::WEBHOOK,
+            auth,
+            "POST",
+            "/v1/llm/webhooks/openai",
+            JSON,
+            DELIVERY,
+        );
+        assert_eq!(
+            flight.told.status,
+            Some(401),
+            "auth {auth}: {}",
+            flight.told.text()
+        );
+        assert!(!flight.told.forward, "auth {auth}");
+        assert!(
+            !flight.told.text().contains("received"),
+            "auth {auth}: an unverified delivery is never acknowledged: {}",
+            flight.told.text()
+        );
+        let _ = flight.end();
+    }
 }
 
 fn render(port: &Arc<dyn PlanePort>, path: &str, what: u32, arg: &[u8]) -> Told {
@@ -1227,4 +1397,105 @@ fn a_probe_states_whether_the_member_answered() {
             .unwrap_or_else(|error| panic!("flows: probe end: {}", why(&error)));
         assert_eq!(last.probe_ok, Some(ok), "{status}");
     }
+}
+
+/// One piece of a far end's answer, fed alone: what the plane told core for it.
+fn piece(flight: &mut Flight, flags: u32, bytes: &[u8]) -> Told {
+    let port = Arc::clone(&flight.port);
+    let mut told = Told::default();
+    port.piece(
+        flight.session(),
+        p::FROM_UPSTREAM,
+        0,
+        flags,
+        bytes,
+        &mut |out| told.take(out),
+    )
+    .unwrap_or_else(|error| panic!("flows: piece(FROM_UPSTREAM): {}", why(&error)));
+    told
+}
+
+/// USAGE is cumulative and core keeps the last value per class, so a translated stream states its usage when
+/// the far end first reports it and again when it moves: never the same totals again on every chunk between.
+#[test]
+fn a_translated_stream_states_its_usage_when_it_moves_not_on_every_chunk() {
+    let port = port(CANONICAL);
+    let mut flight = Flight::open(
+        &port,
+        route::CHAT,
+        "POST",
+        "/v1/chat/completions",
+        JSON,
+        br#"{"model":"claude","max_tokens":64,"stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}"#,
+    );
+    assert!(flight.told.stream, "the caller asked for a stream");
+    let attempt = flight.upstream(0, "anthropic", "claude-wire", "an", "{}");
+    assert!(attempt.attempts.is_empty(), "{:?}", attempt.attempts);
+
+    let mut head = Reply::new();
+    encode_upstream_head(
+        &mut head,
+        200,
+        &pairs(&[("content-type", "text/event-stream")]),
+        None,
+        None,
+    )
+    .expect("a head fits");
+    let chunks: [&[u8]; 5] = [
+        b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-wire\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+        b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}\n\n",
+        b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"lo\"}}\n\n",
+        b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" there\"}}\n\n",
+        b"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":5}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    ];
+
+    let mut writes: Vec<Vec<(String, u64, u32, u32)>> = Vec::new();
+    let mut text = String::new();
+    let first = piece(&mut flight, p::P_HEAD, head.as_bytes());
+    writes.push(first.usage);
+    for chunk in chunks {
+        let told = piece(&mut flight, p::P_BODY, chunk);
+        text.push_str(&told.text());
+        writes.push(told.usage);
+    }
+    let last = piece(&mut flight, p::P_END, &[]);
+    text.push_str(&last.text());
+    writes.push(last.usage);
+
+    // The caller read the whole answer, in its own dialect.
+    assert!(
+        text.contains("Hel") && text.contains("lo") && text.contains(" there"),
+        "{text}"
+    );
+
+    // The token rows of each piece that wrote any (the fee row rides with them and never moves).
+    let tokens: Vec<Vec<(String, u64, u32, u32)>> = writes
+        .iter()
+        .map(|rows| {
+            rows.iter()
+                .filter(|(class, ..)| class != "per_request")
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .filter(|rows| !rows.is_empty())
+        .collect();
+    assert!(
+        !tokens.is_empty(),
+        "the stream stated its usage: {writes:?}"
+    );
+    for pair in tokens.windows(2) {
+        assert_ne!(
+            pair[0], pair[1],
+            "a piece wrote the totals the piece before it had already written: {writes:?}"
+        );
+    }
+
+    // What core bills is the last value per class.
+    let mut all = Told::default();
+    all.usage = writes.into_iter().flatten().collect();
+    let end = flight.end();
+    all.usage.extend(end.usage);
+    assert_eq!(all.usage_of("input"), Some(10));
+    assert_eq!(all.usage_of("output"), Some(5));
+    assert_eq!(all.usage_of("per_request"), Some(1), "the request fee");
 }

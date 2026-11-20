@@ -13,22 +13,25 @@ use busbar_plugin_test::errors;
 use busbar_plugin_test::fake_needs::FakeNeeds;
 use busbar_plugin_test::suites::{self, MigrateExpect, PlaneCase, PlaneIn};
 
-/// The canonical bag: format 3, every member defaulted.
-const CANONICAL: &[u8] = br#"{"format": 3}"#;
+/// The canonical bag (the plane's `pools:` block IS the bag): format 5, every member defaulted.
+const CANONICAL: &[u8] = br#"{"format": 5}"#;
 
 /// The canonical bag every member written (what a converted bag reads back as).
-const CANONICAL_FULL: &[u8] = br#"{"format": 3,
+const CANONICAL_FULL: &[u8] = br#"{"format": 5,
+    "fast": {"members": ["haiku"]},
+    "models": {"haiku": {"provider": "anthropic"}},
     "limits": {"default_max_tokens": 2048,
-               "reasoning_effort_budgets": {"minimal": 1024, "low": 100, "medium": 8192, "high": 16384}},
+               "reasoning_effort_budgets": {"minimal": 1024, "low": 2048, "medium": 8192, "high": 16384}},
     "webhooks": {"openai_responses": true},
     "interactions": {"models": {}}, "discovery": {"codex": {"version":1,"profiles":[]}}}"#;
 
-/// What an operator wrote in 1.5.5: core's pools, providers and models beside the plane's own sections.
+/// What an operator wrote in 1.5.5, as core hands it: the `pools:` block with the roots core's migrate
+/// moved into it (`models`, the plane's `limits` keys; `providers` and core's other `limits` keys stay
+/// core's and never reach the plane), no `format`.
 const OLDER: &[u8] = br#"{
-    "pools": {"fast": {"members": ["haiku"]}},
-    "providers": {"anthropic": {"protocol": "anthropic", "base_url": "https://api.anthropic.com"}},
+    "fast": {"members": ["haiku"]},
     "models": {"haiku": {"provider": "anthropic"}},
-    "limits": {"default_max_tokens": 2048, "reasoning_effort_budgets": {"low": 100}, "max_inflight": 9},
+    "limits": {"default_max_tokens": 2048, "reasoning_effort_budgets": {"low": 2048}},
     "webhooks": {"openai_responses": true}}"#;
 
 const ANTHROPIC_HEAD: &[Pair<'static>] = &[
@@ -115,9 +118,9 @@ fn a_canonical_bag_opens_with_nothing_to_write_back() {
     }
 }
 
-/// A 1.5.5 bag converts to the canonical one: core's sections dropped (core files them from its own
-/// configuration), the plane's shaping defaults lifted out of `limits`, its own sections kept; no CORE_CFG,
-/// no destination and no credential need (WBS r11 (c)).
+/// A 1.5.5 block as core hands it converts to the canonical one: its pools, models and the plane's
+/// shaping defaults kept, the plane's own settings written beside them; no CORE_CFG, no destination and
+/// no credential need (WBS r11 (c)).
 #[test]
 fn a_1_5_5_bag_converts_and_hands_core_nothing_of_its_own() {
     suites::migrate(
@@ -135,7 +138,7 @@ fn a_1_5_5_bag_converts_and_hands_core_nothing_of_its_own() {
 fn settings_newer_than_the_plugin_are_refused() {
     suites::migrate(
         &busbar_plane_llm::PLUGIN,
-        br#"{"format": 4}"#,
+        br#"{"format": 6}"#,
         FakeNeeds::new(),
         MigrateExpect::Refused(refused::R_VERSION),
     );
@@ -149,4 +152,87 @@ fn the_declared_error_numbers_are_the_diagnostics_file() {
     )
     .expect("docs/diagnostics.json is well formed");
     assert_eq!(file, busbar_plane_llm::ERRORS);
+}
+
+#[test]
+fn the_image_declares_only_its_own_registration_maps() {
+    let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
+        &busbar_plane_llm::PLUGIN,
+        FakeNeeds::new(),
+    )
+    .expect("admitted");
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("describe");
+    let paths: Vec<&str> = described
+        .items
+        .iter()
+        .filter_map(|(tag, bytes)| {
+            (*tag == 0x004D).then(|| std::str::from_utf8(bytes).expect("pointer text"))
+        })
+        .collect();
+    assert_eq!(paths, [] as [&str; 0]);
+}
+
+/// THE PLANE STATES ITS MEMBERS, GROUPS AND LEGACY CLASSES GENERICALLY (ARCH D1, D3, E07 ROOT-TERM-CUT):
+/// every model of its `pools:` block is a registration member (D_UPSTREAM_PATH `/models/*`), every pool a
+/// member group (D_GROUP_PATH `/*`), and each 1.5.5 usage column, API member and rate-card field maps to the
+/// class it now is (D_LEGACY_CLASS), so core routes and prices LLM requests without reading the block.
+#[test]
+fn the_image_states_its_members_groups_and_legacy_classes() {
+    use busbar_plugin_abi::plane::tag as t;
+    use busbar_plugin_abi::records::Records;
+    let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
+        &busbar_plane_llm::PLUGIN,
+        FakeNeeds::new(),
+    )
+    .expect("admitted");
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("describe");
+    let texts = |want: u16| -> Vec<String> {
+        described
+            .items
+            .iter()
+            .filter(|(tag, _)| *tag == want)
+            .map(|(_, bytes)| String::from_utf8(bytes.clone()).expect("pointer text"))
+            .collect()
+    };
+    assert_eq!(texts(t::D_UPSTREAM_PATH), ["/models/*"]);
+    assert_eq!(texts(t::D_GROUP_PATH), ["/*"]);
+    let mut legacy: Vec<(String, String)> = Vec::new();
+    for (tag, bytes) in &described.items {
+        if *tag != t::D_LEGACY_CLASS {
+            continue;
+        }
+        let (mut from, mut class) = (None, None);
+        for record in Records::new(bytes) {
+            let record = record.expect("a nested record");
+            let text = record.text().expect("text").to_owned();
+            match record.tag {
+                t::LG_FROM => from = Some(text),
+                t::LG_CLASS => class = Some(text),
+                other => panic!("D_LEGACY_CLASS nests only LG_FROM and LG_CLASS, not {other:#x}"),
+            }
+        }
+        legacy.push((from.expect("LG_FROM"), class.expect("LG_CLASS")));
+    }
+    let expected: Vec<(String, String)> = [
+        ("tokens_input", "input"),
+        ("tokens_output", "output"),
+        ("tokens_cache_read", "cache_read"),
+        ("tokens_cache_write", "cache_write"),
+        ("tokens_cache_creation", "cache_write"),
+        ("input_utok", "input"),
+        ("output_utok", "output"),
+        ("cache_read_utok", "cache_read"),
+        ("cache_write_utok", "cache_write"),
+        ("per_request_fee", "per_request"),
+    ]
+    .iter()
+    .map(|(from, class)| ((*from).to_owned(), (*class).to_owned()))
+    .collect();
+    assert_eq!(legacy, expected);
 }

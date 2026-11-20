@@ -23,12 +23,9 @@ use std::collections::BTreeMap;
 use crate::codec::egress_prep::LaneCaps;
 use crate::options::SetOption;
 
-/// The dialect a provider speaks when it names none.
-pub(crate) const DEFAULT_PROTOCOL: &str = "anthropic";
-/// The global output-token default when `limits` names none.
-pub const DEFAULT_MAX_TOKENS: u32 = 4096;
-/// The effort → thinking-budget table when `limits` names none (minimal, low, medium, high).
-pub const DEFAULT_REASONING_BUDGETS: [u32; 4] = [1024, 4096, 8192, 16384];
+// The defaults have one definition (the instance's settings); the test fixture and the tests name them here.
+#[cfg(test)]
+pub use crate::settings::{DEFAULT_MAX_TOKENS, DEFAULT_REASONING_BUDGETS};
 
 /// One configured model as a far end: everything that shapes the request written to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,9 +58,7 @@ pub struct Lane {
     /// The provider's error-code map.
     pub error_map: foldhash::HashMap<String, String>,
     /// The far end's dialect's declared static fields (`ProtocolDecl::static_headers`), written on every
-    /// far request of a lane presented under the dialect's own credential scheme; none under an
-    /// operator `auth:` override that is not the dialect's scheme (`api-key`, `jwt-bearer`,
-    /// `oauth-client-credentials`), whose declaration carries none.
+    /// far request of the lane (none over the invoke envelope, whose declaration carries none).
     pub statics: &'static [(&'static str, &'static str)],
     /// The model is served over the invoke envelope ([`super::invoke`]): its dialect is the one the
     /// envelope carries, its target, body edits, stream framing and refusals the envelope's.
@@ -125,9 +120,6 @@ pub struct Shaping {
     pub lanes: BTreeMap<String, Lane>,
     /// Every pool's members, in the pool's order, by pool name.
     pub pools: BTreeMap<String, Vec<Member>>,
-    /// The session-affinity header a pool's `affinity.header_name` names, by pool name; a pool that
-    /// names none reads [`DEFAULT_AFFINITY_HEADER`].
-    pub affinity_headers: BTreeMap<String, String>,
     /// The global output-token default.
     pub default_max_tokens: u32,
     /// The effort → thinking-budget table.
@@ -137,31 +129,7 @@ pub struct Shaping {
     pub request_body_max_bytes: Option<usize>,
 }
 
-/// The settings sections the tables read: the declaring one and the ones read beside it.
-pub mod sections {
-    /// The pools: the plane's own section.
-    pub const POOLS: &str = "pools";
-    /// The providers.
-    pub const PROVIDERS: &str = "providers";
-    /// The models.
-    pub const MODELS: &str = "models";
-    /// The limits.
-    pub const LIMITS: &str = "limits";
-}
-
-/// The header a pool's session affinity reads when its `affinity` names none.
-pub(crate) const DEFAULT_AFFINITY_HEADER: &str = "x-session-id";
-
 impl Shaping {
-    /// The header the session affinity of the unit routed over `pool` reads: the pool's own
-    /// `affinity.header_name`, else [`DEFAULT_AFFINITY_HEADER`].
-    #[must_use]
-    pub fn affinity_header(&self, pool: &str) -> &str {
-        self.affinity_headers
-            .get(pool)
-            .map_or(DEFAULT_AFFINITY_HEADER, String::as_str)
-    }
-
     /// The translation cap this generation enforces, in bytes: the kernel's `limits.request_body_max_bytes`
     #[must_use]
     pub fn translate_cap(&self) -> usize {

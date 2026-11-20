@@ -110,6 +110,7 @@ fn route_parameters_read_what_this_plane_shapes_with_and_ignore_the_rest() {
     assert_eq!(
         params,
         Params {
+            path: None,
             default_max_tokens: Some(512),
             reasoning: true,
             prompt_caching: true,
@@ -131,6 +132,7 @@ fn a_targets_lane_carries_its_dialect_wire_model_base_and_parameters() {
     let mut view = target("anthropic", "claude-wire", "{}");
     view.base_path = "/proxy/";
     view.params = Params {
+        path: None,
         default_max_tokens: Some(1024),
         reasoning: true,
         prompt_caching: false,
@@ -210,4 +212,148 @@ fn the_shaping_of_a_lane_holds_it_under_its_member_with_the_instance_defaults() 
     assert!(shaping.pools.is_empty());
     assert_eq!(shaping.default_max_tokens, 2048);
     assert_eq!(shaping.reasoning_budgets, settings.reasoning_budgets);
+}
+
+fn path_lane(dialect: &str, path: Option<&str>, base: &str, provider: &str) -> Lane {
+    let mut view = target(dialect, "wire-model", provider);
+    view.base_path = base;
+    view.params = Params::read(path.into_iter().map(|p| ("path", p.as_bytes())));
+    of_target(&view, "openai", "alias").expect("validated target")
+}
+
+fn attempt_for(lane: Lane, caller_query: &str) -> crate::exchange::attempt::FarRequest {
+    let headers: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
+    let target = format!("/v1/chat/completions{caller_query}");
+    let arrived = crate::exchange::arrive::arrive(
+        "POST",
+        &target,
+        headers,
+        br#"{"model":"alias","messages":[{"role":"user","content":"hi"}]}"#,
+        &(),
+    )
+    .expect("arrives");
+    crate::exchange::attempt::build(
+        &crate::common::TestHost,
+        &arrived,
+        headers,
+        &shaping_of(lane, &Settings::default()),
+        "pool",
+        "member-a",
+    )
+    .expect("prepared attempt")
+}
+
+#[test]
+fn native_route_path_precedes_defaults_and_base_without_changing_body_shaping() {
+    for (dialect, path, base, expected) in [
+        ("openai", None, "", "/v1/chat/completions"),
+        ("openai", Some("/chat/completions"), "", "/chat/completions"),
+        (
+            "openai",
+            Some("/a b/model:1?literal=a%2Fb"),
+            "",
+            "/a%20b/model%3A1?literal=a%2Fb",
+        ),
+        (
+            "anthropic",
+            None,
+            "/v1/projects/p/models/",
+            "/v1/projects/p/models/wire-model%3ArawPredict",
+        ),
+        (
+            "anthropic",
+            Some("/fixed:invoke?region=x"),
+            "/v1/projects/p/models/",
+            "/fixed%3Ainvoke?region=x",
+        ),
+    ] {
+        let lane = path_lane(dialect, path, base, "{}");
+        assert_eq!(lane.path.as_deref(), path, "{dialect}");
+        assert_eq!(
+            lane.path_base.as_deref(),
+            (!base.is_empty()).then(|| base.trim_end_matches('/'))
+        );
+        let request = attempt_for(lane, "");
+        assert_eq!(request.target, expected, "{dialect} {path:?} {base}");
+        let body: serde_json::Value =
+            crate::codec::json::legacy::parse(&request.body).expect("body");
+        if dialect == "anthropic" && !base.is_empty() {
+            assert!(body.get("model").is_none());
+            assert_eq!(body["anthropic_version"], "vertex-2023-10-16");
+        } else {
+            assert_eq!(body["model"], "wire-model");
+        }
+        assert!(body["messages"].is_array());
+    }
+}
+
+#[test]
+fn native_static_query_precedes_caller_then_provider_option_precedence_applies() {
+    use crate::options::Precedence;
+    for (path, caller, force, expected) in [
+        (
+            "/fixed?api-version=static&keep=one",
+            "?api-version=caller&keep=two&extra=a%2Fb",
+            false,
+            "/fixed?api-version=static&keep=one&extra=a%2Fb",
+        ),
+        (
+            "/fixed",
+            "?api-version=caller",
+            false,
+            "/fixed?api-version=caller",
+        ),
+        ("/fixed", "", false, "/fixed?api-version=provider"),
+        (
+            "/fixed?%61pi-version=static&keep=one",
+            "?api-version=caller&extra=a%2Fb",
+            true,
+            "/fixed?keep=one&extra=a%2Fb&api-version=provider",
+        ),
+    ] {
+        let mut lane = path_lane("openai", Some(path), "", r#"{"api-version":"provider"}"#);
+        if force {
+            // Exercise the existing forced-option mechanism; no new configurable query option.
+            lane.options[0].precedence = Precedence::Forced;
+        }
+        assert_eq!(attempt_for(lane, caller).target, expected);
+    }
+}
+
+#[test]
+fn native_static_probe_path_is_encoded_before_provider_query_options() {
+    for (path, expected) in [
+        (None, "/v1/chat/completions?api-version=provider"),
+        (
+            Some("/chat/completions"),
+            "/chat/completions?api-version=provider",
+        ),
+        (
+            Some("/model:a?api-version=static"),
+            "/model%3Aa?api-version=static",
+        ),
+    ] {
+        let lane = path_lane("openai", path, "", r#"{"api-version":"provider"}"#);
+        let request =
+            crate::exchange::probe::request(&crate::common::TestHost, &lane).expect("probe");
+        assert_eq!(request.target, expected);
+        let body: serde_json::Value =
+            crate::codec::json::legacy::parse(&request.body).expect("body");
+        assert_eq!(body["model"], "wire-model");
+    }
+    let lane = path_lane("bedrock", Some("/model/wire:1/invoke?trace=one"), "", "{}");
+    let request = crate::exchange::probe::request(&crate::common::TestHost, &lane).expect("probe");
+    assert_eq!(request.target, "/model/wire%3A1/invoke?trace=one");
+    // This verifies the emitted signing input, not an actual credential/signature producer.
+    let (wire, _) =
+        crate::exchange::attempt::wire_and_canonical_path(lane.path.as_deref().expect("static"));
+    assert_eq!(request.target, wire);
+}
+
+#[test]
+fn native_path_base_probe_decline_is_preserved_with_or_without_static_path() {
+    for path in [None, Some("/fixed:invoke")] {
+        let lane = path_lane("anthropic", path, "/v1/projects/p/models", "{}");
+        assert!(crate::exchange::probe::request(&crate::common::TestHost, &lane).is_none());
+    }
 }

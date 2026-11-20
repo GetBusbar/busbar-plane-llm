@@ -84,6 +84,11 @@ pub const PROTO_DROP_PROVIDER_METADATA: Diagnostic = Diagnostic { code: 7088 };
 /// and to [`crate::describe::ERRORS`].
 #[cfg(test)]
 pub static DIAGNOSTICS: &[Diagnostic] = &[
+    Diagnostic { code: 3102 },
+    Diagnostic { code: 3103 },
+    Diagnostic { code: 3104 },
+    Diagnostic { code: 3105 },
+    Diagnostic { code: 3117 },
     Diagnostic { code: 5001 },
     Diagnostic { code: 5002 },
     Diagnostic { code: 5003 },

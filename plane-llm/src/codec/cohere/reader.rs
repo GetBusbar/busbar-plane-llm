@@ -45,6 +45,7 @@ impl ProtocolReader for CohereReader {
         &self,
         body: &serde_json::Value,
     ) -> Option<busbar_contract::billing::TokenUsage> {
+        let body = legacy::to_contract(body)?;
         Some(
             read_cohere_usage(Some(body.get(keys::USAGE)?))
                 .ok()?
@@ -53,7 +54,10 @@ impl ProtocolReader for CohereReader {
     }
 
     fn recover_truncated_usage(&self, tail: &[u8]) -> Option<busbar_contract::billing::TokenUsage> {
-        let v = super::super::usage_tail::isolate_tail_usage_object(tail, b"\"usage\"")?;
+        let v = legacy::to_contract(&super::super::usage_tail::isolate_tail_usage_object(
+            tail,
+            b"\"usage\"",
+        )?)?;
 
         Some(read_cohere_usage(Some(&v)).ok()?.to_token_usage())
     }
@@ -62,8 +66,8 @@ impl ProtocolReader for CohereReader {
         &self,
         status: StatusCode,
         body: &[u8],
-    ) -> busbar_contract::upstream::RawUpstreamError {
-        let json = crate::codec::json::parse::<serde_json::Value>(body).ok();
+    ) -> crate::sdk::upstream::RawUpstreamError {
+        let json = crate::codec::json::parse::<Value>(body).ok();
         let provider_code = json
             .as_ref()
             .and_then(|j| j.get(keys::MESSAGE))
@@ -84,7 +88,7 @@ impl ProtocolReader for CohereReader {
             provider_code
         };
 
-        busbar_contract::upstream::RawUpstreamError {
+        crate::sdk::upstream::RawUpstreamError {
             http_status: status.as_u16(),
             provider_code,
             structured_type,
@@ -99,12 +103,19 @@ impl ProtocolReader for CohereReader {
 
     fn read_request(
         &self,
-        body: &serde_json::Value,
+        wire: &serde_json::Value,
     ) -> Result<crate::codec::ir::IrRequest, IrError> {
-        let obj = body.as_object().ok_or_else(ir_parse_error)?;
+        // The caller's document read through the plane's tree; `wire` itself goes to the shared
+        // carry helpers that still take the serde tree (a bridge at that boundary, #13 F4 deletes it).
+        let body = legacy::to_contract(wire).ok_or_else(ir_parse_error)?;
+        let obj = &body;
+        let wire_obj = wire.as_object().ok_or_else(ir_parse_error)?;
+        if !obj.is_object() {
+            return Err(ir_parse_error());
+        }
         let mut citation_budget = super::CohereCitationBudget::default();
 
-        let mut extra = serde_json::Map::new();
+        let mut extra = crate::codec::ir::IrRequest::default().extra;
         let mut block_origins = crate::codec::ir::IrBlockOrigins::default();
         let mut system_blocks: Vec<crate::codec::ir::IrBlock> = Vec::new();
 
@@ -130,7 +141,7 @@ impl ProtocolReader for CohereReader {
                 };
 
                 if let Some(cv) = msg_val.get(keys::CONTENT) {
-                    if !cv.is_null() && !cv.is_string() && !cv.is_array() {
+                    if !cv.is_null() && !cv.is_str() && !cv.is_array() {
                         return Err(ir_parse_error());
                     }
                 }
@@ -150,7 +161,7 @@ impl ProtocolReader for CohereReader {
                             };
                         } else if let Some(arr) = content_val.as_array() {
                             for block_val in arr {
-                                if let Some(bo) = block_val.as_object() {
+                                if let Some(bo) = block_val.is_object().then_some(block_val) {
                                     if bo.get(keys::TYPE).and_then(|t| t.as_str())
                                         == Some(keys::TEXT)
                                     {
@@ -200,7 +211,7 @@ impl ProtocolReader for CohereReader {
 
                 if role != crate::codec::ir::IrRole::Tool {
                     if let Some(content_val) = msg_val.get(keys::CONTENT) {
-                        if content_val.is_string() {
+                        if content_val.is_str() {
                             {
                                 msg_origins.push(crate::codec::ir::IrBlockOrigin::at(
                                     &SOURCE_MESSAGE_CONTENT,
@@ -211,7 +222,8 @@ impl ProtocolReader for CohereReader {
                             };
                         } else if let Some(arr) = content_val.as_array() {
                             for block_val in arr {
-                                if let Some(block_obj) = block_val.as_object() {
+                                if let Some(block_obj) = block_val.is_object().then_some(block_val)
+                                {
                                     match block_obj.get(keys::TYPE).and_then(|t| t.as_str()) {
                                         Some(keys::TEXT) => {
                                             if let Some(text) =
@@ -355,9 +367,9 @@ impl ProtocolReader for CohereReader {
                         for call in calls {
                             let function = call
                                 .get(keys::FUNCTION)
-                                .and_then(|v| v.as_object())
+                                .filter(|v| v.is_object())
                                 .ok_or_else(ir_parse_error)?;
-                            let nonempty = |value: Option<&serde_json::Value>| {
+                            let nonempty = |value: Option<&Value>| {
                                 value
                                     .and_then(|v| v.as_str())
                                     .filter(|value| !value.is_empty())
@@ -366,12 +378,15 @@ impl ProtocolReader for CohereReader {
                             };
                             let id = nonempty(call.get(keys::ID))?;
                             let name = nonempty(function.get(keys::NAME))?;
-                            let input = match function.get(keys::ARGUMENTS) {
-                                None | Some(serde_json::Value::Null) => serde_json::json!({}),
+                            let input = match function.get(keys::ARGUMENTS).filter(|v| !v.is_null())
+                            {
+                                None => legacy::from_contract(&json!({})).unwrap_or_default(),
                                 Some(value) => {
                                     let arguments = value.as_str().ok_or_else(ir_parse_error)?;
-                                    crate::codec::json::parse_str(arguments)
-                                        .map_err(|_| ir_parse_error())?
+                                    crate::codec::json::parse_str::<Value>(arguments)
+                                        .ok()
+                                        .and_then(|input| legacy::from_contract(&input))
+                                        .ok_or_else(ir_parse_error)?
                                 }
                             };
                             {
@@ -405,14 +420,15 @@ impl ProtocolReader for CohereReader {
                             for b in arr {
                                 let text = if let Some(s) = b.as_str() {
                                     Some(s.to_owned())
-                                } else if let Some(bo) = b.as_object() {
+                                } else if b.is_object() {
+                                    let bo = b;
                                     if bo.get(keys::TYPE).and_then(|t| t.as_str())
                                         == Some(keys::TEXT)
                                     {
                                         bo.get(keys::TEXT)
                                             .and_then(|t| t.as_str())
                                             .map(String::from)
-                                    } else if bo.contains_key(keys::DOCUMENT) {
+                                    } else if bo.get(keys::DOCUMENT).is_some() {
                                         None
                                     } else {
                                         crate::codec::json::to_string(b).ok()
@@ -501,7 +517,7 @@ impl ProtocolReader for CohereReader {
             for tool_val in tools_arr {
                 let func_obj = tool_val
                     .get(keys::FUNCTION)
-                    .and_then(|v| v.as_object())
+                    .filter(|v| v.is_object())
                     .ok_or_else(ir_parse_error)?;
                 let name = func_obj
                     .get(keys::NAME)
@@ -514,8 +530,8 @@ impl ProtocolReader for CohereReader {
                     .and_then(|v| v.as_str().map(String::from));
                 let input_schema = func_obj
                     .get(keys::PARAMETERS)
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
+                    .and_then(legacy::from_contract)
+                    .unwrap_or_default();
                 tools.push(crate::codec::ir::IrTool {
                     name,
                     description,
@@ -561,7 +577,7 @@ impl ProtocolReader for CohereReader {
 
         let logprobs = obj.get(keys::LOGPROBS).and_then(|v| v.as_bool());
 
-        crate::codec::carry::keep_unmodelled(super::map::REQUEST, obj, &mut extra);
+        crate::codec::carry::keep_unmodelled(super::map::REQUEST, wire_obj, &mut extra);
 
         if !tools.is_empty() {
             if let Some(strict) = obj.get(STRICT_TOOLS).and_then(|v| v.as_bool()) {
@@ -628,7 +644,7 @@ impl ProtocolReader for CohereReader {
             extra,
             ..Default::default()
         };
-        crate::codec::carry::read_fields(super::map::REQUEST, obj, &mut ir);
+        crate::codec::carry::read_fields(super::map::REQUEST, wire_obj, &mut ir);
         Ok(ir)
     }
 
@@ -640,6 +656,10 @@ impl ProtocolReader for CohereReader {
         state: &mut crate::codec::ir::StreamDecodeState,
     ) -> Vec<IrStreamEvent> {
         let mut out: Vec<IrStreamEvent> = Vec::new();
+        let Some(data) = legacy::to_contract(data) else {
+            return out;
+        };
+        let data = &data;
         if data.as_str() == Some(crate::codec::dialect::SSE_DONE_SENTINEL) || !data.is_object() {
             return out;
         }
@@ -786,7 +806,9 @@ impl ProtocolReader for CohereReader {
                                     delta: crate::codec::ir::IrDelta::TextDelta(text.to_string()),
                                 });
                             }
-                        } else if let Some(block_obj) = content_obj.as_object() {
+                        } else if let Some(block_obj) =
+                            content_obj.is_object().then_some(content_obj)
+                        {
                             let ty = block_obj.get(keys::TYPE).and_then(|t| t.as_str());
                             if ty.is_none() || ty == Some(keys::TEXT) {
                                 if let Some(text) =
@@ -804,7 +826,8 @@ impl ProtocolReader for CohereReader {
                             }
                         } else if let Some(content_arr) = content_obj.as_array() {
                             for block_val in content_arr {
-                                if let Some(block_obj) = block_val.as_object() {
+                                if let Some(block_obj) = block_val.is_object().then_some(block_val)
+                                {
                                     if block_obj.get(keys::TYPE).and_then(|t| t.as_str())
                                         == Some(keys::TEXT)
                                     {
@@ -1007,9 +1030,7 @@ impl ProtocolReader for CohereReader {
                         let cits = if raw.is_array() {
                             super::read_cohere_citations(raw)
                         } else {
-                            super::read_cohere_citations(&serde_json::Value::Array(vec![
-                                raw.clone()
-                            ]))
+                            super::read_cohere_citations(&Value::from(vec![raw.clone()]))
                         };
                         if !cits.is_empty() {
                             out.push(IrStreamEvent::BlockDelta {
@@ -1051,11 +1072,15 @@ impl ProtocolReader for CohereReader {
         _host: &dyn crate::codec::cells::CodecHost,
         body: &serde_json::Value,
     ) -> Result<crate::codec::ir::IrResponse, IrError> {
-        let obj = body.as_object().ok_or_else(ir_parse_error)?;
+        let body = legacy::to_contract(body).ok_or_else(ir_parse_error)?;
+        if !body.is_object() {
+            return Err(ir_parse_error());
+        }
+        let obj = &body;
         let mut citation_budget = super::CohereCitationBudget::default();
         let message_val = obj
             .get(keys::MESSAGE)
-            .and_then(serde_json::Value::as_object)
+            .filter(|message| message.is_object())
             .ok_or_else(ir_parse_error)?;
 
         let mut content: Vec<crate::codec::ir::IrBlock> = Vec::new();
@@ -1088,7 +1113,7 @@ impl ProtocolReader for CohereReader {
 
         if let Some(content_arr) = message_val.get(keys::CONTENT).and_then(|c| c.as_array()) {
             for block_val in content_arr {
-                if let Some(block_obj) = block_val.as_object() {
+                if let Some(block_obj) = block_val.is_object().then_some(block_val) {
                     match block_obj.get(keys::TYPE).and_then(|t| t.as_str()) {
                         Some(keys::TEXT) => {
                             if let Some(text) = block_obj.get(keys::TEXT).and_then(|t| t.as_str()) {
@@ -1160,8 +1185,10 @@ impl ProtocolReader for CohereReader {
                         .get(keys::ARGUMENTS)
                         .and_then(|v| v.as_str())
                         .unwrap_or("{}");
-                    let input = crate::codec::json::parse_str(arguments)
-                        .unwrap_or_else(|_| serde_json::Value::String(arguments.to_string()));
+                    let input = crate::codec::json::parse_str::<Value>(arguments)
+                        .ok()
+                        .unwrap_or_else(|| Value::from(arguments));
+                    let input = legacy::from_contract(&input).unwrap_or_default();
                     {
                         block_origins
                             .response
@@ -1289,10 +1316,10 @@ const USAGE: &[UsageCount] = &[
 /// A Cohere `usage` / `meta` object (`None` when absent) → the IR usage, through [`USAGE`]. Every
 /// count it reads is ledgered under its class (`IrUsage::to_token_usage`), the billed
 /// `classifications` included.
-fn read_cohere_usage(
-    usage: Option<&serde_json::Value>,
-) -> Result<crate::codec::ir::IrUsage, IrError> {
-    crate::codec::usage_count::read_usage(VENDOR_NAME, usage, USAGE)
+fn read_cohere_usage(usage: Option<&Value>) -> Result<crate::codec::ir::IrUsage, IrError> {
+    // The shared count reader still takes the serde tree: a bridge at that boundary (#13 F4 deletes it).
+    let wire_usage = usage.and_then(legacy::from_contract);
+    crate::codec::usage_count::read_usage(VENDOR_NAME, wire_usage.as_ref(), USAGE)
 }
 
 #[cfg(test)]

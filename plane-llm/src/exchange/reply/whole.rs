@@ -3,8 +3,8 @@
 
 use crate::codec::cells::{OperationHandler, TranslatedResponse};
 use crate::codec::protocol::{APPLICATION_JSON, KIND_API_ERROR, KIND_NOT_FOUND, TEXT_EVENT_STREAM};
+use crate::sdk::operation::OpVerb;
 use busbar_contract::billing::Billing;
-use busbar_contract::operation::OpVerb;
 use serde_json::Value;
 
 use super::super::attempt::DETAIL_ENDPOINT_UNSUPPORTED_OPERATION;
@@ -163,7 +163,7 @@ pub fn translate(
     let same_protocol = ctx.ingress == ctx.egress;
     let egress_op = handler(ctx.egress, ctx.operation);
     let ingress_serves = handler(ctx.ingress, ctx.operation).is_some();
-    let mut body_json = crate::codec::json::parse::<Value>(bytes);
+    let mut body_json = crate::codec::json::legacy::parse::<Value>(bytes);
     if ctx.egress == "responses" {
         if let Ok(value) = &mut body_json {
             crate::codec::openai_responses::tool_usage::mask_ambiguous(bytes, value);
@@ -313,7 +313,7 @@ fn json_inner(
     same_protocol: bool,
     rv: &Value,
 ) -> Result<Option<Whole>, String> {
-    use busbar_contract::ir::handle::IrHandle as _;
+    use crate::sdk::ir::handle::IrHandle as _;
 
     let checked = crate::codec::proto_codec::CheckedEntropy::new(host);
     let decoded = (ctx.operation == OpVerb::CHAT)
@@ -424,14 +424,15 @@ fn json_inner(
             ),
         ),
         TranslatedResponse::Json(translated) => {
-            match crate::codec::json::from_contract(&translated) {
+            match crate::codec::json::legacy::from_contract(&translated) {
                 Some(mut translated) => {
                     if let Some(dialect) = decl(ctx.ingress).and_then(|d| d.dialect()) {
                         dialect.inject_response_metrics(&mut translated, ctx.elapsed_ms);
                     }
                     let answer = if ctx.json_array && ctx.wants_stream {
                         // The one-element array, serialized from the translated answer in place.
-                        let body = crate::codec::json::to_vec(&[&translated]).unwrap_or_default();
+                        let body =
+                            crate::codec::json::legacy::to_vec(&[&translated]).unwrap_or_default();
                         Rendered {
                             status,
                             fields: head_field("content-type", APPLICATION_JSON.as_bytes())
@@ -440,7 +441,8 @@ fn json_inner(
                             body,
                         }
                     } else {
-                        let body = crate::codec::json::to_vec(&translated).unwrap_or_default();
+                        let body =
+                            crate::codec::json::legacy::to_vec(&translated).unwrap_or_default();
                         delivered(host, ctx, status, APPLICATION_JSON.as_bytes(), body)
                     };
                     whole(WholeEnd::Delivered, usage, answer)

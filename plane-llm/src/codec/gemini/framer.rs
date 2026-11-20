@@ -47,7 +47,8 @@ impl GeminiJsonArrayFramer {
             if data_str.is_empty() || data_str == crate::codec::dialect::SSE_DONE_SENTINEL {
                 continue;
             }
-            let Ok(data) = crate::codec::json::parse_str::<serde_json::Value>(&data_str) else {
+            let Ok(data) = crate::codec::json::legacy::parse_str::<serde_json::Value>(&data_str)
+            else {
                 self.aborted = true;
                 break;
             };

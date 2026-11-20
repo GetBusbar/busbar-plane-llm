@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::codec_diagnostics::{debug_diagnostics, diagnostic_texts, warnings};
+use crate::common::tree::{self, Value};
 
 /// AWS event-stream header name for the human-readable error text an error frame carries alongside
 /// its code.
@@ -324,7 +325,7 @@ fn test_drain_frames_surfaces_exception_event_type() {
         frames[0].0, "serviceUnavailableException",
         "exception frame decodes to the normalized union-member token"
     );
-    let payload: serde_json::Value = serde_json::from_slice(&frames[0].1).unwrap();
+    let payload: Value = tree::read(&frames[0].1);
     assert_eq!(payload["message"], "upstream temporarily down");
     assert!(buf.is_empty());
 }
@@ -358,7 +359,7 @@ fn test_encode_exception_frame_is_valid() {
     assert!(headers.contains("internalServerException"));
 
     let payload = &frame[PRELUDE_LEN + headers_len..len - CRC_BYTES];
-    let v: serde_json::Value = serde_json::from_slice(payload).unwrap();
+    let v: Value = tree::read(payload);
     assert_eq!(v["message"], "upstream stream error");
 
     assert!(!frame.starts_with(b"event:"));

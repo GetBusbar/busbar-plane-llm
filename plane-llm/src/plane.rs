@@ -5,7 +5,7 @@
 //! exchange ([`crate::exchange`]) and the six dialect codecs ([`crate::codec`]).
 //!
 //! - `request` reads one arrival in its dialect and answers FORWARD with what core chooses candidates by
-//!   (W_MODEL, W_STREAM, W_MAX_TOKENS, W_AFFINITY on RQ_AFFINITY) and, on RQ_PROJECT, the hook projection
+//!   (W_MEMBER, W_STREAM, W_MAX_TOKENS, W_STICKY on RQ_AFFINITY) and, on RQ_PROJECT, the hook projection
 //!   (PJ_* facts and one CONVERSATION); an arrival the plane refuses is answered locally in the caller's
 //!   envelope. The webhook receiver answers locally; native Interactions run their own session
 //!   ([`native`]).
@@ -183,6 +183,9 @@ struct Relay {
     responded: bool,
     /// The client's response is complete (END written).
     ended: bool,
+    /// The route opens a unit and its far end bills the answer (`route_bills`): only then are usage
+    /// and the fee stated.
+    bills: bool,
     /// The request fee was incurred: the client's answer opened under a success status.
     fee: bool,
     /// The far end's last cumulative units.
@@ -200,22 +203,37 @@ impl Relay {
     }
 }
 
-/// The plane checks no catalogue at the door: which models and providers exist is core's.
-struct NoCatalogue;
+/// The plane checks no catalogue at the door (which models and providers exist is core's); it knows
+/// only the operator's default model for the arrival's route (`default_models`), when configured.
+struct NoCatalogue<'a> {
+    default_model: Option<&'a str>,
+}
 
-impl Catalogue for NoCatalogue {
+impl Catalogue for NoCatalogue<'_> {
     fn provider_of(&self, _model: &str) -> Option<&str> {
         None
+    }
+
+    fn default_model(&self) -> Option<&str> {
+        self.default_model
     }
 }
 
 impl Open for Llm {
     async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
         let settled = config.with(migrate::settle)?;
+        let logs = LogBridge::dispatch(h);
+        // What the conversion changed that the operator must know of (a renamed 1.5.5 pool) reaches
+        // core's log under this instance.
+        tracing::dispatcher::with_default(&logs, || {
+            for line in &settled.report {
+                tracing::warn!("{line}");
+            }
+        });
         Ok(Llm {
             settings: settled.settings,
             write_back: settled.write_back,
-            logs: LogBridge::dispatch(h),
+            logs,
         })
     }
 
@@ -380,7 +398,8 @@ impl Plane for Llm {
                     let mut names = Vec::new();
                     for record in Records::new(arg.get()) {
                         let record = record?;
-                        if record.tag == tag::CAT_MODEL {
+                        // One CAT_MEMBER per granted member (the retired CAT_MODEL is not read).
+                        if record.tag == tag::CAT_MEMBER {
                             names.push(record.text()?.to_owned());
                         }
                     }
@@ -477,6 +496,7 @@ impl Llm {
         let host = PlaneHost::new(h);
         match req.route {
             id::WEBHOOK => self.webhook(&host, req, body, out),
+            id::ADMIN_POOLS | id::ADMIN_MODELS => self.admin_view(req.route, out),
             id::INTERACTIONS | id::INTERACTION | id::RECOVERY => {
                 native::request(h, &self.settings, req, body, out).map(|native| Session {
                     kind: Kind::Native(Box::new(native)),
@@ -502,7 +522,10 @@ impl Llm {
         let target = target_of(req);
         let arrival = {
             let fields = caller.fields();
-            arrive::arrive(req.method.get(), &target, &fields, body, &NoCatalogue)
+            let door = NoCatalogue {
+                default_model: self.settings.default_models.for_route(req.route),
+            };
+            arrive::arrive(req.method.get(), &target, &fields, body, &door)
         };
         let arrived = match arrival {
             Ok(arrived) => arrived,
@@ -522,8 +545,10 @@ impl Llm {
         };
         out.put_pod(tag::FORWARD, &Forward { flags, _r: 0 })?;
         if !arrived.model.is_empty() {
-            out.put_fact_text(plane::W_MODEL, &arrived.model)?;
+            out.put_fact_text(plane::W_MEMBER, &arrived.model)?;
         }
+        out.put_fact_text(crate::describe::FACT_INGRESS, arrived.dialect)?;
+        out.put_fact_text(crate::describe::FACT_OP, arrived.operation.name())?;
         if intent.wants_stream {
             out.put_fact(plane::W_STREAM, 1)?;
         }
@@ -540,7 +565,7 @@ impl Llm {
                 .and_then(|(h, body)| h.body_affinity_key(body))
                 .filter(|key| !key.is_empty() && key.len() <= 256)
             {
-                out.put_fact_text(plane::W_AFFINITY, key)?;
+                out.put_fact_text(plane::W_STICKY, key)?;
             }
         }
         if req.flags & plane::RQ_PROJECT != 0 {
@@ -560,6 +585,7 @@ impl Llm {
                 started: None,
                 responded: false,
                 ended: false,
+                bills: route_bills(req.route),
                 fee: false,
                 units: None,
                 failure: None,
@@ -568,9 +594,36 @@ impl Llm {
         })
     }
 
-    /// The OpenAI Responses webhook receiver: core verified the sender (AUTH_SIGNED_INGRESS); the plane
-    /// acknowledges a delivery that reads, refuses one that does not, and serves nothing when the
-    /// instance's `webhooks` section did not switch the receiver on.
+    /// An admin view of the plane's own block (ROUTE_ADMIN, ARCH D4): core ran its admin chain; the plane
+    /// answers the pools or the models of its `pools:` block as JSON.
+    fn admin_view(&self, route: u32, out: &mut Out<'_>) -> Result<Session, Fail> {
+        let view = if route == id::ADMIN_POOLS {
+            self.settings.pools.pools_view()
+        } else {
+            self.settings.pools.models_view()
+        };
+        let body = crate::codec::json::legacy::to_vec(&view)
+            .map_err(|_| Fail::failed(busbar_plugin_abi::fail::failed::F_INTERNAL))?;
+        let rendered = Rendered {
+            status: 200,
+            fields: vec![
+                (
+                    "content-type".to_owned(),
+                    crate::codec::protocol::APPLICATION_JSON.as_bytes().to_vec(),
+                ),
+                ("cache-control".to_owned(), b"private, no-store".to_vec()),
+            ],
+            body,
+        };
+        put_rendered(out, &rendered)?;
+        Ok(Session { kind: Kind::Local })
+    }
+
+    /// The OpenAI Responses webhook receiver: core verified the sender (AUTH_SIGNED_INGRESS: the
+    /// Standard Webhooks signature over the exact body, and the webhook-id claimed against replay); the
+    /// plane acknowledges a delivery that reads, refuses one that does not, refuses with the one 401
+    /// any delivery core did not admit as signed ingress, and serves nothing when the instance's
+    /// `webhooks` section did not switch the receiver on.
     fn webhook(
         &self,
         host: &PlaneHost<'_>,
@@ -588,6 +641,15 @@ impl Llm {
                 404,
                 crate::codec::protocol::KIND_NOT_FOUND,
                 "no webhook receiver is served here",
+                0,
+            )
+        } else if req.auth != plane::AUTH_SIGNED_INGRESS {
+            refuse::render(
+                host,
+                RESPONSES,
+                401,
+                crate::codec::protocol::KIND_AUTHENTICATION,
+                webhook::UNVERIFIED,
                 0,
             )
         } else {
@@ -746,10 +808,9 @@ impl Llm {
             arrived: &relay.arrived,
             lane,
             intent: relay.intent,
-            passthrough: false,
+            caller_owned: false,
             translate_cap,
         };
-        let mut pieces: Vec<Piece<'_>> = Vec::new();
         if flags & plane::P_HEAD != 0 {
             let head = head_of(bytes)?;
             relay.far_status = head.status;
@@ -765,13 +826,15 @@ impl Llm {
             return Ok(());
         };
         let last = flags & plane::P_END != 0;
-        if flags & plane::P_ERROR != 0 {
+        // The one piece this call answers with. Its bytes are lent from core's own (`bytes`) whenever the reply
+        // relays them unchanged, and are written to `out` from there: no copy of a relayed chunk is kept.
+        let piece = if flags & plane::P_ERROR != 0 {
             // The far end failed after its head (the bytes are core's REFUSAL): the answer is cut.
             let mut cut = reply.cut(host, &ctx, true);
             if matches!(cut.fault, Some(Fault::Transient(_))) && relay.responded {
                 cut.fault = None;
             }
-            pieces.push(cut);
+            cut
         } else if flags & plane::P_BODY != 0 || last {
             let body = if flags & plane::P_BODY != 0 && flags & plane::P_HEAD == 0 {
                 bytes
@@ -788,31 +851,14 @@ impl Llm {
             } else {
                 At::default()
             };
-            pieces.push(reply.feed(host, &ctx, body, last, time));
-        }
+            reply.feed(host, &ctx, body, last, time)
+        } else {
+            return Ok(());
+        };
         let dialect = lane.dialect;
         let status = relay.far_status;
         let retry_after = relay.retry_after_s;
-        for piece in pieces {
-            let owned = piece_owned(piece);
-            write_piece(relay, owned, dialect, status, retry_after, out)?;
-        }
-        Ok(())
-    }
-}
-
-/// A piece with its bytes owned, so the relay state it borrowed from may be written to.
-fn piece_owned(piece: Piece<'_>) -> Piece<'static> {
-    Piece {
-        head: piece.head,
-        bytes: Cow::Owned(piece.bytes.into_owned()),
-        units: piece.units,
-        verdict: piece.verdict,
-        fault: piece.fault,
-        done: piece.done,
-        dropped: piece.dropped,
-        synthesized: piece.synthesized,
-        tap_fault: piece.tap_fault,
+        write_piece(relay, piece, dialect, status, retry_after, out)
     }
 }
 
@@ -897,7 +943,7 @@ fn fault_reason(fault: Option<&Fault>, status: u16) -> String {
 /// for the caller should the walk end on it); everything else reaches the client.
 fn write_piece(
     relay: &mut Relay,
-    piece: Piece<'static>,
+    piece: Piece<'_>,
     dialect: &'static str,
     status: u16,
     retry_after_s: u64,
@@ -958,15 +1004,22 @@ fn write_piece(
         if !relay.responded {
             put_respond(out, head.status, &head.fields)?;
             relay.responded = true;
-            relay.fee |= (200..=299).contains(&head.status);
+            relay.fee |= relay.bills && (200..=299).contains(&head.status);
         }
     }
     if !piece.bytes.is_empty() && relay.responded {
         out.put(tag::BODY, &piece.bytes)?;
     }
-    if !units_empty(&piece.units) {
-        relay.units = Some(piece.units);
-        put_usage(out, relay.units.as_ref(), relay.fee)?;
+    // A route that bills nothing states no usage: no unit is open to carry it, or (the token count)
+    // its unit is counted but never priced.
+    if relay.bills && !units_empty(&piece.units) {
+        // USAGE is cumulative and core keeps the last value per class: a piece that states the totals already
+        // written (every chunk after a stream's first usage report does) writes nothing again. The head's
+        // piece always writes, because the fee row begins with it.
+        if piece.head.is_some() || relay.units.as_ref() != Some(&piece.units) {
+            relay.units = Some(piece.units);
+            put_usage(out, relay.units.as_ref(), relay.fee)?;
+        }
     } else if relay.fee && piece.head.is_some() {
         put_usage(out, relay.units.as_ref(), relay.fee)?;
     }
@@ -1047,6 +1100,16 @@ fn target_of(req: &PlaneReq<'_>) -> String {
     }
 }
 
+/// Whether the plane states usage and the request fee on `route`: a declared route that opens a unit and
+/// whose far end bills its answer (not the token count, whose unit is counted but never priced). A route
+/// this plane does not declare keeps billing, so no request escapes its unit by its id.
+fn route_bills(route: u32) -> bool {
+    describe::ROUTES
+        .iter()
+        .find(|r| r.id == route)
+        .is_none_or(|r| r.admission.money == crate::route_record::Money::Unit && r.states_usage)
+}
+
 /// Whether `units` states nothing.
 fn units_empty(units: &Units) -> bool {
     units.exact_counts.is_none()
@@ -1091,8 +1154,9 @@ pub(crate) struct UsageRow {
     pub source: u32,
 }
 
+#[cfg(test)]
 impl UsageRow {
-    /// The row's amount as an exact count.
+    /// The row's amount as an exact count (the tests compare rows as counts).
     pub(crate) fn count(&self) -> Result<busbar_contract::Count, busbar_contract::CountError> {
         busbar_contract::Count::from_stored(i128::from(self.amount), self.scale)
     }
@@ -1294,7 +1358,7 @@ fn put_projection(out: &mut Out<'_>, arrived: &Arrived) -> Result<(), Fail> {
     if let (Some(system), Some(object)) = (view.system.as_deref(), conversation.as_object_mut()) {
         object.insert("system".into(), serde_json::Value::from(system));
     }
-    let bytes = crate::codec::json::to_vec(&conversation)
+    let bytes = crate::codec::json::legacy::to_vec(&conversation)
         .map_err(|_| Fail::failed(busbar_plugin_abi::fail::failed::F_INTERNAL))?;
     out.put(rtag::CONVERSATION, &bytes)?;
     Ok(())

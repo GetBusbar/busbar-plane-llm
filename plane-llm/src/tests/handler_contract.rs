@@ -1,5 +1,5 @@
 use crate::codec::cells::{CodecError, EgressCtx, IngressReject, OperationHandler, RequestHandler};
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 
 struct NoopModeration;
 impl OperationHandler for NoopModeration {
@@ -7,14 +7,14 @@ impl OperationHandler for NoopModeration {
         &self,
         _body: &[u8],
         _content_type: &str,
-    ) -> Result<Box<dyn busbar_contract::ir::handle::IrHandle>, IngressReject> {
+    ) -> Result<Box<dyn crate::sdk::ir::handle::IrHandle>, IngressReject> {
         Err(IngressReject::BadRequest("noop".into()))
     }
     fn read_response(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         _w: &[u8],
-    ) -> Result<Box<dyn busbar_contract::ir::handle::IrHandle>, CodecError> {
+    ) -> Result<Box<dyn crate::sdk::ir::handle::IrHandle>, CodecError> {
         Err(CodecError::Malformed("noop".into()))
     }
 }

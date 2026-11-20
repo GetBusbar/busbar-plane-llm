@@ -1,4 +1,5 @@
 use super::*;
+use crate::common::tree::{self, JsonValueTrait};
 use crate::exchange::reply::Units;
 use crate::plane::usage_rows as counts;
 
@@ -21,8 +22,8 @@ fn exact_raw_decimal_reaches_the_live_abi_without_an_integer_projection() {
         "9223372036854.775807",
     ] {
         let body = format!(r#"{{"input":{raw},"output":0}}"#);
-        let parsed = serde_json::from_str(&body).unwrap();
-        let ir = read_usage("test", Some(&parsed), TABLE).unwrap();
+        let parsed = tree::read_exact_str(&body);
+        let ir = read_usage("test", Some(&tree::shared(&parsed)), TABLE).unwrap();
         let usage = ir.to_token_usage();
         assert!(usage.refused_counts.is_empty());
         let emitted = counts(&Units::of(Some(&usage), Default::default()));
@@ -38,8 +39,8 @@ fn exact_raw_decimal_reaches_the_live_abi_without_an_integer_projection() {
 #[test]
 fn invalid_scale_and_store_overflow_are_explicit_refusals_without_a_floor() {
     for raw in ["0.0000001", "9223372036854.775808", "9223372036855", "-1"] {
-        let parsed = serde_json::from_str(&format!(r#"{{"input":{raw},"output":27.1}}"#)).unwrap();
-        let usage = read_usage("test", Some(&parsed), TABLE)
+        let parsed = tree::read_exact_str(&format!(r#"{{"input":{raw},"output":27.1}}"#));
+        let usage = read_usage("test", Some(&tree::shared(&parsed)), TABLE)
             .unwrap()
             .to_token_usage();
         assert!(!usage.refused_counts.is_empty(), "{raw}");
@@ -63,10 +64,15 @@ fn invalid_scale_and_store_overflow_are_explicit_refusals_without_a_floor() {
 
 #[test]
 fn fractional_cache_normalization_and_total_reconciliation_stay_exact() {
-    let parsed =
-        serde_json::from_str(r#"{"input":27.5,"output":27.1,"cache":0.5,"total":55.1}"#).unwrap();
-    let mut ir = read_usage("test", Some(&parsed), TABLE).unwrap();
-    assert!(stated_total_note("test", "test.usage", parsed.get("total"), &mut ir).is_none());
+    let parsed = tree::read_exact_str(r#"{"input":27.5,"output":27.1,"cache":0.5,"total":55.1}"#);
+    let mut ir = read_usage("test", Some(&tree::shared(&parsed)), TABLE).unwrap();
+    assert!(stated_total_note(
+        "test",
+        "test.usage",
+        parsed.get("total").map(tree::shared).as_ref(),
+        &mut ir
+    )
+    .is_none());
     let exact = ir.to_token_usage().exact_counts.unwrap();
     assert_eq!(exact["input"], Count::parse("27").unwrap());
     assert_eq!(exact["cache_read"], Count::parse("0.5").unwrap());
@@ -80,11 +86,11 @@ fn fractional_cache_normalization_and_total_reconciliation_stay_exact() {
 
 #[test]
 fn every_chat_writer_emits_exact_decimal_totals() {
-    let raw = serde_json::from_str(r#"{"input":27.5,"output":27.1}"#).unwrap();
+    let raw = tree::read_exact_str(r#"{"input":27.5,"output":27.1}"#);
     let ir = crate::codec::ir::IrResponse {
         id: Some("count-test".to_owned()),
         model: Some("count-model".to_owned()),
-        usage: read_usage("test", Some(&raw), TABLE).unwrap(),
+        usage: read_usage("test", Some(&tree::shared(&raw)), TABLE).unwrap(),
         ..Default::default()
     };
     for (protocol, input, output) in [
@@ -107,7 +113,7 @@ fn every_chat_writer_emits_exact_decimal_totals() {
         let wire = codec
             .writer()
             .write_response(crate::codec::test_host::HOST, &ir);
-        let bytes = serde_json::to_vec(&wire).unwrap();
+        let bytes = tree::shared_bytes(&wire);
         assert_eq!(
             Count::read_at(&bytes, input).unwrap(),
             Some(Count::parse("27.5").unwrap()),
@@ -125,14 +131,15 @@ fn every_chat_writer_emits_exact_decimal_totals() {
 fn leaf_counts_preserve_fractions_and_refusals_through_live_units() {
     for class in ["input", "search_units"] {
         for raw in ["27.5", "27.1", "27.0", "1e3", "0"] {
-            let body = serde_json::from_str(&format!(r#"{{"count":{raw}}}"#)).unwrap();
-            let usage = token_usage("test", Some(&body), &[("count", class)]).unwrap();
+            let body = tree::read_exact_str(&format!(r#"{{"count":{raw}}}"#));
+            let usage =
+                token_usage("test", Some(&tree::shared(&body)), &[("count", class)]).unwrap();
             let units = counts(&Units::of(Some(&usage), Default::default()));
             assert_eq!(units.len(), 1);
             assert_eq!(units[0].count().unwrap(), Count::parse(raw).unwrap());
         }
-        let body = serde_json::from_str(r#"{"count":0.0000001}"#).unwrap();
-        let usage = token_usage("test", Some(&body), &[("count", class)]).unwrap();
+        let body = tree::read_exact_str(r#"{"count":0.0000001}"#);
+        let usage = token_usage("test", Some(&tree::shared(&body)), &[("count", class)]).unwrap();
         assert!(!usage.refused_counts.is_empty());
         assert!(counts(&Units::of(Some(&usage), Default::default())).is_empty());
     }

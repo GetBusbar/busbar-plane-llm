@@ -20,23 +20,20 @@
 
 /// Project an [`crate::codec::ir::IrCitation`] into the Converse `Citation` object, the same field
 /// set the streaming `citation` delta carries, so one helper serves both paths.
+use crate::codec::json::{legacy, Map, Value};
 use crate::codec::keys;
-pub(super) fn write_bedrock_citation(
-    c: &crate::codec::ir::IrCitation,
-) -> Option<serde_json::Value> {
-    let mut obj = serde_json::Map::new();
+use busbar_contract::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
+pub(super) fn write_bedrock_citation(c: &crate::codec::ir::IrCitation) -> Option<Value> {
+    let mut obj = Map::new();
 
     let title = c.title.as_deref().filter(|s| !s.is_empty());
     let url = c.url.as_deref().filter(|s| !s.is_empty());
     if let Some(t) = title {
-        obj.insert(keys::TITLE.to_string(), serde_json::json!(t));
+        obj.insert(keys::TITLE, json!(t));
     }
 
     if let Some(quoted) = c.cited_text.as_deref().filter(|s| !s.is_empty()) {
-        obj.insert(
-            super::SOURCE_CONTENT.to_string(),
-            serde_json::json!([{ (keys::TEXT): quoted }]),
-        );
+        obj.insert(super::SOURCE_CONTENT, json!([{ (keys::TEXT): quoted }]));
     }
 
     let answer_text_offsets = c.kind.as_deref() == Some("web_search_result_location")
@@ -62,8 +59,8 @@ pub(super) fn write_bedrock_citation(
         if let (Some(start), Some(end)) = (c.start_index, c.end_index) {
             if start >= 0 && end >= start {
                 obj.insert(
-                    super::LOCATION.to_string(),
-                    serde_json::json!({
+                    super::LOCATION,
+                    json!({
                         (super::DOCUMENT_CHAR): {
                             (super::DOCUMENT_INDEX): c.document_index.unwrap_or(0).max(0),
                             (keys::START): start,
@@ -87,8 +84,8 @@ pub(super) fn write_bedrock_citation(
         {
             if index >= 0 && start >= 0 && end >= start {
                 obj.insert(
-                    super::LOCATION.to_string(),
-                    serde_json::json!({
+                    super::LOCATION,
+                    json!({
                         (member): {
                             (super::DOCUMENT_INDEX): index,
                             (keys::START): start,
@@ -106,8 +103,8 @@ pub(super) fn write_bedrock_citation(
         {
             if idx >= 0 && start >= 0 && end >= start {
                 obj.insert(
-                    super::LOCATION.to_string(),
-                    serde_json::json!({
+                    super::LOCATION,
+                    json!({
                         (super::SEARCH_RESULT_LOCATION_CAMEL): {
                             (super::SEARCH_RESULT_INDEX): idx,
                             (keys::START): start,
@@ -122,7 +119,7 @@ pub(super) fn write_bedrock_citation(
 
     if c.kind.as_deref() == Some(keys::SEARCH_RESULT_LOCATION) {
         if let Some(source) = c.url.as_deref() {
-            obj.insert(keys::SOURCE.to_string(), serde_json::json!(source));
+            obj.insert(keys::SOURCE, json!(source));
         }
     } else if let Some(u) = url {
         if located {
@@ -133,29 +130,25 @@ pub(super) fn write_bedrock_citation(
                 "dropping citation `url` on a bedrock egress: the Converse `CitationLocation` is a \
                  union and this citation's document member already fills it");
         } else {
-            let mut web = serde_json::Map::new();
-            web.insert(keys::URL.to_string(), serde_json::json!(u));
+            let mut web = Map::new();
+            web.insert(keys::URL, json!(u));
             if let Some(d) = c.domain.as_deref().filter(|d| !d.is_empty()) {
-                web.insert(keys::DOMAIN.to_string(), serde_json::json!(d));
+                web.insert(keys::DOMAIN, json!(d));
             }
-            obj.insert(
-                super::LOCATION.to_string(),
-                serde_json::json!({ (keys::WEB): serde_json::Value::Object(web) }),
-            );
+            obj.insert(super::LOCATION, json!({ (keys::WEB): Value::from(web) }));
         }
     }
 
-    (!obj.is_empty()).then_some(serde_json::Value::Object(obj))
+    (!obj.is_empty()).then_some(Value::from(obj))
 }
 
 /// Read one Converse `Citation` (buffered `citationsContent.citations[]` entry, or streamed
 /// `delta.citation`, the same field set) into [`crate::codec::ir::IrCitation`]; inverse of
 /// [`write_bedrock_citation`] (BED-01).
-pub(super) fn read_bedrock_citation(c: &serde_json::Value) -> crate::codec::ir::IrCitation {
+pub(super) fn read_bedrock_citation(c: &Value) -> crate::codec::ir::IrCitation {
     let loc = c.get(super::LOCATION);
     let member = |k: &str| loc.and_then(|l| l.get(k)).filter(|v| v.is_object());
-    let int =
-        |v: Option<&serde_json::Value>, k: &str| v.and_then(|o| o.get(k)).and_then(|n| n.as_i64());
+    let int = |v: Option<&Value>, k: &str| v.and_then(|o| o.get(k)).and_then(|n| n.as_i64());
 
     const OFFSET_LOCATIONS: [(&str, &str, &str); 4] = [
         (super::DOCUMENT_CHAR, "char_location", super::DOCUMENT_INDEX),
@@ -233,7 +226,7 @@ pub(super) fn read_bedrock_citation(c: &serde_json::Value) -> crate::codec::ir::
 
 /// Read a `citationsContent` block (`{content: [{text}], citations: [Citation]}`) into one IR
 /// `Text` block with the cited answer text and its citations (BED-01).
-pub(super) fn read_bedrock_citations_content(v: &serde_json::Value) -> crate::codec::ir::IrBlock {
+pub(super) fn read_bedrock_citations_content(v: &Value) -> crate::codec::ir::IrBlock {
     let text: String = v
         .get(keys::CONTENT)
         .and_then(|c| c.as_array())

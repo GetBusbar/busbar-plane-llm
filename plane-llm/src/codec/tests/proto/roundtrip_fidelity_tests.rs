@@ -3,7 +3,7 @@
 
 //! READ → WRITE round-trip fidelity, per protocol, on a RICH body.
 
-use serde_json::{json, Value};
+use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Value};
 
 /// One field-level divergence between an original body and its round-tripped form.
 ///
@@ -16,44 +16,41 @@ struct Divergence(String);
 
 /// Recursively diff `got` against `want`, appending one [`Divergence`] per differing leaf.
 fn diff(path: &str, want: &Value, got: &Value, out: &mut Vec<Divergence>) {
-    match (want, got) {
-        (Value::Object(w), Value::Object(g)) => {
-            for (k, wv) in w {
+    if let (Some(w), Some(g)) = (want.as_object(), got.as_object()) {
+        for (k, wv) in w.iter() {
+            let p = if path.is_empty() {
+                k.to_string()
+            } else {
+                format!("{path}.{k}")
+            };
+            match g.get(&k) {
+                Some(gv) => diff(&p, wv, gv, out),
+                None => out.push(Divergence(format!("LOST {p}"))),
+            }
+        }
+        for (k, _) in g.iter() {
+            if w.get(&k).is_none() {
                 let p = if path.is_empty() {
-                    k.clone()
+                    k.to_string()
                 } else {
                     format!("{path}.{k}")
                 };
-                match g.get(k) {
-                    Some(gv) => diff(&p, wv, gv, out),
-                    None => out.push(Divergence(format!("LOST {p}"))),
-                }
-            }
-            for k in g.keys() {
-                if !w.contains_key(k) {
-                    let p = if path.is_empty() {
-                        k.clone()
-                    } else {
-                        format!("{path}.{k}")
-                    };
-                    out.push(Divergence(format!("ADDED {p}")));
-                }
+                out.push(Divergence(format!("ADDED {p}")));
             }
         }
-        (Value::Array(w), Value::Array(g)) => {
-            for (i, wv) in w.iter().enumerate() {
-                let p = format!("{path}[{i}]");
-                match g.get(i) {
-                    Some(gv) => diff(&p, wv, gv, out),
-                    None => out.push(Divergence(format!("LOST {p}"))),
-                }
-            }
-            for i in w.len()..g.len() {
-                out.push(Divergence(format!("ADDED {path}[{i}]")));
+    } else if let (Some(w), Some(g)) = (want.as_array(), got.as_array()) {
+        for (i, wv) in w.iter().enumerate() {
+            let p = format!("{path}[{i}]");
+            match g.get(i) {
+                Some(gv) => diff(&p, wv, gv, out),
+                None => out.push(Divergence(format!("LOST {p}"))),
             }
         }
-        (w, g) if w == g => {}
-        _ => out.push(Divergence(format!("CHANGED {path}"))),
+        for i in w.len()..g.len() {
+            out.push(Divergence(format!("ADDED {path}[{i}]")));
+        }
+    } else if want != got {
+        out.push(Divergence(format!("CHANGED {path}")));
     }
 }
 
@@ -62,12 +59,12 @@ fn assert_request_roundtrip(proto: &str, body: Value, allowed: &[&str]) {
     let entry = crate::codec::proto_codec::protocol_for(proto).expect("protocol registered");
     let ir = entry
         .reader
-        .read_request(&body)
+        .read_request(&tree::shared(&body))
         .unwrap_or_else(|e| panic!("{proto}: read_request failed: {e:?}"));
     let out = entry
         .writer
         .write_request(crate::codec::test_host::HOST, &ir);
-    assert_divergences(proto, "REQ", &body, &out, allowed);
+    assert_divergences(proto, "REQ", &body, &tree::own(&out), allowed);
 }
 
 /// Run one protocol's response round trip and assert the divergence set EXACTLY equals `allowed`.
@@ -75,12 +72,12 @@ fn assert_response_roundtrip(proto: &str, body: Value, allowed: &[&str]) {
     let entry = crate::codec::proto_codec::protocol_for(proto).expect("protocol registered");
     let ir = entry
         .reader
-        .read_response(crate::codec::test_host::HOST, &body)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&body))
         .unwrap_or_else(|e| panic!("{proto}: read_response failed: {e:?}"));
     let out = entry
         .writer
         .write_response(crate::codec::test_host::HOST, &ir);
-    assert_divergences(proto, "RESP", &body, &out, allowed);
+    assert_divergences(proto, "RESP", &body, &tree::own(&out), allowed);
 }
 
 fn assert_divergences(proto: &str, dir: &str, want: &Value, got: &Value, allowed: &[&str]) {
@@ -97,7 +94,7 @@ fn assert_divergences(proto: &str, dir: &str, want: &Value, got: &Value, allowed
         unexpected.is_empty(),
         "{proto} {dir}: NEW round-trip divergence(s) this protocol did not have before.\n  \
          {unexpected:#?}\nRound-tripped body:\n{}",
-        crate::codec::json::to_string(got).unwrap_or_default()
+        crate::codec::json::legacy::to_string(got).unwrap_or_default()
     );
     assert!(
         fixed.is_empty(),
@@ -178,7 +175,7 @@ fn anthropic_cache_tier_split_survives_the_ir() {
     let entry = crate::codec::proto_codec::protocol_for("anthropic").expect("anthropic");
     let ir = entry
         .reader
-        .read_response(crate::codec::test_host::HOST, &json!({
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&json!({
             "id": "msg_1", "role": "assistant", "model": "m",
             "content": [{"type": "text", "text": "hi"}],
             "usage": {
@@ -186,7 +183,7 @@ fn anthropic_cache_tier_split_survives_the_ir() {
                 "cache_creation_input_tokens": 7,
                 "cache_creation": {"ephemeral_5m_input_tokens": 4, "ephemeral_1h_input_tokens": 3}
             }
-        }))
+        })))
         .expect("read");
     let u = &ir.usage;
     assert_eq!(u.detail.cache_creation_5m_input_tokens, Some(4));
@@ -235,14 +232,14 @@ fn openai_attachments_survive_the_ir_rather_than_becoming_empty_text() {
     let entry = crate::codec::proto_codec::protocol_for("openai").expect("openai");
     let ir = entry
         .reader
-        .read_request(&json!({
+        .read_request(&tree::shared(&json!({
             "model": "gpt-4o",
             "messages": [{"role": "user", "content": [
                 {"type": "input_audio", "input_audio": {"data": "AAA", "format": "wav"}},
                 {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBERi0=", "filename": "spec.pdf"}},
                 {"type": "file", "file": {"file_id": "file-1"}}
             ]}]
-        }))
+        })))
         .expect("read");
     let blocks = &ir.messages[0].content;
     assert!(
@@ -306,14 +303,14 @@ fn openai_reasoning_tokens_reach_the_ir() {
     let entry = crate::codec::proto_codec::protocol_for("openai").expect("openai");
     let ir = entry
         .reader
-        .read_response(crate::codec::test_host::HOST, &json!({
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&json!({
             "id": "chatcmpl-1", "object": "chat.completion", "created": 1, "model": "o3",
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
             "usage": {
                 "prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30,
                 "completion_tokens_details": {"reasoning_tokens": 12}
             }
-        }))
+        })))
         .expect("read");
     assert_eq!(
         ir.usage.detail.reasoning_tokens,
@@ -335,13 +332,13 @@ fn gemini_non_image_inline_data_is_not_an_image_block() {
     let entry = crate::codec::proto_codec::protocol_for("gemini").expect("gemini");
     let ir = entry
         .reader
-        .read_request(&json!({
+        .read_request(&tree::shared(&json!({
             "contents": [{"role": "user", "parts": [
                 {"inlineData": {"mimeType": "audio/mp3", "data": "AAA"}},
                 {"inlineData": {"mimeType": "application/pdf", "data": "BBB"}},
                 {"inlineData": {"mimeType": "image/png", "data": "CCC"}}
             ]}]
-        }))
+        })))
         .expect("read");
     let blocks = &ir.messages[0].content;
     assert!(
@@ -400,12 +397,12 @@ fn attachments_reach_gemini_as_inline_data() {
     let openai = crate::codec::proto_codec::protocol_for("openai").expect("openai");
     let ir = openai
         .reader
-        .read_request(&json!({
+        .read_request(&tree::shared(&json!({
             "model": "gpt-4o",
             "messages": [{"role": "user", "content": [
                 {"type": "input_audio", "input_audio": {"data": "AAA", "format": "wav"}}
             ]}]
-        }))
+        })))
         .expect("read");
     let gemini = crate::codec::proto_codec::protocol_for("gemini").expect("gemini");
     let out = gemini
@@ -447,7 +444,10 @@ fn bedrock_document_is_modelled_without_double_emitting() {
             {"document": {"format": "pdf", "name": "spec", "source": {"bytes": "JVBERi0="}}}
         ]}]
     });
-    let ir = entry.reader.read_request(&body).expect("read");
+    let ir = entry
+        .reader
+        .read_request(&tree::shared(&body))
+        .expect("read");
     assert!(
         ir.messages[0].content.iter().any(|b| matches!(
             b,
@@ -478,7 +478,7 @@ fn cohere_tool_plan_is_reasoning_not_visible_text() {
         .reader
         .read_response(
             crate::codec::test_host::HOST,
-            &json!({
+            &tree::shared(&json!({
                 "id": "c1",
                 "message": {
                     "role": "assistant",
@@ -486,7 +486,7 @@ fn cohere_tool_plan_is_reasoning_not_visible_text() {
                     "content": [{"type": "text", "text": "hi"}]
                 },
                 "finish_reason": "COMPLETE"
-            }),
+            })),
         )
         .expect("read");
     assert!(
@@ -536,7 +536,7 @@ fn cohere_tool_result_document_is_not_stringified() {
     let entry = crate::codec::proto_codec::protocol_for("cohere").expect("cohere");
     let ir = entry
         .reader
-        .read_request(&json!({
+        .read_request(&tree::shared(&json!({
             "model": "command-r",
             "messages": [
                 {"role": "user", "content": "q"},
@@ -547,7 +547,7 @@ fn cohere_tool_result_document_is_not_stringified() {
                     {"type": "document", "document": {"id": "d1", "data": {"t": "x"}}}
                 ]}
             ]
-        }))
+        })))
         .expect("read");
     let tool_msg = ir
         .messages
@@ -559,7 +559,9 @@ fn cohere_tool_result_document_is_not_stringified() {
     };
     assert_eq!(
         content,
-        &vec![crate::codec::ir::IrBlock::Json(json!({"t": "x"}))],
+        &vec![crate::codec::ir::IrBlock::Json(tree::shared(
+            &json!({"t": "x"})
+        ))],
         "a tool-result document's data must reach the IR as a structured Json block"
     );
     let anthropic = crate::codec::proto_codec::protocol_for("anthropic").expect("anthropic");
@@ -567,8 +569,8 @@ fn cohere_tool_result_document_is_not_stringified() {
         .writer
         .write_request(crate::codec::test_host::HOST, &ir);
     assert_eq!(
-        out["messages"][2]["content"][0]["content"],
-        json!([{"type": "text", "text": "{\"t\":\"x\"}"}]),
+        tree::any(&out["messages"][2]["content"][0]["content"]),
+        tree::any(&json!([{"type": "text", "text": "{\"t\":\"x\"}"}])),
         "the document's data must reach a foreign backend as the tool result, got {out}"
     );
 }
@@ -582,7 +584,7 @@ fn cohere_search_units_reach_the_ir() {
         .reader
         .read_response(
             crate::codec::test_host::HOST,
-            &json!({
+            &tree::shared(&json!({
                 "id": "c1",
                 "message": {"role": "assistant", "content": [{"type": "text", "text": "hi"}]},
                 "finish_reason": "COMPLETE",
@@ -590,7 +592,7 @@ fn cohere_search_units_reach_the_ir() {
                     "tokens": {"input_tokens": 10, "output_tokens": 5},
                     "billed_units": {"input_tokens": 10, "output_tokens": 5, "search_units": 2}
                 }
-            }),
+            })),
         )
         .expect("read");
     assert_eq!(ir.usage.detail.search_units, Some(2));
@@ -606,13 +608,13 @@ fn responses_input_file_survives_the_ir() {
     let entry = crate::codec::proto_codec::protocol_for("responses").expect("responses");
     let ir = entry
         .reader
-        .read_request(&json!({
+        .read_request(&tree::shared(&json!({
             "model": "gpt-4.1",
             "input": [{"role": "user", "content": [
                 {"type": "input_text", "text": "read this"},
                 {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERi0=", "filename": "spec.pdf"}
             ]}]
-        }))
+        })))
         .expect("read");
     assert!(
         matches!(
@@ -646,14 +648,14 @@ fn responses_reasoning_tokens_are_not_zeroed() {
     let entry = crate::codec::proto_codec::protocol_for("responses").expect("responses");
     let ir = entry
         .reader
-        .read_response(crate::codec::test_host::HOST, &json!({
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&json!({
             "id": "resp_1", "object": "response", "created_at": 1, "model": "o3",
             "status": "completed",
             "output": [{"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
                         "content": [{"type": "output_text", "text": "hi", "annotations": []}]}],
             "usage": {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30,
                       "output_tokens_details": {"reasoning_tokens": 2}}
-        }))
+        })))
         .expect("read");
     assert_eq!(ir.usage.detail.reasoning_tokens, Some(2));
     let out = entry
@@ -671,14 +673,14 @@ fn gemini_thoughts_token_count_is_the_reasoning_sub_bucket() {
         .reader
         .read_response(
             crate::codec::test_host::HOST,
-            &json!({
+            &tree::shared(&json!({
                 "candidates": [{"content": {"role": "model", "parts": [{"text": "hi"}]},
                                 "finishReason": "STOP"}],
                 "usageMetadata": {
                     "promptTokenCount": 10, "candidatesTokenCount": 5,
                     "thoughtsTokenCount": 7, "totalTokenCount": 22
                 }
-            }),
+            })),
         )
         .expect("read");
     assert_eq!(ir.usage.detail.reasoning_tokens, Some(7));
@@ -763,7 +765,7 @@ fn cohere_response_citations_reach_a_foreign_client() {
         .reader
         .read_response(
             crate::codec::test_host::HOST,
-            &json!({
+            &tree::shared(&json!({
                 "id": "c1",
                 "finish_reason": "COMPLETE",
                 "message": {
@@ -775,7 +777,7 @@ fn cohere_response_citations_reach_a_foreign_client() {
                                      "document": {"title": "Atlas", "url": "https://atlas"}}]
                     }]
                 }
-            }),
+            })),
         )
         .expect("read");
 
@@ -830,7 +832,10 @@ fn anthropic_search_result_reaches_a_foreign_client() {
             {"type": "text", "text": "What is the refund window?"}
         ]}]
     });
-    let ir = anthropic.reader.read_request(&body).expect("read");
+    let ir = anthropic
+        .reader
+        .read_request(&tree::shared(&body))
+        .expect("read");
 
     let crate::codec::ir::IrBlock::Text {
         text, citations, ..
@@ -879,7 +884,8 @@ fn anthropic_search_result_reaches_a_foreign_client() {
         .writer
         .write_request(crate::codec::test_host::HOST, &ir);
     assert_eq!(
-        back["messages"][0]["content"][0], body["messages"][0]["content"][0],
+        tree::any(&back["messages"][0]["content"][0]),
+        tree::any(&body["messages"][0]["content"][0]),
         "the Anthropic re-emit must be the ORIGINAL search_result block, byte-exact"
     );
 }
@@ -950,8 +956,8 @@ fn bedrock_citation_preserves_page_location_without_character_offsets() {
         "a PAGE number must not be emitted as a CHARACTER offset: {c}"
     );
     assert_eq!(
-        c["location"]["documentPage"],
-        json!({"documentIndex": 0, "start": 7, "end": 8})
+        tree::any(&c["location"]["documentPage"]),
+        tree::any(&json!({"documentIndex": 0, "start": 7, "end": 8}))
     );
 }
 
@@ -961,7 +967,7 @@ fn gemini_grounding_metadata_reaches_a_foreign_client() {
     let gemini = crate::codec::proto_codec::protocol_for("gemini").expect("gemini");
     let ir = gemini
         .reader
-        .read_response(crate::codec::test_host::HOST, &json!({
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&json!({
             "candidates": [{
                 "content": {"role": "model", "parts": [{"text": "Paris is the capital."}]},
                 "finishReason": "STOP",
@@ -974,7 +980,7 @@ fn gemini_grounding_metadata_reaches_a_foreign_client() {
                 }
             }],
             "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 4, "totalTokenCount": 7}
-        }))
+        })))
         .expect("read");
 
     let Some(crate::codec::ir::IrBlock::Text { citations, .. }) = ir
@@ -1049,7 +1055,7 @@ fn gemini_grounding_chunks_cross_without_support_spans() {
         .reader
         .read_response(
             crate::codec::test_host::HOST,
-            &json!({
+            &tree::shared(&json!({
                 "candidates": [{
                     "content": {"role": "model", "parts": [{"text": "hi"}]},
                     "finishReason": "STOP",
@@ -1058,7 +1064,7 @@ fn gemini_grounding_chunks_cross_without_support_spans() {
                                             {"web": {"uri": "https://b", "title": "B"}}]
                     }
                 }]
-            }),
+            })),
         )
         .expect("read");
 
@@ -1081,13 +1087,13 @@ fn tool_strict_crosses_the_openai_responses_pair() {
 
     let ir = openai
         .reader
-        .read_request(&json!({
+        .read_request(&tree::shared(&json!({
             "model": "gpt-x",
             "messages": [{"role": "user", "content": "hi"}],
             "tools": [{"type": "function", "function": {
                 "name": "f", "parameters": {"type": "object"}, "strict": true
             }}]
-        }))
+        })))
         .expect("read");
     assert_eq!(ir.tools[0].strict, Some(true));
     let out = responses
@@ -1097,12 +1103,12 @@ fn tool_strict_crosses_the_openai_responses_pair() {
 
     let ir = responses
         .reader
-        .read_request(&json!({
+        .read_request(&tree::shared(&json!({
             "model": "gpt-x",
             "input": "hi",
             "tools": [{"type": "function", "name": "f", "parameters": {"type": "object"},
                        "strict": true}]
-        }))
+        })))
         .expect("read");
     assert_eq!(ir.tools[0].strict, Some(true));
     let out = openai
@@ -1112,11 +1118,11 @@ fn tool_strict_crosses_the_openai_responses_pair() {
 
     let ir = openai
         .reader
-        .read_request(&json!({
+        .read_request(&tree::shared(&json!({
             "model": "gpt-x",
             "messages": [{"role": "user", "content": "hi"}],
             "tools": [{"type": "function", "function": {"name": "f", "parameters": {}}}]
-        }))
+        })))
         .expect("read");
     assert_eq!(ir.tools[0].strict, None);
     let out = openai
@@ -1134,14 +1140,14 @@ fn openai_message_name_survives_a_same_protocol_reserialize() {
     let openai = crate::codec::proto_codec::protocol_for("openai").expect("openai");
     let ir = openai
         .reader
-        .read_request(&json!({
+        .read_request(&tree::shared(&json!({
             "model": "gpt-x",
             "messages": [
                 {"role": "user", "name": "alice", "content": "hi"},
                 {"role": "user", "content": "no name here"},
                 {"role": "user", "name": "bob", "content": "hello"}
             ]
-        }))
+        })))
         .expect("read");
     let out = openai
         .writer
@@ -1166,12 +1172,12 @@ fn streamed_usage_sub_buckets_are_not_zeroed() {
     let events = openai.reader.read_response_events(
         crate::codec::test_host::HOST,
         "",
-        &json!({
+        &tree::shared(&json!({
             "id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1, "model": "o3",
             "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30,
                       "completion_tokens_details": {"reasoning_tokens": 9}}
-        }),
+        })),
         &mut state,
     );
     let usage = events
@@ -1222,7 +1228,7 @@ fn streamed_anthropic_cache_tiers_survive() {
     let events = anthropic.reader.read_response_events(
         crate::codec::test_host::HOST,
         "message_start",
-        &json!({
+        &tree::shared(&json!({
             "type": "message_start",
             "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-x",
                         "content": [], "stop_reason": null,
@@ -1230,7 +1236,7 @@ fn streamed_anthropic_cache_tiers_survive() {
                                   "cache_creation_input_tokens": 30,
                                   "cache_creation": {"ephemeral_5m_input_tokens": 10,
                                                      "ephemeral_1h_input_tokens": 20}}}
-        }),
+        })),
         &mut state,
     );
     let usage = events
@@ -1283,12 +1289,12 @@ fn streamed_cohere_search_units_survive() {
     let events = cohere.reader.read_response_events(
         crate::codec::test_host::HOST,
         "message-end",
-        &json!({
+        &tree::shared(&json!({
             "type": "message-end",
             "delta": {"finish_reason": "COMPLETE",
                       "usage": {"tokens": {"input_tokens": 4, "output_tokens": 6},
                                 "billed_units": {"search_units": 3}}}
-        }),
+        })),
         &mut state,
     );
     let usage = events
@@ -1335,7 +1341,7 @@ fn buffered_citations_reach_a_bedrock_client() {
         .reader
         .read_response(
             crate::codec::test_host::HOST,
-            &json!({
+            &tree::shared(&json!({
                 "id": "c1",
                 "finish_reason": "COMPLETE",
                 "message": {
@@ -1347,7 +1353,7 @@ fn buffered_citations_reach_a_bedrock_client() {
                                      "document": {"title": "Atlas", "url": "https://atlas"}}]
                     }]
                 }
-            }),
+            })),
         )
         .expect("read");
 

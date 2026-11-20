@@ -5,8 +5,13 @@ fn document_page_and_chunk_citations_roundtrip() {
     for member in ["documentPage", "documentChunk"] {
         let wire =
             serde_json::json!({"location": {(member): {"documentIndex": 2, "start": 3, "end": 5}}});
-        let citation = citations::read_bedrock_citation(&wire);
-        assert_eq!(citations::write_bedrock_citation(&citation), Some(wire));
+        let citation = citations::read_bedrock_citation(
+            &crate::codec::json::legacy::to_contract(&wire).unwrap(),
+        );
+        assert_eq!(
+            citations::write_bedrock_citation(&citation).map(|w| ser(&w)),
+            Some(wire)
+        );
     }
 }
 

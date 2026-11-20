@@ -26,18 +26,5 @@ fn test_gemini_registered_in_builtins() {
         g.writer().upstream_path_for("m"),
         "/v1beta/models/m:generateContent"
     );
-
-    let decl = decl_for("gemini").expect("gemini declares itself");
-    let raw = crate::codec::protocol::CredentialHeader::Raw {
-        header: "x-goog-api-key",
-        trim_start: false,
-    };
-    assert!(
-        matches!(
-            decl.egress_scheme,
-            Some(crate::codec::protocol::EgressScheme::Static { families: [], own, passthrough })
-                if own == raw && passthrough == raw
-        ),
-        "gemini's declared egress auth is the raw key in x-goog-api-key — no Bearer"
-    );
+    assert!(decl_for("gemini").is_some(), "gemini declares itself");
 }

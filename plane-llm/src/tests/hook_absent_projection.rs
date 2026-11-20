@@ -7,17 +7,18 @@
 //! on the driver): an arrival the plane has no operation reader for, or one with no body, projects
 //! the EMPTY view (no turn, no system text, no size signal).
 
+use crate::common::tree::{self, json, Value};
 use crate::exchange::arrive::Arrived;
 use crate::exchange::project::{project, HookView};
 
-fn arrived(dialect: &'static str, body: &[u8], parsed: Option<serde_json::Value>) -> Arrived {
+fn arrived(dialect: &'static str, body: &[u8], parsed: Option<Value>) -> Arrived {
     Arrived {
         dialect,
-        operation: busbar_contract::operation::OpVerb::EMBEDDINGS,
+        operation: crate::sdk::operation::OpVerb::EMBEDDINGS,
         model: "m0".to_string(),
         content_type: "application/json".to_string(),
         body: body.to_vec().into(),
-        parsed,
+        parsed: parsed.as_ref().map(tree::shared),
         path: "/v1/embeddings".to_string(),
         query: None,
         path_model: None,
@@ -26,12 +27,8 @@ fn arrived(dialect: &'static str, body: &[u8], parsed: Option<serde_json::Value>
 
 #[test]
 fn absent_semantics_hold_for_opless_and_bodyless() {
-    let v = serde_json::json!({"input": "x"});
-    let view = project(&arrived(
-        "not-a-protocol",
-        &serde_json::to_vec(&v).expect("serializes"),
-        Some(v),
-    ));
+    let v = json!({"input": "x"});
+    let view = project(&arrived("not-a-protocol", &tree::bytes(&v), Some(v)));
     assert_eq!(view, HookView::default());
 
     let view = project(&arrived("openai", b"", None));
@@ -42,19 +39,15 @@ fn absent_semantics_hold_for_opless_and_bodyless() {
     );
 }
 
-fn chat_view(dialect: &'static str, value: serde_json::Value) -> HookView {
-    let mut request = arrived(
-        dialect,
-        &serde_json::to_vec(&value).unwrap(),
-        Some(value.clone()),
-    );
-    request.operation = busbar_contract::operation::OpVerb::CHAT;
+fn chat_view(dialect: &'static str, value: Value) -> HookView {
+    let mut request = arrived(dialect, &tree::bytes(&value), Some(value.clone()));
+    request.operation = crate::sdk::operation::OpVerb::CHAT;
     project(&request)
 }
 
 #[test]
 fn complete_projection_requires_all_normalized_prompt_content_to_be_text() {
-    use serde_json::json;
+    use crate::common::tree::json;
     let plain = json!({"model":"m0","messages":[{"role":"system","content":"system"},{"role":"user","content":"hello"}]});
     assert!(chat_view("openai", plain.clone()).text_complete);
     for content in [
@@ -77,7 +70,7 @@ fn complete_projection_requires_all_normalized_prompt_content_to_be_text() {
 
 #[test]
 fn complete_projection_never_uses_raw_fallback_or_remote_history() {
-    use serde_json::json;
+    use crate::common::tree::json;
     assert!(!chat_view("openai", json!({"messages":"malformed"})).text_complete);
     assert!(
         !chat_view(

@@ -30,6 +30,9 @@
 //! clamped index.
 
 use super::*;
+use crate::common::tree::{
+    self, json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Map, Value,
+};
 
 /// The six chat dialects reachable through the neutral registry.
 const DIALECTS: [&str; 6] = [
@@ -48,8 +51,8 @@ const MAX_BLOCK_INDEX: usize = 1023;
 
 /// A MINIMAL, genuinely-VALID request body in `dialect`'s native shape carrying `text` as the sole
 /// user turn.
-fn valid_request_body(dialect: &str, text: &str) -> serde_json::Value {
-    use serde_json::json;
+fn valid_request_body(dialect: &str, text: &str) -> Value {
+    use crate::common::tree::json;
     match dialect {
         "anthropic" | "openai" | "cohere" => json!({
             "model": "m", "max_tokens": 16,
@@ -97,13 +100,13 @@ fn expect_ir_parse<T>(res: Result<T, IrError>, ctx: &str) {
 }
 
 /// The five non-object JSON shapes an attacker can put at the top level.
-fn non_object_bodies() -> Vec<serde_json::Value> {
+fn non_object_bodies() -> Vec<Value> {
     vec![
-        serde_json::json!("a bare string"),
-        serde_json::json!(42),
-        serde_json::json!(true),
-        serde_json::json!([1, 2, 3]),
-        serde_json::Value::Null,
+        json!("a bare string"),
+        json!(42),
+        json!(true),
+        json!([1, 2, 3]),
+        json!(null),
     ]
 }
 
@@ -113,7 +116,7 @@ fn non_object_top_level_request_body_rejects_every_dialect() {
         let proto = protocol_for(name).expect("known dialect");
         for bad in non_object_bodies() {
             expect_ir_parse(
-                proto.reader().read_request(&bad),
+                proto.reader().read_request(&tree::shared(&bad)),
                 &format!("{name}: non-object top-level request body ({bad})"),
             );
         }
@@ -128,7 +131,7 @@ fn non_object_top_level_response_body_rejects_every_dialect() {
             expect_ir_parse(
                 proto
                     .reader()
-                    .read_response(crate::codec::test_host::HOST, &bad),
+                    .read_response(crate::codec::test_host::HOST, &tree::shared(&bad)),
                 &format!("{name}: non-object top-level response body ({bad})"),
             );
         }
@@ -140,16 +143,16 @@ fn non_object_top_level_response_body_rejects_every_dialect() {
 fn openai_wrong_typed_or_empty_choices_response_rejects() {
     let proto = protocol_for("openai").expect("openai");
     for bad in [
-        serde_json::json!({"id": "c", "object": "chat.completion", "choices": "nope"}),
-        serde_json::json!({"id": "c", "object": "chat.completion", "choices": 7}),
-        serde_json::json!({"id": "c", "object": "chat.completion", "choices": {"a": 1}}),
-        serde_json::json!({"id": "c", "object": "chat.completion", "choices": []}),
-        serde_json::json!({"id": "c", "object": "chat.completion"}),
+        json!({"id": "c", "object": "chat.completion", "choices": "nope"}),
+        json!({"id": "c", "object": "chat.completion", "choices": 7}),
+        json!({"id": "c", "object": "chat.completion", "choices": {"a": 1}}),
+        json!({"id": "c", "object": "chat.completion", "choices": []}),
+        json!({"id": "c", "object": "chat.completion"}),
     ] {
         expect_ir_parse(
             proto
                 .reader()
-                .read_response(crate::codec::test_host::HOST, &bad),
+                .read_response(crate::codec::test_host::HOST, &tree::shared(&bad)),
             &format!("openai: wrong-typed/empty/absent choices ({bad})"),
         );
     }
@@ -163,22 +166,22 @@ fn openai_wrong_typed_or_empty_choices_response_rejects() {
 fn responses_wrong_typed_output_response_rejects() {
     let proto = protocol_for("responses").expect("responses");
     for bad in [
-        serde_json::json!({"id": "r", "object": "response", "status": "completed", "output": "nope"}),
-        serde_json::json!({"id": "r", "object": "response", "status": "completed", "output": 5}),
-        serde_json::json!({"id": "r", "object": "response", "status": "completed", "output": {"a": 1}}),
+        json!({"id": "r", "object": "response", "status": "completed", "output": "nope"}),
+        json!({"id": "r", "object": "response", "status": "completed", "output": 5}),
+        json!({"id": "r", "object": "response", "status": "completed", "output": {"a": 1}}),
     ] {
         expect_ir_parse(
             proto
                 .reader()
-                .read_response(crate::codec::test_host::HOST, &bad),
+                .read_response(crate::codec::test_host::HOST, &tree::shared(&bad)),
             &format!("responses: wrong-typed output ({bad})"),
         );
     }
 }
 
 /// Minimal valid assistant response body for `dialect` carrying `stop` as the terminal enum token.
-fn native_response_with_stop(dialect: &str, stop: &str) -> serde_json::Value {
-    use serde_json::json;
+fn native_response_with_stop(dialect: &str, stop: &str) -> Value {
+    use crate::common::tree::json;
     match dialect {
         "anthropic" => json!({
             "id": "msg_1", "type": "message", "role": "assistant",
@@ -220,7 +223,7 @@ fn unknown_stop_reason_degrades_to_other_not_reject() {
         let body = native_response_with_stop(dialect, "TOTALLY_MADE_UP_REASON_9000");
         let ir = proto
             .reader()
-            .read_response(crate::codec::test_host::HOST, &body)
+            .read_response(crate::codec::test_host::HOST, &tree::shared(&body))
             .unwrap_or_else(|e| {
                 panic!("{dialect}: unknown stop reason must degrade, not reject: {e:?}")
             });
@@ -239,14 +242,14 @@ fn unknown_stop_reason_degrades_to_other_not_reject() {
 #[test]
 fn responses_unknown_status_degrades_to_none() {
     let proto = protocol_for("responses").expect("responses");
-    let body = serde_json::json!({
+    let body = json!({
         "id": "r", "object": "response", "status": "made_up_status",
         "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hi"}]}],
         "usage": {"input_tokens": 1, "output_tokens": 1}
     });
     let ir = proto
         .reader()
-        .read_response(crate::codec::test_host::HOST, &body)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&body))
         .unwrap_or_else(|e| panic!("responses: unknown status must degrade, not reject: {e:?}"));
     assert_eq!(
         ir.stop_reason, None,
@@ -265,7 +268,7 @@ fn unknown_stop_reason_does_not_leak_across_writer() {
     let body = native_response_with_stop("anthropic", bogus);
     let ir = anth
         .reader()
-        .read_response(crate::codec::test_host::HOST, &body)
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&body))
         .expect("degrades to Other");
     assert_eq!(ir.stop_reason, Some(crate::codec::ir::IrStopReason::Other));
     let openai_out = protocol_for("openai")
@@ -284,8 +287,8 @@ fn unknown_stop_reason_does_not_leak_across_writer() {
 
 /// The minimal VALID frame sequence that makes `dialect`'s reader emit one `TextDelta("ok")` —
 /// the positive control for the hostile battery below.
-fn valid_text_delta_frames(dialect: &str) -> Vec<(&'static str, serde_json::Value)> {
-    use serde_json::json;
+fn valid_text_delta_frames(dialect: &str) -> Vec<(&'static str, Value)> {
+    use crate::common::tree::json;
     match dialect {
         "anthropic" => vec![(
             "content_block_delta",
@@ -338,35 +341,35 @@ fn valid_text_delta_frames(dialect: &str) -> Vec<(&'static str, serde_json::Valu
 /// empty-type frame, and a pathological `u64::MAX` block index.
 #[test]
 fn hostile_stream_events_are_total_no_panic_no_bad_index() {
-    let hostile: Vec<(&str, serde_json::Value)> = vec![
+    let hostile: Vec<(&str, Value)> = vec![
         // non-object payloads
-        ("content_block_delta", serde_json::json!("a bare string")),
-        ("message_delta", serde_json::json!(42)),
-        ("", serde_json::Value::Null),
+        ("content_block_delta", json!("a bare string")),
+        ("message_delta", json!(42)),
+        ("", json!(null)),
         // empty-type frame with an otherwise-plausible body
-        ("", serde_json::json!({"delta": {"text": "x"}})),
+        ("", json!({"delta": {"text": "x"}})),
         // wrong-typed delta
         (
             "content_block_delta",
-            serde_json::json!({"type": "content_block_delta", "index": 0, "delta": 12345}),
+            json!({"type": "content_block_delta", "index": 0, "delta": 12345}),
         ),
         // wrong-typed usage
         (
             "message_delta",
-            serde_json::json!({"type": "message_delta", "usage": "not-an-object", "delta": {"stop_reason": "end_turn"}}),
+            json!({"type": "message_delta", "usage": "not-an-object", "delta": {"stop_reason": "end_turn"}}),
         ),
         // pathological u64::MAX index across the various shapes readers key on
         (
             "content_block_delta",
-            serde_json::json!({"type": "content_block_delta", "index": u64::MAX, "delta": {"type": "text_delta", "text": "boom"}}),
+            json!({"type": "content_block_delta", "index": u64::MAX, "delta": {"type": "text_delta", "text": "boom"}}),
         ),
         (
             "contentBlockDelta",
-            serde_json::json!({"type": "contentBlockDelta", "contentBlockIndex": u64::MAX, "delta": {"text": "boom"}}),
+            json!({"type": "contentBlockDelta", "contentBlockIndex": u64::MAX, "delta": {"text": "boom"}}),
         ),
         (
             "",
-            serde_json::json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": u64::MAX, "id": "t", "function": {"name": "f", "arguments": "{}"}}]}}]}),
+            json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": u64::MAX, "id": "t", "function": {"name": "f", "arguments": "{}"}}]}}]}),
         ),
     ];
 
@@ -378,14 +381,14 @@ fn hostile_stream_events_are_total_no_panic_no_bad_index() {
             if !et.is_empty() {
                 if let Some(obj) = data.as_object_mut() {
                     obj.entry("type")
-                        .or_insert_with(|| serde_json::Value::String((*et).to_string()));
+                        .or_insert_with(|| json!((*et).to_string()));
                 }
             }
 
             let events = proto.reader().read_response_events(
                 crate::codec::test_host::HOST,
                 et,
-                &data,
+                &tree::shared(&data),
                 &mut state,
             );
 
@@ -410,7 +413,7 @@ fn hostile_stream_events_are_total_no_panic_no_bad_index() {
             healthy.extend(proto.reader().read_response_events(
                 crate::codec::test_host::HOST,
                 et,
-                &data,
+                &tree::shared(&data),
                 &mut ok_state,
             ));
         }
@@ -439,14 +442,14 @@ fn bedrock_huge_content_block_index_is_rejected() {
     let proto = protocol_for("bedrock").expect("bedrock");
     let mut state = crate::codec::ir::StreamDecodeState::default();
 
-    let start = serde_json::json!({"type": "messageStart", "role": "assistant"});
+    let start = json!({"type": "messageStart", "role": "assistant"});
     let _ = proto.reader().read_response_events(
         crate::codec::test_host::HOST,
         "messageStart",
-        &start,
+        &tree::shared(&start),
         &mut state,
     );
-    let hostile = serde_json::json!({
+    let hostile = json!({
         "type": "contentBlockStart",
         "contentBlockIndex": u64::MAX,
         "start": {"toolUse": {"toolUseId": "t1", "name": "f"}}
@@ -454,7 +457,7 @@ fn bedrock_huge_content_block_index_is_rejected() {
     let events = proto.reader().read_response_events(
         crate::codec::test_host::HOST,
         "contentBlockStart",
-        &hostile,
+        &tree::shared(&hostile),
         &mut state,
     );
     assert!(
@@ -467,8 +470,8 @@ fn bedrock_huge_content_block_index_is_rejected() {
 }
 
 /// The MAX_JSON_DEPTH floor rejects a pathologically-nested body at the PARSE boundary
-/// (`crate::codec::json::parse`) — the single seam every ingress body crosses before a
-/// `serde_json::Value` (and therefore any reader recursion, re-serialize, or recursive drop) can be
+/// (`crate::codec::json::legacy::parse`) — the single seam every ingress body crosses before a
+/// `Value` (and therefore any reader recursion, re-serialize, or recursive drop) can be
 /// built.
 #[test]
 fn overdeep_nested_body_rejected_at_parse_before_any_reader() {
@@ -482,7 +485,7 @@ fn overdeep_nested_body_rejected_at_parse_before_any_reader() {
         s.push(']');
     }
     s.push('}');
-    let parsed = crate::codec::json::parse::<serde_json::Value>(s.as_bytes());
+    let parsed = crate::codec::json::parse::<Value>(s.as_bytes());
     assert!(
         parsed.is_err(),
         "a body nested past MAX_JSON_DEPTH must be rejected at the parse boundary, before any Value/reader"
@@ -490,20 +493,19 @@ fn overdeep_nested_body_rejected_at_parse_before_any_reader() {
 
     let ok_body =
         br#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}"#;
-    let value =
-        crate::codec::json::parse::<serde_json::Value>(ok_body).expect("shallow body parses");
+    let value = tree::read(ok_body);
     assert!(
         value.is_object(),
         "the shallow control body must parse into an object"
     );
     for name in DIALECTS {
-        let body_bytes = serde_json::to_vec(&valid_request_body(name, "hi")).expect("serialize");
-        let native = crate::codec::json::parse::<serde_json::Value>(&body_bytes)
+        let body_bytes = tree::bytes(&valid_request_body(name, "hi"));
+        let native = crate::codec::json::parse::<Value>(&body_bytes)
             .unwrap_or_else(|e| panic!("{name}: a shallow native body must parse: {e:?}"));
         let ir = protocol_for(name)
             .expect("dialect")
             .reader()
-            .read_request(&native)
+            .read_request(&tree::shared(&native))
             .unwrap_or_else(|e| {
                 panic!("{name}: the depth floor must not reject a normal shallow body: {e:?}")
             });
@@ -599,7 +601,7 @@ fn oversized_but_valid_body_reads_without_panic() {
         let ir = protocol_for(name)
             .expect("dialect")
             .reader()
-            .read_request(&body)
+            .read_request(&tree::shared(&body))
             .unwrap_or_else(|e| {
                 panic!("{name}: a large-but-well-formed body must READ, not be rejected: {e:?}")
             });

@@ -2,12 +2,12 @@
 
 use crate::codec::cells::CodecHost;
 use crate::codec::protocol::HeadFields;
+use crate::common::tree::{self, json, JsonValueTrait, Value};
 use crate::exchange::arrive::Arrived;
 use crate::exchange::attempt::StreamIntent;
 use crate::exchange::reply::{At, Piece, Reply, ReplyCtx};
 use crate::exchange::shaping::Lane;
-use busbar_contract::operation::OpVerb;
-use serde_json::{json, Value};
+use crate::sdk::operation::OpVerb;
 
 struct Host;
 
@@ -38,8 +38,7 @@ fn reply_from<'a>(
     head: HeadFields<'_>,
     body: &'a [u8],
 ) -> Piece<'a> {
-    let include_usage =
-        request.pointer("/stream_options/include_usage") == Some(&Value::Bool(true));
+    let include_usage = tree::at(&request, "/stream_options/include_usage") == Some(&json!(true));
     let wants_stream = request
         .get("stream")
         .and_then(Value::as_bool)
@@ -49,8 +48,8 @@ fn reply_from<'a>(
         operation: OpVerb::CHAT,
         model: "model".into(),
         content_type: "application/json".into(),
-        body: serde_json::to_vec(&request).unwrap().into(),
-        parsed: Some(request),
+        body: tree::bytes(&request).into(),
+        parsed: Some(tree::shared(&request)),
         path: "/v1/chat/completions".into(),
         query: None,
         path_model: None,
@@ -79,7 +78,7 @@ fn reply_from<'a>(
             wants_stream,
             client_include_usage: include_usage,
         },
-        passthrough: false,
+        caller_owned: false,
         translate_cap: 1024 * 1024,
     };
     Reply::new(&Host, &ctx, 200, head).feed(&Host, &ctx, body, true, At::default())
@@ -91,7 +90,7 @@ fn frames(body: &[u8]) -> Vec<Value> {
         .split("\n\n")
         .filter_map(|frame| {
             let (_, data) = crate::codec::dialect::parse_sse_frame(frame.as_bytes())?;
-            serde_json::from_str(&data).ok()
+            tree::try_read(data.as_bytes())
         })
         .collect()
 }
@@ -99,15 +98,14 @@ fn frames(body: &[u8]) -> Vec<Value> {
 #[test]
 fn synthesized_tool_arguments_preserve_partial_json_text() {
     let raw = "{\"city\":";
-    let far = serde_json::to_vec(&json!({
+    let far = tree::bytes(&json!({
         "id": "chatcmpl-native", "object": "chat.completion", "model": "model",
         "choices": [{"index": 0, "message": {"role": "assistant", "content": null,
             "tool_calls": [{"id": "call_native", "type": "function",
                 "function": {"name": "weather", "arguments": raw}}]},
             "finish_reason": "tool_calls"}],
         "usage": {"prompt_tokens": 9, "completion_tokens": 3, "total_tokens": 12}
-    }))
-    .unwrap();
+    }));
     for ingress in ["openai", "responses", "bedrock"] {
         let request = json!({"model": "model", "stream": true});
         let piece = reply(
@@ -122,7 +120,7 @@ fn synthesized_tool_arguments_preserve_partial_json_text() {
             crate::codec::eventstream::drain_frames_checked(&mut body, None)
                 .0
                 .into_iter()
-                .map(|(_, payload)| serde_json::from_slice::<Value>(&payload).unwrap())
+                .map(|(_, payload)| tree::read(&payload))
                 .collect()
         } else {
             frames(&piece.bytes)
@@ -130,13 +128,13 @@ fn synthesized_tool_arguments_preserve_partial_json_text() {
         let arguments: String = decoded
             .iter()
             .filter_map(|frame| match ingress {
-                "openai" => frame
-                    .pointer("/choices/0/delta/tool_calls/0/function/arguments")?
-                    .as_str(),
+                "openai" => {
+                    tree::at(frame, "/choices/0/delta/tool_calls/0/function/arguments")?.as_str()
+                }
                 "responses" if frame["type"] == "response.function_call_arguments.delta" => {
                     frame["delta"].as_str()
                 }
-                "bedrock" => frame.pointer("/delta/toolUse/input")?.as_str(),
+                "bedrock" => tree::at(&frame, "/delta/toolUse/input")?.as_str(),
                 _ => None,
             })
             .collect();
@@ -146,13 +144,12 @@ fn synthesized_tool_arguments_preserve_partial_json_text() {
 }
 
 fn text_completion() -> Vec<u8> {
-    serde_json::to_vec(&json!({
+    tree::bytes(&json!({
         "id": "chatcmpl-native", "object": "chat.completion", "model": "model",
         "choices": [{"index": 0, "message": {"role": "assistant", "content": "hello"},
             "finish_reason": "stop"}],
         "usage": {"prompt_tokens": 9, "completion_tokens": 3, "total_tokens": 12}
     }))
-    .unwrap()
 }
 
 #[test]
@@ -251,12 +248,11 @@ fn same_dialect_synthesis_keeps_native_headers_with_the_new_body_length() {
 
 #[test]
 fn same_dialect_synthesis_replaces_the_renderers_minted_request_id() {
-    let far = serde_json::to_vec(&json!({
+    let far = tree::bytes(&json!({
         "id": "msg-native", "type": "message", "role": "assistant", "model": "model",
         "content": [{"type": "text", "text": "hello"}], "stop_reason": "end_turn",
         "usage": {"input_tokens": 9, "output_tokens": 3}
-    }))
-    .unwrap();
+    }));
     let request = json!({"model": "model", "stream": true});
     let piece = reply_from(
         "anthropic",
@@ -428,10 +424,10 @@ fn unknown_aws_events_do_not_interrupt_a_complete_reply() {
     let decoded = frames(&piece.bytes);
     assert!(decoded
         .iter()
-        .any(|v| v.pointer("/choices/0/delta/content") == Some(&json!("hello"))));
+        .any(|v| tree::at(&v, "/choices/0/delta/content") == Some(&json!("hello"))));
     assert!(decoded
         .iter()
-        .any(|v| v.pointer("/choices/0/finish_reason") == Some(&json!("stop"))));
+        .any(|v| tree::at(&v, "/choices/0/finish_reason") == Some(&json!("stop"))));
 }
 
 #[test]
@@ -483,10 +479,9 @@ fn invoke_header_only_errors_keep_the_native_error_message() {
 
 #[test]
 fn generated_media_loss_is_named_on_buffered_and_synthesized_target_replies() {
-    let far = serde_json::to_vec(&json!({"candidates":[{"content":{"role":"model","parts":[
+    let far = tree::bytes(&json!({"candidates":[{"content":{"role":"model","parts":[
         {"text":"hello"}, {"inlineData":{"mimeType":"audio/wav","data":"YQ=="}}
-    ]},"finishReason":"STOP"}], "usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":3}}))
-    .unwrap();
+    ]},"finishReason":"STOP"}], "usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":3}}));
     for ingress in ["openai", "bedrock"] {
         for stream in [false, true] {
             let piece = reply_from(

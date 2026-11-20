@@ -3,12 +3,12 @@
 use crate::common;
 
 use crate::codec::{decl_of, proto_codec::protocol_for};
+use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Value};
 use crate::exchange::attempt::{translate_request, Translation};
 use crate::exchange::refuse::answered;
 use crate::exchange::shaping::FarShape;
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 use common::SevensHost;
-use serde_json::{json, Value};
 
 fn hop<'a>(ingress: &str, egress: &'static str, body: &Value, raw: &'a [u8]) -> Translation<'a> {
     translate_request(
@@ -26,7 +26,7 @@ fn hop<'a>(ingress: &str, egress: &'static str, body: &Value, raw: &'a [u8]) -> 
         100,
         [1024, 4096, 8192, 16384],
         false,
-        Some(body),
+        Some(&tree::shared(body)),
         "application/json",
         raw,
     )
@@ -38,10 +38,9 @@ fn openai_request(function: Value) -> Value {
 }
 
 fn schemas() -> Value {
-    serde_json::from_str(include_str!(
+    tree::read_str(include_str!(
         "../../../testing/llm-conformance/specs/anthropic-e50cf35b.yml"
     ))
-    .expect("the pinned Anthropic specification is JSON")
 }
 
 #[test]
@@ -50,22 +49,25 @@ fn absent_openai_parameters_reach_anthropic_as_an_empty_object_schema() {
     let ir = protocol_for("openai")
         .unwrap()
         .reader()
-        .read_request(&body)
+        .read_request(&tree::shared(&body))
         .expect("OpenAI permits omitted parameters");
     let expected = json!({"type":"object","properties":{}});
     let wire = protocol_for("anthropic")
         .unwrap()
         .writer()
         .write_request(&SevensHost, &ir);
-    assert_eq!(wire.pointer("/tools/0/input_schema"), Some(&expected));
-    assert_eq!(ir.tools[0].input_schema, expected);
+    assert_eq!(
+        tree::at(&tree::own(&wire), "/tools/0/input_schema"),
+        Some(&expected)
+    );
+    assert_eq!(tree::own(&ir.tools[0].input_schema), expected);
 
-    let raw = serde_json::to_vec(&body).unwrap();
+    let raw = tree::bytes(&body);
     let translated = hop("openai", "anthropic", &body, &raw);
     assert!(translated.crossed);
     let out = translated.outcome.expect("the production hop translates");
-    let out: Value = serde_json::from_slice(&out.bytes).unwrap();
-    assert_eq!(out.pointer("/tools/0/input_schema"), Some(&expected));
+    let out: Value = tree::read(&out.bytes);
+    assert_eq!(tree::at(&out, "/tools/0/input_schema"), Some(&expected));
     assert_eq!(
         schemas()["components"]["schemas"]["InputSchema"]["required"],
         json!(["type"])
@@ -80,7 +82,7 @@ fn present_openai_schemas_are_preserved_instead_of_normalized_as_absent() {
     for schema in [
         valid.clone(),
         json!({}),
-        Value::Null,
+        json!(null),
         json!(123),
         json!(false),
         json!("bad"),
@@ -90,16 +92,16 @@ fn present_openai_schemas_are_preserved_instead_of_normalized_as_absent() {
         let ir = protocol_for("openai")
             .unwrap()
             .reader()
-            .read_request(&body)
+            .read_request(&tree::shared(&body))
             .expect("retain existing present-schema reader behavior");
-        assert_eq!(ir.tools[0].input_schema, schema);
+        assert_eq!(tree::own(&ir.tools[0].input_schema), schema);
     }
     let body = openai_request(json!({"name":"weather","parameters":valid}));
-    let raw = serde_json::to_vec(&body).unwrap();
+    let raw = tree::bytes(&body);
     let translated = hop("openai", "anthropic", &body, &raw);
     let out = translated.outcome.expect("valid schema translates");
-    let out: Value = serde_json::from_slice(&out.bytes).unwrap();
-    assert_eq!(out.pointer("/tools/0/input_schema"), Some(&valid));
+    let out: Value = tree::read(&out.bytes);
+    assert_eq!(tree::at(&out, "/tools/0/input_schema"), Some(&valid));
 }
 
 #[test]
@@ -108,23 +110,23 @@ fn openai_schema_alias_and_parameters_precedence_keep_present_values() {
     let primary = json!({"type":"object","properties":{"primary":{"type":"string"}}});
     for (function, expected) in [
         (json!({"name":"ping","input_schema":alias}), alias.clone()),
-        (json!({"name":"ping","input_schema":null}), Value::Null),
+        (json!({"name":"ping","input_schema":null}), json!(null)),
         (
             json!({"name":"ping","parameters":primary,"input_schema":alias}),
             primary,
         ),
         (
             json!({"name":"ping","parameters":null,"input_schema":alias}),
-            Value::Null,
+            json!(null),
         ),
     ] {
         let body = openai_request(function);
         let ir = protocol_for("openai")
             .unwrap()
             .reader()
-            .read_request(&body)
+            .read_request(&tree::shared(&body))
             .expect("the existing schema precedence remains accepted");
-        assert_eq!(ir.tools[0].input_schema, expected);
+        assert_eq!(tree::own(&ir.tools[0].input_schema), expected);
     }
 }
 
@@ -134,7 +136,7 @@ fn native_openai_omitted_and_explicit_parameters_keep_the_callers_bytes() {
         br#"{ "model":"m", "messages":[], "tools":[{"type":"function","function":{"name":"ping"}}] }"#.as_slice(),
         br#"{ "model":"m", "messages":[], "tools":[{"type":"function","function":{"name":"ping","parameters":null}}] }"#.as_slice(),
     ] {
-        let body: Value = serde_json::from_slice(raw).unwrap();
+        let body: Value = tree::read(raw);
         let translated = hop("openai", "openai", &body, raw);
         assert!(!translated.crossed);
         let out = translated.outcome.expect("native relay does not read tools");
@@ -163,7 +165,7 @@ fn anthropic_request(block: Value, site: &str) -> Value {
 fn present_wrong_typed_anthropic_text_is_a_native_400_before_foreign_egress() {
     for site in ["system", "message", "tool_result"] {
         for text in [
-            Value::Null,
+            json!(null),
             json!(123),
             json!(true),
             json!({"lost":"content"}),
@@ -173,11 +175,11 @@ fn present_wrong_typed_anthropic_text_is_a_native_400_before_foreign_egress() {
             let error = protocol_for("anthropic")
                 .unwrap()
                 .reader()
-                .read_request(&body)
+                .read_request(&tree::shared(&body))
                 .expect_err("present wrong-typed text cannot become empty content");
             assert_eq!(error.provider_signal.as_deref(), Some("ir_parse"));
 
-            let raw = serde_json::to_vec(&body).unwrap();
+            let raw = tree::bytes(&body);
             let translated = hop("anthropic", "openai", &body, &raw);
             let error = translated
                 .outcome
@@ -186,7 +188,7 @@ fn present_wrong_typed_anthropic_text_is_a_native_400_before_foreign_egress() {
             assert_eq!(error.envelope, "anthropic");
             let refusal = answered(&SevensHost, &error);
             assert_eq!(refusal.status, 400);
-            let wire: Value = serde_json::from_slice(&refusal.body).unwrap();
+            let wire: Value = tree::read(&refusal.body);
             assert_eq!(wire["type"], "error");
             assert_eq!(wire["error"]["type"], "invalid_request_error");
             assert_eq!(
@@ -214,18 +216,18 @@ fn absent_and_string_anthropic_text_keep_existing_reader_semantics() {
             protocol_for("anthropic")
                 .unwrap()
                 .reader()
-                .read_request(&body)
+                .read_request(&tree::shared(&body))
                 .expect("missing text remains lenient and string text remains valid");
-            let raw = serde_json::to_vec(&body).unwrap();
+            let raw = tree::bytes(&body);
             hop("anthropic", "openai", &body, &raw)
                 .outcome
                 .expect("the accepted shape still translates");
         }
     }
     let body = anthropic_request(json!({"type":"text","text":"keep this"}), "message");
-    let raw = serde_json::to_vec(&body).unwrap();
+    let raw = tree::bytes(&body);
     let translated = hop("anthropic", "openai", &body, &raw).outcome.unwrap();
-    let wire: Value = serde_json::from_slice(&translated.bytes).unwrap();
+    let wire: Value = tree::read(&translated.bytes);
     assert_eq!(
         wire["messages"][0]["content"],
         json!([{"type":"text","text":"keep this"}])
@@ -235,7 +237,7 @@ fn absent_and_string_anthropic_text_keep_existing_reader_semantics() {
 #[test]
 fn native_anthropic_wrong_typed_text_still_relays_byte_for_byte() {
     let raw = br#"{ "model":"m", "max_tokens":100, "messages":[{"role":"user","content":[{"type":"text","text":{"preserve":"native"}}]}] }"#;
-    let body: Value = serde_json::from_slice(raw).unwrap();
+    let body: Value = tree::read(raw);
     let translated = hop("anthropic", "anthropic", &body, raw);
     assert!(!translated.crossed);
     let out = translated
@@ -248,7 +250,7 @@ fn native_anthropic_wrong_typed_text_still_relays_byte_for_byte() {
 #[test]
 fn anthropic_response_text_rejects_present_wrong_types_and_keeps_absent_or_strings() {
     for text in [
-        Value::Null,
+        json!(null),
         json!(123),
         json!(true),
         json!({"lost":"content"}),
@@ -259,7 +261,7 @@ fn anthropic_response_text_rejects_present_wrong_types_and_keeps_absent_or_strin
         let error = protocol_for("anthropic")
             .unwrap()
             .reader()
-            .read_response(&SevensHost, &body)
+            .read_response(&SevensHost, &tree::shared(&body))
             .expect_err("malformed upstream text cannot become a successful empty answer");
         assert_eq!(error.provider_signal.as_deref(), Some("ir_parse"));
     }
@@ -273,7 +275,7 @@ fn anthropic_response_text_rejects_present_wrong_types_and_keeps_absent_or_strin
         let ir = protocol_for("anthropic")
             .unwrap()
             .reader()
-            .read_response(&SevensHost, &body)
+            .read_response(&SevensHost, &tree::shared(&body))
             .expect("accepted response text keeps existing semantics");
         assert_eq!(ir.content, vec![crate::codec::ir::IrBlock::text(expected)]);
         assert_eq!((ir.usage.input_tokens, ir.usage.output_tokens), (7, 9));
@@ -287,7 +289,7 @@ fn anthropic_model_list_emits_required_nullable_unknown_metadata() {
     let required = spec["components"]["schemas"]["ModelInfo"]["required"]
         .as_array()
         .unwrap();
-    let wire = envelope(&["first", "last"]);
+    let wire = tree::own(&envelope(&["first", "last"]));
     assert_eq!(wire["has_more"], false);
     assert_eq!(wire["first_id"], "first");
     assert_eq!(wire["last_id"], "last");
@@ -306,7 +308,7 @@ fn anthropic_model_list_emits_required_nullable_unknown_metadata() {
         for key in ["capabilities", "max_input_tokens", "max_tokens"] {
             assert_eq!(
                 model.get(key),
-                Some(&Value::Null),
+                Some(&json!(null)),
                 "unknown {key} must be explicit null"
             );
         }
@@ -316,7 +318,7 @@ fn anthropic_model_list_emits_required_nullable_unknown_metadata() {
         assert_eq!(model["created_at"], "1970-01-01T00:00:00Z");
     }
     assert_eq!(
-        envelope(&[]),
+        tree::own(&envelope(&[])),
         json!({"data":[],"has_more":false,"first_id":null,"last_id":null})
     );
 }

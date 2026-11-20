@@ -4,7 +4,7 @@
 use crate::common;
 
 use crate::exchange::reply::relay::{End, Relay, RelayCtx};
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 
 fn delivered(protocol: &str, operation: OpVerb, body: &[u8], cap: usize, chunk: usize) -> End {
     let handler = crate::codec::DECLS

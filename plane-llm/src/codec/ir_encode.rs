@@ -102,7 +102,7 @@ pub(crate) fn synth_response_tool_call_id(ordinal: usize, name: &str) -> String 
 /// (parsed; a malformed string is kept verbatim as a `String` so nothing is lost).
 pub(crate) fn tool_input_from_arguments(v: Option<&serde_json::Value>) -> serde_json::Value {
     match v {
-        Some(serde_json::Value::String(s)) => crate::codec::json::parse_str(s)
+        Some(serde_json::Value::String(s)) => crate::codec::json::legacy::parse_str(s)
             .unwrap_or_else(|_| serde_json::Value::String(s.clone())),
         Some(other) => other.clone(),
         None => serde_json::json!({}),

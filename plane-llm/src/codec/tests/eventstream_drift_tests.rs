@@ -7,15 +7,15 @@
 //! concatenation, including a trailing partial frame at every split and a malformed prelude.
 
 use super::*;
+use crate::common::tree::{self, JsonContainerTrait, JsonValueTrait, Value};
 
-fn fixture() -> serde_json::Value {
+fn fixture() -> Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/plane-copies/eventstream-frames.json");
-    serde_json::from_str(&std::fs::read_to_string(path).expect("fixture readable"))
-        .expect("fixture is JSON")
+    tree::read_str(&std::fs::read_to_string(path).expect("fixture readable"))
 }
 
-fn bytes(v: &serde_json::Value) -> Vec<u8> {
+fn bytes(v: &Value) -> Vec<u8> {
     ::hex::decode(v.as_str().expect("hex string")).expect("hex")
 }
 

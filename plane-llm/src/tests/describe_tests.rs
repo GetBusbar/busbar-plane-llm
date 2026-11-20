@@ -5,6 +5,7 @@
 //! core would refuse at `add` is caught here first.
 
 use super::*;
+use crate::common::tree::{self, JsonContainerTrait, Value};
 use std::collections::BTreeSet;
 
 /// A describe TEXT: at most 128 bytes of `[A-Za-z0-9._-]`.
@@ -13,6 +14,125 @@ fn charset(text: &str) -> bool {
         && text
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// The AUTH_* mask core reads for a route: the one it states, or, when it states 0, the one the loader
+/// gives it from its caller class (`route1::caller_mask`, the contract's one class-to-mask rule).
+fn mask(r: &Route) -> u32 {
+    if r.auth == 0 {
+        busbar_plugin_abi::vocab::route1::caller_mask(r.caller, r.flags)
+    } else {
+        r.auth
+    }
+}
+
+/// Whether a path segment is a parameter (`{name}` or `{*name}`).
+fn is_param(segment: &str) -> bool {
+    segment.starts_with('{')
+}
+
+/// THE DECLARED PATHS MOUNT IN CORE'S ROUTER: a catch-all segment (`{*rest}`) owns everything below
+/// its parent there, so no other declared path may continue below that same parent (core's router
+/// refuses the overlap and every boot is BUSBAR-9007: `/model/{model}/converse` beside
+/// `/model/{*rest}`). Bedrock's operations are each declared explicitly instead: invoke, its response
+/// stream, Converse, ConverseStream and CountTokens.
+#[test]
+fn no_declared_path_continues_below_a_catch_all() {
+    for a in ROUTES {
+        let catch_all: Vec<&str> = a.path.split('/').collect();
+        let Some(at) = catch_all.iter().position(|s| s.starts_with("{*")) else {
+            continue;
+        };
+        for b in ROUTES.iter().filter(|b| b.path != a.path) {
+            let other: Vec<&str> = b.path.split('/').collect();
+            if other.len() <= at {
+                continue;
+            }
+            let same_parent = catch_all[..at]
+                .iter()
+                .zip(&other[..at])
+                .all(|(x, y)| x == y || (is_param(x) && is_param(y)));
+            assert!(
+                !same_parent,
+                "{} continues below the catch-all {}",
+                b.path, a.path
+            );
+        }
+    }
+    let bedrock: BTreeSet<&str> = ROUTES
+        .iter()
+        .filter(|r| r.path.starts_with("/model/"))
+        .map(|r| r.path)
+        .collect();
+    assert_eq!(
+        bedrock,
+        BTreeSet::from([
+            "/model/{model}/invoke",
+            "/model/{model}/invoke-with-response-stream",
+            "/model/{model}/converse",
+            "/model/{model}/converse-stream",
+            "/model/{model}/count-tokens",
+        ])
+    );
+    for r in ROUTES.iter().filter(|r| r.path.starts_with("/model/")) {
+        assert_eq!(r.cred_header, Some("authorization"), "{}", r.path);
+        assert_eq!(r.methods, POST, "{}", r.path);
+        assert_eq!(
+            r.states_usage,
+            !r.path.ends_with("/count-tokens"),
+            "Bedrock bills no token count: {}",
+            r.path
+        );
+    }
+}
+
+/// Whether two distinct route patterns collide in core's router, by core's own rule
+/// (ROUTE-CONFLICT-REFUSE, `port_routes::patterns_conflict`): walking segment by segment, equal
+/// literals continue, differing literals or a literal beside a parameter or catch-all diverge, and two
+/// parameters of different names, a parameter beside a catch-all, or two catch-alls collide.
+fn patterns_conflict(a: &str, b: &str) -> bool {
+    let catch_all = |s: &str| s.starts_with("{*") && s.ends_with('}');
+    let param = |s: &str| s.starts_with('{') && s.ends_with('}') && !catch_all(s);
+    for (x, y) in a.split('/').zip(b.split('/')) {
+        let literal = |s: &str| !catch_all(s) && !param(s);
+        if literal(x) && literal(y) {
+            if x != y {
+                return false;
+            }
+        } else if literal(x) || literal(y) {
+            return false;
+        } else if param(x) && param(y) {
+            if x != y {
+                return true;
+            }
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+/// CORE MOUNTS THE WHOLE DECLARED TABLE: core refuses a plane at admission when two routes of one
+/// mounted surface (data, admin, recovery) collide in its router (BUSBAR-9007 "route pattern
+/// /{pool}/v1/messages conflicts with /{provider}/{model}/v1/messages"); one pattern declared twice
+/// collides only when the routes share a method.
+#[test]
+fn no_two_declared_routes_conflict_in_core_s_router() {
+    let surface = |r: &Route| r.flags & (plane::ROUTE_ADMIN | plane::ROUTE_RECOVERY);
+    for (i, a) in ROUTES.iter().enumerate() {
+        for b in ROUTES[i + 1..].iter().filter(|b| surface(b) == surface(a)) {
+            let clash = if a.path == b.path {
+                a.methods & b.methods != 0
+            } else {
+                patterns_conflict(a.path, b.path)
+            };
+            assert!(!clash, "route pattern {} conflicts with {}", a.path, b.path);
+        }
+    }
+    // The 1.5.5 convenience surfaces keep their paths; they share their first segment's name.
+    let paths: BTreeSet<&str> = ROUTES.iter().map(|r| r.path).collect();
+    assert!(paths.contains("/{name}/v1/messages"));
+    assert!(paths.contains("/{name}/{model}/v1/messages"));
 }
 
 #[test]
@@ -29,21 +149,31 @@ fn the_routes_follow_the_describe_rules() {
             );
             assert_eq!(r.methods, GET, "a recovery route is GET only");
             assert_eq!(
-                r.auth,
+                mask(r),
                 plane::AUTH_PRINCIPAL,
                 "a recovery route is AUTH_PRINCIPAL"
             );
         } else if r.flags & plane::ROUTE_CATALOG != 0 {
             assert_eq!(special, 0);
             assert_eq!(r.methods, GET, "a catalog route is a listing");
+        } else if r.flags & plane::ROUTE_ADMIN != 0 {
+            assert_eq!(
+                r.flags,
+                plane::ROUTE_ADMIN,
+                "ROUTE_ADMIN combines with no bit"
+            );
+            assert_eq!(r.methods, GET, "an admin view is GET only");
+            assert_eq!(
+                mask(r),
+                plane::AUTH_OPERATOR,
+                "an admin route is AUTH_OPERATOR"
+            );
+            assert!(r.cred_header.is_none());
         }
-        assert_eq!(
-            r.flags & (plane::ROUTE_ADMIN | plane::ROUTE_LINE | plane::ROUTE_UPGRADE),
-            0
-        );
+        assert_eq!(r.flags & (plane::ROUTE_LINE | plane::ROUTE_UPGRADE), 0);
         assert!(r.path.starts_with('/'));
         if let Some(h) = r.cred_header {
-            assert!(r.auth & (plane::AUTH_PRINCIPAL | plane::AUTH_OPTIONAL) != 0);
+            assert!(mask(r) & (plane::AUTH_PRINCIPAL | plane::AUTH_OPTIONAL) != 0);
             assert!(h.len() <= 128 && h.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'));
         }
     }
@@ -57,6 +187,27 @@ fn only_the_webhook_receiver_is_core_verified_and_it_is_post_only() {
         if signed {
             assert_eq!(r.methods, POST);
         }
+    }
+}
+
+/// THE ROUTE MASK IS RETIRING (E01 phase 2: `RouteRec.auth` must be 0): every route but the webhook
+/// receiver states its caller class alone, and the mask the loader gives it from that class is exactly
+/// the one it stated before (a data, catalog or recovery route a principal's, an admin view an
+/// operator's), so core admits every route as it did.
+#[test]
+fn every_route_but_the_webhook_states_its_caller_class_alone() {
+    for r in ROUTES {
+        if r.id == id::WEBHOOK {
+            continue;
+        }
+        assert_eq!(r.auth, 0, "route {} states a mask", r.id);
+        assert_eq!(r.caller, plane::CALLER_HOLDER, "route {}", r.id);
+        let before = if r.flags & plane::ROUTE_ADMIN != 0 {
+            plane::AUTH_OPERATOR
+        } else {
+            plane::AUTH_PRINCIPAL
+        };
+        assert_eq!(mask(r), before, "route {}", r.id);
     }
 }
 
@@ -176,15 +327,14 @@ fn the_usage_classes_are_unique_well_formed_and_cover_every_class_the_codec_repo
 /// is the closed object IF §8.6 provider keys require; the dialects' static options are its patterns.
 #[test]
 fn the_provider_schema_owns_the_entry_keys_but_protocol() {
-    let schema: serde_json::Value =
-        serde_json::from_str(&provider_schema()).expect("a JSON schema");
+    let schema: Value = tree::read_str(&provider_schema());
     assert_eq!(schema["type"], "object");
     assert_eq!(schema["additionalProperties"], false);
     let owned: BTreeSet<String> = schema["properties"]
         .as_object()
         .unwrap()
-        .keys()
-        .cloned()
+        .iter()
+        .map(|(key, _)| key.to_string())
         .collect();
     let want: BTreeSet<String> = [
         "error_map",
@@ -198,7 +348,11 @@ fn the_provider_schema_owns_the_entry_keys_but_protocol() {
     .collect();
     assert_eq!(owned, want);
     assert!(!owned.contains("protocol"));
-    assert_eq!(schema["required"], serde_json::json!(["error_map"]));
+    // docs/providers.md: `error_map` is optional (default `{}`), so a catalog entry without one loads.
+    assert!(
+        schema.as_object().unwrap().get(&"required").is_none(),
+        "the plane requires no provider key"
+    );
     let row = &schema["properties"]["model_capabilities"]["items"];
     assert_eq!(
         row["additionalProperties"], false,
@@ -210,10 +364,10 @@ fn the_provider_schema_owns_the_entry_keys_but_protocol() {
 /// parameter exactly, so a 1.5.5 provider block naming one still loads; a credential field matches none.
 #[test]
 fn every_dialect_option_is_a_provider_schema_pattern() {
-    let schema: serde_json::Value = serde_json::from_str(&provider_schema()).unwrap();
+    let schema: Value = tree::read_str(&provider_schema());
     let patterns = schema["patternProperties"].as_object().unwrap();
     let matches = |key: &str| {
-        patterns.keys().any(|pattern| {
+        patterns.iter().any(|(pattern, _)| {
             let body = pattern.trim_start_matches('^').trim_end_matches('$');
             // Each pattern is a sequence of `[Xx]` classes and literal characters.
             let mut want = body.chars().peekable();
@@ -280,4 +434,247 @@ fn only_the_input_and_output_token_classes_carry_an_expected_amount() {
             assert!(expected.is_nan(), "{class}");
         }
     }
+}
+
+/// THE EIGHT v1.5.5 ENDPOINTS ARE DECLARED (inbound gap G5): embeddings, moderations, images, the
+/// three audio operations, Cohere embed and rerank. Each is a POST a principal calls, walks core's
+/// pools and opens a unit, as chat does. The codec already serves each path; without its route
+/// core never mounts it.
+#[test]
+fn the_eight_one_shot_endpoints_are_declared() {
+    use crate::route_record::{Admission, Callers, Money, Scope};
+    let wanted = [
+        "/v1/embeddings",
+        "/v1/moderations",
+        "/v1/images/generations",
+        "/v1/audio/transcriptions",
+        "/v1/audio/translations",
+        "/v1/audio/speech",
+        "/v2/embed",
+        "/v2/rerank",
+    ];
+    for path in wanted {
+        let route = ROUTES
+            .iter()
+            .find(|route| route.path == path)
+            .unwrap_or_else(|| panic!("{path} is not declared"));
+        assert_eq!(route.methods, POST, "{path}");
+        assert_eq!(route.flags, 0, "{path}");
+        assert_eq!(mask(route), plane::AUTH_PRINCIPAL, "{path}");
+        assert_eq!(
+            route.admission,
+            Admission {
+                scope: Scope::Walk("pool"),
+                money: Money::Unit,
+                callers: Callers::Shared,
+            },
+            "{path}"
+        );
+    }
+}
+
+/// EVERY ROUTE STATES ITS RECORD, and the record agrees with the route's class and callers: a
+/// listing walks the key's pools and moves no money; the signed webhook states scope none and
+/// money none; every other route walks `pool` with a unit. No route keeps state per caller.
+#[test]
+fn every_route_states_a_record_that_fits_its_class() {
+    use crate::route_record::{Callers, Money, Scope};
+    for route in ROUTES {
+        assert_eq!(route.admission.callers, Callers::Shared, "{}", route.path);
+        if route.flags & plane::ROUTE_CATALOG != 0 {
+            assert_eq!(route.admission.scope, Scope::Walk("pool"), "{}", route.path);
+            assert_eq!(route.admission.money, Money::None, "{}", route.path);
+        } else if route.auth == plane::AUTH_SIGNED_INGRESS || route.flags & plane::ROUTE_ADMIN != 0
+        {
+            assert_eq!(route.admission.scope, Scope::None, "{}", route.path);
+            assert_eq!(route.admission.money, Money::None, "{}", route.path);
+        } else {
+            assert_eq!(mask(route), plane::AUTH_PRINCIPAL, "{}", route.path);
+            assert_eq!(route.admission.scope, Scope::Walk("pool"), "{}", route.path);
+            // The token count included: a unit opens, so core counts it against the request limits.
+            assert_eq!(route.admission.money, Money::Unit, "{}", route.path);
+        }
+    }
+}
+
+/// THE TOKEN COUNT IS DECLARED beside Messages and governed as one (owner ruling, 19 Nov): the same
+/// method, callers and caller class, the key's pools walked under `pool` (an ungranted model is refused
+/// before any dial), and the same admission: a unit opens, so core admits the count against the key's
+/// and its groups' request limits and seals its one audit record. No money moves on it: the plane states
+/// no usage and no request fee for a count (`plane_tests`).
+#[test]
+fn the_count_tokens_route_is_declared_beside_messages_and_admitted_as_one() {
+    use crate::route_record::{Admission, Callers, Money, Scope};
+    let find = |path: &str| {
+        ROUTES
+            .iter()
+            .find(|r| r.path == path)
+            .unwrap_or_else(|| panic!("{path} is not declared"))
+    };
+    let messages = find("/v1/messages");
+    let count = find("/v1/messages/count_tokens");
+    assert_eq!(count.id, id::COUNT_TOKENS);
+    assert_eq!(
+        (
+            count.methods,
+            count.flags,
+            count.caller,
+            count.auth,
+            count.cred_header
+        ),
+        (
+            messages.methods,
+            messages.flags,
+            messages.caller,
+            messages.auth,
+            messages.cred_header
+        )
+    );
+    assert_eq!(
+        count.admission,
+        Admission {
+            scope: Scope::Walk("pool"),
+            money: Money::Unit,
+            callers: Callers::Shared,
+        }
+    );
+    assert_eq!(count.admission, messages.admission);
+}
+
+#[test]
+fn session_ceiling_is_stated_as_300_seconds() {
+    // D_SESSION_CEILING_S (0x019C) is a U64Rec in whole seconds; the LLM plane states 300 s.
+    assert_eq!(tag::D_SESSION_CEILING_S, 0x019C);
+    let body = session_ceiling_item();
+    assert_eq!(body, 300u64.to_le_bytes().to_vec());
+}
+
+/// THE PLANE OWNS ONE ROOT TERM (ARCH D1, D1b): `pools`, and the 1.5.5 roots it adopts move into it.
+/// `limits.request_body_max_bytes` is never moved: it is core's inbound body cap as well.
+#[test]
+fn the_root_term_is_pools_and_the_legacy_roots_move_into_it() {
+    assert_eq!(crate::pools::ROOT_TERM, "pools");
+    let froms: BTreeSet<&str> = ADOPTED_ROOTS.iter().map(|(from, _)| *from).collect();
+    assert_eq!(froms.len(), ADOPTED_ROOTS.len(), "a root is adopted twice");
+    assert!(ADOPTED_ROOTS.len() <= 32);
+    assert!(froms.contains("models"));
+    assert!(froms.contains("limits.default_max_tokens"));
+    assert!(froms.contains("limits.reasoning_effort_budgets"));
+    assert!(!froms.contains("limits.request_body_max_bytes"));
+    for (from, into) in ADOPTED_ROOTS {
+        for path in [from, into] {
+            assert!(
+                path.len() <= 128
+                    && path.split('.').all(|label| !label.is_empty()
+                        && label.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')),
+                "{path}"
+            );
+        }
+    }
+}
+
+/// Every route states its caller class, and the class means what its older auth mask means: the
+/// webhook receiver is the one signed sender, every other route a credential holder's.
+#[test]
+fn every_route_states_the_caller_class_its_mask_means() {
+    for r in ROUTES {
+        let class = if r.auth == plane::AUTH_SIGNED_INGRESS {
+            plane::CALLER_SIGNED
+        } else {
+            plane::CALLER_HOLDER
+        };
+        assert_eq!(r.caller, class, "route {}", r.id);
+    }
+}
+
+/// THE ADMIN VIEWS (ARCH D4): `/pools` and `/models` are the plane's ROUTE_ADMIN routes, and the OpenAPI
+/// fragment covers exactly them and states no `security` (core adds its admin auth).
+#[test]
+fn the_admin_views_are_declared_with_their_fragment() {
+    let admin: BTreeSet<&str> = ROUTES
+        .iter()
+        .filter(|r| r.flags & plane::ROUTE_ADMIN != 0)
+        .map(|r| r.path)
+        .collect();
+    assert_eq!(admin, BTreeSet::from(["/models", "/pools"]));
+    let fragment: Value = tree::read_str(ADMIN_OPENAPI);
+    let paths: BTreeSet<&str> = fragment
+        .as_object()
+        .expect("an object")
+        .iter()
+        .map(|(key, _)| key)
+        .filter(|key| *key != "components")
+        .collect();
+    assert_eq!(paths, admin);
+    assert!(!ADMIN_OPENAPI.contains("\"security\""));
+}
+
+/// THE DOCUMENTED SPANS ARE STATED (observability.md, request-path spans): `named`, `adhoc`,
+/// `gemini_ingress`, `bedrock_converse` and `bedrock_converse_stream` each on their route, the Anthropic
+/// Messages route none, and the two label facts `ingress` and `op` are declared (FK_LABEL) so core's
+/// `forward` span keeps its four documented fields.
+#[test]
+fn the_documented_spans_are_stated() {
+    let spans: Vec<(&str, &str)> = ROUTES
+        .iter()
+        .filter_map(|r| r.span.map(|s| (r.path, s)))
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            ("/v1beta/models/{*rest}", "gemini_ingress"),
+            ("/v1/models/{*rest}", "gemini_ingress"),
+            ("/model/{model}/converse", "bedrock_converse"),
+            ("/model/{model}/converse-stream", "bedrock_converse_stream"),
+            ("/{pool}/v1/messages", "named"),
+            ("/{provider}/{model}/v1/messages", "adhoc"),
+        ]
+    );
+    for r in ROUTES.iter().filter(|r| r.path == "/v1/messages") {
+        assert!(r.span.is_none(), "a route read as Anthropic states no span");
+    }
+    for r in ROUTES {
+        if let Some(name) = r.span {
+            assert!(
+                name.len() <= 32
+                    && name.starts_with(|c: char| c.is_ascii_lowercase())
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+                "{name}"
+            );
+            assert!(!matches!(name, "forward" | "forward_once"), "{name}");
+        }
+    }
+    let labels: Vec<(u32, &str)> = LABEL_FACTS.to_vec();
+    assert_eq!(labels, [(0x300, "ingress"), (0x301, "op")]);
+    for (key, name) in labels {
+        assert!((plane::FACT_KEY_FIRST..=plane::FACT_KEY_LAST).contains(&key));
+        assert!(charset(name));
+    }
+}
+
+/// Every 1.5.5 usage column, API member and rate-card field maps to a class this plane declares, and
+/// every token class has its 1.5.5 names.
+#[test]
+fn every_legacy_name_maps_to_a_declared_class() {
+    let classes: BTreeSet<&str> = usage_classes().map(|(class, _)| class).collect();
+    let froms: BTreeSet<&str> = LEGACY_CLASSES.iter().map(|(from, _)| *from).collect();
+    assert_eq!(
+        froms.len(),
+        LEGACY_CLASSES.len(),
+        "a legacy name is listed twice"
+    );
+    assert!(LEGACY_CLASSES.len() <= 64);
+    for (from, class) in LEGACY_CLASSES {
+        assert!(classes.contains(class), "{from} -> {class}");
+    }
+    for token in TOKEN_CLASSES {
+        assert!(
+            LEGACY_CLASSES.iter().any(|(_, class)| *class == token),
+            "{token} has its 1.5.5 names"
+        );
+    }
+    assert_eq!(MEMBER_PATH, "/models/*");
+    assert_eq!(GROUP_PATH, "/*");
 }

@@ -7,15 +7,15 @@
 use crate::common;
 
 use crate::codec::eventstream::{encode_exception_frame, encode_frame};
+use crate::common::tree::{self, json, JsonValueTrait, Value};
 use crate::exchange::arrive::{arrive, Arrived};
 use crate::exchange::attempt::{build, stream_intent, upstream_path, FarRequest};
 use crate::exchange::handler_of;
 use crate::exchange::invoke::{self, Transcoder};
 use crate::exchange::reply::{At, Reply, ReplyCtx, Verdict};
 use crate::exchange::shaping::Shaping;
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 use common::TestHost;
-use serde_json::{json, Value};
 
 /// The handle every codec call here is handed.
 const HOST: &dyn crate::codec::cells::CodecHost = &TestHost;
@@ -23,7 +23,7 @@ const HOST: &dyn crate::codec::cells::CodecHost = &TestHost;
 /// A Bedrock provider (its own dialect, SigV4), one model served over it in Converse and one over
 /// the invoke envelope, and an Anthropic provider for the carried dialect's own lane.
 fn shaping() -> Shaping {
-    Shaping::from_settings(&json!({
+    Shaping::from_settings(&tree::shared(&json!({
         "providers": {
             "aws": { "protocol": "bedrock", "base_url": "https://bedrock-runtime.us-east-1.amazonaws.com" },
             "ant": { "protocol": "anthropic", "base_url": "https://anthropic.example" }
@@ -39,7 +39,7 @@ fn shaping() -> Shaping {
             "claude": { "provider": "ant" }
         },
         "pools": { "p": { "members": ["claude-invoke"] } }
-    }))
+    })))
     .expect("reads")
 }
 
@@ -88,10 +88,10 @@ fn a_model_naming_the_envelope_is_served_in_the_carried_dialect_over_it() {
 
 #[test]
 fn a_provider_never_defaults_to_the_envelope() {
-    let refused = Shaping::from_settings(&json!({
+    let refused = Shaping::from_settings(&tree::shared(&json!({
         "providers": { "aws": { "protocol": "bedrock-invoke", "base_url": "https://x.example" } },
         "models": { "m": { "provider": "aws" } }
-    }))
+    })))
     .unwrap_err();
     assert_eq!(
         refused,
@@ -132,7 +132,7 @@ fn a_carried_dialect_caller_is_relayed_inside_the_envelope() {
     assert!(r
         .target
         .starts_with("/model/anthropic.claude-3-5-sonnet-20240620-v1"));
-    let sent: Value = serde_json::from_slice(&r.body).expect("json");
+    let sent: Value = tree::read(&r.body);
     assert_eq!(sent.get("model"), None, "the model rides the target");
     assert_eq!(sent.get("stream"), None, "the operation says it streams");
     assert_eq!(sent["anthropic_version"], "bedrock-2023-05-31");
@@ -157,7 +157,7 @@ fn a_whole_answer_is_asked_for_on_the_plain_operation() {
     let (a, h) = arrived(body, &[]);
     let r = build(HOST, &a, &h, &shaping(), "p", "claude-invoke").expect("built");
     assert!(r.target.ends_with("/invoke"), "{}", r.target);
-    let sent: Value = serde_json::from_slice(&r.body).expect("json");
+    let sent: Value = tree::read(&r.body);
     assert_eq!(sent.get("anthropic_beta"), None, "no beta flags, no member");
     assert_ne!(field(&r, "accept"), [invoke::EVENTSTREAM.as_bytes()]);
 }
@@ -187,9 +187,9 @@ fn the_body_edit_keeps_every_other_byte() {
 
 /// One Anthropic stream event as Bedrock frames it: a `chunk` whose `bytes` are the event, base64.
 fn chunk(event: &Value) -> Vec<u8> {
-    let raw = serde_json::to_vec(event).expect("json");
+    let raw = tree::bytes(event);
     let payload = json!({ "bytes": busbar_contract::media::base64_encode(&raw) });
-    encode_frame("chunk", &serde_json::to_vec(&payload).expect("json"))
+    encode_frame("chunk", &tree::bytes(&payload))
 }
 
 fn events() -> Vec<Value> {
@@ -211,7 +211,7 @@ fn a_stream_is_reframed_into_the_carried_dialects_events_byte_for_byte() {
         want.extend_from_slice(
             format!("event: {}\ndata: ", e["type"].as_str().unwrap()).as_bytes(),
         );
-        want.extend_from_slice(&serde_json::to_vec(&e).unwrap());
+        want.extend_from_slice(&tree::bytes(&e));
         want.extend_from_slice(b"\n\n");
     }
     for step in [1, 7, 64, wire.len()] {
@@ -250,15 +250,12 @@ fn a_refusal_is_restated_in_the_carried_dialects_error_envelope() {
     )];
     let body = invoke::error_body(head, br#"{"message":"max_tokens: field required"}"#);
     assert_eq!(
-        serde_json::from_slice::<Value>(&body).expect("json"),
+        tree::read(&body),
         json!({"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: field required"}})
     );
     let throttled: &[(&[u8], &[u8])] = &[(b"x-amzn-errortype", b"ThrottlingException")];
     let body = invoke::error_body(throttled, br#"{"message":"Too many requests"}"#);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&body).expect("json")["error"]["type"],
-        "rate_limit_error"
-    );
+    assert_eq!(tree::read(&body)["error"]["type"], "rate_limit_error");
 }
 
 /// THE MONEY READ: a streamed answer over the envelope reaches the carried dialect's caller as that
@@ -274,7 +271,7 @@ fn a_streamed_answer_meters_the_carried_dialects_usage() {
         arrived: &a,
         lane,
         intent: stream_intent(handler_of(&a).expect("a handler"), a.parsed.as_ref()),
-        passthrough: false,
+        caller_owned: false,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
     };
     let head: &[(&[u8], &[u8])] = &[(b"content-type", invoke::EVENTSTREAM.as_bytes())];

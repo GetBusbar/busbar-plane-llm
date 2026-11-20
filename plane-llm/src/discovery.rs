@@ -113,7 +113,8 @@ impl Codex {
             .iter()
             .map(|profile| Descriptor::of(profile, MAX_PROFILES - 1))
             .collect();
-        let body = crate::codec::json::to_vec(&Catalog { models }).map_err(config_refusal)?;
+        let body =
+            crate::codec::json::legacy::to_vec(&Catalog { models }).map_err(config_refusal)?;
         if body.len() > MAX_CATALOG_BYTES {
             return Err(config_refusal(
                 "Codex discovery exceeds the 1048576-byte catalog bound",
@@ -138,7 +139,7 @@ impl Codex {
                 }
             }
         }
-        crate::codec::json::to_vec(&Catalog { models })
+        crate::codec::json::legacy::to_vec(&Catalog { models })
             .map_err(|_| "the Codex catalog could not be encoded")
     }
 }
@@ -358,7 +359,7 @@ mod tests {
                 .iter()
                 .map(|profile| Descriptor::of(profile, MAX_PROFILES - 1))
                 .collect();
-            crate::codec::json::to_vec(&Catalog { models })
+            crate::codec::json::legacy::to_vec(&Catalog { models })
                 .unwrap()
                 .len()
         };

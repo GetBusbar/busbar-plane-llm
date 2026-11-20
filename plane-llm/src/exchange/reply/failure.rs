@@ -4,8 +4,9 @@
 
 use crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH;
 use crate::codec::protocol::{HeadFields, KIND_AUTHENTICATION};
-use busbar_contract::operation::OpVerb;
-use busbar_contract::upstream::{CanonicalSignal, Disposition, RawUpstreamError, StatusClass};
+use crate::sdk::operation::OpVerb;
+use crate::sdk::upstream::{CanonicalSignal, RawUpstreamError};
+use busbar_contract::upstream::{Disposition, StatusClass};
 
 use super::super::decl;
 use super::super::refuse::{render, Rendered};
@@ -205,8 +206,8 @@ pub struct Judged {
     pub answer: Rendered,
 }
 
-/// JUDGE a far-end error: `passthrough` says the far end was reached with the caller's own
-/// credential (the kernel's fact), whose 401 or 403 is the caller's and is relayed unjudged.
+/// JUDGE a far-end error: `caller_owned` says the member is the caller's own (core's fact), whose 401 or
+/// 403 is the caller's and is relayed unjudged.
 #[must_use]
 pub fn judge(
     host: &dyn crate::codec::cells::CodecHost,
@@ -214,10 +215,10 @@ pub fn judge(
     egress: &str,
     operation: OpVerb,
     error_map: &foldhash::HashMap<String, String>,
-    passthrough: bool,
+    caller_owned: bool,
     far: &FarError<'_>,
 ) -> Judged {
-    if passthrough && (far.status == 401 || far.status == 403) {
+    if caller_owned && (far.status == 401 || far.status == 403) {
         return Judged {
             signal: None,
             disposition: Disposition::ClientFault,

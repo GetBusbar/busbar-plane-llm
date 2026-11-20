@@ -5,10 +5,11 @@
 
 use crate::common;
 
+use crate::common::tree::{self, json};
 use crate::exchange::reply::whole::{translate, WholeCtx, WholeEnd};
-use busbar_contract::{billing::Billing, operation::OpVerb};
+use crate::sdk::operation::OpVerb;
+use busbar_contract::billing::Billing;
 use common::SevensHost;
-use serde_json::{json, Value};
 
 fn context(egress: &str, wants_stream: bool) -> WholeCtx<'_> {
     WholeCtx {
@@ -29,7 +30,7 @@ fn context(egress: &str, wants_stream: bool) -> WholeCtx<'_> {
 fn failed_responses_return_502_and_keep_normalized_reported_tokens() {
     for wants_stream in [false, true] {
         for error in [
-            Value::Null,
+            json!(null),
             json!({"code":"server_error"}),
             json!({"type":"rate_limit_exceeded"}),
         ] {
@@ -40,7 +41,7 @@ fn failed_responses_return_502_and_keep_normalized_reported_tokens() {
                 &SevensHost,
                 &context("responses", wants_stream),
                 200,
-                &serde_json::to_vec(&body).unwrap(),
+                &tree::bytes(&body),
             );
             assert_eq!(answer.end, WholeEnd::FailedGeneration);
             assert_eq!(answer.answer.status, 502);

@@ -4,7 +4,7 @@
 use crate::common;
 
 use crate::exchange::reply::relay::{Relay, RelayCtx};
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 
 #[test]
 fn capped_titan_embedding_preserves_root_input_tokens_for_every_chunk_size() {

@@ -26,8 +26,8 @@ fn rerank_resp_billing_counts_search_units_as_an_open_class() {
     );
 }
 
-use busbar_contract::ir::facts::{ContentItem, IrFacts};
-use busbar_contract::operation::OpVerb;
+use crate::sdk::ir::facts::{ContentItem, IrFacts};
+use crate::sdk::operation::OpVerb;
 
 #[test]
 fn rerank_projects_query_and_every_document() {

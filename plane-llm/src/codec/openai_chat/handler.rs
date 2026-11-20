@@ -17,7 +17,7 @@ use crate::codec::leaf_codec::LeafCodec;
 #[cfg(test)]
 use crate::codec::cells::OperationHandler;
 use crate::codec::cells::{EgressCtx, WireBody};
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 use busbar_contract::SlabBytes;
 use bytes::Bytes;
 use serde::Serialize;
@@ -33,7 +33,11 @@ const PATH_CHAT_COMPLETIONS: &str = "/v1/chat/completions";
 const PATH_EMBEDDINGS: &str = "/v1/embeddings";
 const PATH_MODERATIONS: &str = "/v1/moderations";
 const PATH_IMAGES_GENERATIONS: &str = "/v1/images/generations";
-const PATH_AUDIO_TRANSCRIPTIONS: &str = "/v1/audio/transcriptions";
+pub(crate) const PATH_AUDIO_TRANSCRIPTIONS: &str = "/v1/audio/transcriptions";
+/// Translation into English: the transcription form on its own path. It reads as TRANSCRIPTION, so
+/// the egress table names only the transcription path; a same-dialect relay keeps this one
+/// (`exchange::attempt::caller_operation_path`), as v1.5.5 did, so the member translates.
+pub(crate) const PATH_AUDIO_TRANSLATIONS: &str = "/v1/audio/translations";
 const PATH_AUDIO_SPEECH: &str = "/v1/audio/speech";
 /// Egress-only (OpenAI ships no rerank surface; the arm is unreachable in practice).
 const PATH_RERANK: &str = "/v1/rerank";
@@ -52,7 +56,7 @@ static SPEECH: OpenAiSpeech = OpenAiSpeech;
 
 /// OPENAI'S ROW OF THE SUPPORT MATRIX — the verbs this protocol speaks, as data. A verb absent from
 /// this table is the standard no-handler 404, which is what the enumerated `None` arm used to say:
-/// OpenAI ships no rerank surface, and the protocol-surface verbs are MCP's and A2A's, so the pair
+/// OpenAI ships no rerank surface, and a verb this dialect does not speak has no row, so the pair
 /// is unrepresentable rather than refused at runtime.
 static CELLS: &[crate::codec::cells::Cell] = &[
     (OpVerb::CHAT, &CHAT),
@@ -91,7 +95,7 @@ impl RequestHandler for OpenAiRequestHandler {
         } else if path.contains("/v1/images/") {
             Some(OpVerb::IMAGE)
         } else if path.ends_with(PATH_AUDIO_TRANSCRIPTIONS)
-            || path.ends_with("/v1/audio/translations")
+            || path.ends_with(PATH_AUDIO_TRANSLATIONS)
         {
             Some(OpVerb::TRANSCRIPTION)
         } else if path.ends_with(PATH_AUDIO_SPEECH) {
@@ -168,7 +172,7 @@ leaf_op! {
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Option<Billing> {
-        let value: Value = crate::codec::json::parse(body).ok()?;
+        let value: Value = crate::codec::json::legacy::parse(body).ok()?;
         parse_transcription_usage(body, value.get(keys::USAGE)?).ok().flatten()
     }
     fn egress_request_content_type(&self) -> &'static str {
@@ -449,7 +453,7 @@ pub fn write_transcription_response(r: &TranscriptionResp) -> WireBody {
         words: SeqWire(&r.words, word_wire),
     };
     WireBody::json(SlabBytes::from(
-        crate::codec::json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
     ))
 }
 
@@ -515,7 +519,7 @@ pub fn write_speech_request(r: &SpeechReq) -> Bytes {
         speed: r.speed,
         voice: &r.timbre,
     };
-    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
+    Bytes::from(crate::codec::json::legacy::to_vec(&body).unwrap_or_default())
 }
 
 /// IR → openai speech (TTS) response wire (the body of [`OpenAiSpeech::write_response`], moved behind
@@ -559,7 +563,7 @@ leaf_op! {
         _ingress: &str,
         body: &[u8],
     ) -> Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault> {
-        let value: Value = crate::codec::json::parse(body)
+        let value: Value = crate::codec::json::legacy::parse(body)
             .map_err(|_| crate::codec::cells::UsageTapFault::Decode)?;
         Ok(read_embeddings_usage(&value))
     }
@@ -568,7 +572,7 @@ leaf_op! {
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Option<busbar_contract::billing::Billing> {
-        let value: Value = crate::codec::json::parse(body).ok()?;
+        let value: Value = crate::codec::json::legacy::parse(body).ok()?;
         read_embeddings_usage(&value).map(busbar_contract::billing::Billing::Tokens)
     }
 
@@ -622,7 +626,7 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
         model: &r.model,
         user: r.user.as_deref(),
     };
-    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
+    Bytes::from(crate::codec::json::legacy::to_vec(&body).unwrap_or_default())
 }
 
 /// One embedding vector on the wire: floats, base64 text, or integers.
@@ -691,7 +695,7 @@ pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
         }),
     };
     WireBody::json(SlabBytes::from(
-        crate::codec::json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
     ))
 }
 
@@ -716,7 +720,7 @@ leaf_op! {
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Option<Billing> {
-        let value: Value = crate::codec::json::parse(body).ok()?;
+        let value: Value = crate::codec::json::legacy::parse(body).ok()?;
         read_image_usage(&value).map(Billing::Tokens)
     }
 
@@ -779,7 +783,7 @@ pub fn write_image_request(r: &ImageReq) -> Bytes {
         style: r.style.as_deref(),
         user: r.user.as_deref(),
     };
-    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
+    Bytes::from(crate::codec::json::legacy::to_vec(&body).unwrap_or_default())
 }
 
 /// One `data` entry of an OpenAI image answer (members in the wire's key order).
@@ -841,7 +845,7 @@ pub fn write_image_response(r: &ImageResp) -> WireBody {
         }),
     };
     WireBody::json(SlabBytes::from(
-        crate::codec::json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
     ))
 }
 
@@ -867,7 +871,7 @@ fn write_moderation_request(r: &ModerationReq) -> Bytes {
         input: ModerationInputWire(&r.input),
         model: &r.model,
     };
-    Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
+    Bytes::from(crate::codec::json::legacy::to_vec(&body).unwrap_or_default())
 }
 
 /// One OpenAI moderation result, borrowed from the IR (members in the wire's key order).
@@ -907,7 +911,7 @@ fn write_moderation_response(r: &ModerationResp) -> WireBody {
         results: SeqWire(&r.results, moderation_result_wire),
     };
     WireBody::json(SlabBytes::from(
-        crate::codec::json::to_vec(&body).unwrap_or_default(),
+        crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
     ))
 }
 

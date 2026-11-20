@@ -12,7 +12,8 @@ use crate::common;
 
 use crate::codec::anthropic;
 use crate::codec::ir::IrStreamEvent;
-use busbar_contract::upstream::{CanonicalSignal, StatusClass};
+use crate::sdk::upstream::CanonicalSignal;
+use busbar_contract::upstream::StatusClass;
 use common::SevensHost;
 
 #[test]

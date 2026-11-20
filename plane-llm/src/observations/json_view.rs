@@ -18,7 +18,7 @@ pub struct Node<'a> {
 impl<'a> Node<'a> {
     /// The document's root, once the whole document reads as JSON within the depth bound.
     pub fn parse(doc: &'a [u8]) -> Option<Self> {
-        crate::codec::json::parse::<serde::de::IgnoredAny>(doc).ok()?;
+        crate::codec::json::legacy::parse::<serde::de::IgnoredAny>(doc).ok()?;
         let start = doc
             .iter()
             .position(|b| !b.is_ascii_whitespace())
@@ -126,73 +126,6 @@ impl<'a> Node<'a> {
             within &= allowed.iter().any(|key| member.is(key));
         })?;
         Some(within)
-    }
-
-    /// Write this value as `serde_json` writes the value it parses to: compact, each object's
-    /// members once in key order (the last of duplicate keys), strings escaped its way, numbers
-    /// as written.
-    pub fn write_canonical(self, out: &mut Vec<u8>) -> Option<()> {
-        match self.raw().first()? {
-            b'{' => {
-                out.push(b'{');
-                let mut last: Option<Cow<'a, str>> = None;
-                loop {
-                    // The least key past the last one written, and the value of its last member.
-                    let mut next: Option<(Cow<'a, str>, Node<'a>)> = None;
-                    let mut ok = true;
-                    spans::scan(self.doc, self.start, |member| {
-                        let key = Node {
-                            doc: self.doc,
-                            start: member.key_start,
-                            end: member.key_start + member.raw_key.len(),
-                        };
-                        let Some(key) = key.as_str() else {
-                            ok = false;
-                            return;
-                        };
-                        if last.as_ref().is_some_and(|last| *key <= **last) {
-                            return;
-                        }
-                        let value = Node {
-                            doc: self.doc,
-                            start: member.value_start,
-                            end: member.value_end,
-                        };
-                        // A key equal to the least so far is a later duplicate, whose value wins.
-                        if next.as_ref().is_none_or(|(least, _)| *key <= **least) {
-                            next = Some((key, value));
-                        }
-                    })?;
-                    if !ok {
-                        return None;
-                    }
-                    let Some((key, value)) = next else {
-                        break;
-                    };
-                    if last.is_some() {
-                        out.push(b',');
-                    }
-                    serde_json::to_writer(&mut *out, &*key).ok()?;
-                    out.push(b':');
-                    value.write_canonical(out)?;
-                    last = Some(key);
-                }
-                out.push(b'}');
-            }
-            b'[' => {
-                out.push(b'[');
-                for (i, element) in self.elements()?.enumerate() {
-                    if i > 0 {
-                        out.push(b',');
-                    }
-                    element.write_canonical(out)?;
-                }
-                out.push(b']');
-            }
-            b'"' => serde_json::to_writer(&mut *out, &*self.as_str()?).ok()?,
-            _ => out.extend_from_slice(self.raw()),
-        }
-        Some(())
     }
 
     /// Visit every member key, decoded; `None` when this is not an object.

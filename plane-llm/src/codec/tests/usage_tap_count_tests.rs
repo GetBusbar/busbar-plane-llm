@@ -7,7 +7,7 @@
 //! refuses) or a leaf cell's default (a decode failure).
 
 use crate::codec::cells::{OperationHandler, UsageTapFault};
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 
 fn cell(op: OpVerb) -> &'static dyn OperationHandler {
     crate::codec::bedrock::DECL

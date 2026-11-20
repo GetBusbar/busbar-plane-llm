@@ -4,6 +4,7 @@
 //! Codecs read only the host supplied to them.
 
 use crate::codec::cells::CodecHost;
+use crate::common::tree::{self, json, JsonValueTrait, Value};
 
 /// A host whose entropy is one repeated byte and whose clock is one fixed second.
 struct Fixed;
@@ -33,14 +34,16 @@ impl CodecHost for Silent {
 }
 
 /// An answer with no id and no creation time, written as an OpenAI chat completion through `host`.
-fn written(host: &dyn CodecHost) -> serde_json::Value {
+fn written(host: &dyn CodecHost) -> Value {
     let writer = crate::codec::proto_codec::Protocol::openai();
-    writer
-        .writer()
-        .write_response(host, &crate::codec::ir::IrResponse::default())
+    tree::own(
+        &writer
+            .writer()
+            .write_response(host, &crate::codec::ir::IrResponse::default()),
+    )
 }
 
-fn token(v: &serde_json::Value) -> String {
+fn token(v: &Value) -> String {
     let id = v["id"].as_str().expect("an id is always written");
     id.strip_prefix("chatcmpl-")
         .expect("the native id prefix")
@@ -99,14 +102,10 @@ impl CodecHost for OneDraw {
     }
 }
 
-fn chat_chunk(
-    delta: serde_json::Value,
-    finish: serde_json::Value,
-    usage: serde_json::Value,
-) -> Vec<u8> {
+fn chat_chunk(delta: Value, finish: Value, usage: Value) -> Vec<u8> {
     format!(
         "data: {}\n\n",
-        serde_json::json!({
+        json!({
             "id": "upstream-id", "object": "chat.completion.chunk", "model": "m",
             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}], "usage": usage
         })
@@ -129,17 +128,17 @@ fn an_entropy_failure_terminates_translation_but_keeps_reported_usage() {
         let mut out = stream.feed(
             host,
             &chat_chunk(
-                serde_json::json!({"role":"assistant","content":"unwritten-canary"}),
-                serde_json::Value::Null,
-                serde_json::Value::Null,
+                json!({"role":"assistant","content":"unwritten-canary"}),
+                json!(null),
+                json!(null),
             ),
         );
         out.extend(stream.feed(
             host,
             &chat_chunk(
-                serde_json::json!({}),
-                serde_json::json!("stop"),
-                serde_json::json!({"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}),
+                json!({}),
+                json!("stop"),
+                json!({"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}),
             ),
         ));
         out.extend(stream.finish(host));
@@ -161,12 +160,12 @@ fn an_entropy_failure_terminates_translation_but_keeps_reported_usage() {
 #[test]
 fn buffered_entropy_failure_is_not_http_success_and_retains_executed_usage() {
     use crate::exchange::reply::whole::{self, WholeCtx, WholeEnd};
-    let source = serde_json::json!({
+    let source = json!({
         "id":"upstream-id", "object":"chat.completion", "model":"m",
         "choices":[{"index":0,"message":{"role":"assistant","content":"unwritten-canary"},"finish_reason":"stop"}],
         "usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}
     });
-    let anthropic_source = serde_json::json!({
+    let anthropic_source = json!({
         "id":"upstream-id", "type":"message", "model":"m", "role":"assistant",
         "content":[{"type":"text","text":"unwritten-canary"}], "stop_reason":"end_turn",
         "usage":{"input_tokens":7,"output_tokens":3}
@@ -177,17 +176,16 @@ fn buffered_entropy_failure_is_not_http_success_and_retains_executed_usage() {
         } else {
             "openai"
         };
-        let bytes = serde_json::to_vec(if ingress == "openai" {
+        let bytes = tree::bytes(if ingress == "openai" {
             &anthropic_source
         } else {
             &source
-        })
-        .unwrap();
+        });
         for wants_stream in [false, true] {
             let ctx = WholeCtx {
                 ingress,
                 egress,
-                operation: busbar_contract::operation::OpVerb::CHAT,
+                operation: crate::sdk::operation::OpVerb::CHAT,
                 model: "m",
                 wants_stream,
                 json_array: false,
@@ -235,11 +233,11 @@ fn a_chat_stream_refuses_entropy_loss_and_retains_anthropic_usage() {
 #[test]
 fn request_identity_synthesis_failure_refuses_egress() {
     use crate::codec::cells::{EgressWire, OperationHandler};
-    let request = serde_json::json!({"model":"m","max_tokens":16,"messages":[{
+    let request = json!({"model":"m","max_tokens":16,"messages":[{
         "role":"assistant", "content":[{"type":"thinking","thinking":"reasoning-canary"}]
     }]});
     let mut handle = crate::codec::chat_handle::ChatOperation("anthropic")
-        .read_request_value(&request)
+        .read_request_value(&tree::shared(&request))
         .unwrap();
     assert!(matches!(
         handle.write_egress_request(&Fixed, "responses", "m"),

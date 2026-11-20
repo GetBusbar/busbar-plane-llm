@@ -116,7 +116,7 @@ pub fn isolate_tail_usage_object(tail: &[u8], key: &[u8]) -> Option<serde_json::
                 return None;
             }
             seen = true;
-            found = crate::codec::json::parse::<serde_json::Value>(&tail[at..end])
+            found = crate::codec::json::legacy::parse::<serde_json::Value>(&tail[at..end])
                 .ok()
                 .filter(serde_json::Value::is_object);
         }

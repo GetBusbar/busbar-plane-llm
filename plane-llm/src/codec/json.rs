@@ -1,336 +1,276 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 //
-//! The LLM plane's own JSON seam (#83a O6): the one place this plane names its JSON library. Every
-//! body parse and serialize on the translate path goes through here. Parsing uses serde_json with
-//! arbitrary precision so provider counts reach validation without a binary64 round trip. The
-//! serializer uses serde_json as well, preserving its arbitrary-precision number representation.
+//! The LLM plane's own JSON seam (#83a O6, busbar-plane-llm#13): the one place this plane names its JSON
+//! library, and that library is the engine's facade (`busbar_contract::json`, DEP-3). A document read here
+//! keeps every number's lexeme as the caller wrote it (`1e2` stays `1e2`, `-0` stays `-0`), is bounded by
+//! [`MAX_JSON_DEPTH`] before any parser recurses into it, keeps the last of duplicate members (as serde's maps
+//! did), and is written with every object's members in key order (the facade's `sort_keys`), the bytes the
+//! plane wrote before the flip. The plane's tree is the contract's: what crosses to core is the document
+//! itself, with no write-and-reparse.
+//!
+//! Code not yet converted still reads and writes through [`legacy`] (serde_json, as before the flip); the
+//! lanes of #13 move it here and the integration step deletes [`legacy`].
 
 #[cfg(test)]
+use busbar_contract::json::{JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
+#[cfg(test)]
 use busbar_contract::spans::exceeds_max_depth;
-use busbar_contract::spans::MAX_JSON_DEPTH;
-use serde_json::Value;
+pub use busbar_contract::spans::MAX_JSON_DEPTH;
 
-/// The document forms used by the JSON seam: an exact value or validation without a DOM.
-///
-/// `Value` cannot use its ordinary `Deserialize` implementation here: with arbitrary precision,
-/// it interprets literal objects containing serde_json's private number key as numeric tokens.
+/// A refusal from the facade; its text never carries the input.
+pub use busbar_contract::json::Error;
+/// An object's members (the facade's, key-ordered on write).
+pub use busbar_contract::json::Map;
+/// The plane's document tree: the facade's (sonic, lexemes kept).
+pub use busbar_contract::json::Value;
+
+pub mod legacy;
+
+pub use busbar_contract::json::Deserializer;
+
+use crate::codec::wire::{self, Canon, Raw, Scratch, Str};
+
+/// The document forms the seam reads: the tree, or validity alone without building one.
 pub trait JsonDocument: Sized {
-    /// Parse `bytes`, already known to nest no deeper than `depth` (at most `MAX_JSON_DEPTH`).
-    fn parse_json(bytes: &[u8], depth: usize) -> Result<Self, serde_json::Error>;
+    /// Read `bytes` as this form.
+    ///
+    /// # Errors
+    /// Invalid JSON, trailing bytes, or nesting beyond [`MAX_JSON_DEPTH`].
+    fn parse_json(bytes: &[u8]) -> Result<Self, Error>;
 }
 
 impl JsonDocument for Value {
-    fn parse_json(bytes: &[u8], depth: usize) -> Result<Self, serde_json::Error> {
-        // serde_json's own recursion limit refuses the 128th nested container; a document that deep
-        // (and still within the plane's bound, measured by `parse`) is read with that limit lifted.
-        exact::parse(bytes, depth >= SERDE_RECURSION_LIMIT)
+    fn parse_json(bytes: &[u8]) -> Result<Self, Error> {
+        busbar_contract::json::parse_value(bytes)
     }
 }
 
 impl JsonDocument for serde::de::IgnoredAny {
-    fn parse_json(bytes: &[u8], _depth: usize) -> Result<Self, serde_json::Error> {
-        serde_json::from_slice(bytes)
+    fn parse_json(bytes: &[u8]) -> Result<Self, Error> {
+        busbar_contract::json::parse(bytes)
     }
 }
 
-/// The nesting at which serde_json's default recursion limit refuses a document.
-const SERDE_RECURSION_LIMIT: usize = 128;
-
-/// The deepest container nesting of `bytes`, or `None` past `max`: the same scan (strings and
-/// escapes skipped, a stray close saturating at zero) as [`exceeds_max_depth`], one pass.
-fn nesting_within(bytes: &[u8], max: usize) -> Option<usize> {
-    let mut depth: usize = 0;
-    let mut deepest: usize = 0;
-    let mut in_string = false;
-    let mut escaped = false;
-    for &b in bytes {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_string = true,
-            b'{' | b'[' => {
-                depth += 1;
-                if depth > max {
-                    return None;
-                }
-                deepest = deepest.max(depth);
-            }
-            b'}' | b']' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    Some(deepest)
-}
-
-/// Parse body bytes while retaining exact decimal numbers. Rejects deeply nested input (`MAX_JSON_DEPTH`)
-/// before building a `Value`, returning a parse `Err` so callers take their malformed-body (400) path.
+/// Read one document: numbers keep their lexemes, nesting beyond [`MAX_JSON_DEPTH`] is refused before
+/// a tree is built (callers take their malformed-body path on `Err`), the last of duplicate members kept.
+///
+/// # Errors
+/// As [`JsonDocument::parse_json`].
 #[inline]
-pub fn parse<T: JsonDocument>(bytes: &[u8]) -> Result<T, serde_json::Error> {
-    match nesting_within(bytes, MAX_JSON_DEPTH) {
-        Some(depth) => T::parse_json(bytes, depth),
-        None => T::parse_json(b"", 0),
-    }
+pub fn parse<T: JsonDocument>(bytes: &[u8]) -> Result<T, Error> {
+    T::parse_json(bytes)
 }
 
-/// The exact-value reader in one pass: the contract's `parse_value` semantics (exact numeric
-/// lexemes, literal object keys including serde_json's private number marker, last duplicate
-/// wins) without re-reading each nested container from its raw text.
-mod exact {
-    use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
-    use serde_json::{Map, Number, Value};
-    use std::fmt;
-
-    /// `deep`: the document nests as deep as serde_json's recursion limit, its nesting already
-    /// measured within the plane's bound, so the limit is lifted for this one read.
-    pub(super) fn parse(bytes: &[u8], deep: bool) -> Result<Value, serde_json::Error> {
-        let mut de = serde_json::Deserializer::from_slice(bytes);
-        if deep {
-            de.disable_recursion_limit();
-        }
-        let value = ExactSeed.deserialize(&mut de)?;
-        de.end()?;
-        Ok(value)
-    }
-
-    struct ExactSeed;
-
-    impl<'de> DeserializeSeed<'de> for ExactSeed {
-        type Value = Value;
-        fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
-            d.deserialize_any(ExactVisitor)
-        }
-    }
-
-    struct ExactVisitor;
-
-    impl<'de> Visitor<'de> for ExactVisitor {
-        type Value = Value;
-
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("any valid JSON value")
-        }
-        fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
-            Ok(Value::Bool(v))
-        }
-        fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
-            Ok(Value::Number(v.into()))
-        }
-        fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
-            Ok(Value::Number(v.into()))
-        }
-        fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
-            Ok(Number::from_f64(v).map_or(Value::Null, Value::Number))
-        }
-        fn visit_str<E>(self, v: &str) -> Result<Value, E> {
-            Ok(Value::String(v.to_owned()))
-        }
-        fn visit_string<E>(self, v: String) -> Result<Value, E> {
-            Ok(Value::String(v))
-        }
-        fn visit_unit<E>(self) -> Result<Value, E> {
-            Ok(Value::Null)
-        }
-        fn visit_none<E>(self) -> Result<Value, E> {
-            Ok(Value::Null)
-        }
-        fn visit_some<D: de::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
-            ExactSeed.deserialize(d)
-        }
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-            let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-            while let Some(item) = seq.next_element_seed(ExactSeed)? {
-                items.push(item);
-            }
-            Ok(Value::Array(items))
-        }
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-            let mut object = Map::new();
-            match map.next_key_seed(KeySeed)? {
-                None => return Ok(Value::Object(object)),
-                // serde_json hands an arbitrary-precision number over as a one-entry map whose
-                // key is its own marker; a literal key in the document never arrives that way.
-                Some(Key::NumberToken) => {
-                    let lexeme: String = map.next_value()?;
-                    return lexeme
-                        .parse::<Number>()
-                        .map(Value::Number)
-                        .map_err(de::Error::custom);
-                }
-                Some(Key::Literal(key)) => {
-                    let value = map.next_value_seed(ExactSeed)?;
-                    object.insert(key, value);
-                }
-            }
-            while let Some(key) = map.next_key_seed(LiteralKeySeed)? {
-                let value = map.next_value_seed(ExactSeed)?;
-                object.insert(key, value);
-            }
-            Ok(Value::Object(object))
-        }
-    }
-
-    /// serde_json's arbitrary-precision number marker.
-    const NUMBER_TOKEN: &str = "$serde_json::private::Number";
-
-    enum Key {
-        /// A member name read from the document.
-        Literal(String),
-        /// serde_json's arbitrary-precision number marker (never a document's own key).
-        NumberToken,
-    }
-
-    /// The first key of a map: a document's member name is read through the key deserializer's
-    /// newtype hook (`visit_newtype_struct`); serde_json's number marker deserializer has no such
-    /// hook and answers the marker itself as a plain borrowed string.
-    struct KeySeed;
-
-    impl<'de> DeserializeSeed<'de> for KeySeed {
-        type Value = Key;
-        fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Key, D::Error> {
-            d.deserialize_newtype_struct("busbar::plane_llm::json::Key", KeyVisitor)
-        }
-    }
-
-    struct KeyVisitor;
-
-    impl<'de> Visitor<'de> for KeyVisitor {
-        type Value = Key;
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("an object key")
-        }
-        fn visit_newtype_struct<D: de::Deserializer<'de>>(self, d: D) -> Result<Key, D::Error> {
-            LiteralKeySeed.deserialize(d).map(Key::Literal)
-        }
-        fn visit_str<E: de::Error>(self, v: &str) -> Result<Key, E> {
-            Ok(if v == NUMBER_TOKEN {
-                Key::NumberToken
-            } else {
-                Key::Literal(v.to_owned())
-            })
-        }
-    }
-
-    /// A member name, owned (a `Map` key).
-    struct LiteralKeySeed;
-
-    impl<'de> DeserializeSeed<'de> for LiteralKeySeed {
-        type Value = String;
-        fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<String, D::Error> {
-            <String as de::Deserialize>::deserialize(d)
-        }
-    }
-}
-
-/// Parse an SSE payload or other string with the same exact-number and depth guarantees as [`parse`].
+/// [`parse`] for an SSE payload or other text.
+///
+/// # Errors
+/// As [`parse`].
 #[inline]
-pub fn parse_str<T: JsonDocument>(s: &str) -> Result<T, serde_json::Error> {
+pub fn parse_str<T: JsonDocument>(s: &str) -> Result<T, Error> {
     parse(s.as_bytes())
 }
 
-/// Serialize a document to body bytes, preserving arbitrary-precision JSON numbers, every object's
-/// members in key order ([`KeyOrdered`]).
+/// Write a document as body bytes: numbers verbatim, every object's members in key order.
+///
+/// # Errors
+/// A value the facade cannot write (a map key that is not a string).
 #[inline]
-pub fn to_vec<T: serde::Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, serde_json::Error> {
-    if map_keys_sorted() {
-        return serde_json::to_vec(value);
-    }
-    serde_json::to_vec(&KeyOrdered(&serde_json::to_value(value)?))
+pub fn to_vec<T: serde::Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, Error> {
+    busbar_contract::json::to_vec(value)
 }
 
-/// Serialize a document onto the end of `out`, in place (no intermediate buffer), every object's
-/// members in key order. A document that does not serialize adds nothing, as
-/// `to_vec(..).unwrap_or_default()` appended nothing.
+/// Write a document onto the end of `out`, in place (no intermediate buffer). A document that does
+/// not write adds nothing.
 #[inline]
 pub fn write_into<T: serde::Serialize + ?Sized>(out: &mut Vec<u8>, value: &T) {
     let mark = out.len();
-    let written = if map_keys_sorted() {
-        serde_json::to_writer(&mut *out, value)
-    } else {
-        match serde_json::to_value(value) {
-            Ok(document) => serde_json::to_writer(&mut *out, &KeyOrdered(&document)),
-            Err(e) => Err(e),
-        }
-    };
-    if written.is_err() {
+    if busbar_contract::json::to_writer(&mut *out, value).is_err() {
         out.truncate(mark);
     }
 }
 
-/// Whether a `serde_json::Map` iterates its members sorted by key (its default) rather than in
-/// insertion order (its `preserve_order` build, which a crate elsewhere in the build may switch on):
-/// a writer that frames a member list by hand lays it out exactly as the `Map` would. Read once.
-#[must_use]
-pub fn map_keys_sorted() -> bool {
-    static SORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SORTED.get_or_init(|| {
-        let mut probe = serde_json::Map::new();
-        probe.insert("b".to_owned(), Value::Null);
-        probe.insert("a".to_owned(), Value::Null);
-        probe.keys().next().is_some_and(|k| k == "a")
-    })
-}
-
-/// Serialize a document to a `String` (error envelopes, SSE-event data) with exact numbers, every
-/// object's members in key order ([`KeyOrdered`]).
+/// [`to_vec`] as text (error envelopes, SSE-event data).
+///
+/// # Errors
+/// As [`to_vec`].
 #[inline]
-pub fn to_string<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, serde_json::Error> {
-    if map_keys_sorted() {
-        return serde_json::to_string(value);
-    }
-    serde_json::to_string(&KeyOrdered(&serde_json::to_value(value)?))
+pub fn to_string<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, Error> {
+    busbar_contract::json::to_string(value)
 }
 
-/// The contract's tree of a plane document. Core's IR-handle seam (`EgressWire::Json`,
-/// `TranslatedResponse::Json`, `IrHandle::apply_request_echo`) carries the facade's
-/// `busbar_contract::json::Value`; this plane's codecs build serde_json trees until
-/// busbar-plane-llm#13 moves them onto the facade. The document crosses as its own bytes, so
-/// every number keeps its lexeme and every object its key order. `None`: it does not serialize, or
-/// nests past the contract's bound.
+/// The contract's tree of a plane document: the plane's tree is the facade's, so the document crosses
+/// as it is, every number with its lexeme and every object in key order. `None`: it nests past the
+/// contract's bound (it could not have been read here, but a built tree is checked too).
 #[must_use]
-pub fn to_contract(value: &Value) -> Option<busbar_contract::json::Value> {
-    busbar_contract::json::parse_value(&to_vec(value).ok()?).ok()
+pub fn to_contract(value: &Value) -> Option<Value> {
+    within_bound(value).then(|| value.clone())
 }
 
-/// This plane's tree of a contract document, read back through [`parse`] (exact numbers, the
-/// plane's nesting bound): the inverse of [`to_contract`]. `None`: it does not read.
+/// This plane's tree of a contract document: the inverse of [`to_contract`].
 #[must_use]
-pub fn from_contract(value: &busbar_contract::json::Value) -> Option<Value> {
-    parse(&busbar_contract::json::to_vec(value).ok()?).ok()
+pub fn from_contract(value: &Value) -> Option<Value> {
+    within_bound(value).then(|| value.clone())
 }
 
-/// A document written with every object's members in key order, whatever order its map holds them
-/// in. 1.5.5 wrote every body this plane serializes so: its `serde_json` maps were key-ordered.
-/// `serde_json`'s `preserve_order` feature turns every map in the build into an insertion-ordered
-/// one, and Cargo unifies features across a binary, so any crate linked beside this plane (the
-/// default distribution's A2A plane enables it) would otherwise reorder the members of every
-/// translated request and answer this plane writes. Writing the order here keeps the plane's bytes
-/// independent of the feature set it is linked with.
-struct KeyOrdered<'a>(&'a Value);
-
-impl serde::Serialize for KeyOrdered<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        match self.0 {
-            Value::Object(members) => {
-                let mut sorted: Vec<(&String, &Value)> = members.iter().collect();
-                sorted.sort_by(|a, b| a.0.cmp(b.0));
-                let mut map = serializer.serialize_map(Some(sorted.len()))?;
-                for (key, value) in sorted {
-                    map.serialize_entry(key, &KeyOrdered(value))?;
-                }
-                map.end()
+/// Whether `value` nests no deeper than [`MAX_JSON_DEPTH`] containers.
+fn within_bound(value: &Value) -> bool {
+    use busbar_contract::json::JsonContainerTrait;
+    let mut stack: Vec<(&Value, usize)> = vec![(value, 0)];
+    while let Some((node, depth)) = stack.pop() {
+        if let Some(items) = node.as_array() {
+            if depth + 1 > MAX_JSON_DEPTH {
+                return false;
             }
-            Value::Array(items) => serializer.collect_seq(items.iter().map(KeyOrdered)),
-            scalar => scalar.serialize(serializer),
+            stack.extend(items.iter().map(|item| (item, depth + 1)));
+        } else if let Some(members) = node.as_object() {
+            if depth + 1 > MAX_JSON_DEPTH {
+                return false;
+            }
+            stack.extend(members.iter().map(|(_, member)| (member, depth + 1)));
+        }
+    }
+    true
+}
+
+/// Pass-through JSON as the IR owns it: canonical text (members in name order, the last of a
+/// repeated name, strings re-escaped, every number's lexeme verbatim), built once when it is read.
+/// A writer copies it; a writer that merges it with its own members reads them in order for free.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawJson(Box<[u8]>);
+
+impl RawJson {
+    /// `value` respelled into the allocation the IR keeps; `None` when it could not be read.
+    #[must_use]
+    pub fn capture(value: Raw<'_>, scratch: &mut Scratch) -> Option<RawJson> {
+        let mut out = Vec::with_capacity(value.bytes().len());
+        wire::respell(value, &mut out, scratch).then(|| Self(out.into_boxed_slice()))
+    }
+
+    /// JSON carried inside a JSON string (OpenAI `arguments`): the string is decoded into
+    /// `scratch.text`, checked by [`wire::document`], then captured; `None` when it is not one
+    /// document.
+    #[must_use]
+    pub fn capture_embedded(text: Str<'_>, scratch: &mut Scratch) -> Option<RawJson> {
+        let mut decoded = core::mem::take(&mut scratch.text);
+        decoded.clear();
+        decoded.extend(text.decoded());
+        let kept = wire::document(&decoded).ok().and_then(|document| {
+            let mut out = Vec::with_capacity(decoded.len());
+            wire::respell(document, &mut out, scratch).then(|| Self(out.into_boxed_slice()))
+        });
+        scratch.text = decoded;
+        kept
+    }
+
+    /// The text, as a value a writer copies.
+    #[must_use]
+    pub fn canon(&self) -> Canon<'_> {
+        Canon::from_canonical(&self.0)
+    }
+
+    /// The text `null`.
+    #[must_use]
+    pub fn null() -> RawJson {
+        Self(Box::from(b"null".as_slice()))
+    }
+
+    /// The text `{}`.
+    #[must_use]
+    pub fn empty_object() -> RawJson {
+        Self(Box::from(b"{}".as_slice()))
+    }
+
+    /// For unmarked dialects that still hold a tree: `value` in the plane's spelling.
+    #[must_use]
+    pub fn from_tree(value: &Value) -> RawJson {
+        let bytes = to_vec(value).unwrap_or_default();
+        let mut scratch = Scratch::default();
+        wire::document(&bytes)
+            .ok()
+            .and_then(|document| Self::capture(document, &mut scratch))
+            .unwrap_or_else(Self::null)
+    }
+
+    /// For unmarked dialects that still hold a tree: the value as the plane's tree.
+    #[must_use]
+    pub fn to_tree(&self) -> Value {
+        parse::<Value>(&self.0).unwrap_or_default()
+    }
+}
+
+/// Tests only: a tree compares with its text by meaning.
+impl PartialEq<Value> for RawJson {
+    fn eq(&self, other: &Value) -> bool {
+        self.to_tree() == *other
+    }
+}
+
+impl From<Value> for RawJson {
+    fn from(value: Value) -> Self {
+        Self::from_tree(&value)
+    }
+}
+
+/// The IR's unknown top-level members: an ordered map, so a writer reads them in wire order.
+pub type Extra = std::collections::BTreeMap<std::borrow::Cow<'static, str>, RawJson>;
+
+/// [`wire::Json`] over the plane's own tree.
+mod tree_reads {
+    use super::Value;
+    use crate::codec::wire::{Json, Kind};
+    use busbar_contract::json::{JsonContainerTrait, JsonType, JsonValueTrait};
+
+    impl<'a> Json<'a> for &'a Value {
+        type Elems = std::slice::Iter<'a, Value>;
+
+        fn kind(self) -> Kind {
+            match JsonValueTrait::get_type(self) {
+                JsonType::Null => Kind::Null,
+                JsonType::Boolean => Kind::Bool,
+                JsonType::Number => Kind::Number,
+                JsonType::String => Kind::String,
+                JsonType::Object => Kind::Object,
+                JsonType::Array => Kind::Array,
+            }
+        }
+
+        fn member(self, key: &str) -> Option<Self> {
+            JsonValueTrait::get(self, key)
+        }
+
+        fn elems(self) -> Self::Elems {
+            JsonContainerTrait::as_array(self)
+                .map_or(&[][..], |items| &items[..])
+                .iter()
+        }
+
+        fn as_bool(self) -> Option<bool> {
+            JsonValueTrait::as_bool(self)
+        }
+
+        fn as_u64(self) -> Option<u64> {
+            JsonValueTrait::as_u64(self)
+        }
+
+        fn as_i64(self) -> Option<i64> {
+            JsonValueTrait::as_i64(self)
+        }
+
+        fn as_f64(self) -> Option<f64> {
+            JsonValueTrait::as_f64(self)
+        }
+
+        fn lexeme(self) -> Option<&'a str> {
+            None
+        }
+
+        fn text_is(self, want: &str) -> bool {
+            JsonValueTrait::as_str(self) == Some(want)
+        }
+
+        fn text(self) -> Option<std::borrow::Cow<'a, str>> {
+            JsonValueTrait::as_str(self).map(std::borrow::Cow::Borrowed)
         }
     }
 }

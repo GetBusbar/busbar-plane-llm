@@ -16,7 +16,7 @@ use crate::codec::dialect::{bearer_error_code, context_length_prose_scan};
 use crate::codec::framework::{ERR_TYPE_OVERLOADED, ERR_TYPE_SERVER_ERROR};
 use crate::codec::protocol::*;
 #[cfg(test)]
-use busbar_contract::upstream::CanonicalSignal;
+use crate::sdk::upstream::CanonicalSignal;
 use busbar_contract::upstream::StatusClass;
 
 use super::proto_codec::*;
@@ -91,12 +91,12 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     codec: dialect_codec!(VENDOR_NAME),
     handler: Some(&handler::OpenAiRequestHandler),
     verbs: &[
-        busbar_contract::operation::OpVerb::CHAT,
-        busbar_contract::operation::OpVerb::EMBEDDINGS,
-        busbar_contract::operation::OpVerb::MODERATION,
-        busbar_contract::operation::OpVerb::IMAGE,
-        busbar_contract::operation::OpVerb::TRANSCRIPTION,
-        busbar_contract::operation::OpVerb::SPEECH,
+        crate::sdk::operation::OpVerb::CHAT,
+        crate::sdk::operation::OpVerb::EMBEDDINGS,
+        crate::sdk::operation::OpVerb::MODERATION,
+        crate::sdk::operation::OpVerb::IMAGE,
+        crate::sdk::operation::OpVerb::TRANSCRIPTION,
+        crate::sdk::operation::OpVerb::SPEECH,
     ],
     #[cfg(test)]
     head_keys: super::proto_codec::LLM_CHAT_HEAD_KEYS,
@@ -104,14 +104,6 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     array_stream_shim_key: None,
 
     native_tool_id_prefix: Some("call_"),
-    #[cfg(test)]
-    ingress_auth: IngressAuth::Bearer,
-    #[cfg(test)]
-    egress_auth_headers: None,
-    #[cfg(test)]
-    egress_auth_lane_constant: false,
-    #[cfg(test)]
-    egress_scheme: Some(EgressScheme::bearer()),
     stream_usage_requires_opt_in: true,
     requires_max_tokens: false,
     #[cfg(test)]
@@ -969,7 +961,7 @@ impl StreamFraming for OpenAiStreamFraming {
     /// finish_reason: null}]}`) with the latched identity replayed onto it, as its `Map` would lay
     /// it out. Neither the tool-call remap nor the usage un-fold touches such a chunk.
     fn write_text_chunk(&mut self, key: &'static str, text: &str, out: &mut Vec<u8>) -> bool {
-        use crate::codec::json::write_into;
+        use crate::codec::json::legacy::write_into;
         out.extend_from_slice(b"data: ");
         let identity = self.chunk_identity.as_ref();
         let choices = |out: &mut Vec<u8>, sorted: bool| {
@@ -997,7 +989,7 @@ impl StreamFraming for OpenAiStreamFraming {
             write_into(out, value);
         };
         out.push(b'{');
-        if crate::codec::json::map_keys_sorted() {
+        if crate::codec::json::legacy::map_keys_sorted() {
             choices(out, true);
             if let Some(identity) = identity {
                 member(out, CREATED, &identity.created);

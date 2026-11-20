@@ -4,17 +4,17 @@ use crate::exchange::reply::{
     failure::{judge, FarError},
     whole::{self, WholeCtx, WholeEnd},
 };
+use crate::sdk::codec::CodecHost;
+use crate::sdk::operation::OpVerb;
 use busbar_contract::{
     billing::Billing,
-    codec::CodecHost,
-    operation::OpVerb,
     protocol::HeadFields,
     upstream::{Disposition, StatusClass},
 };
 use codec_diagnostics::{diagnostic_texts, warnings, DiagnosticEvents};
 
+use crate::common::tree::{self, json, Value};
 use foldhash::{HashMap, HashMapExt as _};
-use serde_json::{json, Value};
 struct Host;
 impl CodecHost for Host {
     fn fill_entropy(&self, out: &mut [u8]) -> bool {
@@ -94,7 +94,7 @@ fn body_code_and_type_normalize_before_real_operator_mapping() {
         ] {
             mapped(
                 &[],
-                &serde_json::to_vec(&json!({key:identity})).unwrap(),
+                &tree::bytes(&json!({key:identity})),
                 StatusClass::Billing,
                 Some("OtherFault"),
             );
@@ -308,10 +308,10 @@ fn lost_url_images_warn_once_audit_and_preserve_paid_work() {
         ),
         (json!([]), json!({"images":[]}), 0, false),
     ] {
-        let body = serde_json::to_vec(&json!({"data":data})).unwrap();
+        let body = tree::bytes(&json!({"data":data}));
         let (whole, cap) = translate("bedrock", "openai", OpVerb::IMAGE, &body);
         want["metrics"] = json!({"latencyMs":0});
-        assert_eq!(whole.answer.body, serde_json::to_vec(&want).unwrap());
+        assert_eq!(whole.answer.body, tree::bytes(&want));
         assert!(matches!(whole.usage,Some(Billing::Images {count:n,..}) if n==count));
         assert_eq!(
             whole.dropped,
@@ -350,9 +350,9 @@ fn anthropic_response(citation: Value) -> Value {
 }
 #[test]
 fn bedrock_search_source_crosses_to_anthropic_with_span_text_and_usage() {
-    let body = serde_json::to_vec(&bedrock_response(bedrock_citation())).unwrap();
+    let body = tree::bytes(&bedrock_response(bedrock_citation()));
     let (whole, cap) = translate("anthropic", "bedrock", OpVerb::CHAT, &body);
-    let out: Value = serde_json::from_slice(&whole.answer.body).unwrap();
+    let out: Value = tree::read(&whole.answer.body);
     assert_eq!(
         out["content"][0],
         json!({"type":"text","text":"Answer beside citation","citations":[anthropic_citation()]})
@@ -366,9 +366,9 @@ fn bedrock_search_source_crosses_to_anthropic_with_span_text_and_usage() {
 }
 #[test]
 fn anthropic_search_source_crosses_to_bedrock_without_union_conflict() {
-    let body = serde_json::to_vec(&anthropic_response(anthropic_citation())).unwrap();
+    let body = tree::bytes(&anthropic_response(anthropic_citation()));
     let (whole, cap) = translate("bedrock", "anthropic", OpVerb::CHAT, &body);
-    let out: Value = serde_json::from_slice(&whole.answer.body).unwrap();
+    let out: Value = tree::read(&whole.answer.body);
     assert_eq!(
         out["output"]["message"]["content"][0],
         json!({"citationsContent":{"content":[{"text":"Answer beside citation"}],"citations":[bedrock_citation()]}})
@@ -396,7 +396,7 @@ fn native_images_and_citation_responses_retain_literal_bytes() {
         (OpVerb::IMAGE, b"{ \"images\" : [\"QQ==\"] }".to_vec()),
         (
             OpVerb::CHAT,
-            serde_json::to_vec_pretty(&bedrock_response(bedrock_citation())).unwrap(),
+            tree::bytes_pretty(&bedrock_response(bedrock_citation())),
         ),
     ] {
         let arrived = Arrived {
@@ -405,7 +405,7 @@ fn native_images_and_citation_responses_retain_literal_bytes() {
             model: "model".into(),
             content_type: "application/json".into(),
             body: b"{}".to_vec().into(),
-            parsed: Some(json!({})),
+            parsed: Some(tree::shared(&json!({}))),
             path: "/model/model/converse".into(),
             query: None,
             path_model: None,
@@ -434,7 +434,7 @@ fn native_images_and_citation_responses_retain_literal_bytes() {
                 wants_stream: false,
                 client_include_usage: false,
             },
-            passthrough: false,
+            caller_owned: false,
             translate_cap: 65536,
         };
         let (cap, cap_subscriber) = warnings();
@@ -460,7 +460,9 @@ fn native_images_and_citation_responses_retain_literal_bytes() {
 
 #[test]
 fn dropped_image_urls_keep_recorded_token_usage_and_no_image_charge() {
-    let body=serde_json::to_vec(&json!({"data":[{"url":"https://private.invalid/SECRET"}],"usage":{"input_tokens":17,"output_tokens":19}})).unwrap();
+    let body = tree::bytes(
+        &json!({"data":[{"url":"https://private.invalid/SECRET"}],"usage":{"input_tokens":17,"output_tokens":19}}),
+    );
     let (whole, cap) = translate("bedrock", "openai", OpVerb::IMAGE, &body);
     assert_eq!(
         whole.answer.body,

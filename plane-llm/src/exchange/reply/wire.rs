@@ -9,8 +9,9 @@ use crate::codec::protocol::{
     HeadFields, ProtocolDecl, KIND_API_ERROR, KIND_AUTHENTICATION, KIND_INVALID_REQUEST,
     KIND_OVERLOADED, KIND_PERMISSION, KIND_RATE_LIMIT,
 };
+use crate::sdk::upstream::CanonicalSignal;
 use busbar_contract::billing::{Billing, TokenUsage};
-use busbar_contract::upstream::{CanonicalSignal, StatusClass};
+use busbar_contract::upstream::StatusClass;
 use serde_json::Value;
 
 use crate::codec::wire_shim::TRUNCATED_TAIL_BYTES_PER_TOKEN;
@@ -172,7 +173,7 @@ pub fn client_fault_kind(class: StatusClass) -> &'static str {
 /// `None` when the body is not JSON or names none.
 #[must_use]
 pub fn extract_error_message(bytes: &[u8]) -> Option<String> {
-    let v: Value = crate::codec::json::parse(bytes).ok()?;
+    let v: Value = crate::codec::json::legacy::parse(bytes).ok()?;
     v.get("error")
         .and_then(|e| e.get("message"))
         .and_then(|m| m.as_str())
@@ -219,8 +220,8 @@ pub fn mid_stream_error_bytes(
         .or_else(|| dialect.write_error_frame(host, &err));
     match frame {
         Some((event_type, data)) => {
-            let data = crate::codec::json::to_string(&data).unwrap_or_else(|_| {
-                crate::codec::json::to_string(&super::super::refuse::agnostic_envelope(
+            let data = crate::codec::json::legacy::to_string(&data).unwrap_or_else(|_| {
+                crate::codec::json::legacy::to_string(&super::super::refuse::agnostic_envelope(
                     KIND_API_ERROR,
                     message,
                 ))
@@ -241,7 +242,7 @@ pub fn mid_stream_error_bytes(
 #[must_use]
 pub fn agnostic_stream_error_frame(message: &str) -> Vec<u8> {
     let envelope = super::super::refuse::agnostic_envelope(KIND_API_ERROR, message);
-    let data = crate::codec::json::to_string(&envelope).unwrap_or_default();
+    let data = crate::codec::json::legacy::to_string(&envelope).unwrap_or_default();
     // TODO(cold): the cut stream's one error frame; build it in the central cold module.
     format!("data: {data}\n\n").into_bytes()
 }
@@ -288,13 +289,14 @@ pub fn token_usage_of(usage: &Option<Billing>) -> Option<TokenUsage> {
 /// Return the non-token usage counts by open class.
 #[must_use]
 pub fn open_units_of(usage: &Option<Billing>) -> BTreeMap<String, u64> {
-    use crate::codec::ir::open_class::{add, AUDIO_MS_CLASS, IMAGES_CLASS};
+    use crate::codec::ir::open_class::{add, AUDIO_MS_CLASS, CHARACTERS_CLASS, IMAGES_CLASS};
     let mut open = BTreeMap::new();
     match usage {
         Some(Billing::Counted { class, count }) => {
             open.insert(class.clone(), *count);
         }
         Some(Billing::Images { count, .. }) => add(&mut open, IMAGES_CLASS, u64::from(*count)),
+        Some(Billing::Characters { count }) => add(&mut open, CHARACTERS_CLASS, *count),
         Some(Billing::Duration { seconds }) => {
             let ms = seconds.micros().max(0) / 1_000;
             add(
@@ -303,10 +305,7 @@ pub fn open_units_of(usage: &Option<Billing>) -> BTreeMap<String, u64> {
                 u64::try_from(ms).unwrap_or(u64::MAX),
             );
         }
-        Some(Billing::Tokens(_))
-        | Some(Billing::Characters { .. })
-        | Some(Billing::Flat)
-        | None => {}
+        Some(Billing::Tokens(_)) | Some(Billing::Flat) | None => {}
     }
     open
 }

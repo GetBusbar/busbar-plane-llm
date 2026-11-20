@@ -229,13 +229,10 @@ impl Relay {
 
     /// Open with the known operation so chat classification and billing share one decode.
     #[must_use]
-    pub fn new_for_operation(
-        ctx: RelayCtx<'_>,
-        operation: busbar_contract::operation::OpVerb,
-    ) -> Self {
+    pub fn new_for_operation(ctx: RelayCtx<'_>, operation: crate::sdk::operation::OpVerb) -> Self {
         let mut relay = Self::new(ctx);
-        relay.chat_usage = operation == busbar_contract::operation::OpVerb::CHAT;
-        relay.image_usage = operation == busbar_contract::operation::OpVerb::IMAGE;
+        relay.chat_usage = operation == crate::sdk::operation::OpVerb::CHAT;
+        relay.image_usage = operation == crate::sdk::operation::OpVerb::IMAGE;
         relay
     }
 
@@ -721,7 +718,7 @@ fn far_reported_failure(
     protocol: &str,
     buf: &[u8],
 ) -> bool {
-    let Ok(v) = crate::codec::json::parse::<Value>(buf) else {
+    let Ok(v) = crate::codec::json::legacy::parse::<Value>(buf) else {
         return false;
     };
     crate::codec::proto_codec::protocol_for(protocol).is_some_and(|p| {

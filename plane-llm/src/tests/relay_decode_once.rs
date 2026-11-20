@@ -4,7 +4,7 @@
 use crate::common;
 
 use crate::exchange::reply::relay::{Relay, RelayCtx};
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 
 #[test]
 fn chat_single_decode_preserves_validated_billing_and_faults() {

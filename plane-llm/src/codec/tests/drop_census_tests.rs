@@ -4,6 +4,8 @@
 //! THE DROP-NAMES CENSUS: how many (dialect, IR name) drops are named by the IR name because the
 //! dialect's map file has no row for the member (design F3 "Drops"; never silent, driven to 0).
 
+use crate::common::tree::{self, JsonContainerTrait, JsonValueTrait, Value};
+
 /// The IR members a seam gate or a writer drops by name, with the rows each is looked up by.
 const NAMED: &[(&str, &[&str])] = &[
     ("n", &[]),
@@ -113,12 +115,12 @@ fn every_request_code_name_is_in_the_wire_lock() {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../testing/llm-conformance/wire");
     for (dialect, stem) in DIALECTS {
         let text = std::fs::read_to_string(root.join(format!("{stem}.wire.json"))).expect("lock");
-        let lock: serde_json::Value = serde_json::from_str(&text).expect("lock json");
+        let lock: Value = tree::read_str(&text);
         let paths: Vec<String> = lock["request"]
             .as_object()
             .expect("request paths")
-            .keys()
-            .map(|k| {
+            .iter()
+            .map(|(k, _)| {
                 k.split('.')
                     .filter(|step| !step.contains('='))
                     .collect::<Vec<_>>()

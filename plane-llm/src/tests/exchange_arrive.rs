@@ -3,8 +3,10 @@
 
 //! `arrive`: the dialect, operation and model an arrival names, and the previous release's refusals.
 
+use crate::common::tree::{
+    self, json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Map, Value,
+};
 use crate::exchange::arrive::*;
-use serde_json::Value;
 
 fn head(pairs: &[(&'static str, &'static str)]) -> Vec<(&'static [u8], &'static [u8])> {
     pairs
@@ -129,7 +131,7 @@ fn gemini_names_its_model_and_stream_in_the_url() {
     assert_eq!((a.dialect, a.model.as_str()), ("gemini", "gemini-pro"));
     let pm = a.path_model.expect("a path model");
     assert!(pm.stream && pm.json_array);
-    let v: Value = crate::codec::json::parse(&a.body).expect("spliced JSON");
+    let v: Value = tree::read(&a.body);
     assert_eq!(v["model"], "gemini-pro");
     assert_eq!(v["stream"], true);
     let (key, value) = crate::codec::gemini::STREAM_QUERY;
@@ -215,9 +217,8 @@ use crate::exchange::attempt::build;
 use crate::exchange::refuse::{core_refusal, declined, model_not_found, render};
 use crate::exchange::reply::whole::{self, WholeCtx, WholeEnd};
 use crate::exchange::shaping::Shaping;
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 use busbar_plugin_abi::fail::refused;
-use serde_json::json;
 
 /// The host the exchange is handed: a fixed entropy byte, so a dialect that mints a request id
 /// mints one (the same one every time), and no clock.
@@ -237,7 +238,7 @@ impl crate::codec::cells::CodecHost for FixedHost {
 const HOST: &dyn crate::codec::cells::CodecHost = &FixedHost;
 
 fn body_json(bytes: &[u8]) -> Value {
-    crate::codec::json::parse(bytes).expect("JSON")
+    tree::read(bytes)
 }
 
 /// The caller's rendered refusal for a declined arrival, as JSON.
@@ -249,18 +250,18 @@ fn rendered(d: &Declined) -> (u16, Vec<String>, Value) {
 
 /// One openai far end `member` (pool `p`), for the routes that reach a far end.
 fn openai_lane(member: &str) -> Shaping {
-    let mut models = serde_json::Map::new();
-    models.insert(member.to_string(), json!({ "provider": "far" }));
-    Shaping::from_settings(&json!({
+    let mut models = Map::new();
+    models.insert(member, json!({ "provider": "far" }));
+    Shaping::from_settings(&tree::shared(&json!({
         "providers": { "far": { "protocol": "openai", "base_url": "https://far.example" } },
-        "models": Value::Object(models),
+        "models": json!(models),
         "pools": { "p": { "members": [member] } }
-    }))
+    })))
     .expect("reads")
 }
 
 fn openai_ok_body() -> Vec<u8> {
-    serde_json::to_vec(&json!({
+    tree::bytes(&json!({
         "id": "chatcmpl-x",
         "object": "chat.completion",
         "model": "foo",
@@ -271,7 +272,6 @@ fn openai_ok_body() -> Vec<u8> {
         }],
         "usage": {"prompt_tokens": 5, "completion_tokens": 3}
     }))
-    .expect("JSON")
 }
 
 fn gemini_from_openai<'a>(a: &'a Arrived, model: &'a str, json_array: bool) -> WholeCtx<'a> {
@@ -366,10 +366,10 @@ fn the_fallback_refusals_shape_table_is_the_released_one() {
 /// Rehomes `crates/busbar-llm/src/engine/tests/forward_pool_integration_tests.rs::test_adhoc_rejects_unconfigured_provider_model`.
 #[test]
 fn the_adhoc_route_reaches_configured_models_only() {
-    let catalogue = Shaping::from_settings(&json!({
+    let catalogue = Shaping::from_settings(&tree::shared(&json!({
         "providers": { "openai": { "protocol": "openai", "base_url": "https://configured.example.com" } },
         "models": { "test-model": { "provider": "openai" } }
-    }))
+    })))
     .expect("reads");
     let a = arrive(
         "POST",
@@ -445,7 +445,10 @@ fn a_path_model_arrival_carries_the_urls_model_and_stream_both_ways() {
             &json(),
             br#"{"contents":[{"role":"user","parts":[{"text":"x"}]}]}"#,
         );
-        for v in [body_json(&a.body), a.parsed.clone().expect("parsed")] {
+        for v in [
+            body_json(&a.body),
+            tree::own(&a.parsed.clone().expect("parsed")),
+        ] {
             assert_eq!(v["model"], model, "{target}");
             assert_eq!(v["stream"], stream, "{target}");
         }
@@ -966,13 +969,17 @@ fn the_url_facts_land_on_the_live_splice_and_the_live_handler() {
         assert_eq!(a.body, live, "{target}: the bytes are the live splice");
         let mut doc = body_json(body);
         let obj = doc.as_object_mut().expect("a document");
-        obj.insert("model".into(), json!("p"));
-        obj.insert("stream".into(), json!(stream));
+        obj.insert("model", json!("p"));
+        obj.insert("stream", json!(stream));
         if shim {
-            obj.insert(shim_key().into(), json!(true));
+            obj.insert(&shim_key(), json!(true));
         }
         assert_eq!(body_json(&a.body), doc, "{target}");
-        assert_eq!(a.parsed.as_ref(), Some(&doc), "{target}");
+        assert_eq!(
+            a.parsed.as_ref().map(tree::own).as_ref(),
+            Some(&doc),
+            "{target}"
+        );
         let resolved = crate::exchange::handler_of(&a).expect("a handler");
         assert!(
             same_handler(resolved, live_chat_handler(dialect)),
@@ -1012,11 +1019,15 @@ fn every_recorded_request_keeps_its_bytes_under_the_path_model_splice() {
             let obj = doc
                 .as_object_mut()
                 .expect("a recorded request is a document");
-            let names_neither = !obj.contains_key("model") && !obj.contains_key("stream");
-            obj.insert("model".into(), json!("pinned-model"));
-            obj.insert("stream".into(), json!(true));
+            let names_neither = !obj.contains_key(&"model") && !obj.contains_key(&"stream");
+            obj.insert("model", json!("pinned-model"));
+            obj.insert("stream", json!(true));
             assert_eq!(body_json(&a.body), doc, "{name} {target}");
-            assert_eq!(a.parsed.as_ref(), Some(&doc), "{name} {target}");
+            assert_eq!(
+                a.parsed.as_ref().map(tree::own).as_ref(),
+                Some(&doc),
+                "{name} {target}"
+            );
             if names_neither {
                 let brace = body.iter().position(|b| *b == b'{').expect("an object");
                 assert!(
@@ -1038,7 +1049,10 @@ fn the_urls_model_and_stream_win_over_the_bodys() {
     ] {
         let a = ok(target, &json(), body);
         assert_eq!(a.model, "from-the-url", "{target}");
-        for v in [body_json(&a.body), a.parsed.clone().expect("parsed")] {
+        for v in [
+            body_json(&a.body),
+            tree::own(&a.parsed.clone().expect("parsed")),
+        ] {
             assert_eq!(v["model"], "from-the-url", "{target}");
             assert_eq!(v["stream"], true, "{target}");
             assert_eq!(v["x"], 1, "{target}");
@@ -1057,8 +1071,12 @@ fn the_array_stream_key_is_spliced_only_when_asked() {
     );
     assert_eq!(body_json(&asked.body)[key], true);
     assert_eq!(
-        asked.parsed.as_ref().and_then(|v| v.get(key)),
-        Some(&json!(true))
+        asked
+            .parsed
+            .as_ref()
+            .map(tree::own)
+            .and_then(|v| v.get(key).cloned()),
+        Some(json!(true))
     );
     let unasked = ok(
         "/v1beta/models/m:streamGenerateContent?alt=sse",
@@ -1389,7 +1407,7 @@ fn a_hook_rewrite_splices_only_the_members_it_changes() {
         text.contains(r#""metadata": {"z": "a\/b", "a": 1},"#),
         "an untouched object keeps its bytes: {text}"
     );
-    let v: Value = serde_json::from_slice(&bytes).expect("the spliced body is JSON");
+    let v: Value = tree::read(&bytes);
     assert_eq!(v["messages"][0]["content"], "compressed");
     assert_eq!(arrived.body, bytes, "the arrival's body is the spliced one");
 }

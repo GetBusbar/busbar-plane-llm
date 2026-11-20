@@ -3,6 +3,7 @@
 use super::*;
 use crate::codec::ir::{IrBlock, IrMessage, IrResponseFormat, IrRole};
 use crate::codec_diagnostics::{diagnostic_texts, warnings, DiagnosticEvents};
+use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Value};
 
 fn req_with_format(rf: IrResponseFormat) -> crate::codec::ir::IrRequest {
     crate::codec::ir::IrRequest {
@@ -19,10 +20,10 @@ fn req_with_format(rf: IrResponseFormat) -> crate::codec::ir::IrRequest {
 /// writer's own wire shape — never a foreign one — with the schema preserved.
 #[test]
 fn every_writer_emits_its_native_shape() {
-    let schema = serde_json::json!({"type":"object","properties":{"x":{"type":"string"}}});
+    let schema = json!({"type":"object","properties":{"x":{"type":"string"}}});
     let req = req_with_format(IrResponseFormat {
         json: true,
-        schema: Some(schema),
+        schema: Some(tree::shared(&schema)),
         name: Some("out".to_string()),
         strict: None,
         description: None,
@@ -30,61 +31,70 @@ fn every_writer_emits_its_native_shape() {
 
     let o = openai_writer().write_request(crate::codec::test_host::HOST, &req);
     assert_eq!(
-        o.pointer("/response_format/type"),
-        Some(&serde_json::json!("json_schema"))
+        tree::at(&tree::own(&o), "/response_format/type"),
+        Some(&json!("json_schema"))
     );
     assert_eq!(
-        o.pointer("/response_format/json_schema/schema/properties/x/type"),
-        Some(&serde_json::json!("string"))
+        tree::at(
+            &tree::own(&o),
+            "/response_format/json_schema/schema/properties/x/type"
+        ),
+        Some(&json!("string"))
     );
-    assert!(o.pointer("/response_format/json_schema/name").is_some());
+    assert!(tree::at(&tree::own(&o), "/response_format/json_schema/name").is_some());
     assert!(
-        o.pointer("/response_format/responseMimeType").is_none(),
+        tree::at(&tree::own(&o), "/response_format/responseMimeType").is_none(),
         "no Gemini-shaped key may leak into OpenAI: {o}"
     );
 
     let cohere_writer = CohereWriter;
     let c = cohere_writer.write_request(crate::codec::test_host::HOST, &req);
     assert_eq!(
-        c.pointer("/response_format/type"),
-        Some(&serde_json::json!("json_object"))
+        tree::at(&tree::own(&c), "/response_format/type"),
+        Some(&json!("json_object"))
     );
     assert_eq!(
-        c.pointer("/response_format/json_schema/properties/x/type"),
-        Some(&serde_json::json!("string"))
+        tree::at(
+            &tree::own(&c),
+            "/response_format/json_schema/properties/x/type"
+        ),
+        Some(&json!("string"))
     );
     assert!(
-        c.pointer("/response_format/json_schema/schema").is_none(),
+        tree::at(&tree::own(&c), "/response_format/json_schema/schema").is_none(),
         "Cohere does NOT nest under .schema (that's OpenAI's shape): {c}"
     );
 
     let gemini_writer = GeminiWriter;
     let g = gemini_writer.write_request(crate::codec::test_host::HOST, &req);
     assert_eq!(
-        g.pointer("/generationConfig/responseMimeType"),
-        Some(&serde_json::json!("application/json"))
+        tree::at(&tree::own(&g), "/generationConfig/responseMimeType"),
+        Some(&json!("application/json"))
     );
     assert_eq!(
-        g.pointer("/generationConfig/responseSchema/properties/x/type"),
-        Some(&serde_json::json!("string"))
+        tree::at(
+            &tree::own(&g),
+            "/generationConfig/responseSchema/properties/x/type"
+        ),
+        Some(&json!("string"))
     );
     assert!(
-        g.pointer("/response_format").is_none(),
+        tree::at(&tree::own(&g), "/response_format").is_none(),
         "Gemini has no top-level response_format: {g}"
     );
 
     let responses_writer = ResponsesWriter;
     let r = responses_writer.write_request(crate::codec::test_host::HOST, &req);
     assert_eq!(
-        r.pointer("/text/format/type"),
-        Some(&serde_json::json!("json_schema"))
+        tree::at(&tree::own(&r), "/text/format/type"),
+        Some(&json!("json_schema"))
     );
     assert_eq!(
-        r.pointer("/text/format/schema/properties/x/type"),
-        Some(&serde_json::json!("string"))
+        tree::at(&tree::own(&r), "/text/format/schema/properties/x/type"),
+        Some(&json!("string"))
     );
     assert!(
-        r.pointer("/text/format/json_schema").is_none(),
+        tree::at(&tree::own(&r), "/text/format/json_schema").is_none(),
         "Responses text.format is FLAT, not nested under json_schema: {r}"
     );
 }
@@ -94,38 +104,38 @@ fn every_writer_emits_its_native_shape() {
 #[test]
 fn every_reader_canonicalizes_to_typed_ir() {
     let oi = OpenAiReader
-            .read_request(&serde_json::json!({
+            .read_request(&tree::shared(&json!({
                 "messages":[{"role":"user","content":"hi"}],
                 "response_format":{"type":"json_schema","json_schema":{"name":"out","schema":{"type":"object"}}}
-            }))
+            })))
             .unwrap();
     let rf = oi.response_format.unwrap();
     assert!(rf.json && rf.name.as_deref() == Some("out") && rf.schema.is_some());
 
     let co = CohereReader
-        .read_request(&serde_json::json!({
+        .read_request(&tree::shared(&json!({
             "model":"command-r",
             "messages":[{"role":"user","content":"hi"}],
             "response_format":{"type":"json_object","json_schema":{"type":"object"}}
-        }))
+        })))
         .unwrap();
     let rf = co.response_format.unwrap();
     assert!(rf.json && rf.schema.is_some());
 
     let ge = GeminiReader
-            .read_request(&serde_json::json!({
+            .read_request(&tree::shared(&json!({
                 "contents":[{"role":"user","parts":[{"text":"hi"}]}],
                 "generationConfig":{"responseMimeType":"application/json","responseSchema":{"type":"object"}}
-            }))
+            })))
             .unwrap();
     let rf = ge.response_format.unwrap();
     assert!(rf.json && rf.schema.is_some());
 
     let re = ResponsesReader
-        .read_request(&serde_json::json!({
+        .read_request(&tree::shared(&json!({
             "input":"hi",
             "text":{"format":{"type":"json_schema","name":"out","schema":{"type":"object"}}}
-        }))
+        })))
         .unwrap();
     let rf = re.response_format.unwrap();
     assert!(rf.json && rf.name.as_deref() == Some("out") && rf.schema.is_some());
@@ -154,18 +164,24 @@ fn tool_choice_without_tools_is_omitted_on_every_writer() {
     let responses_writer = ResponsesWriter;
     let bedrock_writer = BedrockWriter;
 
-    let run = |f: &dyn Fn() -> serde_json::Value| -> (serde_json::Value, DiagnosticEvents) {
+    let run = |f: &dyn Fn() -> Value| -> (Value, DiagnosticEvents) {
         let (cap, cap_subscriber) = warnings();
         let subscriber = cap_subscriber.clone();
         let value = tracing::dispatcher::with_default(&subscriber, f);
         (value, cap)
     };
-    let (a, cap_a) = run(&|| anthropic_writer().write_request(crate::codec::test_host::HOST, &req));
-    let (o, cap_o) = run(&|| openai_writer().write_request(crate::codec::test_host::HOST, &req));
-    let (g, cap_g) = run(&|| gemini_writer.write_request(crate::codec::test_host::HOST, &req));
-    let (b, cap_b) = run(&|| bedrock_writer.write_request(crate::codec::test_host::HOST, &req));
-    let (c, cap_c) = run(&|| cohere_writer.write_request(crate::codec::test_host::HOST, &req));
-    let (r, cap_r) = run(&|| responses_writer.write_request(crate::codec::test_host::HOST, &req));
+    let (a, cap_a) =
+        run(&|| tree::own(&anthropic_writer().write_request(crate::codec::test_host::HOST, &req)));
+    let (o, cap_o) =
+        run(&|| tree::own(&openai_writer().write_request(crate::codec::test_host::HOST, &req)));
+    let (g, cap_g) =
+        run(&|| tree::own(&gemini_writer.write_request(crate::codec::test_host::HOST, &req)));
+    let (b, cap_b) =
+        run(&|| tree::own(&bedrock_writer.write_request(crate::codec::test_host::HOST, &req)));
+    let (c, cap_c) =
+        run(&|| tree::own(&cohere_writer.write_request(crate::codec::test_host::HOST, &req)));
+    let (r, cap_r) =
+        run(&|| tree::own(&responses_writer.write_request(crate::codec::test_host::HOST, &req)));
 
     assert!(
         a.get("tool_choice").is_none(),
@@ -360,10 +376,13 @@ fn parallel_tool_calls_discarded_on_gemini_cohere_bedrock_warns() {
 }
 
 /// The production request translate steps onto `egress` (reader → egress seam → writer).
-fn rehome_xreq(ingress: &'static str, egress: &str, body: &serde_json::Value) -> serde_json::Value {
+fn rehome_xreq(ingress: &'static str, egress: &str, body: &Value) -> Value {
     let ingress_p = crate::codec::proto_codec::protocol_for(ingress).expect("ingress");
     let egress_p = crate::codec::proto_codec::protocol_for(egress).expect("egress");
-    let mut req = ingress_p.reader().read_request(body).expect("read_request");
+    let mut req = ingress_p
+        .reader()
+        .read_request(&tree::shared(body))
+        .expect("read_request");
     crate::codec::chat_handle::chat_prepare_for_egress(
         &mut req,
         &crate::codec::egress_prep::EgressPrep {
@@ -379,9 +398,11 @@ fn rehome_xreq(ingress: &'static str, egress: &str, body: &serde_json::Value) ->
             lane_caps: Default::default(),
         },
     );
-    egress_p
-        .writer()
-        .write_request(crate::codec::test_host::HOST, &req)
+    tree::own(
+        &egress_p
+            .writer()
+            .write_request(crate::codec::test_host::HOST, &req),
+    )
 }
 
 #[test]
@@ -389,7 +410,7 @@ fn openai_to_cohere_over_cap_stop_sequences_are_clamped_not_rejected() {
     let out = rehome_xreq(
         "openai",
         "cohere",
-        &serde_json::json!({
+        &json!({
             "model": "gpt-4o",
             "messages": [{"role": "user", "content": "hi"}],
             "stop": ["a", "b", "c", "d", "e", "f"]
@@ -397,7 +418,7 @@ fn openai_to_cohere_over_cap_stop_sequences_are_clamped_not_rejected() {
     );
     assert_eq!(
         out.get("stop_sequences"),
-        Some(&serde_json::json!(["a", "b", "c", "d", "e"])),
+        Some(&json!(["a", "b", "c", "d", "e"])),
         "an over-cap stop list is clamped to Cohere's cap of 5: {out}"
     );
 }
@@ -407,7 +428,7 @@ fn openai_to_cohere_exactly_cap_stop_sequences_are_forwarded_whole() {
     let out = rehome_xreq(
         "openai",
         "cohere",
-        &serde_json::json!({
+        &json!({
             "model": "gpt-4o",
             "messages": [{"role": "user", "content": "hi"}],
             "stop": ["a", "b", "c", "d", "e"]
@@ -415,7 +436,7 @@ fn openai_to_cohere_exactly_cap_stop_sequences_are_forwarded_whole() {
     );
     assert_eq!(
         out.get("stop_sequences"),
-        Some(&serde_json::json!(["a", "b", "c", "d", "e"])),
+        Some(&json!(["a", "b", "c", "d", "e"])),
         "an at-cap stop list is forwarded whole: {out}"
     );
 }
@@ -426,15 +447,15 @@ fn openai_to_gemini_over_cap_stop_sequences_are_clamped_not_rejected() {
     let out = rehome_xreq(
         "openai",
         "gemini",
-        &serde_json::json!({
+        &json!({
             "model": "gpt-4o",
             "messages": [{"role": "user", "content": "hi"}],
             "stop": ["a", "b", "c", "d", "e", "f"]
         }),
     );
     assert_eq!(
-        out.pointer("/generationConfig/stopSequences"),
-        Some(&serde_json::json!(["a", "b", "c", "d", "e"])),
+        tree::at(&out, "/generationConfig/stopSequences"),
+        Some(&json!(["a", "b", "c", "d", "e"])),
         "an over-cap stop list is clamped to Gemini's cap of 5: {out}"
     );
 }
@@ -445,7 +466,7 @@ fn anthropic_to_openai_over_cap_stop_sequences_are_clamped_not_rejected() {
     let out = rehome_xreq(
         "anthropic",
         "openai",
-        &serde_json::json!({
+        &json!({
             "model": "claude-3-5-sonnet-20241022",
             "messages": [{"role": "user", "content": "hi"}],
             "max_tokens": 16,
@@ -454,7 +475,7 @@ fn anthropic_to_openai_over_cap_stop_sequences_are_clamped_not_rejected() {
     );
     assert_eq!(
         out.get("stop"),
-        Some(&serde_json::json!(["a", "b", "c", "d"])),
+        Some(&json!(["a", "b", "c", "d"])),
         "an over-cap stop list is clamped to OpenAI's cap of 4: {out}"
     );
 }

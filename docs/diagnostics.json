@@ -1,5 +1,60 @@
 [
   {
+    "code": "BUSBAR-busbar-plane-llm-3102",
+    "number": 3102,
+    "plugin": "busbar-plane-llm",
+    "slug": "pools-model-invalid",
+    "title": "A model in the `pools:` block is invalid",
+    "summary": "An entry under `pools.models:` does not read, names no provider, or sets a value outside its range: `default_max_tokens`, `max_concurrent` or `max_requests` of 0, an `attempt_timeout_ms` of 0 or above the 30-year ceiling, an empty `upstream_model`, or a `context_max` that two pools state differently. The message names the model and the field. Whether `provider:` names a defined connection-library entry is judged by core.",
+    "action": "Fix the named field under `pools.models.<name>:`: use a positive value, or omit the field to take its default. Then run `busbar --validate`.",
+    "since": "1.6.0",
+    "retired": false
+  },
+  {
+    "code": "BUSBAR-busbar-plane-llm-3103",
+    "number": 3103,
+    "plugin": "busbar-plane-llm",
+    "slug": "pools-name-reserved-route",
+    "title": "A model or pool is named after a path core serves itself",
+    "summary": "Models and pools are reachable at `/<name>/v1/messages`. The names `admin` and `api` are paths core serves before any plane route, so a model or pool with one of those names could never be reached by a client.",
+    "action": "Rename the model or pool the message names, and update every reference to it.",
+    "since": "1.6.0",
+    "retired": false
+  },
+  {
+    "code": "BUSBAR-busbar-plane-llm-3104",
+    "number": 3104,
+    "plugin": "busbar-plane-llm",
+    "slug": "pools-name-conflict",
+    "title": "A pool shares its name with a model",
+    "summary": "Pools and models share one route namespace (`/<name>/v1/messages`), so a pool may not take the name of a model: one of the two would be unreachable.",
+    "action": "Rename the pool or the model so every name is distinct, and update the references to it.",
+    "since": "1.6.0",
+    "retired": false
+  },
+  {
+    "code": "BUSBAR-busbar-plane-llm-3105",
+    "number": 3105,
+    "plugin": "busbar-plane-llm",
+    "slug": "pools-members-invalid",
+    "title": "A pool's member list is invalid",
+    "summary": "A pool in the `pools:` block has no members, a member names no model, or a member names a model that is not defined under `pools.models:`. A pool with no routable member answers every request with a misleading 503.",
+    "action": "Fix the member the message names under `pools.<pool>.members:`: name a model defined under `pools.models:`, or remove the pool.",
+    "since": "1.6.0",
+    "retired": false
+  },
+  {
+    "code": "BUSBAR-busbar-plane-llm-3117",
+    "number": 3117,
+    "plugin": "busbar-plane-llm",
+    "slug": "pools-limits-out-of-range",
+    "title": "A `pools.limits` value is out of range",
+    "summary": "A value under `pools.limits:` does not read or is outside what the plane can run with: a `default_max_tokens` of 0 (it would be injected verbatim and rejected upstream), or reasoning-effort budgets that are zero or not ascending.",
+    "action": "Set the named key within the range the message states, or omit it to take the default.",
+    "since": "1.6.0",
+    "retired": false
+  },
+  {
     "code": "BUSBAR-busbar-plane-llm-5001",
     "number": 5001,
     "plugin": "busbar-plane-llm",

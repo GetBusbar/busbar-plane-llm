@@ -172,7 +172,7 @@ fn whole_delivery_failure_keeps_reported_usage_in_both_cohere_directions() {
                 let ctx = WholeCtx {
                     ingress,
                     egress,
-                    operation: busbar_contract::operation::OpVerb::CHAT,
+                    operation: crate::sdk::operation::OpVerb::CHAT,
                     model: "m",
                     wants_stream,
                     json_array: false,

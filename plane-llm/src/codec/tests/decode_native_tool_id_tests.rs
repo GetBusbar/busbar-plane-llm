@@ -6,6 +6,7 @@
 //! NOT be mis-detected as busbar-reshaped and mangled — it passes through verbatim.
 
 use crate::codec::proto_codec::{decode_native_tool_id, ToolIdRemap, TOOL_ID_REMAP_MAX_MEMO};
+use crate::common::tree::{self, JsonValueTrait};
 
 #[test]
 fn genuine_lowercase_busbar_id_still_decodes() {

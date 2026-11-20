@@ -37,14 +37,14 @@ macro_rules! leaf_op {
                 &self,
                 body: &[u8],
                 content_type: &str,
-            ) -> Result<Box<dyn busbar_contract::ir::handle::IrHandle>, crate::codec::cells::IngressReject>
+            ) -> Result<Box<dyn crate::sdk::ir::handle::IrHandle>, crate::codec::cells::IngressReject>
             {
                 Ok(Box::new($crate::codec::leaf_handles::$req($read_req(body, content_type)?)))
             }
             fn read_response(
                 &self,_host: &dyn crate::codec::cells::CodecHost,
                 wire: &[u8],
-            ) -> Result<Box<dyn busbar_contract::ir::handle::IrHandle>, crate::codec::cells::CodecError>
+            ) -> Result<Box<dyn crate::sdk::ir::handle::IrHandle>, crate::codec::cells::CodecError>
             {
                 Ok(Box::new($crate::codec::leaf_handles::$resp($read_resp(wire)?)))
             }
@@ -73,7 +73,7 @@ macro_rules! dialect_identity {
         }
         fn operation_handler(
             &self,
-            op: busbar_contract::operation::OpVerb,
+            op: crate::sdk::operation::OpVerb,
         ) -> Option<&dyn crate::codec::cells::OperationHandler> {
             crate::codec::framework::cell_of(CELLS, op)
         }
@@ -113,6 +113,8 @@ pub mod eventstream;
 
 /// The plane's own depth-guarded JSON seam.
 pub mod json;
+/// JSON read and written where it lies, with no tree (design `DESIGN-plane-llm.md` 1.3, step W0).
+pub mod wire;
 
 /// Byte-level member splices: how a relayed body's governed members are edited.
 pub mod json_splice;
@@ -284,3 +286,8 @@ mod carry_probe_tests;
 #[cfg(test)]
 #[path = "tests/usage_tap_count_tests.rs"]
 mod usage_tap_count_tests;
+
+/// `codec::wire`: reading a document where it lies, writing one in key order, pass-through text.
+#[cfg(test)]
+#[path = "tests/wire_tests.rs"]
+mod wire_tests;

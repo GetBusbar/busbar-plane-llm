@@ -9,10 +9,12 @@ use crate::common;
 use common::SevensHost;
 use std::path::PathBuf;
 
+use crate::common::tree::{
+    self, json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Value,
+};
 use crate::exchange::arrive::envelope_for;
 use crate::exchange::refuse::{core_refusal, Rendered};
 use busbar_plugin_abi::fail::{failed, refused};
-use serde_json::Value;
 
 fn golden() -> PathBuf {
     std::path::PathBuf::from(
@@ -26,7 +28,7 @@ fn golden() -> PathBuf {
 fn recorded(cell: &str) -> Value {
     let path = golden().join(format!("{cell}.json"));
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    serde_json::from_str(&text).expect("a recording is JSON")
+    tree::read_str(&text)
 }
 
 /// The handle every codec call here is handed.
@@ -39,7 +41,7 @@ fn owed(cell: &str) -> Value {
     if cell == "llm__anthropic__anthropic__request__over_budget_total" {
         // Owner-delegated HTTP disposition: an operator-set spend cap is not a payment failure.
         want["status"] = Value::from(400);
-        want["body"]["json"]["error"]["type"] = Value::String("invalid_request_error".into());
+        want["body"]["json"]["error"]["type"] = json!("invalid_request_error");
     } else if cell == "llm__cohere__cohere__request__over_budget_total" {
         want["status"] = Value::from(402);
     }
@@ -58,18 +60,18 @@ fn assert_matches_answer(cell: &str, r: &Rendered, want: &Value) {
         want["status"].as_u64().expect("status"),
         "{cell}: status"
     );
-    let mut body: Value = serde_json::from_slice(&r.body).expect("the rendered body is JSON");
+    let mut body: Value = tree::read(&r.body);
 
     if let Some(id) = body.get_mut("request_id") {
-        *id = Value::String("<ID>".into());
+        *id = json!("<ID>");
     }
     assert_eq!(body, want["body"]["json"], "{cell}: body");
     let mut have: Vec<&str> = r.fields.iter().map(|(n, _)| n.as_str()).collect();
     let mut rec: Vec<&str> = want["headers"]
         .as_object()
         .expect("headers")
-        .keys()
-        .map(String::as_str)
+        .iter()
+        .map(|(key, _)| key)
         .filter(|n| *n != "content-length")
         .collect();
     have.sort();
@@ -185,9 +187,9 @@ fn a_model_that_resolves_to_no_destination_reads_the_not_found_answer() {
     );
     let r = core_refusal(HOST, "openai", refused::R_NOT_FOUND, 404, &message, 0);
     let mut want = recorded("http.crosscut__unknown-path__bare");
-    want["body"]["json"]["error"]["message"] = Value::String(message.clone());
+    want["body"]["json"]["error"]["message"] = json!(message.clone());
     assert_eq!(r.status, 404);
-    let body: Value = serde_json::from_slice(&r.body).expect("the rendered body is JSON");
+    let body: Value = tree::read(&r.body);
     assert_eq!(body, want["body"]["json"]);
 
     assert_eq!(
@@ -249,7 +251,7 @@ fn a_dialect_path_hit_with_another_method_reads_the_405() {
     let mut want = owed(cell);
     // Arrival knows the route's method; the generic kernel-refusal renderer does not.
     // Keep this required advertisement local to the route-aware refusal's answer.
-    want["headers"]["allow"] = Value::String("POST".into());
+    want["headers"]["allow"] = json!("POST");
     assert_matches_answer(cell, &rendered, &want);
 }
 
@@ -295,20 +297,20 @@ fn aws(kind: &str) -> &'static str {
 /// pool-refusal cells); a dialect the plane does not hold reads the agnostic envelope.
 fn native(dialect: &str, status: u16, kind: &str, message: &str) -> Value {
     match dialect {
-        "openai" | "responses" => serde_json::json!({
+        "openai" | "responses" => json!({
             "error": { "code": null, "message": message, "param": null, "type": kind }
         }),
-        "cohere" => serde_json::json!({ "message": message }),
-        "gemini" => serde_json::json!({
+        "cohere" => json!({ "message": message }),
+        "gemini" => json!({
             "error": { "code": status, "message": message, "status": grpc(status) }
         }),
-        "bedrock" => serde_json::json!({ "__type": aws(kind), "message": message }),
-        "anthropic" => serde_json::json!({
+        "bedrock" => json!({ "__type": aws(kind), "message": message }),
+        "anthropic" => json!({
             "error": { "message": message, "type": kind },
             "request_id": "<ID>",
             "type": "error"
         }),
-        _ => serde_json::json!({ "error": { "message": message, "type": kind } }),
+        _ => json!({ "error": { "message": message, "type": kind } }),
     }
 }
 
@@ -322,9 +324,9 @@ fn native_names(dialect: &str) -> Vec<&'static str> {
 }
 
 fn body_of(r: &Rendered) -> Value {
-    let mut body: Value = serde_json::from_slice(&r.body).expect("the rendered body is JSON");
+    let mut body: Value = tree::read(&r.body);
     if let Some(id) = body.get_mut("request_id") {
-        *id = Value::String("<ID>".into());
+        *id = json!("<ID>");
     }
     body
 }
@@ -373,7 +375,7 @@ fn assert_native(dialect: &str, r: &Rendered, status: u16, kind: &str, message: 
 fn message_in(dialect: &str, body: &Value) -> Option<String> {
     let at = match dialect {
         "cohere" | "bedrock" => body.get("message"),
-        _ => body.pointer("/error/message"),
+        _ => tree::at(&body, "/error/message"),
     };
     at.and_then(Value::as_str).map(str::to_string)
 }
@@ -851,7 +853,7 @@ fn a_parse_refusal_renders_for_a_dialect_the_plane_does_not_hold() {
     assert!(!r.body.is_empty());
     assert_eq!(
         body_of(&r),
-        serde_json::json!({ "error": {
+        json!({ "error": {
             "message": "We could not parse the JSON body of your request.",
             "type": "invalid_request_error"
         }})

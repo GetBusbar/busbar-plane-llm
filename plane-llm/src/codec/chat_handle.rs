@@ -11,11 +11,11 @@ use crate::codec::cells::{EgressWire, TranslatedResponse};
 use crate::codec::drops::{self, Dropped};
 use crate::codec::egress_prep::EgressPrep;
 use crate::codec::ir::{IrReasoningAsk, IrRequest, IrResponse};
+use crate::sdk::ir::facts::IrFacts;
+use crate::sdk::ir::handle::sealed::Sealed;
+use crate::sdk::ir::handle::IrHandle;
+use crate::sdk::operation::OpVerb;
 use busbar_contract::billing::Billing;
-use busbar_contract::ir::facts::IrFacts;
-use busbar_contract::ir::handle::sealed::Sealed;
-use busbar_contract::ir::handle::IrHandle;
-use busbar_contract::operation::OpVerb;
 use busbar_contract::SlabBytes;
 use serde_json::Value;
 
@@ -380,7 +380,7 @@ impl IrHandle for ChatReqHandle {
                     warn_dropped_image_details(&self.0);
                 }
                 match writer.try_write_request_for_lane(host, &self.0, model, &self.1) {
-                    Ok(value) => match crate::codec::json::to_contract(&value) {
+                    Ok(value) => match crate::codec::json::legacy::to_contract(&value) {
                         Some(value) => EgressWire::Json(value),
                         None => EgressWire::Unrepresentable {
                             reason: "request encoding failed".into(),
@@ -411,7 +411,7 @@ impl IrHandle for ChatRespHandle {
     }
 
     fn apply_request_echo(&mut self, ingress_request_body: &busbar_contract::json::Value) {
-        self.0.request_echo = crate::codec::json::from_contract(ingress_request_body);
+        self.0.request_echo = crate::codec::json::legacy::from_contract(ingress_request_body);
     }
     /// Fill-only: names `model` (the name the caller sent, on a cross-protocol answer) when the far
     /// end's answer named none or an empty one. A model the far end reports is never overwritten.
@@ -468,7 +468,7 @@ impl IrHandle for ChatRespHandle {
                 .try_write_response(host, &self.0)
                 .ok()
                 .as_ref()
-                .and_then(crate::codec::json::to_contract)
+                .and_then(crate::codec::json::legacy::to_contract)
             {
                 Some(value) => TranslatedResponse::Json(value),
                 None => TranslatedResponse::Untranslatable,
@@ -534,7 +534,7 @@ pub(crate) fn inspect_response_usage(
         {
             return Err(UsageTapFault::BadJson);
         }
-        let mut v = match crate::codec::json::parse::<Value>(body) {
+        let mut v = match crate::codec::json::legacy::parse::<Value>(body) {
             Ok(v) => v,
             Err(_e) => {
                 crate::codec::diagnostics::diag_debug!(crate::codec::diagnostics::USAGE_TAP_BAD_JSON,
@@ -603,7 +603,7 @@ impl OperationHandler for ChatOperation {
         host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Option<Billing> {
-        let mut value = crate::codec::json::parse::<Value>(body).ok()?;
+        let mut value = crate::codec::json::legacy::parse::<Value>(body).ok()?;
         if self.0 == "responses" {
             super::openai_responses::tool_usage::mask_ambiguous(body, &mut value);
         }

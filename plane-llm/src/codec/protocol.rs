@@ -4,21 +4,15 @@
 //! LLM dialect declarations and computed codec facade.
 
 use crate::codec::cells::CodecHost;
-#[cfg(test)]
-#[path = "tests/auth_descriptors.rs"]
-mod auth_descriptors;
-#[cfg(test)]
-pub use auth_descriptors::{CredentialFamily, CredentialHeader, EgressScheme, IngressAuth};
-#[cfg(test)]
-pub use busbar_contract::auth_egress::EgressAuthHeaders;
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
+pub use crate::sdk::protocol::{IrError, EGRESS_UA_DEFAULT, KIND_NOT_FOUND, TEXT_EVENT_STREAM};
 pub use busbar_contract::protocol::{
-    find_frame_terminator, sse_line_spans, HeadFields, IrError, SseFrames, APPLICATION_JSON,
-    DISPOSITION_CONTEXT_LENGTH, EGRESS_UA_DEFAULT, ERR_TYPE_API_ERROR, ERR_TYPE_AUTHENTICATION,
+    find_frame_terminator, sse_line_spans, HeadFields, SseFrames, APPLICATION_JSON,
+    DISPOSITION_CONTEXT_LENGTH, ERR_TYPE_API_ERROR, ERR_TYPE_AUTHENTICATION,
     ERR_TYPE_INSUFFICIENT_QUOTA, ERR_TYPE_INVALID_REQUEST, ERR_TYPE_NOT_FOUND, ERR_TYPE_PERMISSION,
     ERR_TYPE_RATE_LIMIT, ERR_TYPE_REQUEST_TOO_LARGE, KIND_API_ERROR, KIND_AUTHENTICATION,
-    KIND_INSUFFICIENT_QUOTA, KIND_INVALID_REQUEST, KIND_NOT_FOUND, KIND_OVERLOADED,
-    KIND_PERMISSION, KIND_RATE_LIMIT, KIND_REQUEST_TOO_LARGE, TEXT_EVENT_STREAM,
+    KIND_INSUFFICIENT_QUOTA, KIND_INVALID_REQUEST, KIND_OVERLOADED, KIND_PERMISSION,
+    KIND_RATE_LIMIT, KIND_REQUEST_TOO_LARGE,
 };
 
 /// How tightly a protocol CLAIMS an inbound request, for the generic detection fold. A LOWER value
@@ -79,12 +73,12 @@ pub trait DialectCodec: Send + Sync {
     fn write_response_exception(
         &self,
         host: &dyn CodecHost,
-        err: &busbar_contract::upstream::CanonicalSignal,
+        err: &crate::sdk::upstream::CanonicalSignal,
     ) -> Option<(String, String)>;
     fn write_error_frame(
         &self,
         host: &dyn CodecHost,
-        err: &busbar_contract::upstream::CanonicalSignal,
+        err: &crate::sdk::upstream::CanonicalSignal,
     ) -> Option<(String, serde_json::Value)>;
     fn inject_response_metrics(&self, value: &mut serde_json::Value, elapsed_ms: Option<u64>);
     /// The head fields this dialect's error response carries beside its body, given the built
@@ -130,22 +124,6 @@ pub struct ProtocolDecl {
 
     /// This protocol's NATIVE tool-call id prefix, or `None` when it carries no tool id on the wire
     pub native_tool_id_prefix: Option<&'static str>,
-
-    /// Which inbound auth scheme this protocol's clients present.
-    #[cfg(test)]
-    pub ingress_auth: IngressAuth,
-
-    /// This protocol's NATIVE egress credential-header builder, or `None` for a protocol whose
-    #[cfg(test)]
-    pub egress_auth_headers: Option<EgressAuthHeaders>,
-
-    /// Whether [`Self::egress_auth_headers`]'s output is LANE-CONSTANT: a pure function of the
-    #[cfg(test)]
-    pub egress_auth_lane_constant: bool,
-
-    /// This protocol's DECLARED egress scheme, which the kernel's egress-auth unit presents the
-    #[cfg(test)]
-    pub egress_scheme: Option<EgressScheme>,
 
     /// Whether a STREAMING response on this protocol reports token usage only when the request
     pub stream_usage_requires_opt_in: bool,
@@ -230,12 +208,6 @@ impl ProtocolDecl {
     #[must_use]
     pub fn claim_over(&self, path: &str, fields: HeadFields<'_>) -> Option<ClaimStrength> {
         (self.claims?)(fields, path)
-    }
-
-    /// True when this protocol authenticates INBOUND requests with SigV4 rather than a bearer
-    #[cfg(test)]
-    pub fn uses_sigv4_ingress_auth(&self) -> bool {
-        matches!(self.ingress_auth, IngressAuth::SigV4)
     }
 
     /// This protocol's neutral computed-codec facade ([`DialectCodec`]) — the 4th seam the

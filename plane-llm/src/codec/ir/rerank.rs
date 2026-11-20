@@ -4,8 +4,8 @@
 //! Rerank IR (the seventh operation), cross-protocol across Cohere (`/v2/rerank`) and Bedrock (rerank
 //! models via `InvokeModel`), the only protocols with a rerank surface.
 
+use crate::sdk::ir::SourceScopedExtra;
 use busbar_contract::billing::Billing;
-use busbar_contract::ir::SourceScopedExtra;
 
 /// Rerank request IR — the superset over both providers.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -20,10 +20,10 @@ pub struct RerankReq {
     pub extra: SourceScopedExtra,
 }
 
-/// The rerank family's walk, this IR's answer to [`busbar_contract::ir::facts::IrFacts`]. The `query`
-impl busbar_contract::ir::facts::IrFacts for RerankReq {
-    fn verb(&self) -> busbar_contract::operation::OpVerb {
-        busbar_contract::operation::OpVerb::RERANK
+/// The rerank family's walk, this IR's answer to [`crate::sdk::ir::facts::IrFacts`]. The `query`
+impl crate::sdk::ir::facts::IrFacts for RerankReq {
+    fn verb(&self) -> crate::sdk::operation::OpVerb {
+        crate::sdk::operation::OpVerb::RERANK
     }
 
     fn wants_stream(&self) -> bool {
@@ -34,12 +34,12 @@ impl busbar_contract::ir::facts::IrFacts for RerankReq {
         None
     }
 
-    fn shape(&self) -> busbar_contract::ir::facts::Shape {
+    fn shape(&self) -> crate::sdk::ir::facts::Shape {
         super::one_turn_shape(self)
     }
 
-    fn content(&self) -> Vec<busbar_contract::ir::facts::ContentItem<'_>> {
-        use busbar_contract::ir::facts::{ContentItem, Slot};
+    fn content(&self) -> Vec<crate::sdk::ir::facts::ContentItem<'_>> {
+        use crate::sdk::ir::facts::{ContentItem, Slot};
         use std::borrow::Cow;
         let mut out = Vec::with_capacity(1 + self.documents.len());
         out.push(ContentItem::Text {

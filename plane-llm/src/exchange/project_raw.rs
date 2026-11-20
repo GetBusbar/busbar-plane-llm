@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 
-use busbar_contract::ir::facts::OPAQUE_CONTENT_MARKER;
+use crate::sdk::ir::facts::OPAQUE_CONTENT_MARKER;
 use serde_json::Value;
 
 use crate::codec::keys;

@@ -2,13 +2,13 @@
 
 use crate::common;
 
+use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Value};
 use crate::exchange::arrive::Arrived;
 use crate::exchange::attempt::{build, StreamIntent};
 use crate::exchange::reply::{At, Reply, ReplyCtx};
 use crate::exchange::shaping::{Lane, Shaping};
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 use common::SevensHost;
-use serde_json::{json, Value};
 
 fn arrived(dialect: &'static str, request: Value) -> Arrived {
     Arrived {
@@ -16,8 +16,8 @@ fn arrived(dialect: &'static str, request: Value) -> Arrived {
         operation: OpVerb::CHAT,
         model: "model".into(),
         content_type: "application/json".into(),
-        body: serde_json::to_vec(&request).unwrap().into(),
-        parsed: Some(request),
+        body: tree::bytes(&request).into(),
+        parsed: Some(tree::shared(&request)),
         path: "/v1/responses".into(),
         query: None,
         path_model: None,
@@ -68,7 +68,7 @@ fn reply(
             wants_stream,
             client_include_usage: true,
         },
-        passthrough: false,
+        caller_owned: false,
         translate_cap: 1024 * 1024,
     };
     let content_type: &[u8] = if far_stream {
@@ -104,7 +104,7 @@ fn frames(body: &[u8]) -> Vec<Value> {
         .split("\n\n")
         .filter_map(|frame| {
             let (_, data) = crate::codec::dialect::parse_sse_frame(frame.as_bytes())?;
-            serde_json::from_str(&data).ok()
+            tree::try_read(data.as_bytes())
         })
         .collect()
 }
@@ -130,7 +130,7 @@ fn gemini_media() -> Value {
 #[test]
 fn generated_media_loss_is_named_on_buffered_synthesized_and_live_responses() {
     let native = gemini_media();
-    let whole = serde_json::to_vec(&native).unwrap();
+    let whole = tree::bytes(&native);
     let live = sse(&[("message", native)]);
     for (wants_stream, far_stream, body) in [
         (false, false, whole.as_slice()),
@@ -172,7 +172,7 @@ fn generated_media_loss_is_named_on_buffered_synthesized_and_live_responses() {
                 assert_eq!(indices, vec![json!(0)]);
                 assert_eq!(terminal["response"]["usage"]["output_tokens"], 3);
             } else {
-                let response: Value = serde_json::from_slice(&observed.body).unwrap();
+                let response: Value = tree::read(&observed.body);
                 assert_eq!(response["output"][0]["content"][0]["text"], "answer");
                 assert_eq!(response["output"].as_array().unwrap().len(), 1);
                 assert_eq!(response["usage"]["output_tokens"], 3);
@@ -202,11 +202,11 @@ fn native_gemini_history_keeps_flat_item_encounter_order_on_responses_requests()
             vec!["message", "reasoning", "function_call", "message"],
         ),
     ];
-    let shaping = Shaping::from_settings(&json!({
+    let shaping = Shaping::from_settings(&tree::shared(&json!({
         "providers":{"provider":{"protocol":"responses", "base_url":"https://example.invalid"}},
         "models":{"model":{"provider":"provider", "reasoning":true}},
         "pools":{"pool":{"members":["model"]}}
-    }))
+    })))
     .unwrap();
     for (parts, expected) in cases {
         let request = json!({"contents":[{"role":"model", "parts":parts}]});
@@ -220,7 +220,7 @@ fn native_gemini_history_keeps_flat_item_encounter_order_on_responses_requests()
             "model",
         )
         .unwrap();
-        let output: Value = serde_json::from_slice(&far.body).unwrap();
+        let output: Value = tree::read(&far.body);
         let input = output["input"].as_array().unwrap();
         let kinds: Vec<_> = input
             .iter()
@@ -233,7 +233,7 @@ fn native_gemini_history_keeps_flat_item_encounter_order_on_responses_requests()
             .unwrap();
         assert_eq!(call["name"], "lookup");
         assert_eq!(
-            serde_json::from_str::<Value>(call["arguments"].as_str().unwrap()).unwrap(),
+            tree::read_str(call["arguments"].as_str().unwrap()),
             json!({"q":"value"})
         );
         assert_eq!(input.last().unwrap()["content"][0]["text"], "after");
@@ -267,7 +267,7 @@ fn responses_body(annotations: Value) -> Value {
 #[test]
 fn native_file_annotations_survive_synthesis_on_every_finalized_surface() {
     let annotations = file_annotations();
-    let far = serde_json::to_vec(&responses_body(annotations.clone())).unwrap();
+    let far = tree::bytes(&responses_body(annotations.clone()));
     for chunk in [1, far.len()] {
         let observed = reply("responses", "responses", true, false, &far, chunk);
         assert!(observed.synthesized);
@@ -283,7 +283,7 @@ fn native_file_annotations_survive_synthesis_on_every_finalized_surface() {
         ] {
             let frame = frames.iter().find(|f| f["type"] == kind).expect(kind);
             assert_eq!(
-                frame.pointer(pointer),
+                tree::at(&frame, pointer),
                 Some(&annotations),
                 "{kind}: {frame}"
             );
@@ -303,7 +303,7 @@ fn native_file_annotations_survive_synthesis_on_every_finalized_surface() {
 fn url_only_responses_citations_are_audited_on_anthropic_with_text_and_usage_kept() {
     let annotations = json!([{"type":"url_citation", "url":"https://example.invalid/source", "title":"source", "start_index":0, "end_index":8}]);
     let response = responses_body(annotations.clone());
-    let whole = serde_json::to_vec(&response).unwrap();
+    let whole = tree::bytes(&response);
     let live = sse(&[
         (
             "response.created",
@@ -343,18 +343,18 @@ fn url_only_responses_citations_are_audited_on_anthropic_with_text_and_usage_kep
             let frames = frames(&observed.body);
             let text: String = frames
                 .iter()
-                .filter_map(|f| f.pointer("/delta/text").and_then(Value::as_str))
+                .filter_map(|f| tree::at(&f, "/delta/text").and_then(Value::as_str))
                 .collect();
             assert_eq!(text, "see file");
             assert!(!frames
                 .iter()
-                .any(|f| f.pointer("/delta/type") == Some(&json!("citations_delta"))));
+                .any(|f| tree::at(&f, "/delta/type") == Some(&json!("citations_delta"))));
         } else {
-            let response: Value = serde_json::from_slice(&observed.body).unwrap();
+            let response: Value = tree::read(&observed.body);
             assert_eq!(response["content"][0]["text"], "see file");
             assert!(response["content"][0]
                 .get("citations")
-                .is_none_or(|c| c.is_null() || c.as_array().is_some_and(Vec::is_empty)));
+                .is_none_or(|c| c.is_null() || c.as_array().is_some_and(|a| a.is_empty())));
         }
         assert!(!String::from_utf8_lossy(&observed.body).contains("encrypted_index"));
     }
@@ -395,7 +395,7 @@ fn chat_logprob_batches_keep_order_and_finalize_every_responses_surface() {
             ),
         ] {
             let frame = frames.iter().find(|f| f["type"] == kind).expect(kind);
-            let entries = frame.pointer(pointer).unwrap().as_array().unwrap();
+            let entries = tree::at(&frame, pointer).unwrap().as_array().unwrap();
             let actual: Vec<_> = entries
                 .iter()
                 .map(|lp| lp["token"].as_str().unwrap())
@@ -418,11 +418,11 @@ fn native_anthropic_tool_result_keeps_its_position_between_user_text() {
             {"type":"text", "text":"after"}
         ]}
     ]});
-    let shaping = Shaping::from_settings(&json!({
+    let shaping = Shaping::from_settings(&tree::shared(&json!({
         "providers":{"provider":{"protocol":"responses", "base_url":"https://example.invalid"}},
         "models":{"model":{"provider":"provider"}},
         "pools":{"pool":{"members":["model"]}}
-    }))
+    })))
     .unwrap();
     let arrived = arrived("anthropic", request);
     let far = build(
@@ -434,7 +434,7 @@ fn native_anthropic_tool_result_keeps_its_position_between_user_text() {
         "model",
     )
     .unwrap();
-    let output: Value = serde_json::from_slice(&far.body).unwrap();
+    let output: Value = tree::read(&far.body);
     let input = output["input"].as_array().unwrap();
     assert_eq!(input.len(), 4, "{output}");
     assert_eq!(input[0]["type"], "function_call");

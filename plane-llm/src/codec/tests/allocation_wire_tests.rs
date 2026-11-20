@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use super::*;
+use crate::common::tree::{self, json};
 
 #[test]
 fn multipart_model_is_stamped_and_matches_the_bytes_path() {
@@ -26,14 +27,11 @@ fn multipart_model_is_stamped_and_matches_the_bytes_path() {
 
 #[test]
 fn json_string_serialization_preserves_unicode_and_escaping() {
-    let value = serde_json::json!({"text": "é\n\"\\😀".repeat(8192)});
-    let string = crate::codec::json::to_string(&value).unwrap();
+    let value = json!({"text": "é\n\"\\😀".repeat(8192)});
+    let string = crate::codec::json::legacy::to_string(&value).unwrap();
     assert_eq!(
         string.as_bytes(),
-        crate::codec::json::to_vec(&value).unwrap()
+        crate::codec::json::legacy::to_vec(&value).unwrap()
     );
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&string).unwrap(),
-        value
-    );
+    assert_eq!(tree::read_str(&string), value);
 }

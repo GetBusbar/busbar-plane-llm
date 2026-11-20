@@ -30,7 +30,10 @@ static GRAMMAR: crate::codec::drops::Grammar = crate::codec::drops::Grammar {
 
 impl ProtocolReader for AnthropicReader {
     fn recover_truncated_usage(&self, tail: &[u8]) -> Option<busbar_contract::billing::TokenUsage> {
-        let v = super::super::usage_tail::isolate_tail_usage_object(tail, b"\"usage\"")?;
+        let v = legacy::to_contract(&super::super::usage_tail::isolate_tail_usage_object(
+            tail,
+            b"\"usage\"",
+        )?)?;
 
         Some(usage::read_anthropic_usage(Some(&v)).ok()?.to_token_usage())
     }
@@ -39,23 +42,22 @@ impl ProtocolReader for AnthropicReader {
         &self,
         status: StatusCode,
         body: &[u8],
-    ) -> busbar_contract::upstream::RawUpstreamError {
-        let (provider_code, structured_type) =
-            match crate::codec::json::parse::<serde_json::Value>(body) {
-                Ok(json) => {
-                    let error = json.get(keys::ERROR_WORD);
-                    let provider_code = error
-                        .and_then(|e| e.get(keys::CODE))
-                        .and_then(|c| c.as_str())
-                        .map(String::from);
-                    let structured_type = error
-                        .and_then(|e| e.get(keys::TYPE))
-                        .and_then(|t| t.as_str())
-                        .map(String::from);
-                    (provider_code, structured_type)
-                }
-                Err(_) => (None, None),
-            };
+    ) -> crate::sdk::upstream::RawUpstreamError {
+        let (provider_code, structured_type) = match crate::codec::json::parse::<Value>(body) {
+            Ok(json) => {
+                let error = json.get(keys::ERROR_WORD);
+                let provider_code = error
+                    .and_then(|e| e.get(keys::CODE))
+                    .and_then(|c| c.as_str())
+                    .map(String::from);
+                let structured_type = error
+                    .and_then(|e| e.get(keys::TYPE))
+                    .and_then(|t| t.as_str())
+                    .map(String::from);
+                (provider_code, structured_type)
+            }
+            Err(_) => (None, None),
+        };
 
         let status_code = status.as_u16();
         let is_request_size_status = status_code == 400 || status_code == 413;
@@ -75,7 +77,7 @@ impl ProtocolReader for AnthropicReader {
             }
         });
 
-        busbar_contract::upstream::RawUpstreamError {
+        crate::sdk::upstream::RawUpstreamError {
             http_status: status.as_u16(),
             provider_code,
             structured_type,
@@ -114,15 +116,22 @@ impl ProtocolReader for AnthropicReader {
 
     fn read_request(
         &self,
-        body: &serde_json::Value,
+        wire: &serde_json::Value,
     ) -> Result<crate::codec::ir::IrRequest, IrError> {
-        let obj = body.as_object().ok_or_else(ir_parse_error)?;
-
-        if obj.contains_key(ANTHROPIC_UNMODELED_BLOCKS_SENTINEL) {
+        // The caller's document read through the plane's tree; `wire` itself goes to the shared
+        // carry helpers that still take the serde tree (a bridge at that boundary, #13 F4 deletes it).
+        let body = legacy::to_contract(wire).ok_or_else(ir_parse_error)?;
+        let obj = &body;
+        let wire_obj = wire.as_object().ok_or_else(ir_parse_error)?;
+        if !obj.is_object() {
             return Err(ir_parse_error());
         }
 
-        let mut extra = serde_json::Map::new();
+        if obj.get(ANTHROPIC_UNMODELED_BLOCKS_SENTINEL).is_some() {
+            return Err(ir_parse_error());
+        }
+
+        let mut extra = crate::codec::ir::IrRequest::default().extra;
         let mut system_blocks: Vec<crate::codec::ir::IrBlock> = Vec::new();
         let mut block_origins = crate::codec::ir::IrBlockOrigins::default();
 
@@ -131,7 +140,7 @@ impl ProtocolReader for AnthropicReader {
         let mut system_folds: Vec<crate::codec::ir::IrSystemFold> = Vec::new();
 
         if let Some(system_val) = obj.get(keys::SYSTEM) {
-            if system_val.is_string() {
+            if system_val.is_str() {
                 let text = system_val.as_str().unwrap_or("").to_string();
                 system_blocks.push(crate::codec::ir::IrBlock::Text {
                     text,
@@ -151,7 +160,7 @@ impl ProtocolReader for AnthropicReader {
 
         let mut messages: Vec<crate::codec::ir::IrMessage> = Vec::new();
 
-        let mut unmodeled_blocks: Vec<serde_json::Value> = Vec::new();
+        let mut unmodeled_blocks: Vec<Value> = Vec::new();
         if let Some(messages_val) = obj.get(keys::MESSAGES) {
             let messages_arr = messages_val.as_array().ok_or_else(ir_parse_error)?;
             for msg_val in messages_arr {
@@ -178,7 +187,7 @@ impl ProtocolReader for AnthropicReader {
         if !unmodeled_blocks.is_empty() {
             extra.insert(
                 ANTHROPIC_UNMODELED_BLOCKS_SENTINEL.to_string(),
-                serde_json::Value::Array(unmodeled_blocks),
+                legacy::from_contract(&Value::from(unmodeled_blocks)).unwrap_or_default(),
             );
         }
 
@@ -280,7 +289,7 @@ impl ProtocolReader for AnthropicReader {
             return Err(ir_parse_error());
         }
 
-        crate::codec::carry::keep_unmodelled(super::map::REQUEST, obj, &mut extra);
+        crate::codec::carry::keep_unmodelled(super::map::REQUEST, wire_obj, &mut extra);
 
         if reasoning_is_budget {
             extra.remove(keys::THINKING);
@@ -308,7 +317,7 @@ impl ProtocolReader for AnthropicReader {
             hosted_tools,
             ..Default::default()
         };
-        crate::codec::carry::read_fields(super::map::REQUEST, obj, &mut ir);
+        crate::codec::carry::read_fields(super::map::REQUEST, wire_obj, &mut ir);
         Ok(ir)
     }
 
@@ -316,6 +325,7 @@ impl ProtocolReader for AnthropicReader {
         &self,
         body: &serde_json::Value,
     ) -> Option<busbar_contract::billing::TokenUsage> {
+        let body = legacy::to_contract(body)?;
         let usage = body.get(keys::USAGE)?;
         Some(read_anthropic_usage(Some(usage)).ok()?.to_token_usage())
     }
@@ -325,6 +335,7 @@ impl ProtocolReader for AnthropicReader {
         event_type: &str,
         data: &serde_json::Value,
     ) -> Option<ReportedStreamUsage> {
+        let data = legacy::to_contract(data)?;
         let (usage, at_start) = match event_type {
             EVT_MESSAGE_START => (data.get(keys::MESSAGE)?.get(keys::USAGE)?, true),
             EVT_MESSAGE_DELTA => (data.get(keys::USAGE)?, false),
@@ -343,16 +354,49 @@ impl ProtocolReader for AnthropicReader {
 
     fn read_response_event(
         &self,
-        _host: &dyn crate::codec::cells::CodecHost,
+        host: &dyn crate::codec::cells::CodecHost,
         event_type: &str,
         data: &serde_json::Value,
+    ) -> Option<IrStreamEvent> {
+        self.read_event(host, event_type, &legacy::to_contract(data)?)
+    }
+
+    fn read_response_events(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        event_type: &str,
+        data: &serde_json::Value,
+        state: &mut crate::codec::ir::StreamDecodeState,
+    ) -> Vec<IrStreamEvent> {
+        match legacy::to_contract(data) {
+            Some(data) => self.read_events(host, event_type, &data, state),
+            None => Vec::new(),
+        }
+    }
+
+    fn read_response(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        body: &serde_json::Value,
+    ) -> Result<crate::codec::ir::IrResponse, IrError> {
+        self.read_answer(&legacy::to_contract(body).ok_or_else(ir_parse_error)?)
+    }
+}
+
+impl AnthropicReader {
+    /// One wire event of the stream, read from its document (the trait's `read_response_event`).
+    fn read_event(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        event_type: &str,
+        data: &Value,
     ) -> Option<IrStreamEvent> {
         if matches!(
             event_type,
             EVT_CONTENT_BLOCK_START | EVT_CONTENT_BLOCK_DELTA | EVT_CONTENT_BLOCK_STOP
         ) && data
             .get(keys::INDEX)
-            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| v.as_u64())
             .is_some_and(|index| index > MAX_ANTHROPIC_BLOCK_INDEX)
         {
             return Some(IrStreamEvent::Error(IrError {
@@ -525,11 +569,13 @@ impl ProtocolReader for AnthropicReader {
         }
     }
 
-    fn read_response_events(
+    /// One wire event to its IR events, threading the stream's decode state (the trait's
+    /// `read_response_events`).
+    fn read_events(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         event_type: &str,
-        data: &serde_json::Value,
+        data: &Value,
         state: &mut crate::codec::ir::StreamDecodeState,
     ) -> Vec<IrStreamEvent> {
         if matches!(
@@ -537,11 +583,11 @@ impl ProtocolReader for AnthropicReader {
             EVT_CONTENT_BLOCK_START | EVT_CONTENT_BLOCK_DELTA | EVT_CONTENT_BLOCK_STOP
         ) && data
             .get(keys::INDEX)
-            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| v.as_u64())
             .is_some_and(|index| index > MAX_ANTHROPIC_BLOCK_INDEX)
         {
             return self
-                .read_response_event(host, event_type, data)
+                .read_event(host, event_type, data)
                 .into_iter()
                 .collect();
         }
@@ -559,7 +605,7 @@ impl ProtocolReader for AnthropicReader {
                         !data
                             .get(super::CONTENT_BLOCK)
                             .and_then(|block| block.get(key))
-                            .and_then(serde_json::Value::as_str)
+                            .and_then(|v| v.as_str())
                             .is_some_and(|value| !value.is_empty())
                     });
                 if block_type.is_none_or(|t| !is_streamed_anthropic_block_type(t)) || malformed_tool
@@ -615,7 +661,7 @@ impl ProtocolReader for AnthropicReader {
             }
         }
 
-        match self.read_response_event(host, event_type, data) {
+        match self.read_event(host, event_type, data) {
             Some(ev) => {
                 if let IrStreamEvent::BlockStart { index, .. } = &ev {
                     if let Some(kind) = data
@@ -634,12 +680,12 @@ impl ProtocolReader for AnthropicReader {
         }
     }
 
-    fn read_response(
-        &self,
-        _host: &dyn crate::codec::cells::CodecHost,
-        body: &serde_json::Value,
-    ) -> Result<crate::codec::ir::IrResponse, IrError> {
-        let obj = body.as_object().ok_or_else(ir_parse_error)?;
+    /// A whole answer read from its document (the trait's `read_response`).
+    fn read_answer(&self, body: &Value) -> Result<crate::codec::ir::IrResponse, IrError> {
+        if !body.is_object() {
+            return Err(ir_parse_error());
+        }
+        let obj = body;
 
         let role_str = obj.get(keys::ROLE).and_then(|r| r.as_str()).unwrap_or("");
         let role = match role_str {
@@ -654,10 +700,11 @@ impl ProtocolReader for AnthropicReader {
         let mut content: Vec<crate::codec::ir::IrBlock> = Vec::new();
         let mut block_origins = crate::codec::ir::IrBlockOrigins::default();
         if let Some(arr) = content_val.as_array() {
-            for block_val in arr
-                .iter()
-                .filter(|b| super::RESPONSE_BLOCKS.iter().all(|g| g.models(b)))
-            {
+            for block_val in arr.iter().filter(|b| {
+                // The grammar rows still judge the serde tree (a bridge, #13 F4 deletes it).
+                legacy::from_contract(b)
+                    .is_some_and(|b| super::RESPONSE_BLOCKS.iter().all(|g| g.models(&b)))
+            }) {
                 let (block, origin) = read_block_with_origin(block_val, OriginSite::Response)?;
                 content.push(block);
                 block_origins.response.push(origin);

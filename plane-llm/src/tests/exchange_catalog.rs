@@ -7,6 +7,7 @@
 //! previous release answered (the oracle's `neutrality|models-empty|surface` cell holds the same
 //! bytes on the served binary).
 
+use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Value};
 use crate::exchange::catalog::{render_listing, BETA_PATH, PATH};
 
 fn head<'a>(pairs: &[(&'a str, &'a str)]) -> Vec<(&'a [u8], &'a [u8])> {
@@ -51,7 +52,7 @@ fn an_empty_listing_is_the_previous_releases_bytes_in_each_dialect() {
 fn the_names_are_rendered_in_the_order_the_kernel_hands_them() {
     let names = ["pool-b".to_string(), "pool-a".to_string(), "m".to_string()];
     let rendered = render_listing(BETA_PATH, &head(&[]), &names);
-    let value: serde_json::Value = serde_json::from_slice(&rendered.body).expect("JSON");
+    let value: Value = tree::read(&rendered.body);
     let got: Vec<&str> = value["models"]
         .as_array()
         .expect("a models array")
@@ -101,17 +102,75 @@ fn single_model_lookup_returns_only_a_caller_visible_model_object() {
     ] {
         let answer = render_listing(path, &[], &names);
         assert_eq!(answer.status, 200);
-        let body: serde_json::Value = serde_json::from_slice(&answer.body).unwrap();
+        let body: Value = tree::read(&answer.body);
         assert_eq!(
             body,
-            serde_json::json!({"id": id, "object": "model", "created": 0, "owned_by": "busbar"})
+            json!({"id": id, "object": "model", "created": 0, "owned_by": "busbar"})
         );
     }
     for path in ["/v1/models/hidden", "/v1/models/"] {
         let answer = render_listing(path, &[], &names);
         assert_eq!(answer.status, 404);
-        let body: serde_json::Value = serde_json::from_slice(&answer.body).unwrap();
+        let body: Value = tree::read(&answer.body);
         assert_eq!(body["error"]["code"], "model_not_found");
         assert!(!String::from_utf8(answer.body).unwrap().contains("visible"));
     }
+}
+
+/// v1.5.5 LIST SHAPE, PER DIALECT, WITH NAMES: each model object carries exactly the fields the
+/// previous release answered (gemini: name,
+/// displayName, supportedGenerationMethods; openai: id, object, created, owned_by). ANTHROPIC is the
+/// one deliberate difference (PM decision, 19 Nov 2026 ~21:25): it answers the 1.5.5 members plus the
+/// three required nullable members of the Anthropic `ModelInfo` schema (capabilities,
+/// max_input_tokens, max_tokens) as explicit nulls, because spec conformance outranks byte parity.
+#[test]
+fn model_catalog_list_shape_is_the_previous_releases_per_dialect() {
+    let names = ["pool-a".to_string(), "m1".to_string()];
+    let anthropic = render_listing(PATH, &head(&[("anthropic-version", "2023-06-01")]), &names);
+    assert_eq!(
+        String::from_utf8(anthropic.body).unwrap(),
+        concat!(
+            r#"{"data":[{"capabilities":null,"created_at":"1970-01-01T00:00:00Z","display_name":"pool-a","id":"pool-a","max_input_tokens":null,"max_tokens":null,"type":"model"},"#,
+            r#"{"capabilities":null,"created_at":"1970-01-01T00:00:00Z","display_name":"m1","id":"m1","max_input_tokens":null,"max_tokens":null,"type":"model"}],"#,
+            r#""first_id":"pool-a","has_more":false,"last_id":"m1"}"#
+        )
+    );
+    let gemini = render_listing(BETA_PATH, &head(&[]), &names);
+    let value: Value = tree::read(&gemini.body);
+    assert_eq!(
+        value["models"][0],
+        json!({"name": "models/pool-a", "displayName": "pool-a",
+               "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]})
+    );
+    let openai = render_listing(PATH, &head(&[]), &names);
+    let value: Value = tree::read(&openai.body);
+    assert_eq!(value["object"], "list");
+    assert_eq!(
+        value["data"][1],
+        json!({"id": "m1", "object": "model", "created": 0, "owned_by": "busbar"})
+    );
+}
+
+/// A SCOPED KEY NEVER SEES A MODEL IT CANNOT CALL: the plane renders only the names the kernel
+/// lists for the caller; a name not handed over appears in no dialect's list and its lookup is a
+/// 404 that does not echo any listed name.
+#[test]
+fn model_catalog_never_renders_a_name_the_kernel_did_not_hand_over() {
+    let shown = ["allowed".to_string()];
+    for (path, pairs) in [
+        (PATH, vec![]),
+        (PATH, vec![("anthropic-version", "2023-06-01")]),
+        (PATH, vec![("x-goog-api-key", "k")]),
+        (BETA_PATH, vec![]),
+    ] {
+        let text = String::from_utf8(render_listing(path, &head(&pairs), &shown).body).unwrap();
+        assert!(text.contains("allowed"), "{path} {pairs:?}");
+        assert!(!text.contains("secret-pool"), "{path} {pairs:?}");
+    }
+    let lookup = render_listing("/v1/models/secret-pool", &[], &shown);
+    assert_eq!(lookup.status, 404);
+    let text = String::from_utf8(lookup.body).unwrap();
+    assert!(!text.contains("allowed") && !text.contains("secret-pool"));
+    let empty = render_listing("/v1/models/allowed", &[], &[]);
+    assert_eq!(empty.status, 404);
 }

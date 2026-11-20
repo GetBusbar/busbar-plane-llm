@@ -24,9 +24,6 @@ use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-/// The member of the instance's settings that switches the receivers on.
-pub const SECTION: &str = "webhooks";
-
 /// The path the OpenAI Responses receiver answers on: exact, POST only.
 pub const PATH: &str = "/v1/llm/webhooks/openai";
 
@@ -54,6 +51,11 @@ pub struct Event<'a> {
     /// The `resp_…` correlation id at `data.id`.
     pub response_id: Cow<'a, str>,
 }
+
+/// Why a delivery was refused (401): core did not admit it as signed ingress, so its signature over
+/// the body was never verified and it is never acknowledged.
+pub const UNVERIFIED: &str =
+    "the OpenAI webhook receiver accepts only a delivery whose signature was verified";
 
 /// Why a delivery's body was refused (400): it is not a JSON object, or a field the receiver reads
 /// is absent or wrong-typed.

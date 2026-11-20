@@ -32,7 +32,10 @@ mod migrate;
 mod observations;
 mod options;
 mod plane;
+mod pools;
 mod refusal;
+mod route_record;
+mod sdk;
 mod settings;
 
 pub use describe::ERRORS;
@@ -52,6 +55,10 @@ mod common;
 #[cfg(test)]
 #[path = "tests/settings_schema.rs"]
 mod settings_schema_tests;
+
+#[cfg(test)]
+#[path = "tests/pools_block.rs"]
+mod pools_block;
 
 #[cfg(test)]
 #[path = "tests/alloc_gate.rs"]
@@ -212,3 +219,7 @@ mod regression_driver_private;
 #[cfg(test)]
 #[path = "tests/refusal_statuses.rs"]
 mod regression_refusal_statuses;
+
+#[cfg(test)]
+#[path = "tests/wire_cells.rs"]
+mod wire_cells;

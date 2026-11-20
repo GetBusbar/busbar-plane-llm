@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::codec::ir::{IrBlock, IrResponse, IrRole, IrStopReason, IrUsage};
+use crate::common::tree::{self, JsonValueTrait};
 
 fn resp(reason: IrStopReason) -> IrResponse {
     IrResponse {

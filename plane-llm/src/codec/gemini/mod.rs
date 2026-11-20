@@ -29,9 +29,9 @@ use crate::codec::protocol::{
     ERR_TYPE_AUTHENTICATION, ERR_TYPE_INVALID_REQUEST, ERR_TYPE_NOT_FOUND, ERR_TYPE_PERMISSION,
     ERR_TYPE_RATE_LIMIT,
 };
-use busbar_contract::http::StatusCode;
 #[cfg(test)]
-use busbar_contract::upstream::CanonicalSignal;
+use crate::sdk::upstream::CanonicalSignal;
+use busbar_contract::http::StatusCode;
 use busbar_contract::upstream::StatusClass;
 
 use super::proto_codec::*;
@@ -143,11 +143,11 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     codec: dialect_codec!(COUNT_LABEL),
     handler: Some(&handler::GeminiRequestHandler),
     verbs: &[
-        busbar_contract::operation::OpVerb::CHAT,
-        busbar_contract::operation::OpVerb::EMBEDDINGS,
-        busbar_contract::operation::OpVerb::IMAGE,
-        busbar_contract::operation::OpVerb::TRANSCRIPTION,
-        busbar_contract::operation::OpVerb::SPEECH,
+        crate::sdk::operation::OpVerb::CHAT,
+        crate::sdk::operation::OpVerb::EMBEDDINGS,
+        crate::sdk::operation::OpVerb::IMAGE,
+        crate::sdk::operation::OpVerb::TRANSCRIPTION,
+        crate::sdk::operation::OpVerb::SPEECH,
     ],
     #[cfg(test)]
     head_keys: super::proto_codec::LLM_CHAT_HEAD_KEYS,
@@ -155,15 +155,6 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     array_stream_shim_key: Some(GEMINI_JSON_ARRAY_SHIM_KEY),
 
     native_tool_id_prefix: None,
-    #[cfg(test)]
-    ingress_auth: IngressAuth::Bearer,
-
-    #[cfg(test)]
-    egress_auth_headers: None,
-    #[cfg(test)]
-    egress_auth_lane_constant: false,
-    #[cfg(test)]
-    egress_scheme: Some(EgressScheme::header(FIELD_X_GOOG_API_KEY)),
 
     stream_usage_requires_opt_in: false,
     requires_max_tokens: false,
@@ -1178,7 +1169,7 @@ fn empty_object_if_absent(args: Option<&serde_json::Value>) -> serde_json::Value
 /// must be a JSON object).
 fn coerce_tool_args(input: &serde_json::Value) -> serde_json::Value {
     let candidate: serde_json::Value = match input.as_str() {
-        Some(s) => crate::codec::json::parse_str(s).unwrap_or_else(|_| input.clone()),
+        Some(s) => crate::codec::json::legacy::parse_str(s).unwrap_or_else(|_| input.clone()),
         None => input.clone(),
     };
     wrap_tool_args(candidate)
@@ -1189,7 +1180,7 @@ fn coerce_tool_args(input: &serde_json::Value) -> serde_json::Value {
 fn coerce_owned_tool_args(input: serde_json::Value) -> serde_json::Value {
     let parsed = input
         .as_str()
-        .and_then(|s| crate::codec::json::parse_str::<serde_json::Value>(s).ok());
+        .and_then(|s| crate::codec::json::legacy::parse_str::<serde_json::Value>(s).ok());
     wrap_tool_args(parsed.unwrap_or(input))
 }
 

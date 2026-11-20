@@ -6,7 +6,7 @@
 use crate::common;
 
 use crate::exchange::reply::relay::{Relay, RelayCtx};
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 use common::TestHost;
 
 /// The handle every codec call here is handed.

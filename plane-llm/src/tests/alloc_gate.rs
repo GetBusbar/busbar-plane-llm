@@ -1,6 +1,7 @@
 //! Same-dialect forwarding behavior and diagnostic allocation measurements, counted by the test-support
 //! boundary's one `GlobalAlloc` (`Watch`, SDK-SAFE-TEST-HOST §3.4), so this file holds no `unsafe`.
 
+use crate::common::tree::{self, json, Map, Value};
 use busbar_plugin_test::{Freed, Watch};
 
 #[global_allocator]
@@ -23,11 +24,11 @@ fn allocated_bytes(run: impl FnOnce()) -> usize {
 
 /// The generation the served door holds: one openai far end, under a pool that names it.
 fn served_generation() -> crate::exchange::shaping::Shaping {
-    crate::exchange::shaping::Shaping::from_settings(&serde_json::json!({
+    crate::exchange::shaping::Shaping::from_settings(&tree::shared(&json!({
         "providers": { "oai": { "protocol": "openai", "base_url": "https://openai.invalid" } },
         "models": { "gpt-4o": { "provider": "oai" } },
         "pools": { "p": { "members": ["gpt-4o"] } }
-    }))
+    })))
     .expect("a well-formed generation reads")
 }
 
@@ -82,7 +83,7 @@ fn one_forward_with_host(
         intent: handler_of(&arrived)
             .map(|h| stream_intent(h, arrived.parsed.as_ref()))
             .unwrap_or_default(),
-        passthrough: false,
+        caller_owned: false,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
     };
     let head: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
@@ -118,16 +119,15 @@ const ECHO_SCALING_MESSAGES: usize = 4_000;
 
 /// An openai chat request with `n` messages, asking to STREAM.
 fn openai_stream_body(n: usize) -> Vec<u8> {
-    let messages: Vec<serde_json::Value> = (0..n)
-        .map(|i| serde_json::json!({ "role": "user", "content": format!("message {i}") }))
+    let messages: Vec<Value> = (0..n)
+        .map(|i| json!({ "role": "user", "content": format!("message {i}") }))
         .collect();
-    serde_json::to_vec(&serde_json::json!({
+    tree::bytes(&json!({
         "model": "p",
         "messages": messages,
         "max_tokens": 16,
         "stream": true,
     }))
-    .expect("serializes")
 }
 
 /// Small and 4000-message streaming requests both produce whole successful answers.
@@ -189,22 +189,23 @@ fn resolving_every_dialect_by_name_adds_no_allocation_overhead() {
     fn resolution_costs_what_the_writer_costs(
         name: &'static str,
         writer: &dyn ProtocolWriter,
-        body: &serde_json::Value,
+        body: &Value,
     ) {
         let codec = decl_of(name)
             .and_then(crate::codec::protocol::ProtocolDecl::dialect)
             .unwrap_or_else(|| panic!("{name} declares a codec"));
 
-        let _ = codec.requested_candidate_count(body);
-        let _ = writer.requested_candidate_count(body);
+        let body = tree::shared(body);
+        let _ = codec.requested_candidate_count(&body);
+        let _ = writer.requested_candidate_count(&body);
         let direct = count_forward_allocations(|| {
-            let _ = writer.requested_candidate_count(body);
+            let _ = writer.requested_candidate_count(&body);
         });
         let resolved = count_forward_allocations(|| {
             let codec = decl_of(name)
                 .and_then(crate::codec::protocol::ProtocolDecl::dialect)
                 .expect("declared");
-            let _ = codec.requested_candidate_count(body);
+            let _ = codec.requested_candidate_count(&body);
         });
         assert_eq!(
             resolved, direct,
@@ -213,7 +214,7 @@ fn resolving_every_dialect_by_name_adds_no_allocation_overhead() {
         );
     }
 
-    let body = serde_json::json!({ "model": "m", "messages": [] });
+    let body = json!({ "model": "m", "messages": [] });
 
     let anthropic = anthropic::AnthropicWriter;
     let bedrock = bedrock::BedrockWriter;
@@ -258,11 +259,15 @@ fn carried_payload_controls_allocate_nothing() {
 fn invalid_usage_diagnostic_allocations_do_not_scale_with_payload() {
     use crate::codec::usage_count::billed_count;
     for value in [
-        serde_json::json!("x".repeat(4_000_000)),
-        serde_json::json!({"first": "🦀".repeat(1_000_000), "tail": vec![false; 100_000]}),
-        serde_json::json!({"x".repeat(4_000_000): false}),
+        json!("x".repeat(4_000_000)),
+        json!({"first": "🦀".repeat(1_000_000), "tail": vec![false; 100_000]}),
+        {
+            let mut members = Map::new();
+            members.insert(&"x".repeat(4_000_000), json!(false));
+            json!(members)
+        },
     ] {
-        let usage = serde_json::json!({"tokens": value});
+        let usage = tree::shared(&json!({"tokens": value}));
         let mut error = None;
         let bytes = allocated_bytes(|| error = Some(billed_count(&usage, "tokens").unwrap_err()));
         let error = error.expect("the count is refused");
@@ -273,8 +278,8 @@ fn invalid_usage_diagnostic_allocations_do_not_scale_with_payload() {
 }
 
 fn assert_shape_counts_without_payload_allocation(
-    facts: &dyn busbar_contract::ir::facts::IrFacts,
-    expected: busbar_contract::ir::facts::Shape,
+    facts: &dyn crate::sdk::ir::facts::IrFacts,
+    expected: crate::sdk::ir::facts::Shape,
 ) {
     let mut shape = None;
     let allocated = allocated_bytes(|| shape = Some(std::hint::black_box(facts).shape()));
@@ -289,23 +294,26 @@ fn assert_shape_counts_without_payload_allocation(
 fn request_and_snapshot_shape_stream_large_structured_content_counts() {
     use crate::codec::chat_handle::ChatReqHandle;
     use crate::codec::ir::{IrBlock, IrMessage, IrRequest, IrRole};
-    use busbar_contract::ir::facts::Shape;
-    use busbar_contract::ir::handle::IrHandle;
+    use crate::sdk::ir::facts::Shape;
+    use crate::sdk::ir::handle::IrHandle;
 
     // Unicode, escaped control characters, quotes and nested data must count exactly as
     // screenable_text does, without allocating its multi-megabyte serialized String.
-    let data = serde_json::json!({
+    let data = json!({
         "é😀": ["é😀\n\t\"\\".repeat(1_000_000), {"nested": [true, null, 42]}],
     });
     let data_chars = data.to_string().chars().count();
     let request = IrRequest {
-        system: vec![IrBlock::Json(data.clone()), IrBlock::text("前置")],
+        system: vec![
+            IrBlock::Json(tree::shared(&data.clone())),
+            IrBlock::text("前置"),
+        ],
         messages: vec![IrMessage {
             role: IrRole::Assistant,
             content: vec![IrBlock::ToolUse {
                 id: "call".into(),
                 name: "tool".into(),
-                input: data,
+                input: tree::shared(&data),
                 cache_control: None,
                 thought_signature: None,
             }],
@@ -334,12 +342,11 @@ fn request_and_snapshot_shape_stream_large_structured_content_counts() {
 fn a_pristine_relay_shares_the_arrivals_body() {
     let shaping = served_generation();
     let filler = "x".repeat(1 << 20);
-    let body = serde_json::to_vec(&serde_json::json!({
+    let body = tree::bytes(&json!({
         "model": "gpt-4o",
         "messages": [{"role": "user", "content": filler}],
         "max_tokens": 16,
-    }))
-    .expect("serializes");
+    }));
     let caller: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
     let arrived =
         crate::exchange::arrive::arrive("POST", "/v1/chat/completions", caller, &body, &shaping)

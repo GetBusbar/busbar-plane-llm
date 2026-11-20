@@ -46,8 +46,8 @@
 
 use super::known_protocols;
 use crate::codec::ir::IrRequest;
-use busbar_contract::ir::facts::IrFacts;
-use serde_json::Value;
+use crate::common::tree::{self, json, Value};
+use crate::sdk::ir::facts::IrFacts;
 
 /// One request, as seen by ONE of the two implementations.
 ///
@@ -76,7 +76,7 @@ fn ir_view(f: &Fixture) -> Result<View, String> {
         .unwrap_or_else(|| panic!("no protocol registered for '{}'", f.proto));
     let ir = proto
         .reader()
-        .read_request(&f.body)
+        .read_request(&tree::shared(&f.body))
         .map_err(|e| format!("{e:?}"))?;
     Ok(project_ir(&ir))
 }
@@ -120,7 +120,7 @@ fn corpus() -> Vec<Fixture> {
         Fixture {
             name: "openai_plain",
             proto: "openai",
-            body: serde_json::json!({
+            body: json!({
                 "model": "gpt-4o",
                 "max_tokens": 256,
                 "user": "alice",
@@ -133,7 +133,7 @@ fn corpus() -> Vec<Fixture> {
         Fixture {
             name: "openai_block_array_content",
             proto: "openai",
-            body: serde_json::json!({
+            body: json!({
                 "model": "gpt-4o",
                 "messages": [{"role": "user", "content": [
                     {"type": "text", "text": "first"},
@@ -145,7 +145,7 @@ fn corpus() -> Vec<Fixture> {
         Fixture {
             name: "openai_in_band_system_turn",
             proto: "openai",
-            body: serde_json::json!({
+            body: json!({
                 "model": "gpt-4o",
                 "messages": [
                     {"role": "system", "content": "OPERATOR SYSTEM PROMPT"},
@@ -157,7 +157,7 @@ fn corpus() -> Vec<Fixture> {
         Fixture {
             name: "openai_media_only_turn",
             proto: "openai",
-            body: serde_json::json!({
+            body: json!({
                 "model": "gpt-4o",
                 "messages": [{"role": "user", "content": [
                     {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}
@@ -168,7 +168,7 @@ fn corpus() -> Vec<Fixture> {
         Fixture {
             name: "openai_refusal_part",
             proto: "openai",
-            body: serde_json::json!({
+            body: json!({
                 "model": "gpt-4o",
                 "messages": [{"role": "assistant", "content": [
                     {"type": "refusal", "refusal": "I cannot help with that"}
@@ -179,7 +179,7 @@ fn corpus() -> Vec<Fixture> {
         Fixture {
             name: "openai_tool_call_and_result",
             proto: "openai",
-            body: serde_json::json!({
+            body: json!({
                 "model": "gpt-4o",
                 "messages": [
                     {"role": "assistant", "content": null, "tool_calls": [
@@ -197,7 +197,7 @@ fn corpus() -> Vec<Fixture> {
         Fixture {
             name: "openai_tool_role_bare_string_only",
             proto: "openai",
-            body: serde_json::json!({
+            body: json!({
                 "model": "gpt-4o",
                 "messages": [
                     {"role": "user", "content": "run the tool"},
@@ -210,7 +210,7 @@ fn corpus() -> Vec<Fixture> {
         Fixture {
             name: "openai_top_level_system_key",
             proto: "openai",
-            body: serde_json::json!({
+            body: json!({
                 "model": "gpt-4o",
                 "system": "TOP LEVEL SYSTEM",
                 "messages": [{"role": "user", "content": "hi"}]
@@ -220,7 +220,7 @@ fn corpus() -> Vec<Fixture> {
         Fixture {
             name: "openai_unknown_role",
             proto: "openai",
-            body: serde_json::json!({
+            body: json!({
                 "model": "gpt-4o",
                 "messages": [{"role": "wizard", "content": "hi"}]
             }),
@@ -229,7 +229,7 @@ fn corpus() -> Vec<Fixture> {
         Fixture {
             name: "anthropic_plain",
             proto: "anthropic",
-            body: serde_json::json!({
+            body: json!({
                 "model": "claude", "max_tokens": 64,
                 "system": "SYSTEM",
                 "metadata": {"user_id": "bob"},
@@ -239,7 +239,7 @@ fn corpus() -> Vec<Fixture> {
         Fixture {
             name: "anthropic_system_block_array",
             proto: "anthropic",
-            body: serde_json::json!({
+            body: json!({
                 "model": "claude", "max_tokens": 64,
                 "system": [{"type": "text", "text": "one"}, {"type": "text", "text": "two"}],
                 "messages": [{"role": "user", "content": "hello"}]
@@ -248,7 +248,7 @@ fn corpus() -> Vec<Fixture> {
         Fixture {
             name: "anthropic_thinking_block",
             proto: "anthropic",
-            body: serde_json::json!({
+            body: json!({
                 "model": "claude", "max_tokens": 64,
                 "messages": [{"role": "assistant", "content": [
                     {"type": "thinking", "thinking": "CHAIN OF THOUGHT", "signature": "sig"},
@@ -260,7 +260,7 @@ fn corpus() -> Vec<Fixture> {
         Fixture {
             name: "anthropic_redacted_thinking",
             proto: "anthropic",
-            body: serde_json::json!({
+            body: json!({
                 "model": "claude", "max_tokens": 64,
                 "messages": [{"role": "assistant", "content": [
                     {"type": "redacted_thinking", "data": "OPAQUE_CIPHERTEXT_BYTES"}
@@ -271,7 +271,7 @@ fn corpus() -> Vec<Fixture> {
         Fixture {
             name: "bedrock_plain",
             proto: "bedrock",
-            body: serde_json::json!({
+            body: json!({
                 "system": [{"text": "sys"}],
                 "messages": [{"role": "user", "content": [{"text": "hello"}, {"text": "again"}]}]
             }),
@@ -280,7 +280,7 @@ fn corpus() -> Vec<Fixture> {
         Fixture {
             name: "bedrock_inference_config_max_tokens",
             proto: "bedrock",
-            body: serde_json::json!({
+            body: json!({
                 "inferenceConfig": {"maxTokens": 128},
                 "messages": [{"role": "user", "content": [{"text": "hello"}]}]
             }),
@@ -288,7 +288,7 @@ fn corpus() -> Vec<Fixture> {
         Fixture {
             name: "bedrock_reasoning_content",
             proto: "bedrock",
-            body: serde_json::json!({
+            body: json!({
                 "messages": [{"role": "assistant", "content": [
                     {"reasoningContent": {"reasoningText": {"text": "BEDROCK COT", "signature": "s"}}},
                     {"text": "the answer"}
@@ -298,7 +298,7 @@ fn corpus() -> Vec<Fixture> {
         Fixture {
             name: "bedrock_redacted_content",
             proto: "bedrock",
-            body: serde_json::json!({
+            body: json!({
                 "messages": [{"role": "assistant", "content": [
                     {"reasoningContent": {"redactedContent": "OPAQUE_BEDROCK_BYTES"}}
                 ]}]
@@ -308,7 +308,7 @@ fn corpus() -> Vec<Fixture> {
         Fixture {
             name: "gemini_plain",
             proto: "gemini",
-            body: serde_json::json!({
+            body: json!({
                 "systemInstruction": {"parts": [{"text": "SYSTEM"}]},
                 "contents": [
                     {"role": "user", "parts": [{"text": "hello"}]},
@@ -320,12 +320,12 @@ fn corpus() -> Vec<Fixture> {
         Fixture {
             name: "gemini_roleless_turn",
             proto: "gemini",
-            body: serde_json::json!({"contents": [{"parts": [{"text": "hello"}]}]}),
+            body: json!({"contents": [{"parts": [{"text": "hello"}]}]}),
         },
         Fixture {
             name: "gemini_thought_part",
             proto: "gemini",
-            body: serde_json::json!({
+            body: json!({
                 "contents": [{"role": "model", "parts": [
                     {"text": "GEMINI COT", "thought": true},
                     {"text": "the answer"}
@@ -336,7 +336,7 @@ fn corpus() -> Vec<Fixture> {
         Fixture {
             name: "responses_bare_string_input",
             proto: "responses",
-            body: serde_json::json!({
+            body: json!({
                 "model": "gpt-5",
                 "instructions": "INSTRUCTIONS",
                 "max_output_tokens": 512,
@@ -346,7 +346,7 @@ fn corpus() -> Vec<Fixture> {
         Fixture {
             name: "responses_input_items",
             proto: "responses",
-            body: serde_json::json!({
+            body: json!({
                 "model": "gpt-5",
                 "input": [
                     {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
@@ -357,7 +357,7 @@ fn corpus() -> Vec<Fixture> {
         Fixture {
             name: "responses_reasoning_summary_only",
             proto: "responses",
-            body: serde_json::json!({
+            body: json!({
                 "model": "gpt-5",
                 "input": [{"type": "reasoning", "summary": [{"type": "summary_text", "text": "SUMMARY COT"}]}]
             }),
@@ -366,7 +366,7 @@ fn corpus() -> Vec<Fixture> {
         Fixture {
             name: "responses_encrypted_content_only",
             proto: "responses",
-            body: serde_json::json!({
+            body: json!({
                 "model": "gpt-5",
                 "input": [{"type": "reasoning", "content": [], "encrypted_content": "OPAQUE_BLOB_XYZ"}]
             }),
@@ -375,7 +375,7 @@ fn corpus() -> Vec<Fixture> {
         Fixture {
             name: "cohere_plain",
             proto: "cohere",
-            body: serde_json::json!({
+            body: json!({
                 "model": "command-r",
                 "max_tokens": 32,
                 "messages": [
@@ -387,7 +387,7 @@ fn corpus() -> Vec<Fixture> {
         Fixture {
             name: "cohere_in_band_system_turn",
             proto: "cohere",
-            body: serde_json::json!({
+            body: json!({
                 "model": "command-r",
                 "messages": [
                     {"role": "system", "content": "OPERATOR SYSTEM PROMPT"},
@@ -398,7 +398,7 @@ fn corpus() -> Vec<Fixture> {
         Fixture {
             name: "cohere_top_level_system_key",
             proto: "cohere",
-            body: serde_json::json!({
+            body: json!({
                 "model": "command-r",
                 "system": "TOP LEVEL SYSTEM",
                 "messages": [{"role": "user", "content": "hi"}]
@@ -541,7 +541,7 @@ fn every_opaque_shape_projects_the_marker_and_never_the_bytes() {
         let v = ir_view(&f).expect("the reader accepts this body");
         assert_eq!(
             v.turns[0].1,
-            busbar_contract::ir::facts::OPAQUE_CONTENT_MARKER,
+            crate::sdk::ir::facts::OPAQUE_CONTENT_MARKER,
             "{name}: an opaque shape must read as the marker, never as an empty turn"
         );
         assert!(

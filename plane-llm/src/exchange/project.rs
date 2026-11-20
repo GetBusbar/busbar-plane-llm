@@ -18,9 +18,8 @@
     )
 )]
 
-use busbar_contract::hooks::RewriteReply;
-use busbar_contract::ir::facts::{ContentItem, IrFacts, Shape, Slot};
-use busbar_contract::operation::OpVerb;
+use crate::sdk::ir::facts::{ContentItem, IrFacts, Shape, Slot};
+use crate::sdk::operation::OpVerb;
 use serde_json::Value;
 
 use super::arrive::Arrived;
@@ -255,8 +254,14 @@ pub fn project(arrived: &Arrived) -> HookView {
     }
 }
 
+/// A request-stage rewrite as it crosses (the plane's own content document: `{messages, tools}`).
+struct Rewrite {
+    messages: Vec<Value>,
+    tools: Vec<Value>,
+}
+
 /// A rewrite as it crosses: the hook's `{messages, tools}`.
-fn read_rewrite(rewrite: &[u8]) -> Option<RewriteReply> {
+fn read_rewrite(rewrite: &[u8]) -> Option<Rewrite> {
     let v: Value = serde_json::from_slice(rewrite).ok()?;
     let list = |k: &str| {
         v.get(k)
@@ -264,7 +269,7 @@ fn read_rewrite(rewrite: &[u8]) -> Option<RewriteReply> {
             .cloned()
             .unwrap_or_default()
     };
-    Some(RewriteReply {
+    Some(Rewrite {
         messages: list("messages"),
         tools: list("tools"),
     })
@@ -298,7 +303,10 @@ pub fn apply_rewrite_keeping(
     let mut set = Vec::new();
     for (key, value) in obj.iter() {
         if before.get(key) != Some(value) {
-            set.push((key.as_str(), crate::codec::json::to_vec(value).ok()?));
+            set.push((
+                key.as_str(),
+                crate::codec::json::legacy::to_vec(value).ok()?,
+            ));
         }
     }
     let mut edits: Vec<spans::Edit<'_>> = set

@@ -10,20 +10,22 @@
 //! The tables are plain data so a test reads them without a host; [`describe`] writes them through the
 //! SDK's `Describe`, the one writer.
 
-use busbar_plugin_abi::plane::{self, tag, DaFamilyRec, RouteRec, UsageClassRec};
+use busbar_plugin_abi::plane::{self, tag, DaFamilyRec, RouteCallerRec, RouteRec, UsageClassRec};
 use busbar_plugin_abi::plugin::Describe;
 use busbar_plugin_abi::records::{tag as rec, Pod, Reply, Writer};
 
 use crate::codec::ir::open_class::OPEN_CLASSES;
 use crate::dialect::DIALECTS;
 use crate::observations::profiles::CLASSES as TIER_CLASSES;
+use crate::route_record::{self, Admission};
 
 /// The error numbers this plane's failures and log lines may carry (D_ERRORS): strictly ascending, the
 /// live rows of `docs/diagnostics.json` (a test holds the two equal). Core renders
 /// `BUSBAR-busbar-plane-llm-NNNN`; the texts live in the docs file, never in the binary.
 pub const ERRORS: &[u16] = &[
-    5001, 5002, 5003, 5004, 5010, 5011, 5012, 5013, 5014, 5015, 5016, 5017, 5018, 5025, 5027, 5028,
-    5030, 5031, 7078, 7079, 7080, 7081, 7082, 7083, 7084, 7085, 7086, 7088, 9004, 9005, 9006,
+    3102, 3103, 3104, 3105, 3117, 5001, 5002, 5003, 5004, 5010, 5011, 5012, 5013, 5014, 5015, 5016,
+    5017, 5018, 5025, 5027, 5028, 5030, 5031, 7078, 7079, 7080, 7081, 7082, 7083, 7084, 7085, 7086,
+    7088, 9004, 9005, 9006,
 ];
 
 /// The JSON Schema of this instance's own settings (core validates the bag against it before `open`).
@@ -45,17 +47,30 @@ pub(crate) const GET: u32 = 1;
 pub(crate) const POST: u32 = 4;
 pub(crate) const DELETE: u32 = 32;
 
-/// One route the plane serves: its id (`PlaneReq.route`), the methods, the `ROUTE_*` flags, the auth
-/// classes it may run under, the path pattern and, when its protocol presents the sender's credential
-/// in a header core's chain does not read by default, that header (D_ROUTE_CRED_HEADER).
+/// One route the plane serves: its id (`PlaneReq.route`), the methods, the `ROUTE_*` flags, the caller
+/// class it admits (D_ROUTE_CALLER: a credential holder or a signed sender; which auth instances verify
+/// it is core configuration), the older auth mask (0 on every route a class alone describes: the loader
+/// gives such a route the mask its class stands for; only the webhook receiver still states one, until
+/// core serves a signed sender through the route's bound instances), the path pattern and, when its
+/// protocol presents the sender's credential in a header core's chain does not read by default, that
+/// header (D_ROUTE_CRED_HEADER, until core binds the carrier by config).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Route {
     pub id: u32,
     pub methods: u32,
     pub flags: u32,
+    pub caller: u32,
     pub auth: u32,
     pub path: &'static str,
     pub cred_header: Option<&'static str>,
+    /// The entry span core opens around an arrival on this route (D_ROUTE_SPAN), when the plane states one.
+    pub span: Option<&'static str>,
+    /// The route's record: scope, money and caller state (`route_record`).
+    pub admission: Admission,
+    /// On a route that opens a unit, the plane states the far end's usage and the request fee. `false`
+    /// only where the far end bills nothing for the answer (Anthropic's token count): the unit still
+    /// counts the request against the key's limits and is audited, and nothing is priced.
+    pub states_usage: bool,
 }
 
 /// The route ids, one per surface (what `request` switches on).
@@ -72,7 +87,7 @@ pub(crate) mod id {
     pub const GEMINI_BETA: u32 = 5;
     /// Gemini stable models (`/v1/models/<model>:<action>`).
     pub const GEMINI_STABLE: u32 = 6;
-    /// Bedrock Converse and ConverseStream.
+    /// Bedrock InvokeModel (`/model/{model}/invoke`).
     pub const BEDROCK: u32 = 7;
     /// `GET /v1/models`.
     pub const CATALOG: u32 = 8;
@@ -92,7 +107,46 @@ pub(crate) mod id {
     pub const NAMED: u32 = 15;
     /// Anthropic Messages on an ad-hoc provider and model (`/<provider>/<model>/v1/messages`).
     pub const ADHOC: u32 = 16;
+    /// OpenAI embeddings.
+    pub const EMBEDDINGS: u32 = 17;
+    /// OpenAI moderations.
+    pub const MODERATIONS: u32 = 18;
+    /// OpenAI image generation.
+    pub const IMAGES: u32 = 19;
+    /// OpenAI audio transcription.
+    pub const TRANSCRIPTIONS: u32 = 20;
+    /// OpenAI audio translation (transcription into English).
+    pub const TRANSLATIONS: u32 = 21;
+    /// OpenAI speech synthesis.
+    pub const SPEECH: u32 = 22;
+    /// Cohere v2 embeddings.
+    pub const COHERE_EMBED: u32 = 23;
+    /// Cohere v2 rerank.
+    pub const COHERE_RERANK: u32 = 24;
+    /// The admin view of the plane's pools (ROUTE_ADMIN `GET /pools`).
+    pub const ADMIN_POOLS: u32 = 25;
+    /// The admin view of the plane's models (ROUTE_ADMIN `GET /models`).
+    pub const ADMIN_MODELS: u32 = 26;
+    /// Anthropic token count (`POST /v1/messages/count_tokens`).
+    pub const COUNT_TOKENS: u32 = 27;
+    /// Bedrock Converse (`/model/{model}/converse`).
+    pub const BEDROCK_CONVERSE: u32 = 28;
+    /// Bedrock ConverseStream (`/model/{model}/converse-stream`).
+    pub const BEDROCK_CONVERSE_STREAM: u32 = 29;
+    /// Bedrock InvokeModelWithResponseStream (`/model/{model}/invoke-with-response-stream`).
+    pub const BEDROCK_INVOKE_STREAM: u32 = 30;
+    /// Bedrock CountTokens (`/model/{model}/count-tokens`).
+    pub const BEDROCK_COUNT_TOKENS: u32 = 31;
 }
+
+/// The label facts this plane declares (D_FACT_KEY, FK_LABEL) and states in each request answer: the
+/// dialect the caller spoke and the operation it asked for. Core copies them, opaque, into the
+/// attributes of its `forward` span.
+pub(crate) const LABEL_FACTS: &[(u32, &str)] = &[(FACT_INGRESS, "ingress"), (FACT_OP, "op")];
+/// The fact key of `ingress`.
+pub(crate) const FACT_INGRESS: u32 = plane::FACT_KEY_FIRST;
+/// The fact key of `op`.
+pub(crate) const FACT_OP: u32 = plane::FACT_KEY_FIRST + 1;
 
 /// The recovery poll route's path pattern: core delivers `request` here with RQ_RECOVERY and the work
 /// reference in `PlaneReq.work` (§12.24).
@@ -105,29 +159,83 @@ pub(crate) const ROUTES: &[Route] = &[
     data(id::CHAT, POST, "/v1/chat/completions"),
     data(id::RESPONSES, POST, "/v1/responses"),
     data(id::COHERE, POST, "/v2/chat"),
-    data(id::GEMINI_BETA, POST, "/v1beta/models/{*rest}"),
-    data(id::GEMINI_STABLE, POST, "/v1/models/{*rest}"),
     Route {
-        // A Bedrock caller signs each request with SigV4 in `authorization`: not a Standard Webhooks
-        // signature, so AUTH_PRINCIPAL with the credential header stated (§12.11 route credential header).
+        span: Some("gemini_ingress"),
+        ..data(id::GEMINI_BETA, POST, "/v1beta/models/{*rest}")
+    },
+    Route {
+        span: Some("gemini_ingress"),
+        ..data(id::GEMINI_STABLE, POST, "/v1/models/{*rest}")
+    },
+    // Bedrock's runtime operations, each declared explicitly (core's router refuses a `/model/{*rest}`
+    // catch-all beside any `/model/{model}/<op>` path). A Bedrock caller signs each request with SigV4 in
+    // `authorization`: not a Standard Webhooks signature, so AUTH_PRINCIPAL with the credential header
+    // stated (§12.11 route credential header). The two operations the documented spans name carry them.
+    Route {
         cred_header: Some("authorization"),
-        ..data(id::BEDROCK, POST, "/model/{*rest}")
+        ..data(id::BEDROCK, POST, "/model/{model}/invoke")
+    },
+    Route {
+        cred_header: Some("authorization"),
+        ..data(
+            id::BEDROCK_INVOKE_STREAM,
+            POST,
+            "/model/{model}/invoke-with-response-stream",
+        )
+    },
+    Route {
+        // Bedrock does not bill a token count: the unit counts the request and seals its audit record,
+        // and nothing is priced (as Anthropic's count).
+        cred_header: Some("authorization"),
+        states_usage: false,
+        ..data(
+            id::BEDROCK_COUNT_TOKENS,
+            POST,
+            "/model/{model}/count-tokens",
+        )
+    },
+    Route {
+        cred_header: Some("authorization"),
+        span: Some("bedrock_converse"),
+        ..data(id::BEDROCK_CONVERSE, POST, "/model/{model}/converse")
+    },
+    Route {
+        cred_header: Some("authorization"),
+        span: Some("bedrock_converse_stream"),
+        ..data(
+            id::BEDROCK_CONVERSE_STREAM,
+            POST,
+            "/model/{model}/converse-stream",
+        )
     },
     Route {
         flags: plane::ROUTE_CATALOG,
+        // Core builds the list of what the key may see among its pools; no money moves.
+        admission: Admission::listing(KIND_POOL),
         ..data(id::CATALOG, GET, "/v1/models")
     },
     Route {
         flags: plane::ROUTE_CATALOG,
+        // Core builds the list of what the key may see among its pools; no money moves.
+        admission: Admission::listing(KIND_POOL),
         ..data(id::CATALOG_BETA, GET, "/v1beta/models")
     },
     Route {
         // A listing of one name: core answers it with render(RENDER_CATALOG) over the names it shows.
         flags: plane::ROUTE_CATALOG,
+        // Core builds the list of what the key may see among its pools; no money moves.
+        admission: Admission::listing(KIND_POOL),
         ..data(id::MODEL, GET, "/v1/models/{*rest}")
     },
     Route {
+        caller: plane::CALLER_SIGNED,
+        // The one route that still states a mask: in phase 1 the loader reads a bare CALLER_SIGNED as a
+        // principal, and core verifies a signed sender itself only under this mask, so dropping it waits
+        // for core to serve the signed class through the route's bound auth instances.
         auth: plane::AUTH_SIGNED_INGRESS,
+        // The sender's signature admits it; no key is judged and no unit is opened here (the
+        // turn it reports was billed when it was accepted).
+        admission: Admission::free(),
         ..data(id::WEBHOOK, POST, "/v1/llm/webhooks/openai")
     },
     data(id::INTERACTIONS, POST, "/v1beta/interactions"),
@@ -140,21 +248,116 @@ pub(crate) const ROUTES: &[Route] = &[
         flags: plane::ROUTE_RECOVERY,
         ..data(id::RECOVERY, GET, RECOVERY_PATH)
     },
-    data(id::NAMED, POST, "/{pool}/v1/messages"),
-    data(id::ADHOC, POST, "/{provider}/{model}/v1/messages"),
+    Route {
+        span: Some("named"),
+        ..data(id::NAMED, POST, "/{pool}/v1/messages")
+    },
+    Route {
+        span: Some("adhoc"),
+        ..data(id::ADHOC, POST, "/{provider}/{model}/v1/messages")
+    },
+    // The one-shot operations of the OpenAI and Cohere dialects. Each names a model in its body
+    // (or its multipart form), walks core's pools and opens a unit, exactly as chat does.
+    data(id::EMBEDDINGS, POST, "/v1/embeddings"),
+    data(id::MODERATIONS, POST, "/v1/moderations"),
+    data(id::IMAGES, POST, "/v1/images/generations"),
+    data(id::TRANSCRIPTIONS, POST, "/v1/audio/transcriptions"),
+    data(id::TRANSLATIONS, POST, "/v1/audio/translations"),
+    data(id::SPEECH, POST, "/v1/audio/speech"),
+    data(id::COHERE_EMBED, POST, "/v2/embed"),
+    data(id::COHERE_RERANK, POST, "/v2/rerank"),
+    // The plane's admin views of its own block (ARCH D4): core routes them under the instance's admin
+    // mount and runs its admin chain (ROUTE_ADMIN); no money moves.
+    admin(id::ADMIN_POOLS, "/pools"),
+    admin(id::ADMIN_MODELS, "/models"),
+    Route {
+        // Beside Messages, for the same callers and with the same admission (owner ruling, 19 Nov): its
+        // body's model is walked and judged under the key's pools exactly as chat's, and the unit it opens
+        // counts it against the request limits and seals its audit record. Anthropic does not bill a
+        // count, so the plane states no usage and no request fee on that unit: nothing is priced.
+        states_usage: false,
+        ..data(id::COUNT_TOKENS, POST, "/v1/messages/count_tokens")
+    },
 ];
 
-/// An ordinary data route: principal-authenticated, no flags, no credential header.
+/// The walk kind this plane declares (ARCH D5): a key's pools, walked by core; a key is granted them
+/// under `allowed_pools`.
+pub(crate) const KIND_POOL: &str = "pool";
+
+/// An ordinary data route: a credential holder's (its class alone, no mask), no flags, no credential
+/// header; the model it names is judged against the key's pools in core's walk, and it opens a unit.
 const fn data(id: u32, methods: u32, path: &'static str) -> Route {
     Route {
         id,
         methods,
         flags: 0,
-        auth: plane::AUTH_PRINCIPAL,
+        caller: plane::CALLER_HOLDER,
+        auth: 0,
         path,
         cred_header: None,
+        span: None,
+        admission: Admission::walk(KIND_POOL),
+        states_usage: true,
     }
 }
+
+/// An admin view: a GET under the instance's admin mount, a credential holder's (its class alone, no
+/// mask: core runs its admin chain because of ROUTE_ADMIN), judged against nothing and moving no money.
+const fn admin(id: u32, path: &'static str) -> Route {
+    Route {
+        id,
+        methods: GET,
+        flags: plane::ROUTE_ADMIN,
+        caller: plane::CALLER_HOLDER,
+        auth: 0,
+        path,
+        cred_header: None,
+        span: None,
+        admission: Admission::free(),
+        states_usage: false,
+    }
+}
+
+/// The OpenAPI path fragment of the admin views (D_ADMIN_OPENAPI), keyed by their patterns relative to
+/// the instance's admin mount. It states no `security`: core adds its configured admin auth.
+pub(crate) const ADMIN_OPENAPI: &str = include_str!("admin_openapi.json");
+
+/// Where this plane's registration members sit in its `pools:` block (D_UPSTREAM_PATH): every model is one
+/// member. Core consumes its own connection fields of each before the plane reads the block.
+pub(crate) const MEMBER_PATH: &str = "/models/*";
+
+/// Where this plane's member groups sit in its `pools:` block (D_GROUP_PATH): every pool is a top-level
+/// entry. The block's reserved keys (`models`, `limits`, core's own words) carry no group setting.
+pub(crate) const GROUP_PATH: &str = "/*";
+
+/// The 1.5.5 names of this plane's billable classes (D_LEGACY_CLASS): the stored usage columns, the API
+/// members and the rate-card fields, each with the class it now is. Core's migrate reads only this map.
+pub(crate) const LEGACY_CLASSES: &[(&str, &str)] = &[
+    ("tokens_input", "input"),
+    ("tokens_output", "output"),
+    ("tokens_cache_read", "cache_read"),
+    ("tokens_cache_write", "cache_write"),
+    ("tokens_cache_creation", "cache_write"),
+    ("input_utok", "input"),
+    ("output_utok", "output"),
+    ("cache_read_utok", "cache_read"),
+    ("cache_write_utok", "cache_write"),
+    ("per_request_fee", FEE_CLASS),
+];
+
+/// The legacy (1.5.5) root keys core's migrate moves into this plane's block (D_ADOPTS_ROOT), as
+/// `(from, into)` dotted paths. `limits.request_body_max_bytes` is not one: it stays core's inbound
+/// body cap as well (the 1.5.5 value is copied into `pools.limits`, never moved).
+pub(crate) const ADOPTED_ROOTS: &[(&str, &str)] = &[
+    (crate::pools::MODELS, crate::pools::MODELS),
+    ("limits.default_max_tokens", "limits.default_max_tokens"),
+    (
+        "limits.reasoning_effort_budgets",
+        "limits.reasoning_effort_budgets",
+    ),
+    ("rate_card", "rate_card"),
+    ("per_request_fee", "fees.per_request"),
+];
 
 /// How one dialect's upstream expects a credential, in core vocabulary only (IF §12.18).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,10 +450,10 @@ pub(crate) const FEE_CLASS: &str = "per_request";
 /// The four token classes every dialect reports, in the order the ledger knows them.
 pub(crate) const TOKEN_CLASSES: [&str; 4] = ["input", "output", "cache_read", "cache_write"];
 
-/// The unit a class is counted in, by the family the codec files it under.
+/// The unit a class is counted in, by the family the codec files it under: a duration in milliseconds,
+/// everything else (tokens included) a count; the class text is the unit word core prices (ARCH D3).
 fn unit_of(family: &str) -> u32 {
     match family {
-        "token" => plane::UNIT_TOKENS,
         "duration" => plane::UNIT_MILLISECONDS,
         _ => plane::UNIT_COUNT,
     }
@@ -262,20 +465,20 @@ fn unit_of(family: &str) -> u32 {
 pub(crate) fn usage_classes() -> impl Iterator<Item = (&'static str, u32)> {
     TOKEN_CLASSES
         .into_iter()
-        .map(|c| (c, plane::UNIT_TOKENS))
+        .map(|c| (c, plane::UNIT_COUNT))
         .chain(OPEN_CLASSES.iter().map(|&(c, family)| (c, unit_of(family))))
-        .chain(TIER_CLASSES.into_iter().map(|c| (c, plane::UNIT_TOKENS)))
+        .chain(TIER_CLASSES.into_iter().map(|c| (c, plane::UNIT_COUNT)))
         .chain(std::iter::once((FEE_CLASS, plane::UNIT_COUNT)))
 }
 
 /// The provider keys this plane owns in a resolved `providers:` entry, as a JSON Schema (1.5.5's
-/// `PROVIDER_KEYS` minus `protocol`, which is core's). `error_map` is required on the resolved entry (the
-/// shipped catalog supplies it); a `model_capabilities` row denies unknown keys. [`provider_schema`] adds
-/// the dialects' static options to it.
+/// `PROVIDER_KEYS` minus `protocol`, which is core's). No key is required: `error_map` is optional and an
+/// entry without one maps no provider code (docs/providers.md and docs/configuration.md: "no", default
+/// `{}`; 1.5.5's catalog read defaulted it the same way). A `model_capabilities` row denies unknown keys.
+/// [`provider_schema`] adds the dialects' static options to it.
 pub(crate) const PROVIDER_KEYS_SCHEMA: &str = r#"{
   "type": "object",
   "additionalProperties": false,
-  "required": ["error_map"],
   "properties": {
     "error_map": {"type": "object", "additionalProperties": {"type": "string"}},
     "max_output_key": {"enum": ["max_tokens", "max_completion_tokens"]},
@@ -368,6 +571,19 @@ fn body_of<T: Pod>(rec: &T, tail: &[u8]) -> Vec<u8> {
     body
 }
 
+/// The session ceiling this plane states, in whole seconds (D_SESSION_CEILING_S): the owner's decision
+/// "llm 300 s" (PLAN-MECHANICS.md; merge/ENGINE-OPEN-3-PM.md). The engine enforces exactly this value and
+/// borrows no number of its own.
+const SESSION_CEILING_S: u64 = 300;
+
+/// The body of the `D_SESSION_CEILING_S` item: a U64Rec of whole seconds.
+pub(crate) fn session_ceiling_item() -> Vec<u8> {
+    let rec = busbar_plugin_abi::records::U64Rec {
+        value: SESSION_CEILING_S,
+    };
+    body_of(&rec, &[])
+}
+
 /// Write everything the plane declares. A row that does not fit makes the whole answer FAILED F_LIMIT
 /// (the SDK's rule), never a short one.
 pub(crate) fn describe(d: &mut Describe<'_>) {
@@ -375,6 +591,30 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
         .methods(METHODS)
         .facts(plane::FB_PROBES)
         .errors(ERRORS);
+    d.item_text(tag::D_ROOT_TERM, crate::pools::ROOT_TERM);
+    for &(from, into) in ADOPTED_ROOTS {
+        // A row that does not fit sets the Describe's own full flag; nothing to do here.
+        d.item_nested(tag::D_ADOPTS_ROOT, |w| {
+            w.put_text(tag::AR_FROM, from)?;
+            w.put_text(tag::AR_INTO, into)
+        });
+    }
+    d.upstream_path(MEMBER_PATH);
+    d.item_text(tag::D_GROUP_PATH, GROUP_PATH);
+    for &(from, class) in LEGACY_CLASSES {
+        d.item_nested(tag::D_LEGACY_CLASS, |w| {
+            w.put_text(tag::LG_FROM, from)?;
+            w.put_text(tag::LG_CLASS, class)
+        });
+    }
+    d.item(tag::D_SESSION_CEILING_S, &session_ceiling_item());
+    for &(key, name) in LABEL_FACTS {
+        let rec = plane::KeyDeclRec {
+            key,
+            flags: plane::FK_TEXT | plane::FK_LABEL,
+        };
+        d.item(tag::D_FACT_KEY, &body_of(&rec, name.as_bytes()));
+    }
     for route in ROUTES {
         let rec = RouteRec {
             route: route.id,
@@ -383,12 +623,29 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
             auth: route.auth,
         };
         d.item(tag::D_ROUTE, &body_of(&rec, route.path.as_bytes()));
+        let caller = RouteCallerRec {
+            route: route.id,
+            class: route.caller,
+        };
+        d.item(tag::D_ROUTE_CALLER, &body_of(&caller, &[]));
+        // The route's record: every route states it, so none can be mounted unadmitted.
+        d.item(
+            route_record::D_ROUTE_ADMISSION,
+            &route.admission.item(route.id),
+        );
         if let Some(header) = route.cred_header {
             let rec = plane::RouteHeaderRec {
                 route: route.id,
                 _r: 0,
             };
             d.item(tag::D_ROUTE_CRED_HEADER, &body_of(&rec, header.as_bytes()));
+        }
+        if let Some(span) = route.span {
+            let rec = plane::RouteHeaderRec {
+                route: route.id,
+                _r: 0,
+            };
+            d.item(tag::D_ROUTE_SPAN, &body_of(&rec, span.as_bytes()));
         }
     }
     for dialect in dialect_words() {
@@ -403,6 +660,7 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
         d.item(tag::D_USAGE_CLASS, &body_of(&rec, class.as_bytes()));
     }
     d.item_text(tag::D_PROVIDER_SCHEMA, &provider_schema());
+    d.item_text(tag::D_ADMIN_OPENAPI, ADMIN_OPENAPI);
     for &(dialect, presentation) in DIALECT_AUTH {
         // A row that does not fit sets the Describe's own full flag; nothing to do here.
         d.item_nested(tag::D_DIALECT_AUTH, |w| {

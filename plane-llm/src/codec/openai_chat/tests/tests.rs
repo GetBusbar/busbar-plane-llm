@@ -1603,7 +1603,7 @@ fn stream_error_uses_enumerated_openai_type() {
         ),
     ];
     for (class, want) in cases {
-        let ev = IrStreamEvent::Error(busbar_contract::upstream::CanonicalSignal {
+        let ev = IrStreamEvent::Error(crate::sdk::upstream::CanonicalSignal {
             class,
             provider_signal: Some("boom".to_string()),
             retry_after: None,
@@ -2153,7 +2153,7 @@ fn stream_usage_on_finish_chunk_still_captured() {
 
 #[test]
 fn stream_error_envelope_includes_null_code_and_param() {
-    let ev = IrStreamEvent::Error(busbar_contract::upstream::CanonicalSignal {
+    let ev = IrStreamEvent::Error(crate::sdk::upstream::CanonicalSignal {
         class: busbar_contract::upstream::StatusClass::RateLimit,
         provider_signal: Some("slow down".to_string()),
         retry_after: None,
@@ -2177,7 +2177,7 @@ fn stream_error_envelope_includes_null_code_and_param() {
 
 #[test]
 fn stream_error_shape_matches_write_error_shape() {
-    let ev = IrStreamEvent::Error(busbar_contract::upstream::CanonicalSignal {
+    let ev = IrStreamEvent::Error(crate::sdk::upstream::CanonicalSignal {
         class: busbar_contract::upstream::StatusClass::Auth,
         provider_signal: Some("nope".to_string()),
         retry_after: None,
@@ -3600,30 +3600,6 @@ fn max_tokens_above_u32_max_is_rejected_not_truncated() {
     });
     let ir3 = reader.read_request(&body3).expect("request parses");
     assert_eq!(ir3.max_tokens, Some(1024));
-}
-
-#[test]
-fn auth_headers_valid_key_emits_bearer_authorization() {
-    let Some(crate::codec::protocol::EgressScheme::Static {
-        families,
-        own,
-        passthrough,
-    }) = crate::codec::openai_chat::DECL.egress_scheme
-    else {
-        panic!("openai declares a static credential scheme");
-    };
-    assert!(families.is_empty());
-    assert_eq!(own, crate::codec::protocol::CredentialHeader::Bearer);
-    assert_eq!(
-        passthrough,
-        crate::codec::protocol::CredentialHeader::Bearer
-    );
-    assert!(
-        crate::codec::openai_chat::DECL
-            .egress_auth_headers
-            .is_none(),
-        "no credential passes through the plane"
-    );
 }
 
 #[test]

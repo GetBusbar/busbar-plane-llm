@@ -2,19 +2,261 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "x-busbar-settings-profile": "integer-token-v1",
   "title": "llm plane instance settings",
-  "description": "The canonical format-3 plane settings, previous format 2, and the unversioned 1.5.5 shape. Codex profile uniqueness, UTF-8 byte limits, controls and aggregate encoded size are additionally checked by plugin admission.",
+  "description": "The plane's `pools:` root block, which IS its settings bag: the canonical format-5 block (`$defs/current`: `models`, `limits`, the plane's own `webhooks`, `interactions` and `discovery` beside its pools and core's words), the block as core hands it with no `format` (a 1.5.5 pool named like one of the plane's own keys, written as a pool, is renamed by open; an effort word the plane does not read is dropped), and the previous formats (`$defs/previous`: 4 with the block under `pools`, 3 and 2 with `limits` at the top). The block's models, pools and their references are judged by the plane itself. Codex profile uniqueness, UTF-8 byte limits, controls and aggregate encoded size are additionally checked by plugin admission.",
   "type": "object",
   "properties": {
     "format": {
-      "type": "integer",
-      "minimum": 1,
-      "maximum": 4294967295,
-      "x-busbar-integer-token": "unsigned"
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "x-busbar-integer-token": "unsigned"
+        },
+        {
+          "$ref": "#/$defs/pool"
+        }
+      ]
+    },
+    "models": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/models"
+        },
+        {
+          "$ref": "#/$defs/pool"
+        }
+      ]
+    },
+    "limits": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/limits"
+        },
+        {
+          "$ref": "#/$defs/pool"
+        }
+      ]
+    },
+    "webhooks": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/webhooks"
+        },
+        {
+          "$ref": "#/$defs/pool"
+        }
+      ]
+    },
+    "interactions": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/interactions"
+        },
+        {
+          "$ref": "#/$defs/pool"
+        }
+      ]
+    },
+    "discovery": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/discovery"
+        },
+        {
+          "$ref": "#/$defs/pool"
+        }
+      ]
+    },
+    "default_models": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/defaultModels"
+        },
+        {
+          "$ref": "#/$defs/pool"
+        }
+      ]
+    }
+  },
+  "if": {
+    "required": [
+      "format"
+    ],
+    "properties": {
+      "format": {
+        "type": "integer"
+      }
+    }
+  },
+  "then": {
+    "if": {
+      "properties": {
+        "format": {
+          "const": 5
+        }
+      }
+    },
+    "then": {
+      "$ref": "#/$defs/current"
+    },
+    "else": {
+      "$ref": "#/$defs/previous"
+    }
+  },
+  "$defs": {
+    "current": {
+      "description": "The canonical block: the plane's own keys hold its settings (no pool takes their names); every other key is a pool or a word core reserves.",
+      "properties": {
+        "models": {
+          "$ref": "#/$defs/models"
+        },
+        "limits": {
+          "$ref": "#/$defs/strictLimits"
+        },
+        "webhooks": {
+          "$ref": "#/$defs/webhooks"
+        },
+        "interactions": {
+          "$ref": "#/$defs/interactions"
+        },
+        "discovery": {
+          "$ref": "#/$defs/discovery"
+        },
+        "default_models": {
+          "$ref": "#/$defs/defaultModels"
+        }
+      }
+    },
+    "previous": {
+      "description": "Formats 4 (the block under `pools`, the plane's settings beside it), 3 and 2 (`limits` at the top, no block; 2 has no discovery).",
+      "propertyNames": {
+        "enum": [
+          "format",
+          "limits",
+          "pools",
+          "webhooks",
+          "interactions",
+          "discovery"
+        ]
+      },
+      "properties": {
+        "limits": {
+          "$ref": "#/$defs/strictLimits"
+        },
+        "webhooks": {
+          "$ref": "#/$defs/webhooks"
+        },
+        "interactions": {
+          "$ref": "#/$defs/interactions"
+        },
+        "discovery": {
+          "$ref": "#/$defs/discovery"
+        },
+        "pools": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "models": {
+                  "$ref": "#/$defs/models"
+                },
+                "limits": {
+                  "allOf": [
+                    {
+                      "$ref": "#/$defs/limits"
+                    },
+                    {
+                      "$ref": "#/$defs/strictLimits"
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": 4
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "required": [
+                "limits"
+              ]
+            }
+          },
+          "else": {
+            "not": {
+              "required": [
+                "pools"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": 2
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "required": [
+                "discovery"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "pool": {
+      "description": "An entry written as a pool: a map whose `members` is a list.",
+      "type": "object",
+      "required": [
+        "members"
+      ],
+      "properties": {
+        "members": {
+          "type": "array"
+        }
+      }
+    },
+    "models": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object"
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "limits": {
       "anyOf": [
         {
           "type": "object",
+          "propertyNames": {
+            "enum": [
+              "default_max_tokens",
+              "reasoning_effort_budgets",
+              "request_body_max_bytes"
+            ]
+          },
           "properties": {
             "default_max_tokens": {
               "anyOf": [
@@ -71,6 +313,44 @@
                 }
               ],
               "default": 33554432
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "strictLimits": {
+      "description": "`limits` as a current or previous bag holds it: no effort word but the four.",
+      "anyOf": [
+        {
+          "type": "object",
+          "propertyNames": {
+            "enum": [
+              "default_max_tokens",
+              "reasoning_effort_budgets",
+              "request_body_max_bytes"
+            ]
+          },
+          "properties": {
+            "reasoning_effort_budgets": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "propertyNames": {
+                    "enum": [
+                      "minimal",
+                      "low",
+                      "medium",
+                      "high"
+                    ]
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           }
         },
@@ -189,82 +469,34 @@
           }
         }
       }
-    }
-  },
-  "if": {
-    "required": [
-      "format"
-    ]
-  },
-  "then": {
-    "propertyNames": {
-      "enum": [
-        "format",
-        "limits",
-        "webhooks",
-        "interactions",
-        "discovery"
-      ]
     },
-    "properties": {
-      "limits": {
-        "anyOf": [
-          {
-            "type": "object",
-            "propertyNames": {
-              "enum": [
-                "default_max_tokens",
-                "reasoning_effort_budgets",
-                "request_body_max_bytes"
-              ]
+    "defaultModels": {
+      "description": "Per operation whose OpenAI specification makes the body's `model` optional, the model or pool of this block a request whose JSON body has no `model` member is routed to, as if the body had named it. Unset: that request is refused (400 Missing required parameter). The name must be a model or pool of the block (judged by the plane).",
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "moderations": {
+              "$ref": "#/$defs/defaultModel"
             },
-            "properties": {
-              "reasoning_effort_budgets": {
-                "anyOf": [
-                  {
-                    "type": "object",
-                    "propertyNames": {
-                      "enum": [
-                        "minimal",
-                        "low",
-                        "medium",
-                        "high"
-                      ]
-                    }
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              }
+            "images_generations": {
+              "$ref": "#/$defs/defaultModel"
+            },
+            "responses": {
+              "$ref": "#/$defs/defaultModel"
             }
           },
-          {
-            "type": "null"
-          }
-        ]
-      }
-    },
-    "allOf": [
-      {
-        "if": {
-          "properties": {
-            "format": {
-              "const": 2
-            }
-          }
+          "additionalProperties": false
         },
-        "then": {
-          "not": {
-            "required": [
-              "discovery"
-            ]
-          }
+        {
+          "type": "null"
         }
-      }
-    ]
-  },
-  "$defs": {
+      ]
+    },
+    "defaultModel": {
+      "type": "string",
+      "minLength": 1
+    },
     "budget": {
       "anyOf": [
         {

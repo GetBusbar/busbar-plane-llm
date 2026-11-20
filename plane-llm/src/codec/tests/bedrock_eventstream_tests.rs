@@ -1,5 +1,6 @@
 use crate::codec::bedrock::bedrock_response_to_eventstream;
 use crate::codec::ir::{IrBlock, IrResponse, IrRole, IrUsage};
+use crate::common::tree::{self, json, JsonValueTrait, Value};
 
 /// A bedrock-ingress ConverseStream request answered by a BUFFERED (non-SSE) 2xx is rewrapped
 /// into the native binary eventstream frame sequence — not an `application/json` Converse body
@@ -47,7 +48,7 @@ fn buffered_response_wraps_into_converse_stream_frames() {
         .iter()
         .find(|(t, _)| t == "metadata")
         .expect("metadata frame");
-    let payload: serde_json::Value = serde_json::from_slice(&metadata.1).expect("json");
+    let payload: Value = tree::read(&metadata.1);
     assert_eq!(payload["usage"]["inputTokens"], 11);
     assert_eq!(payload["usage"]["outputTokens"], 7);
     assert_eq!(payload["usage"]["totalTokens"], 18);
@@ -69,7 +70,7 @@ fn buffered_tool_use_wraps_into_converse_stream_tool_frames() {
             thought_signature: None,
             id: "toolu_abc123".to_string(),
             name: "get_weather".to_string(),
-            input: serde_json::json!({"city": "Paris"}),
+            input: tree::shared(&json!({"city": "Paris"})),
             cache_control: None,
         }],
         stop_reason: Some(crate::codec::ir::IrStopReason::ToolUse),
@@ -97,8 +98,7 @@ fn buffered_tool_use_wraps_into_converse_stream_tool_frames() {
         .iter()
         .find(|(t, _)| t == "contentBlockStart")
         .expect("contentBlockStart frame");
-    let start_payload: serde_json::Value =
-        serde_json::from_slice(&start.1).expect("json contentBlockStart");
+    let start_payload: Value = tree::read(&start.1);
     assert_eq!(
         start_payload["start"]["toolUse"]["toolUseId"], "toolu_abc123",
         "tool start carries toolUseId: {start_payload}"
@@ -112,12 +112,11 @@ fn buffered_tool_use_wraps_into_converse_stream_tool_frames() {
         .iter()
         .find(|(t, _)| t == "contentBlockDelta")
         .expect("contentBlockDelta frame");
-    let delta_payload: serde_json::Value =
-        serde_json::from_slice(&delta.1).expect("json contentBlockDelta");
+    let delta_payload: Value = tree::read(&delta.1);
     let input_str = delta_payload["delta"]["toolUse"]["input"]
         .as_str()
         .expect("tool input is a serialized JSON string");
-    let input: serde_json::Value = serde_json::from_str(input_str).expect("input decodes to JSON");
+    let input: Value = tree::read_str(input_str);
     assert_eq!(
         input["city"], "Paris",
         "tool input round-trips through the delta: {delta_payload}"
@@ -138,7 +137,7 @@ fn buffered_multi_block_assigns_distinct_monotonic_content_block_indices() {
                 thought_signature: None,
                 id: "toolu_abc123".to_string(),
                 name: "get_weather".to_string(),
-                input: serde_json::json!({"city": "Paris"}),
+                input: tree::shared(&json!({"city": "Paris"})),
                 cache_control: None,
             },
             IrBlock::text("One moment.".to_string()),
@@ -212,7 +211,7 @@ fn buffered_multi_block_assigns_distinct_monotonic_content_block_indices() {
         .iter()
         .filter(|(t, _)| t.starts_with("contentBlock"))
         .map(|(t, body)| {
-            let v: serde_json::Value = serde_json::from_slice(body).expect("content frame JSON");
+            let v: Value = tree::read(body);
             v["contentBlockIndex"]
                 .as_u64()
                 .unwrap_or_else(|| panic!("{t} frame must carry contentBlockIndex: {v}"))
@@ -237,7 +236,7 @@ fn buffered_tool_use_with_absent_stop_reason_defaults_to_tool_use() {
             thought_signature: None,
             id: "toolu_xyz".to_string(),
             name: "get_weather".to_string(),
-            input: serde_json::json!({"city": "Paris"}),
+            input: tree::shared(&json!({"city": "Paris"})),
             cache_control: None,
         }],
 
@@ -265,7 +264,7 @@ fn buffered_tool_use_with_absent_stop_reason_defaults_to_tool_use() {
         .iter()
         .find(|(t, _)| t == "messageStop")
         .expect("messageStop frame");
-    let payload: serde_json::Value = serde_json::from_slice(&stop.1).expect("json messageStop");
+    let payload: Value = tree::read(&stop.1);
     assert_eq!(
         payload["stopReason"], "tool_use",
         "absent stop_reason with a ToolUse block must default to tool_use, not end_turn: {payload}"
@@ -304,7 +303,7 @@ fn buffered_text_only_with_absent_stop_reason_defaults_to_end_turn() {
         .iter()
         .find(|(t, _)| t == "messageStop")
         .expect("messageStop frame");
-    let payload: serde_json::Value = serde_json::from_slice(&stop.1).expect("json messageStop");
+    let payload: Value = tree::read(&stop.1);
     assert_eq!(
         payload["stopReason"], "end_turn",
         "absent stop_reason with no tool call must remain end_turn: {payload}"
@@ -322,7 +321,7 @@ fn buffered_explicit_stop_reason_overrides_content_default() {
             thought_signature: None,
             id: "toolu_xyz".to_string(),
             name: "get_weather".to_string(),
-            input: serde_json::json!({"city": "Paris"}),
+            input: tree::shared(&json!({"city": "Paris"})),
             cache_control: None,
         }],
         stop_reason: Some(crate::codec::ir::IrStopReason::EndTurn),
@@ -349,7 +348,7 @@ fn buffered_explicit_stop_reason_overrides_content_default() {
         .iter()
         .find(|(t, _)| t == "messageStop")
         .expect("messageStop frame");
-    let payload: serde_json::Value = serde_json::from_slice(&stop.1).expect("json messageStop");
+    let payload: Value = tree::read(&stop.1);
     assert_eq!(
         payload["stopReason"], "end_turn",
         "explicit stop_reason must override the content-derived default: {payload}"

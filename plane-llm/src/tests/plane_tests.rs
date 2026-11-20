@@ -7,6 +7,7 @@
 //! `tests/flows.rs`.
 
 use super::*;
+use crate::common::tree::{self, json};
 use busbar_contract::upstream::{Disposition, StatusClass};
 use busbar_plugin_abi::records::Reply;
 
@@ -269,7 +270,7 @@ const SHIPPED_DIALECTS: [&str; 6] = [
 /// (moved from the deleted door's tests).
 #[test]
 fn registry_resolves_openai_and_its_moderation_handler() {
-    use busbar_contract::operation::OpVerb;
+    use crate::sdk::operation::OpVerb;
     let handler = decl_named("openai")
         .and_then(|d| d.handler)
         .expect("the shipped protocol's handler is registered");
@@ -285,7 +286,7 @@ fn registry_resolves_openai_and_its_moderation_handler() {
 /// (moved from the deleted door's tests).
 #[test]
 fn every_protocol_serves_chat_via_its_request_handler() {
-    use busbar_contract::operation::OpVerb;
+    use crate::sdk::operation::OpVerb;
     for proto in SHIPPED_DIALECTS {
         let handler = decl_named(proto)
             .and_then(|d| d.handler)
@@ -297,9 +298,9 @@ fn every_protocol_serves_chat_via_its_request_handler() {
         );
     }
     let mut stated: Vec<&str> = crate::dialect::DIALECTS.iter().map(|d| d.name).collect();
-    stated.sort_unstable();
+    stated.sort();
     let mut shipped = SHIPPED_DIALECTS.to_vec();
-    shipped.sort_unstable();
+    shipped.sort();
     assert_eq!(
         stated, shipped,
         "the plane states exactly the six shipped dialects"
@@ -310,7 +311,7 @@ fn every_protocol_serves_chat_via_its_request_handler() {
 /// (moved from the deleted door's tests).
 #[test]
 fn chat_declares_its_capabilities() {
-    use busbar_contract::operation::OpVerb;
+    use crate::sdk::operation::OpVerb;
     let chat = decl_named("openai")
         .and_then(|d| d.handler)
         .and_then(|h| h.operation_handler(OpVerb::CHAT))
@@ -318,17 +319,31 @@ fn chat_declares_its_capabilities() {
     assert!(chat.streaming(), "chat streams");
     assert!(chat.taps_usage(), "chat bills tokens from the body");
     assert!(
-        chat.wants_stream(&serde_json::json!({"stream": true})),
+        chat.wants_stream(&tree::shared(&json!({"stream": true}))),
         "chat reads the stream boolean"
     );
-    assert!(!chat.wants_stream(&serde_json::json!({})));
-    assert!(!chat.wants_stream(&serde_json::json!({"stream": false})));
+    assert!(!chat.wants_stream(&tree::shared(&json!({}))));
+    assert!(!chat.wants_stream(&tree::shared(&json!({"stream": false}))));
     assert_eq!(
-        chat.body_affinity_key(&serde_json::json!({"system": "you are helpful"})),
+        chat.body_affinity_key(&tree::shared(&json!({"system": "you are helpful"}))),
         Some("you are helpful")
     );
     assert_eq!(
-        chat.body_affinity_key(&serde_json::json!({"system": ""})),
+        chat.body_affinity_key(&tree::shared(&json!({"system": ""}))),
         None
     );
+}
+
+/// THE TOKEN COUNT MOVES NO MONEY on the unit it opens (owner ruling, 19 Nov): core counts it against
+/// the request limits and audits it, but Anthropic bills nothing for a count, so the plane states no
+/// usage and no request fee for it. Messages on the same unit admission still bill; a route this plane
+/// never declared keeps billing (fail-closed: an unknown route is never served free).
+#[test]
+fn count_tokens_states_no_usage_and_no_fee_on_the_unit_it_opens() {
+    assert!(!route_bills(id::COUNT_TOKENS), "a count is never billed");
+    assert!(route_bills(id::MESSAGES), "a message bills");
+    assert!(route_bills(id::NAMED) && route_bills(id::MODERATIONS));
+    assert!(!route_bills(id::CATALOG), "a listing opens no unit");
+    let undeclared = describe::ROUTES.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+    assert!(route_bills(undeclared), "an undeclared route keeps billing");
 }

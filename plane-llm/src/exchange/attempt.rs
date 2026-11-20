@@ -4,13 +4,14 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
+use crate::codec::anthropic::handler as count;
 use crate::codec::cells::{EgressCtx, EgressWire, IngressReject, OperationHandler};
 use crate::codec::egress_prep::EgressPrep;
 use crate::codec::protocol::{
     HeadFields, ProtocolDecl, APPLICATION_JSON, KIND_API_ERROR, KIND_INVALID_REQUEST,
     KIND_NOT_FOUND,
 };
-use busbar_contract::operation::OpVerb;
+use crate::sdk::operation::OpVerb;
 use serde_json::Value;
 
 use super::arrive::Arrived;
@@ -686,7 +687,7 @@ fn translate_into<'a>(
     t.dropped_controls = translated.dropped_controls;
     let mut body = match translated.wire {
         EgressWire::Json(written) => {
-            crate::codec::json::from_contract(&written).ok_or_else(|| internal(envelope))?
+            crate::codec::json::legacy::from_contract(&written).ok_or_else(|| internal(envelope))?
         }
         EgressWire::Bytes(b) => {
             return Ok(Translated {
@@ -709,7 +710,7 @@ fn translate_into<'a>(
             dc.reshape_for_path_base(&mut body);
         }
     }
-    let bytes = crate::codec::json::to_vec(&body).map_err(|_| internal(envelope))?;
+    let bytes = crate::codec::json::legacy::to_vec(&body).map_err(|_| internal(envelope))?;
     Ok(Translated {
         bytes: Cow::Owned(bytes),
         pristine: false,
@@ -731,6 +732,23 @@ pub fn upstream_path(lane: &Lane, operation: OpVerb, stream: bool) -> Option<Str
             path_base: lane.path_base.as_deref(),
         }),
     })
+}
+
+/// The far end's path for a same-dialect relay of an operation its dialect serves on two paths: the
+/// caller's own. OpenAI's `/v1/audio/translations` reads as TRANSCRIPTION, whose egress path is
+/// `/v1/audio/transcriptions`; v1.5.5 kept the caller's path to an OpenAI far end ("the path is
+/// preserved to the upstream"), so the member translates rather than transcribes. A provider's fixed
+/// path, and every other relay, keep `path`.
+pub(crate) fn caller_operation_path(arrived: &Arrived, lane: &Lane, path: String) -> String {
+    use crate::codec::openai_chat::handler::{PATH_AUDIO_TRANSCRIPTIONS, PATH_AUDIO_TRANSLATIONS};
+    let keeps = arrived.operation == OpVerb::TRANSCRIPTION
+        && arrived.dialect == lane.dialect
+        && lane.path.is_none()
+        && arrived.path.ends_with(PATH_AUDIO_TRANSLATIONS);
+    match path.strip_suffix(PATH_AUDIO_TRANSCRIPTIONS) {
+        Some(base) if keeps => format!("{base}{PATH_AUDIO_TRANSLATIONS}"),
+        _ => path,
+    }
 }
 
 #[cfg(test)]
@@ -866,15 +884,12 @@ fn decode_query_name(name: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
-/// The egress scheme of a dialect whose far end checks a request signature.
-const SIGNED_SCHEME: &str = "request-signature";
-
 /// The far end's target with the caller's own query on a same-dialect attempt (busbar is invisible to
 /// upstreams): each caller parameter in the caller's order and spelling, except those the dialect
 /// governs ([`governed_query`]) and those the target already sets (busbar's stream framing).
 #[must_use]
 pub fn with_caller_query(dialect: &str, target: &str, caller_query: &str) -> Option<String> {
-    if crate::dialect::dialect(dialect).is_some_and(|d| d.egress_scheme == SIGNED_SCHEME) {
+    if crate::dialect::dialect(dialect).is_some_and(|d| d.fixed_target) {
         return None;
     }
     let key = |pair: &str| {
@@ -955,7 +970,7 @@ pub fn with_option_query(lane: &Lane, target: String) -> String {
         .filter(|o| o.place == Place::Query)
         .peekable();
     if opts.peek().is_none()
-        || crate::dialect::dialect(lane.dialect).is_some_and(|d| d.egress_scheme == SIGNED_SCHEME)
+        || crate::dialect::dialect(lane.dialect).is_some_and(|d| d.fixed_target)
     {
         return target;
     }
@@ -1143,6 +1158,18 @@ pub fn build(
 ) -> Result<FarRequest, Answer> {
     let ingress = arrived.dialect;
     let lane = shaping.lane(member).ok_or_else(|| internal(ingress))?;
+    if arrived.operation == count::COUNT_TOKENS && !count::counts_tokens(lane) {
+        // A count goes only where the far end counts it; no member's dialect stands in for it.
+        return Err(Answer {
+            audit: Some("token count needs an anthropic member at its own messages path".into()),
+            ..answer(
+                ingress,
+                400,
+                KIND_INVALID_REQUEST,
+                count::NO_COUNTING_MEMBER,
+            )
+        });
+    }
     let handler = decl(ingress)
         .and_then(|d| d.handler)
         .and_then(|rh| rh.operation_handler(arrived.operation))
@@ -1174,6 +1201,7 @@ pub fn build(
     let body = inject_stream_usage(ingress, lane, &intent, body_is_json, body)?;
     let path = upstream_path(lane, arrived.operation, intent.wants_stream)
         .ok_or_else(|| internal(ingress))?;
+    let path = caller_operation_path(arrived, lane, path);
     let mut target = wire_path(path);
     if ingress == lane.dialect {
         if let Some(t) = arrived

@@ -8,8 +8,10 @@
 
 use crate::codec::dialect::ir_parse_error;
 use crate::codec::ir::IrStreamEvent;
+use crate::codec::json::{legacy, Map, Value};
 use crate::codec::keys;
 use busbar_contract::http::StatusCode;
+use busbar_contract::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
 
 use crate::codec::dialect::{bearer_error_code, CODE_INVALID_API_KEY};
 use crate::codec::framework::ERR_TYPE_OVERLOADED;
@@ -20,7 +22,7 @@ use crate::codec::protocol::{
     ERR_TYPE_NOT_FOUND, ERR_TYPE_PERMISSION, ERR_TYPE_RATE_LIMIT,
 };
 #[cfg(test)]
-use busbar_contract::upstream::CanonicalSignal;
+use crate::sdk::upstream::CanonicalSignal;
 use busbar_contract::upstream::StatusClass;
 
 use super::proto_codec::*;
@@ -70,21 +72,12 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     name: VENDOR_NAME,
     codec: dialect_codec!(VENDOR_NAME),
     handler: Some(&handler::ResponsesRequestHandler),
-    verbs: &[busbar_contract::operation::OpVerb::CHAT],
+    verbs: &[crate::sdk::operation::OpVerb::CHAT],
     #[cfg(test)]
     head_keys: super::proto_codec::LLM_CHAT_HEAD_KEYS,
     streaming_content_type: Some(crate::codec::protocol::TEXT_EVENT_STREAM),
     array_stream_shim_key: None,
     native_tool_id_prefix: Some("call_"),
-    #[cfg(test)]
-    ingress_auth: IngressAuth::Bearer,
-
-    #[cfg(test)]
-    egress_auth_headers: None,
-    #[cfg(test)]
-    egress_auth_lane_constant: false,
-    #[cfg(test)]
-    egress_scheme: Some(EgressScheme::bearer()),
     stream_usage_requires_opt_in: false,
     requires_max_tokens: false,
     #[cfg(test)]
@@ -405,7 +398,7 @@ fn synthesize_item_id(
 /// Build the Responses `usage` object from [`crate::codec::ir::IrUsage`] with every member the
 /// official SDKs require: `total_tokens`, `input_tokens_details` (`cached_tokens`,
 /// `cache_write_tokens`) and `output_tokens_details` (`reasoning_tokens`).
-fn build_responses_usage(usage: &crate::codec::ir::IrUsage) -> serde_json::Value {
+fn build_responses_usage(usage: &crate::codec::ir::IrUsage) -> Value {
     let cache_read = usage.cache_read_input_tokens.unwrap_or(0);
     let cache_write = usage.cache_creation_input_tokens.unwrap_or(0);
     let input_total = usage
@@ -413,32 +406,32 @@ fn build_responses_usage(usage: &crate::codec::ir::IrUsage) -> serde_json::Value
         .saturating_add(cache_read)
         .saturating_add(cache_write);
     let total = input_total.saturating_add(usage.output_tokens);
-    let mut wire = serde_json::json!({
-        (keys::INPUT_TOKENS): usage.wire_total(&["input", "cache_read", "cache_write"], input_total),
+    let mut wire = json!({
+        (keys::INPUT_TOKENS): wire_total(usage, &["input", "cache_read", "cache_write"], input_total),
         (INPUT_TOKENS_DETAILS): {
-            (keys::CACHED_TOKENS): usage.wire_count("cache_read", cache_read),
-            (keys::CACHE_WRITE_TOKENS): usage.wire_count("cache_write", cache_write),
+            (keys::CACHED_TOKENS): wire_count(usage, "cache_read", cache_read),
+            (keys::CACHE_WRITE_TOKENS): wire_count(usage, "cache_write", cache_write),
         },
-        (keys::OUTPUT_TOKENS): usage.wire_count("output", usage.output_tokens),
+        (keys::OUTPUT_TOKENS): wire_count(usage, "output", usage.output_tokens),
         (keys::OUTPUT_TOKENS_DETAILS): {
             (keys::REASONING_TOKENS): usage.detail.reasoning_tokens.unwrap_or(0),
         },
-        "total_tokens": usage.wire_total(&["input", "output", "cache_read", "cache_write"], total),
+        "total_tokens": wire_total(usage, &["input", "output", "cache_read", "cache_write"], total),
     });
     use crate::codec::ir::open_class::{CACHE_WRITE_12H_CLASS, CACHE_WRITE_30M_CLASS};
     if usage.detail.exact_counts.as_ref().is_some_and(|e| {
         e.contains_key(CACHE_WRITE_30M_CLASS) && e.contains_key(CACHE_WRITE_12H_CLASS)
     }) {
-        wire[INPUT_TOKENS_DETAILS]["cache_write_tokens_details"] = serde_json::json!({
-            "ttl_30m_tokens": usage.wire_count(CACHE_WRITE_30M_CLASS, 0),
-            "ttl_12h_tokens": usage.wire_count(CACHE_WRITE_12H_CLASS, 0),
+        wire[INPUT_TOKENS_DETAILS]["cache_write_tokens_details"] = json!({
+            "ttl_30m_tokens": wire_count(usage, CACHE_WRITE_30M_CLASS, 0),
+            "ttl_12h_tokens": wire_count(usage, CACHE_WRITE_12H_CLASS, 0),
         });
     }
     wire
 }
 
 /// The `usage` object for a response that has counted nothing yet (the `response.created`
-fn zero_responses_usage() -> serde_json::Value {
+fn zero_responses_usage() -> Value {
     build_responses_usage(&crate::codec::ir::IrUsage::default())
 }
 
@@ -462,37 +455,37 @@ const REQUEST_ECHO_MEMBERS: [&str; 8] = [
 /// `top_p`) the caller did not echo is `unstated_sampling`: `None` writes `null` (the spec types
 /// both `number | null`), the truthful value when neither the caller nor the far end stated one.
 fn fill_required_response_members(
-    obj: &mut serde_json::Map<String, serde_json::Value>,
-    echo: Option<&serde_json::Value>,
+    obj: &mut Map,
+    echo: Option<&Value>,
     unstated_sampling: Option<f64>,
 ) {
-    let unstated = || unstated_sampling.map_or(serde_json::Value::Null, serde_json::Value::from);
+    let unstated = || unstated_sampling.map_or(Value::new(), |n| json!(n));
     let echoed = |key: &str| {
         echo.and_then(|e| e.get(key))
             .filter(|v| !v.is_null())
             .cloned()
     };
-    let defaults: [(&str, serde_json::Value); 8] = [
-        (INCOMPLETE_DETAILS, serde_json::Value::Null),
+    let defaults: [(&str, Value); 8] = [
+        (INCOMPLETE_DETAILS, Value::new()),
         (
             keys::INSTRUCTIONS,
-            echoed(keys::INSTRUCTIONS).unwrap_or(serde_json::Value::Null),
+            echoed(keys::INSTRUCTIONS).unwrap_or(Value::new()),
         ),
         (
             keys::TOOLS,
-            echoed(keys::TOOLS).unwrap_or_else(|| serde_json::json!([])),
+            echoed(keys::TOOLS).unwrap_or_else(|| json!([])),
         ),
         (
             keys::TOOL_CHOICE,
-            echoed(keys::TOOL_CHOICE).unwrap_or_else(|| serde_json::json!(keys::AUTO)),
+            echoed(keys::TOOL_CHOICE).unwrap_or_else(|| json!(keys::AUTO)),
         ),
         (
             keys::PARALLEL_TOOL_CALLS,
-            echoed(keys::PARALLEL_TOOL_CALLS).unwrap_or(serde_json::Value::Bool(true)),
+            echoed(keys::PARALLEL_TOOL_CALLS).unwrap_or(Value::from(true)),
         ),
         (
             keys::METADATA,
-            echoed(keys::METADATA).unwrap_or_else(|| serde_json::json!({})),
+            echoed(keys::METADATA).unwrap_or_else(|| json!({})),
         ),
         (
             keys::TEMPERATURE,
@@ -501,50 +494,52 @@ fn fill_required_response_members(
         (TOP_P, echoed(TOP_P).unwrap_or_else(unstated)),
     ];
     for (key, value) in defaults {
-        obj.entry(key.to_string()).or_insert(value);
+        obj.entry(key).or_insert(value);
     }
 }
 
 /// Neutral IR logprobs in the Responses `LogProb` shape on an `output_text` part, built by the
 /// shared encoder (`crate::codec::logprob_wire`).
-fn write_responses_part_logprobs(lps: &[crate::codec::ir::IrTokenLogprob]) -> serde_json::Value {
+fn write_responses_part_logprobs(lps: &[crate::codec::ir::IrTokenLogprob]) -> Value {
     if lps.is_empty() {
-        return serde_json::json!([]);
+        return json!([]);
     }
+    // The shared encoder returns the serde tree (a bridge at that boundary, #13 F4 deletes it).
     crate::codec::logprob_wire::write_token_logprobs(lps)
         .get_mut(keys::CONTENT)
         .map(serde_json::Value::take)
-        .unwrap_or_else(|| serde_json::json!([]))
+        .and_then(|written| legacy::to_contract(&written))
+        .unwrap_or_else(|| json!([]))
 }
 
 /// Neutral IR logprobs in the `ResponseLogProb` shape on `output_text.delta` / `.done` events
 /// (no `bytes`).
-fn write_responses_event_logprobs(lps: &[crate::codec::ir::IrTokenLogprob]) -> serde_json::Value {
-    let entries: Vec<serde_json::Value> = lps
+fn write_responses_event_logprobs(lps: &[crate::codec::ir::IrTokenLogprob]) -> Value {
+    let entries: Vec<Value> = lps
         .iter()
         .map(|lp| {
-            let top: Vec<serde_json::Value> = lp
+            let top: Vec<Value> = lp
                 .top
                 .iter()
-                .map(|t| serde_json::json!({ (keys::TOKEN): t.token, (keys::LOGPROB): t.logprob }))
+                .map(|t| json!({ (keys::TOKEN): t.token, (keys::LOGPROB): t.logprob }))
                 .collect();
-            serde_json::json!({
+            json!({
                 (keys::TOKEN): lp.token,
                 (keys::LOGPROB): lp.logprob,
                 (keys::TOP_LOGPROBS): top,
             })
         })
         .collect();
-    serde_json::Value::Array(entries)
+    Value::from(entries)
 }
 
 /// A Responses `logprobs` array (`LogProb`, or `ResponseLogProb` without `bytes`) into IR entries.
-fn read_responses_logprobs(v: Option<&serde_json::Value>) -> Vec<crate::codec::ir::IrTokenLogprob> {
+fn read_responses_logprobs(v: Option<&Value>) -> Vec<crate::codec::ir::IrTokenLogprob> {
     match v {
-        Some(arr @ serde_json::Value::Array(entries)) if !entries.is_empty() => {
-            crate::codec::logprob_wire::read_token_logprobs(Some(
-                &serde_json::json!({ (keys::CONTENT): arr }),
-            ))
+        Some(arr) if arr.as_array().is_some_and(|entries| !entries.is_empty()) => {
+            // The shared reader takes the serde tree (a bridge, #13 F4 deletes it).
+            let wrapped = legacy::from_contract(&json!({ (keys::CONTENT): arr }));
+            crate::codec::logprob_wire::read_token_logprobs(wrapped.as_ref())
         }
         _ => Vec::new(),
     }
@@ -565,7 +560,7 @@ fn read_responses_reasoning_effort(word: &str) -> Option<crate::codec::ir::IrRea
 fn push_system_content(
     system_blocks: &mut Vec<crate::codec::ir::IrBlock>,
     origins: &mut Vec<crate::codec::ir::IrBlockOrigin>,
-    content: Option<&serde_json::Value>,
+    content: Option<&Value>,
 ) {
     let mut push_text = |text: &str, source: &'static crate::codec::ir::IrBlockSource| {
         if !text.is_empty() {
@@ -574,35 +569,39 @@ fn push_system_content(
         }
     };
     match content {
-        Some(serde_json::Value::String(s)) => push_text(s, &origin::MESSAGE_STRING),
-        Some(serde_json::Value::Array(arr)) => {
-            for block in arr {
+        Some(text) if text.is_str() => {
+            push_text(text.as_str().unwrap_or(""), &origin::MESSAGE_STRING);
+        }
+        Some(parts) => {
+            for block in parts.as_array().into_iter().flatten() {
                 if let Some(text) = block.get(keys::TEXT).and_then(|t| t.as_str()) {
                     push_text(text, &origin::SYSTEM_PART_TEXT);
                 }
             }
         }
-        _ => {}
+        None => {}
     }
 }
 
 /// IR content blocks for a message item's `content`, which is either a typed-block array or a bare
 /// string shorthand.
 fn message_content_blocks(
-    content: Option<&serde_json::Value>,
+    content: Option<&Value>,
 ) -> Option<(
     Vec<crate::codec::ir::IrBlock>,
     Vec<crate::codec::ir::IrBlockOrigin>,
 )> {
     match content {
-        Some(serde_json::Value::String(s)) => Some((
-            vec![crate::codec::ir::IrBlock::text(s.clone())],
+        Some(text) if text.is_str() => Some((
+            vec![crate::codec::ir::IrBlock::text(
+                text.as_str().unwrap_or("").to_string(),
+            )],
             vec![crate::codec::ir::IrBlockOrigin::at(&origin::MESSAGE_STRING)],
         )),
-        Some(serde_json::Value::Array(arr)) => {
-            Some(responses_parts_with_origins(arr, origin::PartSite::Message))
-        }
-        _ => None,
+        Some(parts) => parts
+            .as_array()
+            .map(|arr| responses_parts_with_origins(arr, origin::PartSite::Message)),
+        None => None,
     }
 }
 
@@ -610,29 +609,29 @@ fn message_content_blocks(
 /// targeted object is flat (`{"type":"function","name":"X"}`); the nested Chat shape is accepted as
 /// a fallback.
 fn read_responses_tool_choice(
-    val: Option<&serde_json::Value>,
+    val: Option<&Value>,
 ) -> (Option<crate::codec::ir::IrToolChoice>, Option<Vec<String>>) {
     let Some(val) = val else {
         return (None, None);
     };
-    if let Some((choice, names)) = val.as_object().and_then(slots::read_allowed_tools) {
+    if let Some((choice, names)) = read_allowed_tools_tree(val) {
         return (Some(choice), Some(names));
     }
     (read_responses_tool_choice_directive(val), None)
 }
 
 /// The single-directive forms of [`read_responses_tool_choice`].
-fn read_responses_tool_choice_directive(
-    val: &serde_json::Value,
-) -> Option<crate::codec::ir::IrToolChoice> {
-    match val {
-        serde_json::Value::String(s) => match s.as_str() {
+fn read_responses_tool_choice_directive(val: &Value) -> Option<crate::codec::ir::IrToolChoice> {
+    if let Some(s) = val.as_str() {
+        return match s {
             keys::AUTO => Some(crate::codec::ir::IrToolChoice::Auto),
             keys::NONE_WORD => Some(crate::codec::ir::IrToolChoice::None),
             keys::REQUIRED => Some(crate::codec::ir::IrToolChoice::Required),
             _ => None,
-        },
-        serde_json::Value::Object(o) => {
+        };
+    }
+    match val {
+        o if o.is_object() => {
             if o.get(keys::TYPE).and_then(|t| t.as_str()) == Some(keys::FUNCTION) {
                 o.get(keys::NAME)
                     .and_then(|n| n.as_str())
@@ -661,13 +660,13 @@ fn read_responses_tool_choice_directive(
 
 /// Emit the IR tool-choice union natively: strings for auto/none/required, the flat
 /// `{"type":"function","name":...}` for a targeted tool.
-fn write_responses_tool_choice(tc: &crate::codec::ir::IrToolChoice) -> serde_json::Value {
+fn write_responses_tool_choice(tc: &crate::codec::ir::IrToolChoice) -> Value {
     match tc {
-        crate::codec::ir::IrToolChoice::Auto => serde_json::json!(keys::AUTO),
-        crate::codec::ir::IrToolChoice::None => serde_json::json!(keys::NONE_WORD),
-        crate::codec::ir::IrToolChoice::Required => serde_json::json!(keys::REQUIRED),
+        crate::codec::ir::IrToolChoice::Auto => json!(keys::AUTO),
+        crate::codec::ir::IrToolChoice::None => json!(keys::NONE_WORD),
+        crate::codec::ir::IrToolChoice::Required => json!(keys::REQUIRED),
         crate::codec::ir::IrToolChoice::Tool { name } => {
-            serde_json::json!({(keys::TYPE): keys::FUNCTION, (keys::NAME): name})
+            json!({(keys::TYPE): keys::FUNCTION, (keys::NAME): name})
         }
     }
 }
@@ -761,7 +760,7 @@ pub struct ResponsesReader;
 include!("tests/mod_responses_block_helper.rs");
 
 fn responses_parts_with_origins(
-    arr: &[serde_json::Value],
+    arr: &[Value],
     site: origin::PartSite,
 ) -> (
     Vec<crate::codec::ir::IrBlock>,
@@ -779,10 +778,13 @@ fn responses_parts_with_origins(
 }
 
 fn responses_block_with_origin(
-    block_val: &serde_json::Value,
+    block_val: &Value,
     site: origin::PartSite,
 ) -> Result<(crate::codec::ir::IrBlock, crate::codec::ir::IrBlockOrigin), IrError> {
-    let obj = block_val.as_object().ok_or_else(ir_parse_error)?;
+    if !block_val.is_object() {
+        return Err(ir_parse_error());
+    }
+    let obj = block_val;
 
     let block_type = obj.get(keys::TYPE).and_then(|v| v.as_str()).unwrap_or("");
 
@@ -793,7 +795,8 @@ fn responses_block_with_origin(
 
             let citations = obj
                 .get(keys::ANNOTATIONS)
-                .map(super::url_citation_wire::read_url_annotations)
+                // The shared annotation reader takes the serde tree (a bridge, #13 F4 deletes it).
+                .map(url_annotations)
                 .unwrap_or_default();
             Ok(crate::codec::ir::IrBlock::Text {
                 text,
@@ -825,9 +828,10 @@ fn responses_block_with_origin(
             } else {
                 crate::codec::ir::IrImageSource::Vendor {
                     vendor: VENDOR_NAME,
-                    value: serde_json::json!({
+                    value: legacy::from_contract(&json!({
                         (keys::FILE_ID): obj.get(keys::FILE_ID).and_then(|v| v.as_str()).unwrap_or("")
-                    }),
+                    }))
+                    .unwrap_or_default(),
                 }
             };
             let kind = match &source {
@@ -1086,8 +1090,8 @@ const STREAM_REROOT: crate::codec::drops::Reroot = crate::codec::drops::Reroot {
 /// Build an IR `Image` from a Responses `input_image` object. Prefers inline `image_url` (via
 /// `parse_image_url`), else an uploaded-file reference as the typed `FileId` source so the writer
 /// restores `file_id`.
-fn responses_input_image_block(item: &serde_json::Value) -> Option<crate::codec::ir::IrBlock> {
-    let detail = slots::read_image_detail(item);
+fn responses_input_image_block(item: &Value) -> Option<crate::codec::ir::IrBlock> {
+    let detail = read_image_detail_tree(item);
     let image_url = item.get(keys::IMAGE_URL).and_then(|u| u.as_str());
     if let Some(url) = image_url.filter(|u| !u.is_empty()) {
         return Some(crate::codec::ir::IrBlock::Image {
@@ -1104,7 +1108,8 @@ fn responses_input_image_block(item: &serde_json::Value) -> Option<crate::codec:
         return Some(crate::codec::ir::IrBlock::Image {
             source: crate::codec::ir::IrImageSource::Vendor {
                 vendor: VENDOR_NAME,
-                value: serde_json::json!({ (keys::FILE_ID): file_id }),
+                value: legacy::from_contract(&json!({ (keys::FILE_ID): file_id }))
+                    .unwrap_or_default(),
             },
             cache_control: None,
             detail,
@@ -1152,9 +1157,55 @@ pub fn read_reasoning_text(item: &serde_json::Value) -> std::borrow::Cow<'_, str
     acc.unwrap_or(Cow::Borrowed(""))
 }
 
+/// [`read_reasoning_text`] on the plane's tree (a copy while `exchange` still holds the serde tree: #13 F4 keeps one).
+fn reasoning_text(item: &Value) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    let mut acc: Option<Cow<'_, str>> = None;
+    for (arr_key, type_key) in [
+        (keys::CONTENT, CONTENT_TYPE_REASONING_TEXT),
+        (SUMMARY, SUMMARY_TEXT),
+    ] {
+        if let Some(arr) = item.get(arr_key).and_then(|c| c.as_array()) {
+            for part in arr {
+                let type_ok = part
+                    .get(keys::TYPE)
+                    .and_then(|t| t.as_str())
+                    .is_none_or(|t| t == type_key);
+                if !type_ok {
+                    continue;
+                }
+                let Some(t) = part.get(keys::TEXT).and_then(|t| t.as_str()) else {
+                    continue;
+                };
+                acc = Some(match acc {
+                    None => Cow::Borrowed(t),
+                    Some(Cow::Borrowed(prev)) => {
+                        let mut owned = String::with_capacity(prev.len() + t.len());
+                        owned.push_str(prev);
+                        owned.push_str(t);
+                        Cow::Owned(owned)
+                    }
+                    Some(Cow::Owned(mut owned)) => {
+                        owned.push_str(t);
+                        Cow::Owned(owned)
+                    }
+                });
+            }
+        }
+    }
+    acc.unwrap_or(Cow::Borrowed(""))
+}
+
 /// The opaque `encrypted_content` blob of a `reasoning` item: a non-empty string, else `None`. The
 /// reader drops an item with no text and no blob.
 pub fn read_reasoning_encrypted_content(item: &serde_json::Value) -> Option<&str> {
+    item.get(ENCRYPTED_CONTENT)
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+}
+
+/// [`read_reasoning_encrypted_content`] on the plane's tree.
+fn reasoning_encrypted_content(item: &Value) -> Option<&str> {
     item.get(ENCRYPTED_CONTENT)
         .and_then(|s| s.as_str())
         .filter(|s| !s.is_empty())
@@ -1203,17 +1254,19 @@ fn write_responses_incomplete_reason(reason: crate::codec::ir::IrStopReason) -> 
 
 /// Normalize a Responses `text.format` into the IR's canonical `response_format`. Responses uses a
 /// flat json_schema shape, the IR (as the Chat reader stores it) nests it under `json_schema`.
-fn read_text_format(
-    text_val: Option<&serde_json::Value>,
-) -> Option<crate::codec::ir::IrResponseFormat> {
+fn read_text_format(text_val: Option<&Value>) -> Option<crate::codec::ir::IrResponseFormat> {
     let format = text_val.and_then(|t| t.get(keys::FORMAT))?;
-    let o = format.as_object()?;
-    match o.get(keys::TYPE).and_then(|t| t.as_str()) {
+    if !format.is_object() {
+        return None;
+    }
+    match format.get(keys::TYPE).and_then(|t| t.as_str()) {
         Some(keys::TEXT) => Some(crate::codec::ir::IrResponseFormat::bare(false, None)),
 
-        Some(keys::JSON_SCHEMA) => {
-            Some(crate::codec::ir::IrResponseFormat::from_json_schema_members(Some(format)))
-        }
+        Some(keys::JSON_SCHEMA) => Some(
+            crate::codec::ir::IrResponseFormat::from_json_schema_members(
+                legacy::from_contract(format).as_ref(),
+            ),
+        ),
 
         Some(_) => Some(crate::codec::ir::IrResponseFormat::bare(true, None)),
         None => None,
@@ -1222,18 +1275,19 @@ fn read_text_format(
 
 /// Project [`crate::codec::ir::IrResponseFormat`] into a `text.format` object (inverse of
 /// [`read_text_format`]); the json_schema form is flat.
-fn write_text_format(rf: &crate::codec::ir::IrResponseFormat) -> serde_json::Value {
+fn write_text_format(rf: &crate::codec::ir::IrResponseFormat) -> Value {
     if !rf.json {
-        return serde_json::json!({(keys::TYPE): keys::TEXT});
+        return json!({(keys::TYPE): keys::TEXT});
     }
     match &rf.schema {
         Some(schema) => {
+            // The IR writes the schema members into the shared serde map (a bridge at that boundary).
             let mut f = serde_json::Map::new();
             f.insert(keys::TYPE.to_string(), serde_json::json!(keys::JSON_SCHEMA));
             rf.write_json_schema_members(schema, &mut f);
-            serde_json::Value::Object(f)
+            legacy::to_contract(&serde_json::Value::Object(f)).unwrap_or_default()
         }
-        None => serde_json::json!({(keys::TYPE): "json_object"}),
+        None => json!({(keys::TYPE): "json_object"}),
     }
 }
 
@@ -1290,6 +1344,17 @@ const RESPONSES_USAGE_IDENTITY: &str = "openai_responses.usage";
 
 /// A Responses `usage` object (`None` when absent) to IR usage through [`USAGE`]; the served tier
 /// (RSP-17) is a word on `response`, not a count.
+fn read_usage_tree(
+    usage: Option<&Value>,
+    response: Option<&Value>,
+) -> Result<crate::codec::ir::IrUsage, IrError> {
+    // Every reader below takes the serde tree (the shared count readers, `tool_usage`, the carry words): the
+    // whole function is a bridge at that boundary, #13 F4 deletes it.
+    let usage = usage.and_then(legacy::from_contract);
+    let response = response.and_then(legacy::from_contract);
+    read_responses_usage(usage.as_ref(), response.as_ref())
+}
+
 fn read_responses_usage(
     usage: Option<&serde_json::Value>,
     response: Option<&serde_json::Value>,
@@ -1402,7 +1467,7 @@ struct ResponsesStream {
     /// Finalized `output[]` items by `output_index`, recorded at each `BlockStop` and drained into
     /// the terminal `response.output` in index order (an empty `output` with nonzero
     /// `usage.output_tokens` is a shape real OpenAI never emits). Falls back to an empty array.
-    output_items: std::collections::BTreeMap<usize, serde_json::Value>,
+    output_items: std::collections::BTreeMap<usize, Value>,
     /// Output indices with an open reasoning item, so the matching `BlockStop` emits a reasoning
     /// `output_item.done` and is not mistaken for a text/tool close.
     open_reasoning_indices: std::collections::BTreeSet<usize>,
@@ -1420,7 +1485,7 @@ struct ResponsesStream {
     /// (`temperature`, `top_p`, `instructions`, `metadata`, `tool_choice`, `parallel_tool_calls`,
     /// `tools`). Streaming twin of `IrResponse::request_echo`. `None` when never set; the spec
     /// defaults then apply.
-    request_echo: Option<serde_json::Value>,
+    request_echo: Option<Value>,
 }
 
 /// Accumulated function-call item fields for one open `output_index`, finalized into the
@@ -1603,7 +1668,7 @@ impl ResponsesWriter {
                     .request_echo
                     .as_ref()
                     .and_then(|echo| echo.get(keys::MODEL))
-                    .and_then(serde_json::Value::as_str)
+                    .and_then(|model| model.as_str())
                     .filter(|m| !m.is_empty())
                     .map(str::to_string)
             })
@@ -1615,22 +1680,22 @@ impl ResponsesWriter {
     /// `fill_required_response_members` reads, not the whole body (its `input` can be megabytes).
     /// A non-object body echoes nothing, as it did when stored whole. A poisoned lock is a no-op
     /// (echo members take the spec defaults).
-    fn store_request_echo(&self, body: &serde_json::Value) {
-        let echo = body.as_object().map(|obj| {
-            let mut members = serde_json::Map::new();
+    fn store_request_echo(&self, body: &Value) {
+        let echo = body.is_object().then(|| {
+            let mut members = Map::new();
             for key in REQUEST_ECHO_MEMBERS {
-                if let Some(value) = obj.get(key) {
-                    members.insert(key.to_string(), value.clone());
+                if let Some(value) = body.get(key) {
+                    members.insert(&key, value.clone());
                 }
             }
-            serde_json::Value::Object(members)
+            Value::from(members)
         });
         self.stream().request_echo = echo;
     }
 
     /// The captured request echo, or `None` if never set. `fill_required_response_members` treats
     /// `None` like an empty object.
-    fn carried_request_echo(&self) -> Option<serde_json::Value> {
+    fn carried_request_echo(&self) -> Option<Value> {
         self.stream().request_echo.clone()
     }
 
@@ -1796,7 +1861,7 @@ impl ResponsesWriter {
 
     /// Record a finalized `output[]` item at `index` (as `BlockStop` assembles it) for the terminal
     /// event's `output` array.
-    fn record_output_item(&self, index: usize, item: &serde_json::Value) -> Result<(), IrError> {
+    fn record_output_item(&self, index: usize, item: &Value) -> Result<(), IrError> {
         struct Count(usize);
         impl std::io::Write for Count {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -1868,7 +1933,7 @@ impl ResponsesWriter {
 
     /// Drain the finalized items in `output_index` order (the `BTreeMap` order), as a native stream
     /// assembles them.
-    fn drain_output_items(&self) -> Vec<serde_json::Value> {
+    fn drain_output_items(&self) -> Vec<Value> {
         std::mem::take(&mut self.stream().output_items)
             .into_values()
             .collect()
@@ -1977,7 +2042,7 @@ impl ResponsesWriter {
 
     /// Compact only emitted item starts; deltas and closes keep the mapping even after
     /// their IR block closes.
-    fn compact_output_index(&self, event_type: &str, data: &mut serde_json::Value) {
+    fn compact_output_index(&self, event_type: &str, data: &mut Value) {
         let Some(index) = data.get(OUTPUT_INDEX).and_then(|v| v.as_u64()) else {
             return;
         };
@@ -1990,7 +2055,7 @@ impl ResponsesWriter {
             stream.wire_indices.entry(index).or_insert(next);
         }
         if let Some(wire_index) = stream.wire_indices.get(&index) {
-            data[OUTPUT_INDEX] = serde_json::json!(wire_index);
+            data[OUTPUT_INDEX] = json!(wire_index);
         }
     }
 
@@ -2070,7 +2135,7 @@ const FILE_PATH: &str = "file_path";
 
 /// A `web_search_call` output item -> [`crate::codec::ir::IrBlock::HostedToolRecord`]: its `id`, its
 /// `status`, and its search action's `sources[].url` as results (the query has no IR member).
-fn read_web_search_call(item: &serde_json::Value) -> crate::codec::ir::IrBlock {
+fn read_web_search_call(item: &Value) -> crate::codec::ir::IrBlock {
     let text = |k: &str| item.get(k).and_then(|v| v.as_str()).map(String::from);
     let results = item
         .get(ACTION)
@@ -2105,12 +2170,12 @@ fn write_web_search_call(
     call_id: Option<&str>,
     status: Option<&str>,
     results: &[crate::codec::ir::IrSearchResult],
-) -> Result<serde_json::Value, IrError> {
-    let sources: Vec<serde_json::Value> = results
+) -> Result<Value, IrError> {
+    let sources: Vec<Value> = results
         .iter()
-        .map(|r| serde_json::json!({ (keys::TYPE): keys::URL, (keys::URL): r.url }))
+        .map(|r| json!({ (keys::TYPE): keys::URL, (keys::URL): r.url }))
         .collect();
-    Ok(serde_json::json!({
+    Ok(json!({
         (keys::TYPE): ITEM_TYPE_WEB_SEARCH_CALL,
         (keys::ID): match call_id { Some(id) => id.to_string(), None => synthesize_item_id(host, ITEM_ID_PREFIX_WEB_SEARCH)? },
         (keys::STATUS): status.unwrap_or(STATUS_COMPLETED),
@@ -2124,9 +2189,7 @@ const ITEM_ID_PREFIX_WEB_SEARCH: &str = "ws";
 /// The file annotations of an `output_text` part (`file_citation`, `container_file_citation`,
 /// `file_path`) -> IR citations carrying [`crate::codec::ir::IrFileLocation`]; url citations are
 /// read by `url_citation_wire`.
-fn read_file_annotations(
-    annotations: Option<&serde_json::Value>,
-) -> Vec<crate::codec::ir::IrCitation> {
+fn read_file_annotations(annotations: Option<&Value>) -> Vec<crate::codec::ir::IrCitation> {
     let Some(items) = annotations.and_then(|a| a.as_array()) else {
         return Vec::new();
     };
@@ -2145,7 +2208,7 @@ fn read_file_annotations(
                     filename: text(keys::FILENAME),
                     index: a.get(keys::INDEX).and_then(|v| v.as_i64()),
                 }),
-                raw: Some(a.clone()),
+                raw: legacy::from_contract(a),
                 ..Default::default()
             })
         })
@@ -2154,27 +2217,24 @@ fn read_file_annotations(
 
 /// The IR file citations of a text block as Responses `file_citation` annotations (a citation that
 /// arrived as a container or path annotation keeps its own kind, from `raw`).
-fn file_annotations(citations: &[crate::codec::ir::IrCitation]) -> Vec<serde_json::Value> {
+fn file_annotations(citations: &[crate::codec::ir::IrCitation]) -> Vec<Value> {
     citations
         .iter()
         .filter_map(|c| {
             let f = c.file.as_ref()?;
             if let Some(raw) = &c.raw {
-                return Some(raw.clone());
+                return legacy::to_contract(raw);
             }
-            let mut a = serde_json::Map::new();
-            a.insert(keys::TYPE.to_string(), serde_json::json!(FILE_CITATION));
+            let mut a = Map::new();
+            a.insert(keys::TYPE, json!(FILE_CITATION));
             if let Some(id) = &f.file_id {
-                a.insert(keys::FILE_ID.to_string(), serde_json::json!(id));
+                a.insert(keys::FILE_ID, json!(id));
             }
             if let Some(name) = &f.filename {
-                a.insert(keys::FILENAME.to_string(), serde_json::json!(name));
+                a.insert(keys::FILENAME, json!(name));
             }
-            a.insert(
-                keys::INDEX.to_string(),
-                serde_json::json!(f.index.unwrap_or(0)),
-            );
-            Some(serde_json::Value::Object(a))
+            a.insert(keys::INDEX, json!(f.index.unwrap_or(0)));
+            Some(Value::from(a))
         })
         .collect()
 }
@@ -2186,14 +2246,16 @@ const MODERATION_CATEGORIES: &str = "categories";
 
 /// A response's `moderation.{input,output}` (each a `moderation_result`) -> the IR's safety verdicts
 /// one flagged verdict per category set `true`; scores do not cross.
-fn read_moderation(body: &serde_json::Value) -> Vec<crate::codec::ir::IrSafetyVerdict> {
+fn read_moderation(body: &Value) -> Vec<crate::codec::ir::IrSafetyVerdict> {
     [MODERATION_INPUT, MODERATION_OUTPUT]
         .into_iter()
         .flat_map(|side| {
             crate::codec::ir::IrSafetyVerdict::flagged_categories(
                 body.get(MODERATION)
                     .and_then(|m| m.get(side))
-                    .and_then(|r| r.get(MODERATION_CATEGORIES)),
+                    .and_then(|r| r.get(MODERATION_CATEGORIES))
+                    .and_then(legacy::from_contract)
+                    .as_ref(),
             )
         })
         .collect()
@@ -2214,3 +2276,113 @@ mod audit_stream_lifetime_tests;
 #[cfg(test)]
 #[path = "tests/audit_completion_tests.rs"]
 mod audit_completion_tests;
+
+/// The IR's wire count of a usage class, as the plane's tree (the IR hands it as a serde tree: a bridge at
+/// that boundary, #13 F4 deletes it).
+fn wire_count(usage: &crate::codec::ir::IrUsage, class: &str, whole: u64) -> Value {
+    legacy::to_contract(&usage.wire_count(class, whole)).unwrap_or_default()
+}
+
+/// As [`wire_count`], for a total over several classes.
+fn wire_total(usage: &crate::codec::ir::IrUsage, classes: &[&str], whole: u64) -> Value {
+    legacy::to_contract(&usage.wire_total(classes, whole)).unwrap_or_default()
+}
+
+/// The URL citations of an `annotations` array. The shared reader takes the serde tree (a bridge at that
+/// boundary, #13 F4 deletes it).
+fn url_annotations(annotations: &Value) -> Vec<crate::codec::ir::IrCitation> {
+    legacy::from_contract(annotations)
+        .map(|tree| super::url_citation_wire::read_url_annotations(&tree))
+        .unwrap_or_default()
+}
+
+/// The URL citations of an IR text block as `url_citation` annotations, as the plane's trees (the shared
+/// writer returns serde trees: a bridge at that boundary, #13 F4 deletes it).
+fn wire_url_annotations(
+    text: &str,
+    at: usize,
+    citations: &[crate::codec::ir::IrCitation],
+) -> Vec<Value> {
+    super::url_citation_wire::url_annotations(text, at, citations)
+        .iter()
+        .filter_map(legacy::to_contract)
+        .collect()
+}
+
+#[cfg(test)]
+#[path = "tests/number_lexeme_tests.rs"]
+mod number_lexeme_tests;
+
+// ---------------------------------------------------------------------------------------------------
+// Adapters between this dialect's tree code and the tree-free `slots.rs` (marked): a tree is written to
+// its bytes and read in place, or a fragment is written and read back as a tree. Bridges at the
+// marked-file boundary (design 2.5); #13 F4, which flips the dialect to bytes, deletes them.
+// ---------------------------------------------------------------------------------------------------
+
+/// `f` on the document a tree writes as.
+fn with_raw<T>(tree: &Value, f: impl FnOnce(crate::codec::wire::Raw<'_>) -> T) -> Option<T> {
+    let bytes = crate::codec::json::to_vec(tree).ok()?;
+    let raw = crate::codec::wire::document(&bytes).ok()?;
+    Some(f(raw))
+}
+
+fn read_image_detail_tree(item: &Value) -> Option<crate::codec::ir::IrImageDetail> {
+    with_raw(item, slots::read_image_detail).flatten()
+}
+
+fn reasoning_kind_tree(item: &Value) -> Option<crate::codec::ir::IrThinkingKind> {
+    with_raw(item, slots::reasoning_kind).flatten()
+}
+
+fn read_allowed_tools_tree(value: &Value) -> Option<(crate::codec::ir::IrToolChoice, Vec<String>)> {
+    with_raw(value, |raw| {
+        let mut names = Vec::new();
+        slots::read_allowed_tools(raw, &mut names).map(|choice| (choice, names))
+    })
+    .flatten()
+}
+
+fn read_hosted_tool_tree(tool: &Value) -> Option<crate::codec::ir::IrHostedTool> {
+    let mut scratch = crate::codec::wire::Scratch::default();
+    with_raw(tool, |raw| slots::read_hosted_tool(raw, &mut scratch)).flatten()
+}
+
+/// Write the `content` / `summary` members of a reasoning item into `item`.
+fn write_reasoning_text_tree(
+    item: &mut Map,
+    text: &str,
+    kind: Option<crate::codec::ir::IrThinkingKind>,
+) {
+    let mut bytes = Vec::new();
+    let mut obj = crate::codec::wire::Obj::open(&mut bytes);
+    slots::write_reasoning_text(text, kind, &mut obj);
+    obj.close();
+    if let Ok(fragment) = crate::codec::json::parse::<Value>(&bytes) {
+        for (member, value) in fragment.as_object().into_iter().flat_map(|o| o.iter()) {
+            item.insert(member, value.clone());
+        }
+    }
+}
+
+/// A hosted tool in Responses spelling, or `None` for a kind with no tool here.
+fn write_hosted_tool_tree(tool: &crate::codec::ir::IrHostedTool) -> Option<Value> {
+    let mut bytes = Vec::new();
+    let mut arr = crate::codec::wire::Arr::open(&mut bytes);
+    let wrote = slots::write_hosted_tool(tool, &mut arr);
+    arr.close();
+    if !wrote {
+        return None;
+    }
+    let written = crate::codec::json::parse::<Value>(&bytes).ok()?;
+    written.as_array()?.first().cloned()
+}
+
+/// The `allowed_tools` tool choice.
+fn write_allowed_tools_tree(
+    names: &[String],
+    choice: Option<&crate::codec::ir::IrToolChoice>,
+) -> Value {
+    let mut bytes = Vec::new();
+    slots::write_allowed_tools(names, choice, &mut bytes);
+    crate::codec::json::parse::<Value>(&bytes).unwrap_or_default()
+}

@@ -2,17 +2,17 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The chat IR's projection: [`IrRequest::facts_snapshot`] and its `project` walk. The neutral
-//! `IrFacts` trait and `Shape`/`ContentItem`/`Slot` stay in `busbar_contract::ir::facts`.
+//! `IrFacts` trait and `Shape`/`ContentItem`/`Slot` stay in `crate::sdk::ir::facts`.
 //! Structured content (tool arguments, structured tool-result members) is projected as canonical
 //! text in custody ([`SecretJson`], `DataRef::Text`), never as a tree borrowed from the IR, so the
 //! projection is owned and the snapshot is the one projection of a chat request.
 
 use super::{IrBlock, IrRequest, IrRole};
-use busbar_contract::ir::facts::{
+use crate::sdk::ir::facts::{
     ContentItem, DataRef, IrFacts, Shape, Slot, LABEL_JSON, LABEL_REASONING, OPAQUE_CONTENT_MARKER,
 };
-use busbar_contract::operation::OpVerb;
-use busbar_contract::secret_json::SecretJson;
+use crate::sdk::operation::OpVerb;
+use crate::sdk::secret_json::SecretJson;
 use busbar_contract::secure::SecureVec;
 use std::borrow::Cow;
 

@@ -65,7 +65,7 @@ impl crate::codec::cells::CodecHost for CheckedEntropy<'_> {
     }
 }
 #[cfg(test)]
-use busbar_contract::upstream::CanonicalSignal;
+use crate::sdk::upstream::CanonicalSignal;
 
 /// Top-level body keys the six chat dialects point-read on the pre-materialized path: `model`
 #[cfg(test)]
@@ -93,7 +93,7 @@ pub trait ProtocolReader: Send + Sync {
         &self,
         status: StatusCode,
         body: &[u8],
-    ) -> busbar_contract::upstream::RawUpstreamError;
+    ) -> crate::sdk::upstream::RawUpstreamError;
 
     /// Extract with response heads where the wire protocol carries its identity there.
     fn extract_error_with_head(
@@ -101,7 +101,7 @@ pub trait ProtocolReader: Send + Sync {
         status: StatusCode,
         _head: crate::codec::protocol::HeadFields<'_>,
         body: &[u8],
-    ) -> busbar_contract::upstream::RawUpstreamError {
+    ) -> crate::sdk::upstream::RawUpstreamError {
         self.extract_error(status, body)
     }
 
@@ -517,7 +517,7 @@ pub trait ProtocolWriter: Send + Sync {
     fn probe_body(&self, host: &dyn crate::codec::cells::CodecHost, model: &str) -> Vec<u8> {
         let mut body = self.probe_request(host);
         let _ = self.rewrite_model_if_needed(&mut body, model);
-        crate::codec::json::to_vec(&body).unwrap_or_default()
+        crate::codec::json::legacy::to_vec(&body).unwrap_or_default()
     }
 
     /// Build the per-stream framing state for this protocol as an ingress (client-facing) writer.
@@ -862,7 +862,7 @@ pub fn protocol_error_with_head(
     status: u16,
     head: crate::codec::protocol::HeadFields<'_>,
     body: &[u8],
-) -> busbar_contract::upstream::RawUpstreamError {
+) -> crate::sdk::upstream::RawUpstreamError {
     with_reader(name, |r| {
         r.extract_error_with_head(
             StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
@@ -870,7 +870,7 @@ pub fn protocol_error_with_head(
             body,
         )
     })
-    .unwrap_or_else(|| busbar_contract::upstream::RawUpstreamError::from_status(status))
+    .unwrap_or_else(|| crate::sdk::upstream::RawUpstreamError::from_status(status))
 }
 
 pub struct DialectRef(&'static str);

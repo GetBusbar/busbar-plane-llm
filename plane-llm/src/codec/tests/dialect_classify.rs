@@ -5,8 +5,10 @@
 //! path runs `extract_error` + the host's `normalize_raw_error`).
 
 use crate::codec::keys;
+use crate::common::tree::{JsonValueTrait, Value};
+use crate::sdk::upstream::CanonicalSignal;
 use busbar_contract::http::StatusCode;
-use busbar_contract::upstream::{CanonicalSignal, StatusClass};
+use busbar_contract::upstream::StatusClass;
 
 /// The anthropic reader's classifier.
 pub(crate) fn anthropic(status: StatusCode, body: &[u8]) -> CanonicalSignal {
@@ -24,7 +26,7 @@ pub(crate) fn anthropic(status: StatusCode, body: &[u8]) -> CanonicalSignal {
         };
     }
 
-    if let Ok(json) = crate::codec::json::parse::<serde_json::Value>(body) {
+    if let Ok(json) = crate::codec::json::parse::<Value>(body) {
         let error = json.get(keys::ERROR_WORD);
 
         if let Some(code_val) = error.and_then(|e| e.get(keys::CODE)) {
@@ -279,7 +281,7 @@ pub(crate) fn bedrock(status: StatusCode, body: &[u8]) -> CanonicalSignal {
 /// Canonical bearer-envelope error classification, shared verbatim by `OpenAiReader::classify` and
 /// `ResponsesReader::classify` (the two were word-for-word identical).
 pub(crate) fn bearer(status: u16, body: &[u8]) -> CanonicalSignal {
-    let code_is_context = crate::codec::json::parse::<serde_json::Value>(body)
+    let code_is_context = crate::codec::json::parse::<Value>(body)
         .ok()
         .and_then(|j| {
             j.get(keys::ERROR_WORD)
