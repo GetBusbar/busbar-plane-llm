@@ -16,6 +16,16 @@ fn charset(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+/// The AUTH_* mask core reads for a route: the one it states, or, when it states 0, the one the loader
+/// gives it from its caller class (`route1::caller_mask`, the contract's one class-to-mask rule).
+fn mask(r: &Route) -> u32 {
+    if r.auth == 0 {
+        busbar_plugin_abi::vocab::route1::caller_mask(r.caller, r.flags)
+    } else {
+        r.auth
+    }
+}
+
 /// Whether a path segment is a parameter (`{name}` or `{*name}`).
 fn is_param(segment: &str) -> bool {
     segment.starts_with('{')
@@ -139,7 +149,7 @@ fn the_routes_follow_the_describe_rules() {
             );
             assert_eq!(r.methods, GET, "a recovery route is GET only");
             assert_eq!(
-                r.auth,
+                mask(r),
                 plane::AUTH_PRINCIPAL,
                 "a recovery route is AUTH_PRINCIPAL"
             );
@@ -154,7 +164,7 @@ fn the_routes_follow_the_describe_rules() {
             );
             assert_eq!(r.methods, GET, "an admin view is GET only");
             assert_eq!(
-                r.auth,
+                mask(r),
                 plane::AUTH_OPERATOR,
                 "an admin route is AUTH_OPERATOR"
             );
@@ -163,7 +173,7 @@ fn the_routes_follow_the_describe_rules() {
         assert_eq!(r.flags & (plane::ROUTE_LINE | plane::ROUTE_UPGRADE), 0);
         assert!(r.path.starts_with('/'));
         if let Some(h) = r.cred_header {
-            assert!(r.auth & (plane::AUTH_PRINCIPAL | plane::AUTH_OPTIONAL) != 0);
+            assert!(mask(r) & (plane::AUTH_PRINCIPAL | plane::AUTH_OPTIONAL) != 0);
             assert!(h.len() <= 128 && h.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'));
         }
     }
@@ -177,6 +187,27 @@ fn only_the_webhook_receiver_is_core_verified_and_it_is_post_only() {
         if signed {
             assert_eq!(r.methods, POST);
         }
+    }
+}
+
+/// THE ROUTE MASK IS RETIRING (E01 phase 2: `RouteRec.auth` must be 0): every route but the webhook
+/// receiver states its caller class alone, and the mask the loader gives it from that class is exactly
+/// the one it stated before (a data, catalog or recovery route a principal's, an admin view an
+/// operator's), so core admits every route as it did.
+#[test]
+fn every_route_but_the_webhook_states_its_caller_class_alone() {
+    for r in ROUTES {
+        if r.id == id::WEBHOOK {
+            continue;
+        }
+        assert_eq!(r.auth, 0, "route {} states a mask", r.id);
+        assert_eq!(r.caller, plane::CALLER_HOLDER, "route {}", r.id);
+        let before = if r.flags & plane::ROUTE_ADMIN != 0 {
+            plane::AUTH_OPERATOR
+        } else {
+            plane::AUTH_PRINCIPAL
+        };
+        assert_eq!(mask(r), before, "route {}", r.id);
     }
 }
 
@@ -429,7 +460,7 @@ fn the_eight_one_shot_endpoints_are_declared() {
             .unwrap_or_else(|| panic!("{path} is not declared"));
         assert_eq!(route.methods, POST, "{path}");
         assert_eq!(route.flags, 0, "{path}");
-        assert_eq!(route.auth, plane::AUTH_PRINCIPAL, "{path}");
+        assert_eq!(mask(route), plane::AUTH_PRINCIPAL, "{path}");
         assert_eq!(
             route.admission,
             Admission {
@@ -458,7 +489,7 @@ fn every_route_states_a_record_that_fits_its_class() {
             assert_eq!(route.admission.scope, Scope::None, "{}", route.path);
             assert_eq!(route.admission.money, Money::None, "{}", route.path);
         } else {
-            assert_eq!(route.auth, plane::AUTH_PRINCIPAL, "{}", route.path);
+            assert_eq!(mask(route), plane::AUTH_PRINCIPAL, "{}", route.path);
             assert_eq!(route.admission.scope, Scope::Walk("pool"), "{}", route.path);
             // The token count included: a unit opens, so core counts it against the request limits.
             assert_eq!(route.admission.money, Money::Unit, "{}", route.path);
