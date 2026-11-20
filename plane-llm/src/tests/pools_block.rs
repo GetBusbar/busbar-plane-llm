@@ -307,6 +307,28 @@ fn the_plane_refuses_what_core_refused() {
             3102,
             "colour",
         ),
+        (
+            json!({"models": {"claude": {"provider": "anthropic", "max_concurrent": 2305843009213693952u64}}}),
+            3102,
+            "model 'claude' has max_concurrent: 2305843009213693952; must be <= 2305843009213693951",
+        ),
+        (
+            json!({"models": {"claude": {"provider": "anthropic", "attempt_timeout_ms": 946080000001u64}}}),
+            3102,
+            "model 'claude' has attempt_timeout_ms: 946080000001, above the maximum of 946080000000 ms",
+        ),
+        (
+            json!({"models": {"claude": {"provider": "anthropic"}},
+                   "api": {"members": ["claude"]}}),
+            3103,
+            "pool name 'api' is reserved",
+        ),
+        (
+            json!({"models": {"claude": {"provider": "anthropic"}},
+                   "empty": {"members": []}}),
+            3105,
+            "pool 'empty' has no members",
+        ),
     ];
     for (block, number, text) in cases {
         let refused = refusal_of(block.clone());
