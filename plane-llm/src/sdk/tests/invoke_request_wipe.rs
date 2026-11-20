@@ -17,8 +17,8 @@ use crate::sdk::ir::invoke::{InvokeReq, SecretScopedExtra};
 use crate::sdk::secret_json::SecretJson;
 use busbar_contract::secure::SecureString;
 
-// The scan reads under this test binary's one global allocator (the test host's `Watch`,
-// `tests/alloc_gate.rs`): a unit test cannot also install the jemalloc one its contract home used.
+// The scan reads under the shipped allocator: this file is compiled only into the crate's
+// `tests/invoke_request_wipe.rs` binary, whose global allocator is jemalloc (as the busbar binary's).
 use busbar_plugin_test::canary_scan::WipeProof;
 
 /// A request whose string `field` holds `secret` (its only copy); every other string is plain.

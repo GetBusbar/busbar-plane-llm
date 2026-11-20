@@ -17,4 +17,5 @@ pub mod upstream;
 #[path = "tests/secret_json_canonical.rs"]
 mod secret_json_canonical;
 
-// The wipe proofs (`tests/invoke_request_wipe.rs`) are their own test binary, on the shipped allocator.
+// The wipe proofs (`tests/invoke_request_wipe.rs` here) run in their own test binary, the crate's
+// `tests/invoke_request_wipe.rs`, on the allocator the busbar binary ships (jemalloc).
