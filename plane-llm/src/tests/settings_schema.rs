@@ -47,6 +47,33 @@ fn the_schema_and_open_agree_on_every_shape() {
         ),
         (r#"{"format":5,"webhooks":{"openai_respones":true}}"#, false),
         (r#"{"format":5,"discovery":null}"#, false),
+        // CF8-LLM-MODEL-OPTIONAL: the default model per model-optional operation.
+        (
+            r#"{"format":5,"models":{"m":{"provider":"p"}},"fast":{"members":["m"]},"default_models":{"moderations":"m","images_generations":"m","responses":"fast"}}"#,
+            true,
+        ),
+        (r#"{"format":5,"default_models":{}}"#, true),
+        (r#"{"format":5,"default_models":null}"#, true),
+        (
+            r#"{"format":5,"models":{"m":{"provider":"p"}},"default_models":{"chat":"m"}}"#,
+            false,
+        ),
+        (
+            r#"{"format":5,"models":{"m":{"provider":"p"}},"default_models":{"moderations":7}}"#,
+            false,
+        ),
+        (
+            r#"{"format":5,"models":{"m":{"provider":"p"}},"default_models":{"responses":""}}"#,
+            false,
+        ),
+        (
+            r#"{"format":5,"models":{"m":{"provider":"p"}},"default_models":{"members":["m"]}}"#,
+            false,
+        ),
+        (
+            r#"{"format":2,"default_models":{"moderations":"m"}}"#,
+            false,
+        ),
         // The block as core hands it from a 1.5.5 config (no `format`).
         (r#"{}"#, true),
         (
@@ -66,6 +93,14 @@ fn the_schema_and_open_agree_on_every_shape() {
         // ... whose pool named like one of the plane's own keys is renamed.
         (
             r#"{"models":{"m":{"provider":"p"}},"webhooks":{"members":["m"]},"format":{"members":["m"]},"discovery":{"members":["m"]}}"#,
+            true,
+        ),
+        (
+            r#"{"models":{"m":{"provider":"p"}},"default_models":{"members":["m"]}}"#,
+            true,
+        ),
+        (
+            r#"{"models":{"m":{"provider":"p"}},"default_models":{"moderations":"m"}}"#,
             true,
         ),
         // The previous format 4: the block under `pools`, `limits` inside it.
@@ -232,7 +267,14 @@ fn the_canonical_bag_names_only_the_planes_own_members() {
     names.sort();
     assert_eq!(
         names,
-        ["discovery", "interactions", "limits", "models", "webhooks"]
+        [
+            "default_models",
+            "discovery",
+            "interactions",
+            "limits",
+            "models",
+            "webhooks"
+        ]
     );
     let written = settle(b"{}")
         .unwrap()
