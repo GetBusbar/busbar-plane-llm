@@ -232,6 +232,47 @@ mod tests {
         assert_eq!(again.canonical(), settings.canonical());
     }
 
+    /// ROOT-TERM-CUT G1: core hands the plane its `pools:` block AS the bag (no wrapper member): the
+    /// plane's own settings (`format`, `webhooks`, `interactions`, `discovery`) are keys of the block
+    /// beside `models`, `limits` and the pools, and the block reads as the instance's settings.
+    #[test]
+    fn a_block_handed_as_the_bag_reads() {
+        let block = json!({
+            "format": 5,
+            "models": {"claude": {"provider": "anthropic"}},
+            "limits": {"default_max_tokens": 2048},
+            "webhooks": {"openai_responses": true},
+            "interactions": {"models": {}},
+            "discovery": {"codex": {"version": 1, "profiles": []}},
+            "smart": {"members": ["claude"]}
+        });
+        let settled = crate::migrate::settle(&serde_json::to_vec(&block).unwrap())
+            .expect("the block reads as the bag");
+        assert!(
+            settled.write_back.is_none(),
+            "a current block is not written back"
+        );
+        let settings = settled.settings;
+        assert_eq!(settings.default_max_tokens, 2048);
+        assert!(settings.webhooks.openai_responses);
+        assert!(settings.pools.models.contains_key("claude"));
+        assert_eq!(
+            settings.pools.pools_view(),
+            json!({"pools": {"smart": {"members": ["claude"]}}}),
+            "the plane's own settings are no pools"
+        );
+        let canonical = settings.canonical();
+        assert_eq!(canonical["format"], json!(5));
+        for key in ["models", "webhooks", "interactions", "discovery", "smart"] {
+            assert_eq!(canonical[key], block[key], "{key}");
+        }
+        assert_eq!(canonical["limits"]["default_max_tokens"], json!(2048));
+        assert_eq!(canonical.get("pools"), None, "no wrapper member");
+        let again = crate::migrate::settle(&serde_json::to_vec(&canonical).unwrap()).unwrap();
+        assert!(again.write_back.is_none());
+        assert_eq!(again.settings, settings);
+    }
+
     #[test]
     fn a_canonical_bag_with_an_unknown_member_is_refused() {
         let refused = Settings::read_canonical(json!({"format": 2, "pools": {}})).unwrap_err();
