@@ -78,8 +78,8 @@ fn no_declared_path_continues_below_a_catch_all() {
         assert_eq!(r.cred_header, Some("authorization"), "{}", r.path);
         assert_eq!(r.methods, POST, "{}", r.path);
         assert_eq!(
-            r.states_usage,
-            !r.path.ends_with("/count-tokens"),
+            r.charges.is_some_and(|names| names.is_empty()),
+            r.path.ends_with("/count-tokens"),
             "Bedrock bills no token count: {}",
             r.path
         );
@@ -674,4 +674,33 @@ fn every_legacy_name_maps_to_a_declared_class() {
     }
     assert_eq!(MEMBER_PATH, "/models/*");
     assert_eq!(GROUP_PATH, "/*");
+}
+
+/// MONEY-DECLARED-UNITS (DESIGN-REFINE point 8): every route's money units, stated. The two token
+/// counts are counted units (D_ROUTE_CHARGES with no name): core admits them by grant, limits and
+/// audit and never prices them nor refuses them for a budget. Every other route that opens a unit
+/// states no item, so it charges every class this plane declares (tokens, open and tier classes, the
+/// request fee) exactly as before; a route that opens no unit states none either.
+#[test]
+fn every_route_states_its_money_units() {
+    use crate::route_record::Money;
+    let declared: BTreeSet<&str> = usage_classes().map(|(class, _)| class).collect();
+    for r in ROUTES {
+        let counted = matches!(r.id, id::COUNT_TOKENS | id::BEDROCK_COUNT_TOKENS);
+        let want: Option<&[&str]> = if counted { Some(&[]) } else { None };
+        assert_eq!(r.charges, want, "route {} {}", r.id, r.path);
+        if let Some(names) = r.charges {
+            assert_eq!(
+                r.admission.money,
+                Money::Unit,
+                "{}: charges where money moves",
+                r.path
+            );
+            assert!(
+                names.iter().all(|name| declared.contains(name)),
+                "{}: only declared classes",
+                r.path
+            );
+        }
+    }
 }
