@@ -115,6 +115,10 @@ pub(crate) mod id {
     pub const COHERE_EMBED: u32 = 23;
     /// Cohere v2 rerank.
     pub const COHERE_RERANK: u32 = 24;
+    /// The admin view of the plane's pools (ROUTE_ADMIN `GET /pools`).
+    pub const ADMIN_POOLS: u32 = 25;
+    /// The admin view of the plane's models (ROUTE_ADMIN `GET /models`).
+    pub const ADMIN_MODELS: u32 = 26;
 }
 
 /// The recovery poll route's path pattern: core delivers `request` here with RQ_RECOVERY and the work
@@ -185,6 +189,10 @@ pub(crate) const ROUTES: &[Route] = &[
     data(id::SPEECH, POST, "/v1/audio/speech"),
     data(id::COHERE_EMBED, POST, "/v2/embed"),
     data(id::COHERE_RERANK, POST, "/v2/rerank"),
+    // The plane's admin views of its own block (ARCH D4): core routes them under the instance's admin
+    // mount and runs its admin chain (ROUTE_ADMIN); no money moves.
+    admin(id::ADMIN_POOLS, "/pools"),
+    admin(id::ADMIN_MODELS, "/models"),
 ];
 
 /// The walk kind this plane declares (ARCH D5): a key's pools, walked by core; a key is granted them
@@ -205,6 +213,25 @@ const fn data(id: u32, methods: u32, path: &'static str) -> Route {
         admission: Admission::walk(KIND_POOL),
     }
 }
+
+/// An admin view: a GET under the instance's admin mount, a credential holder's (core runs its admin
+/// chain), judged against nothing and moving no money.
+const fn admin(id: u32, path: &'static str) -> Route {
+    Route {
+        id,
+        methods: GET,
+        flags: plane::ROUTE_ADMIN,
+        caller: plane::CALLER_HOLDER,
+        auth: plane::AUTH_OPERATOR,
+        path,
+        cred_header: None,
+        admission: Admission::free(),
+    }
+}
+
+/// The OpenAPI path fragment of the admin views (D_ADMIN_OPENAPI), keyed by their patterns relative to
+/// the instance's admin mount. It states no `security`: core adds its configured admin auth.
+pub(crate) const ADMIN_OPENAPI: &str = include_str!("admin_openapi.json");
 
 /// The legacy (1.5.5) root keys core's migrate moves into this plane's block (D_ADOPTS_ROOT), as
 /// `(from, into)` dotted paths. `limits.request_body_max_bytes` is not one: it stays core's inbound
@@ -499,6 +526,7 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
         d.item(tag::D_USAGE_CLASS, &body_of(&rec, class.as_bytes()));
     }
     d.item_text(tag::D_PROVIDER_SCHEMA, &provider_schema());
+    d.item_text(tag::D_ADMIN_OPENAPI, ADMIN_OPENAPI);
     for &(dialect, presentation) in DIALECT_AUTH {
         // A row that does not fit sets the Describe's own full flag; nothing to do here.
         d.item_nested(tag::D_DIALECT_AUTH, |w| {

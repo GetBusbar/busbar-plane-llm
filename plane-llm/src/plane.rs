@@ -478,6 +478,7 @@ impl Llm {
         let host = PlaneHost::new(h);
         match req.route {
             id::WEBHOOK => self.webhook(&host, req, body, out),
+            id::ADMIN_POOLS | id::ADMIN_MODELS => self.admin_view(req.route, out),
             id::INTERACTIONS | id::INTERACTION | id::RECOVERY => {
                 native::request(h, &self.settings, req, body, out).map(|native| Session {
                     kind: Kind::Native(Box::new(native)),
@@ -567,6 +568,31 @@ impl Llm {
                 refused: None,
             })),
         })
+    }
+
+    /// An admin view of the plane's own block (ROUTE_ADMIN, ARCH D4): core ran its admin chain; the plane
+    /// answers the pools or the models of its `pools:` block as JSON.
+    fn admin_view(&self, route: u32, out: &mut Out<'_>) -> Result<Session, Fail> {
+        let view = if route == id::ADMIN_POOLS {
+            self.settings.pools.pools_view()
+        } else {
+            self.settings.pools.models_view()
+        };
+        let body = crate::codec::json::legacy::to_vec(&view)
+            .map_err(|_| Fail::failed(busbar_plugin_abi::fail::failed::F_INTERNAL))?;
+        let rendered = Rendered {
+            status: 200,
+            fields: vec![
+                (
+                    "content-type".to_owned(),
+                    crate::codec::protocol::APPLICATION_JSON.as_bytes().to_vec(),
+                ),
+                ("cache-control".to_owned(), b"private, no-store".to_vec()),
+            ],
+            body,
+        };
+        put_rendered(out, &rendered)?;
+        Ok(Session { kind: Kind::Local })
     }
 
     /// The OpenAI Responses webhook receiver: core verified the sender (AUTH_SIGNED_INGRESS); the plane

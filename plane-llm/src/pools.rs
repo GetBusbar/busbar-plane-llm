@@ -176,6 +176,46 @@ impl Block {
         raw.insert(LIMITS.into(), limits);
         Value::Object(raw)
     }
+
+    /// The `pools` admin view (ROUTE_ADMIN `GET /pools`): every pool and the models its members name, in
+    /// member order. Core's group settings of a pool are core's and are read through core's own views.
+    pub(crate) fn pools_view(&self) -> Value {
+        let mut pools = Map::new();
+        for (name, entry) in self.raw.iter().filter(|(name, _)| is_pool_key(name)) {
+            let members: Vec<Value> = entry
+                .get("members")
+                .and_then(Value::as_array)
+                .map(|members| {
+                    members
+                        .iter()
+                        .filter_map(member_model)
+                        .map(|model| Value::String(model.to_owned()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut view = Map::new();
+            view.insert("members".into(), Value::Array(members));
+            pools.insert(name.clone(), Value::Object(view));
+        }
+        let mut view = Map::new();
+        view.insert(ROOT_TERM.into(), Value::Object(pools));
+        Value::Object(view)
+    }
+
+    /// The `models` admin view (ROUTE_ADMIN `GET /models`): every model as configured (its provider
+    /// entry's name, never the entry: the connection library and its credentials are core's).
+    pub(crate) fn models_view(&self) -> Value {
+        let mut view = Map::new();
+        view.insert(
+            MODELS.into(),
+            self.raw
+                .get(MODELS)
+                .filter(|models| models.is_object())
+                .cloned()
+                .unwrap_or_else(|| Value::Object(Map::new())),
+        );
+        Value::Object(view)
+    }
 }
 
 fn is_pool_key(name: &str) -> bool {
