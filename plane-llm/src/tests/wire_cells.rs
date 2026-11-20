@@ -19,10 +19,16 @@
 //! - `stream_upstream_error`, `stream_upstream_cut`: the ingress dialect renders its native error envelope (the
 //!   body a cut stream is closed with).
 //!
-//! The streamed outcomes (`ok_stream*`) are checked on the whole-answer path only: the stream event
-//! translation is not driven here.
+//! The streamed outcomes (`ok_stream*`) also drive the stream path per cell: the live ones feed the egress
+//! dialect's stream events through `StreamTranslate` and read the ingress stream back (text, terminal event,
+//! 11 / 7 billed, on the translator's billing usage too); the `whole_answer` ones re-emit the egress whole
+//! body as the ingress stream; the `array` ones close the gemini ingress stream as a JSON array.
 
-use crate::codec::proto_codec::protocol_for;
+use crate::codec::dialect::{parse_sse_frame, write_sse_frame, SSE_DONE_SENTINEL};
+use crate::codec::ir::{IrDelta, IrStreamEvent, StreamDecodeState};
+use crate::codec::proto_codec::{protocol_for, Protocol, StreamFraming};
+use crate::codec::proto_stream::{response_to_ir_events, StreamTranslate};
+use crate::codec::protocol::{find_frame_terminator, ArrayStreamFramer};
 use crate::codec::protocol::{
     KIND_API_ERROR, KIND_AUTHENTICATION, KIND_INVALID_REQUEST, KIND_OVERLOADED, KIND_PERMISSION,
     KIND_RATE_LIMIT,
@@ -188,6 +194,213 @@ fn ok_cell(ingress: &str, egress: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Wire bytes of `events` as `proto`'s own writer and framing seams emit them (SSE, or AWS event-stream).
+fn events_as_wire(proto: &Protocol, events: &[IrStreamEvent]) -> Vec<u8> {
+    let is_es = proto.decl().is_some_and(|d| d.ingress_is_eventstream);
+    let mut framing = proto.writer().new_stream_framing();
+    framing.set_client_include_usage(true);
+    let mut out = Vec::new();
+    let mut emit = |framing: &mut dyn StreamFraming, et: &str, data: tree::Value| {
+        let mut chunk = tree::shared(&data);
+        let trailing = framing.on_egress_chunk(&mut chunk);
+        for part in std::iter::once(chunk).chain(trailing) {
+            if is_es {
+                out.extend_from_slice(&crate::codec::eventstream::encode_frame(
+                    et,
+                    &tree::bytes(&tree::own(&part)),
+                ));
+            } else {
+                write_sse_frame(&mut out, et, &part);
+            }
+        }
+    };
+    for ev in events {
+        if let IrStreamEvent::MessageDelta {
+            stop_reason: Some(reason),
+            usage,
+            stop_sequence,
+            ..
+        } = ev
+        {
+            if let Some(subs) =
+                framing.on_combined_stop_delta(*reason, stop_sequence.clone(), usage)
+            {
+                for sub in &subs {
+                    if let Some((et, data)) = proto.writer().write_response_event(HOST, sub) {
+                        emit(framing.as_mut(), &et, tree::own(&data));
+                    }
+                }
+                continue;
+            }
+        }
+        if let Some((et, data)) = proto.writer().write_response_event(HOST, ev) {
+            emit(framing.as_mut(), &et, tree::own(&data));
+        }
+    }
+    if let Some(flush) = framing.on_finish() {
+        if let Some((et, data)) = proto.writer().write_response_event(HOST, &flush) {
+            emit(framing.as_mut(), &et, tree::own(&data));
+        }
+    }
+    out
+}
+
+/// Read stream frames `(event type, json)` through `proto`'s own reader into IR events.
+fn read_frames(proto: &Protocol, frames: Vec<(String, tree::Value)>) -> Vec<IrStreamEvent> {
+    let mut state = StreamDecodeState::default();
+    let mut decoded = Vec::new();
+    for (et, mut data) in frames {
+        if !et.is_empty() {
+            if let Some(obj) = data.as_object_mut() {
+                obj.entry("type").or_insert_with(|| json!(et.clone()));
+            }
+        }
+        decoded.extend(proto.reader().read_response_events(
+            HOST,
+            &et,
+            &tree::shared(&data),
+            &mut state,
+        ));
+    }
+    decoded
+}
+
+/// Split wire bytes into `(event type, json)` frames: AWS event-stream or SSE.
+fn wire_frames(is_es: bool, bytes: &[u8]) -> Vec<(String, tree::Value)> {
+    if is_es {
+        let mut buf = bytes.to_vec();
+        return crate::codec::eventstream::drain_frames_checked(&mut buf, None)
+            .0
+            .into_iter()
+            .filter_map(|(et, payload)| tree::try_read(&payload).map(|d| (et, d)))
+            .collect();
+    }
+    let mut frames = Vec::new();
+    let mut consumed = 0usize;
+    while let Some((rel, term_len)) = find_frame_terminator(&bytes[consumed..]) {
+        let end = consumed + rel + term_len;
+        let frame = &bytes[consumed..end];
+        consumed = end;
+        let Some((et, data)) = parse_sse_frame(frame) else {
+            continue;
+        };
+        if data.is_empty() || data == SSE_DONE_SENTINEL {
+            continue;
+        }
+        if let Some(d) = tree::try_read(data.as_bytes()) {
+            frames.push((et.to_string(), d));
+        }
+    }
+    frames
+}
+
+/// What the caller's stream must carry: the marker text once, a terminal event, 11 / 7 billed tokens.
+fn check_stream(what: &str, events: &[IrStreamEvent]) -> Result<(), String> {
+    let text: String = events
+        .iter()
+        .filter_map(|e| match e {
+            IrStreamEvent::BlockDelta {
+                delta: IrDelta::TextDelta(t),
+                ..
+            } => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    if text != "oracle-marker" {
+        return Err(format!("{what} streamed text {text:?}, not oracle-marker"));
+    }
+    let terminal = events.iter().any(|e| {
+        matches!(e, IrStreamEvent::MessageStop)
+            || matches!(
+                e,
+                IrStreamEvent::MessageDelta {
+                    stop_reason: Some(_),
+                    ..
+                }
+            )
+    });
+    if !terminal {
+        return Err(format!("{what} stream has no terminal event"));
+    }
+    let (mut input, mut output) = (0u64, 0u64);
+    for e in events {
+        let usage = match e {
+            IrStreamEvent::MessageStart { usage: Some(u), .. } => u,
+            IrStreamEvent::MessageDelta { usage, .. } => usage,
+            _ => continue,
+        };
+        input = input.max(usage.input_tokens);
+        output = output.max(usage.output_tokens);
+    }
+    if (input, output) != (11, 7) {
+        return Err(format!("{what} stream carries {input}/{output}, not 11/7"));
+    }
+    Ok(())
+}
+
+/// The streamed outcomes, per cell: the egress dialect's answer as its own stream events (live) or as one
+/// whole body (`whole`), through the production translation seam to the ingress dialect's stream.
+fn stream_cell(ingress: &str, egress: &str, whole: bool, array: bool) -> Result<(), String> {
+    let what = format!("{egress}->{ingress} stream");
+    let ingress_proto = protocol_for(ingress).ok_or("ingress dialect not registered")?;
+    let egress_proto = protocol_for(egress).ok_or("egress dialect not registered")?;
+    let ir = egress_proto
+        .reader()
+        .read_response(HOST, &marker_answer(egress))
+        .map_err(|e| format!("{egress} answer refused: {e:?}"))?;
+    let ingress_es = ingress_proto
+        .decl()
+        .is_some_and(|d| d.ingress_is_eventstream);
+    let mut billed = None;
+    let out = if whole {
+        let cap = crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT;
+        let wrapped = ingress_proto
+            .writer()
+            .wrap_buffered_as_stream(HOST, &ir, None);
+        let bytes = wrapped.or_else(|| {
+            if ingress == egress {
+                StreamTranslate::resynthesize_own_answer(HOST, ingress, &ir, cap)
+            } else {
+                StreamTranslate::synthesize_from_response(HOST, ingress, &ir, cap)
+            }
+        });
+        bytes.ok_or_else(|| format!("{what}: the whole answer cannot be re-emitted as a stream"))?
+    } else {
+        let wire = events_as_wire(&egress_proto, &response_to_ir_events(&ir));
+        let mut st = if ingress == egress {
+            StreamTranslate::new_same_proto(ingress)
+        } else {
+            StreamTranslate::new(ingress, egress)
+        }
+        .ok_or_else(|| format!("{what}: no translator"))?;
+        st.set_client_include_usage(true);
+        let mut out = st.feed(HOST, &wire);
+        out.extend_from_slice(&st.finish(HOST));
+        if st.aborted() {
+            return Err(format!("{what}: translator aborted"));
+        }
+        billed = st.usage().map(|u| (u.input_tokens, u.output_tokens));
+        out
+    };
+    if !whole && billed != Some((11, 7)) {
+        return Err(format!("{what}: billed {billed:?}, not 11/7"));
+    }
+    let frames = if array {
+        let mut framer = ingress_proto
+            .writer()
+            .make_array_stream_framer()
+            .ok_or("the ingress dialect has no JSON-array framer")?;
+        let mut arr = framer.feed(&out);
+        arr.extend_from_slice(&framer.finish_for_translate(false));
+        let doc = tree::try_read(&arr).ok_or("the array stream is not one JSON document")?;
+        let items = doc.as_array().ok_or("the array stream is not an array")?;
+        items.iter().map(|d| (String::new(), d.clone())).collect()
+    } else {
+        wire_frames(ingress_es, &out)
+    };
+    check_stream(&what, &read_frames(&ingress_proto, frames))
+}
+
 /// The cells with their own fixture: what the cell's `why` says its ordinary `ping` cannot reach.
 fn special_cell(outcome: &str, ingress: &str, egress: &str) -> Result<(), String> {
     match outcome {
@@ -243,11 +456,19 @@ fn check(cell: &tree::Value) -> Result<(), String> {
         return Err("op is not chat".to_owned());
     }
     match outcome.as_str() {
-        "ok"
-        | "ok_stream"
+        "ok" => ok_cell(&ingress, &egress),
+        "ok_stream"
         | "ok_stream_whole_answer"
         | "ok_stream_array"
-        | "ok_stream_array_whole_answer" => ok_cell(&ingress, &egress),
+        | "ok_stream_array_whole_answer" => {
+            ok_cell(&ingress, &egress)?;
+            stream_cell(
+                &ingress,
+                &egress,
+                outcome.ends_with("whole_answer"),
+                outcome.starts_with("ok_stream_array"),
+            )
+        }
         "ok_cachepoint_document" | "ok_tool_use_tokens" | "ok_citation" => {
             special_cell(&outcome, &ingress, &egress)
         }
