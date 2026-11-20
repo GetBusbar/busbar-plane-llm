@@ -174,3 +174,65 @@ fn the_image_declares_only_its_own_registration_maps() {
         .collect();
     assert_eq!(paths, [] as [&str; 0]);
 }
+
+/// THE PLANE STATES ITS MEMBERS, GROUPS AND LEGACY CLASSES GENERICALLY (ARCH D1, D3, E07 ROOT-TERM-CUT):
+/// every model of its `pools:` block is a registration member (D_UPSTREAM_PATH `/models/*`), every pool a
+/// member group (D_GROUP_PATH `/*`), and each 1.5.5 usage column, API member and rate-card field maps to the
+/// class it now is (D_LEGACY_CLASS), so core routes and prices LLM requests without reading the block.
+#[test]
+fn the_image_states_its_members_groups_and_legacy_classes() {
+    use busbar_plugin_abi::plane::tag as t;
+    use busbar_plugin_abi::records::Records;
+    let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
+        &busbar_plane_llm::PLUGIN,
+        FakeNeeds::new(),
+    )
+    .expect("admitted");
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("describe");
+    let texts = |want: u16| -> Vec<String> {
+        described
+            .items
+            .iter()
+            .filter(|(tag, _)| *tag == want)
+            .map(|(_, bytes)| String::from_utf8(bytes.clone()).expect("pointer text"))
+            .collect()
+    };
+    assert_eq!(texts(t::D_UPSTREAM_PATH), ["/models/*"]);
+    assert_eq!(texts(t::D_GROUP_PATH), ["/*"]);
+    let mut legacy: Vec<(String, String)> = Vec::new();
+    for (tag, bytes) in &described.items {
+        if *tag != t::D_LEGACY_CLASS {
+            continue;
+        }
+        let (mut from, mut class) = (None, None);
+        for record in Records::new(bytes) {
+            let record = record.expect("a nested record");
+            let text = record.text().expect("text").to_owned();
+            match record.tag {
+                t::LG_FROM => from = Some(text),
+                t::LG_CLASS => class = Some(text),
+                other => panic!("D_LEGACY_CLASS nests only LG_FROM and LG_CLASS, not {other:#x}"),
+            }
+        }
+        legacy.push((from.expect("LG_FROM"), class.expect("LG_CLASS")));
+    }
+    let expected: Vec<(String, String)> = [
+        ("tokens_input", "input"),
+        ("tokens_output", "output"),
+        ("tokens_cache_read", "cache_read"),
+        ("tokens_cache_write", "cache_write"),
+        ("tokens_cache_creation", "cache_write"),
+        ("input_utok", "input"),
+        ("output_utok", "output"),
+        ("cache_read_utok", "cache_read"),
+        ("cache_write_utok", "cache_write"),
+        ("per_request_fee", "per_request"),
+    ]
+    .iter()
+    .map(|(from, class)| ((*from).to_owned(), (*class).to_owned()))
+    .collect();
+    assert_eq!(legacy, expected);
+}
