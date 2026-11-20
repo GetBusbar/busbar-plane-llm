@@ -27,6 +27,7 @@
 
 use std::collections::BTreeMap;
 
+use busbar_contract::section::{POOL_MEMBER_MODEL_KEY, POOL_MEMBER_NAME_KEY};
 use busbar_plugin_abi::fail::{refused, Fail};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -426,11 +427,16 @@ pub(crate) fn resolve_budgets(budgets: Budgets) -> [u32; 4] {
     ]
 }
 
-/// The model a member names: a bare name, or an object's `model`.
-fn member_model(member: &Value) -> Option<&str> {
+/// The model a member names: a bare name, or an object's `name` (the one member shape core's upgrade
+/// writes, [`POOL_MEMBER_NAME_KEY`]) and else its 1.5.5 `model` ([`POOL_MEMBER_MODEL_KEY`]), read in
+/// the order core's own group readers read them.
+pub(crate) fn member_model(member: &Value) -> Option<&str> {
     match member {
         Value::String(name) => Some(name),
-        Value::Object(fields) => fields.get("model").and_then(Value::as_str),
+        Value::Object(fields) => fields
+            .get(POOL_MEMBER_NAME_KEY)
+            .or_else(|| fields.get(POOL_MEMBER_MODEL_KEY))
+            .and_then(Value::as_str),
         _ => None,
     }
 }
