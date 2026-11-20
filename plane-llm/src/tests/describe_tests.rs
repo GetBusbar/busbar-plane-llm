@@ -442,7 +442,7 @@ fn only_the_input_and_output_token_classes_carry_an_expected_amount() {
 /// core never mounts it.
 #[test]
 fn the_eight_one_shot_endpoints_are_declared() {
-    use crate::route_record::{Admission, Callers, Money, Scope};
+    use crate::route_record::{Admission, Money, Scope};
     let wanted = [
         "/v1/embeddings",
         "/v1/moderations",
@@ -466,7 +466,6 @@ fn the_eight_one_shot_endpoints_are_declared() {
             Admission {
                 scope: Scope::Walk("pool"),
                 money: Money::Unit,
-                callers: Callers::Shared,
             },
             "{path}"
         );
@@ -475,12 +474,11 @@ fn the_eight_one_shot_endpoints_are_declared() {
 
 /// EVERY ROUTE STATES ITS RECORD, and the record agrees with the route's class and callers: a
 /// listing walks the key's pools and moves no money; the signed webhook states scope none and
-/// money none; every other route walks `pool` with a unit. No route keeps state per caller.
+/// money none; every other route walks `pool` with a unit.
 #[test]
 fn every_route_states_a_record_that_fits_its_class() {
-    use crate::route_record::{Callers, Money, Scope};
+    use crate::route_record::{Money, Scope};
     for route in ROUTES {
-        assert_eq!(route.admission.callers, Callers::Shared, "{}", route.path);
         if route.flags & plane::ROUTE_CATALOG != 0 {
             assert_eq!(route.admission.scope, Scope::Walk("pool"), "{}", route.path);
             assert_eq!(route.admission.money, Money::None, "{}", route.path);
@@ -504,7 +502,7 @@ fn every_route_states_a_record_that_fits_its_class() {
 /// no usage and no request fee for a count (`plane_tests`).
 #[test]
 fn the_count_tokens_route_is_declared_beside_messages_and_admitted_as_one() {
-    use crate::route_record::{Admission, Callers, Money, Scope};
+    use crate::route_record::{Admission, Money, Scope};
     let find = |path: &str| {
         ROUTES
             .iter()
@@ -535,7 +533,6 @@ fn the_count_tokens_route_is_declared_beside_messages_and_admitted_as_one() {
         Admission {
             scope: Scope::Walk("pool"),
             money: Money::Unit,
-            callers: Callers::Shared,
         }
     );
     assert_eq!(count.admission, messages.admission);

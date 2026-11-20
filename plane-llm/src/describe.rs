@@ -65,7 +65,7 @@ pub(crate) struct Route {
     pub cred_header: Option<&'static str>,
     /// The entry span core opens around an arrival on this route (D_ROUTE_SPAN), when the plane states one.
     pub span: Option<&'static str>,
-    /// The route's record: scope, money and caller state (`route_record`).
+    /// The route's record: scope and money (`route_record`).
     pub admission: Admission,
     /// On a route that opens a unit, the plane states the far end's usage and the request fee. `false`
     /// only where the far end bills nothing for the answer (Anthropic's token count): the unit still
