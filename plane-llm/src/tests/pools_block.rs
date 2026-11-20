@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE PLANE OWNS ITS ROOT BLOCK (ARCH D1, D1b; X01): core hands the whole `pools:` block to this plane,
-//! opaque, and the plane alone reads and judges it. `models` and `limits` are reserved keys inside the
-//! block; every other key is a pool, except the words core reserves at the top of every plane section.
-//! The block arrives whole (nothing in it is dropped), and the LLM checks core used to run over its own
-//! `models:`/`pools:` sections are refused here, with the same diagnostic numbers.
+//! THE PLANE OWNS ITS ROOT BLOCK (ARCH D1, D1b; X01; ROOT-TERM-CUT G1): core hands the whole `pools:`
+//! block to this plane, opaque, AS its settings bag, and the plane alone reads and judges it. `models`
+//! and `limits` are reserved keys inside the block, beside the plane's own settings (`format`,
+//! `webhooks`, `interactions`, `discovery`); every other key is a pool, except the words core reserves
+//! at the top of every plane section. The block arrives whole (nothing in it is dropped), and the LLM
+//! checks core used to run over its own `models:`/`pools:` sections are refused here, with the same
+//! diagnostic numbers.
 
 use busbar_plugin_abi::fail::refused;
 use serde_json::{json, Value};
@@ -47,16 +49,22 @@ fn block() -> Value {
     })
 }
 
-fn refusal_of(block: Value) -> busbar_plugin_abi::fail::Fail {
-    settle(&bag(&json!({"format": 4, "pools": block}))).expect_err("the plane refuses the block")
+/// The block, current (`format` 5), as the bag.
+fn current(mut block: Value) -> Value {
+    block["format"] = json!(5);
+    block
 }
 
-/// The whole block arrives and validates in-plane: the plane serves with its `limits`, and the block
-/// it writes back is the block it was handed, `models`, pools and core's reserved words included.
+fn refusal_of(block: Value) -> busbar_plugin_abi::fail::Fail {
+    settle(&bag(&current(block))).expect_err("the plane refuses the block")
+}
+
+/// The whole block arrives as the bag and validates in-plane: the plane serves with its `limits`, and
+/// the block it writes back is the block it was handed, `models`, pools and core's reserved words
+/// included, with the plane's own settings beside them.
 #[test]
 fn the_whole_pools_block_arrives_and_validates_in_plane() {
-    let given = block();
-    let settled = settle(&bag(&json!({"format": 4, "pools": given}))).expect("the block reads");
+    let settled = settle(&bag(&current(block()))).expect("the block reads");
     assert_eq!(
         settled.write_back, None,
         "a current bag is not written back"
@@ -65,49 +73,18 @@ fn the_whole_pools_block_arrives_and_validates_in_plane() {
     assert_eq!(settings.default_max_tokens, 2048);
     assert_eq!(settings.reasoning_budgets, [1, 2, 3, 4]);
     let canonical = settings.canonical();
-    assert_eq!(canonical["format"], json!(4));
-    assert_eq!(
-        canonical["pools"],
-        block(),
-        "nothing in the block is dropped"
-    );
-    assert_eq!(
-        canonical.get("limits"),
-        None,
-        "limits live inside the block"
-    );
+    assert_eq!(canonical["format"], json!(5));
+    for (key, value) in block().as_object().expect("a map") {
+        assert_eq!(
+            &canonical[key], value,
+            "nothing in the block is dropped: {key}"
+        );
+    }
+    assert_eq!(canonical["webhooks"], json!({"openai_responses": false}));
+    assert_eq!(canonical.get("pools"), None, "no wrapper member");
 }
 
-/// The 1.5.5 bag: `models` and `limits` are kept under `pools:` with the pools (today they were
-/// dropped); `providers` is core's connection library and is not the plane's.
-#[test]
-fn a_1_5_5_bag_keeps_models_and_limits_under_pools() {
-    let old = json!({
-        "providers": {"anthropic": {"api_key": "k"}},
-        "models": {"claude": {"provider": "anthropic", "max_concurrent": 4}},
-        "limits": {"default_max_tokens": 512, "request_body_max_bytes": 1048576},
-        "pools": {"smart": {"members": [{"model": "claude", "weight": 1}]}},
-        "webhooks": {"openai_responses": true}
-    });
-    let settled = settle(&bag(&old)).expect("the 1.5.5 bag converts");
-    let written: Value =
-        serde_json::from_slice(&settled.write_back.expect("an older bag is written back"))
-            .expect("the canonical bag is JSON");
-    assert_eq!(written["format"], json!(4));
-    assert_eq!(written["pools"]["models"], old["models"]);
-    assert_eq!(written["pools"]["smart"], old["pools"]["smart"]);
-    assert_eq!(written["pools"]["limits"]["default_max_tokens"], json!(512));
-    assert_eq!(
-        written["pools"]["limits"]["request_body_max_bytes"],
-        json!(1048576)
-    );
-    assert_eq!(written.get("providers"), None);
-    assert_eq!(written["webhooks"]["openai_responses"], json!(true));
-    assert_eq!(settled.settings.default_max_tokens, 512);
-    assert_eq!(settled.settings.translate_cap(), 1048576);
-}
-
-/// A format-3 bag's top-level `limits` moves into the block.
+/// A format-3 bag is the block: its top-level `limits` is the block's.
 #[test]
 fn a_format_3_bag_moves_its_limits_into_the_block() {
     let settled = settle(&bag(&json!({
@@ -117,9 +94,9 @@ fn a_format_3_bag_moves_its_limits_into_the_block() {
     .expect("the format-3 bag converts");
     let written: Value = serde_json::from_slice(&settled.write_back.expect("written back"))
         .expect("the canonical bag is JSON");
-    assert_eq!(written["format"], json!(4));
-    assert_eq!(written["pools"]["limits"]["default_max_tokens"], json!(100));
-    assert_eq!(written.get("limits"), None);
+    assert_eq!(written["format"], json!(5));
+    assert_eq!(written["limits"]["default_max_tokens"], json!(100));
+    assert_eq!(written.get("pools"), None, "no wrapper member");
     assert_eq!(settled.settings.default_max_tokens, 100);
 }
 
@@ -231,6 +208,7 @@ fn a_1_5_5_pool_named_like_a_plane_setting_is_renamed() {
     }
     assert_eq!(written["webhooks"], json!({"openai_responses": false}));
     assert_eq!(settled.settings.default_max_tokens, 4096);
+    assert_eq!(settled.report.len(), 5, "one report line per renamed pool");
     // A format-4 block's pool of such a name is renamed the same way when the block becomes the bag.
     let settled = settle(&bag(&json!({
         "format": 4,
@@ -242,6 +220,7 @@ fn a_1_5_5_pool_named_like_a_plane_setting_is_renamed() {
         .expect("the canonical bag is JSON");
     assert_eq!(written["webhooks_pool"], pool);
     assert_eq!(written["webhooks"], json!({"openai_responses": true}));
+    assert_eq!(settled.report.len(), 1, "{:?}", settled.report);
 }
 
 /// Every LLM check core ran over its own sections is now the plane's, with core's numbers.

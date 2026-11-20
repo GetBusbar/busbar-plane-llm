@@ -215,10 +215,18 @@ impl Catalogue for NoCatalogue {
 impl Open for Llm {
     async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
         let settled = config.with(migrate::settle)?;
+        let logs = LogBridge::dispatch(h);
+        // What the conversion changed that the operator must know of (a renamed 1.5.5 pool) reaches
+        // core's log under this instance.
+        tracing::dispatcher::with_default(&logs, || {
+            for line in &settled.report {
+                tracing::warn!("{line}");
+            }
+        });
         Ok(Llm {
             settings: settled.settings,
             write_back: settled.write_back,
-            logs: LogBridge::dispatch(h),
+            logs,
         })
     }
 

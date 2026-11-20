@@ -15,7 +15,8 @@
 //!   `models`, `limits` and the plane's own settings `format`, `webhooks`, `interactions`, `discovery`),
 //!   told apart by being written as a pool (a `members` list), is renamed, never refused: `<name>_pool`
 //!   (`<name>_pool_2`, ... when that is taken), keeping every word it was written with, with one report
-//!   line ([`Settled::report`]).
+//!   line ([`Settled::report`]). An effort word of `limits.reasoning_effort_budgets` other than the
+//!   four the plane reads (1.5.5 ignored it) is dropped, with a report line.
 //! - `format` = 4: the plane's `pools:` block under the bag's `pools` member, its other settings beside
 //!   it. The block's keys become the bag's and the other settings join them; a pool of the block named
 //!   `format`, `webhooks`, `interactions` or `discovery` is renamed as above.
@@ -31,15 +32,28 @@
 use busbar_plugin_abi::fail::{refused, Fail};
 use serde_json::{json, Map, Value};
 
-use crate::pools::{self, DISCOVERY, FORMAT_KEY, INTERACTIONS, LIMITS, MODELS, ROOT_TERM, WEBHOOKS};
+use crate::pools::{
+    self, DISCOVERY, FORMAT_KEY, INTERACTIONS, LIMITS, MODELS, ROOT_TERM, WEBHOOKS,
+};
 use crate::settings::{config_refusal, Settings, FORMAT};
 
 /// The keys of the block the plane reads itself: a 1.5.5 pool of one of these names is renamed.
-const BLOCK_WORDS: &[&str] = &[MODELS, LIMITS, FORMAT_KEY, WEBHOOKS, INTERACTIONS, DISCOVERY];
+const BLOCK_WORDS: &[&str] = &[
+    MODELS,
+    LIMITS,
+    FORMAT_KEY,
+    WEBHOOKS,
+    INTERACTIONS,
+    DISCOVERY,
+];
 /// The members of a format-4 bag (the block under `pools`).
 const FORMAT_4_MEMBERS: &[&str] = &[FORMAT_KEY, ROOT_TERM, WEBHOOKS, INTERACTIONS, DISCOVERY];
 /// The members of a format-2 or format-3 bag (`limits` at the top, no block).
 const PREVIOUS_MEMBERS: &[&str] = &[FORMAT_KEY, LIMITS, WEBHOOKS, INTERACTIONS, DISCOVERY];
+/// The `limits` key of the effort → thinking-budget table.
+const BUDGETS: &str = "reasoning_effort_budgets";
+/// The efforts the budget table names.
+const EFFORTS: &[&str] = &["minimal", "low", "medium", "high"];
 
 /// What `open` answers for a bag: the settings it serves with, and the canonical bag to write back when
 /// the one it was given was older (`None` = the bag was current, nothing is written).
@@ -150,12 +164,32 @@ fn rename(block: &mut Map<String, Value>, word: &str, report: &mut Vec<String>) 
     block.insert(name, pool);
 }
 
-/// The block as core hands it, no `format` (see the module doc).
+/// The block as core hands it, no `format` (see the module doc). An effort word of 1.5.5's
+/// `limits.reasoning_effort_budgets` that is none of the four the plane reads (1.5.5 ignored it) is
+/// dropped with a report line.
 fn from_block(mut block: Map<String, Value>) -> Result<Settled, Fail> {
     let mut report = Vec::new();
     for word in BLOCK_WORDS {
         if block.get(*word).is_some_and(pools::is_pool) {
             rename(&mut block, word, &mut report);
+        }
+    }
+    if let Some(budgets) = block
+        .get_mut(LIMITS)
+        .and_then(|limits| limits.get_mut(BUDGETS))
+        .and_then(Value::as_object_mut)
+    {
+        let ignored: Vec<String> = budgets
+            .keys()
+            .filter(|effort| !EFFORTS.contains(&effort.as_str()))
+            .cloned()
+            .collect();
+        for effort in ignored {
+            budgets.remove(&effort);
+            report.push(format!(
+                "`{ROOT_TERM}.{LIMITS}.{BUDGETS}.{effort}` names no effort the llm plane reads (1.5.5 \
+                 ignored it); it is dropped"
+            ));
         }
     }
     block.insert(FORMAT_KEY.into(), json!(FORMAT));
@@ -275,7 +309,11 @@ mod tests {
             assert_eq!(got.pools.pools_view(), want.pools.pools_view(), "{word}");
             let mut expected = written(&bare);
             expected[word] = value;
-            assert_eq!(written(&settled), expected, "{word} is handed back untouched");
+            assert_eq!(
+                written(&settled),
+                expected,
+                "{word} is handed back untouched"
+            );
         }
     }
 
@@ -324,7 +362,40 @@ mod tests {
             "limits": {"members": ["haiku"]}
         }))
         .unwrap();
-        assert_eq!(written(&settled)["limits_pool_2"], json!({"members": ["haiku"]}));
+        assert_eq!(
+            written(&settled)["limits_pool_2"],
+            json!({"members": ["haiku"]})
+        );
+    }
+
+    /// 1.5.5 ignored an effort word of `limits.reasoning_effort_budgets` it did not know: the block core
+    /// hands from such a config converts with the word dropped and reported, the four efforts kept.
+    #[test]
+    fn a_1_5_5_effort_the_plane_does_not_read_is_dropped_with_a_report() {
+        let settled = settle_json(&json!({
+            "limits": {"reasoning_effort_budgets": {"minimal": 1, "extreme": 2}}
+        }))
+        .unwrap();
+        assert_eq!(settled.settings.reasoning_budgets, [1, 4096, 8192, 16384]);
+        assert_eq!(settled.report.len(), 1, "{:?}", settled.report);
+        assert!(
+            settled.report[0].contains("extreme"),
+            "{}",
+            settled.report[0]
+        );
+        assert_eq!(
+            written(&settled)["limits"]["reasoning_effort_budgets"],
+            json!({"minimal": 1, "low": 4096, "medium": 8192, "high": 16384})
+        );
+        let current = settle_json(&json!({
+            "format": 5, "limits": {"reasoning_effort_budgets": {"extreme": 2}}
+        }))
+        .unwrap_err();
+        assert_eq!(
+            current.code(),
+            refused::R_CONFIG,
+            "a current block is judged"
+        );
     }
 
     #[test]
@@ -332,7 +403,13 @@ mod tests {
         let newer = settle_json(&json!({"format": 6})).unwrap_err();
         assert_eq!(newer.code(), refused::R_VERSION);
         assert!(newer.text().starts_with("NEWER"));
-        for format in [json!(1), json!("2"), json!(-1), json!(2.5), json!({"members": "x"})] {
+        for format in [
+            json!(1),
+            json!("2"),
+            json!(-1),
+            json!(2.5),
+            json!({"members": "x"}),
+        ] {
             let refused = settle_json(&json!({ "format": format })).unwrap_err();
             assert_eq!(refused.code(), refused::R_VERSION, "{format}");
             assert!(!refused.text().starts_with("NEWER"), "{format}");
@@ -351,7 +428,11 @@ mod tests {
         .unwrap_err();
         assert_eq!(bad.code(), refused::R_CONFIG);
         let bad = settle_json(&json!({"format": 4, "limits": {}})).unwrap_err();
-        assert_eq!(bad.code(), refused::R_CONFIG, "format 4 kept `limits` in its block");
+        assert_eq!(
+            bad.code(),
+            refused::R_CONFIG,
+            "format 4 kept `limits` in its block"
+        );
         let bad = settle_json(&json!({"format": 4, "pools": []})).unwrap_err();
         assert_eq!(bad.code(), refused::R_CONFIG);
     }

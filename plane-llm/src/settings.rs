@@ -122,7 +122,8 @@ fn own<T: DeserializeOwned>(block: &mut Map<String, Value>, key: &str) -> Result
     block
         .remove(key)
         .map(|value| {
-            serde_json::from_value(value).map_err(|why| config_refusal(format_args!("`{key}`: {why}")))
+            serde_json::from_value(value)
+                .map_err(|why| config_refusal(format_args!("`{key}`: {why}")))
         })
         .transpose()
 }
@@ -266,17 +267,27 @@ mod tests {
         let refused = crate::migrate::settle(br#"{"format": 2, "pools": {}}"#).unwrap_err();
         assert_eq!(refused.code(), refused::R_CONFIG);
         let refused = Settings::read(json!({"format": 4})).unwrap_err();
-        assert_eq!(refused.code(), refused::R_CONFIG, "a block of another format");
+        assert_eq!(
+            refused.code(),
+            refused::R_CONFIG,
+            "a block of another format"
+        );
         let refused = Settings::read(json!({"webhooks": {"openai_respones": true}})).unwrap_err();
         assert_eq!(refused.code(), refused::R_CONFIG);
-        assert!(refused.text().contains("openai_respones"), "{}", refused.text());
+        assert!(
+            refused.text().contains("openai_respones"),
+            "{}",
+            refused.text()
+        );
     }
 
     #[test]
     fn the_defaults_are_the_1_5_5_defaults() {
         for settings in [
             Settings::read(json!({})).unwrap(),
-            crate::migrate::settle(br#"{"format": 2}"#).unwrap().settings,
+            crate::migrate::settle(br#"{"format": 2}"#)
+                .unwrap()
+                .settings,
         ] {
             assert_eq!(settings.default_max_tokens, 4096);
             assert_eq!(settings.reasoning_budgets, [1024, 4096, 8192, 16384]);

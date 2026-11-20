@@ -4,10 +4,10 @@
 //! THE INSTANCE SCHEMA (D_SCHEMA) AND `open` AGREE: core validates a bag against the schema before
 //! `open`, so every bag the schema admits must read (or, newer than this plugin, be refused R_VERSION by
 //! `open` itself). Cross-record uniqueness and encoded byte bounds are additional admission checks.
-//! Structurally unreadable bags must fail the schema. The supported shapes are
-//! covered: the canonical bag (`format` 4, the plane's `pools:` block inside), the previous formats and
-//! the 1.5.5 bag `open` converts (no `format`; its pools, models and limits move into the block, core's
-//! providers are left behind).
+//! Structurally unreadable bags must fail the schema. The supported shapes are covered: the canonical
+//! bag (`format` 5: the plane's `pools:` block IS the bag), the block as core hands it from a 1.5.5
+//! config (no `format`; a pool named like one of the plane's keys is renamed), and the previous formats
+//! 4 (the block under `pools`), 3 and 2.
 
 use crate::common::tree::{self, JsonContainerTrait, JsonValueTrait, Value};
 
@@ -27,7 +27,48 @@ fn the_schema_and_open_agree_on_every_shape() {
     let validator =
         settings_profile::validator(&tree::shared(&schema)).expect("the schema compiles");
     for (source, accepted) in [
-        // The canonical bag: the plane's `pools:` block under `pools`, `limits` inside it.
+        // The canonical bag: the block, the plane's own settings beside `models`, `limits` and the pools.
+        (r#"{"format":5}"#, true),
+        (
+            r#"{"format":5,"models":{"m":{"provider":"p"}},"limits":{"default_max_tokens":50},"fast":{"members":["m"]},"webhooks":{"openai_responses":true},"interactions":{"models":{}},"discovery":{"codex":{"version":1,"profiles":[]}}}"#,
+            true,
+        ),
+        (r#"{"format":5,"models":null,"limits":null}"#, true),
+        (r#"{"format":5,"models":[]}"#, false),
+        (r#"{"format":5,"limits":{"max_inflight":3}}"#, false),
+        (r#"{"format":5,"limits":{"default_max_tokens":-1}}"#, false),
+        (
+            r#"{"format":5,"limits":{"reasoning_effort_budgets":{"extreme":1}}}"#,
+            false,
+        ),
+        (
+            r#"{"format":5,"models":{"m":{"provider":"p"}},"webhooks":{"members":["m"]}}"#,
+            false,
+        ),
+        (r#"{"format":5,"webhooks":{"openai_respones":true}}"#, false),
+        (r#"{"format":5,"discovery":null}"#, false),
+        // The block as core hands it from a 1.5.5 config (no `format`).
+        (r#"{}"#, true),
+        (
+            r#"{"models":{"m":{"provider":"p"}},"limits":{"default_max_tokens":50,"request_body_max_bytes":1024},"p":{"members":["m",{"model":"m","reasoning":true}]}}"#,
+            true,
+        ),
+        (r#"{"models":null,"limits":null}"#, true),
+        (
+            r#"{"limits":{"reasoning_effort_budgets":{"minimal":1,"extreme":2}}}"#,
+            true,
+        ),
+        (r#"{"limits":{"max_inflight":3}}"#, false),
+        (r#"{"limits":{"default_max_tokens":-1}}"#, false),
+        (r#"{"limits":{"default_max_tokens":4294967296}}"#, false),
+        (r#"{"webhooks":{"openai_responses":"yes"}}"#, false),
+        (r#"{"webhooks":{"openai_respones":true}}"#, false),
+        // ... whose pool named like one of the plane's own keys is renamed.
+        (
+            r#"{"models":{"m":{"provider":"p"}},"webhooks":{"members":["m"]},"format":{"members":["m"]},"discovery":{"members":["m"]}}"#,
+            true,
+        ),
+        // The previous format 4: the block under `pools`, `limits` inside it.
         (r#"{"format":4}"#, true),
         (r#"{"format":4,"pools":null}"#, true),
         (
@@ -45,7 +86,8 @@ fn the_schema_and_open_agree_on_every_shape() {
             r#"{"format":4,"pools":{"limits":{"default_max_tokens":-1}}}"#,
             false,
         ),
-        // The previous formats (`limits` at the top).
+        (r#"{"format":4,"fast":{"members":["m"]}}"#, false),
+        // The previous formats 3 and 2 (`limits` at the top).
         (r#"{"format":3}"#, true),
         (r#"{"format":3,"pools":{}}"#, false),
         (r#"{"format":3,"discovery":{}}"#, true),
@@ -83,21 +125,6 @@ fn the_schema_and_open_agree_on_every_shape() {
             r#"{"format":2,"limits":{"reasoning_effort_budgets":{"extreme":1}}}"#,
             false,
         ),
-        // The 1.5.5 bag.
-        (r#"{}"#, true),
-        (
-            r#"{"providers":{"p":{"protocol":"openai","OpenAI-Project":"project_1"}},"models":{"m":{"provider":"p"}},"limits":{"default_max_tokens":50,"max_inflight":3},"pools":{"p":{"members":["m",{"model":"m","reasoning":true}]}}}"#,
-            true,
-        ),
-        (r#"{"providers":null,"models":null,"limits":null}"#, true),
-        (
-            r#"{"limits":{"reasoning_effort_budgets":{"minimal":1,"extreme":2}}}"#,
-            true,
-        ),
-        (r#"{"limits":{"default_max_tokens":-1}}"#, false),
-        (r#"{"limits":{"default_max_tokens":4294967296}}"#, false),
-        (r#"{"webhooks":{"openai_responses":"yes"}}"#, false),
-        (r#"{"webhooks":{"openai_respones":true}}"#, false),
         // The native opt-in, in either shape.
         (
             r#"{"interactions":{"models":{"entry":{"account_namespace":"account","pricing_modes":["standard","flex","priority"]}}}}"#,
@@ -135,7 +162,7 @@ fn a_format_the_plugin_does_not_write_passes_the_schema_and_is_refused_by_open()
     let schema = schema();
     let validator =
         settings_profile::validator(&tree::shared(&schema)).expect("the schema compiles");
-    for (source, newer) in [(r#"{"format":5}"#, true), (r#"{"format":1}"#, false)] {
+    for (source, newer) in [(r#"{"format":6}"#, true), (r#"{"format":1}"#, false)] {
         let value: Value = tree::read_str(source);
         assert!(validator.is_valid(&tree::shared(&value)), "{source}");
         let refusal = settle(source.as_bytes()).unwrap_err();
@@ -154,13 +181,13 @@ fn the_integer_tokens_match_opens_parser() {
     let profile = settings_profile::validator(&tree::shared(&schema)).unwrap();
     let standard = jsonschema::validator_for(&tree::shared(&schema)).unwrap();
     for (pointer, template) in [
-        ("/properties/format", r#"{"format":TOKEN}"#),
+        ("/properties/format/anyOf/0", r#"{"format":TOKEN}"#),
         (
-            "/properties/limits/anyOf/0/properties/default_max_tokens/anyOf/0",
+            "/$defs/limits/anyOf/0/properties/default_max_tokens/anyOf/0",
             r#"{"limits":{"default_max_tokens":TOKEN}}"#,
         ),
         (
-            "/properties/limits/anyOf/0/properties/request_body_max_bytes/anyOf/0",
+            "/$defs/limits/anyOf/0/properties/request_body_max_bytes/anyOf/0",
             r#"{"limits":{"request_body_max_bytes":TOKEN}}"#,
         ),
         (
@@ -190,32 +217,27 @@ fn the_integer_tokens_match_opens_parser() {
     }
 }
 
-/// The plane's own members are the only ones the canonical bag carries: its root block (`pools`) and its
-/// own sections; providers and credentials are core's (their schemas are core's and D_PROVIDER_SCHEMA's).
+/// The plane's own members are the only ones the canonical bag carries beside its pools: the block's
+/// `models` and `limits` and the plane's own settings; providers and credentials are core's (their
+/// schemas are core's and D_PROVIDER_SCHEMA's), and no wrapper member holds the block.
 #[test]
 fn the_canonical_bag_names_only_the_planes_own_members() {
     let schema = schema();
-    let names: Vec<&str> = schema["then"]["propertyNames"]["enum"]
-        .as_array()
+    let mut names: Vec<&str> = schema["$defs"]["current"]["properties"]
+        .as_object()
         .expect("the canonical member list")
         .iter()
-        .map(|n| n.as_str().expect("a name"))
+        .map(|(name, _)| name)
         .collect();
+    names.sort();
     assert_eq!(
         names,
-        [
-            "format",
-            "limits",
-            "pools",
-            "webhooks",
-            "interactions",
-            "discovery"
-        ]
+        ["discovery", "interactions", "limits", "models", "webhooks"]
     );
     let written = settle(b"{}")
         .unwrap()
         .write_back
-        .expect("a 1.5.5 bag converts");
+        .expect("the block core hands converts");
     let written: Value = tree::read(&written);
     let mut keys: Vec<&str> = written
         .as_object()
@@ -226,6 +248,6 @@ fn the_canonical_bag_names_only_the_planes_own_members() {
     keys.sort();
     assert_eq!(
         keys,
-        ["discovery", "format", "interactions", "pools", "webhooks"]
+        ["discovery", "format", "interactions", "limits", "webhooks"]
     );
 }
