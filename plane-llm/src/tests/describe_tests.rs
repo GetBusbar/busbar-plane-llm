@@ -651,6 +651,55 @@ fn the_documented_spans_are_stated() {
     }
 }
 
+/// THE ENTRY SPAN IS CHOSEN BY HEAD FIELDS FIRST (observability.md; 1.5.5 proto/detect.rs rung 1): the
+/// head rules are the ladder's head rung in its order; Bedrock's keeps the Converse routes' own spans
+/// and opens none elsewhere, Anthropic's open none, Gemini's opens `gemini_ingress`. They are read on
+/// every dialect arrival but the two convenience surfaces (read by their path ahead of the ladder) and
+/// the routes the plane answers itself.
+#[test]
+fn the_head_rules_are_the_ladders_head_rung() {
+    let rules: Vec<(&str, Option<&str>, Option<&str>)> = HEAD_SPANS
+        .iter()
+        .map(|&(field, prefix, span, _)| (field, prefix, span))
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            ("authorization", Some("AWS4-HMAC-SHA256"), None),
+            ("anthropic-version", None, None),
+            ("anthropic-beta", None, None),
+            ("x-goog-api-key", None, Some("gemini_ingress")),
+            ("x-api-key", None, None),
+        ]
+    );
+    let kept: Vec<Option<&str>> = HEAD_SPANS[0]
+        .3
+        .iter()
+        .map(|id| ROUTES.iter().find(|r| r.id == *id).and_then(|r| r.span))
+        .collect();
+    assert_eq!(
+        kept,
+        [Some("bedrock_converse"), Some("bedrock_converse_stream")]
+    );
+    assert!(HEAD_SPANS[1..].iter().all(|rule| rule.3.is_empty()));
+    let unread: Vec<&str> = ROUTES
+        .iter()
+        .filter(|r| !read_by_ladder(r.id))
+        .map(|r| r.path)
+        .collect();
+    for path in ["/{pool}/v1/messages", "/{provider}/{model}/v1/messages"] {
+        assert!(unread.contains(&path), "{path} is read ahead of the ladder");
+    }
+    for path in [
+        "/v1/messages",
+        "/v1/chat/completions",
+        "/v1beta/models/{*rest}",
+        "/model/{model}/converse",
+    ] {
+        assert!(!unread.contains(&path), "{path} is read by the ladder");
+    }
+}
+
 /// Every 1.5.5 usage column, API member and rate-card field maps to a class this plane declares, and
 /// every token class has its 1.5.5 names.
 #[test]
