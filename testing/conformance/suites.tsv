@@ -10,3 +10,4 @@ llm-anthropic-sdk	bash testing/conformance/third-party-anthropic.sh
 llm-cohere-sdk	bash testing/conformance/third-party-cohere.sh
 voice-openai-realtime-secrets	bash testing/conformance/third-party-realtime.sh
 llm-openai-sdk	bash testing/conformance/third-party-openai-sdk.sh
+llm-open-responses	bash testing/conformance/third-party-open-responses.sh

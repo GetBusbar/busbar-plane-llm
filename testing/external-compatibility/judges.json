@@ -9,6 +9,17 @@
     "default_suites": ["models", "models_get", "chat_completions", "chat_completions_stream", "responses", "responses_stream"],
     "additional_requested_suites": ["audio_transcriptions", "audio_speech"]
   },
+  "open_responses": {
+    "repository": "https://github.com/openresponses/openresponses",
+    "commit": "dce9ddb91921427c2ba06901c7dfaf0cc7056799",
+    "archive_sha256": "4f0ac73a8ad4298d78194ed3c09e035bd4887082816683d2901b70345534c139",
+    "license": "Apache-2.0",
+    "note": "No release tag: the commit is the pin. Runner: bun run test:compliance (bin/compliance-test.ts).",
+    "runtime": "bun 1.4.2 (the repository's .bun-version), bun-linux-x64.zip sha256 36368faef7527875d5ffa52e53cd48021741f2a83eb6208a8dd64068d422a913",
+    "http_ids": ["basic-response", "assistant-phase", "response-output-phase-schema", "streaming-response", "system-prompt", "tool-calling", "image-input", "multi-turn", "compact-response", "compact-missing-model"],
+    "not_served_ids": ["websocket-response", "websocket-sequential-responses", "websocket-continuation", "websocket-reconnect-store-false-recovery", "websocket-previous-response-not-found", "websocket-failed-continuation-evicts-cache", "websocket-compact-new-chain"],
+    "published_as": "Open Responses compliance"
+  },
   "gpt_oss": {
     "repository": "https://github.com/openai/gpt-oss",
     "commit": "277020131d524f06bed5f66b694a92ed7f6e5224",
