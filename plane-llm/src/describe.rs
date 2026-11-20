@@ -444,13 +444,13 @@ pub(crate) fn usage_classes() -> impl Iterator<Item = (&'static str, u32)> {
 }
 
 /// The provider keys this plane owns in a resolved `providers:` entry, as a JSON Schema (1.5.5's
-/// `PROVIDER_KEYS` minus `protocol`, which is core's). `error_map` is required on the resolved entry (the
-/// shipped catalog supplies it); a `model_capabilities` row denies unknown keys. [`provider_schema`] adds
-/// the dialects' static options to it.
+/// `PROVIDER_KEYS` minus `protocol`, which is core's). No key is required: `error_map` is optional and an
+/// entry without one maps no provider code (docs/providers.md and docs/configuration.md: "no", default
+/// `{}`; 1.5.5's catalog read defaulted it the same way). A `model_capabilities` row denies unknown keys.
+/// [`provider_schema`] adds the dialects' static options to it.
 pub(crate) const PROVIDER_KEYS_SCHEMA: &str = r#"{
   "type": "object",
   "additionalProperties": false,
-  "required": ["error_map"],
   "properties": {
     "error_map": {"type": "object", "additionalProperties": {"type": "string"}},
     "max_output_key": {"enum": ["max_tokens", "max_completion_tokens"]},

@@ -5,7 +5,7 @@
 //! core would refuse at `add` is caught here first.
 
 use super::*;
-use crate::common::tree::{self, json, JsonContainerTrait, Value};
+use crate::common::tree::{self, JsonContainerTrait, Value};
 use std::collections::BTreeSet;
 
 /// A describe TEXT: at most 128 bytes of `[A-Za-z0-9._-]`.
@@ -208,7 +208,11 @@ fn the_provider_schema_owns_the_entry_keys_but_protocol() {
     .collect();
     assert_eq!(owned, want);
     assert!(!owned.contains("protocol"));
-    assert_eq!(schema["required"], json!(["error_map"]));
+    // docs/providers.md: `error_map` is optional (default `{}`), so a catalog entry without one loads.
+    assert!(
+        schema.as_object().unwrap().get(&"required").is_none(),
+        "the plane requires no provider key"
+    );
     let row = &schema["properties"]["model_capabilities"]["items"];
     assert_eq!(
         row["additionalProperties"], false,

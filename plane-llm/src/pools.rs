@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE PLANE'S ROOT BLOCK (ARCH D1, D1b): this plane owns the one root config term `pools:`. Core hands the
-//! whole block to the plane, opaque, and judges none of the plane's keys; the plane alone reads and judges
-//! them here, on every load path (`check` and `open` both settle the bag, [`crate::migrate`]).
+//! THE PLANE'S ROOT BLOCK (ARCH D1, D1b; ROOT-TERM-CUT G1): this plane owns the one root config term
+//! `pools:`. Core hands the whole block to the plane, opaque, AS its settings bag (no wrapper member; every
+//! pointer the plane declares is relative to it), and judges none of the plane's keys; the plane alone
+//! reads and judges them here, on every load path (`check` and `open` both settle the bag,
+//! [`crate::migrate`]).
 //!
 //! Inside the block:
 //!
@@ -11,6 +13,8 @@
 //!   entry of core's connection library; core resolves it).
 //! - `limits`: the request-shaping defaults this plane applies (`default_max_tokens`,
 //!   `reasoning_effort_budgets`, `request_body_max_bytes`).
+//! - the plane's other own settings ([`SETTINGS`]): the bag's marker `format`, `webhooks`,
+//!   `interactions` and `discovery` ([`crate::settings`] reads them).
 //! - the words core reserves at the top of every plane section ([`CORE_RESERVED`]): core's, never read
 //!   here.
 //! - every other key is a pool: a member group whose `members` name models of this block. The member
@@ -35,6 +39,19 @@ pub const ROOT_TERM: &str = "pools";
 pub const MODELS: &str = "models";
 /// The block's reserved key holding the request-shaping defaults.
 pub const LIMITS: &str = "limits";
+/// The block's key holding the bag's format marker.
+pub const FORMAT_KEY: &str = "format";
+/// The block's key holding the webhook receivers this instance serves.
+pub const WEBHOOKS: &str = "webhooks";
+/// The block's key holding the models this instance serves native Interactions for.
+pub const INTERACTIONS: &str = "interactions";
+/// The block's key holding the discovery profiles.
+pub const DISCOVERY: &str = "discovery";
+/// The plane's own settings that are keys of the block beside `models` and `limits` (the bag IS the
+/// block): no pool is named one of these.
+pub const SETTINGS: &[&str] = &[FORMAT_KEY, WEBHOOKS, INTERACTIONS, DISCOVERY];
+/// The key that makes an entry of the block a pool: its member list (core's group rule).
+pub const MEMBERS: &str = "members";
 
 /// The words core reserves at the top of every plane section (core `docs/configuration.md`, "Reserved at
 /// the top of every plane section" and the section-wide `rate_card`/`fees`): core's, skipped here.
@@ -148,20 +165,24 @@ fn reserved_route_name(name: &str) -> bool {
         .is_some_and(|first| RESERVED_ROUTE_SEGMENTS.contains(&first))
 }
 
+/// The refusal of a block that is no map.
+pub(crate) fn not_a_map() -> Fail {
+    Fail::refused_because(
+        refused::R_CONFIG,
+        format!("the llm plane's `{ROOT_TERM}:` block must be a map"),
+    )
+    .with_error(error::POOL_MEMBERS_INVALID)
+}
+
+/// Whether `entry` of the block is written as a pool: a map whose `members` is a list.
+pub(crate) fn is_pool(entry: &Value) -> bool {
+    entry.get(MEMBERS).is_some_and(Value::is_array)
+}
+
 impl Block {
-    /// Read and judge `value`, the plane's `pools:` block (`null` = no block): the block and its `limits`.
-    pub(crate) fn read(value: Value) -> Result<(Block, Limits), Fail> {
-        let mut raw = match value {
-            Value::Null => Map::new(),
-            Value::Object(raw) => raw,
-            _ => {
-                return Err(Fail::refused_because(
-                    refused::R_CONFIG,
-                    format!("the llm plane's `{ROOT_TERM}:` block must be a map"),
-                )
-                .with_error(error::POOL_MEMBERS_INVALID))
-            }
-        };
+    /// Read and judge `raw`, the plane's `pools:` block less the plane's own settings ([`SETTINGS`],
+    /// read by [`crate::settings`]): the block and its `limits`.
+    pub(crate) fn read(mut raw: Map<String, Value>) -> Result<(Block, Limits), Fail> {
         let mut refusals = Refusals::default();
         let models = read_models(raw.get(MODELS), &mut refusals);
         let limits = read_limits(raw.remove(LIMITS).as_ref(), &mut refusals);
@@ -170,11 +191,12 @@ impl Block {
         Ok((Block { raw, models }, limits))
     }
 
-    /// The block as written back: as handed, with `limits` (resolved) written whole.
-    pub(crate) fn canonical(&self, limits: Value) -> Value {
+    /// The block as written back: as handed, with `limits` (resolved) written whole (the plane's own
+    /// settings are written beside it by [`crate::settings`]).
+    pub(crate) fn canonical(&self, limits: Value) -> Map<String, Value> {
         let mut raw = self.raw.clone();
         raw.insert(LIMITS.into(), limits);
-        Value::Object(raw)
+        raw
     }
 
     /// The `pools` admin view (ROUTE_ADMIN `GET /pools`): every pool and the models its members name, in
@@ -219,7 +241,7 @@ impl Block {
 }
 
 fn is_pool_key(name: &str) -> bool {
-    name != MODELS && name != LIMITS && !CORE_RESERVED.contains(&name)
+    name != MODELS && name != LIMITS && !SETTINGS.contains(&name) && !CORE_RESERVED.contains(&name)
 }
 
 fn read_models(value: Option<&Value>, refusals: &mut Refusals) -> BTreeMap<String, Model> {

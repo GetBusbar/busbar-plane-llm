@@ -2,31 +2,34 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! THE INSTANCE'S OWN SETTINGS (MIN-3): what an llm plane instance is opened with, in its current
-//! (canonical) shape. The plane owns one root config term, `pools:` ([`crate::pools`], ARCH D1): core hands
-//! the whole block to the plane under the bag's `pools` member, and the plane reads and judges it (its
-//! `models`, its `limits` and its pools). Providers and credentials are core's connection library; the
-//! plane reads a member's dialect, wire model, base path and plane-owned provider keys from each attempt's
-//! `Target` ([`crate::plane::lane`]). Beside the block sit the plane's other own settings: the webhook
+//! (canonical) shape. The plane owns one root config term, `pools:` ([`crate::pools`], ARCH D1), and its
+//! settings bag IS that block (ROOT-TERM-CUT G1): core hands the block as the operator wrote it under
+//! `pools:`, less the words core lifts off every plane block, and every pointer the plane declares is
+//! relative to it. The plane reads and judges the block (its `models`, its `limits` and its pools).
+//! Providers and credentials are core's connection library; the plane reads a member's dialect, wire
+//! model, base path and plane-owned provider keys from each attempt's `Target` ([`crate::plane::lane`]).
+//! The plane's other own settings are keys of the same block: the bag's marker `format`, the webhook
 //! receivers it serves, the models it serves native Interactions for and its discovery profiles.
 //!
-//! The canonical bag:
+//! The canonical bag (the block):
 //!
 //! ```json
-//! {"format": 4,
-//!  "pools": {"models": {"claude": {"provider": "anthropic"}},
-//!            "limits": {"default_max_tokens": 4096,
-//!                       "reasoning_effort_budgets": {"minimal": 1024, "low": 4096, "medium": 8192, "high": 16384},
-//!                       "request_body_max_bytes": 33554432},
-//!            "smart": {"members": ["claude"]}},
+//! {"format": 5,
+//!  "models": {"claude": {"provider": "anthropic"}},
+//!  "limits": {"default_max_tokens": 4096,
+//!             "reasoning_effort_budgets": {"minimal": 1024, "low": 4096, "medium": 8192, "high": 16384},
+//!             "request_body_max_bytes": 33554432},
+//!  "smart": {"members": ["claude"]},
 //!  "webhooks": {"openai_responses": false},
-//!  "interactions": {"models": {"<model>": {"account_namespace": "acct", "pricing_modes": ["standard"]}}}}
+//!  "interactions": {"models": {"<model>": {"account_namespace": "acct", "pricing_modes": ["standard"]}}},
+//!  "discovery": {"codex": {"version": 1, "profiles": []}}}
 //! ```
 //!
-//! Every member but `format` is optional. Older shapes are converted by [`crate::migrate`] (and, for the
-//! two previous formats, [`Settings::read_canonical`] through [`lift_previous`]); this module reads the
+//! Every key is optional. Older shapes are converted by [`crate::migrate`]; this module reads the
 //! current one.
 
 use busbar_plugin_abi::fail::{refused, Fail};
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
@@ -35,20 +38,17 @@ use crate::observations::native_request::NativeConfig;
 use crate::pools::{self, Block};
 
 /// The settings format this plane writes and reads as current.
-pub const FORMAT: u64 = 4;
+pub const FORMAT: u64 = 5;
 
 /// The global output-token default when the settings name none.
 pub const DEFAULT_MAX_TOKENS: u32 = 4096;
 /// The effort → thinking-budget table when the settings name none (minimal, low, medium, high).
 pub const DEFAULT_REASONING_BUDGETS: [u32; 4] = [1024, 4096, 8192, 16384];
 
-/// The JSON Schema of the instance's settings (D_SCHEMA): the canonical bag, and every older shape
-/// `open` converts (a 1.5.5 bag carries no `format`; its `models`, `limits` and `pools` move into the
-/// block, its `providers` are core's).
+/// The JSON Schema of the instance's settings (D_SCHEMA): the canonical block, and every older shape
+/// `open` converts (the block as core hands it from a 1.5.5 config carries no `format`; formats 4, 3
+/// and 2 are the plane's earlier bags).
 pub const SCHEMA: &str = include_str!("settings.schema.json");
-
-/// The members of a format-2 or format-3 bag (the plane's own sections, `limits` at the top).
-const PREVIOUS_MEMBERS: &[&str] = &["format", "limits", "webhooks", "interactions", "discovery"];
 
 /// One opened instance's settings.
 #[derive(Clone, Debug, PartialEq)]
@@ -109,22 +109,6 @@ pub(crate) struct Budgets {
     pub high: Option<u32>,
 }
 
-/// The canonical bag, as read.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Canonical {
-    #[serde(rename = "format")]
-    _format: u64,
-    #[serde(default)]
-    pools: Option<Value>,
-    #[serde(default)]
-    webhooks: Option<Webhooks>,
-    #[serde(default)]
-    interactions: Option<NativeConfig>,
-    #[serde(default)]
-    discovery: crate::discovery::Discovery,
-}
-
 /// A refusal of the instance's settings, naming what does not read.
 pub(crate) fn config_refusal(why: impl std::fmt::Display) -> Fail {
     Fail::refused_because(
@@ -133,56 +117,57 @@ pub(crate) fn config_refusal(why: impl std::fmt::Display) -> Fail {
     )
 }
 
-/// A format-2 or format-3 bag (`limits` at the top, no block) as the current shape: `limits` moves into
-/// the block, every other member stays. A member those formats did not have is refused.
-pub(crate) fn lift_previous(value: Value) -> Result<Value, Fail> {
-    let Value::Object(mut object) = value else {
-        return Err(config_refusal("expected one JSON object"));
-    };
-    if let Some(unknown) = object
-        .keys()
-        .find(|key| !PREVIOUS_MEMBERS.contains(&key.as_str()))
-    {
-        return Err(config_refusal(format_args!("unknown field `{unknown}`")));
-    }
-    let mut block = Map::new();
-    if let Some(limits) = object.remove(pools::LIMITS).filter(|l| !l.is_null()) {
-        block.insert(pools::LIMITS.into(), limits);
-    }
-    object.insert(pools::ROOT_TERM.into(), Value::Object(block));
-    object.insert("format".into(), json!(FORMAT));
-    Ok(Value::Object(object))
+/// Take the plane's own setting `key` off the block and read it (`None` = not written).
+fn own<T: DeserializeOwned>(block: &mut Map<String, Value>, key: &str) -> Result<Option<T>, Fail> {
+    block
+        .remove(key)
+        .map(|value| {
+            serde_json::from_value(value).map_err(|why| config_refusal(format_args!("`{key}`: {why}")))
+        })
+        .transpose()
 }
 
 impl Settings {
-    /// Read a canonical bag (one JSON object with `format` = [`FORMAT`]); a format-2 or format-3 bag is
-    /// read as its current shape ([`lift_previous`]).
-    pub fn read_canonical(value: Value) -> Result<Settings, Fail> {
-        let value = if value.get("format").and_then(Value::as_u64) == Some(FORMAT) {
-            value
-        } else {
-            lift_previous(value)?
+    /// Read the current block, the bag core hands (`format`, when written, is [`FORMAT`]): the plane's
+    /// own settings are taken off it, the rest is read and judged as the block ([`Block::read`]).
+    pub fn read(block: Value) -> Result<Settings, Fail> {
+        let Value::Object(mut block) = block else {
+            return Err(pools::not_a_map());
         };
-        let mut canonical: Canonical = serde_json::from_value(value).map_err(config_refusal)?;
-        let (block, limits) = Block::read(canonical.pools.unwrap_or(Value::Null))?;
-        let native = canonical.interactions.unwrap_or_default();
+        if let Some(format) = block.remove(pools::FORMAT_KEY) {
+            if format.as_u64() != Some(FORMAT) {
+                return Err(config_refusal(format_args!(
+                    "`{}` must be {FORMAT}",
+                    pools::FORMAT_KEY
+                )));
+            }
+        }
+        let webhooks = own::<Option<Webhooks>>(&mut block, pools::WEBHOOKS)?
+            .flatten()
+            .unwrap_or_default();
+        let native = own::<Option<NativeConfig>>(&mut block, pools::INTERACTIONS)?
+            .flatten()
+            .unwrap_or_default();
+        let mut discovery =
+            own::<crate::discovery::Discovery>(&mut block, pools::DISCOVERY)?.unwrap_or_default();
+        let (block, limits) = Block::read(block)?;
         native.validate_shape().map_err(config_refusal)?;
-        canonical.discovery.codex.admit()?;
+        discovery.codex.admit()?;
         Ok(Settings {
             default_max_tokens: limits.default_max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             reasoning_budgets: pools::resolve_budgets(
                 limits.reasoning_effort_budgets.unwrap_or_default(),
             ),
             request_body_max_bytes: limits.request_body_max_bytes,
-            webhooks: canonical.webhooks.unwrap_or_default(),
+            webhooks,
             native,
-            discovery: canonical.discovery,
+            discovery,
             pools: block,
         })
     }
 
-    /// The canonical bag of these settings: every member written, `limits` resolved inside the block, so
-    /// a re-read is a fixed point.
+    /// The canonical bag of these settings, the block: every key written, `limits` resolved, so a re-read
+    /// is a fixed point.
     #[must_use]
     pub fn canonical(&self) -> Value {
         let [minimal, low, medium, high] = self.reasoning_budgets;
@@ -193,13 +178,15 @@ impl Settings {
         if let (Some(cap), Some(object)) = (self.request_body_max_bytes, limits.as_object_mut()) {
             object.insert("request_body_max_bytes".into(), json!(cap));
         }
-        json!({
-            "format": FORMAT,
-            "pools": self.pools.canonical(limits),
-            "webhooks": {"openai_responses": self.webhooks.openai_responses},
-            "interactions": self.native,
-            "discovery": self.discovery,
-        })
+        let mut block = self.pools.canonical(limits);
+        block.insert(pools::FORMAT_KEY.into(), json!(FORMAT));
+        block.insert(
+            pools::WEBHOOKS.into(),
+            json!({"openai_responses": self.webhooks.openai_responses}),
+        );
+        block.insert(pools::INTERACTIONS.into(), json!(self.native));
+        block.insert(pools::DISCOVERY.into(), json!(self.discovery));
+        Value::Object(block)
     }
 
     /// The translation cap this instance enforces, in bytes.
@@ -227,7 +214,7 @@ mod tests {
             discovery: crate::discovery::Discovery::default(),
             pools: Block::default(),
         };
-        let again = Settings::read_canonical(settings.canonical()).unwrap();
+        let again = Settings::read(settings.canonical()).unwrap();
         assert_eq!(again, settings);
         assert_eq!(again.canonical(), settings.canonical());
     }
@@ -271,24 +258,34 @@ mod tests {
         let again = crate::migrate::settle(&serde_json::to_vec(&canonical).unwrap()).unwrap();
         assert!(again.write_back.is_none());
         assert_eq!(again.settings, settings);
+        assert_eq!(Settings::read(block).unwrap(), settings);
     }
 
     #[test]
     fn a_canonical_bag_with_an_unknown_member_is_refused() {
-        let refused = Settings::read_canonical(json!({"format": 2, "pools": {}})).unwrap_err();
+        let refused = crate::migrate::settle(br#"{"format": 2, "pools": {}}"#).unwrap_err();
         assert_eq!(refused.code(), refused::R_CONFIG);
+        let refused = Settings::read(json!({"format": 4})).unwrap_err();
+        assert_eq!(refused.code(), refused::R_CONFIG, "a block of another format");
+        let refused = Settings::read(json!({"webhooks": {"openai_respones": true}})).unwrap_err();
+        assert_eq!(refused.code(), refused::R_CONFIG);
+        assert!(refused.text().contains("openai_respones"), "{}", refused.text());
     }
 
     #[test]
     fn the_defaults_are_the_1_5_5_defaults() {
-        let settings = Settings::read_canonical(json!({"format": 2})).unwrap();
-        assert_eq!(settings.default_max_tokens, 4096);
-        assert_eq!(settings.reasoning_budgets, [1024, 4096, 8192, 16384]);
-        assert_eq!(
-            settings.translate_cap(),
-            crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT
-        );
-        assert!(!settings.webhooks.openai_responses);
-        assert!(settings.native.models.is_empty());
+        for settings in [
+            Settings::read(json!({})).unwrap(),
+            crate::migrate::settle(br#"{"format": 2}"#).unwrap().settings,
+        ] {
+            assert_eq!(settings.default_max_tokens, 4096);
+            assert_eq!(settings.reasoning_budgets, [1024, 4096, 8192, 16384]);
+            assert_eq!(
+                settings.translate_cap(),
+                crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT
+            );
+            assert!(!settings.webhooks.openai_responses);
+            assert!(settings.native.models.is_empty());
+        }
     }
 }
