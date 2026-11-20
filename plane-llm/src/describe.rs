@@ -67,10 +67,12 @@ pub(crate) struct Route {
     pub span: Option<&'static str>,
     /// The route's record: scope and money (`route_record`).
     pub admission: Admission,
-    /// On a route that opens a unit, the plane states the far end's usage and the request fee. `false`
-    /// only where the far end bills nothing for the answer (Anthropic's token count): the unit still
-    /// counts the request against the key's limits and is audited, and nothing is priced.
-    pub states_usage: bool,
+    /// The money units the route may charge (D_ROUTE_CHARGES, DESIGN-REFINE MONEY-DECLARED-UNITS).
+    /// `None` states no item: a route that opens a unit charges every class this plane declares (its
+    /// tokens, its open and tier classes and the request fee), so no paid route charges less than it did.
+    /// `Some(&[])` only where the far end bills nothing for the answer (a token count): a counted unit,
+    /// which core admits by grant, limits and audit, never prices and never refuses for a budget.
+    pub charges: Option<&'static [&'static str]>,
 }
 
 /// The route ids, one per surface (what `request` switches on).
@@ -235,7 +237,7 @@ pub(crate) const ROUTES: &[Route] = &[
         // Bedrock does not bill a token count: the unit counts the request and seals its audit record,
         // and nothing is priced (as Anthropic's count).
         cred_header: Some("authorization"),
-        states_usage: false,
+        charges: Some(&[]),
         ..data(
             id::BEDROCK_COUNT_TOKENS,
             POST,
@@ -322,8 +324,8 @@ pub(crate) const ROUTES: &[Route] = &[
         // Beside Messages, for the same callers and with the same admission (owner ruling, 19 Nov): its
         // body's model is walked and judged under the key's pools exactly as chat's, and the unit it opens
         // counts it against the request limits and seals its audit record. Anthropic does not bill a
-        // count, so the plane states no usage and no request fee on that unit: nothing is priced.
-        states_usage: false,
+        // count: the route charges no money unit, so core never prices it nor refuses it for a budget.
+        charges: Some(&[]),
         ..data(id::COUNT_TOKENS, POST, "/v1/messages/count_tokens")
     },
 ];
@@ -345,7 +347,7 @@ const fn data(id: u32, methods: u32, path: &'static str) -> Route {
         cred_header: None,
         span: None,
         admission: Admission::walk(KIND_POOL),
-        states_usage: true,
+        charges: None,
     }
 }
 
@@ -362,7 +364,7 @@ const fn admin(id: u32, path: &'static str) -> Route {
         cred_header: None,
         span: None,
         admission: Admission::free(),
-        states_usage: false,
+        charges: None,
     }
 }
 
@@ -694,6 +696,14 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
                 _r: 0,
             };
             d.item(tag::D_ROUTE_SPAN, &body_of(&rec, span.as_bytes()));
+        }
+        // The money units the route may charge, where it states them (a counted unit states none).
+        // A body that cannot be written states no item: the route then charges every class.
+        if let Some(body) = route
+            .charges
+            .and_then(|names| busbar_plugin_abi::vocab::route1::charges_body(route.id, names))
+        {
+            d.item(tag::D_ROUTE_CHARGES, &body);
         }
     }
     for &(field, prefix, span, own) in HEAD_SPANS {
