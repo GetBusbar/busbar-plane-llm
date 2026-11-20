@@ -21,12 +21,8 @@ bedrock	gemini	image	whole	image_generate	2	the far end is sent no gemini reques
 bedrock	responses	chat	whole	chat_controls	4	fact `stop_sequences` has no place in responses and the case does not name it dropped: a s	XD-2-FIX-RESPONSES-STOP
 bedrock	responses	chat	whole	chat_tools	2	the far end is sent no responses request: openai-openapi-91cc0564.yaml [schema]#/component	XD-2-FIX-RESPONSES-STRICT
 bedrock	responses	chat	whole	chat_tools	4	fact `tool` reached responses as {"description":"The weather in a city.","name":"get_weath	XD-2-FIX-RESPONSES-STRICT
-cohere	bedrock	embeddings	whole	embeddings_text	3	the caller reads no cohere answer	XD-2-FIX-EMBED-ANSWERS
-cohere	cohere	embeddings	whole	embeddings_text	3	the caller reads no cohere answer	XD-2-FIX-EMBED-ANSWERS
 cohere	gemini	chat	stream	chat_gemini_tool_prompt_stream	4	fact `sse` was not carried: gemini has nothing at /query/alt	XD-2-GEMINI-SSE
 cohere	gemini	chat	stream	chat_text_stream	4	fact `sse` was not carried: gemini has nothing at /query/alt	XD-2-GEMINI-SSE
-cohere	gemini	embeddings	whole	embeddings_text	3	the caller reads no cohere answer	XD-2-FIX-EMBED-ANSWERS
-cohere	openai	embeddings	whole	embeddings_text	3	the caller reads no cohere answer	XD-2-FIX-EMBED-ANSWERS
 cohere	responses	chat	whole	chat_controls	4	fact `stop_sequences` has no place in responses and the case does not name it dropped: a s	XD-2-FIX-RESPONSES-STOP
 cohere	responses	chat	whole	chat_tools	2	the far end is sent no responses request: openai-openapi-91cc0564.yaml [schema]#/component	XD-2-FIX-RESPONSES-STRICT
 cohere	responses	chat	whole	chat_tools	4	fact `tool` reached responses as {"description":"The weather in a city.","name":"get_weath	XD-2-FIX-RESPONSES-STRICT
