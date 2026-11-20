@@ -183,7 +183,7 @@ fn an_auth_field_is_refused() {
             e,
             format!(
                 "providers.far: `{key}` is a credential or auth field and cannot be set \
-                 statically; busbar presents the provider's `api_key` under its `auth` style"
+                 statically; core presents the provider's credential"
             ),
             "{dialect}"
         );

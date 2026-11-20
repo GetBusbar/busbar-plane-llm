@@ -23,7 +23,7 @@ use crate::route_record::{self, Admission};
 /// live rows of `docs/diagnostics.json` (a test holds the two equal). Core renders
 /// `BUSBAR-busbar-plane-llm-NNNN`; the texts live in the docs file, never in the binary.
 pub const ERRORS: &[u16] = &[
-    5001, 5002, 5003, 5004, 5010, 5011, 5012, 5013, 5014, 5015, 5016, 5017, 5018, 5025, 5027, 5028,
+    3102, 3103, 3104, 3105, 3117, 5001, 5002, 5003, 5004, 5010, 5011, 5012, 5013, 5014, 5015, 5016, 5017, 5018, 5025, 5027, 5028,
     5030, 5031, 7078, 7079, 7080, 7081, 7082, 7083, 7084, 7085, 7086, 7088, 9004, 9005, 9006,
 ];
 

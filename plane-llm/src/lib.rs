@@ -32,6 +32,7 @@ mod migrate;
 mod observations;
 mod options;
 mod plane;
+mod pools;
 mod refusal;
 mod route_record;
 mod sdk;

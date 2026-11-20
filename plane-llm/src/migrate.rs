@@ -6,14 +6,17 @@
 //! knows the older shapes. It is keyed on the bag's own marker, `format`:
 //!
 //! - `format` = [`FORMAT`] (current): read as it is; nothing is written back (one marker read).
-//! - `format` = 2: validate the previous shape, preserve its fields and add empty Codex discovery.
+//! - `format` = 3: `limits` moves into the plane's `pools:` block ([`crate::pools`], ARCH D1b).
+//! - `format` = 2: validate the previous shape, preserve its fields, add empty Codex discovery and move
+//!   `limits` into the block.
 //! - no `format` (the 1.5.5 shape): the settings the old door was opened with, `{pools, providers,
-//!   models, limits, webhooks, interactions}`. `pools`, `providers` and `models` are core's own
-//!   configuration (core files them from its own sections, its candidate walk resolves the provider
-//!   hosts), so they are dropped here and the plane answers **no** CORE_CFG for them, no destination and
-//!   no credential need (WBS r11 (c), round 18). `limits` keeps the request-shaping defaults this plane
-//!   applies (`default_max_tokens`, `reasoning_effort_budgets`, `request_body_max_bytes`); `webhooks` and
-//!   `interactions` were the plane's own sections and are kept as they were. The canonical bag is written
+//!   models, limits, webhooks, interactions}`. The plane owns its root term `pools:` now (ARCH D1), so
+//!   `pools`, `models` and the plane's three `limits` keys (`default_max_tokens`,
+//!   `reasoning_effort_budgets`, `request_body_max_bytes`) are KEPT, together, in the block: the pools as
+//!   its pool entries, `models` and `limits` as its two reserved keys. `providers` is core's connection
+//!   library (ARCH D2) and is not the plane's; the other `limits` keys were core's. `webhooks` and
+//!   `interactions` were the plane's own sections and are kept as they were. The plane answers no
+//!   CORE_CFG, no destination and no credential need (WBS r11 (c), round 18). The canonical bag is written
 //!   back through `Open::settled`.
 //! - `format` > [`FORMAT`]: REFUSED R_VERSION, text starting `NEWER`; any other `format`: REFUSED
 //!   R_VERSION. Nothing is written then.
@@ -22,11 +25,12 @@
 
 use busbar_plugin_abi::fail::{refused, Fail};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 
 use crate::exchange::webhook::Webhooks;
 use crate::observations::native_request::NativeConfig;
-use crate::settings::{config_refusal, Limits, Settings, FORMAT};
+use crate::pools::{LIMITS, MODELS, ROOT_TERM};
+use crate::settings::{config_refusal, Settings, FORMAT};
 
 /// What `open` answers for a bag: the settings it serves with, and the canonical bag to write back when
 /// the one it was given was older (`None` = the bag was current, nothing is written).
@@ -38,10 +42,14 @@ pub struct Settled {
     pub write_back: Option<Vec<u8>>,
 }
 
-/// The 1.5.5 bag: the sections the old door read, each optional. Members core owns are read only so the
-/// bag reads; any other member (a section the old door ignored) is ignored as 1.5.5 ignored it.
+/// The 1.5.5 bag: the sections the old door read, each optional. Any other member (core's `providers`, a
+/// section the old door ignored) is not the plane's and is left behind.
 #[derive(Deserialize)]
 struct Bag155 {
+    #[serde(default)]
+    pools: Option<Map<String, Value>>,
+    #[serde(default)]
+    models: Option<Value>,
     #[serde(default)]
     limits: Option<Limits155>,
     #[serde(default)]
@@ -90,24 +98,19 @@ pub fn settle(bag: &[u8]) -> Result<Settled, Fail> {
     };
     match object.get("format") {
         None => convert_155(value),
-        Some(Value::Number(n)) if n.as_u64() == Some(2) => {
-            // Validate precisely the previous shape before adding the empty discovery default.
-            if object.contains_key("discovery") {
-                return Err(config_refusal(
-                    "format 2 does not contain discovery settings",
-                ));
-            }
-            let settings = Settings::read_canonical(value)?;
-            let write_back = serde_json::to_vec(&settings.canonical()).map_err(config_refusal)?;
-            Ok(Settled {
-                settings,
-                write_back: Some(write_back),
-            })
-        }
         Some(Value::Number(n)) if n.as_u64() == Some(FORMAT) => Ok(Settled {
             settings: Settings::read_canonical(value)?,
             write_back: None,
         }),
+        Some(Value::Number(n)) if matches!(n.as_u64(), Some(2 | 3)) => {
+            // Validate precisely the previous shape before adding the empty discovery default.
+            if n.as_u64() == Some(2) && object.contains_key("discovery") {
+                return Err(config_refusal(
+                    "format 2 does not contain discovery settings",
+                ));
+            }
+            written_back(Settings::read_canonical(value)?)
+        }
         Some(Value::Number(n)) if n.as_u64().is_some_and(|f| f > FORMAT) => {
             Err(Fail::refused_because(
                 refused::R_VERSION,
@@ -122,29 +125,67 @@ pub fn settle(bag: &[u8]) -> Result<Settled, Fail> {
     }
 }
 
-/// The 1.5.5 bag converted (see the module doc).
-fn convert_155(value: Value) -> Result<Settled, Fail> {
-    let bag: Bag155 = serde_json::from_value(value).map_err(config_refusal)?;
-    let limits = bag.limits.map_or_else(Limits::default, |l| Limits {
-        default_max_tokens: l.default_max_tokens,
-        reasoning_effort_budgets: l
-            .reasoning_effort_budgets
-            .map(|b| crate::settings::Budgets {
-                minimal: b.minimal,
-                low: b.low,
-                medium: b.medium,
-                high: b.high,
-            }),
-        request_body_max_bytes: l.request_body_max_bytes,
-    });
-    let native = bag.interactions.unwrap_or_default();
-    native.validate_shape().map_err(config_refusal)?;
-    let settings = Settings::of_parts(limits, bag.webhooks.unwrap_or_default(), native);
+/// Settings read from an older bag, with their canonical bag to write back.
+fn written_back(settings: Settings) -> Result<Settled, Fail> {
     let write_back = serde_json::to_vec(&settings.canonical()).map_err(config_refusal)?;
     Ok(Settled {
         settings,
         write_back: Some(write_back),
     })
+}
+
+/// The 1.5.5 bag converted (see the module doc).
+fn convert_155(value: Value) -> Result<Settled, Fail> {
+    let bag: Bag155 = serde_json::from_value(value).map_err(config_refusal)?;
+    let mut block = bag.pools.unwrap_or_default();
+    for reserved in [MODELS, LIMITS] {
+        if block.contains_key(reserved) {
+            return Err(config_refusal(format_args!(
+                "a 1.5.5 pool is named `{reserved}`, which is a reserved key of the `{ROOT_TERM}:` block \
+                 now; rename the pool"
+            )));
+        }
+    }
+    if let Some(models) = bag.models.filter(|m| !m.is_null()) {
+        block.insert(MODELS.into(), models);
+    }
+    if let Some(l) = bag.limits {
+        let mut limits = Map::new();
+        if let Some(n) = l.default_max_tokens {
+            limits.insert("default_max_tokens".into(), json!(n));
+        }
+        if let Some(b) = l.reasoning_effort_budgets {
+            let mut budgets = Map::new();
+            for (effort, value) in [
+                ("minimal", b.minimal),
+                ("low", b.low),
+                ("medium", b.medium),
+                ("high", b.high),
+            ] {
+                if let Some(value) = value {
+                    budgets.insert(effort.into(), json!(value));
+                }
+            }
+            limits.insert("reasoning_effort_budgets".into(), Value::Object(budgets));
+        }
+        if let Some(cap) = l.request_body_max_bytes {
+            limits.insert("request_body_max_bytes".into(), json!(cap));
+        }
+        block.insert(LIMITS.into(), Value::Object(limits));
+    }
+    let webhooks = bag.webhooks.unwrap_or_default();
+    let mut current = Map::new();
+    current.insert("format".into(), json!(FORMAT));
+    current.insert(ROOT_TERM.into(), Value::Object(block));
+    current.insert(
+        "webhooks".into(),
+        json!({"openai_responses": webhooks.openai_responses}),
+    );
+    current.insert(
+        "interactions".into(),
+        serde_json::to_value(bag.interactions.unwrap_or_default()).map_err(config_refusal)?,
+    );
+    written_back(Settings::read_canonical(Value::Object(current))?)
 }
 
 #[cfg(test)]
@@ -156,8 +197,8 @@ mod tests {
         settle(&serde_json::to_vec(bag).unwrap())
     }
 
-    /// A 1.5.5 bag converts to the canonical one: core's sections dropped, the plane's own kept, the
-    /// shaping defaults lifted out of `limits`.
+    /// A 1.5.5 bag converts to the canonical one: `pools`, `models` and the plane's `limits` keys kept
+    /// together in the `pools:` block, core's `providers` and other `limits` keys left behind.
     #[test]
     fn a_1_5_5_bag_converts_to_the_canonical_bag() {
         let settled = settle_json(&json!({
@@ -174,9 +215,13 @@ mod tests {
         assert_eq!(
             written,
             json!({
-                "format": 3,
-                "limits": {"default_max_tokens": 2048, "request_body_max_bytes": 1024,
-                           "reasoning_effort_budgets": {"minimal": 1024, "low": 100, "medium": 8192, "high": 16384}},
+                "format": 4,
+                "pools": {
+                    "fast": {"members": ["haiku"]},
+                    "models": {"haiku": {"provider": "anthropic"}},
+                    "limits": {"default_max_tokens": 2048, "request_body_max_bytes": 1024,
+                               "reasoning_effort_budgets": {"minimal": 1024, "low": 100, "medium": 8192, "high": 16384}}
+                },
                 "webhooks": {"openai_responses": true},
                 "interactions": {"models": {}},
                 "discovery": {"codex": {"version": 1, "profiles": []}}
@@ -225,7 +270,7 @@ mod tests {
 
     #[test]
     fn a_newer_format_is_refused_newer_and_an_unknown_one_unsupported() {
-        let newer = settle_json(&json!({"format": 4})).unwrap_err();
+        let newer = settle_json(&json!({"format": 5})).unwrap_err();
         assert_eq!(newer.code(), refused::R_VERSION);
         assert!(newer.text().starts_with("NEWER"));
         for format in [json!(1), json!("2"), json!(-1), json!(2.5)] {
@@ -262,16 +307,16 @@ mod discovery_migration_tests {
         let migrated = settle(&serde_json::to_vec(&old).unwrap()).unwrap();
         let canonical = migrated.write_back.as_ref().expect("format 2 migrates");
         let value: Value = serde_json::from_slice(canonical).unwrap();
-        assert_eq!(value["format"], 3);
+        assert_eq!(value["format"], 4);
         assert_eq!(
             value["discovery"],
             json!({"codex":{"version":1,"profiles":[]}})
         );
         assert_eq!(value["interactions"], old["interactions"]);
         assert_eq!(value["webhooks"], old["webhooks"]);
-        assert_eq!(value["limits"]["default_max_tokens"], 23);
-        assert_eq!(value["limits"]["request_body_max_bytes"], 999);
-        assert_eq!(value["limits"]["reasoning_effort_budgets"]["low"], 17);
+        assert_eq!(value["pools"]["limits"]["default_max_tokens"], 23);
+        assert_eq!(value["pools"]["limits"]["request_body_max_bytes"], 999);
+        assert_eq!(value["pools"]["limits"]["reasoning_effort_budgets"]["low"], 17);
         let again = settle(canonical).unwrap();
         assert!(again.write_back.is_none());
         assert_eq!(migrated.settings, again.settings);

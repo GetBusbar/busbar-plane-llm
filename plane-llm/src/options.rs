@@ -18,8 +18,8 @@
 //!     api-version: 2024-10-21
 //! ```
 //!
-//! The rule at load ([`read`]). Every key of a provider's block is either a busbar provider key
-//! ([`BUSBAR_KEYS`]) or a name on the list of the dialect the provider speaks. Anything else is
+//! The rule at load ([`read`]). Every key of a provider's block (core's projection of it) is either this plane's
+//! provider key ([`PLANE_KEYS`]) or a name on the list of the dialect the provider speaks. Anything else is
 //! refused, so the plane's `validate` and `open` both fail, naming the key and listing the names that
 //! dialect accepts. Head-field names match without regard to case and are echoed in the provider's
 //! documented spelling; query names match exactly. A credential or auth field is on no list and
@@ -181,29 +181,21 @@ pub fn catalogue(dialect: &str) -> &'static [WireOption] {
     }
 }
 
-/// busbar's own provider keys: the kernel's (the destination, the credential and its auth binding,
-/// the health probe, the metadata carve-outs) and this plane's (the dialect, the error map, the lane
-/// capabilities).
-pub(crate) const BUSBAR_KEYS: &[&str] = &[
-    "api_key",
+/// This plane's own provider keys (the dialect, the request path, the error map, the lane capabilities).
+/// Core's connection fields never reach the plane: core hands each entry's projection on the keys this
+/// plane's D_PROVIDER_SCHEMA names.
+pub(crate) const PLANE_KEYS: &[&str] = &[
     "protocol",
-    "base_url",
     "error_map",
     "path",
     "path_base",
-    "token_url",
-    "scope",
-    "subject",
-    "auth",
-    "allow_metadata_hosts",
-    "health",
     "max_output_key",
     "anthropic_adaptive_thinking",
     "native_structured_output",
     "model_capabilities",
 ];
 
-/// Credential and auth fields, which no option sets: busbar presents the provider's `api_key`
+/// Credential fields, which no option sets: core presents the provider's credential.
 const CREDENTIALS: &[&str] = &[
     "authorization",
     "proxy-authorization",
@@ -364,7 +356,7 @@ pub fn accepted(dialect: &str) -> String {
     }
 }
 
-/// READ ONE PROVIDER'S OPTIONS: every key of its block that is not one of [`BUSBAR_KEYS`],
+/// READ ONE PROVIDER'S OPTIONS: every key of its block that is not one of [`PLANE_KEYS`],
 /// judged against the list of `dialect`, the dialect the provider speaks.
 pub fn read(
     provider: &str,
@@ -374,7 +366,7 @@ pub fn read(
     let list = catalogue(dialect);
     let mut set = Vec::new();
     for (key, value) in block {
-        if BUSBAR_KEYS.contains(&key.as_str()) {
+        if PLANE_KEYS.contains(&key.as_str()) {
             continue;
         }
         if let Some(opt) = find(list, key) {
@@ -403,7 +395,7 @@ pub fn read(
         if CREDENTIALS.contains(&lower.as_str()) || lower.starts_with("x-amz-") {
             return Err(format!(
                 "providers.{provider}: `{key}` is a credential or auth field and cannot be set \
-                 statically; busbar presents the provider's `api_key` under its `auth` style"
+                 statically; core presents the provider's credential"
             ));
         }
         if HOP_BY_HOP.contains(&lower.as_str()) {

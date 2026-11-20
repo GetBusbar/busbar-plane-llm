@@ -5,8 +5,9 @@
 //! `open`, so every bag the schema admits must read (or, newer than this plugin, be refused R_VERSION by
 //! `open` itself). Cross-record uniqueness and encoded byte bounds are additional admission checks.
 //! Structurally unreadable bags must fail the schema. The supported shapes are
-//! covered: the canonical bag (`format` 3) and the 1.5.5 bag `open` converts (no `format`; core's pools,
-//! providers and models sections ride along and are dropped).
+//! covered: the canonical bag (`format` 4, the plane's `pools:` block inside), the previous formats and
+//! the 1.5.5 bag `open` converts (no `format`; its pools, models and limits move into the block, core's
+//! providers are left behind).
 
 use crate::common::tree::{self, JsonContainerTrait, JsonValueTrait, Value};
 
@@ -26,8 +27,27 @@ fn the_schema_and_open_agree_on_every_shape() {
     let validator =
         settings_profile::validator(&tree::shared(&schema)).expect("the schema compiles");
     for (source, accepted) in [
-        // The canonical bag.
+        // The canonical bag: the plane's `pools:` block under `pools`, `limits` inside it.
+        (r#"{"format":4}"#, true),
+        (r#"{"format":4,"pools":null}"#, true),
+        (
+            r#"{"format":4,"pools":{"models":{"m":{"provider":"p"}},"limits":{"default_max_tokens":50},"fast":{"members":["m"]}}}"#,
+            true,
+        ),
+        (r#"{"format":4,"limits":{}}"#, false),
+        (r#"{"format":4,"pools":[]}"#, false),
+        (r#"{"format":4,"pools":{"models":[]}}"#, false),
+        (
+            r#"{"format":4,"pools":{"limits":{"max_inflight":3}}}"#,
+            false,
+        ),
+        (
+            r#"{"format":4,"pools":{"limits":{"default_max_tokens":-1}}}"#,
+            false,
+        ),
+        // The previous formats (`limits` at the top).
         (r#"{"format":3}"#, true),
+        (r#"{"format":3,"pools":{}}"#, false),
         (r#"{"format":3,"discovery":{}}"#, true),
         (
             r#"{"format":3,"discovery":{"codex":{"version":1,"profiles":[]}}}"#,
@@ -115,7 +135,7 @@ fn a_format_the_plugin_does_not_write_passes_the_schema_and_is_refused_by_open()
     let schema = schema();
     let validator =
         settings_profile::validator(&tree::shared(&schema)).expect("the schema compiles");
-    for (source, newer) in [(r#"{"format":4}"#, true), (r#"{"format":1}"#, false)] {
+    for (source, newer) in [(r#"{"format":5}"#, true), (r#"{"format":1}"#, false)] {
         let value: Value = tree::read_str(source);
         assert!(validator.is_valid(&tree::shared(&value)), "{source}");
         let refusal = settle(source.as_bytes()).unwrap_err();
@@ -170,8 +190,8 @@ fn the_integer_tokens_match_opens_parser() {
     }
 }
 
-/// The plane's own members are the only ones the canonical bag carries; pools, providers, models and
-/// credentials are core's sections (their schemas are core's and D_PROVIDER_SCHEMA's).
+/// The plane's own members are the only ones the canonical bag carries: its root block (`pools`) and its
+/// own sections; providers and credentials are core's (their schemas are core's and D_PROVIDER_SCHEMA's).
 #[test]
 fn the_canonical_bag_names_only_the_planes_own_members() {
     let schema = schema();
@@ -183,7 +203,7 @@ fn the_canonical_bag_names_only_the_planes_own_members() {
         .collect();
     assert_eq!(
         names,
-        ["format", "limits", "webhooks", "interactions", "discovery"]
+        ["format", "limits", "pools", "webhooks", "interactions", "discovery"]
     );
     let written = settle(b"{}")
         .unwrap()
@@ -199,6 +219,6 @@ fn the_canonical_bag_names_only_the_planes_own_members() {
     keys.sort();
     assert_eq!(
         keys,
-        ["discovery", "format", "interactions", "limits", "webhooks"]
+        ["discovery", "format", "interactions", "pools", "webhooks"]
     );
 }

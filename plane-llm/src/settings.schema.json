@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "x-busbar-settings-profile": "integer-token-v1",
   "title": "llm plane instance settings",
-  "description": "The canonical format-3 plane settings, previous format 2, and the unversioned 1.5.5 shape. Codex profile uniqueness, UTF-8 byte limits, controls and aggregate encoded size are additionally checked by plugin admission.",
+  "description": "The canonical format-4 plane settings (the plane's `pools:` root block under `pools`), previous formats 3 and 2 (`limits` at the top), and the unversioned 1.5.5 shape. The block's models, pools and their references are judged by the plane itself.Codex profile uniqueness, UTF-8 byte limits, controls and aggregate encoded size are additionally checked by plugin admission.",
   "type": "object",
   "properties": {
     "format": {
@@ -71,6 +71,34 @@
                 }
               ],
               "default": 33554432
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "pools": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "limits": {
+              "$ref": "#/properties/limits"
+            },
+            "models": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "object"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           }
         },
@@ -201,6 +229,7 @@
       "enum": [
         "format",
         "limits",
+        "pools",
         "webhooks",
         "interactions",
         "discovery"
@@ -246,6 +275,46 @@
       }
     },
     "allOf": [
+      {
+        "if": {
+          "properties": {
+            "format": {
+              "const": 4
+            }
+          }
+        },
+        "then": {
+          "not": {
+            "required": [
+              "limits"
+            ]
+          },
+          "properties": {
+            "pools": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "limits": {
+                      "$ref": "#/then/properties/limits"
+                    }
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        "else": {
+          "not": {
+            "required": [
+              "pools"
+            ]
+          }
+        }
+      },
       {
         "if": {
           "properties": {

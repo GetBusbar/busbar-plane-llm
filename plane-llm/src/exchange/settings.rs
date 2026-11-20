@@ -21,6 +21,10 @@ use crate::options::{self, SetOption};
 const DEFAULT_PROTOCOL: &str = "anthropic";
 /// The member of the settings that switches the webhook receivers on.
 const SECTION: &str = "webhooks";
+/// The connection-library fields of a provider entry (ARCH D2: the destination, the credential binding,
+/// TLS and the private-destination carve-out): core's, consumed before the plane is handed the entry's
+/// projection. The fixture leaves them out as core does.
+const CORE_ENTRY_FIELDS: &[&str] = &["url", "base_url", "api_key", "auth", "tls", "allow_private"];
 
 /// The settings sections the tables read: the declaring one and the ones read beside it.
 mod sections {
@@ -33,14 +37,6 @@ mod sections {
     /// The limits.
     pub const LIMITS: &str = "limits";
 }
-
-/// The provider `auth:` overrides that present under a scheme of their own, not the dialect's, so
-/// carry none of its static fields.
-const AUTH_API_KEY: &str = "api-key";
-/// See [`AUTH_API_KEY`].
-const AUTH_JWT_BEARER: &str = "jwt-bearer";
-/// See [`AUTH_API_KEY`].
-const AUTH_OAUTH_CLIENT_CREDENTIALS: &str = "oauth-client-credentials";
 
 /// The settings blob read as the plane's tables: `{section: value}` for the sections it reads; an
 /// empty blob is no section at all.
@@ -110,8 +106,6 @@ struct ProviderCfg {
     path_base: Option<String>,
     #[serde(default)]
     error_map: foldhash::HashMap<String, String>,
-    #[serde(default)]
-    auth: Option<String>,
     #[serde(default)]
     max_output_key: Option<MaxOutputKeyCfg>,
     #[serde(default)]
@@ -290,7 +284,9 @@ impl Shaping {
                 .map_err(|e| format!("the `{}` settings do not read: {e}", sections::PROVIDERS))?;
 
             let dialect = p.protocol.as_deref().unwrap_or(DEFAULT_PROTOCOL);
-            let set = options::read(&name, dialect, &block)?;
+            let mut projection = block;
+            projection.retain(|key, _| !CORE_ENTRY_FIELDS.contains(&key.as_str()));
+            let set = options::read(&name, dialect, &projection)?;
             providers.insert(name, (p, set));
         }
         let models: BTreeMap<String, ModelCfg> =
@@ -366,11 +362,7 @@ impl Shaping {
                     None => format!("provider '{}' uses unknown protocol '{asked}'", m.provider),
                 })?;
             let dialect = decl.name;
-            let statics = match p.auth.as_deref() {
-                _ if invoke => &[][..],
-                Some(AUTH_API_KEY | AUTH_JWT_BEARER | AUTH_OAUTH_CLIENT_CREDENTIALS) => &[][..],
-                _ => decl.static_headers,
-            };
+            let statics = if invoke { &[][..] } else { decl.static_headers };
             let wire = m.upstream_model.as_deref().unwrap_or(&name);
             let caps = lane_caps(p, wire);
             if caps.responses_cache_ttl && dialect != "responses" {

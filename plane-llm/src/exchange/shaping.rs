@@ -58,9 +58,7 @@ pub struct Lane {
     /// The provider's error-code map.
     pub error_map: foldhash::HashMap<String, String>,
     /// The far end's dialect's declared static fields (`ProtocolDecl::static_headers`), written on every
-    /// far request of a lane presented under the dialect's own credential scheme; none under an
-    /// operator `auth:` override that is not the dialect's scheme (`api-key`, `jwt-bearer`,
-    /// `oauth-client-credentials`), whose declaration carries none.
+    /// far request of the lane (none over the invoke envelope, whose declaration carries none).
     pub statics: &'static [(&'static str, &'static str)],
     /// The model is served over the invoke envelope ([`super::invoke`]): its dialect is the one the
     /// envelope carries, its target, body edits, stream framing and refusals the envelope's.
