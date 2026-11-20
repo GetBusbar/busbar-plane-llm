@@ -62,7 +62,7 @@ const GUARDRAIL_METRICS: &[&str] = &[
 /// `section`, with `prefix` (the stream's `metadata.`) removed.
 fn lock_counts(section: &str, prefix: &str) -> Vec<String> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../testing/llm-conformance/wire/bedrock.wire.json");
+        .join("tests/fixtures/wire-locks/bedrock.wire.json");
     let lock: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(&path).expect("the pinned bedrock wire lock"),
     )

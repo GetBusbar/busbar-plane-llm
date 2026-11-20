@@ -139,7 +139,7 @@ fn buffered_responses_failed_usage_is_observable_without_masking_failure() {
 #[test]
 fn response_failed_codes_obey_pinned_response_schema_and_keep_native_codes() {
     let schema: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../../testing/llm-conformance/wire/responses.wire.json"
+        "../../../../tests/fixtures/wire-locks/responses.wire.json"
     ))
     .unwrap();
     let legal = schema["response"]["error.code"]["enum"].as_array().unwrap();

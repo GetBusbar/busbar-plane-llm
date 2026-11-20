@@ -2,7 +2,7 @@
 # the OpenAI Responses dialect (stage 1: request, response and stream). Format: see openai_chat.toml.
 
 [dialect]
-wire = "responses"  # the wire lock: testing/llm-conformance/wire/responses.wire.json (notation A paths)
+wire = "responses"  # the wire lock: plane-llm/tests/fixtures/wire-locks/responses.wire.json (notation A paths)
 request = [
     "responses_structure",
     "sampling",

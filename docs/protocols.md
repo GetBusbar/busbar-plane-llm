@@ -346,16 +346,21 @@ response = bedrock.converse(
 ## Spec fidelity
 
 From 1.6.0, every ingress dialect above is held to the provider's **published, machine-readable**
-API specification, the way the MCP and A2A planes are held to theirs: OpenAI's OpenAPI document
-(Chat Completions and Responses), the OpenAPI document Anthropic publishes through its SDK
-pipeline, Google's `generativelanguage` discovery document, the botocore model for
-`bedrock-runtime` (Converse, ConverseStream, the event union and the exceptions) and Cohere's
-OpenAPI document — each pinned by URL and digest, so a verdict cannot move because a provider
-quietly edited a page. Every request the test harness sends, and every buffered, streamed and
-error response Busbar returns, is validated against the dialect's schema: JSON bodies against the
-response schema, each SSE `data:` event against the stream-event union, each Bedrock binary frame
-(both CRCs checked) against the named event member, and each non-2xx body against the error the
-spec declares for that status. The rig lives in `testing/llm-conformance/`.
+API specification. Where a third party publishes a suite (the OpenAI and Anthropic SDKs, Cohere's
+SDK, Open Responses), that suite judges the plane, run as provided. For the surfaces no third party
+judges, the plane's own Rust test `plane-llm-plugin/tests/vendor_spec.rs` holds it to the documents
+kept verbatim beside it in `plane-llm-plugin/tests/vendor_spec/`, each pinned by its SHA-256 so a
+verdict cannot move because a provider quietly edited a page: Google's `generativelanguage`
+discovery document and its Interactions OpenAPI document, AIP-193 and `google/rpc/code.proto` for
+Gemini errors, the botocore model for `bedrock-runtime` (Converse, ConverseStream, the event union
+and the exceptions) and Cohere's OpenAPI document. That test is ours, not conformance. Every answer
+and stream event the plane writes for a Gemini, Bedrock or Cohere caller, every request it writes to
+a Gemini, Bedrock or Cohere far end, and every error body is checked: JSON bodies against the
+response schema, each SSE `data:` event and each element of Gemini's JSON-array stream against the
+response schema, each Bedrock binary frame (both CRCs checked, `:event-type` and `:content-type`)
+against the named event member, each Gemini error against AIP-193 with the `google.rpc.Code` its
+status maps to, and each Bedrock error against the exception `x-amzn-errortype` names, sent with
+that exception's HTTP status.
 
 The rule when 1.5.5's bytes and the spec disagreed was that the spec wins. Two stream shapes
 changed as a result, both on cross-protocol hops only — same-protocol streams are passthrough and
@@ -374,10 +379,10 @@ union has no `ping` member, although Anthropic's documentation says `ping` event
 real Anthropic streams carry them. Busbar keeps emitting `event: ping` in translated Anthropic
 streams: it is a documented event, an Anthropic client that cannot take it is not an Anthropic
 client, and dropping it would make a Busbar-fronted stream less like the real thing rather than
-more. The conformance gate judges Anthropic's stream against both of Anthropic's documents: the
-published union, plus the two events its streaming guide documents outside it (`ping`, exactly
+more. Anthropic's stream is therefore read against both of Anthropic's documents: the published
+union, plus the two events its streaming guide documents outside it (`ping`, exactly
 `{"type":"ping"}`, and `error`, the spec's own `ErrorResponse`), each under its own SSE event name.
-Any other event type still fails the published union, and there is no named gap for these rows.
+Any other event type still fails the published union.
 
 Anything else you observe that differs from what the provider's own endpoint returns on a
 same-protocol route is a bug, and on a cross-protocol route is either listed under

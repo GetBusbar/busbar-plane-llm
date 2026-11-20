@@ -235,7 +235,7 @@ mod tool_call_id_tests;
 mod leaf_write_dispatch_tests;
 
 /// The cache-tier read tests, anchored to real recorded upstream bodies under
-/// `testing/shadow-oracle/golden/1.5.5/cells/` and `testing/llm-conformance/fixtures/`.
+/// `testing/shadow-oracle/golden/1.5.5/cells/` and `plane-llm/tests/fixtures/llm-recordings/`.
 #[cfg(test)]
 #[path = "tests/cache_tier_capture_tests.rs"]
 mod cache_tier_capture_tests;

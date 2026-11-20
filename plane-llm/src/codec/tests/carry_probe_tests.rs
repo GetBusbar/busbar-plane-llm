@@ -260,9 +260,8 @@ fn bases(lock: &str) -> (Value, Value) {
 }
 
 fn probe(lock_name: &str) {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-        "../testing/llm-conformance/wire/{lock_name}.wire.json"
-    ));
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("tests/fixtures/wire-locks/{lock_name}.wire.json"));
     let lock: Value =
         serde_json::from_str(&std::fs::read_to_string(&path).expect("lock")).expect("lock json");
     let proto = protocol_for(lock_name).expect("registered dialect");
