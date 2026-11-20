@@ -16,6 +16,60 @@ fn charset(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+/// Whether a path segment is a parameter (`{name}` or `{*name}`).
+fn is_param(segment: &str) -> bool {
+    segment.starts_with('{')
+}
+
+/// THE DECLARED PATHS MOUNT IN CORE'S ROUTER: a catch-all segment (`{*rest}`) owns everything below
+/// its parent there, so no other declared path may continue below that same parent (core's router
+/// refuses the overlap and every boot is BUSBAR-9007: `/model/{model}/converse` beside
+/// `/model/{*rest}`). Bedrock's operations are each declared explicitly instead: invoke, its response
+/// stream, Converse, ConverseStream and CountTokens.
+#[test]
+fn no_declared_path_continues_below_a_catch_all() {
+    for a in ROUTES {
+        let catch_all: Vec<&str> = a.path.split('/').collect();
+        let Some(at) = catch_all.iter().position(|s| s.starts_with("{*")) else {
+            continue;
+        };
+        for b in ROUTES.iter().filter(|b| b.path != a.path) {
+            let other: Vec<&str> = b.path.split('/').collect();
+            if other.len() <= at {
+                continue;
+            }
+            let same_parent = catch_all[..at]
+                .iter()
+                .zip(&other[..at])
+                .all(|(x, y)| x == y || (is_param(x) && is_param(y)));
+            assert!(
+                !same_parent,
+                "{} continues below the catch-all {}",
+                b.path, a.path
+            );
+        }
+    }
+    let bedrock: BTreeSet<&str> = ROUTES
+        .iter()
+        .filter(|r| r.path.starts_with("/model/"))
+        .map(|r| r.path)
+        .collect();
+    assert_eq!(
+        bedrock,
+        BTreeSet::from([
+            "/model/{model}/invoke",
+            "/model/{model}/invoke-with-response-stream",
+            "/model/{model}/converse",
+            "/model/{model}/converse-stream",
+            "/model/{model}/count-tokens",
+        ])
+    );
+    for r in ROUTES.iter().filter(|r| r.path.starts_with("/model/")) {
+        assert_eq!(r.cred_header, Some("authorization"), "{}", r.path);
+        assert_eq!(r.methods, POST, "{}", r.path);
+    }
+}
+
 #[test]
 fn the_routes_follow_the_describe_rules() {
     let ids: BTreeSet<u32> = ROUTES.iter().map(|r| r.id).collect();
