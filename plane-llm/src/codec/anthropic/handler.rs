@@ -45,3 +45,7 @@ impl RequestHandler for AnthropicRequestHandler {
 #[cfg(test)]
 #[path = "tests/handler_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/count_tokens_tests.rs"]
+mod count_tokens_tests;

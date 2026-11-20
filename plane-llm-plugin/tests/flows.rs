@@ -39,6 +39,7 @@ mod route {
     pub const CATALOG: u32 = 8;
     pub const WEBHOOK: u32 = 11;
     pub const INTERACTIONS: u32 = 12;
+    pub const COUNT_TOKENS: u32 = 27;
 }
 
 const CANONICAL: &[u8] = br#"{"format": 2}"#;
@@ -390,6 +391,87 @@ fn a_throttled_member_is_retried_by_core_and_written_when_the_walk_ends_on_it() 
         None,
         "no fee for a failed request"
     );
+}
+
+/// `POST /v1/messages/count_tokens` (Anthropic conformance): forwarded on the body's model, sent to the
+/// Anthropic member's own count path with its wire model, and the provider's count relayed unchanged.
+/// Anthropic does not bill a count, so no USAGE is stated (not even the request fee). A member of another
+/// dialect is declined, and a walk that ends there reads the Anthropic 400 naming why, audited once.
+#[test]
+fn a_token_count_is_relayed_unchanged_never_billed_and_refused_where_no_member_counts() {
+    const COUNT: &[u8] = br#"{"model":"claude","messages":[{"role":"user","content":"hi"}]}"#;
+    let port = port(CANONICAL);
+    let open = || {
+        Flight::open(
+            &port,
+            route::COUNT_TOKENS,
+            "POST",
+            "/v1/messages/count_tokens",
+            ANTHROPIC_HEAD,
+            COUNT,
+        )
+    };
+    let mut flight = open();
+    assert!(
+        flight.told.forward,
+        "the count is forwarded: {:?} {}",
+        flight.told.status,
+        flight.told.text()
+    );
+    assert_eq!(flight.told.model.as_deref(), Some("claude"));
+    assert!(!flight.told.stream);
+
+    let attempt = flight.upstream(0, "anthropic", "claude-wire", "an", "{}");
+    assert!(attempt.attempts.is_empty(), "{:?}", attempt.attempts);
+    assert_eq!(attempt.up_method.as_deref(), Some("POST"));
+    assert_eq!(
+        attempt.up_path.as_deref(),
+        Some("/v1/messages/count_tokens")
+    );
+    let sent: Value =
+        serde_json::from_slice(attempt.up_body.as_deref().expect("a body")).expect("JSON");
+    assert_eq!(sent["model"], "claude-wire", "the member's wire model");
+    assert!(sent.get("max_tokens").is_none(), "nothing is added");
+
+    let far: &[u8] = br#"{"input_tokens": 12}"#;
+    let answer = flight.feed(200, JSON, far);
+    assert_eq!(answer.status, Some(200));
+    assert!(answer.ended);
+    assert_eq!(answer.body, far, "the provider's count, byte for byte");
+    let last = flight.end();
+    assert!(
+        answer.usage.is_empty() && last.usage.is_empty(),
+        "a count is never billed: {:?} {:?}",
+        answer.usage,
+        last.usage
+    );
+
+    let mut flight = open();
+    let attempt = flight.upstream(0, "openai", "gpt", "oa", "{}");
+    assert!(attempt.up_body.is_none() && attempt.up_method.is_none());
+    assert_eq!(attempt.attempts.len(), 1, "{:?}", attempt.attempts);
+    assert_eq!(
+        (attempt.attempts[0].0, attempt.attempts[0].1),
+        (p::ATT_DECLINE, p::FC_CLIENT)
+    );
+    let last = flight.exhausted();
+    assert_eq!(last.status, Some(400));
+    assert!(last.ended);
+    let body = last.json();
+    assert_eq!(body["type"], "error", "{}", last.text());
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("no member that counts tokens")),
+        "{}",
+        last.text()
+    );
+    assert_eq!(last.audits.len(), 1, "{:?}", last.audits);
+    assert_eq!(last.audits[0].0, p::AUDIT_REJECTED);
+    assert_eq!(last.audits[0].1, "egress.unrepresentable");
+    let end = flight.end();
+    assert!(last.usage.is_empty() && end.usage.is_empty(), "nothing is billed");
 }
 
 // ---- F-RELAY-MODEL: a relay never forwards a shadowed decision ----

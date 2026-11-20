@@ -9,7 +9,7 @@
 use super::*;
 use crate::codec::cells::RequestHandler;
 use crate::codec::protocol::KIND_INVALID_REQUEST;
-use crate::common::tree::{self, json, Value};
+use crate::common::tree::{self, json, JsonValueTrait, Value};
 use crate::common::TestHost;
 use crate::exchange::arrive::{arrive, Arrived, Decline};
 use crate::exchange::attempt::{build, stream_intent};
@@ -21,9 +21,12 @@ const HOST: &dyn crate::codec::cells::CodecHost = &TestHost;
 const COUNT_PATH: &str = "/v1/messages/count_tokens";
 
 const HEAD: &[(&[u8], &[u8])] = &[
-    (b"content-type", b"application/json"),
-    (b"anthropic-version", b"2023-06-01"),
-    (b"anthropic-beta", b"token-counting-2024-11-01"),
+    ("content-type".as_bytes(), "application/json".as_bytes()),
+    ("anthropic-version".as_bytes(), "2023-06-01".as_bytes()),
+    (
+        "anthropic-beta".as_bytes(),
+        "token-counting-2024-11-01".as_bytes(),
+    ),
 ];
 
 /// A count request as the Anthropic SDK writes it: no `max_tokens`, odd spacing and key order kept.
@@ -105,7 +108,8 @@ fn count_tokens_goes_to_the_members_count_path_with_its_wire_model() {
         "only the model is rewritten; every other byte is the caller's"
     );
     let sent: Value = tree::read(&r.body);
-    assert!(sent.get("max_tokens").is_none(), "nothing is added");
+    assert!(sent["max_tokens"].is_null(), "nothing is added");
+    assert_eq!(sent["model"], "claude-wire");
     let beta: Vec<&[u8]> = r
         .fields
         .iter()
@@ -153,7 +157,7 @@ fn count_tokens_answer_is_relayed_byte_exact_with_no_usage() {
     };
     assert!(!ctx.intent.wants_stream, "a count never streams");
     let far: &[u8] = br#"{"input_tokens": 2095}"#;
-    let head: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
+    let head: &[(&[u8], &[u8])] = &[("content-type".as_bytes(), "application/json".as_bytes())];
     let mut reply = Reply::new(HOST, &ctx, 200, head);
     let piece = reply.feed(HOST, &ctx, far, true, At::default());
     assert_eq!(piece.verdict, Verdict::Ok);
