@@ -1346,7 +1346,7 @@ fn the_checker_refuses_what_the_documents_refuse() {
     assert!(bedrock_error(400, &typed("ValidationException"), br#"{"Message":1}"#).is_err());
     let embed = cohere_answer("/v2/embed");
     assert_eq!(
-        embed.judge(br#"{"id":"e","embeddings":{"float":[[0.5]]},"texts":["a"]}"#),
+        embed.judge(br#"{"id":"e","embeddings":{"float":[[0.5]]},"texts":["a"],"api_version":{"version":"2"}}"#),
         Ok(())
     );
     assert!(embed
