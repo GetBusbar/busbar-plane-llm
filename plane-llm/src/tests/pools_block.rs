@@ -341,3 +341,58 @@ fn the_plane_refuses_what_core_refused() {
         );
     }
 }
+
+/// THE ONE MEMBER SHAPE (LLM-MEMBER-NAME): core's upgrade writes every 1.5.5 `{model: x, ..}` member as
+/// `{name: x, ..}` (busbar-migrate `member_shape`, `POOL_MEMBER_NAME_KEY`), so the plane reads a
+/// member's entry from `name` first and from the 1.5.5 `model` beside it. A `{name: x}` member reads
+/// and is judged exactly as `{model: x}` was: its model must be defined, its `context_max` stated once.
+#[test]
+fn a_member_written_in_the_one_member_shape_reads_as_its_model() {
+    let mut named = block();
+    named["smart"]["members"] = json!([
+        {"name": "claude", "weight": 2, "context_max": 200000, "tier": "primary"},
+        "gpt"
+    ]);
+    let settled = settle(&bag(&current(named.clone()))).expect("a `name:` member reads");
+    assert_eq!(
+        settled.settings.canonical()["smart"],
+        named["smart"],
+        "the member is kept as written"
+    );
+    assert_eq!(
+        settled.settings.pools.pools_view()["pools"]["smart"]["members"],
+        json!(["claude", "gpt"]),
+        "the pools view names the member's model"
+    );
+    let cases: Vec<(Value, u16, &str)> = vec![
+        (
+            json!({"models": {"claude": {"provider": "anthropic"}},
+                   "smart": {"members": [{"name": "nope"}]}}),
+            3105,
+            "pool 'smart' references unknown model 'nope'",
+        ),
+        (
+            json!({"models": {"claude": {"provider": "anthropic"}},
+                   "a": {"members": [{"name": "claude", "context_max": 100}]},
+                   "b": {"members": [{"model": "claude", "context_max": 200}]}}),
+            3102,
+            "model 'claude' has conflicting context_max across pools (100 vs 200)",
+        ),
+        (
+            json!({"models": {"claude": {"provider": "anthropic"}},
+                   "smart": {"members": [{"weight": 1}]}}),
+            3105,
+            "pool 'smart' member 0 names no model",
+        ),
+    ];
+    for (block, number, text) in cases {
+        let refused = refusal_of(block.clone());
+        assert_eq!(refused.code(), refused::R_CONFIG, "{block}");
+        assert_eq!(refused.error(), number, "{block}: {}", refused.text());
+        assert!(
+            refused.text().contains(text),
+            "{block}: `{}` does not say `{text}`",
+            refused.text()
+        );
+    }
+}
