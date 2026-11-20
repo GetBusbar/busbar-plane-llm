@@ -583,7 +583,7 @@ impl Native {
             .or_else(|| self.record.as_ref().map(|r| r.model.as_str()))
             .unwrap_or_default();
         if !model.is_empty() {
-            out.put_fact_text(plane::W_MODEL, model)?;
+            out.put_fact_text(plane::W_MEMBER, model)?;
         }
         if streaming {
             out.put_fact(plane::W_STREAM, 1)?;

@@ -95,7 +95,7 @@ impl Told {
             PlaneOut::Body(bytes) => self.body.extend_from_slice(bytes),
             PlaneOut::End => self.ended = true,
             PlaneOut::Forward { .. } => self.forward = true,
-            PlaneOut::Want(code, FactRef::Text(model)) if code == p::W_MODEL => {
+            PlaneOut::Want(code, FactRef::Text(model)) if code == p::W_MEMBER => {
                 self.model = Some(model.to_owned());
             }
             PlaneOut::Want(code, FactRef::U(n)) if code == p::W_STREAM => self.stream = n == 1,

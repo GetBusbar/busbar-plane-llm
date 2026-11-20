@@ -3830,4 +3830,3 @@ fn unmodelled_block_is_left_out_of_the_ir_and_spliced_back_same_dialect() {
         "{out}"
     );
 }
-

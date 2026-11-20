@@ -8,6 +8,14 @@ use super::*;
 use crate::common::tree::{self, json, JsonContainerTrait, Value};
 use std::collections::BTreeSet;
 
+/// A describe TEXT: at most 128 bytes of `[A-Za-z0-9._-]`.
+fn charset(text: &str) -> bool {
+    text.len() <= 128
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 #[test]
 fn the_routes_follow_the_describe_rules() {
     let ids: BTreeSet<u32> = ROUTES.iter().map(|r| r.id).collect();
@@ -22,9 +30,9 @@ fn the_routes_follow_the_describe_rules() {
             );
             assert_eq!(r.methods, GET, "a recovery route is GET only");
             assert_eq!(
-                r.caller,
-                plane::CALLER_HOLDER,
-                "a recovery route is a credential holder's"
+                r.auth,
+                plane::AUTH_PRINCIPAL,
+                "a recovery route is AUTH_PRINCIPAL"
             );
         } else if r.flags & plane::ROUTE_CATALOG != 0 {
             assert_eq!(special, 0);
@@ -35,23 +43,108 @@ fn the_routes_follow_the_describe_rules() {
             0
         );
         assert!(r.path.starts_with('/'));
-        assert!(
-            (plane::CALLER_HOLDER..=plane::CALLER_SIGNED).contains(&r.caller),
-            "route {} states one caller class",
-            r.id
-        );
+        if let Some(h) = r.cred_header {
+            assert!(r.auth & (plane::AUTH_PRINCIPAL | plane::AUTH_OPTIONAL) != 0);
+            assert!(h.len() <= 128 && h.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'));
+        }
     }
 }
 
 #[test]
 fn only_the_webhook_receiver_is_core_verified_and_it_is_post_only() {
     for r in ROUTES {
-        let signed = r.caller == plane::CALLER_SIGNED;
+        let signed = r.auth == plane::AUTH_SIGNED_INGRESS;
         assert_eq!(signed, r.id == id::WEBHOOK, "route {}", r.id);
         if signed {
             assert_eq!(r.methods, POST);
         }
     }
+}
+
+#[test]
+fn there_is_one_typed_credential_row_per_dialect_in_dialect_order() {
+    let rows: Vec<&str> = DIALECT_AUTH.iter().map(|(d, _)| *d).collect();
+    let declared: BTreeSet<&str> = dialect_words().collect();
+    assert_eq!(rows.len(), declared.len());
+    assert_eq!(rows.iter().copied().collect::<BTreeSet<_>>(), declared);
+    for (dialect, presentation) in DIALECT_AUTH {
+        match presentation {
+            Presentation::Header {
+                key_header,
+                own_header,
+                passthrough_header,
+                families,
+            } => {
+                for h in [key_header, own_header, passthrough_header]
+                    .into_iter()
+                    .flatten()
+                {
+                    assert!(
+                        charset(h) && h.bytes().all(|b| !b.is_ascii_uppercase()),
+                        "{dialect}: {h}"
+                    );
+                }
+                for (prefix, header, _) in *families {
+                    assert!(charset(prefix) && charset(header), "{dialect}: {prefix}");
+                }
+            }
+            Presentation::Sign {
+                service,
+                region_after,
+                region_default,
+            } => {
+                assert!(charset(service) && charset(region_default));
+                assert!(region_after.iter().all(|l| charset(l)));
+            }
+        }
+    }
+}
+
+/// The six rows ARE the IF's (§12.18): anthropic with two key families, gemini on `x-goog-api-key` for
+/// all three presentations, three bearer dialects, bedrock signing for `bedrock` in `us-east-1` by default.
+#[test]
+fn the_six_rows_are_the_ones_the_interface_states() {
+    let row = |d: &str| {
+        DIALECT_AUTH
+            .iter()
+            .find(|(n, _)| *n == d)
+            .map(|(_, p)| *p)
+            .unwrap()
+    };
+    assert_eq!(
+        row("anthropic"),
+        Presentation::Header {
+            key_header: Some("x-api-key"),
+            own_header: Some("x-api-key"),
+            passthrough_header: None,
+            families: &[("sk-ant-api", "x-api-key", true), ("sk-ant-oat", "", false)],
+        }
+    );
+    assert_eq!(
+        row("gemini"),
+        Presentation::Header {
+            key_header: Some("x-goog-api-key"),
+            own_header: Some("x-goog-api-key"),
+            passthrough_header: Some("x-goog-api-key"),
+            families: &[],
+        }
+    );
+    for bearer in ["openai", "responses", "cohere"] {
+        assert_eq!(row(bearer), BEARER);
+    }
+    assert_eq!(
+        row("bedrock"),
+        Presentation::Sign {
+            service: "bedrock",
+            region_after: &[
+                "bedrock-runtime",
+                "bedrock-runtime-fips",
+                "bedrock",
+                "bedrock-fips"
+            ],
+            region_default: "us-east-1",
+        }
+    );
 }
 
 #[test]
@@ -166,6 +259,16 @@ fn every_dialect_option_is_a_provider_schema_pattern() {
     }
 }
 
+/// The InvokeModel envelope is a dialect word of its own, signed as bedrock is.
+#[test]
+fn the_invoke_envelope_is_declared_and_signed_as_bedrock() {
+    let words: Vec<&str> = dialect_words().collect();
+    assert!(words.contains(&crate::exchange::invoke::PROTOCOL));
+    assert_eq!(words.len(), DIALECTS.len() + 1);
+    let row = |d: &str| DIALECT_AUTH.iter().find(|(n, _)| *n == d).map(|(_, p)| *p);
+    assert_eq!(row(crate::exchange::invoke::PROTOCOL), row("bedrock"));
+}
+
 /// The 1.5.5 default routing score: the mean of a candidate's input and output token rates.
 #[test]
 fn only_the_input_and_output_token_classes_carry_an_expected_amount() {
@@ -203,7 +306,7 @@ fn the_eight_one_shot_endpoints_are_declared() {
             .unwrap_or_else(|| panic!("{path} is not declared"));
         assert_eq!(route.methods, POST, "{path}");
         assert_eq!(route.flags, 0, "{path}");
-        assert_eq!(route.caller, plane::CALLER_HOLDER, "{path}");
+        assert_eq!(route.auth, plane::AUTH_PRINCIPAL, "{path}");
         assert_eq!(
             route.admission,
             Admission {
@@ -227,11 +330,11 @@ fn every_route_states_a_record_that_fits_its_class() {
         if route.flags & plane::ROUTE_CATALOG != 0 {
             assert_eq!(route.admission.scope, Scope::Walk("pool"), "{}", route.path);
             assert_eq!(route.admission.money, Money::None, "{}", route.path);
-        } else if route.caller == plane::CALLER_SIGNED {
+        } else if route.auth == plane::AUTH_SIGNED_INGRESS {
             assert_eq!(route.admission.scope, Scope::None, "{}", route.path);
             assert_eq!(route.admission.money, Money::None, "{}", route.path);
         } else {
-            assert_eq!(route.caller, plane::CALLER_HOLDER, "{}", route.path);
+            assert_eq!(route.auth, plane::AUTH_PRINCIPAL, "{}", route.path);
             assert_eq!(route.admission.scope, Scope::Walk("pool"), "{}", route.path);
             assert_eq!(route.admission.money, Money::Unit, "{}", route.path);
         }
@@ -296,5 +399,19 @@ fn every_legacy_name_maps_to_a_declared_class() {
             LEGACY_CLASSES.iter().any(|(_, class)| *class == token),
             "{token} has its 1.5.5 names"
         );
+    }
+}
+
+/// Every route states its caller class, and the class means what its older auth mask means: the
+/// webhook receiver is the one signed sender, every other route a credential holder's.
+#[test]
+fn every_route_states_the_caller_class_its_mask_means() {
+    for r in ROUTES {
+        let class = if r.auth == plane::AUTH_SIGNED_INGRESS {
+            plane::CALLER_SIGNED
+        } else {
+            plane::CALLER_HOLDER
+        };
+        assert_eq!(r.caller, class, "route {}", r.id);
     }
 }

@@ -5,7 +5,7 @@
 //! exchange ([`crate::exchange`]) and the six dialect codecs ([`crate::codec`]).
 //!
 //! - `request` reads one arrival in its dialect and answers FORWARD with what core chooses candidates by
-//!   (W_MODEL, W_STREAM, W_MAX_TOKENS, W_AFFINITY on RQ_AFFINITY) and, on RQ_PROJECT, the hook projection
+//!   (W_MEMBER, W_STREAM, W_MAX_TOKENS, W_STICKY on RQ_AFFINITY) and, on RQ_PROJECT, the hook projection
 //!   (PJ_* facts and one CONVERSATION); an arrival the plane refuses is answered locally in the caller's
 //!   envelope. The webhook receiver answers locally; native Interactions run their own session
 //!   ([`native`]).
@@ -380,7 +380,8 @@ impl Plane for Llm {
                     let mut names = Vec::new();
                     for record in Records::new(arg.get()) {
                         let record = record?;
-                        if record.tag == tag::CAT_MODEL {
+                        // CAT_MEMBER, or the older CAT_MODEL core sends until its catalog reader moves.
+                        if record.tag == tag::CAT_MEMBER || record.tag == tag::CAT_MODEL {
                             names.push(record.text()?.to_owned());
                         }
                     }
@@ -522,7 +523,7 @@ impl Llm {
         };
         out.put_pod(tag::FORWARD, &Forward { flags, _r: 0 })?;
         if !arrived.model.is_empty() {
-            out.put_fact_text(plane::W_MODEL, &arrived.model)?;
+            out.put_fact_text(plane::W_MEMBER, &arrived.model)?;
         }
         if intent.wants_stream {
             out.put_fact(plane::W_STREAM, 1)?;
@@ -540,7 +541,7 @@ impl Llm {
                 .and_then(|(h, body)| h.body_affinity_key(body))
                 .filter(|key| !key.is_empty() && key.len() <= 256)
             {
-                out.put_fact_text(plane::W_AFFINITY, key)?;
+                out.put_fact_text(plane::W_STICKY, key)?;
             }
         }
         if req.flags & plane::RQ_PROJECT != 0 {
