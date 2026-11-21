@@ -649,6 +649,19 @@ fn the_documented_spans_are_stated() {
         assert!((plane::FACT_KEY_FIRST..=plane::FACT_KEY_LAST).contains(&key));
         assert!(charset(name));
     }
+    // The record facts core fills (`model` served, `pool` named) take the next keys, one per source.
+    assert_eq!(
+        RECORD_FACTS.to_vec(),
+        [
+            (0x302, plane::FK_CORE_SERVED, "model"),
+            (0x303, plane::FK_CORE_NAMED, "pool"),
+        ]
+    );
+    for &(key, _, name) in RECORD_FACTS {
+        assert!((plane::FACT_KEY_FIRST..=plane::FACT_KEY_LAST).contains(&key));
+        assert!(charset(name));
+        assert!(LABEL_FACTS.iter().all(|&(label, _)| label != key));
+    }
 }
 
 /// THE ENTRY SPAN IS CHOSEN BY HEAD FIELDS FIRST (observability.md; 1.5.5 proto/detect.rs rung 1): the

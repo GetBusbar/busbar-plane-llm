@@ -150,6 +150,20 @@ pub(crate) const FACT_INGRESS: u32 = plane::FACT_KEY_FIRST;
 /// The fact key of `op`.
 pub(crate) const FACT_OP: u32 = plane::FACT_KEY_FIRST + 1;
 
+/// The facts this plane's unit records carry (D_FACT_KEY, FK_CORE_SERVED / FK_CORE_NAMED), filled by core
+/// from what it seals for every unit, never stated by the plane: `model`, the model that served the unit (the
+/// subject of its served lane), and `pool`, the pool the request named (the member of the routes' walk kind
+/// `pool`). The admin `/records` read serves them under a record's `attributes` and the plane's `/kinds`
+/// row lists them in `record_attributes`: core names neither (RULES D.1, D.6).
+pub(crate) const RECORD_FACTS: &[(u32, u32, &str)] = &[
+    (FACT_MODEL, plane::FK_CORE_SERVED, "model"),
+    (FACT_POOL, plane::FK_CORE_NAMED, "pool"),
+];
+/// The fact key of `model`.
+pub(crate) const FACT_MODEL: u32 = plane::FACT_KEY_FIRST + 2;
+/// The fact key of `pool`.
+pub(crate) const FACT_POOL: u32 = plane::FACT_KEY_FIRST + 3;
+
 /// One entry-span rule core reads before a route's own span (D_HEAD_SPAN): the head field, the first
 /// bytes its value must start with, the span it opens (`None`: none) and the routes on which it keeps
 /// the route's own span instead.
@@ -662,6 +676,13 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
         let rec = plane::KeyDeclRec {
             key,
             flags: plane::FK_TEXT | plane::FK_LABEL,
+        };
+        d.item(tag::D_FACT_KEY, &body_of(&rec, name.as_bytes()));
+    }
+    for &(key, source, name) in RECORD_FACTS {
+        let rec = plane::KeyDeclRec {
+            key,
+            flags: plane::FK_TEXT | source,
         };
         d.item(tag::D_FACT_KEY, &body_of(&rec, name.as_bytes()));
     }
