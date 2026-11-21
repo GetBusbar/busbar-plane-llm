@@ -2,54 +2,14 @@
 # be made green inside this plane: the check that fails, words of its failure, and the NEEDS row that holds
 # it. A cell red and not listed fails the test; a listed cell that turns green fails it too.
 caller	upstream	op	mode	case	check	words	needs
-anthropic	bedrock	chat	stream	chat_cache_stream	3	event 1 (Some("ping")) is no anthropic event: anthropic-e50cf35b.yml [schema]#/components/	XD-2-ANTHROPIC-PING
-anthropic	bedrock	chat	stream	chat_text_stream	3	event 1 (Some("ping")) is no anthropic event: anthropic-e50cf35b.yml [schema]#/components/	XD-2-ANTHROPIC-PING
-anthropic	cohere	chat	stream	chat_cohere_billed_stream	3	event 1 (Some("ping")) is no anthropic event: anthropic-e50cf35b.yml [schema]#/components/	XD-2-ANTHROPIC-PING
-anthropic	cohere	chat	stream	chat_text_stream	3	event 1 (Some("ping")) is no anthropic event: anthropic-e50cf35b.yml [schema]#/components/	XD-2-ANTHROPIC-PING
-anthropic	gemini	chat	stream	chat_gemini_tool_prompt_stream	3	event 1 (Some("ping")) is no anthropic event: anthropic-e50cf35b.yml [schema]#/components/	XD-2-ANTHROPIC-PING
-anthropic	gemini	chat	stream	chat_gemini_tool_prompt_stream	4	fact `sse` was not carried: gemini has nothing at /query/alt	XD-2-GEMINI-SSE
-anthropic	gemini	chat	stream	chat_text_stream	3	event 1 (Some("ping")) is no anthropic event: anthropic-e50cf35b.yml [schema]#/components/	XD-2-ANTHROPIC-PING
-anthropic	gemini	chat	stream	chat_text_stream	4	fact `sse` was not carried: gemini has nothing at /query/alt	XD-2-GEMINI-SSE
-anthropic	openai	chat	stream	chat_text_stream	3	event 1 (Some("ping")) is no anthropic event: anthropic-e50cf35b.yml [schema]#/components/	XD-2-ANTHROPIC-PING
-anthropic	responses	chat	stream	chat_text_stream	3	event 1 (Some("ping")) is no anthropic event: anthropic-e50cf35b.yml [schema]#/components/	XD-2-ANTHROPIC-PING
-anthropic	responses	chat	whole	chat_controls	4	fact `stop_sequences` has no place in responses and the case does not name it dropped: a s	XD-2-FIX-RESPONSES-STOP
-anthropic	responses	chat	whole	chat_tools	2	the far end is sent no responses request: openai-openapi-91cc0564.yaml [schema]#/component	XD-2-FIX-RESPONSES-STRICT
-anthropic	responses	chat	whole	chat_tools	4	fact `tool` reached responses as {"description":"The weather in a city.","name":"get_weath	XD-2-FIX-RESPONSES-STRICT
-bedrock	gemini	chat	stream	chat_gemini_tool_prompt_stream	4	fact `sse` was not carried: gemini has nothing at /query/alt	XD-2-GEMINI-SSE
-bedrock	gemini	chat	stream	chat_text_stream	4	fact `sse` was not carried: gemini has nothing at /query/alt	XD-2-GEMINI-SSE
-bedrock	gemini	image	whole	image_generate	2	the far end is sent no gemini request: gemini-v1beta-discovery-20260923.json [discovery]#/	XD-2-FIX-IMAGE
-bedrock	responses	chat	whole	chat_controls	4	fact `stop_sequences` has no place in responses and the case does not name it dropped: a s	XD-2-FIX-RESPONSES-STOP
-bedrock	responses	chat	whole	chat_tools	2	the far end is sent no responses request: openai-openapi-91cc0564.yaml [schema]#/component	XD-2-FIX-RESPONSES-STRICT
-bedrock	responses	chat	whole	chat_tools	4	fact `tool` reached responses as {"description":"The weather in a city.","name":"get_weath	XD-2-FIX-RESPONSES-STRICT
-cohere	gemini	chat	stream	chat_gemini_tool_prompt_stream	4	fact `sse` was not carried: gemini has nothing at /query/alt	XD-2-GEMINI-SSE
-cohere	gemini	chat	stream	chat_text_stream	4	fact `sse` was not carried: gemini has nothing at /query/alt	XD-2-GEMINI-SSE
-cohere	responses	chat	whole	chat_controls	4	fact `stop_sequences` has no place in responses and the case does not name it dropped: a s	XD-2-FIX-RESPONSES-STOP
-cohere	responses	chat	whole	chat_tools	2	the far end is sent no responses request: openai-openapi-91cc0564.yaml [schema]#/component	XD-2-FIX-RESPONSES-STRICT
-cohere	responses	chat	whole	chat_tools	4	fact `tool` reached responses as {"description":"The weather in a city.","name":"get_weath	XD-2-FIX-RESPONSES-STRICT
-gemini	anthropic	chat	whole	chat_tools	4	fact `tool_result` reached anthropic as {"content":[{"content":[{"text":"{\"output\":\"Sun	XD-2-FIX-GEMINI-TOOL-RESULT
-gemini	bedrock	chat	whole	chat_tools	4	fact `tool_result` reached bedrock as {"content":[{"toolResult":{"content":[{"text":"{\"ou	XD-2-FIX-GEMINI-TOOL-RESULT
-gemini	cohere	chat	whole	chat_tools	4	fact `tool_result` reached cohere as {"content":"{\"output\":\"Sunny.\"}","role":"tool","t	XD-2-FIX-GEMINI-TOOL-RESULT
 gemini	gemini	transcription	whole	transcription_audio	6	billed {"input": 11, "output": 7} where openai->openai transcription whole billed {"audio_	XD-2-MULTIPART
 gemini	gemini	transcription	whole	transcription_audio	6	the unit billed {"input": 11, "output": 7}; the case bills {"audio_ms": 1000}	XD-2-MULTIPART
-gemini	openai	chat	whole	chat_tools	4	fact `tool_result` reached openai as {"content":"{\"output\":\"Sunny.\"}","role":"tool","t	XD-2-FIX-GEMINI-TOOL-RESULT
 gemini	openai	speech	whole	speech_text	4	fact `format` was not carried: openai has nothing at /body/response_format	XD-2-AUDIO-BYTES
 gemini	openai	transcription	whole	transcription_audio	2	the request the far end is sent is not JSON	XD-2-MULTIPART
 gemini	openai	transcription	whole	transcription_audio	4	fact `audio_type` was not carried: openai has nothing at /form/file/content_type	XD-2-MULTIPART
 gemini	openai	transcription	whole	transcription_audio	4	fact `audio` was not carried: openai has nothing at /form/file/base64	XD-2-MULTIPART
 gemini	openai	transcription	whole	transcription_audio	4	fact `model` was not carried: openai has nothing at /form/model	XD-2-MULTIPART
 gemini	openai	transcription	whole	transcription_audio	4	openai's request carries , which no carried fact and no `set` entry explains: invented	XD-2-MULTIPART
-gemini	responses	chat	whole	chat_controls	4	fact `stop_sequences` has no place in responses and the case does not name it dropped: a s	XD-2-FIX-RESPONSES-STOP
-gemini	responses	chat	whole	chat_tools	2	the far end is sent no responses request: openai-openapi-91cc0564.yaml [schema]#/component	XD-2-FIX-RESPONSES-STRICT
-gemini	responses	chat	whole	chat_tools	4	fact `tool_result` reached responses as {"call_id":"toolu_xd","output":"{\"output\":\"Sunn	XD-2-FIX-RESPONSES-STRICT
-gemini	responses	chat	whole	chat_tools	4	fact `tool` reached responses as {"description":"The weather in a city.","name":"get_weath	XD-2-FIX-RESPONSES-STRICT
-openai	bedrock	embeddings	whole	embeddings_text	3	the caller reads no openai answer: openai-openapi-91cc0564.yaml [schema]#/components/schem	XD-2-FIX-EMBED-ANSWERS
-openai	bedrock	image	whole	image_generate	3	the caller reads no openai answer: openai-openapi-91cc0564.yaml [schema]#/components/schem	XD-2-FIX-IMAGE
-openai	cohere	embeddings	whole	embeddings_text	3	the caller reads no openai answer: openai-openapi-91cc0564.yaml [schema]#/components/schem	XD-2-FIX-EMBED-ANSWERS
-openai	gemini	chat	stream	chat_gemini_tool_prompt_stream	4	fact `sse` was not carried: gemini has nothing at /query/alt	XD-2-GEMINI-SSE
-openai	gemini	chat	stream	chat_text_stream	4	fact `sse` was not carried: gemini has nothing at /query/alt	XD-2-GEMINI-SSE
-openai	gemini	embeddings	whole	embeddings_text	3	the caller reads no openai answer: openai-openapi-91cc0564.yaml [schema]#/components/schem	XD-2-FIX-EMBED-ANSWERS
-openai	gemini	image	whole	image_generate	2	the far end is sent no gemini request: gemini-v1beta-discovery-20260923.json [discovery]#/	XD-2-FIX-IMAGE
-openai	gemini	image	whole	image_generate	3	the caller reads no openai answer: openai-openapi-91cc0564.yaml [schema]#/components/schem	XD-2-FIX-IMAGE
 openai	gemini	speech	whole	speech_text	3	the caller reads content type "audio/L16;codec=pcm;rate=24000", its document's is audio/pc	XD-2-AUDIO-BYTES
 openai	gemini	transcription	whole	transcription_audio	4	[case] openai's request member /form/file/filename is covered by no fact	XD-2-MULTIPART
 openai	gemini	transcription	whole	transcription_audio	4	fact `audio_type` was not carried: gemini has nothing at /body/contents/0/parts/0/inlineDa	XD-2-MULTIPART
@@ -62,25 +22,3 @@ openai	gemini	transcription	whole	transcription_audio	6	the unit billed {"input"
 openai	openai	transcription	whole	transcription_audio	4	[case] openai's request member /form/file/filename is covered by no fact	XD-2-MULTIPART
 openai	openai	transcription	whole	transcription_audio	4	fact `audio` reached openai as "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAO+/vT4AAAIAEABkYXRhAA	XD-2-MULTIPART
 openai	openai	transcription	whole	transcription_audio	4	openai's request carries /form/file/filename, which no carried fact and no `set` entry exp	XD-2-MULTIPART
-openai	responses	chat	whole	chat_controls	4	fact `stop_sequences` has no place in responses and the case does not name it dropped: a s	XD-2-FIX-RESPONSES-STOP
-openai	responses	chat	whole	chat_tools	2	the far end is sent no responses request: openai-openapi-91cc0564.yaml [schema]#/component	XD-2-FIX-RESPONSES-STRICT
-openai	responses	chat	whole	chat_tools	4	fact `tool` reached responses as {"description":"The weather in a city.","name":"get_weath	XD-2-FIX-RESPONSES-STRICT
-responses	gemini	chat	stream	chat_gemini_tool_prompt_stream	4	fact `sse` was not carried: gemini has nothing at /query/alt	XD-2-GEMINI-SSE
-responses	gemini	chat	stream	chat_text_stream	4	fact `sse` was not carried: gemini has nothing at /query/alt	XD-2-GEMINI-SSE
-anthropic	responses	chat	whole	chat_image	2	the far end is sent no responses request: openai-openapi-91cc0564.yaml [schema]#/component	XD-2-FIX-RESPONSES-IMAGE-DETAIL
-anthropic	responses	chat	whole	chat_image	4	fact `image` reached responses as {"image_url":"data:image/png;base64,iVBORw0KGgo=","type"	XD-2-FIX-RESPONSES-IMAGE-DETAIL
-bedrock	responses	chat	whole	chat_image	2	the far end is sent no responses request: openai-openapi-91cc0564.yaml [schema]#/component	XD-2-FIX-RESPONSES-IMAGE-DETAIL
-bedrock	responses	chat	whole	chat_image	4	fact `image` reached responses as {"image_url":"data:image/png;base64,iVBORw0KGgo=","type"	XD-2-FIX-RESPONSES-IMAGE-DETAIL
-cohere	responses	chat	whole	chat_image	2	the far end is sent no responses request: openai-openapi-91cc0564.yaml [schema]#/component	XD-2-FIX-RESPONSES-IMAGE-DETAIL
-cohere	responses	chat	whole	chat_image	4	fact `image` reached responses as {"image_url":"data:image/png;base64,iVBORw0KGgo=","type"	XD-2-FIX-RESPONSES-IMAGE-DETAIL
-gemini	responses	chat	whole	chat_image	2	the far end is sent no responses request: openai-openapi-91cc0564.yaml [schema]#/component	XD-2-FIX-RESPONSES-IMAGE-DETAIL
-gemini	responses	chat	whole	chat_image	4	fact `image` reached responses as {"image_url":"data:image/png;base64,iVBORw0KGgo=","type"	XD-2-FIX-RESPONSES-IMAGE-DETAIL
-openai	anthropic	chat	whole	cx_logprobs	4	fact `logprobs` is dropped but the unit carries no `egress.control_unrepresentable` audit 	XD-2-FIX-LOGPROBS-AUDIT
-openai	anthropic	chat	whole	cx_logprobs	4	fact `top_logprobs` is dropped but the unit carries no `egress.control_unrepresentable` au	XD-2-FIX-LOGPROBS-AUDIT
-openai	bedrock	chat	whole	cx_logprobs	4	fact `logprobs` is dropped but the unit carries no `egress.control_unrepresentable` audit 	XD-2-FIX-LOGPROBS-AUDIT
-openai	bedrock	chat	whole	cx_logprobs	4	fact `top_logprobs` is dropped but the unit carries no `egress.control_unrepresentable` au	XD-2-FIX-LOGPROBS-AUDIT
-openai	cohere	chat	whole	cx_logprobs	4	fact `top_logprobs` is dropped but the unit carries no `egress.control_unrepresentable` au	XD-2-FIX-LOGPROBS-AUDIT
-openai	responses	chat	whole	chat_image	2	the far end is sent no responses request: openai-openapi-91cc0564.yaml [schema]#/component	XD-2-FIX-RESPONSES-IMAGE-DETAIL
-openai	responses	chat	whole	chat_image	4	fact `image` reached responses as {"image_url":"data:image/png;base64,iVBORw0KGgo=","type"	XD-2-FIX-RESPONSES-IMAGE-DETAIL
-responses	cohere	chat	whole	chat_image	4	fact `image` reached cohere as {"image_url":{"detail":"auto","url":"data:image/png;base64,	XD-2-FIX-RESPONSES-IMAGE-DETAIL
-responses	openai	chat	whole	chat_image	4	fact `image` reached openai as {"image_url":{"detail":"auto","url":"data:image/png;base64,	XD-2-FIX-RESPONSES-IMAGE-DETAIL
