@@ -13,6 +13,7 @@ use super::{
     FIELD_SAMPLE_IMAGE_SIZE, FIELD_STREAM_GENERATE_CONTENT, FIELD_TOTAL_TOKEN_COUNT,
     FIELD_USAGE_METADATA, FIELD_VALUES, GEMINI_AUDIO, GEMINI_FINISH_STOP,
 };
+use super::{FIELD_EMBEDDINGS, FIELD_REQUESTS};
 use crate::codec::cells::{CodecError, IngressReject, RequestHandler};
 use crate::codec::ir::audio::{SpeechResp, TranscriptionResp};
 use crate::codec::ir::embeddings::{
@@ -479,21 +480,31 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
     Bytes::from(crate::codec::json::legacy::to_vec(&body).unwrap_or_default())
 }
 
-/// IR to Gemini `:embedContent` response wire (the embeddings `OperationHandler::write_response`).
+/// One embedding's float vector (empty when it has none).
+fn float_values(item: &EmbeddingItem) -> &[f32] {
+    match item.vectors.get(&EncFmt::Float) {
+        Some(VectorData::Float(v)) => v.as_slice(),
+        _ => &[],
+    }
+}
+
+/// IR to Gemini embeddings response wire (the embeddings `OperationHandler::write_response`): an
+/// `EmbedContentResponse` (`embedding.values`), or, for a caller's `:batchEmbedContents`, a
+/// `BatchEmbedContentsResponse` (`embeddings[].values`, one per request, in request order).
 pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
-    let values: &[f32] = r
-        .embeddings
-        .first()
-        .and_then(|item| match item.vectors.get(&EncFmt::Float) {
-            Some(VectorData::Float(v)) => Some(v.as_slice()),
-            _ => None,
-        })
-        .unwrap_or_default();
+    let body = if r.batched {
+        let embeddings: Vec<Value> = r
+            .embeddings
+            .iter()
+            .map(|item| json!({ (FIELD_VALUES): float_values(item) }))
+            .collect();
+        json!({ (FIELD_EMBEDDINGS): embeddings })
+    } else {
+        let values = r.embeddings.first().map(float_values).unwrap_or_default();
+        json!({ (keys::EMBEDDING): { (FIELD_VALUES): values } })
+    };
     WireBody::json(SlabBytes::from(
-        crate::codec::json::legacy::to_vec(
-            &json!({ (keys::EMBEDDING): { (FIELD_VALUES): values } }),
-        )
-        .unwrap_or_default(),
+        crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
     ))
 }
 
@@ -816,23 +827,42 @@ pub fn read_embeddings_request(
 ) -> Result<crate::codec::ir::embeddings::EmbeddingsReq, IngressReject> {
     let wire: Value =
         serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
-    let text = joined_text(&wire, "/content/parts");
-    if text.is_empty() {
-        return Err(IngressReject::BadRequest(
-            "embedContent requires `content.parts[].text`".into(),
-        ));
-    }
+    // `:batchEmbedContents` carries `requests[]`, each an `EmbedContentRequest`; `:embedContent` is
+    // one. The batch's per-request options are read from its first request.
+    let (texts, options) = match wire.get(FIELD_REQUESTS).and_then(Value::as_array) {
+        Some(requests) => {
+            let texts: Vec<String> = requests
+                .iter()
+                .map(|request| joined_text(request, "/content/parts"))
+                .collect();
+            if texts.is_empty() || texts.iter().any(String::is_empty) {
+                return Err(IngressReject::BadRequest(
+                    "batchEmbedContents requires `requests[].content.parts[].text`".into(),
+                ));
+            }
+            (texts, requests.first().unwrap_or(&wire))
+        }
+        None => {
+            let text = joined_text(&wire, "/content/parts");
+            if text.is_empty() {
+                return Err(IngressReject::BadRequest(
+                    "embedContent requires `content.parts[].text`".into(),
+                ));
+            }
+            (vec![text], &wire)
+        }
+    };
     Ok(crate::codec::ir::embeddings::EmbeddingsReq {
-        input: EmbInput::Text(vec![text]),
-        task_type: wire
+        input: EmbInput::Text(texts),
+        task_type: options
             .get(keys::TASK_TYPE)
             .and_then(Value::as_str)
             .map(str::to_string),
-        title: wire
+        title: options
             .get(keys::TITLE)
             .and_then(Value::as_str)
             .map(str::to_string),
-        dimensions: wire
+        dimensions: options
             .get(FIELD_OUTPUT_DIMENSIONALITY)
             .and_then(Value::as_u64)
             .and_then(|d| u32::try_from(d).ok()),

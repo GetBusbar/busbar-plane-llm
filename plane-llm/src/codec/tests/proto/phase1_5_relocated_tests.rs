@@ -130,7 +130,7 @@ fn error_kind_to_bedrock_type_covers_ingress_emitted_kinds() {
 
 /// Every kind the bedrock writer can be handed answers an exception that Converse AND
 /// ConverseStream DECLARE: the `errors` of both operations in the pinned botocore model
-/// (`testing/llm-conformance/spec-digests.tsv` row `bedrock`, bedrock-runtime 2023-09-30 at
+/// (`plane-llm-plugin/tests/vendor_spec/botocore-bedrock-runtime-2023-09-30-service-2.json`, at botocore
 /// e5c8122617a2), with ONE owner-chosen exception: an exhausted quota or budget answers 1.5.5's
 /// `ServiceQuotaExceededException` (InvokeModel's), because every AWS SDK retries the declared
 /// `ThrottlingException` and a spent budget does not come back by retrying (OWNER 2026-10-27,

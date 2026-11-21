@@ -39,8 +39,8 @@ fn reference_container_and_nested_paths_do_not_collide() {
                 "c": {"$ref": "#/$defs/Nested/$defs/X"}
             }
         }),
-        json!({"type": "object", "properties": {
-            "a": {"type": "string"}, "b": {"type": "integer"}, "c": {"type": "boolean"}
+        json!({"type": "OBJECT", "properties": {
+            "a": {"type": "STRING"}, "b": {"type": "INTEGER"}, "c": {"type": "BOOLEAN"}
         }}),
     );
 }
@@ -56,8 +56,8 @@ fn reference_pointer_and_uri_fragment_escaping_are_decoded_in_order() {
             "literal": {"$ref": "#/$defs/a~01b"}, "space": {"$ref": "#/$defs/a%20b"}
         }}),
         json!({"properties": {
-            "slash": {"type": "string"}, "tilde": {"type": "integer"},
-            "literal": {"type": "boolean"}, "space": {"type": "number"}
+            "slash": {"type": "STRING"}, "tilde": {"type": "INTEGER"},
+            "literal": {"type": "BOOLEAN"}, "space": {"type": "NUMBER"}
         }}),
     );
 }
@@ -68,13 +68,13 @@ fn reference_sibling_bounds_intersect_in_both_directions() {
         assert_projection(
             json!({"$defs": {"S": {"type": "string", "minLength": target, "maxLength": 20}},
                 "$ref": "#/$defs/S", "minLength": sibling, "maxLength": 10}),
-            json!({"type": "string", "minLength": 5, "maxLength": 10}),
+            json!({"type": "STRING", "minLength": 5, "maxLength": 10}),
         );
     }
     assert_projection(
         json!({"$defs": {"N": {"type": "integer", "minimum": 9007199254740993_u64}},
             "$ref": "#/$defs/N", "minimum": 9007199254740992_u64}),
-        json!({"type": "integer", "minimum": 9007199254740993_u64}),
+        json!({"type": "INTEGER", "minimum": 9007199254740993_u64}),
     );
 }
 
@@ -85,32 +85,41 @@ fn reference_sibling_properties_and_required_intersect() {
             "properties": {"a": {"type": "string", "minLength": 5}}}},
             "$ref": "#/$defs/O", "required": ["b", "a"],
             "properties": {"a": {"minLength": 2}, "b": {"type": "integer"}}}),
-        json!({"type": "object", "required": ["a", "b"],
-            "properties": {"a": {"type": "string", "minLength": 5}, "b": {"type": "integer"}}}),
+        json!({"type": "OBJECT", "required": ["a", "b"],
+            "properties": {"a": {"type": "STRING", "minLength": 5}, "b": {"type": "INTEGER"}}}),
     );
 }
 
 #[test]
 fn unrepresentable_intersections_preserve_both_constraints() {
-    for (target, sibling) in [
+    // Each (target, sibling, the allOf Gemini is sent: types in its `Type` enum's spelling).
+    for (target, sibling, expected) in [
         (
             json!({"type": "string", "pattern": "^a"}),
             json!({"pattern": "z$"}),
+            json!([{"type": "STRING", "pattern": "^a"}, {"pattern": "z$"}]),
         ),
-        (json!({"type": "string"}), json!({"type": "integer"})),
+        (
+            json!({"type": "string"}),
+            json!({"type": "integer"}),
+            json!([{"type": "STRING"}, {"type": "INTEGER"}]),
+        ),
         (
             json!({"properties": {"a": {"type": "string"}}, "additionalProperties": false}),
             json!({"properties": {"b": {"type": "string"}}}),
+            json!([{"properties": {"a": {"type": "STRING"}}, "additionalProperties": false},
+                {"properties": {"b": {"type": "STRING"}}}]),
         ),
         (
             json!({"if": {"type": "string"}}),
             json!({"then": {"minLength": 5}}),
+            json!([{"if": {"type": "STRING"}}, {"then": {"minLength": 5}}]),
         ),
     ] {
         let mut schema = sibling.clone();
         schema["$defs"] = json!({"T": target});
         schema["$ref"] = json!("#/$defs/T");
-        assert_projection(schema, json!({"allOf": [target, sibling]}));
+        assert_projection(schema, json!({"allOf": expected}));
     }
 }
 
@@ -120,7 +129,7 @@ fn references_inside_instance_data_remain_opaque() {
     assert_projection(
         json!({"$defs": {"S": {"type": "object", "default": literal, "enum": [literal]}},
             "$ref": "#/$defs/S"}),
-        json!({"type": "object", "default": literal, "enum": [literal]}),
+        json!({"type": "OBJECT", "default": literal, "enum": [literal]}),
     );
 }
 
@@ -168,7 +177,7 @@ fn annotation_siblings_preserve_closed_object_projection() {
     assert_projection(
         json!({"$defs": {"O": {"type": "object", "properties": {}, "additionalProperties": false}},
             "$ref": "#/$defs/O", "description": "local description"}),
-        json!({"type": "object", "properties": {}, "additionalProperties": false,
+        json!({"type": "OBJECT", "properties": {}, "additionalProperties": false,
             "description": "local description"}),
     );
 }

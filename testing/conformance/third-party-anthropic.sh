@@ -24,7 +24,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 tp_setup "${CONFORMANCE_SUITE:-llm-anthropic-sdk}"
 
 SDK="$TP_HOME/src/anthropic-sdk"
-tp_stage_git "$SDK" https://github.com/anthropics/anthropic-sdk-python bf5a883fbb7b31eedeed348c9056a61e8574ff90
+SDK=$(tp_source anthropic-sdk "$SDK" https://github.com/anthropics/anthropic-sdk-python bf5a883fbb7b31eedeed348c9056a61e8574ff90)
 export PATH="/srv/eb/conformance/uv/bin:$PATH" UV_CACHE_DIR="/srv/eb/conformance/uv/cache"
 # the judge asks for an interpreter >= 3.14.0; with none installed uv fetches the newest, on which the SDK's pinned wheels do not build
 # 3.15 has no wheels for the pinned dependencies, so only 3.14 is installed in this uv home and no download is allowed

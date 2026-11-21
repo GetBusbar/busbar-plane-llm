@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! Wire shapes held against the PUBLISHED provider specifications pinned by
-//! `testing/llm-conformance/spec-digests.tsv` (fetched into `~/.cache/busbar-llm-specs/`), not
+//! their digests (the documents `plane-llm-plugin/tests/vendor_spec/` keeps, `vendor_spec.rs`), not
 //! against busbar's own goldens.
 
 use super::*;

@@ -218,3 +218,25 @@ fn an_empty_model_capabilities_reads_as_an_absent_one() {
         "the same lane either way"
     );
 }
+
+/// THE ONE MEMBER SHAPE (LLM-MEMBER-NAME): a member core's upgrade wrote as `{name: x, ..}` reads as
+/// the `{model: x, ..}` it was: its own reasoning and context window apply to its model.
+#[test]
+fn a_member_written_with_name_reads_as_its_model() {
+    let mut v = settings();
+    v["pools"]["main"]["members"] = json!([
+        "claude",
+        { "name": "gpt", "reasoning": true, "context_max": 8000 }
+    ]);
+    v["pools"]["alt"]["members"] = json!([{ "name": "gpt", "context_max": 8000 }]);
+    let named = Shaping::from_settings(&tree::shared(&v)).expect("a `name:` member reads");
+    let modeled = Shaping::from_settings(&tree::shared(&settings())).expect("reads");
+    assert_eq!(named.reasoning("main", "gpt"), Some(true));
+    assert_eq!(named.reasoning("alt", "gpt"), Some(false));
+    assert_eq!(
+        named.lane("gpt"),
+        modeled.lane("gpt"),
+        "the same lane either way"
+    );
+    assert_eq!(named.pools, modeled.pools, "the same members either way");
+}

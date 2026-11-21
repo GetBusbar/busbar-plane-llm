@@ -441,12 +441,12 @@ fn nullable_schema_conversion_follows_nested_schemas_and_resolved_references() {
     assert_schema_egress(
         schema,
         json!({
-            "type": "object", "required": ["type", "records"], "additionalProperties": false,
+            "type": "OBJECT", "required": ["type", "records"], "additionalProperties": false,
             "properties": {
             "type": {"type": "STRING", "nullable": true, "description": "keep sibling"},
                 "records": {"type": "ARRAY", "nullable": true, "minItems": 1, "maxItems": 3,
                     "items": {"type": "OBJECT", "nullable": true, "properties": {
-                        "value": {"anyOf": [{"type": "INTEGER", "nullable": true, "minimum": 0, "maximum": 8}, {"type": "string"}]}
+                        "value": {"anyOf": [{"type": "INTEGER", "nullable": true, "minimum": 0, "maximum": 8}, {"type": "STRING"}]}
                     }}}
             }
         }),
@@ -455,14 +455,29 @@ fn nullable_schema_conversion_follows_nested_schemas_and_resolved_references() {
 
 #[test]
 fn schema_conversion_preserves_native_ordinary_and_literal_values() {
-    for schema in [
-        json!({"type": "string", "description": "ordinary", "enum": ["a", "b"]}),
-        json!({"type": "STRING", "nullable": true, "format": "date"}),
-        json!({"type": "STRING", "nullable": false}),
-        json!({"type": "object", "default": {"type": ["string", "null"], "nullable": false},
-            "enum": [{"type": ["object", "null"]}], "example": {"type": ["array", "null"]}}),
+    // Each (schema, what Gemini is sent: a JSON Schema type name in the `Type` enum's spelling,
+    // instance literals untouched).
+    for (schema, expected) in [
+        (
+            json!({"type": "string", "description": "ordinary", "enum": ["a", "b"]}),
+            json!({"type": "STRING", "description": "ordinary", "enum": ["a", "b"]}),
+        ),
+        (
+            json!({"type": "STRING", "nullable": true, "format": "date"}),
+            json!({"type": "STRING", "nullable": true, "format": "date"}),
+        ),
+        (
+            json!({"type": "STRING", "nullable": false}),
+            json!({"type": "STRING", "nullable": false}),
+        ),
+        (
+            json!({"type": "object", "default": {"type": ["string", "null"], "nullable": false},
+                "enum": [{"type": ["object", "null"]}], "example": {"type": ["array", "null"]}}),
+            json!({"type": "OBJECT", "default": {"type": ["string", "null"], "nullable": false},
+                "enum": [{"type": ["object", "null"]}], "example": {"type": ["array", "null"]}}),
+        ),
     ] {
-        assert_schema_egress(schema.clone(), schema);
+        assert_schema_egress(schema, expected);
     }
 }
 
@@ -478,10 +493,15 @@ fn malformed_or_unsupported_schema_unions_are_not_narrowed() {
         json!({"type": [true, "null"]}),
         json!({"type": ["string", "null"], "nullable": false}),
         json!({"type": ["string", "null"], "nullable": "true"}),
-        json!({"type": "object", "properties": [{"type": ["string", "null"]}]}),
     ] {
         assert_schema_egress(schema.clone(), schema);
     }
+    // An object whose `properties` is no map: the type is still written in the `Type` enum's
+    // spelling, and the malformed member is left as it came.
+    assert_schema_egress(
+        json!({"type": "object", "properties": [{"type": ["string", "null"]}]}),
+        json!({"type": "OBJECT", "properties": [{"type": ["string", "null"]}]}),
+    );
 }
 
 #[test]
@@ -712,9 +732,9 @@ fn schema_instance_literals_are_opaque_to_every_schema_walk() {
         "default":literal,"enum":[literal],"example":literal,
         "properties":{"actual":{"$ref":"#/$defs/Thing","default":literal}},
         "anyOf":[{"type":"object","const":"remove","default":literal}]});
-    let expected = json!({"type":"object", "default":literal,"enum":[literal],"example":literal,
-        "properties":{"actual":{"type":"string","default":literal}},
-        "anyOf":[{"type":"object","default":literal}]});
+    let expected = json!({"type":"OBJECT", "default":literal,"enum":[literal],"example":literal,
+        "properties":{"actual":{"type":"STRING","default":literal}},
+        "anyOf":[{"type":"OBJECT","default":literal}]});
     assert_schema_egress(schema, expected);
 
     assert_schema_egress(

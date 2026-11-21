@@ -76,7 +76,7 @@ fn every_writer_emits_its_native_shape() {
             &tree::own(&g),
             "/generationConfig/responseSchema/properties/x/type"
         ),
-        Some(&json!("string"))
+        Some(&json!("STRING"))
     );
     assert!(
         tree::at(&tree::own(&g), "/response_format").is_none(),

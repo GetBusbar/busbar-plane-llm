@@ -18,7 +18,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 tp_setup "${CONFORMANCE_SUITE:-llm-cohere-sdk}"
 
 SDK="$TP_HOME/src/cohere"
-tp_stage_git "$SDK" https://github.com/cohere-ai/cohere-python 9e042ec65c7b9620b6b0566e55d129649d165b8a
+SDK=$(tp_source cohere-python "$SDK" https://github.com/cohere-ai/cohere-python 9e042ec65c7b9620b6b0566e55d129649d165b8a)
 tp_beranekio
 export PATH="$TP_HOME/tools/bin:/srv/eb/conformance/uv/bin:$PATH" UV_CACHE_DIR="/srv/eb/conformance/uv/cache"
 export UV_TOOL_DIR="$TP_HOME/tools/uv" UV_TOOL_BIN_DIR="$TP_HOME/tools/bin"
