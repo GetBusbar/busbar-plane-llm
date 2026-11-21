@@ -232,7 +232,7 @@ fn content_type(fields: HeadFields<'_>) -> String {
 }
 
 /// The two convenience surfaces: `/{name}/v1/messages` (a pool or model named in the path) and
-/// `/{provider}/{model}/v1/messages` (an ad-hoc route).
+/// `/{name}/{model}/v1/messages` (an ad-hoc route).
 enum Convenience {
     Named(String),
     Adhoc(String, String),
