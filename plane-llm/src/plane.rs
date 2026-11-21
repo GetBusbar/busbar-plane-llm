@@ -814,7 +814,7 @@ impl Llm {
         if flags & plane::P_HEAD != 0 {
             let head = head_of(bytes)?;
             relay.far_status = head.status;
-            relay.retry_after_s = head.retry_after_s;
+            relay.retry_after_s = head.retry_after(|| h.now_s());
             let fields: Vec<(&[u8], &[u8])> = head
                 .fields
                 .iter()
@@ -1383,7 +1383,60 @@ fn tool_count(arrived: &Arrived, has_tools: bool) -> u64 {
 pub(crate) struct Head<'a> {
     pub status: u16,
     pub retry_after_s: u64,
+    /// `Retry-After` written as an HTTP-date: the Unix second it names. The seconds to wait are that
+    /// second less the host's clock, read by the caller only when this is set.
+    pub retry_at_unix: Option<u64>,
     pub fields: Vec<(&'a str, &'a [u8])>,
+}
+
+impl Head<'_> {
+    /// The seconds the far end asks the caller to wait: `Retry-After` as delta-seconds, or as an
+    /// HTTP-date against `now_s` (the host's clock, read only for that form); 0 when absent or unread.
+    pub(crate) fn retry_after(&self, now_s: impl FnOnce() -> u64) -> u64 {
+        match self.retry_at_unix {
+            Some(at) => at.saturating_sub(now_s()),
+            None => self.retry_after_s,
+        }
+    }
+}
+
+/// The Unix second of an IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`, RFC 9110 section 5.6.7), or
+/// `None` for any other text.
+fn imf_fixdate_unix(text: &str) -> Option<u64> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut words = text.split_ascii_whitespace();
+    let (day_name, day, month, year, clock, zone) = (
+        words.next()?,
+        words.next()?,
+        words.next()?,
+        words.next()?,
+        words.next()?,
+        words.next()?,
+    );
+    if words.next().is_some() || zone != "GMT" || !day_name.ends_with(',') {
+        return None;
+    }
+    let day: i64 = day.parse().ok()?;
+    let month = i64::try_from(MONTHS.iter().position(|m| *m == month)?).ok()? + 1;
+    let year: i64 = year.parse().ok()?;
+    let mut parts = clock.split(':');
+    let hour: u64 = parts.next()?.parse().ok()?;
+    let minute: u64 = parts.next()?.parse().ok()?;
+    let second: u64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60
+    {
+        return None;
+    }
+    // Days from 1970-01-01 to the civil date (proleptic Gregorian, March-based year).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = u64::try_from(era * 146_097 + doe - 719_468).ok()?;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
 }
 
 /// Read a FROM_UPSTREAM P_HEAD: H_STATUS, then PAIR* (and core's generic facts, skipped).
@@ -1391,6 +1444,7 @@ pub(crate) fn head_of(bytes: &[u8]) -> Result<Head<'_>, Fail> {
     let mut head = Head {
         status: 0,
         retry_after_s: 0,
+        retry_at_unix: None,
         fields: Vec::new(),
     };
     for record in Records::new(bytes) {
@@ -1402,10 +1456,11 @@ pub(crate) fn head_of(bytes: &[u8]) -> Result<Head<'_>, Fail> {
             rtag::PAIR => {
                 let (name, value) = record.pair()?;
                 if name.eq_ignore_ascii_case("retry-after") {
-                    head.retry_after_s = std::str::from_utf8(value)
-                        .ok()
-                        .and_then(|v| v.trim().parse().ok())
-                        .unwrap_or(0);
+                    let text = std::str::from_utf8(value).ok().map(str::trim);
+                    match text.and_then(|v| v.parse().ok()) {
+                        Some(secs) => head.retry_after_s = secs,
+                        None => head.retry_at_unix = text.and_then(imf_fixdate_unix),
+                    }
                 }
                 head.fields.push((name, value));
             }

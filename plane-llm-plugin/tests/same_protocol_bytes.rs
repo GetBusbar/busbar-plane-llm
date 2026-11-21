@@ -230,17 +230,36 @@ const LANES: [Lane; 6] = [
     },
 ];
 
-/// The caller's own head beside the dialect's: every credential carrier busbar reads (for any dialect),
-/// the tenant selectors, hop-by-hop fields, a cookie and `accept`, plus fields only the caller knows.
+/// The credential carriers a caller of `dialect` sends: its own, as its SDK writes them. A real caller
+/// never sends another dialect's (`x-goog-api-key`, `x-api-key` and an AWS4 `authorization` each make the
+/// router detect that dialect, whatever the path), so the lanes together cover every governed field.
+fn credentials(dialect: &str) -> &'static [(&'static str, &'static str)] {
+    match dialect {
+        "anthropic" => &[
+            ("authorization", "Bearer bb-caller-key"),
+            ("x-api-key", "bb-caller-key"),
+        ],
+        "gemini" => &[
+            ("authorization", "Bearer bb-caller-key"),
+            ("x-goog-api-key", "bb-caller-key"),
+            ("x-goog-user-project", "caller-project"),
+        ],
+        "bedrock" => &[
+            ("authorization", "Bearer bb-caller-key"),
+            ("x-amz-date", "20261120T000000Z"),
+            ("x-amz-content-sha256", "UNSIGNED-PAYLOAD"),
+            ("x-amz-security-token", "caller-session"),
+        ],
+        _ => &[
+            ("authorization", "Bearer bb-caller-key"),
+            ("api-key", "bb-caller-key"),
+        ],
+    }
+}
+
+/// The caller's own head beside the dialect's and its credentials: the tenant selectors, hop-by-hop
+/// fields, a cookie and `accept`, plus fields only the caller knows.
 const CALLER_EXTRA: &[(&str, &str)] = &[
-    ("authorization", "Bearer bb-caller-key"),
-    ("x-api-key", "bb-caller-key"),
-    ("api-key", "bb-caller-key"),
-    ("x-goog-api-key", "bb-caller-key"),
-    ("x-goog-user-project", "caller-project"),
-    ("x-amz-date", "20261120T000000Z"),
-    ("x-amz-content-sha256", "UNSIGNED-PAYLOAD"),
-    ("x-amz-security-token", "caller-session"),
     ("openai-organization", "org-caller"),
     ("openai-project", "proj-caller"),
     ("proxy-authorization", "Basic Y2FsbGVyOmtleQ=="),
@@ -417,9 +436,14 @@ fn odd_body(lane: Lane, model: &str, stream: &str) -> Vec<u8> {
     body.into_bytes()
 }
 
-/// The caller's head on `lane`: the dialect's own fields, then [`CALLER_EXTRA`].
+/// The caller's head on `lane`: the dialect's own fields, its credentials, then [`CALLER_EXTRA`].
 fn caller_head(lane: Lane) -> Vec<(&'static str, &'static str)> {
-    lane.head.iter().chain(CALLER_EXTRA).copied().collect()
+    lane.head
+        .iter()
+        .chain(credentials(lane.dialect))
+        .chain(CALLER_EXTRA)
+        .copied()
+        .collect()
 }
 
 /// The request head fields the plane wrote for the member: none governed, every one only the caller knows
