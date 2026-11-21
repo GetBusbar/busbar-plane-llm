@@ -167,13 +167,5 @@
   ],
   "units": {
     "images": 1
-  },
-  "set": {
-    "gemini": [
-      {
-        "at": "/body/model",
-        "why": "the Gemini writer names the routed model in the body as well as the path"
-      }
-    ]
   }
 }

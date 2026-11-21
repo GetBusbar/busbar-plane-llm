@@ -681,5 +681,47 @@
   "units": {
     "input": 11,
     "output": 7
-  }
+  },
+  "dropped": [
+    {
+      "fact": "stop_sequences",
+      "caller": "anthropic",
+      "upstream": "responses",
+      "doc": "docs/protocols.md",
+      "says": "| Anthropic, OpenAI, Gemini, Bedrock, Cohere | stop sequences",
+      "audit": "egress.control_unrepresentable"
+    },
+    {
+      "fact": "stop_sequences",
+      "caller": "openai",
+      "upstream": "responses",
+      "doc": "docs/protocols.md",
+      "says": "| Anthropic, OpenAI, Gemini, Bedrock, Cohere | stop sequences",
+      "audit": "egress.control_unrepresentable"
+    },
+    {
+      "fact": "stop_sequences",
+      "caller": "gemini",
+      "upstream": "responses",
+      "doc": "docs/protocols.md",
+      "says": "| Anthropic, OpenAI, Gemini, Bedrock, Cohere | stop sequences",
+      "audit": "egress.control_unrepresentable"
+    },
+    {
+      "fact": "stop_sequences",
+      "caller": "bedrock",
+      "upstream": "responses",
+      "doc": "docs/protocols.md",
+      "says": "| Anthropic, OpenAI, Gemini, Bedrock, Cohere | stop sequences",
+      "audit": "egress.control_unrepresentable"
+    },
+    {
+      "fact": "stop_sequences",
+      "caller": "cohere",
+      "upstream": "responses",
+      "doc": "docs/protocols.md",
+      "says": "| Anthropic, OpenAI, Gemini, Bedrock, Cohere | stop sequences",
+      "audit": "egress.control_unrepresentable"
+    }
+  ]
 }

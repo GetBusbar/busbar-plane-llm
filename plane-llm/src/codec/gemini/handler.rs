@@ -73,12 +73,14 @@ impl RequestHandler for GeminiRequestHandler {
 
         let stream_aware =
             [OpVerb::CHAT, OpVerb::TRANSCRIPTION, OpVerb::SPEECH].contains(&ctx.operation);
-        let action = if stream_aware && ctx.stream {
-            FIELD_STREAM_GENERATE_CONTENT
-        } else {
-            FIELD_GENERATE_CONTENT
-        };
-        format!("{base}/{m}:{action}")
+        if stream_aware && ctx.stream {
+            // The plane reads a Gemini far end's stream only as server-sent events (the JSON-array
+            // framer re-frames those events for a caller that asked for an array), so a stream is
+            // always asked for with `alt=sse`, whoever the caller is.
+            let (key, value) = super::STREAM_QUERY;
+            return format!("{base}/{m}:{FIELD_STREAM_GENERATE_CONTENT}?{key}={value}");
+        }
+        format!("{base}/{m}:{FIELD_GENERATE_CONTENT}")
     }
     fn resolve_operation(&self, path: &str, body: &[u8]) -> Option<OpVerb> {
         if path.contains(":embedContent") || path.contains(":batchEmbedContents") {
@@ -326,6 +328,10 @@ leaf_op! {
     GeminiImage: COUNT_LABEL,
     ImageReqHandle = read_image_request,
     ImageRespHandle = read_image_response;
+    // A `:predict` PredictRequest is `instances` and `parameters` alone: the model rides the path.
+    fn egress_body_names_model(&self) -> bool {
+        false
+    }
     // Buffer the same-protocol non-stream 2xx body so the relay reads it with this op's reader:
     // Imagen is priced per image, so the answer bills its `images` count and a `usageMetadata`
     // beside it is never a billing basis (see `note_unbilled_usage_metadata`).

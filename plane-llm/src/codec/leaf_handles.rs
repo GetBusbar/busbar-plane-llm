@@ -87,6 +87,7 @@ macro_rules! leaf_handles {
             }
             leaf_handles!(@billing $resp_billing);
             leaf_handles!(@response_echo $resp);
+            leaf_handles!(@response_fill $resp);
             fn write_ingress_response(
                 &self,
                 _host: &dyn crate::codec::cells::CodecHost,
@@ -152,6 +153,25 @@ macro_rules! leaf_handles {
         }
     };
     (@response_echo $other:ident) => {};
+    // CreateEmbeddingResponse requires `model`: a far end whose answer names none (Bedrock Titan,
+    // Cohere, Gemini) is answered under the name the caller sent, as a chat answer is.
+    (@response_fill EmbeddingsRespHandle) => {
+        fn fill_response_model_if_absent(&mut self, model: &str) {
+            if !model.is_empty() && self.0.model.as_deref().is_none_or(str::is_empty) {
+                self.0.model = Some(model.to_string());
+            }
+        }
+    };
+    // ImagesResponse requires `created`: a far end whose answer states none (Bedrock, Gemini
+    // `:predict`) is stamped when the plane answers, as a chat answer is.
+    (@response_fill ImageRespHandle) => {
+        fn prepare_for_ingress(&mut self, _ingress_protocol: &str, now_epoch: u64) {
+            if self.0.created.is_none() {
+                self.0.created = Some(now_epoch);
+            }
+        }
+    };
+    (@response_fill $other:ident) => {};
     (@representable TranscriptionReqHandle) => {
         fn egress_representable(&self, target: &str) -> Result<(), String> {
             transcription_format_refusal(&self.0, target).map_or(Ok(()), Err)

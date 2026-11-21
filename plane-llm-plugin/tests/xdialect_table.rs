@@ -151,6 +151,25 @@ fn unpinned(dialect: &str, op: &str, kind: MessageKind) -> bool {
         .any(|(d, o, k, _)| *d == dialect && *o == op && *k == kind)
 }
 
+/// The one event a dialect's documentation defines outside its pinned document's event union, and the
+/// line of the plane's documentation that says the plane writes it: Anthropic's streaming guide
+/// documents `ping` (exactly `{"type":"ping"}`, under its own SSE event name) beside the published
+/// `MessageStreamEvent` union, which omits it, and real Anthropic streams carry it; the plane keeps
+/// writing it on a translated Anthropic stream (docs/protocols.md, Spec fidelity). An Anthropic
+/// caller's stream is read against both documents; any other event still holds to the union.
+const STREAMING_GUIDE_EVENT: (&str, &str, &str) = ("anthropic", "ping", r#"{"type":"ping"}"#);
+const STREAMING_GUIDE_DOC: (&str, &str) = (
+    "docs/protocols.md",
+    "the two events its streaming guide documents outside it (`ping`, exactly",
+);
+
+fn streaming_guide_event(caller: &str, name: Option<&str>, data: &Value) -> bool {
+    let (dialect, event, body) = STREAMING_GUIDE_EVENT;
+    caller == dialect
+        && name == Some(event)
+        && serde_json::from_str::<Value>(body).is_ok_and(|want| *data == want)
+}
+
 /// The audit action a dropped control or member writes (`plane.rs` DROPPED_CONTROL).
 const DROPPED: &str = "egress.control_unrepresentable";
 /// The fee class every opened unit states (`describe.rs` FEE_CLASS): no case's units.
@@ -656,6 +675,9 @@ fn a_case_and_its_stream_twin_bill_alike() {
 fn every_dropped_fact_names_a_line_of_the_plane_documentation() {
     let table = table();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let (guide_doc, guide_says) = STREAMING_GUIDE_DOC;
+    spec::named_line(guide_doc, &read(&root.join(guide_doc)), guide_says)
+        .unwrap_or_else(|e| panic!("the streaming-guide event the cells admit: {e}"));
     for case in table.cases.values() {
         for dropped in &case.read.dropped {
             let doc = read(&root.join(&dropped.doc));
@@ -1817,6 +1839,9 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
                         faults.push(fault(3, format!("event {at} the caller reads is not JSON")))
                     }
                     Ok(json) => {
+                        if streaming_guide_event(&cell.caller, event.name.as_deref(), &json) {
+                            continue;
+                        }
                         if let Err(why) =
                             table
                                 .shapes
