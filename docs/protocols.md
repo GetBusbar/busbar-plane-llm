@@ -124,7 +124,7 @@ Nothing else changes in your application code. The SDK still calls the same meth
 
 ```
 POST /{name}/v1/messages
-POST /{provider}/{model}/v1/messages
+POST /{name}/{model}/v1/messages
 ```
 
 `{name}` resolves first against your configured pools, then against your configured models. The two-segment form (`{provider}/{model}`) is an ad-hoc direct route that bypasses pool configuration and hits a specific provider+model pair directly: useful for debugging or for models you don't need to pool.
@@ -453,7 +453,7 @@ Because the body does not carry `"model"` or `"stream"`, Busbar injects them int
 
 ### `anthropic`, routed by path, handled separately
 
-Anthropic ingress takes its pool-or-model name from the URL (`{name}` in `/{name}/v1/messages`), so like the path-model protocols the model field in the Anthropic body does not drive routing. But it is handled by its own handlers rather than the shared body/path-model code: `ingress::named` for `/{name}/v1/messages` and `ingress::adhoc` for the two-segment ad-hoc form (`/{provider}/{model}/v1/messages`).
+Anthropic ingress takes its pool-or-model name from the URL (`{name}` in `/{name}/v1/messages`), so like the path-model protocols the model field in the Anthropic body does not drive routing. But it is handled by its own handlers rather than the shared body/path-model code: `ingress::named` for `/{name}/v1/messages` and `ingress::adhoc` for the two-segment ad-hoc form (`/{name}/{model}/v1/messages`).
 
 ---
 

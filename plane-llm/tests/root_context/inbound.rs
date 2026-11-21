@@ -230,8 +230,8 @@ async fn actual_http_routes_claim_declared_paths_and_reject_unknown_prefixes() {
     for (path, pattern) in [
         ("/v1/messages", "/v1/messages"),
         ("/v1/chat/completions", "/v1/chat/completions"),
-        ("/priced-context/v1/messages", "/{pool}/v1/messages"),
-        ("/wire/m0/v1/messages", "/{provider}/{model}/v1/messages"),
+        ("/priced-context/v1/messages", "/{name}/v1/messages"),
+        ("/wire/m0/v1/messages", "/{name}/{model}/v1/messages"),
     ] {
         let line = match published.guests.matched("POST", path, &[]) {
             Matched::Line(line) => line,
