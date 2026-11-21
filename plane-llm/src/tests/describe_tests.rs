@@ -623,8 +623,8 @@ fn the_documented_spans_are_stated() {
             ("/v1/models/{*rest}", "gemini_ingress"),
             ("/model/{model}/converse", "bedrock_converse"),
             ("/model/{model}/converse-stream", "bedrock_converse_stream"),
-            ("/{pool}/v1/messages", "named"),
-            ("/{provider}/{model}/v1/messages", "adhoc"),
+            ("/{name}/v1/messages", "named"),
+            ("/{name}/{model}/v1/messages", "adhoc"),
         ]
     );
     for r in ROUTES.iter().filter(|r| r.path == "/v1/messages") {
