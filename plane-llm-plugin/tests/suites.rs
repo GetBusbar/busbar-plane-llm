@@ -236,3 +236,49 @@ fn the_image_states_its_members_groups_and_legacy_classes() {
     .collect();
     assert_eq!(legacy, expected);
 }
+
+/// SIGV4-REFUSE-STATUS: every Bedrock runtime route (`/model/{model}/<op>`) asks core to render each of
+/// its refusals through the plane (D_REFUSAL_ENVELOPE, `RouteHeaderRec` with no tail), so a caller whose
+/// SigV4 signature core refuses before any dial hears Bedrock's documented 403 with
+/// `x-amzn-errortype`, not core's neutral 401. No other route states one: core's envelope stays theirs.
+#[test]
+fn the_bedrock_routes_and_only_they_state_their_refusal_envelope() {
+    use busbar_plugin_abi::plane::tag as t;
+    let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
+        &busbar_plane_llm::PLUGIN,
+        FakeNeeds::new(),
+    )
+    .expect("admitted");
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("describe");
+    let word = |body: &[u8], at: usize| {
+        u32::from_le_bytes(body[at * 4..at * 4 + 4].try_into().expect("a word"))
+    };
+    let mut bedrock: Vec<u32> = described
+        .items
+        .iter()
+        .filter(|(tag, body)| *tag == t::D_ROUTE && body.len() > 16)
+        .filter(|(_, body)| body[16..].starts_with(b"/model/"))
+        .map(|(_, body)| word(body, 0))
+        .collect();
+    bedrock.sort_unstable();
+    assert_eq!(bedrock.len(), 5, "the five Bedrock runtime operations");
+    let envelopes: Vec<&Vec<u8>> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == t::D_REFUSAL_ENVELOPE)
+        .map(|(_, body)| body)
+        .collect();
+    assert!(
+        envelopes.iter().all(|b| b.len() == 8 && word(b, 1) == 0),
+        "a refusal envelope item is one route id and a reserved zero"
+    );
+    let mut declared: Vec<u32> = envelopes.iter().map(|b| word(b, 0)).collect();
+    declared.sort_unstable();
+    assert_eq!(
+        declared, bedrock,
+        "exactly one per Bedrock route, none elsewhere"
+    );
+}
