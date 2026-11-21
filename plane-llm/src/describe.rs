@@ -71,6 +71,11 @@ pub(crate) struct Route {
     /// only where the far end bills nothing for the answer (Anthropic's token count): the unit still
     /// counts the request against the key's limits and is audited, and nothing is priced.
     pub states_usage: bool,
+    /// The route asks core to render every refusal on it through `render(RENDER_REFUSAL)`
+    /// (D_REFUSAL_ENVELOPE), those decided before the plane is called included: set where the route's
+    /// dialect documents its own status for an unverified caller and core's verdict must wear it
+    /// (Bedrock: 403 with `x-amzn-errortype`). Elsewhere core's neutral envelope answers.
+    pub refusal_envelope: bool,
 }
 
 /// The route ids, one per surface (what `request` switches on).
@@ -171,12 +176,16 @@ pub(crate) const ROUTES: &[Route] = &[
     // catch-all beside any `/model/{model}/<op>` path). A Bedrock caller signs each request with SigV4 in
     // `authorization`: not a Standard Webhooks signature, so AUTH_PRINCIPAL with the credential header
     // stated (§12.11 route credential header). The two operations the documented spans name carry them.
+    // Each states its refusal envelope: a caller core refuses unverified (no, bad or tampered signature)
+    // hears Bedrock's documented 403 and `x-amzn-errortype` (`refusal::status_for`), not core's 401.
     Route {
         cred_header: Some("authorization"),
+        refusal_envelope: true,
         ..data(id::BEDROCK, POST, "/model/{model}/invoke")
     },
     Route {
         cred_header: Some("authorization"),
+        refusal_envelope: true,
         ..data(
             id::BEDROCK_INVOKE_STREAM,
             POST,
@@ -187,6 +196,7 @@ pub(crate) const ROUTES: &[Route] = &[
         // Bedrock does not bill a token count: the unit counts the request and seals its audit record,
         // and nothing is priced (as Anthropic's count).
         cred_header: Some("authorization"),
+        refusal_envelope: true,
         states_usage: false,
         ..data(
             id::BEDROCK_COUNT_TOKENS,
@@ -196,11 +206,13 @@ pub(crate) const ROUTES: &[Route] = &[
     },
     Route {
         cred_header: Some("authorization"),
+        refusal_envelope: true,
         span: Some("bedrock_converse"),
         ..data(id::BEDROCK_CONVERSE, POST, "/model/{model}/converse")
     },
     Route {
         cred_header: Some("authorization"),
+        refusal_envelope: true,
         span: Some("bedrock_converse_stream"),
         ..data(
             id::BEDROCK_CONVERSE_STREAM,
@@ -298,6 +310,7 @@ const fn data(id: u32, methods: u32, path: &'static str) -> Route {
         span: None,
         admission: Admission::walk(KIND_POOL),
         states_usage: true,
+        refusal_envelope: false,
     }
 }
 
@@ -315,6 +328,7 @@ const fn admin(id: u32, path: &'static str) -> Route {
         span: None,
         admission: Admission::free(),
         states_usage: false,
+        refusal_envelope: false,
     }
 }
 
@@ -646,6 +660,13 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
                 _r: 0,
             };
             d.item(tag::D_ROUTE_SPAN, &body_of(&rec, span.as_bytes()));
+        }
+        if route.refusal_envelope {
+            let rec = plane::RouteHeaderRec {
+                route: route.id,
+                _r: 0,
+            };
+            d.item(tag::D_REFUSAL_ENVELOPE, &body_of(&rec, &[]));
         }
     }
     for dialect in dialect_words() {
