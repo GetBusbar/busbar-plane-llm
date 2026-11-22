@@ -1,19 +1,18 @@
 //! The one seam every usage/billing count read in this crate goes through.
 
+use crate::codec::wire::Json;
 use busbar_contract::Count;
 
-/// Read the original decimal spelling retained by serde_json's arbitrary_precision feature.
-pub fn read_count(v: &serde_json::Value) -> Option<Count> {
-    let serde_json::Value::Number(number) = v else {
-        return None;
-    };
-    Count::parse(number.as_str())
-        .ok()
+/// Read a count from the number's original decimal spelling (its lexeme), in whichever reading
+/// the value is: the span reader, the plane's tree or the legacy tree.
+pub fn read_count<'a, J: Json<'a>>(v: J) -> Option<Count> {
+    v.lexeme(|spelled| Count::parse(spelled).ok())
+        .flatten()
         .filter(|n| !n.is_negative())
 }
 
 /// Legacy integer projection: fractional counts are never truncated or rounded.
-pub fn read_count_u64(v: &serde_json::Value) -> Option<u64> {
+pub fn read_count_u64<'a, J: Json<'a>>(v: J) -> Option<u64> {
     let count = read_count(v)?;
     (count.micros() % 1_000_000 == 0)
         .then(|| u64::try_from(count.micros() / 1_000_000).ok())
