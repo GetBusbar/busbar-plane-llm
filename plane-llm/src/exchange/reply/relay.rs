@@ -307,6 +307,16 @@ impl Relay {
         self.defer_nonstream
     }
 
+    /// OUTPUT-GATE: the far end's whole non-stream body, as the relay's bounded usage copy holds it until
+    /// [`Relay::end`]. `None` for a stream, a translated relay, or a body past the cap (not held whole).
+    pub(super) fn whole_body(&self) -> Option<&[u8]> {
+        (!self.far_is_stream
+            && self.translate.is_none()
+            && !self.nonstream_buf_truncated
+            && !self.nonstream_buf.is_empty())
+        .then_some(self.nonstream_buf.as_slice())
+    }
+
     /// FEED one far-end piece. The second value is `true` on the one piece that first pushed the
     /// retained prefix of a same-dialect whole body over the cap. Billing members continue to be
     /// captured independently with bounded memory and original-root custody.

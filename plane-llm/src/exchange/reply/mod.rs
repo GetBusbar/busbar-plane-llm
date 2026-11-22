@@ -529,6 +529,15 @@ impl Reply {
                         tap_fault: None,
                     };
                 }
+                if matches!(self.output, Output::Wanted) {
+                    // OUTPUT-GATE: a same-dialect answer relayed byte for byte is read into the models IR
+                    // from the whole body its usage copy holds until END; the caller's bytes are unchanged.
+                    if let Some(document) = relay.whole_body().and_then(|body| {
+                        output::of_body(host, ctx.lane.dialect, ctx.arrived.operation, body)
+                    }) {
+                        self.output = Output::Stated(document);
+                    }
+                }
                 let partial = relay.partial();
                 let failed_generation = relay.failed_generation(ctx.lane.dialect);
                 let end = relay.end(host);
