@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Suite llm-anthropic-sdk: the third-party judge for the Anthropic dialect, run AS ITS AUTHORS PROVIDE IT on the
-# conformance build machine (line `conf`, /srv/eb/conformance). Third-party suites are exempt from the no-Python
+# conformance build machine (the conformance-product job). Third-party suites are exempt from the no-Python
 # rule only there; this launcher is never run on a developer's Mac.
 #
 # Judge: anthropics/anthropic-sdk-python v2.11.0 (bf5a883fbb7b31eedeed348c9056a61e8574ff90, MIT; Stainless), its own
@@ -25,7 +25,7 @@ tp_setup "${CONFORMANCE_SUITE:-llm-anthropic-sdk}"
 
 SDK="$TP_HOME/src/anthropic-sdk"
 SDK=$(tp_source anthropic-sdk "$SDK" https://github.com/anthropics/anthropic-sdk-python bf5a883fbb7b31eedeed348c9056a61e8574ff90)
-export PATH="/srv/eb/conformance/uv/bin:$PATH" UV_CACHE_DIR="/srv/eb/conformance/uv/cache"
+tp_uv anthropic-sdk
 # the judge asks for an interpreter >= 3.14.0; with none installed uv fetches the newest, on which the SDK's pinned wheels do not build
 # 3.15 has no wheels for the pinned dependencies, so only 3.14 is installed in this uv home and no download is allowed
 uv python install 3.14 > "$CONFORMANCE_OUT/interpreter-install.log" 2>&1
