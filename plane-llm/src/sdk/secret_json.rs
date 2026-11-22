@@ -6,17 +6,14 @@
 //! A JSON document that may carry a secret (an invocation's arguments, a source's extra values) is
 //! never parsed into a tree: a tree's short strings and keys sit inline in its nodes and its parse
 //! keeps a copy of the document, and neither can be wiped. It is held as one canonical text in a
-//! wiping buffer, [`SecretJson`], and read on demand through the borrowed reader
-//! (`json::from_slice_borrowed`) into a caller's wiping arena: a [`JsonView`] or a typed value
-//! borrows every string, key and number lexeme from the text or the arena, and copies none of
-//! them.
+//! wiping buffer, [`SecretJson`], made canonical through the borrowed reader
+//! (`json::from_slice_borrowed`) into a wiping arena: a [`JsonView`] borrows every string, key and
+//! number lexeme from the text or the arena, and copies none of them.
 //!
-//! Text moves in only from custody ([`SecretJson::from_secure`]) or from a public tree
-//! ([`SecretJson::from_public`]), and out only into custody ([`SecretJson::into_secure`],
-//! [`SecretJson::write_into`], [`SecretJson::take_str`]). There is no conversion from or to a
-//! `String`, a `&str` or a `json::Value`. Non-secret JSON keeps the plain facade.
+//! Text moves in only from custody ([`SecretJson::from_secure`]) and is read only as its canonical
+//! text, borrowed ([`SecretJson::as_json`]). There is no conversion from or to a `String`, a `&str`
+//! or a `json::Value`. Non-secret JSON keeps the plain facade.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::marker::PhantomData;
@@ -103,18 +100,6 @@ impl SecretJson {
         Ok(Self::adopt(out, view.depth()))
     }
 
-    /// The canonical text of a public tree: for fixtures, and for a caller that builds its
-    /// arguments from a plain tree of its own. Never for text that
-    /// arrived in custody; that is [`Self::from_secure`].
-    ///
-    /// # Errors
-    /// A tree the JSON writer refuses, or one nested deeper than `json::MAX_JSON_DEPTH`.
-    pub fn from_public(tree: &json::Value) -> Result<Self, json::Error> {
-        let mut text = SecureVec::new();
-        json::to_writer(&mut text, tree)?;
-        Self::from_secure(text).map_err(<json::Error as serde::ser::Error>::custom)
-    }
-
     /// The writer's bytes, adopted: they are UTF-8 by construction (strings it was handed as `&str`
     /// and ASCII punctuation).
     fn adopt(out: SecureVec, depth: usize) -> Self {
@@ -129,62 +114,6 @@ impl SecretJson {
     #[must_use]
     pub fn as_json(&self) -> &str {
         self.text.as_str()
-    }
-
-    /// The document as a borrowed [`JsonView`]: its strings borrow the text, or `arena` where an
-    /// escape had to be decoded. `arena` is grown to the text's length when it is shorter; it is a
-    /// wiping buffer, so the decoded bytes are wiped when it drops.
-    ///
-    /// # Errors
-    /// None for a document in custody; the reader's refusal is passed through.
-    pub fn view<'a>(
-        &'a self,
-        arena: &'a mut SecureVec,
-    ) -> Result<JsonView<'a>, json::BorrowedError> {
-        self.decode(arena)
-    }
-
-    /// The document read into `T`, borrowed as [`Self::view`] is. `T` keeps its text as `&'a str`,
-    /// `json::BorrowedRaw<'a>` or [`JsonView<'a>`], or in custody (`SecureString`, `SecureVec`, or a
-    /// struct of them that wipes on drop). A `T` that owns a `String`, `Vec<u8>`, `Box<str>`,
-    /// `Cow::Owned` or `json::Value` would make a plain copy, and is not allowed here (busbar#464).
-    ///
-    /// # Errors
-    /// A document `T` refuses, as fixed words and a position.
-    pub fn decode<'a, T: Deserialize<'a>>(
-        &'a self,
-        arena: &'a mut SecureVec,
-    ) -> Result<T, json::BorrowedError> {
-        let len = self.text.len();
-        if arena.len() < len {
-            *arena = SecureVec::zeroed(len);
-        }
-        let read = json::from_slice_borrowed(self.text.as_bytes(), &mut arena[..]);
-        wipe_stack(self.depth);
-        read
-    }
-
-    /// The string at the JSON pointer `pointer`, copied once into custody; `None` when nothing is
-    /// there or it is not a string.
-    #[must_use]
-    pub fn take_str(&self, pointer: &str) -> Option<SecureString> {
-        let mut arena = SecureVec::new();
-        let view = self.view(&mut arena).ok()?;
-        match view.pointer(pointer)? {
-            JsonView::Str(text) => Some(SecureString::from(*text)),
-            _ => None,
-        }
-    }
-
-    /// Append the canonical text to `out` (an egress body in custody).
-    pub fn write_into(&self, out: &mut SecureVec) {
-        out.extend_from_slice(self.text.as_bytes());
-    }
-
-    /// The canonical text's bytes, still in custody, without a copy.
-    #[must_use]
-    pub fn into_secure(self) -> SecureVec {
-        self.text.into_bytes()
     }
 }
 
@@ -277,39 +206,6 @@ impl<'a> JsonView<'a> {
             }
             _ => 0,
         }
-    }
-
-    /// The value at the JSON pointer `pointer` (RFC 6901: `""` is this value; `/`-separated
-    /// tokens, `~1` for `/` and `~0` for `~`; an array index is decimal without a leading zero).
-    #[must_use]
-    pub fn pointer(&self, pointer: &str) -> Option<&JsonView<'a>> {
-        if pointer.is_empty() {
-            return Some(self);
-        }
-        pointer
-            .strip_prefix('/')?
-            .split('/')
-            .try_fold(self, |at, token| {
-                let token: Cow<'_, str> = if token.contains('~') {
-                    Cow::Owned(token.replace("~1", "/").replace("~0", "~"))
-                } else {
-                    Cow::Borrowed(token)
-                };
-                match at {
-                    JsonView::Object(members) => members.get(token.as_ref()),
-                    JsonView::Array(items) => {
-                        let index = token.as_ref();
-                        let decimal = !index.is_empty()
-                            && index.bytes().all(|b| b.is_ascii_digit())
-                            && (index == "0" || !index.starts_with('0'));
-                        decimal
-                            .then(|| index.parse::<usize>().ok())
-                            .flatten()
-                            .and_then(|at| items.get(at))
-                    }
-                    _ => None,
-                }
-            })
     }
 }
 

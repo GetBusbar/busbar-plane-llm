@@ -6,22 +6,17 @@
 use crate::sdk::ir::facts::IrFacts;
 use crate::sdk::ir::handle::sealed::Sealed;
 use crate::sdk::ir::handle::IrHandle;
-use crate::sdk::ir::invoke::{InvokeReq, InvokeResp};
-use crate::sdk::ir::subscribe::{SubscribeReq, SubscribeResp};
-use busbar_contract::billing::Billing;
+use crate::sdk::ir::invoke::InvokeReq;
+use crate::sdk::ir::subscribe::SubscribeReq;
 use std::sync::Arc;
 
 /// The request payload is held behind an `Arc` because `facts()` must hand back an OWNED
 pub struct InvokeReqHandle(pub Arc<InvokeReq>);
-pub struct InvokeRespHandle(pub InvokeResp);
 /// Shared for the same reason as [`InvokeReqHandle`].
 pub struct SubscribeReqHandle(pub Arc<SubscribeReq>);
-pub struct SubscribeRespHandle(pub SubscribeResp);
 
 impl Sealed for InvokeReqHandle {}
-impl Sealed for InvokeRespHandle {}
 impl Sealed for SubscribeReqHandle {}
-impl Sealed for SubscribeRespHandle {}
 
 impl IrHandle for InvokeReqHandle {
     fn facts(&self) -> Box<dyn IrFacts + Send + Sync> {
@@ -29,21 +24,9 @@ impl IrHandle for InvokeReqHandle {
     }
 }
 
-impl IrHandle for InvokeRespHandle {
-    fn billing(&self) -> Option<Billing> {
-        Some(Billing::Flat)
-    }
-}
-
 impl IrHandle for SubscribeReqHandle {
     fn facts(&self) -> Box<dyn IrFacts + Send + Sync> {
         Box::new(Arc::clone(&self.0))
-    }
-}
-
-impl IrHandle for SubscribeRespHandle {
-    fn billing(&self) -> Option<Billing> {
-        Some(Billing::Flat)
     }
 }
 
