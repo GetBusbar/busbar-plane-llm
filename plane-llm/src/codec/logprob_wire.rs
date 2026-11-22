@@ -7,6 +7,7 @@
 
 use crate::codec::ir::{IrTokenLogprob, IrTopLogprob};
 use crate::codec::keys;
+use crate::codec::wire::{Json, Kind};
 
 fn malformed(field: &'static str) {
     crate::codec::drops::writer_drop!(
@@ -44,14 +45,12 @@ pub(crate) fn drop_unrepresentable_ask(
     }
 }
 
-fn read_bytes(entry: &serde_json::Value) -> Result<(Option<Vec<u8>>, bool), ()> {
-    match entry.get(keys::BYTES) {
+fn read_bytes<'a, J: Json<'a>>(entry: J) -> Result<(Option<Vec<u8>>, bool), ()> {
+    match entry.member(keys::BYTES) {
         None => Ok((None, false)),
-        Some(serde_json::Value::Null) => Ok((None, true)),
-        Some(value) => value
-            .as_array()
-            .ok_or(())?
-            .iter()
+        Some(value) if value.kind() == Kind::Null => Ok((None, true)),
+        Some(value) if value.kind() == Kind::Array => value
+            .elems()
             .map(|byte| {
                 byte.as_u64()
                     .and_then(|byte| u8::try_from(byte).ok())
@@ -59,15 +58,16 @@ fn read_bytes(entry: &serde_json::Value) -> Result<(Option<Vec<u8>>, bool), ()> 
             })
             .collect::<Result<Vec<_>, _>>()
             .map(|bytes| (Some(bytes), false)),
+        Some(_) => Err(()),
     }
 }
 
-fn read_entry(entry: &serde_json::Value) -> Option<IrTopLogprob> {
-    let token = entry.get(keys::TOKEN).and_then(|value| value.as_str());
-    let logprob = entry.get(keys::LOGPROB).and_then(|value| value.as_f64());
+fn read_entry<'a, J: Json<'a>>(entry: J) -> Option<IrTopLogprob> {
+    let token = entry.member(keys::TOKEN).and_then(J::text);
+    let logprob = entry.member(keys::LOGPROB).and_then(J::as_f64);
     match (token, logprob, read_bytes(entry)) {
         (Some(token), Some(logprob), Ok((bytes, bytes_null))) => Some(IrTopLogprob {
-            token: token.to_string(),
+            token: token.into_owned(),
             logprob,
             bytes,
             bytes_null,
@@ -80,31 +80,38 @@ fn read_entry(entry: &serde_json::Value) -> Option<IrTopLogprob> {
 }
 
 /// OpenAI's `logprobs` object to neutral IR entries. Byte vectors are all-or-nothing: filtering an
-/// invalid cell would change the token's byte sequence.
-pub fn read_token_logprobs(v: Option<&serde_json::Value>) -> Vec<IrTokenLogprob> {
-    let entries = match v.and_then(|logprobs| logprobs.get(keys::CONTENT)) {
-        None | Some(serde_json::Value::Null) => return Vec::new(),
-        Some(content) => match content.as_array() {
-            Some(entries) => entries,
-            None => {
-                malformed("content");
-                return Vec::new();
-            }
-        },
+/// invalid cell would change the token's byte sequence. Read in place from a span or a tree alike
+/// ([`Json`]).
+pub fn read_token_logprobs<'a, J: Json<'a>>(v: Option<J>) -> Vec<IrTokenLogprob> {
+    read_logprob_content(v.and_then(|logprobs| logprobs.member(keys::CONTENT)))
+}
+
+/// The `content` array of a `logprobs` object (a Responses part's `logprobs` array is this array
+/// itself) to neutral IR entries, as [`read_token_logprobs`].
+pub fn read_logprob_content<'a, J: Json<'a>>(content: Option<J>) -> Vec<IrTokenLogprob> {
+    let content = match content {
+        None => return Vec::new(),
+        Some(content) if content.kind() == Kind::Null => return Vec::new(),
+        Some(content) if content.kind() == Kind::Array => content,
+        Some(_) => {
+            malformed("content");
+            return Vec::new();
+        }
     };
-    entries
-        .iter()
+    content
+        .elems()
         .filter_map(|entry| {
             let chosen = read_entry(entry)?;
-            let top = match entry.get(keys::TOP_LOGPROBS) {
-                None | Some(serde_json::Value::Null) => Vec::new(),
-                Some(top) => match top.as_array() {
-                    Some(top) => top.iter().filter_map(read_entry).collect(),
-                    None => {
-                        malformed("top_logprobs");
-                        Vec::new()
-                    }
-                },
+            let top = match entry.member(keys::TOP_LOGPROBS) {
+                None => Vec::new(),
+                Some(top) if top.kind() == Kind::Null => Vec::new(),
+                Some(top) if top.kind() == Kind::Array => {
+                    top.elems().filter_map(read_entry).collect()
+                }
+                Some(_) => {
+                    malformed("top_logprobs");
+                    Vec::new()
+                }
             };
             Some(IrTokenLogprob {
                 token: chosen.token,

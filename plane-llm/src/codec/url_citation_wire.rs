@@ -5,6 +5,9 @@
 //! codecs, in a module named for the mechanism so neither dialect imports the other (design F3
 //! self-contained).
 
+use crate::codec::wire::Json;
+use std::borrow::Cow;
+
 /// Build a Responses `annotations` array from the IR citations annotating a span of assistant text
 /// (the flat `UrlCitationBody`).
 pub fn url_annotations(
@@ -102,33 +105,34 @@ pub(crate) fn citation_span(
 
 /// Read an OpenAI-family `annotations` array (`url_citation` entries) into IR citations, shared by
 /// the Chat and Responses readers (mirroring `url_annotations` in the write direction).
-pub fn read_url_annotations(annotations: &serde_json::Value) -> Vec<crate::codec::ir::IrCitation> {
+/// Read in place from a span or a tree alike ([`Json`]).
+pub fn read_url_annotations<'a, J: Json<'a>>(annotations: J) -> Vec<crate::codec::ir::IrCitation> {
     let mut out = Vec::new();
-    let Some(arr) = annotations.as_array() else {
-        return out;
-    };
-    for entry in arr {
-        if entry.get("type").and_then(|t| t.as_str()) != Some("url_citation") {
+    for entry in annotations.elems() {
+        if !entry
+            .member("type")
+            .is_some_and(|t| t.text_is("url_citation"))
+        {
             continue;
         }
 
-        let citation = entry.get("url_citation").unwrap_or(entry);
+        let citation = entry.member("url_citation").unwrap_or(entry);
 
         let Some(url) = citation
-            .get("url")
-            .and_then(|u| u.as_str())
+            .member("url")
+            .and_then(J::text)
             .filter(|u| !u.is_empty())
         else {
             continue;
         };
         let title = citation
-            .get("title")
-            .and_then(|t| t.as_str())
+            .member("title")
+            .and_then(J::text)
             .filter(|t| !t.is_empty())
-            .map(String::from);
+            .map(Cow::into_owned);
         let (start_index, end_index) = match (
-            citation.get("start_index").and_then(|v| v.as_i64()),
-            citation.get("end_index").and_then(|v| v.as_i64()),
+            citation.member("start_index").and_then(J::as_i64),
+            citation.member("end_index").and_then(J::as_i64),
         ) {
             (Some(s), Some(e)) if s >= 0 && e >= s => (Some(s), Some(e)),
             _ => (None, None),
@@ -138,7 +142,7 @@ pub fn read_url_annotations(annotations: &serde_json::Value) -> Vec<crate::codec
             kind: Some("web_search_result_location".to_string()),
             cited_text: None,
             title,
-            url: Some(url.to_string()),
+            url: Some(url.into_owned()),
             document_index: None,
             start_index,
             end_index,

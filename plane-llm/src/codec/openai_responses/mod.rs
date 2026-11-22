@@ -537,9 +537,7 @@ fn write_responses_event_logprobs(lps: &[crate::codec::ir::IrTokenLogprob]) -> V
 fn read_responses_logprobs(v: Option<&Value>) -> Vec<crate::codec::ir::IrTokenLogprob> {
     match v {
         Some(arr) if arr.as_array().is_some_and(|entries| !entries.is_empty()) => {
-            // The shared reader takes the serde tree (a bridge, #13 F4 deletes it).
-            let wrapped = legacy::from_contract(&json!({ (keys::CONTENT): arr }));
-            crate::codec::logprob_wire::read_token_logprobs(wrapped.as_ref())
+            crate::codec::logprob_wire::read_logprob_content(Some(arr))
         }
         _ => Vec::new(),
     }
@@ -2288,12 +2286,9 @@ fn wire_total(usage: &crate::codec::ir::IrUsage, classes: &[&str], whole: u64) -
     legacy::to_contract(&usage.wire_total(classes, whole)).unwrap_or_default()
 }
 
-/// The URL citations of an `annotations` array. The shared reader takes the serde tree (a bridge at that
-/// boundary, #13 F4 deletes it).
+/// The URL citations of an `annotations` array, read where it lies in the plane's tree.
 fn url_annotations(annotations: &Value) -> Vec<crate::codec::ir::IrCitation> {
-    legacy::from_contract(annotations)
-        .map(|tree| super::url_citation_wire::read_url_annotations(&tree))
-        .unwrap_or_default()
+    super::url_citation_wire::read_url_annotations(annotations)
 }
 
 /// The URL citations of an IR text block as `url_citation` annotations, as the plane's trees (the shared
