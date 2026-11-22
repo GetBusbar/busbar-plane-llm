@@ -4,7 +4,6 @@
 //! THE SUBSCRIBE IR data — the `OpVerb::SUBSCRIBE` request/response pair.
 
 use super::SourceScopedExtra;
-use crate::sdk::operation::OpVerb;
 use serde_json::Value;
 
 /// WHICH WAY THE REGISTRATION MOVES. Not a boolean: `subscribe: false` reads as "this is not a
@@ -46,14 +45,6 @@ pub struct SubscribeResp {
 
 /// THE SUBSCRIBE FAMILY'S WALK — this IR's answer to [`crate::sdk::ir::facts::IrFacts`]. The one
 impl crate::sdk::ir::facts::IrFacts for SubscribeReq {
-    fn verb(&self) -> OpVerb {
-        OpVerb::SUBSCRIBE
-    }
-
-    fn wants_stream(&self) -> bool {
-        false
-    }
-
     fn end_user(&self) -> Option<&str> {
         None
     }

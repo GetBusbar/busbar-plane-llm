@@ -473,30 +473,6 @@ fn embeddings_write_response_emits_the_float_vector() {
 }
 
 #[test]
-fn embeddings_write_request_warns_on_dropped_non_text_input() {
-    let ir = crate::codec::ir::embeddings::EmbeddingsReq {
-        input: EmbInput::Images(vec!["data:image/png;base64,AA==".into()]),
-        ..Default::default()
-    };
-    let (cap, cap_subscriber) = warnings();
-    let subscriber = cap_subscriber.clone();
-    let out = tracing::dispatcher::with_default(&subscriber, || {
-        super::super::super::leaf_codec::embeddings_write_request("gemini", &ir)
-    });
-
-    let v: Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(v["content"]["parts"][0]["text"], json!(""));
-
-    assert!(
-        diagnostic_texts(&cap)
-            .iter()
-            .any(|event| event.contains("dropping a non-text embeddings input")),
-        "a dropped non-text embeddings input must warn: {:?}",
-        diagnostic_texts(&cap)
-    );
-}
-
-#[test]
 fn image_write_request_carries_aspect_ratio_and_person_generation() {
     let ir = crate::codec::ir::image::ImageReq {
         prompt: Some("a fox".into()),

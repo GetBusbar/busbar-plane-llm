@@ -12,8 +12,7 @@ use crate::codec::gemini::STREAM_QUERY;
 use crate::codec::proto_codec::{PROTO_BEDROCK, PROTO_GEMINI};
 use crate::codec::DECLS;
 
-/// Why an arrival was refused: the plane's own code, handed to the kernel on a refused `arrive` and
-/// echoed back to `refusal`. Never zero.
+/// Why an arrival was refused. The values are stable and never zero; none is renumbered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Decline {
@@ -39,14 +38,6 @@ pub enum Decline {
     MethodNotAllowed = 10,
     /// A webhook delivery whose body does not read ([`super::webhook::read_event`]).
     WebhookBody = 11,
-}
-
-impl Decline {
-    /// The code on the plane ABI.
-    #[must_use]
-    pub const fn code(self) -> u32 {
-        self as u32
-    }
 }
 
 /// A refused arrival: what is answered, in the dialect envelope it is answered in.

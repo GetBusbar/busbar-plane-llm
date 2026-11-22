@@ -44,8 +44,7 @@ fn billing_maps_token_usage_or_none() {
     assert!(EmbeddingsResp::default().billing().is_none());
 }
 
-use crate::sdk::ir::facts::{ContentItem, IrFacts, OPAQUE_CONTENT_MARKER};
-use crate::sdk::operation::OpVerb;
+use crate::sdk::ir::facts::IrFacts;
 
 use crate::codec::test_host::screened;
 
@@ -57,8 +56,6 @@ fn embeddings_projects_input_strings_and_title_as_screenable_text() {
         title: Some("doc title".into()),
         ..Default::default()
     };
-    assert_eq!(IrFacts::verb(&req), OpVerb::EMBEDDINGS);
-    assert!(!IrFacts::wants_stream(&req));
 
     assert_eq!(
         screened(&req.content()),
@@ -82,24 +79,4 @@ fn embeddings_title_is_screened_when_present() {
         ..Default::default()
     };
     assert!(screened(&req.content()).iter().any(|t| t == "SECRET-TITLE"));
-}
-
-#[test]
-fn embeddings_image_and_token_inputs_are_opaque_not_empty() {
-    let img = EmbeddingsReq {
-        input: EmbInput::Images(vec!["data:image/png;base64,AAAA".into()]),
-        ..Default::default()
-    };
-    let items = img.content();
-    assert_eq!(items.len(), 1);
-    assert!(matches!(items[0], ContentItem::Opaque { .. }));
-    assert_eq!(items[0].screenable_text(), OPAQUE_CONTENT_MARKER);
-
-    let tokens = EmbeddingsReq {
-        input: EmbInput::Tokens(vec![vec![1, 2, 3]]),
-        ..Default::default()
-    };
-    let items = tokens.content();
-    assert_eq!(items.len(), 1);
-    assert!(matches!(items[0], ContentItem::Opaque { .. }));
 }

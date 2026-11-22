@@ -5,7 +5,6 @@
 
 use super::super::super::bedrock::handler::BedrockRequestHandler;
 use super::*;
-use crate::codec_diagnostics::{diagnostic_texts, warnings};
 use serde_json::{json, Value};
 
 fn cohere_wire() -> Vec<u8> {
@@ -119,32 +118,6 @@ fn embeddings_write_request_preserves_multiple_encoding_types_in_order() {
     let out = super::super::super::leaf_codec::embeddings_write_request("cohere", &ir);
     let v: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(v["embedding_types"], json!(["float", "base64"]));
-}
-
-#[test]
-fn embeddings_write_request_warns_on_dropped_non_text_input() {
-    use crate::codec::ir::embeddings::EmbeddingsReq;
-
-    let ir = EmbeddingsReq {
-        input: EmbInput::Images(vec!["data:image/png;base64,AA==".into()]),
-        ..Default::default()
-    };
-    let (cap, cap_subscriber) = warnings();
-    let subscriber = cap_subscriber.clone();
-    let out = tracing::dispatcher::with_default(&subscriber, || {
-        super::super::super::leaf_codec::embeddings_write_request("cohere", &ir)
-    });
-
-    let v: Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(v["texts"], json!([]));
-
-    assert!(
-        diagnostic_texts(&cap)
-            .iter()
-            .any(|event| event.contains("dropping a non-text embeddings input")),
-        "a dropped non-text embeddings input must warn: {:?}",
-        diagnostic_texts(&cap)
-    );
 }
 
 #[test]

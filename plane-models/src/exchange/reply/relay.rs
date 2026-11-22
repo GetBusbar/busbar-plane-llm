@@ -104,8 +104,6 @@ pub struct Cut {
     pub bytes: Option<Vec<u8>>,
     /// The reason the far end's standing records.
     pub reason: &'static str,
-    /// The caller had bytes: the answer is partial rather than failed.
-    pub partial: bool,
     /// The usage the answer had incurred up to the cut.
     pub usage: Option<TokenUsage>,
 }
@@ -289,12 +287,6 @@ impl Relay {
         if let Some(t) = self.translate.as_mut() {
             t.set_stream_request_id(id);
         }
-    }
-
-    /// A far-end byte has arrived.
-    #[must_use]
-    pub fn had_first(&self) -> bool {
-        self.first_byte
     }
 
     /// Hold a metered whole answer in its existing bounded usage copy until its
@@ -571,7 +563,6 @@ impl Relay {
             return Cut {
                 bytes: Some(bytes),
                 reason: "mid-stream",
-                partial: true,
                 usage,
             };
         }
@@ -583,21 +574,8 @@ impl Relay {
             } else {
                 "pre-first-byte-transport"
             },
-            partial: had_first,
             usage: self.incurred_usage(host),
         }
-    }
-
-    /// The caller had a usable part: a byte of the answer was relayed and nothing failed it (no
-    /// reader's terminal error, no translate abort), so a caller that leaves now leaves a partial
-    /// answer whose incurred units bill.
-    #[must_use]
-    pub fn partial(&self) -> bool {
-        self.first_byte
-            && !self
-                .translate
-                .as_ref()
-                .is_some_and(|t| t.aborted() || t.terminal_error().is_some())
     }
 
     /// Whether the stream's terminal error is its far end's failed generation: the far dialect's own

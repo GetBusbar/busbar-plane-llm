@@ -8,7 +8,6 @@ use crate::sdk::ir::handle::sealed::Sealed;
 use crate::sdk::ir::handle::IrHandle;
 use crate::sdk::ir::invoke::{InvokeReq, InvokeResp};
 use crate::sdk::ir::subscribe::{SubscribeReq, SubscribeResp};
-use crate::sdk::operation::OpVerb;
 use busbar_contract::billing::Billing;
 use std::sync::Arc;
 
@@ -25,36 +24,24 @@ impl Sealed for SubscribeReqHandle {}
 impl Sealed for SubscribeRespHandle {}
 
 impl IrHandle for InvokeReqHandle {
-    fn verb(&self) -> OpVerb {
-        OpVerb::INVOKE
-    }
     fn facts(&self) -> Box<dyn IrFacts + Send + Sync> {
         Box::new(Arc::clone(&self.0))
     }
 }
 
 impl IrHandle for InvokeRespHandle {
-    fn verb(&self) -> OpVerb {
-        OpVerb::INVOKE
-    }
     fn billing(&self) -> Option<Billing> {
         Some(Billing::Flat)
     }
 }
 
 impl IrHandle for SubscribeReqHandle {
-    fn verb(&self) -> OpVerb {
-        OpVerb::SUBSCRIBE
-    }
     fn facts(&self) -> Box<dyn IrFacts + Send + Sync> {
         Box::new(Arc::clone(&self.0))
     }
 }
 
 impl IrHandle for SubscribeRespHandle {
-    fn verb(&self) -> OpVerb {
-        OpVerb::SUBSCRIBE
-    }
     fn billing(&self) -> Option<Billing> {
         Some(Billing::Flat)
     }

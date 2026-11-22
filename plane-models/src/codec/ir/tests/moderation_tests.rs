@@ -41,7 +41,6 @@ fn request_holds_mixed_text_and_image_inputs() {
 }
 
 use crate::sdk::ir::facts::{ContentItem, IrFacts, OPAQUE_CONTENT_MARKER};
-use crate::sdk::operation::OpVerb;
 
 #[test]
 fn moderation_projects_text_and_marks_image_url_opaque() {
@@ -53,7 +52,6 @@ fn moderation_projects_text_and_marks_image_url_opaque() {
         ],
         ..Default::default()
     };
-    assert_eq!(IrFacts::verb(&req), OpVerb::MODERATION);
     let items = req.content();
     assert_eq!(items.len(), 2);
 

@@ -173,26 +173,6 @@ fn bedrock_names_its_model_in_the_url() {
 }
 
 #[test]
-fn every_decline_code_is_nonzero_and_distinct() {
-    let all = [
-        Decline::NoResource,
-        Decline::UnsupportedOperation,
-        Decline::BodyParse,
-        Decline::NotAnObject,
-        Decline::Reserialize,
-        Decline::MissingModel,
-        Decline::PathNotFound,
-        Decline::InvokeBody,
-        Decline::ProviderMismatch,
-        Decline::MethodNotAllowed,
-    ];
-    for (i, d) in all.iter().enumerate() {
-        assert_ne!(d.code(), 0);
-        assert!(all[..i].iter().all(|e| e.code() != d.code()));
-    }
-}
-
-#[test]
 fn a_dialect_path_takes_post_only_and_an_unknown_path_is_not_found_first() {
     for target in ["/v1/chat/completions", "/my-pool/v1/messages"] {
         let d = arrive("GET", target, &json(), b"", &()).expect_err("refused");

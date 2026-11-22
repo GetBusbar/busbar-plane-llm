@@ -4,7 +4,6 @@
 //! Tests for `crates/busbar/src/handlers/openai.rs`.
 
 use super::*;
-use crate::codec_diagnostics::{diagnostic_texts, warnings};
 
 #[test]
 fn no_cell_lookup() {
@@ -112,30 +111,6 @@ fn embeddings_base64_encoding_format_survives_to_openai_egress() {
     let out2 = super::super::super::leaf_codec::embeddings_write_request("openai", &ir2);
     let v2: serde_json::Value = serde_json::from_slice(&out2).unwrap();
     assert!(v2.get("encoding_format").is_none());
-}
-
-#[test]
-fn embeddings_write_request_warns_on_dropped_non_text_input() {
-    let ir = crate::codec::ir::embeddings::EmbeddingsReq {
-        input: crate::codec::ir::embeddings::EmbInput::Tokens(vec![vec![1, 2, 3]]),
-        ..Default::default()
-    };
-    let (cap, cap_subscriber) = warnings();
-    let subscriber = cap_subscriber.clone();
-    let out = tracing::dispatcher::with_default(&subscriber, || {
-        super::super::super::leaf_codec::embeddings_write_request("openai", &ir)
-    });
-
-    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(v["input"], serde_json::json!([]));
-
-    assert!(
-        diagnostic_texts(&cap)
-            .iter()
-            .any(|event| event.contains("dropping a non-text embeddings input")),
-        "a dropped non-text embeddings input must warn: {:?}",
-        diagnostic_texts(&cap)
-    );
 }
 
 #[test]

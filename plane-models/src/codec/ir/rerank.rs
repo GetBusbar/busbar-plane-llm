@@ -22,14 +22,6 @@ pub struct RerankReq {
 
 /// The rerank family's walk, this IR's answer to [`crate::sdk::ir::facts::IrFacts`]. The `query`
 impl crate::sdk::ir::facts::IrFacts for RerankReq {
-    fn verb(&self) -> crate::sdk::operation::OpVerb {
-        crate::sdk::operation::OpVerb::RERANK
-    }
-
-    fn wants_stream(&self) -> bool {
-        false
-    }
-
     fn end_user(&self) -> Option<&str> {
         None
     }

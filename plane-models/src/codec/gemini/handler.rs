@@ -455,30 +455,17 @@ leaf_op! {
 
 /// IR to Gemini `:embedContent` request wire (the embeddings `OperationHandler::write_request`).
 pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
-    let text = match &r.input {
-        EmbInput::Text(v) => {
-            if v.len() > 1 {
-                crate::codec::drops::writer_drop!(
-                    crate::codec::drops::member(keys::INPUT),
-                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                    [dropped = v.len() - 1,],
-                    "Gemini :embedContent takes one input; embedding only the first of a \
-                     multi-input request (the rest are not sent)"
-                );
-            }
-            v.first().map_or("", String::as_str)
-        }
-        other => {
-            crate::codec::drops::writer_drop!(
-                crate::codec::drops::member(keys::INPUT),
-                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                [dropped = 1,],
-                "Gemini :embedContent takes text input only; dropping a non-text embeddings \
-                 input ({other:?} kind) with no analog"
-            );
-            ""
-        }
-    };
+    let EmbInput::Text(v) = &r.input;
+    if v.len() > 1 {
+        crate::codec::drops::writer_drop!(
+            crate::codec::drops::member(keys::INPUT),
+            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+            [dropped = v.len() - 1,],
+            "Gemini :embedContent takes one input; embedding only the first of a \
+             multi-input request (the rest are not sent)"
+        );
+    }
+    let text = v.first().map_or("", String::as_str);
 
     let mut body = json!({ (keys::CONTENT): { (FIELD_PARTS): [{ (keys::TEXT): text }] } });
     if let Some(d) = r.dimensions {

@@ -207,10 +207,6 @@ enum State {
 /// ONE ATTEMPT'S ANSWER.
 pub struct Reply {
     state: State,
-    /// The relayed answer ended a usable success the caller was reading (first byte reached it, stream
-    /// ended clean): a caller leaving while its last window is still being written bills the units
-    /// stated, as one leaving mid-relay does (L1#5).
-    ended_partial: bool,
     /// A streamed answer over the invoke envelope, re-framed into its carried dialect's events
     /// before it is read ([`invoke::Transcoder`]).
     invoke: Option<invoke::Transcoder>,
@@ -282,7 +278,6 @@ impl Reply {
     ) -> Self {
         if !(200..300).contains(&status) {
             return Reply {
-                ended_partial: false,
                 state: State::Error {
                     status,
                     head: head.iter().map(|(n, v)| (n.to_vec(), v.to_vec())).collect(),
@@ -309,7 +304,6 @@ impl Reply {
         let egress = ctx.lane.dialect;
         let Some(op) = super::handler_of(ctx.arrived) else {
             return Reply {
-                ended_partial: false,
                 state: State::Whole {
                     status,
                     body: Vec::new(),
@@ -326,7 +320,6 @@ impl Reply {
             ctx.intent.wants_stream && !json_array(ctx),
         ) {
             return Reply {
-                ended_partial: false,
                 state: State::Whole {
                     status,
                     body: Vec::new(),
@@ -387,7 +380,6 @@ impl Reply {
         }
         relay.defer_nonstream();
         Reply {
-            ended_partial: false,
             state: State::Relay {
                 relay: Box::new(relay),
                 head: Some(Head { status, fields }),
@@ -468,11 +460,7 @@ impl Reply {
                     .iter()
                     .map(|(n, v)| (n.as_slice(), v.as_slice()))
                     .collect();
-                let (piece, keeps_reported_usage) =
-                    whole_piece(host, ctx, status, &body, &far_head, at);
-
-                self.ended_partial = keeps_reported_usage;
-                piece
+                whole_piece(host, ctx, status, &body, &far_head, at)
             }
             State::Relay { relay, head, units } => {
                 let (fed, _) = relay.feed(host, bytes);
@@ -505,7 +493,6 @@ impl Reply {
                         tap_fault: None,
                     };
                 }
-                let partial = relay.partial();
                 let failed_generation = relay.failed_generation(ctx.lane.dialect);
                 let end = relay.end(host);
                 if !end.bytes.is_empty() {
@@ -525,12 +512,6 @@ impl Reply {
                     }
                 } else {
                     Units::default()
-                };
-
-                self.ended_partial = if fault.is_none() {
-                    partial
-                } else {
-                    relay.had_first() && bills
                 };
                 self.state = State::Done;
                 Piece {
@@ -557,17 +538,6 @@ impl Reply {
     #[must_use]
     pub fn takes_time(&self, last: bool) -> bool {
         last && matches!(self.state, State::Whole { .. })
-    }
-
-    /// The answer retains its reported work on cancellation: a usable relay, or a whole answer
-    /// retaining usage through delivery failure.
-    #[must_use]
-    pub fn partial(&self) -> bool {
-        match &self.state {
-            State::Relay { relay, .. } => relay.partial(),
-            State::Done => self.ended_partial,
-            _ => false,
-        }
     }
 
     /// CUT the answer: the far end's transfer failed (`transport`) or the kernel's ceiling for it
@@ -597,7 +567,6 @@ impl Reply {
                 mut relay, head, ..
             } => {
                 let cut = relay.cut(host, transport);
-                self.ended_partial = cut.partial;
                 Piece {
                     head,
                     bytes: Cow::Owned(cut.bytes.unwrap_or_default()),
@@ -716,7 +685,7 @@ fn whole_piece<'a>(
     body: &[u8],
     far_head: HeadFields<'_>,
     at: At,
-) -> (Piece<'a>, bool) {
+) -> Piece<'a> {
     let multipart_echo = (ctx.arrived.operation == crate::sdk::operation::OpVerb::TRANSCRIPTION)
         .then(|| {
             super::multipart::multipart_field(
@@ -784,10 +753,6 @@ fn whole_piece<'a>(
             wire::open_units_of(&w.usage),
         )
     };
-    let keeps_reported_usage = matches!(
-        w.end,
-        whole::WholeEnd::Delivered | whole::WholeEnd::FailedGeneration
-    );
     let dropped = match w.end {
         whole::WholeEnd::Delivered => std::mem::take(&mut w.dropped),
         _ => Vec::new(),
@@ -804,10 +769,9 @@ fn whole_piece<'a>(
         whole::WholeEnd::IngressUnsupported | whole::WholeEnd::OverCap => (Verdict::Hard, None),
     };
     let synthesized = w.end == whole::WholeEnd::Delivered && w.synthesized;
-    let piece = Piece {
+    Piece {
         dropped,
         synthesized,
         ..answered(w.answer, units, verdict, fault)
-    };
-    (piece, keeps_reported_usage)
+    }
 }

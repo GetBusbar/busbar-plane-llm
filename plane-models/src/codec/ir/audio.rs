@@ -40,7 +40,6 @@ pub struct TranscriptionReq {
     pub prompt: Option<String>,
     pub response_format: Option<String>,
     pub temperature: Option<f32>,
-    pub stream: bool,
     pub extra: SourceScopedExtra,
 }
 
@@ -48,14 +47,6 @@ pub struct TranscriptionReq {
 /// audio blob is binary and unscreenable: one [`crate::sdk::ir::facts::ContentItem::Opaque`]
 /// (present, never silently empty).
 impl crate::sdk::ir::facts::IrFacts for TranscriptionReq {
-    fn verb(&self) -> crate::sdk::operation::OpVerb {
-        crate::sdk::operation::OpVerb::TRANSCRIPTION
-    }
-
-    fn wants_stream(&self) -> bool {
-        self.stream
-    }
-
     fn end_user(&self) -> Option<&str> {
         None
     }
@@ -122,7 +113,6 @@ pub struct SpeechReq {
     pub speed: Option<f32>,
     pub instructions: Option<String>,
     pub speakers: Vec<(String, String)>,
-    pub stream: bool,
     pub extra: SourceScopedExtra,
 }
 
@@ -139,14 +129,6 @@ impl SpeechReq {
 /// free-text field is a [`crate::sdk::ir::facts::ContentItem::Text`]: the `input`, the
 /// `instructions` style prompt (forwarded verbatim by both writers), and each multi-speaker name.
 impl crate::sdk::ir::facts::IrFacts for SpeechReq {
-    fn verb(&self) -> crate::sdk::operation::OpVerb {
-        crate::sdk::operation::OpVerb::SPEECH
-    }
-
-    fn wants_stream(&self) -> bool {
-        self.stream
-    }
-
     fn end_user(&self) -> Option<&str> {
         None
     }

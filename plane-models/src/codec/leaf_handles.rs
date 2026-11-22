@@ -12,7 +12,6 @@ use crate::codec::ir::rerank::{RerankReq, RerankResp};
 use crate::sdk::ir::facts::IrFacts;
 use crate::sdk::ir::handle::sealed::Sealed;
 use crate::sdk::ir::handle::IrHandle;
-use crate::sdk::operation::OpVerb;
 use busbar_contract::billing::Billing;
 use busbar_contract::SlabBytes;
 
@@ -35,25 +34,18 @@ fn unwritable(egress_proto: &str) -> String {
 /// writes the egress dialect's JSON (else, with the model stamped, opaque bytes); the response writes
 /// the ingress dialect's answer (JSON, else the typed bytes).
 macro_rules! leaf_handles {
-    ($req:ident($req_ir:ty), $resp:ident($resp_ir:ty), $verb:ident, $write_req:ident, $write_resp:ident,
-     stream: $stream:tt, req_billing: $req_billing:tt, resp_billing: $resp_billing:tt, refuse_empty: $refuse:tt, refuse_empty_response: $resp_refuse:tt) => {
+    ($req:ident($req_ir:ty), $resp:ident($resp_ir:ty), $write_req:ident, $write_resp:ident,
+     req_billing: $req_billing:tt, resp_billing: $resp_billing:tt, refuse_empty: $refuse:tt, refuse_empty_response: $resp_refuse:tt) => {
         pub struct $req(pub $req_ir);
         pub struct $resp(pub $resp_ir);
         impl Sealed for $req {}
         impl Sealed for $resp {}
 
         impl IrHandle for $req {
-            fn verb(&self) -> OpVerb {
-                OpVerb::$verb
-            }
-            leaf_handles!(@stream $stream);
             leaf_handles!(@billing $req_billing);
             leaf_handles!(@representable $req);
             fn facts(&self) -> Box<dyn IrFacts + Send + Sync> {
                 Box::new(self.0.clone())
-            }
-            fn set_model(&mut self, model: &str) {
-                model.clone_into(&mut self.0.model);
             }
             fn write_egress_request(
                 &mut self,
@@ -82,9 +74,6 @@ macro_rules! leaf_handles {
         }
 
         impl IrHandle for $resp {
-            fn verb(&self) -> OpVerb {
-                OpVerb::$verb
-            }
             leaf_handles!(@billing $resp_billing);
             leaf_handles!(@response_echo $resp);
             leaf_handles!(@response_fill $resp);
@@ -122,11 +111,6 @@ macro_rules! leaf_handles {
                 leaf_handles!(@refuse_response $resp_refuse wb);
                 TranslatedResponse::Typed(wb)
             }
-        }
-    };
-    (@stream none) => {
-        fn wants_stream(&self) -> bool {
-            false
         }
     };
     (@response_echo TranscriptionRespHandle) => {
@@ -197,11 +181,6 @@ macro_rules! leaf_handles {
         }
     };
     (@format_bytes $other:ident, $ir:expr, $proto:ident) => {};
-    (@stream field) => {
-        fn wants_stream(&self) -> bool {
-            self.0.stream
-        }
-    };
     (@billing none) => {};
     (@billing own) => {
         fn billing(&self) -> Option<Billing> {
@@ -241,25 +220,25 @@ fn transcription_format_refusal(request: &TranscriptionReq, target: &str) -> Opt
     Some(reason)
 }
 
-leaf_handles!(EmbeddingsReqHandle(EmbeddingsReq), EmbeddingsRespHandle(EmbeddingsResp), EMBEDDINGS,
+leaf_handles!(EmbeddingsReqHandle(EmbeddingsReq), EmbeddingsRespHandle(EmbeddingsResp),
     embeddings_write_request, embeddings_write_response,
-    stream: none, req_billing: none, resp_billing: own, refuse_empty: no, refuse_empty_response: yes);
-leaf_handles!(ImageReqHandle(ImageReq), ImageRespHandle(ImageResp), IMAGE,
+    req_billing: none, resp_billing: own, refuse_empty: no, refuse_empty_response: yes);
+leaf_handles!(ImageReqHandle(ImageReq), ImageRespHandle(ImageResp),
     image_write_request, image_write_response,
-    stream: none, req_billing: none, resp_billing: own, refuse_empty: no, refuse_empty_response: no);
-leaf_handles!(RerankReqHandle(RerankReq), RerankRespHandle(RerankResp), RERANK,
+    req_billing: none, resp_billing: own, refuse_empty: no, refuse_empty_response: no);
+leaf_handles!(RerankReqHandle(RerankReq), RerankRespHandle(RerankResp),
     rerank_write_request, rerank_write_response,
-    stream: none, req_billing: none, resp_billing: own, refuse_empty: no, refuse_empty_response: no);
-leaf_handles!(ModerationReqHandle(ModerationReq), ModerationRespHandle(ModerationResp), MODERATION,
+    req_billing: none, resp_billing: own, refuse_empty: no, refuse_empty_response: no);
+leaf_handles!(ModerationReqHandle(ModerationReq), ModerationRespHandle(ModerationResp),
     moderation_write_request, moderation_write_response,
-    stream: none, req_billing: none, resp_billing: flat, refuse_empty: no, refuse_empty_response: no);
-leaf_handles!(TranscriptionReqHandle(TranscriptionReq), TranscriptionRespHandle(TranscriptionResp), TRANSCRIPTION,
+    req_billing: none, resp_billing: flat, refuse_empty: no, refuse_empty_response: no);
+leaf_handles!(TranscriptionReqHandle(TranscriptionReq), TranscriptionRespHandle(TranscriptionResp),
     transcription_write_request, transcription_write_response,
-    stream: field, req_billing: none, resp_billing: own, refuse_empty: yes, refuse_empty_response: no);
+    req_billing: none, resp_billing: own, refuse_empty: yes, refuse_empty_response: no);
 
-leaf_handles!(SpeechReqHandle(SpeechReq), SpeechRespHandle(SpeechResp), SPEECH,
+leaf_handles!(SpeechReqHandle(SpeechReq), SpeechRespHandle(SpeechResp),
     speech_write_request, speech_write_response,
-    stream: field, req_billing: own, resp_billing: own, refuse_empty: no, refuse_empty_response: yes);
+    req_billing: own, resp_billing: own, refuse_empty: no, refuse_empty_response: yes);
 
 #[cfg(test)]
 #[path = "tests/allocation_wire_tests.rs"]

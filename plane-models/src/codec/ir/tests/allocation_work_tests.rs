@@ -50,12 +50,7 @@ fn snapshot_preserves_projected_facts_and_survives_request_drop() {
     let snapshot = request.facts_snapshot();
     assert_eq!(snapshot.content(), request.facts_snapshot().content());
     assert_eq!(snapshot.shape(), request.facts_snapshot().shape());
-    assert_eq!(
-        snapshot.wants_stream(),
-        request.facts_snapshot().wants_stream()
-    );
     assert_eq!(snapshot.end_user(), request.facts_snapshot().end_user());
-    assert_eq!(snapshot.verb(), request.facts_snapshot().verb());
     let expected_shape = request.facts_snapshot().shape();
     request.messages.clear();
     drop(request);

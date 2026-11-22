@@ -31,14 +31,6 @@ pub struct ModerationReq {
 /// `ModerationInput::ImageUrl` is an image reference busbar does not fetch or render →
 /// [`crate::sdk::ir::facts::ContentItem::Opaque`] (chat-parity, present-but-unscreenable).
 impl crate::sdk::ir::facts::IrFacts for ModerationReq {
-    fn verb(&self) -> crate::sdk::operation::OpVerb {
-        crate::sdk::operation::OpVerb::MODERATION
-    }
-
-    fn wants_stream(&self) -> bool {
-        false
-    }
-
     fn end_user(&self) -> Option<&str> {
         None
     }

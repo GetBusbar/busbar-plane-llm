@@ -3,7 +3,6 @@
 
 //! `ir::facts` — THE ONE PROJECTION. What the shared pipeline is allowed to know about a request,
 
-use crate::sdk::operation::OpVerb;
 use crate::sdk::secret_json::SecretJson;
 use busbar_contract::json::Value;
 use busbar_contract::secure::SecureVec;
@@ -350,12 +349,6 @@ impl Shape {
 
 /// Everything the SHARED pipeline needs to know about any request on any protocol.
 pub trait IrFacts {
-    /// The semantic operation — the same closed vocabulary the metrics label and the `paths:` config
-    fn verb(&self) -> OpVerb;
-
-    /// Did the caller ask to stream?
-    fn wants_stream(&self) -> bool;
-
     /// End-user identifier for provider-side abuse tracking, normalized by the reader from whichever
     fn end_user(&self) -> Option<&str>;
 
@@ -368,12 +361,6 @@ pub trait IrFacts {
 
 /// A SHARED projection is still a projection. `facts()` must hand back an OWNED
 impl<T: IrFacts + ?Sized> IrFacts for std::sync::Arc<T> {
-    fn verb(&self) -> OpVerb {
-        (**self).verb()
-    }
-    fn wants_stream(&self) -> bool {
-        (**self).wants_stream()
-    }
     fn end_user(&self) -> Option<&str> {
         (**self).end_user()
     }
@@ -385,16 +372,10 @@ impl<T: IrFacts + ?Sized> IrFacts for std::sync::Arc<T> {
     }
 }
 
-/// The empty projection over a bare [`OpVerb`] — the [`IrFacts`] a RESPONSE-side `IrHandle`
-pub struct NeutralFacts(pub OpVerb);
+/// The empty projection — the [`IrFacts`] a RESPONSE-side `IrHandle`
+pub struct NeutralFacts;
 
 impl IrFacts for NeutralFacts {
-    fn verb(&self) -> OpVerb {
-        self.0
-    }
-    fn wants_stream(&self) -> bool {
-        false
-    }
     fn end_user(&self) -> Option<&str> {
         None
     }

@@ -649,13 +649,18 @@ fn a_cut_stream_ends_on_the_callers_error_frame() {
         let _ = r.feed(HOST, &far[..far.len() / 2]);
         let cut = r.cut(HOST, true);
         assert_eq!(cut.reason, "mid-stream");
-        assert!(cut.partial);
+        assert_ne!(
+            cut.reason, "pre-first-byte-transport",
+            "the caller had bytes: the answer is partial"
+        );
         assert!(cut.bytes.is_some_and(|b| !b.is_empty()), "{ingress}");
 
         let mut r = Relay::new(relay_ctx(ingress, "openai", true));
         let cut = r.cut(HOST, true);
         assert_eq!(cut.reason, "pre-first-byte-transport");
-        assert!(!cut.partial && cut.bytes.is_none() && cut.usage.is_none());
+        assert!(
+            cut.reason == "pre-first-byte-transport" && cut.bytes.is_none() && cut.usage.is_none()
+        );
     }
 }
 
@@ -806,8 +811,8 @@ fn a_reply_takes_a_whole_answer_whole() {
 
 /// A TRANSLATED WHOLE ANSWER BILLS ON AN EARLY LEAVE. The door writes a
 /// whole answer to the caller in windows; a caller that leaves before the last one is a cancel, and
-/// the cancel bills the units the answer stated only when the reply says the caller had a usable
-/// part of it. 1.5.5 billed a buffered translated answer before writing a byte of it, so a delivered
+/// the cancel bills the units the answer stated to core (its last USAGE), so the answer states them
+/// only when the caller had a usable part of it. 1.5.5 billed a buffered translated answer before writing a byte of it, so a delivered
 /// whole answer is that part from the moment it is handed over.
 #[test]
 fn a_whole_answer_handed_to_the_caller_bills_when_the_caller_leaves_early() {
@@ -830,7 +835,7 @@ fn a_whole_answer_handed_to_the_caller_bills_when_the_caller_leaves_early() {
     assert_eq!(last.verdict, Verdict::Ok);
     assert!(last.units.tokens_in > 0 && last.units.tokens_out > 0);
     assert!(
-        reply.partial(),
+        !crate::plane::units_empty(&last.units),
         "a delivered whole answer must bill its stated units when the caller leaves before its \
          last window"
     );
@@ -843,7 +848,7 @@ fn a_whole_answer_handed_to_the_caller_bills_when_the_caller_leaves_early() {
     let refused = over.feed(HOST, &tight, &far, true, AT);
     assert_eq!(refused.verdict, Verdict::Hard);
     assert!(
-        !over.partial(),
+        crate::plane::units_empty(&refused.units),
         "an end that delivers nothing bills nothing"
     );
 }
@@ -4059,7 +4064,13 @@ mod rehomed_metering {
         assert!(!piece.done);
         assert_eq!((piece.units.tokens_in, piece.units.tokens_out), (600, 400));
         assert_eq!(piece.units.tokens_in + piece.units.tokens_out, 1000);
-        assert!(reply.partial(), "the caller had a usable part");
+        let cancelled = reply.cut(HOST, &ctx, false);
+        assert!(!cancelled.bytes.is_empty(), "the caller had a usable part");
+        assert_eq!(
+            (cancelled.units.tokens_in, cancelled.units.tokens_out),
+            (600, 400),
+            "a cancel after a usable part bills the streamed units"
+        );
     }
 
     /// REHOMES `crates/busbar-llm/src/engine/tests/ingress_indistinguishability_tests.rs::test_cancel_drop_bills_streamed_tokens_on_aborted_translate`
@@ -4646,14 +4657,14 @@ mod rehomed_metering {
                     assert_eq!(end.fault, Some(Fault::Transient("stream-terminal-error")));
                     assert_eq!((end.units.tokens_in, end.units.tokens_out), (0, 0));
                     assert!(
-                        !reply.partial(),
+                        crate::plane::units_empty(&end.units),
                         "an upstream terminal error retains its refund policy"
                     );
                 } else {
                     assert_eq!(end.fault, Some(Fault::Transient("stream-translate-abort")));
                     assert_eq!((end.units.tokens_in, end.units.tokens_out), (7, 3));
                     assert!(
-                        reply.partial(),
+                        !crate::plane::units_empty(&end.units),
                         "a late cancellation must retain the executed units too"
                     );
                 }
@@ -4682,7 +4693,7 @@ mod rehomed_metering {
         assert_eq!(end.verdict, Verdict::Hard);
         assert_eq!(end.fault, Some(Fault::Transient("stream-translate-abort")));
         assert_eq!((end.units.tokens_in, end.units.tokens_out), (0, 3));
-        assert!(reply.partial());
+        assert!(!crate::plane::units_empty(&end.units));
         let body = String::from_utf8_lossy(&end.bytes);
         assert!(body.contains("error"), "{body}");
         assert!(!body.contains("response.completed"), "{body}");
@@ -4702,41 +4713,42 @@ mod rehomed_metering {
         assert!(!text.contains("0000000000"), "{text}");
     }
 
-    /// One answer read to its end in one far-end piece: the reply (for its cancel reading) and
-    /// the end.
-    fn ended(ctx: &ReplyCtx<'_>, head: &[(&[u8], &[u8])], far: &[u8]) -> (Reply, Piece<'static>) {
+    /// One answer read to its end in one far-end piece: the end, whose units are what core bills a
+    /// caller who leaves during its last window.
+    fn ended(ctx: &ReplyCtx<'_>, head: &[(&[u8], &[u8])], far: &[u8]) -> Piece<'static> {
         let mut reply = Reply::new(HOST, ctx, 200, head);
         let end = owned(reply.feed(HOST, ctx, far, true, AT));
         assert!(end.done, "{end:?}");
-        (reply, end)
+        end
     }
 
     /// A RELAYED END THAT BILLS ITS UNITS BILLS THEM WHEN THE CALLER LEAVES DURING ITS LAST WINDOW
     /// The door writes
     /// a relayed end to the caller in windows; a caller that leaves before the last one is a
-    /// cancel, which bills the units the end stated only when the reply reads as PARTIAL.
+    /// cancel, which bills the units the end stated to core (its last USAGE), so the end states them only
+    /// when they bill.
     #[test]
     fn a_relayed_end_that_bills_bills_when_the_caller_leaves_during_its_last_window() {
         let (arrived, lane) = ask("cohere", "cohere", false);
         let ctx = reply_ctx(&arrived, &lane);
-        let (reply, end) = ended(&ctx, JSON_HEAD, &cohere_body("ERROR"));
+        let end = ended(&ctx, JSON_HEAD, &cohere_body("ERROR"));
         assert_eq!(
             end.fault,
             Some(Fault::Transient("upstream-generation-failed"))
         );
         assert_eq!((end.units.tokens_in, end.units.tokens_out), (10, 5));
         assert!(
-            reply.partial(),
+            !crate::plane::units_empty(&end.units),
             "a same-dialect failed generation bills its 10 / 5 on a cancel in its last window"
         );
 
         let (arrived, lane) = ask("openai", "gemini", true);
         let ctx = reply_ctx(&arrived, &lane);
-        let (reply, end) = ended(&ctx, SSE_HEAD, &gemini_stream("MALFORMED_FUNCTION_CALL"));
+        let end = ended(&ctx, SSE_HEAD, &gemini_stream("MALFORMED_FUNCTION_CALL"));
         assert_eq!(end.verdict, Verdict::Hard);
         assert_eq!((end.units.tokens_in, end.units.tokens_out), (10, 5));
         assert!(
-            reply.partial(),
+            !crate::plane::units_empty(&end.units),
             "a streamed failed generation bills its 10 / 5 on a cancel in its last window"
         );
 
@@ -4749,16 +4761,16 @@ mod rehomed_metering {
         assert_eq!(end.fault, Some(Fault::Transient("stream-translate-abort")));
         assert_eq!((end.units.tokens_in, end.units.tokens_out), (600, 400));
         assert!(
-            reply.partial(),
+            !crate::plane::units_empty(&end.units),
             "an aborted translation bills what streamed on a cancel in its last window (#62)"
         );
 
         let (arrived, lane) = ask("openai", "gemini", true);
         let ctx = reply_ctx(&arrived, &lane);
-        let (reply, end) = ended(&ctx, SSE_HEAD, &gemini_stream("STOP"));
+        let end = ended(&ctx, SSE_HEAD, &gemini_stream("STOP"));
         assert_eq!(end.fault, None);
         assert!(
-            reply.partial(),
+            !crate::plane::units_empty(&end.units),
             "a clean streamed end bills on a late cancel"
         );
 
@@ -4779,10 +4791,10 @@ mod rehomed_metering {
             "event: response.failed\n",
             "data: {\"type\":\"response.failed\",\"sequence_number\":2,\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":1,\"status\":\"failed\",\"model\":\"m-1\",\"output\":[],\"error\":{\"code\":\"server_error\",\"message\":\"boom\"},\"usage\":{\"input_tokens\":5,\"output_tokens\":2,\"total_tokens\":7}}}\n\n",
         );
-        let (reply, end) = ended(&ctx, SSE_HEAD, failed.as_bytes());
+        let end = ended(&ctx, SSE_HEAD, failed.as_bytes());
         assert_eq!((end.units.tokens_in, end.units.tokens_out), (0, 0));
         assert!(
-            !reply.partial(),
+            crate::plane::units_empty(&end.units),
             "a stream the far end failed bills nothing on a late cancel"
         );
     }
@@ -4939,7 +4951,7 @@ fn malformed_anthropic_answer_keeps_observation_but_bills_no_translate_abort() {
         "an undelivered translate-abort bills nothing"
     );
     assert!(
-        !reply.partial(),
+        crate::plane::units_empty(&piece.units),
         "a provider report alone is not a delivered buffered answer"
     );
     let cancelled = reply.cut(HOST, &reply_ctx, false);
@@ -5224,7 +5236,7 @@ fn responses_content_parse_failure_keeps_observation_without_billing_abort() {
         Units::default(),
         "recovered usage is not a billable delivery"
     );
-    assert!(!reply.partial());
+    assert!(crate::plane::units_empty(&end.units));
     assert_eq!(reply.cut(HOST, &reply_ctx, false).units, Units::default());
 }
 
@@ -5244,13 +5256,16 @@ fn buffered_reported_usage_is_billable_only_after_a_delivered_translation() {
     let end = delivered.feed(HOST, &context, far, true, AT);
     assert_eq!(end.head.unwrap().status, 200);
     assert_eq!((end.units.tokens_in, end.units.tokens_out), (7, 3));
-    assert!(delivered.partial(), "the translated answer was delivered");
+    assert!(
+        !crate::plane::units_empty(&end.units),
+        "the translated answer was delivered"
+    );
 
     let mut cancelled = Reply::new(HOST, &context, 200, JSON_HEAD);
     let pending = cancelled.feed(HOST, &context, far, false, AT);
     assert_eq!(pending.units, Units::default());
     assert!(
-        !cancelled.partial(),
+        pending.head.is_none() && pending.bytes.is_empty(),
         "buffered bytes have not reached the caller"
     );
     let end = cancelled.cut(HOST, &context, false);
@@ -5259,7 +5274,7 @@ fn buffered_reported_usage_is_billable_only_after_a_delivered_translation() {
         Units::default(),
         "a cancelled non-stream partial bills zero"
     );
-    assert!(!cancelled.partial());
+    assert!(crate::plane::units_empty(&end.units));
 }
 
 #[test]

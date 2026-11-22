@@ -11,14 +11,12 @@ use super::{IrBlock, IrRequest, IrRole};
 use crate::sdk::ir::facts::{
     ContentItem, DataRef, IrFacts, Shape, Slot, LABEL_JSON, LABEL_REASONING, OPAQUE_CONTENT_MARKER,
 };
-use crate::sdk::operation::OpVerb;
 use crate::sdk::secret_json::SecretJson;
 use busbar_contract::secure::SecureVec;
 use std::borrow::Cow;
 
 // Own only the projection. Opaque media and provider carry never enter a facts snapshot.
 struct FactsSnapshot {
-    stream: bool,
     user: Option<String>,
     shape: Shape,
     items: Vec<OwnedItem>,
@@ -107,7 +105,6 @@ fn data(author: &'static str, slot: Slot, label: &str, value: &serde_json::Value
 impl IrRequest {
     pub(crate) fn facts_snapshot(&self) -> impl IrFacts + Send + Sync + use<> {
         FactsSnapshot {
-            stream: self.stream,
             user: self.user.clone(),
             shape: Shape {
                 turn_count: self.messages.len() + self.system_turns_folded,
@@ -122,12 +119,6 @@ impl IrRequest {
 }
 
 impl IrFacts for FactsSnapshot {
-    fn verb(&self) -> OpVerb {
-        OpVerb::CHAT
-    }
-    fn wants_stream(&self) -> bool {
-        self.stream
-    }
     fn end_user(&self) -> Option<&str> {
         self.user.as_deref()
     }
