@@ -642,9 +642,11 @@ fn synth_tool_call_id(call_index: usize, function_name: &str, turn_salt: &str) -
 
 /// The native call id on a `functionCall` / `functionResponse` object (IR audit GEM-08). Both `id`s
 /// are optional; when populated, the response is paired with its call by it.
-fn gemini_call_id(obj: &serde_json::Value) -> Option<&str> {
-    obj.get(keys::ID)
-        .and_then(|v| v.as_str())
+fn gemini_call_id<'a, J: crate::codec::wire::Json<'a>>(
+    obj: J,
+) -> Option<std::borrow::Cow<'a, str>> {
+    obj.member(keys::ID)
+        .and_then(J::text)
         .filter(|s| !s.is_empty())
 }
 
@@ -721,18 +723,18 @@ impl GeminiCallLedger {
 
 /// Read one Gemini attachment part (`inlineData{mimeType,data}` or `fileData{fileUri,mimeType}`)
 /// into its IR block.
-fn read_gemini_media_part(part: &serde_json::Value) -> Option<crate::codec::ir::IrBlock> {
-    if let Some(inline_data) = part.get(FIELD_INLINE_DATA) {
-        let mime_type = inline_data
-            .get(FIELD_MIME_TYPE)
-            .and_then(|m| m.as_str())
-            .unwrap_or("")
-            .to_string();
-        let data = inline_data
-            .get(keys::DATA)
-            .and_then(|d| d.as_str())
-            .unwrap_or("")
-            .to_string();
+fn read_gemini_media_part<'a, J: crate::codec::wire::Json<'a>>(
+    part: J,
+) -> Option<crate::codec::ir::IrBlock> {
+    let owned_text = |value: Option<J>| {
+        value
+            .and_then(J::text)
+            .map(std::borrow::Cow::into_owned)
+            .unwrap_or_default()
+    };
+    if let Some(inline_data) = part.member(FIELD_INLINE_DATA) {
+        let mime_type = owned_text(inline_data.member(FIELD_MIME_TYPE));
+        let data = owned_text(inline_data.member(keys::DATA));
         return Some(if starts_with_ascii_ci(&mime_type, keys::IMAGE_) {
             crate::codec::ir::IrBlock::Image {
                 source: crate::codec::ir::IrImageSource::Base64 {
@@ -756,16 +758,10 @@ fn read_gemini_media_part(part: &serde_json::Value) -> Option<crate::codec::ir::
             }
         });
     }
-    if let Some(file_data) = part.get(FIELD_FILE_DATA) {
-        let uri = file_data
-            .get(FIELD_FILE_URI)
-            .and_then(|u| u.as_str())
-            .unwrap_or("")
-            .to_string();
-        let mime = file_data
-            .get(FIELD_MIME_TYPE)
-            .and_then(|m| m.as_str())
-            .unwrap_or("");
+    if let Some(file_data) = part.member(FIELD_FILE_DATA) {
+        let uri = owned_text(file_data.member(FIELD_FILE_URI));
+        let mime = file_data.member(FIELD_MIME_TYPE).and_then(J::text);
+        let mime = mime.as_deref().unwrap_or("");
         let source = if mime.is_empty() {
             crate::codec::ir::IrImageSource::Url(uri)
         } else {
