@@ -100,26 +100,33 @@ impl RequestHandler for GeminiRequestHandler {
                 || rest.starts_with(FIELD_INLINE_DATA.as_bytes())
         });
         if hit {
-            if let Ok(v) = serde_json::from_slice::<Value>(body) {
+            // The body read where it lies, checked once: no tree.
+            if let Ok(v) = crate::codec::wire::document(body) {
                 let audio_out = v
-                    .pointer("/generationConfig/responseModalities")
-                    .and_then(Value::as_array)
-                    .is_some_and(|m| m.iter().any(|x| x.as_str() == Some(GEMINI_AUDIO)));
+                    .at(&[FIELD_GENERATION_CONFIG, FIELD_RESPONSE_MODALITIES])
+                    .is_some_and(|m| {
+                        m.elems()
+                            .any(|x| x.str().is_some_and(|x| x.is(GEMINI_AUDIO)))
+                    });
                 if audio_out {
                     return Some(OpVerb::SPEECH);
                 }
                 let audio_in = v
-                    .pointer("/contents/0/parts")
-                    .and_then(Value::as_array)
+                    .member(FIELD_CONTENTS)
+                    .and_then(|contents| contents.elems().next())
+                    .and_then(|first| first.member(FIELD_PARTS))
                     .is_some_and(|parts| {
-                        parts.iter().any(|p| {
-                            p.get(FIELD_INLINE_DATA_SNAKE)
-                                .or_else(|| p.get(FIELD_INLINE_DATA))
+                        parts.elems().any(|p| {
+                            let [snake, camel] =
+                                p.pick([FIELD_INLINE_DATA_SNAKE, FIELD_INLINE_DATA]);
+                            snake
+                                .or(camel)
                                 .and_then(|d| {
-                                    d.get(FIELD_MIME_TYPE_SNAKE)
-                                        .or_else(|| d.get(FIELD_MIME_TYPE))
+                                    let [snake, camel] =
+                                        d.pick([FIELD_MIME_TYPE_SNAKE, FIELD_MIME_TYPE]);
+                                    snake.or(camel)
                                 })
-                                .and_then(Value::as_str)
+                                .and_then(crate::codec::wire::Raw::str)
                                 .is_some_and(|m| m.starts_with("audio/"))
                         })
                     });

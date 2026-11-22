@@ -32,12 +32,14 @@
     )
 )]
 
-mod canon;
-mod read;
+// The types a reader only meets as a return value ([`canon::Members`], [`read::Elems`],
+// [`read::Num`], [`read::Unescaped`], [`read::Refused`]) are named by their path, not re-exported.
+pub(crate) mod canon;
+pub(crate) mod read;
 mod write;
 
-pub use canon::{respell, Canon, Members, Scratch};
-pub use read::{document, Elems, Json, Kind, Num, Raw, Refused, Str, Unescaped};
+pub use canon::{respell, Canon, Scratch};
+pub use read::{document, Json, Kind, Raw, Str};
 pub use write::{
     put_bool, put_embedded, put_f64, put_i64, put_lexeme, put_null, put_num, put_str, put_text,
     put_u64, Arr, Clash, Mark, NumOut, Obj,
