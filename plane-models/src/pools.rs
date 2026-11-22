@@ -257,7 +257,7 @@ impl Block {
         for (at, (name, entry)) in self.pools().enumerate() {
             let at = u32::try_from(at).ok();
             while answers.next_if(|answer| Some(answer.check) < at).is_some() {}
-            let _answer = answers.next_if(|answer| Some(answer.check) == at);
+            let answer = answers.next_if(|answer| Some(answer.check) == at);
             let members: Vec<Value> = entry
                 .get("members")
                 .and_then(Value::as_array)
@@ -271,6 +271,11 @@ impl Block {
                 .unwrap_or_default();
             let mut view = Map::new();
             view.insert("members".into(), Value::Array(members));
+            if let Some(answer) = answer.filter(|answer| answer.status == 0) {
+                view.insert("usable".into(), Value::Bool(answer.usable != 0));
+                view.insert("inflight".into(), Value::from(answer.inflight));
+                view.insert("trip_count".into(), Value::from(answer.trip_count));
+            }
             pools.insert(name.clone(), Value::Object(view));
         }
         let mut view = Map::new();
