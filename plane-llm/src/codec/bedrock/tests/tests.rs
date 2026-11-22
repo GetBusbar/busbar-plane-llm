@@ -210,9 +210,9 @@ fn test_read_request() {
     {
         assert_eq!(id, "tool_123");
         assert_eq!(name, "get_weather");
-        match input {
-            serde_json::Value::Object(obj) => {
-                assert_eq!(obj.get("city"), Some(&serde_json::json!("San Francisco")));
+        match input.to_tree() {
+            obj if obj.is_object() => {
+                assert_eq!(obj.get("city"), Some(&json!("San Francisco")));
             }
             _ => panic!("input should be Object"),
         }
@@ -322,9 +322,9 @@ fn test_read_response_decode() {
     {
         assert_eq!(id, "tu_1");
         assert_eq!(name, "get_weather");
-        match input {
-            serde_json::Value::Object(obj) => {
-                assert_eq!(obj.get("city"), Some(&serde_json::json!("SF")));
+        match input.to_tree() {
+            obj if obj.is_object() => {
+                assert_eq!(obj.get("city"), Some(&json!("SF")));
             }
             _ => panic!("input should be Object"),
         }
