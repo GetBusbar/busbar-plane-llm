@@ -20,9 +20,9 @@
 
 /// Project an [`crate::codec::ir::IrCitation`] into the Converse `Citation` object, the same field
 /// set the streaming `citation` delta carries, so one helper serves both paths.
-use crate::codec::json::{legacy, Map, Value};
+use crate::codec::json::{Map, Value};
 use crate::codec::keys;
-use busbar_contract::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
+use busbar_contract::json::{json, JsonContainerTrait, JsonValueTrait};
 pub(super) fn write_bedrock_citation(c: &crate::codec::ir::IrCitation) -> Option<Value> {
     let mut obj = Map::new();
 
