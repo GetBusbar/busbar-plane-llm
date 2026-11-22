@@ -508,6 +508,22 @@ fn display_text(e: &dyn std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// A body a dialect reader refused, rendered as the operation's error text. A body that is not one
+/// JSON document carries its parser's message whichever way the dialect reads it: the in-place
+/// reader's check ([`crate::codec::wire::document`]) says only why, so the refusal is spelled by the
+/// parser the tree path reads with, the same words a tree-reading dialect gives for the same body.
+#[cold]
+#[inline(never)]
+fn refused_text(body: &[u8], refused: crate::codec::proto_codec::BodyRefused) -> String {
+    use crate::codec::proto_codec::BodyRefused;
+    match refused {
+        BodyRefused::Tree(e) => display_text(&e),
+        BodyRefused::Document(why) => serde_json::from_slice::<serde::de::IgnoredAny>(body)
+            .map_or_else(|e| display_text(&e), |_| debug_text(&why)),
+        BodyRefused::Ir(e) => debug_text(&e),
+    }
+}
+
 /// Validate a chat response once, retaining its provider-failure classification and usage tap.
 pub(crate) fn inspect_response_usage(
     host: &dyn crate::codec::cells::CodecHost,
@@ -652,20 +668,13 @@ impl OperationHandler for ChatOperation {
         body: &[u8],
         _content_type: &str,
     ) -> Result<Box<dyn IrHandle>, IngressReject> {
-        use crate::codec::proto_codec::BodyRefused;
         let p = self
             .proto()
             .ok_or_else(|| IngressReject::BadRequest(unknown_protocol(self.0)))?;
         p.reader()
             .read_request_body(body)
             .map(|r| Box::new(ChatReqHandle(r, Default::default())) as Box<dyn IrHandle>)
-            .map_err(|refused| {
-                IngressReject::BadRequest(match refused {
-                    BodyRefused::Tree(e) => display_text(&e),
-                    BodyRefused::Document(e) => debug_text(&e),
-                    BodyRefused::Ir(e) => debug_text(&e),
-                })
-            })
+            .map_err(|refused| IngressReject::BadRequest(refused_text(body, refused)))
     }
     fn read_response(
         &self,
@@ -677,7 +686,6 @@ impl OperationHandler for ChatOperation {
                 CodecError::Malformed("ambiguous or malformed provider JSON".into())
             })?;
         }
-        use crate::codec::proto_codec::BodyRefused;
         let p = self
             .proto()
             .ok_or_else(|| CodecError::Malformed(unknown_protocol(self.0)))?;
@@ -690,12 +698,6 @@ impl OperationHandler for ChatOperation {
                     false,
                 )) as Box<dyn IrHandle>
             })
-            .map_err(|refused| {
-                CodecError::Malformed(match refused {
-                    BodyRefused::Tree(e) => display_text(&e),
-                    BodyRefused::Document(e) => debug_text(&e),
-                    BodyRefused::Ir(e) => debug_text(&e),
-                })
-            })
+            .map_err(|refused| CodecError::Malformed(refused_text(wire, refused)))
     }
 }
