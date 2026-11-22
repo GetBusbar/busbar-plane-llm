@@ -251,15 +251,10 @@ impl ProtocolWriter for OpenAiWriter {
                         id, name, input, ..
                     } = block
                     {
-                        let args_str = crate::codec::dialect::tool_arguments_to_string(input);
-
                         tool_calls_arr.push(serde_json::json!({
                             (keys::TYPE): TOOL_TYPE_FUNCTION,
                             (keys::ID): id,
-                            (keys::FUNCTION): {
-                                (keys::NAME): name,
-                                (keys::ARGUMENTS): args_str
-                            }
+                            (keys::FUNCTION): crate::codec::dialect::function_call_tree(name, input)
                         }));
                     }
                 }
@@ -879,14 +874,10 @@ impl ProtocolWriter for OpenAiWriter {
                 id, name, input, ..
             } = block
             {
-                let args_str = crate::codec::dialect::tool_arguments_to_string(input);
                 tool_calls_arr.push(serde_json::json!({
                     (keys::TYPE): TOOL_TYPE_FUNCTION,
                     (keys::ID): id,
-                    (keys::FUNCTION): {
-                        (keys::NAME): name,
-                        (keys::ARGUMENTS): args_str
-                    }
+                    (keys::FUNCTION): crate::codec::dialect::function_call_tree(name, input)
                 }));
             }
             if matches!(
