@@ -4,7 +4,7 @@
 # PROVIDE IT on the conformance build machine (line `conf`, /srv/eb/conformance).
 #
 # Judge: beranekio/openai-compatibility-tester @65fbb9b836e8f3ce417d10bca1b06a8a789eb528 (MIT; the pin and archive
-# digest of plane-llm testing/external-compatibility/judges.json), built unmodified from its own source:
+# digest of plane-models testing/external-compatibility/judges.json), built unmodified from its own source:
 #   openai-compatibility-tester --base-url <address>/v1 --api-key <key> \
 #     --suites realtime_client_secrets,realtime_transcription_client_secrets
 # The realtime model defaults to `gpt-realtime`. It covers only POST /v1/realtime/client_secrets; its own text says

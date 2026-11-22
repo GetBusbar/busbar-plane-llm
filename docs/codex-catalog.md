@@ -79,7 +79,7 @@ One compiled descriptor is returned for all accepted versions. It claims no
 reasoning controls, verbosity, images, service tiers or hosted search. The required
 `web_search_tool_type` field does not itself disable search; keep `web_search`
 disabled in the client. The exact emitted baseline is pinned in
-[the descriptor fixture](../plane-llm-plugin/tests/fixtures/codex-catalog-v1.json).
+[the descriptor fixture](../plane-models-plugin/tests/fixtures/codex-catalog-v1.json).
 There is no runtime catalog download or GitHub dependency. Responses are marked
 `Cache-Control: private, no-store`; client-owned caching can still retain stale
 entries, and inference authorization remains core's responsibility.
