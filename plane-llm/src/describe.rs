@@ -647,6 +647,9 @@ pub(crate) fn provider_schema() -> String {
     schema.to_string()
 }
 
+/// THE METRIC WORDS THIS PLANE OWNS ON CORE'S SERIES (D287): none stated yet.
+pub(crate) const METRIC_LABELS: &[(&str, &str)] = &[];
+
 /// One describe item body: the fixed record, then its tail (text or nested records).
 fn body_of<T: Pod>(rec: &T, tail: &[u8]) -> Vec<u8> {
     let mut body = rec.as_bytes().to_vec();
