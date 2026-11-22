@@ -33,11 +33,13 @@
 )]
 
 mod canon;
-mod read;
+/// The reader. Its own vocabulary (a refusal's reason, a number's lexeme, an unescaped name) is
+/// named where it lies; the writers' callers need only the names re-exported here.
+pub(super) mod read;
 mod write;
 
-pub use canon::{respell, Canon, Members, Scratch};
-pub use read::{document, Elems, Json, Kind, Num, Raw, Refused, Str, Unescaped};
+pub use canon::{respell, Canon, Scratch};
+pub use read::{document, Json, Kind, Raw, Str};
 pub use write::{
     put_bool, put_embedded, put_f64, put_i64, put_lexeme, put_null, put_num, put_str, put_text,
     put_u64, Arr, Clash, Mark, NumOut, Obj,
