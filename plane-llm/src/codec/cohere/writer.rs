@@ -109,6 +109,7 @@ impl CohereWriter {
 
     /// The request body written as the plane's tree.
     fn request_tree(&self, req: &crate::codec::ir::IrRequest) -> Value {
+        crate::codec::logprob_wire::drop_unrepresentable_ask(req, "cohere", true);
         let mut out = Map::new();
         let mut messages_arr: Vec<Value> = Vec::new();
 

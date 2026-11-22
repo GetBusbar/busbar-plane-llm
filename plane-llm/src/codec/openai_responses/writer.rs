@@ -506,9 +506,12 @@ impl ResponsesWriter {
             };
             tool_obj.insert(keys::PARAMETERS, params);
 
-            if let Some(strict) = tool.strict {
-                tool_obj.insert(keys::STRICT, json!(strict));
-            }
+            // CreateResponse's FunctionTool requires `strict` (a boolean or null): a tool whose
+            // caller stated no strictness is written `null`, the far end's own default.
+            tool_obj.insert(
+                keys::STRICT,
+                tool.strict.map_or_else(Value::new, |strict| json!(strict)),
+            );
 
             tools_arr.push(Value::from(tool_obj));
         }
@@ -1533,7 +1536,10 @@ fn input_image_part(
     detail: Option<crate::codec::ir::IrImageDetail>,
 ) -> Option<Value> {
     let mut part = input_image_source_part(source)?;
-    if let (Some(detail), Some(obj)) = (detail, part.as_object_mut()) {
+    // InputImageContent requires `detail`: an image whose caller stated none asks for `auto`, the
+    // far end's own default.
+    let detail = detail.unwrap_or(crate::codec::ir::IrImageDetail::Auto);
+    if let Some(obj) = part.as_object_mut() {
         obj.insert(keys::DETAIL, json!(detail.as_str()));
     }
     Some(part)

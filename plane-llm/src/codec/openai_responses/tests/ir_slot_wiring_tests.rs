@@ -539,7 +539,7 @@ fn shr03_chat_file_id_reaches_responses_input() {
     assert_eq!(
         out["input"][0]["content"],
         serde_json::json!([
-            {"type": "input_image", "file_id": "file-img"},
+            {"type": "input_image", "file_id": "file-img", "detail": "auto"},
             {"type": "input_file", "file_id": "file-doc"}]),
         "{out}"
     );
