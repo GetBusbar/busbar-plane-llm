@@ -1,0 +1,1311 @@
+//! One attempt's far-end request, sans I/O: the verb, target, head fields and body the plane answers
+//! an ATTEMPT piece with.
+
+use std::borrow::Cow;
+use std::fmt::Write as _;
+
+use crate::codec::anthropic::handler as count;
+use crate::codec::cells::{EgressCtx, EgressWire, IngressReject, OperationHandler};
+use crate::codec::egress_prep::EgressPrep;
+use crate::codec::protocol::{
+    HeadFields, ProtocolDecl, APPLICATION_JSON, KIND_API_ERROR, KIND_INVALID_REQUEST,
+    KIND_NOT_FOUND,
+};
+use crate::sdk::operation::OpVerb;
+use serde_json::Value;
+
+use super::arrive::Arrived;
+use super::decl;
+use super::invoke::HeadField;
+use super::shaping::{FarShape, Lane, Shaping};
+use crate::codec::translate::{TranslateCodec as _, TranslateReqInput, TranslateReqReject};
+use crate::codec::DECLS;
+use crate::dialect::DIALECTS;
+use crate::options::{Place, Precedence, SetOption};
+use busbar_contract::spans::{self, Edit};
+
+/// A refusal the attempt answers the caller with instead of reaching the far end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answer {
+    /// The status.
+    pub status: u16,
+    /// The dialect whose error writer renders it (the caller's).
+    pub envelope: &'static str,
+    /// The error kind token.
+    pub kind: &'static str,
+    /// The message.
+    pub message: Cow<'static, str>,
+    /// The reason of an egress refusal (the far end's dialect cannot carry the request), which the
+    /// door records as a `rejected` `egress.unrepresentable` audit row naming the member; `None`
+    /// for every other answer.
+    pub audit: Option<Cow<'static, str>>,
+}
+
+/// The request bound for the far end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FarRequest {
+    /// The method.
+    pub verb: &'static str,
+    /// The path and query the kernel joins onto the member's base URL; it starts with `/`.
+    pub target: String,
+    /// The head fields, in order; the kernel's credential fields follow them.
+    pub fields: Vec<(String, Vec<u8>)>,
+    /// The body: the arrival's own bytes, shared, when it went out as the caller sent it.
+    pub body: bytes::Bytes,
+    /// The body went out as the caller sent it.
+    pub pristine: bool,
+    /// What did not cross to the far end's dialect: the controls it cannot represent, then every
+    /// other dropped member by its wire path (`codec::drops`). The kernel records each:
+    /// `egress.control_unrepresentable`, `<control or path> on <dialect>`, degraded.
+    pub dropped_controls: Vec<String>,
+}
+
+/// The caller's stream intent, read off the caller's body before any rewrite.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamIntent {
+    /// The caller asked for a stream.
+    pub wants_stream: bool,
+    /// The caller asked for usage in the stream itself.
+    pub client_include_usage: bool,
+}
+
+/// The caller's stream intent under `handler` (an operation that never streams asks for none).
+#[must_use]
+pub fn stream_intent(handler: &dyn OperationHandler, body: Option<&Value>) -> StreamIntent {
+    let wants_stream = body.is_some_and(|v| handler.wants_stream(v));
+    let client_include_usage = wants_stream
+        && body
+            .and_then(|v| v.pointer("/stream_options/include_usage"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    StreamIntent {
+        wants_stream,
+        client_include_usage,
+    }
+}
+
+/// The message a request the plane cannot write is answered with.
+pub const DETAIL_INTERNAL_ERROR: &str =
+    "We received an unexpected internal error. Please try again.";
+/// The message an operation the far end's model does not serve is answered with.
+pub const DETAIL_MODEL_UNSUPPORTED_OPERATION: &str = "This model does not support that operation.";
+/// The message an operation the caller's dialect does not serve is answered with.
+pub const DETAIL_ENDPOINT_UNSUPPORTED_OPERATION: &str =
+    "This endpoint does not support that operation.";
+
+fn answer(
+    envelope: &'static str,
+    status: u16,
+    kind: &'static str,
+    message: impl Into<Cow<'static, str>>,
+) -> Answer {
+    Answer {
+        status,
+        envelope,
+        kind,
+        message: message.into(),
+        audit: None,
+    }
+}
+
+fn internal(envelope: &'static str) -> Answer {
+    answer(envelope, 500, KIND_API_ERROR, DETAIL_INTERNAL_ERROR)
+}
+
+/// The caller's refusal for a request its own dialect's reader turned away.
+#[must_use]
+pub fn ingress_reject(envelope: &'static str, reject: &IngressReject) -> Answer {
+    match reject {
+        IngressReject::BadRequest(_) => answer(
+            envelope,
+            400,
+            KIND_INVALID_REQUEST,
+            "We could not process the content of your request.",
+        ),
+        // TODO(cold): failure text naming the operation and model; build it in the central cold module.
+        IngressReject::UnsupportedSubOp { op, model } => answer(
+            envelope,
+            404,
+            KIND_NOT_FOUND,
+            format!("{} is not supported for model \"{model}\".", op.name()),
+        ),
+    }
+}
+
+/// The caller's refusal for a translation the far end's dialect turned away.
+#[must_use]
+pub(crate) fn translate_reject(envelope: &'static str, reject: TranslateReqReject) -> Answer {
+    match reject {
+        TranslateReqReject::Ingress(reject) => ingress_reject(envelope, &reject),
+        TranslateReqReject::EgressUnsupported => answer(
+            envelope,
+            404,
+            KIND_NOT_FOUND,
+            DETAIL_MODEL_UNSUPPORTED_OPERATION,
+        ),
+        TranslateReqReject::Unrepresentable(reason) => Answer {
+            audit: Some(Cow::Owned(reason.clone())),
+            ..answer(envelope, 400, KIND_INVALID_REQUEST, reason)
+        },
+    }
+}
+
+/// Whether a caller's body is JSON, by the arrival's own rule: a path-model arrival always is (its
+/// model and stream were spliced into it), a body-model one when its content type says so or names
+/// none.
+fn relays_json(ingress: &str, content_type: &str) -> bool {
+    decl(ingress).is_some_and(|d| d.has_model_in_url)
+        || content_type.starts_with(APPLICATION_JSON)
+        || content_type.is_empty()
+}
+
+/// The members a far end at a `path_base` needs reshaped, read off its own writer: each member the
+/// reshape removes and each it sets (Claude-on-Vertex: no `model`, an `anthropic_version`).
+fn path_base_members(far: &ProtocolDecl) -> Vec<(String, Option<Vec<u8>>)> {
+    let mut probe = serde_json::json!({ "model": "" });
+    let reshaped = far
+        .dialect()
+        .is_some_and(|dc| dc.reshape_for_path_base(&mut probe));
+    let Some(obj) = probe.as_object().filter(|_| reshaped) else {
+        return Vec::new();
+    };
+    let mut members: Vec<(String, Option<Vec<u8>>)> = obj
+        .iter()
+        .filter_map(|(k, v)| Some((k.clone(), Some(serde_json::to_vec(v).ok()?))))
+        .filter(|(k, v)| k.as_str() != "model" || v.as_deref() != Some(b"\"\"".as_slice()))
+        .collect();
+    if !obj.contains_key("model") {
+        members.push(("model".to_string(), None));
+    }
+    members
+}
+
+/// The top-level members busbar decides on, over every dialect a relay carries (F-RELAY-MODEL, owner
+/// ruling Q10). busbar reads a repeated member last-wins; a far end that reads the first would
+/// serve, bill and screen another request than the one decided on. They are: the route (`model`)
+/// and chat's affinity key (`system`); stream framing and metering (`stream`, `stream_options`);
+/// the output cap (`max_tokens`, openai's `max_completion_tokens`, responses' `max_output_tokens`,
+/// gemini's `generationConfig`, bedrock's `inferenceConfig`); the end user (`user`, `metadata`);
+/// the prompt and tool flag the hooks screen and estimate (`messages`, `input`, `instructions`,
+/// gemini's `contents` and `systemInstruction`, `tools`); and the lane-pinned cache controls
+/// (`prompt_cache_options`, `prompt_cache_retention`).
+const DECIDED: [&str; 19] = [
+    "model",
+    "stream",
+    "stream_options",
+    "max_tokens",
+    "max_completion_tokens",
+    "max_output_tokens",
+    "generationConfig",
+    "inferenceConfig",
+    "user",
+    "metadata",
+    "system",
+    "messages",
+    "input",
+    "instructions",
+    "contents",
+    "systemInstruction",
+    "tools",
+    "prompt_cache_options",
+    "prompt_cache_retention",
+];
+
+/// The decided members inside a decided object: `(object, member, path)`. The usage opt-in a
+/// streamed request is metered by, gemini's and bedrock's output caps, and the end user.
+const DECIDED_NESTED: [(&str, &str, &str); 4] = [
+    (
+        "stream_options",
+        "include_usage",
+        "stream_options.include_usage",
+    ),
+    (
+        "generationConfig",
+        "maxOutputTokens",
+        "generationConfig.maxOutputTokens",
+    ),
+    ("inferenceConfig", "maxTokens", "inferenceConfig.maxTokens"),
+    ("metadata", "user_id", "metadata.user_id"),
+];
+
+/// The position in `names` of a scanned member's decoded name: the key's bytes compared as written
+/// when it holds no escape (no allocation), else decoded once.
+fn name_index(m: &spans::RawMember<'_>, names: &[&str]) -> Option<usize> {
+    let inner = m
+        .raw_key
+        .get(1..m.raw_key.len().saturating_sub(1))
+        .unwrap_or_default();
+    if inner.contains(&b'\\') {
+        let key: String = serde_json::from_slice(m.raw_key).ok()?;
+        names.iter().position(|n| *n == key)
+    } else {
+        names.iter().position(|n| n.as_bytes() == inner)
+    }
+}
+
+/// The path of the decided member the decided object `object` (its value at `at`) names twice.
+fn nested_shadow(b: &[u8], object: &str, at: usize) -> Option<&'static str> {
+    let (_, member, path) = DECIDED_NESTED.iter().find(|(o, _, _)| *o == object)?;
+    if b.get(at) != Some(&b'{') {
+        return None;
+    }
+    let mut seen = 0u32;
+    spans::scan(b, at, |m| {
+        if m.is(member) {
+            seen = seen.saturating_add(1);
+        }
+    });
+    (seen > 1).then_some(*path)
+}
+
+/// What the relay's one scan of a body's top-level members shows.
+struct RelayScan {
+    /// The body is an object the scan read to its close.
+    object: bool,
+    /// It carries one of busbar's router keys.
+    router_key: bool,
+    /// Its last `model` (as a last-wins reader sees it) already names the lane's wire model.
+    model_is_wire: bool,
+    /// The first decided member it names twice, by path ([`DECIDED`], [`DECIDED_NESTED`]).
+    shadowed: Option<&'static str>,
+}
+
+impl RelayScan {
+    /// One pass over the top-level members, without allocating for a key written without escapes;
+    /// a decided object of [`DECIDED_NESTED`] has its own members passed over once more.
+    fn of(wire_model: &str, hop_bytes: &[u8]) -> Self {
+        let wire = wire_model.as_bytes();
+        let plain = !wire.iter().any(|c| *c == b'"' || *c == b'\\' || *c < 0x20);
+        let mut router_key = false;
+        let mut model_is_wire = false;
+        let mut seen = 0u32;
+        let mut shadowed = None;
+        let scanned = spans::scan(hop_bytes, 0, |m| {
+            if DECLS
+                .iter()
+                .filter_map(|d| d.array_stream_shim_key)
+                .any(|k| m.is(k))
+            {
+                router_key = true;
+            }
+            let Some(i) = name_index(&m, &DECIDED) else {
+                return;
+            };
+            let bit = 1u32 << i;
+            if seen & bit != 0 && shadowed.is_none() {
+                shadowed = Some(DECIDED[i]);
+            }
+            seen |= bit;
+            if DECIDED[i] == "model" {
+                let v = &hop_bytes[m.value_start..m.value_end];
+                model_is_wire = plain
+                    && v.len() == wire.len() + 2
+                    && v.first() == Some(&b'"')
+                    && v.last() == Some(&b'"')
+                    && &v[1..v.len() - 1] == wire;
+            }
+            if shadowed.is_none() {
+                shadowed = nested_shadow(hop_bytes, DECIDED[i], m.value_start);
+            }
+        });
+        RelayScan {
+            object: scanned.is_some(),
+            router_key,
+            model_is_wire,
+            shadowed,
+        }
+    }
+
+    /// The common relay, proved by the scan: a body-model object that carries none of busbar's
+    /// router keys and already names the lane's wire model.
+    fn needs_no_splice(&self) -> bool {
+        !self.object || (!self.router_key && self.model_is_wire)
+    }
+}
+
+/// The refusal of a relayed body that names a decided member twice: busbar decided on the last,
+/// and the far end may read the first. Answered 400 and audited as an egress refusal (a `rejected`
+/// `egress.unrepresentable` row naming the member), so nothing is spent.
+fn shadowed_decision(envelope: &'static str, path: &'static str) -> Answer {
+    // TODO(cold): failure text naming the member; build it in the central cold module.
+    let reason = format!("ambiguous request JSON: the member `{path}` is repeated");
+    Answer {
+        audit: Some(Cow::Owned(reason.clone())),
+        ..answer(envelope, 400, KIND_INVALID_REQUEST, reason)
+    }
+}
+
+/// The relay of one same-dialect body: the caller's bytes with the governed splices only, each a
+/// byte-level member edit (`busbar_contract::spans`), never a re-serialization (dialect fidelity).
+/// A JSON body that names a member busbar decides on twice ([`DECIDED`]) is refused, whichever
+/// path it would take: its bytes say one thing to busbar and may say another to the far end.
+///
+/// # Errors
+/// The caller's 400, audited, for a body that repeats a decided member.
+pub fn relay_request<'a>(
+    lane: FarShape<'_>,
+    content_type: &str,
+    hop_bytes: &'a [u8],
+) -> Result<Translated<'a>, Answer> {
+    let unchanged = Translated {
+        bytes: Cow::Borrowed(hop_bytes),
+        pristine: true,
+    };
+    let Some(far) = decl(lane.dialect) else {
+        return Ok(unchanged);
+    };
+    if !relays_json(lane.dialect, content_type) {
+        if lane.dialect == "openai"
+            && content_type
+                .split(';')
+                .next()
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("multipart/form-data"))
+        {
+            return Ok(
+                match super::multipart::rewrite_model(content_type, hop_bytes, lane.wire_model) {
+                    Some(bytes) if bytes == hop_bytes => unchanged,
+                    Some(bytes) => Translated {
+                        bytes: Cow::Owned(bytes),
+                        pristine: false,
+                    },
+                    // A rewrite that cannot parse the multipart structure (missing boundary,
+                    // duplicate model field, unclosed body, or delimiter in the model) preserves
+                    // the caller's body: the upstream receives it unchanged and returns its own
+                    // error for the malformed parts, rather than receiving an empty body. (The
+                    // arrival already refused a repeated `model` field.)
+                    None => unchanged,
+                },
+            );
+        }
+        return Ok(unchanged);
+    }
+    let scan = RelayScan::of(lane.wire_model, hop_bytes);
+    if let Some(path) = scan.shadowed {
+        return Err(shadowed_decision(far.name, path));
+    }
+    if !far.has_model_in_url && lane.path_base.is_none() && scan.needs_no_splice() {
+        return Ok(unchanged);
+    }
+    let model = serde_json::to_vec(lane.wire_model).unwrap_or_default();
+    if !far.has_model_in_url && lane.path_base.is_none() {
+        if let Some(spliced) = splice_model_only(hop_bytes, &model) {
+            return Ok(match spliced {
+                Some(bytes) => Translated {
+                    bytes: Cow::Owned(bytes),
+                    pristine: false,
+                },
+                None => unchanged,
+            });
+        }
+    }
+    let reshape = if lane.path_base.is_some() {
+        path_base_members(far)
+    } else {
+        Vec::new()
+    };
+    let mut edits: Vec<Edit<'_>> = DECLS
+        .iter()
+        .filter_map(|d| d.array_stream_shim_key)
+        .map(Edit::Remove)
+        .collect();
+    if far.has_model_in_url {
+        edits.push(Edit::Remove("stream"));
+        edits.push(Edit::Remove("model"));
+    } else {
+        edits.push(Edit::Set("model", Cow::Borrowed(&model)));
+    }
+    for (k, v) in &reshape {
+        edits.push(match v {
+            Some(v) => Edit::Set(k, Cow::Borrowed(v)),
+            None => Edit::Remove(k),
+        });
+    }
+    Ok(match spans::apply_top(hop_bytes, &edits) {
+        Some(bytes) => Translated {
+            bytes: Cow::Owned(bytes),
+            pristine: false,
+        },
+        None => unchanged,
+    })
+}
+
+/// The governed edits of a body-model relay with no path base (each router key removed, `model`
+/// set) for the common body: an object every member name of which is plain printable ASCII, naming
+/// no router key and one or more `model` members. Each `model` member whose value does not already
+/// read as `model` takes it, exactly as [`spans::apply_top`] would cut it, in one pass and one
+/// allocation. `None`: not such a body (the general edit decides); `Some(None)`: nothing to cut.
+fn splice_model_only(hop_bytes: &[u8], model: &[u8]) -> Option<Option<Vec<u8>>> {
+    let mut plain = true;
+    let mut router_key = false;
+    let mut cuts: [(usize, usize); 4] = [(0, 0); 4];
+    let mut models = 0usize;
+    spans::scan(hop_bytes, 0, |m| {
+        let inner = m
+            .raw_key
+            .get(1..m.raw_key.len().saturating_sub(1))
+            .unwrap_or_default();
+        if !inner
+            .iter()
+            .all(|b| (0x20..0x7f).contains(b) && *b != b'\\')
+        {
+            plain = false;
+            return;
+        }
+        if DECLS
+            .iter()
+            .filter_map(|d| d.array_stream_shim_key)
+            .any(|k| inner == k.as_bytes())
+        {
+            router_key = true;
+        }
+        if inner == b"model" {
+            if let Some(cut) = cuts.get_mut(models) {
+                *cut = (m.value_start, m.value_end);
+            }
+            models += 1;
+        }
+    })?;
+    if !plain || router_key || models == 0 || models > cuts.len() {
+        return None;
+    }
+    let same = |value: &[u8]| {
+        value == model
+            || matches!(
+                (
+                    serde_json::from_slice::<Value>(value),
+                    serde_json::from_slice::<Value>(model),
+                ),
+                (Ok(a), Ok(b)) if a == b
+            )
+    };
+    let mut changed = [false; 4];
+    let (mut taken, mut cut) = (0usize, 0usize);
+    for (i, (start, end)) in cuts[..models].iter().enumerate() {
+        if !same(&hop_bytes[*start..*end]) {
+            changed[i] = true;
+            taken += end - start;
+            cut += 1;
+        }
+    }
+    if cut == 0 {
+        return Some(None);
+    }
+    let mut out = Vec::with_capacity(hop_bytes.len() - taken + model.len() * cut);
+    let mut at = 0;
+    for (start, end) in (0..models).filter(|i| changed[*i]).map(|i| cuts[i]) {
+        out.extend_from_slice(&hop_bytes[at..start]);
+        out.extend_from_slice(model);
+        at = end;
+    }
+    out.extend_from_slice(&hop_bytes[at..]);
+    Some(Some(out))
+}
+
+/// What the far end is sent for one hop's body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Translated<'a> {
+    /// The bytes: the caller's own, borrowed, when the hop is pristine.
+    pub bytes: Cow<'a, [u8]>,
+    /// The caller's bytes went out unchanged.
+    pub pristine: bool,
+}
+
+/// One hop's translation: its outcome, and the two facts the kernel records whatever the outcome
+/// (the translation counter's event when the request is read for a far end of another dialect, and
+/// each control that far end cannot represent).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Translation<'a> {
+    /// The body, or the caller's refusal.
+    pub outcome: Result<Translated<'a>, Answer>,
+    /// A JSON request was read for a far end of another dialect.
+    pub crossed: bool,
+    /// What did not cross to the far end's dialect (see [`FarRequest::dropped_controls`]).
+    pub dropped_controls: Vec<String>,
+}
+
+fn static_name(name: &str) -> &'static str {
+    decl(name).map_or("", |d| d.name)
+}
+
+/// THE TRANSLATION OF ONE HOP'S BODY for the far end `lane`: `body` is the caller's JSON (`None`
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn translate_request<'a>(
+    host: &dyn crate::codec::cells::CodecHost,
+    ingress: &str,
+    operation: OpVerb,
+    lane: FarShape<'_>,
+    default_max_tokens: u32,
+    reasoning_budgets: [u32; 4],
+    reasoning_allowed: bool,
+    body: Option<&Value>,
+    content_type: &str,
+    hop_bytes: &'a [u8],
+) -> Translation<'a> {
+    let envelope = static_name(ingress);
+    let mut t = Translation {
+        outcome: Err(internal(envelope)),
+        crossed: false,
+        dropped_controls: Vec::new(),
+    };
+    t.outcome = translate_into(
+        host,
+        &mut t,
+        ingress,
+        envelope,
+        operation,
+        lane,
+        default_max_tokens,
+        reasoning_budgets,
+        reasoning_allowed,
+        body,
+        content_type,
+        hop_bytes,
+    );
+    t
+}
+
+#[allow(clippy::too_many_arguments)]
+fn translate_into<'a>(
+    host: &dyn crate::codec::cells::CodecHost,
+    t: &mut Translation<'a>,
+    ingress: &str,
+    envelope: &'static str,
+    operation: OpVerb,
+    lane: FarShape<'_>,
+    default_max_tokens: u32,
+    reasoning_budgets: [u32; 4],
+    reasoning_allowed: bool,
+    body: Option<&Value>,
+    content_type: &str,
+    hop_bytes: &'a [u8],
+) -> Result<Translated<'a>, Answer> {
+    let egress = lane.dialect;
+    if ingress == egress {
+        if operation == OpVerb::CHAT {
+            super::cache::validate_request_bytes(ingress, egress, lane.caps, body, hop_bytes)
+                .map_err(|message| {
+                    translate_reject(envelope, TranslateReqReject::Unrepresentable(message))
+                })?;
+        }
+        let relayed = relay_request(lane, content_type, hop_bytes)?;
+        if relayed.bytes.is_empty() && !hop_bytes.is_empty() {
+            return Err(translate_reject(
+                envelope,
+                TranslateReqReject::Unrepresentable(
+                    "We could not rewrite the routed multipart model.".to_owned(),
+                ),
+            ));
+        }
+        return Ok(relayed);
+    }
+    let far = decl(egress);
+    let prep = EgressPrep {
+        ingress_protocol: envelope,
+        egress_requires_max_tokens: far.is_some_and(|d| d.requires_max_tokens),
+        lane_default_max_tokens: lane.default_max_tokens,
+        global_default_max_tokens: default_max_tokens,
+        reasoning_allowed,
+        reasoning_budgets,
+        prompt_caching_allowed: lane.prompt_caching
+            || !far.is_some_and(|d| d.cache_markers_model_gated),
+        cache_control_cap: far.and_then(|d| d.max_cache_control_breakpoints),
+        lane_caps: lane.caps,
+        thought_signature_fill: far.is_some_and(|d| d.fills_thought_signature)
+            && lane.path_base.is_none(),
+    };
+    let handler_of = |p: &str| {
+        decl(p)
+            .and_then(|d| d.handler)
+            .and_then(|rh| rh.operation_handler(operation))
+    };
+    let Some(body) = body else {
+        let (Some(ih), Some(_eh)) = (handler_of(ingress), handler_of(egress)) else {
+            return Err(answer(
+                envelope,
+                404,
+                KIND_NOT_FOUND,
+                DETAIL_MODEL_UNSUPPORTED_OPERATION,
+            ));
+        };
+        let translated = ih
+            .translate_request(
+                host,
+                TranslateReqInput::Opaque {
+                    bytes: hop_bytes,
+                    content_type,
+                },
+                Some(egress),
+                &prep,
+                lane.wire_model,
+            )
+            .map_err(|e| translate_reject(envelope, e))?;
+        let bytes = match translated.wire {
+            EgressWire::Bytes(b) => Cow::Owned(b.as_slice().to_vec()),
+            EgressWire::Json(v) => {
+                Cow::Owned(busbar_contract::json::to_vec(&v).map_err(|_| internal(envelope))?)
+            }
+            EgressWire::Unrepresentable { reason } => {
+                return Err(translate_reject(
+                    envelope,
+                    TranslateReqReject::Unrepresentable(reason),
+                ))
+            }
+        };
+        return Ok(Translated {
+            bytes,
+            pristine: false,
+        });
+    };
+    t.crossed = true;
+    let Some(ingress_dialect) = decl(ingress).and_then(|d| d.dialect()) else {
+        return Err(answer(
+            envelope,
+            400,
+            KIND_INVALID_REQUEST,
+            DETAIL_INTERNAL_ERROR,
+        ));
+    };
+    let _ = ingress_dialect.requested_candidate_count(body);
+    let Some(ingress_handler) = handler_of(ingress) else {
+        return Err(answer(
+            envelope,
+            404,
+            KIND_NOT_FOUND,
+            DETAIL_ENDPOINT_UNSUPPORTED_OPERATION,
+        ));
+    };
+    let translated = ingress_handler
+        .translate_request(
+            host,
+            TranslateReqInput::Json(body),
+            handler_of(egress).map(|_| egress),
+            &prep,
+            lane.wire_model,
+        )
+        .map_err(|e| translate_reject(envelope, e))?;
+    t.dropped_controls = translated.dropped_controls;
+    let mut body = match translated.wire {
+        EgressWire::Json(written) => {
+            crate::codec::json::legacy::from_contract(&written).ok_or_else(|| internal(envelope))?
+        }
+        EgressWire::Bytes(b) => {
+            return Ok(Translated {
+                bytes: Cow::Owned(b.as_slice().to_vec()),
+                pristine: false,
+            })
+        }
+        EgressWire::Unrepresentable { reason } => {
+            return Err(translate_reject(
+                envelope,
+                TranslateReqReject::Unrepresentable(reason),
+            ))
+        }
+    };
+    crate::codec::wire_shim::strip_router_shim_keys(&mut body, egress);
+    let far_dialect = far.and_then(|d| d.dialect());
+    if let Some(dc) = far_dialect.as_ref() {
+        if handler_of(egress).is_none_or(|h| h.egress_body_names_model()) {
+            dc.rewrite_model_if_needed(&mut body, lane.wire_model);
+        }
+        if lane.path_base.is_some() {
+            dc.reshape_for_path_base(&mut body);
+        }
+    }
+    let bytes = crate::codec::json::legacy::to_vec(&body).map_err(|_| internal(envelope))?;
+    Ok(Translated {
+        bytes: Cow::Owned(bytes),
+        pristine: false,
+    })
+}
+
+/// The far end's path for `operation` on `lane`: the provider's fixed path, else the far end's
+/// dialect's own path for the wire model and the stream intent.
+#[must_use]
+pub fn upstream_path(lane: &Lane, operation: OpVerb, stream: bool) -> Option<String> {
+    let rh = decl(lane.dialect).and_then(|d| d.handler)?;
+    Some(match &lane.path {
+        Some(p) => p.clone(),
+        None if lane.invoke => super::invoke::path(lane.wire_model(), stream),
+        None => rh.upstream_path(&EgressCtx {
+            operation,
+            model: lane.wire_model(),
+            stream,
+            path_base: lane.path_base.as_deref(),
+        }),
+    })
+}
+
+/// The far end's path for a same-dialect relay of an operation its dialect serves on two paths: the
+/// caller's own. OpenAI's `/v1/audio/translations` reads as TRANSCRIPTION, whose egress path is
+/// `/v1/audio/transcriptions`; v1.5.5 kept the caller's path to an OpenAI far end ("the path is
+/// preserved to the upstream"), so the member translates rather than transcribes. A provider's fixed
+/// path, and every other relay, keep `path`.
+pub(crate) fn caller_operation_path(arrived: &Arrived, lane: &Lane, path: String) -> String {
+    use crate::codec::openai_chat::handler::{PATH_AUDIO_TRANSCRIPTIONS, PATH_AUDIO_TRANSLATIONS};
+    let keeps = arrived.operation == OpVerb::TRANSCRIPTION
+        && arrived.dialect == lane.dialect
+        && lane.path.is_none()
+        && arrived.path.ends_with(PATH_AUDIO_TRANSLATIONS);
+    match path.strip_suffix(PATH_AUDIO_TRANSCRIPTIONS) {
+        Some(base) if keeps => format!("{base}{PATH_AUDIO_TRANSLATIONS}"),
+        _ => path,
+    }
+}
+
+#[cfg(test)]
+fn path_is_uri_unreserved(path: &str) -> bool {
+    path.bytes().all(|b| {
+        matches!(b,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/')
+    })
+}
+
+/// RFC 3986 percent-encoding of a path, `/` kept: every byte outside the unreserved set is `%XX`.
+#[cfg(test)]
+#[must_use]
+pub fn uri_encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char);
+            }
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
+/// The path as it goes on the wire and as a request signature canonicalises it: an unreserved path
+/// is both; any other is percent-encoded on the wire and encoded twice for the signature.
+#[cfg(test)]
+#[must_use]
+pub fn wire_and_canonical_path(url_path: &str) -> (String, String) {
+    let (path, query) = match url_path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (url_path, None),
+    };
+    if path_is_uri_unreserved(path) {
+        let wire = match query {
+            Some(q) => format!("{path}?{q}"),
+            None => path.to_string(),
+        };
+        return (wire, path.to_string());
+    }
+    let wire_path = uri_encode_path(path);
+    let canonical = uri_encode_path(&wire_path);
+    let wire = match query {
+        Some(q) => format!("{wire_path}?{q}"),
+        None => wire_path,
+    };
+    (wire, canonical)
+}
+
+/// Upper-case hex digits, as percent-encoding writes them.
+const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+/// Whether `b` is a path byte RFC 3986 leaves unencoded (`/` kept).
+fn path_byte_unreserved(b: u8) -> bool {
+    matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/')
+}
+
+/// The path and query as they go on the wire ([`wire_and_canonical_path`]'s wire half), encoded in
+/// `url_path`'s own buffer: an unreserved path is returned as it came, any other has each byte
+/// outside the unreserved set widened to `%XX` in place, the query kept as it came.
+#[must_use]
+pub fn wire_path(url_path: String) -> String {
+    let path_len = url_path.find('?').unwrap_or(url_path.len());
+    let encoded = url_path.as_bytes()[..path_len]
+        .iter()
+        .filter(|b| !path_byte_unreserved(**b))
+        .count();
+    if encoded == 0 {
+        return url_path;
+    }
+    let mut bytes = url_path.into_bytes();
+    let (old, extra) = (bytes.len(), 2 * encoded);
+    bytes.resize(old + extra, 0);
+    bytes.copy_within(path_len..old, path_len + extra);
+    let mut w = path_len + extra;
+    for r in (0..path_len).rev() {
+        let b = bytes[r];
+        if path_byte_unreserved(b) {
+            w -= 1;
+            bytes[w] = b;
+        } else {
+            w -= 3;
+            bytes[w] = b'%';
+            bytes[w + 1] = HEX[usize::from(b >> 4)];
+            bytes[w + 2] = HEX[usize::from(b & 0x0f)];
+        }
+    }
+    // Every byte of the path is ASCII now and the query is the caller's own UTF-8.
+    String::from_utf8(bytes).unwrap_or_default()
+}
+
+/// Whether busbar governs the request header `name` (case-insensitive) for any dialect. The union,
+/// not the arrival dialect's row: busbar reads its caller's credential from any of these carriers
+/// whatever the dialect, so a name another dialect declares a credential is never handed a far end.
+#[must_use]
+pub fn governed(name: &str) -> bool {
+    DIALECTS
+        .iter()
+        .flat_map(|d| d.governed_headers.iter())
+        .chain(crate::dialect::NEVER_FORWARDED)
+        .any(|g| name.eq_ignore_ascii_case(g))
+}
+
+/// Whether busbar governs the request query parameter `name` for a caller of `dialect` (its
+/// credential parameters, declared as data in the dialect table).
+#[must_use]
+pub fn governed_query(dialect: &str, name: &str) -> bool {
+    crate::dialect::dialect(dialect).is_some_and(|d| d.governed_query.contains(&name))
+}
+
+/// Decode query names for policy comparisons; the forwarded pair retains its original bytes.
+fn decode_query_name(name: &str) -> String {
+    let mut bytes = name.bytes();
+    let mut decoded = Vec::with_capacity(name.len());
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let mut lookahead = bytes.clone();
+            let pair = lookahead.next().zip(lookahead.next());
+            if let Some((hi, lo)) = pair
+                .and_then(|(hi, lo)| char::from(hi).to_digit(16).zip(char::from(lo).to_digit(16)))
+            {
+                decoded.push((hi * 16 + lo) as u8);
+                bytes = lookahead;
+                continue;
+            }
+        }
+        decoded.push(if byte == b'+' { b' ' } else { byte });
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// The far end's target with the caller's own query on a same-dialect attempt (busbar is invisible to
+/// upstreams): each caller parameter in the caller's order and spelling, except those the dialect
+/// governs ([`governed_query`]) and those the target already sets (busbar's stream framing).
+#[must_use]
+pub fn with_caller_query(dialect: &str, target: &str, caller_query: &str) -> Option<String> {
+    if crate::dialect::dialect(dialect).is_some_and(|d| d.fixed_target) {
+        return None;
+    }
+    let key = |pair: &str| {
+        let name = pair.split_once('=').map_or(pair, |(k, _)| k);
+        decode_query_name(name)
+    };
+    let own: Vec<String> = target
+        .split_once('?')
+        .map(|(_, q)| q.split('&').map(key).collect())
+        .unwrap_or_default();
+    let added: Vec<&str> = caller_query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .filter(|p| {
+            let k = key(p);
+            !governed_query(dialect, &k) && !own.contains(&k)
+        })
+        .collect();
+    if added.is_empty() {
+        return None;
+    }
+    let sep = if target.contains('?') { '&' } else { '?' };
+    Some(format!("{target}{sep}{}", added.join("&")))
+}
+
+/// The provider's static head-field options for `lane` ([`crate::options`]) as `(name, value)`, split
+/// by precedence: the operator's defaults (a same-dialect caller's own value of the name replaces
+/// them) and the forced ones (sent whatever the caller sent; the dialect governs them).
+#[must_use]
+pub(crate) fn option_fields(lane: &Lane) -> (Vec<HeadField>, Vec<HeadField>) {
+    let (forced, defaults): (Vec<_>, Vec<_>) = lane
+        .options
+        .iter()
+        .filter(|o| o.place == Place::Header)
+        .partition(|o| o.precedence == Precedence::Forced);
+    let pairs = |v: Vec<&SetOption>| -> Vec<HeadField> {
+        v.into_iter()
+            .map(|o| (o.wire.clone(), o.value.as_bytes().to_vec()))
+            .collect()
+    };
+    (pairs(defaults), pairs(forced))
+}
+
+/// Native static fields and option defaults, followed by the separately returned forced options.
+pub(crate) fn default_head_fields(
+    lane: &Lane,
+    standard: [HeadField; 3],
+) -> (Vec<HeadField>, Vec<HeadField>) {
+    let (defaults, forced) = option_fields(lane);
+    let mut fields: Vec<HeadField> = lane
+        .statics
+        .iter()
+        .map(|(n, v)| {
+            let value = defaults
+                .iter()
+                .find(|(d, _)| n.eq_ignore_ascii_case(d))
+                .map_or_else(|| v.as_bytes().to_vec(), |(_, d)| d.clone());
+            ((*n).to_string(), value)
+        })
+        .collect();
+    fields.extend(standard);
+    fields.extend(
+        defaults
+            .into_iter()
+            .filter(|(d, _)| !lane.statics.iter().any(|(n, _)| n.eq_ignore_ascii_case(d))),
+    );
+    (fields, forced)
+}
+
+/// The target with the provider's static query options for `lane` ([`crate::options`]): a default is
+/// added unless the target already has the name (a same-dialect caller's value, or busbar's stream
+/// framing); a forced one replaces any value the target carries.
+#[must_use]
+pub fn with_option_query(lane: &Lane, target: String) -> String {
+    let mut opts = lane
+        .options
+        .iter()
+        .filter(|o| o.place == Place::Query)
+        .peekable();
+    if opts.peek().is_none()
+        || crate::dialect::dialect(lane.dialect).is_some_and(|d| d.fixed_target)
+    {
+        return target;
+    }
+    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+    let key = |pair: &str| {
+        let name = pair.split_once('=').map_or(pair, |(k, _)| k);
+        decode_query_name(name)
+    };
+    let mut pairs: Vec<String> = query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect();
+    for o in opts {
+        let present = pairs.iter().any(|p| key(p) == o.wire);
+        match o.precedence {
+            Precedence::CallerWins if present => continue,
+            Precedence::CallerWins => {}
+            Precedence::Forced => pairs.retain(|p| key(p) != o.wire),
+        }
+        pairs.push(format!("{}={}", o.wire, query_encode(&o.value)));
+    }
+    if pairs.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{}", pairs.join("&"))
+    }
+}
+
+/// RFC 3986 percent-encoding of a query value: every byte outside the unreserved set is `%XX`.
+fn query_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// A value a head field can carry as text: visible ASCII and the tab.
+fn legal_field_value(v: &[u8]) -> bool {
+    v.iter().all(|b| *b == b'\t' || (0x20..0x7f).contains(b))
+}
+
+/// The `accept` field: busbar's own answer framing (the operation's single answer or its dialect's
+/// stream framing), written on every far request and never replaced by a same-dialect caller's value
+/// (the oracle's same-dialect cells carry busbar's `application/json`, not the caller's `*/*`).
+const ACCEPT: &str = "accept";
+
+/// The head fields a native client of `lane`'s dialect sends, then, when the caller speaks that
+/// dialect, every field the caller sent except those busbar governs ([`governed`]): busbar is
+/// invisible to upstreams.
+fn head_fields(
+    lane: &Lane,
+    handler: &dyn OperationHandler,
+    arrived: &Arrived,
+    caller: HeadFields<'_>,
+    body_is_json: bool,
+    wants_stream: bool,
+) -> Result<Vec<(String, Vec<u8>)>, Answer> {
+    let egress = lane.dialect;
+    let far = decl(egress);
+    let content_type: String = if body_is_json {
+        APPLICATION_JSON.to_string()
+    } else if arrived.dialect == egress {
+        arrived.content_type.clone()
+    } else {
+        far.and_then(|d| d.handler)
+            .and_then(|rh| rh.operation_handler(arrived.operation))
+            .map_or(APPLICATION_JSON, |h| h.egress_request_content_type())
+            .to_string()
+    };
+    if !legal_field_value(content_type.as_bytes()) {
+        return Err(internal(arrived.dialect));
+    }
+    let user_agent = far.map_or(crate::codec::protocol::EGRESS_UA_DEFAULT, |d| {
+        d.egress_user_agent
+    });
+    let stream_accept = far.map_or(crate::codec::protocol::TEXT_EVENT_STREAM, |d| {
+        d.egress_stream_accept
+    });
+    let accept = (
+        ACCEPT.to_string(),
+        handler
+            .egress_accept(stream_accept, wants_stream)
+            .as_bytes()
+            .to_vec(),
+    );
+    let content_type = ("content-type".to_string(), content_type.into_bytes());
+
+    let user_agent = ("user-agent".to_string(), user_agent.as_bytes().to_vec());
+
+    let (mut fields, forced) = default_head_fields(lane, [content_type, user_agent, accept]);
+    if arrived.dialect != egress {
+        fields.extend(forced);
+        return Ok(fields);
+    }
+
+    let forwarded: Vec<(String, Vec<u8>)> = caller
+        .iter()
+        .filter_map(|(name, value)| {
+            let name = std::str::from_utf8(name).ok()?.to_ascii_lowercase();
+            (!governed(&name) && name != ACCEPT).then(|| (name, value.to_vec()))
+        })
+        .collect();
+    fields = forward_over(fields, forwarded);
+    fields.extend(forced);
+    Ok(fields)
+}
+
+/// The caller's forwarded fields laid over busbar's own as an `http::HeaderMap` lays them (one
+/// position per name, where first inserted): a name busbar already writes keeps its position and takes
+/// the caller's values; a new name is appended in the caller's order; all values of a repeated name
+/// stay together at its position.
+fn forward_over(
+    own: Vec<(String, Vec<u8>)>,
+    forwarded: Vec<(String, Vec<u8>)>,
+) -> Vec<(String, Vec<u8>)> {
+    let mut named: Vec<(String, Vec<Vec<u8>>)> = Vec::new();
+    let put = |named: &mut Vec<(String, Vec<Vec<u8>>)>, name: String, value: Vec<u8>| match named
+        .iter_mut()
+        .find(|(n, _)| *n == name)
+    {
+        Some((_, values)) => values.push(value),
+        None => named.push((name, vec![value])),
+    };
+    for (name, value) in own {
+        put(&mut named, name, value);
+    }
+    let mut replaced: Vec<String> = Vec::new();
+    for (name, value) in forwarded {
+        if !replaced.contains(&name) {
+            if let Some((_, values)) = named.iter_mut().find(|(n, _)| *n == name) {
+                values.clear();
+            }
+            replaced.push(name.clone());
+        }
+        put(&mut named, name, value);
+    }
+    named
+        .into_iter()
+        .flat_map(|(name, values)| values.into_iter().map(move |v| (name.clone(), v)))
+        .collect()
+}
+
+/// Apply the same native caller forwarding rules to the dedicated JSON Interactions adapter.
+/// Preserve JSON framing, the configured billing-project header and operator-forced fields;
+/// the kernel supplies governed credentials.
+pub(crate) fn native_forward_fields<'a>(
+    lane: &Lane,
+    own: Vec<(String, Vec<u8>)>,
+    caller: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
+) -> Vec<(String, Vec<u8>)> {
+    let forwarded = caller
+        .into_iter()
+        .filter_map(|(name, value)| {
+            let name = std::str::from_utf8(name).ok()?.to_ascii_lowercase();
+            let forced = lane.options.iter().any(|o| {
+                o.place == Place::Header
+                    && o.precedence == Precedence::Forced
+                    && o.wire.eq_ignore_ascii_case(&name)
+            });
+            (!governed(&name)
+                && name != ACCEPT
+                && name != "content-type"
+                && name != "x-goog-user-project"
+                && !forced)
+                .then(|| (name, value.to_vec()))
+        })
+        .collect();
+    forward_over(own, forwarded)
+}
+
+/// Build one attempt's far-end request for `member` of `pool`.
+pub fn build(
+    host: &dyn crate::codec::cells::CodecHost,
+    arrived: &Arrived,
+    caller: HeadFields<'_>,
+    shaping: &Shaping,
+    pool: &str,
+    member: &str,
+) -> Result<FarRequest, Answer> {
+    let ingress = arrived.dialect;
+    let lane = shaping.lane(member).ok_or_else(|| internal(ingress))?;
+    if arrived.operation == count::COUNT_TOKENS && !count::counts_tokens(lane) {
+        // A count goes only where the far end counts it; no member's dialect stands in for it.
+        return Err(Answer {
+            audit: Some("token count needs an anthropic member at its own messages path".into()),
+            ..answer(
+                ingress,
+                400,
+                KIND_INVALID_REQUEST,
+                count::NO_COUNTING_MEMBER,
+            )
+        });
+    }
+    let handler = decl(ingress)
+        .and_then(|d| d.handler)
+        .and_then(|rh| rh.operation_handler(arrived.operation))
+        .ok_or_else(|| internal(ingress))?;
+    let body_is_json = arrived.parsed.is_some();
+    let intent = stream_intent(handler, arrived.parsed.as_ref());
+    // Native relay also uses the already-parsed view to validate lane-bound controls.
+    let hop_v = arrived.parsed.as_ref();
+    let reasoning = shaping.reasoning(pool, member).unwrap_or(lane.reasoning);
+    let t = translate_request(
+        host,
+        ingress,
+        arrived.operation,
+        lane.shape(),
+        shaping.default_max_tokens,
+        shaping.reasoning_budgets,
+        reasoning,
+        hop_v,
+        &arrived.content_type,
+        &arrived.body,
+    );
+    let (translated, dropped_controls) = (t.outcome?, t.dropped_controls);
+    let pristine = translated.pristine;
+    let body = match translated.bytes {
+        // The relay borrows only the arrival's own body: share it rather than copy it.
+        Cow::Borrowed(_) => arrived.body.clone(),
+        Cow::Owned(bytes) => bytes.into(),
+    };
+    let body = inject_stream_usage(ingress, lane, &intent, body_is_json, body)?;
+    let path = upstream_path(lane, arrived.operation, intent.wants_stream)
+        .ok_or_else(|| internal(ingress))?;
+    let path = caller_operation_path(arrived, lane, path);
+    let mut target = wire_path(path);
+    if ingress == lane.dialect {
+        if let Some(t) = arrived
+            .query
+            .as_deref()
+            .and_then(|q| with_caller_query(ingress, &target, q))
+        {
+            target = t;
+        }
+    }
+    let target = with_option_query(lane, target);
+    let fields = head_fields(
+        lane,
+        handler,
+        arrived,
+        caller,
+        body_is_json,
+        intent.wants_stream,
+    )?;
+
+    let (fields, body, pristine) = if lane.invoke {
+        let (fields, beta) = super::invoke::fields(fields, intent.wants_stream);
+        let body = super::invoke::body(&body, &beta).ok_or_else(|| internal(ingress))?;
+        (fields, body.into(), false)
+    } else {
+        (fields, body, pristine)
+    };
+    Ok(FarRequest {
+        verb: "POST",
+        target,
+        fields,
+        body,
+        pristine,
+        dropped_controls,
+    })
+}
+
+/// The caller's `stream_options` is not an object, so usage cannot be asked for.
+pub const DETAIL_STREAM_OPTIONS_NOT_OBJECT: &str =
+    "Invalid type for 'stream_options': expected an object.";
+
+/// A streamed request to a far end that reports usage only when asked is asked, unless the caller
+/// asked already: the governed METERING edit (`stream_options.include_usage`), a byte splice.
+fn inject_stream_usage(
+    ingress: &'static str,
+    lane: &Lane,
+    intent: &StreamIntent,
+    body_is_json: bool,
+    payload: bytes::Bytes,
+) -> Result<bytes::Bytes, Answer> {
+    if !(intent.wants_stream
+        && body_is_json
+        && decl(lane.dialect).is_some_and(|d| d.stream_usage_requires_opt_in)
+        && !intent.client_include_usage)
+    {
+        return Ok(payload);
+    }
+    try_inject_stream_include_usage(payload.into())
+        .map(bytes::Bytes::from)
+        .map_err(|_unmeterable| {
+            answer(
+                ingress,
+                400,
+                KIND_INVALID_REQUEST,
+                DETAIL_STREAM_OPTIONS_NOT_OBJECT,
+            )
+        })
+}
+
+/// The member a streamed request is asked for its usage with, and the object it lives in.
+const STREAM_OPTIONS: &str = "stream_options";
+/// The opt-in member itself.
+const INCLUDE_USAGE: &str = "include_usage";
+
+/// Ask a streamed request for its usage: `stream_options.include_usage = true`, the object made when
+/// absent or null.
+pub fn try_inject_stream_include_usage(payload: Vec<u8>) -> Result<Vec<u8>, Vec<u8>> {
+    let Some(top) = spans::members(&payload, 0) else {
+        return Ok(payload);
+    };
+    let value: Cow<'_, [u8]> = match top.last(STREAM_OPTIONS) {
+        None => Cow::Borrowed(br#"{"include_usage":true}"#),
+        Some(m) if &payload[m.value_start..m.value_end] == b"null" => {
+            Cow::Borrowed(br#"{"include_usage":true}"#)
+        }
+        Some(m) => {
+            let Some(inner) = spans::members(&payload[..m.value_end], m.value_start) else {
+                return Err(payload);
+            };
+            let set = [Edit::Set(INCLUDE_USAGE, Cow::Borrowed(b"true"))];
+            match spans::apply(&payload[..m.value_end], &inner, &set) {
+                Some(edited) => Cow::Owned(edited[m.value_start..].to_vec()),
+                None => Cow::Borrowed(&payload[m.value_start..m.value_end]),
+            }
+        }
+    };
+    let set = [Edit::Set(STREAM_OPTIONS, value)];
+    let out = spans::apply(&payload, &top, &set);
+    drop(set);
+    Ok(out.unwrap_or(payload))
+}
+
+#[cfg(test)]
+#[path = "attempt/tests/model_splice.rs"]
+mod model_splice_tests;

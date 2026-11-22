@@ -1,4 +1,4 @@
-# plane-llm configuration: `models`, `rate_card`, `limits`, `default_models` and the model-specific pool settings
+# plane-models configuration: `models`, `rate_card`, `limits`, `default_models` and the model-specific pool settings
 
 This page is the model plane's half of the configuration reference. The plane declares the root
 term `pools:`; Busbar core hands the whole block to the plane and judges none of it. What core
@@ -109,7 +109,7 @@ models:
     max_concurrent: 10
 ```
 
-**Direct routing:** a model named `my-model` is reachable at `POST /my-model/v1/messages` (Anthropic ingress). The ad-hoc route `POST /{provider}/{model}/v1/messages` bypasses the model map entirely: it routes to the named provider with the named model string, using no pool.
+**Direct routing:** a model named `my-model` is reachable at `POST /my-model/v1/messages` (Anthropic ingress). The ad-hoc route `POST /{name}/{model}/v1/messages` bypasses the model map entirely: it routes to the named provider with the named model string, using no pool.
 
 **Reserved name:** a model named `admin` is a startup error.
 

@@ -4,7 +4,7 @@
 # PROVIDE IT on the conformance build machine (line `conf`, /srv/eb/conformance).
 #
 # Judge: beranekio/openai-compatibility-tester @65fbb9b836e8f3ce417d10bca1b06a8a789eb528 (MIT; the pin and archive
-# digest of plane-llm testing/external-compatibility/judges.json), built unmodified from its own source:
+# digest of plane-models testing/external-compatibility/judges.json), built unmodified from its own source:
 #   openai-compatibility-tester --base-url <address>/v1 --api-key <key> \
 #     --suites realtime_client_secrets,realtime_transcription_client_secrets
 # The realtime model defaults to `gpt-realtime`. It covers only POST /v1/realtime/client_secrets; its own text says
@@ -50,7 +50,7 @@ streaming:
   insecure_transport: { accept: plaintext, reason: \"loopback conformance upstream\" }
 llm:
   insecure_transport: { accept: plaintext, reason: \"loopback conformance upstream\" }"
-KEY=$(tp_mint "$ADMIN" '{"name":"conformance","group":"conformance"}')
+KEY=$(tp_mint "$ADMIN" '{"name":"conformance","group":"conformance","allowed_streams":["gpt-realtime"]}')
 [ -n "$KEY" ] || tp_die "the admin API minted no caller key"
 leg subject "http://127.0.0.1:$DATA/v1" "$KEY"
 docker logs "tp-engine-realtime-$DATA" > "$CONFORMANCE_OUT/engine.log" 2>&1 || true

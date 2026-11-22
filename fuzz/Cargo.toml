@@ -22,7 +22,7 @@ libfuzzer-sys = "0.4"
 # the concrete per-dialect readers. The harness calls each dialect's production
 # `read_embeddings_request` through its registration row, so it fuzzes the real JSON/wire decode of
 # an untrusted request body.
-busbar-plane-llm = { path = "../plane-llm" }
+busbar-plane-models = { path = "../plane-models" }
 
 # Fuzz harnesses are not doctested/benchmarked and must not be picked up as workspace tests.
 [[bin]]
@@ -35,3 +35,8 @@ bench = false
 # Make this its own workspace so the root workspace does not try to build the fuzz crate (and its
 # sanitizer flags) during ordinary builds.
 [workspace]
+
+# The one crypto backend: core's busbar-crypto names it by its github rev; the pinned core's own crates/busbar-crypto-backend
+# replaces it, as the root workspace's patch does (a patch is effective only at the consuming workspace root, and this is its own).
+[patch.'https://github.com/GetBusbar/busbar']
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "2d21c13a157cfdb806b490c0b692d1f50ca34b35", version = "=1.6.0" }
