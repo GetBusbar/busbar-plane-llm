@@ -173,12 +173,12 @@ pub fn client_fault_kind(class: StatusClass) -> &'static str {
 /// `None` when the body is not JSON or names none.
 #[must_use]
 pub fn extract_error_message(bytes: &[u8]) -> Option<String> {
-    let v: Value = crate::codec::json::legacy::parse(bytes).ok()?;
-    v.get("error")
-        .and_then(|e| e.get("message"))
-        .and_then(|m| m.as_str())
-        .or_else(|| v.get("message").and_then(|m| m.as_str()))
-        .map(|s| s.to_string())
+    use crate::codec::wire::{Raw, Str};
+    let body = crate::codec::wire::document(bytes).ok()?;
+    body.at(&["error", "message"])
+        .and_then(Raw::str)
+        .or_else(|| body.member("message").and_then(Raw::str))
+        .map(Str::decode)
 }
 
 /// The kind and message a far-end error of `status` is reshaped with for a caller of another

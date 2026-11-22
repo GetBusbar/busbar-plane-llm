@@ -2,6 +2,7 @@ use super::*;
 use crate::codec::dialect::ir_parse_error;
 use crate::codec::keys;
 use crate::codec::proto_codec::ReportedStreamUsage;
+use crate::codec::wire::{Raw, Str};
 
 /// What a translate attempt cannot carry from this dialect (`codec::drops`).
 static GRAMMAR: crate::codec::drops::Grammar = crate::codec::drops::Grammar {
@@ -43,21 +44,13 @@ impl ProtocolReader for AnthropicReader {
         status: StatusCode,
         body: &[u8],
     ) -> crate::sdk::upstream::RawUpstreamError {
-        let (provider_code, structured_type) = match crate::codec::json::parse::<Value>(body) {
-            Ok(json) => {
-                let error = json.get(keys::ERROR_WORD);
-                let provider_code = error
-                    .and_then(|e| e.get(keys::CODE))
-                    .and_then(|c| c.as_str())
-                    .map(String::from);
-                let structured_type = error
-                    .and_then(|e| e.get(keys::TYPE))
-                    .and_then(|t| t.as_str())
-                    .map(String::from);
-                (provider_code, structured_type)
-            }
-            Err(_) => (None, None),
-        };
+        // The far end's error body read where it lies: two strings, no tree.
+        let [code, kind] = crate::codec::wire::document(body)
+            .ok()
+            .and_then(|json| json.member(keys::ERROR_WORD))
+            .map_or([None, None], |error| error.pick([keys::CODE, keys::TYPE]));
+        let string_of = |v: Option<Raw<'_>>| v.and_then(Raw::str).map(Str::decode);
+        let (provider_code, structured_type) = (string_of(code), string_of(kind));
 
         let status_code = status.as_u16();
         let is_request_size_status = status_code == 400 || status_code == 413;

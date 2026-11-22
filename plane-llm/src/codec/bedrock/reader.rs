@@ -1,6 +1,7 @@
 use super::*;
 use crate::codec::dialect::ir_parse_error;
 use crate::codec::keys;
+use crate::codec::wire::{Raw, Str};
 
 type BlockOrigin = crate::codec::ir::IrBlockOrigin;
 type BlockSource = crate::codec::ir::IrBlockSource;
@@ -201,17 +202,16 @@ impl ProtocolReader for BedrockReader {
         head: crate::codec::protocol::HeadFields<'_>,
         body: &[u8],
     ) -> crate::sdk::upstream::RawUpstreamError {
-        let json = crate::codec::json::parse::<Value>(body).ok();
-        let provider_code = json
-            .as_ref()
-            .and_then(|json| json.get(keys::MESSAGE))
-            .and_then(|message| message.as_str())
-            .map(String::from);
-        let body_identity = |name: &str| {
-            json.as_ref()
-                .and_then(|json| json.get(name))
-                .and_then(|value| value.as_str())
-                .and_then(normalize_error_identity)
+        // The far end's error body read where it lies, in one pass: no tree.
+        let [message, code, dunder_type] = crate::codec::wire::document(body)
+            .map_or([None; 3], |json| {
+                json.pick([keys::MESSAGE, keys::CODE, super::DUNDER_TYPE])
+            });
+        let provider_code = message.and_then(Raw::str).map(Str::decode);
+        let body_identity = |value: Option<Raw<'_>>| {
+            value
+                .and_then(Raw::str)
+                .and_then(|text| normalize_error_identity(&text.decode()))
         };
 
         let structured_type = head
@@ -222,8 +222,8 @@ impl ProtocolReader for BedrockReader {
                     .ok()
                     .and_then(normalize_error_identity)
             })
-            .or_else(|| body_identity(keys::CODE))
-            .or_else(|| body_identity(super::DUNDER_TYPE));
+            .or_else(|| body_identity(code))
+            .or_else(|| body_identity(dunder_type));
 
         // TODO(cold): a 400 body is classified on its lowercased text, as before.
         let provider_code = if status == StatusCode::BAD_REQUEST {

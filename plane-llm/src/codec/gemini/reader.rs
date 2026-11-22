@@ -59,6 +59,7 @@ static LOGPROBS_SOURCE: IrBlockSource = IrBlockSource {
 use super::*;
 use crate::codec::dialect::ir_parse_error;
 use crate::codec::keys;
+use crate::codec::wire::{Raw, Str};
 
 /// What a translate attempt cannot carry from this dialect (`codec::drops`).
 static GRAMMAR: crate::codec::drops::Grammar = crate::codec::drops::Grammar {
@@ -118,32 +119,26 @@ impl ProtocolReader for GeminiReader {
         status: StatusCode,
         body: &[u8],
     ) -> crate::sdk::upstream::RawUpstreamError {
-        // TODO(cold): a far-end error body is read into the DOM once, on the error path.
-        let json = crate::codec::json::legacy::parse::<serde_json::Value>(body).ok();
-        let error_obj = json
-            .as_ref()
-            .and_then(|j| j.get(keys::ERROR_WORD))
-            .and_then(|e| e.as_object());
+        // The far-end error body read where it lies, once, on the error path: no tree.
+        let error_obj = crate::codec::wire::document(body)
+            .ok()
+            .and_then(|json| json.member(keys::ERROR_WORD))
+            .filter(|error| error.is_object());
+        let [code, grpc_status, message, details] = error_obj.map_or([None; 4], |error| {
+            error.pick([keys::CODE, keys::STATUS, keys::MESSAGE, FIELD_DETAILS])
+        });
+        let grpc_status = grpc_status.and_then(Raw::str);
 
         // TODO(cold): the far end's error code is owned by its RawUpstreamError, read once.
-        let provider_code = error_obj
-            .and_then(|e_obj| e_obj.get(keys::CODE))
+        let provider_code = code
             .and_then(|c| {
                 c.as_u64()
                     .map(|n| n.to_string())
-                    .or_else(|| c.as_str().map(String::from))
+                    .or_else(|| c.str().map(Str::decode))
             })
-            .or_else(|| {
-                error_obj
-                    .and_then(|e_obj| e_obj.get(keys::STATUS))
-                    .and_then(|s| s.as_str())
-                    .map(String::from)
-            });
+            .or_else(|| grpc_status.map(Str::decode));
 
-        let structured_type = error_obj
-            .and_then(|e_obj| e_obj.get(keys::STATUS))
-            .and_then(|t| t.as_str())
-            .map(String::from);
+        let structured_type = grpc_status.map(Str::decode);
 
         // TODO(cold): a 400/413 body is lowercased once to name a context-length refusal.
         let provider_code = {
@@ -169,29 +164,23 @@ impl ProtocolReader for GeminiReader {
 
         // TODO(cold): a bad-key refusal owns its provider code, written once.
         let (http_status, provider_code) = {
-            let has_api_key_invalid_reason = error_obj
-                .and_then(|e_obj| e_obj.get(FIELD_DETAILS))
-                .and_then(serde_json::Value::as_array)
+            let has_api_key_invalid_reason = details
+                .filter(|details| details.is_array())
                 .is_some_and(|details| {
-                    details.iter().any(|d| {
-                        d.get("@type").and_then(serde_json::Value::as_str)
-                            == Some(GEMINI_ERROR_INFO_TYPE_URL)
-                            && d.get(keys::REASON)
-                                .and_then(serde_json::Value::as_str)
-                                .is_some_and(|r| {
-                                    r.eq_ignore_ascii_case(GEMINI_ERROR_REASON_API_KEY_INVALID)
-                                })
+                    details.elems().any(|d| {
+                        let [kind, reason] = d.pick(["@type", keys::REASON]);
+                        kind.and_then(Raw::str)
+                            .is_some_and(|kind| kind.is(GEMINI_ERROR_INFO_TYPE_URL))
+                            && reason.and_then(Raw::str).is_some_and(|r| {
+                                r.eq_ignore_ascii_case(GEMINI_ERROR_REASON_API_KEY_INVALID)
+                            })
                     })
                 });
 
-            let api_key_message = error_obj
-                .and_then(|error| error.get(keys::MESSAGE))
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|message| {
-                    message.eq_ignore_ascii_case(GEMINI_BAD_KEY_MESSAGE)
-                        || message
-                            .eq_ignore_ascii_case("API key expired. Please renew the API key.")
-                });
+            let api_key_message = message.and_then(Raw::str).is_some_and(|message| {
+                message.eq_ignore_ascii_case(GEMINI_BAD_KEY_MESSAGE)
+                    || message.eq_ignore_ascii_case("API key expired. Please renew the API key.")
+            });
 
             let status_is_auth_shaped = matches!(
                 structured_type.as_deref(),

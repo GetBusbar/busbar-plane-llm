@@ -88,6 +88,7 @@ static STREAM_LOGPROBS_SOURCE: IrBlockSource = IrBlockSource {
 use super::*;
 use crate::codec::dialect::ir_parse_error;
 use crate::codec::ir_encode::{synth_response_tool_call_id, tool_input_from_arguments};
+use crate::codec::wire::{Raw, Str};
 
 /// What a translate attempt cannot carry from this dialect (`codec::drops`).
 static GRAMMAR: crate::codec::drops::Grammar = crate::codec::drops::Grammar {
@@ -126,20 +127,17 @@ impl ProtocolReader for OpenAiReader {
         status: StatusCode,
         body: &[u8],
     ) -> crate::sdk::upstream::RawUpstreamError {
-        // TODO(cold): an upstream error body is parsed into the DOM, on the non-2xx answer only.
-        let json = crate::codec::json::legacy::parse::<serde_json::Value>(body).ok();
-        let error_obj = json
-            .as_ref()
-            .and_then(|j| j.get(keys::ERROR_WORD))
-            .and_then(|e| e.as_object());
-        let provider_code = error_obj
-            .and_then(|e_obj| e_obj.get(keys::CODE))
-            .and_then(|c| c.as_str())
-            .map(String::from);
-        let structured_type = error_obj
-            .and_then(|e_obj| e_obj.get(keys::TYPE))
-            .and_then(|t| t.as_str())
-            .map(String::from);
+        // An upstream error body read where it lies, in one pass, on the non-2xx answer only.
+        let [code, kind, message] = crate::codec::wire::document(body)
+            .ok()
+            .and_then(|json| json.member(keys::ERROR_WORD))
+            .filter(|error| error.is_object())
+            .map_or([None; 3], |error| {
+                error.pick([keys::CODE, keys::TYPE, keys::MESSAGE])
+            });
+        let string_of = |v: Option<Raw<'_>>| v.and_then(Raw::str).map(Str::decode);
+        let provider_code = string_of(code);
+        let structured_type = string_of(kind);
 
         let provider_code = provider_code.or_else(|| {
             let oversized_status =
@@ -148,12 +146,11 @@ impl ProtocolReader for OpenAiReader {
                 return None;
             }
             // TODO(cold): the context-length prose scan reads a lowercased 400/413 error message.
-            let message = error_obj
-                .and_then(|e_obj| e_obj.get(keys::MESSAGE))
-                .and_then(|m| m.as_str())
-                .unwrap_or("")
-                .to_lowercase();
-            if context_length_prose_scan(&message) {
+            let mut said = String::new();
+            if let Some(message) = message.and_then(Raw::str) {
+                message.decode_into(&mut said);
+            }
+            if context_length_prose_scan(&said.to_lowercase()) {
                 // TODO(cold): RawUpstreamError carries the provider code as a String.
                 let code = crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH.to_string();
                 Some(code)
