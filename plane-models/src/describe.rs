@@ -408,6 +408,11 @@ pub(crate) const MEMBER_PATH: &str = "/models/*";
 /// entry. The block's reserved keys (`models`, `limits`, core's own words) carry no group setting.
 pub(crate) const GROUP_PATH: &str = "/*";
 
+/// The top-level config sections this plane requires a document to carry (D_REQUIRES_SECTION): core's
+/// `providers` catalogue, which every model's `provider` names. A document that omits it is refused at
+/// read with the 1.5.5 missing-field text. `models` is not required: a providers-only config serves.
+pub(crate) const REQUIRED_SECTIONS: &[&str] = &["providers"];
+
 /// The 1.5.5 names of this plane's billable classes (D_LEGACY_CLASS): the stored usage columns, the API
 /// members and the rate-card fields, each with the class it now is. Core's migrate reads only this map.
 pub(crate) const LEGACY_CLASSES: &[(&str, &str)] = &[
@@ -679,6 +684,9 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     }
     d.upstream_path(MEMBER_PATH);
     d.item_text(tag::D_GROUP_PATH, GROUP_PATH);
+    for &section in REQUIRED_SECTIONS {
+        d.item_text(tag::D_REQUIRES_SECTION, section);
+    }
     for &(from, class) in LEGACY_CLASSES {
         d.item_nested(tag::D_LEGACY_CLASS, |w| {
             w.put_text(tag::LG_FROM, from)?;
