@@ -282,3 +282,27 @@ fn the_bedrock_routes_and_only_they_state_their_refusal_envelope() {
         "exactly one per Bedrock route, none elsewhere"
     );
 }
+
+/// PLANE-LLM-REQUIRES-PROVIDERS: the plane states the one top-level config section it requires a document
+/// to carry (D_REQUIRES_SECTION, TEXT): `providers`, so core's read refuses a document that omits it with
+/// the 1.5.5 missing-field text. `models` is not required (a providers-only config serves).
+#[test]
+fn the_plane_requires_the_providers_section_and_no_other() {
+    use busbar_plugin_abi::plane::tag as t;
+    let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
+        &busbar_plane_models::PLUGIN,
+        FakeNeeds::new(),
+    )
+    .expect("admitted");
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("describe");
+    let required: Vec<&[u8]> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == t::D_REQUIRES_SECTION)
+        .map(|(_, body)| body.as_slice())
+        .collect();
+    assert_eq!(required, [b"providers".as_slice()]);
+}
