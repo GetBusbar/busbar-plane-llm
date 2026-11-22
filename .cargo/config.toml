@@ -1,4 +1,4 @@
-# The wipe proofs (`plane-llm/tests/invoke_request_wipe.rs`, on jemalloc as the busbar binary ships) scan
+# The wipe proofs (`plane-models/tests/invoke_request_wipe.rs`, on jemalloc as the busbar binary ships) scan
 # freed memory: jemalloc must leave freed pages mapped, or a freed block's bytes could vanish before the
 # scan reads them (the scan's positive control would then fail loudly). The setting the scan names
 # (`busbar_plugin_test::canary_scan`), as busbar's own workspace sets it.

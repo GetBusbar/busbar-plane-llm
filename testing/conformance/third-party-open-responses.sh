@@ -17,7 +17,7 @@
 # compact-response, compact-missing-model). Not selected, NAMED `not served`: its seven WebSocket ids
 # (websocket-response, websocket-sequential-responses, websocket-continuation,
 # websocket-reconnect-store-false-recovery, websocket-previous-response-not-found,
-# websocket-failed-continuation-evicts-cache, websocket-compact-new-chain): plane-llm declares Responses over HTTP only
+# websocket-failed-continuation-evicts-cache, websocket-compact-new-chain): plane-models declares Responses over HTTP only
 # (src/describe.rs). The launcher refuses to run if the runner's id list is not exactly these seventeen.
 # Legs, run once, each its own count: CONTROL (the runner against the beranekio mockserver directly), NEGATIVE CONTROL
 # (a peer answering 404 to every call, which must grade red), SUBJECT SAME-DIALECT (Busbar whose provider speaks
@@ -71,7 +71,7 @@ WANT=$(printf '%s\n' "${HTTP_IDS[@]}" "${WS_IDS[@]}" | sort)
 # id <TAB> name, from the runner's own templates
 awk '/^    id: "/ { gsub(/.*id: "|",?$/, ""); id = $0 } /^    name: "/ { n = $0; gsub(/.*name: "|",?$/, "", n); print id "\t" n }' \
   "$SRC/src/lib/compliance-tests.ts" > "$CONFORMANCE_OUT/ids.tsv"
-for w in "${WS_IDS[@]}"; do printf '%s\tnot served (plane-llm declares Responses over HTTP only: describe.rs)\n' "$w"; done > "$CONFORMANCE_OUT/not-served.tsv"
+for w in "${WS_IDS[@]}"; do printf '%s\tnot served (plane-models declares Responses over HTTP only: describe.rs)\n' "$w"; done > "$CONFORMANCE_OUT/not-served.tsv"
 FILTER=$(IFS=,; echo "${HTTP_IDS[*]}")
 
 DATA=$TP_PORT_BASE; ADMIN=$((TP_PORT_BASE + 1)); UP=$((TP_PORT_BASE + 2)); PEER=$((TP_PORT_BASE + 3))
@@ -132,12 +132,12 @@ subject xlate xlate "$DATA2" "$ADMIN2" openai
 : > "$CONFORMANCE_OUT/blame.tsv"
 for s in same xlate; do
   grep -P '^fail\t' "$CONFORMANCE_OUT/$s.tests.tsv" | while IFS=$'\t' read -r _ id nm; do
-    if grep -qP "^pass\t$id\t" "$CONFORMANCE_OUT/control.tests.tsv"; then who=busbar-plane-llm
+    if grep -qP "^pass\t$id\t" "$CONFORMANCE_OUT/control.tests.tsv"; then who=busbar-plane-models
     else who="not busbar: also red on the control (the beranekio mockserver or the judge)"; fi
     printf '%s\t%s\t%s\t%s\n' "$s" "$id" "$nm" "$who"
   done >> "$CONFORMANCE_OUT/blame.tsv"
 done
-busbar_red=$(grep -c 'busbar-plane-llm$' "$CONFORMANCE_OUT/blame.tsv" || true)
+busbar_red=$(grep -c 'busbar-plane-models$' "$CONFORMANCE_OUT/blame.tsv" || true)
 red_ids=$(cut -f1,2 "$CONFORMANCE_OUT/blame.tsv" | tr '\t' ':' | paste -sd, - | tr -d '"')
 unserved=$(cut -f1 "$CONFORMANCE_OUT/not-served.tsv" | paste -sd, -)
 

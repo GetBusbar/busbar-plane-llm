@@ -1,8 +1,8 @@
 [
   {
-    "code": "BUSBAR-busbar-plane-llm-3102",
+    "code": "BUSBAR-busbar-plane-models-3102",
     "number": 3102,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "pools-model-invalid",
     "title": "A model in the `pools:` block is invalid",
     "summary": "An entry under `pools.models:` does not read, names no provider, or sets a value outside its range: `default_max_tokens`, `max_concurrent` or `max_requests` of 0, an `attempt_timeout_ms` of 0 or above the 30-year ceiling, an empty `upstream_model`, or a `context_max` that two pools state differently. The message names the model and the field. Whether `provider:` names a defined connection-library entry is judged by core.",
@@ -11,9 +11,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-3103",
+    "code": "BUSBAR-busbar-plane-models-3103",
     "number": 3103,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "pools-name-reserved-route",
     "title": "A model or pool is named after a path core serves itself",
     "summary": "Models and pools are reachable at `/<name>/v1/messages`. The names `admin` and `api` are paths core serves before any plane route, so a model or pool with one of those names could never be reached by a client.",
@@ -22,9 +22,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-3104",
+    "code": "BUSBAR-busbar-plane-models-3104",
     "number": 3104,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "pools-name-conflict",
     "title": "A pool shares its name with a model",
     "summary": "Pools and models share one route namespace (`/<name>/v1/messages`), so a pool may not take the name of a model: one of the two would be unreachable.",
@@ -33,9 +33,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-3105",
+    "code": "BUSBAR-busbar-plane-models-3105",
     "number": 3105,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "pools-members-invalid",
     "title": "A pool's member list is invalid",
     "summary": "A pool in the `pools:` block has no members, a member names no model, or a member names a model that is not defined under `pools.models:`. A pool with no routable member answers every request with a misleading 503.",
@@ -44,9 +44,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-3117",
+    "code": "BUSBAR-busbar-plane-models-3117",
     "number": 3117,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "pools-limits-out-of-range",
     "title": "A `pools.limits` value is out of range",
     "summary": "A value under `pools.limits:` does not read or is outside what the plane can run with: a `default_max_tokens` of 0 (it would be injected verbatim and rejected upstream), or reasoning-effort budgets that are zero or not ascending.",
@@ -55,9 +55,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-5001",
+    "code": "BUSBAR-busbar-plane-models-5001",
     "number": 5001,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "usage-tap-reassembly-cap-exceeded",
     "title": "Same-protocol non-stream body exceeded the usage-tap reassembly cap (tail retained)",
     "summary": "A same-protocol non-streaming JSON response body grew past the usage-tap reassembly cap, so busbar dropped the oldest bytes and retained only the TAIL (where every dialect's `usage` object sits) to still bill the request. The client receives the body verbatim regardless; only the internal billing copy is truncated.",
@@ -66,9 +66,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-5002",
+    "code": "BUSBAR-busbar-plane-models-5002",
     "number": 5002,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "upstream-midstream-transport-error",
     "title": "Mid-stream upstream transport error (generic interruption returned to the client)",
     "summary": "An upstream transport error occurred AFTER the first byte of a streaming response was already sent to the client. busbar returns a generic, vendor-neutral interruption frame in the client's ingress protocol rather than leaking the raw transport error, and records a compensating breaker transient.",
@@ -77,9 +77,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-5003",
+    "code": "BUSBAR-busbar-plane-models-5003",
     "number": 5003,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "upstream-prefirstbyte-transport-error",
     "title": "Pre-first-byte upstream transport error (body stream terminated generically)",
     "summary": "An upstream transport error occurred BEFORE the first byte of a streaming response arrived. busbar terminates the body stream with a generic message, refunds the request budget unit, and records a compensating breaker transient so the failed attempt counts against the lane.",
@@ -88,9 +88,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-5004",
+    "code": "BUSBAR-busbar-plane-models-5004",
     "number": 5004,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "lane-breaker-tripped",
     "title": "Lane circuit breaker tripped (Closed→Open)",
     "summary": "A circuit breaker for a (pool, lane) transitioned Closed→Open after accumulated failures crossed its threshold, so busbar stops sending traffic to that lane until the breaker's cooldown lets it probe for recovery. Emitted once per logical trip.",
@@ -99,9 +99,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-5010",
+    "code": "BUSBAR-busbar-plane-models-5010",
     "number": 5010,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "crossproto-nonstream-midtransfer-failed",
     "title": "Cross-protocol non-stream upstream body failed mid-transfer",
     "summary": "On a cross-protocol non-streaming route, the upstream body failed mid-transfer, so busbar did not record success or usage, refunded the request budget, records a compensating breaker transient, and returns an ingress-native error.",
@@ -110,9 +110,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-5011",
+    "code": "BUSBAR-busbar-plane-models-5011",
     "number": 5011,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "crossproto-translation-cap-exceeded",
     "title": "Cross-protocol non-stream success body exceeded the translation cap",
     "summary": "A cross-protocol non-streaming success body exceeded busbar's translation cap, so it cannot be translated into the client's protocol and the client receives a 500 with no completion. This is busbar's OWN cap, not an upstream fault, so tokens are not charged and the breaker success stands.",
@@ -121,9 +121,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-5012",
+    "code": "BUSBAR-busbar-plane-models-5012",
     "number": 5012,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "crossproto-binary-codec-failed",
     "title": "Cross-protocol binary response failed the egress codec (read_response)",
     "summary": "A binary/opaque cross-protocol upstream response could not be decoded by the egress codec's `read_response`, so busbar returns an ingress-native 500 rather than leaking the upstream's native body. Often a broken or renamed upstream response field.",
@@ -132,9 +132,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-5013",
+    "code": "BUSBAR-busbar-plane-models-5013",
     "number": 5013,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "crossproto-json-codec-failed",
     "title": "Cross-protocol JSON response failed the egress codec (read_response_value)",
     "summary": "A JSON 2xx cross-protocol upstream response was rejected by the egress codec's `read_response_value` (e.g. a missing expected field), so busbar returns an ingress-native 500 instead of leaking the upstream body. Same root-cause family as BUSBAR-5012.",
@@ -143,9 +143,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-5014",
+    "code": "BUSBAR-busbar-plane-models-5014",
     "number": 5014,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "crossproto-response-not-translatable-degraded",
     "title": "Degraded cross-protocol response not translatable (ingress-native error returned)",
     "summary": "On the degraded path, a cross-protocol upstream response could not be translated into the client's protocol, so busbar returns an ingress-native error rather than leaking the upstream's native wire format to a different-protocol client. This is a deliberate refusal to relay a foreign-format body, not a busbar fault.",
@@ -154,9 +154,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-5015",
+    "code": "BUSBAR-busbar-plane-models-5015",
     "number": 5015,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "crossproto-response-not-translatable",
     "title": "Cross-protocol response not translatable (ingress-native error returned)",
     "summary": "A cross-protocol upstream response could not be translated into the client's protocol, so busbar returns an ingress-native error instead of leaking the upstream's native body to a different-protocol client. This is normal, safe operation — an open-relay refusal — not a fault.",
@@ -165,9 +165,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-5016",
+    "code": "BUSBAR-busbar-plane-models-5016",
     "number": 5016,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "rewrite-gate-rejected",
     "title": "Rewrite gate rejected the request",
     "summary": "A rewrite-gate hook rejected the request, so busbar returns the hook's clamped status and sanitized message in the client's native envelope. This is normal policy enforcement, not an error.",
@@ -176,9 +176,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-5017",
+    "code": "BUSBAR-busbar-plane-models-5017",
     "number": 5017,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "rewrite-body-materialize-failed",
     "title": "Materializing the validated request body for the rewrite pass failed",
     "summary": "busbar could not materialize the validated request body into a DOM for the rewrite pass, so it fails CLOSED and rejects the request rather than forwarding it un-rewritten. Unreachable in practice (the bytes already validated), but operator-visible if it ever fires.",
@@ -187,9 +187,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-5018",
+    "code": "BUSBAR-busbar-plane-models-5018",
     "number": 5018,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "rewrite-reserialize-failed",
     "title": "Re-serializing a committed rewrite failed (request rejected to protect the invariant)",
     "summary": "A committed request rewrite could not be re-serialized into the retained bytes, so busbar rejects the request rather than risk a failover hop forwarding the ORIGINAL un-rewritten body. Protects the rewrite invariant (fail-closed) across failover. Not realistically reachable.",
@@ -198,9 +198,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-5025",
+    "code": "BUSBAR-busbar-plane-models-5025",
     "number": 5025,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "attempt-timeout-failover",
     "title": "No response headers within the attempt cap; failing over",
     "summary": "An upstream attempt returned no response headers within its per-attempt time-to-headers cap, so busbar fails over to the next candidate lane. Expected under a slow lane; failover is normal operation.",
@@ -209,9 +209,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-5027",
+    "code": "BUSBAR-busbar-plane-models-5027",
     "number": 5027,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "usage-tap-unknown-protocol",
     "title": "Usage tap: unknown ingress protocol for a same-protocol 2xx body",
     "summary": "The usage tap could not recognize the ingress protocol of a same-protocol 2xx body, so it bills 0 tokens for the request. Warned once per (protocol, reason); BILLING_TAP_DECODE_FAIL_TOTAL carries the volume.",
@@ -220,9 +220,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-5028",
+    "code": "BUSBAR-busbar-plane-models-5028",
     "number": 5028,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "usage-tap-bad-json",
     "title": "Usage tap: failed to parse a same-protocol 2xx body as JSON",
     "summary": "The usage tap could not parse a same-protocol 2xx body as JSON, so it bills 0 tokens for the request. Warned once per (protocol, reason); the raw body is never logged (it may carry secrets). BILLING_TAP_DECODE_FAIL_TOTAL carries the volume.",
@@ -231,9 +231,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-5030",
+    "code": "BUSBAR-busbar-plane-models-5030",
     "number": 5030,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "attempt-timeout-degraded",
     "title": "No response headers within the attempt cap (degraded path)",
     "summary": "On the degraded routing path, an upstream attempt returned no response headers within its per-attempt cap, so busbar records a breaker transient and tries the next degraded candidate. Degraded-path sibling of BUSBAR-5025.",
@@ -242,9 +242,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-5031",
+    "code": "BUSBAR-busbar-plane-models-5031",
     "number": 5031,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "fallback-restrict-no-eligible-lane",
     "title": "Compliance restrict left no eligible lane in the fallback pool (fail closed)",
     "summary": "A compliance restrict re-applied against a fallback pool left no eligible lane, so busbar fails closed (503) rather than spill to an ineligible upstream. Fail-closed is the correct behavior for a compliance restriction.",
@@ -253,9 +253,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-7078",
+    "code": "BUSBAR-busbar-plane-models-7078",
     "number": 7078,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "ir-clamp-n-to-1",
     "title": "Cross-protocol transcode clamped n>1 to 1",
     "summary": "On a cross-protocol hop the neutral response IR carries a single candidate, so a request asking for n>1 completions is clamped to n=1 before the egress writer emits it — otherwise extra choices would be generated, billed, and then dropped. Warned on every translated request it affects (one drop path, `codec::drops`), and recorded in the audit log as `egress.control_unrepresentable` naming the wire path.",
@@ -264,9 +264,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-7079",
+    "code": "BUSBAR-busbar-plane-models-7079",
     "number": 7079,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "ir-drop-reasoning",
     "title": "Cross-protocol transcode dropped a reasoning/thinking ask",
     "summary": "A request's reasoning/thinking parameter was dropped on the cross-protocol seam because the target lane does not declare the reasoning capability; the request proceeds at the backend's default thinking level. Warned on every translated request it affects (one drop path, `codec::drops`), and recorded in the audit log as `egress.control_unrepresentable` naming the wire path.",
@@ -275,9 +275,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-7080",
+    "code": "BUSBAR-busbar-plane-models-7080",
     "number": 7080,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "ir-drop-prompt-cache",
     "title": "Cross-protocol transcode dropped prompt-cache breakpoints",
     "summary": "Prompt-cache breakpoints were cleared on the cross-protocol seam because the target lane's dialect gates its cache marker per model and the lane does not declare the capability; the request proceeds uncached. Warned on every translated request it affects (one drop path, `codec::drops`), and recorded in the audit log as `egress.control_unrepresentable` naming the wire path.",
@@ -286,9 +286,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-7081",
+    "code": "BUSBAR-busbar-plane-models-7081",
     "number": 7081,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "ir-drop-cache-control-over-cap",
     "title": "Cross-protocol transcode dropped cache_control breakpoints past the dialect cap",
     "summary": "The request carried more cache_control breakpoints than the egress dialect allows (the target vendor 400s past its documented cap), so the breakpoints past the cap were dropped before the writer emitted them. Reachable only cross-protocol. Warned on every translated request it affects (one drop path, `codec::drops`), and recorded in the audit log as `egress.control_unrepresentable` naming the wire path.",
@@ -297,9 +297,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-7082",
+    "code": "BUSBAR-busbar-plane-models-7082",
     "number": 7082,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "ir-drop-hosted-tools",
     "title": "Cross-protocol transcode dropped hosted (built-in) tools",
     "summary": "One or more provider-hosted (built-in) tools were dropped on the cross-protocol seam because they have no function-tool equivalent on a backend that does not host them; forwarding them would emit a malformed empty-name function tool the upstream rejects. Warned on every translated request it affects (one drop path, `codec::drops`), and recorded in the audit log as `egress.control_unrepresentable` naming the wire path.",
@@ -308,9 +308,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-7083",
+    "code": "BUSBAR-busbar-plane-models-7083",
     "number": 7083,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "ir-drop-message-name",
     "title": "Cross-protocol transcode dropped per-message participant names (messages[].name)",
     "summary": "Per-message participant names (`messages[].name`) were dropped on the cross-protocol seam because no target protocol models a per-message speaker name, so a multi-speaker transcript reaches the backend with its speaker labels removed. Warned on every translated request it affects (one drop path, `codec::drops`), and recorded in the audit log as `egress.control_unrepresentable` naming the wire path.",
@@ -319,9 +319,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-7084",
+    "code": "BUSBAR-busbar-plane-models-7084",
     "number": 7084,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "ir-drop-cached-content",
     "title": "Cross-protocol transcode dropped a provider cachedContent reference",
     "summary": "A provider `cachedContent` reference was dropped on the cross-protocol seam because the referenced context cache lives server-side at the origin provider and cannot be projected into `contents`: the backend answers on the visible history only and the caller is billed full uncached input. Warned on every translated request it affects (one drop path, `codec::drops`), and recorded in the audit log as `egress.control_unrepresentable` naming the wire path.",
@@ -330,9 +330,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-7085",
+    "code": "BUSBAR-busbar-plane-models-7085",
     "number": 7085,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "ir-drop-unmodeled-keys",
     "title": "Cross-protocol transcode dropped an unmapped member",
     "summary": "A member of the source dialect that the target dialect has no form for was dropped on the cross-protocol seam: a request member its map file does not model, or a request or answer content block of a kind the other dialect cannot carry. Nothing is put in its place. Only the wire path is logged (never the value). Warned on every translated request or response it affects (one drop path, `codec::drops`); a request-side drop is also recorded in the audit log as `egress.control_unrepresentable` naming the wire path.",
@@ -341,9 +341,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-7086",
+    "code": "BUSBAR-busbar-plane-models-7086",
     "number": 7086,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "ir-truncate-stop-sequences",
     "title": "Stop sequences truncated to the protocol's documented cap",
     "summary": "The request carried more stop sequences than the target protocol's documented cap allows, so the excess were dropped before forwarding. Warned on every translated request it affects (one drop path, `codec::drops`), and recorded in the audit log as `egress.control_unrepresentable` naming the wire path.",
@@ -352,9 +352,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-7088",
+    "code": "BUSBAR-busbar-plane-models-7088",
     "number": 7088,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "proto-drop-provider-metadata",
     "title": "Cross-protocol transcode dropped response-side provider metadata",
     "summary": "Response-side provider metadata (a vendor guardrail `trace`, a vendor `safetyRatings`) was dropped on the cross-protocol seam because it is a vendor-scoped artifact the caller's protocol has no shape to receive. Warned on every translated response it affects (one drop path, `codec::drops`), naming the wire path.",
@@ -363,9 +363,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-9004",
+    "code": "BUSBAR-busbar-plane-models-9004",
     "number": 9004,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "eventstream-eventtype-header-oversize",
     "title": "Event-stream :event-type header exceeds the string cap (frame dropped)",
     "summary": "An event-stream `:event-type` header exceeded the AWS type-7 string cap, so busbar dropped the frame rather than emit a malformed one. This is unreachable for any real upstream event name (the only caller-supplied value on the frame); it guards the data path and fires per-frame, so it is emitted at debug.",
@@ -374,9 +374,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-9005",
+    "code": "BUSBAR-busbar-plane-models-9005",
     "number": 9005,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "eventstream-exceptiontype-header-oversize",
     "title": "Event-stream :exception-type header exceeds the string cap (frame dropped)",
     "summary": "An event-stream `:exception-type` header exceeded the AWS type-7 string cap, so busbar dropped the exception frame — a swallowed mid-stream error signal — rather than emit a malformed one. It fires per-frame on the streaming data path and is near-unreachable for a real exception type, so it is emitted at debug.",
@@ -385,9 +385,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-llm-9006",
+    "code": "BUSBAR-busbar-plane-models-9006",
     "number": 9006,
-    "plugin": "busbar-plane-llm",
+    "plugin": "busbar-plane-models",
     "slug": "eventstream-frame-oversize",
     "title": "Event-stream frame exceeds MAX_FRAME_BYTES (frame dropped)",
     "summary": "An event-stream frame's total size exceeded MAX_FRAME_BYTES, so busbar dropped it rather than byte-truncate the payload (a truncated JSON body is worse for a native SDK than no frame). Unreachable for any real upstream event-stream delta; it only guards a pathological multi-MiB single event and fires per-frame, so it is emitted at debug.",
