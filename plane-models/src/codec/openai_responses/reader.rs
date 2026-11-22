@@ -1,6 +1,7 @@
 use super::*;
 use crate::codec::dialect::ir_parse_error;
 use crate::codec::ir_encode::{synth_response_tool_call_id, tool_input_from_arguments};
+use crate::codec::wire::{Raw, Str};
 
 /// Preserve the legacy item index for the first part and reserve a disjoint, bounded
 /// range for subsequent parts. Never clamp distinct malformed wire identities together.
@@ -187,21 +188,14 @@ impl ProtocolReader for ResponsesReader {
         status: StatusCode,
         body: &[u8],
     ) -> crate::sdk::upstream::RawUpstreamError {
-        let (provider_code, structured_type) = match crate::codec::json::parse::<Value>(body) {
-            Ok(json) => {
-                let error = json.get(keys::ERROR_WORD).filter(|e| e.is_object());
-                let provider_code = error
-                    .and_then(|e_obj| e_obj.get(keys::CODE))
-                    .and_then(|c| c.as_str())
-                    .map(String::from);
-                let structured_type = error
-                    .and_then(|e_obj| e_obj.get(keys::TYPE))
-                    .and_then(|t| t.as_str())
-                    .map(String::from);
-                (provider_code, structured_type)
-            }
-            Err(_) => (None, None),
-        };
+        // The far end's error body read where it lies: two strings, no tree.
+        let [code, kind] = crate::codec::wire::document(body)
+            .ok()
+            .and_then(|json| json.member(keys::ERROR_WORD))
+            .filter(|error| error.is_object())
+            .map_or([None, None], |error| error.pick([keys::CODE, keys::TYPE]));
+        let string_of = |v: Option<Raw<'_>>| v.and_then(Raw::str).map(Str::decode);
+        let (provider_code, structured_type) = (string_of(code), string_of(kind));
 
         let provider_code = provider_code.or_else(|| {
             let oversized_status =

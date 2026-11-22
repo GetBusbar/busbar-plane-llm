@@ -468,15 +468,11 @@ fn splice_model_only(hop_bytes: &[u8], model: &[u8]) -> Option<Option<Vec<u8>>> 
     if !plain || router_key || models == 0 || models > cuts.len() {
         return None;
     }
+    // `model` is serde's own spelling of the wire model, one JSON string; a member value is
+    // checked where it lies before it is compared, so a value that is no JSON is never the model.
+    let wire_model = crate::codec::wire::Raw::new(model);
     let same = |value: &[u8]| {
-        value == model
-            || matches!(
-                (
-                    serde_json::from_slice::<Value>(value),
-                    serde_json::from_slice::<Value>(model),
-                ),
-                (Ok(a), Ok(b)) if a == b
-            )
+        value == model || crate::codec::wire::document(value).is_ok_and(|v| v.same(wire_model))
     };
     let mut changed = [false; 4];
     let (mut taken, mut cut) = (0usize, 0usize);

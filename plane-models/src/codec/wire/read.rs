@@ -264,6 +264,14 @@ impl<'a> Str<'a> {
         Unescaped::of(self.0).eq(want.bytes())
     }
 
+    /// Whether the decoded text equals `want`, ASCII letters compared without case.
+    #[must_use]
+    pub fn eq_ignore_ascii_case(self, want: &str) -> bool {
+        self.decoded()
+            .map(|b| b.to_ascii_lowercase())
+            .eq(want.bytes().map(|b| b.to_ascii_lowercase()))
+    }
+
     /// Whether the decoded text is empty.
     #[must_use]
     pub fn is_empty(self) -> bool {

@@ -1,6 +1,7 @@
 use super::*;
 use crate::codec::dialect::ir_parse_error;
 use crate::codec::usage_count::{CountRead, CountSlot, UsageCount};
+use crate::codec::wire::{Raw, Str};
 
 /// What a translate attempt cannot carry from this dialect (`codec::drops`).
 static GRAMMAR: crate::codec::drops::Grammar = crate::codec::drops::Grammar {
@@ -67,17 +68,12 @@ impl ProtocolReader for CohereReader {
         status: StatusCode,
         body: &[u8],
     ) -> crate::sdk::upstream::RawUpstreamError {
-        let json = crate::codec::json::parse::<Value>(body).ok();
-        let provider_code = json
-            .as_ref()
-            .and_then(|j| j.get(keys::MESSAGE))
-            .and_then(|m| m.as_str())
-            .map(String::from);
-        let structured_type = json
-            .as_ref()
-            .and_then(|j| j.get("error_type"))
-            .and_then(|e| e.as_str())
-            .map(String::from);
+        // The far end's error body read where it lies: two strings, no tree.
+        let [message, kind] = crate::codec::wire::document(body).map_or([None, None], |json| {
+            json.pick([keys::MESSAGE, "error_type"])
+        });
+        let string_of = |v: Option<Raw<'_>>| v.and_then(Raw::str).map(Str::decode);
+        let (provider_code, structured_type) = (string_of(message), string_of(kind));
 
         let provider_code = if (status == StatusCode::BAD_REQUEST
             || status == StatusCode::PAYLOAD_TOO_LARGE)
