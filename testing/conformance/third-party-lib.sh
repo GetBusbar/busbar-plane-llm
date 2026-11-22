@@ -141,7 +141,7 @@ tp_pytest_count() { # tp_pytest_count <log>: "<passed> <failed+errors> <skipped>
   echo "$p $f $s $(( p + f + s + ${x:-0} ))"
 }
 
-# beranekio/openai-compatibility-tester at the pin of plane-llm testing/external-compatibility/judges.json, built
+# beranekio/openai-compatibility-tester at the pin of plane-models testing/external-compatibility/judges.json, built
 # unmodified from its own source with its own go.mod (the pinned golang image on the host network is the toolchain).
 TP_BERANEKIO_REF=65fbb9b836e8f3ce417d10bca1b06a8a789eb528
 TP_BERANEKIO_SHA256=5a9c223879739cd9f1383ca9ba9e509d634ccbb661fef0de8c286f899357f09b

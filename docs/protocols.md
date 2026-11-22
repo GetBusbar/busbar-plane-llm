@@ -348,8 +348,8 @@ response = bedrock.converse(
 From 1.6.0, every ingress dialect above is held to the provider's **published, machine-readable**
 API specification. Where a third party publishes a suite (the OpenAI and Anthropic SDKs, Cohere's
 SDK, Open Responses), that suite judges the plane, run as provided. For the surfaces no third party
-judges, the plane's own Rust test `plane-llm-plugin/tests/vendor_spec.rs` holds it to the documents
-kept verbatim beside it in `plane-llm-plugin/tests/vendor_spec/`, each pinned by its SHA-256 so a
+judges, the plane's own Rust test `plane-models-plugin/tests/vendor_spec.rs` holds it to the documents
+kept verbatim beside it in `plane-models-plugin/tests/vendor_spec/`, each pinned by its SHA-256 so a
 verdict cannot move because a provider quietly edited a page: Google's `generativelanguage`
 discovery document and its Interactions OpenAPI document, AIP-193 and `google/rpc/code.proto` for
 Gemini errors, the botocore model for `bedrock-runtime` (Converse, ConverseStream, the event union
