@@ -196,7 +196,8 @@ struct Relay {
     /// (and audited) if core's walk ends without a member that can.
     refused: Option<(Rendered, Cow<'static, str>)>,
     /// OUTPUT-GATE: core set RQ_OUTPUT (an output gate screens this unit): each attempt's answer keeps its
-    /// OUTPUT document from the IR, stated with the to-client END. `false` = today's path, nothing kept.
+    /// OUTPUT from the IR, stated with each answer carrying client records or the END (a stream's delta, a
+    /// whole answer's document). `false` = today's path, nothing kept.
     screens_output: bool,
 }
 
@@ -1031,12 +1032,16 @@ fn write_piece(
     } else if relay.fee && piece.head.is_some() {
         put_usage(out, relay.units.as_ref(), relay.fee)?;
     }
-    if piece.done && relay.responded && !relay.ended {
-        // OUTPUT-GATE: the answer's OUTPUT document rides the answer that carries END (core holds the
-        // attempt's records until then and gates it); only an answer kept under RQ_OUTPUT has one.
+    let ends = piece.done && relay.responded && !relay.ended;
+    // OUTPUT-GATE: every answer that carries client records (a stream's BODY) or the END states the facts
+    // of those records as OUTPUT (a whole answer: its one document, with the END); core holds them in its
+    // window and gates the window's entries. Only an answer kept under RQ_OUTPUT has any.
+    if relay.screens_output && (ends || (!piece.bytes.is_empty() && relay.responded)) {
         if let Some(document) = relay.reply.as_mut().and_then(Reply::take_output) {
             out.put(tag::OUTPUT, &document)?;
         }
+    }
+    if ends {
         out.put(tag::END, &[])?;
         relay.ended = true;
     }

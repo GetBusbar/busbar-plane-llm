@@ -291,6 +291,22 @@ impl Relay {
         }
     }
 
+    /// OUTPUT-GATE: an output gate screens this unit (RQ_OUTPUT): keep the IR facts of the far end's stream
+    /// (text and refusal deltas, tool call names and argument deltas), same-dialect and translated alike.
+    pub fn keep_output(&mut self) {
+        if let Some(t) = self.translate.as_mut() {
+            t.keep_output();
+        }
+    }
+
+    /// OUTPUT-GATE: the stream's facts since the last call, one OUTPUT sequence entry; `None` when no output
+    /// gate screens the unit or the answer is not a stream.
+    pub fn take_output(&mut self) -> Option<Vec<u8>> {
+        self.translate
+            .as_mut()
+            .and_then(StreamTranslate::take_output)
+    }
+
     /// A far-end byte has arrived.
     #[must_use]
     pub fn had_first(&self) -> bool {

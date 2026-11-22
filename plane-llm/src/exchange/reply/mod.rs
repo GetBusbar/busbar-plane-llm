@@ -226,9 +226,11 @@ enum Output {
     /// No output gate screens this unit.
     #[default]
     Off,
-    /// An output gate screens this unit; the answer has not been read whole yet.
+    /// An output gate screens this unit; the answer has not been read whole yet (a stream's relay keeps
+    /// its facts meanwhile).
     Wanted,
-    /// The answer's document ([`output::document`]), until the plane states it with END.
+    /// The answer's last document (a whole answer's [`output::document`], a stream's last entry), until
+    /// the plane states it with END.
     Stated(Vec<u8>),
 }
 
@@ -532,6 +534,13 @@ impl Reply {
                 let partial = relay.partial();
                 let failed_generation = relay.failed_generation(ctx.lane.dialect);
                 let end = relay.end(host);
+                // OUTPUT-GATE: the facts of the last records (the end's own included) ride the END; the relay is
+                // released below, so they are taken now.
+                if matches!(self.output, Output::Wanted) {
+                    if let Some(entry) = relay.take_output() {
+                        self.output = Output::Stated(entry);
+                    }
+                }
                 if !end.bytes.is_empty() {
                     out.to_mut().extend_from_slice(&end.bytes);
                 }
@@ -595,18 +604,31 @@ impl Reply {
     }
 
     /// OUTPUT-GATE: an output gate screens this unit (core set RQ_OUTPUT): keep the answer's OUTPUT
-    /// document, built from its IR when it is read whole. Called once, before the first piece.
+    /// document, built from its IR: a whole answer's when it is read whole, a stream's facts as its relay
+    /// reads them. Called once, before the first piece.
     pub fn keep_output(&mut self) {
         self.output = Output::Wanted;
+        if let State::Relay { relay, .. } = &mut self.state {
+            relay.keep_output();
+        }
     }
 
-    /// OUTPUT-GATE: the answer's OUTPUT document, once, for the plane to state with the to-client END.
-    /// `None` when no output gate screens the unit, or the answer stated none (a stream, an operation
-    /// with no models IR): core's gate then refuses it (fail closed).
+    /// OUTPUT-GATE: the OUTPUT the plane states with the piece just read, when that piece carries client
+    /// records or the END: a whole answer's one document (with its END), a stream's facts since its last
+    /// entry (one JSON text sequence entry per answer). `None` when no output gate screens the unit, or the
+    /// answer stated none (an operation with no models IR, a body relayed without one): core's gate then
+    /// refuses it (fail closed).
     pub fn take_output(&mut self) -> Option<Vec<u8>> {
         match std::mem::take(&mut self.output) {
             Output::Stated(document) => Some(document),
-            _ => None,
+            Output::Wanted => {
+                self.output = Output::Wanted;
+                match &mut self.state {
+                    State::Relay { relay, .. } => relay.take_output(),
+                    _ => None,
+                }
+            }
+            Output::Off => None,
         }
     }
 
@@ -637,6 +659,12 @@ impl Reply {
                 mut relay, head, ..
             } => {
                 let cut = relay.cut(host, transport);
+                // OUTPUT-GATE: the facts of the cut answer's last records ride its END.
+                if matches!(self.output, Output::Wanted) {
+                    if let Some(entry) = relay.take_output() {
+                        self.output = Output::Stated(entry);
+                    }
+                }
                 self.ended_partial = cut.partial;
                 Piece {
                     head,
