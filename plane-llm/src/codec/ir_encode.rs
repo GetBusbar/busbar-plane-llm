@@ -99,12 +99,18 @@ pub(crate) fn synth_response_tool_call_id(ordinal: usize, name: &str) -> String 
 }
 
 /// Decode a tool-call `arguments` field into the IR tool input. OpenAI's shape is a JSON string
-/// (parsed; a malformed string is kept verbatim as a `String` so nothing is lost).
-pub(crate) fn tool_input_from_arguments(v: Option<&serde_json::Value>) -> serde_json::Value {
+/// (captured once as pass-through text; a malformed string is kept verbatim as a JSON string so
+/// nothing is lost).
+pub(crate) fn tool_input_from_arguments(
+    v: Option<&serde_json::Value>,
+) -> crate::codec::json::RawJson {
+    use crate::codec::json::RawJson;
+    let mut scratch = crate::codec::wire::Scratch::default();
     match v {
-        Some(serde_json::Value::String(s)) => crate::codec::json::legacy::parse_str(s)
-            .unwrap_or_else(|_| serde_json::Value::String(s.clone())),
-        Some(other) => other.clone(),
-        None => serde_json::json!({}),
+        Some(serde_json::Value::String(s)) => {
+            RawJson::capture_text(s.as_bytes(), &mut scratch).unwrap_or_else(|| RawJson::string(s))
+        }
+        Some(other) => crate::codec::json::legacy::raw(other, &mut scratch),
+        None => RawJson::empty_object(),
     }
 }

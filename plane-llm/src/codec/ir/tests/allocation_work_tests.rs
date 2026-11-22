@@ -23,7 +23,7 @@ fn snapshot_preserves_projected_facts_and_survives_request_drop() {
                 IrBlock::ToolUse {
                     id: "id".into(),
                     name: "tool".into(),
-                    input: serde_json::json!({"nested": ["é", 1]}),
+                    input: serde_json::json!({"nested": ["é", 1]}).into(),
                     cache_control: None,
                     thought_signature: None,
                 },

@@ -1221,14 +1221,22 @@ fn empty_object_if_absent(args: Option<&serde_json::Value>) -> serde_json::Value
     }
 }
 
+/// [`empty_object_if_absent`] as the IR's pass-through tool input, captured once where it is read.
+fn tool_input_or_empty(args: Option<&serde_json::Value>) -> crate::codec::json::RawJson {
+    match args {
+        Some(v) => crate::codec::json::legacy::raw(v, &mut crate::codec::wire::Scratch::default()),
+        None => crate::codec::json::RawJson::empty_object(),
+    }
+}
+
 /// Coerce an `IrBlock::ToolUse.input` into a valid `functionCall.args` (a protobuf Struct, so it
-/// must be a JSON object).
-fn coerce_tool_args(input: &serde_json::Value) -> serde_json::Value {
-    let candidate: serde_json::Value = match input.as_str() {
-        Some(s) => crate::codec::json::legacy::parse_str(s).unwrap_or_else(|_| input.clone()),
-        None => input.clone(),
-    };
-    wrap_tool_args(candidate)
+/// must be a JSON object): a string holding a document is that document.
+fn coerce_tool_args(input: &crate::codec::json::RawJson) -> serde_json::Value {
+    let raw = input.canon().raw();
+    let embedded = raw
+        .str()
+        .and_then(|s| crate::codec::json::legacy::parse_str::<serde_json::Value>(&s.decode()).ok());
+    wrap_tool_args(embedded.unwrap_or_else(|| crate::codec::json::legacy::tree(raw)))
 }
 
 /// [`coerce_tool_args`] over arguments this writer already owns (a streamed call's parsed `args`),

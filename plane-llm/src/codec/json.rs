@@ -155,10 +155,7 @@ impl RawJson {
         let mut decoded = core::mem::take(&mut scratch.text);
         decoded.clear();
         decoded.extend(text.decoded());
-        let kept = wire::document(&decoded).ok().and_then(|document| {
-            let mut out = Vec::with_capacity(decoded.len());
-            wire::respell(document, &mut out, scratch).then(|| Self(out.into_boxed_slice()))
-        });
+        let kept = Self::capture_text(&decoded, scratch);
         scratch.text = decoded;
         kept
     }
@@ -169,6 +166,24 @@ impl RawJson {
     pub fn written(write: impl FnOnce(&mut Vec<u8>)) -> RawJson {
         let mut out = Vec::new();
         write(&mut out);
+        Self(out.into_boxed_slice())
+    }
+
+    /// JSON text a reader already holds decoded (a tree's string member): checked by
+    /// [`wire::document`], then captured; `None` when it is not one document.
+    #[must_use]
+    pub fn capture_text(text: &[u8], scratch: &mut Scratch) -> Option<RawJson> {
+        wire::document(text).ok().and_then(|document| {
+            let mut out = Vec::with_capacity(text.len());
+            wire::respell(document, &mut out, scratch).then(|| Self(out.into_boxed_slice()))
+        })
+    }
+
+    /// A JSON string holding `text` (pass-through text that is not itself a document).
+    #[must_use]
+    pub fn string(text: &str) -> RawJson {
+        let mut out = Vec::with_capacity(text.len() + 2);
+        wire::put_str(&mut out, text);
         Self(out.into_boxed_slice())
     }
 

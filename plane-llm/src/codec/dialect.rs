@@ -231,17 +231,14 @@ pub fn sse_event_type(frame: &[u8]) -> &str {
     name
 }
 
-/// Render an IR ToolUse `input` as a wire tool-call `arguments` string. A `Value::String` is emitted
-/// verbatim (the reader stores not-valid-JSON upstream arguments as `Value::String(raw)`, and
-/// re-serializing would double-encode it); any other `Value` is serialized via the `crate::codec::json`
-/// seam.
-pub fn tool_arguments_to_string(input: &serde_json::Value) -> String {
-    match input {
-        serde_json::Value::String(s) => s.clone(),
-        other => crate::codec::json::legacy::to_string(other).unwrap_or_else(|_| {
-            // TODO(cold): an unserializable tool input renders as the empty object.
-            "{}".to_string()
-        }),
+/// Render an IR ToolUse `input` as a wire tool-call `arguments` string. A JSON string is emitted
+/// decoded (the reader keeps not-valid-JSON upstream arguments as a string, and writing its text
+/// would double-encode it); any other value is its pass-through text, copied.
+pub fn tool_arguments_to_string(input: &crate::codec::json::RawJson) -> String {
+    let canon = input.canon();
+    match canon.raw().str() {
+        Some(text) => text.decode(),
+        None => String::from_utf8_lossy(canon.bytes()).into_owned(),
     }
 }
 

@@ -856,7 +856,7 @@ fn responses_response_output_items_emitted() {
         crate::codec::ir::IrBlock::ToolUse {
             id: "call_z".to_string(),
             name: "search".to_string(),
-            input: serde_json::json!({ "q": "rust" }),
+            input: serde_json::json!({ "q": "rust" }).into(),
             cache_control: None,
             thought_signature: None,
         },

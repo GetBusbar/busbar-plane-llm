@@ -1,6 +1,7 @@
 use super::*;
 use crate::codec::dialect::ir_parse_error;
 use crate::codec::usage_count::{CountRead, CountSlot, UsageCount};
+use crate::codec::wire::{Raw, Str};
 
 /// What a translate attempt cannot carry from this dialect (`codec::drops`).
 static GRAMMAR: crate::codec::drops::Grammar = crate::codec::drops::Grammar {
@@ -67,17 +68,12 @@ impl ProtocolReader for CohereReader {
         status: StatusCode,
         body: &[u8],
     ) -> crate::sdk::upstream::RawUpstreamError {
-        let json = crate::codec::json::parse::<Value>(body).ok();
-        let provider_code = json
-            .as_ref()
-            .and_then(|j| j.get(keys::MESSAGE))
-            .and_then(|m| m.as_str())
-            .map(String::from);
-        let structured_type = json
-            .as_ref()
-            .and_then(|j| j.get("error_type"))
-            .and_then(|e| e.as_str())
-            .map(String::from);
+        // The far end's error body read where it lies: two strings, no tree.
+        let [message, kind] = crate::codec::wire::document(body).map_or([None, None], |json| {
+            json.pick([keys::MESSAGE, "error_type"])
+        });
+        let string_of = |v: Option<Raw<'_>>| v.and_then(Raw::str).map(Str::decode);
+        let (provider_code, structured_type) = (string_of(message), string_of(kind));
 
         let provider_code = if (status == StatusCode::BAD_REQUEST
             || status == StatusCode::PAYLOAD_TOO_LARGE)
@@ -380,13 +376,14 @@ impl ProtocolReader for CohereReader {
                             let name = nonempty(function.get(keys::NAME))?;
                             let input = match function.get(keys::ARGUMENTS).filter(|v| !v.is_null())
                             {
-                                None => legacy::from_contract(&json!({})).unwrap_or_default(),
+                                None => crate::codec::json::RawJson::empty_object(),
                                 Some(value) => {
                                     let arguments = value.as_str().ok_or_else(ir_parse_error)?;
-                                    crate::codec::json::parse_str::<Value>(arguments)
-                                        .ok()
-                                        .and_then(|input| legacy::from_contract(&input))
-                                        .ok_or_else(ir_parse_error)?
+                                    crate::codec::json::RawJson::capture_text(
+                                        arguments.as_bytes(),
+                                        &mut crate::codec::wire::Scratch::default(),
+                                    )
+                                    .ok_or_else(ir_parse_error)?
                                 }
                             };
                             {
@@ -1185,10 +1182,11 @@ impl ProtocolReader for CohereReader {
                         .get(keys::ARGUMENTS)
                         .and_then(|v| v.as_str())
                         .unwrap_or("{}");
-                    let input = crate::codec::json::parse_str::<Value>(arguments)
-                        .ok()
-                        .unwrap_or_else(|| Value::from(arguments));
-                    let input = legacy::from_contract(&input).unwrap_or_default();
+                    let input = crate::codec::json::RawJson::capture_text(
+                        arguments.as_bytes(),
+                        &mut crate::codec::wire::Scratch::default(),
+                    )
+                    .unwrap_or_else(|| crate::codec::json::RawJson::string(arguments));
                     {
                         block_origins
                             .response

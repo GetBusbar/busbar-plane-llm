@@ -422,3 +422,18 @@ impl<'a> crate::codec::wire::Json<'a> for &'a Value {
         Value::as_str(self).map(std::borrow::Cow::Borrowed)
     }
 }
+
+/// A shared tree as pass-through text, for code that still builds one (tests, unconverted
+/// readers): [`raw`].
+impl From<Value> for crate::codec::json::RawJson {
+    fn from(value: Value) -> Self {
+        raw(&value, &mut crate::codec::wire::Scratch::default())
+    }
+}
+
+/// Tests only: pass-through text compares with a shared tree by meaning.
+impl PartialEq<Value> for crate::codec::json::RawJson {
+    fn eq(&self, other: &Value) -> bool {
+        tree(self.canon().raw()) == *other
+    }
+}
