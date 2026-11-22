@@ -87,6 +87,7 @@ macro_rules! leaf_handles {
             }
             leaf_handles!(@billing $resp_billing);
             leaf_handles!(@response_echo $resp);
+            leaf_handles!(@response_fill $resp);
             fn write_ingress_response(
                 &self,
                 _host: &dyn crate::codec::cells::CodecHost,
@@ -96,7 +97,8 @@ macro_rules! leaf_handles {
                 if !serves_op {
                     return TranslatedResponse::IngressUnsupported;
                 }
-                let wb = super::leaf_codec::$write_resp(ingress_proto, &self.0);
+                let filled = leaf_handles!(@fill $resp, _host, ingress_proto, &self.0);
+                let wb = super::leaf_codec::$write_resp(ingress_proto, filled.as_ref().unwrap_or(&self.0));
                 leaf_handles!(@refuse_response $resp_refuse wb);
                 if wb.content_type.as_bytes() != crate::codec::protocol::APPLICATION_JSON.as_bytes() {
                     return TranslatedResponse::Typed(wb);
@@ -115,7 +117,8 @@ macro_rules! leaf_handles {
                 if !serves_op {
                     return TranslatedResponse::Untranslatable;
                 }
-                let wb = super::leaf_codec::$write_resp(ingress_proto, &self.0);
+                let filled = leaf_handles!(@fill $resp, _host, ingress_proto, &self.0);
+                let wb = super::leaf_codec::$write_resp(ingress_proto, filled.as_ref().unwrap_or(&self.0));
                 leaf_handles!(@refuse_response $resp_refuse wb);
                 TranslatedResponse::Typed(wb)
             }
@@ -134,7 +137,41 @@ macro_rules! leaf_handles {
             }
         }
     };
+    (@fill EmbeddingsRespHandle, $host:ident, $proto:ident, $ir:expr) => {
+        super::cohere::handler::embeddings_response_with_id($host, $proto, $ir)
+    };
+    (@fill $other:ident, $host:ident, $proto:ident, $ir:expr) => {
+        None
+    };
+    (@response_echo EmbeddingsRespHandle) => {
+        fn apply_request_echo(&mut self, request: &busbar_contract::json::Value) {
+            use busbar_contract::json::JsonValueTrait as _;
+            // Gemini's `:batchEmbedContents` request is `requests[]`; its answer is the batch shape.
+            self.0.batched = request
+                .get(crate::codec::gemini::FIELD_REQUESTS)
+                .is_some_and(|r| r.is_array());
+        }
+    };
     (@response_echo $other:ident) => {};
+    // CreateEmbeddingResponse requires `model`: a far end whose answer names none (Bedrock Titan,
+    // Cohere, Gemini) is answered under the name the caller sent, as a chat answer is.
+    (@response_fill EmbeddingsRespHandle) => {
+        fn fill_response_model_if_absent(&mut self, model: &str) {
+            if !model.is_empty() && self.0.model.as_deref().is_none_or(str::is_empty) {
+                self.0.model = Some(model.to_string());
+            }
+        }
+    };
+    // ImagesResponse requires `created`: a far end whose answer states none (Bedrock, Gemini
+    // `:predict`) is stamped when the plane answers, as a chat answer is.
+    (@response_fill ImageRespHandle) => {
+        fn prepare_for_ingress(&mut self, _ingress_protocol: &str, now_epoch: u64) {
+            if self.0.created.is_none() {
+                self.0.created = Some(now_epoch);
+            }
+        }
+    };
+    (@response_fill $other:ident) => {};
     (@representable TranscriptionReqHandle) => {
         fn egress_representable(&self, target: &str) -> Result<(), String> {
             transcription_format_refusal(&self.0, target).map_or(Ok(()), Err)

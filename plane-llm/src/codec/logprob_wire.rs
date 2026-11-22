@@ -17,6 +17,33 @@ fn malformed(field: &'static str) {
     );
 }
 
+/// The logprobs ask toward a far end whose dialect has no form for it: dropped, warned and audited
+/// as a control the far end cannot express (`egress.control_unrepresentable`), never silently.
+/// Anthropic and Bedrock model neither `logprobs` nor `top_logprobs`; Cohere's `logprobs` switch is
+/// carried (`carries_logprobs`) but it has no count of alternatives per token.
+pub(crate) fn drop_unrepresentable_ask(
+    req: &crate::codec::ir::IrRequest,
+    dialect: &str,
+    carries_logprobs: bool,
+) {
+    if !carries_logprobs && req.logprobs == Some(true) {
+        crate::codec::drops::writer_drop!(
+            crate::codec::drops::LOGPROBS,
+            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+            [],
+            "dropping logprobs on {dialect} egress: the dialect has no per-token log-probability ask"
+        );
+    }
+    if let Some(top_logprobs) = req.top_logprobs {
+        crate::codec::drops::writer_drop!(
+            crate::codec::drops::TOP_LOGPROBS,
+            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+            [top_logprobs,],
+            "dropping top_logprobs on {dialect} egress: the dialect has no count of alternative tokens"
+        );
+    }
+}
+
 fn read_bytes(entry: &serde_json::Value) -> Result<(Option<Vec<u8>>, bool), ()> {
     match entry.get(keys::BYTES) {
         None => Ok((None, false)),

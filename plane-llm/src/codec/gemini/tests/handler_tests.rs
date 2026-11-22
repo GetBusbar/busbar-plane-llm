@@ -87,7 +87,7 @@ fn moderation_and_rerank_always_use_generate_content() {
                 stream: true,
                 path_base: None,
             }),
-            "/v1beta/models/gemini-2.0-flash:streamGenerateContent",
+            "/v1beta/models/gemini-2.0-flash:streamGenerateContent?alt=sse",
             "{operation:?}"
         );
     }

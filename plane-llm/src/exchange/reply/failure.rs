@@ -59,6 +59,8 @@ pub(crate) fn raw_error_with_head(
 
 /// The non-standard overload status a provider sends as its overloaded signal.
 const OVERLOADED_STATUS: u16 = 529;
+/// The standard overload status (RFC 9110 15.6.4), what a caller of another dialect reads for it.
+const SERVICE_UNAVAILABLE: u16 = 503;
 
 /// The class an operator's `error_map` entry names. An entry that names no class is ignored, and
 /// the operator is told (an uncoded warning, as 1.5.5: [`crate::codec::diagnostics::warn_error_map_class_unrecognized`]):
@@ -147,8 +149,16 @@ pub fn relay(
     retry_after_s: u32,
 ) -> Rendered {
     if ingress != egress {
-        let (kind, msg) = wire::cross_protocol_error(far.status, far.body);
-        return render(host, ingress, far.status, kind, &msg, retry_after_s);
+        // A provider's non-standard overload status (529) is no status another dialect defines: the
+        // caller reads 503 Service Unavailable (RFC 9110 15.6.4), the overload status its own
+        // dialect states (Gemini `UNAVAILABLE`, Bedrock `ServiceUnavailableException`).
+        let status = if far.status == OVERLOADED_STATUS {
+            SERVICE_UNAVAILABLE
+        } else {
+            far.status
+        };
+        let (kind, msg) = wire::cross_protocol_error(status, far.body);
+        return render(host, ingress, status, kind, &msg, retry_after_s);
     }
     relay_verbatim(ingress, far)
 }

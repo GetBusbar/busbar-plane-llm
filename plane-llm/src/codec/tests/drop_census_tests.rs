@@ -30,7 +30,7 @@ const NAMED: &[(&str, &[&str])] = &[
 ];
 
 /// The six request dialects, by the name the drop path knows each by, and the file stem of its wire
-/// lock (testing/llm-conformance/wire/<stem>.wire.json).
+/// lock (plane-llm/tests/fixtures/wire-locks/<stem>.wire.json).
 const DIALECTS: &[(&str, &str)] = &[
     ("anthropic", "anthropic"),
     ("bedrock", "bedrock"),
@@ -111,8 +111,7 @@ fn an_unread_member_has_no_wire_path() {
 /// left out; below an opaque document member, the member itself is what the lock lists).
 #[test]
 fn every_request_code_name_is_in_the_wire_lock() {
-    let root =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../testing/llm-conformance/wire");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/wire-locks");
     for (dialect, stem) in DIALECTS {
         let text = std::fs::read_to_string(root.join(format!("{stem}.wire.json"))).expect("lock");
         let lock: Value = tree::read_str(&text);

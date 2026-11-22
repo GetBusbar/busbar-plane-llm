@@ -1,5 +1,26 @@
 const INITIAL_THINKING_INDEX: usize = 0;
 
+/// A `functionResponse.response` as the tool result's text. `response` must be a JSON object, so a
+/// plain result rides in an `{"output": <result>}` envelope (the one the Gemini writer puts a text
+/// result in); read across to another dialect that envelope is the result itself, so a lone
+/// `output` member reads as its value: a string as its text, a number, boolean or array as its
+/// JSON. Any other response (several members, an object or null `output`, an `error`) reads as its
+/// own JSON text, as before; the writer reads that text back as the same object.
+fn function_response_text(response: &serde_json::Value) -> String {
+    let text = |value: &serde_json::Value| {
+        crate::codec::json::legacy::to_string(value).unwrap_or_else(|_| "unknown".to_string())
+    };
+    let lone_output = response
+        .as_object()
+        .filter(|members| members.len() == 1)
+        .and_then(|members| members.get(keys::OUTPUT));
+    match lone_output {
+        Some(serde_json::Value::String(result)) => result.clone(),
+        Some(result) if !result.is_object() && !result.is_null() => text(result),
+        _ => text(response),
+    }
+}
+
 use crate::codec::ir::{IrBlockOrigin, IrBlockOrigins, IrBlockSource};
 
 static SYSTEM_PART_SOURCE: IrBlockSource = IrBlockSource {
@@ -315,9 +336,7 @@ impl ProtocolReader for GeminiReader {
                                 .cloned()
                                 .unwrap_or(serde_json::Value::Null);
 
-                            let response_text =
-                                crate::codec::json::legacy::to_string(&response_val)
-                                    .unwrap_or_else(|_| "unknown".to_string());
+                            let response_text = function_response_text(&response_val);
 
                             let tool_use_id =
                                 call_ledger.pair_response(gemini_call_id(func_resp), &name);

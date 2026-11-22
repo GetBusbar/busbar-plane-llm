@@ -326,11 +326,11 @@ pub(crate) const ROUTES: &[Route] = &[
     },
     Route {
         span: Some("named"),
-        ..data(id::NAMED, POST, "/{pool}/v1/messages")
+        ..data(id::NAMED, POST, "/{name}/v1/messages")
     },
     Route {
         span: Some("adhoc"),
-        ..data(id::ADHOC, POST, "/{provider}/{model}/v1/messages")
+        ..data(id::ADHOC, POST, "/{name}/{model}/v1/messages")
     },
     // The one-shot operations of the OpenAI and Cohere dialects. Each names a model in its body
     // (or its multipart form), walks core's pools and opens a unit, exactly as chat does.

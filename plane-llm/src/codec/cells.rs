@@ -86,6 +86,12 @@ pub trait OperationHandler: Send + Sync {
     fn recover_response_billing(&self, _host: &dyn CodecHost, _body: &[u8]) -> Option<Billing> {
         None
     }
+    /// Whether THIS operation's egress request body names the routed model (the plane writes the
+    /// lane's wire model into it). An operation whose request message declares no `model` member
+    /// (its model rides the path alone) says `false`.
+    fn egress_body_names_model(&self) -> bool {
+        true
+    }
     /// The Content-Type of THIS operation's egress request wire (what `write_request` emits).
     fn egress_request_content_type(&self) -> &'static str {
         crate::codec::protocol::APPLICATION_JSON

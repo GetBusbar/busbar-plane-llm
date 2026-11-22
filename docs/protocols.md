@@ -124,7 +124,7 @@ Nothing else changes in your application code. The SDK still calls the same meth
 
 ```
 POST /{name}/v1/messages
-POST /{provider}/{model}/v1/messages
+POST /{name}/{model}/v1/messages
 ```
 
 `{name}` resolves first against your configured pools, then against your configured models. The two-segment form (`{provider}/{model}`) is an ad-hoc direct route that bypasses pool configuration and hits a specific provider+model pair directly: useful for debugging or for models you don't need to pool.
@@ -346,16 +346,21 @@ response = bedrock.converse(
 ## Spec fidelity
 
 From 1.6.0, every ingress dialect above is held to the provider's **published, machine-readable**
-API specification, the way the MCP and A2A planes are held to theirs: OpenAI's OpenAPI document
-(Chat Completions and Responses), the OpenAPI document Anthropic publishes through its SDK
-pipeline, Google's `generativelanguage` discovery document, the botocore model for
-`bedrock-runtime` (Converse, ConverseStream, the event union and the exceptions) and Cohere's
-OpenAPI document — each pinned by URL and digest, so a verdict cannot move because a provider
-quietly edited a page. Every request the test harness sends, and every buffered, streamed and
-error response Busbar returns, is validated against the dialect's schema: JSON bodies against the
-response schema, each SSE `data:` event against the stream-event union, each Bedrock binary frame
-(both CRCs checked) against the named event member, and each non-2xx body against the error the
-spec declares for that status. The rig lives in `testing/llm-conformance/`.
+API specification. Where a third party publishes a suite (the OpenAI and Anthropic SDKs, Cohere's
+SDK, Open Responses), that suite judges the plane, run as provided. For the surfaces no third party
+judges, the plane's own Rust test `plane-llm-plugin/tests/vendor_spec.rs` holds it to the documents
+kept verbatim beside it in `plane-llm-plugin/tests/vendor_spec/`, each pinned by its SHA-256 so a
+verdict cannot move because a provider quietly edited a page: Google's `generativelanguage`
+discovery document and its Interactions OpenAPI document, AIP-193 and `google/rpc/code.proto` for
+Gemini errors, the botocore model for `bedrock-runtime` (Converse, ConverseStream, the event union
+and the exceptions) and Cohere's OpenAPI document. That test is ours, not conformance. Every answer
+and stream event the plane writes for a Gemini, Bedrock or Cohere caller, every request it writes to
+a Gemini, Bedrock or Cohere far end, and every error body is checked: JSON bodies against the
+response schema, each SSE `data:` event and each element of Gemini's JSON-array stream against the
+response schema, each Bedrock binary frame (both CRCs checked, `:event-type` and `:content-type`)
+against the named event member, each Gemini error against AIP-193 with the `google.rpc.Code` its
+status maps to, and each Bedrock error against the exception `x-amzn-errortype` names, sent with
+that exception's HTTP status.
 
 The rule when 1.5.5's bytes and the spec disagreed was that the spec wins. Two stream shapes
 changed as a result, both on cross-protocol hops only — same-protocol streams are passthrough and
@@ -374,10 +379,10 @@ union has no `ping` member, although Anthropic's documentation says `ping` event
 real Anthropic streams carry them. Busbar keeps emitting `event: ping` in translated Anthropic
 streams: it is a documented event, an Anthropic client that cannot take it is not an Anthropic
 client, and dropping it would make a Busbar-fronted stream less like the real thing rather than
-more. The conformance gate judges Anthropic's stream against both of Anthropic's documents: the
-published union, plus the two events its streaming guide documents outside it (`ping`, exactly
+more. Anthropic's stream is therefore read against both of Anthropic's documents: the published
+union, plus the two events its streaming guide documents outside it (`ping`, exactly
 `{"type":"ping"}`, and `error`, the spec's own `ErrorResponse`), each under its own SSE event name.
-Any other event type still fails the published union, and there is no named gap for these rows.
+Any other event type still fails the published union.
 
 Anything else you observe that differs from what the provider's own endpoint returns on a
 same-protocol route is a bug, and on a cross-protocol route is either listed under
@@ -448,7 +453,7 @@ Because the body does not carry `"model"` or `"stream"`, Busbar injects them int
 
 ### `anthropic`, routed by path, handled separately
 
-Anthropic ingress takes its pool-or-model name from the URL (`{name}` in `/{name}/v1/messages`), so like the path-model protocols the model field in the Anthropic body does not drive routing. But it is handled by its own handlers rather than the shared body/path-model code: `ingress::named` for `/{name}/v1/messages` and `ingress::adhoc` for the two-segment ad-hoc form (`/{provider}/{model}/v1/messages`).
+Anthropic ingress takes its pool-or-model name from the URL (`{name}` in `/{name}/v1/messages`), so like the path-model protocols the model field in the Anthropic body does not drive routing. But it is handled by its own handlers rather than the shared body/path-model code: `ingress::named` for `/{name}/v1/messages` and `ingress::adhoc` for the two-segment ad-hoc form (`/{name}/{model}/v1/messages`).
 
 ---
 
@@ -554,8 +559,8 @@ These fields survive a cross-protocol hop because they are first-class in the IR
 | Text blocks | `IrBlock::Text { text, cache_control, citations }` |
 | Thinking / extended-thinking blocks | `IrBlock::Thinking { text, signature, redacted, cache_control }`. `redacted: true` means `text` holds opaque provider-encrypted bytes, not plaintext |
 | Tool definitions | `IrRequest.tools`: `IrTool { name, description, input_schema }` |
-| Tool-use and tool-result blocks | `IrBlock::ToolUse`, `IrBlock::ToolResult` |
-| Image blocks | `IrBlock::Image { source: IrImageSource, cache_control }` (media type and data live in `IrImageSource::Base64 { media_type, data }`) |
+| Tool-use and tool-result blocks | `IrBlock::ToolUse`, `IrBlock::ToolResult`. A Gemini `functionResponse.response` must be an object, so a plain result rides in an `{"output": ...}` envelope: a lone `output` that is a string, number, boolean or array reaches every other dialect as the result itself (`"Sunny."`, not `{"output":"Sunny."}`), and the Gemini writer wraps a foreign text result the same way. Any other response object reaches the other dialect as its JSON text |
+| Image blocks | `IrBlock::Image { source: IrImageSource, detail, cache_control }` (media type and data live in `IrImageSource::Base64 { media_type, data }`). `detail` (`low` / `high`) crosses the OpenAI Chat, Responses and Cohere trio; `auto` is every dialect's default and reads as no detail, so a Responses image (whose `detail` the API requires) reaches OpenAI Chat and Cohere without one, and a Responses far end is sent `detail: "auto"` for an image that states none |
 | Document / audio / video attachments | `IrBlock::Media { kind: IrMediaKind, source: IrImageSource, name, cache_control }` — the same typed source carrier `Image` uses. Projected into each target's native slot; dropped with a `warn!` naming the kind only where the target has no slot at all (Anthropic and Bedrock have no audio block; Bedrock and OpenAI Chat have no video/document-audio pairing respectively) |
 | Prompt-cache breakpoints (`cache_control`) | First-class on text, tool-use, tool-result, **thinking, and image** blocks: an Anthropic cache breakpoint survives a same-protocol re-serialize instead of vanishing |
 | Structured output (`response_format` / `responseSchema`) | `IrRequest.response_format`, mapped into **each backend's native shape** (OpenAI `json_schema`, Cohere `json_object`, Gemini `responseMimeType`/`responseSchema`), never forwarded in a foreign shape the backend rejects |
@@ -571,7 +576,7 @@ These fields survive a cross-protocol hop because they are first-class in the IR
 | Serving model name | `IrResponse.model` (so pooled cross-protocol responses report which model served) |
 | Token usage | `IrUsage` (input/output tokens plus cache-creation and cache-read, with input-usage backfill on streams that only report it at message start) |
 | Usage **sub-buckets** | `IrUsageDetail { reasoning_tokens, cache_creation_5m_input_tokens, cache_creation_1h_input_tokens, search_units }` — attribution only, never added to a total, so carrying a bucket cannot change what busbar bills. Carried on the buffered **and** streaming paths |
-| `tools[].strict` | `IrTool.strict`, across the OpenAI Chat ↔ Responses pair; dropped with a `warn!` naming the tools on the four targets that have no per-tool strict flag |
+| `tools[].strict` | `IrTool.strict`, across the OpenAI Chat ↔ Responses pair; dropped with a `warn!` naming the tools on the four targets that have no per-tool strict flag. The Responses API requires the member, so a Responses far end is sent `strict: null` (its own default) for a tool whose caller stated none |
 
 **Usage-token cross-protocol nuance (Anthropic/Bedrock → OpenAI/Gemini/Responses):** Anthropic and Bedrock responses carry a separate `cache_creation` token bucket that has no equivalent field in the OpenAI, Gemini, or Responses wire shapes. When such a response is translated to one of those protocols, the reported `prompt_tokens` / `input_tokens` total *includes* cache-creation tokens (so billing is complete), but the `cached_tokens` sub-field reflects only cache-read tokens, because the target wire shape has no cache-creation bucket to place them in. Billing is unaffected (all consumed tokens are counted); only the sub-field breakdown differs.
 
@@ -588,23 +593,24 @@ Two things can happen to a field on a cross-protocol hop:
 
 | Sent by | Field | Cross-protocol fate | What changes |
 |---|---|---|---|
-| OpenAI | `logprobs`, `top_logprobs` | **carried to Gemini** (`responseLogprobs`/`logprobs`), and the response data comes back in the caller's shape, streaming included; dropped toward backends with no logprobs concept (Anthropic, Bedrock) | per-token probabilities work across the OpenAI/Gemini pair |
+| OpenAI | `logprobs`, `top_logprobs` | **carried to Gemini** (`responseLogprobs`/`logprobs`), and the response data comes back in the caller's shape, streaming included; dropped toward backends with no logprobs concept (Anthropic, Bedrock; Cohere carries `logprobs` but has no `top_logprobs`), each drop with a `warn!` and recorded as a degraded control | per-token probabilities work across the OpenAI/Gemini pair |
 | OpenAI | `logit_bias` | dropped at seam | token steering unavailable (token IDs are tokenizer-specific anyway) |
-| OpenAI | `store`, `metadata`, `service_tier` | dropped at seam | bookkeeping and tier hints only |
-| OpenAI | `stream_options` | dropped at seam | usage-in-stream hint lost |
+| OpenAI | `store`, `metadata`, `service_tier` | carried where the target has the field (`store` to Gemini and Responses; `metadata` to Responses, Gemini `labels` and Bedrock `requestMetadata`; `service_tier` to Anthropic and Responses); dropped at seam elsewhere (recorded as a degraded control) | bookkeeping and tier hints reach only the targets that model them |
+| OpenAI | `stream_options` | honoured by Busbar, not forwarded: the caller's stream states usage as `include_usage` asks, and each far end is asked for its usage in its own dialect | nothing changes for the caller (the cross-dialect table's `cx_stream_options` case holds it) |
 | OpenAI | `seed`, `frequency_penalty`, `presence_penalty` | IR-carried; dropped by targets without the knob (e.g. Anthropic) | sampling reproducibility/penalties unavailable on that backend |
 | Anthropic | `top_k` | IR-carried; dropped by targets without the knob (e.g. OpenAI) | top-k sampling unavailable on that backend |
+| Anthropic, OpenAI, Gemini, Bedrock, Cohere | stop sequences (`stop_sequences` / `stop` / `stopSequences`) | IR-carried; dropped toward Responses, whose API has no stop parameter (with `warn!`, recorded as a degraded control) | generation is not cut at the sequence on that backend; trim the answer client-side |
 | Anthropic | `thinking.budget_tokens` | **carried when the target lane declares `reasoning: true`** (straight number copy to Gemini `thinkingBudget`; bucketized to OpenAI effort words) | thinking budgets cross protocols, gated by operator config |
-| Anthropic | `metadata`, `service_tier` | dropped at seam | bookkeeping and tier hints only |
+| Anthropic | `metadata.user_id`, `service_tier` | carried to OpenAI and Responses (`user`, `service_tier`); dropped at seam elsewhere (recorded as a degraded control) | end-user attribution and tier hints reach only the OpenAI dialects |
 | Gemini | `safetySettings` | dropped at seam | the target backend applies its own safety defaults; Gemini harm categories mean nothing elsewhere |
 | Gemini | `cachedContent` | dropped at seam | the cache reference only exists at Google; the full prompt is reprocessed |
 | Gemini | `thinkingConfig.thinkingBudget` | **carried when the target lane declares `reasoning: true`** (number copy to Anthropic; effort word to OpenAI; `-1` dynamic projects as medium) | thinking budgets cross protocols, gated by operator config |
 | Gemini | other unmodeled `generationConfig` sub-fields | dropped at seam | provider-specific generation tweaks lost (`responseSchema`/`responseMimeType` are NOT in this list; structured output is IR-mapped) |
-| Gemini | `labels` | dropped at seam | billing labels lost |
-| Cohere | `documents` | dropped at seam (with `warn!`) | RAG grounding gone; the backend answers from model knowledge alone |
+| Gemini | `labels` | carried to Bedrock `requestMetadata` and to the OpenAI dialects' `metadata`; dropped at seam elsewhere (recorded as a degraded control) | billing labels reach only the targets that model request metadata |
+| Cohere | `documents` | carried as `text/plain` document attachments ahead of the turn (Anthropic `document`, OpenAI `file`, Responses `input_file`, Gemini `inlineData`, Bedrock `document`) | the grounding passages reach the backend; Cohere's own citation of them does not |
 | Cohere | `citation_options`, `safety_mode` | dropped at seam | citations and safety mode fall back to backend defaults |
 | Bedrock | `guardrailConfig` | dropped at seam | guardrails are AWS account resources; no other backend can apply one |
-| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` | dropped at seam | model-specific escape hatches lost |
+| Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` | dropped at seam (recorded as a degraded control), but for `additionalModelRequestFields.top_k`, which is carried as the target's own top-k (Anthropic `top_k`, Gemini `topK`, Cohere `k`) | model-specific escape hatches lost |
 | Responses | `previous_response_id` | dropped at seam | conversation state lives at OpenAI; a foreign backend answers without that context |
 | OpenAI, Responses | `prompt_cache_options` (`ttl`, `mode: implicit`, `comparison_response_id`), `prompt_cache_retention`, `prompt_cache_breakpoint` | dropped at seam (with `warn!`, recorded as a degraded control); **refused** with a 400 when the request sets `prompt_cache_options.prewarm: true` or `prompt_cache_options.mode: explicit` | the far end caches by its own defaults, and the reply is billed only on the cache counts that far end reports. The two opt-outs are refused because dropping them would make the far end bill what the request declined: generated output (prewarm), or an implicit cache write (explicit mode). On a same-protocol OpenAI or Responses route every spec-valid control reaches the upstream unchanged, except a 12h lifetime on a model without `responses_cache_ttl` (see the providers reference), which is refused because it could only be billed at the aggregate cache-write rate |
 | Responses | `reasoning.effort` | **carried when the target lane declares `reasoning: true`** (to Anthropic/Gemini thinking budgets via the effort table); dropped with a warn otherwise | reasoning strength crosses protocols, gated by operator config |

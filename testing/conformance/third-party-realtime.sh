@@ -50,7 +50,7 @@ streaming:
   insecure_transport: { accept: plaintext, reason: \"loopback conformance upstream\" }
 llm:
   insecure_transport: { accept: plaintext, reason: \"loopback conformance upstream\" }"
-KEY=$(tp_mint "$ADMIN" '{"name":"conformance","group":"conformance"}')
+KEY=$(tp_mint "$ADMIN" '{"name":"conformance","group":"conformance","allowed_streams":["gpt-realtime"]}')
 [ -n "$KEY" ] || tp_die "the admin API minted no caller key"
 leg subject "http://127.0.0.1:$DATA/v1" "$KEY"
 docker logs "tp-engine-realtime-$DATA" > "$CONFORMANCE_OUT/engine.log" 2>&1 || true

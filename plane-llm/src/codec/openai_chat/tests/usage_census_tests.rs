@@ -72,7 +72,7 @@ const OPENAI_COUNT_CLASSES: &[(&str, Class)] = &[
 /// `stream`), by their path below `usage`.
 fn lock_usage_counts(section: &str) -> Vec<String> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../testing/llm-conformance/wire/openai.wire.json");
+        .join("tests/fixtures/wire-locks/openai.wire.json");
     let lock: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&path).expect("the pinned openai wire lock"))
             .expect("wire lock json");

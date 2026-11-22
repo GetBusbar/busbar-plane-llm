@@ -94,7 +94,7 @@ fn gem10_gemini_hosted_tools_read_into_the_typed_slot() {
     assert_eq!(
         out["tools"],
         json!([
-            {"functionDeclarations": [{"name": "g", "parameters": {"type": "object"}}]},
+            {"functionDeclarations": [{"name": "g", "parameters": {"type": "OBJECT"}}]},
             {"googleSearch": {}}, {"codeExecution": {}}, {"urlContext": {}}
         ]),
         "{out}"

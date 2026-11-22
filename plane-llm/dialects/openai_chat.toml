@@ -10,7 +10,7 @@
 # table whose rows come first.
 
 [dialect]
-wire = "openai"  # the wire lock: testing/llm-conformance/wire/openai.wire.json (notation A paths)
+wire = "openai"  # the wire lock: plane-llm/tests/fixtures/wire-locks/openai.wire.json (notation A paths)
 label = "OpenAI"
 request = [
     "chat_structure",

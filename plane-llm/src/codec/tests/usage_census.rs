@@ -56,9 +56,8 @@ pub(crate) const fn at(slot: usize, n: i64) -> Ledgered {
 
 /// The count members the pinned wire lock of `dialect`
 pub(crate) fn lock_counts(dialect: &str, section: &str, prefix: &str) -> Vec<String> {
-    let lock_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-        "../testing/llm-conformance/wire/{dialect}.wire.json"
-    ));
+    let lock_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("tests/fixtures/wire-locks/{dialect}.wire.json"));
     let lock: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&lock_path).expect("the pinned wire lock"))
             .expect("wire lock json");

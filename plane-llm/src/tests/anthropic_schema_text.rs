@@ -39,7 +39,7 @@ fn openai_request(function: Value) -> Value {
 
 fn schemas() -> Value {
     tree::read_str(include_str!(
-        "../../../testing/llm-conformance/specs/anthropic-e50cf35b.yml"
+        "../../../plane-llm-plugin/tests/vendor_spec/anthropic-e50cf35b.yml"
     ))
 }
 

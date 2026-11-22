@@ -31,6 +31,19 @@
     "upstream_mock": "the SDK's own Steady mock (scripts/steady/manifest.json pin) serving api_reference/openapi.transformed.yml",
     "launcher": "testing/conformance/third-party-openai-sdk.sh"
   },
+  "llm_comply": {
+    "repository": "https://github.com/Oaklight/llm-comply",
+    "package": "llm-comply 0.5.0 (PyPI)",
+    "wheel": "llm_comply-0.5.0-py3-none-any.whl",
+    "wheel_sha256": "a9e2442915d233087b30abcb38bd4333d5878ae0e7c80b0d93e8b9f006843e9b",
+    "sdist_sha256": "72813ab2d9b69e0197dbce7028c83bd8b7864d2da4ea07de5dfb68e8881bc029",
+    "license": "MIT",
+    "formats": ["open-responses", "openai-chat", "anthropic", "google-genai", "google-interactions"],
+    "command": "llm-comply -u <address> -k <key> -m <model> --format <format> --json",
+    "control": "none: the tool ships no reference endpoint, so the verdict is unarmed",
+    "note": "Independent check, not shown as third-party conformance until the owner decides (4 stars on 19 Nov 2026; design flag 5). The only tester found for Gemini generateContent and the Gemini Interactions API.",
+    "launcher": "testing/conformance/third-party-llm-comply.sh"
+  },
   "gpt_oss": {
     "repository": "https://github.com/openai/gpt-oss",
     "commit": "277020131d524f06bed5f66b694a92ed7f6e5224",

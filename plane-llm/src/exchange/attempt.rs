@@ -705,7 +705,9 @@ fn translate_into<'a>(
     crate::codec::wire_shim::strip_router_shim_keys(&mut body, egress);
     let far_dialect = far.and_then(|d| d.dialect());
     if let Some(dc) = far_dialect.as_ref() {
-        dc.rewrite_model_if_needed(&mut body, lane.wire_model);
+        if handler_of(egress).is_none_or(|h| h.egress_body_names_model()) {
+            dc.rewrite_model_if_needed(&mut body, lane.wire_model);
+        }
         if lane.path_base.is_some() {
             dc.reshape_for_path_base(&mut body);
         }

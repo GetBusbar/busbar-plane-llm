@@ -683,7 +683,11 @@ impl BedrockReader {
             if !message_cache_points.is_empty() {
                 cache_points.insert(keys::MESSAGES, Value::from(message_cache_points));
             }
-            park(&mut extra, CACHE_POINTS_SENTINEL, Value::from(cache_points));
+            park(
+                &mut extra,
+                CACHE_POINTS_SENTINEL,
+                &Value::from(cache_points),
+            );
         }
 
         if !system_guard_content.is_empty() || !message_guard_content.is_empty() {
@@ -697,18 +701,18 @@ impl BedrockReader {
             park(
                 &mut extra,
                 GUARD_CONTENT_SENTINEL,
-                Value::from(guard_content),
+                &Value::from(guard_content),
             );
         }
 
         if !message_doc_video.is_empty() {
             let mut doc_video = Map::new();
             doc_video.insert(keys::MESSAGES, Value::from(message_doc_video));
-            park(&mut extra, DOC_VIDEO_SENTINEL, Value::from(doc_video));
+            park(&mut extra, DOC_VIDEO_SENTINEL, &Value::from(doc_video));
         }
 
         if top_k_was_camel {
-            park(&mut extra, TOP_K_CAMEL_SENTINEL, Value::from(true));
+            park(&mut extra, TOP_K_CAMEL_SENTINEL, &Value::from(true));
         }
 
         let reasoning = None;
@@ -1231,8 +1235,8 @@ mod unreadable_count_refusal_tests;
 mod block_origin_tests;
 
 /// Park a member in the IR's unknown-members map (a serde map until #13 F4): bridged in.
-fn park(extra: &mut serde_json::Map<String, serde_json::Value>, name: &str, value: Value) {
-    if let Some(value) = legacy::from_contract(&value) {
+fn park(extra: &mut serde_json::Map<String, serde_json::Value>, name: &str, value: &Value) {
+    if let Some(value) = legacy::from_contract(value) {
         extra.insert(name.to_string(), value);
     }
 }
