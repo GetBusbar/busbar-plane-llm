@@ -1360,7 +1360,7 @@ impl ResponsesWriter {
                     // Native function_call items carry an item `id` (`fc_…`) distinct from
                     // `call_id`, as the streaming `done` emits; the IR has none, so synthesize one.
                     let item_id = synthesize_item_id(host, ITEM_ID_PREFIX_FC)?;
-                    output_arr.push(function_call_item(Some(&item_id), id, name, input));
+                    output_arr.push(function_call_item(Some(item_id.as_str()), id, name, input));
                 }
 
                 crate::codec::ir::IrBlock::Thinking {
