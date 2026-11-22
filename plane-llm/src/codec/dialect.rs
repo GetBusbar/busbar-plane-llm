@@ -242,6 +242,37 @@ pub fn tool_arguments_to_string(input: &crate::codec::json::RawJson) -> String {
     }
 }
 
+/// Member `key` of `obj` as a wire tool-call `arguments` string: a JSON string (not-valid-JSON
+/// upstream arguments the reader kept) is copied as it is; any other value is its pass-through text
+/// written as a JSON string.
+pub fn write_tool_arguments(
+    obj: &mut crate::codec::wire::Obj<'_, '_>,
+    key: &str,
+    input: &crate::codec::json::RawJson,
+) {
+    let canon = input.canon();
+    if canon.raw().str().is_some() {
+        obj.canon(key, canon);
+    } else {
+        obj.embedded(key, canon);
+    }
+}
+
+/// An OpenAI-shaped `function` member (`{"arguments":..,"name":..}`) of a tool call, written on the
+/// wire ([`write_tool_arguments`]) and read back as a tree for the writers that still build one. At
+/// F4 those writers open the member in their own `Obj` and this goes.
+pub fn function_call_tree(name: &str, input: &crate::codec::json::RawJson) -> serde_json::Value {
+    let mut bytes = Vec::new();
+    let mut obj = crate::codec::wire::Obj::open(&mut bytes);
+    write_tool_arguments(&mut obj, crate::codec::keys::ARGUMENTS, input);
+    obj.str(crate::codec::keys::NAME, name);
+    obj.close();
+    crate::codec::json::legacy::parse::<serde_json::Value>(&bytes).unwrap_or_else(|_| {
+        // TODO(cold): the writer's own text always reads back; an unreadable one is the empty object.
+        serde_json::json!({})
+    })
+}
+
 /// The `(start, end)` of every line of `bytes`, as [`sse_line_spans`] lists them (a line ends at
 /// `\n`, `\r\n` or a lone `\r`; a last unterminated line counts), yielded without collecting them.
 pub(crate) fn line_spans(bytes: &[u8]) -> impl Iterator<Item = (usize, usize)> + '_ {
