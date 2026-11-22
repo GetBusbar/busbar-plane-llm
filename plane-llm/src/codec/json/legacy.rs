@@ -414,8 +414,12 @@ impl<'a> crate::codec::wire::Json<'a> for &'a Value {
         Value::as_f64(self)
     }
 
-    fn lexeme(self) -> Option<&'a str> {
-        None
+    fn lexeme<R>(self, read: impl FnOnce(&str) -> R) -> Option<R> {
+        match self {
+            // `arbitrary_precision`: the number's spelling as read.
+            Value::Number(number) => Some(read(number.as_str())),
+            _ => None,
+        }
     }
 
     fn text_is(self, want: &str) -> bool {

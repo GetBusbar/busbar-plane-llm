@@ -861,3 +861,42 @@ fn diagnostic_string_scan_is_bounded_before_serialization() {
     assert_eq!(prefix.len(), (SPELLING_BUDGET + 1) * 4);
     assert_eq!(prefix.as_ptr(), text.as_ptr());
 }
+
+/// A COUNT IS READ FROM ITS LEXEME IN EVERY READING OF THE BODY.
+///
+/// The span reader, the plane's own tree (read keeping lexemes, or built) and the legacy tree read
+/// one count the same. The plane's tree reading no count where the others read one would bill
+/// nothing, silently, for every caller that moves onto it.
+#[test]
+fn a_count_reads_the_same_in_the_span_reader_and_both_trees() {
+    for (spelled, whole) in [
+        ("0", Some(0)),
+        ("27", Some(27)),
+        ("27.0", Some(27)),
+        ("9007199254740993", Some(9_007_199_254_740_993)),
+        ("9007199254740992.0", Some(9_007_199_254_740_992)),
+        ("27.5", None),
+        ("-1", None),
+        ("1e30", None),
+        ("\"27\"", None),
+        ("null", None),
+        ("{}", None),
+        ("[]", None),
+    ] {
+        let raw = crate::codec::wire::document(spelled.as_bytes()).expect("one document");
+        let own = tree::read_exact_str(spelled);
+        let legacy = tree::shared(&own);
+        assert_eq!(read_count_u64(raw), whole, "span reader, {spelled}");
+        assert_eq!(read_count_u64(&own), whole, "plane tree, {spelled}");
+        assert_eq!(read_count_u64(&legacy), whole, "legacy tree, {spelled}");
+    }
+    assert_eq!(read_count_u64(&json!(27)), Some(27), "a built plane tree");
+    assert_eq!(read_count_u64(&json!(27.0)), Some(27), "a built plane tree");
+    let half = busbar_contract::Count::parse("0.5").ok();
+    assert!(half.is_some());
+    assert_eq!(
+        super::read_count(&tree::read_exact_str("0.5")),
+        half,
+        "an exact fractional count off the plane tree"
+    );
+}

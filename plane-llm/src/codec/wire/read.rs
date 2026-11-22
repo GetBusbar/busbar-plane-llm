@@ -384,9 +384,9 @@ pub trait Json<'a>: Copy {
     fn as_i64(self) -> Option<i64>;
     /// The number as an `f64`.
     fn as_f64(self) -> Option<f64>;
-    /// A number as spelled; `None` where the representation holds no lexeme to borrow (the tree
-    /// impls: a tree's numbers are read through the typed accessors).
-    fn lexeme(self) -> Option<&'a str>;
+    /// `read` over the number as spelled (lent, not returned: a tree may hold its lexeme in a form
+    /// it cannot lend for `'a`); `None` unless a number. Exact counts are read through it.
+    fn lexeme<R>(self, read: impl FnOnce(&str) -> R) -> Option<R>;
     /// Whether the value is the string `want`.
     fn text_is(self, want: &str) -> bool;
     /// The string, borrowed unless it spells an escape.
@@ -424,8 +424,8 @@ impl<'a> Json<'a> for Raw<'a> {
         Raw::as_f64(self)
     }
 
-    fn lexeme(self) -> Option<&'a str> {
-        self.num().map(Num::lexeme)
+    fn lexeme<R>(self, read: impl FnOnce(&str) -> R) -> Option<R> {
+        self.num().map(|n| read(n.lexeme()))
     }
 
     fn text_is(self, want: &str) -> bool {

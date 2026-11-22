@@ -261,8 +261,13 @@ mod tree_reads {
             JsonValueTrait::as_f64(self)
         }
 
-        fn lexeme(self) -> Option<&'a str> {
-            None
+        fn lexeme<R>(self, read: impl FnOnce(&str) -> R) -> Option<R> {
+            // A read number keeps its lexeme (`use_rawnumber`); short ones are held inline.
+            if let Some(raw) = JsonValueTrait::as_raw_number(self) {
+                return Some(read(raw.as_str()));
+            }
+            // A built or typed number holds no lexeme: it reads as the facade writes it.
+            JsonValueTrait::as_number(self).map(|number| read(&number.to_string()))
         }
 
         fn text_is(self, want: &str) -> bool {
