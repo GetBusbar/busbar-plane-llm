@@ -1313,7 +1313,6 @@ pub(crate) fn put_respond(
     Ok(())
 }
 
-/// A whole answer to the client: RESPOND, its head, its body and END.
 /// An admin view's answer: 200, the view as JSON, never cached.
 fn admin_json(view: &serde_json::Value, out: &mut Out<'_>) -> Result<(), Fail> {
     let body = crate::codec::json::legacy::to_vec(view)
@@ -1333,6 +1332,7 @@ fn admin_json(view: &serde_json::Value, out: &mut Out<'_>) -> Result<(), Fail> {
     Ok(())
 }
 
+/// A whole answer to the client: RESPOND, its head, its body and END.
 pub(crate) fn put_rendered(out: &mut Out<'_>, rendered: &Rendered) -> Result<(), Full> {
     put_respond(out, rendered.status, &rendered.fields)?;
     if !rendered.body.is_empty() {
