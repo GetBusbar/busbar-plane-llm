@@ -298,7 +298,7 @@ fn check_reply(ingress: &'static str) {
     );
     assert!(piece.done);
     assert!(
-        !reply.partial(),
+        crate::plane::units_empty(&piece.units),
         "a terminal error is not a successful partial reply"
     );
 }

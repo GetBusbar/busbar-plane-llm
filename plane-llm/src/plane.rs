@@ -1119,7 +1119,7 @@ fn route_bills(route: u32) -> bool {
 }
 
 /// Whether `units` states nothing.
-fn units_empty(units: &Units) -> bool {
+pub(crate) fn units_empty(units: &Units) -> bool {
     units.exact_counts.is_none()
         && !units.stated
         && units.tokens_in == 0

@@ -373,7 +373,10 @@ fn cut_imagen_answer_does_not_bill_usage_metadata() {
             r#"{{"predictions":[{{"bytesBase64Encoded":"AAAA"}},{{"bytesBase64Encoded":"BBBB"}}],"usageMetadata":{{{counts}}}}}"#
         );
         let (cut, events) = cut_after_body("gemini", body.as_bytes());
-        assert!(cut.partial, "{counts}");
+        assert_eq!(
+            cut.reason, "mid-body-transport",
+            "the caller had bytes: {counts}"
+        );
         assert_eq!(cut.usage, None, "{counts}");
         assert_eq!(imagen_notes(&events), 1, "{counts}");
     }
