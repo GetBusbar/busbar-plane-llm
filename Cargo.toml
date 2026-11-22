@@ -58,10 +58,10 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar.git", rev = "2d21c13a157cfdb806b490c0b692d1f50ca34b35" }
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar.git", rev = "2d21c13a157cfdb806b490c0b692d1f50ca34b35" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar.git", rev = "2d21c13a157cfdb806b490c0b692d1f50ca34b35" }
-busbar-ports = { git = "https://github.com/GetBusbar/busbar.git", rev = "2d21c13a157cfdb806b490c0b692d1f50ca34b35" }
+busbar-contract = { git = "https://github.com/GetBusbar/busbar.git", rev = "0eaf8ddb87fc1af22c4a31f7092c33bb1e4841ca" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar.git", rev = "0eaf8ddb87fc1af22c4a31f7092c33bb1e4841ca" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar.git", rev = "0eaf8ddb87fc1af22c4a31f7092c33bb1e4841ca" }
+busbar-ports = { git = "https://github.com/GetBusbar/busbar.git", rev = "0eaf8ddb87fc1af22c4a31f7092c33bb1e4841ca" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -140,7 +140,7 @@ url = "2"
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std", "ring"] }
 webpki-roots = "1"
 zeroize = "1"
-"busbar-kernel" = { "default-features" = false, "git" = "https://github.com/GetBusbar/busbar.git", "rev" = "cd197d58219f573fa55505d22ccc37a435809ea0" }
+"busbar-kernel" = { "default-features" = false, "git" = "https://github.com/GetBusbar/busbar.git", "rev" = "f168c8c5722701b12c9b16954f1f463086c58eac" }
 "metrics-exporter-prometheus" = { "default-features" = false, "version" = "0.18.3" }
 "serde_yaml" = { "package" = "serde_yaml_ng", "version" = "0.10" }
 "tikv-jemalloc-ctl" = "0.6"
@@ -167,10 +167,10 @@ ulid = "1"
 
 # The one crypto backend: core's busbar-crypto names it by its github rev; the pinned core's own crates/busbar-crypto-backend replaces it (as core's root patch does).
 [patch.'https://github.com/GetBusbar/busbar']
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "2d21c13a157cfdb806b490c0b692d1f50ca34b35", version = "=1.6.0" }
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "0eaf8ddb87fc1af22c4a31f7092c33bb1e4841ca", version = "=1.6.0" }
 
 [patch.crates-io]
-# Aligned with busbar core root [patch.crates-io] at the pin cd197d58219f573fa55505d22ccc37a435809ea0, the rows this
+# Aligned with busbar core root [patch.crates-io] at the pin f168c8c5722701b12c9b16954f1f463086c58eac, the rows this
 # Cargo.lock reaches (plugin-checks requires it).
 # Adopted funded TLS output/ticket storage and actual wire provenance.
 rustls = { git = "https://github.com/MattJackson/rustls", rev = "02181ad51e81f9cb33a0648117b03039274716a3" }
