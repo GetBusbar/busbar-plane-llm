@@ -414,7 +414,7 @@ impl CohereWriter {
                         id, name, input, ..
                     } = block
                     {
-                        tool_calls_arr.push(json!({ (keys::ID): id, (keys::TYPE): keys::FUNCTION, (keys::FUNCTION): crate::codec::dialect::function_call_tree(name, input) }));
+                        tool_calls_arr.push(json!({ (keys::ID): id, (keys::TYPE): keys::FUNCTION, (keys::FUNCTION): crate::codec::dialect::function_call_value(name, input) }));
                     }
                 }
                 if !tool_calls_arr.is_empty() {
@@ -1003,7 +1003,7 @@ impl CohereWriter {
                 crate::codec::ir::IrBlock::ToolUse {
                     id, name, input, ..
                 } => {
-                    tool_calls_arr.push(json!({ (keys::ID): id, (keys::TYPE): keys::FUNCTION, (keys::FUNCTION): crate::codec::dialect::function_call_tree(name, input) }));
+                    tool_calls_arr.push(json!({ (keys::ID): id, (keys::TYPE): keys::FUNCTION, (keys::FUNCTION): crate::codec::dialect::function_call_value(name, input) }));
                 }
 
                 crate::codec::ir::IrBlock::Thinking {
