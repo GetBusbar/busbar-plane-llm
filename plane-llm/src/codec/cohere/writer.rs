@@ -972,12 +972,9 @@ impl CohereWriter {
                 crate::codec::ir::IrBlock::ToolUse {
                     id, name, input, ..
                 } => {
-                    let bad_arguments = match input {
-                        serde_json::Value::String(arguments) => {
-                            crate::codec::json::parse_str::<Value>(arguments).is_err()
-                        }
-                        _ => false,
-                    };
+                    let bad_arguments = input.canon().raw().str().is_some_and(|arguments| {
+                        crate::codec::json::parse_str::<Value>(&arguments.decode()).is_err()
+                    });
                     if id.is_empty() || name.is_empty() || bad_arguments {
                         return Err(response_projection_error());
                     }

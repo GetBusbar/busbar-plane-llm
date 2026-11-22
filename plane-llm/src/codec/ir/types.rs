@@ -575,7 +575,7 @@ pub enum IrBlock {
     ToolUse {
         id: String,
         name: String,
-        input: Value,
+        input: crate::codec::json::RawJson,
         /// Anthropic `cache_control` on a `tool_use` block. Only the Anthropic reader and writer
         /// touch it.
         cache_control: Option<CacheControl>,

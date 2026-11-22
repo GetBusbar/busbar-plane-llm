@@ -85,10 +85,25 @@ impl OwnedItem {
 /// as the marker that stands for unreadable content, never as its bytes.
 fn data(author: &'static str, slot: Slot, label: &str, value: &serde_json::Value) -> OwnedItem {
     let mut text = SecureVec::new();
-    let held = serde_json::to_writer(&mut text, value)
-        .ok()
-        .and_then(|()| SecretJson::from_secure(text).ok());
-    match held {
+    let written = serde_json::to_writer(&mut text, value).is_ok();
+    held(author, slot, label, written.then_some(text))
+}
+
+/// [`data`] over pass-through text the IR holds: its bytes are copied as they are.
+fn data_raw(
+    author: &'static str,
+    slot: Slot,
+    label: &str,
+    value: &crate::codec::json::RawJson,
+) -> OwnedItem {
+    let mut text = SecureVec::new();
+    let written = std::io::Write::write_all(&mut text, value.canon().bytes()).is_ok();
+    held(author, slot, label, written.then_some(text))
+}
+
+/// The item for written JSON `text`, or the unreadable-content marker.
+fn held(author: &'static str, slot: Slot, label: &str, text: Option<SecureVec>) -> OwnedItem {
+    match text.and_then(|text| SecretJson::from_secure(text).ok()) {
         Some(value) => OwnedItem::Data {
             author,
             slot,
@@ -255,9 +270,12 @@ fn walk(
                     });
                 }
             }
-            IrBlock::ToolUse { name, input, .. } => {
-                out.push(data(author, turn.map_or(slot, Slot::ToolArgs), name, input))
-            }
+            IrBlock::ToolUse { name, input, .. } => out.push(data_raw(
+                author,
+                turn.map_or(slot, Slot::ToolArgs),
+                name,
+                input,
+            )),
             IrBlock::ToolResult { content, .. } => walk(
                 content,
                 author,

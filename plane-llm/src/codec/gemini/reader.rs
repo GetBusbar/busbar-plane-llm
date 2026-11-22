@@ -293,7 +293,7 @@ impl ProtocolReader for GeminiReader {
                                 .unwrap_or("")
                                 .to_string();
 
-                            let args = empty_object_if_absent(func_call.get(FIELD_ARGS));
+                            let args = tool_input_or_empty(func_call.get(FIELD_ARGS));
 
                             let id = gemini_call_id(func_call)
                                 .map(str::to_string)
@@ -1126,7 +1126,7 @@ impl ProtocolReader for GeminiReader {
                         .unwrap_or("")
                         .to_string();
 
-                    let args = empty_object_if_absent(func_call.get(FIELD_ARGS));
+                    let args = tool_input_or_empty(func_call.get(FIELD_ARGS));
 
                     let id = gemini_call_id(func_call)
                         .map(str::to_string)

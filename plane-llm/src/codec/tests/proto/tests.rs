@@ -1239,7 +1239,7 @@ fn test_openai_tool_call_arguments_string_to_value() {
                     assert_eq!(id, "call_123");
                     assert_eq!(name, "get_weather");
 
-                    match tree::own(input) {
+                    match input.to_tree() {
                         o if o.is_object() => {}
                         _ => panic!("arguments should parse to Object"),
                     }
@@ -1254,7 +1254,7 @@ fn test_openai_tool_call_arguments_string_to_value() {
     let crate::codec::ir::IrBlock::ToolUse { input, .. } = &ir.messages[0].content[0] else {
         panic!("expected the parsed ToolUse block");
     };
-    assert_written_openai_tool_arguments(&tree::own(&roundtrip), &tree::own(input));
+    assert_written_openai_tool_arguments(&tree::own(&roundtrip), &input.to_tree());
 }
 
 #[test]
@@ -1345,7 +1345,7 @@ fn string_args_writers_emit_raw_tool_args_verbatim() {
             thought_signature: None,
             id: "call_1".into(),
             name: "do_it".into(),
-            input: tree::shared(&json!(raw)),
+            input: tree::shared(&json!(raw)).into(),
             cache_control: None,
         }],
         stop_reason: Some(crate::codec::ir::IrStopReason::ToolUse),
@@ -1583,7 +1583,7 @@ mod ir_property_tests {
                         found_tool_use = true;
                         assert_eq!(id, "call_123");
                         assert_eq!(name, "get_weather");
-                        match tree::own(input) {
+                        match input.to_tree() {
                             obj if obj.is_object() => {
                                 assert_eq!(obj.get("location"), Some(&json!("San Francisco")));
                             }
@@ -1912,7 +1912,7 @@ mod ir_property_tests {
                         found_tool_use = true;
                         assert_eq!(id, "call_123");
                         assert_eq!(name, "get_weather");
-                        match tree::own(input) {
+                        match input.to_tree() {
                             obj if obj.is_object() => {
                                 assert_eq!(obj.get("location"), Some(&json!("San Francisco")));
                                 assert_eq!(obj.get("unit"), Some(&json!("celsius")));
@@ -1929,7 +1929,7 @@ mod ir_property_tests {
         let crate::codec::ir::IrBlock::ToolUse { input, .. } = &ir.messages[0].content[0] else {
             panic!("expected the parsed ToolUse block");
         };
-        assert_written_openai_tool_arguments(&tree::own(&roundtrip), &tree::own(input));
+        assert_written_openai_tool_arguments(&tree::own(&roundtrip), &input.to_tree());
     }
 
     #[test]

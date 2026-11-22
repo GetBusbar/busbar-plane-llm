@@ -518,7 +518,7 @@ impl BedrockWriter {
                         (super::TOOL_USE_CAMEL): {
                             (super::TOOL_USE_ID): id,
                             (keys::NAME): name,
-                            (keys::INPUT): legacy::to_contract(input).unwrap_or_default()
+                            (keys::INPUT): input.to_tree()
                         }
                     }));
                 }
@@ -803,7 +803,7 @@ impl BedrockWriter {
                     crate::codec::ir::IrBlock::ToolUse {
                         id, name, input, ..
                     } => {
-                        content_arr.push(json!({(super::TOOL_USE_CAMEL): {(super::TOOL_USE_ID): id, (keys::NAME): name, (keys::INPUT): legacy::to_contract(input).unwrap_or_default()}}));
+                        content_arr.push(json!({(super::TOOL_USE_CAMEL): {(super::TOOL_USE_ID): id, (keys::NAME): name, (keys::INPUT): input.to_tree()}}));
                     }
                     crate::codec::ir::IrBlock::ToolResult {
                         tool_use_id,
@@ -848,7 +848,7 @@ impl BedrockWriter {
                                     id, name, input, ..
                                 } => {
                                     inner_content.push(json!({
-                                        (keys::JSON): { (super::TOOL_USE_ID): id, (keys::NAME): name, (keys::INPUT): legacy::to_contract(input).unwrap_or_default() }
+                                        (keys::JSON): { (super::TOOL_USE_ID): id, (keys::NAME): name, (keys::INPUT): input.to_tree() }
                                     }));
                                 }
                                 crate::codec::ir::IrBlock::ToolResult {

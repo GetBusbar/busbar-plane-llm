@@ -948,7 +948,9 @@ fn json_output_refused(reason: &'static str) -> IrError {
 fn validate_tool_inputs(blocks: &[crate::codec::ir::IrBlock]) -> Result<(), IrError> {
     for block in blocks {
         match block {
-            crate::codec::ir::IrBlock::ToolUse { input, .. } if !input.is_object() => {
+            crate::codec::ir::IrBlock::ToolUse { input, .. }
+                if !input.canon().raw().is_object() =>
+            {
                 return Err(invalid_tool_input());
             }
             crate::codec::ir::IrBlock::ToolResult { content, .. } => validate_tool_inputs(content)?,
