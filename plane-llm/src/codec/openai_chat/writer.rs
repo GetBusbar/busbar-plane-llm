@@ -324,15 +324,10 @@ impl ProtocolWriter for OpenAiWriter {
                             if let Some(mut function) = call.obj(keys::FUNCTION) {
                                 // Text the reader kept as it came (not one JSON document) goes
                                 // back verbatim; a document is written as its text.
-                                match input {
-                                    serde_json::Value::String(text) => {
-                                        function.str(keys::ARGUMENTS, text);
-                                    }
-                                    document => function.embedded(
-                                        keys::ARGUMENTS,
-                                        crate::codec::json::legacy::raw(document, &mut scratch)
-                                            .canon(),
-                                    ),
+                                let args = input.canon();
+                                match args.raw().str() {
+                                    Some(text) => function.text(keys::ARGUMENTS, text),
+                                    None => function.embedded(keys::ARGUMENTS, args),
                                 }
                                 function.str(keys::NAME, name);
                                 function.close();
