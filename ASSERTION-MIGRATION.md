@@ -2,8 +2,8 @@
 
 ## Native source proof recovery (2026-11-17)
 
-`plane-llm-plugin/tests/source_proofs.rs` executes the plane-owned sources under
-`plane-llm/tests/on_driver`: 31 historical projection test identities and 12
+`plane-models-plugin/tests/source_proofs.rs` executes the plane-owned sources under
+`plane-models/tests/on_driver`: 31 historical projection test identities and 12
 held/rewrite identities, plus 48 native refusal-render cases in one test. These
 use the admitted MIN-3 image through Harness and PlanePort. Projection checks
 read `PJ_*` facts and `CONVERSATION`; rewrite checks read the subsequent actual
@@ -17,7 +17,7 @@ projection cap test, hook ordering/privacy/failure-policy tests, and root
 serving/accounting/secret-source/inbound-generation proofs still require their
 native core fixtures and production paths. The old refusal metadata table is
 gone; native rendering does not establish its invariant or the 65 historical
-recording comparisons. The remaining work is tracked by plane-llm issue #11.
+recording comparisons. The remaining work is tracked by plane-models issue #11.
 No build or execution result is claimed by this source change; CI must execute
 the restored tests.
 
@@ -72,40 +72,40 @@ converted to an explicit event snapshot/iterator.
 
 | Consumer | Before | After |
 |---|---:|---:|
-| `plane-llm/src/codec/anthropic/tests/anthropic_hardening_tests.rs` | 377 | 377 |
-| `plane-llm/src/codec/anthropic/tests/field_carry_tests.rs` | 109 | 109 |
-| `plane-llm/src/codec/anthropic/tests/reasoning_carry_tests.rs` | 50 | 50 |
-| `plane-llm/src/codec/bedrock/tests/handler_tests.rs` | 16 | 16 |
-| `plane-llm/src/codec/bedrock/tests/identity_projection_regressions.rs` | 9 | 9 |
-| `plane-llm/src/codec/bedrock/tests/tests.rs` | 481 | 481 |
-| `plane-llm/src/codec/bedrock/tests/titan_roundtrip_regression_tests.rs` | 17 | 17 |
-| `plane-llm/src/codec/bedrock/tests/usage_census_tests.rs` | 29 | 29 |
-| `plane-llm/src/codec/cohere/tests/egress_media_regression_tests.rs` | 3 | 3 |
-| `plane-llm/src/codec/cohere/tests/rerank_tests.rs` | 45 | 45 |
-| `plane-llm/src/codec/gemini/tests/handler_tests.rs` | 86 | 86 |
-| `plane-llm/src/codec/openai_chat/tests/audio_format_regression_tests.rs` | 4 | 4 |
-| `plane-llm/src/codec/openai_chat/tests/handler_tests.rs` | 123 | 123 |
-| `plane-llm/src/codec/openai_chat/tests/tests.rs` | 497 | 497 |
-| `plane-llm/src/codec/openai_chat/tests/usage_census_tests.rs` | 12 | 12 |
-| `plane-llm/src/codec/openai_responses/tests/field_carry_tests.rs` | 129 | 129 |
-| `plane-llm/src/codec/openai_responses/tests/tests.rs` | 835 | 835 |
-| `plane-llm/src/codec/openai_responses/tests/usage_census_tests.rs` | 11 | 11 |
-| `plane-llm/src/codec/tests/drop_index_tests.rs` | 34 | 34 |
-| `plane-llm/src/codec/tests/drop_names_tests.rs` | 7 | 7 |
-| `plane-llm/src/codec/tests/drop_writer_tests.rs` | 60 | 60 |
-| `plane-llm/src/codec/tests/drops_tests.rs` | 55 | 55 |
-| `plane-llm/src/codec/tests/eventstream_tests.rs` | 124 | 124 |
-| `plane-llm/src/codec/tests/image_detail_warn_tests.rs` | 6 | 6 |
-| `plane-llm/src/codec/tests/ir_seam_tests.rs` | 200 | 200 |
-| `plane-llm/src/codec/tests/proto/gemini_tests.rs` | 76 | 76 |
-| `plane-llm/src/codec/tests/proto/max_tokens_precedence_tests.rs` | 9 | 9 |
-| `plane-llm/src/codec/tests/proto/response_format_matrix_tests.rs` | 38 | 38 |
-| `plane-llm/tests/bedrock_identity_regressions.rs` | 43 | 43 |
-| `plane-llm/tests/exchange_attempt.rs` | 188 | 188 |
+| `plane-models/src/codec/anthropic/tests/anthropic_hardening_tests.rs` | 377 | 377 |
+| `plane-models/src/codec/anthropic/tests/field_carry_tests.rs` | 109 | 109 |
+| `plane-models/src/codec/anthropic/tests/reasoning_carry_tests.rs` | 50 | 50 |
+| `plane-models/src/codec/bedrock/tests/handler_tests.rs` | 16 | 16 |
+| `plane-models/src/codec/bedrock/tests/identity_projection_regressions.rs` | 9 | 9 |
+| `plane-models/src/codec/bedrock/tests/tests.rs` | 481 | 481 |
+| `plane-models/src/codec/bedrock/tests/titan_roundtrip_regression_tests.rs` | 17 | 17 |
+| `plane-models/src/codec/bedrock/tests/usage_census_tests.rs` | 29 | 29 |
+| `plane-models/src/codec/cohere/tests/egress_media_regression_tests.rs` | 3 | 3 |
+| `plane-models/src/codec/cohere/tests/rerank_tests.rs` | 45 | 45 |
+| `plane-models/src/codec/gemini/tests/handler_tests.rs` | 86 | 86 |
+| `plane-models/src/codec/openai_chat/tests/audio_format_regression_tests.rs` | 4 | 4 |
+| `plane-models/src/codec/openai_chat/tests/handler_tests.rs` | 123 | 123 |
+| `plane-models/src/codec/openai_chat/tests/tests.rs` | 497 | 497 |
+| `plane-models/src/codec/openai_chat/tests/usage_census_tests.rs` | 12 | 12 |
+| `plane-models/src/codec/openai_responses/tests/field_carry_tests.rs` | 129 | 129 |
+| `plane-models/src/codec/openai_responses/tests/tests.rs` | 835 | 835 |
+| `plane-models/src/codec/openai_responses/tests/usage_census_tests.rs` | 11 | 11 |
+| `plane-models/src/codec/tests/drop_index_tests.rs` | 34 | 34 |
+| `plane-models/src/codec/tests/drop_names_tests.rs` | 7 | 7 |
+| `plane-models/src/codec/tests/drop_writer_tests.rs` | 60 | 60 |
+| `plane-models/src/codec/tests/drops_tests.rs` | 55 | 55 |
+| `plane-models/src/codec/tests/eventstream_tests.rs` | 124 | 124 |
+| `plane-models/src/codec/tests/image_detail_warn_tests.rs` | 6 | 6 |
+| `plane-models/src/codec/tests/ir_seam_tests.rs` | 200 | 200 |
+| `plane-models/src/codec/tests/proto/gemini_tests.rs` | 76 | 76 |
+| `plane-models/src/codec/tests/proto/max_tokens_precedence_tests.rs` | 9 | 9 |
+| `plane-models/src/codec/tests/proto/response_format_matrix_tests.rs` | 38 | 38 |
+| `plane-models/tests/bedrock_identity_regressions.rs` | 43 | 43 |
+| `plane-models/tests/exchange_attempt.rs` | 188 | 188 |
 
 ## Actual-door conformance
 
-`plane-llm-plugin/tests/conformance.rs` now calls the actual LLM linked door and actual freshly
+`plane-models-plugin/tests/conformance.rs` now calls the actual LLM linked door and actual freshly
 built dropped cdylib directly. BUSBAR_PLUGIN_CDYLIB must be an absolute existing artifact; absence
 fails. Existing both_ways.rs and migrate.rs remain, including their artifact contract.
 

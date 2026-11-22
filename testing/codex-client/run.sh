@@ -18,7 +18,7 @@ while IFS= read -r entry; do
   binary="$(jq -r '.binary' <<< "$entry")"
   digest="$(jq -r '.executable_sha256' <<< "$entry")"
   printf '%s  %s\n' "$digest" "$binary" | sha256sum --check --status
-  cargo run --locked --manifest-path "$repo/Cargo.toml" -p busbar-plane-llm-plugin \
+  cargo run --locked --manifest-path "$repo/Cargo.toml" -p busbar-plane-models-plugin \
     --example codex_client -- "$binary" "$BUSBAR_CODEX_FIXTURE" "$BUSBAR_CODEX_OUTPUT/client-$version"
   rm "$binary"
 done < <(jq -c '.[]' "$BUSBAR_CODEX_OUTPUT/tools/clients.json")

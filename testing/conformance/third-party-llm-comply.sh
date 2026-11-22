@@ -20,7 +20,7 @@
 # counts are kept as mock-<format> legs to tell the mockserver's shortfall from Busbar's, they are not a control.
 # NEGATIVE CONTROL: a peer answering 404 to every call, per format, which must grade red (zero passes).
 # Each failing id is tagged in blame.tsv: `wire` (Busbar's answer violates the schema or the dialect's structure: a NEEDS
-# row naming the id and the plane-llm code) or `needs a real model` (the test asks for tool use, thinking or reasoning
+# row naming the id and the plane-models code) or `needs a real model` (the test asks for tool use, thinking or reasoning
 # that a scripted upstream cannot give, and Busbar answered 200). Nothing is synthesized to satisfy a semantic test.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

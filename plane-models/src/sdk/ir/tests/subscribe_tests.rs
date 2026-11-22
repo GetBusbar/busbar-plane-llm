@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! Tests for `crates/busbar-contract/src/ir/subscribe.rs`.
+
+use super::*;
+use crate::sdk::ir::facts::{ContentItem, IrFacts};
+
+/// A subscription target: an opaque resource URI the IR carries verbatim.
+const TARGET: &str = "resource://inbox";
+
+#[test]
+fn subscribe_projects_target_name() {
+    let req = SubscribeReq {
+        intent: SubscribeIntent::Register,
+        target: TARGET.into(),
+        extra: Default::default(),
+    };
+
+    let items = req.content();
+    assert_eq!(items.len(), 1);
+    assert!(matches!(items[0], ContentItem::Text { .. }));
+    assert_eq!(items[0].screenable_text(), TARGET);
+    assert_eq!(req.shape().text_chars, TARGET.len());
+
+    let dereg = SubscribeReq {
+        intent: SubscribeIntent::Deregister,
+        target: TARGET.into(),
+        extra: Default::default(),
+    };
+    assert_eq!(dereg.content()[0].screenable_text(), TARGET);
+}
