@@ -1,0 +1,6 @@
+POST /v1/messages
+content-type: application/json
+anthropic-version: 2023-06-01
+x-api-key: k
+
+{"model":"test-model","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"stream":true}

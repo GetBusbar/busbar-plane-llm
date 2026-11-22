@@ -1,0 +1,1501 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The llm plane's flows, driven through the SDK's safe test host: the image is admitted and opened by
+//! `busbar_plugin_test::suites::harness::Harness` and driven through its `PlanePort` exactly as the kernel's
+//! session task drives it (request, `upstream` for the member core chose, FROM_UPSTREAM pieces, FROM_CORE
+//! P_EXHAUSTED, `end`, `render`, `probe`). No `unsafe`.
+//!
+//! What it holds the plane to: a forwarded arrival states the wants core chooses by; an attempt is written
+//! for the member's own dialect, wire model and path; the far end's answer reaches the caller in the
+//! caller's dialect with its cumulative usage and the request fee; a failure is classified for core's walk
+//! (ATTEMPT) and, when the walk ends on it, written; a member the plane will not send to is declined
+//! (ATTEMPT(ATT_DECLINE)) and, when no member could carry the request, the caller reads a 400 with exactly
+//! one `rejected` `egress.unrepresentable` row naming why: refused-unspent. The shadowed-decision cases are
+//! F-RELAY-MODEL (owner ruling Q10, GetBusbar/busbar-plane-llm#8), ported from the deleted door test
+//! `relay_shadowed_decision.rs`; the egress cases are ported from `egress_refusal_audit.rs`.
+
+use std::sync::Arc;
+
+use busbar_plugin_abi::fail::refused;
+use busbar_plugin_abi::plane::{self as p, AUTH_PRINCIPAL};
+use busbar_plugin_abi::records::Reply;
+use busbar_plugin_abi::types::{Bytes, Pair, Str};
+use busbar_plugin_test::fake_needs::FakeNeeds;
+use busbar_plugin_test::suites::harness::Harness;
+use busbar_ports::codec::plane::{encode_catalog, encode_refusal, encode_upstream_head};
+use busbar_ports::plane::{PlaneIn, PlaneOut, PlanePort, PlaneSession, TargetIn};
+use busbar_ports::{FactRef, PortError};
+use serde_json::Value;
+
+/// `describe::id`: the routes `PlaneReq.route` carries.
+mod route {
+    pub const MESSAGES: u32 = 1;
+    pub const CHAT: u32 = 2;
+    pub const RESPONSES: u32 = 3;
+    pub const COHERE: u32 = 4;
+    pub const GEMINI_BETA: u32 = 5;
+    pub const BEDROCK: u32 = 7;
+    pub const CATALOG: u32 = 8;
+    pub const WEBHOOK: u32 = 11;
+    pub const INTERACTIONS: u32 = 12;
+    pub const COUNT_TOKENS: u32 = 27;
+}
+
+const CANONICAL: &[u8] = br#"{"format": 2}"#;
+
+// ---- what the plane told core ----
+
+#[derive(Default)]
+struct Told {
+    status: Option<u16>,
+    headers: Vec<(String, Vec<u8>)>,
+    body: Vec<u8>,
+    ended: bool,
+    forward: bool,
+    model: Option<String>,
+    stream: bool,
+    max_tokens: Option<u64>,
+    up_method: Option<String>,
+    up_path: Option<String>,
+    up_body: Option<Vec<u8>>,
+    attempts: Vec<(u32, u32, u64, String)>,
+    usage: Vec<(String, u64, u32, u32)>,
+    audits: Vec<(u32, String, String)>,
+    probe_ok: Option<u64>,
+}
+
+impl Told {
+    fn take(&mut self, out: PlaneOut<'_>) {
+        match out {
+            PlaneOut::Respond { status } => self.status = Some(status),
+            PlaneOut::Header(name, value) => self.headers.push((name.to_owned(), value.to_vec())),
+            PlaneOut::Body(bytes) => self.body.extend_from_slice(bytes),
+            PlaneOut::End => self.ended = true,
+            PlaneOut::Forward { .. } => self.forward = true,
+            PlaneOut::Want(code, FactRef::Text(model)) if code == p::W_MEMBER => {
+                self.model = Some(model.to_owned());
+            }
+            PlaneOut::Want(code, FactRef::U(n)) if code == p::W_STREAM => self.stream = n == 1,
+            PlaneOut::Want(code, FactRef::U(n)) if code == p::W_MAX_TOKENS => {
+                self.max_tokens = Some(n);
+            }
+            PlaneOut::Fact(code, FactRef::U(n)) if code == p::F_PROBE_OK => self.probe_ok = Some(n),
+            PlaneOut::UpMethod(method) => self.up_method = Some(method.to_owned()),
+            PlaneOut::UpPath(path) => self.up_path = Some(path.to_owned()),
+            PlaneOut::UpBody(bytes) => self
+                .up_body
+                .get_or_insert_with(Vec::new)
+                .extend_from_slice(bytes),
+            PlaneOut::Attempt {
+                verdict,
+                class,
+                retry_after_s,
+                reason,
+            } => self
+                .attempts
+                .push((verdict, class, retry_after_s, reason.to_owned())),
+            PlaneOut::Usage {
+                class,
+                amount,
+                scale,
+                source,
+            } => self.usage.push((class.to_owned(), amount, scale, source)),
+            PlaneOut::Audit {
+                verdict,
+                action,
+                resource,
+            } => self
+                .audits
+                .push((verdict, action.to_owned(), resource.to_owned())),
+            _ => {}
+        }
+    }
+
+    /// The last USAGE stated for `class` (each states the running total and replaces the last).
+    fn usage_of(&self, class: &str) -> Option<u64> {
+        self.usage
+            .iter()
+            .rev()
+            .find(|(c, ..)| c == class)
+            .map(|(_, amount, ..)| *amount)
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+fn why(error: &PortError) -> String {
+    match error {
+        PortError::Refused { code, text, .. } => format!("REFUSED {code}: {text}"),
+        PortError::Failed { code, text, .. } => format!("FAILED {code}: {text}"),
+        PortError::Call(error) => format!("call error: {error:?}"),
+    }
+}
+
+// ---- the core this file plays ----
+
+fn port(config: &[u8]) -> Arc<dyn PlanePort> {
+    let harness = Harness::admit(&busbar_plane_models::PLUGIN, FakeNeeds::new())
+        .unwrap_or_else(|refusal| panic!("flows: the image was refused: {refusal:?}"));
+    harness
+        .open_plane("models", config)
+        .unwrap_or_else(|error| panic!("flows: open: {error:?}"))
+}
+
+const JSON: &[(&str, &str)] = &[("content-type", "application/json")];
+const ANTHROPIC_HEAD: &[(&str, &str)] = &[
+    ("content-type", "application/json"),
+    ("anthropic-version", "2023-06-01"),
+];
+
+fn pairs(head: &[(&'static str, &'static str)]) -> Vec<Pair<'static>> {
+    head.iter()
+        .map(|(n, v)| Pair {
+            name: Str::new(n),
+            value: Bytes::new(v.as_bytes()),
+        })
+        .collect()
+}
+
+/// One request in flight.
+struct Flight {
+    port: Arc<dyn PlanePort>,
+    session: Option<PlaneSession>,
+    told: Told,
+}
+
+impl Flight {
+    /// One arrival: `body` POSTed (or `method`) to `path` on `route`, with the caller's `head`.
+    fn open(
+        port: &Arc<dyn PlanePort>,
+        route: u32,
+        method: &str,
+        path: &str,
+        head: &[(&'static str, &'static str)],
+        body: &[u8],
+    ) -> Flight {
+        Flight::open_as(port, route, AUTH_PRINCIPAL, method, path, head, body)
+    }
+
+    /// One arrival core admitted under the AUTH_* class `auth`.
+    fn open_as(
+        port: &Arc<dyn PlanePort>,
+        route: u32,
+        auth: u32,
+        method: &str,
+        path: &str,
+        head: &[(&'static str, &'static str)],
+        body: &[u8],
+    ) -> Flight {
+        let heads = pairs(head);
+        let req = PlaneIn {
+            route,
+            flags: 0,
+            auth,
+            method,
+            path,
+            query: "",
+            headers: &heads,
+            identity: &[],
+            request_id: 1,
+            carrier: 0,
+            work: "",
+            ticket_record: &[],
+        };
+        let mut told = Told::default();
+        let session = port
+            .request(&req, body, &mut |out| told.take(out))
+            .unwrap_or_else(|error| panic!("flows: request {path}: {}", why(&error)));
+        Flight {
+            port: Arc::clone(port),
+            session: Some(session),
+            told,
+        }
+    }
+
+    fn session(&mut self) -> &mut PlaneSession {
+        self.session.as_mut().expect("the session is open")
+    }
+
+    /// Core's walk reached `upstream` (a member speaking `dialect`, sent `model`, with plane keys `provider`).
+    /// Answers what this attempt told core.
+    fn upstream(
+        &mut self,
+        attempt: u32,
+        dialect: &str,
+        model: &str,
+        upstream: &str,
+        provider: &str,
+    ) -> Told {
+        let target = TargetIn {
+            attempt,
+            flags: 0,
+            dialect,
+            model,
+            base_path: "",
+            upstream,
+            provider,
+            params: &[],
+            admission: &[],
+        };
+        let port = Arc::clone(&self.port);
+        let mut told = Told::default();
+        port.upstream(self.session(), &target, &mut |out| told.take(out))
+            .unwrap_or_else(|error| panic!("flows: upstream: {}", why(&error)));
+        told
+    }
+
+    /// The far end's answer on exchange 0: a head with `status` and `head`, `body`, then its end.
+    fn feed(&mut self, status: u16, head: &[(&'static str, &'static str)], body: &[u8]) -> Told {
+        let mut bytes = Reply::new();
+        encode_upstream_head(&mut bytes, status, &pairs(head), None, None).expect("a head fits");
+        let port = Arc::clone(&self.port);
+        let mut told = Told::default();
+        for (flags, piece) in [
+            (p::P_HEAD, bytes.as_bytes()),
+            (p::P_BODY, body),
+            (p::P_END, &[][..]),
+        ] {
+            port.piece(
+                self.session(),
+                p::FROM_UPSTREAM,
+                0,
+                flags,
+                piece,
+                &mut |out| told.take(out),
+            )
+            .unwrap_or_else(|error| panic!("flows: piece(FROM_UPSTREAM): {}", why(&error)));
+        }
+        told
+    }
+
+    /// Core's walk ended without a member that served: P_EXHAUSTED with core's refusal.
+    fn exhausted(&mut self) -> Told {
+        let mut refusal = Reply::new();
+        encode_refusal(&mut refusal, 503, refused::R_NO_ROUTE, "no member served")
+            .expect("a refusal fits");
+        let port = Arc::clone(&self.port);
+        let mut told = Told::default();
+        port.piece(
+            self.session(),
+            p::FROM_CORE,
+            0,
+            p::P_EXHAUSTED,
+            refusal.as_bytes(),
+            &mut |out| told.take(out),
+        )
+        .unwrap_or_else(|error| panic!("flows: piece(P_EXHAUSTED): {}", why(&error)));
+        told
+    }
+
+    fn end(mut self) -> Told {
+        let session = self.session.take().expect("the session is open");
+        let mut told = Told::default();
+        self.port
+            .end(session, &mut |out| told.take(out))
+            .unwrap_or_else(|error| panic!("flows: end: {}", why(&error)));
+        told
+    }
+}
+
+// ---- the relay ----
+
+/// An OpenAI caller served by an Anthropic member: FORWARD names the model, the attempt is the member's
+/// own Messages request for its wire model, and the answer reaches the caller as a chat completion with
+/// the far end's usage and the request fee.
+#[test]
+fn a_cross_dialect_request_is_forwarded_written_for_the_member_and_answered_in_the_callers_dialect()
+{
+    let port = port(CANONICAL);
+    let mut flight = Flight::open(
+        &port,
+        route::CHAT,
+        "POST",
+        "/v1/chat/completions",
+        JSON,
+        br#"{"model":"claude","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}"#,
+    );
+    assert!(flight.told.forward, "the arrival is forwarded");
+    assert_eq!(flight.told.model.as_deref(), Some("claude"));
+    assert_eq!(flight.told.max_tokens, Some(64));
+    assert!(!flight.told.stream);
+    assert!(flight.told.status.is_none(), "nothing answered yet");
+
+    let attempt = flight.upstream(0, "anthropic", "claude-wire", "an", "{}");
+    assert!(attempt.attempts.is_empty(), "{:?}", attempt.attempts);
+    assert_eq!(attempt.up_method.as_deref(), Some("POST"));
+    assert!(
+        attempt
+            .up_path
+            .as_deref()
+            .is_some_and(|path| path.ends_with("/v1/messages")),
+        "{:?}",
+        attempt.up_path
+    );
+    let sent: Value =
+        serde_json::from_slice(attempt.up_body.as_deref().expect("a body")).expect("JSON");
+    assert_eq!(sent["model"], "claude-wire", "the member's wire model");
+    assert_eq!(sent["max_tokens"], 64);
+    assert_eq!(sent["messages"][0]["role"], "user");
+
+    let answer = flight.feed(
+        200,
+        JSON,
+        br#"{"id":"msg_1","type":"message","role":"assistant","model":"claude-wire",
+            "content":[{"type":"text","text":"hi there"}],"stop_reason":"end_turn",
+            "stop_sequence":null,"usage":{"input_tokens":7,"output_tokens":3}}"#,
+    );
+    assert_eq!(answer.status, Some(200));
+    assert!(answer.ended);
+    let body = answer.json();
+    assert_eq!(body["object"], "chat.completion", "{}", answer.text());
+    assert_eq!(body["choices"][0]["message"]["content"], "hi there");
+    let last = flight.end();
+    let mut all = answer;
+    all.usage.extend(last.usage);
+    assert_eq!(all.usage_of("input"), Some(7));
+    assert_eq!(all.usage_of("output"), Some(3));
+    assert_eq!(all.usage_of("per_request"), Some(1), "the request fee");
+    assert!(all
+        .usage
+        .iter()
+        .all(|(_, _, _, source)| *source == p::SRC_REPORTED));
+}
+
+/// A rate-limited far end is classified for core's walk (ATTEMPT RETRY, its class and retry advice), not
+/// shown to the caller; when the walk ends on it, the caller reads it in its own dialect.
+#[test]
+fn a_throttled_member_is_retried_by_core_and_written_when_the_walk_ends_on_it() {
+    let port = port(CANONICAL);
+    let mut flight = Flight::open(
+        &port,
+        route::CHAT,
+        "POST",
+        "/v1/chat/completions",
+        JSON,
+        br#"{"model":"claude","messages":[{"role":"user","content":"hi"}]}"#,
+    );
+    let _ = flight.upstream(0, "anthropic", "", "an", "{}");
+    let failed = flight.feed(
+        429,
+        &[("content-type", "application/json"), ("retry-after", "7")],
+        br#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#,
+    );
+    assert_eq!(failed.status, None, "the caller reads nothing yet");
+    assert_eq!(failed.attempts.len(), 1, "{:?}", failed.attempts);
+    let (verdict, class, retry_after, _) = &failed.attempts[0];
+    assert_eq!(
+        (*verdict, *class, *retry_after),
+        (p::ATT_RETRY, p::FC_RATE_LIMIT, 7)
+    );
+    let last = flight.exhausted();
+    assert_eq!(last.status, Some(429));
+    assert!(last.ended);
+    assert!(last.json()["error"].is_object(), "{}", last.text());
+    let end = flight.end();
+    assert_eq!(
+        end.usage_of("per_request"),
+        None,
+        "no fee for a failed request"
+    );
+}
+
+/// `POST /v1/messages/count_tokens` (Anthropic conformance): forwarded on the body's model, sent to the
+/// Anthropic member's own count path with its wire model, and the provider's count relayed unchanged.
+/// Anthropic does not bill a count, so no USAGE is stated (not even the request fee). A member of another
+/// dialect is declined, and a walk that ends there reads the Anthropic 400 naming why, audited once.
+#[test]
+fn a_token_count_is_relayed_unchanged_never_billed_and_refused_where_no_member_counts() {
+    const COUNT: &[u8] = br#"{"model":"claude","messages":[{"role":"user","content":"hi"}]}"#;
+    let port = port(CANONICAL);
+    let open = || {
+        Flight::open(
+            &port,
+            route::COUNT_TOKENS,
+            "POST",
+            "/v1/messages/count_tokens",
+            ANTHROPIC_HEAD,
+            COUNT,
+        )
+    };
+    let mut flight = open();
+    assert!(
+        flight.told.forward,
+        "the count is forwarded: {:?} {}",
+        flight.told.status,
+        flight.told.text()
+    );
+    assert_eq!(flight.told.model.as_deref(), Some("claude"));
+    assert!(!flight.told.stream);
+
+    let attempt = flight.upstream(0, "anthropic", "claude-wire", "an", "{}");
+    assert!(attempt.attempts.is_empty(), "{:?}", attempt.attempts);
+    assert_eq!(attempt.up_method.as_deref(), Some("POST"));
+    assert_eq!(
+        attempt.up_path.as_deref(),
+        Some("/v1/messages/count_tokens")
+    );
+    let sent: Value =
+        serde_json::from_slice(attempt.up_body.as_deref().expect("a body")).expect("JSON");
+    assert_eq!(sent["model"], "claude-wire", "the member's wire model");
+    assert!(sent.get("max_tokens").is_none(), "nothing is added");
+
+    let far: &[u8] = br#"{"input_tokens": 12}"#;
+    let answer = flight.feed(200, JSON, far);
+    assert_eq!(answer.status, Some(200));
+    assert!(answer.ended);
+    assert_eq!(answer.body, far, "the provider's count, byte for byte");
+    let last = flight.end();
+    assert!(
+        answer.usage.is_empty() && last.usage.is_empty(),
+        "a count is never billed: {:?} {:?}",
+        answer.usage,
+        last.usage
+    );
+
+    let mut flight = open();
+    let attempt = flight.upstream(0, "openai", "gpt", "oa", "{}");
+    assert!(attempt.up_body.is_none() && attempt.up_method.is_none());
+    assert_eq!(attempt.attempts.len(), 1, "{:?}", attempt.attempts);
+    assert_eq!(
+        (attempt.attempts[0].0, attempt.attempts[0].1),
+        (p::ATT_DECLINE, p::FC_CLIENT)
+    );
+    let last = flight.exhausted();
+    assert_eq!(last.status, Some(400));
+    assert!(last.ended);
+    let body = last.json();
+    assert_eq!(body["type"], "error", "{}", last.text());
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("no member that counts tokens")),
+        "{}",
+        last.text()
+    );
+    assert_eq!(last.audits.len(), 1, "{:?}", last.audits);
+    assert_eq!(last.audits[0].0, p::AUDIT_REJECTED);
+    assert_eq!(last.audits[0].1, "egress.unrepresentable");
+    let end = flight.end();
+    assert!(
+        last.usage.is_empty() && end.usage.is_empty(),
+        "nothing is billed"
+    );
+}
+
+// ---- F-RELAY-MODEL: a relay never forwards a shadowed decision ----
+
+/// A same-dialect lane: the route and URL its caller posts to, the caller's head, its member (whose wire
+/// model is its own name) and the route name core resolves to that member (a pool).
+#[derive(Clone, Copy)]
+struct Lane {
+    dialect: &'static str,
+    route: u32,
+    target: &'static str,
+    head: &'static [(&'static str, &'static str)],
+    member: &'static str,
+    pool: &'static str,
+}
+
+const OPENAI: Lane = Lane {
+    dialect: "openai",
+    route: route::CHAT,
+    target: "/v1/chat/completions",
+    head: JSON,
+    member: "oa-m",
+    pool: "oa-p",
+};
+const ANTHROPIC: Lane = Lane {
+    dialect: "anthropic",
+    route: route::MESSAGES,
+    target: "/v1/messages",
+    head: ANTHROPIC_HEAD,
+    member: "an-m",
+    pool: "an-p",
+};
+const RESPONSES: Lane = Lane {
+    dialect: "responses",
+    route: route::RESPONSES,
+    target: "/v1/responses",
+    head: JSON,
+    member: "rs-m",
+    pool: "rs-p",
+};
+const COHERE: Lane = Lane {
+    dialect: "cohere",
+    route: route::COHERE,
+    target: "/v2/chat",
+    head: JSON,
+    member: "co-m",
+    pool: "co-p",
+};
+const GEMINI: Lane = Lane {
+    dialect: "gemini",
+    route: route::GEMINI_BETA,
+    target: "/v1beta/models/ge-m:generateContent",
+    head: JSON,
+    member: "ge-m",
+    pool: "ge-m",
+};
+const BEDROCK: Lane = Lane {
+    dialect: "bedrock",
+    route: route::BEDROCK,
+    target: "/model/br-m/converse",
+    head: JSON,
+    member: "br-m",
+    pool: "br-m",
+};
+
+/// The body-model lanes: the body's `model` names the route.
+const BODY_MODEL: [Lane; 4] = [OPENAI, ANTHROPIC, RESPONSES, COHERE];
+
+/// The smallest prompt each body-model dialect reads.
+fn prompt(lane: Lane) -> &'static str {
+    match lane.dialect {
+        "anthropic" => r#""max_tokens":16,"messages":[{"role":"user","content":"hi"}]"#,
+        "responses" => r#""input":"hi""#,
+        _ => r#""messages":[{"role":"user","content":"hi"}]"#,
+    }
+}
+
+/// `body` arrives on `lane` and core chose the lane's member (its wire model its own name): the plane's
+/// arrival, and what its attempt told core.
+fn send(port: &Arc<dyn PlanePort>, lane: Lane, body: &str) -> (Flight, Told) {
+    let mut flight = Flight::open(
+        port,
+        lane.route,
+        "POST",
+        lane.target,
+        lane.head,
+        body.as_bytes(),
+    );
+    assert!(
+        flight.told.forward,
+        "{} {body}: the arrival is forwarded, not refused at the door ({:?} {})",
+        lane.dialect,
+        flight.told.status,
+        flight.told.text()
+    );
+    let attempt = flight.upstream(0, "", lane.member, lane.member, "{}");
+    (flight, attempt)
+}
+
+/// The refused-unspent shape: the member declined with nothing for the far end, then (the walk ended)
+/// a 400 for the caller and exactly one `rejected` `egress.unrepresentable` row naming the repeated
+/// `member` and ending `on <dialect> member <member>`.
+fn assert_refused(port: &Arc<dyn PlanePort>, lane: Lane, member: &str, body: &str) {
+    let ctx = format!("{} {body}", lane.dialect);
+    let (mut flight, attempt) = send(port, lane, body);
+    assert!(
+        attempt.up_body.is_none() && attempt.up_method.is_none(),
+        "a shadowed `{member}` reached the far end: {ctx}"
+    );
+    assert_eq!(attempt.attempts.len(), 1, "{ctx}");
+    assert_eq!(attempt.attempts[0].0, p::ATT_DECLINE, "{ctx}");
+    assert_eq!(
+        attempt.attempts[0].1,
+        p::FC_CLIENT,
+        "no failover strike: {ctx}"
+    );
+    let last = flight.exhausted();
+    assert_eq!(last.status, Some(400), "{ctx}");
+    assert!(last.ended, "{ctx}");
+    assert_eq!(last.audits.len(), 1, "{ctx}: {:?}", last.audits);
+    let (verdict, action, resource) = &last.audits[0];
+    assert_eq!(*verdict, p::AUDIT_REJECTED, "{ctx}");
+    assert_eq!(action, "egress.unrepresentable", "{ctx}");
+    assert!(
+        resource.contains(&format!("`{member}`")),
+        "the row names `{member}`: {ctx}: {resource}"
+    );
+    assert!(
+        resource.ends_with(&format!(" on {} member {}", lane.dialect, lane.member)),
+        "{ctx}: {resource}"
+    );
+    assert!(
+        !last.text().contains(lane.member),
+        "the member is named only in the audit row: {ctx}"
+    );
+    let end = flight.end();
+    assert_eq!(
+        end.usage_of("per_request"),
+        None,
+        "nothing is billed: {ctx}"
+    );
+}
+
+/// The forwarded shape: the request goes to the far end, no refusal row.
+fn assert_forwarded(port: &Arc<dyn PlanePort>, lane: Lane, body: &str) {
+    let (flight, attempt) = send(port, lane, body);
+    assert!(
+        attempt.up_body.is_some() && attempt.attempts.is_empty(),
+        "{} {body}: {:?}",
+        lane.dialect,
+        attempt.attempts
+    );
+    assert!(
+        attempt.audits.iter().all(|a| a.0 != p::AUDIT_REJECTED),
+        "{} {body}",
+        lane.dialect
+    );
+    let _ = flight.end();
+}
+
+/// `{"model":"dear","model":"<member>"}` is decided on `<member>` (busbar reads the last); a first-wins far
+/// end would serve `dear`. Every body-model dialect; the escaped twin `model` too; reached directly (no
+/// splice) and through the pool (the splice path).
+#[test]
+fn relay_never_forwards_a_shadowed_model() {
+    let port = port(CANONICAL);
+    for lane in BODY_MODEL {
+        let p = prompt(lane);
+        for body in [
+            format!(
+                r#"{{"model":"the-dearest-model","model":"{}",{p}}}"#,
+                lane.member
+            ),
+            format!(
+                r#"{{"mod\u0065l":"the-dearest-model","model":"{}",{p}}}"#,
+                lane.member
+            ),
+            format!(
+                r#"{{"model":"{}",{p},"model":"{}"}}"#,
+                lane.member, lane.member
+            ),
+            format!(
+                r#"{{"model":"the-dearest-model",{p},"model":"{}"}}"#,
+                lane.pool
+            ),
+        ] {
+            assert_refused(&port, lane, "model", &body);
+        }
+    }
+}
+
+/// A repeated `stream`: busbar frames, taps and bills by the last; a first-wins far end answers in the
+/// other mode. Every body-model dialect, both paths.
+#[test]
+fn relay_never_forwards_a_shadowed_stream() {
+    let port = port(CANONICAL);
+    for lane in BODY_MODEL {
+        let p = prompt(lane);
+        for route in [lane.member, lane.pool] {
+            for body in [
+                format!(r#"{{"model":"{route}","stream":true,{p},"stream":false}}"#),
+                format!(r#"{{"stream":false,"model":"{route}",{p},"stream":true}}"#),
+            ] {
+                assert_refused(&port, lane, "stream", &body);
+            }
+        }
+    }
+}
+
+/// A repeated output cap: busbar budgets by the last; a first-wins far end generates up to the first.
+/// Each dialect's own cap, repeated inside its object or as the whole object.
+#[test]
+fn relay_never_forwards_a_shadowed_max_tokens() {
+    let port = port(CANONICAL);
+    let msgs = r#""messages":[{"role":"user","content":"hi"}]"#;
+    let cases: Vec<(Lane, &str, String)> = vec![
+        (
+            OPENAI,
+            "max_tokens",
+            format!(r#"{{"model":"oa-m","max_tokens":100000,{msgs},"max_tokens":16}}"#),
+        ),
+        (
+            OPENAI,
+            "max_completion_tokens",
+            format!(
+                r#"{{"model":"oa-p","max_completion_tokens":100000,{msgs},"max_completion_tokens":16}}"#
+            ),
+        ),
+        (
+            ANTHROPIC,
+            "max_tokens",
+            format!(r#"{{"model":"an-m","max_tokens":100000,{msgs},"max_tokens":16}}"#),
+        ),
+        (
+            ANTHROPIC,
+            "max_tokens",
+            format!(r#"{{"model":"an-p","max_tokens":100000,{msgs},"max_tokens":16}}"#),
+        ),
+        (
+            RESPONSES,
+            "max_output_tokens",
+            r#"{"model":"rs-m","max_output_tokens":100000,"input":"hi","max_output_tokens":16}"#
+                .to_string(),
+        ),
+        (
+            RESPONSES,
+            "max_output_tokens",
+            r#"{"model":"rs-p","max_output_tokens":100000,"input":"hi","max_output_tokens":16}"#
+                .to_string(),
+        ),
+        (
+            COHERE,
+            "max_tokens",
+            format!(r#"{{"model":"co-m","max_tokens":100000,{msgs},"max_tokens":16}}"#),
+        ),
+        (
+            GEMINI,
+            "generationConfig.maxOutputTokens",
+            r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}],
+                "generationConfig":{"maxOutputTokens":100000,"maxOutputTokens":16}}"#
+                .to_string(),
+        ),
+        (
+            GEMINI,
+            "generationConfig",
+            r#"{"generationConfig":{"maxOutputTokens":100000},
+                "contents":[{"role":"user","parts":[{"text":"hi"}]}],
+                "generationConfig":{"maxOutputTokens":16}}"#
+                .to_string(),
+        ),
+        (
+            BEDROCK,
+            "inferenceConfig.maxTokens",
+            r#"{"messages":[{"role":"user","content":[{"text":"hi"}]}],
+                "inferenceConfig":{"maxTokens":100000,"maxTokens":16}}"#
+                .to_string(),
+        ),
+        (
+            BEDROCK,
+            "inferenceConfig",
+            r#"{"inferenceConfig":{"maxTokens":100000},
+                "messages":[{"role":"user","content":[{"text":"hi"}]}],
+                "inferenceConfig":{"maxTokens":16}}"#
+                .to_string(),
+        ),
+    ];
+    for (lane, member, body) in cases {
+        assert_refused(&port, lane, member, &body);
+    }
+}
+
+/// Every other member busbar decides on: the usage opt-in it meters by, the end user it limits by, the
+/// affinity key and prompt the hooks screen and estimate, and the lane-pinned cache controls.
+#[test]
+fn relay_never_forwards_a_shadowed_decision_member() {
+    let port = port(CANONICAL);
+    let msgs = r#""messages":[{"role":"user","content":"hi"}]"#;
+    let gem = r#""contents":[{"role":"user","parts":[{"text":"hi"}]}]"#;
+    let cases: Vec<(Lane, &str, String)> = vec![
+        (
+            OPENAI,
+            "stream_options",
+            format!(
+                r#"{{"model":"oa-m","stream":true,"stream_options":{{"include_usage":false}},{msgs},"stream_options":{{"include_usage":true}}}}"#
+            ),
+        ),
+        (
+            OPENAI,
+            "stream_options.include_usage",
+            format!(
+                r#"{{"model":"oa-m","stream":true,"stream_options":{{"include_usage":false,"include_usage":true}},{msgs}}}"#
+            ),
+        ),
+        (
+            OPENAI,
+            "user",
+            format!(r#"{{"model":"oa-m","user":"mallory",{msgs},"user":"alice"}}"#),
+        ),
+        (
+            OPENAI,
+            "messages",
+            format!(
+                r#"{{"model":"oa-p","messages":[{{"role":"user","content":"screened out"}}],{msgs}}}"#
+            ),
+        ),
+        (
+            OPENAI,
+            "tools",
+            format!(
+                r#"{{"model":"oa-m","tools":[{{"type":"function","function":{{"name":"f"}}}}],{msgs},"tools":[]}}"#
+            ),
+        ),
+        (
+            ANTHROPIC,
+            "system",
+            format!(r#"{{"model":"an-m","max_tokens":16,"system":"a","system":"b",{msgs}}}"#),
+        ),
+        (
+            ANTHROPIC,
+            "metadata",
+            format!(
+                r#"{{"model":"an-m","max_tokens":16,"metadata":{{"user_id":"mallory"}},{msgs},"metadata":{{"user_id":"alice"}}}}"#
+            ),
+        ),
+        (
+            ANTHROPIC,
+            "metadata.user_id",
+            format!(
+                r#"{{"model":"an-m","max_tokens":16,"metadata":{{"user_id":"mallory","user_id":"alice"}},{msgs}}}"#
+            ),
+        ),
+        (
+            RESPONSES,
+            "input",
+            r#"{"model":"rs-m","input":"screened out","input":"hi"}"#.to_string(),
+        ),
+        (
+            RESPONSES,
+            "instructions",
+            r#"{"model":"rs-m","instructions":"a","input":"hi","instructions":"b"}"#.to_string(),
+        ),
+        (
+            RESPONSES,
+            "prompt_cache_retention",
+            r#"{"model":"rs-m","input":"hi","prompt_cache_retention":"24h","prompt_cache_retention":"in_memory"}"#
+                .to_string(),
+        ),
+        (
+            COHERE,
+            "messages",
+            format!(
+                r#"{{"model":"co-m","messages":[{{"role":"user","content":"screened out"}}],{msgs}}}"#
+            ),
+        ),
+        (
+            GEMINI,
+            "contents",
+            format!(r#"{{"contents":[{{"role":"user","parts":[{{"text":"screened out"}}]}}],{gem}}}"#),
+        ),
+        (
+            GEMINI,
+            "systemInstruction",
+            format!(
+                r#"{{"systemInstruction":{{"parts":[{{"text":"a"}}]}},{gem},"systemInstruction":{{"parts":[{{"text":"b"}}]}}}}"#
+            ),
+        ),
+        (
+            BEDROCK,
+            "system",
+            r#"{"system":[{"text":"a"}],"messages":[{"role":"user","content":[{"text":"hi"}]}],"system":[{"text":"b"}]}"#
+                .to_string(),
+        ),
+    ];
+    for (lane, member, body) in cases {
+        assert_refused(&port, lane, member, &body);
+    }
+}
+
+/// Guard: a body that repeats nothing busbar decides on still goes to the far end on every lane, on both
+/// paths (a nested `model` is not the route); a repeated member busbar never reads (`temperature`) is the
+/// far end's to judge on a lane that does not refuse every repeat.
+#[test]
+fn relay_still_forwards_a_body_with_no_shadowed_decision() {
+    let port = port(CANONICAL);
+    for lane in BODY_MODEL {
+        let p = prompt(lane);
+        for route in [lane.member, lane.pool] {
+            let body = format!(
+                r#"{{"model":"{route}","stream":false,{p},"metadata":{{"user_id":"alice"}},"zz":{{"model":"inner"}}}}"#
+            );
+            assert_forwarded(&port, lane, &body);
+        }
+    }
+    for (lane, body) in [
+        (
+            GEMINI,
+            r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":16}}"#,
+        ),
+        (
+            BEDROCK,
+            r#"{"messages":[{"role":"user","content":[{"text":"hi"}]}],"inferenceConfig":{"maxTokens":16}}"#,
+        ),
+        (
+            OPENAI,
+            r#"{"model":"oa-m","temperature":0.1,"messages":[{"role":"user","content":"hi"}],"temperature":0.2}"#,
+        ),
+    ] {
+        assert_forwarded(&port, lane, body);
+    }
+}
+
+// ---- egress refusals: a member that cannot carry the request is declined, refused-unspent ----
+
+const NON_NATIVE: &str = "JSON output mode is not supported on this Anthropic lane";
+const SCHEMA_LESS: &str = "JSON output mode without a schema is not supported on Anthropic";
+/// A member whose provider entry declares native structured outputs.
+const NATIVE_KEYS: &str = r#"{"native_structured_output": true}"#;
+
+/// One egress case: the caller's arrival, the member core chose (its dialect, name, plane keys), and the
+/// reason and row suffix the refusal must carry; `kind` is how the caller's dialect spells the
+/// invalid-request kind.
+struct Egress {
+    route: u32,
+    path: &'static str,
+    body: &'static str,
+    dialect: &'static str,
+    member: &'static str,
+    keys: &'static str,
+    reason: &'static str,
+    on: &'static str,
+    kind: &'static str,
+}
+
+fn assert_declined_and_refused(port: &Arc<dyn PlanePort>, case: &Egress) -> Told {
+    let head = if case.path == "/v1/messages" {
+        ANTHROPIC_HEAD
+    } else {
+        JSON
+    };
+    let mut flight = Flight::open(
+        port,
+        case.route,
+        "POST",
+        case.path,
+        head,
+        case.body.as_bytes(),
+    );
+    assert!(
+        flight.told.forward,
+        "{}: {}",
+        case.reason,
+        flight.told.text()
+    );
+    let attempt = flight.upstream(0, case.dialect, "", case.member, case.keys);
+    assert!(attempt.up_body.is_none(), "{}: sent", case.reason);
+    assert_eq!(attempt.attempts.len(), 1, "{}", case.reason);
+    assert_eq!(attempt.attempts[0].0, p::ATT_DECLINE, "{}", case.reason);
+    assert_ne!(attempt.attempts[0].0, p::ATT_RETRY);
+    let last = flight.exhausted();
+    assert_eq!(last.status, Some(400), "{}", case.reason);
+    assert!(
+        last.text().contains(case.kind),
+        "{}: {}",
+        case.reason,
+        last.text()
+    );
+    assert_eq!(last.audits.len(), 1, "{}: {:?}", case.reason, last.audits);
+    let (verdict, action, resource) = &last.audits[0];
+    assert_eq!(*verdict, p::AUDIT_REJECTED);
+    assert_eq!(action, "egress.unrepresentable");
+    assert!(resource.contains(case.reason), "{resource}");
+    assert!(resource.ends_with(case.on), "{resource}");
+    assert!(
+        !last.text().contains("member"),
+        "the member is named only in the audit row: {}",
+        last.text()
+    );
+    let _ = flight.end();
+    last
+}
+
+#[test]
+fn a_request_no_member_can_carry_is_refused_unspent_and_audited_with_its_reason() {
+    let port = port(CANONICAL);
+    let cases = [
+        // A JSON-schema output mode onto a lane without native structured outputs.
+        Egress {
+            route: route::CHAT,
+            path: "/v1/chat/completions",
+            body: r#"{"model":"p","messages":[{"role":"user","content":"hi"}],
+                "response_format":{"type":"json_schema","json_schema":{"name":"o","schema":{"type":"object"}}}}"#,
+            dialect: "anthropic",
+            member: "plain-m",
+            keys: "{}",
+            reason: NON_NATIVE,
+            on: "on anthropic member plain-m",
+            kind: "invalid_request",
+        },
+        // `json_object` has no Anthropic form: refused on the non-native AND the native lane.
+        Egress {
+            route: route::CHAT,
+            path: "/v1/chat/completions",
+            body: r#"{"model":"p","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}}"#,
+            dialect: "anthropic",
+            member: "plain-m",
+            keys: "{}",
+            reason: NON_NATIVE,
+            on: "on anthropic member plain-m",
+            kind: "invalid_request",
+        },
+        Egress {
+            route: route::CHAT,
+            path: "/v1/chat/completions",
+            body: r#"{"model":"p","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}}"#,
+            dialect: "anthropic",
+            member: "native-m",
+            keys: NATIVE_KEYS,
+            reason: SCHEMA_LESS,
+            on: "on anthropic member native-m",
+            kind: "invalid_request",
+        },
+        // Every ingress JSON mode reaches the same rule.
+        Egress {
+            route: route::GEMINI_BETA,
+            path: "/v1beta/models/p:generateContent",
+            body: r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}],
+                "generationConfig":{"responseMimeType":"application/json"}}"#,
+            dialect: "anthropic",
+            member: "native-m",
+            keys: NATIVE_KEYS,
+            reason: SCHEMA_LESS,
+            on: "on anthropic member native-m",
+            kind: "INVALID_ARGUMENT",
+        },
+        Egress {
+            route: route::RESPONSES,
+            path: "/v1/responses",
+            body: r#"{"model":"p","input":"hi","text":{"format":{"type":"json_object"}}}"#,
+            dialect: "anthropic",
+            member: "native-m",
+            keys: NATIVE_KEYS,
+            reason: SCHEMA_LESS,
+            on: "on anthropic member native-m",
+            kind: "invalid_request",
+        },
+        // Another class through the same path, with its own reason.
+        Egress {
+            route: route::CHAT,
+            path: "/v1/chat/completions",
+            body: r#"{"model":"p","messages":[{"role":"user","content":"hi"},
+                {"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function",
+                 "function":{"name":"f","arguments":"[1,2]"}}]},
+                {"role":"tool","tool_call_id":"c1","content":"ok"}]}"#,
+            dialect: "anthropic",
+            member: "plain-m",
+            keys: "{}",
+            reason: "Anthropic tool input must be a JSON object",
+            on: "on anthropic member plain-m",
+            kind: "invalid_request",
+        },
+        // Prompt-cache controls, across dialects and within one. Across dialects a control drops with
+        // a warn, except an opt-out whose drop would bill what the request declined.
+        Egress {
+            route: route::RESPONSES,
+            path: "/v1/responses",
+            body: r#"{"model":"p","input":"hi","prompt_cache_options":{"prewarm":true}}"#,
+            dialect: "anthropic",
+            member: "plain-m",
+            keys: "{}",
+            reason: "prompt_cache_options.prewarm cannot cross protocol dialects: the far end would generate and bill output the request opted out of",
+            on: "on anthropic member plain-m",
+            kind: "invalid_request",
+        },
+        Egress {
+            route: route::RESPONSES,
+            path: "/v1/responses",
+            body: r#"{"model":"r","input":"hi","prompt_cache_retention":"1h"}"#,
+            dialect: "responses",
+            member: "resp-m",
+            keys: "{}",
+            reason: "prompt_cache_retention must be in_memory or 24h",
+            on: "on responses member resp-m",
+            kind: "invalid_request",
+        },
+        // The Anthropic-lane duplicate-key refusal of a relayed body (a member busbar does not decide on).
+        Egress {
+            route: route::MESSAGES,
+            path: "/v1/messages",
+            body: r#"{"model":"p","max_tokens":16,"temperature":0.1,"temperature":0.2,"messages":[{"role":"user","content":"hi"}]}"#,
+            dialect: "",
+            member: "plain-m",
+            keys: "{}",
+            reason: "ambiguous or malformed request JSON",
+            on: "ambiguous or malformed request JSON on anthropic member plain-m",
+            kind: "invalid_request",
+        },
+    ];
+    for (index, case) in cases.iter().enumerate() {
+        let last = assert_declined_and_refused(&port, case);
+        if index == 0 {
+            assert!(
+                last.text().contains("native_structured_output"),
+                "{}",
+                last.text()
+            );
+            assert!(last.text().contains("JSON output mode"), "{}", last.text());
+        }
+    }
+}
+
+/// MIN-3: a declined member is not one the plane will send to, so core's walk goes on to the next; the
+/// native member carries the schema (1.5.5 ended the walk on the first; NO-BACKPORT).
+#[test]
+fn a_declined_member_leaves_the_walk_to_a_member_that_can_carry_the_request() {
+    let port = port(CANONICAL);
+    let mut flight = Flight::open(
+        &port,
+        route::CHAT,
+        "POST",
+        "/v1/chat/completions",
+        JSON,
+        br#"{"model":"p","messages":[{"role":"user","content":"hi"}],
+            "response_format":{"type":"json_schema","json_schema":{"name":"o","schema":{"type":"object"}}}}"#,
+    );
+    let declined = flight.upstream(0, "anthropic", "", "plain-m", "{}");
+    assert_eq!(declined.attempts.len(), 1);
+    assert_eq!(declined.attempts[0].0, p::ATT_DECLINE);
+    assert!(declined.up_body.is_none());
+    let served = flight.upstream(1, "anthropic", "", "native-m", NATIVE_KEYS);
+    assert!(served.attempts.is_empty(), "{:?}", served.attempts);
+    assert!(
+        served.up_body.is_some(),
+        "the native member is sent the request"
+    );
+    assert!(served.audits.iter().all(|a| a.0 != p::AUDIT_REJECTED));
+    let _ = flight.end();
+}
+
+// ---- local answers, renders and probes ----
+
+#[test]
+fn an_arrival_the_plane_cannot_read_is_answered_locally_in_the_callers_dialect() {
+    let port = port(CANONICAL);
+    let flight = Flight::open(
+        &port,
+        route::MESSAGES,
+        "POST",
+        "/v1/messages",
+        ANTHROPIC_HEAD,
+        b"{not json",
+    );
+    assert!(!flight.told.forward);
+    assert_eq!(flight.told.status, Some(400));
+    assert!(flight.told.ended);
+    assert_eq!(
+        flight.told.json()["type"],
+        "error",
+        "{}",
+        flight.told.text()
+    );
+    let _ = flight.end();
+}
+
+#[test]
+fn native_interactions_are_refused_until_a_model_is_opted_in() {
+    let port = port(CANONICAL);
+    let flight = Flight::open(
+        &port,
+        route::INTERACTIONS,
+        "POST",
+        "/v1beta/interactions",
+        JSON,
+        br#"{"model":"gemini-2.5-pro","input":"hi"}"#,
+    );
+    assert!(!flight.told.forward);
+    assert_eq!(flight.told.status, Some(400));
+    assert!(
+        flight.told.text().contains("not enabled"),
+        "{}",
+        flight.told.text()
+    );
+    let _ = flight.end();
+}
+
+#[test]
+fn the_openai_webhook_receiver_serves_nothing_until_switched_on_and_refuses_what_does_not_read() {
+    let off = port(CANONICAL);
+    let flight = Flight::open_as(
+        &off,
+        route::WEBHOOK,
+        p::AUTH_SIGNED_INGRESS,
+        "POST",
+        "/v1/llm/webhooks/openai",
+        JSON,
+        b"{}",
+    );
+    assert_eq!(flight.told.status, Some(404));
+    let _ = flight.end();
+    let on = port(br#"{"format": 2, "webhooks": {"openai_responses": true}}"#);
+    let flight = Flight::open_as(
+        &on,
+        route::WEBHOOK,
+        p::AUTH_SIGNED_INGRESS,
+        "POST",
+        "/v1/llm/webhooks/openai",
+        JSON,
+        b"{}",
+    );
+    assert_eq!(flight.told.status, Some(400), "{}", flight.told.text());
+    let _ = flight.end();
+}
+
+/// SIGNED INGRESS (COMPLIANCE L3): OpenAI signs each delivery per Standard Webhooks (webhook-id,
+/// webhook-timestamp, webhook-signature over id.timestamp.body); core verifies that signature over the
+/// exact body and claims the webhook-id against replay before the plane sees a byte. The plane serves
+/// a delivery only when core says it applied AUTH_SIGNED_INGRESS to this request.
+const DELIVERY: &[u8] =
+    br#"{"id":"evt_1","type":"response.completed","created_at":1719000000,"data":{"id":"resp_abc"}}"#;
+
+#[test]
+fn an_openai_webhook_delivery_core_verified_as_signed_is_acknowledged() {
+    let on = port(br#"{"format": 2, "webhooks": {"openai_responses": true}}"#);
+    let flight = Flight::open_as(
+        &on,
+        route::WEBHOOK,
+        p::AUTH_SIGNED_INGRESS,
+        "POST",
+        "/v1/llm/webhooks/openai",
+        JSON,
+        DELIVERY,
+    );
+    assert_eq!(flight.told.status, Some(200), "{}", flight.told.text());
+    assert!(
+        !flight.told.forward,
+        "a delivery is answered here, never forwarded"
+    );
+    assert_eq!(
+        flight.told.text(),
+        r#"{"received":true,"response_id":"resp_abc","type":"response.completed"}"#
+    );
+    let _ = flight.end();
+}
+
+#[test]
+fn an_openai_webhook_delivery_core_did_not_verify_as_signed_is_refused_401_and_never_acknowledged()
+{
+    let on = port(br#"{"format": 2, "webhooks": {"openai_responses": true}}"#);
+    for auth in [
+        0,
+        AUTH_PRINCIPAL,
+        p::AUTH_OPTIONAL,
+        p::AUTH_PUBLIC,
+        p::AUTH_TICKET,
+        p::AUTH_OPERATOR,
+        AUTH_PRINCIPAL | p::AUTH_SIGNED_INGRESS,
+    ] {
+        let flight = Flight::open_as(
+            &on,
+            route::WEBHOOK,
+            auth,
+            "POST",
+            "/v1/llm/webhooks/openai",
+            JSON,
+            DELIVERY,
+        );
+        assert_eq!(
+            flight.told.status,
+            Some(401),
+            "auth {auth}: {}",
+            flight.told.text()
+        );
+        assert!(!flight.told.forward, "auth {auth}");
+        assert!(
+            !flight.told.text().contains("received"),
+            "auth {auth}: an unverified delivery is never acknowledged: {}",
+            flight.told.text()
+        );
+        let _ = flight.end();
+    }
+}
+
+fn render(port: &Arc<dyn PlanePort>, path: &str, what: u32, arg: &[u8]) -> Told {
+    let heads = pairs(JSON);
+    let req = PlaneIn {
+        route: route::CATALOG,
+        flags: 0,
+        auth: AUTH_PRINCIPAL,
+        method: "GET",
+        path,
+        query: "",
+        headers: &heads,
+        identity: &[],
+        request_id: 1,
+        carrier: 0,
+        work: "",
+        ticket_record: &[],
+    };
+    let mut told = Told::default();
+    port.render(&req, what, arg, &mut |out| told.take(out))
+        .unwrap_or_else(|error| panic!("flows: render: {}", why(&error)));
+    told
+}
+
+/// Core's refusal renders in the dialect the path names, with that dialect's vendor status for an
+/// unauthenticated call; the catalog renders the names core shows the caller.
+#[test]
+fn core_refusals_and_the_catalog_render_in_the_callers_dialect() {
+    let port = port(CANONICAL);
+    let mut refusal = Reply::new();
+    encode_refusal(
+        &mut refusal,
+        401,
+        refused::R_AUTH_REQUIRED,
+        "unauthenticated",
+    )
+    .expect("a refusal fits");
+    let gemini = render(
+        &port,
+        "/v1beta/models/m:generateContent",
+        p::RENDER_REFUSAL,
+        refusal.as_bytes(),
+    );
+    assert_eq!(
+        gemini.status,
+        Some(400),
+        "gemini answers an unauthenticated call 400"
+    );
+    assert_eq!(gemini.json()["error"]["status"], "INVALID_ARGUMENT");
+    let openai = render(
+        &port,
+        "/v1/chat/completions",
+        p::RENDER_REFUSAL,
+        refusal.as_bytes(),
+    );
+    assert_eq!(openai.status, Some(401));
+    assert!(openai.ended);
+
+    let mut names = Reply::new();
+    encode_catalog(&mut names, &["model-b", "model-a"]).expect("a catalog fits");
+    let listing = render(&port, "/v1/models", p::RENDER_CATALOG, names.as_bytes());
+    assert_eq!(listing.status, Some(200));
+    let body = listing.json();
+    let ids: Vec<&str> = body["data"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert_eq!(ids, ["model-b", "model-a"], "in the order core handed them");
+}
+
+/// A health probe writes the member dialect's minimal request; `end` states whether it answered 2xx.
+#[test]
+fn a_probe_states_whether_the_member_answered() {
+    let port = port(CANONICAL);
+    for (status, ok) in [(200, 1), (500, 0)] {
+        let target = TargetIn {
+            attempt: 0,
+            flags: 0,
+            dialect: "openai",
+            model: "gpt-4o",
+            base_path: "",
+            upstream: "oa",
+            provider: "{}",
+            params: &[],
+            admission: &[],
+        };
+        let mut told = Told::default();
+        let mut session = port
+            .probe(&target, &mut |out| told.take(out))
+            .unwrap_or_else(|error| panic!("flows: probe: {}", why(&error)));
+        assert_eq!(told.up_method.as_deref(), Some("POST"));
+        assert!(told.up_path.is_some());
+        let mut head = Reply::new();
+        encode_upstream_head(&mut head, status, &pairs(JSON), None, None).expect("a head fits");
+        port.piece(
+            &mut session,
+            p::FROM_UPSTREAM,
+            0,
+            p::P_HEAD,
+            head.as_bytes(),
+            &mut |out| told.take(out),
+        )
+        .unwrap_or_else(|error| panic!("flows: probe piece: {}", why(&error)));
+        let mut last = Told::default();
+        port.end(session, &mut |out| last.take(out))
+            .unwrap_or_else(|error| panic!("flows: probe end: {}", why(&error)));
+        assert_eq!(last.probe_ok, Some(ok), "{status}");
+    }
+}
+
+/// One piece of a far end's answer, fed alone: what the plane told core for it.
+fn piece(flight: &mut Flight, flags: u32, bytes: &[u8]) -> Told {
+    let port = Arc::clone(&flight.port);
+    let mut told = Told::default();
+    port.piece(
+        flight.session(),
+        p::FROM_UPSTREAM,
+        0,
+        flags,
+        bytes,
+        &mut |out| told.take(out),
+    )
+    .unwrap_or_else(|error| panic!("flows: piece(FROM_UPSTREAM): {}", why(&error)));
+    told
+}
+
+/// USAGE is cumulative and core keeps the last value per class, so a translated stream states its usage when
+/// the far end first reports it and again when it moves: never the same totals again on every chunk between.
+#[test]
+fn a_translated_stream_states_its_usage_when_it_moves_not_on_every_chunk() {
+    let port = port(CANONICAL);
+    let mut flight = Flight::open(
+        &port,
+        route::CHAT,
+        "POST",
+        "/v1/chat/completions",
+        JSON,
+        br#"{"model":"claude","max_tokens":64,"stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}"#,
+    );
+    assert!(flight.told.stream, "the caller asked for a stream");
+    let attempt = flight.upstream(0, "anthropic", "claude-wire", "an", "{}");
+    assert!(attempt.attempts.is_empty(), "{:?}", attempt.attempts);
+
+    let mut head = Reply::new();
+    encode_upstream_head(
+        &mut head,
+        200,
+        &pairs(&[("content-type", "text/event-stream")]),
+        None,
+        None,
+    )
+    .expect("a head fits");
+    let chunks: [&[u8]; 5] = [
+        b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-wire\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+        b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}\n\n",
+        b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"lo\"}}\n\n",
+        b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" there\"}}\n\n",
+        b"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":5}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    ];
+
+    let mut writes: Vec<Vec<(String, u64, u32, u32)>> = Vec::new();
+    let mut text = String::new();
+    let first = piece(&mut flight, p::P_HEAD, head.as_bytes());
+    writes.push(first.usage);
+    for chunk in chunks {
+        let told = piece(&mut flight, p::P_BODY, chunk);
+        text.push_str(&told.text());
+        writes.push(told.usage);
+    }
+    let last = piece(&mut flight, p::P_END, &[]);
+    text.push_str(&last.text());
+    writes.push(last.usage);
+
+    // The caller read the whole answer, in its own dialect.
+    assert!(
+        text.contains("Hel") && text.contains("lo") && text.contains(" there"),
+        "{text}"
+    );
+
+    // The token rows of each piece that wrote any (the fee row rides with them and never moves).
+    let tokens: Vec<Vec<(String, u64, u32, u32)>> = writes
+        .iter()
+        .map(|rows| {
+            rows.iter()
+                .filter(|(class, ..)| class != "per_request")
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .filter(|rows| !rows.is_empty())
+        .collect();
+    assert!(
+        !tokens.is_empty(),
+        "the stream stated its usage: {writes:?}"
+    );
+    for pair in tokens.windows(2) {
+        assert_ne!(
+            pair[0], pair[1],
+            "a piece wrote the totals the piece before it had already written: {writes:?}"
+        );
+    }
+
+    // What core bills is the last value per class.
+    let mut all = Told::default();
+    all.usage = writes.into_iter().flatten().collect();
+    let end = flight.end();
+    all.usage.extend(end.usage);
+    assert_eq!(all.usage_of("input"), Some(10));
+    assert_eq!(all.usage_of("output"), Some(5));
+    assert_eq!(all.usage_of("per_request"), Some(1), "the request fee");
+}

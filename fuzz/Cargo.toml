@@ -22,7 +22,7 @@ libfuzzer-sys = "0.4"
 # the concrete per-dialect readers. The harness calls each dialect's production
 # `read_embeddings_request` through its registration row, so it fuzzes the real JSON/wire decode of
 # an untrusted request body.
-busbar-plane-llm = { path = "../plane-llm" }
+busbar-plane-models = { path = "../plane-models" }
 
 # Fuzz harnesses are not doctested/benchmarked and must not be picked up as workspace tests.
 [[bin]]
