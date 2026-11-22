@@ -42,7 +42,9 @@ pub use describe::ERRORS;
 pub use plane::Llm;
 pub use settings::SCHEMA as SETTINGS_SCHEMA;
 
-busbar_plugin_abi::plugin!(Plane, Llm, former_names: "models");
+// Alias first, then the 1.6-dev alias and identity this plane had before the noun rename: a
+// plugins: row naming either still loads (the "sqlite,busbar-store-sqlite-plugin" pattern).
+busbar_plugin_abi::plugin!(Plane, Llm, former_names: "models,llm,busbar-plane-llm");
 
 #[cfg(test)]
 #[path = "tests/codec_diagnostics.rs"]
