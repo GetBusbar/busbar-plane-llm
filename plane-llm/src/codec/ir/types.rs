@@ -1646,12 +1646,13 @@ pub enum IrHostedTool {
     Custom(IrCustomTool),
 }
 
-/// An OpenAI custom tool (OAI-09). `format` is the same object on both wires and rides verbatim.
+/// An OpenAI custom tool (OAI-09). `format` is the same object on both wires and rides verbatim:
+/// the IR holds it as pass-through text, captured once where it is read.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct IrCustomTool {
     pub name: String,
     pub description: Option<String>,
-    pub format: Option<serde_json::Value>,
+    pub format: Option<crate::codec::json::RawJson>,
 }
 
 impl IrCustomTool {
@@ -1676,7 +1677,9 @@ impl IrCustomTool {
             None | Some(serde_json::Value::Null) => None,
             Some(d) => Some(d.as_str()?.to_string()),
         };
-        let format = obj.get("format").filter(|f| !f.is_null()).cloned();
+        let format = obj.get("format").filter(|f| !f.is_null()).map(|f| {
+            crate::codec::json::legacy::raw(f, &mut crate::codec::wire::Scratch::default())
+        });
         Some(IrCustomTool {
             name,
             description,
@@ -1698,7 +1701,10 @@ impl IrCustomTool {
             );
         }
         if let Some(f) = &self.format {
-            out.insert("format".to_string(), f.clone());
+            out.insert(
+                "format".to_string(),
+                crate::codec::json::legacy::tree(f.canon().raw()),
+            );
         }
         out
     }

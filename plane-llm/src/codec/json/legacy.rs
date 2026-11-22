@@ -354,6 +354,23 @@ pub fn put(out: Option<&mut Vec<u8>>, value: &Value) {
     }
 }
 
+/// A shared tree as the pass-through text the IR keeps: written in today's spelling into
+/// `scratch.text`, then captured; `null` when it cannot be (it nests past the plane's bound). At F4
+/// the IR holds the `RawJson` itself and each call goes.
+pub fn raw(
+    value: &Value,
+    scratch: &mut crate::codec::wire::Scratch,
+) -> crate::codec::json::RawJson {
+    let mut text = core::mem::take(&mut scratch.text);
+    text.clear();
+    write_into(&mut text, value);
+    let kept = crate::codec::wire::document(&text)
+        .ok()
+        .and_then(|document| crate::codec::json::RawJson::capture(document, scratch));
+    scratch.text = text;
+    kept.unwrap_or_else(crate::codec::json::RawJson::null)
+}
+
 /// An object over the IR's unknown top-level members: the map is written to `scratch.text` as
 /// canonical text (members in name order, today's spelling) and the object opened over it. At F4 it
 /// becomes `Obj::open_over_extra`.

@@ -22,7 +22,6 @@
 )]
 
 use super::*;
-use crate::codec::json::legacy;
 use crate::codec::wire::{Arr, Obj, Raw, Scratch, Str};
 
 /// IR-08. `input_image.detail` → the IR detail. An unknown word is dropped with a warn rather than
@@ -290,8 +289,11 @@ pub(super) fn read_hosted_tool(
             Some(d) if d.is_null() => None,
             Some(d) => Some(d.str()?.decode()),
         };
-        // The IR holds a custom tool's grammar as a shared serde tree until #13 F4 (design 2.5).
-        let format = format.filter(|f| !f.is_null()).map(legacy::tree);
+        // The grammar rides verbatim: captured once as the IR's pass-through text.
+        let format = match format.filter(|f| !f.is_null()) {
+            None => None,
+            Some(format) => Some(crate::codec::json::RawJson::capture(format, sc)?),
+        };
         Some(crate::codec::ir::IrHostedTool::Custom(
             crate::codec::ir::IrCustomTool {
                 name,
@@ -386,7 +388,7 @@ pub(super) fn write_hosted_tool(tool: &crate::codec::ir::IrHostedTool, arr: &mut
                 obj.str(keys::DESCRIPTION, description);
             }
             if let Some(format) = &custom.format {
-                legacy::put(obj.key(keys::FORMAT), format);
+                obj.canon(keys::FORMAT, format.canon());
             }
             obj.str(keys::NAME, &custom.name);
             obj.str(keys::TYPE, keys::CUSTOM);
