@@ -391,6 +391,17 @@ pub trait Json<'a>: Copy {
     fn text_is(self, want: &str) -> bool;
     /// The string, borrowed unless it spells an escape.
     fn text(self) -> Option<Cow<'a, str>>;
+    /// Each member as the representation holds it, in its order (a span meets a repeated name each
+    /// time it is written, a tree once): `each` meets the name and the value. False unless an object.
+    fn members(self, each: impl FnMut(Cow<'a, str>, Self)) -> bool;
+}
+
+/// The text of `text`, borrowed unless it spells an escape.
+fn text_of(text: Str<'_>) -> Cow<'_, str> {
+    match text.plain() {
+        Some(plain) => Cow::Borrowed(plain),
+        None => Cow::Owned(text.decode()),
+    }
 }
 
 impl<'a> Json<'a> for Raw<'a> {
@@ -433,11 +444,17 @@ impl<'a> Json<'a> for Raw<'a> {
     }
 
     fn text(self) -> Option<Cow<'a, str>> {
-        let text = self.str()?;
-        Some(match text.plain() {
-            Some(plain) => Cow::Borrowed(plain),
-            None => Cow::Owned(text.decode()),
+        self.str().map(text_of)
+    }
+
+    fn members(self, mut each: impl FnMut(Cow<'a, str>, Self)) -> bool {
+        let object = self.0;
+        scan(object, 0, |m| {
+            if let Some(value) = object.get(m.value_start..m.value_end) {
+                each(text_of(Str(m.raw_key)), Raw(value));
+            }
         })
+        .is_some()
     }
 }
 
