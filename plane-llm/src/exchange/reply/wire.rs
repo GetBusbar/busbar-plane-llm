@@ -12,7 +12,6 @@ use crate::codec::protocol::{
 use crate::sdk::upstream::CanonicalSignal;
 use busbar_contract::billing::{Billing, TokenUsage};
 use busbar_contract::upstream::StatusClass;
-use serde_json::Value;
 
 use crate::codec::wire_shim::TRUNCATED_TAIL_BYTES_PER_TOKEN;
 use crate::codec::DECLS;
@@ -317,7 +316,7 @@ pub fn open_units_of(usage: &Option<Billing>) -> BTreeMap<String, u64> {
 pub fn generation_failed(
     host: &dyn crate::codec::cells::CodecHost,
     egress: &str,
-    rv: &Value,
+    rv: &serde_json::Value,
 ) -> bool {
     crate::codec::proto_codec::with_reader(egress, |r| r.read_response(host, rv))
         .and_then(Result::ok)
