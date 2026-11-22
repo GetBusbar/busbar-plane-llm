@@ -532,6 +532,7 @@ const FIELD_STREAM_GENERATE_CONTENT: &str = "streamGenerateContent";
 const FIELD_SYSTEM_INSTRUCTION: &str = "systemInstruction";
 const FIELD_THINKING_BUDGET: &str = "thinkingBudget";
 const FIELD_THINKING_CONFIG: &str = "thinkingConfig";
+const FIELD_INCLUDE_THOUGHTS: &str = "includeThoughts";
 const FIELD_THOUGHT: &str = "thought";
 const FIELD_THOUGHT_SIGNATURE: &str = "thoughtSignature";
 const FIELD_TOKEN_COUNT: &str = "tokenCount";

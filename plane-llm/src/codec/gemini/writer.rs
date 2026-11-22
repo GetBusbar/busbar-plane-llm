@@ -120,15 +120,31 @@ impl ProtocolWriter for GeminiWriter {
         true
     }
 
-    /// The production write: the lane model is known, so a reasoning-OFF ask is written only where
-    /// that model accepts it (IR-09, [`gemini_model_accepts_thinking_off`]).
     fn write_request_for_lane(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        req: &crate::codec::ir::IrRequest,
+        model: &str,
+        caps: &crate::codec::egress_prep::LaneCaps,
+    ) -> serde_json::Value {
+        self.try_write_request_for_lane(host, req, model, caps)
+            .unwrap_or_default()
+    }
+
+    /// The production write: the lane model is known, so a reasoning-OFF ask is written only where
+    /// that model accepts it (IR-09, [`gemini_model_accepts_thinking_off`]). The top-level record,
+    /// `generationConfig` and `toolConfig` are written once in key order, each over the caller's
+    /// own members. `Err`: it nests past the plane's bound, so it cannot be carried.
+    fn try_write_request_for_lane(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         req: &crate::codec::ir::IrRequest,
         model: &str,
         _caps: &crate::codec::egress_prep::LaneCaps,
-    ) -> serde_json::Value {
+    ) -> Result<serde_json::Value, crate::codec::protocol::IrError> {
+        use crate::codec::carry::Member;
+        use crate::codec::json::{legacy, RawJson};
+        use crate::codec::wire::{Clash, NumOut, Obj};
         let mut out = serde_json::Map::new();
 
         if !req.system.is_empty() {
@@ -488,12 +504,7 @@ impl ProtocolWriter for GeminiWriter {
             );
         }
 
-        let mut tool_config = req
-            .extra
-            .get(keys::TOOL_CONFIG)
-            .and_then(|tc| tc.as_object())
-            .cloned()
-            .unwrap_or_default();
+        let mut function_calling = None;
         if let Some(tc) = &req.tool_choice {
             if !has_func_tools {
                 crate::codec::drops::writer_drop!(
@@ -505,20 +516,13 @@ impl ProtocolWriter for GeminiWriter {
                      carried it were stripped on the cross-protocol seam)"
                 );
             } else {
-                let fcc = match (tc, &req.allowed_tools) {
+                function_calling = Some(match (tc, &req.allowed_tools) {
                     (crate::codec::ir::IrToolChoice::Required, Some(names)) => {
                         serde_json::json!({(keys::MODE): GEMINI_ANY, (FIELD_ALLOWED_FUNCTION_NAMES): names})
                     }
                     _ => write_gemini_tool_choice(tc),
-                };
-                tool_config.insert(FIELD_FUNCTION_CALLING_CONFIG.to_string(), fcc);
+                });
             }
-        }
-        if !tool_config.is_empty() {
-            out.insert(
-                keys::TOOL_CONFIG.to_string(),
-                serde_json::Value::Object(tool_config),
-            );
         }
 
         if req.parallel_tool_calls.is_some() {
@@ -531,41 +535,41 @@ impl ProtocolWriter for GeminiWriter {
             );
         }
 
-        let mut gen_config = req
-            .extra
-            .get(FIELD_GENERATION_CONFIG)
-            .and_then(|gc| gc.as_object())
-            .cloned()
-            .unwrap_or_default();
-        if let Some(max_tokens) = req.max_tokens {
-            gen_config.insert(
-                FIELD_MAX_OUTPUT_TOKENS.to_string(),
-                serde_json::json!(max_tokens),
-            );
-        }
+        let mut scratch = crate::codec::wire::Scratch::default();
+        // The caller's own `generationConfig` / `toolConfig`: an object, or nothing.
+        let caller_object = |name: &str| req.extra.get(name).filter(|value| value.is_object());
+        let caller_has = |name: &str, key: &str| {
+            caller_object(name).is_some_and(|value| value.get(key).is_some())
+        };
+        let caller_filled = |name: &str| {
+            caller_object(name)
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|object| !object.is_empty())
+        };
 
-        out.insert(
-            FIELD_GENERATION_CONFIG.to_string(),
-            serde_json::Value::Object(gen_config),
-        );
-        crate::codec::carry::write_fields(
+        // The carried rows: top-level ones into the pass-through members, `generationConfig.*`
+        // into its record, which the writer's own members join (they win over the caller's).
+        let mut gen_config = crate::codec::carry::Record::new();
+        let mut rest = crate::codec::json::Extra::new();
+        crate::codec::carry::write_fields_split(
             super::map::REQUEST,
             req,
             crate::codec::carry::Egress::default(),
-            &mut out,
+            &mut rest,
+            Some((FIELD_GENERATION_CONFIG, &mut gen_config)),
+            &mut scratch,
         );
-        let mut gen_config = match out.remove(FIELD_GENERATION_CONFIG) {
-            Some(serde_json::Value::Object(gc)) => gc,
-            _ => serde_json::Map::new(),
-        };
+        if let Some(max_tokens) = req.max_tokens {
+            gen_config.insert(
+                FIELD_MAX_OUTPUT_TOKENS,
+                Member::Num(NumOut::U64(u64::from(max_tokens))),
+            );
+        }
 
         if req.top_logprobs.is_some() {
-            gen_config.insert(FIELD_RESPONSE_LOGPROBS.to_string(), serde_json::json!(true));
+            gen_config.insert(FIELD_RESPONSE_LOGPROBS, Member::Bool(true));
         } else if let Some(logprobs) = req.logprobs {
-            gen_config.insert(
-                FIELD_RESPONSE_LOGPROBS.to_string(),
-                serde_json::json!(logprobs),
-            );
+            gen_config.insert(FIELD_RESPONSE_LOGPROBS, Member::Bool(logprobs));
         }
         if let Some(top_logprobs) = req.top_logprobs {
             const GEMINI_MAX_TOP_LOGPROBS: u32 = 5;
@@ -580,7 +584,7 @@ impl ProtocolWriter for GeminiWriter {
             }
 
             if clamped >= 1 {
-                gen_config.insert(keys::LOGPROBS.to_string(), serde_json::json!(clamped));
+                gen_config.insert(keys::LOGPROBS, Member::Num(NumOut::U64(u64::from(clamped))));
             }
         }
 
@@ -608,39 +612,37 @@ impl ProtocolWriter for GeminiWriter {
                 other => other.to_budget(table).map(i64::from),
             };
 
-            if let (Some(budget), false) = (budget, gen_config.contains_key(FIELD_THINKING_CONFIG))
-            {
-                let thinking_config = if matches!(ask, crate::codec::ir::IrReasoningAsk::Off) {
-                    serde_json::json!({(FIELD_THINKING_BUDGET): budget})
-                } else {
-                    serde_json::json!({(FIELD_THINKING_BUDGET): budget, "includeThoughts": true})
-                };
-                gen_config.insert(FIELD_THINKING_CONFIG.to_string(), thinking_config);
+            // The caller's own thinkingConfig is kept as it is.
+            if let (Some(budget), false) = (
+                budget,
+                caller_has(FIELD_GENERATION_CONFIG, FIELD_THINKING_CONFIG),
+            ) {
+                let include = !matches!(ask, crate::codec::ir::IrReasoningAsk::Off);
+                let thinking = RawJson::written(|out| {
+                    let mut thinking = Obj::open(out);
+                    if include {
+                        thinking.bool(FIELD_INCLUDE_THOUGHTS, true);
+                    }
+                    thinking.i64(FIELD_THINKING_BUDGET, budget);
+                    thinking.close();
+                });
+                gen_config.insert(FIELD_THINKING_CONFIG, Member::Raw(thinking));
             }
         }
 
         if let Some(rf) = &req.response_format {
-            write_gemini_response_format(&mut gen_config, rf);
+            write_gemini_response_format(&mut gen_config, rf, &mut scratch);
         }
 
         if let Some(modalities) = &req.output_modalities {
-            if !gen_config.contains_key(FIELD_RESPONSE_MODALITIES) {
-                gen_config.insert(
-                    FIELD_RESPONSE_MODALITIES.to_string(),
-                    write_gemini_response_modalities(modalities),
-                );
+            if !caller_has(FIELD_GENERATION_CONFIG, FIELD_RESPONSE_MODALITIES) {
+                let words =
+                    RawJson::written(|out| write_gemini_response_modalities(out, modalities));
+                gen_config.insert(FIELD_RESPONSE_MODALITIES, Member::Raw(words));
             }
         }
-        if !gen_config.is_empty() {
-            out.insert(
-                FIELD_GENERATION_CONFIG.to_string(),
-                serde_json::Value::Object(gen_config),
-            );
-        }
 
-        if let Some(metadata) = &req.metadata {
-            out.insert(FIELD_LABELS.to_string(), write_gemini_labels(metadata));
-        }
+        let labels = req.metadata.as_deref().map(write_gemini_labels);
 
         crate::codec::carry::warn_drops(
             super::map::REQUEST,
@@ -649,14 +651,65 @@ impl ProtocolWriter for GeminiWriter {
             req,
         );
 
+        // The caller's unknown members over the carried ones (a shared name keeps the caller's
+        // value, as when it was inserted last); its generationConfig / toolConfig are written
+        // under the writer's own below.
         for (key, value) in &req.extra {
             if key == FIELD_GENERATION_CONFIG || key == keys::TOOL_CONFIG {
                 continue;
             }
-            out.insert(key.clone(), value.clone());
+            rest.insert(
+                std::borrow::Cow::Owned(key.clone()),
+                legacy::raw(value, &mut scratch),
+            );
         }
 
-        serde_json::Value::Object(out)
+        let mut bytes = Vec::new();
+        let mut obj = Obj::open_over_extra(&mut bytes, &rest, &[], Clash::RestWins);
+        if let Some(contents) = out.get(FIELD_CONTENTS) {
+            legacy::put(obj.key(FIELD_CONTENTS), contents);
+        }
+        if !gen_config.is_empty() || caller_filled(FIELD_GENERATION_CONFIG) {
+            let over = caller_object(FIELD_GENERATION_CONFIG)
+                .map_or_else(RawJson::empty_object, |gc| legacy::raw(gc, &mut scratch));
+            if let Some(mut config) =
+                obj.obj_over(FIELD_GENERATION_CONFIG, over.canon(), &[], Clash::FixedWins)
+            {
+                for (key, member) in &gen_config {
+                    member.write_to(&mut config, key);
+                }
+                config.close();
+            }
+        }
+        if let Some(labels) = &labels {
+            legacy::put(obj.key(FIELD_LABELS), labels);
+        }
+        if let Some(system) = out.get(FIELD_SYSTEM_INSTRUCTION) {
+            legacy::put(obj.key(FIELD_SYSTEM_INSTRUCTION), system);
+        }
+        if function_calling.is_some() || caller_filled(keys::TOOL_CONFIG) {
+            let over = caller_object(keys::TOOL_CONFIG)
+                .map_or_else(RawJson::empty_object, |tc| legacy::raw(tc, &mut scratch));
+            if let Some(mut config) =
+                obj.obj_over(keys::TOOL_CONFIG, over.canon(), &[], Clash::FixedWins)
+            {
+                if let Some(function_calling) = &function_calling {
+                    legacy::put(config.key(FIELD_FUNCTION_CALLING_CONFIG), function_calling);
+                }
+                config.close();
+            }
+        }
+        if let Some(tools) = out.get(keys::TOOLS) {
+            legacy::put(obj.key(keys::TOOLS), tools);
+        }
+        obj.close();
+
+        // The dialect trait still hands the exchange a tree (#13 F4 flips it to these bytes).
+        legacy::parse::<serde_json::Value>(&bytes).map_err(|_| crate::codec::protocol::IrError {
+            class: busbar_contract::upstream::StatusClass::ClientError,
+            provider_signal: Some("request encoding failed".into()),
+            retry_after: None,
+        })
     }
 
     /// Native Gemini error envelope: `{"error":{"code":<int>,"message":<msg>,"status":<UPPER_SNAKE>}}`.

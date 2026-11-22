@@ -237,13 +237,16 @@ pub(super) fn read_gemini_response_modalities(
 }
 
 /// The IR output modalities in Gemini's upper-case spelling (IR-19).
-pub(super) fn write_gemini_response_modalities(modalities: &[IrModality]) -> serde_json::Value {
-    serde_json::Value::Array(
-        modalities
-            .iter()
-            .map(|m| serde_json::Value::String(m.as_str().to_ascii_uppercase()))
-            .collect(),
-    )
+pub(super) fn write_gemini_response_modalities(out: &mut Vec<u8>, modalities: &[IrModality]) {
+    let mut list = crate::codec::wire::Arr::open(out);
+    for modality in modalities {
+        // The neutral words are lower-case ASCII letters: upper-cased in place, nothing to escape.
+        let item = list.item();
+        item.push(b'"');
+        item.extend(modality.as_str().bytes().map(|b| b.to_ascii_uppercase()));
+        item.push(b'"');
+    }
+    list.close();
 }
 
 /// Whether a Gemini model accepts `thinkingBudget: 0` (reasoning off, IR-09). Only the

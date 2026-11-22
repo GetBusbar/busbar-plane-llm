@@ -607,20 +607,93 @@ impl CarrySink for MapSink<'_> {
     }
 }
 
+/// One member of a nested record a writer fills and then writes once, in key order, with
+/// `wire::Obj` (over the caller's object of the same name): a number or flag as the request holds
+/// it, a word, or text already written.
+pub enum Member<'a> {
+    /// A number, as the request holds it.
+    Num(crate::codec::wire::NumOut),
+    /// A flag.
+    Bool(bool),
+    /// A word the writer chose.
+    Str(&'a str),
+    /// A value already written as JSON text.
+    Raw(crate::codec::json::RawJson),
+}
+
+/// A nested record, by member name (byte order: the order `wire::Obj` writes in).
+pub type Record<'a> = std::collections::BTreeMap<&'static str, Member<'a>>;
+
+impl Member<'_> {
+    /// Member `key` of `obj`, written.
+    pub fn write_to(&self, obj: &mut crate::codec::wire::Obj<'_, '_>, key: &str) {
+        match self {
+            Member::Num(n) => obj.num(key, *n),
+            Member::Bool(b) => obj.bool(key, *b),
+            Member::Str(s) => obj.str(key, s),
+            Member::Raw(text) => obj.canon(key, text.canon()),
+        }
+    }
+}
+
 /// The pass-through sink: each value a row carries written once as text into the ordered map a
 /// writer opens its record over (`wire::Obj::open_over_extra`), numbers as the request holds them.
-/// A row whose path nests is gathered as a tree in `nested` and written when the walk ends.
-struct ExtraSink<'m> {
+/// A row at `[under.0, name]` goes to the nested record `under.1` as a typed member. Any other row
+/// whose path nests is gathered as a tree in `nested` and written when the walk ends.
+struct ExtraSink<'m, 'r> {
     out: &'m mut crate::codec::json::Extra,
+    under: Option<(&'static str, &'m mut Record<'r>)>,
     nested: Map<String, Value>,
     req: &'m IrRequest,
     scratch: &'m mut crate::codec::wire::Scratch,
 }
 
-impl CarrySink for ExtraSink<'_> {
+/// `value` as JSON text; `None` when it is a hook that writes nothing for this request.
+fn carried_text(
+    value: Carried<'_>,
+    req: &IrRequest,
+    scratch: &mut crate::codec::wire::Scratch,
+) -> Option<crate::codec::json::RawJson> {
+    use crate::codec::json::{legacy, RawJson};
+    use crate::codec::wire::{put_bool, put_num, put_str, Arr, NumOut};
+    Some(match value {
+        Carried::Bool(b) => RawJson::written(|out| put_bool(out, b)),
+        Carried::U64(n) => RawJson::written(|out| put_num(out, NumOut::U64(n))),
+        Carried::I64(n) => RawJson::written(|out| put_num(out, NumOut::I64(n))),
+        Carried::F64(n) => RawJson::written(|out| put_num(out, NumOut::F64(n))),
+        Carried::Str(s) => RawJson::written(|out| put_str(out, s)),
+        Carried::Strs(items) => RawJson::written(|out| {
+            let mut list = Arr::open(out);
+            for item in items {
+                list.str(item);
+            }
+            list.close();
+        }),
+        // A map: a repeated name keeps its last value and members go in name order.
+        Carried::Pairs(_) => legacy::raw(&value.to_value(), scratch),
+        Carried::Hook(hook) => legacy::raw(&hook.write(req)?, scratch),
+    })
+}
+
+impl CarrySink for ExtraSink<'_, '_> {
     fn put(&mut self, path: &[&'static str], value: Carried<'_>) -> bool {
-        use crate::codec::json::{legacy, RawJson};
-        use crate::codec::wire::{put_bool, put_num, put_str, Arr, NumOut};
+        use crate::codec::wire::NumOut;
+        if let (Some((name, record)), [head, key]) = (&mut self.under, path) {
+            if *head == *name {
+                let member = match value {
+                    Carried::Bool(b) => Member::Bool(b),
+                    Carried::U64(n) => Member::Num(NumOut::U64(n)),
+                    Carried::I64(n) => Member::Num(NumOut::I64(n)),
+                    Carried::F64(n) => Member::Num(NumOut::F64(n)),
+                    other => match carried_text(other, self.req, self.scratch) {
+                        Some(text) => Member::Raw(text),
+                        None => return false,
+                    },
+                };
+                record.insert(*key, member);
+                return true;
+            }
+        }
         let [key] = path else {
             let value = match value {
                 Carried::Hook(hook) => match hook.write(self.req) {
@@ -632,25 +705,8 @@ impl CarrySink for ExtraSink<'_> {
             put(&mut self.nested, path, value);
             return true;
         };
-        let text = match value {
-            Carried::Bool(b) => RawJson::written(|out| put_bool(out, b)),
-            Carried::U64(n) => RawJson::written(|out| put_num(out, NumOut::U64(n))),
-            Carried::I64(n) => RawJson::written(|out| put_num(out, NumOut::I64(n))),
-            Carried::F64(n) => RawJson::written(|out| put_num(out, NumOut::F64(n))),
-            Carried::Str(s) => RawJson::written(|out| put_str(out, s)),
-            Carried::Strs(items) => RawJson::written(|out| {
-                let mut list = Arr::open(out);
-                for item in items {
-                    list.str(item);
-                }
-                list.close();
-            }),
-            // A map: a repeated name keeps its last value and members go in name order.
-            Carried::Pairs(_) => legacy::raw(&value.to_value(), self.scratch),
-            Carried::Hook(hook) => match hook.write(self.req) {
-                Some(value) => legacy::raw(&value, self.scratch),
-                None => return false,
-            },
+        let Some(text) = carried_text(value, self.req, self.scratch) else {
+            return false;
         };
         self.out.insert(std::borrow::Cow::Borrowed(*key), text);
         true
@@ -666,8 +722,22 @@ pub fn write_fields_extra(
     out: &mut crate::codec::json::Extra,
     scratch: &mut crate::codec::wire::Scratch,
 ) {
+    write_fields_split(table, req, egress, out, None, scratch);
+}
+
+/// As [`write_fields_extra`], with every row at `[under.0, name]` gathered into the nested record
+/// `under.1` (the writer adds its own members to it and writes it once, over the caller's object).
+pub fn write_fields_split<'r>(
+    table: Table,
+    req: &IrRequest,
+    egress: Egress,
+    out: &mut crate::codec::json::Extra,
+    under: Option<(&'static str, &mut Record<'r>)>,
+    scratch: &mut crate::codec::wire::Scratch,
+) {
     let mut sink = ExtraSink {
         out,
+        under,
         nested: Map::new(),
         req,
         scratch,
