@@ -666,13 +666,16 @@ impl Llm {
                         body: ack,
                     }
                 }
-                Err(message) => refuse::render(
+                Err(message) => refuse::declined(
                     host,
-                    RESPONSES,
-                    400,
-                    crate::codec::protocol::KIND_INVALID_REQUEST,
-                    message,
-                    0,
+                    &arrive::Declined {
+                        why: arrive::Decline::WebhookBody,
+                        status: 400,
+                        envelope: RESPONSES,
+                        kind: crate::codec::protocol::KIND_INVALID_REQUEST,
+                        message: Cow::Borrowed(message),
+                        entry: None,
+                    },
                 ),
             }
         };
@@ -800,10 +803,15 @@ impl Llm {
                 )?;
             }
         }
-        let translate_cap = self.settings.translate_cap();
-        let Some(lane) = relay.shaping.as_ref().and_then(|s| s.lane(&relay.member)) else {
+        // The cap and the lane come from the generation the attempt was written from, not the live settings.
+        let Some((shaping, lane)) = relay
+            .shaping
+            .as_ref()
+            .and_then(|s| s.lane(&relay.member).map(|l| (s, l)))
+        else {
             return decline(out, plane::FC_PROTOCOL, "the far end answered no attempt");
         };
+        let translate_cap = shaping.translate_cap();
         let ctx = ReplyCtx {
             arrived: &relay.arrived,
             lane,
