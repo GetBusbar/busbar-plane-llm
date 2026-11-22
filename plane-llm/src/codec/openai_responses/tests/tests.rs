@@ -2805,7 +2805,7 @@ fn test_malformed_function_call_args_preserved() {
         })
         .expect("tool use present");
     assert_eq!(
-        tool_use.as_str(),
+        crate::codec::json::legacy::tree(tool_use.canon().raw()).as_str(),
         Some("not-json{"),
         "malformed args must be preserved as raw string, not Null"
     );
