@@ -343,7 +343,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "busbar-plane-llm"
+name = "busbar-plane-models"
 version = "1.6.0"
 dependencies = [
  "base64 0.22.1",
@@ -367,11 +367,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "busbar-plane-llm-plugin"
+name = "busbar-plane-models-plugin"
 version = "1.6.0"
 dependencies = [
- "busbar-plane-llm",
- "busbar-plane-llm-plugin",
+ "busbar-plane-models",
+ "busbar-plane-models-plugin",
  "busbar-plugin-abi",
  "busbar-plugin-test",
  "busbar-ports",
