@@ -1228,11 +1228,14 @@ fn tool_input_or_empty(args: Option<&serde_json::Value>) -> crate::codec::json::
 /// Coerce an `IrBlock::ToolUse.input` into a valid `functionCall.args` (a protobuf Struct, so it
 /// must be a JSON object): a string holding a document is that document.
 fn coerce_tool_args(input: &crate::codec::json::RawJson) -> serde_json::Value {
-    let raw = input.canon().raw();
-    let embedded = raw
+    let mut scratch = crate::codec::wire::Scratch::default();
+    let embedded = input
+        .canon()
+        .raw()
         .str()
-        .and_then(|s| crate::codec::json::legacy::parse_str::<serde_json::Value>(&s.decode()).ok());
-    wrap_tool_args(embedded.unwrap_or_else(|| crate::codec::json::legacy::tree(raw)))
+        .and_then(|s| crate::codec::json::RawJson::capture_embedded(s, &mut scratch));
+    let args = embedded.as_ref().unwrap_or(input).canon().raw();
+    wrap_tool_args(crate::codec::json::legacy::tree(args))
 }
 
 /// [`coerce_tool_args`] over arguments this writer already owns (a streamed call's parsed `args`),
