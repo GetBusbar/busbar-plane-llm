@@ -2,7 +2,7 @@
 # Bedrock Converse dialect (stage 1: request, response and stream). Format: see openai_chat.toml.
 
 [dialect]
-wire = "bedrock"  # the wire lock: testing/llm-conformance/wire/bedrock.wire.json (notation A paths)
+wire = "bedrock"  # the wire lock: plane-llm/tests/fixtures/wire-locks/bedrock.wire.json (notation A paths)
 request = ["structure", "inference_config", "tier", "output_config", "blocks"]
 response = ["response"]
 stream = ["stream"]

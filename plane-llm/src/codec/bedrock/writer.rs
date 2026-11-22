@@ -613,6 +613,7 @@ impl BedrockWriter {
     /// The request write for a lane with the declared [`LaneCaps`] (the model gate has already
     /// run — see `write_request_for_lane`).
     fn write_request_with(&self, req: &crate::codec::ir::IrRequest, caps: &LaneCaps) -> Value {
+        crate::codec::logprob_wire::drop_unrepresentable_ask(req, "bedrock", false);
         let mut out = Map::new();
 
         // The IR's sentinel members are serde trees until #13 F4: read through the plane's tree here.

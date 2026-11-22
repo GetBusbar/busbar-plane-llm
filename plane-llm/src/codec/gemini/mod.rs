@@ -116,12 +116,13 @@ const GEMINI_RESIDUAL_ACTIONS: [&str; 7] = [
     ":batchEmbedContents",
 ];
 
-/// Headerless residual detection: the whole `/v1beta/models…` surface is Gemini-only (rung 10), and
+/// Headerless residual detection: the whole `/v1beta/models…` surface and native Interactions
+/// (`/v1beta/interactions…`) are Gemini-only (rung 10), and
 /// a `/v1/models/{id}` whose last segment carries a Gemini action suffix is Gemini (rung 20,
 /// tighter than the OpenAI `/v1/models/` catch at rung 25).
 fn residual_claims(path: &str) -> Option<crate::codec::protocol::ClaimStrength> {
     use crate::codec::protocol::ClaimStrength;
-    if path.starts_with("/v1beta/models") {
+    if path.starts_with("/v1beta/models") || path.starts_with("/v1beta/interactions") {
         return Some(ClaimStrength(10));
     }
     if path.starts_with("/v1/models/") {
@@ -537,6 +538,9 @@ const FIELD_TOKEN_COUNT: &str = "tokenCount";
 const FIELD_TOP_CANDIDATES: &str = "topCandidates";
 const FIELD_URI: &str = "uri";
 const FIELD_VALUES: &str = "values";
+/// `BatchEmbedContentsRequest.requests` and `BatchEmbedContentsResponse.embeddings` (discovery v1beta).
+pub(crate) const FIELD_REQUESTS: &str = "requests";
+const FIELD_EMBEDDINGS: &str = "embeddings";
 const FIELD_X_GOOG_API_KEY: &str = "x-goog-api-key";
 const GEMINI_ABORTED: &str = "ABORTED";
 const GEMINI_ANY: &str = "ANY";

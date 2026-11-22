@@ -5,8 +5,8 @@
 //!
 //! Every test in this file starts from a body that was RECORDED off a real upstream exchange and
 //! is committed in this repo — the shadow oracle's signed-off 1.5.5 golden
-//! (`testing/shadow-oracle/golden/1.5.5/cells/`) and the llm-conformance recordings
-//! (`testing/llm-conformance/fixtures/`). Nothing here invents a `usage` shape.
+//! (`testing/shadow-oracle/golden/1.5.5/cells/`) and the recorded llm exchanges
+//! (`plane-llm/tests/fixtures/llm-recordings/`). Nothing here invents a `usage` shape.
 //!
 //! WHY THAT MATTERS MORE THAN USUAL HERE. The defect these tests pin was *not* "the reader
 //! mis-parses a field": it was "the reader never looked at a field the provider really sends", and
@@ -86,11 +86,11 @@ fn oracle_cell_body(cell: &str) -> Value {
         .clone()
 }
 
-/// Load a raw RECORDED UPSTREAM BODY from the llm-conformance fixtures — the bytes exactly as they
+/// Load a raw RECORDED UPSTREAM BODY from the recorded llm exchanges — the bytes exactly as they
 /// came off the wire, before any normalization.
 fn conformance_raw_body(recording: &str, cell: &str) -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../testing/llm-conformance/fixtures")
+        .join("tests/fixtures/llm-recordings")
         .join(recording)
         .join("raw")
         .join(cell)

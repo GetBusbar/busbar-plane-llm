@@ -26,13 +26,18 @@ use crate::codec::json::legacy;
 use crate::codec::wire::{Arr, Obj, Raw, Scratch, Str};
 
 /// IR-08. `input_image.detail` → the IR detail. An unknown word is dropped with a warn rather than
-/// coerced onto a fidelity the caller did not ask for.
+/// coerced onto a fidelity the caller did not ask for. `auto` is no ask: InputImageContent requires
+/// `detail`, so every Responses image states it, and `auto` is every image dialect's default; it
+/// reads as no detail, so a Responses caller's image reaches an OpenAI Chat or Cohere far end as
+/// any other caller's does (no `image_url.detail`) and a dialect with no detail drops nothing. The
+/// Responses writer states `auto` again for an image with no detail.
 pub(super) fn read_image_detail(item: Raw<'_>) -> Option<crate::codec::ir::IrImageDetail> {
     use crate::codec::ir::IrImageDetail as D;
     let word = item.member(keys::DETAIL)?.str()?;
-    let detail = if word.is("auto") {
-        Some(D::Auto)
-    } else if word.is("low") {
+    if word.is("auto") {
+        return None;
+    }
+    let detail = if word.is("low") {
         Some(D::Low)
     } else if word.is("high") {
         Some(D::High)

@@ -372,6 +372,7 @@ fn ctx<'a>(
         now_s: 1_752_000_000,
         elapsed_ms: Some(12),
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+        keeps_output: false,
     }
 }
 
@@ -3053,6 +3054,12 @@ mod rehomed_answers {
                         body,
                     };
                     let relayed = failure::relay(HOST, caller, far, &far_error, 0);
+                    // Across dialects a 529 is read as the 503 every other dialect defines.
+                    let (status, kind) = if status == 529 && caller != far {
+                        (503, "overloaded")
+                    } else {
+                        (status, kind)
+                    };
                     assert_eq!(relayed.status, status, "{caller}<-{far} {status}");
                     if caller == far {
                         assert_eq!(relayed.body, body, "{caller}: verbatim");

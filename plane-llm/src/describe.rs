@@ -326,11 +326,11 @@ pub(crate) const ROUTES: &[Route] = &[
     },
     Route {
         span: Some("named"),
-        ..data(id::NAMED, POST, "/{pool}/v1/messages")
+        ..data(id::NAMED, POST, "/{name}/v1/messages")
     },
     Route {
         span: Some("adhoc"),
-        ..data(id::ADHOC, POST, "/{provider}/{model}/v1/messages")
+        ..data(id::ADHOC, POST, "/{name}/{model}/v1/messages")
     },
     // The one-shot operations of the OpenAI and Cohere dialects. Each names a model in its body
     // (or its multipart form), walks core's pools and opens a unit, exactly as chat does.
@@ -788,6 +788,12 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     }
     d.item_text(tag::D_PROVIDER_SCHEMA, &provider_schema());
     d.item_text(tag::D_ADMIN_OPENAPI, ADMIN_OPENAPI);
+    // OUTPUT-GATE: the plane states what a unit answered (assistant text, refusal text, tool calls) from its
+    // IR as OUTPUT under RQ_OUTPUT, so an output gate may screen the scopes it serves.
+    d.item_text(
+        tag::D_OUTPUT_CONTENT_TYPE,
+        crate::exchange::reply::output::CONTENT_TYPE,
+    );
     for &(dialect, presentation) in DIALECT_AUTH {
         // A row that does not fit sets the Describe's own full flag; nothing to do here.
         d.item_nested(tag::D_DIALECT_AUTH, |w| {

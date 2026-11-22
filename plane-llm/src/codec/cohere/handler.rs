@@ -181,6 +181,24 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
     Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
 }
 
+/// A Cohere caller's embed answer always names its `id` (`EmbedByTypeResponse` requires it): where
+/// the far end named none (another dialect's answer), one is minted as Cohere's own ids are, a
+/// UUIDv4 from the host's entropy. `None` when the answer needs nothing (another caller, or an id the
+/// far end gave).
+pub(crate) fn embeddings_response_with_id(
+    host: &dyn crate::codec::cells::CodecHost,
+    ingress_proto: &str,
+    r: &EmbeddingsResp,
+) -> Option<EmbeddingsResp> {
+    if ingress_proto != super::VENDOR_NAME || r.id.is_some() {
+        return None;
+    }
+    let id = super::synthesize_cohere_id(host).ok()?;
+    let mut filled = r.clone();
+    filled.id = Some(id);
+    Some(filled)
+}
+
 /// IR to Cohere v2 embed response wire ([`CohereEmbeddings::write_response`]).
 // Kept on serde_json: the plane's tree writes an f32 as the f64 it widens to (0.1 as 0.10000000149011612),
 // and `embedding_bytes_tests` pins the f32 text. It needs a no-tree writer (STATUS-o4.md, Lane seams).

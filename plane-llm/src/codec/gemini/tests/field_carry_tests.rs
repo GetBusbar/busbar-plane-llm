@@ -107,7 +107,7 @@ fn gemini_request_response_format_survives() {
     );
     assert_eq!(
         out["generationConfig"]["responseSchema"]["properties"]["x"]["type"],
-        "string"
+        "STRING"
     );
 }
 
@@ -186,7 +186,7 @@ fn gemini_request_tools_survive() {
     let decl = &out["tools"][0]["functionDeclarations"][0];
     assert_eq!(decl["name"], "get_weather");
     assert_eq!(decl["description"], "look up weather");
-    assert_eq!(decl["parameters"]["properties"]["city"]["type"], "string");
+    assert_eq!(decl["parameters"]["properties"]["city"]["type"], "STRING");
 }
 
 /// `toolConfig.functionCallingConfig` → IR tool_choice → re-emitted (the raw toolConfig also rides

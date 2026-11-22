@@ -135,24 +135,35 @@ fn write_gemini_nullable_types(schema: &mut serde_json::Value) {
     let Some(map) = schema.as_object_mut() else {
         return;
     };
+    // The discovery document's `Schema.type` is the `Type` enum (`STRING`, `OBJECT`, ...): a JSON
+    // Schema type name is written as its enum value.
+    let gemini_type = |name: &str| match name {
+        "string" => Some("STRING"),
+        "number" => Some("NUMBER"),
+        "integer" => Some("INTEGER"),
+        "boolean" => Some("BOOLEAN"),
+        "array" => Some("ARRAY"),
+        "object" => Some("OBJECT"),
+        "null" => Some("NULL"),
+        _ => None,
+    };
+    if let Some(ty) = map
+        .get(keys::TYPE)
+        .and_then(serde_json::Value::as_str)
+        .and_then(gemini_type)
+    {
+        map.insert(keys::TYPE.to_string(), serde_json::json!(ty));
+    }
     let nullable_type = map.get(keys::TYPE).and_then(|value| {
         let types = value.as_array()?;
         let [first, second] = types.as_slice() else {
             return None;
         };
         let non_null = match (first.as_str()?, second.as_str()?) {
-            ("null", other) | (other, "null") => other,
+            ("null", other) | (other, "null") if other != "null" => other,
             _ => return None,
         };
-        match non_null {
-            "string" => Some("STRING"),
-            "number" => Some("NUMBER"),
-            "integer" => Some("INTEGER"),
-            "boolean" => Some("BOOLEAN"),
-            "array" => Some("ARRAY"),
-            "object" => Some("OBJECT"),
-            _ => None,
-        }
+        gemini_type(non_null)
     });
     if let Some(ty) = nullable_type {
         if map

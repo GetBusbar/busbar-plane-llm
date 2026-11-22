@@ -54,7 +54,7 @@ if [ ! -x "$O/bun/bun-linux-x64/bun" ]; then
   mkdir -p "$O/bun"
   if command -v unzip > /dev/null; then unzip -qo "$z" -d "$O/bun"
   elif command -v bsdtar > /dev/null; then bsdtar -xf "$z" -C "$O/bun"
-  else python3 -m zipfile -e "$z" "$O/bun"; fi
+  else tp_die "neither unzip nor bsdtar is installed to unpack the bun zip"; fi
   chmod +x "$O/bun/bun-linux-x64/bun"
 fi
 mkdir -p "$O/home"

@@ -293,6 +293,7 @@ impl AnthropicWriter {
         for message in &req.messages {
             validate_tool_inputs(&message.content)?;
         }
+        crate::codec::logprob_wire::drop_unrepresentable_ask(req, "anthropic", false);
         let mut out = Map::new();
 
         let mut system_blocks: Vec<Value> = req

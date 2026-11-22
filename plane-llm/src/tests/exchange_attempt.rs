@@ -815,7 +815,7 @@ fn every_dialects_chat_target_is_its_released_path_both_stream_intents() {
         (
             "gemini",
             true,
-            "/v1beta/models/m-1%3AstreamGenerateContent",
+            "/v1beta/models/m-1%3AstreamGenerateContent?alt=sse",
             "/v1beta/models/m-1%253AstreamGenerateContent",
         ),
         ("cohere", false, "/v2/chat", "/v2/chat"),
@@ -960,6 +960,7 @@ fn whole_ctx<'a>(a: &'a Arrived, egress: &'a str, model: &'a str) -> WholeCtx<'a
         now_s: 1_752_000_000,
         elapsed_ms: Some(12),
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+        keeps_output: false,
     }
 }
 
@@ -1281,10 +1282,13 @@ fn released_path(
         },
         "gemini" => {
             let b = base.unwrap_or("/v1beta/models");
+            // 1.6.0: a Gemini stream asks for server-sent events (`?alt=sse`, as protocols.md has
+            // always documented the egress path); 1.5.5 sent the bare action, and a real Gemini
+            // far end answered it as a JSON array no stream reader of the plane decodes.
             let action = match op {
                 "embeddings" => "embedContent",
                 "image" => "predict",
-                "chat" | "transcription" | "speech" if stream => "streamGenerateContent",
+                "chat" | "transcription" | "speech" if stream => "streamGenerateContent?alt=sse",
                 _ => "generateContent",
             };
             format!("{b}/{model}:{action}")
