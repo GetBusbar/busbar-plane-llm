@@ -1,6 +1,6 @@
-# Contributing to busbar-plane-llm
+# Contributing to busbar-plane-models
 
-Thanks for your interest in improving `busbar-plane-llm`.
+Thanks for your interest in improving `busbar-plane-models`.
 
 ## Ground rules
 
@@ -12,7 +12,7 @@ Thanks for your interest in improving `busbar-plane-llm`.
 
 ## Layout
 
-Every busbar plugin repo has the same skeleton. This one is a two-crate Cargo workspace: `plane-llm/` holds the plugin's logic and `plane-llm-plugin/` is the thin `cdylib` that packages it as a droppable `kind: plane` plugin. busbar itself is a git dependency
+Every busbar plugin repo has the same skeleton. This one is a two-crate Cargo workspace: `plane-models/` holds the plugin's logic and `plane-models-plugin/` is the thin `cdylib` that packages it as a droppable `kind: plane` plugin. busbar itself is a git dependency
 pinned to the commit in `.busbar-ref`. The CI, release, dependency and lint configuration
 are rendered by `busbar-release plugin heal` from the fleet template (example-private/busbar-release
 `template/`), [busbar's plugin registry](https://github.com/GetBusbar/busbar/blob/main/plugins.yaml)
@@ -39,8 +39,8 @@ this does not make the two complete dependency graphs or every resolved version 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo build --release --locked -p busbar-plane-llm-plugin --lib
-BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_plane_llm_plugin.so" cargo test --release --workspace --locked
+cargo build --release --locked -p busbar-plane-models-plugin --lib
+BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_plane_models_plugin.so" cargo test --release --workspace --locked
 ```
 
 The README's Tests section names any live backend the full suite needs. Add or update
