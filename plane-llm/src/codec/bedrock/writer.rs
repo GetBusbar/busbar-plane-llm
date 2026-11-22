@@ -154,6 +154,28 @@ impl ProtocolWriter for BedrockWriter {
         legacy::from_contract(&self.response_tree(host, resp)).unwrap_or_default()
     }
 
+    fn try_write_request_contract(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        req: &crate::codec::ir::IrRequest,
+        _model: &str,
+        caps: &LaneCaps,
+    ) -> Result<Option<Value>, IrError> {
+        Ok(crate::codec::json::to_contract(
+            self.write_request_with(req, caps),
+        ))
+    }
+
+    fn try_write_response_contract(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        resp: &crate::codec::ir::IrResponse,
+    ) -> Result<Option<Value>, IrError> {
+        Ok(crate::codec::json::to_contract(
+            self.response_tree(host, resp),
+        ))
+    }
+
     /// Native Converse error envelope: a flat body with the detail in lowercase `message` and the
     /// exception name in `__type` (the two fields `BedrockReader::extract_error` reads).
     fn write_error(

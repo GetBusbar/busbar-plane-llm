@@ -80,6 +80,25 @@ impl ProtocolWriter for CohereWriter {
             .map(|tree| legacy::from_contract(&tree).unwrap_or_default())
     }
 
+    fn try_write_request_contract(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        req: &crate::codec::ir::IrRequest,
+        _model: &str,
+        _caps: &crate::codec::egress_prep::LaneCaps,
+    ) -> Result<Option<Value>, IrError> {
+        Ok(crate::codec::json::to_contract(self.request_tree(req)))
+    }
+
+    fn try_write_response_contract(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        resp: &crate::codec::ir::IrResponse,
+    ) -> Result<Option<Value>, IrError> {
+        self.response_tree(host, resp)
+            .map(crate::codec::json::to_contract)
+    }
+
     /// NATIVE Cohere v2 error envelope. The Cohere v2 chat API conveys the error *category* via the
     /// HTTP status (400/401/404/429/5xx) and carries only a human-readable `{"message": <detail>}`
     /// body — it has no typed `error.type`/`code` field the way OpenAI/Anthropic do.

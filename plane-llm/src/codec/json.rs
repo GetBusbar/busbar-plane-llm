@@ -100,11 +100,12 @@ pub fn to_string<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, Erro
 }
 
 /// The contract's tree of a plane document: the plane's tree is the facade's, so the document crosses
-/// as it is, every number with its lexeme and every object in key order. `None`: it nests past the
-/// contract's bound (it could not have been read here, but a built tree is checked too).
+/// as it is (moved, not copied), every number with its lexeme and every object in key order. `None`:
+/// it nests past the contract's bound (it could not have been read here, but a built tree is checked
+/// too).
 #[must_use]
-pub fn to_contract(value: &Value) -> Option<Value> {
-    within_bound(value).then(|| value.clone())
+pub fn to_contract(value: Value) -> Option<Value> {
+    within_bound(&value).then_some(value)
 }
 
 /// This plane's tree of a contract document: the inverse of [`to_contract`].

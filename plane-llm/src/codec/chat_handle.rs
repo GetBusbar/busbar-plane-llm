@@ -379,12 +379,10 @@ impl IrHandle for ChatReqHandle {
                 if !writer.carries_image_detail() {
                     warn_dropped_image_details(&self.0);
                 }
-                match writer.try_write_request_for_lane(host, &self.0, model, &self.1) {
-                    Ok(value) => match crate::codec::json::legacy::to_contract(&value) {
-                        Some(value) => EgressWire::Json(value),
-                        None => EgressWire::Unrepresentable {
-                            reason: "request encoding failed".into(),
-                        },
+                match writer.try_write_request_contract(host, &self.0, model, &self.1) {
+                    Ok(Some(value)) => EgressWire::Json(value),
+                    Ok(None) => EgressWire::Unrepresentable {
+                        reason: "request encoding failed".into(),
                     },
                     Err(error) => EgressWire::Unrepresentable {
                         reason: error
@@ -465,10 +463,9 @@ impl IrHandle for ChatRespHandle {
         match super::proto_codec::protocol_for(ingress_protocol) {
             Some(p) => match p
                 .writer()
-                .try_write_response(host, &self.0)
+                .try_write_response_contract(host, &self.0)
                 .ok()
-                .as_ref()
-                .and_then(crate::codec::json::legacy::to_contract)
+                .flatten()
             {
                 Some(value) => TranslatedResponse::Json(value),
                 None => TranslatedResponse::Untranslatable,
