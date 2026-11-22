@@ -87,7 +87,7 @@ static STREAM_LOGPROBS_SOURCE: IrBlockSource = IrBlockSource {
 
 use super::*;
 use crate::codec::dialect::ir_parse_error;
-use crate::codec::ir_encode::{synth_response_tool_call_id, tool_input_from_arguments};
+use crate::codec::ir_encode::synth_response_tool_call_id;
 use crate::codec::wire::{Raw, Str};
 
 /// What a translate attempt cannot carry from this dialect (`codec::drops`).
@@ -645,229 +645,256 @@ impl ProtocolReader for OpenAiReader {
         _host: &dyn crate::codec::cells::CodecHost,
         body: &serde_json::Value,
     ) -> Result<crate::codec::ir::IrResponse, IrError> {
-        let obj = body.as_object().ok_or_else(ir_parse_error)?;
-
-        let choices_val = obj.get(CHOICES).ok_or_else(ir_parse_error)?;
-        let choices = choices_val.as_array().ok_or_else(ir_parse_error)?;
-
-        if choices.is_empty() {
-            return Err(ir_parse_error());
-        }
-
-        if choices.len() > 1 {
-            crate::codec::drops::writer_drop!(
-                crate::codec::drops::wire("choices[]"),
-                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                [choices = choices.len(),],
-                "openai response carried multiple choices; only choices[0] survives IR translation — a cross-protocol hop drops the rest (a same-protocol relay preserves all)"
-            );
-        }
-
-        let choice = &choices[0];
-
-        let message_val = choice.get(keys::MESSAGE).ok_or_else(ir_parse_error)?;
-
-        let mut content: Vec<crate::codec::ir::IrBlock> = Vec::new();
-        let mut block_origins = IrBlockOrigins::default();
-
-        for (key, source) in [
-            (REASONING_CONTENT, &RESPONSE_REASONING_CONTENT_SOURCE),
-            (keys::REASONING, &RESPONSE_REASONING_SOURCE),
-        ] {
-            if let Some(r) = message_val.get(key).and_then(|v| v.as_str()) {
-                if !r.is_empty() {
-                    content.push(crate::codec::ir::IrBlock::Thinking {
-                        text: r.to_string(),
-                        signature: None,
-                        redacted: false,
-                        cache_control: None,
-                        kind: None,
-                        signature_origin: None,
-                    });
-                    block_origins.response.push(IrBlockOrigin::at(source));
-                    break;
-                }
-            }
-        }
-
-        if let Some(content_val) = message_val.get(keys::CONTENT) {
-            if let Some(text) = content_val.as_str() {
-                if !text.is_empty() {
-                    let citations = message_val
-                        .get(keys::ANNOTATIONS)
-                        .map(super::super::url_citation_wire::read_url_annotations)
-                        .unwrap_or_default();
-                    content.push(crate::codec::ir::IrBlock::Text {
-                        text: text.to_string(),
-                        cache_control: None,
-                        citations,
-                        refusal: false,
-                    });
-                    block_origins
-                        .response
-                        .push(IrBlockOrigin::at(&RESPONSE_CONTENT_SOURCE));
-                }
-            } else if let Some(arr) = content_val.as_array() {
-                for block_val in arr {
-                    let Some(block) = read_openai_part(block_val)? else {
-                        continue;
-                    };
-
-                    if matches!(block, crate::codec::ir::IrBlock::Image { .. }) {
-                        let _native_drop_origin = crate::codec::drops::block_scope(Some(
-                            &IrBlockOrigin::at(&RESPONSE_PART_SOURCE),
-                        ));
-                        crate::codec::drops::writer_drop!(
-                            crate::codec::drops::IMAGE,
-                            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                            [],
-                            "dropping an image content part from an OpenAI Chat response message: the \
-                             completion response shape carries no image output; the block is NOT \
-                             emitted"
-                        );
-                    } else {
-                        content.push(block);
-                        block_origins
-                            .response
-                            .push(IrBlockOrigin::at(&RESPONSE_PART_SOURCE));
-                    }
-                }
-            }
-        }
-
-        let mut saw_refusal = false;
-        if let Some(text) = message_val.get(keys::REFUSAL).and_then(|v| v.as_str()) {
-            if !text.is_empty() {
-                saw_refusal = true;
-
-                content.push(crate::codec::ir::IrBlock::Text {
-                    text: text.to_string(),
-                    cache_control: None,
-                    citations: Vec::new(),
-                    refusal: true,
-                });
-                block_origins
-                    .response
-                    .push(IrBlockOrigin::at(&RESPONSE_REFUSAL_SOURCE));
-            }
-        }
-
-        if let Some(tool_calls_val) = message_val.get(keys::TOOL_CALLS) {
-            if let Some(tc_arr) = tool_calls_val.as_array() {
-                for (tc_ordinal, tc_val) in tc_arr.iter().enumerate() {
-                    let raw_id = tc_val.get(keys::ID).and_then(|v| v.as_str()).unwrap_or("");
-                    let Some(func) = tc_val.get(keys::FUNCTION) else {
-                        if unmodeled_tool_call(tc_val) {
-                            continue;
-                        }
-                        return Err(ir_parse_error());
-                    };
-                    let name = func
-                        .get(keys::NAME)
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let id = if raw_id.is_empty() {
-                        synth_response_tool_call_id(tc_ordinal, &name)
-                    } else {
-                        raw_id.to_string()
-                    };
-                    let input = tool_input_from_arguments(func.get(keys::ARGUMENTS));
-
-                    content.push(crate::codec::ir::IrBlock::ToolUse {
-                        id,
-                        name,
-                        input,
-                        cache_control: None,
-                        thought_signature: None,
-                    });
-                    block_origins
-                        .response
-                        .push(IrBlockOrigin::at(&RESPONSE_TOOL_SOURCE));
-                }
-            }
-        }
-
-        if !content
-            .iter()
-            .any(|b| matches!(b, crate::codec::ir::IrBlock::ToolUse { .. }))
-        {
-            if let Some(fc) = message_val
-                .get(keys::FUNCTION_CALL)
-                .filter(|f| f.is_object())
-            {
-                let name = fc
-                    .get(keys::NAME)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                content.push(crate::codec::ir::IrBlock::ToolUse {
-                    id: synth_response_tool_call_id(0, &name),
-                    input: tool_input_from_arguments(fc.get(keys::ARGUMENTS)),
-                    name,
-                    cache_control: None,
-                    thought_signature: None,
-                });
-                block_origins
-                    .response
-                    .push(IrBlockOrigin::at(&RESPONSE_FUNCTION_SOURCE));
-            }
-        }
-
-        let finish_reason = choice
-            .get(keys::FINISH_REASON)
-            .and_then(|r| r.as_str())
-            .unwrap_or("");
-        let mut stop_reason = if finish_reason.is_empty() {
-            None
-        } else {
-            Some(read_openai_stop_reason(finish_reason))
-        };
-
-        if saw_refusal && stop_reason == Some(crate::codec::ir::IrStopReason::EndTurn) {
-            stop_reason = Some(crate::codec::ir::IrStopReason::Refusal);
-        }
-
-        let usage_val = obj.get(keys::USAGE);
-
-        let usage = read_openai_usage(usage_val, obj.get(keys::SERVICE_TIER))?;
-
-        let model = obj
-            .get(keys::MODEL)
-            .and_then(|m| m.as_str())
-            .map(String::from);
-
-        let id = obj.get(keys::ID).and_then(|v| v.as_str()).map(String::from);
-        let created = obj.get(CREATED).and_then(|v| v.as_u64());
-        let system_fingerprint = obj
-            .get(SYSTEM_FINGERPRINT)
-            .and_then(|v| v.as_str())
-            .map(String::from);
-
-        let logprobs =
-            crate::codec::logprob_wire::read_token_logprobs(choices[0].get(keys::LOGPROBS));
-
-        Ok(crate::codec::ir::IrResponse {
-            block_origins,
-            logprobs,
-            role: crate::codec::ir::IrRole::Assistant,
-            content,
-            stop_reason,
-            usage,
-            model,
-            id,
-            created,
-            system_fingerprint,
-            stop_sequence: None,
-
-            request_echo: None,
-            stop_detail: None,
-            safety: super::read_moderation(obj.get(MODERATION)),
-            audio: super::read_message_audio(
-                choice.get(keys::MESSAGE).and_then(|m| m.get(super::AUDIO)),
-            ),
-        })
+        // A tree a caller already holds (the usage tap, a test): its bytes read as the document.
+        let bytes = crate::codec::json::legacy::to_vec(body).map_err(|_| ir_parse_error())?;
+        read_response_doc(crate::codec::wire::document(&bytes).map_err(|_| ir_parse_error())?)
     }
+
+    fn read_response_body(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        body: &[u8],
+    ) -> Result<crate::codec::ir::IrResponse, crate::codec::proto_codec::BodyRefused> {
+        let doc = crate::codec::wire::document(body)
+            .map_err(crate::codec::proto_codec::BodyRefused::Document)?;
+        read_response_doc(doc).map_err(crate::codec::proto_codec::BodyRefused::Ir)
+    }
+}
+
+/// The provider's completion document read where it lies (design `DESIGN-plane-llm.md` 1.3, W0):
+/// `choices[0].message` is walked as spans of `doc`, so a call's `arguments` are captured once with
+/// the numbers and strings the provider wrote. The members the shared (serde) usage, part, moderation
+/// and audio readers still take are handed to them as a tree (`legacy::tree`, a bridge #13 F4 deletes).
+fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrError> {
+    use crate::codec::json::legacy;
+    use crate::codec::wire::Json as _;
+    if !doc.is_object() {
+        return Err(ir_parse_error());
+    }
+    // One scratch for the response's captures, released when the read ends.
+    let mut scratch = crate::codec::wire::Scratch::default();
+    let [choices_val, usage_val, tier_val, model_val, id_val, created_val, fingerprint_val, moderation_val] =
+        doc.pick([
+            CHOICES,
+            keys::USAGE,
+            keys::SERVICE_TIER,
+            keys::MODEL,
+            keys::ID,
+            CREATED,
+            SYSTEM_FINGERPRINT,
+            MODERATION,
+        ]);
+
+    let choices_val = choices_val.ok_or_else(ir_parse_error)?;
+    if !choices_val.is_array() {
+        return Err(ir_parse_error());
+    }
+    let mut choices = choices_val.elems();
+    let choice = choices.next().ok_or_else(ir_parse_error)?;
+    let more_choices = choices.count();
+
+    if more_choices > 0 {
+        crate::codec::drops::writer_drop!(
+            crate::codec::drops::wire("choices[]"),
+            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+            [choices = more_choices + 1,],
+            "openai response carried multiple choices; only choices[0] survives IR translation — a cross-protocol hop drops the rest (a same-protocol relay preserves all)"
+        );
+    }
+
+    let [message_val, finish_val, logprobs_val] =
+        choice.pick([keys::MESSAGE, keys::FINISH_REASON, keys::LOGPROBS]);
+    let message_val = message_val.ok_or_else(ir_parse_error)?;
+    let [reasoning_content_val, reasoning_val, content_val, annotations_val, refusal_val, tool_calls_val, function_call_val, audio_val] =
+        message_val.pick([
+            REASONING_CONTENT,
+            keys::REASONING,
+            keys::CONTENT,
+            keys::ANNOTATIONS,
+            keys::REFUSAL,
+            keys::TOOL_CALLS,
+            keys::FUNCTION_CALL,
+            super::AUDIO,
+        ]);
+
+    let mut content: Vec<crate::codec::ir::IrBlock> = Vec::new();
+    let mut block_origins = IrBlockOrigins::default();
+
+    for (reasoning, source) in [
+        (reasoning_content_val, &RESPONSE_REASONING_CONTENT_SOURCE),
+        (reasoning_val, &RESPONSE_REASONING_SOURCE),
+    ] {
+        if let Some(r) = reasoning.and_then(Raw::str) {
+            if !r.is_empty() {
+                content.push(crate::codec::ir::IrBlock::Thinking {
+                    text: r.decode(),
+                    signature: None,
+                    redacted: false,
+                    cache_control: None,
+                    kind: None,
+                    signature_origin: None,
+                });
+                block_origins.response.push(IrBlockOrigin::at(source));
+                break;
+            }
+        }
+    }
+
+    if let Some(content_val) = content_val {
+        if let Some(text) = content_val.str() {
+            if !text.is_empty() {
+                let citations = annotations_val
+                    .map(super::super::url_citation_wire::read_url_annotations)
+                    .unwrap_or_default();
+                content.push(crate::codec::ir::IrBlock::Text {
+                    text: text.decode(),
+                    cache_control: None,
+                    citations,
+                    refusal: false,
+                });
+                block_origins
+                    .response
+                    .push(IrBlockOrigin::at(&RESPONSE_CONTENT_SOURCE));
+            }
+        } else if content_val.is_array() {
+            for block_val in content_val.elems() {
+                let Some(block) = read_openai_part(&legacy::tree(block_val))? else {
+                    continue;
+                };
+
+                if matches!(block, crate::codec::ir::IrBlock::Image { .. }) {
+                    let _native_drop_origin = crate::codec::drops::block_scope(Some(
+                        &IrBlockOrigin::at(&RESPONSE_PART_SOURCE),
+                    ));
+                    crate::codec::drops::writer_drop!(
+                        crate::codec::drops::IMAGE,
+                        &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                        [],
+                        "dropping an image content part from an OpenAI Chat response message: the \
+                         completion response shape carries no image output; the block is NOT \
+                         emitted"
+                    );
+                } else {
+                    content.push(block);
+                    block_origins
+                        .response
+                        .push(IrBlockOrigin::at(&RESPONSE_PART_SOURCE));
+                }
+            }
+        }
+    }
+
+    let mut saw_refusal = false;
+    if let Some(text) = refusal_val.and_then(Raw::str) {
+        if !text.is_empty() {
+            saw_refusal = true;
+
+            content.push(crate::codec::ir::IrBlock::Text {
+                text: text.decode(),
+                cache_control: None,
+                citations: Vec::new(),
+                refusal: true,
+            });
+            block_origins
+                .response
+                .push(IrBlockOrigin::at(&RESPONSE_REFUSAL_SOURCE));
+        }
+    }
+
+    if let Some(tc_arr) = tool_calls_val.filter(|t| t.is_array()) {
+        for (tc_ordinal, tc_val) in tc_arr.elems().enumerate() {
+            let [raw_id, func] = tc_val.pick([keys::ID, keys::FUNCTION]);
+            let Some(func) = func else {
+                if unmodeled_tool_call(tc_val) {
+                    continue;
+                }
+                return Err(ir_parse_error());
+            };
+            let [name_val, arguments] = func.pick([keys::NAME, keys::ARGUMENTS]);
+            let name = name_val
+                .and_then(Raw::str)
+                .map_or_else(String::new, Str::decode);
+            let id = match raw_id.and_then(Raw::str).filter(|s| !s.is_empty()) {
+                Some(id) => id.decode(),
+                None => synth_response_tool_call_id(tc_ordinal, &name),
+            };
+            let input = tool_input_of_arguments(arguments, &mut scratch);
+
+            content.push(crate::codec::ir::IrBlock::ToolUse {
+                id,
+                name,
+                input,
+                cache_control: None,
+                thought_signature: None,
+            });
+            block_origins
+                .response
+                .push(IrBlockOrigin::at(&RESPONSE_TOOL_SOURCE));
+        }
+    }
+
+    if !content
+        .iter()
+        .any(|b| matches!(b, crate::codec::ir::IrBlock::ToolUse { .. }))
+    {
+        if let Some(fc) = function_call_val.filter(|f| f.is_object()) {
+            let [name_val, arguments] = fc.pick([keys::NAME, keys::ARGUMENTS]);
+            let name = name_val
+                .and_then(Raw::str)
+                .map_or_else(String::new, Str::decode);
+            content.push(crate::codec::ir::IrBlock::ToolUse {
+                id: synth_response_tool_call_id(0, &name),
+                input: tool_input_of_arguments(arguments, &mut scratch),
+                name,
+                cache_control: None,
+                thought_signature: None,
+            });
+            block_origins
+                .response
+                .push(IrBlockOrigin::at(&RESPONSE_FUNCTION_SOURCE));
+        }
+    }
+
+    let finish_reason = finish_val.and_then(|r| r.text());
+    let mut stop_reason = finish_reason
+        .as_deref()
+        .filter(|r| !r.is_empty())
+        .map(read_openai_stop_reason);
+
+    if saw_refusal && stop_reason == Some(crate::codec::ir::IrStopReason::EndTurn) {
+        stop_reason = Some(crate::codec::ir::IrStopReason::Refusal);
+    }
+
+    let usage = read_openai_usage(
+        usage_val.map(legacy::tree).as_ref(),
+        tier_val.map(legacy::tree).as_ref(),
+    )?;
+
+    let model = model_val.and_then(Raw::str).map(Str::decode);
+    let id = id_val.and_then(Raw::str).map(Str::decode);
+    let created = created_val.and_then(Raw::as_u64);
+    let system_fingerprint = fingerprint_val.and_then(Raw::str).map(Str::decode);
+
+    let logprobs = crate::codec::logprob_wire::read_token_logprobs(logprobs_val);
+
+    Ok(crate::codec::ir::IrResponse {
+        block_origins,
+        logprobs,
+        role: crate::codec::ir::IrRole::Assistant,
+        content,
+        stop_reason,
+        usage,
+        model,
+        id,
+        created,
+        system_fingerprint,
+        stop_sequence: None,
+
+        request_echo: None,
+        stop_detail: None,
+        safety: super::read_moderation(moderation_val.map(legacy::tree).as_ref()),
+        audio: super::read_message_audio(audio_val.map(legacy::tree).as_ref()),
+    })
 }
 
 /// The top-level moderation results of a Chat completion.

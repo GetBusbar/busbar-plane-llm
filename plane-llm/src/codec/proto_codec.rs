@@ -85,14 +85,15 @@ pub enum ReportedStreamUsage {
     Trailing(crate::codec::ir::IrUsage),
 }
 
-/// Why [`ProtocolReader::read_request_body`] read no request.
+/// Why [`ProtocolReader::read_request_body`] read no request, or
+/// [`ProtocolReader::read_response_body`] no response.
 #[derive(Debug)]
 pub enum BodyRefused {
     /// The body is not one JSON document (the shared tree's parser said so).
     Tree(serde_json::Error),
     /// The body is not one JSON document within the plane's bounds (the wire reader's check).
     Document(crate::codec::wire::Refused),
-    /// The document is not a request this dialect reads.
+    /// The document is not a request (or response) this dialect reads.
     Ir(IrError),
 }
 
@@ -222,6 +223,21 @@ pub trait ProtocolReader: Send + Sync {
         host: &dyn crate::codec::cells::CodecHost,
         body: &serde_json::Value,
     ) -> Result<crate::codec::ir::IrResponse, IrError>;
+
+    /// Read a whole (non-streaming) response from the provider's body bytes. The default reads them
+    /// into the shared tree and hands it to [`Self::read_response`]; a reader that reads the checked
+    /// document where it lies (design `DESIGN-plane-llm.md` 1.3, W0) overrides it.
+    ///
+    /// # Errors
+    /// [`BodyRefused`]: the body is not one JSON document, or this dialect cannot read it.
+    fn read_response_body(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        body: &[u8],
+    ) -> Result<crate::codec::ir::IrResponse, BodyRefused> {
+        let tree: serde_json::Value = serde_json::from_slice(body).map_err(BodyRefused::Tree)?;
+        self.read_response(host, &tree).map_err(BodyRefused::Ir)
+    }
 
     /// IR-18: the model family that minted the reasoning signatures this reader emits as
     /// `IrDelta::SignatureDelta` on a stream (a delta has no origin of its own).

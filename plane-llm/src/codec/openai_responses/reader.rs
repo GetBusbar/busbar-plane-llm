@@ -257,6 +257,20 @@ impl ProtocolReader for ResponsesReader {
         self.answer_from(&legacy::to_contract(body).ok_or_else(ir_parse_error)?)
     }
 
+    /// The shared tree with its ambiguous tool-usage members masked (`tool_usage::mask_ambiguous`:
+    /// the accounting view only, the relayed bytes stay as they are), read as [`Self::read_response`].
+    fn read_response_body(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        body: &[u8],
+    ) -> Result<crate::codec::ir::IrResponse, crate::codec::proto_codec::BodyRefused> {
+        use crate::codec::proto_codec::BodyRefused;
+        let mut tree: serde_json::Value =
+            serde_json::from_slice(body).map_err(BodyRefused::Tree)?;
+        super::tool_usage::mask_ambiguous(body, &mut tree);
+        self.read_response(host, &tree).map_err(BodyRefused::Ir)
+    }
+
     /// IR-18: a reasoning item's `encrypted_content` on the Responses wire is OpenAI-minted.
     fn stream_signature_origin(
         &self,
