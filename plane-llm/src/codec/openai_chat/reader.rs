@@ -87,7 +87,7 @@ static STREAM_LOGPROBS_SOURCE: IrBlockSource = IrBlockSource {
 
 use super::*;
 use crate::codec::dialect::ir_parse_error;
-use crate::codec::ir_encode::synth_response_tool_call_id;
+use crate::codec::ir_encode::{read_tool_arguments, synth_response_tool_call_id};
 use crate::codec::wire::{Raw, Str};
 
 /// What a translate attempt cannot carry from this dialect (`codec::drops`).
@@ -818,7 +818,7 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
                 Some(id) => id.decode(),
                 None => synth_response_tool_call_id(tc_ordinal, &name),
             };
-            let input = tool_input_of_arguments(arguments, &mut scratch);
+            let input = read_tool_arguments(arguments, &mut scratch);
 
             content.push(crate::codec::ir::IrBlock::ToolUse {
                 id,
@@ -844,7 +844,7 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
                 .map_or_else(String::new, Str::decode);
             content.push(crate::codec::ir::IrBlock::ToolUse {
                 id: synth_response_tool_call_id(0, &name),
-                input: tool_input_of_arguments(arguments, &mut scratch),
+                input: read_tool_arguments(arguments, &mut scratch),
                 name,
                 cache_control: None,
                 thought_signature: None,
@@ -961,24 +961,6 @@ fn unmodeled_tool_call<'a, J: crate::codec::wire::Json<'a>>(tc_val: J) -> bool {
         .member(keys::TYPE)
         .and_then(J::text)
         .is_some_and(|t| t != keys::FUNCTION)
-}
-
-/// A call's `arguments` as the IR's pass-through tool input, read where they lie: a string holding a
-/// document is that document, captured once with the numbers and strings the caller wrote; any other
-/// string is kept as text; a value of another kind is captured as it is; absent, `{}`.
-fn tool_input_of_arguments(
-    arguments: Option<Raw<'_>>,
-    scratch: &mut crate::codec::wire::Scratch,
-) -> crate::codec::json::RawJson {
-    use crate::codec::json::RawJson;
-    let Some(arguments) = arguments else {
-        return RawJson::empty_object();
-    };
-    match arguments.str() {
-        Some(text) => RawJson::capture_embedded(text, scratch)
-            .unwrap_or_else(|| RawJson::string(&text.decode())),
-        None => RawJson::capture(arguments, scratch).unwrap_or_else(RawJson::null),
-    }
 }
 
 #[cfg(test)]
@@ -1167,10 +1149,8 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                                     .member(keys::NAME)
                                     .and_then(Raw::str)
                                     .map_or_else(String::new, Str::decode);
-                                let input = tool_input_of_arguments(
-                                    func.member(keys::ARGUMENTS),
-                                    &mut scratch,
-                                );
+                                let input =
+                                    read_tool_arguments(func.member(keys::ARGUMENTS), &mut scratch);
 
                                 msg_content.push(crate::codec::ir::IrBlock::ToolUse {
                                     id,
@@ -1202,10 +1182,7 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                         msg_content.push(crate::codec::ir::IrBlock::ToolUse {
                             id,
                             name,
-                            input: tool_input_of_arguments(
-                                fc.member(keys::ARGUMENTS),
-                                &mut scratch,
-                            ),
+                            input: read_tool_arguments(fc.member(keys::ARGUMENTS), &mut scratch),
                             cache_control: None,
                             thought_signature: None,
                         });
