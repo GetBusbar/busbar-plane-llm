@@ -259,18 +259,37 @@ pub fn write_tool_arguments(
 }
 
 /// An OpenAI-shaped `function` member (`{"arguments":..,"name":..}`) of a tool call, written on the
-/// wire ([`write_tool_arguments`]) and read back as a tree for the writers that still build one. At
-/// F4 those writers open the member in their own `Obj` and this goes.
-pub fn function_call_tree(name: &str, input: &crate::codec::json::RawJson) -> serde_json::Value {
+/// wire ([`write_tool_arguments`]).
+fn function_call_text(name: &str, input: &crate::codec::json::RawJson) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut obj = crate::codec::wire::Obj::open(&mut bytes);
     write_tool_arguments(&mut obj, crate::codec::keys::ARGUMENTS, input);
     obj.str(crate::codec::keys::NAME, name);
     obj.close();
-    crate::codec::json::legacy::parse::<serde_json::Value>(&bytes).unwrap_or_else(|_| {
-        // TODO(cold): the writer's own text always reads back; an unreadable one is the empty object.
-        serde_json::json!({})
-    })
+    bytes
+}
+
+/// [`function_call_text`] read back as a shared tree for the writers that still build one. At F4
+/// those writers open the member in their own `Obj` and this goes.
+pub fn function_call_tree(name: &str, input: &crate::codec::json::RawJson) -> serde_json::Value {
+    crate::codec::json::legacy::parse::<serde_json::Value>(&function_call_text(name, input))
+        .unwrap_or_else(|_| {
+            // TODO(cold): the writer's own text always reads back; an unreadable one is the empty object.
+            serde_json::json!({})
+        })
+}
+
+/// [`function_call_text`] read back as the plane's tree, for the writers that build one (Cohere).
+/// At F4 those writers open the member in their own `Obj` and this goes.
+pub fn function_call_value(
+    name: &str,
+    input: &crate::codec::json::RawJson,
+) -> crate::codec::json::Value {
+    crate::codec::json::parse::<crate::codec::json::Value>(&function_call_text(name, input))
+        .unwrap_or_else(|_| {
+            // TODO(cold): the writer's own text always reads back; an unreadable one is the empty object.
+            busbar_contract::json::json!({})
+        })
 }
 
 /// The `(start, end)` of every line of `bytes`, as [`sse_line_spans`] lists them (a line ends at
