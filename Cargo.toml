@@ -5,7 +5,7 @@
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: plane` plugin
-# (crate `busbar-plane-llm-plugin`). Its runtime busbar dependency is busbar-contract; busbar-ports
+# (crate `busbar-plane-models-plugin`). Its runtime busbar dependency is busbar-contract; busbar-ports
 # is dev-only for ordinary linked and dropped-in tests. All Git dependencies on
 # GetBusbar/busbar at the pin in `.busbar-ref`; no sibling-checkout path dependency ships in any manifest.
 #
@@ -20,8 +20,8 @@
 [workspace]
 resolver = "2"
 members = [
-    "plane-llm",
-    "plane-llm-plugin",
+    "plane-models",
+    "plane-models-plugin",
 ]
 
 # SDK-SAFE-TEST-HOST §10.6 check 4: no member feature starts with `test` or forwards to a
