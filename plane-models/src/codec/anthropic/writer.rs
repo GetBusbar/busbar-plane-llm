@@ -151,10 +151,9 @@ impl ProtocolWriter for AnthropicWriter {
         model: &str,
         caps: &LaneCaps,
     ) -> serde_json::Value {
-        let tree = self
-            .request_tree(host, req, model, caps)
+        self.try_write_request_for_lane(host, req, model, caps)
             .unwrap_or_else(|error| {
-                self.error_tree(
+                let tree = self.error_tree(
                     host,
                     400,
                     ERR_TYPE_INVALID_REQUEST,
@@ -162,20 +161,25 @@ impl ProtocolWriter for AnthropicWriter {
                         .provider_signal
                         .as_deref()
                         .unwrap_or(INVALID_TOOL_INPUT),
-                )
-            });
-        legacy::from_contract(&tree).unwrap_or_default()
+                );
+                legacy::from_contract(&tree).unwrap_or_default()
+            })
     }
 
     fn try_write_request_for_lane(
         &self,
-        host: &dyn crate::codec::cells::CodecHost,
+        _host: &dyn crate::codec::cells::CodecHost,
         req: &crate::codec::ir::IrRequest,
-        model: &str,
+        _model: &str,
         caps: &LaneCaps,
     ) -> Result<serde_json::Value, IrError> {
-        self.request_tree(host, req, model, caps)
-            .map(|tree| legacy::from_contract(&tree).unwrap_or_default())
+        let bytes = write_request(req, caps)?;
+        // The dialect trait still hands the exchange a tree (#13 F4 flips it to these bytes).
+        legacy::parse::<serde_json::Value>(&bytes).map_err(|_| IrError {
+            class: StatusClass::ClientError,
+            provider_signal: Some("request encoding failed".into()),
+            retry_after: None,
+        })
     }
 
     fn write_response_event(
@@ -279,289 +283,6 @@ impl AnthropicWriter {
         let mut bytes = Vec::new();
         Self::write_error_envelope(host, error_type, message, &mut bytes);
         crate::codec::json::parse::<Value>(&bytes).unwrap_or_default()
-    }
-
-    /// The request body written as the plane's tree.
-    fn request_tree(
-        &self,
-        _host: &dyn crate::codec::cells::CodecHost,
-        req: &crate::codec::ir::IrRequest,
-        _model: &str,
-        caps: &LaneCaps,
-    ) -> Result<Value, IrError> {
-        validate_tool_inputs(&req.system)?;
-        for message in &req.messages {
-            validate_tool_inputs(&message.content)?;
-        }
-        crate::codec::logprob_wire::drop_unrepresentable_ask(req, "anthropic", false);
-        let mut out = Map::new();
-
-        let mut system_blocks: Vec<Value> = req
-            .system
-            .iter()
-            .enumerate()
-            .map(|(index, block)| {
-                crate::codec::drops::with_block_origin(req.block_origins.system.get(index), || {
-                    write_block(block)
-                })
-            })
-            .collect();
-        for (message_index, msg) in req.messages.iter().enumerate() {
-            let _message_origins = req
-                .block_origins
-                .messages
-                .get(message_index)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-
-            if msg.role == crate::codec::ir::IrRole::System {
-                system_blocks.extend(msg.content.iter().enumerate().map(|(index, block)| {
-                    crate::codec::drops::with_block_origin(_message_origins.get(index), || {
-                        write_block(block)
-                    })
-                }));
-            }
-        }
-        if !system_blocks.is_empty() {
-            out.insert(keys::SYSTEM, Value::from(system_blocks));
-        }
-
-        let unmodeled_sentinel: &[serde_json::Value] = req
-            .extra
-            .get(ANTHROPIC_UNMODELED_BLOCKS_SENTINEL)
-            .and_then(|v| v.as_array())
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let stash = index_stash(unmodeled_sentinel);
-        let messages_array: Vec<_> = req
-            .messages
-            .iter()
-            .enumerate()
-            .filter(|(_, msg)| msg.role != crate::codec::ir::IrRole::System)
-            .map(|(m, msg)| {
-                write_message(
-                    msg,
-                    stash.get(&m),
-                    req.block_origins
-                        .messages
-                        .get(m)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]),
-                )
-            })
-            .collect();
-        out.insert(keys::MESSAGES, Value::from(messages_array));
-
-        crate::codec::dialect::warn_dropped(
-            req.hosted_tools.iter().map(|h| h.kind_str()),
-            &super::map::DROP_WARN,
-        );
-        let tools_array: Vec<_> = req
-            .tools
-            .iter()
-            .filter(|t| {
-                t.hosted.is_some()
-                    || req
-                        .allowed_tools
-                        .as_ref()
-                        .is_none_or(|allowed| allowed.contains(&t.name))
-            })
-            .filter_map(write_tool)
-            .collect();
-        if !tools_array.is_empty() {
-            out.insert(keys::TOOLS, Value::from(tools_array));
-        }
-
-        if let Some(tc) = &req.tool_choice {
-            if out.get(&keys::TOOLS).is_none() {
-                crate::codec::drops::writer_drop!(
-                    crate::codec::drops::TOOL_CHOICE,
-                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                    [],
-                    "dropping tool_choice on Anthropic egress: Anthropic rejects a tool_choice with \
-                     no tools array (likely because the hosted tools that carried it were stripped \
-                     on the cross-protocol seam)"
-                );
-            } else {
-                let mut tc_val = write_anthropic_tool_choice(tc);
-                if let (Some(parallel), Some(map)) =
-                    (req.parallel_tool_calls, tc_val.as_object_mut())
-                {
-                    if map.get(&keys::TYPE).and_then(|t| t.as_str()) != Some(keys::NONE_WORD) {
-                        map.insert(super::DISABLE_PARALLEL_TOOL_USE, json!(!parallel));
-                    }
-                }
-                out.insert(keys::TOOL_CHOICE, tc_val);
-            }
-        } else if let Some(parallel) = req.parallel_tool_calls {
-            if out.get(&keys::TOOLS).is_some() {
-                out.insert(keys::TOOL_CHOICE,
-                    json!({(keys::TYPE): keys::AUTO, (super::DISABLE_PARALLEL_TOOL_USE): !parallel}),
-                );
-            }
-        }
-
-        let mut output_config = Map::new();
-
-        // A JSON output mode rides native `output_config.format` only on a lane that declares
-        // `native_structured_output` and only with a schema (the Messages API has no schema-less
-        // JSON mode). Every other one is REFUSED, never dropped into a 200 of free prose.
-        if let Some(rf) = req.response_format.as_ref().filter(|rf| rf.json) {
-            if !caps.native_structured_output {
-                return Err(json_output_refused(JSON_OUTPUT_NOT_NATIVE));
-            }
-            let Some(mut schema) = rf.schema.as_ref().and_then(legacy::to_contract) else {
-                return Err(json_output_refused(JSON_OUTPUT_WITHOUT_SCHEMA));
-            };
-            close_object_schemas(&mut schema);
-
-            if let (Some(desc), Some(obj)) = (&rf.description, schema.as_object_mut()) {
-                obj.entry(keys::DESCRIPTION).or_insert_with(|| json!(desc));
-            }
-            output_config.insert(
-                keys::FORMAT,
-                json!({ (keys::TYPE): OUTPUT_FORMAT_JSON_SCHEMA, (keys::SCHEMA): schema }),
-            );
-        }
-        if let Some(max_tokens) = req.max_tokens {
-            out.insert(keys::MAX_TOKENS, json!(max_tokens));
-        }
-
-        let mut thinking_emitted = false;
-        match req.reasoning {
-            Some(crate::codec::ir::IrReasoningAsk::Off) if caps.thinking_always_on => {
-                crate::codec::drops::writer_drop!(
-                    crate::codec::drops::REASONING,
-                    &crate::codec::diagnostics::IR_DROP_REASONING,
-                    [],
-                    "omitting reasoning OFF on Anthropic egress: this lane's model cannot switch \
-                     thinking off (thinking_always_on) and rejects thinking.type \"disabled\""
-                );
-            }
-            Some(crate::codec::ir::IrReasoningAsk::Off) => {
-                out.insert(
-                    keys::THINKING,
-                    json!({ (keys::TYPE): THINKING_TYPE_DISABLED }),
-                );
-            }
-            Some(crate::codec::ir::IrReasoningAsk::Effort(effort))
-                if caps.anthropic_adaptive_thinking =>
-            {
-                out.insert(
-                    keys::THINKING,
-                    json!({ (keys::TYPE): THINKING_TYPE_ADAPTIVE }),
-                );
-                output_config.insert(keys::EFFORT, json!(anthropic_effort_word(effort)));
-                thinking_emitted = true;
-            }
-            Some(crate::codec::ir::IrReasoningAsk::Dynamic) if caps.anthropic_adaptive_thinking => {
-                out.insert(
-                    keys::THINKING,
-                    json!({ (keys::TYPE): THINKING_TYPE_ADAPTIVE }),
-                );
-                thinking_emitted = true;
-            }
-
-            Some(crate::codec::ir::IrReasoningAsk::Dynamic) => {
-                crate::codec::drops::writer_drop!(
-                    crate::codec::drops::REASONING,
-                    &crate::codec::diagnostics::IR_DROP_REASONING,
-                    [],
-                    "dropping a \"model decides\" reasoning ask on Anthropic egress: this lane does \
-                     not declare adaptive thinking and budget_tokens has no dynamic form"
-                );
-            }
-
-            Some(ask) => {
-                let table = req
-                    .reasoning_budgets
-                    .unwrap_or(crate::codec::ir::REASONING_BUDGET_DEFAULTS);
-
-                if let Some(want) = ask.to_budget(table) {
-                    let cap = req.max_tokens.map(|mt| mt.saturating_sub(1024));
-                    let budget = cap.map_or(want, |c| want.min(c));
-                    if budget >= 1024 {
-                        if budget != want {
-                            crate::codec::drops::writer_drop!(
-                                crate::codec::drops::REASONING,
-                                &crate::codec::diagnostics::IR_DROP_REASONING,
-                                [requested_budget = want, clamped_budget = budget, max_tokens = ?req.max_tokens, ],
-                                "thinking budget clamped to fit under max_tokens");
-                        }
-                        out.insert(
-                            keys::THINKING,
-                            json!({(keys::TYPE): keys::ENABLED, (keys::BUDGET_TOKENS): budget}),
-                        );
-                        thinking_emitted = true;
-                    } else {
-                        crate::codec::drops::writer_drop!(
-                            crate::codec::drops::REASONING,
-                            &crate::codec::diagnostics::IR_DROP_REASONING,
-                            [max_tokens = ?req.max_tokens, ],
-                            "dropping reasoning ask on Anthropic egress: max_tokens leaves no room for \
-                             the 1024-token thinking minimum");
-                    }
-                }
-            }
-            None => {}
-        }
-        if !output_config.is_empty() {
-            out.insert(keys::OUTPUT_CONFIG, Value::from(output_config));
-        }
-        if thinking_emitted {
-            if let Some(tc) = out
-                .get_mut(&keys::TOOL_CHOICE)
-                .and_then(|v| v.as_object_mut())
-            {
-                let ty = tc.get(&keys::TYPE).and_then(|t| t.as_str());
-                if ty == Some(keys::ANY) || ty == Some(keys::TOOL) {
-                    crate::codec::drops::writer_drop!(
-                        crate::codec::drops::TOOL_CHOICE,
-                        &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                        [tool_choice = ?ty, ],
-                        "downgrading forced/targeted tool_choice to 'auto' on Anthropic egress: \
-                         not compatible with thinking");
-                    tc.insert(keys::TYPE, json!(keys::AUTO));
-                    tc.remove(&keys::NAME);
-                }
-            }
-        }
-
-        // The carry table writes into the shared serde map: it fills its own, which joins `out` here
-        // (a bridge at that boundary, #13 F4 deletes it).
-        let mut carried = Default::default();
-        crate::codec::carry::write_fields(
-            super::map::REQUEST,
-            req,
-            crate::codec::carry::Egress {
-                thinking: thinking_emitted,
-            },
-            &mut carried,
-        );
-        for (key, value) in &carried {
-            if let Some(value) = legacy::to_contract(value) {
-                out.insert(key, value);
-            }
-        }
-        out.insert(keys::STREAM, json!(req.stream));
-
-        crate::codec::carry::warn_drops(
-            super::map::REQUEST,
-            super::map::CONTROLS,
-            Some(&super::map::DROP_WARN),
-            req,
-        );
-
-        if let Some(user) = &req.user {
-            out.insert(keys::METADATA, json!({(super::USER_ID): user}));
-        }
-        for (key, value) in &req.extra {
-            if key == ANTHROPIC_UNMODELED_BLOCKS_SENTINEL {
-                continue;
-            }
-            out.insert(key, legacy::to_contract(value).unwrap_or_default());
-        }
-        Ok(Value::from(out))
     }
 
     /// One stream event written as the plane's trees (event name, data).
@@ -915,6 +636,348 @@ impl AnthropicWriter {
 }
 
 const INVALID_TOOL_INPUT: &str = "Anthropic tool input must be a JSON object";
+
+/// What the writer decided for `thinking`.
+#[derive(Clone, Copy)]
+enum ThinkingOut {
+    /// `{"type":"disabled"}`.
+    Disabled,
+    /// `{"type":"adaptive"}`.
+    Adaptive,
+    /// `{"budget_tokens":n,"type":"enabled"}`.
+    Enabled(u32),
+}
+
+/// The `tool_choice` the writer sends: its type word, the named tool, the parallelism flag.
+struct ToolChoiceOut<'a> {
+    kind: &'static str,
+    name: Option<&'a str>,
+    disable_parallel: Option<bool>,
+}
+
+/// The request body, written once by the W0 writer: a typed record, members in key order, over the
+/// carried rows and the caller's own members (a shared name keeps the caller's value, as when it
+/// was inserted last). Content blocks, messages, tools and the output schema are still the codec's
+/// trees, each written in place as an element or member.
+fn write_request(req: &crate::codec::ir::IrRequest, caps: &LaneCaps) -> Result<Vec<u8>, IrError> {
+    use crate::codec::json::write_into;
+    use crate::codec::wire::{Clash, Obj};
+
+    validate_tool_inputs(&req.system)?;
+    for message in &req.messages {
+        validate_tool_inputs(&message.content)?;
+    }
+    crate::codec::logprob_wire::drop_unrepresentable_ask(req, "anthropic", false);
+
+    let mut system_blocks: Vec<Value> = req
+        .system
+        .iter()
+        .enumerate()
+        .map(|(index, block)| {
+            crate::codec::drops::with_block_origin(req.block_origins.system.get(index), || {
+                write_block(block)
+            })
+        })
+        .collect();
+    for (message_index, msg) in req.messages.iter().enumerate() {
+        let message_origins = req
+            .block_origins
+            .messages
+            .get(message_index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        if msg.role == crate::codec::ir::IrRole::System {
+            system_blocks.extend(msg.content.iter().enumerate().map(|(index, block)| {
+                crate::codec::drops::with_block_origin(message_origins.get(index), || {
+                    write_block(block)
+                })
+            }));
+        }
+    }
+
+    let unmodeled_sentinel: &[serde_json::Value] = req
+        .extra
+        .get(ANTHROPIC_UNMODELED_BLOCKS_SENTINEL)
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let stash = index_stash(unmodeled_sentinel);
+    let messages: Vec<_> = req
+        .messages
+        .iter()
+        .enumerate()
+        .filter(|(_, msg)| msg.role != crate::codec::ir::IrRole::System)
+        .map(|(m, msg)| {
+            write_message(
+                msg,
+                stash.get(&m),
+                req.block_origins
+                    .messages
+                    .get(m)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+            )
+        })
+        .collect();
+
+    crate::codec::dialect::warn_dropped(
+        req.hosted_tools.iter().map(|h| h.kind_str()),
+        &super::map::DROP_WARN,
+    );
+    let tools: Vec<_> = req
+        .tools
+        .iter()
+        .filter(|t| {
+            t.hosted.is_some()
+                || req
+                    .allowed_tools
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(&t.name))
+        })
+        .filter_map(write_tool)
+        .collect();
+
+    let mut tool_choice = None;
+    if let Some(tc) = &req.tool_choice {
+        if tools.is_empty() {
+            crate::codec::drops::writer_drop!(
+                crate::codec::drops::TOOL_CHOICE,
+                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                [],
+                "dropping tool_choice on Anthropic egress: Anthropic rejects a tool_choice with \
+                 no tools array (likely because the hosted tools that carried it were stripped \
+                 on the cross-protocol seam)"
+            );
+        } else {
+            let (kind, name) = anthropic_tool_choice(tc);
+            let disable_parallel = req
+                .parallel_tool_calls
+                .filter(|_| kind != keys::NONE_WORD)
+                .map(|parallel| !parallel);
+            tool_choice = Some(ToolChoiceOut {
+                kind,
+                name,
+                disable_parallel,
+            });
+        }
+    } else if let Some(parallel) = req.parallel_tool_calls {
+        if !tools.is_empty() {
+            tool_choice = Some(ToolChoiceOut {
+                kind: keys::AUTO,
+                name: None,
+                disable_parallel: Some(!parallel),
+            });
+        }
+    }
+
+    // A JSON output mode rides native `output_config.format` only on a lane that declares
+    // `native_structured_output` and only with a schema (the Messages API has no schema-less
+    // JSON mode). Every other one is REFUSED, never dropped into a 200 of free prose.
+    let mut format_schema = None;
+    if let Some(rf) = req.response_format.as_ref().filter(|rf| rf.json) {
+        if !caps.native_structured_output {
+            return Err(json_output_refused(JSON_OUTPUT_NOT_NATIVE));
+        }
+        let Some(mut schema) = rf.schema.as_ref().and_then(legacy::to_contract) else {
+            return Err(json_output_refused(JSON_OUTPUT_WITHOUT_SCHEMA));
+        };
+        close_object_schemas(&mut schema);
+
+        if let (Some(desc), Some(obj)) = (&rf.description, schema.as_object_mut()) {
+            obj.entry(keys::DESCRIPTION).or_insert_with(|| json!(desc));
+        }
+        format_schema = Some(schema);
+    }
+
+    let mut thinking = None;
+    let mut effort_word = None;
+    match req.reasoning {
+        Some(crate::codec::ir::IrReasoningAsk::Off) if caps.thinking_always_on => {
+            crate::codec::drops::writer_drop!(
+                crate::codec::drops::REASONING,
+                &crate::codec::diagnostics::IR_DROP_REASONING,
+                [],
+                "omitting reasoning OFF on Anthropic egress: this lane's model cannot switch \
+                 thinking off (thinking_always_on) and rejects thinking.type \"disabled\""
+            );
+        }
+        Some(crate::codec::ir::IrReasoningAsk::Off) => thinking = Some(ThinkingOut::Disabled),
+        Some(crate::codec::ir::IrReasoningAsk::Effort(effort))
+            if caps.anthropic_adaptive_thinking =>
+        {
+            thinking = Some(ThinkingOut::Adaptive);
+            effort_word = Some(anthropic_effort_word(effort));
+        }
+        Some(crate::codec::ir::IrReasoningAsk::Dynamic) if caps.anthropic_adaptive_thinking => {
+            thinking = Some(ThinkingOut::Adaptive);
+        }
+
+        Some(crate::codec::ir::IrReasoningAsk::Dynamic) => {
+            crate::codec::drops::writer_drop!(
+                crate::codec::drops::REASONING,
+                &crate::codec::diagnostics::IR_DROP_REASONING,
+                [],
+                "dropping a \"model decides\" reasoning ask on Anthropic egress: this lane does \
+                 not declare adaptive thinking and budget_tokens has no dynamic form"
+            );
+        }
+
+        Some(ask) => {
+            let table = req
+                .reasoning_budgets
+                .unwrap_or(crate::codec::ir::REASONING_BUDGET_DEFAULTS);
+
+            if let Some(want) = ask.to_budget(table) {
+                let cap = req.max_tokens.map(|mt| mt.saturating_sub(1024));
+                let budget = cap.map_or(want, |c| want.min(c));
+                if budget >= 1024 {
+                    if budget != want {
+                        crate::codec::drops::writer_drop!(
+                            crate::codec::drops::REASONING,
+                            &crate::codec::diagnostics::IR_DROP_REASONING,
+                            [requested_budget = want, clamped_budget = budget, max_tokens = ?req.max_tokens, ],
+                            "thinking budget clamped to fit under max_tokens");
+                    }
+                    thinking = Some(ThinkingOut::Enabled(budget));
+                } else {
+                    crate::codec::drops::writer_drop!(
+                        crate::codec::drops::REASONING,
+                        &crate::codec::diagnostics::IR_DROP_REASONING,
+                        [max_tokens = ?req.max_tokens, ],
+                        "dropping reasoning ask on Anthropic egress: max_tokens leaves no room for \
+                         the 1024-token thinking minimum");
+                }
+            }
+        }
+        None => {}
+    }
+    let thinking_emitted = !matches!(thinking, None | Some(ThinkingOut::Disabled));
+    if thinking_emitted {
+        if let Some(tc) = tool_choice
+            .as_mut()
+            .filter(|tc| tc.kind == keys::ANY || tc.kind == keys::TOOL)
+        {
+            let ty = Some(tc.kind);
+            crate::codec::drops::writer_drop!(
+                crate::codec::drops::TOOL_CHOICE,
+                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                [tool_choice = ?ty, ],
+                "downgrading forced/targeted tool_choice to 'auto' on Anthropic egress: \
+                 not compatible with thinking");
+            tc.kind = keys::AUTO;
+            tc.name = None;
+        }
+    }
+
+    // The carried rows, then the caller's unknown members over them.
+    let mut scratch = crate::codec::wire::Scratch::default();
+    let mut rest = crate::codec::json::Extra::new();
+    crate::codec::carry::write_fields_split(
+        super::map::REQUEST,
+        req,
+        crate::codec::carry::Egress {
+            thinking: thinking_emitted,
+        },
+        &mut rest,
+        None,
+        &mut scratch,
+    );
+    crate::codec::carry::warn_drops(
+        super::map::REQUEST,
+        super::map::CONTROLS,
+        Some(&super::map::DROP_WARN),
+        req,
+    );
+    for (key, value) in &req.extra {
+        if key == ANTHROPIC_UNMODELED_BLOCKS_SENTINEL {
+            continue;
+        }
+        rest.insert(
+            std::borrow::Cow::Owned(key.clone()),
+            legacy::raw(value, &mut scratch),
+        );
+    }
+
+    let mut bytes = Vec::new();
+    let mut obj = Obj::open_over_extra(&mut bytes, &rest, &[], Clash::RestWins);
+    if let Some(max_tokens) = req.max_tokens {
+        obj.u64(keys::MAX_TOKENS, u64::from(max_tokens));
+    }
+    if let Some(mut list) = obj.arr(keys::MESSAGES) {
+        for message in &messages {
+            write_into(list.item(), message);
+        }
+        list.close();
+    }
+    if let Some(user) = &req.user {
+        if let Some(mut metadata) = obj.obj(keys::METADATA) {
+            metadata.str(super::USER_ID, user);
+            metadata.close();
+        }
+    }
+    if effort_word.is_some() || format_schema.is_some() {
+        if let Some(mut config) = obj.obj(keys::OUTPUT_CONFIG) {
+            if let Some(effort) = effort_word {
+                config.str(keys::EFFORT, effort);
+            }
+            if let Some(schema) = &format_schema {
+                if let Some(mut format) = config.obj(keys::FORMAT) {
+                    if let Some(out) = format.key(keys::SCHEMA) {
+                        write_into(out, schema);
+                    }
+                    format.str(keys::TYPE, OUTPUT_FORMAT_JSON_SCHEMA);
+                    format.close();
+                }
+            }
+            config.close();
+        }
+    }
+    obj.bool(keys::STREAM, req.stream);
+    if !system_blocks.is_empty() {
+        if let Some(mut list) = obj.arr(keys::SYSTEM) {
+            for block in &system_blocks {
+                write_into(list.item(), block);
+            }
+            list.close();
+        }
+    }
+    if let Some(thinking) = thinking {
+        if let Some(mut config) = obj.obj(keys::THINKING) {
+            match thinking {
+                ThinkingOut::Disabled => config.str(keys::TYPE, THINKING_TYPE_DISABLED),
+                ThinkingOut::Adaptive => config.str(keys::TYPE, THINKING_TYPE_ADAPTIVE),
+                ThinkingOut::Enabled(budget) => {
+                    config.u64(keys::BUDGET_TOKENS, u64::from(budget));
+                    config.str(keys::TYPE, keys::ENABLED);
+                }
+            }
+            config.close();
+        }
+    }
+    if let Some(tc) = &tool_choice {
+        if let Some(mut choice) = obj.obj(keys::TOOL_CHOICE) {
+            if let Some(disable) = tc.disable_parallel {
+                choice.bool(super::DISABLE_PARALLEL_TOOL_USE, disable);
+            }
+            if let Some(name) = tc.name {
+                choice.str(keys::NAME, name);
+            }
+            choice.str(keys::TYPE, tc.kind);
+            choice.close();
+        }
+    }
+    if !tools.is_empty() {
+        if let Some(mut list) = obj.arr(keys::TOOLS) {
+            for tool in &tools {
+                write_into(list.item(), tool);
+            }
+            list.close();
+        }
+    }
+    obj.close();
+    Ok(bytes)
+}
 
 fn invalid_tool_input() -> IrError {
     IrError {

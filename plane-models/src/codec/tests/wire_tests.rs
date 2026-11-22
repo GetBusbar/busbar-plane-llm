@@ -577,8 +577,17 @@ fn the_bridges_put_a_span_in_and_a_shared_tree_out() {
     let extra = serde_json::json!({"m": 1, "a": 0});
     let extra = extra.as_object().expect("an object");
     let mut scratch = Scratch::default();
+    let extra: json::Extra = extra
+        .iter()
+        .map(|(k, v)| {
+            (
+                std::borrow::Cow::Owned(k.clone()),
+                legacy::raw(v, &mut scratch),
+            )
+        })
+        .collect();
     let mut body = Vec::new();
-    let mut obj = legacy::open_over_extra(&mut body, extra, &["a"], Clash::RestWins, &mut scratch);
+    let mut obj = Obj::open_over_extra(&mut body, &extra, &["a"], Clash::RestWins);
     obj.str("k", "v");
     obj.close();
     assert_eq!(body, br#"{"k":"v","m":1}"#);

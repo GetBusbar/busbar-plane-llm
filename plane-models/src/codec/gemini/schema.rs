@@ -22,24 +22,24 @@ pub(super) fn read_gemini_response_format(
     Some(crate::codec::ir::IrResponseFormat::bare(json, schema))
 }
 
-/// Project [`crate::codec::ir::IrResponseFormat`] into a Gemini `generationConfig` map. The only
-/// code that builds this wire shape: a JSON directive emits `responseMimeType:"application/json"`
+/// Project [`crate::codec::ir::IrResponseFormat`] into a Gemini `generationConfig` record. The
+/// only code that builds this wire shape: a JSON directive emits `responseMimeType:"application/json"`
 /// plus the sanitized `responseSchema`; a non-JSON one emits nothing (Gemini defaults to text).
 pub(super) fn write_gemini_response_format(
-    gen_config: &mut serde_json::Map<String, serde_json::Value>,
+    gen_config: &mut crate::codec::carry::Record<'_>,
     rf: &crate::codec::ir::IrResponseFormat,
+    scratch: &mut crate::codec::wire::Scratch,
 ) {
+    use crate::codec::carry::Member;
     if !rf.json {
         return;
     }
-    gen_config.insert(
-        FIELD_RESPONSE_MIME_TYPE.to_string(),
-        serde_json::json!(MIME_APPLICATION_JSON),
-    );
+    gen_config.insert(FIELD_RESPONSE_MIME_TYPE, Member::Str(MIME_APPLICATION_JSON));
     if let Some(schema) = &rf.schema {
+        let schema = sanitize_gemini_schema(&resolve_gemini_schema_refs(schema));
         gen_config.insert(
-            FIELD_RESPONSE_SCHEMA.to_string(),
-            sanitize_gemini_schema(&resolve_gemini_schema_refs(schema)),
+            FIELD_RESPONSE_SCHEMA,
+            Member::Raw(crate::codec::json::legacy::raw(&schema, scratch)),
         );
     }
 }

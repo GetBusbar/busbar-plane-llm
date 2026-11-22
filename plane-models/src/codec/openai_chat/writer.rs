@@ -24,6 +24,32 @@ fn host_now(host: &dyn crate::codec::cells::CodecHost) -> u64 {
     host.wall_clock_now().unwrap_or(0)
 }
 
+/// One function tool as a Chat `tools[]` entry, `{"function":{"description"?, "name",
+/// "parameters", "strict"?}, "type":"function"}`; a tool with no schema takes `{}`.
+fn write_function_tool(tools: &mut crate::codec::wire::Arr<'_>, tool: &crate::codec::ir::IrTool) {
+    let mut entry = tools.obj();
+    if let Some(mut function) = entry.obj(keys::FUNCTION) {
+        if let Some(description) = &tool.description {
+            function.str(keys::DESCRIPTION, description);
+        }
+        function.str(keys::NAME, &tool.name);
+        if tool.input_schema.is_null() {
+            function.canon(
+                keys::PARAMETERS,
+                crate::codec::json::RawJson::empty_object().canon(),
+            );
+        } else {
+            crate::codec::json::legacy::put(function.key(keys::PARAMETERS), &tool.input_schema);
+        }
+        if let Some(strict) = tool.strict {
+            function.bool(keys::STRICT, strict);
+        }
+        function.close();
+    }
+    entry.str(keys::TYPE, TOOL_TYPE_FUNCTION);
+    entry.close();
+}
+
 /// `n` in decimal, written into `buf` without allocating (a `usize` has at most 20 digits).
 fn decimal_key(mut n: usize, buf: &mut [u8; 20]) -> &str {
     let mut start = buf.len();
@@ -83,13 +109,33 @@ impl ProtocolWriter for OpenAiWriter {
 
     fn write_request_for_lane(
         &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        req: &crate::codec::ir::IrRequest,
+        model: &str,
+        caps: &LaneCaps,
+    ) -> serde_json::Value {
+        self.try_write_request_for_lane(host, req, model, caps)
+            .unwrap_or_default()
+    }
+
+    /// The request record, written once in key order. `Err`: it nests past the plane's bound, so
+    /// it cannot be carried (the exchange refuses it as unrepresentable).
+    fn try_write_request_for_lane(
+        &self,
         _host: &dyn crate::codec::cells::CodecHost,
         req: &crate::codec::ir::IrRequest,
         _model: &str,
         caps: &LaneCaps,
-    ) -> serde_json::Value {
+    ) -> Result<serde_json::Value, IrError> {
         crate::codec::carry::warn_drops(super::map::REQUEST, super::map::CONTROLS, None, req);
-        let mut messages_array: Vec<serde_json::Value> = Vec::new();
+        let mut scratch = crate::codec::wire::Scratch::default();
+        // The messages, written once in order, each drop reported where it is met. A message is
+        // staged first: the tool results it carries are listed before it, and it is left out when
+        // they are all it carries.
+        let mut messages: Vec<u8> = Vec::new();
+        let mut staged: Vec<u8> = Vec::new();
+        let mut content: Vec<u8> = Vec::new();
+        let mut list = crate::codec::wire::Arr::open(&mut messages);
 
         let system_role = req
             .system_role
@@ -108,10 +154,10 @@ impl ProtocolWriter for OpenAiWriter {
                 | crate::codec::ir::IrBlock::Json(_)
                 | crate::codec::ir::IrBlock::HostedToolRecord { .. } => "",
             };
-            messages_array.push(serde_json::json!({
-                (keys::ROLE): system_role,
-                (keys::CONTENT): text
-            }));
+            let mut system = list.obj();
+            system.str(keys::CONTENT, text);
+            system.str(keys::ROLE, system_role);
+            system.close();
         }
 
         let message_names = req
@@ -143,11 +189,12 @@ impl ProtocolWriter for OpenAiWriter {
             let mut msg_key_buf = [0u8; 20];
             let msg_key = decimal_key(msg_idx, &mut msg_key_buf);
 
-            let content_val: serde_json::Value = if msg.content.is_empty() {
-                serde_json::json!("")
-            } else {
-                let mut content_arr: Vec<serde_json::Value> = Vec::new();
-
+            // A message with no blocks carries `""`; one with blocks the parts written from them.
+            let content_is_text = msg.content.is_empty();
+            let mut content_items = false;
+            content.clear();
+            if !content_is_text {
+                let mut parts = crate::codec::wire::Arr::open(&mut content);
                 for (block_index, block) in msg.content.iter().enumerate() {
                     let _block_origin =
                         crate::codec::drops::block_scope(_message_origins.get(block_index));
@@ -158,26 +205,30 @@ impl ProtocolWriter for OpenAiWriter {
                             refusal: true,
                             ..
                         } if msg.role == crate::codec::ir::IrRole::Assistant => {
-                            content_arr
-                                .push(serde_json::json!({ (keys::TYPE): keys::REFUSAL, (keys::REFUSAL): text }));
+                            let mut part = parts.obj();
+                            part.str(keys::REFUSAL, text);
+                            part.str(keys::TYPE, keys::REFUSAL);
+                            part.close();
                         }
                         crate::codec::ir::IrBlock::Text { text, .. } => {
-                            content_arr.push(
-                                serde_json::json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): text }),
-                            );
+                            let mut part = parts.obj();
+                            part.str(keys::TEXT, text);
+                            part.str(keys::TYPE, keys::TEXT);
+                            part.close();
                         }
                         crate::codec::ir::IrBlock::Image { source, detail, .. } => {
                             match super::super::ir_encode::image_url_from_ir(source) {
                                 Some(url) => {
-                                    let mut image_url = serde_json::json!({ (keys::URL): url });
-
-                                    if let Some(d) = detail {
-                                        image_url[keys::DETAIL] = serde_json::json!(d.as_str());
+                                    let mut part = parts.obj();
+                                    if let Some(mut image_url) = part.obj(keys::IMAGE_URL) {
+                                        if let Some(d) = detail {
+                                            image_url.str(keys::DETAIL, d.as_str());
+                                        }
+                                        image_url.str(keys::URL, &url);
+                                        image_url.close();
                                     }
-                                    content_arr.push(serde_json::json!({
-                                        (keys::TYPE): keys::IMAGE_URL,
-                                        (keys::IMAGE_URL): image_url
-                                    }))
+                                    part.str(keys::TYPE, keys::IMAGE_URL);
+                                    part.close();
                                 }
                                 None => crate::codec::drops::writer_drop!(
                                     crate::codec::drops::IMAGE,
@@ -195,7 +246,7 @@ impl ProtocolWriter for OpenAiWriter {
                             if let Some(part) =
                                 super::media_part_from_ir(*kind, source, name.as_deref())
                             {
-                                content_arr.push(part);
+                                crate::codec::json::legacy::write_into(parts.item(), &part);
                             }
                         }
                         crate::codec::ir::IrBlock::ToolUse { .. } => {}
@@ -205,167 +256,161 @@ impl ProtocolWriter for OpenAiWriter {
                         | crate::codec::ir::IrBlock::HostedToolRecord { .. } => {}
                     }
                 }
+                content_items = !parts.is_empty();
+                parts.close();
+            }
+            let content_null = !content_is_text && !content_items;
 
-                if content_arr.is_empty() {
-                    serde_json::Value::Null
-                } else {
-                    serde_json::Value::Array(content_arr)
-                }
-            };
-
-            let mut msg_obj = serde_json::json!({
-                (keys::ROLE): role_str,
-                (keys::CONTENT): content_val,
-            });
-
-            if let Some(name) = message_names
+            // The caller's other members of this message: written at their place, never over a
+            // member written here, the legacy function-role marker never.
+            let extras = message_extras
                 .and_then(|m| m.get(msg_key))
-                .and_then(|v| v.as_str())
-            {
-                if let Some(o) = msg_obj.as_object_mut() {
-                    o.insert(keys::NAME.to_string(), serde_json::json!(name));
-                }
-            }
-
-            if let Some(ex) = message_extras
-                .and_then(|m| m.get(msg_key))
-                .and_then(|v| v.as_object())
-            {
-                if let Some(o) = msg_obj.as_object_mut() {
-                    for (k, v) in ex {
-                        if k == LEGACY_FUNCTION_ROLE_KEY {
-                            continue;
-                        }
-                        o.entry(k.clone()).or_insert_with(|| v.clone());
-                    }
-                }
-            }
-
-            {
-                let mut tool_calls_arr: Vec<serde_json::Value> = Vec::new();
-                for (block_index, block) in msg.content.iter().enumerate() {
-                    let _block_origin =
-                        crate::codec::drops::block_scope(_message_origins.get(block_index));
-
-                    if let crate::codec::ir::IrBlock::ToolUse {
-                        id, name, input, ..
-                    } = block
-                    {
-                        let args_str = crate::codec::dialect::tool_arguments_to_string(input);
-
-                        tool_calls_arr.push(serde_json::json!({
-                            (keys::TYPE): TOOL_TYPE_FUNCTION,
-                            (keys::ID): id,
-                            (keys::FUNCTION): {
-                                (keys::NAME): name,
-                                (keys::ARGUMENTS): args_str
-                            }
-                        }));
-                    }
-                }
-
-                if !tool_calls_arr.is_empty() && msg_obj.get(keys::FUNCTION_CALL).is_none() {
-                    msg_obj[keys::TOOL_CALLS] = serde_json::Value::Array(tool_calls_arr);
-                }
-            }
-
+                .filter(|v| v.is_object());
+            let extras_has = |key: &str| extras.and_then(|e| e.get(key)).is_some();
+            let has_function_call = extras_has(keys::FUNCTION_CALL);
+            let writer_calls = !has_function_call
+                && msg
+                    .content
+                    .iter()
+                    .any(|b| matches!(b, crate::codec::ir::IrBlock::ToolUse { .. }));
+            let has_tool_calls = writer_calls || extras_has(keys::TOOL_CALLS);
             let has_tool_result = msg
                 .content
                 .iter()
                 .any(|b| matches!(b, crate::codec::ir::IrBlock::ToolResult { .. }));
+            // A message without tool results never goes out with `null` content and nothing else.
+            let content_blank =
+                content_null && !has_tool_result && !has_tool_calls && !has_function_call;
+
+            let extras_text = extras.map(|e| crate::codec::json::legacy::raw(e, &mut scratch));
+            let rest = extras_text.as_ref().map_or(
+                crate::codec::wire::Canon::from_canonical(&b"{}"[..]),
+                crate::codec::json::RawJson::canon,
+            );
+            staged.clear();
+            let mut message = crate::codec::wire::Obj::open_over(
+                &mut staged,
+                rest,
+                &[LEGACY_FUNCTION_ROLE_KEY],
+                crate::codec::wire::Clash::FixedWins,
+            );
+            if content_items {
+                if let Some(out) = message.key(keys::CONTENT) {
+                    out.extend_from_slice(&content);
+                }
+            } else if content_null && !content_blank {
+                message.null(keys::CONTENT);
+            } else {
+                message.str(keys::CONTENT, "");
+            }
+            if let Some(name) = message_names
+                .and_then(|m| m.get(msg_key))
+                .and_then(|v| v.as_str())
+            {
+                message.str(keys::NAME, name);
+            }
+            message.str(keys::ROLE, role_str);
+            if writer_calls {
+                if let Some(mut calls) = message.arr(keys::TOOL_CALLS) {
+                    for (block_index, block) in msg.content.iter().enumerate() {
+                        let _block_origin =
+                            crate::codec::drops::block_scope(_message_origins.get(block_index));
+
+                        if let crate::codec::ir::IrBlock::ToolUse {
+                            id, name, input, ..
+                        } = block
+                        {
+                            let mut call = calls.obj();
+                            if let Some(mut function) = call.obj(keys::FUNCTION) {
+                                // Text the reader kept as it came (not one JSON document) goes
+                                // back verbatim; a document is written as its text.
+                                match input {
+                                    serde_json::Value::String(text) => {
+                                        function.str(keys::ARGUMENTS, text);
+                                    }
+                                    document => function.embedded(
+                                        keys::ARGUMENTS,
+                                        crate::codec::json::legacy::raw(document, &mut scratch)
+                                            .canon(),
+                                    ),
+                                }
+                                function.str(keys::NAME, name);
+                                function.close();
+                            }
+                            call.str(keys::ID, id);
+                            call.str(keys::TYPE, TOOL_TYPE_FUNCTION);
+                            call.close();
+                        }
+                    }
+                    calls.close();
+                }
+            }
+            message.close();
+
+            let mut emitted_tool_result = false;
             if has_tool_result {
-                let mut emitted_tool_result = false;
                 for (block_index, block) in msg.content.iter().enumerate() {
                     let _block_origin =
                         crate::codec::drops::block_scope(_message_origins.get(block_index));
 
                     if let crate::codec::ir::IrBlock::ToolResult {
                         tool_use_id,
-                        content,
+                        content: result,
                         ..
                     } = block
                     {
-                        let mut tool_result_obj = serde_json::json!({
-                            (keys::ROLE): keys::TOOL,
-                            (keys::TOOL_CALL_ID): tool_use_id,
-                            (keys::CONTENT): "",
-                        });
-
-                        if !content.is_empty() {
-                            let text_parts: Vec<String> = content
-                                .iter()
-                                .enumerate()
-                                .filter_map(|(index, b)| {
-                                    let _origin = crate::codec::drops::child_scope(index);
-                                    match b {
-                                        crate::codec::ir::IrBlock::Text { text, .. } => {
-                                            Some(text.clone())
-                                        }
-
-                                        crate::codec::ir::IrBlock::Json(v) => Some(v.to_string()),
-
-                                        _ => {
-                                            crate::codec::drops::writer_drop!(
-                                                crate::codec::drops::block(b.kind_name()),
-                                                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                                                [],
-                                                "dropping non-text block inside a tool result on OpenAI Chat egress: tool content carries text only"
-                                            );
-                                            None
-                                        }
-                                    }
-                                })
-                                .collect();
-
-                            tool_result_obj[keys::CONTENT] = serde_json::json!(text_parts.concat());
+                        let mut text = String::new();
+                        for (index, b) in result.iter().enumerate() {
+                            let _origin = crate::codec::drops::child_scope(index);
+                            match b {
+                                crate::codec::ir::IrBlock::Text { text: part, .. } => {
+                                    text.push_str(part);
+                                }
+                                crate::codec::ir::IrBlock::Json(v) => {
+                                    use core::fmt::Write as _;
+                                    let _ = write!(text, "{v}");
+                                }
+                                _ => {
+                                    crate::codec::drops::writer_drop!(
+                                        crate::codec::drops::block(b.kind_name()),
+                                        &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                                        [],
+                                        "dropping non-text block inside a tool result on OpenAI Chat egress: tool content carries text only"
+                                    );
+                                }
+                            }
                         }
 
-                        if let Some(fname) = message_extras
-                            .and_then(|m| m.get(msg_key))
-                            .and_then(|e| e.get(LEGACY_FUNCTION_ROLE_KEY))
-                        {
-                            tool_result_obj = serde_json::json!({
-                                (keys::ROLE): keys::FUNCTION,
-                                (keys::NAME): fname,
-                                (keys::CONTENT): tool_result_obj[keys::CONTENT].clone(),
-                            });
+                        let mut entry = list.obj();
+                        entry.str(keys::CONTENT, &text);
+                        match extras.and_then(|e| e.get(LEGACY_FUNCTION_ROLE_KEY)) {
+                            Some(fname) => {
+                                crate::codec::json::legacy::put(entry.key(keys::NAME), fname);
+                                entry.str(keys::ROLE, keys::FUNCTION);
+                            }
+                            None => {
+                                entry.str(keys::ROLE, keys::TOOL);
+                                entry.str(keys::TOOL_CALL_ID, tool_use_id);
+                            }
                         }
-                        messages_array.push(tool_result_obj);
+                        entry.close();
                         emitted_tool_result = true;
                     }
                 }
+            }
 
-                let msg_has_payload = msg_obj.get(keys::CONTENT).is_some_and(|c| !c.is_null())
-                    || msg_obj.get(keys::TOOL_CALLS).is_some();
-                if msg_has_payload || !emitted_tool_result {
-                    messages_array.push(msg_obj);
-                }
-            } else {
-                if let Some(o) = msg_obj.as_object_mut() {
-                    let content_null = o.get(keys::CONTENT).is_some_and(|c| c.is_null());
-                    if content_null
-                        && !o.contains_key(keys::TOOL_CALLS)
-                        && !o.contains_key(keys::FUNCTION_CALL)
-                    {
-                        o.insert(keys::CONTENT.to_string(), serde_json::json!(""));
-                    }
-                }
-                messages_array.push(msg_obj);
+            let has_payload = !content_null || has_tool_calls;
+            if !has_tool_result || has_payload || !emitted_tool_result {
+                list.item().extend_from_slice(&staged);
             }
         }
+        list.close();
 
-        let mut out = serde_json::Map::new();
-
-        if let Some(model_val) = req.extra.get(keys::MODEL) {
-            out.insert(keys::MODEL.to_string(), model_val.clone());
-        }
-
-        out.insert(
-            keys::MESSAGES.to_string(),
-            serde_json::Value::Array(messages_array),
-        );
-
-        if let Some(max_tokens) = req.max_tokens {
+        // Every decision first, in the order its drop is reported; then the record is written once,
+        // members in key order, over the pass-through members (the carried rows and the caller's
+        // unknown members, which win a name they share with a member written here, as they did when
+        // they were inserted last).
+        let max_tokens = req.max_tokens.map(|max_tokens| {
             let completion_key = req
                 .extra
                 .get(MAX_COMPLETION_TOKENS_SENTINEL)
@@ -377,30 +422,20 @@ impl ProtocolWriter for OpenAiWriter {
             } else {
                 keys::MAX_TOKENS
             };
-            out.insert(key.to_string(), serde_json::json!(max_tokens));
-        }
-
-        if let Some(user) = &req.user {
-            out.insert(keys::USER.to_string(), serde_json::json!(user));
-        }
+            (key, u64::from(max_tokens))
+        });
 
         let has_callable_tools = !req.tools.is_empty()
             || req
                 .hosted_tools
                 .iter()
                 .any(|tool| matches!(tool, crate::codec::ir::IrHostedTool::Custom(_)));
-        if let (Some(parallel), true) = (req.parallel_tool_calls, has_callable_tools) {
-            out.insert(
-                keys::PARALLEL_TOOL_CALLS.to_string(),
-                serde_json::json!(parallel),
-            );
-        }
+        let parallel_tool_calls = req.parallel_tool_calls.filter(|_| has_callable_tools);
 
-        if req.reasoning == Some(crate::codec::ir::IrReasoningAsk::Off) && caps.reasoning_none {
-            out.insert(
-                REASONING_EFFORT.to_string(),
-                serde_json::json!(keys::NONE_WORD),
-            );
+        let reasoning_effort = if req.reasoning == Some(crate::codec::ir::IrReasoningAsk::Off)
+            && caps.reasoning_none
+        {
+            Some(keys::NONE_WORD)
         } else if req.reasoning == Some(crate::codec::ir::IrReasoningAsk::Off) {
             crate::codec::drops::writer_drop!(
                 crate::codec::drops::REASONING,
@@ -409,125 +444,79 @@ impl ProtocolWriter for OpenAiWriter {
                 "omitting reasoning OFF on OpenAI Chat egress: reasoning_effort \"none\" is not \
                  accepted by every OpenAI reasoning model and this lane does not declare it"
             );
+            None
         } else if let Some(ask) = req.reasoning {
             let table = req
                 .reasoning_budgets
                 .unwrap_or(crate::codec::ir::REASONING_BUDGET_DEFAULTS);
             match ask.to_effort(table) {
-                Some(effort) => {
-                    out.insert(
-                        REASONING_EFFORT.to_string(),
-                        serde_json::json!(effort.as_three_word_str()),
+                Some(effort) => Some(effort.as_three_word_str()),
+                None => {
+                    crate::codec::drops::writer_drop!(
+                        crate::codec::drops::REASONING,
+                        &crate::codec::diagnostics::IR_DROP_REASONING,
+                        [],
+                        "dropping a \"model decides\" reasoning ask on OpenAI Chat egress: \
+                         reasoning_effort has no dynamic form"
                     );
+                    None
                 }
-
-                None => crate::codec::drops::writer_drop!(
-                    crate::codec::drops::REASONING,
-                    &crate::codec::diagnostics::IR_DROP_REASONING,
-                    [],
-                    "dropping a \"model decides\" reasoning ask on OpenAI Chat egress: \
-                     reasoning_effort has no dynamic form"
-                ),
             }
-        }
+        } else {
+            None
+        };
 
-        if let Some(top_logprobs) = req.top_logprobs {
-            out.insert(keys::LOGPROBS.to_string(), serde_json::json!(true));
-            out.insert(
-                keys::TOP_LOGPROBS.to_string(),
-                serde_json::json!(top_logprobs),
-            );
-        } else if let Some(logprobs) = req.logprobs {
-            out.insert(keys::LOGPROBS.to_string(), serde_json::json!(logprobs));
-        }
-        if let Some(response_format) = &req.response_format {
-            out.insert(
-                keys::RESPONSE_FORMAT.to_string(),
-                write_openai_response_format(response_format),
-            );
-        }
-
-        out.insert(keys::STREAM.to_string(), serde_json::json!(req.stream));
+        let response_format = req
+            .response_format
+            .as_ref()
+            .map(write_openai_response_format);
 
         let custom_tools = super::slots::write_custom_tools(req);
-        if (!req.tools.is_empty() || !custom_tools.is_empty()) && !req.extra.contains_key(FUNCTIONS)
-        {
-            let mut tools_arr: Vec<serde_json::Value> = Vec::new();
-            for tool in &req.tools {
-                if let Some(hosted) = &tool.hosted {
-                    if hosted.get(keys::TYPE).and_then(|t| t.as_str()) == Some(TOOL_TYPE_CUSTOM) {
-                        tools_arr.push(hosted.clone());
-                    } else {
-                        crate::codec::drops::writer_drop!(
-                            crate::codec::drops::TOOLS,
-                            &crate::codec::diagnostics::IR_DROP_HOSTED_TOOLS,
-                            [],
-                            "dropping a hosted tool on OpenAI Chat egress: it has no Chat \
-                             Completions tool shape"
-                        );
-                    }
-                    continue;
+        let callable = !req.tools.is_empty() || !custom_tools.is_empty();
+        let write_tools = callable && !req.extra.contains_key(FUNCTIONS);
+        let is_custom = |hosted: &serde_json::Value| {
+            hosted.get(keys::TYPE).and_then(|t| t.as_str()) == Some(TOOL_TYPE_CUSTOM)
+        };
+        if write_tools {
+            for hosted in req.tools.iter().filter_map(|tool| tool.hosted.as_ref()) {
+                if !is_custom(hosted) {
+                    crate::codec::drops::writer_drop!(
+                        crate::codec::drops::TOOLS,
+                        &crate::codec::diagnostics::IR_DROP_HOSTED_TOOLS,
+                        [],
+                        "dropping a hosted tool on OpenAI Chat egress: it has no Chat \
+                         Completions tool shape"
+                    );
                 }
-                let mut function_obj = serde_json::Map::new();
-                function_obj.insert(keys::NAME.to_string(), serde_json::json!(tool.name));
-
-                if let Some(desc) = &tool.description {
-                    function_obj.insert(keys::DESCRIPTION.to_string(), serde_json::json!(desc));
-                }
-
-                let params = if !tool.input_schema.is_null() {
-                    tool.input_schema.clone()
-                } else {
-                    serde_json::json!({})
-                };
-                function_obj.insert(keys::PARAMETERS.to_string(), params);
-
-                if let Some(strict) = tool.strict {
-                    function_obj.insert(keys::STRICT.to_string(), serde_json::json!(strict));
-                }
-
-                let mut tool_obj = serde_json::Map::new();
-                tool_obj.insert(
-                    keys::TYPE.to_string(),
-                    serde_json::json!(TOOL_TYPE_FUNCTION),
-                );
-                tool_obj.insert(
-                    keys::FUNCTION.to_string(),
-                    serde_json::Value::Object(function_obj),
-                );
-
-                tools_arr.push(serde_json::Value::Object(tool_obj));
-            }
-            tools_arr.extend(custom_tools.iter().cloned());
-            if !tools_arr.is_empty() {
-                out.insert(keys::TOOLS.to_string(), serde_json::Value::Array(tools_arr));
             }
         }
 
-        if let Some(v) = super::slots::write_tool_choice(req)
+        let tool_choice = super::slots::write_tool_choice(req)
             .filter(|_| !req.extra.contains_key(keys::FUNCTION_CALL))
-        {
-            if req.tools.is_empty() && custom_tools.is_empty() {
-                crate::codec::drops::writer_drop!(
-                    crate::codec::drops::TOOL_CHOICE,
-                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                    [],
-                    "dropping tool_choice on OpenAI egress: \"tool_choice\" is only allowed when \
-                     \"tools\" are specified (likely because the hosted tools that carried it were \
-                     stripped on the cross-protocol seam)"
-                );
-            } else {
-                out.insert(keys::TOOL_CHOICE.to_string(), v);
-            }
-        }
+            .filter(|_| {
+                if !callable {
+                    crate::codec::drops::writer_drop!(
+                        crate::codec::drops::TOOL_CHOICE,
+                        &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                        [],
+                        "dropping tool_choice on OpenAI egress: \"tool_choice\" is only allowed \
+                         when \"tools\" are specified (likely because the hosted tools that \
+                         carried it were stripped on the cross-protocol seam)"
+                    );
+                }
+                callable
+            });
 
-        crate::codec::carry::write_fields(
+        // The carried rows, then the caller's unknown members over them (a shared name keeps the
+        // caller's value, as when it was inserted last).
+        let mut rest = crate::codec::json::Extra::new();
+        crate::codec::carry::write_fields_extra(
             super::map::REQUEST,
             req,
             crate::codec::carry::Egress::default(),
-            &mut out,
+            &mut rest,
+            &mut scratch,
         );
-
         for (key, value) in &req.extra {
             if key == MAX_COMPLETION_TOKENS_SENTINEL
                 || key == MESSAGE_NAMES_SENTINEL
@@ -535,10 +524,80 @@ impl ProtocolWriter for OpenAiWriter {
             {
                 continue;
             }
-            out.insert(key.clone(), value.clone());
+            rest.insert(
+                std::borrow::Cow::Owned(key.clone()),
+                crate::codec::json::legacy::raw(value, &mut scratch),
+            );
         }
 
-        serde_json::Value::Object(out)
+        let mut bytes = Vec::new();
+        let mut obj = crate::codec::wire::Obj::open_over_extra(
+            &mut bytes,
+            &rest,
+            &[],
+            crate::codec::wire::Clash::RestWins,
+        );
+        if req.top_logprobs.is_some() {
+            obj.bool(keys::LOGPROBS, true);
+        } else if let Some(logprobs) = req.logprobs {
+            obj.bool(keys::LOGPROBS, logprobs);
+        }
+        if let Some((key, max_tokens)) = max_tokens {
+            obj.u64(key, max_tokens);
+        }
+        if let Some(out) = obj.key(keys::MESSAGES) {
+            out.extend_from_slice(&messages);
+        }
+        if let Some(parallel) = parallel_tool_calls {
+            obj.bool(keys::PARALLEL_TOOL_CALLS, parallel);
+        }
+        if let Some(effort) = reasoning_effort {
+            obj.str(REASONING_EFFORT, effort);
+        }
+        if let Some(response_format) = &response_format {
+            crate::codec::json::legacy::put(obj.key(keys::RESPONSE_FORMAT), response_format);
+        }
+        obj.bool(keys::STREAM, req.stream);
+        if let Some(tool_choice) = &tool_choice {
+            crate::codec::json::legacy::put(obj.key(keys::TOOL_CHOICE), tool_choice);
+        }
+        if write_tools {
+            // Every hosted entry may be dropped: an array that stays empty is taken back.
+            let before = obj.mark();
+            if let Some(mut tools) = obj.arr(keys::TOOLS) {
+                for tool in &req.tools {
+                    match &tool.hosted {
+                        Some(hosted) if is_custom(hosted) => {
+                            crate::codec::json::legacy::write_into(tools.item(), hosted);
+                        }
+                        Some(_) => {}
+                        None => write_function_tool(&mut tools, tool),
+                    }
+                }
+                for custom in &custom_tools {
+                    crate::codec::json::legacy::write_into(tools.item(), custom);
+                }
+                let empty = tools.is_empty();
+                tools.close();
+                if empty {
+                    obj.undo(before);
+                }
+            }
+        }
+        if let Some(top_logprobs) = req.top_logprobs {
+            obj.u64(keys::TOP_LOGPROBS, u64::from(top_logprobs));
+        }
+        if let Some(user) = &req.user {
+            obj.str(keys::USER, user);
+        }
+        obj.close();
+
+        // The dialect trait still hands the exchange a tree (#13 F4 flips it to these bytes).
+        crate::codec::json::legacy::parse::<serde_json::Value>(&bytes).map_err(|_| IrError {
+            class: busbar_contract::upstream::StatusClass::ClientError,
+            provider_signal: Some("request encoding failed".into()),
+            retry_after: None,
+        })
     }
 
     fn write_response_event(

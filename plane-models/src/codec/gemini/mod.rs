@@ -532,6 +532,7 @@ const FIELD_STREAM_GENERATE_CONTENT: &str = "streamGenerateContent";
 const FIELD_SYSTEM_INSTRUCTION: &str = "systemInstruction";
 const FIELD_THINKING_BUDGET: &str = "thinkingBudget";
 const FIELD_THINKING_CONFIG: &str = "thinkingConfig";
+const FIELD_INCLUDE_THOUGHTS: &str = "includeThoughts";
 const FIELD_THOUGHT: &str = "thought";
 const FIELD_THOUGHT_SIGNATURE: &str = "thoughtSignature";
 const FIELD_TOKEN_COUNT: &str = "tokenCount";
@@ -799,19 +800,7 @@ fn read_gemini_media_part(part: &serde_json::Value) -> Option<crate::codec::ir::
 /// [`read_gemini_media_part`], used for a tool result's attachments (`functionResponse.parts`,
 /// GEM-06).
 fn write_gemini_media_part(block: &crate::codec::ir::IrBlock) -> Option<serde_json::Value> {
-    let (source, url_mime): (&crate::codec::ir::IrImageSource, &str) = match block {
-        crate::codec::ir::IrBlock::Image { source, .. } => (
-            source,
-            match source {
-                crate::codec::ir::IrImageSource::Url(u) => gemini_image_mime_for_url(u),
-                _ => "",
-            },
-        ),
-        crate::codec::ir::IrBlock::Media { kind, source, .. } => {
-            (source, gemini_mime_for_kind(*kind))
-        }
-        _ => return None,
-    };
+    let (source, url_mime) = gemini_media_source(block)?;
     match source {
         crate::codec::ir::IrImageSource::UrlWithMime { url, media_type } => {
             Some(serde_json::json!({
@@ -826,6 +815,69 @@ fn write_gemini_media_part(block: &crate::codec::ir::IrBlock) -> Option<serde_js
         })),
         crate::codec::ir::IrImageSource::Vendor { .. } => None,
     }
+}
+
+/// An attachment block's source and the `mimeType` a bare URL of it is sent with; `None` for a
+/// block that is not an attachment.
+fn gemini_media_source(
+    block: &crate::codec::ir::IrBlock,
+) -> Option<(&crate::codec::ir::IrImageSource, &'static str)> {
+    match block {
+        crate::codec::ir::IrBlock::Image { source, .. } => Some((
+            source,
+            match source {
+                crate::codec::ir::IrImageSource::Url(u) => gemini_image_mime_for_url(u),
+                _ => "",
+            },
+        )),
+        crate::codec::ir::IrBlock::Media { kind, source, .. } => {
+            Some((source, gemini_mime_for_kind(*kind)))
+        }
+        _ => None,
+    }
+}
+
+/// [`write_gemini_media_part`] written into `parts` by the W0 writer, members in key order; `false`
+/// (nothing written) for a block that is not an attachment or whose source is a vendor-scoped
+/// handle Gemini cannot resolve.
+fn put_gemini_media_part(
+    parts: &mut crate::codec::wire::Arr<'_>,
+    block: &crate::codec::ir::IrBlock,
+) -> bool {
+    use crate::codec::ir::IrImageSource;
+    let Some((source, url_mime)) = gemini_media_source(block) else {
+        return false;
+    };
+    let (field, members): (&str, [(&str, &str); 2]) = match source {
+        IrImageSource::UrlWithMime { url, media_type } => (
+            FIELD_FILE_DATA,
+            [
+                (FIELD_FILE_URI, url.as_str()),
+                (FIELD_MIME_TYPE, media_type.as_str()),
+            ],
+        ),
+        IrImageSource::Url(uri) => (
+            FIELD_FILE_DATA,
+            [(FIELD_FILE_URI, uri.as_str()), (FIELD_MIME_TYPE, url_mime)],
+        ),
+        IrImageSource::Base64 { media_type, data } => (
+            FIELD_INLINE_DATA,
+            [
+                (keys::DATA, data.as_str()),
+                (FIELD_MIME_TYPE, media_type.as_str()),
+            ],
+        ),
+        IrImageSource::Vendor { .. } => return false,
+    };
+    let mut part = parts.obj();
+    if let Some(mut inner) = part.obj(field) {
+        for (key, value) in members {
+            inner.str(key, value);
+        }
+        inner.close();
+    }
+    part.close();
+    true
 }
 
 /// A representative `mimeType` for a media kind whose source is a bare URL with no mime of its own.
@@ -1198,6 +1250,34 @@ fn wrap_tool_args(candidate: serde_json::Value) -> serde_json::Value {
         let mut wrapped = serde_json::json!({ (FIELD_ARGS): null });
         wrapped[FIELD_ARGS] = candidate;
         wrapped
+    }
+}
+
+/// [`coerce_tool_args`] written into `out` by the W0 writer: the arguments are read where they lie,
+/// never copied into a tree of their own (only a JSON-text input is parsed, once).
+fn put_tool_args(out: Option<&mut Vec<u8>>, input: &serde_json::Value) {
+    let Some(out) = out else {
+        return;
+    };
+    match input
+        .as_str()
+        .and_then(|s| crate::codec::json::legacy::parse_str::<serde_json::Value>(s).ok())
+    {
+        Some(parsed) => put_wrapped_tool_args(out, &parsed),
+        None => put_wrapped_tool_args(out, input),
+    }
+}
+
+/// [`wrap_tool_args`] written into `out`: an object as is, `null` as `{}`, anything else under `args`.
+fn put_wrapped_tool_args(out: &mut Vec<u8>, candidate: &serde_json::Value) {
+    if candidate.is_object() {
+        crate::codec::json::legacy::put(Some(out), candidate);
+    } else {
+        let mut wrapped = crate::codec::wire::Obj::open(out);
+        if !candidate.is_null() {
+            crate::codec::json::legacy::put(wrapped.key(FIELD_ARGS), candidate);
+        }
+        wrapped.close();
     }
 }
 

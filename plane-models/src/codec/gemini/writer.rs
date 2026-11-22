@@ -120,48 +120,70 @@ impl ProtocolWriter for GeminiWriter {
         true
     }
 
-    /// The production write: the lane model is known, so a reasoning-OFF ask is written only where
-    /// that model accepts it (IR-09, [`gemini_model_accepts_thinking_off`]).
     fn write_request_for_lane(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        req: &crate::codec::ir::IrRequest,
+        model: &str,
+        caps: &crate::codec::egress_prep::LaneCaps,
+    ) -> serde_json::Value {
+        self.try_write_request_for_lane(host, req, model, caps)
+            .unwrap_or_default()
+    }
+
+    /// The production write: the lane model is known, so a reasoning-OFF ask is written only where
+    /// that model accepts it (IR-09, [`gemini_model_accepts_thinking_off`]). The top-level record,
+    /// `generationConfig` and `toolConfig` are written once in key order, each over the caller's
+    /// own members. `Err`: it nests past the plane's bound, so it cannot be carried.
+    fn try_write_request_for_lane(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         req: &crate::codec::ir::IrRequest,
         model: &str,
         _caps: &crate::codec::egress_prep::LaneCaps,
-    ) -> serde_json::Value {
-        let mut out = serde_json::Map::new();
+    ) -> Result<serde_json::Value, crate::codec::protocol::IrError> {
+        use crate::codec::carry::Member;
+        use crate::codec::json::{legacy, RawJson};
+        use crate::codec::wire::{Arr, Clash, NumOut, Obj};
 
+        // Each array member is written by the W0 writer where the tree writer built it, so its
+        // drops are noted in the same order; the record below copies it in key order.
+        // systemInstruction: `{parts:[{text}]}`, nothing when no block is text.
+        let mut system = None;
         if !req.system.is_empty() {
-            let parts: Vec<_> = req
-                .system
-                .iter()
-                .enumerate()
-                .filter_map(|(block_index, block)| {
-                    let _block_origin =
-                        crate::codec::drops::block_scope(req.block_origins.system.get(block_index));
-                    match block {
-                        crate::codec::ir::IrBlock::Text { text, .. } => {
-                            Some(serde_json::json!({ (keys::TEXT): text }))
-                        }
-
-                        _ => {
-                            crate::codec::drops::writer_drop!(
-                            crate::codec::drops::block(block.kind_name()),
-                            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                            [],
-                            "dropping non-text system block on Gemini egress: systemInstruction \
-                             carries text only"
+            let mut any_text = false;
+            let written = RawJson::written(|out| {
+                let mut instruction = Obj::open(out);
+                if let Some(mut parts) = instruction.arr(FIELD_PARTS) {
+                    for (block_index, block) in req.system.iter().enumerate() {
+                        let _block_origin = crate::codec::drops::block_scope(
+                            req.block_origins.system.get(block_index),
                         );
-                            None
+                        match block {
+                            crate::codec::ir::IrBlock::Text { text, .. } => {
+                                let mut part = parts.obj();
+                                part.str(keys::TEXT, text);
+                                part.close();
+                            }
+
+                            _ => {
+                                crate::codec::drops::writer_drop!(
+                                    crate::codec::drops::block(block.kind_name()),
+                                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                                    [],
+                                    "dropping non-text system block on Gemini egress: \
+                                     systemInstruction carries text only"
+                                );
+                            }
                         }
                     }
-                })
-                .collect();
-            if !parts.is_empty() {
-                out.insert(
-                    FIELD_SYSTEM_INSTRUCTION.to_string(),
-                    keyed(FIELD_PARTS, serde_json::Value::Array(parts)),
-                );
+                    any_text = !parts.is_empty();
+                    parts.close();
+                }
+                instruction.close();
+            });
+            if any_text {
+                system = Some(written);
             }
         }
 
@@ -186,262 +208,47 @@ impl ProtocolWriter for GeminiWriter {
             }
         }
 
-        let mut contents_arr: Vec<serde_json::Value> = Vec::new();
-        for (message_index, msg) in req.messages.iter().enumerate() {
-            let _message_origins = req
-                .block_origins
-                .messages
-                .get(message_index)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+        // contents: one `{parts, role}` per non-system message, nothing when there is none.
+        let mut any_content = false;
+        let contents = RawJson::written(|out| {
+            let mut contents = Arr::open(out);
+            for (message_index, msg) in req.messages.iter().enumerate() {
+                let _message_origins = req
+                    .block_origins
+                    .messages
+                    .get(message_index)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
 
-            let role_str = match msg.role {
-                crate::codec::ir::IrRole::User => keys::USER,
-                crate::codec::ir::IrRole::Assistant => keys::MODEL,
+                let role_str = match msg.role {
+                    crate::codec::ir::IrRole::User => keys::USER,
+                    crate::codec::ir::IrRole::Assistant => keys::MODEL,
 
-                crate::codec::ir::IrRole::Tool => keys::USER,
-                crate::codec::ir::IrRole::System => continue,
-            };
+                    crate::codec::ir::IrRole::Tool => keys::USER,
+                    crate::codec::ir::IrRole::System => continue,
+                };
 
-            let mut parts_arr: Vec<serde_json::Value> = Vec::new();
-            for (block_index, block) in msg.content.iter().enumerate() {
-                let _block_origin =
-                    crate::codec::drops::block_scope(_message_origins.get(block_index));
-
-                match block {
-
-                    b @ crate::codec::ir::IrBlock::Text { .. } if b.is_citation_carrier() => {}
-                    crate::codec::ir::IrBlock::Text { text, .. } => {
-                        parts_arr.push(serde_json::json!({ (keys::TEXT): text }))
+                let mut content = contents.obj();
+                if let Some(mut parts) = content.arr(FIELD_PARTS) {
+                    for (block_index, block) in msg.content.iter().enumerate() {
+                        let _block_origin =
+                            crate::codec::drops::block_scope(_message_origins.get(block_index));
+                        write_content_part(&mut parts, block, &tool_name_by_id);
                     }
-                    crate::codec::ir::IrBlock::ToolUse {
-                        id,
-                        name,
-                        input,
-                        thought_signature,
-                        ..
-                    } => {
-
-
-
-
-
-
-
-
-
-
-                        parts_arr.push(function_call_part(
-                            id,
-                            name,
-                            coerce_tool_args(input),
-                            thought_signature.as_deref(),
-                        ))
+                    if parts.is_empty() {
+                        let mut part = parts.obj();
+                        part.str(keys::TEXT, "");
+                        part.close();
                     }
-                    crate::codec::ir::IrBlock::ToolResult {
-                        tool_use_id,
-                        content,
-                        is_error,
-                        ..
-                    } => {
-
-
-
-
-
-                        let known_call = tool_name_by_id.get(tool_use_id.as_str()).copied();
-                        let name: &str = known_call.unwrap_or(tool_use_id.as_str());
-                        // The text blocks, joined by a space: one block (the usual result) is
-                        // borrowed as is, and only a multi-block result is copied, once.
-                        let mut texts = content.iter().filter_map(|b| match b {
-                            crate::codec::ir::IrBlock::Text { text, .. } => Some(text.as_str()),
-                            _ => None,
-                        });
-                        let response_text: std::borrow::Cow<'_, str> =
-                            match (texts.next(), texts.next()) {
-                                (None, _) => std::borrow::Cow::Borrowed(""),
-                                (Some(only), None) => std::borrow::Cow::Borrowed(only),
-                                (Some(first), Some(second)) => {
-                                    let mut joined =
-                                        String::with_capacity(first.len() + 1 + second.len());
-                                    joined.push_str(first);
-                                    for text in std::iter::once(second).chain(texts) {
-                                        joined.push(' ');
-                                        joined.push_str(text);
-                                    }
-                                    std::borrow::Cow::Owned(joined)
-                                }
-                            };
-
-                        let mut json_values = content.iter().filter_map(|b| match b {
-                            crate::codec::ir::IrBlock::Json(v) => Some(v),
-                            _ => None,
-                        });
-                        let payload: serde_json::Value = match json_values.next() {
-                            None => crate::codec::json::legacy::parse_str(&response_text)
-                                .unwrap_or_else(|_| serde_json::json!(response_text)),
-                            Some(first) if response_text.is_empty() => match json_values.next() {
-                                None => first.clone(),
-                                Some(second) => {
-                                    let mut many = vec![first.clone(), second.clone()];
-                                    many.extend(json_values.cloned());
-                                    serde_json::Value::Array(many)
-                                }
-                            },
-                            Some(first) => {
-                                let mut all = vec![serde_json::json!(response_text), first.clone()];
-                                all.extend(json_values.cloned());
-                                serde_json::Value::Array(all)
-                            }
-                        };
-                        let response_val: serde_json::Value = if *is_error {
-                            match payload {
-                                serde_json::Value::Object(o) if o.contains_key(keys::ERROR_WORD) => {
-                                    serde_json::Value::Object(o)
-                                }
-                                serde_json::Value::Null => serde_json::json!({ (keys::ERROR_WORD): {} }),
-                                other => keyed(keys::ERROR_WORD, other),
-                            }
-                        } else if payload.is_object() {
-                            payload
-                        } else if payload.is_null() {
-                            serde_json::json!({})
-                        } else {
-                            keyed(keys::OUTPUT, payload)
-                        };
-                        let mut fr_obj = serde_json::Map::new();
-
-
-                        if known_call.is_some() && !tool_use_id.is_empty() {
-                            fr_obj.insert(keys::ID.to_string(), serde_json::json!(tool_use_id));
-                        }
-                        fr_obj.insert(keys::NAME.to_string(), serde_json::json!(name));
-                        fr_obj.insert(keys::RESPONSE.to_string(), response_val);
-
-
-                        let media_parts: Vec<serde_json::Value> =
-                            content.iter().enumerate().filter_map(|(index, block)| crate::codec::drops::with_child_origin(index, || write_gemini_media_part(block))).collect();
-                        if !media_parts.is_empty() {
-                            fr_obj.insert(FIELD_PARTS.to_string(), serde_json::Value::Array(media_parts));
-                        }
-                        parts_arr.push(keyed(FIELD_FUNCTION_RESPONSE, serde_json::Value::Object(fr_obj)))
-                    }
-                    crate::codec::ir::IrBlock::Image { source, .. } => match source {
-
-
-
-
-
-
-
-                        crate::codec::ir::IrImageSource::UrlWithMime { url, media_type } => parts_arr.push(serde_json::json!({
-                            (FIELD_FILE_DATA): { (FIELD_FILE_URI): url, (FIELD_MIME_TYPE): media_type }
-                        })),
-                        crate::codec::ir::IrImageSource::Url(uri) => parts_arr.push(serde_json::json!({
-                            (FIELD_FILE_DATA): { (FIELD_FILE_URI): uri, (FIELD_MIME_TYPE): gemini_image_mime_for_url(uri) }
-                        })),
-
-                        crate::codec::ir::IrImageSource::Base64 { media_type, data } => {
-                            parts_arr.push(serde_json::json!({
-                                (FIELD_INLINE_DATA): { (FIELD_MIME_TYPE): media_type, (keys::DATA): data }
-                            }))
-                        }
-
-
-                        crate::codec::ir::IrImageSource::Vendor { .. } => {
-                            crate::codec::drops::writer_drop!(
-                                crate::codec::drops::IMAGE,
-                                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                                [],
-                                "dropping unresolvable vendor-scoped image reference on Gemini \
-                                 egress: a file_id / s3Location has no cross-vendor analog");
-                        }
-                    },
-
-
-
-
-
-                    crate::codec::ir::IrBlock::Media { kind, source, .. } => match source {
-                        crate::codec::ir::IrImageSource::UrlWithMime { url, media_type } => parts_arr.push(serde_json::json!({
-                            (FIELD_FILE_DATA): { (FIELD_FILE_URI): url, (FIELD_MIME_TYPE): media_type }
-                        })),
-                        crate::codec::ir::IrImageSource::Url(uri) => {
-
-
-
-                            parts_arr.push(serde_json::json!({
-                                (FIELD_FILE_DATA): { (FIELD_FILE_URI): uri, (FIELD_MIME_TYPE): gemini_mime_for_kind(*kind) }
-                            }))
-                        }
-                        crate::codec::ir::IrImageSource::Base64 { media_type, data } => {
-                            parts_arr.push(serde_json::json!({
-                                (FIELD_INLINE_DATA): { (FIELD_MIME_TYPE): media_type, (keys::DATA): data }
-                            }))
-                        }
-                        crate::codec::ir::IrImageSource::Vendor { .. } => {
-                            crate::codec::drops::writer_drop!(
-                                crate::codec::drops::block(kind.as_str()),
-                                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                                [media_kind = kind.as_str(), ],
-                                "dropping attachment on Gemini egress: the source is a vendor-scoped \
-                                 file handle (an OpenAI/Anthropic file_id, a Bedrock s3Location) that \
-                                 Gemini's backend cannot resolve; the block is NOT emitted");
-                        }
-                    },
-                    crate::codec::ir::IrBlock::Json(_) | crate::codec::ir::IrBlock::HostedToolRecord { .. } => {
-
-                    }
-
-
-                    crate::codec::ir::IrBlock::Thinking { redacted: true, .. } => {}
-                    crate::codec::ir::IrBlock::Thinking {
-                        text,
-                        signature,
-                        signature_origin,
-                        ..
-                    } => {
-
-
-
-
-
-
-                        let mut part = serde_json::Map::new();
-                        part.insert(keys::TEXT.to_string(), serde_json::json!(text));
-                        part.insert(FIELD_THOUGHT.to_string(), serde_json::json!(true));
-                        match (signature, signature_origin) {
-                            (Some(sig), None | Some(crate::codec::ir::IrSignatureOrigin::Gemini)) => {
-                                part.insert(FIELD_THOUGHT_SIGNATURE.to_string(), serde_json::json!(sig));
-                            }
-                            (Some(_), Some(origin)) => crate::codec::drops::writer_drop!(
-                                crate::codec::drops::THINKING,
-                                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                                [?origin, ],
-                                "dropping a foreign reasoning signature on Gemini egress: only a \
-                                 Gemini-minted thoughtSignature is valid there"),
-                            (None, _) => {}
-                        }
-                        parts_arr.push(serde_json::Value::Object(part));
-                    }
+                    parts.close();
                 }
+                content.str(keys::ROLE, role_str);
+                content.close();
             }
-
-            if parts_arr.is_empty() {
-                parts_arr.push(serde_json::json!({ (keys::TEXT): "" }));
-            }
-            let mut content_obj = serde_json::Map::new();
-            content_obj.insert(keys::ROLE.to_string(), serde_json::json!(role_str));
-            content_obj.insert(FIELD_PARTS.to_string(), serde_json::Value::Array(parts_arr));
-            contents_arr.push(serde_json::Value::Object(content_obj));
-        }
-
-        if !contents_arr.is_empty() {
-            out.insert(
-                FIELD_CONTENTS.to_string(),
-                serde_json::Value::Array(contents_arr),
-            );
-        }
+            any_content = !contents.is_empty();
+            contents.close();
+        });
+        let contents = any_content.then_some(contents);
 
         super::super::ir_encode::warn_dropped_tool_strict(&req.tools, COUNT_LABEL);
 
@@ -454,46 +261,43 @@ impl ProtocolWriter for GeminiWriter {
         };
         let has_func_tools = req.tools.iter().any(offered);
         let hosted_entries = write_gemini_hosted_tools(&req.hosted_tools);
-        if has_func_tools || !hosted_entries.is_empty() {
-            let func_decls: Vec<_> = req
-                .tools
-                .iter()
-                .filter(|tool| offered(tool))
-                .map(|tool| {
-                    let mut obj = serde_json::Map::new();
-                    obj.insert(keys::NAME.to_string(), serde_json::json!(tool.name));
-                    if let Some(desc) = &tool.description {
-                        obj.insert(keys::DESCRIPTION.to_string(), serde_json::json!(desc));
+        // tools: the offered function declarations in one entry, then one `{key: {}}` per hosted tool.
+        let tools = (has_func_tools || !hosted_entries.is_empty()).then(|| {
+            RawJson::written(|out| {
+                let mut entries = Arr::open(out);
+                if has_func_tools {
+                    let mut entry = entries.obj();
+                    if let Some(mut decls) = entry.arr(FIELD_FUNCTION_DECLARATIONS) {
+                        for tool in req.tools.iter().filter(|tool| offered(tool)) {
+                            let mut decl = decls.obj();
+                            if let Some(desc) = &tool.description {
+                                decl.str(keys::DESCRIPTION, desc);
+                            }
+                            decl.str(keys::NAME, &tool.name);
+                            legacy::put(
+                                decl.key(keys::PARAMETERS),
+                                &sanitize_gemini_schema(&resolve_gemini_schema_refs(
+                                    &tool.input_schema,
+                                )),
+                            );
+                            decl.close();
+                        }
+                        decls.close();
                     }
+                    entry.close();
+                }
+                for key in &hosted_entries {
+                    let mut entry = entries.obj();
+                    if let Some(hosted) = entry.obj(key) {
+                        hosted.close();
+                    }
+                    entry.close();
+                }
+                entries.close();
+            })
+        });
 
-                    obj.insert(
-                        keys::PARAMETERS.to_string(),
-                        sanitize_gemini_schema(&resolve_gemini_schema_refs(&tool.input_schema)),
-                    );
-                    serde_json::Value::Object(obj)
-                })
-                .collect();
-
-            let mut tool_entries = Vec::with_capacity(1 + hosted_entries.len());
-            if !func_decls.is_empty() {
-                tool_entries.push(keyed(
-                    FIELD_FUNCTION_DECLARATIONS,
-                    serde_json::Value::Array(func_decls),
-                ));
-            }
-            tool_entries.extend(hosted_entries);
-            out.insert(
-                keys::TOOLS.to_string(),
-                serde_json::Value::Array(tool_entries),
-            );
-        }
-
-        let mut tool_config = req
-            .extra
-            .get(keys::TOOL_CONFIG)
-            .and_then(|tc| tc.as_object())
-            .cloned()
-            .unwrap_or_default();
+        let mut function_calling = None;
         if let Some(tc) = &req.tool_choice {
             if !has_func_tools {
                 crate::codec::drops::writer_drop!(
@@ -505,20 +309,13 @@ impl ProtocolWriter for GeminiWriter {
                      carried it were stripped on the cross-protocol seam)"
                 );
             } else {
-                let fcc = match (tc, &req.allowed_tools) {
+                function_calling = Some(match (tc, &req.allowed_tools) {
                     (crate::codec::ir::IrToolChoice::Required, Some(names)) => {
                         serde_json::json!({(keys::MODE): GEMINI_ANY, (FIELD_ALLOWED_FUNCTION_NAMES): names})
                     }
                     _ => write_gemini_tool_choice(tc),
-                };
-                tool_config.insert(FIELD_FUNCTION_CALLING_CONFIG.to_string(), fcc);
+                });
             }
-        }
-        if !tool_config.is_empty() {
-            out.insert(
-                keys::TOOL_CONFIG.to_string(),
-                serde_json::Value::Object(tool_config),
-            );
         }
 
         if req.parallel_tool_calls.is_some() {
@@ -531,41 +328,41 @@ impl ProtocolWriter for GeminiWriter {
             );
         }
 
-        let mut gen_config = req
-            .extra
-            .get(FIELD_GENERATION_CONFIG)
-            .and_then(|gc| gc.as_object())
-            .cloned()
-            .unwrap_or_default();
-        if let Some(max_tokens) = req.max_tokens {
-            gen_config.insert(
-                FIELD_MAX_OUTPUT_TOKENS.to_string(),
-                serde_json::json!(max_tokens),
-            );
-        }
+        let mut scratch = crate::codec::wire::Scratch::default();
+        // The caller's own `generationConfig` / `toolConfig`: an object, or nothing.
+        let caller_object = |name: &str| req.extra.get(name).filter(|value| value.is_object());
+        let caller_has = |name: &str, key: &str| {
+            caller_object(name).is_some_and(|value| value.get(key).is_some())
+        };
+        let caller_filled = |name: &str| {
+            caller_object(name)
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|object| !object.is_empty())
+        };
 
-        out.insert(
-            FIELD_GENERATION_CONFIG.to_string(),
-            serde_json::Value::Object(gen_config),
-        );
-        crate::codec::carry::write_fields(
+        // The carried rows: top-level ones into the pass-through members, `generationConfig.*`
+        // into its record, which the writer's own members join (they win over the caller's).
+        let mut gen_config = crate::codec::carry::Record::new();
+        let mut rest = crate::codec::json::Extra::new();
+        crate::codec::carry::write_fields_split(
             super::map::REQUEST,
             req,
             crate::codec::carry::Egress::default(),
-            &mut out,
+            &mut rest,
+            Some((FIELD_GENERATION_CONFIG, &mut gen_config)),
+            &mut scratch,
         );
-        let mut gen_config = match out.remove(FIELD_GENERATION_CONFIG) {
-            Some(serde_json::Value::Object(gc)) => gc,
-            _ => serde_json::Map::new(),
-        };
+        if let Some(max_tokens) = req.max_tokens {
+            gen_config.insert(
+                FIELD_MAX_OUTPUT_TOKENS,
+                Member::Num(NumOut::U64(u64::from(max_tokens))),
+            );
+        }
 
         if req.top_logprobs.is_some() {
-            gen_config.insert(FIELD_RESPONSE_LOGPROBS.to_string(), serde_json::json!(true));
+            gen_config.insert(FIELD_RESPONSE_LOGPROBS, Member::Bool(true));
         } else if let Some(logprobs) = req.logprobs {
-            gen_config.insert(
-                FIELD_RESPONSE_LOGPROBS.to_string(),
-                serde_json::json!(logprobs),
-            );
+            gen_config.insert(FIELD_RESPONSE_LOGPROBS, Member::Bool(logprobs));
         }
         if let Some(top_logprobs) = req.top_logprobs {
             const GEMINI_MAX_TOP_LOGPROBS: u32 = 5;
@@ -580,7 +377,7 @@ impl ProtocolWriter for GeminiWriter {
             }
 
             if clamped >= 1 {
-                gen_config.insert(keys::LOGPROBS.to_string(), serde_json::json!(clamped));
+                gen_config.insert(keys::LOGPROBS, Member::Num(NumOut::U64(u64::from(clamped))));
             }
         }
 
@@ -608,39 +405,37 @@ impl ProtocolWriter for GeminiWriter {
                 other => other.to_budget(table).map(i64::from),
             };
 
-            if let (Some(budget), false) = (budget, gen_config.contains_key(FIELD_THINKING_CONFIG))
-            {
-                let thinking_config = if matches!(ask, crate::codec::ir::IrReasoningAsk::Off) {
-                    serde_json::json!({(FIELD_THINKING_BUDGET): budget})
-                } else {
-                    serde_json::json!({(FIELD_THINKING_BUDGET): budget, "includeThoughts": true})
-                };
-                gen_config.insert(FIELD_THINKING_CONFIG.to_string(), thinking_config);
+            // The caller's own thinkingConfig is kept as it is.
+            if let (Some(budget), false) = (
+                budget,
+                caller_has(FIELD_GENERATION_CONFIG, FIELD_THINKING_CONFIG),
+            ) {
+                let include = !matches!(ask, crate::codec::ir::IrReasoningAsk::Off);
+                let thinking = RawJson::written(|out| {
+                    let mut thinking = Obj::open(out);
+                    if include {
+                        thinking.bool(FIELD_INCLUDE_THOUGHTS, true);
+                    }
+                    thinking.i64(FIELD_THINKING_BUDGET, budget);
+                    thinking.close();
+                });
+                gen_config.insert(FIELD_THINKING_CONFIG, Member::Raw(thinking));
             }
         }
 
         if let Some(rf) = &req.response_format {
-            write_gemini_response_format(&mut gen_config, rf);
+            write_gemini_response_format(&mut gen_config, rf, &mut scratch);
         }
 
         if let Some(modalities) = &req.output_modalities {
-            if !gen_config.contains_key(FIELD_RESPONSE_MODALITIES) {
-                gen_config.insert(
-                    FIELD_RESPONSE_MODALITIES.to_string(),
-                    write_gemini_response_modalities(modalities),
-                );
+            if !caller_has(FIELD_GENERATION_CONFIG, FIELD_RESPONSE_MODALITIES) {
+                let words =
+                    RawJson::written(|out| write_gemini_response_modalities(out, modalities));
+                gen_config.insert(FIELD_RESPONSE_MODALITIES, Member::Raw(words));
             }
         }
-        if !gen_config.is_empty() {
-            out.insert(
-                FIELD_GENERATION_CONFIG.to_string(),
-                serde_json::Value::Object(gen_config),
-            );
-        }
 
-        if let Some(metadata) = &req.metadata {
-            out.insert(FIELD_LABELS.to_string(), write_gemini_labels(metadata));
-        }
+        let labels = req.metadata.as_deref().map(write_gemini_labels);
 
         crate::codec::carry::warn_drops(
             super::map::REQUEST,
@@ -649,14 +444,65 @@ impl ProtocolWriter for GeminiWriter {
             req,
         );
 
+        // The caller's unknown members over the carried ones (a shared name keeps the caller's
+        // value, as when it was inserted last); its generationConfig / toolConfig are written
+        // under the writer's own below.
         for (key, value) in &req.extra {
             if key == FIELD_GENERATION_CONFIG || key == keys::TOOL_CONFIG {
                 continue;
             }
-            out.insert(key.clone(), value.clone());
+            rest.insert(
+                std::borrow::Cow::Owned(key.clone()),
+                legacy::raw(value, &mut scratch),
+            );
         }
 
-        serde_json::Value::Object(out)
+        let mut bytes = Vec::new();
+        let mut obj = Obj::open_over_extra(&mut bytes, &rest, &[], Clash::RestWins);
+        if let Some(contents) = &contents {
+            obj.canon(FIELD_CONTENTS, contents.canon());
+        }
+        if !gen_config.is_empty() || caller_filled(FIELD_GENERATION_CONFIG) {
+            let over = caller_object(FIELD_GENERATION_CONFIG)
+                .map_or_else(RawJson::empty_object, |gc| legacy::raw(gc, &mut scratch));
+            if let Some(mut config) =
+                obj.obj_over(FIELD_GENERATION_CONFIG, over.canon(), &[], Clash::FixedWins)
+            {
+                for (key, member) in &gen_config {
+                    member.write_to(&mut config, key);
+                }
+                config.close();
+            }
+        }
+        if let Some(labels) = &labels {
+            legacy::put(obj.key(FIELD_LABELS), labels);
+        }
+        if let Some(system) = &system {
+            obj.canon(FIELD_SYSTEM_INSTRUCTION, system.canon());
+        }
+        if function_calling.is_some() || caller_filled(keys::TOOL_CONFIG) {
+            let over = caller_object(keys::TOOL_CONFIG)
+                .map_or_else(RawJson::empty_object, |tc| legacy::raw(tc, &mut scratch));
+            if let Some(mut config) =
+                obj.obj_over(keys::TOOL_CONFIG, over.canon(), &[], Clash::FixedWins)
+            {
+                if let Some(function_calling) = &function_calling {
+                    legacy::put(config.key(FIELD_FUNCTION_CALLING_CONFIG), function_calling);
+                }
+                config.close();
+            }
+        }
+        if let Some(tools) = &tools {
+            obj.canon(keys::TOOLS, tools.canon());
+        }
+        obj.close();
+
+        // The dialect trait still hands the exchange a tree (#13 F4 flips it to these bytes).
+        legacy::parse::<serde_json::Value>(&bytes).map_err(|_| crate::codec::protocol::IrError {
+            class: busbar_contract::upstream::StatusClass::ClientError,
+            provider_signal: Some("request encoding failed".into()),
+            retry_after: None,
+        })
     }
 
     /// Native Gemini error envelope: `{"error":{"code":<int>,"message":<msg>,"status":<UPPER_SNAKE>}}`.
@@ -1202,6 +1048,186 @@ fn function_call_part(
         part_obj.insert(FIELD_THOUGHT_SIGNATURE.to_string(), serde_json::json!(sig));
     }
     serde_json::Value::Object(part_obj)
+}
+
+/// One IR content block as its Gemini request part(s), written into `parts` by the W0 writer,
+/// members in key order. A block Gemini cannot carry writes nothing (dropped with a warn).
+fn write_content_part(
+    parts: &mut crate::codec::wire::Arr<'_>,
+    block: &crate::codec::ir::IrBlock,
+    tool_name_by_id: &foldhash::HashMap<&str, &str>,
+) {
+    use crate::codec::json::legacy;
+    match block {
+        b @ crate::codec::ir::IrBlock::Text { .. } if b.is_citation_carrier() => {}
+        crate::codec::ir::IrBlock::Text { text, .. } => {
+            let mut part = parts.obj();
+            part.str(keys::TEXT, text);
+            part.close();
+        }
+        crate::codec::ir::IrBlock::ToolUse {
+            id,
+            name,
+            input,
+            thought_signature,
+            ..
+        } => {
+            let mut part = parts.obj();
+            if let Some(mut call) = part.obj(FIELD_FUNCTION_CALL) {
+                super::put_tool_args(call.key(FIELD_ARGS), input);
+                if !id.is_empty() {
+                    call.str(keys::ID, id);
+                }
+                call.str(keys::NAME, name);
+                call.close();
+            }
+            if let Some(sig) = thought_signature.as_deref() {
+                part.str(FIELD_THOUGHT_SIGNATURE, sig);
+            }
+            part.close();
+        }
+        crate::codec::ir::IrBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+            ..
+        } => {
+            let known_call = tool_name_by_id.get(tool_use_id.as_str()).copied();
+            let name: &str = known_call.unwrap_or(tool_use_id.as_str());
+            // The text blocks, joined by a space: one block (the usual result) is
+            // borrowed as is, and only a multi-block result is copied, once.
+            let mut texts = content.iter().filter_map(|b| match b {
+                crate::codec::ir::IrBlock::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            });
+            let response_text: std::borrow::Cow<'_, str> = match (texts.next(), texts.next()) {
+                (None, _) => std::borrow::Cow::Borrowed(""),
+                (Some(only), None) => std::borrow::Cow::Borrowed(only),
+                (Some(first), Some(second)) => {
+                    let mut joined = String::with_capacity(first.len() + 1 + second.len());
+                    joined.push_str(first);
+                    for text in std::iter::once(second).chain(texts) {
+                        joined.push(' ');
+                        joined.push_str(text);
+                    }
+                    std::borrow::Cow::Owned(joined)
+                }
+            };
+
+            let mut json_values = content.iter().filter_map(|b| match b {
+                crate::codec::ir::IrBlock::Json(v) => Some(v),
+                _ => None,
+            });
+            let payload: serde_json::Value = match json_values.next() {
+                None => legacy::parse_str(&response_text)
+                    .unwrap_or_else(|_| serde_json::json!(response_text)),
+                Some(first) if response_text.is_empty() => match json_values.next() {
+                    None => first.clone(),
+                    Some(second) => {
+                        let mut many = vec![first.clone(), second.clone()];
+                        many.extend(json_values.cloned());
+                        serde_json::Value::Array(many)
+                    }
+                },
+                Some(first) => {
+                    let mut all = vec![serde_json::json!(response_text), first.clone()];
+                    all.extend(json_values.cloned());
+                    serde_json::Value::Array(all)
+                }
+            };
+            let response_val: serde_json::Value = if *is_error {
+                match payload {
+                    serde_json::Value::Object(o) if o.contains_key(keys::ERROR_WORD) => {
+                        serde_json::Value::Object(o)
+                    }
+                    serde_json::Value::Null => serde_json::json!({ (keys::ERROR_WORD): {} }),
+                    other => keyed(keys::ERROR_WORD, other),
+                }
+            } else if payload.is_object() {
+                payload
+            } else if payload.is_null() {
+                serde_json::json!({})
+            } else {
+                keyed(keys::OUTPUT, payload)
+            };
+
+            let mut part = parts.obj();
+            if let Some(mut response) = part.obj(FIELD_FUNCTION_RESPONSE) {
+                if known_call.is_some() && !tool_use_id.is_empty() {
+                    response.str(keys::ID, tool_use_id);
+                }
+                response.str(keys::NAME, name);
+                // The result's attachments (GEM-06); no `parts` member when it has none.
+                let before_media = response.mark();
+                if let Some(mut media) = response.arr(FIELD_PARTS) {
+                    for (index, block) in content.iter().enumerate() {
+                        crate::codec::drops::with_child_origin(index, || {
+                            super::put_gemini_media_part(&mut media, block)
+                        });
+                    }
+                    let none = media.is_empty();
+                    media.close();
+                    if none {
+                        response.undo(before_media);
+                    }
+                }
+                legacy::put(response.key(keys::RESPONSE), &response_val);
+                response.close();
+            }
+            part.close();
+        }
+        crate::codec::ir::IrBlock::Image { .. } => {
+            if !super::put_gemini_media_part(parts, block) {
+                crate::codec::drops::writer_drop!(
+                    crate::codec::drops::IMAGE,
+                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                    [],
+                    "dropping unresolvable vendor-scoped image reference on Gemini \
+                     egress: a file_id / s3Location has no cross-vendor analog"
+                );
+            }
+        }
+        crate::codec::ir::IrBlock::Media { kind, .. } => {
+            if !super::put_gemini_media_part(parts, block) {
+                crate::codec::drops::writer_drop!(
+                    crate::codec::drops::block(kind.as_str()),
+                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                    [media_kind = kind.as_str(),],
+                    "dropping attachment on Gemini egress: the source is a vendor-scoped \
+                     file handle (an OpenAI/Anthropic file_id, a Bedrock s3Location) that \
+                     Gemini's backend cannot resolve; the block is NOT emitted"
+                );
+            }
+        }
+        crate::codec::ir::IrBlock::Json(_) | crate::codec::ir::IrBlock::HostedToolRecord { .. } => {
+        }
+
+        crate::codec::ir::IrBlock::Thinking { redacted: true, .. } => {}
+        crate::codec::ir::IrBlock::Thinking {
+            text,
+            signature,
+            signature_origin,
+            ..
+        } => {
+            let mut part = parts.obj();
+            part.str(keys::TEXT, text);
+            part.bool(FIELD_THOUGHT, true);
+            match (signature, signature_origin) {
+                (Some(sig), None | Some(crate::codec::ir::IrSignatureOrigin::Gemini)) => {
+                    part.str(FIELD_THOUGHT_SIGNATURE, sig);
+                }
+                (Some(_), Some(origin)) => crate::codec::drops::writer_drop!(
+                    crate::codec::drops::THINKING,
+                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                    [?origin, ],
+                    "dropping a foreign reasoning signature on Gemini egress: only a \
+                     Gemini-minted thoughtSignature is valid there"
+                ),
+                (None, _) => {}
+            }
+            part.close();
+        }
+    }
 }
 
 /// The native `usageMetadata` RECONSTRUCTED from the normalized IR usage, shared by the stream's
