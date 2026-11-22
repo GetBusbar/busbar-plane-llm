@@ -210,7 +210,7 @@ fn test_read_request() {
     {
         assert_eq!(id, "tool_123");
         assert_eq!(name, "get_weather");
-        match input.to_tree() {
+        match crate::codec::json::legacy::tree(input.canon().raw()) {
             serde_json::Value::Object(obj) => {
                 assert_eq!(obj.get("city"), Some(&serde_json::json!("San Francisco")));
             }
@@ -322,7 +322,7 @@ fn test_read_response_decode() {
     {
         assert_eq!(id, "tu_1");
         assert_eq!(name, "get_weather");
-        match input.to_tree() {
+        match crate::codec::json::legacy::tree(input.canon().raw()) {
             serde_json::Value::Object(obj) => {
                 assert_eq!(obj.get("city"), Some(&serde_json::json!("SF")));
             }
