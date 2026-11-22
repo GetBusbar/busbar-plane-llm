@@ -1,17 +1,17 @@
 <!-- fleet:header:begin (rendered by `busbar-release plugin heal` from example-private/busbar-release template/ and busbar's plugins.yaml; edit it there) -->
-# busbar-plane-llm
+# busbar-plane-models
 
 First-party signed kind:plane plugin cdylib: the llm plane, packaged as a droppable busbar plugin. Drop the signed tarball into plugins/.
 
 | kind | alias | crate | busbar | license |
 |---|---|---|---|---|
-| `plane` | `llm` | `busbar-plane-llm-plugin` | 1.6.0 (pinned in `.busbar-ref`) | Apache-2.0 |
+| `plane` | `llm` | `busbar-plane-models-plugin` | 1.6.0 (pinned in `.busbar-ref`) | Apache-2.0 |
 
 <!-- fleet:header:end -->
 
 ## What it is for
 
-`busbar-plane-llm` is a `kind: plane` busbar plugin.
+`busbar-plane-models` is a `kind: plane` busbar plugin.
 
 ## Config
 
@@ -20,16 +20,16 @@ Configured under the `llm` module name.
 ## Build
 
 ```bash
-cargo build --release -p busbar-plane-llm-plugin
+cargo build --release -p busbar-plane-models-plugin
 ```
 
 ## Tests
 
 ```bash
-cargo build --locked -p busbar-plane-llm-plugin
+cargo build --locked -p busbar-plane-models-plugin
 case "$(uname -s)" in
-  Darwin) plugin_image=libbusbar_plane_llm_plugin.dylib ;;
-  Linux) plugin_image=libbusbar_plane_llm_plugin.so ;;
+  Darwin) plugin_image=libbusbar_plane_models_plugin.dylib ;;
+  Linux) plugin_image=libbusbar_plane_models_plugin.so ;;
   *) echo "Set BUSBAR_PLUGIN_CDYLIB to this platform's fresh plugin image" >&2; exit 1 ;;
 esac
 export BUSBAR_PLUGIN_CDYLIB="$(cd "${CARGO_TARGET_DIR:-target}/debug" && pwd)/$plugin_image"
