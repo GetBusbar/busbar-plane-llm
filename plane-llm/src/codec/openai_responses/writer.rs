@@ -373,15 +373,8 @@ impl ResponsesWriter {
                             crate::codec::ir::IrBlock::ToolUse {
                                 id, name, input, ..
                             } => {
-                                let args_str =
-                                    crate::codec::dialect::tool_arguments_to_string(input);
                                 flush_content(&mut content_arr, &mut input_arr);
-                                input_arr.push(json!({
-                                    (keys::TYPE): ITEM_TYPE_FUNCTION_CALL,
-                                    (CALL_ID): id,
-                                    (keys::NAME): name,
-                                    (keys::ARGUMENTS): args_str
-                                }));
+                                input_arr.push(function_call_item(None, id, name, input));
                             }
                             crate::codec::ir::IrBlock::ToolResult {
                                 tool_use_id,
@@ -1364,16 +1357,10 @@ impl ResponsesWriter {
                 crate::codec::ir::IrBlock::ToolUse {
                     id, name, input, ..
                 } => {
-                    let args_str = crate::codec::dialect::tool_arguments_to_string(input);
-                    output_arr.push(json!({
-                        (keys::TYPE): ITEM_TYPE_FUNCTION_CALL,
-                        // Native function_call items carry an item `id` (`fc_…`) distinct from
-                        // `call_id`, as the streaming `done` emits; the IR has none, so synthesize one.
-                        (keys::ID): synthesize_item_id(host, ITEM_ID_PREFIX_FC)?,
-                        (CALL_ID): id,
-                        (keys::NAME): name,
-                        (keys::ARGUMENTS): args_str
-                    }));
+                    // Native function_call items carry an item `id` (`fc_…`) distinct from
+                    // `call_id`, as the streaming `done` emits; the IR has none, so synthesize one.
+                    let item_id = synthesize_item_id(host, ITEM_ID_PREFIX_FC)?;
+                    output_arr.push(function_call_item(Some(&item_id), id, name, input));
                 }
 
                 crate::codec::ir::IrBlock::Thinking {
@@ -1684,6 +1671,32 @@ fn drop_response_block(block: &crate::codec::ir::IrBlock) {
         [],
         "dropping an answer block on Responses egress: no native output item"
     );
+}
+
+/// A `function_call` item (`{"arguments":..,"call_id":..,"id":..,"name":..,"type":..}`; `id` only
+/// on an output item), written on the wire with its arguments through
+/// [`crate::codec::dialect::write_tool_arguments`] and read back as a tree for this writer, which
+/// still builds one. At F4 the writer opens the item in its own `Obj` and this goes.
+fn function_call_item(
+    item_id: Option<&str>,
+    call_id: &str,
+    name: &str,
+    input: &crate::codec::json::RawJson,
+) -> Value {
+    let mut bytes = Vec::new();
+    let mut obj = crate::codec::wire::Obj::open(&mut bytes);
+    crate::codec::dialect::write_tool_arguments(&mut obj, keys::ARGUMENTS, input);
+    obj.str(CALL_ID, call_id);
+    if let Some(item_id) = item_id {
+        obj.str(keys::ID, item_id);
+    }
+    obj.str(keys::NAME, name);
+    obj.str(keys::TYPE, ITEM_TYPE_FUNCTION_CALL);
+    obj.close();
+    legacy::parse::<Value>(&bytes).unwrap_or_else(|_| {
+        // TODO(cold): the writer's own text always reads back; an unreadable one is the empty object.
+        json!({})
+    })
 }
 
 /// Put `value` under `key`, merging into an object already there (the carry table writes paths such as
