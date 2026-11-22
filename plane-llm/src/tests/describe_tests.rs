@@ -700,7 +700,7 @@ fn the_head_rules_are_the_ladders_head_rung() {
         .filter(|r| !read_by_ladder(r.id))
         .map(|r| r.path)
         .collect();
-    for path in ["/{pool}/v1/messages", "/{provider}/{model}/v1/messages"] {
+    for path in ["/{name}/v1/messages", "/{name}/{model}/v1/messages"] {
         assert!(unread.contains(&path), "{path} is read ahead of the ladder");
     }
     for path in [
