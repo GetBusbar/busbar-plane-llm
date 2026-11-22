@@ -33,7 +33,7 @@ fuzz_target!(|data: &[u8]| {
     };
 
     // The dialect's declared embeddings reader, as its registration row names it.
-    let reader = busbar_plane_llm::codec::proto_codec::entry_of(proto)
+    let reader = busbar_plane_models::codec::proto_codec::entry_of(proto)
         .and_then(|d| d.leaf.embeddings.as_ref())
         .map(|c| c.read_request);
     if let Some(read) = reader {
