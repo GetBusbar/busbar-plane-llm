@@ -1,0 +1,1 @@
+{"format":2,"interactions":{"models":{"entry":{"account_namespace":"acct","pricing_modes":["standard"]}}},"limits":{"default_max_tokens":23,"reasoning_effort_budgets":{"low":2048},"request_body_max_bytes":999},"webhooks":{"openai_responses":true}}

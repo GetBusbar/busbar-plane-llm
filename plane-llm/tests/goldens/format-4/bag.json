@@ -1,0 +1,1 @@
+{"discovery":{"codex":{"profiles":[],"version":1}},"format":4,"pools":{"fast":{"members":["haiku"]},"limits":{"default_max_tokens":100},"models":{"haiku":{"provider":"anthropic"}}},"webhooks":{"openai_responses":true}}
