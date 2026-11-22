@@ -12,7 +12,7 @@
 
 use busbar_plugin_abi::plane::{self, tag, DaFamilyRec, RouteCallerRec, RouteRec, UsageClassRec};
 use busbar_plugin_abi::plugin::Describe;
-use busbar_plugin_abi::records::{tag as rec, Pod, Reply, Writer};
+use busbar_plugin_abi::records::{tag as rec, FormatsRec, Pod, Reply, Writer, FMT_NARRATES};
 
 use crate::codec::ir::open_class::OPEN_CLASSES;
 use crate::dialect::DIALECTS;
@@ -667,13 +667,25 @@ pub(crate) fn session_ceiling_item() -> Vec<u8> {
     body_of(&rec, &[])
 }
 
+/// D_FORMATS: the bag format this plane writes (`settings::FORMAT`), the oldest it converts (0, the 1.5.5
+/// block), no data of its own, and `FMT_NARRATES` (D295: it answers the `narrate` call with its boot lines).
+const FORMATS: FormatsRec = FormatsRec {
+    settings: crate::settings::FORMAT as u32,
+    settings_oldest: 0,
+    data: 0,
+    data_oldest: 0,
+    flags: FMT_NARRATES,
+    _r: 0,
+};
+
 /// Write everything the plane declares. A row that does not fit makes the whole answer FAILED F_LIMIT
 /// (the SDK's rule), never a short one.
 pub(crate) fn describe(d: &mut Describe<'_>) {
     d.schema(INSTANCE_SCHEMA)
         .methods(METHODS)
         .facts(plane::FB_PROBES)
-        .errors(ERRORS);
+        .errors(ERRORS)
+        .formats(FORMATS);
     d.item_text(tag::D_ROOT_TERM, crate::pools::ROOT_TERM);
     for &(from, into) in ADOPTED_ROOTS {
         // A row that does not fit sets the Describe's own full flag; nothing to do here.

@@ -29,6 +29,7 @@ mod discovery;
 mod exchange;
 mod host;
 mod migrate;
+mod narrate;
 mod observations;
 mod options;
 mod plane;

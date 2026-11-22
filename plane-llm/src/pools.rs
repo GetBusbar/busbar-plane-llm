@@ -90,7 +90,7 @@ pub mod error {
 
 /// The largest `max_concurrent` core's lane limiter holds: tokio's `Semaphore::MAX_PERMITS`
 /// (`usize::MAX >> 3`), the bound core applied to this key.
-const MAX_CONCURRENT: u64 = (usize::MAX >> 3) as u64;
+pub(crate) const MAX_CONCURRENT: u64 = (usize::MAX >> 3) as u64;
 /// The longest duration core's clock arithmetic holds (30 years, the async runtime's own "never"
 /// horizon), in milliseconds: the bound core applied to `attempt_timeout_ms`.
 const MAX_DURATION_MS: u64 = 30 * 365 * 86_400 * 1_000;
@@ -250,7 +250,7 @@ impl Block {
     }
 }
 
-fn is_pool_key(name: &str) -> bool {
+pub(crate) fn is_pool_key(name: &str) -> bool {
     name != MODELS && name != LIMITS && !SETTINGS.contains(&name) && !CORE_RESERVED.contains(&name)
 }
 
