@@ -607,6 +607,78 @@ impl CarrySink for MapSink<'_> {
     }
 }
 
+/// The pass-through sink: each value a row carries written once as text into the ordered map a
+/// writer opens its record over (`wire::Obj::open_over_extra`), numbers as the request holds them.
+/// A row whose path nests is gathered as a tree in `nested` and written when the walk ends.
+struct ExtraSink<'m> {
+    out: &'m mut crate::codec::json::Extra,
+    nested: Map<String, Value>,
+    req: &'m IrRequest,
+    scratch: &'m mut crate::codec::wire::Scratch,
+}
+
+impl CarrySink for ExtraSink<'_> {
+    fn put(&mut self, path: &[&'static str], value: Carried<'_>) -> bool {
+        use crate::codec::json::{legacy, RawJson};
+        use crate::codec::wire::{put_bool, put_num, put_str, Arr, NumOut};
+        let [key] = path else {
+            let value = match value {
+                Carried::Hook(hook) => match hook.write(self.req) {
+                    Some(value) => value,
+                    None => return false,
+                },
+                other => other.to_value(),
+            };
+            put(&mut self.nested, path, value);
+            return true;
+        };
+        let text = match value {
+            Carried::Bool(b) => RawJson::written(|out| put_bool(out, b)),
+            Carried::U64(n) => RawJson::written(|out| put_num(out, NumOut::U64(n))),
+            Carried::I64(n) => RawJson::written(|out| put_num(out, NumOut::I64(n))),
+            Carried::F64(n) => RawJson::written(|out| put_num(out, NumOut::F64(n))),
+            Carried::Str(s) => RawJson::written(|out| put_str(out, s)),
+            Carried::Strs(items) => RawJson::written(|out| {
+                let mut list = Arr::open(out);
+                for item in items {
+                    list.str(item);
+                }
+                list.close();
+            }),
+            // A map: a repeated name keeps its last value and members go in name order.
+            Carried::Pairs(_) => legacy::raw(&value.to_value(), self.scratch),
+            Carried::Hook(hook) => match hook.write(self.req) {
+                Some(value) => legacy::raw(&value, self.scratch),
+                None => return false,
+            },
+        };
+        self.out.insert(std::borrow::Cow::Borrowed(*key), text);
+        true
+    }
+}
+
+/// The write walk into the ordered map a writer opens its record over: every slot of `table` that
+/// `req` carries, through the row's modifiers, as [`write_fields`] writes it into a tree.
+pub fn write_fields_extra(
+    table: Table,
+    req: &IrRequest,
+    egress: Egress,
+    out: &mut crate::codec::json::Extra,
+    scratch: &mut crate::codec::wire::Scratch,
+) {
+    let mut sink = ExtraSink {
+        out,
+        nested: Map::new(),
+        req,
+        scratch,
+    };
+    write_fields_into(table, req, egress, &mut sink);
+    for (key, value) in &sink.nested {
+        let text = crate::codec::json::legacy::raw(value, sink.scratch);
+        sink.out.insert(std::borrow::Cow::Owned(key.clone()), text);
+    }
+}
+
 /// The wire value of `f` for `req` before any modifier, as the request holds it.
 fn carried_of<'a>(f: &Field, req: &'a IrRequest) -> Option<Carried<'a>> {
     match f.codec {

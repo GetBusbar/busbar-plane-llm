@@ -163,6 +163,15 @@ impl RawJson {
         kept
     }
 
+    /// One value a writer decided, written once by the `wire` writers (which write canonical
+    /// text: `put_*`, [`wire::Obj`], [`wire::Arr`]) into the allocation the IR keeps.
+    #[must_use]
+    pub fn written(write: impl FnOnce(&mut Vec<u8>)) -> RawJson {
+        let mut out = Vec::new();
+        write(&mut out);
+        Self(out.into_boxed_slice())
+    }
+
     /// The text, as a value a writer copies.
     #[must_use]
     pub fn canon(&self) -> Canon<'_> {
