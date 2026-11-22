@@ -142,19 +142,8 @@ leaf_op! {
 
 /// IR to Cohere v2 embed request wire ([`CohereEmbeddings::write_request`]).
 pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
-    let texts = match &r.input {
-        EmbInput::Text(v) => v.clone(),
-        other => {
-            crate::codec::drops::writer_drop!(
-                crate::codec::drops::member(keys::INPUT),
-                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                [dropped = 1,],
-                "Cohere embeddings input is text-only here; dropping a non-text embeddings \
-                 input ({other:?} kind) with no analog"
-            );
-            Vec::new()
-        }
-    };
+    let EmbInput::Text(texts) = &r.input;
+    let texts = texts.clone();
     let input_type = r.input_type.as_deref().unwrap_or("search_document");
 
     let embedding_types: Vec<&str> = if r.encoding_formats.is_empty() {

@@ -60,7 +60,6 @@ fn speech_carries_binary_out_and_char_or_token_billing() {
 }
 
 use crate::sdk::ir::facts::{ContentItem, IrFacts, OPAQUE_CONTENT_MARKER};
-use crate::sdk::operation::OpVerb;
 
 use crate::codec::test_host::screened;
 
@@ -74,11 +73,8 @@ fn transcription_projects_prompt_as_text_and_audio_as_opaque() {
         }),
         model: "whisper-1".into(),
         prompt: Some("proper nouns to expect".into()),
-        stream: true,
         ..Default::default()
     };
-    assert_eq!(IrFacts::verb(&req), OpVerb::TRANSCRIPTION);
-    assert!(IrFacts::wants_stream(&req));
     let items = req.content();
 
     assert!(matches!(items[0], ContentItem::Opaque { .. }));
@@ -96,10 +92,8 @@ fn speech_projects_input_instructions_and_speaker_names() {
         timbre: "alloy".into(),
         instructions: Some("speak cheerfully".into()),
         speakers: vec![("Dr. Smith".into(), "verse".into())],
-        stream: false,
         ..Default::default()
     };
-    assert_eq!(IrFacts::verb(&req), OpVerb::SPEECH);
     let screened = screened(&req.content());
 
     assert!(screened.iter().any(|t| t == "hello world"));

@@ -28,17 +28,11 @@ pub enum VectorData {
     Base64(String),
 }
 
-/// The input to embed. Text / token-arrays / images cover OpenAI/Cohere/Gemini/Bedrock; anything
-/// exotic (Cohere v2 `inputs` mixed content) rides `extra` for lossless round-trip.
+/// The input to embed: text only. Readers refuse token-array and image input, so the IR carries
+/// no such variant; anything exotic (Cohere v2 `inputs` mixed content) rides `extra`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EmbInput {
     Text(Vec<String>),
-    /// Cohere/Gemini/Bedrock accept token-array input; no 1.5.0 ingress reader constructs this
-    /// variant yet, but the superset IR must be able to express it once one does.
-    Tokens(Vec<Vec<u32>>),
-    /// Cohere/Gemini/Bedrock accept image input for embedding; no 1.5.0 ingress reader constructs
-    /// this variant yet, but the superset IR must be able to express it once one does.
-    Images(Vec<String>),
 }
 
 impl Default for EmbInput {
@@ -68,14 +62,6 @@ pub struct EmbeddingsReq {
 /// The embeddings family's walk, this IR's answer to [`crate::sdk::ir::facts::IrFacts`], the
 /// family-blind seam the shared pipeline (hook/gate/tap) reads a request through.
 impl crate::sdk::ir::facts::IrFacts for EmbeddingsReq {
-    fn verb(&self) -> crate::sdk::operation::OpVerb {
-        crate::sdk::operation::OpVerb::EMBEDDINGS
-    }
-
-    fn wants_stream(&self) -> bool {
-        false
-    }
-
     fn end_user(&self) -> Option<&str> {
         self.user.as_deref()
     }
@@ -85,41 +71,16 @@ impl crate::sdk::ir::facts::IrFacts for EmbeddingsReq {
     }
 
     fn content(&self) -> Vec<crate::sdk::ir::facts::ContentItem<'_>> {
-        use crate::sdk::ir::facts::{ContentItem, Slot, OPAQUE_CONTENT_MARKER};
+        use crate::sdk::ir::facts::{ContentItem, Slot};
         use std::borrow::Cow;
         let mut out = Vec::new();
-        match &self.input {
-            EmbInput::Text(strings) => {
-                for s in strings {
-                    out.push(ContentItem::Text {
-                        author: "user",
-                        slot: Slot::Turn(0),
-                        text: Cow::Borrowed(s.as_str()),
-                    });
-                }
-            }
-
-            EmbInput::Tokens(arrays) => {
-                for _ in arrays {
-                    out.push(ContentItem::Opaque {
-                        author: "user",
-                        slot: Slot::Turn(0),
-                        label: "tokens",
-                        marker: OPAQUE_CONTENT_MARKER,
-                    });
-                }
-            }
-
-            EmbInput::Images(images) => {
-                for _ in images {
-                    out.push(ContentItem::Opaque {
-                        author: "user",
-                        slot: Slot::Turn(0),
-                        label: "image",
-                        marker: OPAQUE_CONTENT_MARKER,
-                    });
-                }
-            }
+        let EmbInput::Text(strings) = &self.input;
+        for s in strings {
+            out.push(ContentItem::Text {
+                author: "user",
+                slot: Slot::Turn(0),
+                text: Cow::Borrowed(s.as_str()),
+            });
         }
 
         if let Some(title) = &self.title {

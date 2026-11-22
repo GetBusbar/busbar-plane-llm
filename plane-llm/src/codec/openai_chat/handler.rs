@@ -605,16 +605,6 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
     let input = match &r.input {
         EmbInput::Text(v) if v.len() == 1 => EmbeddingsInputWire::One(&v[0]),
         EmbInput::Text(v) => EmbeddingsInputWire::Many(v),
-        other => {
-            crate::codec::drops::writer_drop!(
-                crate::codec::drops::member(keys::INPUT),
-                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                [dropped = 1,],
-                "openai embeddings input is text-only here; dropping a non-text embeddings \
-                 input ({other:?} kind) with no analog"
-            );
-            EmbeddingsInputWire::Many(&[])
-        }
     };
     let body = EmbeddingsRequestWire {
         dimensions: r.dimensions,

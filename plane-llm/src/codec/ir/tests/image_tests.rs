@@ -56,19 +56,7 @@ fn billing_prefers_tokens_else_per_image() {
     assert!(ImageResp::default().billing().is_none());
 }
 
-#[test]
-fn variation_op_needs_no_prompt() {
-    let req = ImageReq {
-        op: ImageOp::Variation,
-        input_images: vec!["b64data".into()],
-        ..Default::default()
-    };
-    assert_eq!(req.op, ImageOp::Variation);
-    assert!(req.prompt.is_none());
-}
-
 use crate::sdk::ir::facts::{ContentItem, IrFacts, OPAQUE_CONTENT_MARKER};
-use crate::sdk::operation::OpVerb;
 
 use crate::codec::test_host::screened;
 
@@ -105,7 +93,6 @@ fn image_projection_covers_every_text_field() {
         weighted_prompts: vec![("WEIGHTED-TXT".into(), 1.0)],
         extra: Default::default(),
     };
-    assert_eq!(IrFacts::verb(&req), OpVerb::IMAGE);
     let items = req.content();
     let text = screened(&items).join("\u{0}");
 

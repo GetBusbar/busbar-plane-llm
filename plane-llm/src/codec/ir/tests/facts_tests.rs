@@ -330,9 +330,7 @@ fn the_shape_signals_come_from_the_normalized_ir() {
     };
     assert_eq!(r.facts_snapshot().shape().max_tokens, Some(128));
     assert!(!r.facts_snapshot().shape().has_tools);
-    assert!(r.facts_snapshot().wants_stream());
     assert_eq!(r.facts_snapshot().end_user(), Some("alice"));
-    assert_eq!(r.facts_snapshot().verb(), OpVerb::CHAT);
 }
 
 /// The marker is BYTE-IDENTICAL to the one the raw-body projection substitutes today.

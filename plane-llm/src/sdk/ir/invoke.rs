@@ -4,7 +4,6 @@
 //! THE INVOKE IR data — the `OpVerb::INVOKE` request/response pair.
 
 use super::SourceScopedExtra;
-use crate::sdk::operation::OpVerb;
 use crate::sdk::secret_json::SecretJson;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -139,15 +138,6 @@ pub struct InvokeResp {
 
 /// THE INVOCATION FAMILY'S WALK — this IR's answer to [`crate::sdk::ir::facts::IrFacts`], the
 impl crate::sdk::ir::facts::IrFacts for InvokeReq {
-    fn verb(&self) -> OpVerb {
-        OpVerb::INVOKE
-    }
-
-    /// An invocation is one exchange. The streaming question belongs to the operations that can
-    fn wants_stream(&self) -> bool {
-        false
-    }
-
     /// NO END-USER IDENTIFIER, and this is a statement about the protocol rather than an omission:
     fn end_user(&self) -> Option<&str> {
         None

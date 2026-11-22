@@ -75,32 +75,6 @@ fn embeddings_read_request_captures_input_text() {
 }
 
 #[test]
-fn embeddings_write_request_warns_on_dropped_non_text_input() {
-    use crate::codec::ir::embeddings::EmbeddingsReq;
-
-    let req = EmbeddingsReq {
-        input: EmbInput::Tokens(vec![vec![1, 2, 3]]),
-        ..Default::default()
-    };
-    let (cap, cap_subscriber) = warnings();
-    let subscriber = cap_subscriber.clone();
-    let out = tracing::dispatcher::with_default(&subscriber, || {
-        super::super::super::leaf_codec::embeddings_write_request("bedrock", &req)
-    });
-
-    let body: Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(body["inputText"], json!(""));
-
-    assert!(
-        diagnostic_texts(&cap)
-            .iter()
-            .any(|event| event.contains("dropping a non-text embeddings input")),
-        "a dropped non-text embeddings input must warn: {:?}",
-        diagnostic_texts(&cap)
-    );
-}
-
-#[test]
 fn embeddings_read_request_without_input_text_is_bad_request() {
     let err = super::super::super::leaf_codec::embeddings_read_request(
         "bedrock",

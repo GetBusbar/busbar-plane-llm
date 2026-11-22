@@ -7,15 +7,12 @@ use crate::codec::framework::ImageOutput;
 use crate::sdk::ir::SourceScopedExtra;
 use busbar_contract::billing::{Billing, TokenUsage};
 
-/// Which image operation. Support is non-uniform per model → unsupported `(op, model)` = 404.
+/// Which image operation: generation only. Readers refuse image edits and variations, so the IR
+/// carries no such variant. Support is non-uniform per model → unsupported `(op, model)` = 404.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ImageOp {
     #[default]
     Generate,
-    /// No egress writer emits anything but `/v1/images/generations`, so nothing constructs this yet; kept so the IR can express an edit.
-    Edit,
-    /// Nothing constructs this in production yet; kept for the same reason as `Edit`.
-    Variation,
 }
 
 /// Explicit pixel geometry (OpenAI string `"1024x1024"`/`"auto"`, Titan/SDXL width/height ints).
@@ -69,14 +66,6 @@ pub struct ImageReq {
 /// `image_projection_covers_every_text_field` test fails if a new `String` field lacks a projection
 /// decision.
 impl crate::sdk::ir::facts::IrFacts for ImageReq {
-    fn verb(&self) -> crate::sdk::operation::OpVerb {
-        crate::sdk::operation::OpVerb::IMAGE
-    }
-
-    fn wants_stream(&self) -> bool {
-        false
-    }
-
     fn end_user(&self) -> Option<&str> {
         self.user.as_deref()
     }

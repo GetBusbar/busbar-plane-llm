@@ -14,7 +14,6 @@ use crate::codec::ir::{IrReasoningAsk, IrRequest, IrResponse};
 use crate::sdk::ir::facts::IrFacts;
 use crate::sdk::ir::handle::sealed::Sealed;
 use crate::sdk::ir::handle::IrHandle;
-use crate::sdk::operation::OpVerb;
 use busbar_contract::billing::Billing;
 use busbar_contract::SlabBytes;
 use serde_json::Value;
@@ -340,12 +339,6 @@ impl Sealed for ChatReqHandle {}
 impl Sealed for ChatRespHandle {}
 
 impl IrHandle for ChatReqHandle {
-    fn verb(&self) -> OpVerb {
-        OpVerb::CHAT
-    }
-    fn wants_stream(&self) -> bool {
-        self.0.stream
-    }
     fn facts(&self) -> Box<dyn IrFacts + Send + Sync> {
         Box::new(self.0.facts_snapshot())
     }
@@ -398,9 +391,6 @@ impl IrHandle for ChatReqHandle {
 }
 
 impl IrHandle for ChatRespHandle {
-    fn verb(&self) -> OpVerb {
-        OpVerb::CHAT
-    }
     fn billing(&self) -> Option<Billing> {
         chat_usage(&self.0)
     }

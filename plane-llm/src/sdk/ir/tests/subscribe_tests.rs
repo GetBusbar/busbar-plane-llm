@@ -5,21 +5,18 @@
 
 use super::*;
 use crate::sdk::ir::facts::{ContentItem, IrFacts};
-use crate::sdk::operation::OpVerb;
 
 /// A subscription target: an opaque resource URI the IR carries verbatim.
 const TARGET: &str = "resource://inbox";
 
 #[test]
-fn subscribe_projects_target_name_and_never_streams() {
+fn subscribe_projects_target_name() {
     let req = SubscribeReq {
         intent: SubscribeIntent::Register,
         target: TARGET.into(),
         extra: Default::default(),
     };
-    assert_eq!(IrFacts::verb(&req), OpVerb::SUBSCRIBE);
 
-    assert!(!IrFacts::wants_stream(&req));
     let items = req.content();
     assert_eq!(items.len(), 1);
     assert!(matches!(items[0], ContentItem::Text { .. }));

@@ -7,33 +7,21 @@ pub mod handle_impl {
     use super::sealed;
     use crate::sdk::codec::{CodecHost, EgressWire, TranslatedResponse};
     use crate::sdk::ir::facts::IrFacts;
-    use crate::sdk::operation::OpVerb;
     use busbar_contract::billing::{Billing, TokenUsage};
     use busbar_contract::bounded::SlabBytes;
     use busbar_contract::codec::CodecError;
 
     /// The type-erased request/response an `OperationHandler` yields, now that the `IrReq`/`IrResp`
     pub trait IrHandle: sealed::Sealed + Send {
-        /// The semantic operation this handle carries — the closed registry vocabulary / metric label.
-        fn verb(&self) -> OpVerb;
-
-        /// Did the caller ask to stream? (request-side; response handles keep the `false` default.)
-        fn wants_stream(&self) -> bool {
-            false
-        }
-
         /// The neutral projection the shared pipeline (hooks/governance/taps) reads (request-side).
         fn facts(&self) -> Box<dyn IrFacts + Send + Sync> {
-            Box::new(crate::sdk::ir::facts::NeutralFacts(self.verb()))
+            Box::new(crate::sdk::ir::facts::NeutralFacts)
         }
 
         /// Apply an implementation-owned preparation context synchronously. The contract never
         fn prepare_for_egress(&mut self, _context: &dyn std::any::Any) -> Result<(), CodecError> {
             Ok(())
         }
-
-        /// Stamp the resolved wire model onto this request. Default no-op (URL-model ops carry none).
-        fn set_model(&mut self, _model: &str) {}
 
         /// Fail-closed guard: `Err(reason)` rejects a request the `egress_proto` dialect cannot
         fn egress_representable(&self, _egress_proto: &str) -> Result<(), String> {
