@@ -2,7 +2,7 @@
   "cells": [
     {
       "id": "llm|anthropic|anthropic|request|malformed",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "anthropic",
@@ -14,7 +14,7 @@
     },
     {
       "id": "llm|anthropic|anthropic|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "anthropic",
@@ -26,7 +26,7 @@
     },
     {
       "id": "llm|anthropic|anthropic|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "anthropic",
@@ -38,7 +38,7 @@
     },
     {
       "id": "llm|anthropic|anthropic|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "anthropic",
@@ -55,7 +55,7 @@
     },
     {
       "id": "llm|anthropic|anthropic|request|out_of_scope",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "anthropic",
@@ -67,7 +67,7 @@
     },
     {
       "id": "llm|anthropic|anthropic|request|over_budget",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "anthropic",
@@ -79,7 +79,7 @@
     },
     {
       "id": "llm|anthropic|anthropic|request|over_budget_total",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "anthropic",
@@ -91,7 +91,7 @@
     },
     {
       "id": "llm|anthropic|anthropic|request|stream_upstream_cut",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "anthropic",
@@ -108,7 +108,7 @@
     },
     {
       "id": "llm|anthropic|anthropic|request|stream_upstream_error@fixture",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "anthropic",
@@ -124,7 +124,7 @@
     },
     {
       "id": "llm|anthropic|anthropic|request|unauthenticated",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "anthropic",
@@ -136,7 +136,7 @@
     },
     {
       "id": "llm|anthropic|anthropic|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "anthropic",
@@ -149,7 +149,7 @@
     },
     {
       "id": "llm|anthropic|bedrock|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "bedrock",
@@ -161,7 +161,7 @@
     },
     {
       "id": "llm|anthropic|bedrock|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "bedrock",
@@ -173,7 +173,7 @@
     },
     {
       "id": "llm|anthropic|bedrock|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "bedrock",
@@ -190,7 +190,7 @@
     },
     {
       "id": "llm|anthropic|bedrock|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "bedrock",
@@ -203,7 +203,7 @@
     },
     {
       "id": "llm|anthropic|cohere|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "cohere",
@@ -215,7 +215,7 @@
     },
     {
       "id": "llm|anthropic|cohere|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "cohere",
@@ -227,7 +227,7 @@
     },
     {
       "id": "llm|anthropic|cohere|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "cohere",
@@ -244,7 +244,7 @@
     },
     {
       "id": "llm|anthropic|cohere|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "cohere",
@@ -257,7 +257,7 @@
     },
     {
       "id": "llm|anthropic|gemini|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "gemini",
@@ -269,7 +269,7 @@
     },
     {
       "id": "llm|anthropic|gemini|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "gemini",
@@ -281,7 +281,7 @@
     },
     {
       "id": "llm|anthropic|gemini|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "gemini",
@@ -298,7 +298,7 @@
     },
     {
       "id": "llm|anthropic|gemini|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "gemini",
@@ -311,7 +311,7 @@
     },
     {
       "id": "llm|anthropic|openai|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "openai",
@@ -323,7 +323,7 @@
     },
     {
       "id": "llm|anthropic|openai|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "openai",
@@ -335,7 +335,7 @@
     },
     {
       "id": "llm|anthropic|openai|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "openai",
@@ -352,7 +352,7 @@
     },
     {
       "id": "llm|anthropic|openai|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "openai",
@@ -365,7 +365,7 @@
     },
     {
       "id": "llm|anthropic|responses|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "responses",
@@ -377,7 +377,7 @@
     },
     {
       "id": "llm|anthropic|responses|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "responses",
@@ -389,7 +389,7 @@
     },
     {
       "id": "llm|anthropic|responses|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "responses",
@@ -406,7 +406,7 @@
     },
     {
       "id": "llm|anthropic|responses|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "anthropic",
       "egress_dialect": "responses",
@@ -419,7 +419,7 @@
     },
     {
       "id": "llm|bedrock|anthropic|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "anthropic",
@@ -431,7 +431,7 @@
     },
     {
       "id": "llm|bedrock|anthropic|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "anthropic",
@@ -443,7 +443,7 @@
     },
     {
       "id": "llm|bedrock|anthropic|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "anthropic",
@@ -460,7 +460,7 @@
     },
     {
       "id": "llm|bedrock|anthropic|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "anthropic",
@@ -473,7 +473,7 @@
     },
     {
       "id": "llm|bedrock|bedrock|request|malformed",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "bedrock",
@@ -485,7 +485,7 @@
     },
     {
       "id": "llm|bedrock|bedrock|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "bedrock",
@@ -497,7 +497,7 @@
     },
     {
       "id": "llm|bedrock|bedrock|request|ok_cachepoint_document@fixture",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "bedrock",
@@ -509,7 +509,7 @@
     },
     {
       "id": "llm|bedrock|bedrock|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "bedrock",
@@ -521,7 +521,7 @@
     },
     {
       "id": "llm|bedrock|bedrock|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "bedrock",
@@ -538,7 +538,7 @@
     },
     {
       "id": "llm|bedrock|bedrock|request|out_of_scope",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "bedrock",
@@ -550,7 +550,7 @@
     },
     {
       "id": "llm|bedrock|bedrock|request|over_budget",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "bedrock",
@@ -562,7 +562,7 @@
     },
     {
       "id": "llm|bedrock|bedrock|request|over_budget_total",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "bedrock",
@@ -574,7 +574,7 @@
     },
     {
       "id": "llm|bedrock|bedrock|request|stream_upstream_cut",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "bedrock",
@@ -591,7 +591,7 @@
     },
     {
       "id": "llm|bedrock|bedrock|request|stream_upstream_error@fixture",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "bedrock",
@@ -607,7 +607,7 @@
     },
     {
       "id": "llm|bedrock|bedrock|request|unauthenticated",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "bedrock",
@@ -619,7 +619,7 @@
     },
     {
       "id": "llm|bedrock|bedrock|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "bedrock",
@@ -632,7 +632,7 @@
     },
     {
       "id": "llm|bedrock|cohere|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "cohere",
@@ -644,7 +644,7 @@
     },
     {
       "id": "llm|bedrock|cohere|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "cohere",
@@ -656,7 +656,7 @@
     },
     {
       "id": "llm|bedrock|cohere|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "cohere",
@@ -673,7 +673,7 @@
     },
     {
       "id": "llm|bedrock|cohere|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "cohere",
@@ -686,7 +686,7 @@
     },
     {
       "id": "llm|bedrock|gemini|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "gemini",
@@ -698,7 +698,7 @@
     },
     {
       "id": "llm|bedrock|gemini|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "gemini",
@@ -710,7 +710,7 @@
     },
     {
       "id": "llm|bedrock|gemini|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "gemini",
@@ -727,7 +727,7 @@
     },
     {
       "id": "llm|bedrock|gemini|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "gemini",
@@ -740,7 +740,7 @@
     },
     {
       "id": "llm|bedrock|openai|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "openai",
@@ -752,7 +752,7 @@
     },
     {
       "id": "llm|bedrock|openai|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "openai",
@@ -764,7 +764,7 @@
     },
     {
       "id": "llm|bedrock|openai|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "openai",
@@ -781,7 +781,7 @@
     },
     {
       "id": "llm|bedrock|openai|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "openai",
@@ -794,7 +794,7 @@
     },
     {
       "id": "llm|bedrock|responses|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "responses",
@@ -806,7 +806,7 @@
     },
     {
       "id": "llm|bedrock|responses|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "responses",
@@ -818,7 +818,7 @@
     },
     {
       "id": "llm|bedrock|responses|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "responses",
@@ -835,7 +835,7 @@
     },
     {
       "id": "llm|bedrock|responses|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "bedrock",
       "egress_dialect": "responses",
@@ -848,7 +848,7 @@
     },
     {
       "id": "llm|cohere|anthropic|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "anthropic",
@@ -860,7 +860,7 @@
     },
     {
       "id": "llm|cohere|anthropic|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "anthropic",
@@ -872,7 +872,7 @@
     },
     {
       "id": "llm|cohere|anthropic|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "anthropic",
@@ -889,7 +889,7 @@
     },
     {
       "id": "llm|cohere|anthropic|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "anthropic",
@@ -902,7 +902,7 @@
     },
     {
       "id": "llm|cohere|bedrock|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "bedrock",
@@ -914,7 +914,7 @@
     },
     {
       "id": "llm|cohere|bedrock|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "bedrock",
@@ -926,7 +926,7 @@
     },
     {
       "id": "llm|cohere|bedrock|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "bedrock",
@@ -943,7 +943,7 @@
     },
     {
       "id": "llm|cohere|bedrock|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "bedrock",
@@ -956,7 +956,7 @@
     },
     {
       "id": "llm|cohere|cohere|request|malformed",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "cohere",
@@ -968,7 +968,7 @@
     },
     {
       "id": "llm|cohere|cohere|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "cohere",
@@ -980,7 +980,7 @@
     },
     {
       "id": "llm|cohere|cohere|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "cohere",
@@ -992,7 +992,7 @@
     },
     {
       "id": "llm|cohere|cohere|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "cohere",
@@ -1009,7 +1009,7 @@
     },
     {
       "id": "llm|cohere|cohere|request|out_of_scope",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "cohere",
@@ -1021,7 +1021,7 @@
     },
     {
       "id": "llm|cohere|cohere|request|over_budget",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "cohere",
@@ -1033,7 +1033,7 @@
     },
     {
       "id": "llm|cohere|cohere|request|over_budget_total",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "cohere",
@@ -1045,7 +1045,7 @@
     },
     {
       "id": "llm|cohere|cohere|request|stream_upstream_cut",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "cohere",
@@ -1062,7 +1062,7 @@
     },
     {
       "id": "llm|cohere|cohere|request|stream_upstream_error@fixture",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "cohere",
@@ -1078,7 +1078,7 @@
     },
     {
       "id": "llm|cohere|cohere|request|unauthenticated",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "cohere",
@@ -1090,7 +1090,7 @@
     },
     {
       "id": "llm|cohere|cohere|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "cohere",
@@ -1103,7 +1103,7 @@
     },
     {
       "id": "llm|cohere|gemini|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "gemini",
@@ -1115,7 +1115,7 @@
     },
     {
       "id": "llm|cohere|gemini|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "gemini",
@@ -1127,7 +1127,7 @@
     },
     {
       "id": "llm|cohere|gemini|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "gemini",
@@ -1144,7 +1144,7 @@
     },
     {
       "id": "llm|cohere|gemini|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "gemini",
@@ -1157,7 +1157,7 @@
     },
     {
       "id": "llm|cohere|openai|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "openai",
@@ -1169,7 +1169,7 @@
     },
     {
       "id": "llm|cohere|openai|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "openai",
@@ -1181,7 +1181,7 @@
     },
     {
       "id": "llm|cohere|openai|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "openai",
@@ -1198,7 +1198,7 @@
     },
     {
       "id": "llm|cohere|openai|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "openai",
@@ -1211,7 +1211,7 @@
     },
     {
       "id": "llm|cohere|responses|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "responses",
@@ -1223,7 +1223,7 @@
     },
     {
       "id": "llm|cohere|responses|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "responses",
@@ -1235,7 +1235,7 @@
     },
     {
       "id": "llm|cohere|responses|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "responses",
@@ -1252,7 +1252,7 @@
     },
     {
       "id": "llm|cohere|responses|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "cohere",
       "egress_dialect": "responses",
@@ -1265,7 +1265,7 @@
     },
     {
       "id": "llm|gemini|anthropic|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "anthropic",
@@ -1277,7 +1277,7 @@
     },
     {
       "id": "llm|gemini|anthropic|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "anthropic",
@@ -1289,7 +1289,7 @@
     },
     {
       "id": "llm|gemini|anthropic|request|ok_stream_array_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "anthropic",
@@ -1306,7 +1306,7 @@
     },
     {
       "id": "llm|gemini|anthropic|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "anthropic",
@@ -1323,7 +1323,7 @@
     },
     {
       "id": "llm|gemini|anthropic|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "anthropic",
@@ -1336,7 +1336,7 @@
     },
     {
       "id": "llm|gemini|bedrock|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "bedrock",
@@ -1348,7 +1348,7 @@
     },
     {
       "id": "llm|gemini|bedrock|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "bedrock",
@@ -1360,7 +1360,7 @@
     },
     {
       "id": "llm|gemini|bedrock|request|ok_stream_array_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "bedrock",
@@ -1377,7 +1377,7 @@
     },
     {
       "id": "llm|gemini|bedrock|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "bedrock",
@@ -1394,7 +1394,7 @@
     },
     {
       "id": "llm|gemini|bedrock|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "bedrock",
@@ -1407,7 +1407,7 @@
     },
     {
       "id": "llm|gemini|cohere|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "cohere",
@@ -1419,7 +1419,7 @@
     },
     {
       "id": "llm|gemini|cohere|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "cohere",
@@ -1431,7 +1431,7 @@
     },
     {
       "id": "llm|gemini|cohere|request|ok_stream_array_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "cohere",
@@ -1448,7 +1448,7 @@
     },
     {
       "id": "llm|gemini|cohere|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "cohere",
@@ -1465,7 +1465,7 @@
     },
     {
       "id": "llm|gemini|cohere|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "cohere",
@@ -1478,7 +1478,7 @@
     },
     {
       "id": "llm|gemini|gemini|request|malformed",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "gemini",
@@ -1490,7 +1490,7 @@
     },
     {
       "id": "llm|gemini|gemini|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "gemini",
@@ -1502,7 +1502,7 @@
     },
     {
       "id": "llm|gemini|gemini|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "gemini",
@@ -1514,7 +1514,7 @@
     },
     {
       "id": "llm|gemini|gemini|request|ok_stream_array",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "gemini",
@@ -1526,7 +1526,7 @@
     },
     {
       "id": "llm|gemini|gemini|request|ok_stream_array_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "gemini",
@@ -1543,7 +1543,7 @@
     },
     {
       "id": "llm|gemini|gemini|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "gemini",
@@ -1560,7 +1560,7 @@
     },
     {
       "id": "llm|gemini|gemini|request|ok_tool_use_tokens@fixture",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "gemini",
@@ -1575,7 +1575,7 @@
     },
     {
       "id": "llm|gemini|gemini|request|out_of_scope",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "gemini",
@@ -1587,7 +1587,7 @@
     },
     {
       "id": "llm|gemini|gemini|request|over_budget",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "gemini",
@@ -1599,7 +1599,7 @@
     },
     {
       "id": "llm|gemini|gemini|request|over_budget_total",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "gemini",
@@ -1611,7 +1611,7 @@
     },
     {
       "id": "llm|gemini|gemini|request|stream_upstream_cut",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "gemini",
@@ -1628,7 +1628,7 @@
     },
     {
       "id": "llm|gemini|gemini|request|stream_upstream_error@fixture",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "gemini",
@@ -1644,7 +1644,7 @@
     },
     {
       "id": "llm|gemini|gemini|request|unauthenticated",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "gemini",
@@ -1656,7 +1656,7 @@
     },
     {
       "id": "llm|gemini|gemini|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "gemini",
@@ -1669,7 +1669,7 @@
     },
     {
       "id": "llm|gemini|openai|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "openai",
@@ -1681,7 +1681,7 @@
     },
     {
       "id": "llm|gemini|openai|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "openai",
@@ -1693,7 +1693,7 @@
     },
     {
       "id": "llm|gemini|openai|request|ok_stream_array_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "openai",
@@ -1710,7 +1710,7 @@
     },
     {
       "id": "llm|gemini|openai|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "openai",
@@ -1727,7 +1727,7 @@
     },
     {
       "id": "llm|gemini|openai|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "openai",
@@ -1740,7 +1740,7 @@
     },
     {
       "id": "llm|gemini|responses|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "responses",
@@ -1752,7 +1752,7 @@
     },
     {
       "id": "llm|gemini|responses|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "responses",
@@ -1764,7 +1764,7 @@
     },
     {
       "id": "llm|gemini|responses|request|ok_stream_array_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "responses",
@@ -1781,7 +1781,7 @@
     },
     {
       "id": "llm|gemini|responses|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "responses",
@@ -1798,7 +1798,7 @@
     },
     {
       "id": "llm|gemini|responses|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "gemini",
       "egress_dialect": "responses",
@@ -1811,7 +1811,7 @@
     },
     {
       "id": "llm|openai|anthropic|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "anthropic",
@@ -1823,7 +1823,7 @@
     },
     {
       "id": "llm|openai|anthropic|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "anthropic",
@@ -1835,7 +1835,7 @@
     },
     {
       "id": "llm|openai|anthropic|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "anthropic",
@@ -1852,7 +1852,7 @@
     },
     {
       "id": "llm|openai|anthropic|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "anthropic",
@@ -1865,7 +1865,7 @@
     },
     {
       "id": "llm|openai|bedrock|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "bedrock",
@@ -1877,7 +1877,7 @@
     },
     {
       "id": "llm|openai|bedrock|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "bedrock",
@@ -1889,7 +1889,7 @@
     },
     {
       "id": "llm|openai|bedrock|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "bedrock",
@@ -1906,7 +1906,7 @@
     },
     {
       "id": "llm|openai|bedrock|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "bedrock",
@@ -1919,7 +1919,7 @@
     },
     {
       "id": "llm|openai|cohere|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "cohere",
@@ -1931,7 +1931,7 @@
     },
     {
       "id": "llm|openai|cohere|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "cohere",
@@ -1943,7 +1943,7 @@
     },
     {
       "id": "llm|openai|cohere|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "cohere",
@@ -1960,7 +1960,7 @@
     },
     {
       "id": "llm|openai|cohere|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "cohere",
@@ -1973,7 +1973,7 @@
     },
     {
       "id": "llm|openai|gemini|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "gemini",
@@ -1985,7 +1985,7 @@
     },
     {
       "id": "llm|openai|gemini|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "gemini",
@@ -1997,7 +1997,7 @@
     },
     {
       "id": "llm|openai|gemini|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "gemini",
@@ -2014,7 +2014,7 @@
     },
     {
       "id": "llm|openai|gemini|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "gemini",
@@ -2027,7 +2027,7 @@
     },
     {
       "id": "llm|openai|openai|request|malformed",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "openai",
@@ -2039,7 +2039,7 @@
     },
     {
       "id": "llm|openai|openai|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "openai",
@@ -2051,7 +2051,7 @@
     },
     {
       "id": "llm|openai|openai|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "openai",
@@ -2063,7 +2063,7 @@
     },
     {
       "id": "llm|openai|openai|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "openai",
@@ -2080,7 +2080,7 @@
     },
     {
       "id": "llm|openai|openai|request|out_of_scope",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "openai",
@@ -2092,7 +2092,7 @@
     },
     {
       "id": "llm|openai|openai|request|over_budget",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "openai",
@@ -2104,7 +2104,7 @@
     },
     {
       "id": "llm|openai|openai|request|over_budget_total",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "openai",
@@ -2116,7 +2116,7 @@
     },
     {
       "id": "llm|openai|openai|request|stream_upstream_cut",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "openai",
@@ -2133,7 +2133,7 @@
     },
     {
       "id": "llm|openai|openai|request|stream_upstream_error@fixture",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "openai",
@@ -2149,7 +2149,7 @@
     },
     {
       "id": "llm|openai|openai|request|unauthenticated",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "openai",
@@ -2161,7 +2161,7 @@
     },
     {
       "id": "llm|openai|openai|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "openai",
@@ -2174,7 +2174,7 @@
     },
     {
       "id": "llm|openai|responses|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "responses",
@@ -2186,7 +2186,7 @@
     },
     {
       "id": "llm|openai|responses|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "responses",
@@ -2198,7 +2198,7 @@
     },
     {
       "id": "llm|openai|responses|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "responses",
@@ -2215,7 +2215,7 @@
     },
     {
       "id": "llm|openai|responses|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "openai",
       "egress_dialect": "responses",
@@ -2228,7 +2228,7 @@
     },
     {
       "id": "llm|responses|anthropic|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "anthropic",
@@ -2240,7 +2240,7 @@
     },
     {
       "id": "llm|responses|anthropic|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "anthropic",
@@ -2252,7 +2252,7 @@
     },
     {
       "id": "llm|responses|anthropic|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "anthropic",
@@ -2269,7 +2269,7 @@
     },
     {
       "id": "llm|responses|anthropic|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "anthropic",
@@ -2282,7 +2282,7 @@
     },
     {
       "id": "llm|responses|bedrock|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "bedrock",
@@ -2294,7 +2294,7 @@
     },
     {
       "id": "llm|responses|bedrock|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "bedrock",
@@ -2306,7 +2306,7 @@
     },
     {
       "id": "llm|responses|bedrock|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "bedrock",
@@ -2323,7 +2323,7 @@
     },
     {
       "id": "llm|responses|bedrock|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "bedrock",
@@ -2336,7 +2336,7 @@
     },
     {
       "id": "llm|responses|cohere|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "cohere",
@@ -2348,7 +2348,7 @@
     },
     {
       "id": "llm|responses|cohere|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "cohere",
@@ -2360,7 +2360,7 @@
     },
     {
       "id": "llm|responses|cohere|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "cohere",
@@ -2377,7 +2377,7 @@
     },
     {
       "id": "llm|responses|cohere|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "cohere",
@@ -2390,7 +2390,7 @@
     },
     {
       "id": "llm|responses|gemini|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "gemini",
@@ -2402,7 +2402,7 @@
     },
     {
       "id": "llm|responses|gemini|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "gemini",
@@ -2414,7 +2414,7 @@
     },
     {
       "id": "llm|responses|gemini|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "gemini",
@@ -2431,7 +2431,7 @@
     },
     {
       "id": "llm|responses|gemini|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "gemini",
@@ -2444,7 +2444,7 @@
     },
     {
       "id": "llm|responses|openai|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "openai",
@@ -2456,7 +2456,7 @@
     },
     {
       "id": "llm|responses|openai|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "openai",
@@ -2468,7 +2468,7 @@
     },
     {
       "id": "llm|responses|openai|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "openai",
@@ -2485,7 +2485,7 @@
     },
     {
       "id": "llm|responses|openai|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "openai",
@@ -2498,7 +2498,7 @@
     },
     {
       "id": "llm|responses|responses|request|malformed",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "responses",
@@ -2510,7 +2510,7 @@
     },
     {
       "id": "llm|responses|responses|request|ok",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "responses",
@@ -2522,7 +2522,7 @@
     },
     {
       "id": "llm|responses|responses|request|ok_citation@fixture",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "responses",
@@ -2537,7 +2537,7 @@
     },
     {
       "id": "llm|responses|responses|request|ok_stream",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "responses",
@@ -2549,7 +2549,7 @@
     },
     {
       "id": "llm|responses|responses|request|ok_stream_whole_answer",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "responses",
@@ -2566,7 +2566,7 @@
     },
     {
       "id": "llm|responses|responses|request|out_of_scope",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "responses",
@@ -2578,7 +2578,7 @@
     },
     {
       "id": "llm|responses|responses|request|over_budget",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "responses",
@@ -2590,7 +2590,7 @@
     },
     {
       "id": "llm|responses|responses|request|over_budget_total",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "responses",
@@ -2602,7 +2602,7 @@
     },
     {
       "id": "llm|responses|responses|request|stream_upstream_cut",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "responses",
@@ -2619,7 +2619,7 @@
     },
     {
       "id": "llm|responses|responses|request|stream_upstream_error@fixture",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "responses",
@@ -2635,7 +2635,7 @@
     },
     {
       "id": "llm|responses|responses|request|unauthenticated",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "responses",
@@ -2647,7 +2647,7 @@
     },
     {
       "id": "llm|responses|responses|request|upstream_down",
-      "plane": "llm",
+      "plane": "models",
       "family": "llm.wire",
       "ingress_dialect": "responses",
       "egress_dialect": "responses",
