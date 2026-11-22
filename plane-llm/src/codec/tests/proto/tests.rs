@@ -1393,7 +1393,7 @@ fn string_args_writers_emit_raw_tool_args_verbatim() {
     let crate::codec::ir::IrBlock::ToolUse { input, .. } = &mut valid.content[0] else {
         panic!("tool call fixture")
     };
-    *input = tree::shared(&json!(valid_raw));
+    *input = tree::shared(&json!(valid_raw)).into();
     let coh = coh_w
         .try_write_response(crate::codec::test_host::HOST, &valid)
         .unwrap();
