@@ -712,14 +712,13 @@ fn read_anthropic_tool_choice(val: Option<&Value>) -> Option<crate::codec::ir::I
     }
 }
 
-fn write_anthropic_tool_choice(tc: &crate::codec::ir::IrToolChoice) -> Value {
+/// Anthropic `tool_choice`: its `type` word and, for a named tool, its `name`.
+fn anthropic_tool_choice(tc: &crate::codec::ir::IrToolChoice) -> (&'static str, Option<&str>) {
     match tc {
-        crate::codec::ir::IrToolChoice::Auto => json!({(keys::TYPE): keys::AUTO}),
-        crate::codec::ir::IrToolChoice::None => json!({(keys::TYPE): keys::NONE_WORD}),
-        crate::codec::ir::IrToolChoice::Required => json!({(keys::TYPE): keys::ANY}),
-        crate::codec::ir::IrToolChoice::Tool { name } => {
-            json!({(keys::TYPE): keys::TOOL, (keys::NAME): name})
-        }
+        crate::codec::ir::IrToolChoice::Auto => (keys::AUTO, None),
+        crate::codec::ir::IrToolChoice::None => (keys::NONE_WORD, None),
+        crate::codec::ir::IrToolChoice::Required => (keys::ANY, None),
+        crate::codec::ir::IrToolChoice::Tool { name } => (keys::TOOL, Some(name.as_str())),
     }
 }
 
