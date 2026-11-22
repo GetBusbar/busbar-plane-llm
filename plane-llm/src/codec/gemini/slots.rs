@@ -75,10 +75,10 @@ pub(super) fn read_gemini_hosted_tools(
     (typed, raw_tools)
 }
 
-/// One Gemini `tools[]` entry per IR hosted tool (IR-11). Gemini's three hosted tools take no neutral
+/// The key of one Gemini `tools[]` entry (`{key: {}}`) per IR hosted tool (IR-11). Gemini's three hosted tools take no neutral
 /// parameter, so a source parameter (Anthropic `max_uses`/`allowed_domains`/`blocked_domains`/
 /// `user_location`, Responses `search_context_size`) is dropped with a warn and the tool kept.
-pub(super) fn write_gemini_hosted_tools(hosted: &[IrHostedTool]) -> Vec<serde_json::Value> {
+pub(super) fn write_gemini_hosted_tools(hosted: &[IrHostedTool]) -> Vec<&'static str> {
     hosted
         .iter()
         .filter_map(|tool| {
@@ -118,7 +118,7 @@ pub(super) fn write_gemini_hosted_tools(hosted: &[IrHostedTool]) -> Vec<serde_js
                      the tool is kept"
                 );
             }
-            Some(serde_json::json!({ key: {} }))
+            Some(key)
         })
         .collect()
 }
