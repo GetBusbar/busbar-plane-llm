@@ -258,7 +258,7 @@ fn the_image_states_its_output_document_type_once() {
         .filter(|(tag, _)| *tag == t::D_OUTPUT_CONTENT_TYPE)
         .map(|(_, bytes)| bytes.as_slice())
         .collect();
-    assert_eq!(stated, [&b"llm.output+json"[..]]);
+    assert_eq!(stated, [&b"llm.output+json-seq"[..]]);
 }
 
 /// SIGV4-REFUSE-STATUS: every Bedrock runtime route (`/model/{model}/<op>`) asks core to render each of
