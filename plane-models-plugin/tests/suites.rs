@@ -320,7 +320,7 @@ fn the_bedrock_routes_and_only_they_state_their_refusal_envelope() {
 fn the_plane_requires_the_providers_section_and_no_other() {
     use busbar_plugin_abi::plane::tag as t;
     let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
-        &busbar_plane_llm::PLUGIN,
+        &busbar_plane_models::PLUGIN,
         FakeNeeds::new(),
     )
     .expect("admitted");
