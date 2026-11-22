@@ -1693,7 +1693,7 @@ fn function_call_item(
     obj.str(keys::NAME, name);
     obj.str(keys::TYPE, ITEM_TYPE_FUNCTION_CALL);
     obj.close();
-    legacy::parse::<Value>(&bytes).unwrap_or_else(|_| {
+    crate::codec::json::parse::<Value>(&bytes).unwrap_or_else(|_| {
         // TODO(cold): the writer's own text always reads back; an unreadable one is the empty object.
         json!({})
     })
