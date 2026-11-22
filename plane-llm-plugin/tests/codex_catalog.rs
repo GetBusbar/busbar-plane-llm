@@ -25,7 +25,7 @@ const PROFILES: &[u8] = br#"{"format":3,"discovery":{"codex":{"version":1,"profi
 fn port(config: &[u8]) -> Arc<dyn PlanePort> {
     Harness::admit(&busbar_plane_llm::PLUGIN, FakeNeeds::new())
         .expect("admit the plane")
-        .open_plane("llm", config)
+        .open_plane("models", config)
         .expect("open the plane")
 }
 
@@ -256,13 +256,13 @@ fn codex_profiles_are_validated_before_a_generation_opens() {
             &json!({"format":3,"discovery":{"codex":{"version":1,"profiles":profiles}}}),
         )
         .unwrap();
-        assert!(harness.open_plane("llm", &config).is_err());
+        assert!(harness.open_plane("models", &config).is_err());
     }
     for config in [
         br#"{"format":3,"discovery":{"codex":{"version":2,"profiles":[]}}}"#.as_slice(),
         br#"{"format":2,"discovery":{"codex":{"version":1,"profiles":[]}}}"#,
     ] {
-        assert!(harness.open_plane("llm", config).is_err());
+        assert!(harness.open_plane("models", config).is_err());
     }
     let profiles: Vec<_> = (0..1025)
         .map(|i| json!({"alias":format!("model-{i}"),"context_window":8192}))
@@ -271,7 +271,7 @@ fn codex_profiles_are_validated_before_a_generation_opens() {
         &json!({"format":3,"discovery":{"codex":{"version":1,"profiles":profiles}}}),
     )
     .unwrap();
-    assert!(harness.open_plane("llm", &config).is_err());
+    assert!(harness.open_plane("models", &config).is_err());
 }
 
 #[test]
@@ -308,14 +308,16 @@ fn codex_profiles_enforce_utf8_bytes_and_whole_catalog_serialized_size() {
         json!({"alias":"m","display_name":"name ","context_window":8192}),
     ] {
         assert!(harness
-            .open_plane("llm", &config(json!([profile])))
+            .open_plane("models", &config(json!([profile])))
             .is_err());
     }
     // Below the count bound, but the full escaped descriptors exceed the byte bound.
     let profiles: Vec<_> = (0..1000).map(|i| json!({
         "alias":format!("model-{i}"), "display_name":"\\\"".repeat(128), "context_window":8192
     })).collect();
-    assert!(harness.open_plane("llm", &config(json!(profiles))).is_err());
+    assert!(harness
+        .open_plane("models", &config(json!(profiles)))
+        .is_err());
     // A small admitted set remains fully serializable; malformed inventory is never guessed.
     for name in ["", " m", "m\n"] {
         let answer = render(&*plane, "/v1/models", QUERY, &[], &[name]);

@@ -682,7 +682,7 @@ fn port(config: &[u8]) -> Arc<dyn PlanePort> {
     let harness = Harness::admit(&busbar_plane_llm::PLUGIN, FakeNeeds::new())
         .unwrap_or_else(|refusal| panic!("vendor_spec: the image was refused: {refusal:?}"));
     harness
-        .open_plane("llm", config)
+        .open_plane("models", config)
         .unwrap_or_else(|error| panic!("vendor_spec: open: {error:?}"))
 }
 

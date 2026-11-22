@@ -122,7 +122,7 @@ fn harness() -> Harness {
 
 fn port(bag: &[u8]) -> Arc<dyn PlanePort> {
     harness()
-        .open_plane("llm", bag)
+        .open_plane("models", bag)
         .unwrap_or_else(|error| panic!("default_models: open: {error:?}"))
 }
 
@@ -422,7 +422,7 @@ fn a_default_nothing_serves_or_for_another_operation_refuses_the_open() {
         br#"{"format": 5, "models": {"mod": {"provider": "oa"}},
              "default_models": {"responses": ""}}"#,
     ] {
-        let opened = harness().open_plane("llm", bag);
+        let opened = harness().open_plane("models", bag);
         assert!(
             opened.is_err(),
             "opened with {}",

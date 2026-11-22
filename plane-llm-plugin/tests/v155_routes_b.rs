@@ -176,7 +176,7 @@ fn port() -> Arc<dyn PlanePort> {
     let harness = Harness::admit(&busbar_plane_llm::PLUGIN, FakeNeeds::new())
         .unwrap_or_else(|refusal| panic!("v155_routes_b: the image was refused: {refusal:?}"));
     harness
-        .open_plane("llm", CANONICAL)
+        .open_plane("models", CANONICAL)
         .unwrap_or_else(|error| panic!("v155_routes_b: open: {error:?}"))
 }
 

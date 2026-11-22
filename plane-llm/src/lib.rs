@@ -42,7 +42,7 @@ pub use describe::ERRORS;
 pub use plane::Llm;
 pub use settings::SCHEMA as SETTINGS_SCHEMA;
 
-busbar_plugin_abi::plugin!(Plane, Llm, former_names: "llm");
+busbar_plugin_abi::plugin!(Plane, Llm, former_names: "models");
 
 #[cfg(test)]
 #[path = "tests/codec_diagnostics.rs"]

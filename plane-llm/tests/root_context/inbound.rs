@@ -93,7 +93,7 @@ async fn captured_native_plane(
     serving
         .plane(
             config,
-            "llm",
+            "models",
             app,
             services
                 .kernel()
@@ -239,7 +239,7 @@ async fn actual_http_routes_claim_declared_paths_and_reject_unknown_prefixes() {
         };
         assert!(matches!(
             &line.claimant,
-            busbar_kernel::guest::Claimant::Plane(owner) if owner == "llm"
+            busbar_kernel::guest::Claimant::Plane(owner) if owner == "models"
         ));
         assert_eq!(line.route.path, pattern, "{path}: the exact declared owner");
     }

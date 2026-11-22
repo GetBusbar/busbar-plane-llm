@@ -895,7 +895,7 @@ fn port() -> Arc<dyn PlanePort> {
     let harness = Harness::admit(&busbar_plane_llm::PLUGIN, FakeNeeds::new())
         .unwrap_or_else(|refusal| panic!("xdialect: the image was refused: {refusal:?}"));
     harness
-        .open_plane("llm", br#"{"format": 2}"#)
+        .open_plane("models", br#"{"format": 2}"#)
         .unwrap_or_else(|error| panic!("xdialect: open: {error:?}"))
 }
 
