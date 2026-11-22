@@ -677,16 +677,12 @@ impl OperationHandler for ChatOperation {
                 CodecError::Malformed("ambiguous or malformed provider JSON".into())
             })?;
         }
-        let mut v: Value =
-            serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(display_text(&e)))?;
-        if self.0 == "responses" {
-            super::openai_responses::tool_usage::mask_ambiguous(wire, &mut v);
-        }
+        use crate::codec::proto_codec::BodyRefused;
         let p = self
             .proto()
             .ok_or_else(|| CodecError::Malformed(unknown_protocol(self.0)))?;
         p.reader()
-            .read_response(host, &v)
+            .read_response_body(host, wire)
             .map(|r| {
                 Box::new(ChatRespHandle(
                     r,
@@ -694,6 +690,12 @@ impl OperationHandler for ChatOperation {
                     false,
                 )) as Box<dyn IrHandle>
             })
-            .map_err(|e| CodecError::Malformed(debug_text(&e)))
+            .map_err(|refused| {
+                CodecError::Malformed(match refused {
+                    BodyRefused::Tree(e) => display_text(&e),
+                    BodyRefused::Document(e) => debug_text(&e),
+                    BodyRefused::Ir(e) => debug_text(&e),
+                })
+            })
     }
 }

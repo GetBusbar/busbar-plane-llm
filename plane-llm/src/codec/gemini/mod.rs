@@ -720,19 +720,15 @@ impl GeminiCallLedger {
 }
 
 /// Read one Gemini attachment part (`inlineData{mimeType,data}` or `fileData{fileUri,mimeType}`)
-/// into its IR block.
-fn read_gemini_media_part(part: &serde_json::Value) -> Option<crate::codec::ir::IrBlock> {
-    if let Some(inline_data) = part.get(FIELD_INLINE_DATA) {
-        let mime_type = inline_data
-            .get(FIELD_MIME_TYPE)
-            .and_then(|m| m.as_str())
-            .unwrap_or("")
-            .to_string();
-        let data = inline_data
-            .get(keys::DATA)
-            .and_then(|d| d.as_str())
-            .unwrap_or("")
-            .to_string();
+/// into its IR block. Generic over [`crate::codec::wire::Json`]: a span of the checked document and
+/// the shared tree read alike.
+fn read_gemini_media_part<'a, J: crate::codec::wire::Json<'a>>(
+    part: J,
+) -> Option<crate::codec::ir::IrBlock> {
+    let text_of = |value: J, key: &str| value.member(key).and_then(J::text).unwrap_or_default();
+    if let Some(inline_data) = part.member(FIELD_INLINE_DATA) {
+        let mime_type = text_of(inline_data, FIELD_MIME_TYPE).into_owned();
+        let data = text_of(inline_data, keys::DATA).into_owned();
         return Some(if starts_with_ascii_ci(&mime_type, keys::IMAGE_) {
             crate::codec::ir::IrBlock::Image {
                 source: crate::codec::ir::IrImageSource::Base64 {
@@ -756,16 +752,10 @@ fn read_gemini_media_part(part: &serde_json::Value) -> Option<crate::codec::ir::
             }
         });
     }
-    if let Some(file_data) = part.get(FIELD_FILE_DATA) {
-        let uri = file_data
-            .get(FIELD_FILE_URI)
-            .and_then(|u| u.as_str())
-            .unwrap_or("")
-            .to_string();
-        let mime = file_data
-            .get(FIELD_MIME_TYPE)
-            .and_then(|m| m.as_str())
-            .unwrap_or("");
+    if let Some(file_data) = part.member(FIELD_FILE_DATA) {
+        let uri = text_of(file_data, FIELD_FILE_URI).into_owned();
+        let mime = text_of(file_data, FIELD_MIME_TYPE);
+        let mime = &*mime;
         let source = if mime.is_empty() {
             crate::codec::ir::IrImageSource::Url(uri)
         } else {

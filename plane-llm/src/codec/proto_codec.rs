@@ -223,6 +223,21 @@ pub trait ProtocolReader: Send + Sync {
         body: &serde_json::Value,
     ) -> Result<crate::codec::ir::IrResponse, IrError>;
 
+    /// Read a whole (non-streaming) response from the provider's body bytes. The default reads them
+    /// into the shared tree and hands it to [`Self::read_response`]; a reader that reads the checked
+    /// document where it lies (design `DESIGN-plane-llm.md` 1.3, W0) overrides it.
+    ///
+    /// # Errors
+    /// [`BodyRefused`]: the body is not one JSON document, or this dialect cannot read it.
+    fn read_response_body(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        body: &[u8],
+    ) -> Result<crate::codec::ir::IrResponse, BodyRefused> {
+        let tree: serde_json::Value = serde_json::from_slice(body).map_err(BodyRefused::Tree)?;
+        self.read_response(host, &tree).map_err(BodyRefused::Ir)
+    }
+
     /// IR-18: the model family that minted the reasoning signatures this reader emits as
     /// `IrDelta::SignatureDelta` on a stream (a delta has no origin of its own).
     fn stream_signature_origin(
