@@ -372,6 +372,7 @@ fn ctx<'a>(
         now_s: 1_752_000_000,
         elapsed_ms: Some(12),
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+        keeps_output: false,
     }
 }
 

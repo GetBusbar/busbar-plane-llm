@@ -195,6 +195,9 @@ struct Relay {
     /// An attempt this plane declined because the member's dialect cannot carry the request: written
     /// (and audited) if core's walk ends without a member that can.
     refused: Option<(Rendered, Cow<'static, str>)>,
+    /// OUTPUT-GATE: core set RQ_OUTPUT (an output gate screens this unit): each attempt's answer keeps its
+    /// OUTPUT document from the IR, stated with the to-client END. `false` = today's path, nothing kept.
+    screens_output: bool,
 }
 
 impl Relay {
@@ -590,6 +593,7 @@ impl Llm {
                 units: None,
                 failure: None,
                 refused: None,
+                screens_output: req.flags & plane::RQ_OUTPUT != 0,
             })),
         })
     }
@@ -820,7 +824,11 @@ impl Llm {
                 .iter()
                 .map(|(n, v)| (n.as_bytes(), *v))
                 .collect();
-            relay.reply = Some(Reply::new(host, &ctx, head.status, &fields));
+            let mut reply = Reply::new(host, &ctx, head.status, &fields);
+            if relay.screens_output {
+                reply.keep_output();
+            }
+            relay.reply = Some(reply);
         }
         let Some(reply) = relay.reply.as_mut() else {
             return Ok(());
@@ -1024,6 +1032,11 @@ fn write_piece(
         put_usage(out, relay.units.as_ref(), relay.fee)?;
     }
     if piece.done && relay.responded && !relay.ended {
+        // OUTPUT-GATE: the answer's OUTPUT document rides the answer that carries END (core holds the
+        // attempt's records until then and gates it); only an answer kept under RQ_OUTPUT has one.
+        if let Some(document) = relay.reply.as_mut().and_then(Reply::take_output) {
+            out.put(tag::OUTPUT, &document)?;
+        }
         out.put(tag::END, &[])?;
         relay.ended = true;
     }
