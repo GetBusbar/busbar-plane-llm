@@ -425,4 +425,14 @@ impl<'a> crate::codec::wire::Json<'a> for &'a Value {
     fn text(self) -> Option<std::borrow::Cow<'a, str>> {
         Value::as_str(self).map(std::borrow::Cow::Borrowed)
     }
+
+    fn members(self, mut each: impl FnMut(std::borrow::Cow<'a, str>, Self)) -> bool {
+        let Some(object) = Value::as_object(self) else {
+            return false;
+        };
+        for (key, value) in object {
+            each(std::borrow::Cow::Borrowed(key.as_str()), value);
+        }
+        true
+    }
 }

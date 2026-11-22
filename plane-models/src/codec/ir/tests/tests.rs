@@ -102,7 +102,7 @@ fn test_read_stop_sequences_drops_empty_strings() {
 
     let bare = Value::String("HALT".into());
     assert_eq!(read_stop_sequences(Some(&bare)), vec!["HALT".to_string()]);
-    assert!(read_stop_sequences(None).is_empty());
+    assert!(read_stop_sequences(None::<&Value>).is_empty());
 }
 
 /// THE THREE OPAQUE SHAPES, read through the REAL readers, asserted from the IR ALONE.

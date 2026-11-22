@@ -1,6 +1,6 @@
 //! The one seam every usage/billing count read in this crate goes through.
 
-use crate::codec::wire::Json;
+use crate::codec::wire::{Json, Kind};
 use busbar_contract::Count;
 
 /// Read a count from the number's original decimal spelling (its lexeme), in whichever reading
@@ -20,11 +20,14 @@ pub fn read_count_u64<'a, J: Json<'a>>(v: J) -> Option<u64> {
 }
 
 /// Exact optional usage count; absence is distinct from a present unreadable value.
-pub fn exact_count_opt(
-    usage: Option<&serde_json::Value>,
+pub fn exact_count_opt<'a, J: Json<'a>>(
+    usage: Option<J>,
     field: &'static str,
 ) -> Result<Option<Count>, UnreadableCount> {
-    match usage.and_then(|u| u.get(field)).filter(|v| !v.is_null()) {
+    match usage
+        .and_then(|u| u.member(field))
+        .filter(|v| v.kind() != Kind::Null)
+    {
         None => Ok(None),
         Some(v) => read_count(v)
             .filter(|n| n.fits_a_64_bit_column())
@@ -37,9 +40,9 @@ pub fn exact_count_opt(
 }
 
 /// A leaf operation's exact count carrier, including explicit ingress refusals.
-pub fn token_usage(
+pub fn token_usage<'a, J: Json<'a>>(
     protocol: &'static str,
-    usage: Option<&serde_json::Value>,
+    usage: Option<J>,
     fields: &[(&'static str, &'static str)],
 ) -> Option<busbar_contract::billing::TokenUsage> {
     let usage = usage?;
@@ -49,7 +52,7 @@ pub fn token_usage(
         match exact_count_opt(Some(usage), field) {
             Ok(Some(count)) => {
                 exact.insert(class.to_owned(), count);
-                if let Some(whole) = usage.get(field).and_then(read_count_u64) {
+                if let Some(whole) = usage.member(field).and_then(read_count_u64) {
                     match class {
                         "input" => out.input = whole,
                         "output" => out.output = whole,
@@ -169,8 +172,8 @@ impl std::error::Error for UnreadableCount {}
 /// How much of an unreadable value is quoted back: enough to diagnose, bounded against a hostile body.
 const SPELLING_BUDGET: usize = 64;
 
-// Limit string scanning as well as output: serde_json otherwise scans the entire
-// unescaped string before submitting its first fragment to the capped writer.
+// Limit string scanning as well as output: a string or a name is cut to the budget before it is
+// escaped, so a hostile one is never escaped whole.
 fn spelling_string_prefix(s: &str) -> &str {
     let end = s
         .char_indices()
@@ -179,64 +182,72 @@ fn spelling_string_prefix(s: &str) -> &str {
     &s[..end]
 }
 
-struct SpellingValue<'a>(&'a serde_json::Value);
-
-impl serde::Serialize for SpellingValue<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::{SerializeMap, SerializeSeq};
-        match self.0 {
-            serde_json::Value::String(s) => serializer.serialize_str(spelling_string_prefix(s)),
-            serde_json::Value::Array(values) => {
-                let mut seq = serializer.serialize_seq(Some(values.len()))?;
-                for value in values {
-                    seq.serialize_element(&SpellingValue(value))?;
-                }
-                seq.end()
+/// `value` as `serde_json` spells it, appended to `out` until `out` holds more than the budget:
+/// a string or a name is cut to the budget before it is escaped, a number's lexeme likewise, an
+/// array or object stops at the member that crosses it (each level writes a byte before it goes
+/// down one, so a hostile depth is bounded by the budget too).
+fn spell<'a, J: Json<'a>>(value: J, out: &mut Vec<u8>) {
+    if out.len() > SPELLING_BUDGET {
+        return;
+    }
+    match value.kind() {
+        Kind::Null => crate::codec::wire::put_null(out),
+        Kind::Bool => crate::codec::wire::put_bool(out, value.as_bool() == Some(true)),
+        Kind::Number => {
+            value.lexeme(|spelled| out.extend(spelled.bytes().take(SPELLING_BUDGET + 1)));
+        }
+        Kind::String => {
+            if let Some(text) = value.text() {
+                crate::codec::wire::put_str(out, spelling_string_prefix(&text));
             }
-            serde_json::Value::Object(values) => {
-                let mut map = serializer.serialize_map(Some(values.len()))?;
-                for (key, value) in values {
-                    map.serialize_entry(spelling_string_prefix(key), &SpellingValue(value))?;
+        }
+        Kind::Array => {
+            out.push(b'[');
+            for (i, element) in value.elems().enumerate() {
+                if out.len() > SPELLING_BUDGET {
+                    return;
                 }
-                map.end()
+                if i > 0 {
+                    out.push(b',');
+                }
+                spell(element, out);
             }
-            value => serde::Serialize::serialize(value, serializer),
+            out.push(b']');
+        }
+        Kind::Object => {
+            out.push(b'{');
+            let mut first = true;
+            value.members(|name, member| {
+                if out.len() > SPELLING_BUDGET {
+                    return;
+                }
+                if !first {
+                    out.push(b',');
+                }
+                first = false;
+                crate::codec::wire::put_str(out, spelling_string_prefix(&name));
+                out.push(b':');
+                spell(member, out);
+            });
+            out.push(b'}');
         }
     }
 }
 
-fn bounded_spelling(value: &serde_json::Value) -> String {
-    struct Prefix {
-        bytes: Vec<u8>,
-        truncated: bool,
-    }
-    impl std::io::Write for Prefix {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            let keep = bytes.len().min(SPELLING_BUDGET - self.bytes.len());
-            self.bytes.extend_from_slice(&bytes[..keep]);
-            if keep < bytes.len() {
-                self.truncated = true;
-                return Err(std::io::Error::other("diagnostic prefix complete"));
-            }
-            Ok(keep)
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut prefix = Prefix {
-        bytes: Vec::with_capacity(SPELLING_BUDGET),
-        truncated: false,
-    };
-    // The only possible error for a JSON Value is our deliberate writer cutoff.
-    let _ = serde_json::to_writer(&mut prefix, &SpellingValue(value));
-    let valid = match std::str::from_utf8(&prefix.bytes) {
-        Ok(_) => prefix.bytes.len(),
+/// `value` spelled for a refusal, in whichever reading it is: at most [`SPELLING_BUDGET`] bytes,
+/// cut on a character boundary and marked `…` when cut.
+fn bounded_spelling<'a, J: Json<'a>>(value: J) -> String {
+    let mut bytes = Vec::with_capacity(SPELLING_BUDGET);
+    spell(value, &mut bytes);
+    let truncated = bytes.len() > SPELLING_BUDGET;
+    bytes.truncate(SPELLING_BUDGET);
+    let valid = match std::str::from_utf8(&bytes) {
+        Ok(_) => bytes.len(),
         Err(error) => error.valid_up_to(),
     };
-    prefix.bytes.truncate(valid);
-    let mut spelling = String::from_utf8(prefix.bytes).expect("validated UTF-8 prefix");
-    if prefix.truncated {
+    bytes.truncate(valid);
+    let mut spelling = String::from_utf8(bytes).expect("validated UTF-8 prefix");
+    if truncated {
         spelling.push('…');
     }
     spelling
@@ -244,7 +255,7 @@ fn bounded_spelling(value: &serde_json::Value) -> String {
 
 /// The refusal for a usage member present in a shape no count can be read from (a non-object
 /// `usage`), spelled as every other [`UnreadableCount`] is, bounded against a hostile body.
-pub fn unreadable(field: &'static str, value: &serde_json::Value) -> UnreadableCount {
+pub fn unreadable<'a, J: Json<'a>>(field: &'static str, value: J) -> UnreadableCount {
     UnreadableCount {
         field,
         spelling: bounded_spelling(value),
@@ -388,15 +399,15 @@ pub enum CountRead {
 pub type UsageCount = (CountSlot, CountRead);
 
 /// The member at `path` under `usage` (`None` when any step is absent).
-fn at<'a>(usage: Option<&'a serde_json::Value>, path: &[&str]) -> Option<&'a serde_json::Value> {
-    path.iter().try_fold(usage?, |v, k| v.get(*k))
+fn at<'a, J: Json<'a>>(usage: Option<J>, path: &[&str]) -> Option<J> {
+    path.iter().try_fold(usage?, |v, k| v.member(k))
 }
 
 /// The parent object of the last member of `path`, and that member's name.
-fn parent<'a>(
-    usage: Option<&'a serde_json::Value>,
+fn parent<'a, J: Json<'a>>(
+    usage: Option<J>,
     path: &'static [&'static str],
-) -> (Option<&'a serde_json::Value>, &'static str) {
+) -> (Option<J>, &'static str) {
     match path.split_last() {
         Some((last, up)) => (at(usage, up), last),
         None => (None, ""),
@@ -405,8 +416,8 @@ fn parent<'a>(
 
 /// One optional counter: absent or `null` is `None`, readable is `Some`, unreadable is the
 /// [`UnreadableCount`] the walk refuses on.
-fn opt(
-    usage: Option<&serde_json::Value>,
+fn opt<'a, J: Json<'a>>(
+    usage: Option<J>,
     path: &'static [&'static str],
 ) -> Result<Option<Count>, UnreadableCount> {
     let (up, field) = parent(usage, path);
@@ -448,9 +459,9 @@ fn recorded_optional(
 /// The one usage reader. Walks a dialect's usage table over one wire usage object (`None` when
 /// absent) and builds the IR usage it states, each row under the `billed_count` contract (absent is
 /// zero or `None`, readable is the count, present-but-unreadable is refused).
-pub fn read_usage(
+pub fn read_usage<'a, J: Json<'a>>(
     protocol: &'static str,
-    usage: Option<&serde_json::Value>,
+    usage: Option<J>,
     table: &[UsageCount],
 ) -> Result<crate::codec::ir::IrUsage, crate::codec::protocol::IrError> {
     let refused_counts = std::cell::RefCell::new(Vec::new());
@@ -531,11 +542,10 @@ pub fn read_usage(
             } => {
                 let mut sum: Option<Count> = None;
                 for entry in at(usage, list)
-                    .and_then(|l| l.as_array())
                     .into_iter()
-                    .flatten()
+                    .flat_map(|entries| entries.elems())
                 {
-                    if entry.get(key).and_then(|k| k.as_str()) != Some(value) {
+                    if !entry.member(key).is_some_and(|k| k.text_is(value)) {
                         continue;
                     }
                     if let Some(n) = kept(exact_count_opt(Some(entry), count)) {
@@ -554,10 +564,10 @@ pub fn read_usage(
                 value,
                 count,
             } => {
-                let entry = at(usage, list).and_then(|l| l.as_array()).and_then(|l| {
-                    l.iter()
-                        .find(|e| e.get(key).and_then(|k| k.as_str()) == Some(value))
-                });
+                let entry = at(usage, list)
+                    .into_iter()
+                    .flat_map(|entries| entries.elems())
+                    .find(|e| e.member(key).is_some_and(|k| k.text_is(value)));
                 *s = recorded_optional(protocol, exact_count_opt(entry, count));
             }
         }
@@ -680,18 +690,18 @@ pub fn read_usage(
 /// Whether [`read_usage`] refused a count of `usage` under `table` (a billed row present, not
 /// `null`, not a count).
 #[must_use]
-pub fn refused_any(usage: Option<&serde_json::Value>, table: &[UsageCount]) -> bool {
+pub fn refused_any<'a, J: Json<'a>>(usage: Option<J>, table: &[UsageCount]) -> bool {
     table.iter().any(|&(_, read)| refuses(usage, read))
 }
 
 /// Whether the member at `path` is present and not `null`.
-fn present(usage: Option<&serde_json::Value>, path: &[&str]) -> bool {
-    at(usage, path).is_some_and(|v| !v.is_null())
+fn present<'a, J: Json<'a>>(usage: Option<J>, path: &[&str]) -> bool {
+    at(usage, path).is_some_and(|v| v.kind() != Kind::Null)
 }
 
 /// The read a row applies once its [`CountRead::IfAbsent`] guards are taken: `None` when a
 /// present guard skips it.
-fn unguarded(usage: Option<&serde_json::Value>, mut read: CountRead) -> Option<CountRead> {
+fn unguarded<'a, J: Json<'a>>(usage: Option<J>, mut read: CountRead) -> Option<CountRead> {
     while let CountRead::IfAbsent(guard, inner) = read {
         if present(usage, guard) {
             return None;
@@ -702,7 +712,7 @@ fn unguarded(usage: Option<&serde_json::Value>, mut read: CountRead) -> Option<C
 }
 
 /// Whether one row's read refuses a count of `usage`.
-fn refuses(usage: Option<&serde_json::Value>, read: CountRead) -> bool {
+fn refuses<'a, J: Json<'a>>(usage: Option<J>, read: CountRead) -> bool {
     match read {
         CountRead::Prefer(primary, fallback) => match opt(usage, primary) {
             Err(_) => true,
@@ -720,10 +730,9 @@ fn refuses(usage: Option<&serde_json::Value>, read: CountRead) -> bool {
             value,
             count,
         } => at(usage, list)
-            .and_then(|l| l.as_array())
             .into_iter()
-            .flatten()
-            .filter(|entry| entry.get(key).and_then(|k| k.as_str()) == Some(value))
+            .flat_map(|entries| entries.elems())
+            .filter(|entry| entry.member(key).is_some_and(|k| k.text_is(value)))
             .any(|entry| exact_count_opt(Some(entry), count).is_err()),
         CountRead::Lenient(_) | CountRead::ListFirst { .. } => false,
     }
@@ -733,16 +742,16 @@ fn refuses(usage: Option<&serde_json::Value>, read: CountRead) -> bool {
 /// what the usage table ledgers from them (the four meter classes: uncached input, cache read, cache
 /// write, output).
 #[must_use]
-pub fn stated_total_note(
+pub fn stated_total_note<'a, J: Json<'a>>(
     protocol: &'static str,
     identity: &'static str,
-    total: Option<&serde_json::Value>,
+    total: Option<J>,
     ledgered: &mut crate::codec::ir::IrUsage,
 ) -> Option<crate::codec::ir::UsageIdentityNote> {
     if !ledgered.detail.refused_counts.is_empty() {
         return None;
     }
-    if let Some(value) = total.filter(|v| !v.is_null()) {
+    if let Some(value) = total.filter(|v| v.kind() != Kind::Null) {
         if read_count(value).is_none() {
             // TODO(cold): a refused usage count is recorded with its reason.
             let refusal = format!("{identity} stated total is not an exact count");

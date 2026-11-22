@@ -128,15 +128,19 @@ pub enum IrToolChoice {
 /// Normalize a native stop-sequence field (bare string or array) into `Vec<String>`. Non-string
 /// elements and empty strings are skipped, so `""` or `[""]` yields an empty vec (omitted) and
 /// never a spurious `stop: [""]`.
-pub fn read_stop_sequences(val: Option<&Value>) -> Vec<String> {
-    match val {
-        Some(Value::String(s)) if !s.is_empty() => vec![s.clone()],
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .filter_map(|v| v.as_str())
+pub fn read_stop_sequences<'a, J: crate::codec::wire::Json<'a>>(val: Option<J>) -> Vec<String> {
+    use crate::codec::wire::Kind;
+    let stop = |v: J| {
+        v.text()
             .filter(|s| !s.is_empty())
-            .map(String::from)
-            .collect(),
+            .map(std::borrow::Cow::into_owned)
+    };
+    let Some(val) = val else {
+        return Vec::new();
+    };
+    match val.kind() {
+        Kind::String => stop(val).into_iter().collect(),
+        Kind::Array => val.elems().filter_map(stop).collect(),
         _ => Vec::new(),
     }
 }
