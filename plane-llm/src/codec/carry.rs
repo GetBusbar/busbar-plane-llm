@@ -3,9 +3,12 @@
 
 //! Dialect field mapping walker.
 
+use std::borrow::Cow;
+
 use serde_json::{Map, Value};
 
 use crate::codec::ir::{IrReasoningAsk, IrReasoningEffort, IrRequest, IrServiceTier, IrVerbosity};
+use crate::codec::wire::Json;
 
 /// A flat IR request slot a field table can name, with one neutral JSON spelling (a number, flag,
 /// string, string map, or the IR word); a row's [`ValueCodec`] maps it to the dialect's spelling.
@@ -338,24 +341,27 @@ impl Slot {
 
     /// Fill the slot from its neutral JSON value when it is still empty and the value is of the
     /// slot's type (an earlier row wins; a mistyped value fills nothing).
-    fn fill(self, r: &mut IrRequest, v: &Value) {
+    fn fill<'a, J: Json<'a>>(self, r: &mut IrRequest, v: J) {
         fn first<T>(slot: &mut Option<T>, v: Option<T>) {
             if slot.is_none() {
                 *slot = v;
             }
         }
-        let text = || v.as_str().map(String::from);
+        let text = || v.text().map(Cow::into_owned);
         let count = || v.as_u64().and_then(|n| u32::try_from(n).ok());
         match self {
             Slot::Metadata => first(&mut r.metadata, string_map(v)),
             Slot::ServiceTier => first(
                 &mut r.service_tier,
-                v.as_str().and_then(IrServiceTier::parse),
+                v.text().as_deref().and_then(IrServiceTier::parse),
             ),
             Slot::Store => first(&mut r.store, v.as_bool()),
             Slot::SafetyIdentifier => first(&mut r.safety_identifier, text()),
             Slot::PromptCacheKey => first(&mut r.prompt_cache_key, text()),
-            Slot::Verbosity => first(&mut r.verbosity, v.as_str().and_then(IrVerbosity::parse)),
+            Slot::Verbosity => first(
+                &mut r.verbosity,
+                v.text().as_deref().and_then(IrVerbosity::parse),
+            ),
             Slot::OutputModalities | Slot::WebSearch => {}
             Slot::Temperature => first(&mut r.temperature, v.as_f64()),
             Slot::TopP => first(&mut r.top_p, v.as_f64()),
@@ -371,7 +377,8 @@ impl Slot {
             }
             Slot::ReasoningEffort => first(
                 &mut r.reasoning,
-                v.as_str()
+                v.text()
+                    .as_deref()
                     .and_then(IrReasoningEffort::parse_extended)
                     .map(IrReasoningAsk::Effort),
             ),
@@ -380,11 +387,28 @@ impl Slot {
     }
 }
 
-/// An object of string values as `(key, value)` pairs; `None` for any other shape.
-fn string_map(v: &Value) -> Option<Vec<(String, String)>> {
-    v.as_object()?
-        .iter()
-        .map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+/// An object of string values as `(key, value)` pairs, as a tree holds it: in name order, the last
+/// member of a repeated name. `None` for any other shape.
+fn string_map<'a, J: Json<'a>>(v: J) -> Option<Vec<(String, String)>> {
+    let mut map = Vec::new();
+    let object = v.members(|key, value| {
+        map.push((key.into_owned(), value.text().map(Cow::into_owned)));
+    });
+    if !object {
+        return None;
+    }
+    // A span meets every member as written; a stable sort keeps a repeated name's members in that
+    // order, so the last of each run is the one a tree keeps.
+    map.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+    map.dedup_by(|later, kept| {
+        let repeated = later.0 == kept.0;
+        if repeated {
+            core::mem::swap(later, kept);
+        }
+        repeated
+    });
+    map.into_iter()
+        .map(|(key, value)| value.map(|value| (key, value)))
         .collect()
 }
 

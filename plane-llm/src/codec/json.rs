@@ -277,6 +277,16 @@ mod tree_reads {
         fn text(self) -> Option<std::borrow::Cow<'a, str>> {
             JsonValueTrait::as_str(self).map(std::borrow::Cow::Borrowed)
         }
+
+        fn members(self, mut each: impl FnMut(std::borrow::Cow<'a, str>, Self)) -> bool {
+            let Some(object) = JsonContainerTrait::as_object(self) else {
+                return false;
+            };
+            for (key, value) in object.iter() {
+                each(std::borrow::Cow::Borrowed(key), value);
+            }
+            true
+        }
     }
 }
 
