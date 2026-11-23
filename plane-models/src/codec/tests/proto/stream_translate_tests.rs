@@ -3808,7 +3808,7 @@ fn test_cross_protocol_tool_use_response() {
     {
         assert_eq!(id, "call_1");
         assert_eq!(name, "f");
-        match tree::own(input) {
+        match input.to_tree() {
             obj if obj.is_object() => {
                 assert_eq!(obj.get("x"), Some(&json!(1)));
             }
@@ -4131,7 +4131,9 @@ fn test_gemini_decode() {
     {
         assert_eq!(name, "get_weather");
         assert_eq!(
-            input.get("location").and_then(|v| v.as_str()),
+            crate::codec::json::legacy::tree(input.canon().raw())
+                .get("location")
+                .and_then(|v| v.as_str()),
             Some("San Francisco")
         );
         id.clone()
@@ -4697,7 +4699,7 @@ fn test_buffered_as_stream_remaps_tool_ids_exactly_once() {
         content: vec![crate::codec::ir::IrBlock::ToolUse {
             id: "call_abc".to_string(),
             name: "get_weather".to_string(),
-            input: tree::shared(&json!({"city": "Paris"})),
+            input: tree::shared(&json!({"city": "Paris"})).into(),
             cache_control: None,
             thought_signature: None,
         }],

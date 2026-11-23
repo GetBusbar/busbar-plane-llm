@@ -85,6 +85,17 @@ pub enum ReportedStreamUsage {
     Trailing(crate::codec::ir::IrUsage),
 }
 
+/// Why [`ProtocolReader::read_request_body`] read no request.
+#[derive(Debug)]
+pub enum BodyRefused {
+    /// The body is not one JSON document (the shared tree's parser said so).
+    Tree(serde_json::Error),
+    /// The body is not one JSON document within the plane's bounds (the wire reader's check).
+    Document(crate::codec::wire::Refused),
+    /// The document is not a request this dialect reads.
+    Ir(IrError),
+}
+
 /// ProtocolReader extracts signals from wire responses (Stage 1a + 1b): provider-specific
 /// normalizers that feed the breaker's Stage 2 classifier.
 pub trait ProtocolReader: Send + Sync {
@@ -117,6 +128,17 @@ pub trait ProtocolReader: Send + Sync {
         &self,
         body: &serde_json::Value,
     ) -> Result<crate::codec::ir::IrRequest, IrError>;
+
+    /// Read an IR request from the caller's body bytes. The default reads them into the shared tree
+    /// and hands it to [`Self::read_request`]; a reader that reads the checked document where it lies
+    /// (design `DESIGN-plane-llm.md` 1.3, W0) overrides it.
+    ///
+    /// # Errors
+    /// [`BodyRefused`]: the body is not one JSON document, or this dialect cannot read it.
+    fn read_request_body(&self, body: &[u8]) -> Result<crate::codec::ir::IrRequest, BodyRefused> {
+        let tree: serde_json::Value = serde_json::from_slice(body).map_err(BodyRefused::Tree)?;
+        self.read_request(&tree).map_err(BodyRefused::Ir)
+    }
 
     /// Recover neutral token totals from the original prefix of a non-stream response cut by its
     /// transport.
@@ -391,6 +413,38 @@ pub trait ProtocolWriter: Send + Sync {
         resp: &crate::codec::ir::IrResponse,
     ) -> Result<serde_json::Value, IrError> {
         Ok(self.write_response(host, resp))
+    }
+
+    /// [`Self::try_write_request_for_lane`] as the contract's tree, the form that crosses to core
+    /// (`EgressWire::Json`). A writer that builds the facade's tree hands it over as built
+    /// (`json::to_contract`); the rest cross through the serde bridge. `Ok(None)`: the document does
+    /// not cross (it does not serialize, or nests past the contract's bound).
+    ///
+    /// # Errors
+    /// As [`Self::try_write_request_for_lane`].
+    fn try_write_request_contract(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        req: &crate::codec::ir::IrRequest,
+        model: &str,
+        caps: &LaneCaps,
+    ) -> Result<Option<busbar_contract::json::Value>, IrError> {
+        self.try_write_request_for_lane(host, req, model, caps)
+            .map(|tree| crate::codec::json::legacy::to_contract(&tree))
+    }
+
+    /// [`Self::try_write_response`] as the contract's tree (`TranslatedResponse::Json`), as
+    /// [`Self::try_write_request_contract`] is for the request.
+    ///
+    /// # Errors
+    /// As [`Self::try_write_response`].
+    fn try_write_response_contract(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        resp: &crate::codec::ir::IrResponse,
+    ) -> Result<Option<busbar_contract::json::Value>, IrError> {
+        self.try_write_response(host, resp)
+            .map(|tree| crate::codec::json::legacy::to_contract(&tree))
     }
 
     /// Render a local encoding refusal independently of stream identity. A dialect's optional

@@ -198,7 +198,7 @@ fn tool_arguments_and_results_carry_the_turn_they_belong_to() {
                 vec![IrBlock::ToolUse {
                     id: "c1".to_string(),
                     name: "search".to_string(),
-                    input: json!({"q": "ARGUMENT PAYLOAD"}),
+                    input: json!({"q": "ARGUMENT PAYLOAD"}).into(),
                     cache_control: None,
                     thought_signature: None,
                 }],
@@ -388,104 +388,6 @@ fn cache_breakpoints_do_not_change_what_is_projected() {
         )],
     );
     assert_eq!(flatten(&r).1, vec![("user", "hello".to_string())]);
-}
-
-#[test]
-fn screening_digest_distinguishes_the_same_text_in_different_slots() {
-    let a = ContentItem::Text {
-        author: "user",
-        slot: Slot::Turn(0),
-        text: "payload".into(),
-    };
-    let b = ContentItem::Text {
-        author: "user",
-        slot: Slot::ToolResult(0),
-        text: "payload".into(),
-    };
-    assert_ne!(a.screening_digest(), b.screening_digest());
-}
-
-#[test]
-fn screening_digest_distinguishes_authors() {
-    let a = ContentItem::Text {
-        author: "user",
-        slot: Slot::Turn(0),
-        text: "x".into(),
-    };
-    let b = ContentItem::Text {
-        author: "assistant",
-        slot: Slot::Turn(0),
-        text: "x".into(),
-    };
-    assert_ne!(a.screening_digest(), b.screening_digest());
-}
-
-/// Without length-prefix framing, `("ab","c")` and `("a","bc")` would hash the same concatenated
-/// bytes — and one session's cleared-set could skip-screen the other piece.
-#[test]
-fn screening_digest_framing_prevents_a_concatenation_collision() {
-    let a = ContentItem::Text {
-        author: "ab",
-        slot: Slot::Turn(0),
-        text: "c".into(),
-    };
-    let b = ContentItem::Text {
-        author: "a",
-        slot: Slot::Turn(0),
-        text: "bc".into(),
-    };
-    assert_ne!(a.screening_digest(), b.screening_digest());
-}
-
-/// The VARIANT is part of a piece's identity. A `Text` body that happens to equal a `Data`
-#[test]
-fn screening_digest_distinguishes_variants_with_identical_text() {
-    let value = busbar_contract::json::json!({"a": 1});
-    let serialized = value.to_string();
-    let text = ContentItem::Text {
-        author: "user",
-        slot: Slot::Turn(0),
-        text: serialized.clone().into(),
-    };
-    let data = ContentItem::Data {
-        author: "user",
-        slot: Slot::Turn(0),
-        label: "args",
-        value: DataRef::Tree(&value),
-    };
-
-    assert_eq!(text.screenable_text(), data.screenable_text());
-    assert_ne!(text.screening_digest(), data.screening_digest());
-
-    let marker = "[redacted]";
-    let opaque_as_text = ContentItem::Text {
-        author: "user",
-        slot: Slot::Turn(0),
-        text: marker.into(),
-    };
-    let opaque = ContentItem::Opaque {
-        author: "user",
-        slot: Slot::Turn(0),
-        label: "reasoning",
-        marker,
-    };
-    assert_eq!(opaque_as_text.screenable_text(), opaque.screenable_text());
-    assert_ne!(opaque_as_text.screening_digest(), opaque.screening_digest());
-}
-
-#[test]
-fn screening_digest_is_deterministic() {
-    let a = ContentItem::Text {
-        author: "user",
-        slot: Slot::Turn(3),
-        text: "same".into(),
-    };
-    let b = ContentItem::Text {
-        author: "user",
-        slot: Slot::Turn(3),
-        text: "same".into(),
-    };
-    assert_eq!(a.screening_digest(), b.screening_digest());
 }
 
 #[test]

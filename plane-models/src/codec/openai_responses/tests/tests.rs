@@ -924,7 +924,7 @@ fn test_write_request() {
                     thought_signature: None,
                     id: "fc_1".to_string(),
                     name: "get_weather".to_string(),
-                    input: serde_json::json!({"city": "SF"}),
+                    input: serde_json::json!({"city": "SF"}).into(),
                     cache_control: None,
                 }],
             },
@@ -1223,7 +1223,12 @@ fn test_read_response_decode() {
         } => {
             assert_eq!(id, "fc_1");
             assert_eq!(name, "get_weather");
-            assert_eq!(input.get("city").and_then(|v| v.as_str()), Some("SF"));
+            assert_eq!(
+                crate::codec::json::legacy::tree(input.canon().raw())
+                    .get("city")
+                    .and_then(|v| v.as_str()),
+                Some("SF")
+            );
         }
         _ => panic!("second block should be ToolUse"),
     }
@@ -1334,7 +1339,7 @@ fn test_write_response_function_call_item_has_native_id() {
             thought_signature: None,
             id: "call_abc".to_string(),
             name: "get_weather".to_string(),
-            input: serde_json::json!({"city": "SF"}),
+            input: serde_json::json!({"city": "SF"}).into(),
             cache_control: None,
         }],
         stop_reason: Some(crate::codec::ir::IrStopReason::ToolUse),
@@ -1468,7 +1473,7 @@ fn test_write_response_preserves_text_after_tool_order() {
                 thought_signature: None,
                 id: "call_1".to_string(),
                 name: "get_weather".to_string(),
-                input: serde_json::json!({"city": "SF"}),
+                input: serde_json::json!({"city": "SF"}).into(),
                 cache_control: None,
             },
             crate::codec::ir::IrBlock::text("Here is the weather.".to_string()),
@@ -2300,7 +2305,7 @@ fn test_tool_only_assistant_turn_no_empty_message_wrapper() {
                 thought_signature: None,
                 id: "fc_1".to_string(),
                 name: "get_weather".to_string(),
-                input: serde_json::json!({"city": "SF"}),
+                input: serde_json::json!({"city": "SF"}).into(),
                 cache_control: None,
             }],
         }],
@@ -2348,7 +2353,7 @@ fn test_assistant_text_then_tool_call_order() {
                     thought_signature: None,
                     id: "fc_9".to_string(),
                     name: "lookup".to_string(),
-                    input: serde_json::json!({}),
+                    input: serde_json::json!({}).into(),
                     cache_control: None,
                 },
             ],
@@ -2800,7 +2805,7 @@ fn test_malformed_function_call_args_preserved() {
         })
         .expect("tool use present");
     assert_eq!(
-        tool_use.as_str(),
+        crate::codec::json::legacy::tree(tool_use.canon().raw()).as_str(),
         Some("not-json{"),
         "malformed args must be preserved as raw string, not Null"
     );
@@ -2818,7 +2823,10 @@ fn test_malformed_function_call_args_preserved() {
         .expect("read_response ok");
     match &resp.content[0] {
         crate::codec::ir::IrBlock::ToolUse { input, .. } => {
-            assert_eq!(input.as_str(), Some("broken]"));
+            assert_eq!(
+                crate::codec::json::legacy::tree(input.canon().raw()).as_str(),
+                Some("broken]")
+            );
         }
         other => panic!("expected ToolUse, got {other:?}"),
     }
@@ -8133,7 +8141,9 @@ fn response_object_function_arguments_preserved() {
         .content
         .iter()
         .find_map(|b| match b {
-            crate::codec::ir::IrBlock::ToolUse { input, .. } => Some(input.clone()),
+            crate::codec::ir::IrBlock::ToolUse { input, .. } => {
+                Some(crate::codec::json::legacy::tree(input.canon().raw()))
+            }
             _ => None,
         })
         .expect("a ToolUse block");

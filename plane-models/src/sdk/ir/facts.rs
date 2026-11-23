@@ -4,8 +4,6 @@
 //! `ir::facts` — THE ONE PROJECTION. What the shared pipeline is allowed to know about a request,
 
 use crate::sdk::secret_json::SecretJson;
-use busbar_contract::json::Value;
-use busbar_contract::secure::SecureVec;
 use std::borrow::Cow;
 
 /// Fixed non-content marker substituted for content busbar cannot read. Busbar cannot decrypt
@@ -56,8 +54,6 @@ impl Slot {
 /// door's projected body) as the IR exposes it to a screening hook, borrowed from the IR.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DataRef<'a> {
-    /// A public tree (a tool result member, a plane's own projection): shown as its rendering.
-    Tree(&'a Value),
     /// Secret-bearing text in custody (an invocation's arguments): shown as the text itself, so no
     /// rendered copy of it is ever made.
     Text(&'a SecretJson),
@@ -126,139 +122,11 @@ impl ContentItem<'_> {
         match self {
             ContentItem::Text { text, .. } => Cow::Borrowed(text.as_ref()),
             ContentItem::Data {
-                value: DataRef::Tree(value),
-                ..
-            } => {
-                #[cfg(test)]
-                DATA_RENDERS.with(|c| c.set(c.get() + 1));
-                Cow::Owned(value.to_string())
-            }
-            ContentItem::Data {
                 value: DataRef::Text(text),
                 ..
             } => Cow::Borrowed(text.as_json()),
             ContentItem::Opaque { marker, .. } => Cow::Borrowed(marker),
         }
-    }
-
-    /// A collision-resistant identity for "have I screened this exact piece before" — over the author
-    pub fn screening_digest(&self) -> String {
-        self.digest_of(&self.screenable_text())
-    }
-
-    /// [`Self::screening_digest`] over an ALREADY-RENDERED text — the body of the digest, so a
-    pub fn digest_of(&self, text: &str) -> String {
-        fn framed(buf: &mut SecureVec, bytes: &[u8]) {
-            buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
-            buf.extend_from_slice(bytes);
-        }
-        let (slot_kind, slot_idx): (u8, u64) = match self.slot() {
-            Slot::System => (0, 0),
-            Slot::Turn(i) => (1, i as u64),
-            Slot::ToolArgs(i) => (2, i as u64),
-            Slot::ToolResult(i) => (3, i as u64),
-        };
-
-        let variant: u8 = match self {
-            ContentItem::Text { .. } => 0,
-            ContentItem::Data { .. } => 1,
-            ContentItem::Opaque { .. } => 2,
-        };
-        let author = self.author();
-
-        // The text is content (an invocation's arguments, verbatim): its framed copy is held in
-        // custody and wiped when the digest is made. A buffer that cannot be had at its exact size
-        // up front grows (wiping each block it leaves) as `Vec` would.
-        let mut buf = SecureVec::with_capacity(5 * 8 + 1 + 1 + 8 + author.len() + text.len())
-            .unwrap_or_default();
-        framed(&mut buf, &[variant]);
-        framed(&mut buf, &[slot_kind]);
-        framed(&mut buf, &slot_idx.to_be_bytes());
-        framed(&mut buf, author.as_bytes());
-        framed(&mut buf, text.as_bytes());
-        let digest = busbar_contract::sha256_hex(&buf);
-        // The hash's block function leaves pieces of the framed text in its stack frames.
-        crate::sdk::secret_json::wipe_stack(0);
-        digest
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    static DATA_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Zero the render tally and return what it held (test-only).
-#[cfg(test)]
-pub(crate) fn take_data_renders() -> usize {
-    DATA_RENDERS.with(|c| c.replace(0))
-}
-
-/// A content projection with EVERY item's screenable text rendered ONCE, up front.
-pub struct ScreenedContent<'a> {
-    entries: Vec<(&'a ContentItem<'a>, Cow<'a, str>)>,
-}
-
-impl<'a> ScreenedContent<'a> {
-    /// Render every item's screenable text once.
-    pub fn over(items: &'a [ContentItem<'a>]) -> Self {
-        Self {
-            entries: items
-                .iter()
-                .map(|item| (item, item.screenable_text()))
-                .collect(),
-        }
-    }
-
-    /// The items and their rendered text, in order.
-    pub fn iter(&self) -> impl Iterator<Item = (&'a ContentItem<'a>, &str)> + '_ {
-        self.entries.iter().map(|(item, text)| (*item, &**text))
-    }
-
-    /// How many items this projection carries.
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Is this projection empty?
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// The subset `keep` accepts, carrying each kept item's ALREADY-RENDERED text across.
-    pub fn select(&self, keep: impl Fn(&ContentItem<'a>, &str) -> bool) -> Self {
-        Self {
-            entries: self
-                .entries
-                .iter()
-                .filter(|(item, text)| keep(item, text))
-                .cloned()
-                .collect(),
-        }
-    }
-
-    /// The `text_chars` / `system_chars` size signals, summed over exactly these items — the same
-    pub fn counts(&self) -> (usize, usize) {
-        let mut text_chars = 0usize;
-        let mut system_chars = 0usize;
-        for (item, text) in self.iter() {
-            let n = text.chars().count();
-            text_chars += n;
-            if matches!(item.slot(), Slot::System) {
-                system_chars += n;
-            }
-        }
-        (text_chars, system_chars)
-    }
-
-    /// The [`ContentItem::screening_digest`] of the item at `i`, off the rendered text.
-    pub fn digest(&self, i: usize) -> Option<String> {
-        self.entries.get(i).map(|(item, text)| item.digest_of(text))
-    }
-
-    /// Every item's [`ContentItem::screening_digest`], in order.
-    pub fn digests(&self) -> impl Iterator<Item = String> + '_ {
-        self.entries.iter().map(|(item, text)| item.digest_of(text))
     }
 }
 
@@ -303,23 +171,6 @@ impl Shape {
                     value: DataRef::Text(text),
                     ..
                 } => text.as_json().chars().count(),
-                ContentItem::Data {
-                    value: DataRef::Tree(value),
-                    ..
-                } => {
-                    use std::fmt::Write as _;
-                    struct CharCount(usize);
-                    impl std::fmt::Write for CharCount {
-                        fn write_str(&mut self, text: &str) -> std::fmt::Result {
-                            self.0 += text.chars().count();
-                            Ok(())
-                        }
-                    }
-                    let mut count = CharCount(0);
-
-                    write!(&mut count, "{value}").expect("the character counter cannot fail");
-                    count.0
-                }
                 _ => {
                     let text = item.screenable_text();
                     let n = text.chars().count();
@@ -386,10 +237,6 @@ impl IrFacts for NeutralFacts {
         Vec::new()
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/screening_tests.rs"]
-mod screening_tests;
 
 #[cfg(test)]
 #[path = "tests/shape_custody_tests.rs"]

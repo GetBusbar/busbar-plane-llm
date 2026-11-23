@@ -10,7 +10,7 @@ use crate::codec::cells::{
 };
 use crate::exchange::shaping::Lane;
 use crate::sdk::ir::handle::IrHandle;
-use crate::sdk::operation::{OpShape, OpVerb};
+use crate::sdk::operation::OpVerb;
 use busbar_contract::billing::TokenUsage;
 
 /// Endpoint paths — each appears on BOTH the egress side (`upstream_path`) and the ingress match
@@ -22,7 +22,6 @@ const PATH_COUNT_TOKENS: &str = "/v1/messages/count_tokens";
 /// the far end's `{"input_tokens": n}`. This dialect's own verb (its constant lives here, never in
 /// the shared vocabulary).
 pub(crate) const COUNT_TOKENS: OpVerb = OpVerb::Verb {
-    op: OpShape::Invoke,
     name: "count_tokens",
 };
 

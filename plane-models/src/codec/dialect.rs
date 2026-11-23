@@ -231,18 +231,65 @@ pub fn sse_event_type(frame: &[u8]) -> &str {
     name
 }
 
-/// Render an IR ToolUse `input` as a wire tool-call `arguments` string. A `Value::String` is emitted
-/// verbatim (the reader stores not-valid-JSON upstream arguments as `Value::String(raw)`, and
-/// re-serializing would double-encode it); any other `Value` is serialized via the `crate::codec::json`
-/// seam.
-pub fn tool_arguments_to_string(input: &serde_json::Value) -> String {
-    match input {
-        serde_json::Value::String(s) => s.clone(),
-        other => crate::codec::json::legacy::to_string(other).unwrap_or_else(|_| {
-            // TODO(cold): an unserializable tool input renders as the empty object.
-            "{}".to_string()
-        }),
+/// Render an IR ToolUse `input` as a wire tool-call `arguments` string. A JSON string is emitted
+/// decoded (the reader keeps not-valid-JSON upstream arguments as a string, and writing its text
+/// would double-encode it); any other value is its pass-through text, copied.
+pub fn tool_arguments_to_string(input: &crate::codec::json::RawJson) -> String {
+    let canon = input.canon();
+    match canon.raw().str() {
+        Some(text) => text.decode(),
+        None => String::from_utf8_lossy(canon.bytes()).into_owned(),
     }
+}
+
+/// Member `key` of `obj` as a wire tool-call `arguments` string: a JSON string (not-valid-JSON
+/// upstream arguments the reader kept) is copied as it is; any other value is its pass-through text
+/// written as a JSON string.
+pub fn write_tool_arguments(
+    obj: &mut crate::codec::wire::Obj<'_, '_>,
+    key: &str,
+    input: &crate::codec::json::RawJson,
+) {
+    let canon = input.canon();
+    if canon.raw().str().is_some() {
+        obj.canon(key, canon);
+    } else {
+        obj.embedded(key, canon);
+    }
+}
+
+/// An OpenAI-shaped `function` member (`{"arguments":..,"name":..}`) of a tool call, written on the
+/// wire ([`write_tool_arguments`]).
+fn function_call_text(name: &str, input: &crate::codec::json::RawJson) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut obj = crate::codec::wire::Obj::open(&mut bytes);
+    write_tool_arguments(&mut obj, crate::codec::keys::ARGUMENTS, input);
+    obj.str(crate::codec::keys::NAME, name);
+    obj.close();
+    bytes
+}
+
+/// [`function_call_text`] read back as a shared tree for the writers that still build one. At F4
+/// those writers open the member in their own `Obj` and this goes.
+pub fn function_call_tree(name: &str, input: &crate::codec::json::RawJson) -> serde_json::Value {
+    crate::codec::json::legacy::parse::<serde_json::Value>(&function_call_text(name, input))
+        .unwrap_or_else(|_| {
+            // TODO(cold): the writer's own text always reads back; an unreadable one is the empty object.
+            serde_json::json!({})
+        })
+}
+
+/// [`function_call_text`] read back as the plane's tree, for the writers that build one (Cohere).
+/// At F4 those writers open the member in their own `Obj` and this goes.
+pub fn function_call_value(
+    name: &str,
+    input: &crate::codec::json::RawJson,
+) -> crate::codec::json::Value {
+    crate::codec::json::parse::<crate::codec::json::Value>(&function_call_text(name, input))
+        .unwrap_or_else(|_| {
+            // TODO(cold): the writer's own text always reads back; an unreadable one is the empty object.
+            busbar_contract::json::json!({})
+        })
 }
 
 /// The `(start, end)` of every line of `bytes`, as [`sse_line_spans`] lists them (a line ends at

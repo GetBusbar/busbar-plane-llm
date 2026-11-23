@@ -80,6 +80,25 @@ impl ProtocolWriter for CohereWriter {
             .map(|tree| legacy::from_contract(&tree).unwrap_or_default())
     }
 
+    fn try_write_request_contract(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        req: &crate::codec::ir::IrRequest,
+        _model: &str,
+        _caps: &crate::codec::egress_prep::LaneCaps,
+    ) -> Result<Option<Value>, IrError> {
+        Ok(crate::codec::json::to_contract(self.request_tree(req)))
+    }
+
+    fn try_write_response_contract(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        resp: &crate::codec::ir::IrResponse,
+    ) -> Result<Option<Value>, IrError> {
+        self.response_tree(host, resp)
+            .map(crate::codec::json::to_contract)
+    }
+
     /// NATIVE Cohere v2 error envelope. The Cohere v2 chat API conveys the error *category* via the
     /// HTTP status (400/401/404/429/5xx) and carries only a human-readable `{"message": <detail>}`
     /// body — it has no typed `error.type`/`code` field the way OpenAI/Anthropic do.
@@ -414,8 +433,7 @@ impl CohereWriter {
                         id, name, input, ..
                     } = block
                     {
-                        let args_str = crate::codec::dialect::tool_arguments_to_string(input);
-                        tool_calls_arr.push(json!({ (keys::ID): id, (keys::TYPE): keys::FUNCTION, (keys::FUNCTION): { (keys::NAME): name, (keys::ARGUMENTS): args_str }}));
+                        tool_calls_arr.push(json!({ (keys::ID): id, (keys::TYPE): keys::FUNCTION, (keys::FUNCTION): crate::codec::dialect::function_call_value(name, input) }));
                     }
                 }
                 if !tool_calls_arr.is_empty() {
@@ -972,12 +990,13 @@ impl CohereWriter {
                 crate::codec::ir::IrBlock::ToolUse {
                     id, name, input, ..
                 } => {
-                    let bad_arguments = match input {
-                        serde_json::Value::String(arguments) => {
-                            crate::codec::json::parse_str::<Value>(arguments).is_err()
-                        }
-                        _ => false,
-                    };
+                    let bad_arguments = input.canon().raw().str().is_some_and(|arguments| {
+                        crate::codec::json::RawJson::capture_embedded(
+                            arguments,
+                            &mut crate::codec::wire::Scratch::default(),
+                        )
+                        .is_none()
+                    });
                     if id.is_empty() || name.is_empty() || bad_arguments {
                         return Err(response_projection_error());
                     }
@@ -1003,9 +1022,7 @@ impl CohereWriter {
                 crate::codec::ir::IrBlock::ToolUse {
                     id, name, input, ..
                 } => {
-                    let args_str = crate::codec::dialect::tool_arguments_to_string(input);
-
-                    tool_calls_arr.push(json!({ (keys::ID): id, (keys::TYPE): keys::FUNCTION, (keys::FUNCTION): { (keys::NAME): name, (keys::ARGUMENTS): args_str }}));
+                    tool_calls_arr.push(json!({ (keys::ID): id, (keys::TYPE): keys::FUNCTION, (keys::FUNCTION): crate::codec::dialect::function_call_value(name, input) }));
                 }
 
                 crate::codec::ir::IrBlock::Thinking {

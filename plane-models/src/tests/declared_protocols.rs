@@ -101,11 +101,7 @@ fn the_declared_verbs_are_the_verbs_the_handler_serves() {
         let handler = decl
             .handler
             .unwrap_or_else(|| panic!("{} declares no handler", decl.name));
-        let mut candidates: Vec<OpVerb> = OpVerb::ALL
-            .iter()
-            .chain(declared_verbs().iter())
-            .copied()
-            .collect();
+        let mut candidates = declared_verbs();
         candidates.sort_by_key(|op| op.name());
         candidates.dedup_by_key(|op| op.name());
         let mut served: Vec<&'static str> = candidates
