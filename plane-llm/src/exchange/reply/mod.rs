@@ -532,6 +532,9 @@ impl Reply {
                 let partial = relay.partial();
                 let failed_generation = relay.failed_generation(ctx.lane.dialect);
                 let end = relay.end(host);
+                if let Some(document) = end.output {
+                    self.output = Output::Stated(document);
+                }
                 if !end.bytes.is_empty() {
                     out.to_mut().extend_from_slice(&end.bytes);
                 }
@@ -595,9 +598,12 @@ impl Reply {
     }
 
     /// OUTPUT-GATE: an output gate screens this unit (core set RQ_OUTPUT): keep the answer's OUTPUT
-    /// document, built from its IR when it is read whole. Called once, before the first piece.
+    /// document, built from its IR when it is read whole or relayed. Called once, before the first piece.
     pub fn keep_output(&mut self) {
         self.output = Output::Wanted;
+        if let State::Relay { relay, .. } = &mut self.state {
+            relay.keep_output();
+        }
     }
 
     /// OUTPUT-GATE: the answer's OUTPUT document, once, for the plane to state with the to-client END.
