@@ -1,4 +1,4 @@
-# plane-llm configuration: `models`, `rate_card`, `limits`, `default_models` and the model-specific pool settings
+# plane-models configuration: `models`, `rate_card`, `limits`, `default_models` and the model-specific pool settings
 
 This page is the model plane's half of the configuration reference. The plane declares the root
 term `pools:`; Busbar core hands the whole block to the plane and judges none of it. What core

@@ -13,7 +13,7 @@
 # sends upstream. The SDK sends a fixed `Authorization: Bearer My API Key` (tests/conftest.py), so the credential
 # goes in through a harness proxy (the pinned nginx image) that rewrites Authorization to a caller key minted at run
 # time, granted exactly the pools of the models the selected tests send.
-# SELECTION (an argument, never an edit): only the operations plane-llm declares. Selected: chat completions create
+# SELECTION (an argument, never an edit): only the operations plane-models declares. Selected: chat completions create
 # (plain and stream), responses create (plain and stream), embeddings create, moderations create, images generate,
 # audio transcriptions and translations create, models list and retrieve, realtime client_secrets create.
 # Not selected, `route not declared` (published as unserved, never counted): chat completions retrieve, update, list,
@@ -106,10 +106,10 @@ for m in $MODELS; do
     members: [{ model: $m-lane }]"
   grant="$grant${grant:+,}\"$m\""
 done
-# The OpenAI API lets moderations, images generations and responses omit `model`; plane-llm routes such a request only
+# The OpenAI API lets moderations, images generations and responses omit `model`; plane-models routes such a request only
 # to an operator-named default (docs/configuration.md `default_models`, CF8-LLM-MODEL-OPTIONAL). Each default is the
 # pool of the model the judge's own all_params case sends for that operation, so nothing is invented and the key already
-# holds it. TP_DEFAULT_MODELS=0 leaves it out for a binary whose plane-llm predates `default_models` (it refuses the key).
+# holds it. TP_DEFAULT_MODELS=0 leaves it out for a binary whose plane-models predates `default_models` (it refuses the key).
 if [ "${TP_DEFAULT_MODELS:-1}" = 1 ]; then
   pools="$pools
   default_models:
