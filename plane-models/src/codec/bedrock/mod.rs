@@ -1603,16 +1603,13 @@ fn read_bedrock_usage<'a, J: wire::Json<'a>>(
 ) -> Result<crate::codec::ir::IrUsage, IrError> {
     let mut ir = crate::codec::usage_count::read_usage(VENDOR_NAME, usage_obj, USAGE)?;
 
-    ir.detail.usage_identity_note = (!crate::codec::usage_count::refused_any(usage_obj, USAGE))
-        .then(|| {
-            crate::codec::usage_count::stated_total_note(
-                VENDOR_NAME,
-                BEDROCK_USAGE_IDENTITY,
-                usage_obj.and_then(|u| u.member(TOTAL_TOKENS_CAMEL)),
-                &mut ir,
-            )
-        })
-        .flatten();
+    ir.detail.usage_identity_note = crate::codec::usage_count::stated_total_note_if(
+        VENDOR_NAME,
+        BEDROCK_USAGE_IDENTITY,
+        usage_obj.and_then(|u| u.member(TOTAL_TOKENS_CAMEL)),
+        &mut ir,
+        !crate::codec::usage_count::refused_any(usage_obj, USAGE),
+    );
     Ok(ir)
 }
 

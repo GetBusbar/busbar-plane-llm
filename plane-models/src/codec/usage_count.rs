@@ -109,6 +109,15 @@ pub fn wire_token_sum(
     if !usage.refused_counts.is_empty() {
         return serde_json::Value::Null;
     }
+    wire_known_token_sum(usage, classes, whole)
+}
+
+/// Render an exact sum when the caller knows the requested classes were not refused.
+pub fn wire_known_token_sum(
+    usage: &busbar_contract::billing::TokenUsage,
+    classes: &[&str],
+    whole: u64,
+) -> serde_json::Value {
     match &usage.exact_counts {
         Some(exact) => Count::total(classes.iter().filter_map(|class| exact_class(exact, class)))
             .map_or(serde_json::Value::Null, |n| serde_json::json!(n)),
@@ -634,6 +643,7 @@ pub fn read_usage<'a, J: Json<'a>>(
                 // TODO(cold): a refused usage count is recorded with its reason.
                 let refusal = format!("usage class {class} exceeds the store range");
                 refused_counts.borrow_mut().push(refusal);
+                invalid[slot as usize] = true;
                 exact_counts.remove(class);
             }
         }
@@ -665,6 +675,13 @@ pub fn read_usage<'a, J: Json<'a>>(
             exact_counts: Some(exact_counts),
             exact_tool_use_prompt_tokens: slots[CountSlot::ToolUsePrompt as usize],
             refused_counts: refused_counts.into_inner(),
+            token_count_refusals: crate::codec::ir::TokenCountRefusals {
+                input: invalid[CountSlot::Input as usize],
+                cache_read: invalid[CountSlot::CacheRead as usize],
+                cache_write: invalid[CountSlot::CacheWrite as usize],
+                tool_use: invalid[CountSlot::ToolUsePrompt as usize],
+                output: invalid[CountSlot::Output as usize],
+            },
             reasoning_tokens: get(CountSlot::Reasoning),
             cache_creation_5m_input_tokens: get(CountSlot::CacheWrite5m),
             cache_creation_1h_input_tokens: get(CountSlot::CacheWrite1h),
@@ -748,33 +765,68 @@ pub fn stated_total_note<'a, J: Json<'a>>(
     total: Option<J>,
     ledgered: &mut crate::codec::ir::IrUsage,
 ) -> Option<crate::codec::ir::UsageIdentityNote> {
-    if !ledgered.detail.refused_counts.is_empty() {
+    stated_total_note_if(protocol, identity, total, ledgered, true)
+}
+
+/// Record an explicitly stated total even when an independent count prevents reconciliation.
+#[must_use]
+pub fn stated_total_note_if<'a, J: Json<'a>>(
+    protocol: &'static str,
+    identity: &'static str,
+    total: Option<J>,
+    ledgered: &mut crate::codec::ir::IrUsage,
+    reconcile: bool,
+) -> Option<crate::codec::ir::UsageIdentityNote> {
+    use crate::codec::ir::StatedTokenTotal;
+
+    let total = total.filter(|value| value.kind() != Kind::Null);
+    let parsed = total.and_then(read_count);
+    let reconcile = reconcile && ledgered.detail.refused_counts.is_empty();
+    ledgered.detail.stated_token_total = match (total.is_some(), parsed) {
+        (_, Some(count)) if count.fits_a_64_bit_column() => StatedTokenTotal::Known {
+            count,
+            identity,
+            reconcile,
+        },
+        (true, _) => StatedTokenTotal::Refused,
+        (false, _) => StatedTokenTotal::Absent,
+    };
+    if !reconcile {
         return None;
     }
-    if let Some(value) = total.filter(|v| v.kind() != Kind::Null) {
-        if read_count(value).is_none() {
-            // TODO(cold): a refused usage count is recorded with its reason.
-            let refusal = format!("{identity} stated total is not an exact count");
-            ledgered.detail.refused_counts.push(refusal);
-            return None;
+    match ledgered.detail.stated_token_total {
+        StatedTokenTotal::Known { count, .. } => {
+            reconcile_stated_total(Some(protocol), identity, count, ledgered)
         }
+        StatedTokenTotal::Refused => {
+            // TODO(cold): a refused usage count is recorded with its reason.
+            let reason = if parsed.is_some() {
+                "exceeds the store range"
+            } else {
+                "is not an exact count"
+            };
+            let refusal = format!("{identity} stated total {reason}");
+            ledgered.detail.refused_counts.push(refusal);
+            None
+        }
+        StatedTokenTotal::Absent => None,
     }
-    if let (Some(reported), Some(exact)) = (
-        total.and_then(read_count),
-        &mut ledgered.detail.exact_counts,
-    ) {
+}
+
+/// Reconcile a readable total against the itemized counts for the same usage snapshot.
+pub fn reconcile_stated_total(
+    protocol: Option<&str>,
+    identity: &'static str,
+    reported: Count,
+    ledgered: &mut crate::codec::ir::IrUsage,
+) -> Option<crate::codec::ir::UsageIdentityNote> {
+    if let Some(exact) = &mut ledgered.detail.exact_counts {
         let summed = Count::total(
             ["input", "output", "cache_read", "cache_write"]
                 .iter()
                 .filter_map(|class| exact_class(exact, class)),
         )
         .ok()?;
-        if !reported.fits_a_64_bit_column() {
-            // TODO(cold): a refused usage count is recorded with its reason.
-            let refusal = format!("{identity} stated total exceeds the store range");
-            ledgered.detail.refused_counts.push(refusal);
-            return None;
-        }
         if reported > summed {
             let gap = reported.checked_sub(summed).ok()?;
             exact.insert(
@@ -783,13 +835,16 @@ pub fn stated_total_note<'a, J: Json<'a>>(
             );
         }
         if reported.micros() % 1_000_000 != 0 || summed.micros() % 1_000_000 != 0 {
-            if reported != summed {
+            if let Some(protocol) = protocol.filter(|_| reported != summed) {
                 tracing::warn!(protocol, identity, %reported, %summed, "exact usage total does not reconcile; positive gap remains an exact open count");
             }
             return None;
         }
     }
-    let reported_total = total.and_then(read_count_u64)?;
+    if reported.micros() % 1_000_000 != 0 {
+        return None;
+    }
+    let reported_total = u64::try_from(reported.micros() / 1_000_000).ok()?;
     let summed_total = ledgered.billable_tokens();
     if summed_total == reported_total {
         return None;
@@ -799,18 +854,20 @@ pub fn stated_total_note<'a, J: Json<'a>>(
     } else {
         i64::try_from(summed_total - reported_total).map_or(i64::MIN, |gap| -gap)
     };
-    tracing::warn!(
-        protocol,
-        identity,
-        reported_total,
-        summed_total,
-        unaccounted,
-        "usage does not reconcile: the provider's stated total disagrees with the sum of the \
-         meter classes its itemized counts ledger (input, cache read, cache write, output). The \
-         itemized counts are ledgered as reported; a positive gap is ledgered as the open class \
-         unitemized_tokens, a count the provider reports that this dialect's usage table does not \
-         itemize."
-    );
+    if let Some(protocol) = protocol {
+        tracing::warn!(
+            protocol,
+            identity,
+            reported_total,
+            summed_total,
+            unaccounted,
+            "usage does not reconcile: the provider's stated total disagrees with the sum of the \
+             meter classes its itemized counts ledger (input, cache read, cache write, output). The \
+             itemized counts are ledgered as reported; a positive gap is ledgered as the open class \
+             unitemized_tokens, a count the provider reports that this dialect's usage table does not \
+             itemize."
+        );
+    }
     Some(crate::codec::ir::UsageIdentityNote {
         reported_total,
         summed_total,

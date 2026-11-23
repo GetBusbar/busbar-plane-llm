@@ -1136,6 +1136,23 @@ pub fn read_transcription_response(
                 .collect()
         })
         .unwrap_or_default();
+    let wire_usage = v.get(keys::USAGE);
+    let usage = wire_usage
+        .map(|u| parse_transcription_usage(wire, u))
+        .transpose()?
+        .flatten();
+    let prompt_counts_refused = match &usage {
+        Some(Billing::Tokens(tokens)) => Some(
+            wire_usage
+                .and_then(|u| u.get(keys::INPUT_TOKENS))
+                .is_some_and(|input| !input.is_null())
+                && tokens
+                    .exact_counts
+                    .as_ref()
+                    .is_none_or(|exact| !exact.contains_key(busbar_contract::records::UNIT_INPUT)),
+        ),
+        _ => None,
+    };
     Ok(TranscriptionResp {
         text,
         detected_language: v
@@ -1145,10 +1162,8 @@ pub fn read_transcription_response(
         duration_seconds: v.get(super::W_DURATION).and_then(Value::as_f64),
         segments,
         words,
-        usage: match v.get(keys::USAGE) {
-            Some(u) => parse_transcription_usage(wire, u)?,
-            None => None,
-        },
+        usage,
+        prompt_counts_refused,
         ..Default::default()
     })
 }

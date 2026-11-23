@@ -246,16 +246,13 @@ fn read_openai_usage(
     let mut ir = crate::codec::usage_count::read_usage(VENDOR_NAME, usage, USAGE)?;
     crate::codec::openai_responses::cache_writes::normalize(&CACHE_WRITE_SLICES, usage, &mut ir);
 
-    ir.detail.usage_identity_note = (!crate::codec::usage_count::refused_any(usage, USAGE))
-        .then(|| {
-            crate::codec::usage_count::stated_total_note(
-                VENDOR_NAME,
-                OPENAI_USAGE_IDENTITY,
-                usage.and_then(|u| u.get(keys::TOTAL_TOKENS)),
-                &mut ir,
-            )
-        })
-        .flatten();
+    ir.detail.usage_identity_note = crate::codec::usage_count::stated_total_note_if(
+        VENDOR_NAME,
+        OPENAI_USAGE_IDENTITY,
+        usage.and_then(|u| u.get(keys::TOTAL_TOKENS)),
+        &mut ir,
+        !crate::codec::usage_count::refused_any(usage, USAGE),
+    );
     ir.detail.service_tier = crate::codec::carry::read_word(map::WORDS_SERVED_TIER, tier);
     ir.detail.by_modality = usage.and_then(read_by_modality);
     Ok(ir)

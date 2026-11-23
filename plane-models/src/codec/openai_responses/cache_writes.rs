@@ -41,21 +41,17 @@ pub(crate) fn normalize(slices: &CacheWriteSlices, wire: Option<&Value>, usage: 
     // Legacy models retain their aggregate write semantics. A present partition, including a
     // malformed/null partition, must never silently fall back to that legacy tariff.
     let Some(split) = details.and_then(|d| d.get("cache_write_tokens_details")) else {
-        // No partition: reads plus writes must still fit inside the stated total, or the saturated
-        // input would ledger more than the provider stated. Absent reads count as 0 here (OpenAI
-        // omits a zero detail); with no total there is no derived input to cross-check.
+        // Known slices cannot exceed the prompt total, even when another slice is missing or
+        // unreadable. Only check the lower bound here. Keep any unknown classes absent.
         let over = usage.detail.exact_counts.as_ref().is_some_and(|exact| {
-            let (Some(writes), Ok(Some(total))) = (
-                exact.get("cache_write").copied(),
-                exact_count_opt(wire, slices.total),
-            ) else {
+            let Ok(Some(total)) = exact_count_opt(wire, slices.total) else {
                 return false;
             };
-            let reads = exact.get("cache_read").copied().unwrap_or(Count::ZERO);
-            match total
-                .checked_sub(reads)
-                .and_then(|rest| rest.checked_sub(writes))
-            {
+            let remainder = ["cache_read", "cache_write"]
+                .into_iter()
+                .filter_map(|class| exact.get(class).copied())
+                .try_fold(total, Count::checked_sub);
+            match remainder {
                 Ok(ordinary) => ordinary < Count::ZERO,
                 Err(_) => true,
             }
@@ -118,5 +114,8 @@ fn refuse_input_side(usage: &mut IrUsage, reason: &'static str) {
     usage.cache_creation_input_tokens = None;
     usage.detail.cache_creation_30m_input_tokens = None;
     usage.detail.cache_creation_12h_input_tokens = None;
+    usage.detail.token_count_refusals.input = true;
+    usage.detail.token_count_refusals.cache_read = true;
+    usage.detail.token_count_refusals.cache_write = true;
     usage.detail.refused_counts.push(reason.into());
 }

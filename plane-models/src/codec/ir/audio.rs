@@ -93,6 +93,8 @@ pub struct TranscriptionResp {
     pub response_format: Option<String>,
     /// `Duration{seconds}` (whisper-1) | `Tokens` (gpt-4o-transcribe) — model-dependent.
     pub usage: Option<Billing>,
+    /// Whether a prompt constituent was refused. None means the producer supplied only billing.
+    pub prompt_counts_refused: Option<bool>,
     pub extra: SourceScopedExtra,
 }
 

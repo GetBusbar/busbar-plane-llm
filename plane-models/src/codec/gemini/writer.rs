@@ -993,8 +993,7 @@ fn write_response_json(
     if resp.created.is_some() || resp.model.is_some() {
         usage_metadata.insert(
             FIELD_TOTAL_TOKEN_COUNT.to_string(),
-            resp.usage
-                .wire_total(&["input", "output", "cache_read", "cache_write"], total),
+            gemini_total_tokens(&resp.usage, total),
         );
     }
     let mut root = Obj::open(out);
@@ -1275,26 +1274,40 @@ fn gemini_usage_metadata(
     let total = prompt_total
         .saturating_add(usage.output_tokens)
         .saturating_add(tool_use);
-    let exact_prompt = usage.detail.exact_counts.as_ref().and_then(|exact| {
-        let sum = busbar_contract::Count::total(
-            ["input", "cache_read", "cache_write"]
-                .iter()
-                .filter_map(|class| exact.get(*class).copied()),
-        )
-        .ok()?;
-        sum.checked_sub(
-            usage
+    let prompt = match (
+        &usage.detail.exact_counts,
+        usage.detail.token_count_refusals.any_prompt(),
+    ) {
+        (_, true) => serde_json::Value::Null,
+        (Some(exact), false) => {
+            use crate::codec::usage_count::exact_class;
+            use busbar_contract::Count;
+
+            let input = exact_class(exact, "input").unwrap_or(Count::ZERO);
+            let tool = usage
                 .detail
                 .exact_tool_use_prompt_tokens
-                .unwrap_or(busbar_contract::Count::ZERO),
-        )
-        .ok()
-    });
+                .unwrap_or_else(|| Count::from(tool_use));
+            input
+                .checked_sub(tool)
+                .ok()
+                .filter(|prompt| *prompt >= Count::ZERO)
+                .and_then(|prompt| {
+                    Count::total(
+                        std::iter::once(prompt).chain(
+                            ["cache_read", "cache_write"]
+                                .into_iter()
+                                .filter_map(|class| exact_class(exact, class)),
+                        ),
+                    )
+                    .ok()
+                })
+                .map_or(serde_json::Value::Null, |n| serde_json::json!(n))
+        }
+        (None, false) => serde_json::json!(prompt_total),
+    };
     let mut usage_metadata = serde_json::Map::new();
-    usage_metadata.insert(
-        FIELD_PROMPT_TOKEN_COUNT.to_string(),
-        exact_prompt.map_or_else(|| serde_json::json!(prompt_total), |n| serde_json::json!(n)),
-    );
+    usage_metadata.insert(FIELD_PROMPT_TOKEN_COUNT.to_string(), prompt);
     let (candidates, thoughts) = gemini_output_split(usage);
     usage_metadata.insert(FIELD_CANDIDATES_TOKEN_COUNT.to_string(), candidates);
     if let Some(thoughts) = thoughts {
@@ -1306,10 +1319,15 @@ fn gemini_usage_metadata(
     if emit_total {
         usage_metadata.insert(
             FIELD_TOTAL_TOKEN_COUNT.to_string(),
-            usage.wire_total(&["input", "output", "cache_read", "cache_write"], total),
+            gemini_total_tokens(usage, total),
         );
     }
-    if usage.cache_read_input_tokens.is_some()
+    if usage.detail.token_count_refusals.cache_read {
+        usage_metadata.insert(
+            FIELD_CACHED_CONTENT_TOKEN_COUNT.to_owned(),
+            serde_json::Value::Null,
+        );
+    } else if usage.cache_read_input_tokens.is_some()
         || usage
             .detail
             .exact_counts
@@ -1356,6 +1374,17 @@ fn gemini_usage_metadata(
     (usage_metadata, total)
 }
 
+fn gemini_total_tokens(usage: &crate::codec::ir::IrUsage, whole: u64) -> serde_json::Value {
+    let refused = usage.detail.token_count_refusals;
+    if refused.any_prompt()
+        || refused.output
+        || usage.detail.stated_token_total == crate::codec::ir::StatedTokenTotal::Refused
+    {
+        return serde_json::Value::Null;
+    }
+    usage.wire_known_total(&["input", "output", "cache_read", "cache_write"], whole)
+}
+
 /// Google's `candidatesTokenCount` and `thoughtsTokenCount` for IR usage, whose `output_tokens`
 /// includes the reasoning sub-bucket: the inverse of this plane's Gemini reader (`usage.rs`:
 /// Output = candidates + thoughts, Reasoning = thoughts). Thoughts are stated whenever reasoning is
@@ -1364,7 +1393,11 @@ fn gemini_usage_metadata(
 /// keeps the full output and thoughts are omitted, so the block stays additive and a Gemini reader
 /// reads back exactly the output held.
 fn gemini_output_split(usage: &crate::codec::ir::IrUsage) -> (serde_json::Value, Option<u64>) {
-    let full = usage.wire_count("output", usage.output_tokens);
+    let full = if usage.detail.token_count_refusals.output {
+        serde_json::Value::Null
+    } else {
+        usage.wire_known_total(&["output"], usage.output_tokens)
+    };
     let Some(reasoning) = usage.detail.reasoning_tokens.filter(|r| *r > 0) else {
         return (full, None);
     };
@@ -1374,7 +1407,7 @@ fn gemini_output_split(usage: &crate::codec::ir::IrUsage) -> (serde_json::Value,
             .checked_sub(reasoning)
             .map(|answer| serde_json::json!(answer)),
         Some(exact) => match crate::codec::usage_count::exact_class(exact, "output") {
-            None if !usage.detail.refused_counts.is_empty() => Some(full.clone()),
+            None if full.is_null() => Some(full.clone()),
             None => None,
             Some(output) => {
                 let reasoning = busbar_contract::Count::from(reasoning);
