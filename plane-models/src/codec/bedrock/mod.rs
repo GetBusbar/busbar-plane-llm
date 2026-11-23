@@ -1786,12 +1786,9 @@ fn write_cache_usage(usage_obj: &mut Map, usage: &crate::codec::ir::IrUsage) {
 /// site.
 const MAX_CONTENT_BLOCK_INDEX: u64 = 1023;
 
-/// Read a bounded stream block identity without aliasing malformed indices to live blocks.
+/// Read the required, bounded stream block identity.
 fn read_content_block_index<'a, J: wire::Json<'a>>(data: J) -> Option<usize> {
-    let index = match data.member(CONTENT_BLOCK_INDEX) {
-        Some(value) => value.as_u64()?,
-        None => 0,
-    };
+    let index = data.member(CONTENT_BLOCK_INDEX)?.as_u64()?;
     (index <= MAX_CONTENT_BLOCK_INDEX).then_some(index as usize)
 }
 
