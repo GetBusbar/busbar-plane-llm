@@ -716,8 +716,10 @@ fn translate_into<'a>(
     })
 }
 
-/// The far end's path for `operation` on `lane`: the provider's fixed path, else the far end's
-/// dialect's own path for the wire model and the stream intent.
+/// The far end's path for `operation` on `lane`, composed here from the entry's projection (core
+/// composes none, DESIGN-REFINE PROVIDERS flag 8): the entry's fixed `path`, else the far end's dialect's
+/// own path for the wire model and the stream intent under the entry's `path_base`. Core appends it to
+/// the entry's destination verbatim, as 1.5.5 did (`base_url` + path).
 #[must_use]
 pub fn upstream_path(lane: &Lane, operation: OpVerb, stream: bool) -> Option<String> {
     let rh = decl(lane.dialect).and_then(|d| d.handler)?;

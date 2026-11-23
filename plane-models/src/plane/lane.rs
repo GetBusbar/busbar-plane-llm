@@ -2,10 +2,10 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! ONE ATTEMPT'S FAR END, read off the `Target` core chose (IF §8.6, provider keys): the member's dialect
-//! (`Target.dialect`, the model's `protocol` else its provider's), the model name it is sent
-//! (`Target.model`), its base path (`Target.base_path`), the plane-owned keys of its `providers:` entry
-//! (`Target.provider`, validated by core against [`crate::describe::provider_schema`]) and the route's
-//! configured parameters (`Target.params`). Nothing here reads a pool, a provider host or a credential:
+//! (`Target.dialect`, its entry's `protocol`: a model naming `provider:` states none), the model name it
+//! is sent (`Target.model`), the plane-owned keys of its `providers:` entry (`Target.provider`, validated
+//! by core against [`crate::describe::provider_schema`]; its `path` and `path_base` compose the request
+//! path here, core composes none) and the route's configured parameters (`Target.params`). Nothing here reads a pool, a provider host or a credential:
 //! those are core's.
 
 use std::collections::BTreeMap;
@@ -59,6 +59,12 @@ pub(crate) struct ModelCapabilities {
 /// and every other key, each a static option of some dialect ([`crate::options`]).
 #[derive(Clone, Debug, Default, Deserialize)]
 pub(crate) struct ProviderKeys {
+    /// The entry's full static request path (`path`), this plane's key (core composes no path).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// The entry's replacement for the dialect's version prefix (`path_base`), this plane's key.
+    #[serde(default)]
+    pub path_base: Option<String>,
     #[serde(default)]
     pub error_map: foldhash::HashMap<String, String>,
     #[serde(default)]
@@ -279,12 +285,33 @@ pub fn of_target(
     let options = keys
         .options(target.upstream, decl.name, invoke)
         .map_err(Unservable)?;
-    let base = target.base_path.trim_end_matches('/');
+    // The request path is this plane's to compose (DESIGN-REFINE PROVIDERS flag 8): the entry's `path` and
+    // `path_base`, read off its projection. A core that still states them itself (the route's `path`
+    // parameter, `Target.base_path`) states the same entry's values, read only where the projection has
+    // none. Each is appended to the destination verbatim, so one not beginning with `/` is never dialled.
+    let path = keys
+        .path
+        .as_deref()
+        .or(target.params.path)
+        .map(str::to_owned);
+    let base = keys
+        .path_base
+        .as_deref()
+        .unwrap_or(target.base_path)
+        .trim_end_matches('/');
+    for (key, value) in [("path", path.as_deref()), ("path_base", Some(base))] {
+        if value.is_some_and(|v| !v.is_empty() && !v.starts_with('/')) {
+            return Err(Unservable(format!(
+                "the member's `{key}` does not begin with `/`; it is appended to the destination \
+                 verbatim, so it is never dialled"
+            )));
+        }
+    }
     Ok(Lane {
         model: asked.to_owned(),
         provider: target.upstream.to_owned(),
         dialect: decl.name,
-        path: target.params.path.map(str::to_owned),
+        path,
         path_base: (!base.is_empty()).then(|| base.to_owned()),
         options,
         upstream_model: (wire != asked).then(|| wire.to_owned()),

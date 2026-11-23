@@ -32,7 +32,7 @@ fn block() -> Value {
                 "max_concurrent": 10,
                 "reasoning": true
             },
-            "gpt": {"provider": "openai", "protocol": "openai"}
+            "gpt": {"provider": "openai", "upstream_model": "gpt-4o"}
         },
         "limits": {
             "default_max_tokens": 2048,

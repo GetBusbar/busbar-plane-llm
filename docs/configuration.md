@@ -79,7 +79,8 @@ A model is a **lane**: one model at one provider, with its own concurrency semap
 
 | Field | Type | Required | Default | Notes |
 |---|---|---|---|---|
-| `provider` | string | **yes** | n/a | Must name a key in this file's `providers` map. |
+| `provider` | string | **yes**, unless the connection is inline | n/a | Must name a key in this file's `providers` map. The model's dialect is that entry's `protocol`: a model naming `provider:` states no `protocol`. |
+| `protocol` | string | only on an inline model | n/a | The dialect of a model that writes its connection inline (no `provider:`; see below): one of `anthropic`, `openai`, `gemini`, `bedrock`, `responses`, `cohere`, `bedrock-invoke`. Not allowed beside `provider:`. |
 | `max_concurrent` | integer | no | unset (unbounded) | Optional per-lane concurrency limiter: the max simultaneous in-flight requests for this lane (semaphore size). **Omit it for no cap** (unbounded): a limiter you opt into, mirroring `max_requests`. Set a positive integer to cap. Must be ≥ 1 when set (`0` = a lane that never admits a request = startup error). |
 | `max_requests` | integer | no | `-1` | Lifetime request budget. `-1` (default) = unlimited. When the counter reaches `0` the lane is unusable. Must not be `0` (zero budget = permanently unusable = startup error). |
 | `default_max_tokens` | integer | no | `4096` | Injected **only** on a cross-protocol hop to a backend that requires `max_tokens` (Anthropic protocol) when the caller omitted it. Has no effect on same-protocol passthrough. Must be > 0 when set. |
@@ -108,6 +109,20 @@ models:
     provider: bedrock-us-east-1
     max_concurrent: 10
 ```
+
+**One entry, one dialect.** The dialect is a fact about the endpoint, so it lives in the `providers:`
+entry, not in the model: the entry's credential is presented the way its dialect expects, and its own
+keys (`error_map`, `model_capabilities`, `path`, `path_base`, the dialect options) are judged against that
+dialect. To serve one host in two dialects, write two entries, as the shipped `openai` and `responses`
+entries do: for example `bedrock-invoke: { protocol: bedrock-invoke, base_url: <the bedrock entry's>,
+api_key: <the same> }` beside `bedrock`, and name the one each model speaks. A model can instead write its
+connection inline (an unnamed entry: `protocol`, `base_url`, `api_key` and the entry keys in the model,
+no `provider:`). `path` (a full static request path) and `path_base` (a replacement for the dialect's
+version prefix that keeps the model in the path) are this plane's entry keys; each must begin with `/`,
+and the plane appends the request path to `base_url` verbatim, exactly as 1.5.5 did. 1.5.5 had no
+`models.<m>.protocol`, so no 1.5.5 config changes. A pre-release (1.6-dev) config that states one beside
+`provider:` equal to the entry's has it removed at load, with one report line; a different word is
+refused, naming the model, both words and the fix (a second entry).
 
 **Direct routing:** a model named `my-model` is reachable at `POST /my-model/v1/messages` (Anthropic ingress). The ad-hoc route `POST /{name}/{model}/v1/messages` bypasses the model map entirely: it routes to the named provider with the named model string, using no pool.
 
