@@ -9,6 +9,9 @@
 //!   and usage-observation custody (OBS_SCOPE(OBS_CREATE), requiring the tier's priced classes) before any
 //!   paid send; either refused = 503, no dispatch (fail closed, as 1.5.5 refused without core recovery).
 //!   Then the deferred FORWARD names the model (and, for a continuation, pins the original member).
+//!   A create the plane will not serve names its model to core first (FORWARD, W_MEMBER, nothing else):
+//!   only a body whose model cannot be read is refused before core judged the model; any other refusal
+//!   is held, every member core admits is declined unsent, and the caller reads it when the walk ends.
 //! - **Stored operations** (GET, DELETE, `:cancel` by interaction id) and **continuations**
 //!   (`previous_interaction_id`): LOOKUP(LK_CALLER) of the stored record; a miss (another caller's
 //!   interaction misses by scope) = 404. A live run's custody is reattached (OBS_SCOPE(OBS_ATTACH)) and the
@@ -38,7 +41,7 @@ use crate::exchange::refuse::{self, Rendered};
 use crate::host::PlaneHost;
 use crate::observations::inline::Inline;
 use crate::observations::interactions::{
-    self, Binding, Create, Evidence, Normalized, Observation, Operation, ScopeId, MAX_ID,
+    self, Binding, Create, Evidence, Normalized, Observation, Operation, ScopeId, Unserved, MAX_ID,
 };
 use crate::observations::native_request::{self, Continuation, NativeModel};
 use crate::observations::native_stream::{NativeStream, StreamFrame, StreamIssue, StreamMode};
@@ -52,6 +55,8 @@ use super::{put_audit, put_rendered, put_respond};
 const GEMINI: &str = "gemini";
 /// The largest buffered provider answer.
 const MAX_RESPONSE: usize = 1024 * 1024;
+/// The refusal of every native operation while no model is opted in.
+const NOT_ENABLED: &str = "native interactions are not enabled";
 /// The recovery poll target prefix ([`describe::RECOVERY_PATH`]).
 const RECOVERY_PREFIX: &str = "/_busbar/llm/interactions/";
 /// The record key prefixes.
@@ -141,6 +146,9 @@ enum Stage {
     FindIntent,
     /// A live run's custody is being reattached (P_OBSERVED).
     Attaching,
+    /// A create the plane refuses named its model: core judges it first, and every member it admits is
+    /// declined unsent, so the caller reads the plane's refusal only once core admitted the model.
+    Refusing,
     /// Forwarded: the far end's answer is read.
     Forwarded,
     /// The answer waits for its final observation receipts (P_OBSERVED).
@@ -175,6 +183,8 @@ pub struct Native {
     settles: bool,
     /// A refusal the plane kept for the caller should core's walk end without a member it can send to.
     refused: Option<Rendered>,
+    /// A create's refusal (status, why), held until core admitted the model it names ([`Stage::Refusing`]).
+    judged: Option<(u16, &'static str)>,
 }
 
 /// What a session holds back until its final observation is receipted.
@@ -458,15 +468,14 @@ pub fn request(
         held: None,
         settles: false,
         refused: None,
+        judged: None,
     };
-    if settings.native.models.is_empty() {
-        put_rendered(
-            out,
-            &refusal(&host, 400, "native interactions are not enabled"),
-        )?;
-        return Ok(native);
-    }
+    let enabled = !settings.native.models.is_empty();
     if req.route == id::RECOVERY {
+        if !enabled {
+            put_rendered(out, &refusal(&host, 400, NOT_ENABLED))?;
+            return Ok(native);
+        }
         let work = req.work.get();
         if req.flags & plane::RQ_RECOVERY == 0 || work.is_empty() || work.len() > 128 {
             put_rendered(out, &refusal(&host, 400, "invalid native recovery poll"))?;
@@ -487,6 +496,7 @@ pub fn request(
     let op = match interactions::operation(req.method.get(), &target) {
         Ok(op) => op,
         Err(message) => {
+            let message = if enabled { message } else { NOT_ENABLED };
             put_rendered(out, &refusal(&host, 400, message))?;
             return Ok(native);
         }
@@ -494,16 +504,37 @@ pub fn request(
     native.op = op.clone();
     match &op {
         Operation::Create => {
-            let create = match interactions::create(body) {
-                Ok(create) => create,
+            // The model is read and named to core before anything else in the body is judged: a body
+            // whose model cannot be read is the one refusal answered first.
+            let arrival = match interactions::arrive(body) {
+                Ok(arrival) => arrival,
                 Err(message) => {
                     put_rendered(out, &refusal(&host, 400, message))?;
                     return Ok(native);
                 }
             };
-            let Some(opt_in) = settings.native.models.get(create.model.as_str()) else {
-                put_rendered(out, &refusal(&host, 400, "native model is not enabled"))?;
-                return Ok(native);
+            let served = match arrival {
+                Err(Unserved { model, .. }) | Ok(Create { model, .. }) if !enabled => {
+                    Err(Unserved {
+                        model,
+                        why: NOT_ENABLED,
+                    })
+                }
+                Err(unserved) => Err(unserved),
+                Ok(create) => match settings.native.models.get(create.model.as_str()) {
+                    Some(opt_in) => Ok((create, opt_in)),
+                    None => Err(Unserved {
+                        model: create.model,
+                        why: "native model is not enabled",
+                    }),
+                },
+            };
+            let (create, opt_in) = match served {
+                Ok(served) => served,
+                Err(unserved) => {
+                    native.refuse_admitted(unserved.model.as_str(), 400, unserved.why, out)?;
+                    return Ok(native);
+                }
             };
             native.body.reserve_exact(body.len());
             native.body.extend_from_slice(body);
@@ -519,6 +550,10 @@ pub fn request(
             }
         }
         Operation::Get { id, .. } | Operation::Cancel { id } | Operation::Delete { id } => {
+            if !enabled {
+                put_rendered(out, &refusal(&host, 400, NOT_ENABLED))?;
+                return Ok(native);
+            }
             if !body.is_empty() {
                 put_rendered(
                     out,
@@ -564,6 +599,23 @@ impl Native {
             state: "live".to_owned(),
         });
         self.stage = Stage::Opening;
+        Ok(())
+    }
+
+    /// A create the plane will not serve: name its model to core (FORWARD, W_MEMBER) and hold the refusal.
+    /// Core judges the model first; a member it admits is declined unsent ([`Native::upstream`]) and the
+    /// caller reads this refusal when the walk ends. A model core does not admit is core's answer alone.
+    fn refuse_admitted(
+        &mut self,
+        model: &str,
+        status: u16,
+        why: &'static str,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        out.put_pod(tag::FORWARD, &Forward { flags: 0, _r: 0 })?;
+        out.put_fact_text(plane::W_MEMBER, model)?;
+        self.judged = Some((status, why));
+        self.stage = Stage::Refusing;
         Ok(())
     }
 
@@ -687,6 +739,20 @@ impl Native {
         self.forward(out)
     }
 
+    /// Refuse a stored operation now; a continuation's refusal waits for core to admit the model it names.
+    fn refuse(
+        &mut self,
+        host: &PlaneHost<'_>,
+        status: u16,
+        why: &'static str,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        match self.create.as_ref().map(|create| create.model) {
+            Some(model) => self.refuse_admitted(model.as_str(), status, why, out),
+            None => self.answer(out, &refusal(host, status, why)),
+        }
+    }
+
     /// A stored operation's or continuation's record answered.
     fn looked_up(
         &mut self,
@@ -702,26 +768,22 @@ impl Native {
             .as_deref()
             .and_then(|v| serde_json::from_slice::<Record>(v).ok())
         else {
-            return self.answer(
+            return self.refuse(
+                host,
+                404,
+                "interaction is not attributable to this caller",
                 out,
-                &refusal(host, 404, "interaction is not attributable to this caller"),
             );
         };
         if !settings.native.models.contains_key(&record.model) {
-            return self.answer(
-                out,
-                &refusal(host, 400, "original native model is not enabled"),
-            );
+            return self.refuse(host, 400, "original native model is not enabled", out);
         }
         if record.state == "deleted" && !matches!(self.op, Operation::Delete { .. }) {
-            return self.answer(out, &refusal(host, 404, "interaction was deleted"));
+            return self.refuse(host, 404, "interaction was deleted", out);
         }
         if let Some(create) = &self.create {
             if create.model.as_str() != record.model {
-                return self.answer(
-                    out,
-                    &refusal(host, 400, "continuation must use original route"),
-                );
+                return self.refuse(host, 400, "continuation must use original route", out);
             }
             let opt_in = settings
                 .native
@@ -846,7 +908,11 @@ impl Native {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let host = PlaneHost::new(h);
-        match self.prepare(settings, target) {
+        let prepared = match self.judged {
+            Some((status, why)) => Err((status, why)),
+            None => self.prepare(settings, target).map_err(|why| (400, why)),
+        };
+        match prepared {
             Ok(request) => {
                 out.put_text(rtag::H_METHOD, request.verb)?;
                 out.put_text(rtag::H_PATH, &request.target)?;
@@ -858,8 +924,8 @@ impl Native {
                 }
                 Ok(())
             }
-            Err(why) => {
-                self.refused = Some(refusal(&host, 400, why));
+            Err((status, why)) => {
+                self.refused = Some(refusal(&host, status, why));
                 out.put_pod_tail(
                     tag::ATTEMPT,
                     &plane::AttemptRec {
