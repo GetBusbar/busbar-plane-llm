@@ -519,10 +519,12 @@ fn parser_text_or(body: &[u8], refusal: &dyn std::fmt::Debug) -> String {
 }
 
 /// Validate a chat response once, retaining its provider-failure classification and usage tap.
+/// A caller needing output facts observes the same decoded IR before it is released.
 pub(crate) fn inspect_response_usage(
     host: &dyn crate::codec::cells::CodecHost,
     ingress_protocol: &str,
     body: &[u8],
+    observe_ir: impl FnOnce(&IrResponse),
 ) -> (
     bool,
     Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault>,
@@ -558,7 +560,10 @@ pub(crate) fn inspect_response_usage(
         };
         crate::codec::registry::mask_ambiguous_usage(ingress_protocol, body, &mut v);
         match p.reader().read_response(host, &v) {
-            Ok(ir) => Ok(Some(ir.usage.to_token_usage())),
+            Ok(ir) => {
+                observe_ir(&ir);
+                Ok(Some(ir.usage.to_token_usage()))
+            }
             Err(e) => {
                 reported_failure =
                     e.provider_signal.as_deref() != Some(crate::codec::framework::SIGNAL_IR_PARSE);
@@ -603,7 +608,7 @@ impl OperationHandler for ChatOperation {
         body: &[u8],
     ) -> Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault>
     {
-        inspect_response_usage(host, ingress_protocol, body).1
+        inspect_response_usage(host, ingress_protocol, body, |_| {}).1
     }
 
     fn recover_response_billing(

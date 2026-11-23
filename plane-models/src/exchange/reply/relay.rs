@@ -75,6 +75,8 @@ pub enum Fed<'a> {
 /// How a relayed answer ended cleanly.
 #[derive(Debug, PartialEq)]
 pub struct End {
+    /// Output facts from the complete response IR, only when an output gate requested them.
+    pub output: Option<Vec<u8>>,
     /// The caller's terminator and any deferred frames.
     pub bytes: Vec<u8>,
     /// The far end's stream failed after the caller had bytes (its reader saw a terminal error, or
@@ -110,6 +112,7 @@ pub struct Cut {
 
 /// THE RELAY of one far-end success answer.
 pub struct Relay {
+    keeps_output: bool,
     ingress: &'static str,
     ingress_eventstream: bool,
     far_is_stream: bool,
@@ -255,6 +258,7 @@ impl Relay {
             })
             .flatten();
         Relay {
+            keeps_output: false,
             ingress: ingress_decl
                 .map(|d| d.name)
                 .or_else(|| DECLS.iter().find(|d| d.residual_default).map(|d| d.name))
@@ -297,6 +301,11 @@ impl Relay {
 
     pub(super) fn defers_head(&self) -> bool {
         self.defer_nonstream
+    }
+
+    /// Retain output facts from the same IR decode used to inspect whole-response usage.
+    pub(super) fn keep_output(&mut self) {
+        self.keeps_output = true;
     }
 
     /// FEED one far-end piece. The second value is `true` on the one piece that first pushed the
@@ -407,6 +416,7 @@ impl Relay {
             == Some(crate::codec::ir::IrStopReason::Error);
         let mut open_billing: Option<Billing> = None;
         let mut tap_fault = None;
+        let mut output = None;
         let usage = if !self.meter {
             None
         } else if let Some(t) = self.translate.as_ref() {
@@ -429,6 +439,7 @@ impl Relay {
                             host,
                             self.ingress,
                             &buf,
+                            |_| {},
                         );
                         return if failed {
                             None
@@ -470,8 +481,16 @@ impl Relay {
         } else if !self.far_is_stream && !self.nonstream_buf.is_empty() {
             let buf = std::mem::take(&mut self.nonstream_buf);
             if self.chat_usage {
-                let (failed, tapped) =
-                    crate::codec::chat_handle::inspect_response_usage(host, self.ingress, &buf);
+                let (failed, tapped) = crate::codec::chat_handle::inspect_response_usage(
+                    host,
+                    self.ingress,
+                    &buf,
+                    |ir| {
+                        if self.keeps_output {
+                            output = super::output::document(ir);
+                        }
+                    },
+                );
                 if failed {
                     None
                 } else {
@@ -529,6 +548,7 @@ impl Relay {
             || translate_aborted
             || generation_failed;
         End {
+            output,
             bytes,
             stream_fault,
             generation_failed,
