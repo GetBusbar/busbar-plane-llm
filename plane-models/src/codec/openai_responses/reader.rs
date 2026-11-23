@@ -257,13 +257,8 @@ impl ProtocolReader for ResponsesReader {
         self.answer_from(&legacy::to_contract(body).ok_or_else(ir_parse_error)?)
     }
 
-<<<<<<< HEAD
     /// The shared tree with its ambiguous tool-usage members masked (`tool_usage::mask_ambiguous`:
     /// the accounting view only, the relayed bytes stay as they are), read as [`Self::read_response`].
-=======
-    /// The body's tree with every component the bytes spell ambiguously masked
-    /// (`tool_usage::mask_ambiguous`), read as [`Self::read_response`] reads it.
->>>>>>> bk/card/LINT-FIX-PLANE-LLM-S1-S1-S1-S1-S1-S1-S1-S1-S3
     fn read_response_body(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
