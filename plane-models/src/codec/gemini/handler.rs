@@ -577,11 +577,9 @@ pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
         };
         json!({ (FIELD_EMBEDDINGS): embeddings })
     } else {
-        let values = r
-            .embeddings
-            .first()
-            .and_then(float_values)
-            .unwrap_or_default();
+        let Some(values) = r.embeddings.first().and_then(float_values) else {
+            return WireBody::json(SlabBytes::default());
+        };
         json!({ (keys::EMBEDDING): { (FIELD_VALUES): values } })
     };
     WireBody::json(SlabBytes::from(

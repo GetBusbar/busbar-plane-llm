@@ -10,7 +10,7 @@ pub struct GeminiJsonArrayFramer {
     started: bool,
     /// Set once `finish` has emitted the closing `]`, so a second `finish` is a no-op.
     finished: bool,
-    /// Abandon the stream if the reassembly buffer grows past the cap with no complete frame.
+    /// Abandon the stream on a malformed data frame or when reassembly grows past the cap.
     aborted: bool,
 }
 
@@ -42,6 +42,11 @@ impl GeminiJsonArrayFramer {
         let mut out: Vec<u8> = Vec::new();
         while let Some(frame) = self.frames.next_frame() {
             let Some((_event_type, data_str)) = parse_sse_frame(frame) else {
+                // A frame with no data can be ignored, but a non-UTF-8 frame is malformed.
+                if std::str::from_utf8(frame).is_err() {
+                    self.aborted = true;
+                    break;
+                }
                 continue;
             };
             if data_str.is_empty() || data_str == crate::codec::dialect::SSE_DONE_SENTINEL {

@@ -82,6 +82,35 @@ fn malformed_completed_response_remains_a_local_translation_failure() {
 }
 
 #[test]
+fn gemini_single_embedding_requires_a_float_vector() {
+    let ctx = WholeCtx {
+        ingress: "gemini",
+        operation: OpVerb::EMBEDDINGS,
+        ..context("openai", false)
+    };
+
+    for data in [json!([{"index":0,"embedding":"AACAPw=="}]), json!([])] {
+        let body = json!({"data":data,"usage":{"prompt_tokens":7}});
+        let answer = translate(&SevensHost, &ctx, 200, &tree::bytes(&body));
+        assert_eq!(answer.end, WholeEnd::NotTranslatable);
+        assert_eq!(answer.answer.status, 500);
+        let Some(Billing::Tokens(usage)) = answer.usage else {
+            panic!("reported embedding work must survive");
+        };
+        assert_eq!(usage.input, 7);
+    }
+
+    let good = br#"{"data":[{"index":0,"embedding":[1.0,0.5]}]}"#;
+    let answer = translate(&SevensHost, &ctx, 200, good);
+    assert_eq!(answer.end, WholeEnd::Delivered);
+    assert_eq!(answer.answer.status, 200);
+    assert_eq!(
+        tree::read(&answer.answer.body),
+        json!({"embedding":{"values":[1.0,0.5]}})
+    );
+}
+
+#[test]
 fn completed_response_still_delivers_text_and_usage_as_json_or_stream() {
     let body = br#"{"id":"resp_1","status":"completed","model":"m","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}],"usage":{"input_tokens":7,"output_tokens":2}}"#;
     for wants_stream in [false, true] {

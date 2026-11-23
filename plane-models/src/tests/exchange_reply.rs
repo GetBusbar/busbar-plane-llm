@@ -2377,6 +2377,40 @@ mod rehomed_answers {
         );
     }
 
+    #[test]
+    fn gemini_json_array_reports_invalid_utf8_as_a_terminal_error() {
+        let arrived = arrived("gemini", chat_request("gemini", true), true);
+        let lane = lane("gemini");
+        let ctx = reply_ctx(&arrived, &lane, false);
+        let first =
+            b": heartbeat\n\nid: 1\nevent: message\nretry: 1000\n\ndata: {\"text\":\"first\"}\n\n";
+        let valid = answer(&ctx, 200, SSE_HEAD, &[first], false);
+        assert_eq!(valid.json(), json!([{"text":"first"}]));
+
+        let corrupt = answer(
+            &ctx,
+            200,
+            SSE_HEAD,
+            &[
+                first,
+                b"data: {\"text\":\"",
+                b"\xff\"}\n\ndata: {\"text\":\"later\"}\n\n",
+            ],
+            false,
+        );
+        assert_eq!(corrupt.status, 200);
+        assert_eq!(
+            corrupt.value("content-type").as_deref(),
+            Some("application/json")
+        );
+        let array = corrupt.json();
+        let items = array.as_array().expect("an array");
+        assert_eq!(items.len(), 2, "{array}");
+        assert_eq!(items[0]["text"], "first");
+        assert_eq!(items[1]["error"]["code"], 500);
+        assert_eq!(items[1]["error"]["status"], "INTERNAL");
+    }
+
     /// REHOMES `crates/busbar-llm/src/engine/tests/ingress_integration_tests.rs::test_anthropic_cross_protocol_message_start_full_skeleton`
     #[test]
     fn test_anthropic_cross_protocol_message_start_full_skeleton() {
