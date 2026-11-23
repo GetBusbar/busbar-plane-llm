@@ -184,7 +184,12 @@ impl ProtocolWriter for BedrockWriter {
         kind: &str,
         message: &str,
     ) -> serde_json::Value {
-        legacy::from_contract(&Self::error_tree(kind, message)).unwrap_or_default()
+        let mut out = Vec::new();
+        let mut error = Obj::open(&mut out);
+        error.str(super::DUNDER_TYPE, error_kind_to_bedrock_type(kind));
+        error.str(keys::MESSAGE, message);
+        error.close();
+        legacy::parse(&out).unwrap_or_default()
     }
 
     fn attach_error_response_headers(
@@ -627,14 +632,6 @@ impl BedrockWriter {
         }
         answer.close();
         out
-    }
-
-    /// Native Converse error envelope as the plane's tree.
-    fn error_tree(kind: &str, message: &str) -> Value {
-        json!({
-            (super::DUNDER_TYPE): error_kind_to_bedrock_type(kind),
-            (keys::MESSAGE): message,
-        })
     }
 }
 
