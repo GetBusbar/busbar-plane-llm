@@ -158,61 +158,65 @@ pub(super) fn read_gemini_streamed_citations(
         }
         state.chunks.push(chunk.clone());
     }
-    let mut supports = Vec::new();
-    for support in gm
+    let supports = gm
         .and_then(|g| g.get("groundingSupports"))
         .and_then(|v| v.as_array())
-        .into_iter()
-        .flatten()
-    {
-        let identity = serde_json::json!({
-            "segment": support.get("segment"),
-            "groundingChunkIndices": support.get("groundingChunkIndices"),
-        });
-        let bytes = chunk_size(&identity);
-        if bytes > MAX_GROUNDING_CLONE_BYTES {
-            state.retain(bytes);
-            break;
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let source_count = out.len();
+    if supports.is_empty() {
+        if !state.overflowed {
+            // Only this call's new chunks are eligible for source-only grounding output.
+            extend_grounding_citations_at(
+                candidate,
+                &anchor,
+                Some(&state.chunks[accepted_from..]),
+                None,
+                &mut out,
+            );
         }
-        let Ok(key) = crate::codec::json::legacy::to_string(&identity) else {
-            state.overflowed = true;
-            break;
-        };
-        if state.supports.contains(&key) {
-            continue;
-        }
-        if !state.retain(key.len()) {
-            break;
-        }
-        state.supports.insert(key);
-        supports.push(identity);
+    } else {
+        let fresh = supports
+            .iter()
+            .map(GroundingSupport::borrow)
+            .map_while(|support| {
+                let bytes = chunk_size(&support);
+                if bytes > MAX_GROUNDING_CLONE_BYTES {
+                    retain_grounding(&mut state.retained_bytes, &mut state.overflowed, bytes);
+                    return None;
+                }
+                // This key is owned by the response-wide deduplication set. The view itself
+                // borrows both wire fields; it never builds or clones an identity tree.
+                let Ok(key) = crate::codec::json::legacy::to_string(&support) else {
+                    state.overflowed = true;
+                    return None;
+                };
+                if state.supports.contains(&key) {
+                    return Some(None);
+                }
+                if !retain_grounding(&mut state.retained_bytes, &mut state.overflowed, key.len()) {
+                    return None;
+                }
+                state.supports.insert(key);
+                Some(Some(support))
+            })
+            .flatten();
+        extend_grounding_supports_at(
+            fresh,
+            &state.chunks,
+            &anchor,
+            None,
+            Some(&|part, offset, end| {
+                GeminiCitationState::byte_offset(&state.parts, part, offset, end)
+            }),
+            &mut out,
+        );
     }
     if state.overflowed {
+        // A later support can exhaust retention after earlier ones appended citations. Keep
+        // legacy sources, but never expose partial grounding from a lossy call.
+        out.truncate(source_count);
         return state.retention_loss(out);
-    }
-    if !supports.is_empty() {
-        let candidate =
-            serde_json::json!({(FIELD_GROUNDING_METADATA): {"groundingSupports": supports}});
-        extend_grounding_citations_at(
-            &candidate,
-            &anchor,
-            Some(&state.chunks),
-            Some(&|part, offset, end| state.byte_offset(part, offset, end)),
-            &mut out,
-        );
-    } else if gm
-        .and_then(|g| g.get("groundingSupports"))
-        .and_then(|v| v.as_array())
-        .is_none_or(Vec::is_empty)
-    {
-        // This chunk's own chunks, read in place from the registry they were just kept in.
-        extend_grounding_citations_at(
-            candidate,
-            &anchor,
-            Some(&state.chunks[accepted_from..]),
-            None,
-            &mut out,
-        );
     }
     Ok(out)
 }
@@ -254,9 +258,7 @@ impl GeminiCitationState {
     }
 
     fn retain(&mut self, bytes: usize) -> bool {
-        self.retained_bytes = self.retained_bytes.saturating_add(bytes);
-        self.overflowed |= self.retained_bytes > MAX_GROUNDING_CLONE_BYTES;
-        !self.overflowed
+        retain_grounding(&mut self.retained_bytes, &mut self.overflowed, bytes)
     }
 
     pub(super) fn record_part(
@@ -303,9 +305,14 @@ impl GeminiCitationState {
             .insert(char_start, (char_start + chars, block, block_start));
     }
 
-    fn byte_offset(&self, part: usize, offset: i64, end: bool) -> Option<i64> {
-        let Some(spans) = self.parts.get(&part) else {
-            return (part == 0 && self.parts.is_empty()).then_some(offset);
+    fn byte_offset(
+        parts: &std::collections::BTreeMap<usize, Vec<PartSpan>>,
+        part: usize,
+        offset: i64,
+        end: bool,
+    ) -> Option<i64> {
+        let Some(spans) = parts.get(&part) else {
+            return (part == 0 && parts.is_empty()).then_some(offset);
         };
         let offset = usize::try_from(offset.max(0)).ok()?;
 
@@ -331,7 +338,31 @@ impl GeminiCitationState {
     }
 }
 
-fn chunk_size(value: &serde_json::Value) -> usize {
+fn retain_grounding(retained_bytes: &mut usize, overflowed: &mut bool, bytes: usize) -> bool {
+    *retained_bytes = retained_bytes.saturating_add(bytes);
+    *overflowed |= *retained_bytes > MAX_GROUNDING_CLONE_BYTES;
+    !*overflowed
+}
+
+/// The two identity members, in the legacy key order, borrowed until final IR/state ownership.
+/// Missing members serialize as null, just like the previous identity object.
+#[derive(serde::Serialize)]
+struct GroundingSupport<'a> {
+    #[serde(rename = "groundingChunkIndices")]
+    indices: Option<&'a serde_json::Value>,
+    segment: Option<&'a serde_json::Value>,
+}
+
+impl<'a> GroundingSupport<'a> {
+    fn borrow(support: &'a serde_json::Value) -> Self {
+        Self {
+            indices: support.get("groundingChunkIndices"),
+            segment: support.get("segment"),
+        }
+    }
+}
+
+fn chunk_size(value: &(impl serde::Serialize + ?Sized)) -> usize {
     let mut count = ByteCount(0);
     let _ = serde_json::to_writer(&mut count, value);
     count.0
@@ -473,35 +504,86 @@ fn extend_grounding_citations_at(
         return;
     }
 
-    let chunk_bytes = |chunk: &serde_json::Value| -> usize {
-        let mut n = ByteCount(0);
-        let _ = serde_json::to_writer(&mut n, chunk);
-        n.0
-    };
-
-    let chunk_source = |chunk: &serde_json::Value| -> (Option<String>, Option<String>) {
-        let inner = chunk
-            .get(keys::WEB)
-            .or_else(|| chunk.get(FIELD_RETRIEVED_CONTEXT))
-            .unwrap_or(chunk);
-        (
-            inner
-                .get(FIELD_URI)
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-            inner
-                .get(keys::TITLE)
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-        )
-    };
-
+    let supports = gm
+        .get("groundingSupports")
+        .and_then(|s| s.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if supports.is_empty() {
+        let mut cloned_bytes = 0usize;
+        for chunk in chunks {
+            cloned_bytes = cloned_bytes.saturating_add(chunk_size(chunk));
+            if cloned_bytes > MAX_GROUNDING_CLONE_BYTES {
+                break;
+            }
+            let (url, title) = grounding_chunk_source(chunk);
+            if url.is_none() && title.is_none() {
+                continue;
+            }
+            out.push(crate::codec::ir::IrCitation {
+                domain: None,
+                kind: Some(keys::WEB_SEARCH_RESULT_LOCATION.to_string()),
+                cited_text: None,
+                title,
+                url,
+                document_index: None,
+                start_index: None,
+                end_index: None,
+                encrypted_index: None,
+                raw: Some(chunk.clone()),
+                ..Default::default()
+            });
+        }
+        return;
+    }
     let parts = candidate
         .get(keys::CONTENT)
         .and_then(|c| c.get(FIELD_PARTS))
-        .and_then(|v| v.as_array());
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice);
+    extend_grounding_supports_at(
+        supports.iter().map(GroundingSupport::borrow),
+        chunks,
+        anchor,
+        parts,
+        part_offset,
+        out,
+    );
+}
+
+fn grounding_chunk_source(chunk: &serde_json::Value) -> (Option<String>, Option<String>) {
+    let inner = chunk
+        .get(keys::WEB)
+        .or_else(|| chunk.get(FIELD_RETRIEVED_CONTEXT))
+        .unwrap_or(chunk);
+    (
+        inner
+            .get(FIELD_URI)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        inner
+            .get(keys::TITLE)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+    )
+}
+
+/// Consume support views directly into the final sink. The iterator may retain stream identities,
+/// so it must be drained even after the per-call output clone budget has been exhausted.
+fn extend_grounding_supports_at<'a>(
+    supports: impl Iterator<Item = GroundingSupport<'a>>,
+    chunks: &[serde_json::Value],
+    anchor: &Anchor<'_>,
+    parts: Option<&[serde_json::Value]>,
+    part_offset: Option<&dyn Fn(usize, i64, bool) -> Option<i64>>,
+    out: &mut Vec<crate::codec::ir::IrCitation>,
+) {
+    let mut supports = supports.peekable();
+    if supports.peek().is_none() {
+        return;
+    }
     let mut prefix = 0usize;
     let part_starts: Option<Vec<Option<(usize, usize)>>> = parts.map(|parts| {
         parts
@@ -521,18 +603,15 @@ fn extend_grounding_citations_at(
     });
     let char_index = anchor.index();
 
-    let supports = gm
-        .get("groundingSupports")
-        .and_then(|s| s.as_array())
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-
     let mut cloned_bytes = 0usize;
     // The support (numbered from 1) that last cited each chunk: a chunk index repeated inside one
     // support is read once, with no per-support set.
     let mut cited_by = vec![0usize; chunks.len()];
-    'supports: for (support_no, support) in (1usize..).zip(supports) {
-        let segment = support.get("segment");
+    for (support_no, support) in (1usize..).zip(supports) {
+        if chunks.is_empty() || cloned_bytes > MAX_GROUNDING_CLONE_BYTES {
+            continue;
+        }
+        let segment = support.segment;
         let part = segment
             .and_then(|s| s.get("partIndex"))
             .map_or(Some(0), |v| {
@@ -572,7 +651,7 @@ fn extend_grounding_citations_at(
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty());
         for idx in support
-            .get("groundingChunkIndices")
+            .indices
             .and_then(|v| v.as_array())
             .map(Vec::as_slice)
             .unwrap_or_default()
@@ -590,12 +669,12 @@ fn extend_grounding_citations_at(
             cited_by[i] = support_no;
 
             cloned_bytes = cloned_bytes
-                .saturating_add(chunk_bytes(chunk))
+                .saturating_add(chunk_size(chunk))
                 .saturating_add(cited_text.map_or(0, str::len));
             if cloned_bytes > MAX_GROUNDING_CLONE_BYTES {
-                break 'supports;
+                break;
             }
-            let (url, title) = chunk_source(chunk);
+            let (url, title) = grounding_chunk_source(chunk);
             if url.is_none() && title.is_none() {
                 continue;
             }
@@ -610,31 +689,6 @@ fn extend_grounding_citations_at(
                 end_index: end,
                 encrypted_index: None,
 
-                raw: Some(chunk.clone()),
-                ..Default::default()
-            });
-        }
-    }
-    if supports.is_empty() {
-        for chunk in chunks {
-            cloned_bytes = cloned_bytes.saturating_add(chunk_bytes(chunk));
-            if cloned_bytes > MAX_GROUNDING_CLONE_BYTES {
-                break;
-            }
-            let (url, title) = chunk_source(chunk);
-            if url.is_none() && title.is_none() {
-                continue;
-            }
-            out.push(crate::codec::ir::IrCitation {
-                domain: None,
-                kind: Some(keys::WEB_SEARCH_RESULT_LOCATION.to_string()),
-                cited_text: None,
-                title,
-                url,
-                document_index: None,
-                start_index: None,
-                end_index: None,
-                encrypted_index: None,
                 raw: Some(chunk.clone()),
                 ..Default::default()
             });
