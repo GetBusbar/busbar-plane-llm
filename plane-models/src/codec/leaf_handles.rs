@@ -236,12 +236,16 @@ fn embeddings_representable(request: &EmbeddingsReq, target: &str) -> Result<(),
         {
             Err("Cohere input_type cannot be represented by Gemini taskType".into())
         }
-        (EmbeddingsOrigin::Cohere { invalid_encoding }, PROTO_GEMINI | PROTO_BEDROCK)
-            if invalid_encoding
-                || request
-                    .encoding_formats
-                    .iter()
-                    .any(|format| *format != EncFmt::Float) =>
+        (origin, PROTO_GEMINI | PROTO_BEDROCK)
+            if matches!(
+                origin,
+                EmbeddingsOrigin::Cohere {
+                    invalid_encoding: true
+                }
+            ) || request
+                .encoding_formats
+                .iter()
+                .any(|format| *format != EncFmt::Float) =>
         {
             Err(format!(
                 "The {target} embeddings adapter supports only float encoding"
