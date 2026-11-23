@@ -316,7 +316,7 @@ impl ResponsesWriter {
         }
 
         for (message_index, msg) in req.messages.iter().enumerate() {
-            let _message_origins = req
+            let message_origins = req
                 .block_origins
                 .messages
                 .get(message_index)
@@ -342,8 +342,8 @@ impl ResponsesWriter {
                         }
                     };
                     for (block_index, block) in msg.content.iter().enumerate() {
-                        let _block_origin =
-                            crate::codec::drops::block_scope(_message_origins.get(block_index));
+                        let origin = message_origins.get(block_index);
+                        let _block_scope = crate::codec::drops::block_scope(origin);
 
                         match block {
                             crate::codec::ir::IrBlock::Text {
@@ -399,16 +399,16 @@ impl ResponsesWriter {
                             crate::codec::ir::IrBlock::ToolResult {
                                 tool_use_id,
                                 content,
+                                is_error,
                                 ..
                             } => {
-                                let output_value = function_call_output_value(content);
-
                                 flush_content(&mut content_arr, &mut input_arr);
-                                input_arr.push(json!({
-                                    (keys::TYPE): FUNCTION_CALL_OUTPUT,
-                                    (CALL_ID): tool_use_id,
-                                    (keys::OUTPUT): output_value
-                                }));
+                                input_arr.push(function_call_output_item(
+                                    tool_use_id,
+                                    content,
+                                    *is_error,
+                                    origin,
+                                ));
                             }
 
                             crate::codec::ir::IrBlock::Thinking {
@@ -468,22 +468,22 @@ impl ResponsesWriter {
 
                 crate::codec::ir::IrRole::Tool => {
                     for (block_index, block) in msg.content.iter().enumerate() {
-                        let _block_origin =
-                            crate::codec::drops::block_scope(_message_origins.get(block_index));
+                        let origin = message_origins.get(block_index);
+                        let _block_scope = crate::codec::drops::block_scope(origin);
 
                         if let crate::codec::ir::IrBlock::ToolResult {
                             tool_use_id,
                             content,
+                            is_error,
                             ..
                         } = block
                         {
-                            let output_value = function_call_output_value(content);
-
-                            input_arr.push(json!({
-                                (keys::TYPE): FUNCTION_CALL_OUTPUT,
-                                (CALL_ID): tool_use_id,
-                                (keys::OUTPUT): output_value
-                            }));
+                            input_arr.push(function_call_output_item(
+                                tool_use_id,
+                                content,
+                                *is_error,
+                                origin,
+                            ));
                         }
                     }
                 }
@@ -1636,6 +1636,37 @@ fn input_file_part(
         part.insert(keys::FILENAME, json!(n));
     }
     Some(Value::from(part))
+}
+
+fn function_call_output_item(
+    tool_use_id: &str,
+    content: &[crate::codec::ir::IrBlock],
+    is_error: bool,
+    origin: Option<&crate::codec::ir::IrBlockOrigin>,
+) -> Value {
+    // Gemini derives the IR flag from the error object, which still rides in the output text.
+    let dialect = origin
+        .and_then(|origin| origin.source)
+        .map(|source| source.dialect);
+    let dropped_member = match (dialect, is_error) {
+        (Some("anthropic"), true) => Some("is_error"),
+        (Some("bedrock"), true) => Some(keys::STATUS),
+        _ => None,
+    };
+    if let Some(member) = dropped_member {
+        crate::codec::drops::writer_drop!(
+            crate::codec::drops::member(member),
+            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+            [],
+            "dropping a tool result error flag on Responses egress. \
+             function_call_output has no tool error field"
+        );
+    }
+    json!({
+        (keys::TYPE): FUNCTION_CALL_OUTPUT,
+        (CALL_ID): tool_use_id,
+        (keys::OUTPUT): function_call_output_value(content)
+    })
 }
 
 /// A `ToolResult`'s content as the `function_call_output.output` value (RSP-10): a string, or an
