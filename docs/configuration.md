@@ -13,7 +13,7 @@ Host-owned rate cards are the cost source.
 Every billable class a plane declares is the ledger (the four reserved LLM
 token tiers, plus any OPEN class a plane counts — a rerank's `search_units`, an A2A hop's `bytes`).
 Every count a provider reports is a ledger line under its class (owner ruling LEDGER-100): beside
-its tokens the LLM plane ledgers `search_units` (rerank search units, Anthropic web searches),
+its tokens the models plane ledgers `search_units` (rerank search units, Anthropic web searches),
 `classifications` (Cohere `billed_units.classifications`), `web_fetch_requests` (Anthropic),
 `unitemized_tokens` (the tokens a provider's stated total counts above its itemized buckets),
 `images` (per-image answers: dall-e, Imagen, Titan, SDXL), `audio_ms` (a transcription's reported

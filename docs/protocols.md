@@ -2,6 +2,8 @@
 
 Busbar just **listens**. Your client decides which protocol it speaks: OpenAI, Anthropic, Gemini, Bedrock, Cohere, or Responses, by which URL it calls, and Busbar accepts it. It implements all six protocols as both **ingress** (what your client speaks *to* Busbar) and **egress** (what Busbar speaks to your backend). When the two differ, Busbar translates through one internal format rich enough to hold every protocol's features, in both directions. Your client code never changes: it speaks its own native protocol and gets its own native responses back. Same-protocol passthrough preserves native fields, subject to configured rewrites such as model selection. Cross-protocol calls carry the fields the target can represent; see [translation behavior and limits](#what-lossless-means-here) before depending on a provider-specific feature.
 
+For a support chat UI, configure the application backend to call a supported model endpoint, such as `POST /v1/chat/completions`, using a pool the caller is granted. The models plane reads the request into its intermediate representation before selecting a wire encoding. A streaming response still belongs to a **request** unit: once admitted it finishes under the budget rule for requests. AG-UI (including CopilotKit) and the Vercel AI SDK `useChat` UI message stream are not native models dialects in this build. A UI using either needs an application-side adapter.
+
 This document covers:
 
 1. [One protocol in, any backend out](#one-protocol-in-any-backend-out)
@@ -524,7 +526,7 @@ Same-protocol passthrough and cross-protocol translation have different guarante
 
 A parseable response and complete field preservation are separate properties. A response can match your SDK's schema while omitting metadata that the target protocol cannot express. Fields can also be normalized, such as a provider-specific stop reason mapped to the target's enum.
 
-In the **1.6.0 development LLM plane**, translation records dropped fields and emits diagnostics. Some request combinations cannot be represented safely and are rejected before dispatch, rather than sent as a different request. Consult [Fields the target protocol cannot express](#fields-the-target-protocol-cannot-express) for individual limits, and use a compatible same-protocol backend when the request depends on one of those features. The historical measurements below retain their own version labels; they are not new measurements of the development build.
+In the **1.6.0 development models plane**, translation records dropped fields and emits diagnostics. Some request combinations cannot be represented safely and are rejected before dispatch, rather than sent as a different request. Consult [Fields the target protocol cannot express](#fields-the-target-protocol-cannot-express) for individual limits, and use a compatible same-protocol backend when the request depends on one of those features. The historical measurements below retain their own version labels; they are not new measurements of the development build.
 
 ### Closed in 1.6.0
 
