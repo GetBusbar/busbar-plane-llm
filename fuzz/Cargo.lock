@@ -201,7 +201,7 @@ dependencies = [
 name = "busbar-fuzz"
 version = "0.0.0"
 dependencies = [
- "busbar-plane-llm",
+ "busbar-plane-models",
  "libfuzzer-sys",
 ]
 
@@ -217,7 +217,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "busbar-plane-llm"
+name = "busbar-plane-models"
 version = "1.6.0"
 dependencies = [
  "base64",
