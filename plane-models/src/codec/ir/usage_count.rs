@@ -594,15 +594,18 @@ pub fn read_usage<'a, J: Json<'a>>(
             CountSlot::CacheWrite12h,
             crate::codec::ir::open_class::CACHE_WRITE_12H_CLASS,
         ),
-        (CountSlot::Input, busbar_contract::records::UNIT_INPUT),
-        (CountSlot::Output, busbar_contract::records::UNIT_OUTPUT),
+        (CountSlot::Input, crate::codec::ir::open_class::INPUT_CLASS),
+        (
+            CountSlot::Output,
+            crate::codec::ir::open_class::OUTPUT_CLASS,
+        ),
         (
             CountSlot::CacheRead,
-            busbar_contract::records::UNIT_CACHE_READ,
+            crate::codec::ir::open_class::CACHE_READ_CLASS,
         ),
         (
             CountSlot::CacheWrite,
-            busbar_contract::records::UNIT_CACHE_WRITE,
+            crate::codec::ir::open_class::CACHE_WRITE_CLASS,
         ),
         (
             CountSlot::WebSearchRequests,

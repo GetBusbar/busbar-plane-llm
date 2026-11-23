@@ -165,7 +165,7 @@ pub(crate) fn dialect_words() -> impl Iterator<Item = &'static str> {
 pub(crate) const FEE_CLASS: &str = "per_request";
 
 /// The four token classes every dialect reports, in the order the ledger knows them.
-pub(crate) const TOKEN_CLASSES: [&str; 4] = ["input", "output", "cache_read", "cache_write"];
+pub(crate) const TOKEN_CLASSES: [&str; 4] = crate::codec::ir::open_class::TOKEN_CLASSES;
 
 /// The one unit sum this plane declares (D_UNIT_SUM): the count of its four token classes together, a
 /// unit in the same list as the classes, priced, limited and budgeted under this name.

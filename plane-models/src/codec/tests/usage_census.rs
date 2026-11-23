@@ -86,10 +86,10 @@ pub(crate) fn ledgered(u: &TokenUsage) -> Ledgered {
     let mut tiers = NONE;
     let mut plane = NONE;
     for (i, class) in [
-        busbar_contract::records::UNIT_INPUT,
-        busbar_contract::records::UNIT_OUTPUT,
-        busbar_contract::records::UNIT_CACHE_READ,
-        busbar_contract::records::UNIT_CACHE_WRITE,
+        crate::codec::ir::open_class::INPUT_CLASS,
+        crate::codec::ir::open_class::OUTPUT_CLASS,
+        crate::codec::ir::open_class::CACHE_READ_CLASS,
+        crate::codec::ir::open_class::CACHE_WRITE_CLASS,
     ]
     .into_iter()
     .enumerate()
@@ -105,7 +105,7 @@ pub(crate) fn ledgered(u: &TokenUsage) -> Ledgered {
         plane[4 + k] = n(units.open.get(*class).copied().unwrap_or(0));
     }
     let declared = |c: &String| {
-        busbar_contract::records::RESERVED_UNITS.contains(&c.as_str())
+        crate::codec::ir::open_class::TOKEN_CLASSES.contains(&c.as_str())
             || OPEN_CLASSES.iter().any(|(o, _)| o == c)
     };
     assert!(map.keys().all(declared), "an undeclared class: {map:?}");
@@ -158,14 +158,14 @@ pub(crate) fn tier_usage(
         .map(|(class, n)| (class.clone(), *n))
         .collect();
     for (k, v) in [
-        (busbar_contract::records::UNIT_INPUT, u.input),
-        (busbar_contract::records::UNIT_OUTPUT, u.output),
+        (crate::codec::ir::open_class::INPUT_CLASS, u.input),
+        (crate::codec::ir::open_class::OUTPUT_CLASS, u.output),
         (
-            busbar_contract::records::UNIT_CACHE_READ,
+            crate::codec::ir::open_class::CACHE_READ_CLASS,
             u.cache_read.unwrap_or(0),
         ),
         (
-            busbar_contract::records::UNIT_CACHE_WRITE,
+            crate::codec::ir::open_class::CACHE_WRITE_CLASS,
             u.cache_creation.unwrap_or(0),
         ),
     ] {
