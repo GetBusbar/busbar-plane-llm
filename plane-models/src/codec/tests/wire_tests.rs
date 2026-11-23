@@ -493,7 +493,7 @@ fn pass_through_json_is_captured_once_and_copied() {
         RawJson::capture(doc(r#"{ "z":-0, "n":1e2, "a":[1.50] }"#), &mut scratch).expect("a value");
     assert_eq!(raw.canon().bytes(), br#"{"a":[1.50],"n":1e2,"z":-0}"#);
     assert_eq!(
-        raw.canon().member("n").map(Canon::bytes),
+        raw.canon().raw().member("n").map(Raw::bytes),
         Some(b"1e2".as_slice())
     );
     assert_eq!(raw.canon().members().count(), 3);
@@ -510,7 +510,15 @@ fn pass_through_json_is_captured_once_and_copied() {
         names,
         [b"\"a\"".to_vec(), b"\"n\"".to_vec(), b"\"z\"".to_vec()]
     );
-    assert_eq!(raw.canon().member("a").expect("array").elems().count(), 1);
+    assert_eq!(
+        raw.canon()
+            .raw()
+            .member("a")
+            .expect("array")
+            .elems()
+            .count(),
+        1
+    );
     assert_eq!(RawJson::null().canon().bytes(), b"null");
     assert_eq!(RawJson::empty_object().canon().bytes(), b"{}");
 }
