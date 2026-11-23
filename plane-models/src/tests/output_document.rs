@@ -299,3 +299,38 @@ fn a_translated_stream_states_its_output_delta_with_each_piece() {
         "an unscreened stream keeps nothing"
     );
 }
+
+#[test]
+fn thinking_text_reaches_the_output_gate() {
+    let far = json!({"id":"msg_1","type":"message","role":"assistant","model":"m",
+        "content":[{"type":"thinking","thinking":"screen this reasoning","signature":"sig"}],
+        "stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}});
+    let (_, output) = answer("anthropic", "anthropic", &far, true);
+    let bytes = output.expect("plaintext reasoning is screenable");
+    let doc = tree::read(&bytes[1..bytes.len() - 1]);
+    assert_eq!(
+        tree::at(&doc, "/thinking").and_then(|v| v.as_str()),
+        Some("screen this reasoning")
+    );
+}
+
+#[test]
+fn an_image_is_never_an_empty_screened_document() {
+    let far = json!({"id":"msg_1","type":"message","role":"assistant","model":"m",
+        "content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGVsbG8="}}],
+        "stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}});
+    let (_, output) = answer("anthropic", "anthropic", &far, true);
+    assert_eq!(output, None, "unscreenable media must state unread output");
+}
+
+#[test]
+fn an_unmodelled_same_dialect_frame_is_unread() {
+    let (_, output) = streamed("anthropic", "anthropic", &[
+        "event: future_content\ndata: {\"type\":\"future_content\",\"secret\":\"not in the IR\"}\n\n"
+    ], true);
+    assert_eq!(
+        output,
+        vec![None],
+        "unknown content must state unread output"
+    );
+}
