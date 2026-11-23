@@ -2,6 +2,7 @@
 //! an ATTEMPT piece with.
 
 use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::fmt::Write as _;
 
 use crate::codec::anthropic::handler as count;
@@ -1091,34 +1092,40 @@ fn head_fields(
 /// position per name, where first inserted): a name busbar already writes keeps its position and takes
 /// the caller's values; a new name is appended in the caller's order; all values of a repeated name
 /// stay together at its position.
-fn forward_over(
-    own: Vec<(String, Vec<u8>)>,
-    forwarded: Vec<(String, Vec<u8>)>,
-) -> Vec<(String, Vec<u8>)> {
-    let mut named: Vec<(String, Vec<Vec<u8>>)> = Vec::new();
-    let put = |named: &mut Vec<(String, Vec<Vec<u8>>)>, name: String, value: Vec<u8>| match named
-        .iter_mut()
-        .find(|(n, _)| *n == name)
-    {
-        Some((_, values)) => values.push(value),
-        None => named.push((name, vec![value])),
-    };
-    for (name, value) in own {
-        put(&mut named, name, value);
-    }
-    let mut replaced: Vec<String> = Vec::new();
-    for (name, value) in forwarded {
-        if !replaced.contains(&name) {
-            if let Some((_, values)) = named.iter_mut().find(|(n, _)| *n == name) {
-                values.clear();
+fn forward_over(mut own: Vec<HeadField>, mut forwarded: Vec<HeadField>) -> Vec<HeadField> {
+    let mut positions: foldhash::HashMap<&str, (usize, bool)> = foldhash::HashMap::default();
+    // A group keeps its first value inline, so single-valued names need no separate allocation.
+    let mut named = Vec::new();
+    for (from_caller, fields) in [(false, &mut own), (true, &mut forwarded)] {
+        for (name, value) in fields {
+            let name = name.as_str();
+            let value = std::mem::take(value);
+            match positions.entry(name) {
+                Entry::Vacant(entry) => {
+                    entry.insert((named.len(), from_caller));
+                    named.push((name, value, Vec::new()));
+                }
+                Entry::Occupied(mut entry) => {
+                    let (position, has_forwarded) = entry.get_mut();
+                    let (_, first, rest) = &mut named[*position];
+                    if from_caller && !*has_forwarded {
+                        *first = value;
+                        rest.clear();
+                        *has_forwarded = true;
+                    } else {
+                        rest.push(value);
+                    }
+                }
             }
-            replaced.push(name.clone());
         }
-        put(&mut named, name, value);
     }
     named
         .into_iter()
-        .flat_map(|(name, values)| values.into_iter().map(move |v| (name.clone(), v)))
+        .flat_map(|(name, first, rest)| {
+            std::iter::once(first)
+                .chain(rest)
+                .map(move |value| (name.to_owned(), value))
+        })
         .collect()
 }
 

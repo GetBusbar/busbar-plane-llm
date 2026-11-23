@@ -619,11 +619,14 @@ fn no_client_header_leaves_egress_unchanged() {
 #[test]
 fn a_same_dialect_callers_fields_keep_busbars_positions() {
     let h = head(&[
-        ("user-agent", "Anthropic/Python 0.39.0"),
+        ("user-agent", "first"),
         ("accept", "application/json"),
         ("anthropic-version", "2023-06-01"),
         ("content-type", "application/json"),
         ("x-trace", "a"),
+        ("x-span", "other"),
+        ("User-Agent", "second"),
+        ("X-Trace", "a"),
         ("x-trace", "b"),
     ]);
     let body = r#"{"model":"claude","max_tokens":5,"messages":[{"role":"user","content":"hi"}]}"#;
@@ -636,12 +639,22 @@ fn a_same_dialect_callers_fields_keep_busbars_positions() {
             "anthropic-version",
             "content-type",
             "user-agent",
+            "user-agent",
             "accept",
             "x-trace",
-            "x-trace"
+            "x-trace",
+            "x-trace",
+            "x-span"
         ]
     );
-    assert_eq!(field(&r, "x-trace"), [b"a".as_slice(), b"b".as_slice()]);
+    assert_eq!(
+        field(&r, "user-agent"),
+        [b"first".as_slice(), b"second".as_slice()]
+    );
+    assert_eq!(
+        field(&r, "x-trace"),
+        [b"a".as_slice(), b"a".as_slice(), b"b".as_slice()]
+    );
 }
 
 /// THE `accept` FIELD IS BUSBAR'S OWN (1.5.5's bytes: the oracle's same-dialect cells, e.g.
