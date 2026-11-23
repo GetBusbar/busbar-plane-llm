@@ -941,11 +941,36 @@ impl IrResponseFormat {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CacheControl {
     pub kind: CacheKind,
+    /// Omit the lifetime when the caller chose the provider's default.
+    pub ttl: Option<CacheTtl>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheKind {
     Ephemeral,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheTtl {
+    FiveMinutes,
+    OneHour,
+}
+
+impl CacheTtl {
+    pub(crate) fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "5m" => Some(Self::FiveMinutes),
+            "1h" => Some(Self::OneHour),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::FiveMinutes => "5m",
+            Self::OneHour => "1h",
+        }
+    }
 }
 
 /// Protocol-neutral citation on a `Text` block, the union of the native shapes.

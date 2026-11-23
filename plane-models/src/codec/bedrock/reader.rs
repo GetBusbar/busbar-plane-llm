@@ -410,7 +410,10 @@ impl BedrockReader {
                         (keys::BLOCK): { (super::CACHE_POINT): bedrock_owned_json(cache_point) },
                     }));
 
-                    set_preceding_block_cache_control(system_blocks);
+                    set_preceding_block_cache_control(
+                        system_blocks,
+                        read_bedrock_cache_point(cache_point),
+                    );
                 } else if let Some(guard_content) = sys_val.member(super::GUARD_CONTENT) {
                     let modelled = guard_content_block(guard_content);
                     parked_records(
@@ -611,7 +614,10 @@ impl BedrockReader {
                                 (keys::BLOCK): { (super::CACHE_POINT): bedrock_owned_json(cache_point) },
                             }));
 
-                            set_preceding_block_cache_control(msg_content);
+                            set_preceding_block_cache_control(
+                                msg_content,
+                                read_bedrock_cache_point(cache_point),
+                            );
                         } else if let Some(guard_content) = content_val.member(super::GUARD_CONTENT)
                         {
                             let modelled = guard_content_block(guard_content);
@@ -735,12 +741,10 @@ impl BedrockReader {
 
                             strict: tool_spec.member(keys::STRICT).and_then(|v| v.as_bool()),
                         });
-                    } else if tool_val.member(super::CACHE_POINT).is_some() {
-                        if let Some(last) = tools.last_mut() {
-                            last.cache_control = Some(crate::codec::ir::CacheControl {
-                                kind: crate::codec::ir::CacheKind::Ephemeral,
-                            });
-                        }
+                    } else if let (Some(cache_point), Some(last)) =
+                        (tool_val.member(super::CACHE_POINT), tools.last_mut())
+                    {
+                        last.cache_control = Some(read_bedrock_cache_point(cache_point));
                     }
                 }
             }

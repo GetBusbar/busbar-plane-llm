@@ -84,6 +84,33 @@ fn anthropic_request_top_k_carry() {
     assert_eq!(out["top_k"], 40, "top_k must re-emit");
 }
 
+#[test]
+fn anthropic_cache_ttl_text_dom_and_direct_writers_agree() {
+    use crate::codec::ir::{CacheControl, CacheKind, CacheTtl, IrBlock};
+
+    let block = IrBlock::Text {
+        text: "cached".into(),
+        cache_control: Some(CacheControl {
+            kind: CacheKind::Ephemeral,
+            ttl: Some(CacheTtl::OneHour),
+        }),
+        citations: vec![],
+        refusal: false,
+    };
+    let dom = super::write_block_in_context(&block, false);
+    let mut bytes = Vec::new();
+    super::put_block(&mut bytes, &block);
+    assert_eq!(
+        bytes.as_slice(),
+        br#"{"cache_control":{"ttl":"1h","type":"ephemeral"},"text":"cached","type":"text"}"#
+    );
+    let direct: super::Value = crate::codec::json::parse(&bytes).expect("write valid JSON");
+    assert_eq!(
+        super::legacy::from_contract(&dom),
+        super::legacy::from_contract(&direct)
+    );
+}
+
 /// `tools`: a tool definition survives read→write (name / description / input_schema / cache_control).
 #[test]
 fn anthropic_request_tools_carry() {
