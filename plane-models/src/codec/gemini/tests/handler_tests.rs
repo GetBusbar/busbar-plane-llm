@@ -26,6 +26,21 @@ fn path_model_extracts_the_segment_before_the_last_colon() {
 }
 
 #[test]
+fn nested_model_resources_use_the_final_action() {
+    let h = GeminiRequestHandler;
+    let model = "group:predict/models/topic:preview";
+    for version in ["v1", "v1beta"] {
+        let target = format!("/{version}/models/{model}:streamGenerateContent");
+        assert_eq!(h.path_model(&target), Some(model));
+        assert_eq!(h.resolve_operation(&target, b"{}"), Some(OpVerb::CHAT));
+
+        let target = format!("/{version}/models/{model}:predictLongRunning");
+        assert_eq!(h.path_model(&target), Some(model));
+        assert_eq!(h.resolve_operation(&target, b"{}"), None);
+    }
+}
+
+#[test]
 fn path_base_reshapes_the_gemini_url_for_vertex() {
     let h = GeminiRequestHandler;
     let model = "gemini-2.0-flash";

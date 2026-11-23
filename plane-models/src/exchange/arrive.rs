@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use super::decl;
 use crate::codec::bedrock::handler::{invoke_operation, INVOKE_MEMBERS};
-use crate::codec::gemini::STREAM_QUERY;
+use crate::codec::gemini::{handler::model_and_action, STREAM_QUERY};
 use crate::codec::proto_codec::{PROTO_BEDROCK, PROTO_GEMINI};
 use crate::codec::DECLS;
 
@@ -289,6 +289,9 @@ pub fn arrive(
     if method != "POST" {
         return Err(method_not_allowed(path));
     }
+    if proto == PROTO_GEMINI {
+        return gemini_arrival(path, query, fields, body);
+    }
     let d = decl(proto).ok_or_else(|| no_resource(path))?;
     if proto == PROTO_BEDROCK && path.ends_with("/invoke") {
         // SigV4 can claim an unrelated path. Require a model before reading the InvokeModel body.
@@ -320,7 +323,6 @@ pub fn arrive(
         }
     }
     match proto {
-        PROTO_GEMINI => gemini_arrival(path, query, fields, body),
         PROTO_BEDROCK => bedrock_arrival(path, query, fields, body),
         _ => body_arrival(
             proto,
@@ -501,13 +503,13 @@ fn gemini_arrival(
     fields: HeadFields<'_>,
     body: &[u8],
 ) -> Result<Arrived, Declined> {
-    let rest = percent_decode(path.split("/models/").nth(1).unwrap_or(""));
     let api_version = gemini_api_version(path);
-    let (model, action) = match rest.rsplit_once(':') {
-        Some((m, a)) if !m.is_empty() && !a.is_empty() => (m.to_string(), a.to_string()),
-        _ => {
+    let (model, action) = match model_and_action(path) {
+        Ok((model, action)) => (percent_decode(model), action),
+        Err(resource) => {
             // TODO(cold): failure text naming the path; build it in the central cold module.
             return Err(path_not_found(path, || {
+                let rest = percent_decode(resource);
                 format!(
                     "Invalid resource path: models/{rest} is not found for API version {api_version}."
                 )
@@ -520,6 +522,7 @@ fn gemini_arrival(
     let Some(operation) = operation else {
         // TODO(cold): failure text naming the model and action; build it in the central cold module.
         return Err(path_not_found(path, || {
+            let action = percent_decode(action);
             format!(
                 "models/{model} is not found for API version {api_version}, \
                  or is not supported for {action}."

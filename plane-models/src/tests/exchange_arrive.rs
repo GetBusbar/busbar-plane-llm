@@ -471,6 +471,96 @@ fn an_empty_gemini_model_is_a_404() {
     assert_eq!(declined(HOST, &d).status, 404);
 }
 
+#[test]
+fn gemini_arrival_requires_an_exact_supported_action() {
+    let body = br#"{"contents":[{"parts":[{"text":"hi"}]}]}"#;
+    for action in [
+        "generateContents",
+        "streamGenerateContentMore",
+        "embedContentPreview",
+        "batchEmbedContentsExtra",
+        "predictLongRunning",
+        "generateContent:unknown",
+    ] {
+        let target = format!("/v1beta/models/m:{action}?alt=sse");
+        let d = no(&target, &json(), body);
+        assert_eq!(
+            (d.why, d.status, d.envelope),
+            (Decline::PathNotFound, 404, "gemini"),
+            "{target}"
+        );
+    }
+    for (action, expected) in [
+        ("generateContent", OpVerb::CHAT),
+        ("streamGenerateContent", OpVerb::CHAT),
+        ("embedContent", OpVerb::EMBEDDINGS),
+        ("batchEmbedContents", OpVerb::EMBEDDINGS),
+        ("predict", OpVerb::IMAGE),
+    ] {
+        let target = format!("/v1beta/models/m:{action}?alt=sse");
+        let arrived = ok(&target, &json(), body);
+        assert_eq!(arrived.operation, expected, "{target}");
+        let facts = arrived.path_model.expect("path model");
+        assert_eq!(facts.stream, action == "streamGenerateContent");
+        assert!(!facts.json_array);
+    }
+}
+
+#[test]
+fn gemini_arrival_preserves_nested_model_resources() {
+    let model = "group:predict/models/topic:preview";
+    let body = br#"{"contents":[{"parts":[{"text":"hi"}]}]}"#;
+    for version in ["v1", "v1beta"] {
+        let target = format!(
+            "/{version}/models/group:predict/models/topic%3Apreview:streamGenerateContent?alt=sse"
+        );
+        let arrived = ok(&target, &json(), body);
+        assert_eq!(
+            (arrived.dialect, arrived.operation),
+            ("gemini", OpVerb::CHAT)
+        );
+        assert_eq!(arrived.model, model);
+        let facts = arrived.path_model.expect("path model");
+        assert!(facts.stream);
+        assert!(!facts.json_array);
+        assert_eq!(facts.model_not_found_version, Some(version));
+
+        let target = format!("/{version}/models/{model}:countTokens");
+        let d = no(&target, &json(), body);
+        assert_eq!(
+            (d.why, d.status, d.envelope),
+            (Decline::PathNotFound, 404, "gemini")
+        );
+        assert!(d.message.contains(&format!("models/{model}")));
+        assert!(d.message.contains(&format!("API version {version},")));
+        assert!(d.message.ends_with("countTokens."));
+    }
+}
+
+#[test]
+fn gemini_arrival_reads_escaped_audio_controls() {
+    let target = "/v1beta/models/m:generateContent";
+    let speech = br#"{"generationConfig":{"responseModaliti\u0065s":["AUD\u0049O"]}}"#;
+    assert_eq!(ok(target, &json(), speech).operation, OpVerb::SPEECH);
+
+    let transcription = br#"{
+        "contents":[
+            {"parts":[{"text":"instruction"}]},
+            {"parts":[{"inlineD\u0061ta":{"mimeT\u0079pe":"\u0041udio\/WAV","data":"YQ=="}}]}
+        ]
+    }"#;
+    assert_eq!(
+        ok(target, &json(), transcription).operation,
+        OpVerb::TRANSCRIPTION
+    );
+
+    let both = br#"{
+        "contents":[{"parts":[{"inlineData":{"mimeType":"Audio/WAV","data":"YQ=="}}]}],
+        "generationConfig":{"responseModaliti\u0065s":["AUDIO"]}
+    }"#;
+    assert_eq!(ok(target, &json(), both).operation, OpVerb::SPEECH);
+}
+
 /// Rehomes `crates/busbar-llm/src/engine/tests/ingress_integration_tests.rs::test_gemini_v1_surface_error_echoes_v1_not_v1beta`.
 #[test]
 fn the_stable_gemini_surface_echoes_v1_and_its_colon_less_path_is_openai_shaped() {
