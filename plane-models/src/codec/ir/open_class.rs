@@ -7,6 +7,25 @@
 
 use crate::codec::ir::rerank::SEARCH_UNITS_CLASS;
 
+/// The input token class: the prompt tokens a far end counts outside any cache.
+pub const INPUT_CLASS: &str = "input";
+/// The output token class: the tokens a far end generated.
+pub const OUTPUT_CLASS: &str = "output";
+/// The cache-read token class: the prompt tokens a far end served from its cache.
+pub const CACHE_READ_CLASS: &str = "cache_read";
+/// The cache-write token class: the prompt tokens a far end wrote to its cache.
+pub const CACHE_WRITE_CLASS: &str = "cache_write";
+
+/// The four token classes every dialect reports, in the order the ledger knows them. Which classes
+/// are tokens is this plane's own knowledge (core holds no token list); it states them to core as the
+/// `tokens` unit sum.
+pub const TOKEN_CLASSES: [&str; 4] = [
+    INPUT_CLASS,
+    OUTPUT_CLASS,
+    CACHE_READ_CLASS,
+    CACHE_WRITE_CLASS,
+];
+
 /// Cohere chat `usage.billed_units.classifications`: the classification units Cohere bills, a
 /// count that is not a token.
 pub const CLASSIFICATIONS_CLASS: &str = "classifications";
@@ -89,6 +108,10 @@ pub const CACHE_WRITE_12H_CLASS: &str = "cache_write_12h";
 /// The family a count-shaped open class rolls up into.
 const COUNT: &str = "count";
 
+/// The family a token-shaped open class rolls up into: a token partition this plane counts beside its
+/// four token classes (the value core stated as `TOKEN_FAMILY` before 1.6).
+const TOKEN_FAMILY: &str = "token";
+
 /// Every open class this plane declares, `(class, family)`, in the tail's order after the four token
 /// classes.
 pub const OPEN_CLASSES: &[(&str, &str)] = &[
@@ -110,57 +133,21 @@ pub const OPEN_CLASSES: &[(&str, &str)] = &[
     (GUARDRAIL_SENSITIVE_INFORMATION_POLICY_UNITS_CLASS, COUNT),
     (GUARDRAIL_TOPIC_POLICY_UNITS_CLASS, COUNT),
     (GUARDRAIL_WORD_POLICY_UNITS_CLASS, COUNT),
-    (CACHE_WRITE_30M_CLASS, busbar_contract::plane::TOKEN_FAMILY),
-    (CACHE_WRITE_12H_CLASS, busbar_contract::plane::TOKEN_FAMILY),
+    (CACHE_WRITE_30M_CLASS, TOKEN_FAMILY),
+    (CACHE_WRITE_12H_CLASS, TOKEN_FAMILY),
     (CODE_EXECUTION_REQUESTS_CLASS, COUNT),
-    (
-        RESPONSES_TOOL_CLASSES[0],
-        busbar_contract::plane::TOKEN_FAMILY,
-    ),
-    (
-        RESPONSES_TOOL_CLASSES[1],
-        busbar_contract::plane::TOKEN_FAMILY,
-    ),
-    (
-        RESPONSES_TOOL_CLASSES[2],
-        busbar_contract::plane::TOKEN_FAMILY,
-    ),
-    (
-        RESPONSES_TOOL_CLASSES[3],
-        busbar_contract::plane::TOKEN_FAMILY,
-    ),
-    (
-        RESPONSES_TOOL_CLASSES[4],
-        busbar_contract::plane::TOKEN_FAMILY,
-    ),
-    (
-        RESPONSES_TOOL_CLASSES[5],
-        busbar_contract::plane::TOKEN_FAMILY,
-    ),
-    (
-        RESPONSES_TOOL_CLASSES[6],
-        busbar_contract::plane::TOKEN_FAMILY,
-    ),
-    (
-        RESPONSES_TOOL_CLASSES[7],
-        busbar_contract::plane::TOKEN_FAMILY,
-    ),
-    (
-        RESPONSES_TOOL_CLASSES[8],
-        busbar_contract::plane::TOKEN_FAMILY,
-    ),
-    (
-        RESPONSES_TOOL_CLASSES[9],
-        busbar_contract::plane::TOKEN_FAMILY,
-    ),
-    (
-        RESPONSES_TOOL_CLASSES[10],
-        busbar_contract::plane::TOKEN_FAMILY,
-    ),
-    (
-        RESPONSES_TOOL_CLASSES[11],
-        busbar_contract::plane::TOKEN_FAMILY,
-    ),
+    (RESPONSES_TOOL_CLASSES[0], TOKEN_FAMILY),
+    (RESPONSES_TOOL_CLASSES[1], TOKEN_FAMILY),
+    (RESPONSES_TOOL_CLASSES[2], TOKEN_FAMILY),
+    (RESPONSES_TOOL_CLASSES[3], TOKEN_FAMILY),
+    (RESPONSES_TOOL_CLASSES[4], TOKEN_FAMILY),
+    (RESPONSES_TOOL_CLASSES[5], TOKEN_FAMILY),
+    (RESPONSES_TOOL_CLASSES[6], TOKEN_FAMILY),
+    (RESPONSES_TOOL_CLASSES[7], TOKEN_FAMILY),
+    (RESPONSES_TOOL_CLASSES[8], TOKEN_FAMILY),
+    (RESPONSES_TOOL_CLASSES[9], TOKEN_FAMILY),
+    (RESPONSES_TOOL_CLASSES[10], TOKEN_FAMILY),
+    (RESPONSES_TOOL_CLASSES[11], TOKEN_FAMILY),
     (RESPONSES_TOOL_CLASSES[12], COUNT),
     (RESPONSES_TOOL_CLASSES[13], COUNT),
     (RESPONSES_TOOL_CLASSES[14], COUNT),

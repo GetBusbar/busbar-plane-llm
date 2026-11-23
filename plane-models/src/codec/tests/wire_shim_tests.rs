@@ -23,19 +23,19 @@ fn reported_tiers_are_priced() {
     };
     let usage = tier_usage(&tu);
     assert_eq!(
-        unit(&usage, busbar_contract::records::UNIT_INPUT),
+        unit(&usage, crate::codec::ir::open_class::INPUT_CLASS),
         Some(100)
     );
     assert_eq!(
-        unit(&usage, busbar_contract::records::UNIT_OUTPUT),
+        unit(&usage, crate::codec::ir::open_class::OUTPUT_CLASS),
         Some(40)
     );
     assert_eq!(
-        unit(&usage, busbar_contract::records::UNIT_CACHE_READ),
+        unit(&usage, crate::codec::ir::open_class::CACHE_READ_CLASS),
         Some(30)
     );
     assert_eq!(
-        unit(&usage, busbar_contract::records::UNIT_CACHE_WRITE),
+        unit(&usage, crate::codec::ir::open_class::CACHE_WRITE_CLASS),
         Some(20)
     );
 }
@@ -53,11 +53,11 @@ fn absent_cache_tiers_are_omitted_not_billed() {
     };
     let usage = tier_usage(&tu);
     assert_eq!(
-        unit(&usage, busbar_contract::records::UNIT_CACHE_READ),
+        unit(&usage, crate::codec::ir::open_class::CACHE_READ_CLASS),
         None
     );
     assert_eq!(
-        unit(&usage, busbar_contract::records::UNIT_CACHE_WRITE),
+        unit(&usage, crate::codec::ir::open_class::CACHE_WRITE_CLASS),
         None
     );
 
@@ -67,8 +67,14 @@ fn absent_cache_tiers_are_omitted_not_billed() {
         ..Default::default()
     };
     let usage = tier_usage(&tu_zero_output);
-    assert_eq!(unit(&usage, busbar_contract::records::UNIT_OUTPUT), None);
-    assert_eq!(unit(&usage, busbar_contract::records::UNIT_INPUT), Some(5));
+    assert_eq!(
+        unit(&usage, crate::codec::ir::open_class::OUTPUT_CLASS),
+        None
+    );
+    assert_eq!(
+        unit(&usage, crate::codec::ir::open_class::INPUT_CLASS),
+        Some(5)
+    );
 }
 
 /// An explicit reported zero (`Some(0)`) and a legitimately-absent tier (`None`) price IDENTICALLY —
@@ -119,10 +125,13 @@ fn unreadable_top_level_cache_count_refuses_before_reaching_tier_usage() {
         .expect("a refused cache_read_input_tokens refuses only itself");
     let usage = tier_usage(&ir.usage.to_token_usage());
     assert_eq!(
-        unit(&usage, busbar_contract::records::UNIT_CACHE_READ),
+        unit(&usage, crate::codec::ir::open_class::CACHE_READ_CLASS),
         None
     );
-    assert_eq!(unit(&usage, busbar_contract::records::UNIT_INPUT), Some(5));
+    assert_eq!(
+        unit(&usage, crate::codec::ir::open_class::INPUT_CLASS),
+        Some(5)
+    );
 
     let body = serde_json::json!({
         "role": "assistant",
@@ -139,10 +148,13 @@ fn unreadable_top_level_cache_count_refuses_before_reaching_tier_usage() {
         .expect("a refused cache_creation_input_tokens refuses only itself");
     let usage = tier_usage(&ir.usage.to_token_usage());
     assert_eq!(
-        unit(&usage, busbar_contract::records::UNIT_CACHE_WRITE),
+        unit(&usage, crate::codec::ir::open_class::CACHE_WRITE_CLASS),
         None
     );
-    assert_eq!(unit(&usage, busbar_contract::records::UNIT_OUTPUT), Some(9));
+    assert_eq!(
+        unit(&usage, crate::codec::ir::open_class::OUTPUT_CLASS),
+        Some(9)
+    );
 
     let body = serde_json::json!({
         "role": "assistant",
@@ -160,7 +172,7 @@ fn unreadable_top_level_cache_count_refuses_before_reaching_tier_usage() {
     let tu = ir.usage.to_token_usage();
     let usage = tier_usage(&tu);
     assert_eq!(
-        unit(&usage, busbar_contract::records::UNIT_CACHE_READ),
+        unit(&usage, crate::codec::ir::open_class::CACHE_READ_CLASS),
         Some(1000)
     );
 }

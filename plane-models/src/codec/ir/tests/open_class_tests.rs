@@ -16,7 +16,7 @@ fn every_open_class_is_named_once() {
     for (class, family) in OPEN_CLASSES {
         assert!(!class.is_empty() && !family.is_empty(), "{class}/{family}");
         assert!(
-            !busbar_contract::records::RESERVED_UNITS.contains(class),
+            !TOKEN_CLASSES.contains(class),
             "{class} is a reserved token tier, never an open class"
         );
     }
@@ -27,12 +27,24 @@ fn every_open_class_is_named_once() {
 fn only_disjoint_token_classes_count_toward_a_token_cap() {
     for (class, family) in OPEN_CLASSES {
         assert_eq!(
-            *family == busbar_contract::plane::TOKEN_FAMILY,
+            *family == TOKEN_FAMILY,
             matches!(*class, CACHE_WRITE_30M_CLASS | CACHE_WRITE_12H_CLASS)
                 || RESPONSES_TOOL_CLASSES[..12].contains(class),
             "unexpected token family for {class}"
         );
     }
+}
+
+/// The plane's own token family and token classes keep the texts core stated before 1.6 dropped its
+/// copies (`TOKEN_FAMILY`, `RESERVED_UNITS`): the classes are the unit words core prices, limits and
+/// sums under `tokens`.
+#[test]
+fn token_family_and_classes_keep_their_texts() {
+    assert_eq!(TOKEN_FAMILY, "token");
+    assert_eq!(
+        TOKEN_CLASSES,
+        ["input", "output", "cache_read", "cache_write"]
+    );
 }
 
 /// Every guardrail count lands in a declared open class, and no two counts share one (AWS prices
