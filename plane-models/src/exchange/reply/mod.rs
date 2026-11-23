@@ -292,9 +292,9 @@ impl Reply {
         let far_ct = wire::head_value(head, "content-type");
 
         let invoke_stream = ctx.lane.invoke
-            && far_ct
-                .and_then(wire::head_text)
-                .is_some_and(|ct| ct.starts_with(invoke::EVENTSTREAM));
+            && far_ct.and_then(wire::head_text).is_some_and(|ct| {
+                crate::codec::ir::media_type_essence(ct).eq_ignore_ascii_case(invoke::EVENTSTREAM)
+            });
         let far_ct = if invoke_stream {
             Some(crate::codec::protocol::TEXT_EVENT_STREAM.as_bytes())
         } else {

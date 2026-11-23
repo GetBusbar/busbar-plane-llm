@@ -263,6 +263,15 @@ fn a_refusal_is_restated_in_the_carried_dialects_error_envelope() {
 /// exactly as on that dialect's own lane.
 #[test]
 fn a_streamed_answer_meters_the_carried_dialects_usage() {
+    for media_type in [
+        invoke::EVENTSTREAM.as_bytes(),
+        b"Application/Vnd.Amazon.Eventstream; version=1",
+    ] {
+        assert_carried_stream_usage(media_type);
+    }
+}
+
+fn assert_carried_stream_usage(media_type: &[u8]) {
     let s = shaping();
     let body = r#"{"model":"claude-invoke","max_tokens":64,"stream":true,"messages":[]}"#;
     let (a, _) = arrived(body, &[]);
@@ -274,7 +283,7 @@ fn a_streamed_answer_meters_the_carried_dialects_usage() {
         caller_owned: false,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
     };
-    let head: &[(&[u8], &[u8])] = &[(b"content-type", invoke::EVENTSTREAM.as_bytes())];
+    let head: &[(&[u8], &[u8])] = &[(b"content-type", media_type)];
     let mut reply = Reply::new(HOST, &ctx, 200, head);
     let wire: Vec<u8> = events().iter().flat_map(chunk).collect();
     let pieces: Vec<&[u8]> = wire.chunks(50).collect();
