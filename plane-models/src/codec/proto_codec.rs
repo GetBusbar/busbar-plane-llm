@@ -91,7 +91,7 @@ pub enum BodyRefused {
     /// The body is not one JSON document (the shared tree's parser said so).
     Tree(serde_json::Error),
     /// The body is not one JSON document within the plane's bounds (the wire reader's check).
-    Document(crate::codec::wire::Refused),
+    Document(crate::codec::wire::read::Refused),
     /// The document is not a request this dialect reads.
     Ir(IrError),
 }
