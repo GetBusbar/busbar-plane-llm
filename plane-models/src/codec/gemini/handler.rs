@@ -17,7 +17,7 @@ use super::{FIELD_EMBEDDINGS, FIELD_REQUESTS};
 use crate::codec::cells::{CodecError, IngressReject, RequestHandler};
 use crate::codec::ir::audio::{SpeechResp, TranscriptionResp};
 use crate::codec::ir::embeddings::{
-    EmbInput, EmbeddingItem, EmbeddingsReq, EmbeddingsResp, EncFmt, VectorData,
+    EmbInput, EmbeddingItem, EmbeddingsOrigin, EmbeddingsReq, EmbeddingsResp, EncFmt, VectorData,
 };
 use crate::codec::keys;
 use crate::codec::leaf_codec::LeafCodec;
@@ -471,7 +471,7 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
     if let Some(d) = r.dimensions {
         body[FIELD_OUTPUT_DIMENSIONALITY] = json!(d);
     }
-    if let Some(t) = &r.task_type {
+    if let Some(t) = r.gemini_task_type() {
         body[keys::TASK_TYPE] = json!(t);
     }
     if let Some(t) = &r.title {
@@ -820,6 +820,16 @@ pub fn read_image_response(wire: &[u8]) -> Result<crate::codec::ir::image::Image
     })
 }
 
+fn embedding_task_type(request: &Value) -> Option<&str> {
+    // Gemini's current configuration field takes precedence over the deprecated top-level field.
+    request
+        .get("embedContentConfig")
+        .and_then(|config| config.get(keys::TASK_TYPE))
+        .and_then(Value::as_str)
+        .or_else(|| request.get(keys::TASK_TYPE).and_then(Value::as_str))
+        .filter(|role| *role != "TASK_TYPE_UNSPECIFIED")
+}
+
 /// Wire to concrete `EmbeddingsReq`, shared by the leaf-op handle and the `leaf_codec` read dispatch.
 pub fn read_embeddings_request(
     body: &[u8],
@@ -828,36 +838,41 @@ pub fn read_embeddings_request(
     let wire: Value =
         serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
     // `:batchEmbedContents` carries `requests[]`, each an `EmbedContentRequest`; `:embedContent` is
-    // one. The batch's per-request options are read from its first request.
-    let (texts, options) = match wire.get(FIELD_REQUESTS).and_then(Value::as_array) {
-        Some(requests) => {
-            let texts: Vec<String> = requests
-                .iter()
-                .map(|request| joined_text(request, "/content/parts"))
-                .collect();
-            if texts.is_empty() || texts.iter().any(String::is_empty) {
-                return Err(IngressReject::BadRequest(
-                    "batchEmbedContents requires `requests[].content.parts[].text`".into(),
-                ));
+    // one. Read the first request's options and check whether one task type can cover the batch.
+    let (texts, options, mixed_task_types) =
+        match wire.get(FIELD_REQUESTS).and_then(Value::as_array) {
+            Some(requests) => {
+                let texts: Vec<String> = requests
+                    .iter()
+                    .map(|request| joined_text(request, "/content/parts"))
+                    .collect();
+                if texts.is_empty() || texts.iter().any(String::is_empty) {
+                    return Err(IngressReject::BadRequest(
+                        "batchEmbedContents requires `requests[].content.parts[].text`".into(),
+                    ));
+                }
+                let first = requests.first().unwrap_or(&wire);
+                let first_task_type = embedding_task_type(first);
+                let mixed = requests
+                    .iter()
+                    .skip(1)
+                    .any(|request| embedding_task_type(request) != first_task_type);
+                (texts, first, mixed)
             }
-            (texts, requests.first().unwrap_or(&wire))
-        }
-        None => {
-            let text = joined_text(&wire, "/content/parts");
-            if text.is_empty() {
-                return Err(IngressReject::BadRequest(
-                    "embedContent requires `content.parts[].text`".into(),
-                ));
+            None => {
+                let text = joined_text(&wire, "/content/parts");
+                if text.is_empty() {
+                    return Err(IngressReject::BadRequest(
+                        "embedContent requires `content.parts[].text`".into(),
+                    ));
+                }
+                (vec![text], &wire, false)
             }
-            (vec![text], &wire)
-        }
-    };
+        };
     Ok(crate::codec::ir::embeddings::EmbeddingsReq {
         input: EmbInput::Text(texts),
-        task_type: options
-            .get(keys::TASK_TYPE)
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        task_type: embedding_task_type(options).map(str::to_string),
+        origin: EmbeddingsOrigin::Gemini { mixed_task_types },
         title: options
             .get(keys::TITLE)
             .and_then(Value::as_str)

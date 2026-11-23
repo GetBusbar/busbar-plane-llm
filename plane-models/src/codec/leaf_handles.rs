@@ -5,7 +5,7 @@
 
 use crate::codec::cells::{EgressWire, TranslatedResponse};
 use crate::codec::ir::audio::{SpeechReq, SpeechResp, TranscriptionReq, TranscriptionResp};
-use crate::codec::ir::embeddings::{EmbeddingsReq, EmbeddingsResp};
+use crate::codec::ir::embeddings::{EmbeddingsOrigin, EmbeddingsReq, EmbeddingsResp, EncFmt};
 use crate::codec::ir::image::{ImageReq, ImageResp};
 use crate::codec::ir::moderation::{ModerationReq, ModerationResp};
 use crate::codec::ir::rerank::{RerankReq, RerankResp};
@@ -156,6 +156,11 @@ macro_rules! leaf_handles {
         }
     };
     (@response_fill $other:ident) => {};
+    (@representable EmbeddingsReqHandle) => {
+        fn egress_representable(&self, target: &str) -> Result<(), String> {
+            embeddings_representable(&self.0, target)
+        }
+    };
     (@representable TranscriptionReqHandle) => {
         fn egress_representable(&self, target: &str) -> Result<(), String> {
             transcription_format_refusal(&self.0, target).map_or(Ok(()), Err)
@@ -206,6 +211,56 @@ macro_rules! leaf_handles {
             };
         }
     };
+}
+
+fn embeddings_representable(request: &EmbeddingsReq, target: &str) -> Result<(), String> {
+    use super::proto_codec::{PROTO_BEDROCK, PROTO_COHERE, PROTO_GEMINI, PROTO_OPENAI};
+
+    match (request.origin, target) {
+        (
+            EmbeddingsOrigin::Gemini {
+                mixed_task_types: true,
+            },
+            PROTO_COHERE,
+        ) => Err("Cohere accepts one input_type for the entire Gemini embeddings batch".into()),
+        (EmbeddingsOrigin::Gemini { .. }, PROTO_COHERE)
+            if request.task_type.is_some() && request.cohere_input_type().is_none() =>
+        {
+            Err("Gemini taskType cannot be represented by Cohere input_type".into())
+        }
+        (EmbeddingsOrigin::Cohere { .. }, PROTO_GEMINI)
+            if request.input_type.is_some() && request.gemini_task_type().is_none() =>
+        {
+            Err("Cohere input_type cannot be represented by Gemini taskType".into())
+        }
+        (EmbeddingsOrigin::Cohere { invalid_encoding }, PROTO_GEMINI | PROTO_BEDROCK)
+            if invalid_encoding
+                || request
+                    .encoding_formats
+                    .iter()
+                    .any(|format| *format != EncFmt::Float) =>
+        {
+            Err(format!(
+                "The {target} embeddings adapter supports only float encoding"
+            ))
+        }
+        (EmbeddingsOrigin::Cohere { invalid_encoding }, PROTO_OPENAI) => {
+            let supported_format =
+                request
+                    .encoding_formats
+                    .split_first()
+                    .is_none_or(|(format, rest)| {
+                        matches!(format, EncFmt::Float | EncFmt::Base64)
+                            && rest.iter().all(|other| other == format)
+                    });
+            if !invalid_encoding && supported_format {
+                Ok(())
+            } else {
+                Err("OpenAI supports a single embeddings encoding format: float or base64".into())
+            }
+        }
+        _ => Ok(()),
+    }
 }
 
 /// A plain foreign transcript has no timing information from which an SRT/VTT document can be

@@ -15,7 +15,6 @@ pub const PROTO_ANTHROPIC: &str = "anthropic";
 pub const PROTO_OPENAI: &str = "openai";
 pub const PROTO_GEMINI: &str = "gemini";
 pub const PROTO_BEDROCK: &str = "bedrock";
-#[cfg(test)]
 pub const PROTO_COHERE: &str = "cohere";
 pub const PROTO_RESPONSES: &str = "responses";
 
