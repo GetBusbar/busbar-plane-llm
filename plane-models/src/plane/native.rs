@@ -1280,6 +1280,47 @@ impl Native {
         }
     }
 
+    /// Bind validated creation before processing later frames in the same callback.
+    fn add_frames(
+        &mut self,
+        state: &mut StreamState,
+        output: &mut Vec<u8>,
+        frames: impl Iterator<Item = StreamFrame>,
+        out: &mut Out<'_>,
+    ) -> Result<(), &'static str> {
+        for frame in frames {
+            if matches!(
+                frame.issue,
+                Some(
+                    StreamIssue::IdentityMismatch
+                        | StreamIssue::ModelMismatch
+                        | StreamIssue::InvalidUtf8
+                        | StreamIssue::MalformedEvent
+                        | StreamIssue::SizeLimit
+                        | StreamIssue::StateLimit
+                )
+            ) {
+                return Err("native stream contains invalid identity or event evidence");
+            }
+            if let Some(id) = frame.created_id {
+                if state.created.is_some_and(|old| old != id) {
+                    return Err("native stream changed identity");
+                }
+                if self.create.is_some() {
+                    self.bind(id.as_str(), out)
+                        .map_err(|_| "cannot bind the created run")?;
+                }
+                state.created = Some(id);
+            }
+            if frame.terminal {
+                append(&mut state.terminal, &frame.wire)?;
+            } else {
+                append(output, &frame.wire)?;
+            }
+        }
+        Ok(())
+    }
+
     /// One streamed piece: forward frames once the run's provider id is bound; hold the terminal frames
     /// until the final observation is receipted.
     fn stream_piece(
@@ -1329,13 +1370,13 @@ impl Native {
         let mut output = Vec::new();
         let mut frames = std::mem::take(&mut state.frames);
         if !body.is_empty() {
-            state
+            let parsed = state
                 .parser
                 .as_mut()
                 .ok_or("native stream already ended")?
-                .push_into(body, &mut frames)
-                .map_err(|_| "native stream exceeds bounded framing")?;
-            add_frames(state, &mut output, frames.drain(..))?;
+                .push_into(body, &mut frames);
+            self.add_frames(state, &mut output, frames.drain(..), out)?;
+            parsed.map_err(|_| "native stream exceeds bounded framing")?;
         }
         let mut completion = None;
         if last {
@@ -1345,17 +1386,14 @@ impl Native {
                 .as_ref()
                 .map(|record| (record.wire_model.as_str(), record.pricing_mode.as_str()));
             let done = parser.finish_into(&mut frames, binding);
-            add_frames(state, &mut output, frames.drain(..))?;
-            append(&mut state.terminal, &done.tail)?;
+            self.add_frames(state, &mut output, frames.drain(..), out)?;
+            // A partial line cannot precede the locally generated terminal error as a complete SSE event.
+            if done.terminal.is_some() {
+                append(&mut state.terminal, &done.tail)?;
+            }
             completion = Some(done);
         }
         state.frames = frames;
-        if let Some(id) = state.created {
-            if self.create.is_some() {
-                self.bind(id.as_str(), out)
-                    .map_err(|_| "cannot bind the created run")?;
-            }
-        }
         let bound = self.record.as_ref().is_some_and(|r| !r.id.is_empty());
         if !bound && !last {
             append(&mut state.prelude, &output)?;
@@ -1425,42 +1463,6 @@ impl Native {
     pub fn end(self, _h: &Host, _out: &mut Out<'_>) -> Result<(), Fail> {
         Ok(())
     }
-}
-
-/// Add one chunk's frames: terminal frames are held, the rest forwarded; a frame with invalid identity or
-/// event evidence fails the stream.
-fn add_frames(
-    state: &mut StreamState,
-    output: &mut Vec<u8>,
-    frames: impl Iterator<Item = StreamFrame>,
-) -> Result<(), &'static str> {
-    for frame in frames {
-        if matches!(
-            frame.issue,
-            Some(
-                StreamIssue::IdentityMismatch
-                    | StreamIssue::ModelMismatch
-                    | StreamIssue::InvalidUtf8
-                    | StreamIssue::MalformedEvent
-                    | StreamIssue::SizeLimit
-                    | StreamIssue::StateLimit
-            )
-        ) {
-            return Err("native stream contains invalid identity or event evidence");
-        }
-        if let Some(id) = frame.created_id {
-            if state.created.is_some_and(|old| old != id) {
-                return Err("native stream changed identity");
-            }
-            state.created = Some(id);
-        }
-        if frame.terminal {
-            append(&mut state.terminal, &frame.wire)?;
-        } else {
-            append(output, &frame.wire)?;
-        }
-    }
-    Ok(())
 }
 
 fn append(target: &mut Vec<u8>, bytes: &[u8]) -> Result<(), &'static str> {

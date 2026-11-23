@@ -40,8 +40,8 @@
 //!
 //! The cases run through the safe test host exactly as the kernel's session task drives the plane
 //! (request, `upstream` for the member core chose, FROM_UPSTREAM pieces, FROM_CORE answers, `end`,
-//! `render`), and each stream is driven one far-end event per piece (CF-CELLSTREAM's per-cell event
-//! driving). They hold:
+//! `render`). Most stream cases send one far-end event per piece. The native recovery cases also
+//! coalesce events in one callback. They hold:
 //! (a) every answer and stream event the plane writes in its ingress dialect;
 //! (b) every request the plane writes to a Gemini, Bedrock or Cohere far end;
 //! (c) every error body to the document's shape for its status.
@@ -614,6 +614,7 @@ struct Told {
     up_body: Option<Vec<u8>>,
     attempts: Vec<(u32, u32, String)>,
     observes: Vec<u32>,
+    stores: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 impl Told {
@@ -637,6 +638,7 @@ impl Told {
                 ..
             } => self.attempts.push((verdict, class, reason.to_owned())),
             PlaneOut::Observe { check, .. } => self.observes.push(check),
+            PlaneOut::Store { key, value, .. } => self.stores.push((key.to_vec(), value.to_vec())),
             _ => {}
         }
     }
@@ -648,6 +650,7 @@ impl Told {
         self.body.extend(later.body);
         self.ended |= later.ended;
         self.observes.extend(later.observes);
+        self.stores.extend(later.stores);
         self.attempts.extend(later.attempts);
         self
     }
@@ -1701,6 +1704,61 @@ fn native_create(
         answer = answer.and(flight.piece(p::FROM_CORE, 0, bytes.as_bytes()));
     }
     (sent, answer.and(flight.end()))
+}
+
+#[test]
+fn native_stream_preserves_a_validated_creation_before_a_later_frame_fails() {
+    let created = b"data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"run-1\",\"model\":\"gemini-2.5-pro\",\"status\":\"in_progress\"}}\n\n";
+    let bad = b"data: {\n\n";
+    let combined = [created.as_slice(), bad.as_slice()].concat();
+    // Exceed the parser's per-callback frame limit after the validated creation.
+    let saturated = [created.as_slice(), b":x\n\n".repeat(4096).as_slice()].concat();
+    for pieces in [
+        vec![combined.as_slice()],
+        vec![saturated.as_slice()],
+        vec![created.as_slice(), bad.as_slice()],
+    ] {
+        let (_, answer) = native_create(true, SSE_HEAD, &pieces);
+        assert!(answer.ended && answer.observes.is_empty());
+        let bindings: Vec<_> = answer
+            .stores
+            .iter()
+            .filter_map(|(key, value)| {
+                let record: Value = serde_json::from_slice(value).ok()?;
+                (record["id"] == "run-1").then_some(key.as_slice())
+            })
+            .collect();
+        assert!(bindings.contains(&b"ix/run-1".as_slice()));
+        assert!(bindings.iter().any(|key| key.starts_with(b"in/")));
+    }
+    let malformed_create = b"data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"run-1\",\"status\":\"invalid\"}}\n\n";
+    let (_, rejected) = native_create(true, SSE_HEAD, &[malformed_create]);
+    assert!(rejected
+        .stores
+        .iter()
+        .all(|(key, _)| key.as_slice() != b"ix/run-1"));
+    assert!(rejected.observes.is_empty());
+}
+
+#[test]
+fn native_stream_reports_a_fatal_frame_after_an_unsupported_event_and_omits_cut_lines() {
+    let created = b"data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"run-1\",\"status\":\"in_progress\"}}\n\n";
+    let unsupported = b"data: {\"event_type\":\"future_event\"}\n\n";
+    for tail in [
+        b"data: {broken\n\n".as_slice(),
+        b"data: {unfinished".as_slice(),
+    ] {
+        let (_, answer) = native_create(true, SSE_HEAD, &[created, unsupported, tail]);
+        assert!(answer.ended && answer.observes.is_empty());
+        let body = answer.text();
+        assert!(!body.contains("{broken") && !body.contains("{unfinished"));
+        let error = body
+            .split("\n\n")
+            .find(|event| event.starts_with("event: error\n"))
+            .expect("standalone terminal error");
+        let payload: Value = serde_json::from_str(error.split_once("data: ").unwrap().1).unwrap();
+        assert_eq!(payload["event_type"], "error");
+    }
 }
 
 /// Native Interactions: the create the plane sends is a `CreateModelInteractionParams`, the
