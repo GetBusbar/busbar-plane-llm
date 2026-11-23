@@ -4,30 +4,10 @@
 //! (the owner's IR rule): the assistant text, the refusal text and every tool call (name, arguments).
 //! Only a unit whose request carried RQ_OUTPUT keeps it; every other unit builds nothing.
 
-use serde::Serialize;
-
 use crate::codec::ir::{IrBlock, IrResponse};
 
 /// The name of the output document this plane states as OUTPUT (describe D_OUTPUT_CONTENT_TYPE).
 pub const CONTENT_TYPE: &str = "llm.output+json";
-
-/// The OUTPUT document, borrowed from the IR; members in key order (the plane's JSON writer orders them).
-#[derive(Serialize)]
-struct Document<'a, A: Serialize> {
-    /// The model's refusal text, its refusal blocks in order.
-    refusal: String,
-    /// The assistant's answered text, its text blocks in order.
-    text: String,
-    /// The tool calls the model asked for, in order.
-    tool_calls: Vec<ToolCall<'a, A>>,
-}
-
-/// One tool call the model asked for: its name and its arguments, as the IR read them.
-#[derive(Serialize)]
-struct ToolCall<'a, A: Serialize> {
-    arguments: &'a A,
-    name: &'a str,
-}
 
 /// The OUTPUT document of one answer:
 /// `{"refusal": .., "text": .., "tool_calls": [{"arguments": .., "name": ..}]}`.
@@ -35,27 +15,35 @@ struct ToolCall<'a, A: Serialize> {
 /// the answer (fail closed).
 #[must_use]
 pub fn document(ir: &IrResponse) -> Option<Vec<u8>> {
-    let mut doc = Document {
-        refusal: String::new(),
-        text: String::new(),
-        tool_calls: Vec::new(),
-    };
+    let mut refusal = String::new();
+    let mut text = String::new();
     for block in &ir.content {
         match block {
             IrBlock::Text {
-                text,
+                text: answered,
                 refusal: true,
                 ..
-            } => doc.refusal.push_str(text),
-            IrBlock::Text { text, .. } => doc.text.push_str(text),
-            IrBlock::ToolUse { name, input, .. } => doc.tool_calls.push(ToolCall {
-                arguments: input,
-                name,
-            }),
+            } => refusal.push_str(answered),
+            IrBlock::Text { text: answered, .. } => text.push_str(answered),
             _ => {}
         }
     }
+    // Members in key order; each tool call's arguments are its IR pass-through text, written as read.
     let mut out = Vec::new();
-    crate::codec::json::legacy::write_into(&mut out, &doc);
+    let mut doc = crate::codec::wire::Obj::open(&mut out);
+    doc.str("refusal", &refusal);
+    doc.str("text", &text);
+    if let Some(mut calls) = doc.arr("tool_calls") {
+        for block in &ir.content {
+            if let IrBlock::ToolUse { name, input, .. } = block {
+                let mut call = calls.obj();
+                call.canon("arguments", input.canon());
+                call.str("name", name);
+                call.close();
+            }
+        }
+        calls.close();
+    }
+    doc.close();
     (!out.is_empty()).then_some(out)
 }

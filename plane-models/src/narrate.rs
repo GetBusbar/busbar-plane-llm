@@ -67,7 +67,13 @@ pub(crate) fn lines_of(
         };
         models += 1;
         line.clear();
-        let _ = write!(line, "  model {name} via {} ({url}) max ", model.provider);
+        // A model naming its entry shows it as 1.5.5 did; an inline model (no `provider:`) shows its dialect.
+        let via = model
+            .provider
+            .as_deref()
+            .or(model.protocol.as_deref())
+            .unwrap_or("inline");
+        let _ = write!(line, "  model {name} via {via} ({url}) max ");
         match model.max_concurrent {
             Some(cap) => {
                 let _ = write!(line, "{cap}");
