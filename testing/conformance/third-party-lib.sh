@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Shared steps of the third-party judge launchers (third-party-anthropic.sh, third-party-cohere.sh,
-# third-party-realtime.sh): they run on the conformance build machine (line `conf`, /srv/eb/conformance),
+# third-party-realtime.sh): they run on the conformance build machine (the conformance-product job),
 # where a third party's suite runs AS ITS AUTHORS PROVIDE IT. Nothing here edits a judge: a launcher
 # stages the pinned source, boots the binary under test, and gives the judge an address and a key.
 #
 # Env (all launchers): CONFORMANCE_OUT  an empty directory for the evidence and verdict.json
 #                      BUSBAR_BIN       the engine release binary under test (an absolute path)
-#                      TP_HOME          staged judges (default /srv/eb/conformance/judges)
+#                      TP_HOME          staged judges (the harness sets it: the staged tools directory)
 #                      TP_PORT_BASE     first of the loopback ports one launcher uses (default 18480)
 # The binary needs a newer libc than the machine's: it runs in the ubuntu image, on the host network.
 # Secrets (admin token, signing key, caller key) are made here, kept in mode-600 files, never printed.
 set -euo pipefail
 
-TP_HOME="${TP_HOME:-/srv/eb/conformance/judges}"
+TP_HOME="${TP_HOME:?TP_HOME: the staged judges directory (the conformance harness sets it)}"
 TP_PORT_BASE="${TP_PORT_BASE:-18480}"
 TP_ENGINE_IMAGE="${TP_ENGINE_IMAGE:-ubuntu:24.04}"
 TP_NGINX_IMAGE="${TP_NGINX_IMAGE:-nginx:stable}"
@@ -51,6 +51,15 @@ tp_source() { # tp_source <bundle> <dir> <url> <commit>: the pinned source dir o
   local s="${TP_INSTRUMENTS:-/opt/busbar-conformance}/$1"
   if [ -d "$s/src" ] && [ "$(cat "$s/revision" 2> /dev/null)" = "$4" ]; then printf '%s\n' "$s/src"; return 0; fi
   tp_stage_git "$2" "$3" "$4" >&2 && printf '%s\n' "$2"
+}
+
+tp_uv() { # tp_uv [<bundle>]: the pinned uv on PATH and its cache in the job's temporary directory (never the evidence directory, which is uploaded). The CI job's staged
+  # bundle (busbar-release ci/instruments.tsv row of the suite: $TP_INSTRUMENTS/<bundle>/uv/bin, ci/instruments/uv-stage.sh)
+  # is the one source; a uv already on PATH is used only when the suite names no bundle. Nothing is read from the machine.
+  local u="${TP_INSTRUMENTS:-/opt/busbar-conformance}/${1:-}/uv/bin"
+  if [ -n "${1:-}" ] && [ -x "$u/uv" ]; then PATH="$u:$PATH"
+  elif [ -n "${1:-}" ] || ! command -v uv > /dev/null; then tp_die "uv is not staged (${1:-no bundle} $u): the instrument row of the suite stages it (busbar-release ci/instruments/uv-stage.sh)"; fi
+  export PATH UV_CACHE_DIR="${UV_CACHE_DIR:-${TMPDIR:-/tmp}/busbar-third-party-uv-cache}"
 }
 
 tp_wait_http() { # tp_wait_http <url> <seconds>: any HTTP status counts as up
