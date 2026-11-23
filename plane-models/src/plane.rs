@@ -102,6 +102,7 @@ impl std::fmt::Debug for Session {
             Kind::Relay(_) => "relay",
             Kind::Native(_) => "native",
             Kind::Probe(_) => "probe",
+            Kind::Pools => "pools",
         };
         f.debug_struct("Session").field("kind", &kind).finish()
     }
@@ -116,6 +117,8 @@ enum Kind {
     Native(Box<native::Native>),
     /// A health probe of one member.
     Probe(Box<ProbeState>),
+    /// The `pools` admin view, waiting for core's answers to its POOL_HEALTH intents (P_POOL).
+    Pools,
 }
 
 /// A probe's far end and what it answered.
@@ -313,18 +316,30 @@ impl Plane for Llm {
         bytes: Bytes<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        tracing::dispatcher::with_default(&self.logs, || match &mut s.kind {
-            Kind::Relay(relay) if exchange == 0 => {
-                self.relay_piece(h, relay, from, flags, bytes.get(), out)
+        tracing::dispatcher::with_default(&self.logs, || {
+            if matches!(s.kind, Kind::Pools)
+                && from == plane::FROM_CORE
+                && flags & plane::P_POOL != 0
+            {
+                s.kind = Kind::Local;
+                let view = self.settings.pools.pools_view_answered(bytes.get());
+                return admin_json(&view, out);
             }
-            Kind::Native(native) => {
-                native.piece(h, &self.settings, from, exchange, flags, bytes.get(), out)
+            match &mut s.kind {
+                Kind::Relay(relay) if exchange == 0 => {
+                    self.relay_piece(h, relay, from, flags, bytes.get(), out)
+                }
+                Kind::Native(native) => {
+                    native.piece(h, &self.settings, from, exchange, flags, bytes.get(), out)
+                }
+                Kind::Probe(probe)
+                    if from == plane::FROM_UPSTREAM && flags & plane::P_HEAD != 0 =>
+                {
+                    probe.status = head_of(bytes.get())?.status;
+                    Ok(())
+                }
+                _ => Ok(()),
             }
-            Kind::Probe(probe) if from == plane::FROM_UPSTREAM && flags & plane::P_HEAD != 0 => {
-                probe.status = head_of(bytes.get())?.status;
-                Ok(())
-            }
-            _ => Ok(()),
         })
     }
 
@@ -342,7 +357,7 @@ impl Plane for Llm {
                 )?;
                 Ok(())
             }
-            Kind::Local => Ok(()),
+            Kind::Local | Kind::Pools => Ok(()),
         })
     }
 
@@ -623,27 +638,18 @@ impl Llm {
     }
 
     /// An admin view of the plane's own block (ROUTE_ADMIN, ARCH D4): core ran its admin chain; the plane
-    /// answers the pools or the models of its `pools:` block as JSON.
+    /// answers the pools or the models of its `pools:` block as JSON. The pools view first asks core how
+    /// each pool is doing now (one POOL_HEALTH per pool) and answers on core's P_POOL piece.
     fn admin_view(&self, route: u32, out: &mut Out<'_>) -> Result<Session, Fail> {
         let view = if route == id::ADMIN_POOLS {
+            if self.settings.pools.state_pool_health(out)? > 0 {
+                return Ok(Session { kind: Kind::Pools });
+            }
             self.settings.pools.pools_view()
         } else {
             self.settings.pools.models_view()
         };
-        let body = crate::codec::json::legacy::to_vec(&view)
-            .map_err(|_| Fail::failed(busbar_plugin_abi::fail::failed::F_INTERNAL))?;
-        let rendered = Rendered {
-            status: 200,
-            fields: vec![
-                (
-                    "content-type".to_owned(),
-                    crate::codec::protocol::APPLICATION_JSON.as_bytes().to_vec(),
-                ),
-                ("cache-control".to_owned(), b"private, no-store".to_vec()),
-            ],
-            body,
-        };
-        put_rendered(out, &rendered)?;
+        admin_json(&view, out)?;
         Ok(Session { kind: Kind::Local })
     }
 
@@ -1354,6 +1360,25 @@ pub(crate) fn put_respond(
         }
         out.put_pair(rtag::PAIR, name, value)?;
     }
+    Ok(())
+}
+
+/// An admin view's answer: 200, the view as JSON, never cached.
+fn admin_json(view: &serde_json::Value, out: &mut Out<'_>) -> Result<(), Fail> {
+    let body = crate::codec::json::legacy::to_vec(view)
+        .map_err(|_| Fail::failed(busbar_plugin_abi::fail::failed::F_INTERNAL))?;
+    let rendered = Rendered {
+        status: 200,
+        fields: vec![
+            (
+                "content-type".to_owned(),
+                crate::codec::protocol::APPLICATION_JSON.as_bytes().to_vec(),
+            ),
+            ("cache-control".to_owned(), b"private, no-store".to_vec()),
+        ],
+        body,
+    };
+    put_rendered(out, &rendered)?;
     Ok(())
 }
 

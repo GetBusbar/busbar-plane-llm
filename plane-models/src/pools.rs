@@ -29,6 +29,8 @@ use std::collections::BTreeMap;
 
 use busbar_contract::section::{POOL_MEMBER_MODEL_KEY, POOL_MEMBER_NAME_KEY};
 use busbar_plugin_abi::fail::{refused, Fail};
+use busbar_plugin_abi::plane::{tag, PoolAns, PoolRec};
+use busbar_plugin_abi::records::{Full, Records, Writer};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -97,6 +99,9 @@ const MAX_DURATION_MS: u64 = 30 * 365 * 86_400 * 1_000;
 /// The first path segments core serves itself: its admin mount (`/api`) and the legacy `/admin` prefix. A
 /// model or pool of that name would be reachable by no caller through `/<name>/v1/messages`.
 const RESERVED_ROUTE_SEGMENTS: &[&str] = &["admin", "api"];
+/// The longest pool name a POOL_HEALTH carries: the plane ABI's `PoolRec` tail bound (1..=128 bytes of
+/// UTF-8, the bound of the IF's other key texts). A longer name is not asked; its view has no health.
+const POOL_HEALTH_NAME_MAX: usize = 128;
 
 /// One model of the block: the 1.5.5 `models.<name>` entry, unchanged, which names its connection-library
 /// entry (`provider:`), or a model that writes its connection inline (an unnamed entry, DESIGN-REFINE
@@ -238,11 +243,50 @@ impl Block {
         raw
     }
 
+    /// The pools of the block, in view order.
+    fn pools(&self) -> impl Iterator<Item = (&String, &Value)> {
+        self.raw.iter().filter(|(name, _)| is_pool_key(name))
+    }
+
+    /// One POOL_HEALTH per pool of the block (ROUTE_ADMIN `GET /pools`), `check` = the pool's position in
+    /// view order, so core's POOL_HEALTH_ANS (P_POOL, in intent order) reads back in step with the view. A
+    /// name the record cannot carry is not asked. Returns how many were stated.
+    pub(crate) fn state_pool_health(&self, out: &mut impl Writer) -> Result<usize, Full> {
+        let mut stated = 0;
+        for (at, (name, _)) in self.pools().enumerate() {
+            let Ok(check) = u32::try_from(at) else {
+                break;
+            };
+            if name.is_empty() || name.len() > POOL_HEALTH_NAME_MAX {
+                continue;
+            }
+            out.put_pod_tail(tag::POOL_HEALTH, &PoolRec { check, _r: 0 }, name.as_bytes())?;
+            stated += 1;
+        }
+        Ok(stated)
+    }
+
     /// The `pools` admin view (ROUTE_ADMIN `GET /pools`): every pool and the models its members name, in
     /// member order. Core's group settings of a pool are core's and are read through core's own views.
     pub(crate) fn pools_view(&self) -> Value {
+        self.pools_view_answered(&[])
+    }
+
+    /// The `pools` admin view with core's answers to [`Block::state_pool_health`] (`answers`: the P_POOL
+    /// piece's POOL_HEALTH_ANS records, in intent order). A pool core answered (status 0) also shows
+    /// `usable` (any member can take a call now), `inflight` (calls running on its members) and
+    /// `trip_count` (its members' breaker trips); a pool core refused or was not asked about shows none.
+    pub(crate) fn pools_view_answered(&self, answers: &[u8]) -> Value {
+        let mut answers = Records::new(answers)
+            .map_while(Result::ok)
+            .filter(|rec| rec.tag == tag::POOL_HEALTH_ANS)
+            .filter_map(|rec| rec.pod::<PoolAns>().ok())
+            .peekable();
         let mut pools = Map::new();
-        for (name, entry) in self.raw.iter().filter(|(name, _)| is_pool_key(name)) {
+        for (at, (name, entry)) in self.pools().enumerate() {
+            let at = u32::try_from(at).ok();
+            while answers.next_if(|answer| Some(answer.check) < at).is_some() {}
+            let answer = answers.next_if(|answer| Some(answer.check) == at);
             let members: Vec<Value> = entry
                 .get("members")
                 .and_then(Value::as_array)
@@ -256,6 +300,11 @@ impl Block {
                 .unwrap_or_default();
             let mut view = Map::new();
             view.insert("members".into(), Value::Array(members));
+            if let Some(answer) = answer.filter(|answer| answer.status == 0) {
+                view.insert("usable".into(), Value::Bool(answer.usable != 0));
+                view.insert("inflight".into(), Value::from(answer.inflight));
+                view.insert("trip_count".into(), Value::from(answer.trip_count));
+            }
             pools.insert(name.clone(), Value::Object(view));
         }
         let mut view = Map::new();
