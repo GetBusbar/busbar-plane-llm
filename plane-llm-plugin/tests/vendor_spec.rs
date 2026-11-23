@@ -1909,7 +1909,9 @@ fn gemini_failures_are_the_aip_193_error_for_their_status() {
             panic!("far end {status}: {why}");
         }
     }
-    let flight = Flight::open(
+    // Native Interactions not enabled: the model is named to core first, the member core admits is
+    // declined, and the caller reads the refusal when the walk ends.
+    let mut flight = Flight::forwarded(
         &port,
         &post(
             route::INTERACTIONS,
@@ -1917,14 +1919,14 @@ fn gemini_failures_are_the_aip_193_error_for_their_status() {
             &json!({"model": "gemini-2.5-pro", "input": "hi"}),
         ),
     );
-    let status = flight
-        .told
+    let declined = flight.attempt("gemini", "gemini-2.5-pro");
+    let last = declined.and(flight.exhausted()).and(flight.end());
+    let status = last
         .status
-        .expect("not enabled is answered at the door");
-    if let Err(why) = gemini_error(status, &flight.told.body) {
+        .expect("not enabled is answered once core admitted the model");
+    if let Err(why) = gemini_error(status, &last.body) {
         panic!("interactions not enabled: {why}");
     }
-    let _ = flight.end();
 }
 
 /// Every core refusal a Bedrock caller reads names, in `x-amzn-errortype`, a Converse exception sent

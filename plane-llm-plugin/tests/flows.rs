@@ -294,6 +294,24 @@ impl Flight {
         told
     }
 
+    /// Core ended the request on its own refusal (`status`, `code`, `text`) before any member: P_EXHAUSTED.
+    fn refused_by_core(&mut self, status: u16, code: u32, text: &str) -> Told {
+        let mut refusal = Reply::new();
+        encode_refusal(&mut refusal, status, code, text).expect("a refusal fits");
+        let port = Arc::clone(&self.port);
+        let mut told = Told::default();
+        port.piece(
+            self.session(),
+            p::FROM_CORE,
+            0,
+            p::P_EXHAUSTED,
+            refusal.as_bytes(),
+            &mut |out| told.take(out),
+        )
+        .unwrap_or_else(|error| panic!("flows: piece(P_EXHAUSTED): {}", why(&error)));
+        told
+    }
+
     fn end(mut self) -> Told {
         let session = self.session.take().expect("the session is open");
         let mut told = Told::default();
@@ -1171,25 +1189,116 @@ fn an_arrival_the_plane_cannot_read_is_answered_locally_in_the_callers_dialect()
     let _ = flight.end();
 }
 
+/// One native model opted in (`gemini-pinned`).
+const NATIVE: &[u8] = br#"{"format": 2, "interactions": {"models": {"gemini-pinned": {"account_namespace": "acct", "pricing_modes": ["standard"]}}}}"#;
+
+/// A native Interactions create names its model to core before the plane judges anything else in the
+/// body: FORWARD with W_MEMBER is all the request turn states. A model core does not grant ends on
+/// core's refusal and the plane states nothing more; a member core admits is declined unsent and the
+/// caller then reads the plane's own 400. A body whose model cannot be read is the one refusal that
+/// comes first. Native Interactions stay refused until a model is opted in (the first case).
 #[test]
-fn native_interactions_are_refused_until_a_model_is_opted_in() {
-    let port = port(CANONICAL);
-    let flight = Flight::open(
-        &port,
-        route::INTERACTIONS,
-        "POST",
-        "/v1beta/interactions",
-        JSON,
-        br#"{"model":"gemini-2.5-pro","input":"hi"}"#,
-    );
-    assert!(!flight.told.forward);
-    assert_eq!(flight.told.status, Some(400));
-    assert!(
-        flight.told.text().contains("not enabled"),
-        "{}",
-        flight.told.text()
-    );
-    let _ = flight.end();
+fn interactions_names_the_model_before_judging_the_body() {
+    let cases: [(&[u8], &[u8], &str); 4] = [
+        (
+            CANONICAL,
+            br#"{"model":"gemini-2.5-pro","input":"hi"}"#,
+            "native interactions are not enabled",
+        ),
+        (
+            NATIVE,
+            br#"{"model":"gemini-2.5-pro","input":"hi"}"#,
+            "native model is not enabled",
+        ),
+        (
+            NATIVE,
+            br#"{"model":"gemini-pinned","input":"hi","store":false}"#,
+            "observation accounting requires stored execution",
+        ),
+        (
+            NATIVE,
+            br#"{"model":"gemini-pinned","input":"hi","agent":"deep-research"}"#,
+            "unsupported agent or continuation-token variant",
+        ),
+    ];
+    for (config, body, why) in cases {
+        let port = port(config);
+        let model = serde_json::from_slice::<Value>(body).expect("the case is JSON")["model"]
+            .as_str()
+            .expect("the case names a model")
+            .to_owned();
+        let open = || {
+            Flight::open(
+                &port,
+                route::INTERACTIONS,
+                "POST",
+                "/v1beta/interactions",
+                JSON,
+                body,
+            )
+        };
+
+        // Core does not grant the model: its refusal is the caller's answer, nothing more is stated.
+        let mut flight = open();
+        assert!(
+            flight.told.forward,
+            "{why}: the model is named before the body is judged: {:?} {}",
+            flight.told.status,
+            flight.told.text()
+        );
+        assert_eq!(flight.told.model.as_deref(), Some(model.as_str()), "{why}");
+        assert!(
+            flight.told.status.is_none()
+                && flight.told.body.is_empty()
+                && !flight.told.ended
+                && flight.told.attempts.is_empty()
+                && flight.told.audits.is_empty(),
+            "{why}: nothing is answered before core judged the model: {}",
+            flight.told.text()
+        );
+        let denied = flight.refused_by_core(403, refused::R_DENIED, "the key is not granted");
+        assert_eq!(denied.status, Some(403), "{why}: {}", denied.text());
+        assert!(!denied.text().contains(why), "{why}: {}", denied.text());
+        assert!(
+            !denied.forward
+                && denied.model.is_none()
+                && denied.attempts.is_empty()
+                && denied.up_body.is_none()
+                && denied.usage.is_empty()
+                && denied.audits.is_empty(),
+            "{why}: the plane stated more after core refused"
+        );
+        let _ = flight.end();
+
+        // Core admits the model: the member is declined unsent and the caller reads the plane's 400.
+        let mut flight = open();
+        let attempt = flight.upstream(0, "gemini", "", "gemini-member", "{}");
+        assert!(attempt.up_body.is_none(), "{why}: sent");
+        assert_eq!(attempt.attempts.len(), 1, "{why}");
+        assert_eq!(attempt.attempts[0].0, p::ATT_DECLINE, "{why}");
+        assert_eq!(attempt.attempts[0].1, p::FC_CLIENT, "{why}");
+        let last = flight.exhausted();
+        assert_eq!(last.status, Some(400), "{why}: {}", last.text());
+        assert!(last.text().contains(why), "{why}: {}", last.text());
+        let _ = flight.end();
+    }
+
+    // A body whose model cannot be read is refused before core is told anything.
+    for body in [&b"{not json"[..], br#"{"input":"hi"}"#] {
+        let port = port(NATIVE);
+        let flight = Flight::open(
+            &port,
+            route::INTERACTIONS,
+            "POST",
+            "/v1beta/interactions",
+            JSON,
+            body,
+        );
+        assert!(!flight.told.forward, "{}", flight.told.text());
+        assert!(flight.told.model.is_none());
+        assert_eq!(flight.told.status, Some(400), "{}", flight.told.text());
+        let _ = flight.end();
+    }
 }
 
 #[test]
