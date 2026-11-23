@@ -30,8 +30,10 @@ fn prep() -> EgressPrep {
 fn a_request() -> InvokeReqHandle {
     InvokeReqHandle(std::sync::Arc::new(InvokeReq {
         tool: "search".to_string(),
-        arguments: crate::sdk::secret_json::SecretJson::from_public(
-            &busbar_contract::json::json!({"q": "the caller's own words"}),
+        arguments: crate::sdk::secret_json::SecretJson::from_secure(
+            busbar_contract::secure::SecureVec::from(
+                r#"{"q":"the caller's own words"}"#.as_bytes(),
+            ),
         )
         .expect("the arguments are one document"),
         extra: Default::default(),
