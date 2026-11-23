@@ -98,13 +98,38 @@ pub(crate) fn synth_response_tool_call_id(ordinal: usize, name: &str) -> String 
     crate::codec::tool_call_id::response(ordinal, name)
 }
 
-/// Decode a tool-call `arguments` field into the IR tool input. OpenAI's shape is a JSON string
-/// (parsed; a malformed string is kept verbatim as a `String` so nothing is lost).
-pub(crate) fn tool_input_from_arguments(v: Option<&serde_json::Value>) -> serde_json::Value {
-    match v {
-        Some(serde_json::Value::String(s)) => crate::codec::json::legacy::parse_str(s)
-            .unwrap_or_else(|_| serde_json::Value::String(s.clone())),
-        Some(other) => other.clone(),
-        None => serde_json::json!({}),
+/// Read a tool-call `arguments` member into the IR tool input. OpenAI's shape is a JSON string
+/// holding one document, captured once ([`crate::codec::json::RawJson::capture_embedded`]); a
+/// string that is not one document is kept as that JSON string so nothing is lost; any other value
+/// is captured as it is; an absent member is the empty object.
+pub(crate) fn read_tool_arguments(
+    v: Option<crate::codec::wire::Raw<'_>>,
+    scratch: &mut crate::codec::wire::Scratch,
+) -> crate::codec::json::RawJson {
+    use crate::codec::json::RawJson;
+    let Some(value) = v else {
+        return RawJson::empty_object();
+    };
+    value
+        .str()
+        .and_then(|text| RawJson::capture_embedded(text, scratch))
+        .or_else(|| RawJson::capture(value, scratch))
+        .unwrap_or_else(RawJson::null)
+}
+
+/// [`read_tool_arguments`] for the readers that still hold a shared tree: the member is written in
+/// today's spelling, then read as wire text. At F4 the readers pass their `Raw` member and this goes.
+pub(crate) fn tool_input_from_arguments(
+    v: Option<&serde_json::Value>,
+) -> crate::codec::json::RawJson {
+    let mut scratch = crate::codec::wire::Scratch::default();
+    let Some(tree) = v else {
+        return read_tool_arguments(None, &mut scratch);
+    };
+    let mut text = Vec::new();
+    crate::codec::json::legacy::write_into(&mut text, tree);
+    match crate::codec::wire::document(&text) {
+        Ok(value) => read_tool_arguments(Some(value), &mut scratch),
+        Err(_) => crate::codec::json::RawJson::null(),
     }
 }

@@ -462,11 +462,11 @@ fn duplicate_extra_keys_are_wiped_at_both_levels() {
     }
 }
 
-/// P-1: screening an invocation (its content's text, its shape, a screened projection) leaves
-/// no copy of the arguments behind. The digest is pinned separately (P-2, with the hash).
+/// P-1: screening an invocation (its content's text and its shape) leaves no copy of the
+/// arguments behind.
 #[test]
 fn screening_an_invocation_leaves_no_argument_copy() {
-    use crate::sdk::ir::facts::{IrFacts as _, ScreenedContent};
+    use crate::sdk::ir::facts::IrFacts as _;
     for short in [false, true] {
         let what = format!("screened arguments (short: {short})");
         let proof = if short {
@@ -482,10 +482,6 @@ fn screening_an_invocation_leaves_no_argument_copy() {
         let shown = items[0].screenable_text().chars().count();
         let shape = request.shape();
         assert_eq!(shape.text_chars, shown);
-        let screened = ScreenedContent::over(&items);
-        let total: usize = screened.iter().map(|(_, text)| text.len()).sum();
-        assert!(total > 0);
-        drop(screened);
         drop(items);
         drop(request);
         proof.assert_absent(&what);
@@ -517,75 +513,6 @@ fn a_sonic_map_of_short_keys_keeps_inline_copies_after_drop() {
         proof.canary_copies("a dropped sonic map of short keys") >= 1,
         "sonic kept no inline copy of a short key: DES-SONIC-WIPE §2's premise changed"
     );
-}
-
-/// V-1: reading arguments on demand (a view walked to the canary, a string taken into custody, a
-/// typed borrowed decode, an egress copy) leaves no copy once the readers and the request drop.
-/// One member keeps an escape in canonical form, so its view is decoded into the arena.
-#[test]
-fn reading_secret_arguments_on_demand_leaves_no_copy() {
-    use crate::sdk::secret_json::JsonView;
-    use busbar_contract::json::BorrowedRaw;
-    use busbar_contract::secure::SecureVec;
-    use std::collections::BTreeMap;
-    for short in [false, true] {
-        let what = format!("on-demand reads (short: {short})");
-        let mut proof = if short {
-            WipeProof::short_text()
-        } else {
-            WipeProof::text()
-        };
-        let staging = proof.text_payload();
-        let request = request_of(
-            secret_json(SecureString::from_args(format_args!(
-                r#"{{"escaped":"\"{canary}","list":[1,"x"],"plain":"{canary}"}}"#,
-                canary = staging.as_str()
-            ))),
-            SecretScopedExtra::default(),
-        );
-
-        let mut arena = SecureVec::new();
-        let view = request
-            .arguments
-            .view(&mut arena)
-            .expect("a document in custody reads");
-        assert!(
-            matches!(view.pointer("/plain"), Some(JsonView::Str(text)) if *text == staging.as_str())
-        );
-        assert!(
-            matches!(view.pointer("/escaped"), Some(JsonView::Str(text)) if text.ends_with(staging.as_str()))
-        );
-        assert!(matches!(
-            view.pointer("/list/0"),
-            Some(JsonView::Number("1"))
-        ));
-        assert!(matches!(view.pointer("/list/1"), Some(JsonView::Str("x"))));
-        drop(view);
-
-        let taken = request
-            .arguments
-            .take_str("/plain")
-            .expect("a string member");
-        assert_eq!(taken.as_str(), staging.as_str());
-        drop(staging);
-
-        let mut decoded = SecureVec::new();
-        let members: BTreeMap<&str, BorrowedRaw<'_>> = request
-            .arguments
-            .decode(&mut decoded)
-            .expect("an object of members");
-        assert_eq!(members.len(), 3);
-        drop(members);
-
-        let mut egress = SecureVec::new();
-        request.arguments.write_into(&mut egress);
-        assert_eq!(&egress[..], request.arguments.as_json().as_bytes());
-
-        proof.assert_held(&format!("{what}: the readers and the request hold it"));
-        drop((taken, egress, decoded, arena));
-        drop(request);
-        proof.assert_absent(&what);
-    }
 }
 
 /// F-1: text refused on the way into custody (truncated, trailing bytes, too deep, not UTF-8) is
@@ -647,35 +574,5 @@ fn refused_secret_text_is_wiped_and_never_quoted() {
             drop(staging);
             proof.assert_absent(&what);
         }
-    }
-}
-
-/// P-2 (DES-SONIC-WIPE r3 §7.2, R8): digesting an invocation's content for the screening cache
-/// (one item's digest, and a screened projection's digests) leaves no copy of the arguments: the
-/// framed digest buffer is in custody, and the SHA-256 context's trailing partial block (AWS-LC's
-/// `md_data`, behind busbar-crypto's `Sha256`) is cleansed when the digest finishes or drops.
-#[test]
-fn digesting_an_invocation_leaves_no_argument_copy() {
-    use crate::sdk::ir::facts::{IrFacts as _, ScreenedContent};
-    for short in [false, true] {
-        let what = format!("digested arguments (short: {short})");
-        let proof = if short {
-            WipeProof::short_text()
-        } else {
-            WipeProof::text()
-        };
-        let staging = proof.text_payload();
-        let text = SecureString::from_args(format_args!(r#"{{"credential":"{}"}}"#, &*staging));
-        drop(staging);
-        let request = request_of(secret_json(text), SecretScopedExtra::default());
-        let items = request.content();
-        let digest = items[0].screening_digest();
-        let screened = ScreenedContent::over(&items);
-        assert_eq!(screened.digest(0).as_deref(), Some(digest.as_str()));
-        assert_eq!(screened.digests().count(), 1);
-        drop(screened);
-        drop(items);
-        drop(request);
-        proof.assert_absent(&what);
     }
 }

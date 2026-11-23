@@ -132,7 +132,7 @@ fn the_contract_hand_off_keeps_the_bytes_both_ways() {
     ));
     for body in &bodies {
         let plane = parse::<Value>(body.as_bytes()).expect("reads");
-        let contract = to_contract(&plane).expect("crosses to the contract");
+        let contract = to_contract(plane).expect("crosses to the contract");
         assert_eq!(
             busbar_contract::json::to_vec(&contract).expect("the contract writes"),
             body.as_bytes(),

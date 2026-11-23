@@ -266,13 +266,6 @@ impl Settings {
         }
         Value::Object(block)
     }
-
-    /// The translation cap this instance enforces, in bytes.
-    #[must_use]
-    pub fn translate_cap(&self) -> usize {
-        self.request_body_max_bytes
-            .unwrap_or(crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT)
-    }
 }
 
 #[cfg(test)]
@@ -454,7 +447,11 @@ mod tests {
             assert_eq!(settings.default_max_tokens, 4096);
             assert_eq!(settings.reasoning_budgets, [1024, 4096, 8192, 16384]);
             assert_eq!(
-                settings.translate_cap(),
+                crate::exchange::shaping::Shaping {
+                    request_body_max_bytes: settings.request_body_max_bytes,
+                    ..Default::default()
+                }
+                .translate_cap(),
                 crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT
             );
             assert!(!settings.webhooks.openai_responses);

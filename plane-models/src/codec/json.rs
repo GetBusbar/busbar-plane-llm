@@ -100,11 +100,12 @@ pub fn to_string<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, Erro
 }
 
 /// The contract's tree of a plane document: the plane's tree is the facade's, so the document crosses
-/// as it is, every number with its lexeme and every object in key order. `None`: it nests past the
-/// contract's bound (it could not have been read here, but a built tree is checked too).
+/// as it is (moved, not copied), every number with its lexeme and every object in key order. `None`:
+/// it nests past the contract's bound (it could not have been read here, but a built tree is checked
+/// too).
 #[must_use]
-pub fn to_contract(value: &Value) -> Option<Value> {
-    within_bound(value).then(|| value.clone())
+pub fn to_contract(value: Value) -> Option<Value> {
+    within_bound(&value).then_some(value)
 }
 
 /// This plane's tree of a contract document: the inverse of [`to_contract`].
@@ -155,10 +156,7 @@ impl RawJson {
         let mut decoded = core::mem::take(&mut scratch.text);
         decoded.clear();
         decoded.extend(text.decoded());
-        let kept = wire::document(&decoded).ok().and_then(|document| {
-            let mut out = Vec::with_capacity(decoded.len());
-            wire::respell(document, &mut out, scratch).then(|| Self(out.into_boxed_slice()))
-        });
+        let kept = Self::capture_text(&decoded, scratch);
         scratch.text = decoded;
         kept
     }
@@ -169,6 +167,24 @@ impl RawJson {
     pub fn written(write: impl FnOnce(&mut Vec<u8>)) -> RawJson {
         let mut out = Vec::new();
         write(&mut out);
+        Self(out.into_boxed_slice())
+    }
+
+    /// JSON text a reader already holds decoded (a tree's string member): checked by
+    /// [`wire::document`], then captured; `None` when it is not one document.
+    #[must_use]
+    pub fn capture_text(text: &[u8], scratch: &mut Scratch) -> Option<RawJson> {
+        wire::document(text).ok().and_then(|document| {
+            let mut out = Vec::with_capacity(text.len());
+            wire::respell(document, &mut out, scratch).then(|| Self(out.into_boxed_slice()))
+        })
+    }
+
+    /// A JSON string holding `text` (pass-through text that is not itself a document).
+    #[must_use]
+    pub fn string(text: &str) -> RawJson {
+        let mut out = Vec::with_capacity(text.len() + 2);
+        wire::put_str(&mut out, text);
         Self(out.into_boxed_slice())
     }
 

@@ -39,4 +39,4 @@ bench = false
 # The one crypto backend: core's busbar-crypto names it by its github rev; the pinned core's own crates/busbar-crypto-backend
 # replaces it, as the root workspace's patch does (a patch is effective only at the consuming workspace root, and this is its own).
 [patch.'https://github.com/GetBusbar/busbar']
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "d6215344ebfa8254162130bf99845b4e2265c439", version = "=1.6.0" }
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "09adcbccc184d9393abe744f3f6eb7bcbd5364ca", version = "=1.6.0" }
