@@ -152,7 +152,7 @@ pub trait RequestHandler: Send + Sync {
     fn resolve_operation(&self, path: &str, body: &[u8]) -> Option<OpVerb>;
 
     /// The model named in the PATH, for path-model dialects (`models/{m}:action`,
-    fn path_model(&self, _path: &str) -> Option<String> {
+    fn path_model<'p>(&self, _path: &'p str) -> Option<&'p str> {
         None
     }
 

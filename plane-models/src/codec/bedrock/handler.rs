@@ -67,16 +67,12 @@ impl RequestHandler for BedrockRequestHandler {
         }
         None
     }
-    fn path_model(&self, path: &str) -> Option<String> {
-        path_model(path).map(str::to_owned)
+    /// The model where it lies, so arrival percent-decodes directly into its owned model.
+    fn path_model<'p>(&self, path: &'p str) -> Option<&'p str> {
+        let rest = path.strip_prefix("/model/")?;
+        let (model, _verb) = rest.rsplit_once('/')?;
+        (!model.is_empty()).then_some(model)
     }
-}
-
-/// Read the model where it lies so arrival can percent-decode directly into its owned model.
-pub(crate) fn path_model(path: &str) -> Option<&str> {
-    let rest = path.strip_prefix("/model/")?;
-    let (model, _verb) = rest.rsplit_once('/')?;
-    (!model.is_empty()).then_some(model)
 }
 
 /// Validate with the original serde reader (including its error text and recursion refusal),
