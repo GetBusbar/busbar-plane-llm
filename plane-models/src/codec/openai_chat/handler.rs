@@ -112,8 +112,31 @@ use crate::codec::ir::audio::{SpeechReq, SpeechResp, TranscriptionReq, Transcrip
 use busbar_contract::billing::Billing;
 use busbar_contract::media::base64_decode;
 
-/// One decoded part of a `multipart/form-data` body (its value borrowed from the request bytes).
-type MultipartField<'a> = crate::exchange::multipart::TranscriptionField<'a>;
+/// An owned capture of a visited field for the multipart parser's regression assertions.
+#[cfg(test)]
+struct MultipartField<'a> {
+    name: String,
+    value: &'a [u8],
+}
+
+#[cfg(test)]
+fn parse_multipart<'a>(body: &'a [u8], content_type: &str) -> Vec<MultipartField<'a>> {
+    let mut fields = Vec::new();
+    let complete = crate::exchange::multipart::visit_transcription_fields(
+        content_type,
+        body,
+        |name, _, value| {
+            fields.push(MultipartField {
+                name: name.to_string(),
+                value,
+            });
+        },
+    );
+    if !complete {
+        fields.clear();
+    }
+    fields
+}
 
 /// Sanitize a client-supplied MIME type before it enters the IR: a MIME type is `type/subtype`
 ///
@@ -145,12 +168,6 @@ fn decode_ir_b64(s: &str) -> Option<SlabBytes> {
         );
     }
     decoded
-}
-
-/// Minimal byte-level `multipart/form-data` parser: enough for the OpenAI audio form (a `model` text
-/// part + a binary `file` part).
-fn parse_multipart<'a>(body: &'a [u8], content_type: &str) -> Vec<MultipartField<'a>> {
-    crate::exchange::multipart::transcription_fields(content_type, body)
 }
 
 /// Transcription (STT): multipart audio IN → `{text}` OUT.
@@ -1015,27 +1032,26 @@ pub fn read_transcription_request(
     body: &[u8],
     content_type: &str,
 ) -> Result<crate::codec::ir::audio::TranscriptionReq, IngressReject> {
-    let fields = parse_multipart(body, content_type);
     let mut req = TranscriptionReq::default();
-    for f in &fields {
-        match f.name.as_str() {
-            keys::MODEL => req.model = String::from_utf8_lossy(f.value).trim().to_string(),
+    let complete = crate::exchange::multipart::visit_transcription_fields(
+        content_type,
+        body,
+        |name, content_type, value| match name {
+            keys::MODEL => req.model = String::from_utf8_lossy(value).trim().to_string(),
             super::LANGUAGE => {
-                req.source_language = Some(String::from_utf8_lossy(f.value).trim().to_string())
+                req.source_language = Some(String::from_utf8_lossy(value).trim().to_string())
             }
-            keys::PROMPT => req.prompt = Some(String::from_utf8_lossy(f.value).into_owned()),
+            keys::PROMPT => req.prompt = Some(String::from_utf8_lossy(value).into_owned()),
             keys::RESPONSE_FORMAT => {
-                req.response_format = Some(String::from_utf8_lossy(f.value).trim().to_string())
+                req.response_format = Some(String::from_utf8_lossy(value).trim().to_string())
             }
             keys::TEMPERATURE => {
-                req.temperature = String::from_utf8_lossy(f.value).trim().parse().ok()
+                req.temperature = String::from_utf8_lossy(value).trim().parse().ok()
             }
             super::FILE => {
                 req.audio = Some(MediaBlob {
-                    payload: MediaPayload::Bytes(SlabBytes::from(f.value)),
-                    mime_type: f
-                        .content_type
-                        .as_deref()
+                    payload: MediaPayload::Bytes(SlabBytes::from(value)),
+                    mime_type: content_type
                         .map_or(
                             Cow::Borrowed(keys::APPLICATION_OCTET_STREAM),
                             sanitize_mime_type,
@@ -1045,9 +1061,9 @@ pub fn read_transcription_request(
                 })
             }
             _ => {}
-        }
-    }
-    if req.audio.is_none() {
+        },
+    );
+    if !complete || req.audio.is_none() {
         return Err(IngressReject::BadRequest(
             "transcription requires a file part".into(),
         ));
