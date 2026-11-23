@@ -79,6 +79,7 @@ fn cache_control_breakpoints_clamped_to_four_on_anthropic_egress() {
     let bp = || {
         Some(CacheControl {
             kind: CacheKind::Ephemeral,
+            ttl: None,
         })
     };
     let text_with = |t: &str, cc: Option<CacheControl>| IrBlock::Text {

@@ -4479,6 +4479,7 @@ fn cache_ctrl_req(
 fn ephemeral() -> Option<crate::codec::ir::CacheControl> {
     Some(crate::codec::ir::CacheControl {
         kind: crate::codec::ir::CacheKind::Ephemeral,
+        ttl: None,
     })
 }
 

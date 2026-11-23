@@ -1158,8 +1158,24 @@ fn bedrock_video_format(source: &crate::codec::ir::IrImageSource) -> Option<&'st
 
 /// Build a Converse prompt-cache marker (`{"cachePoint": {"type": "default"}}`): everything before
 /// it in the same array is cached as a prefix.
-fn bedrock_cache_point() -> Value {
-    json!({ (CACHE_POINT): { (keys::TYPE): "default" } })
+fn bedrock_cache_point(cc: &crate::codec::ir::CacheControl) -> Value {
+    let mut point = Map::new();
+    if let Some(ttl) = cc.ttl {
+        point.insert(TTL, json!(ttl.as_str()));
+    }
+    point.insert(keys::TYPE, json!("default"));
+    json!({ (CACHE_POINT): point })
+}
+
+fn read_bedrock_cache_point<'a, J: wire::Json<'a>>(point: J) -> crate::codec::ir::CacheControl {
+    crate::codec::ir::CacheControl {
+        kind: crate::codec::ir::CacheKind::Ephemeral,
+        ttl: point
+            .member(TTL)
+            .and_then(wire::Json::text)
+            .as_deref()
+            .and_then(crate::codec::ir::CacheTtl::from_wire),
+    }
 }
 
 /// Read `outputConfig.textFormat` (`{type: "json_schema", structure: {jsonSchema: {schema, name,
@@ -1219,11 +1235,11 @@ fn write_bedrock_text_format(rf: &crate::codec::ir::IrResponseFormat) -> Option<
 /// Set `cache_control` on the last block of an IR content vector from a following `cachePoint`, so
 /// the boundary survives cross-protocol (the positional `CACHE_POINTS_SENTINEL` stash is cleared on
 /// the seam).
-fn set_preceding_block_cache_control(blocks: &mut [crate::codec::ir::IrBlock]) {
+fn set_preceding_block_cache_control(
+    blocks: &mut [crate::codec::ir::IrBlock],
+    marker: crate::codec::ir::CacheControl,
+) {
     if let Some(last) = blocks.last_mut() {
-        let cc = Some(crate::codec::ir::CacheControl {
-            kind: crate::codec::ir::CacheKind::Ephemeral,
-        });
         match last {
             crate::codec::ir::IrBlock::Text { cache_control, .. }
             | crate::codec::ir::IrBlock::ToolUse { cache_control, .. }
@@ -1231,7 +1247,7 @@ fn set_preceding_block_cache_control(blocks: &mut [crate::codec::ir::IrBlock]) {
             | crate::codec::ir::IrBlock::Thinking { cache_control, .. }
             | crate::codec::ir::IrBlock::Image { cache_control, .. }
             | crate::codec::ir::IrBlock::Media { cache_control, .. } => {
-                *cache_control = cc;
+                *cache_control = Some(marker);
             }
 
             crate::codec::ir::IrBlock::Json(_)

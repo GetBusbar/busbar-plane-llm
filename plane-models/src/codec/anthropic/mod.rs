@@ -561,6 +561,7 @@ const ERR_TYPE_REQUEST_TOO_LARGE: &str = crate::codec::protocol::ERR_TYPE_REQUES
 const BATCH: &str = "batch";
 const BLOCKED_DOMAINS: &str = "blocked_domains";
 const CACHE_CONTROL: &str = "cache_control";
+const TTL: &str = "ttl";
 const CACHE_CREATION: &str = "cache_creation";
 const CACHE_CREATION_INPUT_TOKENS: &str = "cache_creation_input_tokens";
 const CACHE_READ_INPUT_TOKENS: &str = "cache_read_input_tokens";
@@ -712,6 +713,10 @@ fn read_cache_control(
     match cc_val.get(keys::TYPE).and_then(|t| t.as_str()) {
         Some(CACHE_KIND_EPHEMERAL) => Ok(Some(crate::codec::ir::CacheControl {
             kind: crate::codec::ir::CacheKind::Ephemeral,
+            ttl: cc_val
+                .get(TTL)
+                .and_then(|ttl| ttl.as_str())
+                .and_then(crate::codec::ir::CacheTtl::from_wire),
         })),
         None => Err(ir_parse_error()),
         Some(_) => Err(ir_parse_error()),
@@ -721,7 +726,12 @@ fn read_cache_control(
 fn write_cache_control(cc: &crate::codec::ir::CacheControl) -> Value {
     match cc.kind {
         crate::codec::ir::CacheKind::Ephemeral => {
-            json!({(keys::TYPE): CACHE_KIND_EPHEMERAL})
+            let mut value = Map::new();
+            if let Some(ttl) = cc.ttl {
+                value.insert(TTL, json!(ttl.as_str()));
+            }
+            value.insert(keys::TYPE, json!(CACHE_KIND_EPHEMERAL));
+            Value::from(value)
         }
     }
 }
@@ -870,12 +880,7 @@ fn write_block_prepared<'a>(
             obj.insert(keys::TYPE, json!(keys::TEXT));
             obj.insert(keys::TEXT, json!(text));
             if let Some(cc) = cache_control {
-                let cc_val = match cc.kind {
-                    crate::codec::ir::CacheKind::Ephemeral => {
-                        json!({(keys::TYPE): CACHE_KIND_EPHEMERAL})
-                    }
-                };
-                obj.insert(CACHE_CONTROL, cc_val);
+                obj.insert(CACHE_CONTROL, write_cache_control(cc));
             }
             if !citations.is_empty() {
                 let arr: Vec<Value> = citations
@@ -1291,6 +1296,9 @@ fn put_cache_control(
     cc: &crate::codec::ir::CacheControl,
 ) {
     if let Some(mut out) = obj.obj(CACHE_CONTROL) {
+        if let Some(ttl) = cc.ttl {
+            out.str(TTL, ttl.as_str());
+        }
         match cc.kind {
             crate::codec::ir::CacheKind::Ephemeral => out.str(keys::TYPE, CACHE_KIND_EPHEMERAL),
         }

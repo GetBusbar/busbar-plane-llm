@@ -381,6 +381,7 @@ fn cache_breakpoints_do_not_change_what_is_projected() {
                 text: "hello".to_string(),
                 cache_control: Some(CacheControl {
                     kind: CacheKind::Ephemeral,
+                    ttl: None,
                 }),
                 citations: Vec::new(),
                 refusal: false,

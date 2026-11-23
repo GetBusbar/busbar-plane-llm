@@ -712,8 +712,8 @@ impl BedrockWriter {
                 {
                     text_arr.push(json!({ (keys::TEXT): text }));
 
-                    if emit_inline_system_cache && cache_control.is_some() {
-                        text_arr.push(bedrock_cache_point());
+                    if let Some(cc) = cache_control.as_ref().filter(|_| emit_inline_system_cache) {
+                        text_arr.push(bedrock_cache_point(cc));
                     }
                 }
             }
@@ -989,11 +989,10 @@ impl BedrockWriter {
                     | crate::codec::ir::IrBlock::HostedToolRecord { .. } => {}
                 }
 
-                if emit_inline_message_cache
-                    && block_cache_control.is_some()
-                    && content_arr.len() > written_before
+                if let Some(cc) = block_cache_control
+                    .filter(|_| emit_inline_message_cache && content_arr.len() > written_before)
                 {
-                    content_arr.push(bedrock_cache_point());
+                    content_arr.push(bedrock_cache_point(cc));
                 }
             }
 
@@ -1157,8 +1156,8 @@ impl BedrockWriter {
                 tool_obj.insert(super::TOOL_SPEC, Value::from(tool_spec));
                 tools_arr.push(Value::from(tool_obj));
 
-                if tool.cache_control.is_some() {
-                    tools_arr.push(bedrock_cache_point());
+                if let Some(cc) = &tool.cache_control {
+                    tools_arr.push(bedrock_cache_point(cc));
                 }
             }
 
