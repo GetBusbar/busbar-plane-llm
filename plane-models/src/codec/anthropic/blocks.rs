@@ -313,10 +313,10 @@ pub(super) fn read_block_with_origin(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let input = obj
-                .get(keys::INPUT)
-                .and_then(legacy::from_contract)
-                .unwrap_or_default();
+            let input = obj.get(keys::INPUT).map_or_else(
+                crate::codec::json::RawJson::null,
+                crate::codec::json::RawJson::from_tree,
+            );
             let cache_control = read_cache_control(obj.get(super::CACHE_CONTROL))?;
             Ok(crate::codec::ir::IrBlock::ToolUse {
                 id,

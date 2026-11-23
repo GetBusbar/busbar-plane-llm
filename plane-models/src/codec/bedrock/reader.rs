@@ -419,10 +419,10 @@ impl BedrockReader {
                                 .and_then(|n| n.as_str())
                                 .unwrap_or("")
                                 .to_string();
-                            let input = tool_use
-                                .get(keys::INPUT)
-                                .and_then(legacy::from_contract)
-                                .unwrap_or_default();
+                            let input = tool_use.get(keys::INPUT).map_or_else(
+                                crate::codec::json::RawJson::null,
+                                crate::codec::json::RawJson::from_tree,
+                            );
 
                             msg_content.push(crate::codec::ir::IrBlock::ToolUse {
                                 id: tu_id,
@@ -1120,10 +1120,10 @@ impl BedrockReader {
                         .and_then(|n| n.as_str())
                         .unwrap_or("")
                         .to_string();
-                    let input = tool_use
-                        .get(keys::INPUT)
-                        .and_then(legacy::from_contract)
-                        .unwrap_or_default();
+                    let input = tool_use.get(keys::INPUT).map_or_else(
+                        crate::codec::json::RawJson::null,
+                        crate::codec::json::RawJson::from_tree,
+                    );
 
                     content.push(crate::codec::ir::IrBlock::ToolUse {
                         id: tu_id,

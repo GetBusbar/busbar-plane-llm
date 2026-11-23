@@ -154,6 +154,28 @@ impl ProtocolWriter for BedrockWriter {
         legacy::from_contract(&self.response_tree(host, resp)).unwrap_or_default()
     }
 
+    fn try_write_request_contract(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        req: &crate::codec::ir::IrRequest,
+        _model: &str,
+        caps: &LaneCaps,
+    ) -> Result<Option<Value>, IrError> {
+        Ok(crate::codec::json::to_contract(
+            self.write_request_with(req, caps),
+        ))
+    }
+
+    fn try_write_response_contract(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        resp: &crate::codec::ir::IrResponse,
+    ) -> Result<Option<Value>, IrError> {
+        Ok(crate::codec::json::to_contract(
+            self.response_tree(host, resp),
+        ))
+    }
+
     /// Native Converse error envelope: a flat body with the detail in lowercase `message` and the
     /// exception name in `__type` (the two fields `BedrockReader::extract_error` reads).
     fn write_error(
@@ -518,7 +540,7 @@ impl BedrockWriter {
                         (super::TOOL_USE_CAMEL): {
                             (super::TOOL_USE_ID): id,
                             (keys::NAME): name,
-                            (keys::INPUT): legacy::to_contract(input).unwrap_or_default()
+                            (keys::INPUT): input.to_tree()
                         }
                     }));
                 }
@@ -803,7 +825,7 @@ impl BedrockWriter {
                     crate::codec::ir::IrBlock::ToolUse {
                         id, name, input, ..
                     } => {
-                        content_arr.push(json!({(super::TOOL_USE_CAMEL): {(super::TOOL_USE_ID): id, (keys::NAME): name, (keys::INPUT): legacy::to_contract(input).unwrap_or_default()}}));
+                        content_arr.push(json!({(super::TOOL_USE_CAMEL): {(super::TOOL_USE_ID): id, (keys::NAME): name, (keys::INPUT): input.to_tree()}}));
                     }
                     crate::codec::ir::IrBlock::ToolResult {
                         tool_use_id,
@@ -848,7 +870,7 @@ impl BedrockWriter {
                                     id, name, input, ..
                                 } => {
                                     inner_content.push(json!({
-                                        (keys::JSON): { (super::TOOL_USE_ID): id, (keys::NAME): name, (keys::INPUT): legacy::to_contract(input).unwrap_or_default() }
+                                        (keys::JSON): { (super::TOOL_USE_ID): id, (keys::NAME): name, (keys::INPUT): input.to_tree() }
                                     }));
                                 }
                                 crate::codec::ir::IrBlock::ToolResult {

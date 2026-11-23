@@ -188,21 +188,10 @@ impl<'a> Canon<'a> {
         Raw::new(self.0)
     }
 
-    /// The member named `key`.
-    #[must_use]
-    pub fn member(self, key: &str) -> Option<Canon<'a>> {
-        self.raw().member(key).map(|value| Canon(value.bytes()))
-    }
-
     /// The members, in name order.
     #[must_use]
     pub fn members(self) -> Members<'a> {
         Members::new(self.0)
-    }
-
-    /// The elements, in order.
-    pub fn elems(self) -> impl Iterator<Item = Canon<'a>> {
-        self.raw().elems().map(|value| Canon(value.bytes()))
     }
 }
 

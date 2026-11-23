@@ -637,7 +637,7 @@ fn write_request_keeps_tool_use_on_user_message() {
                 thought_signature: None,
                 id: "t9".to_string(),
                 name: "search".to_string(),
-                input: serde_json::json!({"q": "rust"}),
+                input: serde_json::json!({"q": "rust"}).into(),
                 cache_control: None,
             }],
         }],
@@ -773,7 +773,7 @@ fn write_request_tool_role_mixed_content_not_dropped() {
                     thought_signature: None,
                     id: "call_2".to_string(),
                     name: "lookup".to_string(),
-                    input: serde_json::json!({"k": "v"}),
+                    input: serde_json::json!({"k": "v"}).into(),
                     cache_control: None,
                 },
             ],
@@ -912,7 +912,7 @@ fn write_response_joins_text_blocks_and_keeps_tool_calls() {
                 thought_signature: None,
                 id: "c1".to_string(),
                 name: "fn".to_string(),
-                input: serde_json::json!({"a": 1}),
+                input: serde_json::json!({"a": 1}).into(),
                 cache_control: None,
             },
         ],
@@ -943,7 +943,7 @@ fn write_response_content_null_when_no_text() {
             thought_signature: None,
             id: "c1".to_string(),
             name: "fn".to_string(),
-            input: serde_json::json!({}),
+            input: serde_json::json!({}).into(),
             cache_control: None,
         }],
         stop_reason: Some(crate::codec::ir::IrStopReason::ToolUse),
@@ -1479,7 +1479,7 @@ fn write_request_tool_call_only_assistant_has_null_content() {
                 thought_signature: None,
                 id: "t1".to_string(),
                 name: "search".to_string(),
-                input: serde_json::json!({"q": "x"}),
+                input: serde_json::json!({"q": "x"}).into(),
                 cache_control: None,
             }],
         }],
@@ -3344,7 +3344,7 @@ fn write_request_string_tool_arguments_emitted_verbatim() {
                 thought_signature: None,
                 id: "call_1".to_string(),
                 name: "do_it".to_string(),
-                input: serde_json::Value::String(raw.clone()),
+                input: serde_json::Value::String(raw.clone()).into(),
                 cache_control: None,
             }],
         }],
@@ -3390,7 +3390,7 @@ fn write_response_string_tool_arguments_emitted_verbatim() {
             thought_signature: None,
             id: "call_1".to_string(),
             name: "do_it".to_string(),
-            input: serde_json::Value::String(raw.clone()),
+            input: serde_json::Value::String(raw.clone()).into(),
             cache_control: None,
         }],
         stop_reason: Some(crate::codec::ir::IrStopReason::ToolUse),
@@ -5234,7 +5234,9 @@ fn response_object_tool_arguments_preserved() {
         .content
         .iter()
         .find_map(|b| match b {
-            IrBlock::ToolUse { input, .. } => Some(input.clone()),
+            IrBlock::ToolUse { input, .. } => {
+                Some(crate::codec::json::legacy::tree(input.canon().raw()))
+            }
             _ => None,
         })
         .expect("a ToolUse block");
@@ -5387,7 +5389,7 @@ fn write_response_tool_call_only_turn_still_carries_refusal_and_logprobs() {
         thought_signature: None,
         id: "call_1".to_string(),
         name: "get_weather".to_string(),
-        input: serde_json::json!({"city": "Paris"}),
+        input: serde_json::json!({"city": "Paris"}).into(),
         cache_control: None,
     }];
     resp.stop_reason = Some(crate::codec::ir::IrStopReason::ToolUse);

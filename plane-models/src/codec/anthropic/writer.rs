@@ -182,6 +182,17 @@ impl ProtocolWriter for AnthropicWriter {
         })
     }
 
+    fn try_write_request_contract(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        req: &crate::codec::ir::IrRequest,
+        model: &str,
+        caps: &LaneCaps,
+    ) -> Result<Option<Value>, IrError> {
+        self.request_tree(host, req, model, caps)
+            .map(crate::codec::json::to_contract)
+    }
+
     fn write_response_event(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -232,6 +243,15 @@ impl ProtocolWriter for AnthropicWriter {
     ) -> Result<serde_json::Value, IrError> {
         self.response_tree(host, resp)
             .map(|tree| legacy::from_contract(&tree).unwrap_or_default())
+    }
+
+    fn try_write_response_contract(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        resp: &crate::codec::ir::IrResponse,
+    ) -> Result<Option<Value>, IrError> {
+        self.response_tree(host, resp)
+            .map(crate::codec::json::to_contract)
     }
 
     fn encoding_failure(&self, host: &dyn crate::codec::cells::CodecHost) -> serde_json::Value {
@@ -1011,7 +1031,9 @@ fn json_output_refused(reason: &'static str) -> IrError {
 fn validate_tool_inputs(blocks: &[crate::codec::ir::IrBlock]) -> Result<(), IrError> {
     for block in blocks {
         match block {
-            crate::codec::ir::IrBlock::ToolUse { input, .. } if !input.is_object() => {
+            crate::codec::ir::IrBlock::ToolUse { input, .. }
+                if !input.canon().raw().is_object() =>
+            {
                 return Err(invalid_tool_input());
             }
             crate::codec::ir::IrBlock::ToolResult { content, .. } => validate_tool_inputs(content)?,

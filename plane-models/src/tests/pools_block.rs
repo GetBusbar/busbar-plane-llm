@@ -143,7 +143,14 @@ fn a_1_5_5_block_as_core_hands_it_reads_as_the_bag() {
     );
     assert_eq!(written.get("pools"), None, "no wrapper member");
     assert_eq!(settled.settings.default_max_tokens, 512);
-    assert_eq!(settled.settings.translate_cap(), 1048576);
+    assert_eq!(
+        crate::exchange::shaping::Shaping {
+            request_body_max_bytes: settled.settings.request_body_max_bytes,
+            ..Default::default()
+        }
+        .translate_cap(),
+        1048576
+    );
     assert_eq!(
         settled.settings.pools.pools_view(),
         json!({"pools": {"fast": {"members": ["haiku"]}}})

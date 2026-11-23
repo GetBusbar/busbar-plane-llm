@@ -322,18 +322,11 @@ impl ProtocolWriter for OpenAiWriter {
                         {
                             let mut call = calls.obj();
                             if let Some(mut function) = call.obj(keys::FUNCTION) {
-                                // Text the reader kept as it came (not one JSON document) goes
-                                // back verbatim; a document is written as its text.
-                                match input {
-                                    serde_json::Value::String(text) => {
-                                        function.str(keys::ARGUMENTS, text);
-                                    }
-                                    document => function.embedded(
-                                        keys::ARGUMENTS,
-                                        crate::codec::json::legacy::raw(document, &mut scratch)
-                                            .canon(),
-                                    ),
-                                }
+                                crate::codec::dialect::write_tool_arguments(
+                                    &mut function,
+                                    keys::ARGUMENTS,
+                                    input,
+                                );
                                 function.str(keys::NAME, name);
                                 function.close();
                             }
@@ -938,14 +931,10 @@ impl ProtocolWriter for OpenAiWriter {
                 id, name, input, ..
             } = block
             {
-                let args_str = crate::codec::dialect::tool_arguments_to_string(input);
                 tool_calls_arr.push(serde_json::json!({
                     (keys::TYPE): TOOL_TYPE_FUNCTION,
                     (keys::ID): id,
-                    (keys::FUNCTION): {
-                        (keys::NAME): name,
-                        (keys::ARGUMENTS): args_str
-                    }
+                    (keys::FUNCTION): crate::codec::dialect::function_call_tree(name, input)
                 }));
             }
             if matches!(

@@ -1221,14 +1221,25 @@ fn empty_object_if_absent(args: Option<&serde_json::Value>) -> serde_json::Value
     }
 }
 
+/// [`empty_object_if_absent`] as the IR's pass-through tool input, captured once where it is read.
+fn tool_input_or_empty(args: Option<&serde_json::Value>) -> crate::codec::json::RawJson {
+    match args {
+        Some(v) => crate::codec::json::legacy::raw(v, &mut crate::codec::wire::Scratch::default()),
+        None => crate::codec::json::RawJson::empty_object(),
+    }
+}
+
 /// Coerce an `IrBlock::ToolUse.input` into a valid `functionCall.args` (a protobuf Struct, so it
-/// must be a JSON object).
-fn coerce_tool_args(input: &serde_json::Value) -> serde_json::Value {
-    let candidate: serde_json::Value = match input.as_str() {
-        Some(s) => crate::codec::json::legacy::parse_str(s).unwrap_or_else(|_| input.clone()),
-        None => input.clone(),
-    };
-    wrap_tool_args(candidate)
+/// must be a JSON object): a string holding a document is that document.
+fn coerce_tool_args(input: &crate::codec::json::RawJson) -> serde_json::Value {
+    let mut scratch = crate::codec::wire::Scratch::default();
+    let embedded = input
+        .canon()
+        .raw()
+        .str()
+        .and_then(|s| crate::codec::json::RawJson::capture_embedded(s, &mut scratch));
+    let args = embedded.as_ref().unwrap_or(input).canon().raw();
+    wrap_tool_args(crate::codec::json::legacy::tree(args))
 }
 
 /// [`coerce_tool_args`] over arguments this writer already owns (a streamed call's parsed `args`),
@@ -1254,28 +1265,34 @@ fn wrap_tool_args(candidate: serde_json::Value) -> serde_json::Value {
 }
 
 /// [`coerce_tool_args`] written into `out` by the W0 writer: the arguments are read where they lie,
-/// never copied into a tree of their own (only a JSON-text input is parsed, once).
-fn put_tool_args(out: Option<&mut Vec<u8>>, input: &serde_json::Value) {
+/// never copied into a tree of their own (only a string holding a document is captured, once).
+fn put_tool_args(out: Option<&mut Vec<u8>>, input: &crate::codec::json::RawJson) {
     let Some(out) = out else {
         return;
     };
-    match input
-        .as_str()
-        .and_then(|s| crate::codec::json::legacy::parse_str::<serde_json::Value>(s).ok())
-    {
-        Some(parsed) => put_wrapped_tool_args(out, &parsed),
-        None => put_wrapped_tool_args(out, input),
-    }
+    let mut scratch = crate::codec::wire::Scratch::default();
+    let embedded = input
+        .canon()
+        .raw()
+        .str()
+        .and_then(|s| crate::codec::json::RawJson::capture_embedded(s, &mut scratch));
+    put_wrapped_tool_args(
+        out,
+        embedded
+            .as_ref()
+            .map_or_else(|| input.canon(), crate::codec::json::RawJson::canon),
+    );
 }
 
 /// [`wrap_tool_args`] written into `out`: an object as is, `null` as `{}`, anything else under `args`.
-fn put_wrapped_tool_args(out: &mut Vec<u8>, candidate: &serde_json::Value) {
-    if candidate.is_object() {
-        crate::codec::json::legacy::put(Some(out), candidate);
+fn put_wrapped_tool_args(out: &mut Vec<u8>, candidate: crate::codec::wire::Canon<'_>) {
+    let raw = candidate.raw();
+    if raw.is_object() {
+        out.extend_from_slice(candidate.bytes());
     } else {
         let mut wrapped = crate::codec::wire::Obj::open(out);
-        if !candidate.is_null() {
-            crate::codec::json::legacy::put(wrapped.key(FIELD_ARGS), candidate);
+        if !raw.is_null() {
+            wrapped.canon(FIELD_ARGS, candidate);
         }
         wrapped.close();
     }

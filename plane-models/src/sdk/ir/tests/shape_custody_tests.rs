@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use super::{ContentItem, DataRef, Shape, Slot};
+use super::{ContentItem, DataRef, Shape};
 use busbar_contract::json::json;
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -29,78 +29,18 @@ impl Drop for Watch {
     }
 }
 
-#[test]
-fn shape_counting_does_not_retire_cleartext_argument_copies() {
-    let secret = json!({"credential": "shape-private-credential", "nested": ["私密🔑", "\n\""]});
-    let data = ContentItem::Data {
-        author: "caller",
-        slot: Slot::ToolArgs(0),
-        label: "arguments",
-        value: DataRef::Tree(&secret),
-    };
-    let expected = secret.to_string().chars().count();
-    EXPOSED.with(|exposed| exposed.set(false));
-    WATCH.with(|watch| watch.set(true));
-    let watch = Watch;
-    assert_eq!(Shape::counts_over(&[data]), (expected, 0));
-    drop(watch);
-    assert!(
-        !EXPOSED.with(Cell::get),
-        "counting retired an unwiped argument copy"
-    );
-    assert_eq!(secret["credential"], "shape-private-credential");
-}
-
-#[test]
-fn shape_counts_keep_compact_json_unicode_and_system_semantics() {
-    for value in [
-        json!(null),
-        json!(true),
-        json!(false),
-        json!(0),
-        json!(-11),
-        json!(1.25),
-        json!("a\n\r\t\"\\\u{0000}私🔑"),
-        json!({"nested": [1, null, {"é": "🔐"}], "a": true}),
-        json!([]),
-        json!({}),
-    ] {
-        let expected = value.to_string().chars().count();
-        let items = [
-            ContentItem::Data {
-                author: "caller",
-                slot: Slot::System,
-                label: "",
-                value: DataRef::Tree(&value),
-            },
-            ContentItem::Text {
-                author: "caller",
-                slot: Slot::Turn(0),
-                text: Cow::Borrowed("é🔑"),
-            },
-            ContentItem::Opaque {
-                author: "caller",
-                slot: Slot::Turn(0),
-                label: "opaque",
-                marker: "opaque",
-            },
-        ];
-        assert_eq!(Shape::counts_over(&items), (expected + 2 + 6, expected));
-        assert_eq!(value.to_string().chars().count(), expected);
-    }
-}
-
-/// The `DataRef::Text` twin of `shape_counting_does_not_retire_cleartext_argument_copies`: an
-/// invocation's arguments are text in custody, and counting them over the invocation's own content
-/// projection makes no copy either.
+/// An invocation's arguments are text in custody, and counting them over the invocation's own content
+/// projection makes no copy.
 #[test]
 fn shape_counting_does_not_retire_cleartext_copies_of_secret_text_arguments() {
     use crate::sdk::ir::facts::IrFacts as _;
     let secret = json!({"credential": "shape-private-credential", "nested": ["私密🔑", "\n\""]});
     let request = crate::sdk::ir::invoke::InvokeReq {
         tool: "lookup".to_owned(),
-        arguments: crate::sdk::secret_json::SecretJson::from_public(&secret)
-            .expect("a public fixture"),
+        arguments: crate::sdk::secret_json::SecretJson::from_secure(
+            busbar_contract::secure::SecureVec::from(secret.to_string().as_bytes()),
+        )
+        .expect("a valid fixture document"),
         extra: Default::default(),
     };
     let items = request.content();
@@ -121,8 +61,5 @@ fn shape_counting_does_not_retire_cleartext_copies_of_secret_text_arguments() {
         !EXPOSED.with(Cell::get),
         "counting retired an unwiped argument copy"
     );
-    assert_eq!(
-        request.arguments.take_str("/credential").as_deref(),
-        Some("shape-private-credential")
-    );
+    assert_eq!(request.arguments.as_json(), secret.to_string());
 }

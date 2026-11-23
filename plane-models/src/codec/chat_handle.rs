@@ -372,12 +372,10 @@ impl IrHandle for ChatReqHandle {
                 if !writer.carries_image_detail() {
                     warn_dropped_image_details(&self.0);
                 }
-                match writer.try_write_request_for_lane(host, &self.0, model, &self.1) {
-                    Ok(value) => match crate::codec::json::legacy::to_contract(&value) {
-                        Some(value) => EgressWire::Json(value),
-                        None => EgressWire::Unrepresentable {
-                            reason: "request encoding failed".into(),
-                        },
+                match writer.try_write_request_contract(host, &self.0, model, &self.1) {
+                    Ok(Some(value)) => EgressWire::Json(value),
+                    Ok(None) => EgressWire::Unrepresentable {
+                        reason: "request encoding failed".into(),
                     },
                     Err(error) => EgressWire::Unrepresentable {
                         reason: error
@@ -455,10 +453,9 @@ impl IrHandle for ChatRespHandle {
         match super::proto_codec::protocol_for(ingress_protocol) {
             Some(p) => match p
                 .writer()
-                .try_write_response(host, &self.0)
+                .try_write_response_contract(host, &self.0)
                 .ok()
-                .as_ref()
-                .and_then(crate::codec::json::legacy::to_contract)
+                .flatten()
             {
                 Some(value) => TranslatedResponse::Json(value),
                 None => TranslatedResponse::Untranslatable,
@@ -642,15 +639,20 @@ impl OperationHandler for ChatOperation {
         body: &[u8],
         _content_type: &str,
     ) -> Result<Box<dyn IrHandle>, IngressReject> {
-        let v: Value = serde_json::from_slice(body)
-            .map_err(|e| IngressReject::BadRequest(display_text(&e)))?;
+        use crate::codec::proto_codec::BodyRefused;
         let p = self
             .proto()
             .ok_or_else(|| IngressReject::BadRequest(unknown_protocol(self.0)))?;
         p.reader()
-            .read_request(&v)
+            .read_request_body(body)
             .map(|r| Box::new(ChatReqHandle(r, Default::default())) as Box<dyn IrHandle>)
-            .map_err(|e| IngressReject::BadRequest(debug_text(&e)))
+            .map_err(|refused| {
+                IngressReject::BadRequest(match refused {
+                    BodyRefused::Tree(e) => display_text(&e),
+                    BodyRefused::Document(e) => debug_text(&e),
+                    BodyRefused::Ir(e) => debug_text(&e),
+                })
+            })
     }
     fn read_response(
         &self,

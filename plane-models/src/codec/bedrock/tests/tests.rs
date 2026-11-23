@@ -57,7 +57,7 @@ fn test_write_request() {
                     thought_signature: None,
                     id: "tool_123".to_string(),
                     name: "get_weather".to_string(),
-                    input: serde_json::json!({"city": "San Francisco"}),
+                    input: serde_json::json!({"city": "San Francisco"}).into(),
                     cache_control: None,
                 }],
             },
@@ -210,7 +210,7 @@ fn test_read_request() {
     {
         assert_eq!(id, "tool_123");
         assert_eq!(name, "get_weather");
-        match input {
+        match crate::codec::json::legacy::tree(input.canon().raw()) {
             serde_json::Value::Object(obj) => {
                 assert_eq!(obj.get("city"), Some(&serde_json::json!("San Francisco")));
             }
@@ -322,7 +322,7 @@ fn test_read_response_decode() {
     {
         assert_eq!(id, "tu_1");
         assert_eq!(name, "get_weather");
-        match input {
+        match crate::codec::json::legacy::tree(input.canon().raw()) {
             serde_json::Value::Object(obj) => {
                 assert_eq!(obj.get("city"), Some(&serde_json::json!("SF")));
             }
@@ -1719,7 +1719,7 @@ fn eventstream_every_content_block_start_has_exactly_one_stop() {
                 thought_signature: None,
                 id: "toolu_1".to_string(),
                 name: "get_weather".to_string(),
-                input: serde_json::json!({"city": "SF"}),
+                input: serde_json::json!({"city": "SF"}).into(),
                 cache_control: None,
             },
             crate::codec::ir::IrBlock::ToolResult {
@@ -4187,7 +4187,7 @@ fn consecutive_user_turns_coalesce_for_alternation() {
                     thought_signature: None,
                     id: "t1".to_string(),
                     name: "get".to_string(),
-                    input: serde_json::json!({}),
+                    input: serde_json::json!({}).into(),
                     cache_control: None,
                 }],
             },
@@ -4915,7 +4915,7 @@ fn consecutive_tool_result_turns_coalesce_into_single_user_message() {
                     thought_signature: None,
                     id: "t1".to_string(),
                     name: "a".to_string(),
-                    input: serde_json::json!({}),
+                    input: serde_json::json!({}).into(),
                     cache_control: None,
                 }],
             },

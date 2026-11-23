@@ -912,7 +912,7 @@ fn write_block_prepared(
             obj.insert(keys::TYPE, json!(STOP_TOOL_USE));
             obj.insert(keys::ID, json!(id));
             obj.insert(keys::NAME, json!(name));
-            obj.insert(keys::INPUT, legacy::to_contract(input).unwrap_or_default());
+            obj.insert(keys::INPUT, input.to_tree());
             if let Some(cc) = cache_control {
                 obj.insert(CACHE_CONTROL, write_cache_control(cc));
             }

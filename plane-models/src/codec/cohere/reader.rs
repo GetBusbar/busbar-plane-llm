@@ -376,13 +376,14 @@ impl ProtocolReader for CohereReader {
                             let name = nonempty(function.get(keys::NAME))?;
                             let input = match function.get(keys::ARGUMENTS).filter(|v| !v.is_null())
                             {
-                                None => legacy::from_contract(&json!({})).unwrap_or_default(),
+                                None => crate::codec::json::RawJson::empty_object(),
                                 Some(value) => {
                                     let arguments = value.as_str().ok_or_else(ir_parse_error)?;
-                                    crate::codec::json::parse_str::<Value>(arguments)
-                                        .ok()
-                                        .and_then(|input| legacy::from_contract(&input))
-                                        .ok_or_else(ir_parse_error)?
+                                    crate::codec::json::RawJson::capture_text(
+                                        arguments.as_bytes(),
+                                        &mut crate::codec::wire::Scratch::default(),
+                                    )
+                                    .ok_or_else(ir_parse_error)?
                                 }
                             };
                             {
@@ -1181,10 +1182,11 @@ impl ProtocolReader for CohereReader {
                         .get(keys::ARGUMENTS)
                         .and_then(|v| v.as_str())
                         .unwrap_or("{}");
-                    let input = crate::codec::json::parse_str::<Value>(arguments)
-                        .ok()
-                        .unwrap_or_else(|| Value::from(arguments));
-                    let input = legacy::from_contract(&input).unwrap_or_default();
+                    let input = crate::codec::json::RawJson::capture_text(
+                        arguments.as_bytes(),
+                        &mut crate::codec::wire::Scratch::default(),
+                    )
+                    .unwrap_or_else(|| crate::codec::json::RawJson::string(arguments));
                     {
                         block_origins
                             .response

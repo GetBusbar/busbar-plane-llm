@@ -40,7 +40,7 @@ fn test_gemini_read_response_decode() {
     } = &resp.content[1]
     {
         assert_eq!(name, "get_weather");
-        match tree::own(input) {
+        match input.to_tree() {
             obj if obj.is_object() => {
                 assert_eq!(obj.get("location"), Some(&json!("San Francisco")));
             }
