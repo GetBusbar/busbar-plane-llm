@@ -854,153 +854,19 @@ impl ProtocolWriter for GeminiWriter {
         host: &dyn crate::codec::cells::CodecHost,
         resp: &crate::codec::ir::IrResponse,
     ) -> serde_json::Value {
-        let mut parts_arr: Vec<serde_json::Value> = Vec::new();
+        let mut out = Vec::new();
+        write_response_json(host, resp, &mut out);
+        crate::codec::json::legacy::parse(&out).unwrap_or_default()
+    }
 
-        let mut citation_sources: Vec<serde_json::Value> = Vec::new();
-        let mut byte_prefix: i64 = 0;
-
-        for (block_index, block) in resp.content.iter().enumerate() {
-            let _block_origin =
-                crate::codec::drops::block_scope(resp.block_origins.response.get(block_index));
-
-            match block {
-                crate::codec::ir::IrBlock::Text {
-                    text, citations, ..
-                } => {
-                    if !citations.is_empty() {
-                        if text.is_empty() {
-                            for c in citations {
-                                citation_sources.extend(write_gemini_citation(c, None));
-                            }
-                        } else {
-                            let idx = std::cell::OnceCell::new();
-                            let convert = |v: i64| {
-                                idx.get_or_init(|| GeminiCharIndex::build(text))
-                                    .byte_offset(v)
-                                    + byte_prefix
-                            };
-                            for c in citations {
-                                let span = if native_citation_source(c).is_some() {
-                                    None
-                                } else {
-                                    crate::codec::url_citation_wire::citation_span(text, 0, c)
-                                        .map(|(start, end)| (convert(start), convert(end)))
-                                };
-                                citation_sources.extend(write_gemini_citation(c, span));
-                            }
-                        }
-                    }
-                    byte_prefix += text.len() as i64;
-                    if !text.is_empty() {
-                        parts_arr.push(serde_json::json!({(keys::TEXT): text}));
-                    }
-                }
-
-                crate::codec::ir::IrBlock::ToolUse {
-                    id,
-                    name,
-                    input,
-                    thought_signature,
-                    ..
-                } => {
-                    parts_arr.push(function_call_part(
-                        id,
-                        name,
-                        coerce_tool_args(input),
-                        thought_signature.as_deref(),
-                    ));
-                }
-
-                crate::codec::ir::IrBlock::Thinking { redacted: true, .. } => {}
-                crate::codec::ir::IrBlock::Thinking {
-                    text, signature, ..
-                } => {
-                    let mut part = serde_json::Map::new();
-                    part.insert(keys::TEXT.to_string(), serde_json::json!(text));
-                    part.insert(FIELD_THOUGHT.to_string(), serde_json::json!(true));
-                    if let Some(sig) = signature {
-                        part.insert(FIELD_THOUGHT_SIGNATURE.to_string(), serde_json::json!(sig));
-                    }
-                    parts_arr.push(serde_json::Value::Object(part));
-                }
-
-                crate::codec::ir::IrBlock::Image { .. }
-                | crate::codec::ir::IrBlock::Media { .. } => {
-                    if let Some(part) = super::write_gemini_media_part(block) {
-                        parts_arr.push(part);
-                    }
-                }
-                crate::codec::ir::IrBlock::ToolResult { .. }
-                | crate::codec::ir::IrBlock::Json(_)
-                | crate::codec::ir::IrBlock::HostedToolRecord { .. } => {}
-            }
-        }
-
-        let finish_reason = resp
-            .stop_reason
-            .map(write_gemini_stop_reason)
-            .unwrap_or(GEMINI_FINISH_STOP);
-
-        let (mut usage_metadata, total) = gemini_usage_metadata(&resp.usage, false);
-        if let Some(m) = &resp.usage.detail.by_modality {
-            super::usage::write_by_modality(m, &mut usage_metadata);
-        }
-        if resp.created.is_some() || resp.model.is_some() {
-            usage_metadata.insert(
-                FIELD_TOTAL_TOKEN_COUNT.to_string(),
-                resp.usage
-                    .wire_total(&["input", "output", "cache_read", "cache_write"], total),
-            );
-        }
-        let mut candidate = serde_json::json!({
-            (keys::CONTENT): {
-                (keys::ROLE): keys::MODEL,
-                (FIELD_PARTS): null
-            }
-        });
-        candidate[keys::CONTENT][FIELD_PARTS] = serde_json::Value::Array(parts_arr);
-        candidate[FIELD_FINISH_REASON] = serde_json::json!(finish_reason);
-
-        if !citation_sources.is_empty() {
-            candidate[FIELD_CITATION_METADATA] = keyed(
-                FIELD_CITATION_SOURCES,
-                serde_json::Value::Array(citation_sources),
-            );
-        }
-
-        if !resp.logprobs.is_empty() {
-            candidate[FIELD_LOGPROBS_RESULT] = write_gemini_logprobs_result(&resp.logprobs);
-        }
-
-        if let Some(gm) = super::citations::write_grounding_chunks(&resp.content) {
-            candidate[super::citations::FIELD_GROUNDING_METADATA] = gm;
-        }
-        if let Some(ratings) = super::write_safety_ratings(&resp.safety) {
-            candidate[super::FIELD_SAFETY_RATINGS] = ratings;
-        }
-        let mut out = keyed(FIELD_CANDIDATES, serde_json::Value::Array(vec![candidate]));
-        out[FIELD_USAGE_METADATA] = serde_json::Value::Object(usage_metadata);
-
-        if let Some(ref model) = resp.model {
-            out[FIELD_MODEL_VERSION] = serde_json::json!(model);
-        }
-
-        if let Some(ref create_time) = resp.usage.detail.create_time {
-            out[FIELD_CREATE_TIME] = serde_json::json!(create_time);
-        }
-
-        match (&resp.id, resp.created) {
-            (Some(id), _) => {
-                out[FIELD_RESPONSE_ID] = serde_json::json!(id);
-            }
-            (None, Some(_)) => {
-                if let Some(id) = synth_response_id(host) {
-                    out[FIELD_RESPONSE_ID] = serde_json::json!(id);
-                }
-            }
-            (None, None) => {}
-        }
-        out
+    fn try_write_response_contract(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        resp: &crate::codec::ir::IrResponse,
+    ) -> Result<Option<busbar_contract::json::Value>, crate::codec::protocol::IrError> {
+        let mut out = Vec::new();
+        write_response_json(host, resp, &mut out);
+        Ok(crate::codec::json::parse(&out).ok())
     }
 
     fn make_array_stream_framer(
@@ -1023,6 +889,168 @@ impl ProtocolWriter for GeminiWriter {
     fn clone_box(&self) -> Box<dyn ProtocolWriter> {
         Box::new(self.clone())
     }
+}
+
+/// Write the response envelope once in canonical key order. Grounding borrows the final IR
+/// results directly; the remaining legacy part/citation/usage producers keep their existing
+/// representations until their own conversions. The contract caller parses this final buffer
+/// instead of serializing an intermediate response tree through `legacy::to_contract`.
+fn write_response_json(
+    host: &dyn crate::codec::cells::CodecHost,
+    resp: &crate::codec::ir::IrResponse,
+    out: &mut Vec<u8>,
+) {
+    use crate::codec::json::legacy;
+    use crate::codec::wire::Obj;
+
+    let mut parts_arr: Vec<serde_json::Value> = Vec::new();
+
+    let mut citation_sources: Vec<serde_json::Value> = Vec::new();
+    let mut byte_prefix: i64 = 0;
+
+    for (block_index, block) in resp.content.iter().enumerate() {
+        let _block_origin =
+            crate::codec::drops::block_scope(resp.block_origins.response.get(block_index));
+
+        match block {
+            crate::codec::ir::IrBlock::Text {
+                text, citations, ..
+            } => {
+                if !citations.is_empty() {
+                    if text.is_empty() {
+                        for c in citations {
+                            citation_sources.extend(write_gemini_citation(c, None));
+                        }
+                    } else {
+                        let idx = std::cell::OnceCell::new();
+                        let convert = |v: i64| {
+                            idx.get_or_init(|| GeminiCharIndex::build(text))
+                                .byte_offset(v)
+                                + byte_prefix
+                        };
+                        for c in citations {
+                            let span = if native_citation_source(c).is_some() {
+                                None
+                            } else {
+                                crate::codec::url_citation_wire::citation_span(text, 0, c)
+                                    .map(|(start, end)| (convert(start), convert(end)))
+                            };
+                            citation_sources.extend(write_gemini_citation(c, span));
+                        }
+                    }
+                }
+                byte_prefix += text.len() as i64;
+                if !text.is_empty() {
+                    parts_arr.push(serde_json::json!({(keys::TEXT): text}));
+                }
+            }
+
+            crate::codec::ir::IrBlock::ToolUse {
+                id,
+                name,
+                input,
+                thought_signature,
+                ..
+            } => {
+                parts_arr.push(function_call_part(
+                    id,
+                    name,
+                    coerce_tool_args(input),
+                    thought_signature.as_deref(),
+                ));
+            }
+
+            crate::codec::ir::IrBlock::Thinking { redacted: true, .. } => {}
+            crate::codec::ir::IrBlock::Thinking {
+                text, signature, ..
+            } => {
+                let mut part = serde_json::Map::new();
+                part.insert(keys::TEXT.to_string(), serde_json::json!(text));
+                part.insert(FIELD_THOUGHT.to_string(), serde_json::json!(true));
+                if let Some(sig) = signature {
+                    part.insert(FIELD_THOUGHT_SIGNATURE.to_string(), serde_json::json!(sig));
+                }
+                parts_arr.push(serde_json::Value::Object(part));
+            }
+
+            crate::codec::ir::IrBlock::Image { .. } | crate::codec::ir::IrBlock::Media { .. } => {
+                if let Some(part) = super::write_gemini_media_part(block) {
+                    parts_arr.push(part);
+                }
+            }
+            crate::codec::ir::IrBlock::ToolResult { .. }
+            | crate::codec::ir::IrBlock::Json(_)
+            | crate::codec::ir::IrBlock::HostedToolRecord { .. } => {}
+        }
+    }
+
+    let finish_reason = resp
+        .stop_reason
+        .map(write_gemini_stop_reason)
+        .unwrap_or(GEMINI_FINISH_STOP);
+
+    let (mut usage_metadata, total) = gemini_usage_metadata(&resp.usage, false);
+    if let Some(m) = &resp.usage.detail.by_modality {
+        super::usage::write_by_modality(m, &mut usage_metadata);
+    }
+    if resp.created.is_some() || resp.model.is_some() {
+        usage_metadata.insert(
+            FIELD_TOTAL_TOKEN_COUNT.to_string(),
+            resp.usage
+                .wire_total(&["input", "output", "cache_read", "cache_write"], total),
+        );
+    }
+    let mut root = Obj::open(out);
+    if let Some(mut candidates) = root.arr(FIELD_CANDIDATES) {
+        let mut candidate = candidates.obj();
+        if !citation_sources.is_empty() {
+            if let Some(mut metadata) = candidate.obj(FIELD_CITATION_METADATA) {
+                if let Some(out) = metadata.key(FIELD_CITATION_SOURCES) {
+                    legacy::write_into(out, &citation_sources);
+                }
+                metadata.close();
+            }
+        }
+        if let Some(mut content) = candidate.obj(keys::CONTENT) {
+            if let Some(out) = content.key(FIELD_PARTS) {
+                legacy::write_into(out, &parts_arr);
+            }
+            content.str(keys::ROLE, keys::MODEL);
+            content.close();
+        }
+        candidate.str(FIELD_FINISH_REASON, finish_reason);
+        super::citations::write_grounding_chunks(&mut candidate, &resp.content);
+        if !resp.logprobs.is_empty() {
+            legacy::put(
+                candidate.key(FIELD_LOGPROBS_RESULT),
+                &write_gemini_logprobs_result(&resp.logprobs),
+            );
+        }
+        if let Some(ratings) = super::write_safety_ratings(&resp.safety) {
+            legacy::put(candidate.key(super::FIELD_SAFETY_RATINGS), &ratings);
+        }
+        candidate.close();
+        candidates.close();
+    }
+    if let Some(create_time) = &resp.usage.detail.create_time {
+        root.str(FIELD_CREATE_TIME, create_time);
+    }
+    if let Some(model) = &resp.model {
+        root.str(FIELD_MODEL_VERSION, model);
+    }
+    match (&resp.id, resp.created) {
+        (Some(id), _) => root.str(FIELD_RESPONSE_ID, id),
+        (None, Some(_)) => {
+            if let Some(id) = synth_response_id(host) {
+                root.str(FIELD_RESPONSE_ID, &id);
+            }
+        }
+        (None, None) => {}
+    }
+    if let Some(out) = root.key(FIELD_USAGE_METADATA) {
+        legacy::write_into(out, &usage_metadata);
+    }
+    root.close();
 }
 
 /// One native `functionCall` part: `{functionCall: {id?, name, args}, thoughtSignature?}`. The id
