@@ -57,7 +57,7 @@ fn document_bytes_precede_text_and_content_joining_is_preserved() {
     ] {
         let block = bedrock_media_block(
             IrMediaKind::Document,
-            &busbar_contract::json::json!({"format":"txt", "source":source}),
+            &serde_json::json!({"format":"txt", "source":source}),
         );
         let IrBlock::Media {
             source: IrImageSource::Base64 { data, .. },

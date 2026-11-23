@@ -22,6 +22,7 @@
 /// set the streaming `citation` delta carries, so one helper serves both paths.
 use crate::codec::json::{Map, Value};
 use crate::codec::keys;
+use crate::codec::wire::{Json, Kind};
 use busbar_contract::json::{json, JsonContainerTrait, JsonValueTrait};
 pub(super) fn write_bedrock_citation(c: &crate::codec::ir::IrCitation) -> Option<Value> {
     let mut obj = Map::new();
@@ -145,10 +146,13 @@ pub(super) fn write_bedrock_citation(c: &crate::codec::ir::IrCitation) -> Option
 /// Read one Converse `Citation` (buffered `citationsContent.citations[]` entry, or streamed
 /// `delta.citation`, the same field set) into [`crate::codec::ir::IrCitation`]; inverse of
 /// [`write_bedrock_citation`] (BED-01).
-pub(super) fn read_bedrock_citation(c: &Value) -> crate::codec::ir::IrCitation {
-    let loc = c.get(super::LOCATION);
-    let member = |k: &str| loc.and_then(|l| l.get(k)).filter(|v| v.is_object());
-    let int = |v: Option<&Value>, k: &str| v.and_then(|o| o.get(k)).and_then(|n| n.as_i64());
+pub(super) fn read_bedrock_citation<'a, J: Json<'a>>(c: J) -> crate::codec::ir::IrCitation {
+    let loc = c.member(super::LOCATION);
+    let member = |k: &str| {
+        loc.and_then(|l| l.member(k))
+            .filter(|v| v.kind() == Kind::Object)
+    };
+    let int = |v: Option<J>, k: &str| v.and_then(|o| o.member(k)).and_then(|n| n.as_i64());
 
     const OFFSET_LOCATIONS: [(&str, &str, &str); 4] = [
         (super::DOCUMENT_CHAR, "char_location", super::DOCUMENT_INDEX),
@@ -172,9 +176,9 @@ pub(super) fn read_bedrock_citation(c: &Value) -> crate::codec::ir::IrCitation {
                 int(Some(m), keys::START),
                 int(Some(m), keys::END),
                 if *kind == keys::SEARCH_RESULT_LOCATION {
-                    c.get(keys::SOURCE)
-                        .and_then(|source| source.as_str())
-                        .map(String::from)
+                    c.member(keys::SOURCE)
+                        .and_then(Json::text)
+                        .map(std::borrow::Cow::into_owned)
                 } else {
                     None
                 },
@@ -188,21 +192,23 @@ pub(super) fn read_bedrock_citation(c: &Value) -> crate::codec::ir::IrCitation {
                 None,
                 None,
                 None,
-                m.get(keys::URL).and_then(|u| u.as_str()).map(String::from),
+                m.member(keys::URL)
+                    .and_then(Json::text)
+                    .map(std::borrow::Cow::into_owned),
             ),
             None => (None, None, None, None, None),
         });
     let domain = member(keys::WEB)
-        .and_then(|m| m.get(keys::DOMAIN))
-        .and_then(|d| d.as_str())
-        .map(String::from);
+        .and_then(|m| m.member(keys::DOMAIN))
+        .and_then(Json::text)
+        .map(std::borrow::Cow::into_owned);
     let mut citation = crate::codec::ir::IrCitation {
         domain,
         kind: kind.map(String::from),
         title: c
-            .get(keys::TITLE)
-            .and_then(|t| t.as_str())
-            .map(String::from),
+            .member(keys::TITLE)
+            .and_then(Json::text)
+            .map(std::borrow::Cow::into_owned),
         url,
         document_index,
         start_index,
@@ -211,17 +217,20 @@ pub(super) fn read_bedrock_citation(c: &Value) -> crate::codec::ir::IrCitation {
         raw: None,
         ..Default::default()
     };
-    if let Some(parts) = c.get(super::SOURCE_CONTENT).and_then(|s| s.as_array()) {
+    if let Some(parts) = c
+        .member(super::SOURCE_CONTENT)
+        .filter(|s| s.kind() == Kind::Array)
+    {
         for text in parts
-            .iter()
-            .filter_map(|p| p.get(keys::TEXT).and_then(|t| t.as_str()))
+            .elems()
+            .filter_map(|p| p.member(keys::TEXT).and_then(Json::text))
         {
             // Even an empty text member is a present quote. Append straight into the IR field;
             // there is no temporary list of fragments or second concatenation allocation.
             citation
                 .cited_text
                 .get_or_insert_with(String::new)
-                .push_str(text);
+                .push_str(&text);
         }
     }
     citation
@@ -229,7 +238,7 @@ pub(super) fn read_bedrock_citation(c: &Value) -> crate::codec::ir::IrCitation {
 
 /// Read a `citationsContent` block (`{content: [{text}], citations: [Citation]}`) into one IR
 /// `Text` block with the cited answer text and its citations (BED-01).
-pub(super) fn read_bedrock_citations_content(v: &Value) -> crate::codec::ir::IrBlock {
+pub(super) fn read_bedrock_citations_content<'a, J: Json<'a>>(v: J) -> crate::codec::ir::IrBlock {
     let mut block = crate::codec::ir::IrBlock::Text {
         text: String::new(),
         cache_control: None,
@@ -240,16 +249,19 @@ pub(super) fn read_bedrock_citations_content(v: &Value) -> crate::codec::ir::IrB
         text, citations, ..
     } = &mut block
     {
-        if let Some(parts) = v.get(keys::CONTENT).and_then(|c| c.as_array()) {
+        if let Some(parts) = v.member(keys::CONTENT).filter(|c| c.kind() == Kind::Array) {
             for part in parts
-                .iter()
-                .filter_map(|p| p.get(keys::TEXT).and_then(|t| t.as_str()))
+                .elems()
+                .filter_map(|p| p.member(keys::TEXT).and_then(Json::text))
             {
-                text.push_str(part);
+                text.push_str(&part);
             }
         }
-        if let Some(entries) = v.get(keys::CITATIONS).and_then(|c| c.as_array()) {
-            citations.extend(entries.iter().map(read_bedrock_citation));
+        if let Some(entries) = v
+            .member(keys::CITATIONS)
+            .filter(|c| c.kind() == Kind::Array)
+        {
+            citations.extend(entries.elems().map(read_bedrock_citation));
         }
     }
     block

@@ -1,7 +1,8 @@
 use super::*;
 use crate::codec::dialect::ir_parse_error;
 use crate::codec::keys;
-use crate::codec::wire::{Raw, Str};
+use crate::codec::wire::{Json, Raw, Str};
+use serde_json::{json, Map, Value};
 
 type BlockOrigin = crate::codec::ir::IrBlockOrigin;
 type BlockSource = crate::codec::ir::IrBlockSource;
@@ -170,19 +171,15 @@ fn normalize_error_identity(value: &str) -> Option<String> {
 
 impl ProtocolReader for BedrockReader {
     fn recover_truncated_usage(&self, tail: &[u8]) -> Option<busbar_contract::billing::TokenUsage> {
-        let v = legacy::to_contract(&super::super::usage_tail::isolate_tail_usage_object(
-            tail,
-            b"\"usage\"",
-        )?)?;
+        let v = super::super::usage_tail::isolate_tail_usage_object(tail, b"\"usage\"")?;
         if !TOKEN_USAGE_MEMBERS.iter().any(|k| v.get(*k).is_some()) {
             return None;
         }
         let mut usage = read_bedrock_usage(Some(&v)).ok()?;
         if let Some(trace) = super::super::usage_tail::isolate_tail_usage_object(tail, b"\"trace\"")
-            .and_then(|trace| legacy::to_contract(&trace))
         {
             let mut holder = Map::new();
-            holder.insert(TRACE, trace);
+            holder.insert(String::from(TRACE), trace);
             apply_guardrail_usage(&mut usage, guardrail_units(&Value::from(holder)).ok()?);
         }
         Some(usage.to_token_usage())
@@ -258,11 +255,8 @@ impl ProtocolReader for BedrockReader {
         &self,
         wire: &serde_json::Value,
     ) -> Result<crate::codec::ir::IrRequest, IrError> {
-        // The caller's document read through the plane's tree; `wire` itself goes to the shared carry
-        // table that still takes the serde tree (a bridge at that boundary, #13 F4 deletes it).
-        let body = legacy::to_contract(wire).ok_or_else(ir_parse_error)?;
         let wire_obj = wire.as_object().ok_or_else(ir_parse_error)?;
-        self.request_from(&body, wire_obj)
+        self.request_from(wire, wire_obj)
     }
 
     fn read_response_events(
@@ -272,10 +266,9 @@ impl ProtocolReader for BedrockReader {
         data: &serde_json::Value,
         state: &mut crate::codec::ir::StreamDecodeState,
     ) -> Vec<IrStreamEvent> {
-        match legacy::to_contract(data) {
-            Some(data) => self.events_from(&data, state),
-            None => Vec::new(),
-        }
+        let mut events = Vec::new();
+        self.events_from(data, state, &mut events);
+        events
     }
 
     fn read_response(
@@ -283,7 +276,7 @@ impl ProtocolReader for BedrockReader {
         _host: &dyn crate::codec::cells::CodecHost,
         body: &serde_json::Value,
     ) -> Result<crate::codec::ir::IrResponse, IrError> {
-        self.answer_from(&legacy::to_contract(body).ok_or_else(ir_parse_error)?)
+        self.answer_from(body)
     }
 
     fn reads_eventstream_event(&self, event_type: &str) -> bool {
@@ -321,7 +314,7 @@ impl ProtocolReader for BedrockReader {
 }
 
 impl BedrockReader {
-    /// A request read from the plane's tree of the caller's document (the trait's `read_request`).
+    /// Read the caller's borrowed document directly; owned values belong to the resulting IR.
     fn request_from(
         &self,
         body: &Value,
@@ -332,42 +325,48 @@ impl BedrockReader {
         }
         let obj = body;
 
-        // The IR's unknown members are a serde map until #13 F4: the carry table fills it, and each member
-        // parked here is bridged in.
-        let mut extra = crate::codec::ir::IrRequest::default().extra;
-        crate::codec::carry::keep_unmodelled(super::map::REQUEST, wire_obj, &mut extra);
-
-        let mut system_cache_points: Vec<Value> = Vec::new();
-        let mut message_cache_points: Vec<Value> = Vec::new();
-
-        let mut system_guard_content: Vec<Value> = Vec::new();
-        let mut message_guard_content: Vec<Value> = Vec::new();
-
-        let mut message_doc_video: Vec<Value> = Vec::new();
+        let mut ir = crate::codec::ir::IrRequest::default();
+        let extra = &mut ir.extra;
+        crate::codec::carry::keep_unmodelled(super::map::REQUEST, wire_obj, extra);
+        let mut cache_records_started = false;
+        let mut guard_records_started = false;
+        let mut media_records_started = false;
 
         let signature_origin_here =
             bedrock_signature_origin(obj.get("model").and_then(|m| m.as_str()));
 
-        let mut system_blocks: Vec<crate::codec::ir::IrBlock> = Vec::new();
-        let mut block_origins = crate::codec::ir::IrBlockOrigins::default();
+        let system_blocks = &mut ir.system;
+        let block_origins = &mut ir.block_origins;
         if let Some(system_arr) = obj.get(keys::SYSTEM).and_then(|s| s.as_array()) {
             for (idx, sys_val) in system_arr.iter().enumerate() {
-                if let Some(text_val) = sys_val.get(keys::TEXT).and_then(|t| t.as_str()) {
-                    system_blocks.push(crate::codec::ir::IrBlock::text(text_val.to_string()));
+                if let Some(text_val) = sys_val.get(keys::TEXT).and_then(Json::text) {
+                    system_blocks.push(crate::codec::ir::IrBlock::text(text_val.into_owned()));
                     block_origins.system.push(BlockOrigin::at(&SYSTEM_TEXT));
                 } else if let Some(cache_point) = sys_val.get(super::CACHE_POINT) {
-                    system_cache_points.push(json!({
+                    parked_records(
+                        extra,
+                        &mut cache_records_started,
+                        CACHE_POINTS_SENTINEL,
+                        keys::SYSTEM,
+                    )
+                    .push(json!({
                         (keys::I): idx,
-                        (keys::BLOCK): { (super::CACHE_POINT): cache_point.clone() },
+                        (keys::BLOCK): { (super::CACHE_POINT): cache_point },
                     }));
 
-                    set_preceding_block_cache_control(&mut system_blocks);
+                    set_preceding_block_cache_control(system_blocks);
                 } else if let Some(guard_content) = sys_val.get(super::GUARD_CONTENT) {
                     let modelled = guard_content_block(guard_content);
-                    system_guard_content.push(json!({
+                    parked_records(
+                        extra,
+                        &mut guard_records_started,
+                        GUARD_CONTENT_SENTINEL,
+                        keys::SYSTEM,
+                    )
+                    .push(json!({
                         (keys::I): idx,
                         (super::B): modelled.as_ref().map(|_| system_blocks.len()),
-                        (keys::BLOCK): { (super::GUARD_CONTENT): guard_content.clone() },
+                        (keys::BLOCK): { (super::GUARD_CONTENT): guard_content },
                     }));
 
                     if let Some(block) = modelled {
@@ -378,7 +377,7 @@ impl BedrockReader {
             }
         }
 
-        let mut messages: Vec<crate::codec::ir::IrMessage> = Vec::new();
+        let messages = &mut ir.messages;
         if let Some(messages_val) = obj.get(keys::MESSAGES) {
             let msgs_arr = messages_val.as_array().ok_or_else(ir_parse_error)?;
             for (msg_idx, msg_val) in msgs_arr.iter().enumerate() {
@@ -393,8 +392,13 @@ impl BedrockReader {
                     _ => return Err(ir_parse_error()),
                 };
 
-                let mut msg_content: Vec<crate::codec::ir::IrBlock> = Vec::new();
-                let mut msg_origins: Vec<BlockOrigin> = Vec::new();
+                messages.push(crate::codec::ir::IrMessage {
+                    role,
+                    content: Vec::new(),
+                });
+                block_origins.messages.push(Vec::new());
+                let msg_content = &mut messages.last_mut().expect("current message").content;
+                let msg_origins = block_origins.messages.last_mut().expect("current origins");
 
                 if let Some(cv) = msg_val.get(keys::CONTENT) {
                     if !cv.is_array() {
@@ -403,25 +407,29 @@ impl BedrockReader {
                 }
                 if let Some(content_arr) = msg_val.get(keys::CONTENT).and_then(|c| c.as_array()) {
                     for (block_idx, content_val) in content_arr.iter().enumerate() {
-                        if let Some(text_val) = content_val.get(keys::TEXT).and_then(|t| t.as_str())
-                        {
-                            msg_content.push(crate::codec::ir::IrBlock::text(text_val.to_string()));
+                        if let Some(text_val) = content_val.get(keys::TEXT).and_then(Json::text) {
+                            msg_content
+                                .push(crate::codec::ir::IrBlock::text(text_val.into_owned()));
                             msg_origins.push(BlockOrigin::at(&MESSAGE_TEXT));
                         } else if let Some(tool_use) = content_val.get(super::TOOL_USE_CAMEL) {
                             let tu_id = tool_use
                                 .get(super::TOOL_USE_ID)
-                                .and_then(|id| id.as_str())
+                                .and_then(Json::text)
                                 .filter(|s| !s.is_empty())
                                 .ok_or_else(ir_parse_error)?
-                                .to_string();
+                                .into_owned();
                             let name = tool_use
                                 .get(keys::NAME)
-                                .and_then(|n| n.as_str())
-                                .unwrap_or("")
-                                .to_string();
+                                .and_then(Json::text)
+                                .unwrap_or_default()
+                                .into_owned();
                             let input = tool_use.get(keys::INPUT).map_or_else(
                                 crate::codec::json::RawJson::null,
-                                crate::codec::json::RawJson::from_tree,
+                                |value| {
+                                    crate::codec::json::RawJson::written(|out| {
+                                        crate::codec::json::write_into(out, value)
+                                    })
+                                },
                             );
 
                             msg_content.push(crate::codec::ir::IrBlock::ToolUse {
@@ -436,26 +444,44 @@ impl BedrockReader {
                         } else if let Some(tool_result) = content_val.get(super::TOOL_RESULT) {
                             let tu_id = tool_result
                                 .get(super::TOOL_USE_ID)
-                                .and_then(|id| id.as_str())
-                                .unwrap_or("")
-                                .to_string();
+                                .and_then(Json::text)
+                                .unwrap_or_default()
+                                .into_owned();
 
-                            let mut inner_content: Vec<crate::codec::ir::IrBlock> = Vec::new();
-                            let mut inner_origins: Vec<BlockOrigin> = Vec::new();
+                            let mut result = crate::codec::ir::IrBlock::ToolResult {
+                                tool_use_id: tu_id,
+                                content: Vec::new(),
+                                is_error: tool_result
+                                    .get(keys::STATUS)
+                                    .is_some_and(|s| s.text_is(keys::ERROR_WORD)),
+                                cache_control: None,
+                            };
+                            let mut origin = BlockOrigin {
+                                source: Some(&MESSAGE_TOOL_RESULT),
+                                children: Vec::new(),
+                            };
+                            let crate::codec::ir::IrBlock::ToolResult {
+                                content: inner_content,
+                                ..
+                            } = &mut result
+                            else {
+                                unreachable!("constructed a tool result")
+                            };
+                            let inner_origins = &mut origin.children;
                             if let Some(inner_arr) =
                                 tool_result.get(keys::CONTENT).and_then(|c| c.as_array())
                             {
                                 for inner_val in inner_arr {
                                     if let Some(text_val) =
-                                        inner_val.get(keys::TEXT).and_then(|t| t.as_str())
+                                        inner_val.get(keys::TEXT).and_then(Json::text)
                                     {
                                         inner_content.push(crate::codec::ir::IrBlock::text(
-                                            text_val.to_string(),
+                                            text_val.into_owned(),
                                         ));
                                         inner_origins.push(BlockOrigin::at(&RESULT_TEXT));
                                     } else if let Some(json_val) = inner_val.get(keys::JSON) {
                                         inner_content.push(crate::codec::ir::IrBlock::Json(
-                                            legacy::from_contract(json_val).unwrap_or_default(),
+                                            json_val.clone(),
                                         ));
                                         inner_origins.push(BlockOrigin::at(&RESULT_JSON));
                                     } else if let Some(image) = inner_val.get(keys::IMAGE) {
@@ -484,22 +510,8 @@ impl BedrockReader {
                                 }
                             }
 
-                            let is_error = tool_result
-                                .get(keys::STATUS)
-                                .and_then(|s| s.as_str())
-                                .map(|s| s == keys::ERROR_WORD)
-                                .unwrap_or(false);
-
-                            msg_content.push(crate::codec::ir::IrBlock::ToolResult {
-                                tool_use_id: tu_id,
-                                content: inner_content,
-                                is_error,
-                                cache_control: None,
-                            });
-                            msg_origins.push(BlockOrigin {
-                                source: Some(&MESSAGE_TOOL_RESULT),
-                                children: inner_origins,
-                            });
+                            msg_content.push(result);
+                            msg_origins.push(origin);
                         } else if let Some(image) = content_val.get(keys::IMAGE) {
                             if let Some(block) = read_bedrock_image_block(image) {
                                 msg_content.push(block);
@@ -524,20 +536,32 @@ impl BedrockReader {
                             msg_content.push(read_bedrock_citations_content(cc));
                             msg_origins.push(BlockOrigin::at(&MESSAGE_CITATIONS));
                         } else if let Some(cache_point) = content_val.get(super::CACHE_POINT) {
-                            message_cache_points.push(json!({
+                            parked_records(
+                                extra,
+                                &mut cache_records_started,
+                                CACHE_POINTS_SENTINEL,
+                                keys::MESSAGES,
+                            )
+                            .push(json!({
                                 (keys::M): msg_idx,
                                 (keys::I): block_idx,
-                                (keys::BLOCK): { (super::CACHE_POINT): cache_point.clone() },
+                                (keys::BLOCK): { (super::CACHE_POINT): cache_point },
                             }));
 
-                            set_preceding_block_cache_control(&mut msg_content);
+                            set_preceding_block_cache_control(msg_content);
                         } else if let Some(guard_content) = content_val.get(super::GUARD_CONTENT) {
                             let modelled = guard_content_block(guard_content);
-                            message_guard_content.push(json!({
+                            parked_records(
+                                extra,
+                                &mut guard_records_started,
+                                GUARD_CONTENT_SENTINEL,
+                                keys::MESSAGES,
+                            )
+                            .push(json!({
                                 (keys::M): msg_idx,
                                 (keys::I): block_idx,
                                 (super::B): modelled.as_ref().map(|_| msg_content.len()),
-                                (keys::BLOCK): { (super::GUARD_CONTENT): guard_content.clone() },
+                                (keys::BLOCK): { (super::GUARD_CONTENT): guard_content },
                             }));
 
                             if let Some(block) = modelled {
@@ -545,11 +569,17 @@ impl BedrockReader {
                                 msg_origins.push(BlockOrigin::at(&MESSAGE_GUARD));
                             }
                         } else if let Some(document) = content_val.get(keys::DOCUMENT) {
-                            message_doc_video.push(json!({
+                            parked_records(
+                                extra,
+                                &mut media_records_started,
+                                DOC_VIDEO_SENTINEL,
+                                keys::MESSAGES,
+                            )
+                            .push(json!({
                                 (keys::M): msg_idx,
                                 (keys::I): block_idx,
                                 (super::B): msg_content.len(),
-                                (keys::BLOCK): { (keys::DOCUMENT): document.clone() },
+                                (keys::BLOCK): { (keys::DOCUMENT): document },
                             }));
 
                             msg_content.push(bedrock_media_block(
@@ -558,11 +588,17 @@ impl BedrockReader {
                             ));
                             msg_origins.push(BlockOrigin::at(&MESSAGE_DOCUMENT));
                         } else if let Some(video) = content_val.get(super::VIDEO) {
-                            message_doc_video.push(json!({
+                            parked_records(
+                                extra,
+                                &mut media_records_started,
+                                DOC_VIDEO_SENTINEL,
+                                keys::MESSAGES,
+                            )
+                            .push(json!({
                                 (keys::M): msg_idx,
                                 (keys::I): block_idx,
                                 (super::B): msg_content.len(),
-                                (keys::BLOCK): { (super::VIDEO): video.clone() },
+                                (keys::BLOCK): { (super::VIDEO): video },
                             }));
 
                             msg_content.push(bedrock_media_block(
@@ -571,27 +607,27 @@ impl BedrockReader {
                             ));
                             msg_origins.push(BlockOrigin::at(&MESSAGE_VIDEO));
                         } else if let Some(sr) = content_val.get(super::SEARCH_RESULT_CAMEL) {
-                            message_doc_video.push(json!({
+                            parked_records(
+                                extra,
+                                &mut media_records_started,
+                                DOC_VIDEO_SENTINEL,
+                                keys::MESSAGES,
+                            )
+                            .push(json!({
                                 (keys::M): msg_idx,
                                 (keys::I): block_idx,
                                 (super::B): msg_content.len(),
-                                (keys::BLOCK): { (super::SEARCH_RESULT_CAMEL): sr.clone() },
+                                (keys::BLOCK): { (super::SEARCH_RESULT_CAMEL): sr },
                             }));
                             msg_content.push(super::read_bedrock_search_result(sr));
                             msg_origins.push(BlockOrigin::at(&MESSAGE_SEARCH));
                         }
                     }
                 }
-
-                messages.push(crate::codec::ir::IrMessage {
-                    role,
-                    content: msg_content,
-                });
-                block_origins.messages.push(msg_origins);
             }
         }
 
-        let mut tools: Vec<crate::codec::ir::IrTool> = Vec::new();
+        let tools = &mut ir.tools;
         if let Some(tool_config) = obj.get(keys::TOOL_CONFIG).filter(|t| t.is_object()) {
             if let Some(tools_arr) = tool_config.get(keys::TOOLS).and_then(|t| t.as_array()) {
                 for tool_val in tools_arr {
@@ -600,19 +636,16 @@ impl BedrockReader {
                     {
                         let name = tool_spec
                             .get(keys::NAME)
-                            .and_then(|n| n.as_str())
-                            .unwrap_or("")
-                            .to_string();
+                            .and_then(Json::text)
+                            .unwrap_or_default()
+                            .into_owned();
                         let description = tool_spec
                             .get(keys::DESCRIPTION)
                             .and_then(|d| d.as_str().map(String::from));
 
                         let input_schema =
                             if let Some(input_schema) = tool_spec.get(super::INPUT_SCHEMA_CAMEL) {
-                                input_schema
-                                    .get(keys::JSON)
-                                    .and_then(legacy::from_contract)
-                                    .unwrap_or_default()
+                                input_schema.get(keys::JSON).cloned().unwrap_or_default()
                             } else {
                                 Default::default()
                             };
@@ -675,67 +708,16 @@ impl BedrockReader {
 
         top_k_was_camel &= top_k.is_some();
 
-        if !system_cache_points.is_empty() || !message_cache_points.is_empty() {
-            let mut cache_points = Map::new();
-            if !system_cache_points.is_empty() {
-                cache_points.insert(keys::SYSTEM, Value::from(system_cache_points));
-            }
-            if !message_cache_points.is_empty() {
-                cache_points.insert(keys::MESSAGES, Value::from(message_cache_points));
-            }
-            park(
-                &mut extra,
-                CACHE_POINTS_SENTINEL,
-                &Value::from(cache_points),
-            );
-        }
-
-        if !system_guard_content.is_empty() || !message_guard_content.is_empty() {
-            let mut guard_content = Map::new();
-            if !system_guard_content.is_empty() {
-                guard_content.insert(keys::SYSTEM, Value::from(system_guard_content));
-            }
-            if !message_guard_content.is_empty() {
-                guard_content.insert(keys::MESSAGES, Value::from(message_guard_content));
-            }
-            park(
-                &mut extra,
-                GUARD_CONTENT_SENTINEL,
-                &Value::from(guard_content),
-            );
-        }
-
-        if !message_doc_video.is_empty() {
-            let mut doc_video = Map::new();
-            doc_video.insert(keys::MESSAGES, Value::from(message_doc_video));
-            park(&mut extra, DOC_VIDEO_SENTINEL, &Value::from(doc_video));
-        }
-
         if top_k_was_camel {
-            park(&mut extra, TOP_K_CAMEL_SENTINEL, &Value::from(true));
+            extra.insert(String::from(TOP_K_CAMEL_SENTINEL), Value::from(true));
         }
 
-        let reasoning = None;
-
-        let response_format = read_bedrock_response_format(obj);
-
-        let mut ir = crate::codec::ir::IrRequest {
-            reasoning,
-            system: system_blocks,
-            block_origins,
-            messages,
-            tools,
-            max_tokens,
-            top_k,
-            tool_choice,
-
-            stream: obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false),
-            response_format,
-
-            metadata: read_bedrock_request_metadata(obj),
-            extra,
-            ..Default::default()
-        };
+        ir.max_tokens = max_tokens;
+        ir.top_k = top_k;
+        ir.tool_choice = tool_choice;
+        ir.stream = obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+        ir.response_format = read_bedrock_response_format(obj);
+        ir.metadata = read_bedrock_request_metadata(obj);
         crate::codec::carry::read_fields(super::map::REQUEST, wire_obj, &mut ir);
         Ok(ir)
     }
@@ -745,11 +727,10 @@ impl BedrockReader {
         &self,
         data: &Value,
         state: &mut crate::codec::ir::StreamDecodeState,
-    ) -> Vec<IrStreamEvent> {
-        let mut out: Vec<IrStreamEvent> = Vec::new();
-
+        out: &mut Vec<IrStreamEvent>,
+    ) {
         if !data.is_object() {
-            return out;
+            return;
         }
 
         match data.get(keys::TYPE).and_then(|t| t.as_str()) {
@@ -768,11 +749,12 @@ impl BedrockReader {
 
             Some(ET_CONTENT_BLOCK_START) => {
                 let Some(idx) = read_content_block_index(data) else {
-                    return vec![IrStreamEvent::Error(crate::codec::protocol::IrError {
+                    out.push(IrStreamEvent::Error(crate::codec::protocol::IrError {
                         class: StatusClass::ServerError,
                         provider_signal: Some("invalid Bedrock contentBlockIndex".into()),
                         retry_after: None,
-                    })];
+                    }));
+                    return;
                 };
 
                 if let Some(start_obj) = data.get(keys::START).filter(|s| s.is_object()) {
@@ -783,14 +765,14 @@ impl BedrockReader {
                         if state.started {
                             let tu_id = tool_use
                                 .get(super::TOOL_USE_ID)
-                                .and_then(|id| id.as_str())
-                                .unwrap_or("")
-                                .to_string();
+                                .and_then(Json::text)
+                                .unwrap_or_default()
+                                .into_owned();
                             let name = tool_use
                                 .get(keys::NAME)
-                                .and_then(|n| n.as_str())
-                                .unwrap_or("")
-                                .to_string();
+                                .and_then(Json::text)
+                                .unwrap_or_default()
+                                .into_owned();
 
                             state.open_tools.insert(idx);
                             state
@@ -847,20 +829,20 @@ impl BedrockReader {
 
             Some(ET_CONTENT_BLOCK_DELTA) => {
                 let Some(idx) = read_content_block_index(data) else {
-                    return vec![IrStreamEvent::Error(crate::codec::protocol::IrError {
+                    out.push(IrStreamEvent::Error(crate::codec::protocol::IrError {
                         class: StatusClass::ServerError,
                         provider_signal: Some("invalid Bedrock contentBlockIndex".into()),
                         retry_after: None,
-                    })];
+                    }));
+                    return;
                 };
 
                 if let Some(delta_obj) = data.get(keys::DELTA).filter(|d| d.is_object()) {
                     if delta_obj.get(keys::TEXT).is_some() {
                         let text_val = delta_obj
                             .get(keys::TEXT)
-                            .and_then(|t| t.as_str())
-                            .unwrap_or("")
-                            .to_string();
+                            .and_then(Json::text)
+                            .unwrap_or_default();
 
                         if state.started && !state.text_block_open {
                             state.text_block_open = true;
@@ -877,20 +859,19 @@ impl BedrockReader {
                         if state.text_block_open {
                             out.push(IrStreamEvent::BlockDelta {
                                 index: idx,
-                                delta: crate::codec::ir::IrDelta::TextDelta(text_val),
+                                delta: crate::codec::ir::IrDelta::TextDelta(text_val.into_owned()),
                             });
                         }
                     } else if let Some(tool_use) = delta_obj
                         .get(super::TOOL_USE_CAMEL)
                         .filter(|t| t.is_object())
                     {
-                        if let Some(input_str) = tool_use.get(keys::INPUT).and_then(|i| i.as_str())
-                        {
+                        if let Some(input_str) = tool_use.get(keys::INPUT).and_then(Json::text) {
                             if state.started && state.open_tools.contains(&idx) {
                                 out.push(IrStreamEvent::BlockDelta {
                                     index: idx,
                                     delta: crate::codec::ir::IrDelta::InputJsonDelta(
-                                        input_str.to_string(),
+                                        input_str.into_owned(),
                                     ),
                                 });
                             }
@@ -910,12 +891,18 @@ impl BedrockReader {
                             });
                         }
                         if state.text_block_open {
-                            out.push(IrStreamEvent::BlockDelta {
+                            let mut event = IrStreamEvent::BlockDelta {
                                 index: idx,
-                                delta: crate::codec::ir::IrDelta::CitationsDelta(vec![
-                                    read_bedrock_citation(citation),
-                                ]),
-                            });
+                                delta: crate::codec::ir::IrDelta::CitationsDelta(Vec::new()),
+                            };
+                            if let IrStreamEvent::BlockDelta {
+                                delta: crate::codec::ir::IrDelta::CitationsDelta(citations),
+                                ..
+                            } = &mut event
+                            {
+                                citations.push(read_bedrock_citation(citation));
+                            }
+                            out.push(event);
                         }
                     } else if let Some(reasoning) = delta_obj
                         .get(super::REASONING_CONTENT)
@@ -942,30 +929,29 @@ impl BedrockReader {
                             });
                         }
                         if state.thinking_block_open {
-                            if let Some(text) = reasoning.get(keys::TEXT).and_then(|t| t.as_str()) {
+                            if let Some(text) = reasoning.get(keys::TEXT).and_then(Json::text) {
                                 out.push(IrStreamEvent::BlockDelta {
                                     index: idx,
                                     delta: crate::codec::ir::IrDelta::ThinkingDelta(
-                                        text.to_string(),
+                                        text.into_owned(),
                                     ),
                                 });
                             } else if let Some(sig) =
-                                reasoning.get(keys::SIGNATURE).and_then(|s| s.as_str())
+                                reasoning.get(keys::SIGNATURE).and_then(Json::text)
                             {
                                 out.push(IrStreamEvent::BlockDelta {
                                     index: idx,
                                     delta: crate::codec::ir::IrDelta::SignatureDelta(
-                                        sig.to_string(),
+                                        sig.into_owned(),
                                     ),
                                 });
-                            } else if let Some(redacted) = reasoning
-                                .get(super::REDACTED_CONTENT)
-                                .and_then(|r| r.as_str())
+                            } else if let Some(redacted) =
+                                reasoning.get(super::REDACTED_CONTENT).and_then(Json::text)
                             {
                                 out.push(IrStreamEvent::BlockDelta {
                                     index: idx,
                                     delta: crate::codec::ir::IrDelta::RedactedReasoningDelta(
-                                        redacted.to_string(),
+                                        redacted.into_owned(),
                                     ),
                                 });
                             }
@@ -976,11 +962,12 @@ impl BedrockReader {
 
             Some(ET_CONTENT_BLOCK_STOP) => {
                 let Some(idx) = read_content_block_index(data) else {
-                    return vec![IrStreamEvent::Error(crate::codec::protocol::IrError {
+                    out.push(IrStreamEvent::Error(crate::codec::protocol::IrError {
                         class: StatusClass::ServerError,
                         provider_signal: Some("invalid Bedrock contentBlockIndex".into()),
                         retry_after: None,
-                    })];
+                    }));
+                    return;
                 };
 
                 if state.started {
@@ -1014,7 +1001,7 @@ impl BedrockReader {
                     Ok(usage) => usage,
                     Err(refusal) => {
                         out.push(IrStreamEvent::Error(refusal));
-                        return out;
+                        return;
                     }
                 };
 
@@ -1022,7 +1009,7 @@ impl BedrockReader {
                     Ok(units) => apply_guardrail_usage(&mut usage, units),
                     Err(refusal) => {
                         out.push(IrStreamEvent::Error(refusal));
-                        return out;
+                        return;
                     }
                 };
 
@@ -1061,8 +1048,6 @@ impl BedrockReader {
 
             Some(_) | None => {}
         }
-
-        out
     }
 
     /// A whole answer read from its document (the trait's `read_response`).
@@ -1094,8 +1079,12 @@ impl BedrockReader {
 
         let message_val = output_val.get(keys::MESSAGE).ok_or_else(ir_parse_error)?;
 
-        let mut content: Vec<crate::codec::ir::IrBlock> = Vec::new();
-        let mut block_origins = crate::codec::ir::IrBlockOrigins::default();
+        let mut ir = crate::codec::ir::IrResponse {
+            role: crate::codec::ir::IrRole::Assistant,
+            ..Default::default()
+        };
+        let content = &mut ir.content;
+        let block_origins = &mut ir.block_origins;
 
         {
             let content_arr = message_val
@@ -1103,8 +1092,8 @@ impl BedrockReader {
                 .and_then(|v| v.as_array())
                 .ok_or_else(ir_parse_error)?;
             for block_val in content_arr {
-                if let Some(text_val) = block_val.get(keys::TEXT).and_then(|t| t.as_str()) {
-                    content.push(crate::codec::ir::IrBlock::text(text_val.to_string()));
+                if let Some(text_val) = block_val.get(keys::TEXT).and_then(Json::text) {
+                    content.push(crate::codec::ir::IrBlock::text(text_val.into_owned()));
                     block_origins.response.push(BlockOrigin::at(&RESPONSE_TEXT));
                 } else if let Some(tool_use) = block_val
                     .get(super::TOOL_USE_CAMEL)
@@ -1112,17 +1101,21 @@ impl BedrockReader {
                 {
                     let tu_id = tool_use
                         .get(super::TOOL_USE_ID)
-                        .and_then(|id| id.as_str())
-                        .unwrap_or("")
-                        .to_string();
+                        .and_then(Json::text)
+                        .unwrap_or_default()
+                        .into_owned();
                     let name = tool_use
                         .get(keys::NAME)
-                        .and_then(|n| n.as_str())
-                        .unwrap_or("")
-                        .to_string();
+                        .and_then(Json::text)
+                        .unwrap_or_default()
+                        .into_owned();
                     let input = tool_use.get(keys::INPUT).map_or_else(
                         crate::codec::json::RawJson::null,
-                        crate::codec::json::RawJson::from_tree,
+                        |value| {
+                            crate::codec::json::RawJson::written(|out| {
+                                crate::codec::json::write_into(out, value)
+                            })
+                        },
                     );
 
                     content.push(crate::codec::ir::IrBlock::ToolUse {
@@ -1199,30 +1192,16 @@ impl BedrockReader {
 
         apply_guardrail_usage(&mut usage, guardrail_units(body)?);
 
-        Ok(crate::codec::ir::IrResponse {
-            logprobs: Vec::new(),
-            role: crate::codec::ir::IrRole::Assistant,
-            content,
-            block_origins,
-            stop_reason: stop_reason_val,
-            usage,
-
-            model: None,
-            id: None,
-            created: None,
-            system_fingerprint: None,
-
-            stop_sequence: obj
-                .get(super::ADDITIONAL_MODEL_RESPONSE_FIELDS)
-                .and_then(|f| f.get(keys::STOP_SEQUENCE))
-                .and_then(|v| v.as_str())
-                .map(String::from),
-
-            request_echo: None,
-            stop_detail,
-            safety: super::read_guardrail_verdicts(obj.get(TRACE)),
-            ..Default::default()
-        })
+        ir.stop_reason = stop_reason_val;
+        ir.usage = usage;
+        ir.stop_sequence = obj
+            .get(super::ADDITIONAL_MODEL_RESPONSE_FIELDS)
+            .and_then(|f| f.get(keys::STOP_SEQUENCE))
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        ir.stop_detail = stop_detail;
+        ir.safety = super::read_guardrail_verdicts(obj.get(TRACE));
+        Ok(ir)
     }
 }
 
@@ -1234,9 +1213,28 @@ mod unreadable_count_refusal_tests;
 #[path = "tests/reader_block_origin_tests.rs"]
 mod block_origin_tests;
 
-/// Park a member in the IR's unknown-members map (a serde map until #13 F4): bridged in.
-fn park(extra: &mut serde_json::Map<String, serde_json::Value>, name: &str, value: &Value) {
-    if let Some(value) = legacy::from_contract(value) {
-        extra.insert(name.to_string(), value);
+/// Fill the final IR extra carrier lazily, so no temporary record array or second tree is built.
+fn parked_records<'a>(
+    extra: &'a mut serde_json::Map<String, Value>,
+    started: &mut bool,
+    sentinel: &'static str,
+    lane: &'static str,
+) -> &'a mut Vec<Value> {
+    // A real wire record replaces any caller-supplied sentinel, exactly as parking did after
+    // decoding. Without a wire record, the unmodelled member stays untouched.
+    if !*started {
+        extra.insert(String::from(sentinel), Value::Object(Map::new()));
+        *started = true;
     }
+    let carrier = extra
+        .get_mut(sentinel)
+        .and_then(Value::as_object_mut)
+        .expect("parked carrier is an object");
+    if !carrier.contains_key(lane) {
+        carrier.insert(String::from(lane), Value::Array(Vec::new()));
+    }
+    carrier
+        .get_mut(lane)
+        .and_then(Value::as_array_mut)
+        .expect("parked lane is an array")
 }
