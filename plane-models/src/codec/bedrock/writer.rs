@@ -1,5 +1,6 @@
 use super::*;
 use crate::codec::keys;
+use crate::codec::wire::{Obj, Scratch};
 
 /// Converse `usage.totalTokens`: every token consumed, cache tokens included. AWS reports
 /// `inputTokens` as non-cached input only (full input is `inputTokens + cacheReadInputTokens +
@@ -151,7 +152,7 @@ impl ProtocolWriter for BedrockWriter {
         host: &dyn crate::codec::cells::CodecHost,
         resp: &crate::codec::ir::IrResponse,
     ) -> serde_json::Value {
-        legacy::from_contract(&self.response_tree(host, resp)).unwrap_or_default()
+        legacy::parse(&self.response_bytes(host, resp)).unwrap_or_default()
     }
 
     fn try_write_request_contract(
@@ -171,9 +172,7 @@ impl ProtocolWriter for BedrockWriter {
         host: &dyn crate::codec::cells::CodecHost,
         resp: &crate::codec::ir::IrResponse,
     ) -> Result<Option<Value>, IrError> {
-        Ok(crate::codec::json::to_contract(
-            self.response_tree(host, resp),
-        ))
+        Ok(crate::codec::json::parse(&self.response_bytes(host, resp)).ok())
     }
 
     /// Native Converse error envelope: a flat body with the detail in lowercase `message` and the
@@ -185,7 +184,12 @@ impl ProtocolWriter for BedrockWriter {
         kind: &str,
         message: &str,
     ) -> serde_json::Value {
-        legacy::from_contract(&Self::error_tree(kind, message)).unwrap_or_default()
+        let mut out = Vec::new();
+        let mut error = Obj::open(&mut out);
+        error.str(super::DUNDER_TYPE, error_kind_to_bedrock_type(kind));
+        error.str(keys::MESSAGE, message);
+        error.close();
+        legacy::parse(&out).unwrap_or_default()
     }
 
     fn attach_error_response_headers(
@@ -470,164 +474,164 @@ impl BedrockWriter {
         self.event_tree(host, ev).into_iter().collect()
     }
 
-    /// The whole answer written as the plane's tree.
-    fn response_tree(
+    /// Write the buffered answer from borrowed IR into its one output buffer. The trait's two
+    /// tree adapters parse only their required final tree, with the normal nesting refusal.
+    fn response_bytes(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         resp: &crate::codec::ir::IrResponse,
-    ) -> Value {
-        let mut content_arr: Vec<Value> = Vec::new();
-        if resp.audio.is_some() {
-            crate::codec::drops::writer_drop!(
-                crate::codec::drops::wire("choices[].message.audio"),
-                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                [],
-                "dropping native Chat audio on Bedrock response egress: no native output-audio member"
-            );
-        }
-
-        for (block_index, block) in resp.content.iter().enumerate() {
-            let _block_origin =
-                crate::codec::drops::block_scope(resp.block_origins.response.get(block_index));
-
-            match block {
-                crate::codec::ir::IrBlock::Text {
-                    text, citations, ..
-                } => {
-                    if text.is_empty() {
-                        continue;
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut scratch = Scratch::default();
+        let mut answer = Obj::open(&mut out);
+        if let Some(mut output) = answer.obj(keys::OUTPUT) {
+            if let Some(mut message) = output.obj(keys::MESSAGE) {
+                if let Some(mut content) = message.arr(keys::CONTENT) {
+                    if resp.audio.is_some() {
+                        crate::codec::drops::writer_drop!(
+                            crate::codec::drops::wire("choices[].message.audio"),
+                            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                            [],
+                            "dropping native Chat audio on Bedrock response egress: no native output-audio member"
+                        );
                     }
-
-                    let cits: Vec<Value> = citations
-                        .iter()
-                        .filter_map(super::write_bedrock_citation)
-                        .collect();
-                    if cits.is_empty() {
-                        if !citations.is_empty() {
-                            crate::codec::drops::writer_drop!(
-                                crate::codec::drops::TEXT,
-                                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                                [dropped = citations.len(),],
-                                "dropping citation(s) on a bedrock response egress: none carried a \
-                                 title, url, quoted text or resolvable character location, so there \
-                                 is no populated member for the Converse `Citation` shape"
-                            );
-                        }
-                        content_arr.push(json!({ (keys::TEXT): text }));
-                    } else {
-                        content_arr.push(json!({
-                            (super::CITATIONS_CONTENT): {
-                                (keys::CONTENT): [{ (keys::TEXT): text }],
-                                (keys::CITATIONS): cits
+                    for (block_index, block) in resp.content.iter().enumerate() {
+                        let _block_origin = crate::codec::drops::block_scope(
+                            resp.block_origins.response.get(block_index),
+                        );
+                        match block {
+                            crate::codec::ir::IrBlock::Text {
+                                text, citations, ..
+                            } => {
+                                if text.is_empty() {
+                                    continue;
+                                }
+                                let mut cits = citations
+                                    .iter()
+                                    .filter_map(super::citations::Citation::project)
+                                    .peekable();
+                                let mut block = content.obj();
+                                if cits.peek().is_some() {
+                                    if let Some(mut cited) = block.obj(super::CITATIONS_CONTENT) {
+                                        if let Some(mut list) = cited.arr(keys::CITATIONS) {
+                                            for citation in cits {
+                                                citation.write(list.item());
+                                            }
+                                            list.close();
+                                        }
+                                        if let Some(mut text_content) = cited.arr(keys::CONTENT) {
+                                            let mut text_block = text_content.obj();
+                                            text_block.str(keys::TEXT, text);
+                                            text_block.close();
+                                            text_content.close();
+                                        }
+                                        cited.close();
+                                    }
+                                } else {
+                                    if !citations.is_empty() {
+                                        crate::codec::drops::writer_drop!(
+                                            crate::codec::drops::TEXT,
+                                            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                                            [dropped = citations.len(),],
+                                            "dropping citation(s) on a bedrock response egress: none carried a \
+                                             title, url, quoted text or resolvable character location, so there \
+                                             is no populated member for the Converse `Citation` shape"
+                                        );
+                                    }
+                                    block.str(keys::TEXT, text);
+                                }
+                                block.close();
                             }
-                        }));
-                    }
-                }
-
-                block @ crate::codec::ir::IrBlock::Media { .. } => {
-                    crate::codec::drops::writer_drop!(
-                        crate::codec::drops::block(block.kind_name()),
-                        &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                        [],
-                        "dropping generated media on Bedrock response egress: no native attachment member"
-                    );
-                }
-
-                crate::codec::ir::IrBlock::ToolUse {
-                    id, name, input, ..
-                } => {
-                    content_arr.push(json!({
-                        (super::TOOL_USE_CAMEL): {
-                            (super::TOOL_USE_ID): id,
-                            (keys::NAME): name,
-                            (keys::INPUT): input.to_tree()
+                            block @ crate::codec::ir::IrBlock::Media { .. } => {
+                                crate::codec::drops::writer_drop!(
+                                    crate::codec::drops::block(block.kind_name()),
+                                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                                    [],
+                                    "dropping generated media on Bedrock response egress: no native attachment member"
+                                );
+                            }
+                            crate::codec::ir::IrBlock::ToolUse {
+                                id, name, input, ..
+                            } => {
+                                let mut block = content.obj();
+                                if let Some(mut tool) = block.obj(super::TOOL_USE_CAMEL) {
+                                    tool.canon(keys::INPUT, input.canon());
+                                    tool.str(keys::NAME, name);
+                                    tool.str(super::TOOL_USE_ID, id);
+                                    tool.close();
+                                }
+                                block.close();
+                            }
+                            crate::codec::ir::IrBlock::Image { source, .. } => {
+                                if let Some(image) = ConverseImage::project(source) {
+                                    let mut block = content.obj();
+                                    if let Some(out) = block.key(keys::IMAGE) {
+                                        image.write(out, &mut scratch);
+                                    }
+                                    block.close();
+                                }
+                            }
+                            block @ (crate::codec::ir::IrBlock::Json(_)
+                            | crate::codec::ir::IrBlock::HostedToolRecord { .. }) => {
+                                crate::codec::drops::writer_drop!(
+                                    crate::codec::drops::block(block.kind_name()),
+                                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                                    [],
+                                    "dropping an answer block on Bedrock response egress: no native assistant member"
+                                );
+                            }
+                            crate::codec::ir::IrBlock::Thinking {
+                                text,
+                                signature,
+                                redacted,
+                                ..
+                            } => {
+                                let mut block = content.obj();
+                                if let Some(mut reasoning) = block.obj(super::REASONING_CONTENT) {
+                                    if *redacted {
+                                        reasoning.str(super::REDACTED_CONTENT, text);
+                                    } else if let Some(mut thinking) =
+                                        reasoning.obj(super::REASONING_TEXT)
+                                    {
+                                        if let Some(signature) = signature {
+                                            thinking.str(keys::SIGNATURE, signature);
+                                        }
+                                        thinking.str(keys::TEXT, text);
+                                        thinking.close();
+                                    }
+                                    reasoning.close();
+                                }
+                                block.close();
+                            }
+                            crate::codec::ir::IrBlock::ToolResult { .. } => {}
                         }
-                    }));
-                }
-
-                crate::codec::ir::IrBlock::Image { source, .. } => {
-                    if let Some(image_block) = bedrock_image_block(source) {
-                        content_arr.push(json!({ (keys::IMAGE): image_block }));
                     }
+                    if content.is_empty() {
+                        let mut block = content.obj();
+                        block.str(keys::TEXT, "");
+                        block.close();
+                    }
+                    content.close();
                 }
-                block @ (crate::codec::ir::IrBlock::Json(_)
-                | crate::codec::ir::IrBlock::HostedToolRecord { .. }) => {
-                    crate::codec::drops::writer_drop!(
-                        crate::codec::drops::block(block.kind_name()),
-                        &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                        [],
-                        "dropping an answer block on Bedrock response egress: no native assistant member"
-                    );
-                }
-
-                crate::codec::ir::IrBlock::Thinking {
-                    text,
-                    signature,
-                    redacted,
-                    ..
-                } => {
-                    content_arr.push(bedrock_reasoning_block(text, signature, *redacted));
-                }
-
-                crate::codec::ir::IrBlock::ToolResult { .. } => {}
+                message.str(keys::ROLE, keys::ASSISTANT);
+                message.close();
             }
+            output.close();
         }
-
-        if content_arr.is_empty() {
-            content_arr.push(json!({ (keys::TEXT): "" }));
-        }
-
-        let reverse_reason = stop_reason_reverse_detailed(
-            resp.stop_reason
-                .unwrap_or(crate::codec::ir::IrStopReason::EndTurn),
-            resp.stop_detail.as_ref(),
-        );
-
-        let mut usage_obj = Map::new();
-        usage_obj.insert(
-            super::INPUT_TOKENS_CAMEL,
-            super::wire_count(&resp.usage, "input", resp.usage.input_tokens),
-        );
-        usage_obj.insert(
-            super::OUTPUT_TOKENS_CAMEL,
-            super::wire_count(&resp.usage, "output", resp.usage.output_tokens),
-        );
-
-        usage_obj.insert(
-            super::TOTAL_TOKENS_CAMEL,
-            super::wire_total(
-                &resp.usage,
-                &["input", "output", "cache_read", "cache_write"],
-                converse_total_tokens(&resp.usage),
+        write_served_tier(&mut answer, &resp.usage);
+        answer.str(
+            super::STOP_REASON,
+            stop_reason_reverse_detailed(
+                resp.stop_reason
+                    .unwrap_or(crate::codec::ir::IrStopReason::EndTurn),
+                resp.stop_detail.as_ref(),
             ),
         );
-        write_cache_usage(&mut usage_obj, &resp.usage);
-
-        let mut answer = json!({
-            (keys::OUTPUT): {
-                (keys::MESSAGE): {
-                    (keys::ROLE): keys::ASSISTANT,
-                    (keys::CONTENT): content_arr
-                }
-            },
-            (super::STOP_REASON): reverse_reason,
-            (keys::USAGE): usage_obj
-        });
-        if let (Some(tier), Some(obj)) = (
-            super::served_tier_member(&resp.usage),
-            answer.as_object_mut(),
-        ) {
-            obj.insert(super::SERVICE_TIER_CAMEL, tier);
+        if let Some(out) = answer.key(keys::USAGE) {
+            write_usage(out, &resp.usage);
         }
-        answer
-    }
-
-    /// Native Converse error envelope as the plane's tree.
-    fn error_tree(kind: &str, message: &str) -> Value {
-        json!({
-            (super::DUNDER_TYPE): error_kind_to_bedrock_type(kind),
-            (keys::MESSAGE): message,
-        })
+        answer.close();
+        out
     }
 }
 
@@ -1274,4 +1278,175 @@ fn merge_member(out: &mut Map, key: &str, value: Value) {
             out.insert(&key, value);
         }
     }
+}
+
+/// Borrow the image projection before opening an array element, so a refused image writes no
+/// placeholder. These are the same source forms accepted by the Converse request writer.
+struct ConverseImage<'a> {
+    format: Option<&'a str>,
+    bytes: Option<&'a str>,
+    s3: Option<&'a serde_json::Value>,
+}
+
+impl<'a> ConverseImage<'a> {
+    fn project(source: &'a crate::codec::ir::IrImageSource) -> Option<Self> {
+        match source {
+            crate::codec::ir::IrImageSource::Vendor { vendor, value } if *vendor == VENDOR_NAME => {
+                Some(Self {
+                    format: value
+                        .get(keys::FORMAT)
+                        .and_then(|f| f.as_str())
+                        .filter(|s| !s.is_empty()),
+                    bytes: None,
+                    s3: value.get(S3_LOCATION),
+                })
+            }
+            crate::codec::ir::IrImageSource::Base64 { media_type, data } => {
+                let Some(format) = crate::codec::ir::image_subtype_if_supported(media_type) else {
+                    crate::codec::drops::writer_drop!(
+                        crate::codec::drops::IMAGE,
+                        &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                        [media_type = %media_type, ],
+                        "dropping image block on Bedrock egress: media_type is not one of \
+                         image/{{png,jpeg,gif,webp}}, Bedrock Converse's ImageFormat union"
+                    );
+                    return None;
+                };
+                Some(Self {
+                    format: Some(format),
+                    bytes: Some(data),
+                    s3: None,
+                })
+            }
+            crate::codec::ir::IrImageSource::Url(_)
+            | crate::codec::ir::IrImageSource::UrlWithMime { .. }
+            | crate::codec::ir::IrImageSource::Vendor { .. } => {
+                crate::codec::drops::writer_drop!(
+                    crate::codec::drops::IMAGE,
+                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                    [],
+                    "dropping image with no Bedrock Converse projection (URL or foreign vendor ref)"
+                );
+                None
+            }
+        }
+    }
+
+    fn write(&self, out: &mut Vec<u8>, scratch: &mut Scratch) {
+        let mut image = Obj::open(out);
+        if let Some(format) = self.format {
+            image.str(keys::FORMAT, format);
+        }
+        if let Some(mut source) = image.obj(keys::SOURCE) {
+            if let Some(bytes) = self.bytes {
+                source.str(keys::BYTES, bytes);
+            } else if let Some(out) = source.key(S3_LOCATION) {
+                // Vendor IR is still a serde tree. Reuse the exchange's scratch to retain the
+                // old per-member bound and fallback before nesting it under source.s3Location.
+                let mut text = core::mem::take(&mut scratch.text);
+                text.clear();
+                if let Some(s3) = self.s3 {
+                    legacy::write_into(&mut text, s3);
+                }
+                match crate::codec::wire::document(&text) {
+                    Ok(raw) => {
+                        if !crate::codec::wire::respell(raw, out, scratch) {
+                            Obj::open(out).close();
+                        }
+                    }
+                    Err(_) => {
+                        Obj::open(out).close();
+                    }
+                }
+                scratch.text = text;
+            }
+            source.close();
+        }
+        image.close();
+    }
+}
+
+fn write_served_tier(obj: &mut Obj<'_, '_>, usage: &crate::codec::ir::IrUsage) {
+    if let Some(word) = usage
+        .detail
+        .service_tier
+        .as_deref()
+        .and_then(|tier| crate::codec::carry::word_out(super::map::WORDS_SERVICE_TIER, tier))
+    {
+        if let Some(mut tier) = obj.obj(super::SERVICE_TIER_CAMEL) {
+            tier.str(keys::TYPE, word);
+            tier.close();
+        }
+    }
+}
+
+/// Exact token counts and the cache split, emitted in member order. Optional cache members
+/// retain their exact-count override even when the compatibility counter is absent.
+fn write_usage(out: &mut Vec<u8>, usage: &crate::codec::ir::IrUsage) {
+    let mut obj = Obj::open(out);
+    if usage.detail.cache_creation_1h_input_tokens.is_some()
+        || usage.detail.cache_creation_5m_input_tokens.is_some()
+    {
+        if let Some(mut details) = obj.arr(super::CACHE_DETAILS) {
+            for (ttl, count) in [
+                (
+                    super::CACHE_TTL_1H,
+                    usage.detail.cache_creation_1h_input_tokens,
+                ),
+                (
+                    super::CACHE_TTL_5M,
+                    usage.detail.cache_creation_5m_input_tokens,
+                ),
+            ] {
+                if let Some(count) = count {
+                    let mut detail = details.obj();
+                    detail.u64(super::INPUT_TOKENS_CAMEL, count);
+                    detail.str(super::TTL, ttl);
+                    detail.close();
+                }
+            }
+            details.close();
+        }
+    }
+    for (field, class, count) in [
+        (
+            super::CACHE_READ_INPUT_TOKENS,
+            "cache_read",
+            usage.cache_read_input_tokens,
+        ),
+        (
+            super::CACHE_WRITE_INPUT_TOKENS,
+            "cache_write",
+            usage.cache_creation_input_tokens,
+        ),
+    ] {
+        let exact = usage
+            .detail
+            .exact_counts
+            .as_ref()
+            .and_then(|counts| counts.get(class));
+        if let Some(exact) = exact {
+            if let Some(out) = obj.key(field) {
+                crate::codec::json::write_into(out, exact);
+            }
+        } else if let Some(count) = count {
+            obj.num(field, usage.wire_count_out(class, count));
+        }
+    }
+    obj.num(
+        super::INPUT_TOKENS_CAMEL,
+        usage.wire_count_out("input", usage.input_tokens),
+    );
+    obj.num(
+        super::OUTPUT_TOKENS_CAMEL,
+        usage.wire_count_out("output", usage.output_tokens),
+    );
+    obj.num(
+        super::TOTAL_TOKENS_CAMEL,
+        usage.wire_total_out(
+            &["input", "output", "cache_read", "cache_write"],
+            converse_total_tokens(usage),
+        ),
+    );
+    obj.close();
 }
