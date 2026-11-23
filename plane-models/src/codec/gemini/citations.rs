@@ -142,10 +142,7 @@ pub(super) fn read_gemini_streamed_citations(
     let mut out = sources.map_or_else(Vec::new, |sources| {
         let fresh = sources.get(*sources_emitted..).unwrap_or_default();
         *sources_emitted = (*sources_emitted).max(sources.len());
-        let legacy = serde_json::json!({
-            (FIELD_CITATION_METADATA): { (FIELD_CITATION_SOURCES): fresh }
-        });
-        read_citations_at(&legacy, &anchor)
+        read_citation_sources(fresh, &anchor)
     });
     if state.overflowed {
         return state.retention_loss(out);
@@ -196,24 +193,26 @@ pub(super) fn read_gemini_streamed_citations(
     if !supports.is_empty() {
         let candidate =
             serde_json::json!({(FIELD_GROUNDING_METADATA): {"groundingSupports": supports}});
-        out.extend(grounding_citations_at(
+        extend_grounding_citations_at(
             &candidate,
             &anchor,
             Some(&state.chunks),
             Some(&|part, offset, end| state.byte_offset(part, offset, end)),
-        ));
+            &mut out,
+        );
     } else if gm
         .and_then(|g| g.get("groundingSupports"))
         .and_then(|v| v.as_array())
         .is_none_or(Vec::is_empty)
     {
         // This chunk's own chunks, read in place from the registry they were just kept in.
-        out.extend(grounding_citations_at(
+        extend_grounding_citations_at(
             candidate,
             &anchor,
             Some(&state.chunks[accepted_from..]),
             None,
-        ));
+            &mut out,
+        );
     }
     Ok(out)
 }
@@ -371,10 +370,20 @@ fn read_citations_at(
         return grounding_citations_at(candidate, anchor, None, None);
     };
 
+    let mut out = read_citation_sources(sources, anchor);
+    extend_grounding_citations_at(candidate, anchor, None, None, &mut out);
+    out
+}
+
+/// Borrow the source list directly; each item owns only what its final IR citation keeps.
+fn read_citation_sources(
+    sources: &[serde_json::Value],
+    anchor: &Anchor<'_>,
+) -> Vec<crate::codec::ir::IrCitation> {
     let char_index = anchor.index();
-    let mut out: Vec<crate::codec::ir::IrCitation> = sources
+    sources
         .iter()
-        .map(|src| {
+        .map(move |src| {
             let raw_start = src.get(FIELD_START_INDEX).and_then(|v| v.as_i64());
             let raw_end = src.get(FIELD_END_INDEX).and_then(|v| v.as_i64());
             let (start_index, end_index) = match char_index {
@@ -405,10 +414,7 @@ fn read_citations_at(
                 ..Default::default()
             }
         })
-        .collect();
-
-    out.extend(grounding_citations_at(candidate, anchor, None, None));
-    out
+        .collect()
 }
 
 /// A candidate's grounding member, and its list of grounding chunks.
@@ -441,8 +447,21 @@ fn grounding_citations_at(
     accumulated_chunks: Option<&[serde_json::Value]>,
     part_offset: Option<&dyn Fn(usize, i64, bool) -> Option<i64>>,
 ) -> Vec<crate::codec::ir::IrCitation> {
+    let mut out = Vec::new();
+    extend_grounding_citations_at(candidate, anchor, accumulated_chunks, part_offset, &mut out);
+    out
+}
+
+/// Append into the operation's final citation vector, shared with the legacy source slot.
+fn extend_grounding_citations_at(
+    candidate: &serde_json::Value,
+    anchor: &Anchor<'_>,
+    accumulated_chunks: Option<&[serde_json::Value]>,
+    part_offset: Option<&dyn Fn(usize, i64, bool) -> Option<i64>>,
+    out: &mut Vec<crate::codec::ir::IrCitation>,
+) {
     let Some(gm) = candidate.get(FIELD_GROUNDING_METADATA) else {
-        return Vec::new();
+        return;
     };
     let chunks = accumulated_chunks.unwrap_or_else(|| {
         gm.get(FIELD_GROUNDING_CHUNKS)
@@ -451,7 +470,7 @@ fn grounding_citations_at(
             .unwrap_or_default()
     });
     if chunks.is_empty() {
-        return Vec::new();
+        return;
     }
 
     let chunk_bytes = |chunk: &serde_json::Value| -> usize {
@@ -508,7 +527,6 @@ fn grounding_citations_at(
         .map(Vec::as_slice)
         .unwrap_or_default();
 
-    let mut out = Vec::new();
     let mut cloned_bytes = 0usize;
     // The support (numbered from 1) that last cited each chunk: a chunk index repeated inside one
     // support is read once, with no per-support set.
@@ -552,8 +570,7 @@ fn grounding_citations_at(
         let cited_text = segment
             .and_then(|s| s.get(keys::TEXT))
             .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .filter(|s| !s.is_empty());
         for idx in support
             .get("groundingChunkIndices")
             .and_then(|v| v.as_array())
@@ -574,7 +591,7 @@ fn grounding_citations_at(
 
             cloned_bytes = cloned_bytes
                 .saturating_add(chunk_bytes(chunk))
-                .saturating_add(cited_text.as_ref().map_or(0, String::len));
+                .saturating_add(cited_text.map_or(0, str::len));
             if cloned_bytes > MAX_GROUNDING_CLONE_BYTES {
                 break 'supports;
             }
@@ -585,7 +602,7 @@ fn grounding_citations_at(
             out.push(crate::codec::ir::IrCitation {
                 domain: None,
                 kind: Some(keys::WEB_SEARCH_RESULT_LOCATION.to_string()),
-                cited_text: cited_text.clone(),
+                cited_text: cited_text.map(String::from),
                 title,
                 url,
                 document_index: None,
@@ -623,7 +640,6 @@ fn grounding_citations_at(
             });
         }
     }
-    out
 }
 
 /// Attach a candidate's `citationMetadata.citationSources[]` to the right Text block(s) of `content`,
