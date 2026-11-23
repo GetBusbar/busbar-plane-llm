@@ -440,13 +440,13 @@ The six protocols split into two groups based on where the target model (or pool
 
 The `"model"` field is in the JSON body. Busbar reads it, resolves it, and begins the forwarding pipeline. The `"stream"` intent is also in the body (`"stream": true`).
 
-These three protocols share one ingress implementation (`ingress::dispatch::operation_ingress`, reached via the single axum fallback route `ingress::protocol_dispatch`, described in the note on static routing above). The only difference between them is the protocol name and the shape of their native error envelopes.
+These three protocols share one ingress implementation (the plane's `exchange::arrive::arrive`, which the kernel calls for every request that no static route claims; it detects the dialect from the path and reads the model from the body). The only difference between them is the protocol name and the shape of their native error envelopes.
 
 ### Path-model protocols: `gemini`, `bedrock`
 
 The model and stream intent live in the URL, not the body:
 
-- **Gemini:** `/v1beta/models/{model}:generateContent` (non-stream) vs `/v1beta/models/{model}:streamGenerateContent` (stream). The model and action are packed into the last path segment separated by `:`. Axum cannot split on `:` inside a single path segment, so the wildcard tail (`*rest`) is captured and split on the last colon in the handler.
+- **Gemini:** `/v1beta/models/{model}:generateContent` (non-stream) vs `/v1beta/models/{model}:streamGenerateContent` (stream). The model and action are packed into the last path segment separated by `:`. The plane's `arrive` takes the whole path and splits the last segment on its last colon.
 - **Bedrock:** `/model/{model_id}/converse` vs `/model/{model_id}/converse-stream`. Busbar determines stream intent from which route matched.
 
 Because the body does not carry `"model"` or `"stream"`, Busbar injects them into the parsed body before running the same pool-resolution and forwarding code as body-model protocols. This injection is internal: the upstream never sees it (the injected shim keys are stripped before the egress write).
@@ -546,7 +546,7 @@ The table is kept as an inventory of what closed, because "we fixed it" is worth
 | `messages[].name` | No protocol other than OpenAI Chat models a participant name, so this is a target-protocol limit (see the cannot-express table). Two things changed: it now survives a **same-protocol re-serialize** (a pool-alias route used to strip it from every message), and the cross-protocol drop emits a `warn!` naming it in the caller's own vocabulary | `openai_message_name_survives_a_same_protocol_reserialize` |
 | Response-side provider metadata: Gemini `safetyRatings`, Bedrock guardrail `trace` | These genuinely cannot cross (see the cannot-express table) — a guardrail assessment is an AWS account artifact and a harm-category rating uses Google's own vocabulary, and no target protocol has a field of that shape. What changed is that the drop is now **signalled**: the cross-protocol response seam names the fields present in the upstream body before they are discarded | `codec::dialect::drop_untranslatable_response_metadata`, called from the response seam in `exchange/reply/whole.rs` |
 
-**The standing rule this section now enforces:** a construct either crosses, or it is dropped with a `warn!` that names it. There is no third category. If you find one, it is a bug — please file it.
+**The standing rule this section now enforces:** a construct either crosses, or it is not carried, and a construct that is not carried ends in exactly one of three outcomes: (1) dropped with a `warn!` that names it; (2) dropped with a `warn!` and recorded as a degraded-control row; or (3) refused with a 400 because dropping it would make the far end bill what the request declined (see the cannot-express table below). No field leaves silently. If you find one, it is a bug — please file it.
 
 ### Always preserved
 
@@ -715,7 +715,7 @@ print(response.choices[0].message.content)
 
 2. Busbar's auth middleware reads `Authorization: Bearer <token>`, verifies the signed key (signature + expiry + denylist), and admits the request.
 
-3. The ingress dispatcher (`ingress::dispatch::operation_ingress`, reached via the single fallback route) reads `"model": "fast"` from the body, resolves `fast` against the pool table, and picks `claude-sonnet` via SWRR.
+3. The plane's `arrive` step (`exchange::arrive::arrive`) reads `"model": "fast"` from the body, resolves `fast` against the pool table, and picks `claude-sonnet` via SWRR.
 
 4. `claude-sonnet` maps to the `anthropic` provider (egress protocol `anthropic`). Ingress protocol is `openai`. They differ: translation runs.
 
