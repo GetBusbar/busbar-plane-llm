@@ -53,11 +53,14 @@ static CELLS: &[crate::codec::cells::Cell] = &[
     (OpVerb::SPEECH, &SPEECH),
 ];
 
+pub(crate) const EMBED_CONTENT_ACTION: &str = "embedContent";
+pub(crate) const BATCH_EMBED_CONTENTS_ACTION: &str = "batchEmbedContents";
+
 /// The `:verb` suffix of each verb's egress URL, keyed by this protocol's verb constants. The three
 /// that ride `generateContent` are absent (that is the fallback below, which also decides the two
 /// stream-aware ones).
 static ACTIONS: &[(OpVerb, &str)] = &[
-    (OpVerb::EMBEDDINGS, "embedContent"),
+    (OpVerb::EMBEDDINGS, EMBED_CONTENT_ACTION),
     (OpVerb::IMAGE, "predict"),
 ];
 

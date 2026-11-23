@@ -8,10 +8,11 @@ use std::fmt::Write as _;
 use crate::codec::anthropic::handler as count;
 use crate::codec::cells::{EgressCtx, EgressWire, IngressReject, OperationHandler};
 use crate::codec::egress_prep::EgressPrep;
-use crate::codec::proto_codec::PROTO_BEDROCK;
+use crate::codec::gemini::handler::{BATCH_EMBED_CONTENTS_ACTION, EMBED_CONTENT_ACTION};
+use crate::codec::proto_codec::{PROTO_BEDROCK, PROTO_GEMINI};
 use crate::codec::protocol::{
     HeadFields, ProtocolDecl, APPLICATION_JSON, KIND_API_ERROR, KIND_INVALID_REQUEST,
-    KIND_NOT_FOUND,
+    KIND_NOT_FOUND, KIND_REQUEST_TOO_LARGE,
 };
 use crate::sdk::operation::OpVerb;
 use serde_json::Value;
@@ -335,6 +336,126 @@ fn shadowed_decision(envelope: &'static str, path: &'static str) -> Answer {
         audit: Some(Cow::Owned(reason.clone())),
         ..answer(envelope, 400, KIND_INVALID_REQUEST, reason)
     }
+}
+
+fn relays_gemini_batch(arrived: &Arrived, lane: &Lane) -> bool {
+    arrived.dialect == PROTO_GEMINI
+        && lane.dialect == PROTO_GEMINI
+        && arrived.operation == OpVerb::EMBEDDINGS
+        && arrived
+            .path
+            .rsplit_once(':')
+            .is_some_and(|(_, action)| action == BATCH_EMBED_CONTENTS_ACTION)
+}
+
+/// The JSON value of one governed member of a native Gemini batch. Reject repeated names under
+/// the same rule as other members the relay decides on, including equivalent escaped names.
+fn batch_member<'a>(
+    bytes: &'a [u8],
+    key: &str,
+    path: &'static str,
+) -> Result<Option<&'a [u8]>, Answer> {
+    let mut value = None;
+    let mut shadowed = false;
+    let object = spans::scan(bytes, 0, |m| {
+        if m.is(key) {
+            shadowed |= value.replace(&bytes[m.value_start..m.value_end]).is_some();
+        }
+    });
+    if shadowed {
+        return Err(shadowed_decision(PROTO_GEMINI, path));
+    }
+    Ok(object.and(value))
+}
+
+fn gemini_batch_over_cap() -> Answer {
+    Answer {
+        audit: Some(Cow::Borrowed(
+            "Gemini batch model rewrite exceeds the request body limit",
+        )),
+        ..answer(
+            PROTO_GEMINI,
+            413,
+            KIND_REQUEST_TOO_LARGE,
+            "request body exceeds the maximum allowed size",
+        )
+    }
+}
+
+/// `BatchEmbedContentsRequest.requests[]` names the URL model as a resource in every item.
+/// Check the caller's resource before substituting the lane's, and splice only those value spans.
+fn relay_gemini_batch_models(
+    translated: &mut Translated<'_>,
+    public_model: &str,
+    wire_model: &str,
+    cap: usize,
+) -> Result<(), Answer> {
+    use crate::codec::gemini::FIELD_REQUESTS;
+    use crate::codec::{keys, wire::Raw};
+
+    let bytes = translated.bytes.as_ref();
+    let requests = batch_member(bytes, FIELD_REQUESTS, FIELD_REQUESTS)?
+        .map(Raw::new)
+        .filter(|requests| requests.is_array())
+        .ok_or_else(|| {
+            answer(
+                PROTO_GEMINI,
+                400,
+                KIND_INVALID_REQUEST,
+                "batchEmbedContents requires a `requests` array",
+            )
+        })?;
+    let resource = format!("models/{public_model}");
+    let alias = public_model != wire_model;
+    let mut cuts = Vec::new();
+    let mut removed = 0usize;
+    for request in requests.elems() {
+        let model = batch_member(request.bytes(), keys::MODEL, "requests[].model")?;
+        let model = model
+            .filter(|model| Raw::new(model).str().is_some_and(|s| s.is(&resource)))
+            .ok_or_else(|| {
+                answer(
+                    PROTO_GEMINI,
+                    400,
+                    KIND_INVALID_REQUEST,
+                    "Each `requests[].model` must be the resource named by the batch URL.",
+                )
+            })?;
+        if alias {
+            // `model` is a span borrowed from `bytes` by the two member scans and array walk.
+            let start = model.as_ptr() as usize - bytes.as_ptr() as usize;
+            cuts.push(start..start + model.len());
+            removed = removed
+                .checked_add(model.len())
+                .ok_or_else(gemini_batch_over_cap)?;
+        }
+    }
+    if cuts.is_empty() {
+        return Ok(());
+    }
+    let replacement =
+        serde_json::to_vec(&format!("models/{wire_model}")).map_err(|_| internal(PROTO_GEMINI))?;
+    // All bytes outside the cuts, including the trailing bytes, stay on the wire.
+    let size = bytes
+        .len()
+        .checked_sub(removed)
+        .zip(replacement.len().checked_mul(cuts.len()))
+        .and_then(|(kept, inserted)| kept.checked_add(inserted))
+        .filter(|size| *size <= cap)
+        .ok_or_else(gemini_batch_over_cap)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(size)
+        .map_err(|_| internal(PROTO_GEMINI))?;
+    let mut at = 0;
+    for cut in cuts {
+        out.extend_from_slice(&bytes[at..cut.start]);
+        out.extend_from_slice(&replacement);
+        at = cut.end;
+    }
+    out.extend_from_slice(&bytes[at..]);
+    translated.bytes = Cow::Owned(out);
+    translated.pristine = false;
+    Ok(())
 }
 
 /// The relay of one same-dialect body: the caller's bytes with the governed splices only, each a
@@ -752,16 +873,24 @@ pub(super) fn bedrock_wire_path(lane: &Lane, operation: OpVerb, stream: bool) ->
     )
 }
 
-/// The far end's path for a same-dialect relay of an operation its dialect serves on two paths: the
-/// caller's own. OpenAI's `/v1/audio/translations` reads as TRANSCRIPTION, whose egress path is
-/// `/v1/audio/transcriptions`; v1.5.5 kept the caller's path to an OpenAI far end ("the path is
-/// preserved to the upstream"), so the member translates rather than transcribes. A provider's fixed
-/// path, and every other relay, keep `path`.
+/// Keep the caller's endpoint variant for a same-dialect relay of an operation served on two paths.
+/// Only the action changes for a generated path, which already carries the selected model and
+/// path base. A provider's fixed path takes precedence.
 pub(crate) fn caller_operation_path(arrived: &Arrived, lane: &Lane, path: String) -> String {
     use crate::codec::openai_chat::handler::{PATH_AUDIO_TRANSCRIPTIONS, PATH_AUDIO_TRANSLATIONS};
+    if lane.path.is_some() {
+        return path;
+    }
+    if relays_gemini_batch(arrived, lane) {
+        return match path.rsplit_once(':') {
+            Some((base, EMBED_CONTENT_ACTION)) => {
+                format!("{base}:{BATCH_EMBED_CONTENTS_ACTION}")
+            }
+            _ => path,
+        };
+    }
     let keeps = arrived.operation == OpVerb::TRANSCRIPTION
         && arrived.dialect == lane.dialect
-        && lane.path.is_none()
         && arrived.path.ends_with(PATH_AUDIO_TRANSLATIONS);
     match path.strip_suffix(PATH_AUDIO_TRANSCRIPTIONS) {
         Some(base) if keeps => format!("{base}{PATH_AUDIO_TRANSLATIONS}"),
@@ -1224,7 +1353,15 @@ pub fn build(
         &arrived.content_type,
         &arrived.body,
     );
-    let (translated, dropped_controls) = (t.outcome?, t.dropped_controls);
+    let (mut translated, dropped_controls) = (t.outcome?, t.dropped_controls);
+    if relays_gemini_batch(arrived, lane) {
+        relay_gemini_batch_models(
+            &mut translated,
+            &arrived.model,
+            lane.wire_model(),
+            shaping.translate_cap(),
+        )?;
+    }
     let pristine = translated.pristine;
     let body = match translated.bytes {
         // The relay borrows only the arrival's own body: share it rather than copy it.
