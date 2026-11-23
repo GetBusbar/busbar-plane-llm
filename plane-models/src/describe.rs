@@ -141,9 +141,9 @@ pub(crate) mod id {
     /// Bedrock ConverseStream (`/model/{model}/converse-stream`).
     pub const BEDROCK_CONVERSE_STREAM: u32 = 29;
     /// Bedrock InvokeModelWithResponseStream (`/model/{model}/invoke-with-response-stream`).
-    pub(super) const BEDROCK_INVOKE_STREAM: u32 = 30;
+    pub const BEDROCK_INVOKE_STREAM: u32 = 30;
     /// Bedrock CountTokens (`/model/{model}/count-tokens`).
-    pub(super) const BEDROCK_COUNT_TOKENS: u32 = 31;
+    pub const BEDROCK_COUNT_TOKENS: u32 = 31;
 }
 
 /// The label facts this plane declares (D_FACT_KEY, FK_LABEL) and states in each request answer: the

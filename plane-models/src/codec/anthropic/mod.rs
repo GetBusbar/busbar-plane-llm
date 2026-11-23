@@ -1397,7 +1397,7 @@ fn put_block_prepared<'a>(
                 put_cache_control(&mut obj, cc);
             }
             obj.str(keys::ID, id);
-            legacy::put(obj.key(keys::INPUT), input);
+            obj.canon(keys::INPUT, input.canon());
             obj.str(keys::NAME, name);
             obj.str(keys::TYPE, STOP_TOOL_USE);
             obj.close();
