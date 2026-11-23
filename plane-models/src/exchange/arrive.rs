@@ -513,8 +513,8 @@ fn bedrock_arrival(
 ) -> Result<Arrived, Declined> {
     let rh = decl(PROTO_BEDROCK).and_then(|d| d.handler);
     let model_id = rh
-        .and_then(|rh| rh.path_model(path))
-        .map(|m| percent_decode(&m))
+        .and_then(|_| crate::codec::bedrock::handler::path_model(path))
+        .map(percent_decode)
         .unwrap_or_default();
     let unsupported = || {
         declined(
