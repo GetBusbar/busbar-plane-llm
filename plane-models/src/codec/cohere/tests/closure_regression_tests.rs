@@ -2,8 +2,11 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use super::*;
-use crate::codec::cells::CodecHost;
+use crate::codec::cells::{CodecHost, TranslatedResponse};
+use crate::codec::ir::embeddings::EmbeddingsResp;
 use crate::codec::ir::{IrBlock, IrResponse, IrRole, IrStopReason, IrUsage, StreamDecodeState};
+use crate::codec::leaf_handles::EmbeddingsRespHandle;
+use crate::sdk::ir::handle::IrHandle;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -149,6 +152,45 @@ fn a_valid_stream_identity_is_minted_once_or_carried_without_entropy() {
     );
     assert_eq!(body["id"], first["id"]);
     assert_eq!(unavailable.draws.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn cohere_embeddings_refuse_to_write_when_id_entropy_is_unavailable() {
+    let host = Entropy::new(false);
+    let response = EmbeddingsRespHandle(EmbeddingsResp::default());
+
+    assert!(matches!(
+        response.write_ingress_response(&host, VENDOR_NAME, true),
+        TranslatedResponse::Untranslatable
+    ));
+    assert!(matches!(
+        response.write_ingress_response_bytes(&host, VENDOR_NAME, true),
+        TranslatedResponse::Untranslatable
+    ));
+    assert_eq!(host.draws.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn cohere_embeddings_keep_the_provider_id_without_entropy() {
+    let host = Entropy::new(false);
+    let response = EmbeddingsRespHandle(EmbeddingsResp {
+        id: Some("provider-id".into()),
+        ..Default::default()
+    });
+
+    let TranslatedResponse::Json(body) = response.write_ingress_response(&host, VENDOR_NAME, true)
+    else {
+        panic!("expected a JSON embedding response");
+    };
+    assert_eq!(body["id"].as_str(), Some("provider-id"));
+    let TranslatedResponse::Typed(body) =
+        response.write_ingress_response_bytes(&host, VENDOR_NAME, true)
+    else {
+        panic!("expected a serialized embedding response");
+    };
+    let value: Value = serde_json::from_slice(&body.bytes).unwrap();
+    assert_eq!(value["id"].as_str(), Some("provider-id"));
+    assert_eq!(host.draws.load(Ordering::Relaxed), 0);
 }
 
 #[test]

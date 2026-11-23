@@ -122,7 +122,10 @@ macro_rules! leaf_handles {
         }
     };
     (@fill EmbeddingsRespHandle, $host:ident, $proto:ident, $ir:expr) => {
-        super::cohere::handler::embeddings_response_with_id($host, $proto, $ir)
+        match super::cohere::handler::embeddings_response_with_id($host, $proto, $ir) {
+            Ok(filled) => filled,
+            Err(_) => return TranslatedResponse::Untranslatable,
+        }
     };
     (@fill $other:ident, $host:ident, $proto:ident, $ir:expr) => {
         None
