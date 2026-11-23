@@ -25,6 +25,7 @@ pub mod wire_shim;
 pub(crate) mod arrival;
 pub mod audio;
 pub(crate) mod cache_writes;
+pub(crate) mod caller;
 pub mod cells;
 pub mod egress_prep;
 pub mod embeddings;

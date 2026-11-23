@@ -1,5 +1,5 @@
 # busbar-plane-models: the LLM plane on the MIN-3 plugin interface (`busbar_plugin_abi`, IF §8.6), over its
-# six dialect codecs (the `codec` module). The thin cdylib twin `busbar-plane-models-plugin` exports the same
+# provider and caller codecs (the `codec` module). The thin cdylib twin `busbar-plane-models-plugin` exports the same
 # `PLUGIN` header as the image's one symbol.
 [package]
 name = "busbar-plane-models"
@@ -8,7 +8,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "The LLM plane for busbar on the MIN-3 plugin interface: six dialects of one protocol mapped to facts, wants and intents; core routes, authenticates, retries and prices."
+description = "The LLM plane for busbar on the MIN-3 plugin interface: eight caller dialects mapped through the model IR to six provider protocols."
 # `build.rs` states this crate's driver proofs (`tests/on_driver`) under this `links` name, read by the
 # composition root as `DEP_BUSBAR_DOOR_CELLS_BUSBAR_PLANE_MODELS_DRIVER`. Links no native library.
 links = "busbar-door-cells-busbar-plane-models"
@@ -26,6 +26,7 @@ path = "src/lib.rs"
 crate-type = ["rlib"]
 
 [dependencies]
+agui-sdk = { workspace = true }
 # The ONE busbar crate a plugin names for its interface (IF §15 rule 1), pinned by git rev to `.busbar-ref`.
 busbar-plugin-abi = { workspace = true }
 # The dialect codecs' shared vocabulary (IR, usage, upstream classes, spans): pure helpers only, nothing

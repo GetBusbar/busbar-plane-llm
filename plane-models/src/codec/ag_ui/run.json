@@ -1,0 +1,10 @@
+{
+  "protocolVersion": "1.0", "threadId": "thread-1", "runId": "run-2", "parentRunId": "run-1",
+  "messages": [
+    {"id":"system","role":"developer","content":"Be brief."},
+    {"id":"user","role":"user","content":[{"type":"text","text":"Weather?"}]}
+  ],
+  "tools":[{"name":"weather","description":"Read the weather","parameters":{"type":"object"}}],
+  "context":[{"description":"City","value":"Seattle"}],
+  "state":{"units":"metric"}
+}

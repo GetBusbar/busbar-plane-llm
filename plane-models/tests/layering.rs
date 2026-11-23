@@ -259,8 +259,16 @@ fn file_stems(dir: &Path, suffix: &str) -> BTreeSet<String> {
 fn only_the_registry_depends_on_concrete_dialects() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let root = src.parent().unwrap();
-    let dialects = file_stems(&root.join("dialects"), ".toml");
-    let wire_names = file_stems(&root.join("tests/fixtures/wire-locks"), ".wire.json");
+    let mut dialects = file_stems(&root.join("dialects"), ".toml");
+    let mut wire_names = file_stems(&root.join("tests/fixtures/wire-locks"), ".wire.json");
+    // Ingress-only codecs have no provider mapping tables or upstream wire locks.
+    for (module, word) in [
+        ("ag_ui", "ag-ui"),
+        ("ui_message_stream", "ui-message-stream"),
+    ] {
+        dialects.insert(module.into());
+        wire_names.insert(word.into());
+    }
     let rules = Rules {
         src,
         dialects,

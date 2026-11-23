@@ -1,6 +1,6 @@
 # Wire protocols and cross-protocol translation
 
-Busbar just **listens**. Your client decides which protocol it speaks: OpenAI, Anthropic, Gemini, Bedrock, Cohere, or Responses, by which URL it calls, and Busbar accepts it. It implements all six protocols as both **ingress** (what your client speaks *to* Busbar) and **egress** (what Busbar speaks to your backend). When the two differ, Busbar translates through one internal format rich enough to hold every protocol's features, in both directions. Your client code never changes: it speaks its own native protocol and gets its own native responses back. Same-protocol passthrough preserves native fields, subject to configured rewrites such as model selection. Cross-protocol calls carry the fields the target can represent; see [translation behavior and limits](#what-lossless-means-here) before depending on a provider-specific feature.
+The models plane accepts eight caller dialects. Anthropic, OpenAI Chat, Gemini, Bedrock, Responses and Cohere can also serve pool members. AG-UI 1.0 and the Vercel AI SDK UI Message Stream are caller protocols for chat. Busbar authenticates the caller, resolves the pool and translates between the two protocols through the chat IR. Same-protocol calls preserve native fields subject to configured rewrites such as model selection.
 
 For a support chat UI, configure the application backend to call a supported model endpoint, such as `POST /v1/chat/completions`, using a pool the caller is granted. The models plane reads the request into its intermediate representation before selecting a wire encoding. A streaming response still belongs to a **request** unit: once admitted it finishes under the budget rule for requests. AG-UI (including CopilotKit) and the Vercel AI SDK `useChat` UI message stream are not native models dialects in this build. A UI using either needs an application-side adapter.
 
@@ -8,7 +8,7 @@ This document covers:
 
 1. [One protocol in, any backend out](#one-protocol-in-any-backend-out)
 1. [What "point any SDK at one URL" means in practice](#what-point-any-sdk-at-one-url-means)
-2. [The six protocols](#the-six-protocols), ingress route, auth carrier, SDK wiring, notes
+2. [The eight caller protocols](#the-eight-caller-protocols), ingress route, auth carrier, SDK wiring, notes
 3. [Body-model vs path-model ingress](#body-model-vs-path-model-ingress)
 4. [Cross-protocol translation](#cross-protocol-translation)
 5. [What survives translation and what does not](#what-survives-translation-and-what-does-not)
@@ -19,7 +19,7 @@ This document covers:
 
 ## One protocol in, any backend out
 
-<svg viewBox="0 0 760 434" role="img" aria-label="Any of six client protocols enters Busbar and is translated through a superset intermediate representation to reach any of six backend protocols, in both directions. When the client and backend speak the same protocol the hop is a byte-for-byte passthrough that skips the IR; cross-protocol hops are translated, and a few provider-only fields such as safetySettings, guardrailConfig, documents, previous_response_id, top_k and seed do not cross." style="width:100%;height:auto;max-width:760px;font-family:ui-sans-serif,system-ui,sans-serif;">
+<svg viewBox="0 0 760 434" role="img" aria-label="The six bidirectional provider dialects shown here can each serve any of the eight caller dialects through the chat IR. When the client and backend speak the same protocol the hop is a byte-for-byte passthrough that skips the IR; cross-protocol hops are translated, and a few provider-only fields such as safetySettings, guardrailConfig, documents, previous_response_id, top_k and seed do not cross." style="width:100%;height:auto;max-width:760px;font-family:ui-sans-serif,system-ui,sans-serif;">
   <defs>
     <marker id="ir-both" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
       <path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"/>
@@ -29,7 +29,7 @@ This document covers:
     </marker>
   </defs>
   <rect x="0" y="0" width="760" height="434" fill="#111a2e"/>
-  <text x="102" y="26" text-anchor="middle" fill="#94a3b8" font-size="12" font-weight="700" letter-spacing="0.04em">CLIENT SPEAKS</text>
+  <text x="102" y="26" text-anchor="middle" fill="#94a3b8" font-size="12" font-weight="700" letter-spacing="0.04em">PROVIDER SDK</text>
   <text x="658" y="26" text-anchor="middle" fill="#94a3b8" font-size="12" font-weight="700" letter-spacing="0.04em">BACKEND SPEAKS</text>
   <!-- passthrough lane: same protocol in and out bypasses the hub, byte-for-byte -->
   <line x1="184" y1="62" x2="576" y2="62" stroke="#a3e635" stroke-width="1.5" stroke-opacity="0.9" stroke-dasharray="5 4" marker-start="url(#pt-both)" marker-end="url(#pt-both)"/>
@@ -84,7 +84,7 @@ This document covers:
 
 *Same-protocol hops (an aligned in/out pair) are byte-for-byte passthrough and skip the IR; only cross-protocol hops are translated. A few provider-only fields (`safetySettings`, `guardrailConfig`, `documents`, `previous_response_id`, `top_k`, `seed`, ...) do not cross a protocol hop, see [What survives translation and what does not](#what-survives-translation-and-what-does-not).*
 
-Each request Busbar receives speaks **one** protocol, the one the client chose. You can pick *any* of the six on the way in, but a single request is exactly one of them. The important part: a pool has **no fixed input protocol**. It's just a routing target. So different clients can reach the *same* pool, each in its own protocol, and Busbar fans each request out to whichever backend in the pool serves it, translating both ways when they differ.
+The caller chooses one of eight dialects by its endpoint. A pool can serve requests from all eight. The pool selects the backend, and the models plane returns the answer in the caller’s dialect.
 
 Say you define a pool `fast` backed by Claude Opus (an `anthropic` backend) and GPT (an `openai` backend). Each of these clients can hit it natively, with no extra configuration:
 
@@ -96,6 +96,8 @@ Say you define a pool `fast` backed by Claude Opus (an `anthropic` backend) and 
 | Bedrock | `POST /model/fast/converse` | URL path | a Bedrock response |
 | Cohere | `POST /v2/chat` | body `{"model": "fast"}` | a Cohere response |
 | Responses | `POST /v1/responses` | body `{"model": "fast"}` | a Responses reply |
+| AG-UI | `POST /v1/ag-ui/fast` | URL path | an AG-UI run event stream |
+| useChat | `POST /v1/ui-message-stream/fast` | URL path | a UI Message Stream |
 
 Client 1 makes an **OpenAI** request to `fast`; client 2 makes a **Bedrock** request to the *same* `fast`. Each request carries one input protocol, its own, and gets its response back in that same protocol: the OpenAI client gets an OpenAI body even when Claude (Anthropic) answered. You never declare an "input protocol" on a pool; Busbar listens on all six and accepts whatever each client speaks.
 
@@ -118,7 +120,7 @@ Nothing else changes in your application code. The SDK still calls the same meth
 
 ---
 
-## The six protocols
+## The eight caller protocols
 
 ### `anthropic`, Anthropic Messages API
 
@@ -345,6 +347,22 @@ response = bedrock.converse(
 
 ---
 
+### AG-UI 1.0 and Vercel UI Message Stream
+
+Send JSON to `POST /v1/ag-ui/{pool}` or `POST /v1/ui-message-stream/{pool}` with a caller key in `Authorization: Bearer …`. The path selects the pool and both endpoints stream. Configure its members with one of the six provider protocols. A browser calling across origins needs the CORS responder on the listener, its exact origin, POST, and the request headers `authorization` and `content-type`. Expose `x-vercel-ai-ui-message-stream` when a browser needs to read that response header.
+
+An AG-UI client sends a `RunAgentInput` with `threadId`, `runId` and `messages`. A minimal run looks like this.
+
+```json
+{"threadId":"support","runId":"turn-1","messages":[{"id":"m1","role":"user","content":"Hello"}]}
+```
+
+The run opens with `RUN_STARTED` and echoes the request IDs. Text, reasoning and tool calls come from model events. The frontend executes its tools and returns the results on the next request. A completed run reports pending tool IDs and available token usage. `RUN_ERROR` signals a failed run. Model calls produce no agent state changes or interrupts. The models plane uses the AG-UI SDK protocol types. [AG-UI 1.0 lifecycle](https://docs.ag-ui.com/spec/1.0/events/lifecycle)
+
+Set the AI SDK chat transport's `api` to the UI Message Stream route. The request carries `messages[].parts`. Text, files, reasoning and completed tool parts enter chat history. Both endpoints accept frontend tool definitions, context entries and shared state. Grounding enters a user turn, with state written as JSON text so that every provider and prompt hook sees it. The UI response is SSE with `x-vercel-ai-ui-message-stream: v1`. It brackets a successful model call with `start-step` and `finish-step`, sends `finish`, then `[DONE]`. A continuation of the last assistant turn reuses its message ID. [Vercel AI SDK stream protocol](https://ai-sdk.dev/docs/ai-sdk-ui/stream-protocol)
+
+Both routes use the pool's normal hook, metering and audit paths. A representable field is translated. Losing an optional field emits a warning and records its path in `AUDIT_DEGRADED`. A malformed request or one whose meaning cannot survive translation receives HTTP 400 before upstream execution. After streaming begins, the caller receives an in-band error.
+
 ## Spec fidelity
 
 From 1.6.0, every ingress dialect above is held to the provider's **published, machine-readable**
@@ -436,7 +454,7 @@ above: the operation IS supported, this particular sub-op is not.
 
 ## Body-model vs path-model ingress
 
-The six protocols split into two groups based on where the target model (or pool name) lives in the request:
+The six provider protocols split into two groups based on where the target model (or pool name) lives in the request:
 
 ### Body-model protocols: `openai`, `responses`, `cohere`
 
@@ -444,12 +462,13 @@ The `"model"` field is in the JSON body. Busbar reads it, resolves it, and begin
 
 These three protocols share one ingress implementation (the plane's `exchange::arrive::arrive`, which the kernel calls for every request that no static route claims; it detects the dialect from the path and reads the model from the body). The only difference between them is the protocol name and the shape of their native error envelopes.
 
-### Path-model protocols: `gemini`, `bedrock`
+### Path-model protocols: `gemini`, `bedrock`, `ag-ui`, `ui-message-stream`
 
 The model and stream intent live in the URL, not the body:
 
 - **Gemini:** `/v1beta/models/{model}:generateContent` (non-stream) vs `/v1beta/models/{model}:streamGenerateContent` (stream). The model and action are packed into the last path segment separated by `:`. The plane's `arrive` takes the whole path and splits the last segment on its last colon.
 - **Bedrock:** `/model/{model_id}/converse` vs `/model/{model_id}/converse-stream`. Busbar determines stream intent from which route matched.
+- **Browser chat.** The last segment selects the pool on both browser routes. Both request a stream.
 
 Because the body does not carry `"model"` or `"stream"`, Busbar injects them into the parsed body before running the same pool-resolution and forwarding code as body-model protocols. This injection is internal: the upstream never sees it (the injected shim keys are stripped before the egress write).
 
@@ -588,13 +607,14 @@ These fields have no equivalent representation in the target protocol. A cross-p
 
 The tables below were **measured, not asserted**: each field was sent through Busbar to a same-protocol and a cross-protocol backend against a capture mock, and the egress wire bodies were diffed. **That measurement was made against 1.2.0 and has not been re-run since**, so on 1.6.0 read these rows as the engine's documented intent rather than a fresh reading. A 1.6.0 re-measurement is outstanding; the rows will carry its version and date when it lands. The most recent audit of the translation path (1.6.0, by code read plus an executed read/write round trip per protocol) is what produced [Closed in 1.6.0](#closed-in-160) above.
 
-Two things can happen to a field on a cross-protocol hop:
-
-1. **Dropped at the seam.** The field is provider-specific with no IR representation. It rides the `extra` passthrough map (which is why it survives same-protocol) and `extra` is cleared before a cross-protocol write.
-2. **Dropped by the target writer.** The field IS first-class in the IR, but the target protocol has no such knob (Anthropic has no `seed`; OpenAI has no `top_k`). Dropped with a `warn!` log.
+The models plane translates fields the target can represent. When an optional field has no representation, the reader or writer records the dropped path, emits a warning and supplies the path to the degraded audit record. When a request cannot be represented safely, the plane refuses it with HTTP 400.
 
 | Sent by | Field | Cross-protocol fate | What changes |
 |---|---|---|---|
+| AG-UI | Activity history, `resume`, unresolved provider file handles, unknown minor-version fields, message and tool annotations | Warn and record the dropped path | Activity and resume have no model action. Opaque file handles cannot be resolved across a pool. `forwardedProps` is accepted as opaque frontend data. |
+| AG-UI | Unsupported protocol major, malformed known fields, invalid JSON tool arguments | HTTP 400 | The model receives no translated request. |
+| UI Message Stream | Extra body keys, source and custom data parts in history | Warn and record the dropped path | Presentation-only history is omitted. Incomplete tool or approval states that cannot be replayed are refused with 400. |
+| Model answer to either caller | Logprobs and stop detail | Warn and record the dropped path | AG-UI also drops finish reasons outside its run outcomes. UI streams map the coarse finish reason and drop usage with audit. The meter still uses the provider's IR usage. |
 | OpenAI | `logprobs`, `top_logprobs` | **carried to Gemini** (`responseLogprobs`/`logprobs`), and the response data comes back in the caller's shape, streaming included; dropped toward backends with no logprobs concept (Anthropic, Bedrock; Cohere carries `logprobs` but has no `top_logprobs`), each drop with a `warn!` and recorded as a degraded control | per-token probabilities work across the OpenAI/Gemini pair |
 | OpenAI | `logit_bias` | dropped at seam | token steering unavailable (token IDs are tokenizer-specific anyway) |
 | OpenAI | `store`, `metadata`, `service_tier` | carried where the target has the field (`store` to Gemini and Responses; `metadata` to Responses, Gemini `labels` and Bedrock `requestMetadata`; `service_tier` to Anthropic and Responses); dropped at seam elsewhere (recorded as a degraded control) | bookkeeping and tier hints reach only the targets that model them |
@@ -840,7 +860,7 @@ The application code is identical in both cases.
 
 ## Protocol compatibility matrix
 
-The IR is a superset every reader maps into and every writer maps out of, and the protocol registry constructs all six reader/writer pairs, so every ingress can target every egress.
+The chat IR connects all eight callers to the six provider protocols. Each translated pair follows the field rules above.
 
 | Ingress ↓ / Egress → | `anthropic` | `openai` | `gemini` | `bedrock` | `responses` | `cohere` |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|
@@ -850,6 +870,8 @@ The IR is a superset every reader maps into and every writer maps out of, and th
 | `bedrock` | translated | translated | translated | passthrough | translated | translated |
 | `responses` | translated | translated | translated | translated | passthrough | translated |
 | `cohere` | translated | translated | translated | translated | translated | passthrough |
+| `ag-ui` | translated | translated | translated | translated | translated | translated |
+| `ui-message-stream` | translated | translated | translated | translated | translated | translated |
 
 "Passthrough" means the request and response bodies are forwarded byte-for-byte on the wire. Nothing is re-encoded before it reaches the client. It does NOT mean no IR round-trip: as "Same-protocol passthrough" above describes, the response side still decodes each frame through the IR as a usage side-channel; only the re-encode is skipped. "Translated" means the request and each response frame passes through the IR AND is re-serialized from it. Both paths produce valid wire output in the ingress protocol.
 
@@ -867,3 +889,5 @@ A heterogeneous pool (members spanning more than one egress protocol) emits a wa
 | `cohere` | `POST /v2/chat` | `http://busbar:8080` | `Authorization: Bearer` |
 | `gemini` | `POST /v1[beta]/models/{model}:generateContent[Stream]` | `http://busbar:8080` (via `api_endpoint`) | `x-goog-api-key` |
 | `bedrock` | `POST /model/{model_id}/converse[-stream]` | `http://busbar:8080` (via `endpoint_url`) | SigV4, with keys: minted `aws_access_key_id`/`aws_secret_access_key` (verified by Busbar); open mode: `auth.chain: []` (+ `pools.upstream_credentials: passthrough` to forward creds) |
+| `ag-ui` | `POST /v1/ag-ui/{pool}` | AG-UI run endpoint | Bearer caller key |
+| `ui-message-stream` | `POST /v1/ui-message-stream/{pool}` | useChat transport `api` | Bearer caller key |

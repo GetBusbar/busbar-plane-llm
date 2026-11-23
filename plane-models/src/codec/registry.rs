@@ -28,12 +28,28 @@ register!(
     cohere
 );
 
-/// This plane's own declaration of `name`, read off [`DECLS`]. Every codec lookup by dialect name
-/// (path-model shape, array-stream shim key, native tool-id prefix, provider-metadata reporter) is a
-/// fact about one of these six dialects, so it reads this table, never the host's registry.
+/// The local declaration for a provider or a caller, including its ingress wire codec.
 #[must_use]
 pub fn decl_of(name: &str) -> Option<&'static crate::codec::protocol::ProtocolDecl> {
-    DECLS.iter().copied().find(|d| d.name == name)
+    super::proto_codec::entry_of(name).map(|e| e.decl)
+}
+
+/// Ingress-only registrations own neither provider configuration nor a D_DIALECT word.
+pub(crate) const CALLERS: &[&super::ir::caller::Caller] =
+    &[&super::ag_ui::CALLER, &super::ui_message_stream::CALLER];
+
+pub(crate) fn arrivals() -> impl Iterator<Item = &'static super::protocol::ProtocolDecl> {
+    CALLERS
+        .iter()
+        .map(|c| c.entry.decl)
+        .chain(DECLS.iter().copied())
+}
+
+pub(crate) fn stream_headers(name: &str) -> &'static [(&'static str, &'static str)] {
+    CALLERS
+        .iter()
+        .find(|c| c.entry.decl.name == name)
+        .map_or(&[], |c| c.headers)
 }
 
 /// Account-wide rate-limit headers are private on every lane.
@@ -121,7 +137,9 @@ pub(crate) fn model_source(
     query: Option<&str>,
     body: &[u8],
 ) -> Result<super::ir::arrival::ModelSource, super::ir::arrival::PathError> {
-    if decl.name == gemini::DECL.name {
+    if let Some(caller) = CALLERS.iter().find(|c| c.entry.decl.name == decl.name) {
+        caller.path.model_source(path)
+    } else if decl.name == gemini::DECL.name {
         gemini::model_source(path, query, body)
     } else if decl.name == bedrock::DECL.name {
         bedrock::model_source(path, body)
@@ -173,6 +191,8 @@ pub(crate) const ROUTES: &[super::ir::surface::Route] = &[
     super::ir::surface::ADMIN_POOLS,
     super::ir::surface::ADMIN_MODELS,
     anthropic::routes::COUNT_TOKENS,
+    super::ag_ui::CALLER.route,
+    super::ui_message_stream::CALLER.route,
 ];
 
 /// The head rung of the dialect ladder (`arrive::detect`; 1.5.5 proto/detect.rs), in its order, as the

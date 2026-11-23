@@ -25,7 +25,7 @@ pub(crate) use crate::codec::registry::PROVIDERS as DIALECTS;
 /// The row for one dialect, by name.
 #[must_use]
 pub fn dialect(name: &str) -> Option<&'static Dialect> {
-    crate::codec::decl_of(name).map(|d| d.provider)
+    DIALECTS.iter().find(|d| d.name == name)
 }
 
 /// The request head fields no far end is handed, whatever the dialect: hop-by-hop fields (the connection's,

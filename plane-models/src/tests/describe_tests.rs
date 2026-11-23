@@ -131,6 +131,8 @@ fn no_two_declared_routes_conflict_in_core_s_router() {
     }
     // The 1.5.5 convenience surfaces keep their paths; they share their first segment's name.
     let paths: BTreeSet<&str> = ROUTES.iter().map(|r| r.path).collect();
+    assert!(paths.contains("/v1/ag-ui/{pool}"));
+    assert!(paths.contains("/v1/ui-message-stream/{pool}"));
     assert!(paths.contains("/{name}/v1/messages"));
     assert!(paths.contains("/{name}/{model}/v1/messages"));
 }
@@ -703,7 +705,12 @@ fn the_head_rules_are_the_ladders_head_rung() {
         .filter(|r| !read_by_ladder(r.id))
         .map(|r| r.path)
         .collect();
-    for path in ["/{name}/v1/messages", "/{name}/{model}/v1/messages"] {
+    for path in [
+        "/{name}/v1/messages",
+        "/{name}/{model}/v1/messages",
+        "/v1/ag-ui/{pool}",
+        "/v1/ui-message-stream/{pool}",
+    ] {
         assert!(unread.contains(&path), "{path} is read ahead of the ladder");
     }
     for path in [

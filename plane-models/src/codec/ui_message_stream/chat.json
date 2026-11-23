@@ -1,0 +1,10 @@
+{
+  "id":"chat-1","trigger":"submit-message",
+  "messages":[
+    {"id":"u","role":"user","parts":[{"type":"text","text":"Weather?"}]},
+    {"id":"a","role":"assistant","parts":[
+      {"type":"tool-weather","toolCallId":"c","state":"output-available","input":{"city":"Seattle"},"output":{"temp":12},"callProviderMetadata":{"busbar":{"signature":"signed"}}},
+      {"type":"data-panel","data":{"view":"forecast"}}
+    ]}
+  ]
+}

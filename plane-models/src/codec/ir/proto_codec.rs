@@ -277,6 +277,25 @@ pub trait ProtocolReader: Send + Sync {
 }
 
 pub trait ProtocolWriter: Send + Sync {
+    /// A client needs an explicit terminal IR event to distinguish completion from a cut.
+    fn requires_terminal_event(&self) -> bool {
+        false
+    }
+
+    /// An encoding error on an already-open stream, when the caller has a native error chunk.
+    fn encoding_error_frame(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        _error: &IrError,
+    ) -> Option<(String, serde_json::Value)> {
+        None
+    }
+
+    /// The client carries opaque signatures on tool calls between turns.
+    fn carries_tool_signatures(&self) -> bool {
+        false
+    }
+
     /// The delta member a plain text delta of stream block `index` is written under, when this
     /// writer's whole answer to that event is the one chunk [`StreamFraming::write_text_chunk`]
     /// frames; `None` (the default) sends every event through
@@ -923,6 +942,7 @@ pub fn entry_of(name: &str) -> Option<&'static DialectEntry> {
     crate::codec::DIALECTS
         .iter()
         .copied()
+        .chain(crate::codec::registry::CALLERS.iter().map(|c| c.entry))
         .find(|d| d.decl.name == name)
 }
 

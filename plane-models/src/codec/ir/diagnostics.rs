@@ -79,6 +79,9 @@ pub const EVENTSTREAM_FRAME_OVERSIZE: Diagnostic = Diagnostic { code: 9006 };
 /// Provider metadata did not cross.
 pub const PROTO_DROP_PROVIDER_METADATA: Diagnostic = Diagnostic { code: 7088 };
 
+/// A caller requested an unsupported protocol major version.
+pub const UNSUPPORTED_PROTOCOL_VERSION: Diagnostic = Diagnostic { code: 7180 };
+
 /// Every number this plane declares, ascending: the 1.5.5 lane-engine numbers (5001-5031) kept in the
 /// catalog with the codec's own. The drift test holds it equal to `docs/diagnostics.json`'s live rows
 /// and to [`crate::describe::ERRORS`].
@@ -117,6 +120,7 @@ pub static DIAGNOSTICS: &[Diagnostic] = &[
     IR_DROP_UNMODELED_KEYS,
     IR_TRUNCATE_STOP_SEQUENCES,
     PROTO_DROP_PROVIDER_METADATA,
+    UNSUPPORTED_PROTOCOL_VERSION,
     EVENTSTREAM_EVENTTYPE_HEADER_OVERSIZE,
     EVENTSTREAM_EXCEPTIONTYPE_HEADER_OVERSIZE,
     EVENTSTREAM_FRAME_OVERSIZE,

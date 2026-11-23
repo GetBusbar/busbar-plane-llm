@@ -84,7 +84,9 @@ macro_rules! dialect_identity {
     };
 }
 
+mod ag_ui;
 pub(crate) mod registry;
+mod ui_message_stream;
 pub(crate) use registry::DIALECTS;
 pub use registry::{decl_of, DECLS};
 
