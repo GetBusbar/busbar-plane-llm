@@ -787,38 +787,34 @@ impl BedrockWriter {
 
                 let written_before = content_arr.len();
                 match block {
-                    b @ crate::codec::ir::IrBlock::Text { .. }
-                        if b.as_search_result().is_some() =>
-                    {
-                        if let Some(sr) = b.as_search_result() {
-                            content_arr.push(super::write_bedrock_search_result(&sr));
-                        }
-                    }
-                    b @ crate::codec::ir::IrBlock::Text { .. } if b.is_citation_carrier() => {
-                        crate::codec::drops::writer_drop!(
-                            crate::codec::drops::TEXT,
-                            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                            [],
-                            "dropping citations with no text on Bedrock egress: blank text is \
-                             rejected (COH-17)"
-                        );
-                    }
-                    crate::codec::ir::IrBlock::Text {
+                    b @ crate::codec::ir::IrBlock::Text {
                         text, citations, ..
                     } => {
-                        let cits: Vec<Value> = citations
-                            .iter()
-                            .filter_map(super::write_bedrock_citation)
-                            .collect();
-                        if cits.is_empty() {
-                            content_arr.push(json!({ (keys::TEXT): text }));
+                        if let Some(sr) = b.as_search_result() {
+                            content_arr.push(super::write_bedrock_search_result(&sr));
+                        } else if b.is_citation_carrier() {
+                            crate::codec::drops::writer_drop!(
+                                crate::codec::drops::TEXT,
+                                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                                [],
+                                "dropping citations with no text on Bedrock egress: blank text is \
+                                 rejected (COH-17)"
+                            );
                         } else {
-                            content_arr.push(json!({
-                                (super::CITATIONS_CONTENT): {
-                                    (keys::CONTENT): [{ (keys::TEXT): text }],
-                                    (keys::CITATIONS): cits
-                                }
-                            }));
+                            let cits: Vec<Value> = citations
+                                .iter()
+                                .filter_map(super::write_bedrock_citation)
+                                .collect();
+                            if cits.is_empty() {
+                                content_arr.push(json!({ (keys::TEXT): text }));
+                            } else {
+                                content_arr.push(json!({
+                                    (super::CITATIONS_CONTENT): {
+                                        (keys::CONTENT): [{ (keys::TEXT): text }],
+                                        (keys::CITATIONS): cits
+                                    }
+                                }));
+                            }
                         }
                     }
                     crate::codec::ir::IrBlock::ToolUse {
@@ -837,15 +833,12 @@ impl BedrockWriter {
                             let _block_origin = crate::codec::drops::child_scope(block_index);
 
                             match inner_block {
-                                b @ crate::codec::ir::IrBlock::Text { .. }
-                                    if b.as_search_result().is_some() =>
-                                {
+                                b @ crate::codec::ir::IrBlock::Text { text, .. } => {
                                     if let Some(sr) = b.as_search_result() {
                                         inner_content.push(super::write_bedrock_search_result(&sr));
+                                    } else {
+                                        inner_content.push(json!({ (keys::TEXT): text }));
                                     }
-                                }
-                                crate::codec::ir::IrBlock::Text { text, .. } => {
-                                    inner_content.push(json!({ (keys::TEXT): text }));
                                 }
 
                                 crate::codec::ir::IrBlock::HostedToolRecord { .. } => {

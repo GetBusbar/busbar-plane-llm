@@ -340,6 +340,87 @@ fn anthropic_search_result_block_carry() {
     );
 }
 
+#[test]
+fn anthropic_search_result_dom_and_direct_writers_preserve_parts() {
+    let block = crate::codec::ir::IrBlock::search_result(
+        "https://kb.example/a",
+        "Article A",
+        ["", "first line\nsecond line", "Été 🧾"],
+        Some(serde_json::json!({"enabled": true})),
+        None,
+    );
+    let dom = super::write_block_in_context(&block, false);
+    let mut bytes = Vec::new();
+    super::put_block(&mut bytes, &block);
+    let direct: super::Value = crate::codec::json::parse(&bytes).expect("write valid JSON");
+    let expected = serde_json::json!({
+        "type": "search_result",
+        "source": "https://kb.example/a",
+        "title": "Article A",
+        "content": [
+            {"type": "text", "text": ""},
+            {"type": "text", "text": "first line\nsecond line"},
+            {"type": "text", "text": "Été 🧾"}
+        ],
+        "citations": {"enabled": true}
+    });
+    assert_eq!(super::legacy::from_contract(&dom).unwrap(), expected);
+    assert_eq!(super::legacy::from_contract(&direct).unwrap(), expected);
+}
+
+#[test]
+fn anthropic_search_results_with_empty_headers_keep_their_content_arrays() {
+    use serde_json::{json, Value};
+
+    // A genuine citation carrier is still filtered where an empty text part is rejected.
+    let citation_carrier = json!({
+        "type": "text", "text": "", "citations": [{
+            "type": "web_search_result_location",
+            "title": "Source", "url": "https://kb.example/a",
+            "cited_text": "Snippet", "encrypted_index": "opaque"
+        }]
+    });
+    for parts in [json!([]), json!([{"type": "text", "text": ""}])] {
+        let search_result = json!({
+            "type": "search_result",
+            "source": "",
+            "title": "",
+            "content": parts,
+            "citations": {"enabled": true}
+        });
+        let body = json!({
+            "model": "m", "max_tokens": 64,
+            "messages": [
+                {"role": "user", "content": [search_result.clone(), citation_carrier.clone()]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "kb", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1",
+                     "content": [search_result.clone(), citation_carrier.clone()]}
+                ]}
+            ]
+        });
+        let mut ir = AnthropicReader.read_request(&body).expect("read request");
+        ir.extra.clear();
+
+        let dom = |block| -> Value {
+            super::legacy::from_contract(&super::write_block_in_context(block, false))
+                .expect("write DOM")
+        };
+        let expected_content = json!([search_result.clone()]);
+        assert_eq!(dom(&ir.messages[0].content[0]), search_result);
+        assert_eq!(dom(&ir.messages[2].content[0])["content"], expected_content);
+
+        let direct = anthropic_writer().write_request(crate::codec::test_host::HOST, &ir);
+        assert_eq!(direct["messages"][0]["content"], expected_content);
+        assert_eq!(
+            direct["messages"][2]["content"][0]["content"],
+            expected_content
+        );
+    }
+}
+
 /// usage.server_tool_use.web_search_requests / usage.service_tier — Anthropic usage attribution now
 /// modelled on `IrUsageDetail`, so both survive a buffered response round-trip.
 #[test]

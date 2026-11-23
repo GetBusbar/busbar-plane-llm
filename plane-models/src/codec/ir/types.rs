@@ -646,8 +646,8 @@ pub enum IrBlock {
 pub struct IrSearchResultParts<'a> {
     pub source: &'a str,
     pub title: &'a str,
-    /// The passage text: the block's text parts joined with `\n`, the header line stripped.
-    pub body: &'a str,
+    /// The original text parts in citation index order, borrowed from the flattened IR text.
+    pub parts: Vec<&'a str>,
     /// The block's `citations` switch (`{"enabled": bool}`) verbatim, when the caller sent one.
     pub citations_config: Option<&'a Value>,
 }
@@ -682,38 +682,45 @@ impl IrBlock {
     /// then the passage), carrying one provenance citation of kind `search_result_location` with no
     /// location indices (which tells it apart from an answer's search-result citation, which always has
     /// them).
-    pub fn search_result(
+    pub fn search_result<T: AsRef<str>>(
         source: &str,
         title: &str,
-        body: String,
+        parts: impl IntoIterator<Item = T>,
         citations_config: Option<Value>,
         cache_control: Option<CacheControl>,
     ) -> IrBlock {
         let header = search_result_header(source, title);
-        let header_len: usize = header.iter().map(|piece| piece.len()).sum();
-        // The header line goes in front of the passage inside the passage's own allocation.
-        let mut text = body;
-        if header_len > 0 {
-            let had_body = !text.is_empty();
-            text.reserve(header_len + usize::from(had_body));
-            if had_body {
-                text.insert(0, '\n');
-            }
-            for piece in header.iter().rev() {
-                text.insert_str(0, piece);
-            }
+        let mut text = String::new();
+        for piece in header {
+            text.push_str(piece);
         }
-        let citations = if source.is_empty() && title.is_empty() {
-            Vec::new()
-        } else {
-            vec![IrCitation {
-                kind: Some(crate::codec::keys::SEARCH_RESULT_LOCATION.to_string()),
-                title: (!title.is_empty()).then(|| title.to_string()),
-                url: (!source.is_empty()).then(|| source.to_string()),
-                raw: citations_config,
-                ..Default::default()
-            }]
-        };
+        if !text.is_empty() {
+            text.push('\n');
+        }
+
+        let body_start = text.len();
+        let mut part_lengths = Vec::new();
+        for (i, part) in parts.into_iter().enumerate() {
+            let part = part.as_ref();
+            if i > 0 {
+                text.push('\n');
+            }
+            text.push_str(part);
+            part_lengths.push(part.len());
+        }
+        // Keep the flattened text unchanged for dialects without a search-result block.
+        if text.len() == body_start && body_start > 0 {
+            text.pop();
+        }
+
+        let citations = vec![IrCitation {
+            kind: Some(crate::codec::keys::SEARCH_RESULT_LOCATION.to_string()),
+            title: (!title.is_empty()).then(|| title.to_string()),
+            url: (!source.is_empty()).then(|| source.to_string()),
+            raw: citations_config,
+            search_result_part_lengths: Some(part_lengths),
+            ..Default::default()
+        }];
         IrBlock::Text {
             text,
             cache_control,
@@ -750,16 +757,41 @@ impl IrBlock {
         let after_header = header
             .iter()
             .try_fold(text.as_str(), |rest, piece| rest.strip_prefix(piece));
-        let body = match after_header {
-            Some("") => "",
-            _ => after_header
-                .and_then(|t| t.strip_prefix('\n'))
-                .unwrap_or(text),
+        let parts = if let Some(lengths) = c.search_result_part_lengths.as_deref() {
+            let mut rest = after_header?;
+            if header.iter().any(|piece| !piece.is_empty()) && !rest.is_empty() {
+                rest = rest.strip_prefix('\n').filter(|body| !body.is_empty())?;
+            }
+            let mut parts = Vec::with_capacity(lengths.len());
+            for (i, &len) in lengths.iter().enumerate() {
+                // A boundary can be stale if a caller rewrites the IR text. Verify the byte
+                // offset, UTF-8 alignment and separator before reconstructing native parts.
+                let (part, tail) = rest.split_at_checked(len)?;
+                parts.push(part);
+                rest = if i + 1 == lengths.len() {
+                    tail
+                } else {
+                    tail.strip_prefix('\n')?
+                };
+            }
+            if !rest.is_empty() {
+                return None;
+            }
+            parts
+        } else {
+            // Older search-result citations represent the entire body as one part.
+            let body = match after_header {
+                Some("") => "",
+                _ => after_header
+                    .and_then(|t| t.strip_prefix('\n'))
+                    .unwrap_or(text),
+            };
+            vec![body]
         };
         Some(IrSearchResultParts {
             source,
             title,
-            body,
+            parts,
             citations_config: c.raw.as_ref(),
         })
     }
@@ -977,6 +1009,9 @@ pub struct IrCitation {
     /// Verbatim source citation object for byte-exact same-protocol re-emission (Anthropic, and the
     /// Gemini `citationSources[]` entry). `None` for a citation synthesized from neutral fields.
     pub raw: Option<Value>,
+    /// Byte lengths of the supplied search-result text parts, excluding inserted newlines.
+    /// Only synthetic search-result provenance carries these. An empty list means zero parts.
+    pub search_result_part_lengths: Option<Vec<usize>>,
     /// BED-14: the web source's domain (Converse `web` location `domain`). Bedrock only.
     pub domain: Option<String>,
     /// A citation of an uploaded file (Responses `file_citation` / `container_file_citation` / `file_path`).
