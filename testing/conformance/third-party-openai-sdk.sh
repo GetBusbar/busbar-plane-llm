@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Suite llm-openai-sdk: the official OpenAI SDK's own test suite as a third-party judge, run AS ITS AUTHORS PROVIDE IT
-# on the conformance build machine (line `conf`, /srv/eb/conformance). Third-party suites are exempt from the
+# on the conformance build machine (the conformance-product job). Third-party suites are exempt from the
 # no-Python rule only there; this launcher is never run on a developer's Mac.
 #
 # Judge: openai/openai-python v3.56.0 (de5720ee96e6b8da24a4b6116e92bb24adda70fd, Apache-2.0; Stainless), its own
@@ -31,7 +31,7 @@ tp_setup "${CONFORMANCE_SUITE:-llm-openai-sdk}"
 
 SDK="$TP_HOME/src/openai-python"
 SDK=$(tp_source openai-python "$SDK" https://github.com/openai/openai-python de5720ee96e6b8da24a4b6116e92bb24adda70fd)
-export PATH="/srv/eb/conformance/uv/bin:$PATH" UV_CACHE_DIR="/srv/eb/conformance/uv/cache"
+tp_uv openai-python
 # the judge pins its interpreter in .python-version; that exact version is installed and no other is fetched
 ( cd "$SDK" && uv python install "$(cat .python-version)" ) > "$CONFORMANCE_OUT/interpreter-install.log" 2>&1
 export UV_PYTHON_DOWNLOADS=never
