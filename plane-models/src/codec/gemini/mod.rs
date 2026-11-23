@@ -51,9 +51,11 @@ mod writer;
 pub(crate) use citations::GeminiCitationState;
 use citations::*;
 pub use framer::GeminiJsonArrayFramer;
+pub(crate) use reader::observe_native_stream_usage;
 use schema::*;
 pub(crate) use slots::prepare_validated_tool_choice;
 use slots::*;
+pub(crate) use usage::StreamUsage;
 use usage::*;
 
 /// The query pair a Gemini request carries to ask for event-framed chunks, written on the far-end
