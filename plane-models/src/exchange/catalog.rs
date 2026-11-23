@@ -20,7 +20,7 @@ pub const BETA_PATH: &str = "/v1beta/models";
 /// The listing route every dialect shares.
 pub const PATH: &str = "/v1/models";
 /// OpenAI's single-model lookup, using only the caller-visible catalog names.
-pub const MODEL_PATH_PREFIX: &str = "/v1/models/";
+const MODEL_PATH_PREFIX: &str = "/v1/models/";
 
 /// What the caller reads: the status, the head fields and the body.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -26,7 +26,7 @@ pub struct Dialect {
 
 /// The upstream answer head fields describing the operator's own account or connection, in every
 /// dialect: the cookies a far end (or its CDN) sets for busbar's connection.
-pub const ACCOUNT_RESPONSE_HEADERS: &[&str] = &["set-cookie", "set-cookie2"];
+const ACCOUNT_RESPONSE_HEADERS: &[&str] = &["set-cookie", "set-cookie2"];
 
 /// The upstream answer head field families reporting the operator's account-wide rate-limit state
 /// (`x-ratelimit-remaining-tokens`, `anthropic-ratelimit-requests-limit`, ...), in every dialect: one
