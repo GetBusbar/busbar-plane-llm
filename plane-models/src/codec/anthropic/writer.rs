@@ -812,7 +812,15 @@ fn write_request(req: &crate::codec::ir::IrRequest, caps: &LaneCaps) -> Result<V
         let Some(mut schema) = rf.schema.as_ref().and_then(legacy::to_contract) else {
             return Err(json_output_refused(JSON_OUTPUT_WITHOUT_SCHEMA));
         };
-        close_object_schemas(&mut schema);
+        if close_object_schemas(&mut schema) {
+            crate::codec::drops::writer_drop!(
+                crate::codec::drops::RESPONSE_FORMAT,
+                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                [],
+                "replacing explicit additionalProperties in the response schema with false. \
+                 Anthropic structured outputs require closed objects"
+            );
+        }
 
         if let (Some(desc), Some(obj)) = (&rf.description, schema.as_object_mut()) {
             obj.entry(keys::DESCRIPTION).or_insert_with(|| json!(desc));
