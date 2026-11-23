@@ -192,24 +192,13 @@ pub(super) fn read_bedrock_citation(c: &Value) -> crate::codec::ir::IrCitation {
             ),
             None => (None, None, None, None, None),
         });
-    let quoted: Vec<&str> = c
-        .get(super::SOURCE_CONTENT)
-        .and_then(|s| s.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|p| p.get(keys::TEXT).and_then(|t| t.as_str()))
-                .collect()
-        })
-        .unwrap_or_default();
-
     let domain = member(keys::WEB)
         .and_then(|m| m.get(keys::DOMAIN))
         .and_then(|d| d.as_str())
         .map(String::from);
-    crate::codec::ir::IrCitation {
+    let mut citation = crate::codec::ir::IrCitation {
         domain,
         kind: kind.map(String::from),
-        cited_text: (!quoted.is_empty()).then(|| quoted.concat()),
         title: c
             .get(keys::TITLE)
             .and_then(|t| t.as_str())
@@ -221,31 +210,47 @@ pub(super) fn read_bedrock_citation(c: &Value) -> crate::codec::ir::IrCitation {
         encrypted_index: None,
         raw: None,
         ..Default::default()
+    };
+    if let Some(parts) = c.get(super::SOURCE_CONTENT).and_then(|s| s.as_array()) {
+        for text in parts
+            .iter()
+            .filter_map(|p| p.get(keys::TEXT).and_then(|t| t.as_str()))
+        {
+            // Even an empty text member is a present quote. Append straight into the IR field;
+            // there is no temporary list of fragments or second concatenation allocation.
+            citation
+                .cited_text
+                .get_or_insert_with(String::new)
+                .push_str(text);
+        }
     }
+    citation
 }
 
 /// Read a `citationsContent` block (`{content: [{text}], citations: [Citation]}`) into one IR
 /// `Text` block with the cited answer text and its citations (BED-01).
 pub(super) fn read_bedrock_citations_content(v: &Value) -> crate::codec::ir::IrBlock {
-    let text: String = v
-        .get(keys::CONTENT)
-        .and_then(|c| c.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|p| p.get(keys::TEXT).and_then(|t| t.as_str()))
-                .collect::<Vec<_>>()
-                .concat()
-        })
-        .unwrap_or_default();
-    let citations = v
-        .get(keys::CITATIONS)
-        .and_then(|c| c.as_array())
-        .map(|a| a.iter().map(read_bedrock_citation).collect())
-        .unwrap_or_default();
-    crate::codec::ir::IrBlock::Text {
-        text,
+    let mut block = crate::codec::ir::IrBlock::Text {
+        text: String::new(),
         cache_control: None,
-        citations,
+        citations: Vec::new(),
         refusal: false,
+    };
+    if let crate::codec::ir::IrBlock::Text {
+        text, citations, ..
+    } = &mut block
+    {
+        if let Some(parts) = v.get(keys::CONTENT).and_then(|c| c.as_array()) {
+            for part in parts
+                .iter()
+                .filter_map(|p| p.get(keys::TEXT).and_then(|t| t.as_str()))
+            {
+                text.push_str(part);
+            }
+        }
+        if let Some(entries) = v.get(keys::CITATIONS).and_then(|c| c.as_array()) {
+            citations.extend(entries.iter().map(read_bedrock_citation));
+        }
     }
+    block
 }
