@@ -10,7 +10,6 @@
 //! The tables are plain data so a test reads them without a host; [`describe`] writes them through the
 //! SDK's `Describe`, the one writer.
 
-use busbar_contract::plane::metric_labels;
 use busbar_plugin_abi::plane::{self, tag, DaFamilyRec, RouteCallerRec, RouteRec, UsageClassRec};
 use busbar_plugin_abi::plugin::Describe;
 use busbar_plugin_abi::records::{tag as rec, Pod, Reply, Writer};
@@ -655,85 +654,6 @@ pub(crate) fn provider_schema() -> String {
     schema.to_string()
 }
 
-/// THE METRIC WORDS THIS PLANE OWNS ON CORE'S SERIES (D287, one `D_METRIC_LABEL` item each): the label
-/// key core publishes a member set under (`pool`) and one member under (`model`), the name of this plane's
-/// producer drive in core's timing series, and the help text of every family whose help spells those
-/// words. Each `(slot, word)` is a slot `busbar_contract::plane::metric_labels` names and the word the
-/// 1.5.5 exposition carries there, byte for byte (core's catalogue spelled them until this plane did).
-pub(crate) const METRIC_LABELS: &[(&str, &str)] = &[
-    (metric_labels::MEMBER_SET_LABEL, "pool"),
-    (metric_labels::MEMBER_LABEL, "model"),
-    (metric_labels::PRODUCER_DRIVE, "LlmProducerDrive"),
-    (
-        "help.busbar_requests_total",
-        "Total ingress requests, by ingress protocol, pool, and outcome",
-    ),
-    (
-        "help.busbar_plane_requests_total",
-        "Total mounted-plane requests, by plane, ingress protocol, pool, and outcome",
-    ),
-    (
-        "help.busbar_lane_request_duration_seconds",
-        "Request duration in seconds by lane, labelled pool, target, model and instance",
-    ),
-    (
-        "help.busbar_upstream_attempts_total",
-        "Upstream call attempts, by pool and lane",
-    ),
-    (
-        "help.busbar_upstream_failures_total",
-        "Upstream failures, by pool, lane, and breaker disposition",
-    ),
-    (
-        "help.busbar_breaker_trips_total",
-        "Circuit-breaker trips, by pool and lane",
-    ),
-    (
-        "help.busbar_failovers_total",
-        "Failover events, by pool and reason",
-    ),
-    (
-        "help.busbar_route_policy_selections_total",
-        "Requests whose routing policy produced a ranked order, by policy name and pool",
-    ),
-    (
-        "help.busbar_route_policy_rejections_total",
-        "Requests deliberately rejected by the routing policy's reject verb, by policy name, pool, and status",
-    ),
-    (
-        "help.busbar_request_phase_duration_seconds",
-        "Request phase duration observations, by plane, phase, pool, ingress protocol and outcome; exported as the request phase count, sum, error and bin counters",
-    ),
-    (
-        "help.busbar_bucket_tokens",
-        "Per-(bucket, model, tier) tokens in the bucket's current budget window (key buckets add the key's mint labels, budget-group buckets add group and window; derived from the token ledger at scrape time)",
-    ),
-    (
-        "help.busbar_lane_state",
-        "Per-(pool,lane) circuit-breaker health: 0=healthy, 1=half-open, 2=tripped (scrape-time)",
-    ),
-    (
-        "help.busbar_lane_available",
-        "Per-(pool,lane) availability from the shared classify taxonomy: 1 = would admit, 0 = unavailable for any reason (breaker/capacity/dead/budget) (scrape-time)",
-    ),
-    (
-        "help.busbar_lane_recovery_hint_ms",
-        "Per-(pool,lane) honest lower bound (ms) on when an unavailable lane could next serve; 0 when available or no self-recovery basis (scrape-time)",
-    ),
-    (
-        "help.busbar_lane_inflight",
-        "Per-(pool,lane) in-flight requests (held concurrency permits) (scrape-time)",
-    ),
-    (
-        "help.busbar_lane_available_permits",
-        "Per-(pool,lane) available concurrency permits for a BOUNDED lane (scrape-time; unbounded lanes emit no sample)",
-    ),
-    (
-        "help.busbar_pool_queued",
-        "Per-pool requests currently parked in the on_exhausted queue bounded wait (scrape-time)",
-    ),
-];
-
 /// One describe item body: the fixed record, then its tail (text or nested records).
 fn body_of<T: Pod>(rec: &T, tail: &[u8]) -> Vec<u8> {
     let mut body = rec.as_bytes().to_vec();
@@ -790,13 +710,6 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
         });
     }
     d.item(tag::D_SESSION_CEILING_S, &session_ceiling_item());
-    for &(slot, word) in METRIC_LABELS {
-        // A row that does not fit sets the Describe's own full flag; nothing to do here.
-        d.item_nested(tag::D_METRIC_LABEL, |w| {
-            w.put_text(tag::ML_SLOT, slot)?;
-            w.put_text(tag::ML_WORD, word)
-        });
-    }
     for &(key, name) in LABEL_FACTS {
         let rec = plane::KeyDeclRec {
             key,

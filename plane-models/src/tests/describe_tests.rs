@@ -703,7 +703,7 @@ fn the_head_rules_are_the_ladders_head_rung() {
         .filter(|r| !read_by_ladder(r.id))
         .map(|r| r.path)
         .collect();
-    for path in ["/{name}/v1/messages", "/{name}/{model}/v1/messages"] {
+    for path in ["/{pool}/v1/messages", "/{provider}/{model}/v1/messages"] {
         assert!(unread.contains(&path), "{path} is read ahead of the ladder");
     }
     for path in [
@@ -768,65 +768,4 @@ fn every_route_states_its_money_units() {
             );
         }
     }
-}
-
-/// THE PLANE STATES THE METRIC WORDS CORE'S SERIES CARRY (D287, D_METRIC_LABEL 0x01B5 with nested ML_SLOT
-/// 0x01B6 and ML_WORD 0x01B7): the `pool` and `model` label keys, its producer drive's name and the help
-/// text of every family that spells them, each a pair the loader keeps (`metric_labels::pair_ok`), each
-/// slot once, the words the 1.5.5 exposition carries.
-#[test]
-fn the_plane_states_the_metric_words_of_core_s_series() {
-    use busbar_contract::plane::metric_labels;
-    assert_eq!(
-        (tag::D_METRIC_LABEL, tag::ML_SLOT, tag::ML_WORD),
-        (0x01B5, 0x01B6, 0x01B7)
-    );
-    let slots: BTreeSet<&str> = METRIC_LABELS.iter().map(|(slot, _)| *slot).collect();
-    assert_eq!(slots.len(), METRIC_LABELS.len(), "a slot is stated twice");
-    for &(slot, word) in METRIC_LABELS {
-        assert!(metric_labels::pair_ok(slot, word), "{slot} = {word:?}");
-    }
-    let word = |slot: &str| {
-        METRIC_LABELS
-            .iter()
-            .find(|(s, _)| *s == slot)
-            .map(|(_, w)| *w)
-    };
-    assert_eq!(word("member_set_label"), Some("pool"));
-    assert_eq!(word("member_label"), Some("model"));
-    assert_eq!(word("producer_drive"), Some("LlmProducerDrive"));
-    let families: Vec<&str> = METRIC_LABELS
-        .iter()
-        .filter_map(|(slot, _)| metric_labels::help_family(slot))
-        .collect();
-    assert_eq!(
-        families,
-        [
-            "busbar_requests_total",
-            "busbar_plane_requests_total",
-            "busbar_lane_request_duration_seconds",
-            "busbar_upstream_attempts_total",
-            "busbar_upstream_failures_total",
-            "busbar_breaker_trips_total",
-            "busbar_failovers_total",
-            "busbar_route_policy_selections_total",
-            "busbar_route_policy_rejections_total",
-            "busbar_request_phase_duration_seconds",
-            "busbar_bucket_tokens",
-            "busbar_lane_state",
-            "busbar_lane_available",
-            "busbar_lane_recovery_hint_ms",
-            "busbar_lane_inflight",
-            "busbar_lane_available_permits",
-            "busbar_pool_queued",
-        ]
-    );
-    assert_eq!(
-        word("help.busbar_requests_total"),
-        Some("Total ingress requests, by ingress protocol, pool, and outcome")
-    );
-    assert_eq!(
-        word("help.busbar_pool_queued"),
-        Some("Per-pool requests currently parked in the on_exhausted queue bounded wait (scrape-time)")
-    );
 }
