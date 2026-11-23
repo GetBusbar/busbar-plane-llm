@@ -1470,3 +1470,25 @@ fn a_chat_takes_a_rewrite_that_fits_and_refuses_one_that_does_not() {
         "the refused rewrite leaves the body"
     );
 }
+
+#[test]
+fn browser_stream_routes_select_the_path_pool_even_with_a_vendor_header() {
+    let headers = head(&[("x-api-key", "example")]);
+    for (word, body) in [
+        ("ag-ui", &br#"{"threadId":"t","runId":"r","messages":[{"id":"u","role":"user","content":"hello"}],"model":"other","stream":false}"#[..]),
+        ("ui-message-stream", &br#"{"id":"chat","messages":[{"id":"u","role":"user","parts":[{"type":"text","text":"hello"}]}],"model":"other","stream":false}"#[..]),
+    ] {
+        let path = format!("/v1/{word}/sales");
+        let arrived = ok(&path, &headers, body);
+        assert_eq!(arrived.dialect, word);
+        assert_eq!(arrived.model, "sales");
+        assert!(arrived.path_model.as_ref().unwrap().stream);
+        assert_eq!(arrived.parsed.as_ref().unwrap()["stream"], true);
+        assert!(crate::dialect::dialect(word).is_none());
+        let protocol = crate::codec::proto_codec::protocol_for(word).unwrap();
+        let request = protocol.reader().read_request(arrived.parsed.as_ref().unwrap()).unwrap();
+        assert!(request.stream);
+        assert_eq!(request.messages.len(), 1);
+        assert_eq!(arrive("GET", &path, &headers, body, &()).unwrap_err().status, 405);
+    }
+}
