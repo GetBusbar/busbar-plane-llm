@@ -146,19 +146,21 @@ fn facts(arrived: &Arrived) -> Result<Option<ProjectionFacts>, Unreadable> {
         .map_err(|_| Unreadable)
 }
 
-/// One bucket's pieces joined with a newline.
-fn join(pieces: Vec<String>) -> Option<String> {
-    match pieces.len() {
-        0 => None,
-        1 => pieces.into_iter().next(),
-        _ => Some(pieces.join("\n")),
+/// Append one borrowed piece to its final prompt string. An empty first piece still counts
+/// as a piece, so a later piece retains the same newline as the wire's block sequence.
+fn append_piece(out: &mut Option<String>, piece: &str) {
+    if let Some(text) = out {
+        text.push('\n');
+        text.push_str(piece);
+    } else {
+        out.get_or_insert_with(String::new).push_str(piece);
     }
 }
 
 /// The prompt view of `ir`: the system slot's text, and one `(role, text)` entry per turn.
 fn prompt(ir: &dyn IrFacts) -> (Option<String>, Vec<(String, String)>, bool) {
-    let mut system: Vec<String> = Vec::new();
-    let mut turns: Vec<(&'static str, Vec<String>)> = Vec::new();
+    let mut system = None;
+    let mut turns: Vec<(String, String)> = Vec::new();
     let mut complete = !ir.shape().has_tools;
     for item in ir.content() {
         complete &= matches!(
@@ -169,29 +171,28 @@ fn prompt(ir: &dyn IrFacts) -> (Option<String>, Vec<(String, String)>, bool) {
                 ..
             }
         );
-        let piece = match &item {
-            ContentItem::Text { text, .. } => text.to_string(),
-            other => other.screenable_text().into_owned(),
-        };
+        let piece = item.screenable_text();
         match item.slot() {
-            Slot::System => system.push(piece),
+            Slot::System => append_piece(&mut system, &piece),
             slot => {
                 let i = slot.turn_index().unwrap_or(0);
                 while turns.len() <= i {
-                    turns.push((item.author(), Vec::new()));
+                    turns.push((item.author().to_string(), String::new()));
                 }
-                turns[i].1.push(piece);
+                // Terminate each piece while building the final turn text. Even an empty
+                // piece contributes its separator; unvisited gaps remain empty.
+                let text = &mut turns[i].1;
+                text.push_str(&piece);
+                text.push('\n');
             }
         }
     }
-    (
-        join(system).filter(|s| !s.is_empty()),
-        turns
-            .into_iter()
-            .map(|(role, pieces)| (role.to_string(), join(pieces).unwrap_or_default()))
-            .collect(),
-        complete,
-    )
+    for (_, text) in &mut turns {
+        // Only the final terminator is extra. Earlier ones separate the pieces,
+        // including empty pieces and pieces that already end in a newline.
+        let _ = text.pop();
+    }
+    (system.filter(|s| !s.is_empty()), turns, complete)
 }
 
 /// Project one arrival for the hooks. Never fails.
@@ -262,12 +263,10 @@ struct Rewrite {
 
 /// A rewrite as it crosses: the hook's `{messages, tools}`.
 fn read_rewrite(rewrite: &[u8]) -> Option<Rewrite> {
-    let v: Value = serde_json::from_slice(rewrite).ok()?;
-    let list = |k: &str| {
-        v.get(k)
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
+    let mut v: Value = serde_json::from_slice(rewrite).ok()?;
+    let mut list = |k: &str| match v.get_mut(k).map(Value::take) {
+        Some(Value::Array(items)) => items,
+        _ => Vec::new(),
     };
     Some(Rewrite {
         messages: list("messages"),
@@ -300,19 +299,15 @@ pub fn apply_rewrite_keeping(
         return None;
     }
 
-    let mut set = Vec::new();
+    let mut edits = Vec::new();
     for (key, value) in obj.iter() {
         if before.get(key) != Some(value) {
-            set.push((
+            edits.push(spans::Edit::Set(
                 key.as_str(),
-                crate::codec::json::legacy::to_vec(value).ok()?,
+                crate::codec::json::legacy::to_vec(value).ok()?.into(),
             ));
         }
     }
-    let mut edits: Vec<spans::Edit<'_>> = set
-        .iter()
-        .map(|(key, raw)| spans::Edit::Set(key, raw.as_slice().into()))
-        .collect();
     edits.extend(
         before
             .keys()

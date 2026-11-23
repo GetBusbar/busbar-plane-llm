@@ -34,7 +34,7 @@ enum BlockText<'a> {
     None,
 }
 
-impl BlockText<'_> {
+impl<'a> BlockText<'a> {
     fn chars(&self) -> usize {
         match self {
             BlockText::Text(t) => t.chars().count(),
@@ -43,9 +43,9 @@ impl BlockText<'_> {
         }
     }
 
-    fn text(self) -> Option<Cow<'static, str>> {
+    fn text(self) -> Option<Cow<'a, str>> {
         match self {
-            BlockText::Text(t) => Some(Cow::Owned(t.into_owned())),
+            BlockText::Text(t) => Some(t),
             BlockText::Redacted => Some(Cow::Borrowed(OPAQUE_CONTENT_MARKER)),
             BlockText::None => None,
         }
@@ -121,18 +121,28 @@ fn block_text<'a>(b: &'a Value, dialect: &str) -> BlockText<'a> {
     }
 }
 
+/// Append readable pieces directly to their final prompt string, retaining empty pieces' separators.
+fn append_pieces(out: &mut String, pieces: impl Iterator<Item = impl AsRef<str>>) {
+    for (index, piece) in pieces.enumerate() {
+        if index != 0 {
+            out.push('\n');
+        }
+        out.push_str(piece.as_ref());
+    }
+}
+
 /// A gemini Content object's `parts[].text`, joined by newlines.
 fn gemini_parts(c: &Value) -> String {
-    c.get("parts")
-        .and_then(Value::as_array)
-        .map(|parts| {
+    let mut text = String::new();
+    if let Some(parts) = c.get("parts").and_then(Value::as_array) {
+        append_pieces(
+            &mut text,
             parts
                 .iter()
-                .filter_map(|p| p.get(keys::TEXT).and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default()
+                .filter_map(|p| p.get(keys::TEXT).and_then(Value::as_str)),
+        );
+    }
+    text
 }
 
 /// A gemini Content object's `parts[].text` characters.
@@ -153,11 +163,14 @@ fn gemini_parts_chars(c: &Value) -> usize {
 fn flatten_content(c: Option<&Value>, dialect: &str) -> String {
     match c {
         Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(blocks)) => blocks
-            .iter()
-            .filter_map(|b| block_text(b, dialect).text())
-            .collect::<Vec<_>>()
-            .join("\n"),
+        Some(Value::Array(blocks)) => {
+            let mut text = String::new();
+            append_pieces(
+                &mut text,
+                blocks.iter().filter_map(|b| block_text(b, dialect).text()),
+            );
+            text
+        }
         _ => String::new(),
     }
 }

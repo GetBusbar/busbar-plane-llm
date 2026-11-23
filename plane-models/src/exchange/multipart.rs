@@ -30,10 +30,8 @@ fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// The boundary, off the `Content-Type`: the one thing that says where a part begins. Every
 /// delimiter in the body is spelled from it, so a reader without it reads bytes that resemble parts.
-fn multipart_boundary(content_type: &str) -> Option<String> {
-    parameter(content_type, "boundary")
-        .filter(|value| !value.is_empty())
-        .map(Cow::into_owned)
+fn multipart_boundary(content_type: &str) -> Option<Cow<'_, str>> {
+    parameter(content_type, "boundary").filter(|value| !value.is_empty())
 }
 
 /// Split a header value on `;`, ignoring separators inside a quoted string (a naive `split(';')` cuts
@@ -195,29 +193,33 @@ pub(crate) fn multipart_field<'a>(
     body: &'a [u8],
     name: &str,
 ) -> Option<&'a [u8]> {
-    transcription_fields(content_type, body)
-        .into_iter()
-        .rfind(|field| field.name == name)
-        .map(|field| field.value)
+    let mut found = None;
+    let complete = visit_transcription_fields(content_type, body, |field, _, value| {
+        if field == name {
+            found = Some(value);
+        }
+    });
+    if complete {
+        found
+    } else {
+        None
+    }
 }
 
-/// The bounded named fields used by transcription decoding and its response-format echo.
-pub(crate) struct TranscriptionField<'a> {
-    pub name: String,
-    pub content_type: Option<String>,
-    pub value: &'a [u8],
-}
-
-pub(crate) fn transcription_fields<'a>(
+/// Visit the bounded named fields without collecting their names, content types or values.
+/// Header text is borrowed for each visit; values borrow the request. On a false return the
+/// caller must discard every visited value: the body did not reach its closing delimiter.
+pub(crate) fn visit_transcription_fields<'a>(
     content_type: &str,
     body: &'a [u8],
-) -> Vec<TranscriptionField<'a>> {
+    mut each: impl FnMut(&str, Option<&str>, &'a [u8]),
+) -> bool {
     let Some(mut parts) = multipart_segments(content_type, body) else {
-        return Vec::new();
+        return false;
     };
 
     const MAX_MULTIPART_PARTS: usize = 64;
-    let mut fields = Vec::new();
+    let mut fields = 0;
     for segment in parts.by_ref() {
         let segment = segment.strip_prefix(b"\r\n").unwrap_or(segment);
         let Some(hpos) = find_sub(segment, b"\r\n\r\n") else {
@@ -227,31 +229,24 @@ pub(crate) fn transcription_fields<'a>(
         let Some(name) = multipart_field_name(&headers) else {
             continue;
         };
-        let name = name.into_owned();
         let value = &segment[hpos + 4..];
         let value = value.strip_suffix(b"\r\n").unwrap_or(value);
         let content_type = headers.lines().find_map(|line| {
             let (name, value) = line.split_once(':')?;
             name.trim()
                 .eq_ignore_ascii_case("content-type")
-                .then(|| value.trim().to_string())
+                .then(|| value.trim())
         });
-        fields.push(TranscriptionField {
-            name,
-            content_type,
-            value,
-        });
-        if fields.len() >= MAX_MULTIPART_PARTS {
+        each(&name, content_type, value);
+        fields += 1;
+        if fields >= MAX_MULTIPART_PARTS {
             break;
         }
     }
     // Drain remaining parts to advance to the closing delimiter. Reject a body truncated
     // before it, consistent with multipart_field_value and rewrite_model.
     for _ in parts.by_ref() {}
-    if !parts.closed {
-        return Vec::new();
-    }
-    fields
+    parts.closed
 }
 
 fn multipart_field_value<'a>(
@@ -283,12 +278,15 @@ fn multipart_field_value<'a>(
 
 /// Replace the unique routed model without reserializing any other multipart bytes.
 pub(crate) fn rewrite_model(content_type: &str, body: &[u8], model: &str) -> Option<Vec<u8>> {
-    let boundary = multipart_boundary(content_type)?;
-    let delimiter = format!("--{boundary}");
-    if model.starts_with(&delimiter) || model.contains(&format!("\n{delimiter}")) {
+    let mut parts = multipart_segments(content_type, body)?;
+    if model.starts_with(&parts.delimiter)
+        || model
+            .split('\n')
+            .skip(1)
+            .any(|line| line.starts_with(&parts.delimiter))
+    {
         return None;
     }
-    let mut parts = multipart_segments(content_type, body)?;
     let insertion = parts.next?;
     let mut value_range = None;
     for part in parts.by_ref() {
@@ -316,12 +314,11 @@ pub(crate) fn rewrite_model(content_type: &str, body: &[u8], model: &str) -> Opt
         out.extend_from_slice(&body[range.end..]);
     } else {
         out.extend_from_slice(&body[..insertion]);
-        out.extend_from_slice(
-            format!(
-                "Content-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n{delimiter}\r\n"
-            )
-            .as_bytes(),
-        );
+        out.extend_from_slice(b"Content-Disposition: form-data; name=\"model\"\r\n\r\n");
+        out.extend_from_slice(model.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(parts.delimiter.as_bytes());
+        out.extend_from_slice(b"\r\n");
         out.extend_from_slice(&body[insertion..]);
     }
     Some(out)

@@ -474,9 +474,14 @@ impl NativeStream {
                     }
                     self.diagnostics.saw_completed = true;
                     self.final_has_steps = interaction.get("steps").is_some();
-                    self.terminal = Some(Terminal {
-                        interaction: data[interaction.range()].to_vec(),
-                    });
+                    // The one retained copy: the frame bytes are gone after this call, so the
+                    // resource is written once into the slot it is handed out of.
+                    self.terminal
+                        .get_or_insert_with(|| Terminal {
+                            interaction: Vec::new(),
+                        })
+                        .interaction
+                        .extend_from_slice(&data[interaction.range()]);
                     usage_profile(
                         interaction.get("usage").ok_or(StreamIssue::MissingUsage)?,
                         true,

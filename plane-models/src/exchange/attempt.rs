@@ -580,8 +580,9 @@ fn translate_into<'a>(
     if ingress == egress {
         if operation == OpVerb::CHAT {
             super::cache::validate_request_bytes(ingress, egress, lane.caps, body, hop_bytes)
-                .map_err(|message| {
-                    translate_reject(envelope, TranslateReqReject::Unrepresentable(message))
+                .map_err(|message| Answer {
+                    audit: Some(Cow::Borrowed(message)),
+                    ..answer(envelope, 400, KIND_INVALID_REQUEST, message)
                 })?;
         }
         let relayed = relay_request(lane, content_type, hop_bytes)?;
@@ -934,7 +935,7 @@ pub(crate) fn option_fields(lane: &Lane) -> (Vec<HeadField>, Vec<HeadField>) {
 /// Native static fields and option defaults, followed by the separately returned forced options.
 pub(crate) fn default_head_fields(
     lane: &Lane,
-    standard: [HeadField; 3],
+    standard: [(&str, &[u8]); 3],
 ) -> (Vec<HeadField>, Vec<HeadField>) {
     let (defaults, forced) = option_fields(lane);
     let mut fields: Vec<HeadField> = lane
@@ -948,7 +949,12 @@ pub(crate) fn default_head_fields(
             ((*n).to_string(), value)
         })
         .collect();
-    fields.extend(standard);
+    // The far request owns its head: each standard field is copied once, here, from the caller's borrow.
+    fields.extend(
+        standard
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value.to_vec())),
+    );
     fields.extend(
         defaults
             .into_iter()
@@ -1034,15 +1040,14 @@ fn head_fields(
 ) -> Result<Vec<(String, Vec<u8>)>, Answer> {
     let egress = lane.dialect;
     let far = decl(egress);
-    let content_type: String = if body_is_json {
-        APPLICATION_JSON.to_string()
+    let content_type: &str = if body_is_json {
+        APPLICATION_JSON
     } else if arrived.dialect == egress {
-        arrived.content_type.clone()
+        &arrived.content_type
     } else {
         far.and_then(|d| d.handler)
             .and_then(|rh| rh.operation_handler(arrived.operation))
             .map_or(APPLICATION_JSON, |h| h.egress_request_content_type())
-            .to_string()
     };
     if !legal_field_value(content_type.as_bytes()) {
         return Err(internal(arrived.dialect));
@@ -1053,18 +1058,16 @@ fn head_fields(
     let stream_accept = far.map_or(crate::codec::protocol::TEXT_EVENT_STREAM, |d| {
         d.egress_stream_accept
     });
-    let accept = (
-        ACCEPT.to_string(),
-        handler
-            .egress_accept(stream_accept, wants_stream)
-            .as_bytes()
-            .to_vec(),
+    let accept = handler.egress_accept(stream_accept, wants_stream);
+
+    let (mut fields, forced) = default_head_fields(
+        lane,
+        [
+            ("content-type", content_type.as_bytes()),
+            ("user-agent", user_agent.as_bytes()),
+            (ACCEPT, accept.as_bytes()),
+        ],
     );
-    let content_type = ("content-type".to_string(), content_type.into_bytes());
-
-    let user_agent = ("user-agent".to_string(), user_agent.as_bytes().to_vec());
-
-    let (mut fields, forced) = default_head_fields(lane, [content_type, user_agent, accept]);
     if arrived.dialect != egress {
         fields.extend(forced);
         return Ok(fields);
@@ -1221,8 +1224,9 @@ pub fn build(
     )?;
 
     let (fields, body, pristine) = if lane.invoke {
-        let (fields, beta) = super::invoke::fields(fields, intent.wants_stream);
-        let body = super::invoke::body(&body, &beta).ok_or_else(|| internal(ingress))?;
+        let body =
+            super::invoke::body_from_fields(&body, &fields).ok_or_else(|| internal(ingress))?;
+        let fields = super::invoke::fields(fields, intent.wants_stream);
         (fields, body.into(), false)
     } else {
         (fields, body, pristine)

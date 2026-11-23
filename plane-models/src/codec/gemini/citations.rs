@@ -142,10 +142,7 @@ pub(super) fn read_gemini_streamed_citations(
     let mut out = sources.map_or_else(Vec::new, |sources| {
         let fresh = sources.get(*sources_emitted..).unwrap_or_default();
         *sources_emitted = (*sources_emitted).max(sources.len());
-        let legacy = serde_json::json!({
-            (FIELD_CITATION_METADATA): { (FIELD_CITATION_SOURCES): fresh }
-        });
-        read_citations_at(&legacy, &anchor)
+        read_citation_sources(fresh, &anchor)
     });
     if state.overflowed {
         return state.retention_loss(out);
@@ -371,8 +368,17 @@ fn read_citations_at(
         return grounding_citations_at(candidate, anchor, None, None);
     };
 
+    let mut out = read_citation_sources(sources, anchor);
+    out.extend(grounding_citations_at(candidate, anchor, None, None));
+    out
+}
+
+fn read_citation_sources(
+    sources: &[serde_json::Value],
+    anchor: &Anchor<'_>,
+) -> Vec<crate::codec::ir::IrCitation> {
     let char_index = anchor.index();
-    let mut out: Vec<crate::codec::ir::IrCitation> = sources
+    sources
         .iter()
         .map(|src| {
             let raw_start = src.get(FIELD_START_INDEX).and_then(|v| v.as_i64());
@@ -405,10 +411,7 @@ fn read_citations_at(
                 ..Default::default()
             }
         })
-        .collect();
-
-    out.extend(grounding_citations_at(candidate, anchor, None, None));
-    out
+        .collect()
 }
 
 /// A candidate's grounding member, and its list of grounding chunks.

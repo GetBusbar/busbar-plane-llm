@@ -153,7 +153,7 @@ enum Stage {
 pub struct Native {
     op: Operation,
     create: Option<Create>,
-    body: Vec<u8>,
+    body: bytes::Bytes,
     recovery: bool,
     stage: Stage,
     caller: Vec<(String, Vec<u8>)>,
@@ -303,13 +303,13 @@ fn put_scope(
     out: &mut Out<'_>,
     op: u32,
     scope: Option<&ScopeId>,
-    require: &[u32],
+    require: impl IntoIterator<Item = u32>,
 ) -> Result<(), Fail> {
     let mut tail = Reply::new();
     if let Some(scope) = scope {
         tail.put(tag::OBS_SCOPE_ID, scope)?;
     }
-    for class in require.iter().filter_map(|c| class_name(*c)) {
+    for class in require.into_iter().filter_map(class_name) {
         tail.put_text(tag::OBS_REQUIRE, class)?;
     }
     out.put_pod_tail(
@@ -443,7 +443,7 @@ pub fn request(
     let mut native = Native {
         op: Operation::Create,
         create: None,
-        body: Vec::new(),
+        body: bytes::Bytes::new(),
         recovery: false,
         stage: Stage::Done,
         caller,
@@ -505,8 +505,7 @@ pub fn request(
                 put_rendered(out, &refusal(&host, 400, "native model is not enabled"))?;
                 return Ok(native);
             };
-            native.body.reserve_exact(body.len());
-            native.body.extend_from_slice(body);
+            native.body = bytes::Bytes::copy_from_slice(body);
             let opt_in = opt_in.clone();
             let previous = create.previous_interaction_id;
             native.create = Some(create);
@@ -550,7 +549,7 @@ impl Native {
         let classes = profiles::priced_classes(create.pricing_mode)
             .map_err(|why| Fail::refused_because(refused::R_INVALID, why))?;
         put_work(out, plane::WORK_OPEN, &[(tag::WK_TARGET, &poll)])?;
-        put_scope(out, plane::OBS_CREATE, None, classes)?;
+        put_scope(out, plane::OBS_CREATE, None, classes.iter().copied())?;
         self.record = Some(Record {
             v: 1,
             model: create.model.as_str().to_owned(),
@@ -671,7 +670,7 @@ impl Native {
                 put_work(out, plane::WORK_SETTLE, &[(tag::WK_REF, &reference)])?;
             }
             if let Some(scope) = self.scope.take() {
-                put_scope(out, plane::OBS_CLOSE, Some(&scope), &[])?;
+                put_scope(out, plane::OBS_CLOSE, Some(&scope), [])?;
             }
             return self.answer(
                 out,
@@ -737,13 +736,14 @@ impl Native {
         let scope = record.binding().ok().map(|b| b.scope);
         let require = record
             .binding()
-            .map(|b| b.required_classes())
-            .unwrap_or_default();
+            .ok()
+            .into_iter()
+            .flat_map(|b| b.required_classes());
         self.record = Some(record.clone());
         self.found = Some(record);
         match (live, scope) {
             (true, Some(scope)) => {
-                put_scope(out, plane::OBS_ATTACH, Some(&scope), &require)?;
+                put_scope(out, plane::OBS_ATTACH, Some(&scope), require)?;
                 self.stage = Stage::Attaching;
                 Ok(())
             }
@@ -831,7 +831,7 @@ impl Native {
             out,
             plane::OBS_ATTACH,
             Some(&binding.scope),
-            &binding.required_classes(),
+            binding.required_classes(),
         )?;
         self.stage = Stage::Attaching;
         Ok(())
@@ -1170,7 +1170,7 @@ impl Native {
         }
         if accepted && self.settles {
             if let Some(scope) = self.scope.take() {
-                put_scope(out, plane::OBS_CLOSE, Some(&scope), &[])?;
+                put_scope(out, plane::OBS_CLOSE, Some(&scope), [])?;
             }
             if let Some(reference) = self.work_ref.take() {
                 put_work(out, plane::WORK_SETTLE, &[(tag::WK_REF, &reference)])?;
@@ -1183,7 +1183,7 @@ impl Native {
     /// Release what a create opened when no paid run exists.
     fn release(&mut self, out: &mut Out<'_>) -> Result<(), Fail> {
         if let Some(scope) = self.scope.take() {
-            put_scope(out, plane::OBS_CLOSE, Some(&scope), &[])?;
+            put_scope(out, plane::OBS_CLOSE, Some(&scope), [])?;
         }
         if let Some(reference) = self.work_ref.take() {
             put_work(out, plane::WORK_SETTLE, &[(tag::WK_REF, &reference)])?;

@@ -77,7 +77,7 @@ pub struct Continuation<'a> {
 ///
 /// The already parsed envelope must still agree with these exact body bytes. Answers whether the
 /// body goes out as the caller sent it (its model is the selected lane's wire model).
-pub fn check_create(
+fn check_create(
     lane: &Lane,
     opt_in: &NativeModel,
     create: &Create,
@@ -114,23 +114,34 @@ pub fn prepare_create(
     lane: &Lane,
     opt_in: &NativeModel,
     create: &Create,
-    body: Vec<u8>,
+    body: impl Into<bytes::Bytes>,
     continuation: Option<Continuation<'_>>,
 ) -> Result<FarRequest, &'static str> {
+    let body: bytes::Bytes = body.into();
     let pristine = check_create(lane, opt_in, create, &body, continuation)?;
     let body = if pristine {
         body
     } else {
-        let model = crate::codec::json::legacy::to_vec(&lane.wire_model())
-            .map_err(|_| "cannot encode selected native model")?;
-        spans::apply_top(&body, &[Edit::Set("model", Cow::Borrowed(&model))])
-            .ok_or("cannot splice selected native model")?
+        spans::apply_top(
+            &body,
+            &[Edit::Set(
+                "model",
+                Cow::Owned(
+                    crate::codec::json::legacy::to_vec(&lane.wire_model())
+                        .map_err(|_| "cannot encode selected native model")?,
+                ),
+            )],
+        )
+        .ok_or("cannot splice selected native model")?
+        .into()
     };
+    let mut target = String::with_capacity(CREATE_TARGET.len());
+    target.push_str(CREATE_TARGET);
     Ok(FarRequest {
         verb: "POST",
-        target: CREATE_TARGET.into(),
+        target,
         fields: default_fields(lane, create.stream)?,
-        body: body.into(),
+        body,
         pristine,
         dropped_controls: Vec::new(),
     })
@@ -145,7 +156,7 @@ const CREATE_TARGET: &str = "/v1beta/interactions";
 /// The runtime must verify the operation's ID owns `binding` before calling. This
 /// helper checks route/account/model/tier consistency but does not perform lookup.
 /// A changed configuration is refused; it never silently chooses a failover lane.
-pub fn check_stored(
+fn check_stored(
     lane: &Lane,
     opt_in: &NativeModel,
     binding: &Binding,
@@ -447,14 +458,14 @@ fn default_fields(lane: &Lane, stream: bool) -> Result<Vec<(String, Vec<u8>)>, &
     let (mut fields, forced) = attempt::default_head_fields(
         lane,
         [
-            ("content-type".into(), b"application/json".to_vec()),
-            ("user-agent".into(), user_agent.as_bytes().to_vec()),
+            ("content-type", "application/json".as_bytes()),
+            ("user-agent", user_agent.as_bytes()),
             (
-                "accept".into(),
+                "accept",
                 if stream {
-                    b"text/event-stream".to_vec()
+                    "text/event-stream".as_bytes()
                 } else {
-                    b"application/json".to_vec()
+                    "application/json".as_bytes()
                 },
             ),
         ],

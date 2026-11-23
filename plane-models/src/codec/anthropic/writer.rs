@@ -190,6 +190,7 @@ impl ProtocolWriter for AnthropicWriter {
         caps: &LaneCaps,
     ) -> Result<Option<Value>, IrError> {
         let bytes = write_request(req, caps)?;
+        // The contract still takes a document; read the W0 bytes directly so number lexemes survive.
         crate::codec::json::parse::<Value>(&bytes)
             .map(Some)
             .map_err(|_| IrError {
