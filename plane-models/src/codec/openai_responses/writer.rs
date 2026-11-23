@@ -124,9 +124,10 @@ impl ProtocolWriter for ResponsesWriter {
         &self,
         obj: &mut serde_json::Map<String, serde_json::Value>,
         messages: &[serde_json::Value],
-        _tools: &[serde_json::Value],
+        tools: &[serde_json::Value],
     ) -> bool {
-        if obj.get(keys::INPUT).is_none() {
+        // Hook tool records need conversion into Responses' flat function definitions.
+        if !tools.is_empty() || obj.get(keys::INPUT).is_none() {
             return false;
         }
         let Some(pairs) = crate::codec::dialect::rewrite_text_pairs(messages) else {

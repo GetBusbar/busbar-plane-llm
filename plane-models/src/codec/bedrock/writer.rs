@@ -39,16 +39,18 @@ impl ProtocolWriter for BedrockWriter {
         false
     }
 
-    /// Converse frames a turn as `{role, content: [{text}]}`; a verbatim insert of `{role, content:
+    /// Converse frames a turn as `{role, content: [{text}]}`.
     fn apply_rewrite_to_ingress_body(
         &self,
         obj: &mut serde_json::Map<String, serde_json::Value>,
         messages: &[serde_json::Value],
-        _tools: &[serde_json::Value],
+        tools: &[serde_json::Value],
     ) -> bool {
-        if !obj
-            .get(keys::MESSAGES)
-            .is_some_and(serde_json::Value::is_array)
+        // Hook tool records need conversion into Converse's toolConfig.tools union.
+        if !tools.is_empty()
+            || !obj
+                .get(keys::MESSAGES)
+                .is_some_and(serde_json::Value::is_array)
         {
             return false;
         }

@@ -106,6 +106,52 @@ fn responses_and_bedrock_rewrite_preserve_value_semantics() {
     );
 }
 
+#[test]
+fn a_rewrite_with_tools_is_refused_before_replacing_the_conversation() {
+    use crate::exchange::arrive::arrive;
+    use crate::exchange::project::apply_rewrite;
+
+    let head: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
+    let with_tools = br#"{"messages":[{"role":"user","content":"compressed"}],"tools":[{"type":"function","function":{"name":"added","parameters":{"type":"object"}}}]}"#;
+    let messages_only = br#"{"messages":[{"role":"user","content":"compressed"}],"tools":[]}"#;
+    for (target, body, conversation_key, expected, tools_key) in [
+        (
+            "/model/m0/converse",
+            r#"{"messages":[{"role":"user","content":[{"text":"orig"}]}],"toolConfig":{"tools":[{"toolSpec":{"name":"original","inputSchema":{"json":{"type":"object"}}}}]}}"#,
+            "messages",
+            json!([{"role":"user","content":[{"text":"compressed"}]}]),
+            "toolConfig",
+        ),
+        (
+            "/v1beta/models/m0:generateContent",
+            r#"{"contents":[{"role":"user","parts":[{"text":"orig"}]}],"tools":[{"functionDeclarations":[{"name":"original"}]}]}"#,
+            "contents",
+            json!([{"role":"user","parts":[{"text":"compressed"}]}]),
+            "tools",
+        ),
+        (
+            "/v1/responses",
+            r#"{"model":"m0","input":"orig","tools":[{"type":"function","name":"original","parameters":{"type":"object"}}]}"#,
+            "input",
+            json!([{"role":"user","content":"compressed"}]),
+            "tools",
+        ),
+    ] {
+        let mut arrived = arrive("POST", target, head, body.as_bytes(), &()).expect("arrives");
+        let original_bytes = arrived.body.clone();
+        let original_parsed = arrived.parsed.clone();
+        assert_eq!(apply_rewrite(&mut arrived, with_tools), None, "{target}");
+        assert_eq!(arrived.body, original_bytes, "{target}");
+        assert_eq!(arrived.parsed, original_parsed, "{target}");
+
+        let bytes = apply_rewrite(&mut arrived, messages_only).expect("text rewrite applies");
+        let rewritten: Value = tree::read(&bytes);
+        let original: Value = tree::read(&original_bytes);
+        assert_eq!(rewritten[conversation_key], expected, "{target}");
+        assert_eq!(rewritten[tools_key], original[tools_key], "{target}");
+    }
+}
+
 /// Replaces the 1.5.5 driver's reason-collapse check (`p_item_refusal_reason_collapse_...`, which read
 /// the deleted kernel driver's status table): a core refusal below 500 never reads as an internal error
 /// in any dialect, whatever its generic code, and a failure status always does (503: overloaded).

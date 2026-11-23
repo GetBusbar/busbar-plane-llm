@@ -92,11 +92,13 @@ impl ProtocolWriter for GeminiWriter {
         &self,
         obj: &mut serde_json::Map<String, serde_json::Value>,
         messages: &[serde_json::Value],
-        _tools: &[serde_json::Value],
+        tools: &[serde_json::Value],
     ) -> bool {
-        if !obj
-            .get(FIELD_CONTENTS)
-            .is_some_and(serde_json::Value::is_array)
+        // Hook tool records need conversion and grouping into Gemini's native tool objects.
+        if !tools.is_empty()
+            || !obj
+                .get(FIELD_CONTENTS)
+                .is_some_and(serde_json::Value::is_array)
         {
             return false;
         }
