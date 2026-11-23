@@ -406,7 +406,10 @@ fn read_embeddings_usage(
         value
             .get(keys::META)
             .and_then(|m| m.get(keys::BILLED_UNITS)),
-        &[(keys::INPUT_TOKENS, busbar_contract::records::UNIT_INPUT)],
+        &[(
+            keys::INPUT_TOKENS,
+            crate::codec::ir::open_class::INPUT_CLASS,
+        )],
     )
 }
 

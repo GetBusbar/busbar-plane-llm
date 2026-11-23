@@ -494,8 +494,14 @@ fn parse_transcription_usage(wire: &[u8], u: &Value) -> Result<Option<Billing>, 
             super::VENDOR_NAME,
             Some(u),
             &[
-                (keys::INPUT_TOKENS, busbar_contract::records::UNIT_INPUT),
-                (keys::OUTPUT_TOKENS, busbar_contract::records::UNIT_OUTPUT),
+                (
+                    keys::INPUT_TOKENS,
+                    crate::codec::ir::open_class::INPUT_CLASS,
+                ),
+                (
+                    keys::OUTPUT_TOKENS,
+                    crate::codec::ir::open_class::OUTPUT_CLASS,
+                ),
             ],
         )
         .map(Billing::Tokens)),
@@ -840,12 +846,12 @@ pub fn write_image_response(r: &ImageResp) -> WireBody {
         usage: r.usage.as_ref().map(|u| ImageUsageWire {
             input_tokens: crate::codec::usage_count::wire_token_count(
                 u,
-                busbar_contract::records::UNIT_INPUT,
+                crate::codec::ir::open_class::INPUT_CLASS,
                 u.input,
             ),
             output_tokens: crate::codec::usage_count::wire_token_count(
                 u,
-                busbar_contract::records::UNIT_OUTPUT,
+                crate::codec::ir::open_class::OUTPUT_CLASS,
                 u.output,
             ),
             total_tokens: crate::codec::usage_count::wire_token_total(u),
@@ -1339,7 +1345,10 @@ fn read_embeddings_usage(v: &Value) -> Option<busbar_contract::billing::TokenUsa
     crate::codec::usage_count::token_usage(
         super::VENDOR_NAME,
         v.get(keys::USAGE),
-        &[(super::PROMPT_TOKENS, busbar_contract::records::UNIT_INPUT)],
+        &[(
+            super::PROMPT_TOKENS,
+            crate::codec::ir::open_class::INPUT_CLASS,
+        )],
     )
 }
 
@@ -1444,8 +1453,14 @@ fn read_image_usage(v: &Value) -> Option<busbar_contract::billing::TokenUsage> {
         super::VENDOR_NAME,
         Some(usage),
         &[
-            (keys::INPUT_TOKENS, busbar_contract::records::UNIT_INPUT),
-            (keys::OUTPUT_TOKENS, busbar_contract::records::UNIT_OUTPUT),
+            (
+                keys::INPUT_TOKENS,
+                crate::codec::ir::open_class::INPUT_CLASS,
+            ),
+            (
+                keys::OUTPUT_TOKENS,
+                crate::codec::ir::open_class::OUTPUT_CLASS,
+            ),
         ],
     )?;
     let counted = read.exact_counts.as_ref().is_some_and(|e| !e.is_empty());

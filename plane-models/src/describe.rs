@@ -165,7 +165,7 @@ pub(crate) fn dialect_words() -> impl Iterator<Item = &'static str> {
 pub(crate) const FEE_CLASS: &str = "per_request";
 
 /// The four token classes every dialect reports, in the order the ledger knows them.
-pub(crate) const TOKEN_CLASSES: [&str; 4] = ["input", "output", "cache_read", "cache_write"];
+pub(crate) const TOKEN_CLASSES: [&str; 4] = crate::codec::ir::open_class::TOKEN_CLASSES;
 
 /// The unit a class is counted in, by the family the codec files it under: a duration in milliseconds,
 /// everything else (tokens included) a count; the class text is the unit word core prices (ARCH D3).
