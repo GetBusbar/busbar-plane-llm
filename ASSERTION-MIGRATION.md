@@ -12,8 +12,10 @@ envelope, which carries the Anthropic reasoning shape. No kernel policy is
 simulated in these helpers. This change adds no dependency or SDK pin.
 
 This is partial recovery of the sources removed by `60e8881`, not restoration
-of the kernel/root proof gate. Six access-amendment tests, the whole-content
-projection cap test, hook ordering/privacy/failure-policy tests, and root
+of the kernel/root proof gate. The whole-content projection test now runs here
+(`hook_content_is_uncapped_and_its_size_signal_is_the_real_total`; the opt-in
+cap has no 1.6.0 surface). Six access-amendment tests,
+hook ordering/privacy/failure-policy tests, and root
 serving/accounting/secret-source/inbound-generation proofs still require their
 native core fixtures and production paths. The old refusal metadata table is
 gone; native rendering does not establish its invariant or the 65 historical
