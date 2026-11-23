@@ -1339,11 +1339,12 @@ impl Native {
         }
         let mut completion = None;
         if last {
-            let done = state
-                .parser
-                .take()
-                .ok_or("native stream already ended")?
-                .finish_into(&mut frames);
+            let parser = state.parser.take().ok_or("native stream already ended")?;
+            let binding = self
+                .record
+                .as_ref()
+                .map(|record| (record.wire_model.as_str(), record.pricing_mode.as_str()));
+            let done = parser.finish_into(&mut frames, binding);
             add_frames(state, &mut output, frames.drain(..))?;
             append(&mut state.terminal, &done.tail)?;
             completion = Some(done);
