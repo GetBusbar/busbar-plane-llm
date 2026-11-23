@@ -41,7 +41,7 @@ fn an_unknown_role_is_screened_under_its_own_role_and_every_turn_is_kept() {
         "hi".len() + "READABLE".len() + "no role".len()
     );
     assert_eq!(view.system, None);
-    assert!(!view.has_tools);
+    assert_eq!(view.tool_count, 0);
 }
 
 /// The raw view keeps 1.5.5's shapes for a refused body: a block-array system prompt flattened, a
@@ -69,7 +69,7 @@ fn a_refused_body_keeps_the_system_prompt_blocks_tools_and_end_user() {
         vec![("wizard".to_string(), "one\ntwo".to_string())]
     );
     assert_eq!(view.text_chars, "SYS".len() + "one".len() + "two".len());
-    assert!(view.has_tools);
+    assert_eq!(view.tool_count, 1);
     assert_eq!(view.end_user.as_deref(), Some("alice"));
     assert_eq!(view.max_tokens, Some(64));
 }

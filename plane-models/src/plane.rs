@@ -1379,7 +1379,7 @@ fn put_projection(out: &mut Out<'_>, arrived: &Arrived) -> Result<(), Fail> {
     let system_chars = view.system.as_deref().map_or(0, |s| s.chars().count());
     out.put_fact(fact::PJ_TOTAL_CHARS, view.text_chars as u64)?;
     out.put_fact(fact::PJ_MESSAGE_COUNT, view.turn_count as u64)?;
-    out.put_fact(fact::PJ_TOOL_COUNT, tool_count(arrived, view.has_tools))?;
+    out.put_fact(fact::PJ_TOOL_COUNT, view.tool_count as u64)?;
     out.put_fact(fact::PJ_SYSTEM_CHARS, system_chars as u64)?;
     out.put_fact(fact::PJ_STREAM, u64::from(view.stream))?;
     if let Some(cap) = view.max_tokens {
@@ -1401,21 +1401,6 @@ fn put_projection(out: &mut Out<'_>, arrived: &Arrived) -> Result<(), Fail> {
         .map_err(|_| Fail::failed(busbar_plugin_abi::fail::failed::F_INTERNAL))?;
     out.put(rtag::CONVERSATION, &bytes)?;
     Ok(())
-}
-
-/// The declared tools of the request (its dialect's `tools` array), `1` when the view saw tools but the
-/// body names none as an array.
-fn tool_count(arrived: &Arrived, has_tools: bool) -> u64 {
-    let listed = arrived
-        .parsed
-        .as_ref()
-        .and_then(|v| v.get("tools"))
-        .and_then(serde_json::Value::as_array)
-        .map_or(0, Vec::len);
-    match (listed, has_tools) {
-        (0, true) => 1,
-        (n, _) => n as u64,
-    }
 }
 
 /// A far end's head as `piece` reads it: its status, `Retry-After` and fields.
