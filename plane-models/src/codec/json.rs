@@ -14,7 +14,6 @@
 
 #[cfg(test)]
 use busbar_contract::json::{JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
-#[cfg(test)]
 use busbar_contract::spans::exceeds_max_depth;
 pub use busbar_contract::spans::MAX_JSON_DEPTH;
 
@@ -396,7 +395,18 @@ pub(crate) fn validate_unique_json(bytes: &[u8]) -> Result<(), serde_json::Error
             deserializer.deserialize_any(Visitor)
         }
     }
-    serde_json::from_slice::<Unique>(bytes).map(|_| ())
+    match serde_json::from_slice::<Unique>(bytes) {
+        Ok(_) => Ok(()),
+        // serde_json refuses the 128th container by default. Retry only within the plane's
+        // independently measured bound; ordinary successful frames still need just one pass.
+        Err(_) if exceeds_max_depth(bytes, 127) && !exceeds_max_depth(bytes, MAX_JSON_DEPTH) => {
+            let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+            deserializer.disable_recursion_limit();
+            Unique::deserialize(&mut deserializer)?;
+            deserializer.end()
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// One object's member names as read: borrowed from the document when unescaped, so checking a

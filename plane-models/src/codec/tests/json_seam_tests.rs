@@ -117,6 +117,22 @@ fn exact_parser_rejects_malformed_documents_and_validates_without_dom() {
     assert!(parse::<serde::de::IgnoredAny>(b"[1,]").is_err());
 }
 
+#[test]
+fn unique_key_validation_honors_the_document_nesting_limit() {
+    let nested =
+        |depth: usize, leaf: &str| format!("{}{}{}", "[".repeat(depth), leaf, "]".repeat(depth));
+    for leaf in [r#"{"a":1}"#, r#"{"a":1e400}"#] {
+        let within = nested(super::MAX_JSON_DEPTH - 1, leaf);
+        assert!(super::validate_unique_json(within.as_bytes()).is_ok());
+    }
+    let duplicate = nested(super::MAX_JSON_DEPTH - 1, r#"{"a":1,"\u0061":2}"#);
+    assert!(super::validate_unique_json(duplicate.as_bytes()).is_err());
+    let excessive = nested(super::MAX_JSON_DEPTH, r#"{"a":1}"#);
+    assert!(super::validate_unique_json(excessive.as_bytes()).is_err());
+    let trailing = nested(super::MAX_JSON_DEPTH, "0") + " true";
+    assert!(super::validate_unique_json(trailing.as_bytes()).is_err());
+}
+
 /// The one-pass exact reader answers every document exactly as the contract's container-by-
 /// container reader does: the same value (numbers by lexeme, marker keys literal, last duplicate
 /// wins, member order) or a refusal for both.
