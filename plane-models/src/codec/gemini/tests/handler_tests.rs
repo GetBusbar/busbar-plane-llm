@@ -155,6 +155,50 @@ fn transcription_read_response_captures_input_and_output_token_counts() {
 }
 
 #[test]
+fn gemini_transcription_requires_visible_text_and_accepts_a_silent_transcript() {
+    for (parts, expected) in [
+        (
+            json!([{"text":"a "},{"text":"thinking","thought":true},{"text":"b"}]),
+            Some("a b"),
+        ),
+        (json!([{"text":""}]), Some("")),
+        (json!([{"text":"thinking","thought":true}]), None),
+        (json!([]), None),
+    ] {
+        let wire = json!({"candidates":[{"content":{"parts":parts}}]});
+        let result = read_transcription_response(&serde_json::to_vec(&wire).unwrap());
+        match expected {
+            Some(expected) => assert_eq!(result.unwrap().text, expected),
+            None => assert!(matches!(result, Err(CodecError::Malformed(_)))),
+        }
+    }
+    assert!(matches!(
+        read_transcription_response(br#"{"promptFeedback":{"blockReason":"SAFETY"}}"#),
+        Err(CodecError::Malformed(_))
+    ));
+}
+
+#[test]
+fn gemini_transcription_rejects_present_unrepresentable_temperature() {
+    for invalid in ["1e100", "-1e100", "1e400", "-1e400"] {
+        let wire = format!(
+            r#"{{"contents":[{{"parts":[{{"inlineData":{{"mimeType":"audio/wav","data":"AA=="}}}}]}}],
+                "generationConfig":{{"temperature":{invalid}}}}}"#
+        );
+        let value: Value = serde_json::from_str(&wire).unwrap();
+        assert!(value["generationConfig"]["temperature"].is_number());
+        assert!(matches!(
+            read_transcription_request(wire.as_bytes(), "application/json"),
+            Err(IngressReject::BadRequest(message)) if message.contains("temperature")
+        ));
+    }
+    let wire =
+        br#"{"contents":[{"parts":[{"inlineData":{"mimeType":"audio/wav","data":"AA=="}}]}]}"#;
+    let missing = read_transcription_request(wire, "application/json").unwrap();
+    assert_eq!(missing.temperature, None);
+}
+
+#[test]
 fn transcription_read_request_without_inline_data_is_bad_request() {
     let body = serde_json::to_vec(&json!({
         "contents": [{ "role": "user", "parts": [{ "text": "just text" }]}],
@@ -596,6 +640,106 @@ fn gemini_speech_response_is_billed() {
         resp.billing().is_some(),
         "gemini TTS synthesis must be billed (non-None), got None"
     );
+}
+
+#[test]
+fn gemini_speech_joins_pcm_with_equivalent_mime_parameters_and_writes_foreign_audio() {
+    let mime = "audio/L16;channels=2;codec=pcm;rate=48000";
+    let parts = json!([
+        {"text":"context"},
+        {"inlineData":{"mimeType":"image/png","data":"AA=="}},
+        {"thought":true,"inlineData":{"mimeType":"audio/L16","data":"CAk="}},
+        {"inlineData":{"mimeType":mime,"data":"AAECAw=="}},
+        {"inline_data":{
+            "mime_type":"AuDiO/l16; RATE=\"48000\"; BITS=16; CoDeC=PCM; Channels=2",
+            "data":"BAUGBw=="
+        }}
+    ]);
+    let wire = json!({"candidates":[{"content":{"parts":parts}}]});
+    let response = read_speech_response(&serde_json::to_vec(&wire).unwrap()).unwrap();
+    let audio = response.audio.as_ref().unwrap();
+    assert!(matches!(
+        &audio.payload, MediaPayload::Bytes(bytes) if bytes.as_ref() == [0, 1, 2, 3, 4, 5, 6, 7]
+    ));
+    assert_eq!(
+        audio.pcm,
+        Some(PcmParams {
+            sample_rate: 48000,
+            channels: 2,
+            bit_depth: 16,
+        })
+    );
+    let openai = crate::codec::leaf_codec::speech_write_response("openai", &response);
+    assert_eq!(openai.bytes.as_ref(), [0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(openai.content_type.to_str().unwrap(), mime);
+}
+
+#[test]
+fn gemini_speech_preserves_single_audio_base64_and_describes_pcm() {
+    for (mime, expected) in [
+        (
+            "audio/L16",
+            Some(PcmParams {
+                sample_rate: 24000,
+                channels: 1,
+                bit_depth: 16,
+            }),
+        ),
+        (
+            "audio/pcm;rate=16000;channels=2;bit_depth=24",
+            Some(PcmParams {
+                sample_rate: 16000,
+                channels: 2,
+                bit_depth: 24,
+            }),
+        ),
+        ("audio/wav", None),
+    ] {
+        let body = json!({"candidates":[{"content":{"parts":[
+            {"inlineData":{"mimeType":mime,"data":"AAE="}}
+        ]}}]});
+        let response = read_speech_response(&serde_json::to_vec(&body).unwrap()).unwrap();
+        let audio = response.audio.as_ref().unwrap();
+        assert_eq!(audio.pcm, expected, "{mime}");
+        assert_eq!(audio.mime_type, mime);
+        assert!(matches!(&audio.payload, MediaPayload::B64(data) if data == "AAE="));
+        let openai = crate::codec::leaf_codec::speech_write_response("openai", &response);
+        assert_eq!(openai.bytes.as_ref(), [0, 1]);
+        assert_eq!(openai.content_type.to_str().unwrap(), mime);
+    }
+}
+
+#[test]
+fn gemini_speech_rejects_multiple_encoded_incompatible_or_unknown_audio_parts() {
+    for mimes in [
+        ["audio/wav", "audio/wav"],
+        ["audio/L16;rate=24000", "audio/L16;rate=48000"],
+        ["audio/L16;channels=1", "audio/L16;channels=2"],
+        ["audio/pcm;bits=16", "audio/pcm;bit_depth=24"],
+        ["audio/L16", "audio/pcm"],
+        ["audio/L16;codec=opus", "audio/L16;codec=opus"],
+        ["audio/pcm;format=unknown", "audio/pcm;format=unknown"],
+        ["audio/L16;bits=24", "audio/L16;bits=24"],
+        ["audio/pcm;rate=16000;rate=24000", "audio/pcm"],
+    ] {
+        let parts = mimes.map(|mime| json!({"inlineData":{"mimeType":mime,"data":"AAE="}}));
+        let wire = json!({"candidates":[{"content":{"parts":parts}}]});
+        assert!(
+            matches!(
+                read_speech_response(&serde_json::to_vec(&wire).unwrap()),
+                Err(CodecError::Malformed(_))
+            ),
+            "{mimes:?}"
+        );
+    }
+    let body = br#"{"candidates":[{"content":{"parts":[
+        {"inlineData":{"data":"AAE="}},
+        {"inlineData":{"mimeType":false,"data":"AgM="}}
+    ]}}]}"#;
+    assert!(matches!(
+        read_speech_response(body),
+        Err(CodecError::Malformed(_))
+    ));
 }
 
 #[test]

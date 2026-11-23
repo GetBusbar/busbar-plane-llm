@@ -13,7 +13,7 @@ use super::{
     FIELD_SAMPLE_IMAGE_SIZE, FIELD_STREAM_GENERATE_CONTENT, FIELD_TOTAL_TOKEN_COUNT,
     FIELD_USAGE_METADATA, FIELD_VALUES, GEMINI_AUDIO, GEMINI_FINISH_STOP,
 };
-use super::{FIELD_EMBEDDINGS, FIELD_REQUESTS};
+use super::{FIELD_EMBEDDINGS, FIELD_REQUESTS, FIELD_THOUGHT};
 use crate::codec::cells::{CodecError, IngressReject, RequestHandler};
 use crate::codec::ir::audio::{SpeechResp, TranscriptionResp};
 use crate::codec::ir::embeddings::{
@@ -25,8 +25,7 @@ use crate::codec::leaf_codec::LeafCodec;
 #[cfg(test)]
 use crate::codec::cells::OperationHandler;
 use crate::codec::cells::{EgressCtx, WireBody};
-use crate::codec::framework::MediaBlob;
-use crate::codec::framework::MediaPayload;
+use crate::codec::framework::{MediaBlob, MediaPayload, PcmParams};
 use crate::sdk::operation::OpVerb;
 use busbar_contract::media::base64_encode;
 use busbar_contract::SlabBytes;
@@ -596,8 +595,18 @@ pub fn read_transcription_request(
     };
     let temperature = wire
         .pointer("/generationConfig/temperature")
-        .and_then(Value::as_f64)
-        .map(|t| t as f32);
+        .map(|value| {
+            value
+                .as_f64()
+                .map(|temperature| temperature as f32)
+                .filter(|temperature| temperature.is_finite())
+                .ok_or_else(|| {
+                    IngressReject::BadRequest(
+                        "transcription temperature must be a finite f32 number".into(),
+                    )
+                })
+        })
+        .transpose()?;
     Ok(crate::codec::ir::audio::TranscriptionReq {
         audio: Some(audio),
         prompt,
@@ -632,7 +641,22 @@ pub fn read_transcription_response(
 ) -> Result<crate::codec::ir::audio::TranscriptionResp, CodecError> {
     let v: Value =
         serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
-    let text = joined_text(&v, "/candidates/0/content/parts");
+    let mut visible = v
+        .pointer("/candidates/0/content/parts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|part| part.get(FIELD_THOUGHT).and_then(Value::as_bool) != Some(true))
+        .filter_map(|part| part.get(keys::TEXT).and_then(Value::as_str));
+    let mut text = visible
+        .next()
+        .ok_or_else(|| {
+            CodecError::Malformed("gemini transcription response has no visible text part".into())
+        })?
+        .to_owned();
+    for part in visible {
+        text.push_str(part);
+    }
     let usage = transcription_billing(&v)?;
 
     Ok(TranscriptionResp {
@@ -685,42 +709,138 @@ pub fn read_speech_request(
     })
 }
 
+const DEFAULT_SPEECH_MIME: &str = "audio/L16;codec=pcm;rate=24000";
+
+/// Resolve known Gemini headerless PCM parameters. Keep the two media subtypes distinct
+/// because the wire does not establish that they use the same sample encoding.
+fn speech_pcm_format(mime: &str) -> Option<(&'static str, PcmParams)> {
+    if mime.contains(['\r', '\n']) {
+        return None;
+    }
+    let mut params = mime.split(';');
+    let essence = params.next()?.trim_ascii();
+    let subtype = if essence.eq_ignore_ascii_case("audio/l16") {
+        "audio/l16"
+    } else if essence.eq_ignore_ascii_case("audio/pcm") {
+        "audio/pcm"
+    } else {
+        return None;
+    };
+    let mut codec = None;
+    let mut rate = None;
+    let mut channels = None;
+    let mut bit_depth = None;
+    for param in params {
+        let (key, value) = param.split_once('=')?;
+        let value = value.trim_ascii();
+        let value = value
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+            .unwrap_or(value);
+        if key.trim_ascii().eq_ignore_ascii_case("codec") {
+            if !value.eq_ignore_ascii_case("pcm") || codec.replace(value).is_some() {
+                return None;
+            }
+            continue;
+        }
+        let number: u32 = value.parse().ok().filter(|&number| number > 0)?;
+        let previous = match key.trim_ascii().to_ascii_lowercase().as_str() {
+            "rate" => rate.replace(number),
+            "channels" => channels.replace(number),
+            "bits" | "bit-depth" | "bit_depth" => bit_depth.replace(number),
+            _ => return None,
+        };
+        if previous.is_some() {
+            return None;
+        }
+    }
+
+    let bit_depth = u8::try_from(bit_depth.unwrap_or(16)).ok()?;
+    if subtype == "audio/l16" && bit_depth != 16 {
+        return None;
+    }
+    Some((
+        subtype,
+        PcmParams {
+            sample_rate: rate.unwrap_or(24000),
+            channels: u8::try_from(channels.unwrap_or(1)).ok()?,
+            bit_depth,
+        },
+    ))
+}
+
 /// Wire to concrete `SpeechResp`, shared by the leaf-op handle and the `leaf_codec` read dispatch.
 pub fn read_speech_response(
     wire: &[u8],
 ) -> Result<crate::codec::ir::audio::SpeechResp, CodecError> {
     let v: Value =
         serde_json::from_slice(wire).map_err(|error| CodecError::Malformed(error.to_string()))?;
-    let Some(data) = v
-        .pointer("/candidates/0/content/parts/0/inlineData/data")
-        .and_then(Value::as_str)
-    else {
-        return Err(CodecError::Malformed(
-            "gemini speech response carries no candidates[0].content.parts[0].inlineData".into(),
-        ));
-    };
-    let mime = v
-        .pointer("/candidates/0/content/parts/0/inlineData/mimeType")
-        .and_then(Value::as_str)
-        .unwrap_or("audio/L16;codec=pcm;rate=24000")
-        .to_string();
-    let pcm = mime
-        .contains("pcm")
-        .then_some(crate::codec::framework::PcmParams {
-            sample_rate: 24000,
-            channels: 1,
-            bit_depth: 16,
+    let mut audio_parts = v
+        .pointer("/candidates/0/content/parts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|part| part.get(FIELD_THOUGHT).and_then(Value::as_bool) != Some(true))
+        .filter_map(|part| {
+            part.get(FIELD_INLINE_DATA)
+                .or_else(|| part.get(FIELD_INLINE_DATA_SNAKE))
+        })
+        .filter_map(|inline| {
+            let mime = inline
+                .get(FIELD_MIME_TYPE)
+                .or_else(|| inline.get(FIELD_MIME_TYPE_SNAKE))
+                .map_or(Some(DEFAULT_SPEECH_MIME), Value::as_str);
+            let data = inline
+                .get(keys::DATA)
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            match mime {
+                Some(mime) if super::starts_with_ascii_ci(mime, "audio/") => Some(Ok((mime, data))),
+                Some(_) => None,
+                None => Some(Err(CodecError::Malformed(
+                    "gemini speech part has an invalid MIME type".into(),
+                ))),
+            }
         });
-
-    if busbar_contract::media::base64_decode(data).is_none() {
-        return Err(CodecError::Malformed(
-            "gemini speech inlineData.data is not valid base64".into(),
-        ));
-    }
+    let (mime, data) = audio_parts.next().transpose()?.ok_or_else(|| {
+        CodecError::Malformed("gemini speech response carries no visible inline audio".into())
+    })?;
+    let read_audio = |data: &str| {
+        busbar_contract::media::base64_decode(data)
+            .filter(|bytes| !bytes.is_empty())
+            .ok_or_else(|| {
+                CodecError::Malformed("gemini speech part has no valid audio bytes".into())
+            })
+    };
+    let first = read_audio(data)?;
+    let format = speech_pcm_format(mime);
+    let payload = if let Some(second) = audio_parts.next().transpose()? {
+        // Only compatible headerless PCM can be joined without decoding multiple clips.
+        let Some(format) = format else {
+            return Err(CodecError::Malformed(
+                "gemini speech response carries multiple clips without a known raw PCM format"
+                    .into(),
+            ));
+        };
+        let mut bytes = first.to_vec();
+        for part in std::iter::once(Ok(second)).chain(audio_parts) {
+            let (next_mime, next_data) = part?;
+            if speech_pcm_format(next_mime) != Some(format) {
+                return Err(CodecError::Malformed(
+                    "gemini speech parts use different or unknown audio formats".into(),
+                ));
+            }
+            bytes.extend_from_slice(&read_audio(next_data)?);
+        }
+        MediaPayload::Bytes(SlabBytes::from(bytes))
+    } else {
+        MediaPayload::B64(data.to_owned())
+    };
+    let pcm = format.map(|(_, params)| params);
     Ok(SpeechResp {
         audio: Some(MediaBlob {
-            payload: MediaPayload::B64(data.to_string()),
-            mime_type: mime,
+            payload,
+            mime_type: mime.to_owned(),
             pcm,
         }),
 
