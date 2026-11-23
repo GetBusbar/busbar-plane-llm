@@ -2249,3 +2249,7 @@ mod number_lexeme_tests;
 #[cfg(test)]
 #[path = "tests/bridge_number_tests.rs"]
 mod bridge_number_tests;
+
+#[cfg(test)]
+#[path = "tests/egress_depth_bound_tests.rs"]
+mod egress_depth_bound_tests;

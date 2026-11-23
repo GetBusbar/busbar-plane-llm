@@ -393,6 +393,38 @@ pub trait ProtocolWriter: Send + Sync {
         Ok(self.write_response(host, resp))
     }
 
+    /// [`Self::try_write_request_for_lane`] as the contract's tree, the form that crosses to core
+    /// (`EgressWire::Json`). A writer that builds the facade's tree hands it over as built
+    /// (`json::to_contract`); the rest cross through the serde bridge. `Ok(None)`: the document does
+    /// not cross (it does not serialize, or nests past the contract's bound).
+    ///
+    /// # Errors
+    /// As [`Self::try_write_request_for_lane`].
+    fn try_write_request_contract(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        req: &crate::codec::ir::IrRequest,
+        model: &str,
+        caps: &LaneCaps,
+    ) -> Result<Option<busbar_contract::json::Value>, IrError> {
+        self.try_write_request_for_lane(host, req, model, caps)
+            .map(|tree| crate::codec::json::legacy::to_contract(&tree))
+    }
+
+    /// [`Self::try_write_response`] as the contract's tree (`TranslatedResponse::Json`), as
+    /// [`Self::try_write_request_contract`] is for the request.
+    ///
+    /// # Errors
+    /// As [`Self::try_write_response`].
+    fn try_write_response_contract(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        resp: &crate::codec::ir::IrResponse,
+    ) -> Result<Option<busbar_contract::json::Value>, IrError> {
+        self.try_write_response(host, resp)
+            .map(|tree| crate::codec::json::legacy::to_contract(&tree))
+    }
+
     /// Render a local encoding refusal independently of stream identity. A dialect's optional
     /// error correlation id may be absent when its entropy is unavailable.
     fn encoding_failure(&self, host: &dyn crate::codec::cells::CodecHost) -> serde_json::Value {

@@ -169,6 +169,17 @@ impl ProtocolWriter for ResponsesWriter {
             .map(|tree| legacy::from_contract(&tree).unwrap_or_default())
     }
 
+    fn try_write_request_contract(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        req: &crate::codec::ir::IrRequest,
+        model: &str,
+        caps: &crate::codec::egress_prep::LaneCaps,
+    ) -> Result<Option<Value>, IrError> {
+        self.request_tree(host, req, model, caps)
+            .map(crate::codec::json::to_contract)
+    }
+
     fn write_response_event(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -217,6 +228,15 @@ impl ProtocolWriter for ResponsesWriter {
     ) -> Result<serde_json::Value, IrError> {
         self.response_tree(host, resp)
             .map(|tree| legacy::from_contract(&tree).unwrap_or_default())
+    }
+
+    fn try_write_response_contract(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        resp: &crate::codec::ir::IrResponse,
+    ) -> Result<Option<Value>, IrError> {
+        self.response_tree(host, resp)
+            .map(crate::codec::json::to_contract)
     }
 
     /// Native Responses error envelope, the OpenAI shape SDKs decode into `APIError`.
