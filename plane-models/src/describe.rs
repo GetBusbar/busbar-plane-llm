@@ -258,6 +258,21 @@ pub(crate) fn provider_schema() -> String {
     schema.to_string()
 }
 
+/// The slot of the noun core says for one member set (`D_METRIC_LABEL`, GENERIC-MEMBERS 3.1). Spelled here
+/// until `busbar_contract::plane::metric_labels` names it.
+pub(crate) const NOUN_MEMBER_SET: &str = "noun.member_set";
+/// The slot of the noun core says for several member sets.
+pub(crate) const NOUN_MEMBER_SETS: &str = "noun.member_sets";
+/// The slot of the noun core says for one member; a set member may name its member under this word
+/// (`{model: x}`) as under `name`.
+pub(crate) const NOUN_MEMBER: &str = "noun.member";
+/// The slot of the noun core says for several members.
+pub(crate) const NOUN_MEMBERS: &str = "noun.members";
+/// The four noun slots, in the order they are stated.
+#[cfg(test)]
+pub(crate) const NOUN_SLOTS: [&str; 4] =
+    [NOUN_MEMBER_SET, NOUN_MEMBER_SETS, NOUN_MEMBER, NOUN_MEMBERS];
+
 /// THE METRIC WORDS THIS PLANE OWNS ON CORE'S SERIES (D287, one `D_METRIC_LABEL` item each): the label
 /// key core publishes a member set under (`pool`) and one member under (`model`), the name of this plane's
 /// producer drive in core's timing series, and the help text of every family whose help spells those
@@ -267,6 +282,12 @@ pub(crate) const METRIC_LABELS: &[(&str, &str)] = &[
     (metric_labels::MEMBER_SET_LABEL, "pool"),
     (metric_labels::MEMBER_LABEL, "model"),
     (metric_labels::PRODUCER_DRIVE, "LlmProducerDrive"),
+    // The nouns core's config texts, admin views and diagnostics say for a member set and a member
+    // (GENERIC-MEMBERS 3.1): text slots, so core keeps only the kind words `member set` and `member`.
+    (NOUN_MEMBER_SET, "pool"),
+    (NOUN_MEMBER_SETS, "pools"),
+    (NOUN_MEMBER, "model"),
+    (NOUN_MEMBERS, "models"),
     (
         "help.busbar_requests_total",
         "Total ingress requests, by ingress protocol, pool, and outcome",

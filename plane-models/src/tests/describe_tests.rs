@@ -840,7 +840,8 @@ fn every_route_states_its_money_units() {
 /// THE PLANE STATES THE METRIC WORDS CORE'S SERIES CARRY (D287, D_METRIC_LABEL 0x01B6 with nested ML_SLOT
 /// 0x01B7 and ML_WORD 0x01B8; 0x01B5 is D_OUTPUT_CONTENT_TYPE): the `pool` and `model` label keys, its producer drive's name and the help
 /// text of every family that spells them, each a pair the loader keeps (`metric_labels::pair_ok`), each
-/// slot once, the words the 1.5.5 exposition carries.
+/// slot once, the words the 1.5.5 exposition carries; and the four noun slots (GENERIC-MEMBERS 3.1) in the
+/// noun grammar core admits them under.
 #[test]
 fn the_plane_states_the_metric_words_of_core_s_series() {
     use busbar_contract::plane::metric_labels;
@@ -851,7 +852,19 @@ fn the_plane_states_the_metric_words_of_core_s_series() {
     let slots: BTreeSet<&str> = METRIC_LABELS.iter().map(|(slot, _)| *slot).collect();
     assert_eq!(slots.len(), METRIC_LABELS.len(), "a slot is stated twice");
     for &(slot, word) in METRIC_LABELS {
-        assert!(metric_labels::pair_ok(slot, word), "{slot} = {word:?}");
+        if NOUN_SLOTS.contains(&slot) {
+            // A noun word: 1..=64 bytes of `[a-z][a-z0-9_-]*` (the loader's noun grammar).
+            let b = word.as_bytes();
+            assert!(
+                (1..=64).contains(&b.len())
+                    && b[0].is_ascii_lowercase()
+                    && b.iter()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_-".contains(c)),
+                "{slot} = {word:?}"
+            );
+        } else {
+            assert!(metric_labels::pair_ok(slot, word), "{slot} = {word:?}");
+        }
     }
     let word = |slot: &str| {
         METRIC_LABELS
@@ -862,6 +875,10 @@ fn the_plane_states_the_metric_words_of_core_s_series() {
     assert_eq!(word("member_set_label"), Some("pool"));
     assert_eq!(word("member_label"), Some("model"));
     assert_eq!(word("producer_drive"), Some("LlmProducerDrive"));
+    assert_eq!(word("noun.member_set"), Some("pool"));
+    assert_eq!(word("noun.member_sets"), Some("pools"));
+    assert_eq!(word("noun.member"), Some("model"));
+    assert_eq!(word("noun.members"), Some("models"));
     let families: Vec<&str> = METRIC_LABELS
         .iter()
         .filter_map(|(slot, _)| metric_labels::help_family(slot))
