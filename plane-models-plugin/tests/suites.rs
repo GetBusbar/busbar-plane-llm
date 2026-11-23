@@ -336,3 +336,27 @@ fn the_plane_requires_the_providers_section_and_no_other() {
         .collect();
     assert_eq!(required, [b"providers".as_slice()]);
 }
+
+/// OUTPUT-GATE (pm/OUTPUT-GATE-DESIGN.md section 2.4): the plane states, once, the name of the output
+/// document it states as OUTPUT under RQ_OUTPUT (D_OUTPUT_CONTENT_TYPE), so core lets an output gate
+/// screen the scopes it serves instead of refusing the attachment at load.
+#[test]
+fn the_image_states_its_output_document_type_once() {
+    use busbar_plugin_abi::plane::tag as t;
+    let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
+        &busbar_plane_models::PLUGIN,
+        FakeNeeds::new(),
+    )
+    .expect("admitted");
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("describe");
+    let stated: Vec<&[u8]> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == t::D_OUTPUT_CONTENT_TYPE)
+        .map(|(_, bytes)| bytes.as_slice())
+        .collect();
+    assert_eq!(stated, [&b"llm.output+json-seq"[..]]);
+}

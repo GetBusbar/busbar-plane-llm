@@ -52,6 +52,8 @@ struct Told {
     headers: Vec<(String, Vec<u8>)>,
     body: Vec<u8>,
     ended: bool,
+    output: Option<(bool, Vec<u8>)>,
+    unread: bool,
     forward: bool,
     model: Option<String>,
     stream: bool,
@@ -72,6 +74,8 @@ impl Told {
             PlaneOut::Header(name, value) => self.headers.push((name.to_owned(), value.to_vec())),
             PlaneOut::Body(bytes) => self.body.extend_from_slice(bytes),
             PlaneOut::End => self.ended = true,
+            PlaneOut::Output { open, bytes, .. } => self.output = Some((open, bytes.to_vec())),
+            PlaneOut::OutputUnread => self.unread = true,
             PlaneOut::Forward { .. } => self.forward = true,
             PlaneOut::Want(code, FactRef::Text(model)) if code == p::W_MEMBER => {
                 self.model = Some(model.to_owned());
@@ -208,10 +212,14 @@ impl Flight {
             work: "",
             ticket_record: &[],
         };
+        Self::request(port, &req, body)
+    }
+
+    fn request(port: &Arc<dyn PlanePort>, req: &PlaneIn<'_>, body: &[u8]) -> Flight {
         let mut told = Told::default();
         let session = port
-            .request(&req, body, &mut |out| told.take(out))
-            .unwrap_or_else(|error| panic!("flows: request {path}: {}", why(&error)));
+            .request(req, body, &mut |out| told.take(out))
+            .unwrap_or_else(|error| panic!("flows: request {}: {}", req.path, why(&error)));
         Flight {
             port: Arc::clone(port),
             session: Some(session),
@@ -1607,4 +1615,96 @@ fn a_translated_stream_states_its_usage_when_it_moves_not_on_every_chunk() {
     assert_eq!(all.usage_of("input"), Some(10));
     assert_eq!(all.usage_of("output"), Some(5));
     assert_eq!(all.usage_of("per_request"), Some(1), "the request fee");
+}
+
+/// Read the records written by the linked models plane through the engine's real plane adapter.
+#[test]
+fn gated_tool_calls_stay_open_until_the_last_valid_block_stop() {
+    for ending in ["closed", "truncated", "malformed"] {
+        let port = port(CANONICAL);
+        let headers = pairs(ANTHROPIC_HEAD);
+        let req = PlaneIn {
+            route: route::MESSAGES,
+            flags: p::RQ_OUTPUT,
+            auth: AUTH_PRINCIPAL,
+            method: "POST",
+            path: "/v1/messages",
+            query: "",
+            headers: &headers,
+            identity: &[],
+            request_id: 1,
+            carrier: 0,
+            work: "",
+            ticket_record: &[],
+        };
+        let mut flight = Flight::request(&port, &req,
+            br#"{"model":"claude","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#);
+        flight.upstream(0, "anthropic", "claude-wire", "an", "{}");
+        let mut head = Reply::new();
+        encode_upstream_head(
+            &mut head,
+            200,
+            &pairs(&[("content-type", "text/event-stream")]),
+            None,
+            None,
+        )
+        .unwrap();
+        piece(&mut flight, p::P_HEAD, head.as_bytes());
+        let mut event = |name: &str, data: Value| {
+            let frame = format!("event: {name}\ndata: {data}\n\n");
+            piece(&mut flight, p::P_BODY, frame.as_bytes())
+        };
+        event(
+            "message_start",
+            serde_json::json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-wire","content":[],"usage":{"input_tokens":1,"output_tokens":1}}}),
+        );
+        for index in [0, 1] {
+            let told = event(
+                "content_block_start",
+                serde_json::json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":format!("tool_{index}"),"name":"lookup","input":{}}}),
+            );
+            assert!(told.output.unwrap().0);
+        }
+        let mut args = String::new();
+        for fragment in [r#"{"q":"#, r#""secret""#, "}"] {
+            let told = event(
+                "content_block_delta",
+                serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":fragment}}),
+            );
+            let (open, bytes) = told.output.unwrap();
+            assert!(open);
+            let doc: Value = serde_json::from_slice(&bytes[1..]).unwrap();
+            args.push_str(doc["tool_calls"][0]["arguments"].as_str().unwrap());
+        }
+        assert_eq!(args, r#"{"q":"secret"}"#);
+        let first_stop = event(
+            "content_block_stop",
+            serde_json::json!({"type":"content_block_stop","index":0}),
+        );
+        assert!(first_stop.output.unwrap().0);
+        match ending {
+            "closed" => {
+                let stop = event(
+                    "content_block_stop",
+                    serde_json::json!({"type":"content_block_stop","index":1}),
+                );
+                assert!(!stop.output.unwrap().0);
+            }
+            "malformed" => {
+                event(
+                    "content_block_delta",
+                    serde_json::json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{"}}),
+                );
+                let stop = event(
+                    "content_block_stop",
+                    serde_json::json!({"type":"content_block_stop","index":1}),
+                );
+                assert!(stop.unread && stop.output.unwrap().0);
+            }
+            _ => {}
+        }
+        let last = piece(&mut flight, p::P_END, &[]);
+        assert!(last.ended);
+        assert_eq!(last.output.unwrap().0, ending != "closed");
+    }
 }

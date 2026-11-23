@@ -88,6 +88,9 @@ pub struct StreamTranslate {
     /// The model a cross-protocol stream reports when the far end names none: the name the caller
     /// sent ([`StreamTranslate::set_reported_model`]). Never set on a same-protocol stream.
     reported_model: Option<String>,
+    /// OUTPUT-GATE: the facts of what the far end answered (text, refusal, tool calls), kept from the IR events
+    /// of this stream only when an output gate screens the unit (RQ_OUTPUT); `None` reads nothing more.
+    output: Option<crate::exchange::reply::output::StreamFacts>,
     /// Test-only: counts frames that reached the `crate::codec::json::legacy::parse_str` DOM parse in the
     /// SSE loop, proving the same-proto read probe elides the parse for frames with no usage or
     /// failure.
@@ -153,6 +156,7 @@ impl StreamTranslate {
             pending_stop: false,
             open_blocks: std::collections::BTreeMap::new(),
             reported_model: None,
+            output: None,
             #[cfg(test)]
             decode_calls: std::cell::Cell::new(0),
         })
@@ -223,9 +227,17 @@ impl StreamTranslate {
             data,
             &mut self.decode,
         );
+        if let Some(facts) = self.output.as_mut() {
+            if events.is_empty() || !self.decode.dropped.is_empty() {
+                facts.mark_unread();
+            }
+        }
         self.recover_unread_stream_usage(event_type, data, &events);
         let failed_before_frame = self.upstream_error;
         for ev in events {
+            if let Some(facts) = self.output.as_mut() {
+                facts.observe(&ev);
+            }
             if !failed_before_frame
                 && self.upstream_error
                 && !self.message_stopped
@@ -238,6 +250,22 @@ impl StreamTranslate {
             }
         }
         self.capture_responses_calls(event_type, data);
+    }
+
+    /// OUTPUT-GATE: an output gate screens this unit (RQ_OUTPUT): keep the facts of what the far end answers
+    /// from this stream's IR events, on a same-protocol relay too. Called once, before the first byte.
+    pub fn keep_output(&mut self) {
+        self.output = Some(crate::exchange::reply::output::StreamFacts::default());
+        // Gated bytes are written from the same IR the gate reads.
+        self.same_proto = false;
+    }
+
+    /// OUTPUT-GATE: the facts read since the last call, as one OUTPUT sequence entry; `None` when no output
+    /// gate screens the unit.
+    pub fn take_output(&mut self) -> Option<crate::exchange::reply::output::Entry> {
+        self.output
+            .as_mut()
+            .and_then(crate::exchange::reply::output::StreamFacts::take_entry)
     }
 
     /// Far-end wire paths this stream dropped on its way to the caller, each warned once; the host
@@ -894,6 +922,9 @@ impl StreamTranslate {
             }
 
             if !self.egress.reader().reads_eventstream_event(&event_type) {
+                if let Some(facts) = self.output.as_mut() {
+                    facts.mark_unread();
+                }
                 if !self.same_proto {
                     let seam = crate::codec::drops::Seam {
                         direction: crate::codec::drops::Direction::Response,
@@ -1091,6 +1122,9 @@ impl StreamTranslate {
     /// Abandon the stream as unrecoverable: release the reassembly buffer, set `aborted` so further
     /// `feed()` is a no-op, and let `finish()` emit the ingress-native terminal error frame.
     fn abort(&mut self) {
+        if let Some(facts) = &mut self.output {
+            facts.mark_unread();
+        }
         self.aborted = true;
         self.buf.clear();
         self.buf.shrink_to_fit();
