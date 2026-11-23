@@ -426,8 +426,10 @@ fn json_inner(
         TranslatedResponse::Json(translated) => {
             match crate::codec::json::legacy::from_contract(&translated) {
                 Some(mut translated) => {
-                    if let Some(dialect) = decl(ctx.ingress).and_then(|d| d.dialect()) {
-                        dialect.inject_response_metrics(&mut translated, ctx.elapsed_ms);
+                    if ctx.operation == OpVerb::CHAT {
+                        if let Some(dialect) = decl(ctx.ingress).and_then(|d| d.dialect()) {
+                            dialect.inject_response_metrics(&mut translated, ctx.elapsed_ms);
+                        }
                     }
                     let answer = if ctx.json_array && ctx.wants_stream {
                         // The one-element array, serialized from the translated answer in place.
