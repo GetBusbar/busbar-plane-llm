@@ -73,12 +73,9 @@ pub fn request(host: &dyn crate::codec::cells::CodecHost, lane: &Lane) -> Option
     let (mut fields, forced) = default_head_fields(
         lane,
         [
-            (
-                "content-type".to_string(),
-                APPLICATION_JSON.as_bytes().to_vec(),
-            ),
-            ("user-agent".to_string(), user_agent.as_bytes().to_vec()),
-            ("accept".to_string(), APPLICATION_JSON.as_bytes().to_vec()),
+            ("content-type", APPLICATION_JSON.as_bytes()),
+            ("user-agent", user_agent.as_bytes()),
+            ("accept", APPLICATION_JSON.as_bytes()),
         ],
     );
     fields.extend(forced);

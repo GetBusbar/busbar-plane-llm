@@ -447,14 +447,14 @@ fn default_fields(lane: &Lane, stream: bool) -> Result<Vec<(String, Vec<u8>)>, &
     let (mut fields, forced) = attempt::default_head_fields(
         lane,
         [
-            ("content-type".into(), b"application/json".to_vec()),
-            ("user-agent".into(), user_agent.as_bytes().to_vec()),
+            ("content-type", "application/json".as_bytes()),
+            ("user-agent", user_agent.as_bytes()),
             (
-                "accept".into(),
+                "accept",
                 if stream {
-                    b"text/event-stream".to_vec()
+                    "text/event-stream".as_bytes()
                 } else {
-                    b"application/json".to_vec()
+                    "application/json".as_bytes()
                 },
             ),
         ],
