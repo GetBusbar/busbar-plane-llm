@@ -276,6 +276,29 @@ fn the_image_states_the_tokens_sum_over_its_token_classes() {
     );
 }
 
+/// The admitted image declares one projection key, `max_tokens` (D_PROJECT_KEY), as the engine's loader
+/// reads it: the name its RQ_PROJECT answer states the client's output cap under (PROJECT_FIELD).
+#[test]
+fn the_image_declares_max_tokens_as_its_projection_key() {
+    use busbar_plugin_abi::plane::tag as t;
+    let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
+        &busbar_plane_models::PLUGIN,
+        FakeNeeds::new(),
+    )
+    .expect("admitted");
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("describe");
+    let keys: Vec<&[u8]> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == t::D_PROJECT_KEY)
+        .map(|(_, bytes)| bytes.as_slice())
+        .collect();
+    assert_eq!(keys, [b"max_tokens".as_slice()]);
+}
+
 /// MONEY-DECLARED-UNITS (DESIGN-REFINE point 8): the image states its money units per route
 /// (D_ROUTE_CHARGES) only where they differ from every declared class: the two token counts, each
 /// with no name (a counted unit, never priced, never refused for a budget). Every paid route states

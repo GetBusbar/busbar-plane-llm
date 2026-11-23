@@ -398,6 +398,31 @@ fn the_tokens_sum_is_the_four_token_classes() {
     );
 }
 
+/// THE PLANE NAMES ITS OWN REQUEST FIELDS (D_PROJECT_KEY 0x01A6): exactly `max_tokens`, the name the
+/// client's output cap is stated under (PROJECT_FIELD) and a hook reads it by, well formed by the
+/// loader's rule (`[a-z][a-z0-9_.]{0,63}`, unique, at most 64).
+#[test]
+fn the_projection_keys_are_max_tokens_alone() {
+    assert_eq!(tag::D_PROJECT_KEY, 0x01A6);
+    assert_eq!(tag::PROJECT_FIELD, 0x015B);
+    assert_eq!(PROJECT_KEYS, ["max_tokens"]);
+    assert_eq!(FIELD_MAX_TOKENS, "max_tokens");
+    let unique: BTreeSet<&str> = PROJECT_KEYS.iter().copied().collect();
+    assert_eq!(unique.len(), PROJECT_KEYS.len());
+    for key in PROJECT_KEYS {
+        let mut bytes = key.bytes();
+        assert!(key.len() <= 64, "{key}");
+        assert!(
+            bytes.next().is_some_and(|b| b.is_ascii_lowercase()),
+            "{key}"
+        );
+        assert!(
+            bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.')),
+            "{key}"
+        );
+    }
+}
+
 /// The schema names exactly the plane-owned keys the 1.5.5 grammar had, minus `protocol` (core's), plus
 /// `path` and `path_base` (how this plane composes its request path; core composes none), and
 /// is the closed object IF §8.6 provider keys require; the dialects' static options are its patterns.
