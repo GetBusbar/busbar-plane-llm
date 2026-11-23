@@ -146,19 +146,21 @@ fn facts(arrived: &Arrived) -> Result<Option<ProjectionFacts>, Unreadable> {
         .map_err(|_| Unreadable)
 }
 
-/// One bucket's pieces joined with a newline.
-fn join(pieces: Vec<String>) -> Option<String> {
-    match pieces.len() {
-        0 => None,
-        1 => pieces.into_iter().next(),
-        _ => Some(pieces.join("\n")),
+/// Append one borrowed piece to its final prompt string. An empty first piece still counts
+/// as a piece, so a later piece retains the same newline as the wire's block sequence.
+fn append_piece(out: &mut Option<String>, piece: &str) {
+    if let Some(text) = out {
+        text.push('\n');
+        text.push_str(piece);
+    } else {
+        out.get_or_insert_with(String::new).push_str(piece);
     }
 }
 
 /// The prompt view of `ir`: the system slot's text, and one `(role, text)` entry per turn.
 fn prompt(ir: &dyn IrFacts) -> (Option<String>, Vec<(String, String)>, bool) {
-    let mut system: Vec<String> = Vec::new();
-    let mut turns: Vec<(&'static str, Vec<String>)> = Vec::new();
+    let mut system = None;
+    let mut turns: Vec<(&'static str, Option<String>)> = Vec::new();
     let mut complete = !ir.shape().has_tools;
     for item in ir.content() {
         complete &= matches!(
@@ -169,26 +171,23 @@ fn prompt(ir: &dyn IrFacts) -> (Option<String>, Vec<(String, String)>, bool) {
                 ..
             }
         );
-        let piece = match &item {
-            ContentItem::Text { text, .. } => text.to_string(),
-            other => other.screenable_text().into_owned(),
-        };
+        let piece = item.screenable_text();
         match item.slot() {
-            Slot::System => system.push(piece),
+            Slot::System => append_piece(&mut system, &piece),
             slot => {
                 let i = slot.turn_index().unwrap_or(0);
                 while turns.len() <= i {
-                    turns.push((item.author(), Vec::new()));
+                    turns.push((item.author(), None));
                 }
-                turns[i].1.push(piece);
+                append_piece(&mut turns[i].1, &piece);
             }
         }
     }
     (
-        join(system).filter(|s| !s.is_empty()),
+        system.filter(|s| !s.is_empty()),
         turns
             .into_iter()
-            .map(|(role, pieces)| (role.to_string(), join(pieces).unwrap_or_default()))
+            .map(|(role, text)| (role.to_string(), text.unwrap_or_default()))
             .collect(),
         complete,
     )
