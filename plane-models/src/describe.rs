@@ -162,6 +162,16 @@ pub(crate) const FEE_CLASS: &str = "per_request";
 /// The four token classes every dialect reports, in the order the ledger knows them.
 pub(crate) const TOKEN_CLASSES: [&str; 4] = ["input", "output", "cache_read", "cache_write"];
 
+/// The one unit sum this plane declares (D_UNIT_SUM): the count of its four token classes together, a
+/// unit in the same list as the classes, priced, limited and budgeted under this name.
+pub(crate) const TOKENS_SUM: &str = "tokens";
+
+/// The body of the `D_UNIT_SUM` item: [`TOKENS_SUM`] over exactly [`TOKEN_CLASSES`].
+pub(crate) fn tokens_sum_item() -> Vec<u8> {
+    busbar_plugin_abi::unit_sum::body(TOKENS_SUM, &TOKEN_CLASSES)
+        .expect("each text fits one length byte")
+}
+
 /// The unit a class is counted in, by the family the codec files it under: a duration in milliseconds,
 /// everything else (tokens included) a count; the class text is the unit word core prices (ARCH D3).
 fn unit_of(family: &str) -> u32 {
@@ -484,6 +494,7 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
         };
         d.item(tag::D_USAGE_CLASS, &body_of(&rec, class.as_bytes()));
     }
+    d.item(tag::D_UNIT_SUM, &tokens_sum_item());
     d.item_text(tag::D_PROVIDER_SCHEMA, &provider_schema());
     d.item_text(tag::D_ADMIN_OPENAPI, ADMIN_OPENAPI);
     // OUTPUT-GATE: the plane states what a unit answered (assistant text, refusal text, tool calls) from its

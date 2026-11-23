@@ -357,6 +357,22 @@ fn the_usage_classes_are_unique_well_formed_and_cover_every_class_the_codec_repo
     }
 }
 
+/// THE PLANE DECLARES ONE UNIT SUM (D_UNIT_SUM 0x01C8): `tokens` over exactly its four token classes,
+/// each one it declares, read back by the engine's own loader rule (`unit_sum::read`).
+#[test]
+fn the_tokens_sum_is_the_four_token_classes() {
+    use busbar_plugin_abi::unit_sum;
+    assert_eq!(tag::D_UNIT_SUM, 0x01C8);
+    let declared: BTreeSet<&str> = usage_classes().map(|(c, _)| c).collect();
+    let body = tokens_sum_item();
+    let sum = unit_sum::read(&body, &|class| declared.contains(class)).expect("a loadable sum");
+    assert_eq!(sum.name, "tokens");
+    assert_eq!(
+        sum.classes.collect::<Result<Vec<_>, _>>(),
+        Ok(vec!["input", "output", "cache_read", "cache_write"])
+    );
+}
+
 /// The schema names exactly the plane-owned keys the 1.5.5 grammar had, minus `protocol` (core's), plus
 /// `path` and `path_base` (how this plane composes its request path; core composes none), and
 /// is the closed object IF §8.6 provider keys require; the dialects' static options are its patterns.
