@@ -34,7 +34,7 @@ mod options;
 mod plane;
 mod pools;
 mod refusal;
-mod route_record;
+use codec::ir::route_record;
 mod sdk;
 mod settings;
 

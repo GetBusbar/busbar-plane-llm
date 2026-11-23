@@ -29,9 +29,10 @@
 //! Every key is optional. Older shapes are converted by [`crate::migrate`]; this module reads the
 //! current one.
 
+pub(crate) use crate::codec::ir::provider_settings::DefaultModels;
 use busbar_plugin_abi::fail::{refused, Fail};
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::exchange::webhook::Webhooks;
@@ -87,51 +88,7 @@ impl Default for Settings {
     }
 }
 
-/// The `default_models` member of the block: for each operation whose OpenAI specification makes the
-/// body's `model` optional (`POST /v1/moderations`, `POST /v1/images/generations`, `POST
-/// /v1/responses`), the model or pool of this block a request whose JSON body has no `model` member is
-/// routed to, exactly as if the body had named it (core's grant, admission, walk and pricing all judge
-/// that name). An operation left unset keeps the refusal `Missing required parameter: 'model'.`: the
-/// plane never chooses a model the operator did not name, and no other operation takes a default.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct DefaultModels {
-    /// `POST /v1/moderations`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub moderations: Option<String>,
-    /// `POST /v1/images/generations`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub images_generations: Option<String>,
-    /// `POST /v1/responses`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub responses: Option<String>,
-}
-
 impl DefaultModels {
-    /// The default for the plane route `route` (a [`crate::describe::id`]), when the operator
-    /// configured one for it.
-    #[must_use]
-    pub fn for_route(&self, route: u32) -> Option<&str> {
-        use crate::describe::id;
-        match route {
-            id::MODERATIONS => self.moderations.as_deref(),
-            id::IMAGES => self.images_generations.as_deref(),
-            id::RESPONSES => self.responses.as_deref(),
-            _ => None,
-        }
-    }
-
-    /// Every configured default, as `(operation key, name)`.
-    fn named(&self) -> impl Iterator<Item = (&'static str, &str)> + '_ {
-        [
-            ("moderations", &self.moderations),
-            ("images_generations", &self.images_generations),
-            ("responses", &self.responses),
-        ]
-        .into_iter()
-        .filter_map(|(operation, name)| name.as_deref().map(|name| (operation, name)))
-    }
-
     /// Each default must name a model or a pool of the block: a name nothing serves is refused at load,
     /// never discovered on the first model-less request.
     fn judge(&self, block: &Block) -> Result<(), Fail> {
@@ -255,10 +212,7 @@ impl Settings {
         }
         let mut block = self.pools.canonical(limits);
         block.insert(pools::FORMAT_KEY.into(), json!(FORMAT));
-        block.insert(
-            pools::WEBHOOKS.into(),
-            json!({"openai_responses": self.webhooks.openai_responses}),
-        );
+        block.insert(pools::WEBHOOKS.into(), json!(self.webhooks));
         block.insert(pools::INTERACTIONS.into(), json!(self.native));
         block.insert(pools::DISCOVERY.into(), json!(self.discovery));
         if self.default_models != DefaultModels::default() {

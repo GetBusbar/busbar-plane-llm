@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! NATIVE GEMINI INTERACTIONS on the MIN-3 intents (IF §8.6 mapping rows, §12.4, §12.24; round 18
+//! Native Interactions on the MIN-3 intents (IF §8.6 mapping rows, §12.4, §12.24; round 18
 //! deferred FORWARD). Provider semantics stay here; ownership, custody, recovery and prices are core's:
 //!
 //! - **Create** (`POST /v1beta/interactions`): the model must be opted in (`interactions.models`). The
@@ -51,13 +51,12 @@ use crate::settings::Settings;
 use super::lane;
 use super::{put_audit, put_rendered, put_respond};
 
-/// The dialect native Interactions answer in.
-const GEMINI: &str = "gemini";
+use crate::codec::registry::INTERACTIONS_DIALECT;
 /// The largest buffered provider answer.
 const MAX_RESPONSE: usize = 1024 * 1024;
 /// The refusal of every native operation while no model is opted in.
 const NOT_ENABLED: &str = "native interactions are not enabled";
-/// The recovery poll target prefix ([`describe::RECOVERY_PATH`]).
+/// The recovery poll target prefix ([`crate::codec::ir::surface::RECOVERY_PATH`]).
 const RECOVERY_PREFIX: &str = "/_busbar/llm/interactions/";
 /// The record key prefixes.
 const KEY_INTERACTION: &str = "ix/";
@@ -221,7 +220,7 @@ fn refusal(host: &PlaneHost<'_>, status: u16, message: &str) -> Rendered {
         400 => crate::codec::protocol::KIND_INVALID_REQUEST,
         _ => crate::codec::protocol::KIND_OVERLOADED,
     };
-    refuse::render(host, GEMINI, status, kind, message, 0)
+    refuse::render(host, INTERACTIONS_DIALECT, status, kind, message, 0)
 }
 
 /// 1.5.5's fail-closed answer: 503 in Gemini's `UNAVAILABLE` shape.
@@ -679,7 +678,14 @@ impl Native {
                 Some(rendered) => rendered,
                 None => {
                     let core = super::refusal_of(bytes)?;
-                    refuse::core_refusal(&host, GEMINI, core.code, core.status, core.text, 0)
+                    refuse::core_refusal(
+                        &host,
+                        INTERACTIONS_DIALECT,
+                        core.code,
+                        core.status,
+                        core.text,
+                        0,
+                    )
                 }
             };
             return self.answer(out, &rendered);
@@ -956,8 +962,8 @@ impl Native {
             .get(&entry)
             .ok_or("selected native model not enabled")?;
         let view = super::target_view(target);
-        let lane =
-            lane::of_target(&view, GEMINI, &entry).map_err(|_| "selected native model missing")?;
+        let lane = lane::of_target(&view, INTERACTIONS_DIALECT, &entry)
+            .map_err(|_| "selected native model missing")?;
         let mut request = if let Some(create) = &self.create {
             // The new run's record names the member that serves it and the model it was sent.
             if let Some(record) = self.record.as_mut() {

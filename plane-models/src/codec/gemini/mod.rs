@@ -36,9 +36,14 @@ use busbar_contract::upstream::StatusClass;
 
 use super::proto_codec::*;
 
+mod arrival;
+pub(super) use arrival::model_source;
 mod citations;
 mod framer;
 pub mod handler;
+pub(crate) mod native;
+mod provider;
+pub(super) mod routes;
 #[rustfmt::skip]
 #[path = "map.gen.rs"]
 mod map;
@@ -48,7 +53,6 @@ mod slots;
 mod usage;
 mod writer;
 
-pub(crate) use citations::GeminiCitationState;
 use citations::*;
 pub use framer::GeminiJsonArrayFramer;
 use schema::*;
@@ -140,6 +144,12 @@ fn residual_claims(path: &str) -> Option<crate::codec::protocol::ClaimStrength> 
 /// Gemini's declaration. The only protocol declaring an array-stream shim key, a declaration rather
 /// than a literal so `proxy` removes every declared shim key without naming one.
 pub const DECL: ProtocolDecl = ProtocolDecl {
+    provider: &provider::PROVIDER,
+    projection: crate::codec::ir::projection::Projection {
+        turns: crate::codec::ir::projection::Turns::Contents,
+        nested_cap: Some("/generationConfig/maxOutputTokens"),
+        ..crate::codec::ir::projection::MESSAGES
+    },
     name: COUNT_LABEL,
     codec: dialect_codec!(COUNT_LABEL),
     handler: Some(&handler::GeminiRequestHandler),
@@ -541,7 +551,7 @@ const FIELD_TOP_CANDIDATES: &str = "topCandidates";
 const FIELD_URI: &str = "uri";
 const FIELD_VALUES: &str = "values";
 /// `BatchEmbedContentsRequest.requests` and `BatchEmbedContentsResponse.embeddings` (discovery v1beta).
-pub(crate) const FIELD_REQUESTS: &str = "requests";
+pub(crate) use crate::codec::keys::REQUESTS as FIELD_REQUESTS;
 const FIELD_EMBEDDINGS: &str = "embeddings";
 const FIELD_X_GOOG_API_KEY: &str = "x-goog-api-key";
 const GEMINI_ABORTED: &str = "ABORTED";

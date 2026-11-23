@@ -29,7 +29,9 @@ use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter, StreamFraming
 #[path = "map.gen.rs"]
 mod map;
 pub mod handler;
+mod provider;
 mod reader;
+pub(super) mod routes;
 pub(crate) mod slots;
 mod writer;
 
@@ -87,6 +89,11 @@ fn residual_claims(path: &str) -> Option<crate::codec::protocol::ClaimStrength> 
 
 /// OpenAI's protocol declaration.
 pub const DECL: ProtocolDecl = ProtocolDecl {
+    provider: &provider::PROVIDER,
+    projection: crate::codec::ir::projection::Projection {
+        alternate_cap: Some("max_completion_tokens"),
+        ..crate::codec::ir::projection::MESSAGES
+    },
     name: VENDOR_NAME,
     codec: dialect_codec!(VENDOR_NAME),
     handler: Some(&handler::OpenAiRequestHandler),
@@ -166,7 +173,7 @@ const MAX_OPEN_TOOLS: usize = crate::codec::dialect::MAX_OPEN_TOOL_CALLS;
 /// the IR's additive cache read and cache write, as on Responses (owner LEDGER-100: every count a
 /// provider reports is ledgered under its own class; OpenAI bills a write at its own rate). A TTL
 /// partition of the write meters by TTL through the shared Responses rule
-/// ([`crate::codec::openai_responses::cache_writes`]).
+/// ([`crate::codec::ir::cache_writes`]).
 const USAGE: &[UsageCount] = &[
     (
         CountSlot::CacheWrite30m,
@@ -225,8 +232,8 @@ const USAGE: &[UsageCount] = &[
 ];
 
 /// Chat's cache slices: `prompt_tokens_details` slices of `prompt_tokens`.
-const CACHE_WRITE_SLICES: crate::codec::openai_responses::cache_writes::CacheWriteSlices =
-    crate::codec::openai_responses::cache_writes::CacheWriteSlices {
+const CACHE_WRITE_SLICES: crate::codec::ir::cache_writes::CacheWriteSlices =
+    crate::codec::ir::cache_writes::CacheWriteSlices {
         details: PROMPT_TOKENS_DETAILS,
         total: PROMPT_TOKENS,
         partition_refusal: "OpenAI Chat cache write partition is missing, invalid, or inconsistent",
@@ -244,7 +251,7 @@ fn read_openai_usage(
     tier: Option<&serde_json::Value>,
 ) -> Result<crate::codec::ir::IrUsage, IrError> {
     let mut ir = crate::codec::usage_count::read_usage(VENDOR_NAME, usage, USAGE)?;
-    crate::codec::openai_responses::cache_writes::normalize(&CACHE_WRITE_SLICES, usage, &mut ir);
+    crate::codec::ir::cache_writes::normalize(&CACHE_WRITE_SLICES, usage, &mut ir);
 
     ir.detail.usage_identity_note = (!crate::codec::usage_count::refused_any(usage, USAGE))
         .then(|| {

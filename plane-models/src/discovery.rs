@@ -204,7 +204,7 @@ pub(crate) fn selected(
     if !version {
         return Err("Codex catalog requires exactly one client_version");
     }
-    if catalog::dialect(path, fields).is_some_and(|dialect| dialect.name != "openai") {
+    if catalog::dialect(path, fields).is_some_and(|dialect| !dialect.residual_default) {
         return Err("Codex catalog conflicts with the requested native model-list dialect");
     }
     Ok(true)

@@ -391,7 +391,9 @@ impl Plane for Llm {
                         crate::discovery::selected(req.path.get(), req.query.get(), &fields);
                     if let Err(message) = selected {
                         let envelope = catalog::dialect(req.path.get(), &fields)
-                            .map_or("openai", |dialect| dialect.name);
+                            .map_or(crate::codec::registry::CATALOG_DEFAULT, |dialect| {
+                                dialect.name
+                            });
                         let rendered = refuse::render(
                             &host,
                             envelope,
@@ -423,7 +425,7 @@ impl Plane for Llm {
                             },
                             Err(message) => refuse::render(
                                 &host,
-                                "openai",
+                                crate::codec::registry::CATALOG_DEFAULT,
                                 500,
                                 crate::codec::protocol::KIND_API_ERROR,
                                 message,
@@ -639,13 +641,13 @@ impl Llm {
         body: &[u8],
         out: &mut Out<'_>,
     ) -> Result<Session, Fail> {
-        const RESPONSES: &str = "responses";
-        let rendered = if !self.settings.webhooks.openai_responses
+        use crate::codec::registry::WEBHOOK_DIALECT;
+        let rendered = if !self.settings.webhooks.enabled()
             || !webhook::is_receiver(req.method.get(), req.path.get())
         {
             refuse::render(
                 host,
-                RESPONSES,
+                WEBHOOK_DIALECT,
                 404,
                 crate::codec::protocol::KIND_NOT_FOUND,
                 "no webhook receiver is served here",
@@ -654,7 +656,7 @@ impl Llm {
         } else if req.auth != plane::AUTH_SIGNED_INGRESS {
             refuse::render(
                 host,
-                RESPONSES,
+                WEBHOOK_DIALECT,
                 401,
                 crate::codec::protocol::KIND_AUTHENTICATION,
                 webhook::UNVERIFIED,
@@ -679,7 +681,7 @@ impl Llm {
                     &arrive::Declined {
                         why: arrive::Decline::WebhookBody,
                         status: 400,
-                        envelope: RESPONSES,
+                        envelope: WEBHOOK_DIALECT,
                         kind: crate::codec::protocol::KIND_INVALID_REQUEST,
                         message: Cow::Borrowed(message),
                         entry: None,
@@ -720,15 +722,16 @@ impl Llm {
             let fields = relay.caller.fields();
             attempt::build(&host, &relay.arrived, &fields, &shaping, "", &relay.member)
         };
-        let anthropic_far = shaping
+        let requires_unique_json = shaping
             .lane(&relay.member)
-            .is_some_and(|l| l.dialect == "anthropic");
+            .is_some_and(|l| crate::codec::registry::requires_unique_json(l.dialect));
         relay.shaping = Some(shaping);
         let request = match built {
             Ok(request) => request,
             Err(refusal) => return self.declined_attempt(&host, relay, &refusal, out),
         };
-        if anthropic_far && crate::codec::json::validate_unique_json(&request.body).is_err() {
+        if requires_unique_json && crate::codec::json::validate_unique_json(&request.body).is_err()
+        {
             let refusal = attempt::Answer {
                 status: 400,
                 envelope: relay.arrived.dialect,

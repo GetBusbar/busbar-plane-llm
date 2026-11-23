@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The per-`(operation, egress-protocol)` leaf-op writer dispatch.
+
+use crate::codec::cells::WireBody;
+#[cfg(test)]
+use crate::codec::cells::{CodecError, IngressReject};
+use crate::codec::ir::audio::{SpeechReq, SpeechResp, TranscriptionReq, TranscriptionResp};
+use crate::codec::ir::embeddings::{EmbeddingsReq, EmbeddingsResp};
+use crate::codec::ir::image::{ImageReq, ImageResp};
+use crate::codec::ir::moderation::{ModerationReq, ModerationResp};
+use crate::codec::ir::rerank::{RerankReq, RerankResp};
+use bytes::Bytes;
+
+/// One leaf operation's four codec fns in one dialect: the egress request writer, the ingress response
+/// writer, and the two concrete reads (which the dialect's `OperationHandler` wraps in a leaf handle;
+/// the `(op, protocol)` read dispatch below reaches them in test builds).
+pub struct LeafCodec<Q: 'static, A: 'static> {
+    pub write_request: fn(&Q) -> Bytes,
+    pub write_response: fn(&A) -> WireBody,
+    #[cfg(test)]
+    pub read_request: fn(&[u8], &str) -> Result<Q, IngressReject>,
+    #[cfg(test)]
+    pub read_response: fn(&[u8]) -> Result<A, CodecError>,
+}
+
+/// A DIALECT'S ROW OF THE LEAF-OP SUPPORT MATRIX, as data: `Some` for each leaf op the dialect
+/// speaks, `None` for the rest.
+pub struct LeafCodecs {
+    pub embeddings: Option<LeafCodec<EmbeddingsReq, EmbeddingsResp>>,
+    pub rerank: Option<LeafCodec<RerankReq, RerankResp>>,
+    pub image: Option<LeafCodec<ImageReq, ImageResp>>,
+    pub transcription: Option<LeafCodec<TranscriptionReq, TranscriptionResp>>,
+    pub speech: Option<LeafCodec<SpeechReq, SpeechResp>>,
+    pub moderation: Option<LeafCodec<ModerationReq, ModerationResp>>,
+}
+
+impl LeafCodecs {
+    /// The row of a dialect that speaks no leaf op (chat only).
+    pub const NONE: Self = Self {
+        embeddings: None,
+        rerank: None,
+        image: None,
+        transcription: None,
+        speech: None,
+        moderation: None,
+    };
+}
+
+/// The `(operation, protocol)` cell: the named dialect's declared codec for the op `pick` selects.
+fn cell<Q, A>(
+    proto: &str,
+    pick: fn(&'static LeafCodecs) -> Option<&'static LeafCodec<Q, A>>,
+) -> Option<&'static LeafCodec<Q, A>> {
+    crate::codec::proto_codec::entry_of(proto).and_then(|d| pick(d.leaf))
+}
+
+/// The write cell for `proto`. An unknown protocol, or one not speaking the op, is `unreachable!`:
+fn write_cell<Q, A>(
+    proto: &str,
+    pick: fn(&'static LeafCodecs) -> Option<&'static LeafCodec<Q, A>>,
+) -> &'static LeafCodec<Q, A> {
+    cell(proto, pick).unwrap_or_else(|| unreachable!("leaf write: unknown egress protocol {proto}"))
+}
+
+/// Embeddings egress request bytes for `proto` (see [`write_cell`] for an unknown protocol).
+pub fn embeddings_write_request(proto: &str, r: &EmbeddingsReq) -> Bytes {
+    (write_cell(proto, |l| l.embeddings.as_ref()).write_request)(r)
+}
+
+/// Embeddings ingress response wire for `proto` (see [`write_cell`] for an unknown protocol).
+pub fn embeddings_write_response(proto: &str, r: &EmbeddingsResp) -> WireBody {
+    (write_cell(proto, |l| l.embeddings.as_ref()).write_response)(r)
+}
+
+/// Rerank egress request bytes for `proto` (see [`write_cell`] for an unknown protocol).
+pub fn rerank_write_request(proto: &str, r: &RerankReq) -> Bytes {
+    (write_cell(proto, |l| l.rerank.as_ref()).write_request)(r)
+}
+
+/// Rerank ingress response wire for `proto` (see [`write_cell`] for an unknown protocol).
+pub fn rerank_write_response(proto: &str, r: &RerankResp) -> WireBody {
+    (write_cell(proto, |l| l.rerank.as_ref()).write_response)(r)
+}
+
+/// Image egress request bytes for `proto` (see [`write_cell`] for an unknown protocol).
+pub fn image_write_request(proto: &str, r: &ImageReq) -> Bytes {
+    (write_cell(proto, |l| l.image.as_ref()).write_request)(r)
+}
+
+/// Image ingress response wire for `proto` (see [`write_cell`] for an unknown protocol).
+pub fn image_write_response(proto: &str, r: &ImageResp) -> WireBody {
+    (write_cell(proto, |l| l.image.as_ref()).write_response)(r)
+}
+
+/// Transcription egress request bytes for `proto` (see [`write_cell`] for an unknown protocol).
+pub fn transcription_write_request(proto: &str, r: &TranscriptionReq) -> Bytes {
+    (write_cell(proto, |l| l.transcription.as_ref()).write_request)(r)
+}
+
+/// Transcription ingress response wire for `proto` (see [`write_cell`] for an unknown protocol).
+pub fn transcription_write_response(proto: &str, r: &TranscriptionResp) -> WireBody {
+    (write_cell(proto, |l| l.transcription.as_ref()).write_response)(r)
+}
+
+/// Speech (TTS) egress request bytes for `proto` (see [`write_cell`] for an unknown protocol).
+pub fn speech_write_request(proto: &str, r: &SpeechReq) -> Bytes {
+    (write_cell(proto, |l| l.speech.as_ref()).write_request)(r)
+}
+
+/// Speech (TTS) ingress response wire for `proto` (see [`write_cell`] for an unknown protocol).
+pub fn speech_write_response(proto: &str, r: &SpeechResp) -> WireBody {
+    (write_cell(proto, |l| l.speech.as_ref()).write_response)(r)
+}
+
+/// Moderation egress request bytes for `proto` (see [`write_cell`] for an unknown protocol).
+pub fn moderation_write_request(proto: &str, r: &ModerationReq) -> Bytes {
+    (write_cell(proto, |l| l.moderation.as_ref()).write_request)(r)
+}
+
+/// Moderation ingress response wire for `proto` (see [`write_cell`] for an unknown protocol).
+pub fn moderation_write_response(proto: &str, r: &ModerationResp) -> WireBody {
+    (write_cell(proto, |l| l.moderation.as_ref()).write_response)(r)
+}
+
+#[cfg(test)]
+#[path = "../tests/leaf_read.rs"]
+mod leaf_read;
+#[cfg(test)]
+pub(crate) use leaf_read::*;

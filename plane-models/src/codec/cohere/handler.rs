@@ -176,10 +176,9 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
 /// far end gave).
 pub(crate) fn embeddings_response_with_id(
     host: &dyn crate::codec::cells::CodecHost,
-    ingress_proto: &str,
     r: &EmbeddingsResp,
 ) -> Option<EmbeddingsResp> {
-    if ingress_proto != super::VENDOR_NAME || r.id.is_some() {
+    if r.id.is_some() {
         return None;
     }
     let id = super::synthesize_cohere_id(host).ok()?;

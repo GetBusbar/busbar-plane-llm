@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! Compile-time registry in operator-visible order.
+
+use super::{anthropic, bedrock, cohere, gemini, openai_chat, openai_responses, proto_codec};
+
+use super::ir::provider::{Dialect, Presentation};
+
+/// All ordered plane tables come from this one list, evaluated at compile time.
+macro_rules! register {
+    ($($dialect:ident),+ $(,)?) => {
+        pub(crate) const DIALECTS: &[&proto_codec::DialectEntry] = &[$(&$dialect::ENTRY),+];
+        pub static DECLS: &[&super::protocol::ProtocolDecl] = &[$(&$dialect::DECL),+];
+        pub(crate) const PROVIDERS: &[Dialect] = &[$(*$dialect::DECL.provider),+];
+        pub(crate) const DIALECT_AUTH: &[(&str, Presentation)] = &[
+            $(($dialect::DECL.name, $dialect::DECL.provider.presentation)),+,
+            (invoke::PROTOCOL, bedrock::DECL.provider.presentation),
+        ];
+    };
+}
+register!(
+    anthropic,
+    openai_chat,
+    gemini,
+    bedrock,
+    openai_responses,
+    cohere
+);
+
+/// This plane's own declaration of `name`, read off [`DECLS`]. Every codec lookup by dialect name
+/// (path-model shape, array-stream shim key, native tool-id prefix, provider-metadata reporter) is a
+/// fact about one of these six dialects, so it reads this table, never the host's registry.
+#[must_use]
+pub fn decl_of(name: &str) -> Option<&'static crate::codec::protocol::ProtocolDecl> {
+    DECLS.iter().copied().find(|d| d.name == name)
+}
+
+/// Account-wide rate-limit headers are private on every lane.
+pub(crate) const ACCOUNT_RESPONSE_PREFIXES: &[&str] =
+    &["x-ratelimit-", anthropic::ACCOUNT_RATE_LIMIT_PREFIX];
+
+/// Dialects bound to plane surfaces with a single native wire format.
+pub(crate) const CATALOG_DEFAULT: &str = openai_chat::DECL.name;
+pub(crate) const WEBHOOK_DIALECT: &str = openai_responses::DECL.name;
+pub(crate) const INTERACTIONS_DIALECT: &str = gemini::DECL.name;
+#[cfg(test)]
+pub(crate) const DEFAULT_PROVIDER: &str = anthropic::DECL.name;
+pub(crate) const INVOKE_SIGNER: &str = bedrock::DECL.name;
+pub(crate) const INVOKE_BODY: &str = anthropic::DECL.name;
+
+pub(crate) fn cache_surface(name: &str) -> Option<super::ir::prompt_cache::CacheSurface> {
+    use super::ir::prompt_cache::CacheSurface;
+    if name == openai_responses::DECL.name {
+        Some(CacheSurface::InputItems)
+    } else if name == openai_chat::DECL.name {
+        Some(CacheSurface::Messages)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn requires_unique_json(name: &str) -> bool {
+    name == anthropic::DECL.name
+}
+
+pub(crate) fn has_terminal_usage_snapshot(name: &str) -> bool {
+    name == openai_responses::DECL.name
+}
+
+pub(crate) fn capture_tool_usage(
+    name: &str,
+    event: &str,
+    data: &Value,
+    state: &mut super::ir::StreamDecodeState,
+    last_usage: &mut Option<super::ir::IrUsage>,
+) {
+    if name == openai_responses::DECL.name {
+        openai_responses::tool_usage::capture_tool_usage(event, data, state, last_usage);
+    }
+}
+
+pub(crate) fn mask_ambiguous_usage(name: &str, wire: &[u8], value: &mut serde_json::Value) {
+    if name == openai_responses::DECL.name {
+        openai_responses::tool_usage::mask_ambiguous(wire, value);
+    }
+}
+
+pub(crate) fn mask_ambiguous_event(name: &str, wire: &[u8], value: &mut serde_json::Value) {
+    if name == openai_responses::DECL.name {
+        openai_responses::tool_usage::mask_ambiguous_event(wire, value);
+    }
+}
+
+pub(crate) fn embeddings_with_id(
+    host: &dyn super::cells::CodecHost,
+    name: &str,
+    response: &super::ir::embeddings::EmbeddingsResp,
+) -> Option<super::ir::embeddings::EmbeddingsResp> {
+    if name == cohere::DECL.name {
+        cohere::handler::embeddings_response_with_id(host, response)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn multipart_transcription(name: &str) -> bool {
+    name == openai_chat::DECL.name
+}
+
+pub(crate) use openai_chat::handler::{
+    PATH_AUDIO_TRANSCRIPTIONS as TRANSCRIPT_PATH, PATH_AUDIO_TRANSLATIONS as TRANSLATION_PATH,
+};
+pub(crate) use openai_chat::model_object as default_model_object;
+
+pub(crate) use anthropic::handler::count_refusal as native_operation_refusal;
+
+pub(crate) fn model_source(
+    decl: &super::protocol::ProtocolDecl,
+    path: &str,
+    query: Option<&str>,
+    body: &[u8],
+) -> Result<super::ir::arrival::ModelSource, super::ir::arrival::PathError> {
+    if decl.name == gemini::DECL.name {
+        gemini::model_source(path, query, body)
+    } else if decl.name == bedrock::DECL.name {
+        bedrock::model_source(path, body)
+    } else {
+        Ok(super::ir::arrival::ModelSource::Body)
+    }
+}
+
+pub(crate) use bedrock::invoke;
+
+pub(crate) use openai_responses::webhook;
+
+pub(crate) fn note_unbilled_image_metadata(name: &str) {
+    if name == gemini::DECL.name {
+        gemini::handler::note_unbilled_usage_metadata();
+    }
+}
+
+/// The stable registration order of the native, shared and admin routes.
+pub(crate) const ROUTES: &[super::ir::surface::Route] = &[
+    anthropic::routes::MESSAGES,
+    openai_chat::routes::CHAT,
+    openai_responses::routes::RESPONSES,
+    cohere::routes::COHERE,
+    gemini::routes::GEMINI_BETA,
+    gemini::routes::GEMINI_STABLE,
+    bedrock::routes::BEDROCK,
+    bedrock::routes::BEDROCK_INVOKE_STREAM,
+    bedrock::routes::BEDROCK_COUNT_TOKENS,
+    bedrock::routes::BEDROCK_CONVERSE,
+    bedrock::routes::BEDROCK_CONVERSE_STREAM,
+    super::ir::surface::CATALOG,
+    super::ir::surface::CATALOG_BETA,
+    super::ir::surface::MODEL,
+    openai_responses::routes::WEBHOOK,
+    gemini::routes::INTERACTIONS,
+    gemini::routes::INTERACTION,
+    gemini::routes::RECOVERY,
+    anthropic::routes::NAMED,
+    anthropic::routes::ADHOC,
+    openai_chat::routes::EMBEDDINGS,
+    openai_chat::routes::MODERATIONS,
+    openai_chat::routes::IMAGES,
+    openai_chat::routes::TRANSCRIPTIONS,
+    openai_chat::routes::TRANSLATIONS,
+    openai_chat::routes::SPEECH,
+    cohere::routes::COHERE_EMBED,
+    cohere::routes::COHERE_RERANK,
+    super::ir::surface::ADMIN_POOLS,
+    super::ir::surface::ADMIN_MODELS,
+    anthropic::routes::COUNT_TOKENS,
+];
+
+/// The head rung of the dialect ladder (`arrive::detect`; 1.5.5 proto/detect.rs), in its order, as the
+/// entry-span rules core reads first (docs/observability.md: the entry is chosen by head fields first,
+/// then the path): a SigV4 `authorization` reads as Bedrock, which opens a span only on the two
+/// Converse routes (their own); `anthropic-version`, `anthropic-beta` and `x-api-key` read as
+/// Anthropic, which opens none; `x-goog-api-key` reads as Gemini, `gemini_ingress`.
+pub(crate) const HEAD_SPANS: &[super::ir::surface::HeadRule] = &[
+    (
+        "authorization",
+        Some("AWS4-HMAC-SHA256"),
+        None,
+        &[
+            super::ir::surface::id::BEDROCK_CONVERSE,
+            super::ir::surface::id::BEDROCK_CONVERSE_STREAM,
+        ],
+    ),
+    ("anthropic-version", None, None, &[]),
+    ("anthropic-beta", None, None, &[]),
+    ("x-goog-api-key", None, Some("gemini_ingress"), &[]),
+    ("x-api-key", None, None, &[]),
+];
+
+use super::{carry::Hook, ir::IrRequest};
+use serde_json::Value;
+
+impl Hook {
+    pub(super) fn read(self, raw: &Value, ir: &mut IrRequest) {
+        use openai_chat::slots;
+        match self {
+            Hook::ChatModalities => slots::read_modalities(raw, ir),
+            Hook::ChatWebSearch => slots::read_web_search(raw, ir),
+        }
+    }
+
+    pub(super) fn write(self, req: &IrRequest) -> Option<Value> {
+        use openai_chat::slots;
+        match self {
+            Hook::ChatModalities => slots::write_modalities(req),
+            Hook::ChatWebSearch => slots::write_web_search(req),
+        }
+    }
+}
+
+#[cfg(test)]
+pub const PROTO_ANTHROPIC: &str = anthropic::DECL.name;
+
+#[cfg(test)]
+pub const PROTO_OPENAI: &str = openai_chat::DECL.name;
+
+#[cfg(test)]
+pub const PROTO_GEMINI: &str = gemini::DECL.name;
+
+#[cfg(test)]
+pub const PROTO_BEDROCK: &str = bedrock::DECL.name;
+
+#[cfg(test)]
+pub const PROTO_COHERE: &str = cohere::DECL.name;
+
+#[cfg(test)]
+pub const PROTO_RESPONSES: &str = openai_responses::DECL.name;
+
+pub(crate) use gemini::native as native_observations;

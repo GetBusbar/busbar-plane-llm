@@ -39,8 +39,14 @@ use super::proto_codec::*;
 use crate::codec::egress_prep::LaneCaps;
 use crate::codec::usage_count::{CountRead, CountSlot, UsageCount};
 
+mod arrival;
+mod projection;
+pub(super) use arrival::model_source;
 mod citations;
 pub mod handler;
+pub(crate) mod invoke;
+mod provider;
+pub(super) mod routes;
 #[rustfmt::skip]
 #[path = "map.gen.rs"]
 mod map;
@@ -201,6 +207,12 @@ fn vendor_response_metadata(body: &serde_json::Value) -> Vec<&'static str> {
 /// Bedrock's declaration. The only protocol with SigV4 ingress auth and a non-SSE streaming
 /// content type.
 pub const DECL: ProtocolDecl = ProtocolDecl {
+    provider: &provider::PROVIDER,
+    projection: crate::codec::ir::projection::Projection {
+        block: projection::block_text,
+        nested_cap: Some("/inferenceConfig/maxTokens"),
+        ..crate::codec::ir::projection::MESSAGES
+    },
     name: VENDOR_NAME,
     codec: dialect_codec!(VENDOR_NAME),
     handler: Some(&handler::BedrockRequestHandler),

@@ -7,6 +7,7 @@
 
 // TODO(cold): not yet marked request-path. It still masks the parsed serde_json DOM in place.
 
+use crate::codec::ir::stream_state::{CallFact, ShellEnvironment, StreamCalls};
 use crate::codec::ir::{open_class::RESPONSES_TOOL_CLASSES as C, IrUsage};
 use busbar_contract::Count;
 use serde_json::Value;
@@ -192,18 +193,6 @@ fn identity(value: Option<&Value>) -> Result<&str, &'static str> {
         .filter(|s| !s.is_empty() && s.len() <= 256)
         .ok_or(BAD)
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ShellEnvironment {
-    Local,
-    Container(String),
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CallFact {
-    kind: usize,
-    container: Option<String>,
-    environment: Option<ShellEnvironment>,
-    final_status: Option<&'static str>,
-}
 fn call_fact(item: &Value, final_item: bool) -> Result<Option<(String, CallFact)>, &'static str> {
     let kind = match item.get("type").and_then(Value::as_str).ok_or(BAD)? {
         "image_generation_call" => 0,
@@ -315,15 +304,6 @@ fn calls(response: &Value) -> Result<Quantities, &'static str> {
     Ok(snapshot_calls(response)?.map_or_else(Quantities::default, |items| call_rows(&items, true)))
 }
 
-/// Bounded call metadata observed on one provider stream. Payloads are never retained.
-/// A completed event can survive a cut stream, and a final snapshot refines the same identities.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct StreamCalls {
-    items: BTreeMap<String, CallFact>,
-    indices: BTreeMap<u64, String>,
-    snapshot: bool,
-    refused: bool,
-}
 impl StreamCalls {
     fn insert(&mut self, id: String, fact: CallFact) -> Result<(), &'static str> {
         if let Some(previous) = self.items.get_mut(&id) {
@@ -420,7 +400,7 @@ impl StreamCalls {
         Ok(())
     }
     /// Return whether this event carries call evidence; malformed relevant evidence is sticky.
-    pub(crate) fn observe(&mut self, event: &str, data: &Value) -> bool {
+    fn observe(&mut self, event: &str, data: &Value) -> bool {
         if !matches!(
             event,
             "response.output_item.added"
@@ -440,7 +420,7 @@ impl StreamCalls {
     }
     /// Replace only call classes. This also removes an earlier plausible count after contradictory
     /// evidence, while independent parent and image-token observations remain available.
-    pub(crate) fn apply(&self, usage: &mut IrUsage) {
+    fn apply(&self, usage: &mut IrUsage) {
         let exact = usage
             .detail
             .exact_counts
@@ -459,6 +439,29 @@ impl StreamCalls {
         );
     }
 }
+/// Preserve hosted tool usage across stream cuts when the wire carries per-call evidence.
+pub(crate) fn capture_tool_usage(
+    event: &str,
+    data: &serde_json::Value,
+    state: &mut crate::codec::ir::StreamDecodeState,
+    last_usage: &mut Option<crate::codec::ir::IrUsage>,
+) {
+    if state.responses_tool_calls.observe(event, data) {
+        let mut usage = last_usage.clone().unwrap_or_default();
+        state.responses_tool_calls.apply(&mut usage);
+        if last_usage.is_some()
+            || usage
+                .detail
+                .exact_counts
+                .as_ref()
+                .is_some_and(|counts| !counts.is_empty())
+            || !usage.detail.refused_counts.is_empty()
+        {
+            *last_usage = Some(usage);
+        }
+    }
+}
+
 fn event_index(data: &Value) -> Result<u64, &'static str> {
     let index = data
         .get("output_index")

@@ -5,6 +5,7 @@ use super::{
     FIELD_CITATION_METADATA, FIELD_CITATION_SOURCES, FIELD_END_INDEX, FIELD_PARTS,
     FIELD_RETRIEVED_CONTEXT, FIELD_START_INDEX, FIELD_THOUGHT, FIELD_URI,
 };
+use crate::codec::ir::stream_state::{CitationState, PartSpan};
 use crate::codec::keys;
 
 /// Byte-to-character offset index for one response text, built in one ordered pass over
@@ -127,7 +128,7 @@ pub(super) fn read_gemini_streamed_citations(
     candidate: &serde_json::Value,
     text: &str,
     marks: &[usize],
-    state: &mut GeminiCitationState,
+    state: &mut CitationState,
     sources_emitted: &mut usize,
 ) -> Result<Vec<crate::codec::ir::IrCitation>, Vec<crate::codec::ir::IrCitation>> {
     let anchor = Anchor {
@@ -206,9 +207,7 @@ pub(super) fn read_gemini_streamed_citations(
             &state.chunks,
             &anchor,
             None,
-            Some(&|part, offset, end| {
-                GeminiCitationState::byte_offset(&state.parts, part, offset, end)
-            }),
+            Some(&|part, offset, end| CitationState::byte_offset(&state.parts, part, offset, end)),
             &mut out,
         );
     }
@@ -221,30 +220,7 @@ pub(super) fn read_gemini_streamed_citations(
     Ok(out)
 }
 
-#[derive(Debug, Clone)]
-struct PartSpan {
-    part_start: usize,
-    answer_start: usize,
-    bytes: usize,
-    char_start: usize,
-    chars: usize,
-    block: usize,
-    block_start: usize,
-}
-
-/// Private Gemini stream state: the wire's global chunk registry and Part-to-answer coordinates.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct GeminiCitationState {
-    chunks: Vec<serde_json::Value>,
-    supports: std::collections::BTreeSet<String>,
-    parts: std::collections::BTreeMap<usize, Vec<PartSpan>>,
-    blocks: std::collections::BTreeMap<usize, (usize, usize, usize)>,
-    retained_bytes: usize,
-    overflowed: bool,
-    loss_reported: bool,
-}
-
-impl GeminiCitationState {
+impl CitationState {
     fn retention_loss(
         &mut self,
         citations: Vec<crate::codec::ir::IrCitation>,

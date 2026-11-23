@@ -28,11 +28,8 @@ use super::{decl, handler_of};
 use crate::codec::translate::TranslateCodec;
 use busbar_contract::spans;
 
-#[path = "project_raw.rs"]
-mod raw;
-
-/// The dialect whose output cap is read under `max_output_tokens`.
-const RESPONSES: &str = "responses";
+use crate::codec::ir::projection as raw;
+pub(crate) use raw::max_tokens_for;
 
 /// What a hook is shown of one arrival.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -59,41 +56,6 @@ pub struct HookView {
 
 /// The operation's reader refused the body.
 struct Unreadable;
-
-/// The dialect that spells its cap inside a nested config object, and where.
-const BEDROCK: &str = "bedrock";
-const BEDROCK_CAP: &str = "/inferenceConfig/maxTokens";
-
-/// The output-cap signal: the dialect's cap key (`max_output_tokens` for responses, `max_tokens` for
-/// every other) off the caller's body, saturated.
-#[must_use]
-pub fn max_tokens_for(v: &Value, dialect: &str) -> Option<u32> {
-    let key = if dialect == RESPONSES {
-        "max_output_tokens"
-    } else {
-        "max_tokens"
-    };
-    v.get(key)
-        .or_else(|| {
-            if dialect == "openai" {
-                v.get("max_completion_tokens")
-            } else {
-                None
-            }
-        })
-        .and_then(Value::as_u64)
-        .or_else(|| {
-            if dialect == BEDROCK {
-                v.pointer(BEDROCK_CAP).and_then(Value::as_u64)
-            } else if dialect == "gemini" {
-                v.pointer("/generationConfig/maxOutputTokens")
-                    .and_then(Value::as_u64)
-            } else {
-                None
-            }
-        })
-        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
-}
 
 /// The facts the operation's reader reads off `arrived`; `Ok(None)` when there is no reader or no
 /// body to read.

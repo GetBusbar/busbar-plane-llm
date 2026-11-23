@@ -4,7 +4,6 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use crate::codec::anthropic::handler as count;
 use crate::codec::cells::{EgressCtx, EgressWire, IngressReject, OperationHandler};
 use crate::codec::egress_prep::EgressPrep;
 use crate::codec::protocol::{
@@ -355,7 +354,7 @@ pub fn relay_request<'a>(
         return Ok(unchanged);
     };
     if !relays_json(lane.dialect, content_type) {
-        if lane.dialect == "openai"
+        if crate::codec::registry::multipart_transcription(lane.dialect)
             && content_type
                 .split(';')
                 .next()
@@ -741,13 +740,13 @@ pub fn upstream_path(lane: &Lane, operation: OpVerb, stream: bool) -> Option<Str
 /// preserved to the upstream"), so the member translates rather than transcribes. A provider's fixed
 /// path, and every other relay, keep `path`.
 pub(crate) fn caller_operation_path(arrived: &Arrived, lane: &Lane, path: String) -> String {
-    use crate::codec::openai_chat::handler::{PATH_AUDIO_TRANSCRIPTIONS, PATH_AUDIO_TRANSLATIONS};
+    use crate::codec::registry::{TRANSCRIPT_PATH, TRANSLATION_PATH};
     let keeps = arrived.operation == OpVerb::TRANSCRIPTION
         && arrived.dialect == lane.dialect
         && lane.path.is_none()
-        && arrived.path.ends_with(PATH_AUDIO_TRANSLATIONS);
-    match path.strip_suffix(PATH_AUDIO_TRANSCRIPTIONS) {
-        Some(base) if keeps => format!("{base}{PATH_AUDIO_TRANSLATIONS}"),
+        && arrived.path.ends_with(TRANSLATION_PATH);
+    match path.strip_suffix(TRANSCRIPT_PATH) {
+        Some(base) if keeps => format!("{base}{TRANSLATION_PATH}"),
         _ => path,
     }
 }
@@ -1161,16 +1160,15 @@ pub fn build(
 ) -> Result<FarRequest, Answer> {
     let ingress = arrived.dialect;
     let lane = shaping.lane(member).ok_or_else(|| internal(ingress))?;
-    if arrived.operation == count::COUNT_TOKENS && !count::counts_tokens(lane) {
+    if let Some((message, audit)) = crate::codec::registry::native_operation_refusal(
+        arrived.operation,
+        lane.dialect,
+        lane.invoke || lane.path.is_some() || lane.path_base.is_some(),
+    ) {
         // A count goes only where the far end counts it; no member's dialect stands in for it.
         return Err(Answer {
-            audit: Some("token count needs an anthropic member at its own messages path".into()),
-            ..answer(
-                ingress,
-                400,
-                KIND_INVALID_REQUEST,
-                count::NO_COUNTING_MEMBER,
-            )
+            audit: Some(audit.into()),
+            ..answer(ingress, 400, KIND_INVALID_REQUEST, message)
         });
     }
     let handler = decl(ingress)

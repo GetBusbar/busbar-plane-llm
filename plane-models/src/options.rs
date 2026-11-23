@@ -32,168 +32,18 @@
 //! billing selectors): busbar governs those, so a caller's value never passes and the operator's goes
 //! out on every request. A translated route forwards no caller field, so every set option goes out.
 
+use crate::codec::ir::provider_settings::PLANE_KEYS;
 use std::fmt::Write as _;
 
 use serde_json::{Map, Value};
 
-/// Where an option goes on the wire.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Place {
-    /// A request head field.
-    Header,
-    /// A request URL query parameter.
-    Query,
-}
-
-/// How an option's value is judged at load.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Check {
-    /// One token: a non-empty string of letters, digits, `-`, `_` and `.`.
-    Token,
-    /// A non-empty string of visible ASCII and spaces, with no leading or trailing space.
-    Text,
-    /// One of these words, exactly.
-    OneOf(&'static [&'static str]),
-    /// A whole number, written as a number.
-    Seconds,
-    /// One or more tokens: a list of them, or one string of them joined by commas. Sent
-    /// comma-joined.
-    TokenList,
-}
-
-/// Whose value wins when a same-dialect caller sends the same name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Precedence {
-    /// The caller's own value wins. The static option is the operator's default.
-    CallerWins,
-    /// The operator's value always goes out and a caller's never does. This applies to tenant and
-    /// billing selectors, which the dialect governs (`crate::dialect::Dialect::governed_headers`).
-    Forced,
-}
-
-/// One option a dialect's far end accepts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WireOption {
-    /// The name in the provider's documented spelling.
-    pub name: &'static str,
-    /// Where it goes.
-    pub place: Place,
-    /// How its value is judged.
-    pub check: Check,
-    /// Whose value wins.
-    pub precedence: Precedence,
-    /// Sent only to a model served over Bedrock's `InvokeModel` envelope (`models.<m>.protocol:
-    /// bedrock-invoke`). Converse takes the same settings in its body, and an option never writes a body.
-    pub invoke_only: bool,
-}
-
-const fn header(name: &'static str, check: Check) -> WireOption {
-    WireOption {
-        name,
-        place: Place::Header,
-        check,
-        precedence: Precedence::CallerWins,
-        invoke_only: false,
-    }
-}
-
-const fn forced_header(name: &'static str, check: Check) -> WireOption {
-    WireOption {
-        precedence: Precedence::Forced,
-        ..header(name, check)
-    }
-}
-
-const fn invoke_header(name: &'static str, check: Check) -> WireOption {
-    WireOption {
-        invoke_only: true,
-        ..header(name, check)
-    }
-}
-
-const fn query(name: &'static str, check: Check) -> WireOption {
-    WireOption {
-        place: Place::Query,
-        ..header(name, check)
-    }
-}
-
-/// Anthropic Messages API, `anthropic-version: 2023-06-01`. Docs: <https://docs.anthropic.com/en/api/versioning>
-/// (`anthropic-version`), <https://docs.anthropic.com/en/api/beta-headers> (`anthropic-beta`,
-/// comma-separated), <https://docs.anthropic.com/en/api/messages>.
-pub const ANTHROPIC: &[WireOption] = &[
-    header(
-        "anthropic-version",
-        Check::OneOf(&["2023-06-01", "2023-01-01"]),
-    ),
-    header("anthropic-beta", Check::TokenList),
-];
-
-/// OpenAI Chat Completions and Responses, and Azure OpenAI, which serves both. Docs:
-pub const OPENAI: &[WireOption] = &[
-    forced_header("OpenAI-Organization", Check::Token),
-    forced_header("OpenAI-Project", Check::Token),
-    query("api-version", Check::Token),
-];
-
-/// Gemini API (`generativelanguage.googleapis.com` v1beta) and Vertex AI, through Google's API system
-/// parameters.
-pub const GEMINI: &[WireOption] = &[
-    forced_header("X-Goog-User-Project", Check::Token),
-    header("X-Goog-Quota-User", Check::Text),
-    header("X-Goog-Request-Reason", Check::Text),
-    header("X-Server-Timeout", Check::Seconds),
-];
-
-/// Amazon Bedrock runtime: the `InvokeModel` / `InvokeModelWithResponseStream` request headers, which
-/// reach a model served over the invoke envelope (Converse takes the same settings in its body:
-/// `guardrailConfig`, `performanceConfig`, `serviceTier`).
-pub const BEDROCK: &[WireOption] = &[
-    invoke_header(
-        "X-Amzn-Bedrock-Trace",
-        Check::OneOf(&["ENABLED", "DISABLED", "ENABLED_FULL"]),
-    ),
-    invoke_header("X-Amzn-Bedrock-GuardrailIdentifier", Check::Text),
-    invoke_header("X-Amzn-Bedrock-GuardrailVersion", Check::Token),
-    invoke_header(
-        "X-Amzn-Bedrock-PerformanceConfig-Latency",
-        Check::OneOf(&["standard", "optimized"]),
-    ),
-    invoke_header(
-        "X-Amzn-Bedrock-Service-Tier",
-        Check::OneOf(&["priority", "default", "flex"]),
-    ),
-];
-
-/// Cohere v2 Chat. Docs: <https://docs.cohere.com/reference/chat> (`X-Client-Name`). `authorization`
-pub const COHERE: &[WireOption] = &[header("X-Client-Name", Check::Text)];
+pub(crate) use crate::codec::ir::provider::{Check, Place, Precedence, WireOption};
 
 /// The options the far end of `dialect` accepts; none for a dialect the plane does not speak.
 #[must_use]
 pub fn catalogue(dialect: &str) -> &'static [WireOption] {
-    match dialect {
-        "anthropic" => ANTHROPIC,
-        "openai" | "responses" => OPENAI,
-        "gemini" => GEMINI,
-        "bedrock" => BEDROCK,
-        "cohere" => COHERE,
-        _ => &[],
-    }
+    crate::codec::decl_of(dialect).map_or(&[], |d| d.provider.options)
 }
-
-/// This plane's own provider keys (the dialect, the request path, the error map, the lane capabilities).
-/// Core's connection fields never reach the plane: core hands each entry's projection on the keys this
-/// plane's D_PROVIDER_SCHEMA names.
-pub(crate) const PLANE_KEYS: &[&str] = &[
-    "protocol",
-    "error_map",
-    "path",
-    "path_base",
-    "max_output_key",
-    "anthropic_adaptive_thinking",
-    "native_structured_output",
-    "model_capabilities",
-];
 
 /// Credential fields, which no option sets: core presents the provider's credential.
 const CREDENTIALS: &[&str] = &[

@@ -1349,7 +1349,7 @@ pub struct StreamDecodeState {
     /// path (its content is scratch, rewritten by every walk).
     pub(crate) walk_path: String,
     /// Provider-observed Responses tool-call identities, independent of content block lifetime.
-    pub(crate) responses_tool_calls: crate::codec::openai_responses::tool_usage::StreamCalls,
+    pub(crate) responses_tool_calls: super::stream_state::StreamCalls,
     /// Responses message parts retain distinct IR identities for the stream lifetime.
     pub responses_parts: std::collections::BTreeMap<(usize, usize), usize>,
     /// Responses blocks already stopped; late frames must not reopen their identities.
@@ -1416,7 +1416,7 @@ pub struct StreamDecodeState {
     /// makes each chunk emit only the tail it added. Gemini only.
     pub citations_emitted: usize,
     /// Gemini's response-wide grounding chunk indices and Part-relative text anchors.
-    pub(crate) gemini_citations: crate::codec::gemini::GeminiCitationState,
+    pub(crate) gemini_citations: super::stream_state::CitationState,
     /// Answer text streamed so far (GEM-16). Gemini states streamed citation offsets as UTF-8 byte
     /// offsets into the whole response while [`IrCitation::start_index`] is a character offset, so
     /// converting needs this text. Gemini reader only.
