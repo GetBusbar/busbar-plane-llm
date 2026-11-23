@@ -130,7 +130,8 @@ refused, naming the model, both words and the fix (a second entry).
 
 **Direct routing:** a model named `my-model` is reachable at `POST /my-model/v1/messages` (Anthropic ingress). The ad-hoc route `POST /{name}/{model}/v1/messages` bypasses the model map entirely: it routes to the named provider with the named model string, using no pool.
 
-**Reserved name:** a model named `admin` is a startup error.
+Busbar core reserves `/admin` and `/api` for management routes. A pool or model name with `admin` or
+`api` as its first path segment, such as `admin` or `api/team`, causes a startup error.
 
 ### Same model, two providers (`upstream_model`)
 
@@ -200,8 +201,10 @@ Details:
 OpenAI Chat uses `reasoning_effort` and Responses uses `reasoning.effort`. Anthropic
 `thinking.budget_tokens` and Gemini `thinkingConfig.thinkingBudget` use token budgets. The
 [effort table](#limits) converts between words and numbers. Numeric budgets carry across within the
-destination's limits. The response-side thinking content (thinking blocks, thought parts) already
-translates losslessly and needs no configuration.
+destination's limits.
+
+Busbar drops reasoning and thinking content when translating a response to OpenAI Chat Completions.
+This applies to buffered and streaming responses regardless of the `reasoning` setting.
 
 The ask is **gated per lane** because thinking support is per-model, not per-protocol, and Busbar keeps no model database. `reasoning: true` on a model (or a pool member, which wins) declares "this backend accepts thinking params":
 
