@@ -58,6 +58,7 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
+agui-sdk = { version = "=0.9.1", default-features = false }
 busbar-contract = { git = "https://github.com/GetBusbar/busbar.git", rev = "09adcbccc184d9393abe744f3f6eb7bcbd5364ca" }
 busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar.git", rev = "09adcbccc184d9393abe744f3f6eb7bcbd5364ca" }
 busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar.git", rev = "09adcbccc184d9393abe744f3f6eb7bcbd5364ca" }

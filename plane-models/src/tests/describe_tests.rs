@@ -131,6 +131,8 @@ fn no_two_declared_routes_conflict_in_core_s_router() {
     }
     // The 1.5.5 convenience surfaces keep their paths; they share their first segment's name.
     let paths: BTreeSet<&str> = ROUTES.iter().map(|r| r.path).collect();
+    assert!(paths.contains("/v1/ag-ui/{pool}"));
+    assert!(paths.contains("/v1/ui-message-stream/{pool}"));
     assert!(paths.contains("/{name}/v1/messages"));
     assert!(paths.contains("/{name}/{model}/v1/messages"));
 }

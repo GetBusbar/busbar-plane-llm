@@ -23,3 +23,6 @@ pub(crate) const CALLER: Caller = Caller {
     route: data(32, POST, "/v1/ag-ui/{pool}"),
     headers: &[],
 };
+
+#[cfg(test)]
+mod tests;

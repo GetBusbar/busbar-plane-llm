@@ -5,3 +5,4 @@ llm-openai-sdk	bash testing/conformance/third-party-openai-sdk.sh
 llm-open-responses	bash testing/conformance/third-party-open-responses.sh
 llm-comply	bash testing/conformance/third-party-llm-comply.sh
 llm-openai-compat	bash testing/conformance/external-openai.sh
+models-browser-streams	bash testing/conformance/browser-streams.sh

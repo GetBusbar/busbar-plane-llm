@@ -23,3 +23,6 @@ pub(crate) const CALLER: Caller = Caller {
     route: data(33, POST, "/v1/ui-message-stream/{pool}"),
     headers: &[("x-vercel-ai-ui-message-stream", "v1")],
 };
+
+#[cfg(test)]
+mod tests;

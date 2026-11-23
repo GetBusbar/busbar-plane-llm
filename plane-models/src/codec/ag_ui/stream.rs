@@ -29,34 +29,45 @@ pub(super) struct Stream {
     reason: Option<IrStopReason>,
 }
 
+// ARCH-04: AG-UI token counters are nonnegative, JSON-safe integers.
+fn safe(n: u64) -> Option<u64> {
+    if n < (1u64 << 53) {
+        Some(n)
+    } else {
+        caller::dropped("usage.tokens");
+        None
+    }
+}
+
+fn count(ir: &IrUsage, key: &str, legacy: Option<u64>) -> Option<u64> {
+    let Some(exact) = &ir.detail.exact_counts else {
+        return legacy.and_then(safe);
+    };
+    let n = usage_count::exact_class(exact, key)?.micros();
+    if n % 1_000_000 != 0 {
+        caller::dropped("usage.non_integer_tokens");
+        return None;
+    }
+    u64::try_from(n / 1_000_000).ok().and_then(safe)
+}
+
 fn usage(ir: &IrUsage, model: Option<&str>) -> Option<TokenUsage> {
     if ir == &IrUsage::default() {
         return None;
     }
     let mut u = TokenUsage::default();
     u.model = model.map(str::to_owned);
-    let input = ir
-        .input_tokens
-        .saturating_add(ir.cache_read_input_tokens.unwrap_or(0))
-        .saturating_add(ir.cache_creation_input_tokens.unwrap_or(0));
-    u.input_tokens = ir
-        .wire_total(&["input", "cache_read", "cache_write"], input)
-        .as_u64();
-    u.output_tokens = ir.wire_count("output", ir.output_tokens).as_u64();
+    u.cached_input_tokens = count(ir, "cache_read", ir.cache_read_input_tokens);
+    u.cache_write_input_tokens = count(ir, "cache_write", ir.cache_creation_input_tokens);
+    u.input_tokens = count(ir, "input", Some(ir.input_tokens)).and_then(|n| {
+        safe(n + u.cached_input_tokens.unwrap_or(0) + u.cache_write_input_tokens.unwrap_or(0))
+    });
+    u.output_tokens = count(ir, "output", Some(ir.output_tokens));
     u.total_tokens = u
         .input_tokens
         .zip(u.output_tokens)
-        .and_then(|(i, o)| i.checked_add(o));
-    u.cached_input_tokens = ir
-        .cache_read_input_tokens
-        .and_then(|n| ir.wire_count("cache_read", n).as_u64());
-    u.cache_write_input_tokens = ir
-        .cache_creation_input_tokens
-        .and_then(|n| ir.wire_count("cache_write", n).as_u64());
-    u.reasoning_tokens = ir.detail.reasoning_tokens;
-    if u.input_tokens.is_none() || u.output_tokens.is_none() {
-        caller::dropped("usage.non_integer_tokens");
-    }
+        .and_then(|(i, o)| safe(i + o));
+    u.reasoning_tokens = ir.detail.reasoning_tokens.and_then(safe);
     Some(u)
 }
 
@@ -226,11 +237,15 @@ impl Stream {
             }
             IrStreamEvent::Error(e) => {
                 self.terminal = true;
-                events.push(Event::RunError(RunError::new(
+                let mut error = RunError::new(
                     e.provider_signal
                         .as_deref()
                         .unwrap_or("upstream stream error"),
-                )));
+                );
+                if let Some(u) = self.usage.take() {
+                    error = error.with_usage([u]);
+                }
+                events.push(Event::RunError(error));
             }
         }
         events

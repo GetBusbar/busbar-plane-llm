@@ -127,11 +127,15 @@ impl StreamTranslate {
             .decl()
             .is_some_and(|d| d.ingress_is_eventstream);
 
+        let carries_tool_signatures = ingress_proto.writer().carries_tool_signatures();
         let framing = ingress_proto.writer().new_stream_framing();
         Some(Self {
             ingress: ingress_proto,
             egress: egress_proto,
-            decode: crate::codec::ir::StreamDecodeState::default(),
+            decode: crate::codec::ir::StreamDecodeState {
+                carries_tool_signatures,
+                ..Default::default()
+            },
             buf: Vec::new(),
             scanned: 0,
             aborted: false,
@@ -271,14 +275,16 @@ impl StreamTranslate {
 
             if let crate::codec::ir::IrStreamEvent::BlockDelta {
                 delta: crate::codec::ir::IrDelta::SignatureDelta(sig),
-                ..
+                index,
             } = &mut ev
             {
-                let origin = self.egress.reader().stream_signature_origin(&self.decode);
-                let writer = self.ingress.writer();
-                *sig = crate::codec::ir::sig_envelope::for_client(sig, origin, |o| {
-                    writer.reads_signature_origin_as_own(o)
-                });
+                if self.open_blocks.get(index) != Some(&true) {
+                    let origin = self.egress.reader().stream_signature_origin(&self.decode);
+                    let writer = self.ingress.writer();
+                    *sig = crate::codec::ir::sig_envelope::for_client(sig, origin, |o| {
+                        writer.reads_signature_origin_as_own(o)
+                    });
+                }
             }
         }
 
@@ -520,7 +526,8 @@ impl StreamTranslate {
 
         st.ir_already_prepared = true;
         st.keep_identity = keep_identity;
-        let (events, origins) = response_to_ir_events_with_origins(ir);
+        let (events, origins) =
+            response_to_ir_events_with_origins(ir, st.decode.carries_tool_signatures);
         st.decode.block_origins = origins;
         let ingress_name = st.ingress.name_static();
         let mut out: Vec<u8> = Vec::new();
@@ -1172,11 +1179,12 @@ impl StreamTranslate {
 pub fn response_to_ir_events(
     ir: &crate::codec::ir::IrResponse,
 ) -> Vec<crate::codec::ir::IrStreamEvent> {
-    response_to_ir_events_with_origins(ir).0
+    response_to_ir_events_with_origins(ir, false).0
 }
 
 fn response_to_ir_events_with_origins(
     ir: &crate::codec::ir::IrResponse,
+    carries_tool_signatures: bool,
 ) -> (
     Vec<crate::codec::ir::IrStreamEvent>,
     std::collections::BTreeMap<usize, crate::codec::ir::IrBlockOrigin>,
@@ -1240,7 +1248,11 @@ fn response_to_ir_events_with_origins(
                 index += 1;
             }
             IrBlock::ToolUse {
-                id, name, input, ..
+                id,
+                name,
+                input,
+                thought_signature,
+                ..
             } => {
                 if let Some(origin) = ir.block_origins.response.get(source_index) {
                     origins.insert(index, origin.clone());
@@ -1259,6 +1271,15 @@ fn response_to_ir_events_with_origins(
                         crate::codec::ir::dialect::tool_arguments_to_string(input),
                     ),
                 });
+                if let Some(sig) = thought_signature
+                    .as_ref()
+                    .filter(|_| carries_tool_signatures)
+                {
+                    events.push(IrStreamEvent::BlockDelta {
+                        index,
+                        delta: IrDelta::SignatureDelta(sig.clone()),
+                    });
+                }
                 events.push(IrStreamEvent::BlockStop { index });
                 index += 1;
             }

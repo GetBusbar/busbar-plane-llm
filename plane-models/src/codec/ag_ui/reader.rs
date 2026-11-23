@@ -5,7 +5,7 @@ use agui_sdk::{message::Message, run_input::RunAgentInput, version::ProtocolVers
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-fn media(kind: Option<IrMediaKind>, part: MediaPart) -> Result<IrBlock, IrError> {
+fn media(kind: Option<IrMediaKind>, part: MediaPart) -> Option<IrBlock> {
     let source = match part.source {
         PartSource::Data(s) => IrImageSource::Base64 {
             media_type: s.mime_type,
@@ -19,29 +19,61 @@ fn media(kind: Option<IrMediaKind>, part: MediaPart) -> Result<IrBlock, IrError>
             None => IrImageSource::Url(s.value),
         },
         _ => {
-            return Err(invalid(
-                "a provider-scoped file handle cannot identify a file on a pool lane",
-            ))
+            dropped("messages[].content[].source");
+            return None;
         }
     };
-    Ok(attachment(kind, source, None))
+    Some(attachment(kind, source, None))
 }
 
-fn content(c: Content) -> Result<Vec<IrBlock>, IrError> {
+fn content(c: Content) -> Vec<IrBlock> {
     match c {
-        Content::Text(s) => Ok(vec![IrBlock::text(s)]),
+        Content::Text(s) => vec![IrBlock::text(s)],
         Content::Parts(parts) => parts
             .into_iter()
-            .map(|part| match part {
-                ContentPart::Text(t) => Ok(IrBlock::text(t.text)),
+            .filter_map(|part| match part {
+                ContentPart::Text(t) => Some(IrBlock::text(t.text)),
                 ContentPart::Image(p) => media(None, p),
                 ContentPart::Document(p) => media(Some(IrMediaKind::Document), p),
                 ContentPart::Video(p) => media(Some(IrMediaKind::Video), p),
                 ContentPart::Audio(p) => media(Some(IrMediaKind::Audio), p),
-                _ => Err(invalid("unsupported content part")),
+                _ => {
+                    dropped("messages[].content[]");
+                    None
+                }
             })
             .collect(),
-        _ => Err(invalid("unsupported content")),
+        _ => {
+            dropped("messages[].content");
+            Vec::new()
+        }
+    }
+}
+
+// Known annotations survive SDK schema enforcement. Name discarded annotations without
+// putting their peer-supplied values into a diagnostic.
+fn annotations(input: &Value) {
+    fn note(obj: &Value, prefix: &str, keys: &[&str]) {
+        for key in keys {
+            if obj.get(key).is_some() {
+                dropped(format!("{prefix}.{key}"));
+            }
+        }
+    }
+    for m in input["messages"].as_array().into_iter().flatten() {
+        note(m, "messages[]", &["name", "metadata", "subagentRunId"]);
+        if m["role"] != "reasoning" {
+            note(m, "messages[]", &["encryptedValue"]);
+        }
+        for p in m["content"].as_array().into_iter().flatten() {
+            note(p, "messages[].content[]", &["id", "metadata"]);
+        }
+        for t in m["toolCalls"].as_array().into_iter().flatten() {
+            note(t, "messages[].toolCalls[]", &["metadata"]);
+        }
+    }
+    for t in input["tools"].as_array().into_iter().flatten() {
+        note(t, "tools[]", &["metadata"]);
     }
 }
 
@@ -70,6 +102,9 @@ pub(super) fn read(body: &Value) -> Result<IrRequest, IrError> {
     for finding in sink.take() {
         dropped(finding.pointer);
     }
+    if drops::is_open() {
+        annotations(&checked);
+    }
     let input: RunAgentInput =
         serde_json::from_value(checked).map_err(|e| invalid(e.to_string()))?;
     if input
@@ -87,7 +122,7 @@ pub(super) fn read(body: &Value) -> Result<IrRequest, IrError> {
         ground.push(IrBlock::text(format!("{}: {}", c.description, c.value)));
     }
     if let Some(state) = input.state {
-        ground.push(IrBlock::Json(state));
+        ground.push(IrBlock::text(state.to_string()));
     }
     grounding(&mut ir, ground);
     for t in input.tools.unwrap_or_default() {
@@ -116,7 +151,7 @@ pub(super) fn read(body: &Value) -> Result<IrRequest, IrError> {
                 );
                 continue;
             }
-            Message::User(m) => (IrRole::User, content(m.content)?),
+            Message::User(m) => (IrRole::User, content(m.content)),
             Message::Assistant(m) => {
                 let mut blocks: Vec<_> = m.content.map(IrBlock::text).into_iter().collect();
                 for call in m.tool_calls.unwrap_or_default() {
@@ -140,7 +175,7 @@ pub(super) fn read(body: &Value) -> Result<IrRequest, IrError> {
                 vec![IrBlock::ToolResult {
                     tool_use_id: m.tool_call_id.as_str().into(),
                     is_error: m.error.is_some(),
-                    content: content(m.content)?,
+                    content: content(m.content),
                     cache_control: None,
                 }],
             ),

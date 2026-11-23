@@ -277,6 +277,11 @@ pub trait ProtocolReader: Send + Sync {
 }
 
 pub trait ProtocolWriter: Send + Sync {
+    /// The client carries opaque signatures on tool calls between turns.
+    fn carries_tool_signatures(&self) -> bool {
+        false
+    }
+
     /// The delta member a plain text delta of stream block `index` is written under, when this
     /// writer's whole answer to that event is the one chunk [`StreamFraming::write_text_chunk`]
     /// frames; `None` (the default) sends every event through

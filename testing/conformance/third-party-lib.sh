@@ -83,6 +83,11 @@ tp_engine() { # tp_engine <name> <data port> <admin port> <providers.yaml text> 
   ( umask 077; printf '%s' "$TP_ADMIN_TOKEN" > "$w/operator-token" )
   asha=$(printf '%s' "$TP_ADMIN_TOKEN" | sha256sum | cut -c1-64)
   printf '%s\n' "$providers" > "$w/providers.yaml"
+  local cors="" chain="[keys]"
+  if [[ -n ${TP_BROWSER_ORIGIN:-} ]]; then
+    cors="  cors: { module: cors, settings: { allowed_origins: ['$TP_BROWSER_ORIGIN'], allow_methods: [POST], allow_headers: [authorization, content-type], expose_headers: [x-vercel-ai-ui-message-stream] } }"
+    chain="[cors, keys]"
+  fi
   cat > "$w/config.yaml" << EOF
 config_version: 1
 providers_file: "/work/providers.yaml"
@@ -93,9 +98,10 @@ admin_listen_insecure_transport: { accept: [plaintext], reason: "loopback confor
 store: { module: memory }
 public_url: "http://127.0.0.1:$data"
 identity-providers:
+$cors
   admin-tokens: { module: admin-tokens, settings: { sha256: "$asha" } }
 auth:
-  chain: [keys]
+  chain: $chain
   signing_key: { file: "/work/signing.key" }
   admin_auth: [admin-tokens]
 groups:

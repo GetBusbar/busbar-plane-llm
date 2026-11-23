@@ -176,6 +176,9 @@ impl ProtocolReader for Reader {
 struct Writer<S>(StreamCell<S>);
 
 impl<S: ClientStream> ProtocolWriter for Writer<S> {
+    fn carries_tool_signatures(&self) -> bool {
+        true
+    }
     fn upstream_path(&self) -> &str {
         ""
     }

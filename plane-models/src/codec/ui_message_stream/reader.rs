@@ -151,7 +151,7 @@ pub(super) fn read(body: &Value) -> Result<IrRequest, IrError> {
         }
     }
     if let Some(state) = body.get("state") {
-        ground.push(IrBlock::Json(state.clone()));
+        ground.push(IrBlock::text(state.to_string()));
     }
     grounding(&mut ir, ground);
     for message in array(body, "messages")? {
