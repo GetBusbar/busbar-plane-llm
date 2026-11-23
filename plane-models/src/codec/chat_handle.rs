@@ -639,15 +639,20 @@ impl OperationHandler for ChatOperation {
         body: &[u8],
         _content_type: &str,
     ) -> Result<Box<dyn IrHandle>, IngressReject> {
-        let v: Value = serde_json::from_slice(body)
-            .map_err(|e| IngressReject::BadRequest(display_text(&e)))?;
+        use crate::codec::proto_codec::BodyRefused;
         let p = self
             .proto()
             .ok_or_else(|| IngressReject::BadRequest(unknown_protocol(self.0)))?;
         p.reader()
-            .read_request(&v)
+            .read_request_body(body)
             .map(|r| Box::new(ChatReqHandle(r, Default::default())) as Box<dyn IrHandle>)
-            .map_err(|e| IngressReject::BadRequest(debug_text(&e)))
+            .map_err(|refused| {
+                IngressReject::BadRequest(match refused {
+                    BodyRefused::Tree(e) => display_text(&e),
+                    BodyRefused::Document(e) => debug_text(&e),
+                    BodyRefused::Ir(e) => debug_text(&e),
+                })
+            })
     }
     fn read_response(
         &self,
