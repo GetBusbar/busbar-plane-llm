@@ -9,21 +9,17 @@ pub(crate) const POST: u32 = 4;
 pub(crate) const DELETE: u32 = 32;
 
 /// One route the plane serves: its id (`PlaneReq.route`), the methods, the `ROUTE_*` flags, the caller
-/// class it admits (D_ROUTE_CALLER: a credential holder or a signed sender; which auth instances verify
-/// it is core configuration), the older auth mask (0 on every route a class alone describes: the loader
-/// gives such a route the mask its class stands for; only the webhook receiver still states one, until
-/// core serves a signed sender through the route's bound instances), the path pattern and, when its
-/// protocol presents the sender's credential in a header core's chain does not read by default, that
-/// header (D_ROUTE_CRED_HEADER, until core binds the carrier by config).
+/// class it admits (D_ROUTE_CALLER: a credential holder or a signed sender; the route states no auth mask,
+/// `RouteRec.auth` is 0) and the path pattern. Which auth instances verify the caller, and so which
+/// credential carriers the route reads, is core configuration (`pools.routes.<id>.auth_instances`, else
+/// the data chain): the plane names no credential header.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Route {
     pub id: u32,
     pub methods: u32,
     pub flags: u32,
     pub caller: u32,
-    pub auth: u32,
     pub path: &'static str,
-    pub cred_header: Option<&'static str>,
     /// The entry span core opens around an arrival on this route (D_ROUTE_SPAN), when the plane states one.
     pub span: Option<&'static str>,
     /// The route's record: scope and money (`route_record`).
@@ -125,17 +121,15 @@ pub(crate) const RECOVERY_PATH: &str = "/_busbar/llm/interactions/{*intent}";
 /// under `allowed_pools`.
 pub(crate) const KIND_POOL: &str = "pool";
 
-/// An ordinary data route: a credential holder's (its class alone, no mask), no flags, no credential
-/// header; the model it names is judged against the key's pools in core's walk, and it opens a unit.
+/// An ordinary data route: a credential holder's (its class alone), no flags;
+/// the model it names is judged against the key's pools in core's walk, and it opens a unit.
 pub(crate) const fn data(id: u32, methods: u32, path: &'static str) -> Route {
     Route {
         id,
         methods,
         flags: 0,
         caller: plane::CALLER_HOLDER,
-        auth: 0,
         path,
-        cred_header: None,
         span: None,
         admission: Admission::walk(KIND_POOL),
         charges: None,
@@ -151,9 +145,7 @@ pub(crate) const fn admin(id: u32, path: &'static str) -> Route {
         methods: GET,
         flags: plane::ROUTE_ADMIN,
         caller: plane::CALLER_HOLDER,
-        auth: 0,
         path,
-        cred_header: None,
         span: None,
         admission: Admission::free(),
         charges: None,

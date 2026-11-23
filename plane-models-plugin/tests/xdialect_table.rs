@@ -1622,7 +1622,7 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
         route: route_of(&cell.caller, path),
         flags: if native { p::RQ_PROJECT } else { 0 },
         auth: if cell.op == "webhook" && cell.caller == "responses" {
-            p::AUTH_SIGNED_INGRESS
+            p::CALLER_SIGNED
         } else {
             CALLER_HOLDER
         },

@@ -662,11 +662,11 @@ impl Llm {
         Ok(Session { kind: Kind::Local })
     }
 
-    /// The OpenAI Responses webhook receiver: core verified the sender (AUTH_SIGNED_INGRESS: the
-    /// Standard Webhooks signature over the exact body, and the webhook-id claimed against replay); the
-    /// plane acknowledges a delivery that reads, refuses one that does not, refuses with the one 401
-    /// any delivery core did not admit as signed ingress, and serves nothing when the instance's
-    /// `webhooks` section did not switch the receiver on.
+    /// The OpenAI Responses webhook receiver: core verified the sender (PlaneReq.auth CALLER_SIGNED: the
+    /// route's bound auth instance checked the Standard Webhooks signature over the exact body and claimed
+    /// the webhook-id against replay); the plane acknowledges a delivery that reads, refuses one that
+    /// does not, refuses with the one 401 any delivery core did not admit as a signed sender, and serves
+    /// nothing when the instance's `webhooks` section did not switch the receiver on.
     fn webhook(
         &self,
         host: &PlaneHost<'_>,
@@ -686,7 +686,7 @@ impl Llm {
                 "no webhook receiver is served here",
                 0,
             )
-        } else if req.auth != plane::AUTH_SIGNED_INGRESS {
+        } else if req.auth != plane::CALLER_SIGNED {
             refuse::render(
                 host,
                 WEBHOOK_DIALECT,

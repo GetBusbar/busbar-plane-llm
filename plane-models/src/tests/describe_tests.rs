@@ -6,7 +6,6 @@
 
 use super::*;
 use crate::common::tree::{self, JsonContainerTrait, Value};
-use busbar_plugin_abi::vocab::route1::{WHO_OPERATOR, WHO_OPTIONAL, WHO_PRINCIPAL};
 use std::collections::BTreeSet;
 
 /// A describe TEXT: at most 128 bytes of `[A-Za-z0-9._-]`.
@@ -15,16 +14,6 @@ fn charset(text: &str) -> bool {
         && text
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-/// The caller mask (`route1::WHO_*`) core reads for a route: the one it states, or, when it states 0, the one the loader
-/// gives it from its caller class (`route1::caller_mask`, the contract's one class-to-mask rule).
-fn mask(r: &Route) -> u32 {
-    if r.auth == 0 {
-        busbar_plugin_abi::vocab::route1::caller_mask(r.caller, r.flags)
-    } else {
-        r.auth
-    }
 }
 
 /// Whether a path segment is a parameter (`{name}` or `{*name}`).
@@ -76,7 +65,7 @@ fn no_declared_path_continues_below_a_catch_all() {
         ])
     );
     for r in ROUTES.iter().filter(|r| r.path.starts_with("/model/")) {
-        assert_eq!(r.cred_header, Some("authorization"), "{}", r.path);
+        assert_eq!(r.caller, plane::CALLER_HOLDER, "{}", r.path);
         assert_eq!(r.methods, POST, "{}", r.path);
         assert_eq!(
             r.charges.is_some_and(|names| names.is_empty()),
@@ -152,9 +141,9 @@ fn the_routes_follow_the_describe_rules() {
             );
             assert_eq!(r.methods, GET, "a recovery route is GET only");
             assert_eq!(
-                mask(r),
-                WHO_PRINCIPAL,
-                "a recovery route is a principal's (WHO_PRINCIPAL)"
+                r.caller,
+                plane::CALLER_HOLDER,
+                "a recovery route is a credential holder's"
             );
         } else if r.flags & plane::ROUTE_CATALOG != 0 {
             assert_eq!(special, 0);
@@ -167,18 +156,13 @@ fn the_routes_follow_the_describe_rules() {
             );
             assert_eq!(r.methods, GET, "an admin view is GET only");
             assert_eq!(
-                mask(r),
-                WHO_OPERATOR,
-                "an admin route is an operator's (WHO_OPERATOR)"
+                r.caller,
+                plane::CALLER_HOLDER,
+                "an admin route states HOLDER (core runs its admin chain because of ROUTE_ADMIN)"
             );
-            assert!(r.cred_header.is_none());
         }
         assert_eq!(r.flags & (plane::ROUTE_LINE | plane::ROUTE_UPGRADE), 0);
         assert!(r.path.starts_with('/'));
-        if let Some(h) = r.cred_header {
-            assert!(mask(r) & (WHO_PRINCIPAL | WHO_OPTIONAL) != 0);
-            assert!(h.len() <= 128 && h.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'));
-        }
     }
 }
 
@@ -187,61 +171,23 @@ fn only_the_webhook_receiver_is_core_verified_and_it_is_post_only() {
     for r in ROUTES {
         let signed = r.caller == plane::CALLER_SIGNED;
         assert_eq!(signed, r.id == id::WEBHOOK, "route {}", r.id);
-        assert_eq!(
-            r.auth == plane::AUTH_SIGNED_INGRESS,
-            signed,
-            "route {}: only the signed class may state the signed-ingress mask",
-            r.id
-        );
         if signed {
             assert_eq!(r.methods, POST);
+            assert_eq!(r.flags, 0, "a signed route is a data route");
         }
     }
 }
 
-/// E01 PHASE 2, WHAT IS LEFT TO RETIRE: today's core serves a signed sender only under the
-/// signed-ingress mask (the loader gives a bare CALLER_SIGNED the principal mask) and picks a
-/// route's chain by D_ROUTE_CRED_HEADER alone (without it the route takes the data chain), so the
-/// webhook's mask and the Bedrock routes' `authorization` header stay until core serves both from
-/// the class and the route's bound auth instances. No other route may state either.
+/// E01 PHASE 2 (1.6.0): every route states its caller class alone, a credential holder's but the
+/// signed webhook receiver: an admin view is HOLDER with ROUTE_ADMIN, and the Bedrock routes stay
+/// HOLDER (a SigV4 caller is a holder whose verifier the operator binds; PM ruling (b)).
 #[test]
-fn only_the_webhook_states_a_mask_and_only_bedrock_states_a_credential_header() {
-    let bedrock = [
-        id::BEDROCK,
-        id::BEDROCK_INVOKE_STREAM,
-        id::BEDROCK_COUNT_TOKENS,
-        id::BEDROCK_CONVERSE,
-        id::BEDROCK_CONVERSE_STREAM,
-    ];
-    for r in ROUTES {
-        assert_eq!(r.auth != 0, r.id == id::WEBHOOK, "route {} mask", r.id);
-        assert_eq!(
-            r.cred_header,
-            bedrock.contains(&r.id).then_some("authorization"),
-            "route {} credential header",
-            r.id
-        );
-    }
-}
-
-/// THE ROUTE MASK IS RETIRING (E01 phase 2: `RouteRec.auth` must be 0): every route but the webhook
-/// receiver states its caller class alone, and the mask the loader gives it from that class is exactly
-/// the one it stated before (a data, catalog or recovery route a principal's, an admin view an
-/// operator's), so core admits every route as it did.
-#[test]
-fn every_route_but_the_webhook_states_its_caller_class_alone() {
+fn every_route_but_the_webhook_is_a_credential_holders() {
     for r in ROUTES {
         if r.id == id::WEBHOOK {
             continue;
         }
-        assert_eq!(r.auth, 0, "route {} states a mask", r.id);
         assert_eq!(r.caller, plane::CALLER_HOLDER, "route {}", r.id);
-        let before = if r.flags & plane::ROUTE_ADMIN != 0 {
-            WHO_OPERATOR
-        } else {
-            WHO_PRINCIPAL
-        };
-        assert_eq!(mask(r), before, "route {}", r.id);
     }
 }
 
@@ -497,7 +443,7 @@ fn the_eight_one_shot_endpoints_are_declared() {
             .unwrap_or_else(|| panic!("{path} is not declared"));
         assert_eq!(route.methods, POST, "{path}");
         assert_eq!(route.flags, 0, "{path}");
-        assert_eq!(mask(route), WHO_PRINCIPAL, "{path}");
+        assert_eq!(route.caller, plane::CALLER_HOLDER, "{path}");
         assert_eq!(
             route.admission,
             Admission {
@@ -523,7 +469,7 @@ fn every_route_states_a_record_that_fits_its_class() {
             assert_eq!(route.admission.scope, Scope::None, "{}", route.path);
             assert_eq!(route.admission.money, Money::None, "{}", route.path);
         } else {
-            assert_eq!(mask(route), WHO_PRINCIPAL, "{}", route.path);
+            assert_eq!(route.caller, plane::CALLER_HOLDER, "{}", route.path);
             assert_eq!(route.admission.scope, Scope::Walk("pool"), "{}", route.path);
             // The token count included: a unit opens, so core counts it against the request limits.
             assert_eq!(route.admission.money, Money::Unit, "{}", route.path);
@@ -549,20 +495,8 @@ fn the_count_tokens_route_is_declared_beside_messages_and_admitted_as_one() {
     let count = find("/v1/messages/count_tokens");
     assert_eq!(count.id, id::COUNT_TOKENS);
     assert_eq!(
-        (
-            count.methods,
-            count.flags,
-            count.caller,
-            count.auth,
-            count.cred_header
-        ),
-        (
-            messages.methods,
-            messages.flags,
-            messages.caller,
-            messages.auth,
-            messages.cred_header
-        )
+        (count.methods, count.flags, count.caller,),
+        (messages.methods, messages.flags, messages.caller,)
     );
     assert_eq!(
         count.admission,
@@ -606,12 +540,12 @@ fn the_root_term_is_pools_and_the_legacy_roots_move_into_it() {
     }
 }
 
-/// Every route states its caller class, and the class means what its older auth mask means: the
+/// Every route states its caller class, the one thing core admits it by (no mask): the
 /// webhook receiver is the one signed sender, every other route a credential holder's.
 #[test]
-fn every_route_states_the_caller_class_its_mask_means() {
+fn every_route_states_the_caller_class_core_admits_it_by() {
     for r in ROUTES {
-        let class = if r.auth == plane::AUTH_SIGNED_INGRESS {
+        let class = if r.id == id::WEBHOOK {
             plane::CALLER_SIGNED
         } else {
             plane::CALLER_HOLDER

@@ -411,7 +411,8 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
             route: route.id,
             methods: route.methods,
             flags: route.flags,
-            auth: route.auth,
+            // No mask: the route's callers are its D_ROUTE_CALLER class alone.
+            auth: 0,
         };
         d.item(tag::D_ROUTE, &body_of(&rec, route.path.as_bytes()));
         let caller = RouteCallerRec {
@@ -424,13 +425,6 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
             route_record::D_ROUTE_ADMISSION,
             &route.admission.item(route.id),
         );
-        if let Some(header) = route.cred_header {
-            let rec = plane::RouteHeaderRec {
-                route: route.id,
-                _r: 0,
-            };
-            d.item(tag::D_ROUTE_CRED_HEADER, &body_of(&rec, header.as_bytes()));
-        }
         if let Some(span) = route.span {
             let rec = plane::RouteHeaderRec {
                 route: route.id,

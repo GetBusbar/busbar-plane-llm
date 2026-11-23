@@ -1370,7 +1370,7 @@ fn the_openai_webhook_receiver_serves_nothing_until_switched_on_and_refuses_what
     let flight = Flight::open_as(
         &off,
         route::WEBHOOK,
-        p::AUTH_SIGNED_INGRESS,
+        p::CALLER_SIGNED,
         "POST",
         "/v1/llm/webhooks/openai",
         JSON,
@@ -1382,7 +1382,7 @@ fn the_openai_webhook_receiver_serves_nothing_until_switched_on_and_refuses_what
     let flight = Flight::open_as(
         &on,
         route::WEBHOOK,
-        p::AUTH_SIGNED_INGRESS,
+        p::CALLER_SIGNED,
         "POST",
         "/v1/llm/webhooks/openai",
         JSON,
@@ -1395,7 +1395,7 @@ fn the_openai_webhook_receiver_serves_nothing_until_switched_on_and_refuses_what
 /// SIGNED INGRESS (COMPLIANCE L3): OpenAI signs each delivery per Standard Webhooks (webhook-id,
 /// webhook-timestamp, webhook-signature over id.timestamp.body); core verifies that signature over the
 /// exact body and claims the webhook-id against replay before the plane sees a byte. The plane serves
-/// a delivery only when core says it applied AUTH_SIGNED_INGRESS to this request.
+/// a delivery only when core says it admitted this request as a signed sender (CALLER_SIGNED).
 const DELIVERY: &[u8] =
     br#"{"id":"evt_1","type":"response.completed","created_at":1719000000,"data":{"id":"resp_abc"}}"#;
 
@@ -1405,7 +1405,7 @@ fn an_openai_webhook_delivery_core_verified_as_signed_is_acknowledged() {
     let flight = Flight::open_as(
         &on,
         route::WEBHOOK,
-        p::AUTH_SIGNED_INGRESS,
+        p::CALLER_SIGNED,
         "POST",
         "/v1/llm/webhooks/openai",
         JSON,
@@ -1429,12 +1429,15 @@ fn an_openai_webhook_delivery_core_did_not_verify_as_signed_is_refused_401_and_n
     let on = port(br#"{"format": 2, "webhooks": {"openai_responses": true}}"#);
     for auth in [
         0,
-        p::AUTH_PRINCIPAL,
-        p::AUTH_OPTIONAL,
-        p::AUTH_PUBLIC,
-        p::AUTH_TICKET,
-        p::AUTH_OPERATOR,
-        p::AUTH_PRINCIPAL | p::AUTH_SIGNED_INGRESS,
+        CALLER_HOLDER,
+        p::CALLER_ANYONE,
+        // Never a signed sender: the old mask bits (4, 8, 16, 32) and anything but CALLER_SIGNED
+        // exactly; 16 was the retired signed-ingress bit and must not pass for a signature now.
+        4,
+        8,
+        16,
+        32,
+        CALLER_HOLDER | p::CALLER_SIGNED | 16,
     ] {
         let flight = Flight::open_as(
             &on,
