@@ -215,6 +215,60 @@ pub(super) fn read_gemini_allowed_tools(
     )
 }
 
+/// Project Gemini's native selector only on the cross-protocol path, while its raw config is
+/// still available. Native writes use the raw selector, unless a typed selector superseded it.
+pub(crate) fn prepare_validated_tool_choice(
+    req: &mut crate::codec::ir::IrRequest,
+) -> Result<(), crate::codec::cells::CodecError> {
+    if req.tool_choice.is_some() || req.allowed_tools.is_some() {
+        return Ok(());
+    }
+    let Some(config) = req
+        .extra
+        .get(keys::TOOL_CONFIG)
+        .and_then(|value| value.get(FIELD_FUNCTION_CALLING_CONFIG))
+        .filter(|config| {
+            config
+                .get(keys::MODE)
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|mode| mode.eq_ignore_ascii_case(GEMINI_VALIDATED))
+        })
+    else {
+        return Ok(());
+    };
+
+    let mut subset = Vec::new();
+    if let Some(names) = config.get(FIELD_ALLOWED_FUNCTION_NAMES) {
+        let invalid_subset = || {
+            crate::codec::cells::CodecError::Malformed(
+                "toolConfig.functionCallingConfig.allowedFunctionNames must be an array of declared function names".into(),
+            )
+        };
+        for name in names.as_array().ok_or_else(invalid_subset)? {
+            let name = name
+                .as_str()
+                .filter(|name| {
+                    !name.is_empty()
+                        && req
+                            .tools
+                            .iter()
+                            .any(|tool| tool.hosted.is_none() && tool.name == *name)
+                })
+                .ok_or_else(invalid_subset)?;
+            subset.push(String::from(name));
+        }
+    }
+
+    req.tool_choice = Some(crate::codec::ir::IrToolChoice::Auto);
+    req.allowed_tools = (!subset.is_empty()).then_some(subset);
+    crate::codec::drops::note(crate::codec::drops::Dropped::new(
+        "toolConfig.functionCallingConfig.mode",
+        &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+        "Gemini VALIDATED uses constrained decoding, which the target dialect cannot guarantee.",
+    ));
+    Ok(())
+}
+
 /// `generationConfig.responseModalities` → the IR output modalities (IR-19). An unknown word is
 /// dropped with a warn; `None` when the field is absent or nothing in it is known.
 pub(super) fn read_gemini_response_modalities(

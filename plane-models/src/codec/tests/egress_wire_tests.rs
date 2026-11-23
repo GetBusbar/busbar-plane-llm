@@ -226,3 +226,184 @@ fn opaque_preparation_preserves_openai_output_token_key_wire_forms() {
     assert_eq!(legacy["max_tokens"], 100);
     assert!(legacy.get("max_completion_tokens").is_none());
 }
+
+fn gemini_validated_request() -> serde_json::Value {
+    serde_json::json!({
+        "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+        "generationConfig": {"maxOutputTokens": 100},
+        "tools": [{"functionDeclarations": [
+            {"name": "allowed", "parameters": {"type": "object", "properties": {}}},
+            {"name": "excluded", "parameters": {"type": "object", "properties": {}}}
+        ]}],
+        "toolConfig": {"functionCallingConfig": {
+            "mode": "VALIDATED", "allowedFunctionNames": ["allowed"]
+        }}
+    })
+}
+
+fn translate_gemini_validated(
+    body: &serde_json::Value,
+    egress: &str,
+) -> Result<crate::codec::translate::TranslatedRequest, TranslateReqReject> {
+    let mut context = prep();
+    context.ingress_protocol = "gemini";
+    crate::codec::chat_handle::ChatOperation("gemini").translate_request(
+        crate::codec::test_host::HOST,
+        TranslateReqInput::Json(body),
+        Some(egress),
+        &context,
+        "m",
+    )
+}
+
+#[test]
+fn gemini_validated_crosses_as_an_optional_tool_subset_and_audits_the_decoding_loss() {
+    use serde_json::json;
+
+    let body = gemini_validated_request();
+    for (dialect, path, expected) in [
+        (
+            "openai",
+            "/tools/0/function/strict",
+            json!({"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[
+                {"type":"function","function":{"name":"allowed"}}
+            ]}}),
+        ),
+        (
+            "responses",
+            "/tools/0/strict",
+            json!({"type":"allowed_tools","mode":"auto","tools":[
+                {"type":"function","name":"allowed"}
+            ]}),
+        ),
+    ] {
+        let translated = translate_gemini_validated(&body, dialect)
+            .unwrap_or_else(|_| panic!("{dialect} should accept the optional subset"));
+        assert!(translated
+            .dropped_controls
+            .iter()
+            .any(|path| path == "toolConfig.functionCallingConfig.mode"));
+        let EgressWire::Json(wire) = translated.wire else {
+            panic!("{dialect}: expected JSON");
+        };
+        let wire = crate::codec::json::legacy::from_contract(&wire).expect("JSON");
+        assert_eq!(wire["tool_choice"], expected, "{dialect}: {wire}");
+        assert_eq!(wire["tools"].as_array().map(Vec::len), Some(2));
+        assert_ne!(wire.pointer(path), Some(&json!(true)), "{dialect}: {wire}");
+    }
+
+    for (dialect, tools_path, name_path, choice_path, expected) in [
+        (
+            "anthropic",
+            "/tools",
+            "/0/name",
+            "/tool_choice",
+            Some(json!({"type":"auto"})),
+        ),
+        (
+            "bedrock",
+            "/toolConfig/tools",
+            "/0/toolSpec/name",
+            "/toolConfig/toolChoice",
+            Some(json!({"auto":{}})),
+        ),
+        ("cohere", "/tools", "/0/function/name", "/tool_choice", None),
+    ] {
+        let wire = prepared_chat_wire("gemini", dialect, &body, Default::default());
+        let tools = wire.pointer(tools_path).expect("tool declarations");
+        assert_eq!(tools.as_array().map(Vec::len), Some(1), "{dialect}: {wire}");
+        assert_eq!(
+            tools.pointer(name_path),
+            Some(&json!("allowed")),
+            "{dialect}: {wire}"
+        );
+        assert_eq!(
+            wire.pointer(choice_path),
+            expected.as_ref(),
+            "{dialect}: {wire}"
+        );
+    }
+}
+
+#[test]
+fn gemini_validated_omitted_and_empty_subsets_offer_all_declarations() {
+    for names in [None, Some(serde_json::json!([]))] {
+        let mut body = gemini_validated_request();
+        let config = body["toolConfig"]["functionCallingConfig"]
+            .as_object_mut()
+            .unwrap();
+        config.remove("allowedFunctionNames");
+        if let Some(names) = names {
+            config.insert("allowedFunctionNames".to_string(), names);
+        }
+        let wire = prepared_chat_wire("gemini", "openai", &body, Default::default());
+        assert_eq!(wire["tool_choice"], "auto");
+        assert_eq!(wire["tools"].as_array().map(Vec::len), Some(2));
+    }
+}
+
+#[test]
+fn gemini_validated_rejects_an_invalid_subset_on_translation() {
+    for names in [
+        serde_json::json!(["allowed", "undeclared"]),
+        serde_json::json!(["allowed", 42]),
+        serde_json::json!("allowed"),
+        serde_json::Value::Null,
+    ] {
+        let mut body = gemini_validated_request();
+        body["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"] = names;
+        assert!(
+            matches!(
+                translate_gemini_validated(&body, "openai"),
+                Err(TranslateReqReject::Unrepresentable(reason))
+                    if reason.contains("toolConfig.functionCallingConfig.allowedFunctionNames")
+            ),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn gemini_validated_native_write_keeps_the_raw_selector_and_honors_a_typed_override() {
+    use crate::codec::ir::IrToolChoice;
+    use serde_json::json;
+
+    let body = gemini_validated_request();
+    let protocol = crate::codec::proto_codec::protocol_for("gemini").unwrap();
+    let mut req = protocol.reader().read_request(&body).expect("read request");
+    let native = protocol
+        .writer()
+        .write_request(crate::codec::test_host::HOST, &req);
+    assert_eq!(native["toolConfig"], body["toolConfig"]);
+    assert_eq!(
+        native["tools"][0]["functionDeclarations"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+
+    req.tool_choice = Some(IrToolChoice::Tool {
+        name: "excluded".to_string(),
+    });
+    let native_override = protocol
+        .writer()
+        .write_request(crate::codec::test_host::HOST, &req);
+    assert_eq!(
+        native_override["toolConfig"]["functionCallingConfig"],
+        json!({"mode":"ANY","allowedFunctionNames":["excluded"]})
+    );
+
+    let mut ctx = prep();
+    ctx.ingress_protocol = "gemini";
+    let mut handle = crate::codec::chat_handle::ChatReqHandle(req, Default::default());
+    handle
+        .prepare_for_egress(&ctx)
+        .expect("typed selector supersedes the raw selector");
+    assert_eq!(
+        handle.0.tool_choice,
+        Some(IrToolChoice::Tool {
+            name: "excluded".to_string()
+        })
+    );
+    assert_eq!(handle.0.allowed_tools, None);
+}
