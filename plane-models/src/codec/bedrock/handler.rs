@@ -34,6 +34,26 @@ static CELLS: &[crate::codec::cells::Cell] = &[
     (OpVerb::RERANK, &RERANK),
 ];
 
+pub(crate) const INVOKE_MEMBERS: [&str; 4] = [
+    keys::QUERY,
+    keys::DOCUMENTS,
+    super::TEXT_TO_IMAGE_PARAMS,
+    super::INPUT_TEXT,
+];
+
+/// Classify by root member presence. The selected leaf reader validates the member values.
+pub(crate) fn invoke_operation([query, documents, image, input]: [bool; 4]) -> Option<OpVerb> {
+    if query && documents {
+        Some(OpVerb::RERANK)
+    } else if image {
+        Some(OpVerb::IMAGE)
+    } else if input {
+        Some(OpVerb::EMBEDDINGS)
+    } else {
+        None
+    }
+}
+
 impl RequestHandler for BedrockRequestHandler {
     dialect_identity!(super::VENDOR_NAME);
     fn upstream_path(&self, ctx: &EgressCtx) -> String {
@@ -52,18 +72,9 @@ impl RequestHandler for BedrockRequestHandler {
         if path.ends_with("/converse") || path.ends_with("/converse-stream") {
             return Some(OpVerb::CHAT);
         }
-        if path.ends_with("/invoke") {
-            let has = |n: &[u8]| body.windows(n.len()).any(|w| w == n);
-
-            if has(b"\"query\"") && has(b"\"documents\"") {
-                return Some(OpVerb::RERANK);
-            }
-            if has(b"\"textToImageParams\"") {
-                return Some(OpVerb::IMAGE);
-            }
-            if has(b"\"inputText\"") {
-                return Some(OpVerb::EMBEDDINGS);
-            }
+        if path.ends_with("/invoke") && self.path_model(path).is_some() {
+            let document = crate::codec::wire::document(body).ok()?;
+            return invoke_operation(document.pick(INVOKE_MEMBERS).map(|value| value.is_some()));
         }
         None
     }

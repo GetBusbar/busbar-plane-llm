@@ -889,6 +889,73 @@ fn the_bedrock_url_space_reads_every_fact() {
     }
 }
 
+#[test]
+fn bedrock_invoke_selects_operation_from_decoded_root_members() {
+    for (body, operation) in [
+        (
+            br#"{"inputText":"textToImageParams"}"#.as_slice(),
+            OpVerb::EMBEDDINGS,
+        ),
+        (
+            br#"{"inputText":"hello","metadata":{"textToImageParams":{}}}"#,
+            OpVerb::EMBEDDINGS,
+        ),
+        (
+            br#"{"inputText":"hello","query":"documents"}"#,
+            OpVerb::EMBEDDINGS,
+        ),
+        (
+            br#"{"inputText":"hello","textToImage\u0050arams":{"text":"a cat"}}"#,
+            OpVerb::IMAGE,
+        ),
+        (
+            br#"{"inputText":"hello","textToImageParams":{"text":"a cat"},"qu\u0065ry":"cat","documents":["a cat"]}"#,
+            OpVerb::RERANK,
+        ),
+    ] {
+        let a = ok("/model/a%2Fb/invoke?foo=bar", &json(), body);
+        assert_eq!(a.operation, operation);
+        assert_eq!(a.model, "a/b");
+        assert_eq!(a.query.as_deref(), Some("foo=bar"));
+        assert_eq!(a.body.as_ref(), body);
+        assert!(a.parsed.is_some());
+    }
+}
+
+#[test]
+fn bedrock_invoke_distinguishes_malformed_json_from_an_unsupported_shape() {
+    let path = "/model/p/invoke";
+    for body in [br#"{"inputText":"hello""#.as_slice(), b"{"] {
+        let d = no(path, &json(), body);
+        assert_eq!(
+            (d.why, d.status, d.envelope),
+            (Decline::BodyParse, 400, "bedrock")
+        );
+    }
+    for body in [br#"[{"inputText":"hello"}]"#.as_slice(), b"{}"] {
+        let d = no(path, &json(), body);
+        assert_eq!(
+            (d.why, d.status, d.envelope),
+            (Decline::InvokeBody, 400, "bedrock")
+        );
+    }
+}
+
+#[test]
+fn bedrock_invoke_requires_a_model_path_before_reading_the_body() {
+    let fields = head(&[
+        ("authorization", "AWS4-HMAC-SHA256 Credential=x"),
+        ("content-type", "application/json"),
+    ]);
+    for path in ["/guardrail-checks/invoke", "/model//invoke"] {
+        let d = no(path, &fields, b"{");
+        assert_eq!(
+            (d.why, d.status, d.envelope),
+            (Decline::InvokeBody, 400, "bedrock")
+        );
+    }
+}
+
 fn shim_key() -> &'static str {
     crate::codec::DECLS
         .iter()
