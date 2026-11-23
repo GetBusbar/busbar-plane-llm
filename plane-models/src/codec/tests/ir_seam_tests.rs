@@ -10,6 +10,73 @@ use crate::common::tree::{
 };
 
 #[test]
+fn chat_file_character_encoding_survives_a_responses_request() {
+    use crate::codec::{proto_codec::protocol_for, test_host::HOST};
+    let uri = "data:text/plain;charset=iso-8859-1;base64,6Q==";
+    let body = json!({"model":"m","messages":[{"role":"user","content":[
+        {"type":"file","file":{"filename":"message.txt","file_data":uri}}
+    ]}]});
+    let request = protocol_for("openai")
+        .unwrap()
+        .reader()
+        .read_request(&tree::shared(&body))
+        .unwrap();
+    let output = protocol_for("responses")
+        .unwrap()
+        .writer()
+        .write_request(HOST, &request);
+    assert_eq!(
+        output
+            .pointer("/input/0/content/0/file_data")
+            .and_then(serde_json::Value::as_str),
+        Some(uri)
+    );
+}
+
+#[test]
+fn parameterized_file_sources_use_the_destination_format() {
+    use crate::codec::{proto_codec::protocol_for, test_host::HOST};
+    for (data, target, pointer, expected) in [
+        (
+            "data:text/plain;charset=utf-8;base64,YQ==",
+            "bedrock",
+            "/messages/0/content/0/document/format",
+            "txt",
+        ),
+        (
+            "data:application/pdf;version=1.4;base64,JVBERg==",
+            "anthropic",
+            "/messages/0/content/0/source/media_type",
+            "application/pdf",
+        ),
+        (
+            "data:;charset=iso-8859-1;base64,6Q==",
+            "gemini",
+            "/contents/0/parts/0/inlineData/mimeType",
+            "text/plain;charset=iso-8859-1",
+        ),
+    ] {
+        let body = json!({"model":"m","messages":[{"role":"user","content":[
+            {"type":"file","file":{"filename":"file","file_data":data}}
+        ]}]});
+        let request = protocol_for("openai")
+            .unwrap()
+            .reader()
+            .read_request(&tree::shared(&body))
+            .unwrap();
+        let output = protocol_for(target)
+            .unwrap()
+            .writer()
+            .write_request(HOST, &request);
+        assert_eq!(
+            output.pointer(pointer).and_then(serde_json::Value::as_str),
+            Some(expected),
+            "{target}: {output}"
+        );
+    }
+}
+
+#[test]
 fn cohere_folded_documents_keep_their_distinct_drop_origins() {
     use crate::codec::{drops, proto_codec::protocol_for, test_host::HOST};
     let cohere = protocol_for("cohere").unwrap();

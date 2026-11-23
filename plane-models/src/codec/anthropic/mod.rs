@@ -453,6 +453,7 @@ impl InlineDocument<'_> {
 fn inline_document_source<'a>(media_type: &str, data: &'a str) -> Option<InlineDocument<'a>> {
     #[cfg(test)]
     DOCUMENT_PREPARATIONS.with(|count| count.set(count.get() + 1));
+    let media_type = crate::codec::ir::media_type_essence(media_type);
     if media_type.eq_ignore_ascii_case(DOCUMENT_MIME_PDF) {
         return Some(InlineDocument::Pdf(data));
     }

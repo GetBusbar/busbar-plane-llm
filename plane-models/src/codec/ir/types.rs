@@ -861,9 +861,18 @@ impl IrMediaKind {
     }
 }
 
+/// The type and subtype for destinations that accept a closed format enum.
+pub(crate) fn media_type_essence(media_type: &str) -> &str {
+    media_type
+        .split_once(';')
+        .map_or(media_type, |(essence, _)| essence)
+        .trim()
+}
+
 /// Image media types every protocol accepts: `image/{jpeg,png,gif,webp}`. Emitting anything else
 /// verbatim (e.g. a Gemini `audio/mp3` `inlineData` read as an image) 400s the backend.
 pub fn image_subtype_if_supported(media_type: &str) -> Option<&'static str> {
+    let media_type = media_type_essence(media_type);
     let subtype = media_type.strip_prefix("image/").or_else(|| {
         media_type
             .get(..6)
