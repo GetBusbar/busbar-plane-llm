@@ -328,6 +328,20 @@ impl Flight {
 
 // ---- the relay ----
 
+#[test]
+fn null_legacy_chat_cap_preserves_the_route_fact_and_anthropic_limit() {
+    let port = port(CANONICAL);
+    let mut flight = Flight::open(
+        &port, route::CHAT, "POST", "/v1/chat/completions", JSON,
+        br#"{"model":"claude","max_tokens":null,"max_completion_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+    );
+    assert_eq!(flight.told.max_tokens, Some(16));
+    let attempt = flight.upstream(0, "anthropic", "claude-wire", "an", "{}");
+    let sent: Value =
+        serde_json::from_slice(attempt.up_body.as_deref().expect("a body")).expect("JSON");
+    assert_eq!(sent["max_tokens"], 16);
+}
+
 /// An OpenAI caller served by an Anthropic member: FORWARD names the model, the attempt is the member's
 /// own Messages request for its wire model, and the answer reaches the caller as a chat completion with
 /// the far end's usage and the request fee.

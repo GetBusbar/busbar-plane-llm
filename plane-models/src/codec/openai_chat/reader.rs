@@ -999,15 +999,12 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
 
     let mut system_folds: Vec<crate::codec::ir::IrSystemFold> = Vec::new();
 
-    let max_tokens = obj
-        .get(keys::MAX_TOKENS)
-        .or_else(|| obj.get(MAX_COMPLETION_TOKENS))
-        .and_then(|v| v.as_u64())
-        .and_then(|v| u32::try_from(v).ok())
-        .filter(|&v| v > 0);
-
+    let selected_cap = output_cap(obj);
+    let max_tokens = selected_cap
+        .and_then(|(_, cap)| u32::try_from(cap).ok())
+        .filter(|&cap| cap > 0);
     let max_completion_tokens_was_source =
-        !obj.contains_key(keys::MAX_TOKENS) && obj.contains_key(MAX_COMPLETION_TOKENS);
+        selected_cap.is_some_and(|(key, _)| key == MAX_COMPLETION_TOKENS);
 
     let response_format = obj
         .get(keys::RESPONSE_FORMAT)

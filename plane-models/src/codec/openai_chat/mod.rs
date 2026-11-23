@@ -382,6 +382,19 @@ const REASONING_EFFORT: &str = "reasoning_effort";
 const REASONING_CONTENT: &str = "reasoning_content";
 const SYSTEM_FINGERPRINT: &str = "system_fingerprint";
 
+/// The first supplied Chat output cap in the dialect's legacy-first order.
+pub(crate) fn output_cap(
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> Option<(&'static str, u64)> {
+    [keys::MAX_TOKENS, MAX_COMPLETION_TOKENS]
+        .into_iter()
+        .find_map(|key| {
+            let value = object.get(key).filter(|value| !value.is_null())?;
+            Some((key, value))
+        })
+        .and_then(|(key, value)| value.as_u64().map(|limit| (key, limit)))
+}
+
 /// The `model` to emit: the upstream value, else [`DEFAULT_MODEL`], so the required `model` field
 /// is never omitted.
 fn model_or_default(model: Option<&str>) -> &str {
