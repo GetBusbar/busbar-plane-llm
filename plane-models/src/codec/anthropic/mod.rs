@@ -151,7 +151,7 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     residual_default: false,
     vendor_response_metadata: None,
 
-    list_models_fingerprint_headers: &[HDR_ANTHROPIC_VERSION],
+    list_models_fingerprint_headers: &[HDR_ANTHROPIC_VERSION, "anthropic-beta", HDR_X_API_KEY],
 
     static_headers: &[(HDR_ANTHROPIC_VERSION, ANTHROPIC_API_VERSION)],
 };
