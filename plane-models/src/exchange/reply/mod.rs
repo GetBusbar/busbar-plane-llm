@@ -263,7 +263,7 @@ fn answered<'a>(r: Rendered, units: Units, verdict: Verdict, fault: Option<Fault
 }
 
 /// The transient reason a far end's reported generation failure is recorded under.
-const FAILED_GENERATION: &str = "upstream-generation-failed";
+pub(crate) const FAILED_GENERATION: &str = "upstream-generation-failed";
 
 fn pending<'a>() -> Piece<'a> {
     Piece::default()

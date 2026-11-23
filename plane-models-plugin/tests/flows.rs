@@ -61,6 +61,7 @@ struct Told {
     up_body: Option<Vec<u8>>,
     attempts: Vec<(u32, u32, u64, String)>,
     usage: Vec<(String, u64, u32, u32)>,
+    usage_after_end: bool,
     audits: Vec<(u32, String, String)>,
     probe_ok: Option<u64>,
 }
@@ -100,7 +101,10 @@ impl Told {
                 amount,
                 scale,
                 source,
-            } => self.usage.push((class.to_owned(), amount, scale, source)),
+            } => {
+                self.usage_after_end |= self.ended;
+                self.usage.push((class.to_owned(), amount, scale, source));
+            }
             PlaneOut::Audit {
                 verdict,
                 action,
@@ -422,6 +426,116 @@ fn a_throttled_member_is_retried_by_core_and_written_when_the_walk_ends_on_it() 
         None,
         "no fee for a failed request"
     );
+}
+
+fn flight_after_buffered_failed_generation(port: &Arc<dyn PlanePort>) -> Flight {
+    let mut flight = Flight::open(
+        port,
+        route::CHAT,
+        "POST",
+        "/v1/chat/completions",
+        JSON,
+        br#"{"model":"gpt","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}"#,
+    );
+    assert!(flight.told.forward);
+    let attempt = flight.upstream(0, "responses", "gpt-wire", "rs", "{}");
+    assert!(attempt.attempts.is_empty(), "{:?}", attempt.attempts);
+    assert!(attempt.up_body.is_some());
+    let failed = flight.feed(
+        200,
+        JSON,
+        br#"{"id":"resp_failed","status":"failed","output":[],
+            "error":{"code":"server_error","message":"failed turn"},
+            "usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7}}"#,
+    );
+    assert!(failed.status.is_none() && !failed.ended);
+    assert!(failed.usage.is_empty());
+    assert_eq!(failed.attempts.len(), 1, "{:?}", failed.attempts);
+    let (verdict, class, _, reason) = &failed.attempts[0];
+    assert_eq!((*verdict, *class), (p::ATT_RETRY, p::FC_SERVER));
+    assert!(reason.contains("upstream-generation-failed"), "{reason}");
+    flight
+}
+
+#[test]
+fn exhaustion_on_a_buffered_failed_generation_reports_its_usage_without_a_fee() {
+    let port = port(CANONICAL);
+    let mut flight = flight_after_buffered_failed_generation(&port);
+    let last = flight.exhausted();
+    assert_eq!(last.status, Some(502));
+    assert!(last.ended && !last.usage_after_end);
+    assert!(last.json()["error"].is_object(), "{}", last.text());
+    assert_eq!(last.usage_of("input"), Some(5));
+    assert_eq!(last.usage_of("output"), Some(2));
+    assert_eq!(last.usage_of("per_request"), None);
+    assert!(last
+        .usage
+        .iter()
+        .all(|(_, _, _, source)| *source == p::SRC_REPORTED));
+    assert_eq!(flight.end().usage, last.usage);
+}
+
+#[test]
+fn a_successful_retry_reports_only_its_own_usage_and_fee() {
+    let port = port(CANONICAL);
+    let mut flight = flight_after_buffered_failed_generation(&port);
+    let attempt = flight.upstream(1, "anthropic", "claude-wire", "an", "{}");
+    assert!(attempt.attempts.is_empty(), "{:?}", attempt.attempts);
+    assert!(attempt.up_body.is_some());
+    let answer = flight.feed(
+        200,
+        JSON,
+        br#"{"id":"msg_1","type":"message","role":"assistant","model":"claude-wire",
+            "content":[{"type":"text","text":"hi there"}],"stop_reason":"end_turn",
+            "stop_sequence":null,"usage":{"input_tokens":7,"output_tokens":3}}"#,
+    );
+    assert_eq!(answer.status, Some(200));
+    assert!(answer.ended);
+    assert_eq!(answer.usage_of("input"), Some(7));
+    assert_eq!(answer.usage_of("output"), Some(3));
+    assert_eq!(answer.usage_of("per_request"), Some(1));
+    assert_eq!(flight.end().usage, answer.usage);
+}
+
+#[test]
+fn a_later_retryable_failure_replaces_the_saved_response_and_its_usage() {
+    let port = port(CANONICAL);
+    for (upstream_status, body, caller_status, input, output) in [
+        (
+            200,
+            br#"{"id":"resp_later","status":"failed","output":[],
+                "error":{"code":"server_error","message":"failed turn"},
+                "usage":{"input_tokens":11,"output_tokens":4,"total_tokens":15}}"#
+                .as_slice(),
+            502,
+            Some(11),
+            Some(4),
+        ),
+        (
+            429,
+            br#"{"error":{"code":"rate_limit_exceeded","message":"slow down"}}"#.as_slice(),
+            429,
+            None,
+            None,
+        ),
+    ] {
+        let mut flight = flight_after_buffered_failed_generation(&port);
+        let attempt = flight.upstream(1, "responses", "gpt-wire", "rs-later", "{}");
+        assert!(attempt.attempts.is_empty(), "{:?}", attempt.attempts);
+        assert!(attempt.up_body.is_some());
+        let failed = flight.feed(upstream_status, JSON, body);
+        assert!(failed.status.is_none() && !failed.ended);
+        assert!(failed.usage.is_empty());
+        assert_eq!(failed.attempts.len(), 1, "{:?}", failed.attempts);
+        assert_eq!(failed.attempts[0].0, p::ATT_RETRY);
+        let last = flight.exhausted();
+        assert_eq!(last.status, Some(caller_status));
+        assert!(last.ended && !last.usage_after_end);
+        assert_eq!(last.usage_of("input"), input);
+        assert_eq!(last.usage_of("output"), output);
+        assert_eq!(last.usage_of("per_request"), None);
+        assert_eq!(flight.end().usage, last.usage);
+    }
 }
 
 /// `POST /v1/messages/count_tokens` (Anthropic conformance): forwarded on the body's model, sent to the
