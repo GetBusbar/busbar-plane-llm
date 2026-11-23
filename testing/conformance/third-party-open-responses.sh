@@ -6,9 +6,9 @@
 # Judge: github.com/openresponses/openresponses (Apache-2.0) at commit dce9ddb91921427c2ba06901c7dfaf0cc7056799 (the
 # repository has no release tag; commit and archive digest are pinned in judges.json), its own
 #   bun run test:compliance --base-url <address>/v1 --api-key <key> --filter <ids>
-# on bun 1.4.2 (the repository's .bun-version; the release zip is verified against its published sha256, pinned in
-# judges.json). Its dependencies install from its own bun.lock (`bun install --frozen-lockfile --ignore-scripts`: the
-# lifecycle scripts are husky and site tooling, not the runner). Both bun steps run in the pinned ubuntu image on the
+# on bun 1.4.2 (the repository's .bun-version; the release zip for `uname -m`, x64 or aarch64, is verified against its
+# published sha256, pinned in judges.json). Its dependencies install from its own bun.lock (`bun install --frozen-lockfile
+# --ignore-scripts`: the lifecycle scripts are husky and site tooling, not the runner). Both bun steps run in the pinned ubuntu image on the
 # host network. The runner holds POST /v1/responses (plain and streamed) and POST /v1/responses/compact to the Open
 # Responses schema. It is the open specification derived from the Responses API, not OpenAI's own document: a pass is
 # published as `Open Responses compliance`.
@@ -33,7 +33,13 @@ tp_setup "${CONFORMANCE_SUITE:-llm-open-responses}"
 OR_REF=dce9ddb91921427c2ba06901c7dfaf0cc7056799
 OR_SHA256=4f0ac73a8ad4298d78194ed3c09e035bd4887082816683d2901b70345534c139
 BUN_VERSION=1.4.2
-BUN_SHA256=36368faef7527875d5ffa52e53cd48021741f2a83eb6208a8dd64068d422a913
+# the official zip for this machine's architecture (`uname -m`), each pinned to its sha256 in bun-v1.4.2 SHASUMS256.txt
+case $(uname -m) in
+  x86_64) BUN_ARCH=x64; BUN_SHA256=36368faef7527875d5ffa52e53cd48021741f2a83eb6208a8dd64068d422a913;;
+  aarch64) BUN_ARCH=aarch64; BUN_SHA256=54328bbc2d9c8e0c9f892c544d66c57a83b84139e34909e5ee81758f1ac8fda7;;
+  *) tp_die "no bun pin for architecture $(uname -m) (x86_64 and aarch64 only)";;
+esac
+BUN_DIR=bun-linux-$BUN_ARCH
 HTTP_IDS=(basic-response assistant-phase response-output-phase-schema streaming-response system-prompt tool-calling image-input multi-turn compact-response compact-missing-model)
 WS_IDS=(websocket-response websocket-sequential-responses websocket-continuation websocket-reconnect-store-false-recovery websocket-previous-response-not-found websocket-failed-continuation-evicts-cache websocket-compact-new-chain)
 
@@ -47,20 +53,20 @@ if [ "$(cat "$O/revision" 2> /dev/null)" != "$OR_REF" ]; then
 fi
 SRC="$O/src"
 [ "$(cat "$SRC/.bun-version")" = "$BUN_VERSION" ] || tp_die "the runner's .bun-version is not $BUN_VERSION"
-z="$O/bun-$BUN_VERSION-linux-x64.zip"
-[ -f "$z" ] || curl -fsSL --max-time 180 -o "$z" "https://github.com/oven-sh/bun/releases/download/bun-v$BUN_VERSION/bun-linux-x64.zip"
+z="$O/bun-$BUN_VERSION-linux-$BUN_ARCH.zip"
+[ -f "$z" ] || curl -fsSL --max-time 180 -o "$z" "https://github.com/oven-sh/bun/releases/download/bun-v$BUN_VERSION/$BUN_DIR.zip"
 echo "$BUN_SHA256  $z" | sha256sum -c - > /dev/null || tp_die "the bun zip does not match its pinned digest"
-if [ ! -x "$O/bun/bun-linux-x64/bun" ]; then
+if [ ! -x "$O/bun/$BUN_DIR/bun" ]; then
   mkdir -p "$O/bun"
   if command -v unzip > /dev/null; then unzip -qo "$z" -d "$O/bun"
   elif command -v bsdtar > /dev/null; then bsdtar -xf "$z" -C "$O/bun"
   else tp_die "neither unzip nor bsdtar is installed to unpack the bun zip"; fi
-  chmod +x "$O/bun/bun-linux-x64/bun"
+  chmod +x "$O/bun/$BUN_DIR/bun"
 fi
 mkdir -p "$O/home"
 bun() { # bun <args>: the staged bun in the pinned ubuntu image, in the runner's checkout, on the host network
   docker run --rm --network host -u "$(id -u):$(id -g)" -v "$O:/or" -w /or/src -e HOME=/or/home -e BUN_INSTALL_CACHE_DIR=/or/cache \
-    "$TP_ENGINE_IMAGE" /or/bun/bun-linux-x64/bun "$@"
+    "$TP_ENGINE_IMAGE" "/or/bun/$BUN_DIR/bun" "$@"
 }
 bun install --frozen-lockfile --ignore-scripts > "$CONFORMANCE_OUT/bun-install.log" 2>&1 || tp_die "the runner's dependencies did not install (log $CONFORMANCE_OUT/bun-install.log)"
 

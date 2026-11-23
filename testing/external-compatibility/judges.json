@@ -15,7 +15,7 @@
     "archive_sha256": "4f0ac73a8ad4298d78194ed3c09e035bd4887082816683d2901b70345534c139",
     "license": "Apache-2.0",
     "note": "No release tag: the commit is the pin. Runner: bun run test:compliance (bin/compliance-test.ts).",
-    "runtime": "bun 1.4.2 (the repository's .bun-version), bun-linux-x64.zip sha256 36368faef7527875d5ffa52e53cd48021741f2a83eb6208a8dd64068d422a913",
+    "runtime": "bun 1.4.2 (the repository's .bun-version), the zip for the runner's uname -m: bun-linux-x64.zip sha256 36368faef7527875d5ffa52e53cd48021741f2a83eb6208a8dd64068d422a913, bun-linux-aarch64.zip sha256 54328bbc2d9c8e0c9f892c544d66c57a83b84139e34909e5ee81758f1ac8fda7",
     "http_ids": ["basic-response", "assistant-phase", "response-output-phase-schema", "streaming-response", "system-prompt", "tool-calling", "image-input", "multi-turn", "compact-response", "compact-missing-model"],
     "not_served_ids": ["websocket-response", "websocket-sequential-responses", "websocket-continuation", "websocket-reconnect-store-false-recovery", "websocket-previous-response-not-found", "websocket-failed-continuation-evicts-cache", "websocket-compact-new-chain"],
     "published_as": "Open Responses compliance"
