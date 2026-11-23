@@ -99,7 +99,7 @@ pub trait TranslateCodec: OperationHandler {
                 )
             }
         }
-        .map_err(TranslateReqReject::Unrepresentable)?;
+        .map_err(|message| TranslateReqReject::Unrepresentable(message.into()))?;
         match input {
             TranslateReqInput::Opaque {
                 bytes,

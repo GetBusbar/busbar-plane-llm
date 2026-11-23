@@ -580,8 +580,9 @@ fn translate_into<'a>(
     if ingress == egress {
         if operation == OpVerb::CHAT {
             super::cache::validate_request_bytes(ingress, egress, lane.caps, body, hop_bytes)
-                .map_err(|message| {
-                    translate_reject(envelope, TranslateReqReject::Unrepresentable(message))
+                .map_err(|message| Answer {
+                    audit: Some(Cow::Borrowed(message)),
+                    ..answer(envelope, 400, KIND_INVALID_REQUEST, message)
                 })?;
         }
         let relayed = relay_request(lane, content_type, hop_bytes)?;

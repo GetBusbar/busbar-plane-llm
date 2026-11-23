@@ -43,13 +43,14 @@ const COMPARISON: &str = "comparison_response_id";
 /// translate seam drops the controls and records each drop. The two opt-outs cannot be dropped,
 /// because the far end would then bill what the request declined: `prewarm: true` (generated
 /// output) and `mode: "explicit"` (an implicit cache write). Those are refused.
+/// Every refusal is fixed text, borrowed through the native answer and its audit reason.
 pub fn validate_request_bytes(
     ingress: &str,
     egress: &str,
     caps: LaneCaps,
     body: Option<&Value>,
     bytes: &[u8],
-) -> Result<(), String> {
+) -> Result<(), &'static str> {
     let responses = match ingress {
         "responses" => true,
         "openai" => false,
@@ -70,7 +71,7 @@ pub fn validate_request_bytes(
                 return Ok(());
             }
             parsed = serde_json::from_slice::<Value>(bytes)
-                .map_err(|_| "cache controls require a valid JSON request".to_string())?;
+                .map_err(|_| "cache controls require a valid JSON request")?;
             &parsed
         }
     };
@@ -106,17 +107,17 @@ pub fn validate_request_bytes(
     if ingress != egress {
         let option = |key: &str| options.and_then(|object| object.get(key));
         if option("prewarm").and_then(Value::as_bool) == Some(true) {
-            return Err("prompt_cache_options.prewarm cannot cross protocol dialects: the far end would generate and bill output the request opted out of".into());
+            return Err("prompt_cache_options.prewarm cannot cross protocol dialects: the far end would generate and bill output the request opted out of");
         }
         if option("mode").and_then(Value::as_str) == Some("explicit") {
-            return Err("prompt_cache_options.mode explicit cannot cross protocol dialects: the far end would write and bill an implicit cache the request opted out of".into());
+            return Err("prompt_cache_options.mode explicit cannot cross protocol dialects: the far end would write and bill an implicit cache the request opted out of");
         }
         return Ok(());
     }
     // A maximum retention policy; the spec makes it independent of the minimum lifetime `ttl`.
     if let Some(retention) = retention {
         if !matches!(retention.as_str(), Some("in_memory" | "24h")) {
-            return Err("prompt_cache_retention must be in_memory or 24h".into());
+            return Err("prompt_cache_retention must be in_memory or 24h");
         }
     }
     let mut twelve_hours = false;
@@ -128,22 +129,18 @@ pub fn validate_request_bytes(
             match key.as_str() {
                 "ttl" if responses => twelve_hours |= ttl(value)?,
                 "ttl" if value.as_str() == Some("30m") => {}
-                "ttl" => return Err("chat prompt_cache_options.ttl must be 30m".into()),
+                "ttl" => return Err("chat prompt_cache_options.ttl must be 30m"),
                 "mode" if matches!(value.as_str(), Some("implicit" | "explicit")) => {}
-                "mode" => {
-                    return Err("prompt_cache_options.mode must be implicit or explicit".into())
-                }
+                "mode" => return Err("prompt_cache_options.mode must be implicit or explicit"),
                 "prewarm" if responses && value.is_boolean() => {}
                 "prewarm" if responses => {
-                    return Err("prompt_cache_options.prewarm must be a boolean".into())
+                    return Err("prompt_cache_options.prewarm must be a boolean")
                 }
                 COMPARISON if responses && (value.is_string() || value.is_null()) => {}
                 COMPARISON if responses => {
-                    return Err(
-                        "prompt_cache_options.comparison_response_id must be a string".into(),
-                    )
+                    return Err("prompt_cache_options.comparison_response_id must be a string")
                 }
-                _ => return Err("unsupported prompt_cache_options field".into()),
+                _ => return Err("unsupported prompt_cache_options field"),
             }
         }
     }
@@ -152,31 +149,30 @@ pub fn validate_request_bytes(
             .as_object()
             .ok_or("prompt_cache_breakpoint must be an object")?;
         if object.get("mode").and_then(Value::as_str) != Some("explicit") {
-            return Err("prompt_cache_breakpoint.mode must be explicit".into());
+            return Err("prompt_cache_breakpoint.mode must be explicit");
         }
         for (key, value) in object {
             match key.as_str() {
                 "mode" => {}
                 "ttl" => twelve_hours |= ttl(value)?,
-                _ => return Err("unsupported prompt_cache_breakpoint field".into()),
+                _ => return Err("unsupported prompt_cache_breakpoint field"),
             }
         }
     }
     if twelve_hours && !caps.responses_cache_ttl {
         return Err(
-            "a 12h prompt cache lifetime requires responses_cache_ttl on the selected Responses model"
-                .into(),
+            "a 12h prompt cache lifetime requires responses_cache_ttl on the selected Responses model",
         );
     }
     Ok(())
 }
 
 /// A lifetime: `Ok(true)` for 12h, the tier that needs a declared partition.
-fn ttl(value: &Value) -> Result<bool, String> {
+fn ttl(value: &Value) -> Result<bool, &'static str> {
     match value.as_str() {
         Some("30m") => Ok(false),
         Some("12h") => Ok(true),
-        _ => Err("prompt cache ttl must be 30m or 12h".into()),
+        _ => Err("prompt cache ttl must be 30m or 12h"),
     }
 }
 
