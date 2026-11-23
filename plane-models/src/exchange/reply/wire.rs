@@ -146,7 +146,7 @@ pub fn cross_protocol_error_kind(status: u16) -> &'static str {
         403 => KIND_PERMISSION,
         429 => KIND_RATE_LIMIT,
         503 => KIND_OVERLOADED,
-        504 => KIND_TIMEOUT,
+        408 | 504 => KIND_TIMEOUT,
         500..=599 => KIND_API_ERROR,
         _ => KIND_INVALID_REQUEST,
     }
