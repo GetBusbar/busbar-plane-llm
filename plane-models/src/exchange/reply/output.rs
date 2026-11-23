@@ -28,13 +28,59 @@ const RS: u8 = 0x1E;
 struct Document<'a, A: Serialize> {
     /// The model's refusal text, its refusal blocks (or deltas) in order.
     refusal: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    thinking: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio_transcript: Option<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    citations: Vec<Citation<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    server_tool_results: Vec<ServerTool<'a>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    tool_call_open: bool,
+
     /// The assistant's answered text, its text blocks (or deltas) in order.
     text: &'a str,
     /// The tool calls the model asked for, in order.
     tool_calls: Vec<ToolCall<'a, A>>,
 }
 
-/// One tool call the model asked for: its name and its arguments (a whole answer's parsed arguments; a
+#[derive(Serialize)]
+struct Citation<'a> {
+    text: Option<&'a str>,
+    title: Option<&'a str>,
+    url: Option<&'a str>,
+    raw: Option<&'a serde_json::Value>,
+}
+
+impl<'a> From<&'a crate::codec::ir::IrCitation> for Citation<'a> {
+    fn from(c: &'a crate::codec::ir::IrCitation) -> Self {
+        Self {
+            text: c.cited_text.as_deref(),
+            title: c.title.as_deref(),
+            url: c.url.as_deref(),
+            raw: c.raw.as_ref(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SearchResult<'a> {
+    url: &'a str,
+    title: Option<&'a str>,
+    snippet: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct ServerTool<'a> {
+    kind: &'static str,
+    call_id: Option<&'a str>,
+    status: Option<&'a str>,
+    results: Vec<SearchResult<'a>>,
+}
+
+/// One tool call the model asked for:
+/// its name and its arguments (a whole answer's parsed arguments; a
 /// stream's argument text, the delta it stated since the last entry).
 #[derive(Serialize)]
 struct ToolCall<'a, A: Serialize> {
@@ -58,9 +104,44 @@ fn entry<A: Serialize>(doc: &Document<'_, A>) -> Option<Vec<u8>> {
 #[must_use]
 pub fn document(ir: &IrResponse) -> Option<Vec<u8>> {
     let (mut refusal, mut text) = (String::new(), String::new());
+    let mut thinking = String::new();
+    let mut citations = Vec::new();
+    let mut server_tool_results = Vec::new();
+    let audio_transcript = ir.audio.as_ref().and_then(|a| a.transcript.as_deref());
+    if ir.audio.as_ref().is_some_and(|a| a.data.is_some()) {
+        return None;
+    }
     let mut tool_calls = Vec::new();
+
     for block in &ir.content {
+        if let IrBlock::Text { citations: cs, .. } = block {
+            citations.extend(cs.iter().map(Citation::from));
+        }
         match block {
+            IrBlock::Thinking {
+                text,
+                redacted: false,
+                ..
+            } => thinking.push_str(text),
+            IrBlock::HostedToolRecord {
+                call_id,
+                status,
+                results,
+                ..
+            } => server_tool_results.push(ServerTool {
+                kind: "web_search",
+                call_id: call_id.as_deref(),
+                status: status.as_deref(),
+                results: results
+                    .iter()
+                    .map(|r| SearchResult {
+                        url: &r.url,
+                        title: r.title.as_deref(),
+                        snippet: r.snippet.as_deref(),
+                    })
+                    .collect(),
+            }),
+
             IrBlock::Text {
                 text: t,
                 refusal: true,
@@ -71,11 +152,16 @@ pub fn document(ir: &IrResponse) -> Option<Vec<u8>> {
                 arguments: input,
                 name,
             }),
-            _ => {}
+            _ => return None,
         }
     }
     entry(&Document {
         refusal: &refusal,
+        thinking: &thinking,
+        audio_transcript,
+        citations,
+        server_tool_results,
+        tool_call_open: false,
         text: &text,
         tool_calls,
     })
@@ -88,7 +174,8 @@ enum Block {
     Refusal,
     /// A tool call, by name.
     Tool(String),
-    /// Reasoning, media: not part of the output document (as in a whole answer).
+    /// Plaintext reasoning is screened separately from the answer.
+    Thinking,
     Other,
 }
 
@@ -110,10 +197,19 @@ pub struct StreamFacts {
     refusal: String,
     text: String,
     calls: Vec<CallDelta>,
+    thinking: String,
+    citations: Vec<crate::codec::ir::IrCitation>,
+    unread: bool,
 }
 
 impl StreamFacts {
+    /// The caller would receive content the IR cannot describe. This remains unread through END.
+    pub fn mark_unread(&mut self) {
+        self.unread = true;
+    }
+
     /// Read one IR event of the answer.
+
     pub fn observe(&mut self, ev: &IrStreamEvent) {
         match ev {
             IrStreamEvent::BlockStart {
@@ -129,7 +225,11 @@ impl StreamFacts {
                         self.call(*index, name);
                         Block::Tool(name.clone())
                     }
-                    _ => Block::Other,
+                    IrBlockMeta::Thinking { .. } => Block::Thinking,
+                    IrBlockMeta::Image | IrBlockMeta::RedactedThinking => {
+                        self.unread = true;
+                        Block::Other
+                    }
                 };
                 self.blocks.insert(*index, kind);
             }
@@ -140,7 +240,10 @@ impl StreamFacts {
                     let name = name.clone();
                     self.call(*index, &name).push_str(arguments);
                 }
-                _ => {}
+                (IrDelta::ThinkingDelta(t), Some(Block::Thinking)) => self.thinking.push_str(t),
+                (IrDelta::CitationsDelta(cs), _) => self.citations.extend(cs.iter().cloned()),
+                (IrDelta::SignatureDelta(_), Some(Block::Thinking)) => {}
+                _ => self.unread = true,
             },
             IrStreamEvent::BlockStop { index } => {
                 self.blocks.remove(index);
@@ -165,7 +268,16 @@ impl StreamFacts {
     /// The facts stated since the last entry as one sequence entry (an empty delta included: every answer
     /// that carries client records states one), and forget them.
     pub fn take_entry(&mut self) -> Option<Vec<u8>> {
+        if self.unread {
+            return None;
+        }
         let doc = entry(&Document {
+            thinking: &self.thinking,
+            audio_transcript: None,
+            citations: self.citations.iter().map(Citation::from).collect(),
+            server_tool_results: Vec::new(),
+            tool_call_open: self.blocks.values().any(|b| matches!(b, Block::Tool(_))),
+
             refusal: &self.refusal,
             text: &self.text,
             tool_calls: self
@@ -177,6 +289,8 @@ impl StreamFacts {
                 })
                 .collect(),
         });
+        self.thinking.clear();
+        self.citations.clear();
         self.refusal.clear();
         self.text.clear();
         self.calls.clear();

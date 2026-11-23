@@ -590,6 +590,23 @@ impl Reply {
     /// reads them. Called once, before the first piece.
     pub fn keep_output(&mut self) {
         self.output = Output::Wanted;
+        if matches!(&self.state, State::Relay { relay, .. } if !relay.far_is_stream()) {
+            if let State::Relay {
+                head: Some(head), ..
+            } = std::mem::replace(&mut self.state, State::Done)
+            {
+                self.state = State::Whole {
+                    status: head.status,
+                    body: Vec::new(),
+                    head: head
+                        .fields
+                        .into_iter()
+                        .map(|(n, v)| (n.into_bytes(), v))
+                        .collect(),
+                };
+            }
+        }
+
         if let State::Relay { relay, .. } = &mut self.state {
             relay.keep_output();
         }

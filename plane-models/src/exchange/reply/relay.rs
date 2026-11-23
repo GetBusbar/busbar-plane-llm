@@ -299,6 +299,10 @@ impl Relay {
     /// OUTPUT-GATE: an output gate screens this unit (RQ_OUTPUT): keep the IR facts of the far end's stream
     /// (text and refusal deltas, tool call names and argument deltas), same-dialect and translated alike;
     /// for a same-dialect whole answer, the document its usage tap reads from the IR at [`Relay::end`].
+    pub(super) fn far_is_stream(&self) -> bool {
+        self.far_is_stream
+    }
+
     pub fn keep_output(&mut self) {
         match self.translate.as_mut() {
             Some(t) => t.keep_output(),

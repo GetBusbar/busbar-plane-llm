@@ -1047,6 +1047,8 @@ fn write_piece(
     if relay.screens_output && (ends || (!piece.bytes.is_empty() && relay.responded)) {
         if let Some(document) = relay.reply.as_mut().and_then(Reply::take_output) {
             out.put(tag::OUTPUT, &document)?;
+        } else {
+            out.put(tag::OUTPUT_UNREAD, &[])?;
         }
     }
     if ends {

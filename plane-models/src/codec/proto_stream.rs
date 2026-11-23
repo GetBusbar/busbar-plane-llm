@@ -227,6 +227,11 @@ impl StreamTranslate {
             data,
             &mut self.decode,
         );
+        if let Some(facts) = self.output.as_mut() {
+            if events.is_empty() || !self.decode.dropped.is_empty() {
+                facts.mark_unread();
+            }
+        }
         self.recover_unread_stream_usage(event_type, data, &events);
         let failed_before_frame = self.upstream_error;
         for ev in events {
@@ -251,6 +256,8 @@ impl StreamTranslate {
     /// from this stream's IR events, on a same-protocol relay too. Called once, before the first byte.
     pub fn keep_output(&mut self) {
         self.output = Some(crate::exchange::reply::output::StreamFacts::default());
+        // Gated bytes are written from the same IR the gate reads.
+        self.same_proto = false;
     }
 
     /// OUTPUT-GATE: the facts read since the last call, as one OUTPUT sequence entry; `None` when no output
@@ -938,6 +945,9 @@ impl StreamTranslate {
             }
 
             if !self.egress.reader().reads_eventstream_event(&event_type) {
+                if let Some(facts) = self.output.as_mut() {
+                    facts.mark_unread();
+                }
                 if !self.same_proto {
                     let seam = crate::codec::drops::Seam {
                         direction: crate::codec::drops::Direction::Response,
