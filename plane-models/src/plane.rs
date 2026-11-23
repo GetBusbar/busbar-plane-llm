@@ -5,10 +5,10 @@
 //! exchange ([`crate::exchange`]) and the six dialect codecs ([`crate::codec`]).
 //!
 //! - `request` reads one arrival in its dialect and answers FORWARD with what core chooses candidates by
-//!   (W_MEMBER, W_STREAM, W_MAX_TOKENS, W_STICKY on RQ_AFFINITY) and, on RQ_PROJECT, the hook projection
-//!   (PJ_* facts and one CONVERSATION); an arrival the plane refuses is answered locally in the caller's
-//!   envelope. The webhook receiver answers locally; native Interactions run their own session
-//!   ([`native`]).
+//!   (W_MEMBER, W_STREAM, W_STICKY on RQ_AFFINITY) and, on RQ_PROJECT, the hook projection (PJ_*
+//!   facts, the `max_tokens` PROJECT_FIELD and one CONVERSATION); an arrival the plane refuses is
+//!   answered locally in the caller's envelope. The webhook receiver answers locally; native
+//!   Interactions run their own session ([`native`]).
 //! - `upstream` writes one attempt for the member core chose (`Target`, [`lane`]): its method, path, head
 //!   fields and body; a member this plane will not write to is declined (ATTEMPT(ATT_DECLINE)).
 //! - `piece` reads the far end's answer through the reply engine: a failure before the client response is
@@ -596,13 +596,6 @@ impl Llm {
         out.put_fact_text(crate::describe::FACT_OP, arrived.operation.name())?;
         if intent.wants_stream {
             out.put_fact(plane::W_STREAM, 1)?;
-        }
-        if let Some(cap) = arrived
-            .parsed
-            .as_ref()
-            .and_then(|v| project::max_tokens_for(v, arrived.dialect))
-        {
-            out.put_fact(plane::W_MAX_TOKENS, u64::from(cap))?;
         }
         if req.flags & plane::RQ_AFFINITY != 0 {
             if let Some(key) = handler
@@ -1414,8 +1407,8 @@ fn decline(out: &mut Out<'_>, class: u32, reason: &str) -> Result<(), Fail> {
     Ok(())
 }
 
-/// RQ_PROJECT: the hook projection (IF §4.1 PJ_* facts and one CONVERSATION) of the request as the caller
-/// sent it.
+/// RQ_PROJECT: the hook projection (IF §4.1 PJ_* facts, the client's output cap as the PROJECT_FIELD
+/// `max_tokens`, and one CONVERSATION) of the request as the caller sent it.
 fn put_projection(
     out: &mut Out<'_>,
     model: &str,
@@ -1432,7 +1425,12 @@ fn put_projection(
     out.put_fact(fact::PJ_SYSTEM_CHARS, system_chars as u64)?;
     out.put_fact(fact::PJ_STREAM, u64::from(view.stream))?;
     if let Some(cap) = view.max_tokens {
-        out.put_fact(fact::PJ_MAX_TOKENS, u64::from(cap))?;
+        // The client's output cap, under the name a hook reads it by (no generic key carries it).
+        out.put_pair(
+            tag::PROJECT_FIELD,
+            describe::FIELD_MAX_TOKENS,
+            cap.to_string().as_bytes(),
+        )?;
     }
     if let Some(user) = view.end_user.as_deref() {
         out.put_fact_text(fact::PJ_END_USER, user)?;

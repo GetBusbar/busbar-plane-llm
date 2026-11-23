@@ -57,8 +57,8 @@ impl Told {
 
             PlaneOut::Body(bytes) => self.body.extend_from_slice(bytes),
             PlaneOut::Forward { .. } => self.forward = true,
-            PlaneOut::Fact(code, FactRef::U(n)) if code == fact::PJ_MAX_TOKENS => {
-                self.max_tokens = Some(u32::try_from(n).expect("projected cap fits u32"));
+            PlaneOut::ProjectField("max_tokens", cap) => {
+                self.max_tokens = Some(cap.parse().expect("projected cap is a decimal u32"));
             }
             PlaneOut::UpBody(bytes) => self
                 .up_body
