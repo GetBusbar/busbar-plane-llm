@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! NATIVE INTERACTIONS_DIALECT INTERACTIONS on the MIN-3 intents (IF §8.6 mapping rows, §12.4, §12.24; round 18
+//! Native Interactions on the MIN-3 intents (IF §8.6 mapping rows, §12.4, §12.24; round 18
 //! deferred FORWARD). Provider semantics stay here; ownership, custody, recovery and prices are core's:
 //!
 //! - **Create** (`POST /v1beta/interactions`): the model must be opted in (`interactions.models`). The
@@ -51,7 +51,6 @@ use crate::settings::Settings;
 use super::lane;
 use super::{put_audit, put_rendered, put_respond};
 
-/// The dialect native Interactions answer in.
 use crate::codec::registry::INTERACTIONS_DIALECT;
 /// The largest buffered provider answer.
 const MAX_RESPONSE: usize = 1024 * 1024;

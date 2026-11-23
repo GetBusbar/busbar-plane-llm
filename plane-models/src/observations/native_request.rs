@@ -265,7 +265,7 @@ fn validate_lane(lane: &Lane, opt_in: &NativeModel) -> Result<(), &'static str> 
         || lane.path.is_some()
         || lane.path_base.is_some()
     {
-        return Err("native interactions require an unmodified Gemini lane");
+        return Err(crate::codec::registry::native_observations::INVALID_LANE);
     }
     if lane.model.is_empty() || lane.wire_model().is_empty() || lane.wire_model().len() > 256 {
         return Err("invalid selected native model");

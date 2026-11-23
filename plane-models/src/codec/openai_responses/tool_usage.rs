@@ -400,7 +400,7 @@ impl StreamCalls {
         Ok(())
     }
     /// Return whether this event carries call evidence; malformed relevant evidence is sticky.
-    pub(crate) fn observe(&mut self, event: &str, data: &Value) -> bool {
+    fn observe(&mut self, event: &str, data: &Value) -> bool {
         if !matches!(
             event,
             "response.output_item.added"
@@ -420,7 +420,7 @@ impl StreamCalls {
     }
     /// Replace only call classes. This also removes an earlier plausible count after contradictory
     /// evidence, while independent parent and image-token observations remain available.
-    pub(crate) fn apply(&self, usage: &mut IrUsage) {
+    fn apply(&self, usage: &mut IrUsage) {
         let exact = usage
             .detail
             .exact_counts
@@ -439,6 +439,29 @@ impl StreamCalls {
         );
     }
 }
+/// Preserve hosted tool usage across stream cuts when the wire carries per-call evidence.
+pub(crate) fn capture_tool_usage(
+    event: &str,
+    data: &serde_json::Value,
+    state: &mut crate::codec::ir::StreamDecodeState,
+    last_usage: &mut Option<crate::codec::ir::IrUsage>,
+) {
+    if state.responses_tool_calls.observe(event, data) {
+        let mut usage = last_usage.clone().unwrap_or_default();
+        state.responses_tool_calls.apply(&mut usage);
+        if last_usage.is_some()
+            || usage
+                .detail
+                .exact_counts
+                .as_ref()
+                .is_some_and(|counts| !counts.is_empty())
+            || !usage.detail.refused_counts.is_empty()
+        {
+            *last_usage = Some(usage);
+        }
+    }
+}
+
 fn event_index(data: &Value) -> Result<u64, &'static str> {
     let index = data
         .get("output_index")

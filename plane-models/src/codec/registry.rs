@@ -36,6 +36,10 @@ pub fn decl_of(name: &str) -> Option<&'static crate::codec::protocol::ProtocolDe
     DECLS.iter().copied().find(|d| d.name == name)
 }
 
+/// Account-wide rate-limit headers are private on every lane.
+pub(crate) const ACCOUNT_RESPONSE_PREFIXES: &[&str] =
+    &["x-ratelimit-", anthropic::ACCOUNT_RATE_LIMIT_PREFIX];
+
 /// Dialects bound to plane surfaces with a single native wire format.
 pub(crate) const CATALOG_DEFAULT: &str = openai_chat::DECL.name;
 pub(crate) const WEBHOOK_DIALECT: &str = openai_responses::DECL.name;
@@ -45,12 +49,35 @@ pub(crate) const DEFAULT_PROVIDER: &str = anthropic::DECL.name;
 pub(crate) const INVOKE_SIGNER: &str = bedrock::DECL.name;
 pub(crate) const INVOKE_BODY: &str = anthropic::DECL.name;
 
+pub(crate) fn cache_surface(name: &str) -> Option<super::ir::prompt_cache::CacheSurface> {
+    use super::ir::prompt_cache::CacheSurface;
+    if name == openai_responses::DECL.name {
+        Some(CacheSurface::InputItems)
+    } else if name == openai_chat::DECL.name {
+        Some(CacheSurface::Messages)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn requires_unique_json(name: &str) -> bool {
     name == anthropic::DECL.name
 }
 
 pub(crate) fn has_terminal_usage_snapshot(name: &str) -> bool {
     name == openai_responses::DECL.name
+}
+
+pub(crate) fn capture_tool_usage(
+    name: &str,
+    event: &str,
+    data: &Value,
+    state: &mut super::ir::StreamDecodeState,
+    last_usage: &mut Option<super::ir::IrUsage>,
+) {
+    if name == openai_responses::DECL.name {
+        openai_responses::tool_usage::capture_tool_usage(event, data, state, last_usage);
+    }
 }
 
 pub(crate) fn mask_ambiguous_usage(name: &str, wire: &[u8], value: &mut serde_json::Value) {

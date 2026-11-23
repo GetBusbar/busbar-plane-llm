@@ -239,7 +239,13 @@ impl StreamTranslate {
                 self.translate_ir_event(host, ingress_name, ev, out);
             }
         }
-        self.capture_responses_calls(event_type, data);
+        crate::codec::registry::capture_tool_usage(
+            self.egress.name_static(),
+            event_type,
+            data,
+            &mut self.decode,
+            &mut self.last_usage,
+        );
     }
 
     /// Far-end wire paths this stream dropped on its way to the caller, each warned once; the host
@@ -565,27 +571,6 @@ impl StreamTranslate {
         }
     }
 
-    // The ordinary metering carrier keeps completed-call facts even if no final usage frame
-    // arrives. Both stream paths use the same bounded provider-owned accumulator.
-    fn capture_responses_calls(&mut self, event: &str, data: &serde_json::Value) {
-        if crate::codec::registry::has_terminal_usage_snapshot(self.egress.name_static())
-            && self.decode.responses_tool_calls.observe(event, data)
-        {
-            let mut usage = self.last_usage.clone().unwrap_or_default();
-            self.decode.responses_tool_calls.apply(&mut usage);
-            if self.last_usage.is_some()
-                || usage
-                    .detail
-                    .exact_counts
-                    .as_ref()
-                    .is_some_and(|counts| !counts.is_empty())
-                || !usage.detail.refused_counts.is_empty()
-            {
-                self.last_usage = Some(usage);
-            }
-        }
-    }
-
     /// Same-protocol usage side-channel (Change B step 2): runs only the egress reader and the
     /// start-usage/backfill/`last_usage` accumulation of `translate_event`, with no remap, identity
     /// strip, writer or reframe, since the original bytes re-emit verbatim.
@@ -632,7 +617,13 @@ impl StreamTranslate {
                 self.fold_reported_usage(&trailing);
             }
         }
-        self.capture_responses_calls(event_type, data);
+        crate::codec::registry::capture_tool_usage(
+            self.egress.name_static(),
+            event_type,
+            data,
+            &mut self.decode,
+            &mut self.last_usage,
+        );
     }
 
     /// Write one IR event through the ingress writer and append its framed bytes to `out`. Branches

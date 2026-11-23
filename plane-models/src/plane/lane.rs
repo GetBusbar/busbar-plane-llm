@@ -151,8 +151,7 @@ pub fn of_target(
     let caps = keys.caps(wire);
     if caps.requires_cache_partitions() && !decl.provider.cache_lifetimes {
         return Err(Unservable(
-            "the member declares responses_cache_ttl but does not speak the responses dialect"
-                .into(),
+            crate::codec::ir::prompt_cache::UNSUPPORTED_LIFETIMES.into(),
         ));
     }
     let options = keys

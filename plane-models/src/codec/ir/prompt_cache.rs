@@ -27,13 +27,24 @@ pub(crate) const OPTIONS: &str = "prompt_cache_options";
 pub(crate) const BREAKPOINT: &str = "prompt_cache_breakpoint";
 pub(crate) const RETENTION: &str = "prompt_cache_retention";
 
+pub(crate) const UNSUPPORTED_LIFETIMES: &str =
+    "the member declares responses_cache_ttl but does not speak the responses dialect";
+pub(crate) const MISSING_PARTITIONS: &str =
+    "selected Responses model requires both 30m/12h cache write counts; input usage is unresolved";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CacheSurface {
+    Messages,
+    InputItems,
+}
+
 const COMPARISON: &str = "comparison_response_id";
 
 /// OpenAI's prompt cache controls (Chat and Responses), checked once before dispatch.
 ///
 /// Same protocol: the spec-valid controls go upstream exactly as the caller sent them. One
 /// control changes the tariff, a 12h lifetime: only a lane that declares the TTL partition
-/// (`responses_cache_ttl`) has its replies held to report it ([`enforce_usage`]), so anywhere
+/// (`responses_cache_ttl`) must report both partitions in its replies, so anywhere
 /// else a 12h write could only settle at the aggregate write rate, a tier the upstream did not
 /// report. That is refused. 30m is the default lifetime, so asking for it bills as asking for
 /// nothing.
@@ -50,11 +61,10 @@ pub fn validate_request_bytes(
     body: Option<&Value>,
     bytes: &[u8],
 ) -> Result<(), &'static str> {
-    let responses = match ingress {
-        "responses" => true,
-        "openai" => false,
-        _ => return Ok(()),
+    let Some(surface) = crate::codec::registry::cache_surface(ingress) else {
+        return Ok(());
     };
+    let input_items = surface == CacheSurface::InputItems;
     let parsed;
     let body = match body {
         Some(value) => value,
@@ -77,7 +87,7 @@ pub fn validate_request_bytes(
     // The breakpoints, walked in place each time they are read (no list is gathered). Responses:
     // each input item's own, then its `content` blocks', then its `output` blocks'. Chat: each
     // message's `content` parts'.
-    let list = if responses { "input" } else { "messages" };
+    let list = if input_items { "input" } else { "messages" };
     let points = || {
         body.get(list)
             .and_then(Value::as_array)
@@ -92,7 +102,7 @@ pub fn validate_request_bytes(
                         .filter_map(|block| block.get(BREAKPOINT))
                 });
                 item.get(BREAKPOINT)
-                    .filter(|_| responses)
+                    .filter(|_| input_items)
                     .into_iter()
                     .chain(blocks)
             })
@@ -126,17 +136,17 @@ pub fn validate_request_bytes(
             .ok_or("prompt_cache_options must be an object")?;
         for (key, value) in object {
             match key.as_str() {
-                "ttl" if responses => twelve_hours |= ttl(value)?,
+                "ttl" if input_items => twelve_hours |= ttl(value)?,
                 "ttl" if value.as_str() == Some("30m") => {}
                 "ttl" => return Err("chat prompt_cache_options.ttl must be 30m"),
                 "mode" if matches!(value.as_str(), Some("implicit" | "explicit")) => {}
                 "mode" => return Err("prompt_cache_options.mode must be implicit or explicit"),
-                "prewarm" if responses && value.is_boolean() => {}
-                "prewarm" if responses => {
+                "prewarm" if input_items && value.is_boolean() => {}
+                "prewarm" if input_items => {
                     return Err("prompt_cache_options.prewarm must be a boolean")
                 }
-                COMPARISON if responses && (value.is_string() || value.is_null()) => {}
-                COMPARISON if responses => {
+                COMPARISON if input_items && (value.is_string() || value.is_null()) => {}
+                COMPARISON if input_items => {
                     return Err("prompt_cache_options.comparison_response_id must be a string")
                 }
                 _ => return Err("unsupported prompt_cache_options field"),

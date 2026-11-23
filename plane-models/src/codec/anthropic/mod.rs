@@ -5,6 +5,8 @@
 //! `writer.rs` is IR to wire, `handler.rs` names the operations it serves, and `tests/` holds its
 //! own tests.
 
+pub(super) const ACCOUNT_RATE_LIMIT_PREFIX: &str = "anthropic-ratelimit-";
+
 pub mod handler;
 mod projection;
 mod provider;

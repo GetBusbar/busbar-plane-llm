@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! OpenAI prompt cache controls (Chat and Responses) and the lane-pinned usage partitions.
+//! Prompt cache admission and lane-pinned usage accounting.
 
 // busbar:request-path
 #![cfg_attr(
@@ -60,7 +60,7 @@ pub fn enforce_usage(ctx: &super::reply::ReplyCtx<'_>, piece: &mut super::reply:
         }
     }
     if reported_usage || (piece.done && piece.verdict == super::reply::Verdict::Ok) {
-        let refusal = "selected Responses model requires both 30m/12h cache write counts; input usage is unresolved";
+        let refusal = crate::codec::ir::prompt_cache::MISSING_PARTITIONS;
         if !units
             .refused_counts
             .iter()
