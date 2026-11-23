@@ -1161,23 +1161,22 @@ fn note_unmapped_in(carried: &Carried, root: &str, body: &Value, path: &mut Stri
 }
 
 /// Read one far-end stream frame on a translate attempt, for either host (the engine's stream
-/// translator, the plane's own crossing; design F7): the far end's `reader` decodes it and the drop
-/// walk names what the caller's dialect will not get, once per path per stream (paths already
-/// dropped ride `state.dropped`, read for the audit at stream end).
-pub fn read_stream_frame(
-    host: &dyn crate::codec::cells::CodecHost,
+/// translator, the plane's own crossing; design F7): run the wire decoder under the drop scope
+/// and use the reader's grammar to audit each dropped path once per stream.
+pub(super) fn read_stream_frame<T>(
     seam: Seam<'_>,
     reader: &dyn crate::codec::proto_codec::ProtocolReader,
     event_type: &str,
     data: &Value,
     state: &mut crate::codec::ir::StreamDecodeState,
-) -> Vec<crate::codec::ir::IrStreamEvent> {
+    read: impl FnOnce(&mut crate::codec::ir::StreamDecodeState) -> T,
+) -> T {
     if seam.ingress == seam.egress {
-        return reader.read_response_events(host, event_type, data, state);
+        return read(state);
     }
     let mut seen = std::mem::take(&mut state.dropped);
-    let events = scope_more(seam, &mut seen, || {
-        let events = reader.read_response_events(host, event_type, data, state);
+    let decoded = scope_more(seam, &mut seen, || {
+        let decoded = read(state);
         if let Some(carried) = reader.grammar().stream_carried {
             let root = if reader.grammar().stream_keyed_by_event {
                 event_type
@@ -1186,10 +1185,10 @@ pub fn read_stream_frame(
             };
             note_unmapped_in(&carried, root, data, &mut state.walk_path);
         }
-        events
+        decoded
     });
     state.dropped = seen;
-    events
+    decoded
 }
 
 #[cfg(test)]

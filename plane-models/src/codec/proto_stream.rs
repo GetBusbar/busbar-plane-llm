@@ -4,6 +4,7 @@
 //! Response-stream translation: the concrete `StreamTranslate` and its factory, driven by the
 //! relay (`exchange::reply::relay`).
 
+use crate::codec::bedrock::redacted_stream::{RedactedStream, RedactedStreamError};
 use crate::codec::dialect::{parse_sse_frame, write_sse_frame, SSE_DONE_FRAME, SSE_DONE_SENTINEL};
 use crate::codec::framework::STREAM_ABORT_DETAIL;
 use crate::codec::ir::{IrDelta, IrStreamEvent};
@@ -44,6 +45,9 @@ pub struct StreamTranslate {
     /// ([`StreamFraming`]).
     framing: Box<dyn StreamFraming>,
     bedrock_gemini: Option<crate::codec::bedrock::gemini_stream::GeminiStream>,
+    bedrock_redacted: Option<RedactedStream>,
+    /// A terminal frame was emitted by the Bedrock-to-Anthropic redacted block translator.
+    bedrock_redacted_terminal: Option<RedactedStreamError>,
     /// Cross-protocol tool-id native remap: reshapes each egress `tool_use` id (OpenAI `call_…`) to
     /// the ingress client's native shape (Anthropic `toolu_…`) so a foreign id never reaches the
     /// client.
@@ -128,6 +132,8 @@ impl StreamTranslate {
         let framing = ingress_proto.writer().new_stream_framing();
         let bedrock_gemini = (ingress == "bedrock" && egress == "gemini")
             .then(crate::codec::bedrock::gemini_stream::GeminiStream::default);
+        let bedrock_redacted =
+            (ingress == "anthropic" && egress == "bedrock").then(RedactedStream::default);
         Some(Self {
             ingress: ingress_proto,
             egress: egress_proto,
@@ -141,6 +147,8 @@ impl StreamTranslate {
             started_at: None,
             framing,
             bedrock_gemini,
+            bedrock_redacted,
+            bedrock_redacted_terminal: None,
             tool_id_remap: ToolIdRemap::default(),
 
             ir_already_prepared: false,
@@ -167,6 +175,9 @@ impl StreamTranslate {
     pub fn with_translate_cap(mut self, cap: usize) -> Self {
         self.ingress.writer().set_translate_cap(cap);
         if let Some(staging) = &mut self.bedrock_gemini {
+            staging.cap = cap;
+        }
+        if let Some(staging) = &mut self.bedrock_redacted {
             staging.cap = cap;
         }
         self
@@ -221,14 +232,32 @@ impl StreamTranslate {
             ingress: ingress_name,
             egress: self.egress.name_static(),
         };
+        let reader = self.egress.reader();
+        let staging = self.bedrock_redacted.as_mut();
+        let open_blocks = &self.open_blocks;
         let events = crate::codec::drops::read_stream_frame(
-            host,
             seam,
-            self.egress.reader(),
+            reader,
             event_type,
             data,
             &mut self.decode,
+            |state| {
+                if let Some(staging) = staging {
+                    if let Some(events) = staging.read(event_type, data, state, open_blocks)? {
+                        return Ok(events);
+                    }
+                }
+                Ok(reader.read_response_events(host, event_type, data, state))
+            },
         );
+        let events = match events {
+            Ok(events) => events,
+            Err(error) => {
+                self.recover_unread_stream_usage(event_type, data, &[]);
+                self.fail_bedrock_redacted(host, error, out);
+                return;
+            }
+        };
         self.recover_unread_stream_usage(event_type, data, &events);
         let failed_before_frame = self.upstream_error;
         for ev in events {
@@ -244,6 +273,37 @@ impl StreamTranslate {
             }
         }
         self.capture_responses_calls(event_type, data);
+    }
+
+    fn fail_bedrock_redacted(
+        &mut self,
+        host: &dyn crate::codec::cells::CodecHost,
+        error: RedactedStreamError,
+        out: &mut Vec<u8>,
+    ) {
+        self.bedrock_redacted = None;
+        let detail = error.detail();
+        let err = IrError {
+            class: busbar_contract::upstream::StatusClass::ServerError,
+            provider_signal: Some(detail.to_owned()),
+            retry_after: None,
+        };
+        if matches!(error, RedactedStreamError::Limit) {
+            self.close_failed_blocks(host, out);
+            self.encoding_failed = true;
+            self.terminal_error = Some(Cow::Borrowed(detail));
+            if let Some((event, data)) = self.terminal_error_frame(host, &err) {
+                write_sse_frame(out, &event, &data);
+            }
+        } else {
+            self.translate_ir_event(
+                host,
+                self.ingress.name_static(),
+                IrStreamEvent::Error(err),
+                out,
+            );
+        }
+        self.bedrock_redacted_terminal = Some(error);
     }
 
     /// Far-end wire paths this stream dropped on its way to the caller, each warned once; the host
@@ -310,12 +370,13 @@ impl StreamTranslate {
             self.fold_reported_usage(usage);
         }
 
-        if self.upstream_error {
+        if self.upstream_error || self.bedrock_redacted_terminal.is_some() {
             return;
         }
 
         if let crate::codec::ir::IrStreamEvent::Error(err) = &ev {
             self.bedrock_gemini = None;
+            self.bedrock_redacted = None;
             self.close_failed_blocks(host, out);
             self.upstream_error = true;
             self.pending_terminal = None;
@@ -709,6 +770,7 @@ impl StreamTranslate {
         let frames = match encoded {
             Ok(frames) => frames,
             Err(error) => {
+                self.bedrock_redacted = None;
                 self.encoding_failed = true;
                 if self.terminal_error.is_none() {
                     self.terminal_error = error.provider_signal.map(Cow::Owned);
@@ -872,6 +934,11 @@ impl StreamTranslate {
                 payload,
                 error,
             } = frame;
+            if self.bedrock_redacted_terminal.is_some()
+                && event_type != crate::codec::bedrock::ET_METADATA
+            {
+                continue;
+            }
             if let Some(error) = error {
                 // TODO(cold): an AWS error frame with no code or message still names its failure.
                 let err = IrError {
@@ -1081,6 +1148,18 @@ impl StreamTranslate {
         self.encoding_failed && !self.upstream_error
     }
 
+    /// The fault already signalled by a redacted-block terminal frame, even if transport
+    /// subsequently fails before the far end reaches EOF.
+    pub(crate) fn bedrock_redacted_terminal_fault(&self) -> Option<&'static str> {
+        self.bedrock_redacted_terminal.as_ref().map(|error| {
+            if matches!(error, RedactedStreamError::Limit) {
+                "stream-translate-abort"
+            } else {
+                "stream-terminal-error"
+            }
+        })
+    }
+
     /// Frame a terminal mid-stream error through the live ingress writer this translator has driven
     /// since the first frame, the one that latched the stream's identity.
     pub fn terminal_error_frame(
@@ -1088,6 +1167,7 @@ impl StreamTranslate {
         host: &dyn crate::codec::cells::CodecHost,
         err: &IrError,
     ) -> Option<(String, serde_json::Value)> {
+        self.bedrock_redacted = None;
         self.ingress.writer().write_error_frame(host, err)
     }
 
@@ -1096,6 +1176,7 @@ impl StreamTranslate {
     fn abort(&mut self) {
         self.aborted = true;
         self.bedrock_gemini = None;
+        self.bedrock_redacted = None;
         self.buf.clear();
         self.buf.shrink_to_fit();
         self.scanned = 0;
@@ -1104,6 +1185,15 @@ impl StreamTranslate {
     /// Call once at end-of-stream to flush the ingress protocol's remaining frames.
     pub fn finish(&mut self, host: &dyn crate::codec::cells::CodecHost) -> Vec<u8> {
         let mut out: Vec<u8> = Vec::new();
+
+        if self
+            .bedrock_redacted
+            .take()
+            .is_some_and(|staging| staging.incomplete())
+        {
+            self.fail_bedrock_redacted(host, RedactedStreamError::Incomplete, &mut out);
+            return out;
+        }
 
         if !self.same_proto && (self.upstream_error || self.encoding_failed) {
             if self.emit_done {

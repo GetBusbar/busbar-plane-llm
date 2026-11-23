@@ -550,6 +550,17 @@ impl Relay {
         let had_first = self.first_byte;
         if had_first && self.far_is_stream {
             let usage = self.streamed_usage(host);
+            if let Some(reason) = self
+                .translate
+                .as_ref()
+                .and_then(StreamTranslate::bedrock_redacted_terminal_fault)
+            {
+                return Cut {
+                    bytes: None,
+                    reason,
+                    usage,
+                };
+            }
             let bytes = match self.json_array.as_mut() {
                 Some(framer) => framer.finish_with_server_error(wire::MID_STREAM_GENERIC_DETAIL),
                 None => wire::mid_stream_error_bytes(
