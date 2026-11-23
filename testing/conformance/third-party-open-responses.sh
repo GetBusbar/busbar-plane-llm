@@ -6,7 +6,7 @@
 # Judge: github.com/openresponses/openresponses (Apache-2.0) at commit dce9ddb91921427c2ba06901c7dfaf0cc7056799 (the
 # repository has no release tag; commit and archive digest are pinned in judges.json), its own
 #   bun run test:compliance --base-url <address>/v1 --api-key <key> --filter <ids>
-# on bun 1.4.2 (the repository's .bun-version; the release zip is verified against its published sha256, pinned in
+# on bun 1.4.2 (the repository's .tool-versions; the release zip is verified against its published sha256, pinned in
 # judges.json). Its dependencies install from its own bun.lock (`bun install --frozen-lockfile --ignore-scripts`: the
 # lifecycle scripts are husky and site tooling, not the runner). Both bun steps run in the pinned ubuntu image on the
 # host network. The runner holds POST /v1/responses (plain and streamed) and POST /v1/responses/compact to the Open
@@ -46,7 +46,7 @@ if [ "$(cat "$O/revision" 2> /dev/null)" != "$OR_REF" ]; then
   mkdir -p "$O/src"; tar -xzf "$a" -C "$O/src" --strip-components 1; echo "$OR_REF" > "$O/revision"
 fi
 SRC="$O/src"
-[ "$(cat "$SRC/.bun-version")" = "$BUN_VERSION" ] || tp_die "the runner's .bun-version is not $BUN_VERSION"
+[ "$(awk '$1=="bun"{print $2}' "$SRC/.tool-versions")" = "$BUN_VERSION" ] || tp_die "the runner's .tool-versions does not pin bun $BUN_VERSION"
 z="$O/bun-$BUN_VERSION-linux-x64.zip"
 [ -f "$z" ] || curl -fsSL --max-time 180 -o "$z" "https://github.com/oven-sh/bun/releases/download/bun-v$BUN_VERSION/bun-linux-x64.zip"
 echo "$BUN_SHA256  $z" | sha256sum -c - > /dev/null || tp_die "the bun zip does not match its pinned digest"
