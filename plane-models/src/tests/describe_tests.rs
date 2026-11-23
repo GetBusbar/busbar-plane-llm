@@ -643,6 +643,24 @@ fn the_admin_models_schema_accepts_explicit_nulls_in_the_view() {
     assert!(!validator.is_valid(&view));
 }
 
+#[test]
+fn admin_models_projects_only_public_fields_from_inline_connections() {
+    let block = serde_json::json!({"models":{
+        "named":{"provider":"shared", "reasoning":false},
+        "inline":{"dialect":"openai", "default_max_tokens":128, "upstream_model":null,
+            "destination":"private-endpoint", "credential":{"ref":"private-reference"},
+            "future_connection_option":{"nested":true}}
+    }});
+    let settings = crate::settings::Settings::read(block).unwrap();
+    assert_eq!(
+        settings.pools.models_view(),
+        serde_json::json!({"models":{
+            "named":{"provider":"shared", "reasoning":false},
+            "inline":{"protocol":"openai", "default_max_tokens":128, "upstream_model":null}
+        }})
+    );
+}
+
 /// THE DOCUMENTED SPANS ARE STATED (observability.md, request-path spans): `named`, `adhoc`,
 /// `gemini_ingress`, `bedrock_converse` and `bedrock_converse_stream` each on their route, the Anthropic
 /// Messages route none, and the two label facts `ingress` and `op` are declared (FK_LABEL) so core's

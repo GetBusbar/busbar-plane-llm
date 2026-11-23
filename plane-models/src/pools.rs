@@ -266,15 +266,37 @@ impl Block {
     /// The `models` admin view (ROUTE_ADMIN `GET /models`): every model as configured (its provider
     /// entry's name, never the entry: the connection library and its credentials are core's).
     pub(crate) fn models_view(&self) -> Value {
+        // Project the public model fields from the configured object, preserving explicit nulls
+        // and omissions. All other inline properties belong to the connection library.
+        const VIEW_FIELDS: &[&str] = &[
+            PROVIDER,
+            "protocol",
+            "upstream_model",
+            "default_max_tokens",
+            "max_concurrent",
+            "max_requests",
+            "attempt_timeout_ms",
+            "reasoning",
+            "prompt_caching",
+            "resource",
+        ];
+        let mut models = Map::new();
+        if let Some(configured) = self.raw.get(MODELS).and_then(Value::as_object) {
+            for (name, model) in configured {
+                let mut fields = Map::new();
+                for &key in VIEW_FIELDS {
+                    if let Some(value) = model.get(key) {
+                        fields.insert(key.into(), value.clone());
+                    }
+                }
+                if let Some(protocol) = model.get("dialect") {
+                    fields.insert("protocol".into(), protocol.clone());
+                }
+                models.insert(name.clone(), Value::Object(fields));
+            }
+        }
         let mut view = Map::new();
-        view.insert(
-            MODELS.into(),
-            self.raw
-                .get(MODELS)
-                .filter(|models| models.is_object())
-                .cloned()
-                .unwrap_or_else(|| Value::Object(Map::new())),
-        );
+        view.insert(MODELS.into(), Value::Object(models));
         Value::Object(view)
     }
 }
