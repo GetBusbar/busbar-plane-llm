@@ -185,7 +185,7 @@ from openai import OpenAI
 
 client = OpenAI(
     api_key="your-busbar-token",
-    base_url="http://busbar:8080",
+    base_url="http://busbar:8080/v1",
 )
 
 response = client.chat.completions.create(
@@ -194,7 +194,7 @@ response = client.chat.completions.create(
 )
 ```
 
-The OpenAI SDK appends `/v1/chat/completions` to `base_url`. Busbar resolves `"my-pool"` against pool configuration, picks a lane by SWRR, translates if the lane speaks a different protocol, and returns the response in OpenAI Chat Completions format.
+The OpenAI SDK appends `/chat/completions` to the versioned `base_url`, producing `POST /v1/chat/completions`. Busbar resolves `"my-pool"` against pool configuration, picks a lane by SWRR, translates if the lane speaks a different protocol, and returns the response in OpenAI Chat Completions format.
 
 **Streaming:** `stream: true` in the body. Busbar emits SSE with the `data: [DONE]` terminator the OpenAI SDK expects. Each chunk carries a stable `id`, `created`, and `model` field: replayed from the synthesis anchor so the chunk shape is indistinguishable from native OpenAI responses.
 
@@ -539,10 +539,10 @@ The table is kept as an inventory of what closed, because "we fixed it" is worth
 | Response citations out of a **Cohere** backend | The Cohere response reader reads `message.citations` through `read_cohere_citations` into `IrCitation` (neutral fields plus the byte-exact `raw` escape) | `cohere_response_citations_reach_a_foreign_client` |
 | Streaming citation deltas toward OpenAI, Cohere **and Bedrock** clients | All three emit natively: OpenAI `choices[].delta.annotations`, Cohere `citation-start`, Bedrock `contentBlockDelta.delta.citation`. The Bedrock writer declares `max_citations_per_delta() == Some(1)` so a multi-citation delta is fanned out into one frame each rather than serialized as an array its union decoder rejects. Its BUFFERED twin landed with it — a cited text block becomes a Converse `citationsContent` block — because closing only the streaming half would have left the same asymmetry inverted: sources when you stream, none when you do not. An uncited text block keeps the plain `{"text": …}` shape, so no ordinary response is reshaped | `streamed_citations_reach_openai_and_cohere_clients`, `streamed_citations_reach_a_bedrock_client`, `buffered_citations_reach_a_bedrock_client`, `bedrock_uncited_text_keeps_the_plain_shape`, `bedrock_citation_omits_a_location_it_cannot_honestly_fill` |
 | Usage **sub-buckets**, buffered **and streaming** | `IrUsageDetail { reasoning_tokens, cache_creation_5m_input_tokens, cache_creation_1h_input_tokens, search_units }`. Every field is a SLICE of a total in `IrUsage`, never an addition, so carrying a bucket can never change what busbar bills. Read from OpenAI `completion_tokens_details`, Responses `output_tokens_details`, Gemini `thoughtsTokenCount`, Anthropic `usage.cache_creation.ephemeral_{5m,1h}_input_tokens` and Cohere `billed_units.search_units` — on the terminal STREAM frame as well as the buffered body, so the same request no longer reports a breakdown at `stream: false` and a hard `0` at `stream: true` | `openai_reasoning_tokens_reach_the_ir`, `responses_reasoning_tokens_are_not_zeroed`, `gemini_thoughts_token_count_is_the_reasoning_sub_bucket`, `anthropic_cache_tier_split_survives_the_ir`, `cohere_search_units_reach_the_ir`, `streamed_usage_sub_buckets_are_not_zeroed`, `streamed_anthropic_cache_tiers_survive`, `streamed_cohere_search_units_survive` |
-| Gemini `groundingMetadata` | A Google-Search-grounded answer puts its sources in `groundingMetadata` (`groundingChunks[]` + `groundingSupports[]`), not in the older `citationMetadata`. Both are now read into `IrCitation`s, so a grounded answer reaches an OpenAI, Anthropic or Cohere client with its provenance intact instead of as an unattributed paragraph. Sources with no support spans still cross (Google omits the spans on some replies) | `gemini_grounding_metadata_reaches_a_foreign_client`, `gemini_grounding_chunks_cross_without_support_spans` |
+| Gemini `groundingMetadata` | A Google-Search-grounded answer puts its sources in `groundingMetadata` (`groundingChunks[]` + `groundingSupports[]`). Busbar reads sources from both `groundingMetadata` and the older `citationMetadata` into `IrCitation`s. Grounding sources enter the IR even when Google omits support spans and can reach clients such as OpenAI and Cohere. Anthropic web-search citations require an opaque `encrypted_index` that Gemini does not supply, so Anthropic clients receive the answer text with those citations omitted | `gemini_grounding_metadata_reaches_a_foreign_client`, `gemini_grounding_chunks_cross_without_support_spans` |
 | Request knobs that ride the `extra` map | Still cleared at the seam — that is correct for a field with no analog — but **every** key is now named in one `warn!` before the clear, sorted and greppable, with `cachedContent` and `messages[].name` additionally getting their own line naming the specific consequence. No key leaves silently | `ir/variant.rs` `prepare_for_egress`; `cross_protocol_extra_tests.rs` |
 | Cohere assistant `tool_plan` | Read as an `IrBlock::Thinking`, not prepended to the assistant turn, and re-emitted into Cohere's native `message.tool_plan` slot. The model's internal plan can no longer surface to the end user as the first paragraph of the answer | `cohere_tool_plan_is_reasoning_not_visible_text` |
-| `tools[].strict` | First-class on `IrTool`, carried in both directions across the OpenAI Chat ↔ Responses pair (the two dialects that model it). The other four targets have no per-tool strict flag, so they drop it with a `warn!` naming the affected tools — see the cannot-express table below | `tool_strict_crosses_the_openai_responses_pair` |
+| `tools[].strict` | First-class on `IrTool` and carried per function tool by OpenAI Chat, Responses, Anthropic and Bedrock. Gemini drops it, and Cohere can carry a shared value in its request-level `strict_tools` flag. See the cannot-express table below for the drop behavior | `tool_strict_crosses_the_openai_responses_pair`, `ant05_tool_strict_is_written`, `bed08_output_config_and_tool_strict_map_both_ways`, `coh12_all_strict_foreign_tools_render_as_strict_tools` |
 | `messages[].name` | No protocol other than OpenAI Chat models a participant name, so this is a target-protocol limit (see the cannot-express table). Two things changed: it now survives a **same-protocol re-serialize** (a pool-alias route used to strip it from every message), and the cross-protocol drop emits a `warn!` naming it in the caller's own vocabulary | `openai_message_name_survives_a_same_protocol_reserialize` |
 | Response-side provider metadata: Gemini `safetyRatings`, Bedrock guardrail `trace` | These genuinely cannot cross (see the cannot-express table) — a guardrail assessment is an AWS account artifact and a harm-category rating uses Google's own vocabulary, and no target protocol has a field of that shape. What changed is that the drop is now **signalled**: the cross-protocol response seam names the fields present in the upstream body before they are discarded | `codec::dialect::drop_untranslatable_response_metadata`, called from the response seam in `exchange/reply/whole.rs` |
 
@@ -572,11 +572,11 @@ These fields survive a cross-protocol hop because they are first-class in the IR
 | `stream` flag | `IrRequest.stream` |
 | `n` (multiple completions) | `IrRequest.n`, a first-class field written only by protocols that model it (OpenAI `n`, Gemini `candidateCount`); preserved across those hops, omitted where the target has no analog |
 | `frequency_penalty`, `presence_penalty`, `seed` | First-class IR fields; survive cross-protocol hops (dropped with `warn!` where the target protocol has no analog) |
-| Grounding/web-search citations | `IrCitation` (with `raw` escape hatch for byte-exact Anthropic re-emit), in **both** directions on **all six** protocols, streaming included: Anthropic `citations_delta`, Gemini `citationMetadata` **and `groundingMetadata`**, Cohere `message.citations` / `citation-start`, OpenAI and Responses `annotations`, Bedrock `citationsContent` (buffered) and `contentBlockDelta.citation` (streaming). A citation whose location cannot be honestly expressed in the target (an Anthropic page number has no Bedrock character-offset equivalent) crosses with its title and quoted text and no location, rather than with a fabricated one |
+| Grounding/web-search citations | `IrCitation` (with `raw` escape hatch for byte-exact Anthropic re-emit). All six protocols have citation mappings, streaming included: Anthropic `citations_delta`, Gemini `citationMetadata` **and `groundingMetadata`**, Cohere `message.citations` / `citation-start`, OpenAI and Responses `annotations`, Bedrock `citationsContent` (buffered) and `contentBlockDelta.delta.citation` (streaming). A citation can cross without a location where the target allows it. Anthropic omits web-search citations that lack its required `encrypted_index`, including Gemini grounding sources |
 | Serving model name | `IrResponse.model` (so pooled cross-protocol responses report which model served) |
 | Token usage | `IrUsage` (input/output tokens plus cache-creation and cache-read, with input-usage backfill on streams that only report it at message start) |
 | Usage **sub-buckets** | `IrUsageDetail { reasoning_tokens, cache_creation_5m_input_tokens, cache_creation_1h_input_tokens, search_units }` — attribution only, never added to a total, so carrying a bucket cannot change what busbar bills. Carried on the buffered **and** streaming paths |
-| `tools[].strict` | `IrTool.strict`, across the OpenAI Chat ↔ Responses pair; dropped with a `warn!` naming the tools on the four targets that have no per-tool strict flag. The Responses API requires the member, so a Responses far end is sent `strict: null` (its own default) for a tool whose caller stated none |
+| `tools[].strict` | `IrTool.strict`, carried per function tool by OpenAI Chat, Responses, Anthropic and Bedrock (`toolSpec.strict`). Cohere can carry a shared value as `strict_tools`, and Gemini drops the flag. The Responses API requires the member, so a Responses far end is sent `strict: null` (its own default) for a tool whose caller stated none |
 
 **Usage-token cross-protocol nuance (Anthropic/Bedrock → OpenAI/Gemini/Responses):** Anthropic and Bedrock responses carry a separate `cache_creation` token bucket that has no equivalent field in the OpenAI, Gemini, or Responses wire shapes. When such a response is translated to one of those protocols, the reported `prompt_tokens` / `input_tokens` total *includes* cache-creation tokens (so billing is complete), but the `cached_tokens` sub-field reflects only cache-read tokens, because the target wire shape has no cache-creation bucket to place them in. Billing is unaffected (all consumed tokens are counted); only the sub-field breakdown differs.
 
@@ -614,13 +614,14 @@ Two things can happen to a field on a cross-protocol hop:
 | Responses | `previous_response_id` | dropped at seam | conversation state lives at OpenAI; a foreign backend answers without that context |
 | OpenAI, Responses | `prompt_cache_options` (`ttl`, `mode: implicit`, `comparison_response_id`), `prompt_cache_retention`, `prompt_cache_breakpoint` | dropped at seam (with `warn!`, recorded as a degraded control); **refused** with a 400 when the request sets `prompt_cache_options.prewarm: true` or `prompt_cache_options.mode: explicit` | the far end caches by its own defaults, and the reply is billed only on the cache counts that far end reports. The two opt-outs are refused because dropping them would make the far end bill what the request declined: generated output (prewarm), or an implicit cache write (explicit mode). On a same-protocol OpenAI or Responses route every spec-valid control reaches the upstream unchanged, except a 12h lifetime on a model without `responses_cache_ttl` (see the providers reference), which is refused because it could only be billed at the aggregate cache-write rate |
 | Responses | `reasoning.effort` | **carried when the target lane declares `reasoning: true`** (to Anthropic/Gemini thinking budgets via the effort table); dropped with a warn otherwise | reasoning strength crosses protocols, gated by operator config |
-| Responses | `store`, `truncation`, `include`, `metadata` | dropped at seam | bookkeeping and OpenAI-side behaviors lost |
+| Responses | `store`, `metadata` | carried where the target has the field (`store` to OpenAI Chat and Gemini, `metadata` to OpenAI Chat, Gemini `labels` and Bedrock `requestMetadata`) | storage preference and bookkeeping reach the targets that model them |
+| Responses | `truncation`, `include` | dropped at seam, except that `include: ["message.output_text.logprobs"]` is mapped to a logprobs request where the target supports it | provider-specific truncation and output inclusion settings are lost |
 | OpenAI | `messages[].name` | dropped at seam (with `warn!`) | no other protocol frames a turn as anything but (role, content), so a multi-speaker transcript reaches the backend without its speaker labels. Survives a same-protocol route byte-for-byte, including a pool-alias re-serialize |
-| OpenAI, Responses | `tools[].strict` | IR-carried; dropped with a `warn!` naming the tools by targets with no per-tool strict flag (Anthropic, Gemini, Bedrock, Cohere) | the model's tool arguments are no longer *guaranteed* to conform to the schema, so validate them on that route. Cohere's `strict_tools` is a request-level switch, not a per-tool one, so it is not an equivalent |
-| Gemini | `safetyRatings` (response side) | dropped at the response seam (with `warn!`) | harm-category ratings use Google's own category and probability vocabulary; no target protocol has a field of that shape. `promptFeedback.blockReason` **is** mapped to a stop reason, so a blocked prompt still reads as blocked, and `groundingMetadata` **is** carried (as citations) |
+| OpenAI, Responses | `tools[].strict` | carried per function tool to OpenAI Chat, Responses, Anthropic and Bedrock (`toolSpec.strict`). Gemini drops the flag with a `warn!` naming the affected tools. Cohere sets request-level `strict_tools` only when every sent tool specifies the same value and warns when it drops a supplied flag | validate tool arguments on routes that drop the strict flag |
+| Gemini | `safetyRatings` (response side) | dropped at the response seam (with `warn!`) | harm-category ratings use Google's own category and probability vocabulary; no target protocol has a field of that shape. `promptFeedback.blockReason` **is** mapped to a stop reason, so a blocked prompt still reads as blocked. `groundingMetadata` is carried where the client protocol can represent the citations |
 | Bedrock | guardrail `trace` (response side) | dropped at the response seam (with `warn!`) | a guardrail assessment is an AWS account artifact with no cross-vendor shape. If the trace is compliance evidence, route to a same-protocol Bedrock lane, where the upstream body reaches the client verbatim |
 
-Some fields that LOOK protocol-specific actually have an exact analog on the other side, so Busbar carries them instead of dropping them (measured, both directions): OpenAI `user` travels as Anthropic `metadata.user_id` (the same end-user identifier), OpenAI `parallel_tool_calls` travels as Anthropic `tool_choice.disable_parallel_tool_use` (the same switch, inverted), **the reasoning ask crosses all three protocols that model it** (`reasoning_effort` / `thinking.budget_tokens` / `thinkingBudget`, converted through a configurable effort table and gated by the per-lane `reasoning` capability flag; see the [configuration reference](https://getbusbar.com/docs/configuration/#cross-protocol-reasoning-reasoning)), and **logprobs cross the OpenAI/Gemini pair in full**: the ask (`logprobs`/`top_logprobs` ↔ `generationConfig.responseLogprobs`/`logprobs`) travels one way and the per-token data (`choices[].logprobs.content[]` ↔ `candidates[].logprobsResult`) travels back, buffered and streaming. Cohere's logprobs stay same-protocol-only: its wire shape carries bare token IDs under Cohere's own tokenizer, which cannot honestly fill another protocol's token-string shape. A generic OpenAI `metadata` object still drops (Anthropic's metadata only holds `user_id`).
+Some fields that LOOK protocol-specific actually have an exact analog on the other side, so Busbar carries them instead of dropping them (measured, both directions): OpenAI `user` travels as Anthropic `metadata.user_id` (the same end-user identifier), OpenAI `parallel_tool_calls` travels as Anthropic `tool_choice.disable_parallel_tool_use` (the same switch, inverted), **the reasoning ask crosses all three protocols that model it** (`reasoning_effort` / `thinking.budget_tokens` / `thinkingBudget`, converted through a configurable effort table and gated by the per-lane `reasoning` capability flag; see the [configuration reference](https://getbusbar.com/docs/configuration/#cross-protocol-reasoning-reasoning)), and **logprobs cross the OpenAI/Gemini pair in full**: the ask (`logprobs`/`top_logprobs` ↔ `generationConfig.responseLogprobs`/`logprobs`) travels one way and the per-token data (`choices[].logprobs.content[]` ↔ `candidates[].logprobsResult`) travels back, buffered and streaming. Cohere's logprobs stay same-protocol-only: its wire shape carries bare token IDs under Cohere's own tokenizer, which cannot honestly fill another protocol's token-string shape. Anthropic egress drops a generic OpenAI `metadata` object because its metadata only holds `user_id`.
 
 The rule of thumb that falls out of the table: **statefulness, grounding, and safety configuration do not cross protocols**, because they are references to machinery that only exists at one vendor. If your request depends on `safetySettings`, `guardrailConfig`, `documents`, or `previous_response_id`, route it to a same-protocol backend (pin the pool, or use `exclusions`/direct routing), where all of it survives byte-for-byte. Sampling periphery (`logit_bias`, `top_k`, `seed`) degrades gracefully: the request still works, that one knob just does not exist over there.
 
@@ -670,18 +671,29 @@ pools:
         weight: 1
 ```
 
+Start Busbar in the first terminal and leave it running.
+
 ```bash
 export BUSBAR_ADMIN_TOKEN=my-admin-token
 export ANTHROPIC_KEY=sk-ant-...
 BUSBAR_CONFIG=./config.yaml ./busbar
+```
 
-# Mint a caller key (the signed token is shown once):
+### 2. Mint a caller key
+
+Once Busbar is listening, open a second terminal and set the same admin token. The key creation response returns the signed caller token once.
+
+```bash
+BUSBAR_ADMIN_TOKEN=my-admin-token
 BUSBAR_TOKEN=$(curl -s -X POST http://127.0.0.1:8081/api/v1/admin/keys \
   -H "Authorization: Bearer $BUSBAR_ADMIN_TOKEN" -H "Content-Type: application/json" \
   -d '{"name":"local-dev"}' | jq -r .token)
+export BUSBAR_TOKEN
 ```
 
-### 2. Call it with the OpenAI SDK
+### 3. Call it with the OpenAI SDK
+
+Save the example as `call_busbar.py` and run `python3 call_busbar.py` in the second terminal so Python inherits `BUSBAR_TOKEN`.
 
 ```python
 import os
@@ -689,7 +701,7 @@ from openai import OpenAI
 
 client = OpenAI(
     api_key=os.environ["BUSBAR_TOKEN"],   # your minted busbar key, not an OpenAI key
-    base_url="http://localhost:8080",
+    base_url="http://localhost:8080/v1",
 )
 
 response = client.chat.completions.create(
@@ -860,8 +872,8 @@ A heterogeneous pool (members spanning more than one egress protocol) emits a wa
 | Protocol | Ingress route(s) | SDK config, change `base_url` to | Auth header sent by SDK |
 |---|---|---|---|
 | `anthropic` | `POST /{name}/v1/messages` | `http://busbar:8080/<pool-or-model>` | `x-api-key` or `Authorization: Bearer` |
-| `openai` | `POST /v1/chat/completions` | `http://busbar:8080` | `Authorization: Bearer` |
-| `responses` | `POST /v1/responses` | `http://busbar:8080` | `Authorization: Bearer` |
+| `openai` | `POST /v1/chat/completions` | `http://busbar:8080/v1` | `Authorization: Bearer` |
+| `responses` | `POST /v1/responses` | `http://busbar:8080/v1` | `Authorization: Bearer` |
 | `cohere` | `POST /v2/chat` | `http://busbar:8080` | `Authorization: Bearer` |
-| `gemini` | `POST /v1[beta]/models/{model}:generateContent[Stream]` | `http://busbar:8080` (via `api_endpoint`) | `x-goog-api-key` |
+| `gemini` | `POST /v1[beta]/models/{model}:generateContent`, `POST /v1[beta]/models/{model}:streamGenerateContent` | `http://busbar:8080` (via `api_endpoint`) | `x-goog-api-key` |
 | `bedrock` | `POST /model/{model_id}/converse[-stream]` | `http://busbar:8080` (via `endpoint_url`) | SigV4, with keys: minted `aws_access_key_id`/`aws_secret_access_key` (verified by Busbar); open mode: `auth.chain: []` (+ `pools.upstream_credentials: passthrough` to forward creds) |
