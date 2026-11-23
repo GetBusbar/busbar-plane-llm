@@ -96,6 +96,25 @@ pub enum BodyRefused {
     Ir(IrError),
 }
 
+impl BodyRefused {
+    /// A refused request body's 400 carries the parser's own words where the parser refuses the
+    /// body (ERROR-TEXT GOLDENS, DES-PLANE-JSON r3 §4.1: the text every request reader gives), the
+    /// reader's refusal otherwise. One place for every reader, the span readers that override
+    /// [`ProtocolReader::read_request_body`] included. Cold: only a refused body is read again,
+    /// for its text. Use the default reader's `Value` parser: `IgnoredAny` skips string bytes
+    /// without checking UTF-8 and does not enforce the same recursion limit.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn with_parser_text(self, body: &[u8]) -> Self {
+        match self {
+            Self::Tree(_) => self,
+            refused => serde_json::from_slice::<serde_json::Value>(body)
+                .map_or_else(Self::Tree, |_| refused),
+        }
+    }
+}
+
 /// ProtocolReader extracts signals from wire responses (Stage 1a + 1b): provider-specific
 /// normalizers that feed the breaker's Stage 2 classifier.
 pub trait ProtocolReader: Send + Sync {

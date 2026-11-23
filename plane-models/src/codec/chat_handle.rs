@@ -647,7 +647,7 @@ impl OperationHandler for ChatOperation {
             .read_request_body(body)
             .map(|r| Box::new(ChatReqHandle(r, Default::default())) as Box<dyn IrHandle>)
             .map_err(|refused| {
-                IngressReject::BadRequest(match refused {
+                IngressReject::BadRequest(match refused.with_parser_text(body) {
                     BodyRefused::Tree(e) => display_text(&e),
                     BodyRefused::Document(e) => debug_text(&e),
                     BodyRefused::Ir(e) => debug_text(&e),
