@@ -620,6 +620,35 @@ fn every_route_states_the_caller_class_its_mask_means() {
     }
 }
 
+/// GENERIC-MEMBERS: the plane states its scope kind (D_CHECKED_KIND 0x019D) and its want key (D_WANT_KEY
+/// 0x01A3) in the grammar the loader admits: the kind `[a-z][a-z0-9_]{0,63}`, the key at most 64 bytes of
+/// `[A-Za-z0-9_.]`, none twice. `pool` is the walk kind of every walking route, so the stated kind adds no
+/// new grant; `context_max` is the capacity a size refusal raises.
+#[test]
+fn the_scope_kind_and_the_want_key_are_stated_in_the_loader_s_grammar() {
+    assert_eq!((tag::D_CHECKED_KIND, tag::D_WANT_KEY), (0x019D, 0x01A3));
+    assert_eq!(CHECKED_KINDS, ["pool"]);
+    assert_eq!(WANT_KEYS, ["context_max"]);
+    for kind in CHECKED_KINDS {
+        assert!(
+            busbar_plugin_abi::resource_admission::valid_kind(kind),
+            "{kind}"
+        );
+    }
+    for key in WANT_KEYS {
+        assert!(
+            (1..=64).contains(&key.len())
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.'),
+            "{key}"
+        );
+    }
+    assert!(ROUTES
+        .iter()
+        .any(|r| r.admission.scope == crate::route_record::Scope::Walk("pool")));
+}
+
 /// THE ADMIN VIEWS (ARCH D4): `/pools` and `/models` are the plane's ROUTE_ADMIN routes, and the OpenAPI
 /// fragment covers exactly them and states no `security` (core adds its admin auth).
 #[test]
