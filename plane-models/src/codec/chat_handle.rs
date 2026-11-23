@@ -558,8 +558,7 @@ pub(crate) fn inspect_response_usage(
                 crate::codec::diagnostics::diag_debug!(crate::codec::diagnostics::USAGE_TAP_BAD_JSON,
                     protocol = ingress_protocol,
                     error = %crate::codec::json::parse_err_log(body.len()),
-                    "usage tap: failed to parse a same-protocol 2xx body as JSON; \
-                     billing 0 tokens for this request"
+                    "usage tap: failed to parse a same-protocol 2xx body as JSON"
                 );
                 return Err(UsageTapFault::BadJson);
             }
