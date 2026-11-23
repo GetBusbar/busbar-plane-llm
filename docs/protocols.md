@@ -1,6 +1,6 @@
 # Wire protocols and cross-protocol translation
 
-Busbar just **listens**. Your client decides which protocol it speaks: OpenAI, Anthropic, Gemini, Bedrock, Cohere, or Responses, by which URL it calls, and Busbar accepts it. It implements all six protocols as both **ingress** (what your client speaks *to* Busbar) and **egress** (what Busbar speaks to your backend). When the two differ, Busbar translates through one internal format rich enough to hold every protocol's features, in both directions. Your client code never changes: it speaks its own native protocol and gets its own native responses back. Same-protocol passthrough preserves native fields, subject to configured rewrites such as model selection. Cross-protocol calls carry the fields the target can represent; see [translation behavior and limits](#what-lossless-means-here) before depending on a provider-specific feature.
+Busbar just **listens**. Your client decides which protocol it speaks: OpenAI, Anthropic, Gemini, Bedrock, Cohere, or Responses, by which URL it calls, and Busbar accepts it. It implements all six protocols as both **ingress** (what your client speaks *to* Busbar) and **egress** (what Busbar speaks to your backend). When the two differ, Busbar translates through one internal format rich enough to hold every protocol's features, in both directions. Your client code never changes: it speaks its own native protocol and gets its own native responses back. Same-protocol passthrough keeps the native protocol and can apply request and response adjustments such as model selection and stream framing. Cross-protocol calls carry the fields the target can represent; see [translation behavior and limits](#what-lossless-means-here) before depending on a provider-specific feature.
 
 This document covers:
 
@@ -17,7 +17,7 @@ This document covers:
 
 ## One protocol in, any backend out
 
-<svg viewBox="0 0 760 434" role="img" aria-label="Any of six client protocols enters Busbar and is translated through a superset intermediate representation to reach any of six backend protocols, in both directions. When the client and backend speak the same protocol the hop is a byte-for-byte passthrough that skips the IR; cross-protocol hops are translated, and a few provider-only fields such as safetySettings, guardrailConfig, documents, previous_response_id, top_k and seed do not cross." style="width:100%;height:auto;max-width:760px;font-family:ui-sans-serif,system-ui,sans-serif;">
+<svg viewBox="0 0 760 434" role="img" aria-label="Any of six client protocols enters Busbar and is translated through a superset intermediate representation to reach any of six backend protocols, in both directions. Same-protocol hops keep the native protocol. Busbar can edit selected request members, reframe Gemini streams as JSON arrays, and filter OpenAI Chat usage from streams when the caller has not opted in. Cross-protocol hops translate representable fields, including inline Cohere grounding passages. Provider-only controls such as safetySettings, guardrailConfig and previous_response_id stay with their native protocol." style="width:100%;height:auto;max-width:760px;font-family:ui-sans-serif,system-ui,sans-serif;">
   <defs>
     <marker id="ir-both" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
       <path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"/>
@@ -29,7 +29,7 @@ This document covers:
   <rect x="0" y="0" width="760" height="434" fill="#111a2e"/>
   <text x="102" y="26" text-anchor="middle" fill="#94a3b8" font-size="12" font-weight="700" letter-spacing="0.04em">CLIENT SPEAKS</text>
   <text x="658" y="26" text-anchor="middle" fill="#94a3b8" font-size="12" font-weight="700" letter-spacing="0.04em">BACKEND SPEAKS</text>
-  <!-- passthrough lane: same protocol in and out bypasses the hub, byte-for-byte -->
+  <!-- passthrough lane: same protocol in and out bypasses cross-protocol translation -->
   <line x1="184" y1="62" x2="576" y2="62" stroke="#a3e635" stroke-width="1.5" stroke-opacity="0.9" stroke-dasharray="5 4" marker-start="url(#pt-both)" marker-end="url(#pt-both)"/>
   <rect x="296" y="52" width="168" height="20" rx="6" fill="#111a2e"/>
   <text x="380" y="66" text-anchor="middle" fill="#a3e635" font-size="10.5" letter-spacing="0.02em">same protocol: passthrough</text>
@@ -74,13 +74,13 @@ This document covers:
   <!-- legend: passthrough vs translated -->
   <g font-size="11" letter-spacing="0.01em">
     <line x1="60" y1="408" x2="92" y2="408" stroke="#a3e635" stroke-width="1.5" stroke-opacity="0.9" stroke-dasharray="5 4"/>
-    <text x="100" y="412" fill="#94a3b8">same protocol: <tspan fill="#a3e635">passthrough</tspan>, skips the IR</text>
+    <text x="100" y="412" fill="#94a3b8">same protocol: <tspan fill="#a3e635">native wire format</tspan></text>
     <line x1="430" y1="408" x2="462" y2="408" stroke="#94a3b8" stroke-width="1.5"/>
     <text x="470" y="412" fill="#94a3b8">cross-protocol: translated through the IR</text>
   </g>
 </svg>
 
-*Same-protocol hops (an aligned in/out pair) are byte-for-byte passthrough and skip the IR; only cross-protocol hops are translated. A few provider-only fields (`safetySettings`, `guardrailConfig`, `documents`, `previous_response_id`, `top_k`, `seed`, ...) do not cross a protocol hop, see [What survives translation and what does not](#what-survives-translation-and-what-does-not).*
+*Same-protocol hops keep the native protocol. Busbar can splice selected request members, reframe Gemini streams as JSON arrays, and filter OpenAI Chat usage from streams when the caller has not opted in. Cross-protocol hops translate representable fields, including inline Cohere grounding passages. Provider-only controls such as `safetySettings`, `guardrailConfig` and `previous_response_id` stay with their native protocol. See [What survives translation and what does not](#what-survives-translation-and-what-does-not).*
 
 Each request Busbar receives speaks **one** protocol, the one the client chose. You can pick *any* of the six on the way in, but a single request is exactly one of them. The important part: a pool has **no fixed input protocol**. It's just a routing target. So different clients can reach the *same* pool, each in its own protocol, and Busbar fans each request out to whichever backend in the pool serves it, translating both ways when they differ.
 
@@ -137,7 +137,7 @@ POST /{name}/{model}/v1/messages
 
 **Token count:** `POST /v1/messages/count_tokens` (the body's `model` names the pool or model, judged against the key's grant like a Messages request) is sent only to an `anthropic` member at its own `/v1/messages/count_tokens` (not over a `path_base`, a fixed `path` or the Bedrock invoke envelope) and Anthropic's `{"input_tokens": n}` is relayed unchanged; a pool with no such member answers `400 invalid_request_error`, never an estimate. A count is governed like a Messages call: it is authenticated, judged against the key's grant, admitted against the key's and its groups' request limits (it counts as one request), routed and audited. Anthropic does not bill a count, so Busbar charges **nothing** for it: no token usage and no request fee.
 
-**Key property:** Anthropic is the only protocol that **requires** `max_tokens` on every request (its writer is the only one whose `requires_max_tokens()` returns `true`). On a cross-protocol hop where the source omitted it (OpenAI, Gemini, Cohere, Responses, and Bedrock do not require it), Busbar injects the lane's `default_max_tokens` setting, or `4096` if none is configured. A caller-supplied value is always preserved verbatim.
+**Key property:** Anthropic is the only protocol that **requires** `max_tokens` on every request (its writer is the only one whose `requires_max_tokens()` returns `true`). On a cross-protocol hop where the source omitted it (OpenAI, Gemini, Cohere, Responses, and Bedrock do not require it), Busbar uses the lane's `default_max_tokens` first, then the plane-wide `pools.limits.default_max_tokens`, then the built-in default of `4096`. A caller-supplied value takes precedence over all three defaults.
 
 **SDK wiring (Python):**
 
@@ -275,13 +275,13 @@ Both the stable `/v1/` and the beta `/v1beta/` path prefixes are accepted, serve
 
 **Auth header (egress to Gemini backend):** `x-goog-api-key: <key>`.
 
-**Upstream path:** `/v1beta/models/{model}:generateContent` (non-stream) or `/v1beta/models/{model}:streamGenerateContent?alt=sse` (stream).
+**Upstream path.** Busbar generates `/v1beta/models/{model}:generateContent` for non-streaming requests and `/v1beta/models/{model}:streamGenerateContent?alt=sse` for streaming requests, using the configured `path_base` in place of `/v1beta/models` when present. A fixed provider `path` supplies the path and query in place of the generated URL. Include `alt=sse` in the fixed path when the endpoint requires it for SSE.
 
 **Model selection (path-model):** The model is in the URL path: not in the body. The segment after `/models/` and before the `:action` suffix is the model identifier. See [Body-model vs path-model ingress](#body-model-vs-path-model-ingress) for how Busbar handles this.
 
 **Streaming formats:** Gemini supports two streaming framing modes:
-- **SSE (`?alt=sse`)**: standard `text/event-stream`. This is what Busbar uses on the egress path. On ingress, Busbar accepts both.
-- **JSON-array framing**: the default when `?alt=sse` is absent, which is what the `google-generativeai` SDK uses by default. Busbar detects the absence of `?alt=sse` on a streaming ingress request, sets a router-internal shim key (`__busbar_gemini_json_array`), and re-frames the translated response as a JSON array rather than SSE: so the SDK receives what it expects.
+- **SSE (`?alt=sse`)** uses `text/event-stream`. When both the Gemini backend and caller use SSE, Busbar can relay the upstream frames byte-for-byte.
+- **JSON-array framing** is the default for `streamGenerateContent` without `?alt=sse`. Busbar serializes the JSON event payloads as array elements, including when a Gemini backend supplies the original SSE stream.
 
 **SDK wiring (Python):**
 
@@ -363,8 +363,8 @@ status maps to, and each Bedrock error against the exception `x-amzn-errortype` 
 that exception's HTTP status.
 
 The rule when 1.5.5's bytes and the spec disagreed was that the spec wins. Two stream shapes
-changed as a result, both on cross-protocol hops only — same-protocol streams are passthrough and
-were never Busbar's to shape:
+changed as a result. Both changes apply to cross-protocol hops. Same-protocol Bedrock and
+Responses streams retain their native event shapes.
 
 - **Bedrock:** a translated text block no longer opens with an empty `contentBlockStart`; the
   frame is emitted for tool-use blocks only, as Bedrock itself does. See the
@@ -424,13 +424,11 @@ Each protocol keeps its own real wire surface for each operation, exactly as its
 
 The `n/a` cells in the matrix are real gaps: some backends do not implement some operations. Calling one anyway (image generation against an Anthropic lane, for example) returns a clean, well-formed 404 in the caller's own protocol dialect. It never crashes, never leaks an upstream error shape, and never affects the lane's health for other traffic. In a pool, a backend without the operation is simply not a candidate for that request.
 
-### Image edits and variations are a supported operation, unsupported sub-op
+### OpenAI image routes
 
-`/v1/images/edits` and `/v1/images/variations` route as `Operation::IMAGE`, same as
-`/v1/images/generations`. But every egress writer in this release emits only
-`/v1/images/generations`. A request naming an `image` to edit or vary (an edit/variation body, not a
-plain generation) returns a 404 naming the operation and the model, distinct from the no-backend 404
-above: the operation IS supported, this particular sub-op is not.
+Busbar mounts `POST /v1/images/generations` for OpenAI image generation. The OpenAI SDK's edit and
+variation methods call `/v1/images/edits` and `/v1/images/variations`, which are outside the plane's
+mounted routes.
 
 ## Body-model vs path-model ingress
 
@@ -472,14 +470,15 @@ ingress.reader().read_request(body)   →   IrRequest   →   egress.writer().wr
 Steps, in order:
 
 1. The ingress reader parses the request body into an `IrRequest`.
-2. If the egress protocol requires `max_tokens` (only Anthropic returns `true` for `requires_max_tokens()`), and the IR has none, the lane's `default_max_tokens` is injected (falling back to `4096`).
+2. If the egress protocol requires `max_tokens` (only Anthropic does) and the IR has none, Busbar applies the lane's `default_max_tokens`, then `pools.limits.default_max_tokens`, then the built-in default of `4096`, in order of precedence.
 3. Tool IDs the client echoes back in `tool_result` blocks are decoded from the ingress-native shape to the egress backend's original id, so the backend sees the id it actually issued. (The reverse remap, egress id to ingress-native, runs on the response side.)
-4. The `extra` map: which holds unmodeled source-protocol fields like OpenAI's `logprobs` or `logit_bias`, is cleared before writing. This is the structural leak guard: OpenAI-only fields must not reach an Anthropic or Gemini backend, where they would be rejected or silently ignored.
-5. The egress writer serializes the IR into the upstream protocol's wire format.
-6. Router shim keys are stripped (the Gemini JSON-array flag, and `"stream"` for path-model egress where stream intent is in the URL).
-7. The `"model"` field is rewritten to the selected lane's actual model identifier.
+4. For a translated chat request, Busbar clamps `n > 1` to one candidate and records the clamp as a degraded control.
+5. The `extra` map: which holds unmodeled source-protocol fields like OpenAI's `logprobs` or `logit_bias`, is cleared before writing. This is the structural leak guard: OpenAI-only fields must not reach an Anthropic or Gemini backend, where they would be rejected or silently ignored.
+6. The egress writer serializes the IR into the upstream protocol's wire format.
+7. Router shim keys are stripped (the Gemini JSON-array flag, and `"stream"` for path-model egress where stream intent is in the URL).
+8. The `"model"` field is rewritten to the selected lane's actual model identifier.
 
-(When ingress and egress are the same protocol, steps 1 through 5 are skipped, only shim-key cleanup and model rewrite run.)
+(On a same-protocol request, Busbar uses the [passthrough path](#same-protocol-passthrough) with any required request edits.)
 
 **Response translation** (non-streaming):
 
@@ -501,7 +500,16 @@ Busbar reassembles frames that arrive split across TCP chunks, threads per-reque
 
 ### Same-protocol passthrough
 
-When ingress and egress protocols match, the IR round-trip is still used (`StreamTranslate::new_same_proto` decodes each response frame through the reader into IR purely as a usage side-channel), but the translator re-emits the ORIGINAL frame bytes verbatim instead of re-serializing from IR. The bytes the client receives are the upstream's bytes; busbar never re-encodes them, and every field, annotation and vendor extension survives on the wire. That is not the same claim as "as cheap as native passthrough": each frame still pays a JSON decode to extract usage (the two token counts), and the decoded value is otherwise discarded. On the Anthropic same-protocol path this decode is elided for every frame except `message_start`/`message_delta`/`error`; every other same-protocol pair still decodes every frame. The request side is byte-for-byte only when the client named the lane's exact wire model. A pool-alias route rewrites the model and re-serializes (see the `claude-sonnet` example below).
+When ingress and egress protocols and stream framing match, Busbar generally relays the upstream stream bytes as received.
+
+- **Gemini.** When the backend returns SSE and the caller uses `?alt=sse`, the relay can preserve the upstream SSE bytes. For `streamGenerateContent` without `?alt=sse`, Busbar serializes the upstream SSE events' JSON payloads as array elements, retaining JSON fields such as vendor extensions.
+- **OpenAI Chat.** Unless the caller sets `stream_options.include_usage` to `true`, Busbar strips the top-level `usage` member from SSE frames that carry choices and suppresses usage-only frames.
+
+If the backend returns a buffered reply to a caller who requested an event stream, Busbar can synthesize the stream from that reply. For Anthropic Messages served by Bedrock's `InvokeModelWithResponseStream`, Busbar unwraps the AWS EventStream frames into Anthropic SSE.
+
+For usage accounting, `StreamTranslate::new_same_proto` still decodes response frames through the reader into IR. The Anthropic path decodes only `message_start`, `message_delta` and `error` frames.
+
+On a same-protocol JSON request, Busbar edits individual members at the byte level. When a pool alias differs from a body-model lane's wire model, Busbar replaces the `model` value and preserves the untouched fields' whitespace and JSON spellings. Other edits include removing internal routing keys, moving model and stream intent out of path-model bodies, and adding `stream_options.include_usage` when the backend needs an explicit usage opt-in. For an Anthropic lane configured with a Vertex path base, Busbar removes `model` and sets `anthropic_version` to `vertex-2023-10-16` even when the caller names the exact wire model. Requests that need no body edits or provider-specific wrapping pass through byte-for-byte.
 
 A `busbar_translations_total{from, to}` Prometheus counter is incremented per cross-protocol hop and is not touched for same-protocol requests.
 
@@ -519,7 +527,7 @@ Same-protocol error responses (`4xx`) are relayed verbatim.
 
 Same-protocol passthrough and cross-protocol translation have different guarantees:
 
-- **Same protocol:** native fields do not need conversion through a different wire format. The byte-for-byte path and the model-rewrite exception are described in [Same-protocol note](#same-protocol-note).
+- **Same protocol:** native fields do not need conversion through a different wire format. See the [same-protocol note](#same-protocol-note) for byte passthrough, request edits and stream adjustments.
 - **Cross protocol:** modeled fields are encoded in the target protocol's native shape where that shape exists. This is not a guarantee that every provider-specific feature survives, or that every backend accepts every translated request.
 
 A parseable response and complete field preservation are separate properties. A response can match your SDK's schema while omitting metadata that the target protocol cannot express. Fields can also be normalized, such as a provider-specific stop reason mapped to the target's enum.
@@ -543,7 +551,7 @@ The table is kept as an inventory of what closed, because "we fixed it" is worth
 | Request knobs that ride the `extra` map | Still cleared at the seam — that is correct for a field with no analog — but **every** key is now named in one `warn!` before the clear, sorted and greppable, with `cachedContent` and `messages[].name` additionally getting their own line naming the specific consequence. No key leaves silently | `ir/variant.rs` `prepare_for_egress`; `cross_protocol_extra_tests.rs` |
 | Cohere assistant `tool_plan` | Read as an `IrBlock::Thinking`, not prepended to the assistant turn, and re-emitted into Cohere's native `message.tool_plan` slot. The model's internal plan can no longer surface to the end user as the first paragraph of the answer | `cohere_tool_plan_is_reasoning_not_visible_text` |
 | `tools[].strict` | First-class on `IrTool` and carried per function tool by OpenAI Chat, Responses, Anthropic and Bedrock. Gemini drops it, and Cohere can carry a shared value in its request-level `strict_tools` flag. See the cannot-express table below for the drop behavior | `tool_strict_crosses_the_openai_responses_pair`, `ant05_tool_strict_is_written`, `bed08_output_config_and_tool_strict_map_both_ways`, `coh12_all_strict_foreign_tools_render_as_strict_tools` |
-| `messages[].name` | No protocol other than OpenAI Chat models a participant name, so this is a target-protocol limit (see the cannot-express table). Two things changed: it now survives a **same-protocol re-serialize** (a pool-alias route used to strip it from every message), and the cross-protocol drop emits a `warn!` naming it in the caller's own vocabulary | `openai_message_name_survives_a_same_protocol_reserialize` |
+| `messages[].name` | No protocol other than OpenAI Chat models a participant name, so this is a target-protocol limit (see the cannot-express table). It survives the model splice on a same-protocol pool-alias route. A cross-protocol drop emits a `warn!` naming it in the caller's own vocabulary | `openai_message_name_survives_a_same_protocol_reserialize` |
 | Response-side provider metadata: Gemini `safetyRatings`, Bedrock guardrail `trace` | These genuinely cannot cross (see the cannot-express table) — a guardrail assessment is an AWS account artifact and a harm-category rating uses Google's own vocabulary, and no target protocol has a field of that shape. What changed is that the drop is now **signalled**: the cross-protocol response seam names the fields present in the upstream body before they are discarded | `codec::dialect::drop_untranslatable_response_metadata`, called from the response seam in `exchange/reply/whole.rs` |
 
 **The standing rule this section now enforces:** a construct either crosses, or it is not carried, and a construct that is not carried ends in exactly one of three outcomes: (1) dropped with a `warn!` that names it; (2) dropped with a `warn!` and recorded as a degraded-control row; or (3) refused with a 400 because dropping it would make the far end bill what the request declined (see the cannot-express table below). No field leaves silently. If you find one, it is a bug — please file it.
@@ -562,7 +570,7 @@ These fields survive a cross-protocol hop because they are first-class in the IR
 | Tool-use and tool-result blocks | `IrBlock::ToolUse`, `IrBlock::ToolResult`. A Gemini `functionResponse.response` must be an object, so a plain result rides in an `{"output": ...}` envelope: a lone `output` that is a string, number, boolean or array reaches every other dialect as the result itself (`"Sunny."`, not `{"output":"Sunny."}`), and the Gemini writer wraps a foreign text result the same way. Any other response object reaches the other dialect as its JSON text |
 | Image blocks | `IrBlock::Image { source: IrImageSource, detail, cache_control }` (media type and data live in `IrImageSource::Base64 { media_type, data }`). `detail` (`low` / `high`) crosses the OpenAI Chat, Responses and Cohere trio; `auto` is every dialect's default and reads as no detail, so a Responses image (whose `detail` the API requires) reaches OpenAI Chat and Cohere without one, and a Responses far end is sent `detail: "auto"` for an image that states none |
 | Document / audio / video attachments | `IrBlock::Media { kind: IrMediaKind, source: IrImageSource, name, cache_control }` — the same typed source carrier `Image` uses. Projected into each target's native slot; dropped with a `warn!` naming the kind only where the target has no slot at all (Anthropic and Bedrock have no audio block; Bedrock and OpenAI Chat have no video/document-audio pairing respectively) |
-| Prompt-cache breakpoints (`cache_control`) | First-class on text, tool-use, tool-result, **thinking, and image** blocks: an Anthropic cache breakpoint survives a same-protocol re-serialize instead of vanishing |
+| Prompt-cache breakpoints (`cache_control`) | First-class on text, tool-use, tool-result, **thinking, and image** blocks: an Anthropic cache breakpoint survives a same-protocol model rewrite |
 | Structured output (`response_format` / `responseSchema`) | `IrRequest.response_format`, mapped into **each backend's native shape** (OpenAI `json_schema`, Cohere `json_object`, Gemini `responseMimeType`/`responseSchema`), never forwarded in a foreign shape the backend rejects |
 | Stop reason (`finish_reason` / `stop_reason` / `finishReason`) | Normalized to a **valid member of each protocol's enum** on egress: an unknown/foreign reason degrades to that protocol's SDK-safe value rather than leaking an off-enum string the client can't parse |
 | `max_tokens` | `IrRequest.max_tokens` |
@@ -570,7 +578,7 @@ These fields survive a cross-protocol hop because they are first-class in the IR
 | `top_p`, `top_k` | `IrRequest.top_p`, `IrRequest.top_k` |
 | `stop` sequences | `IrRequest.stop: Vec<String>` |
 | `stream` flag | `IrRequest.stream` |
-| `n` (multiple completions) | `IrRequest.n`, a first-class field written only by protocols that model it (OpenAI `n`, Gemini `candidateCount`); preserved across those hops, omitted where the target has no analog |
+| `n` (multiple completions) | OpenAI Chat `n` and Gemini `generationConfig.candidateCount` map to `IrRequest.n`. Every translated chat route clamps counts above one to one and records a degraded control, because the response IR carries a single candidate. Same-protocol passthrough retains the native count |
 | `frequency_penalty`, `presence_penalty`, `seed` | First-class IR fields; survive cross-protocol hops (dropped with `warn!` where the target protocol has no analog) |
 | Grounding/web-search citations | `IrCitation` (with `raw` escape hatch for byte-exact Anthropic re-emit). All six protocols have citation mappings, streaming included: Anthropic `citations_delta`, Gemini `citationMetadata` **and `groundingMetadata`**, Cohere `message.citations` / `citation-start`, OpenAI and Responses `annotations`, Bedrock `citationsContent` (buffered) and `contentBlockDelta.delta.citation` (streaming). A citation can cross without a location where the target allows it. Anthropic omits web-search citations that lack its required `encrypted_index`, including Gemini grounding sources |
 | Serving model name | `IrResponse.model` (so pooled cross-protocol responses report which model served) |
@@ -582,11 +590,11 @@ These fields survive a cross-protocol hop because they are first-class in the IR
 
 ### Fields the target protocol cannot express
 
-These fields have no equivalent representation in the target protocol. A cross-protocol hop may omit them or use a supported approximation, as the rows below describe. That can change behavior even when the backend accepts the request and the client parses the response. On a **same-protocol** route there is no cross-protocol conversion; see [Same-protocol note](#same-protocol-note) for the passthrough behavior and rewrite exceptions.
+The table shows which fields carry across protocols, which use an approximation and which are omitted. Translation can change behavior even when the backend accepts the request and the client parses the response. For native routes, see [Same-protocol note](#same-protocol-note).
 
 The tables below were **measured, not asserted**: each field was sent through Busbar to a same-protocol and a cross-protocol backend against a capture mock, and the egress wire bodies were diffed. **That measurement was made against 1.2.0 and has not been re-run since**, so on 1.6.0 read these rows as the engine's documented intent rather than a fresh reading. A 1.6.0 re-measurement is outstanding; the rows will carry its version and date when it lands. The most recent audit of the translation path (1.6.0, by code read plus an executed read/write round trip per protocol) is what produced [Closed in 1.6.0](#closed-in-160) above.
 
-Two things can happen to a field on a cross-protocol hop:
+Translation can omit a field at either of two stages.
 
 1. **Dropped at the seam.** The field is provider-specific with no IR representation. It rides the `extra` passthrough map (which is why it survives same-protocol) and `extra` is cleared before a cross-protocol write.
 2. **Dropped by the target writer.** The field IS first-class in the IR, but the target protocol has no such knob (Anthropic has no `seed`; OpenAI has no `top_k`). Dropped with a `warn!` log.
@@ -607,7 +615,7 @@ Two things can happen to a field on a cross-protocol hop:
 | Gemini | `thinkingConfig.thinkingBudget` | **carried when the target lane declares `reasoning: true`** (number copy to Anthropic; effort word to OpenAI; `-1` dynamic projects as medium) | thinking budgets cross protocols, gated by operator config |
 | Gemini | other unmodeled `generationConfig` sub-fields | dropped at seam | provider-specific generation tweaks lost (`responseSchema`/`responseMimeType` are NOT in this list; structured output is IR-mapped) |
 | Gemini | `labels` | carried to Bedrock `requestMetadata` and to the OpenAI dialects' `metadata`; dropped at seam elsewhere (recorded as a degraded control) | billing labels reach only the targets that model request metadata |
-| Cohere | `documents` | carried as `text/plain` document attachments ahead of the turn (Anthropic `document`, OpenAI `file`, Responses `input_file`, Gemini `inlineData`, Bedrock `document`) | the grounding passages reach the backend; Cohere's own citation of them does not |
+| Cohere | `documents` | carried as `text/plain` document attachments at the start of the first user turn (Anthropic `document`, OpenAI `file`, Responses `input_file`, Gemini `inlineData`, Bedrock `document`) | the grounding passages reach the backend and the backend applies its own citation behavior |
 | Cohere | `citation_options`, `safety_mode` | dropped at seam | citations and safety mode fall back to backend defaults |
 | Bedrock | `guardrailConfig` | dropped at seam | guardrails are AWS account resources; no other backend can apply one |
 | Bedrock | `additionalModelRequestFields`, `performanceConfig`, `promptVariables` | dropped at seam (recorded as a degraded control), but for `additionalModelRequestFields.top_k`, which is carried as the target's own top-k (Anthropic `top_k`, Gemini `topK`, Cohere `k`) | model-specific escape hatches lost |
@@ -616,14 +624,14 @@ Two things can happen to a field on a cross-protocol hop:
 | Responses | `reasoning.effort` | **carried when the target lane declares `reasoning: true`** (to Anthropic/Gemini thinking budgets via the effort table); dropped with a warn otherwise | reasoning strength crosses protocols, gated by operator config |
 | Responses | `store`, `metadata` | carried where the target has the field (`store` to OpenAI Chat and Gemini, `metadata` to OpenAI Chat, Gemini `labels` and Bedrock `requestMetadata`) | storage preference and bookkeeping reach the targets that model them |
 | Responses | `truncation`, `include` | dropped at seam, except that `include: ["message.output_text.logprobs"]` is mapped to a logprobs request where the target supports it | provider-specific truncation and output inclusion settings are lost |
-| OpenAI | `messages[].name` | dropped at seam (with `warn!`) | no other protocol frames a turn as anything but (role, content), so a multi-speaker transcript reaches the backend without its speaker labels. Survives a same-protocol route byte-for-byte, including a pool-alias re-serialize |
+| OpenAI | `messages[].name` | dropped at seam (with `warn!`) | no other protocol frames a turn as anything but (role, content), so a multi-speaker transcript reaches the backend without its speaker labels. The field's bytes survive a same-protocol pool alias's model splice |
 | OpenAI, Responses | `tools[].strict` | carried per function tool to OpenAI Chat, Responses, Anthropic and Bedrock (`toolSpec.strict`). Gemini drops the flag with a `warn!` naming the affected tools. Cohere sets request-level `strict_tools` only when every sent tool specifies the same value and warns when it drops a supplied flag | validate tool arguments on routes that drop the strict flag |
 | Gemini | `safetyRatings` (response side) | dropped at the response seam (with `warn!`) | harm-category ratings use Google's own category and probability vocabulary; no target protocol has a field of that shape. `promptFeedback.blockReason` **is** mapped to a stop reason, so a blocked prompt still reads as blocked. `groundingMetadata` is carried where the client protocol can represent the citations |
 | Bedrock | guardrail `trace` (response side) | dropped at the response seam (with `warn!`) | a guardrail assessment is an AWS account artifact with no cross-vendor shape. If the trace is compliance evidence, route to a same-protocol Bedrock lane, where the upstream body reaches the client verbatim |
 
 Some fields that LOOK protocol-specific actually have an exact analog on the other side, so Busbar carries them instead of dropping them (measured, both directions): OpenAI `user` travels as Anthropic `metadata.user_id` (the same end-user identifier), OpenAI `parallel_tool_calls` travels as Anthropic `tool_choice.disable_parallel_tool_use` (the same switch, inverted), **the reasoning ask crosses all three protocols that model it** (`reasoning_effort` / `thinking.budget_tokens` / `thinkingBudget`, converted through a configurable effort table and gated by the per-lane `reasoning` capability flag; see the [configuration reference](https://getbusbar.com/docs/configuration/#cross-protocol-reasoning-reasoning)), and **logprobs cross the OpenAI/Gemini pair in full**: the ask (`logprobs`/`top_logprobs` ↔ `generationConfig.responseLogprobs`/`logprobs`) travels one way and the per-token data (`choices[].logprobs.content[]` ↔ `candidates[].logprobsResult`) travels back, buffered and streaming. Cohere's logprobs stay same-protocol-only: its wire shape carries bare token IDs under Cohere's own tokenizer, which cannot honestly fill another protocol's token-string shape. Anthropic egress drops a generic OpenAI `metadata` object because its metadata only holds `user_id`.
 
-The rule of thumb that falls out of the table: **statefulness, grounding, and safety configuration do not cross protocols**, because they are references to machinery that only exists at one vendor. If your request depends on `safetySettings`, `guardrailConfig`, `documents`, or `previous_response_id`, route it to a same-protocol backend (pin the pool, or use `exclusions`/direct routing), where all of it survives byte-for-byte. Sampling periphery (`logit_bias`, `top_k`, `seed`) degrades gracefully: the request still works, that one knob just does not exist over there.
+Inline Cohere grounding passages in `documents` cross as text attachments. Use a same-protocol backend when a request depends on provider-specific references or settings such as Gemini's `cachedContent` or `safetySettings`, Bedrock's `guardrailConfig`, Cohere's `citation_options` or Responses' `previous_response_id`. Pin the pool or use `exclusions` or direct routing to select that backend. Translated requests can still run when the target omits an unsupported sampling control such as `logit_bias`, `top_k` or `seed`.
 
 Also note: **protocol-specific identifiers** are replaced, not leaked. The upstream's `id` is swapped for an ingress-native minted ID on cross-protocol responses, so Anthropic `msg_...` IDs never appear in OpenAI-shaped responses. That is translation working, not loss.
 
@@ -633,7 +641,7 @@ Fields that the ingress reader encounters but does not model as first-class IR f
 
 ### Same-protocol note
 
-On same-protocol routes, none of the above applies. The request body is forwarded byte-for-byte when the client named the lane's exact wire model (a pool-alias route rewrites the model and re-serializes instead); the response body is streamed byte-for-byte in every case. Every field, every annotation, every vendor extension survives on the wire, because busbar never re-encodes them. But the response side still decodes each frame into IR as a usage side-channel and discards the result; "byte-for-byte" describes what reaches the client, not how much work busbar does to get there. See "Same-protocol passthrough" above.
+The request body stays byte-for-byte when it needs no edit or provider-specific wrapping. Pool aliases splice the model into the existing JSON, and provider-specific options can require additional edits. Native streams generally keep their original bytes when framing matches. Gemini JSON-array framing, OpenAI Chat usage filtering and transport adaptations can change what the client receives. See [Same-protocol passthrough](#same-protocol-passthrough).
 
 ---
 
@@ -842,7 +850,7 @@ When SWRR selects the `gemini-flash` lane (roughly a quarter of the time at thes
 - Busbar constructs the upstream URL `POST <gemini base_url>/v1beta/models/<lane model>:generateContent` with `x-goog-api-key: <GEMINI_KEY>`.
 - Gemini responds in its own format; the Gemini reader parses it; the Anthropic writer produces an Anthropic Messages response. The Anthropic SDK receives it and sees a valid `Message` object. `message.content[0].text` holds the response.
 
-When SWRR selects the `claude-sonnet` lane (the rest of the time), the ingress and egress protocols are both `anthropic`, no translation. But this specific example passes `model="ignored"`, so busbar must rewrite the model field to the lane's wire model; that rewrite is exactly what takes the request OFF the byte-for-byte fast path, so the body is materialized and re-serialized with the model corrected and the `x-api-key` header injected. A request that already names the lane's exact wire model stays byte-for-byte.
+When SWRR selects the `claude-sonnet` lane, both sides use Anthropic Messages. The example sends `model="ignored"`, so Busbar splices the lane's wire model into that JSON field and leaves the rest of the body intact. It also sets the upstream `x-api-key` header. For this lane, a request that already names the exact wire model and needs no other edits keeps its original body bytes.
 
 The application code is identical in both cases.
 
@@ -861,7 +869,7 @@ The IR is a superset every reader maps into and every writer maps out of, and th
 | `responses` | translated | translated | translated | translated | passthrough | translated |
 | `cohere` | translated | translated | translated | translated | translated | passthrough |
 
-"Passthrough" means the request and response bodies are forwarded byte-for-byte on the wire. Nothing is re-encoded before it reaches the client. It does NOT mean no IR round-trip: as "Same-protocol passthrough" above describes, the response side still decodes each frame through the IR as a usage side-channel; only the re-encode is skipped. "Translated" means the request and each response frame passes through the IR AND is re-serialized from it. Both paths produce valid wire output in the ingress protocol.
+"Passthrough" keeps the native protocol while allowing request splices and response adjustments such as Gemini JSON-array framing, OpenAI Chat usage filtering and transport adaptations. Busbar still reads response usage on this path. See [Same-protocol passthrough](#same-protocol-passthrough). "Translated" means Busbar converts the request and response through the IR to each side's wire format.
 
 A heterogeneous pool (members spanning more than one egress protocol) emits a warning at startup. The warning is informational, the pool works, but tells you that some requests through it will translate and some will not, depending on which lane SWRR picks.
 

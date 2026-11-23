@@ -113,19 +113,25 @@ Each block with its own guide: [Hooks](/docs/hooks/) for the selection strategie
 
 ## Multi-protocol pools
 
-**Multi-protocol pools**: members can span different providers and protocols. Busbar translates through its superset IR on cross-protocol hops (see [Protocols and translation](/docs/protocols/#cross-protocol-translation)). A warning is logged at startup for heterogeneous pools because the IR models a common superset: same-protocol requests are byte-exact on the wire (the client sees the upstream's bytes verbatim, with the request side byte-for-byte only when it already names the lane's exact wire model), but cross-protocol hops drop source-only fields that have no analog on the target (e.g. `logit_bias`, or `n` clamped to one candidate), along with the constructs that have no representation on the target at all ([Fields the target protocol cannot express](/docs/protocols/#fields-the-target-protocol-cannot-express)); every such drop emits a `warn!` naming the field. Attachments (documents, audio, video) DO cross — see [Closed in 1.6.0](/docs/protocols/#closed-in-160). For pools where all members speak the same protocol there is no field loss and no re-encoding. Responses still pay a per-frame IR decode as a usage side-channel; that cost is not translation overhead in the field-loss sense, but it is not zero either.
+Members can span providers and protocols. Busbar logs a startup warning for heterogeneous pools and [translates cross-protocol hops through its IR](/docs/protocols/#cross-protocol-translation). Translation drops [fields the target protocol cannot express](/docs/protocols/#fields-the-target-protocol-cannot-express), such as `logit_bias`, and clamps chat requests for multiple candidates to one. Document, audio and video attachments cross where the target can carry them. See [Closed in 1.6.0](/docs/protocols/#closed-in-160).
+
+[Same-protocol passthrough](/docs/protocols/#same-protocol-passthrough) forwards request bodies byte-for-byte when they need no edits. Native streams generally keep the upstream bytes when framing matches. If the Gemini backend returns SSE, clients using `?alt=sse` can receive the original frames. For `streamGenerateContent` without `?alt=sse`, Busbar serializes the upstream SSE event payloads into a JSON array. In OpenAI Chat SSE, Busbar strips top-level `usage` from frames with choices and suppresses usage-only frames unless the caller sets `stream_options.include_usage` to `true`. The relay still reads usage for accounting.
 
 ## Recipes
 
 ### Weighted split with automatic failover
 
+With all three members healthy and eligible, smooth weighted round-robin sends each a share
+of ordinary traffic in proportion to its weight. An unavailable member's share is redistributed
+among the remaining eligible members.
+
 ```yaml
 pools:
   chat:
     members:
-      - { model: gpt-4o,        weight: 8 }   # ~80% of traffic
-      - { model: claude-sonnet, weight: 2 }   # ~20%
-      - { model: gemini-pro,    weight: 1 }   # picks up load when the others trip
+      - { model: gpt-4o,        weight: 8 }   # 8/11 of healthy traffic (~73%)
+      - { model: claude-sonnet, weight: 2 }   # 2/11 (~18%)
+      - { model: gemini-pro,    weight: 1 }   # 1/11 (~9%)
 ```
 
 ### Same model, two providers (cross-provider failover)
