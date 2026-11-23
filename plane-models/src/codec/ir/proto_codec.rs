@@ -752,6 +752,14 @@ pub trait StreamFraming: Send {
     fn same_proto_edit(&self, _payload: &[u8]) -> SameProtoEdit {
         SameProtoEdit::Keep
     }
+
+    /// Whether [`Self::same_proto_edit`] may answer anything but [`SameProtoEdit::Keep`] on this
+    /// stream. `false`: every frame is relayed as it came, so a same-protocol stream hands the caller
+    /// each piece the far end sent as it arrives (a piece boundary inside a frame too), and reads its
+    /// frames on the side.
+    fn same_proto_edits(&self) -> bool {
+        false
+    }
 }
 
 /// What a same-protocol relay does to one upstream frame on its way to the client
