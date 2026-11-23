@@ -43,6 +43,8 @@ use busbar_ports::plane::{PlaneIn, PlaneOut, PlanePort, PlaneSession, TargetIn};
 use busbar_ports::PortError;
 use serde_json::{json, Map, Value};
 
+#[path = "vendor_spec/xdialect/native.rs"]
+mod native;
 #[path = "vendor_spec/readers.rs"]
 mod readers;
 
@@ -95,7 +97,24 @@ const SURFACE: &[(&str, &[&str], &[&str], bool)] = &[
     ),
     ("moderation", &["openai"], &["openai"], false),
     ("count_tokens", &["anthropic"], &["anthropic"], false),
+    ("interactions", DIALECTS, &["gemini"], true),
+    ("interaction", DIALECTS, &["gemini"], true),
+    ("webhook", DIALECTS, &["responses"], false),
 ];
+
+/// Native rows exercise the route with each caller and, for a relay, each selected member.
+/// A signed receiver terminates locally and has only its own destination.
+fn native_owner(op: &str) -> Option<&'static str> {
+    match op {
+        "interaction" | "interactions" => Some("gemini"),
+        "webhook" => Some("responses"),
+        _ => None,
+    }
+}
+
+fn applicable(op: &str, caller: &str, upstream: &str) -> bool {
+    native_owner(op).is_none_or(|owner| upstream == owner || (caller == owner && op != "webhook"))
+}
 
 /// The messages no pinned document defines as JSON (`shapes.tsv`'s header says why), each with the
 /// NEEDS row that holds it: the guard and the cells pass over these, by name, and nothing else.
@@ -196,6 +215,7 @@ struct Table {
     cells: Vec<Cell>,
     cases: BTreeMap<String, Case>,
     shapes: Shapes,
+    native_settings: Vec<u8>,
 }
 
 fn table() -> Table {
@@ -220,6 +240,7 @@ fn table() -> Table {
         cells,
         cases,
         shapes,
+        native_settings: native::settings(),
     }
 }
 
@@ -281,6 +302,10 @@ fn openapi_reading(value: &mut Value) {
 /// such member (every `/v2/embed` example carries it as `meta.api_version`, where `ApiMeta` defines
 /// it).
 fn amend(document: &str, said: &mut Value) {
+    if document == "gemini-interactions-openapi.json" {
+        readers::const_as_enum(said);
+        return;
+    }
     if document != "cohere-openapi.yaml" {
         return;
     }
@@ -470,6 +495,56 @@ fn every_pair_of_every_operation_has_its_row() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
+#[test]
+fn native_surfaces_decide_every_caller() {
+    let table = table();
+    for (op, native) in [
+        ("interactions", "gemini"),
+        ("interaction", "gemini"),
+        ("webhook", "responses"),
+    ] {
+        for &caller in DIALECTS {
+            let cell = table
+                .cells
+                .iter()
+                .find(|cell| {
+                    cell.op == op
+                        && cell.caller == caller
+                        && cell.upstream == native
+                        && cell.mode == Mode::Whole
+                })
+                .unwrap_or_else(|| panic!("missing {caller}->{native} {op}"));
+            assert_eq!(
+                matches!(cell.expect, Expect::Served),
+                caller == native,
+                "{}",
+                cell.label()
+            );
+        }
+    }
+    let mut native_routes = BTreeSet::new();
+    for cell in &table.cells {
+        if native_owner(&cell.op).is_some() && matches!(cell.expect, Expect::Served) {
+            let side = &table.cases[&cell.case].raw["caller"][&cell.caller][cell.mode.word()];
+            let path = side["path"].as_str().unwrap().split('?').next().unwrap();
+            let route = side["route"].as_str().unwrap_or(path);
+            native_routes.insert((side["method"].as_str().unwrap_or("POST"), route, cell.mode));
+        }
+    }
+    assert_eq!(
+        native_routes,
+        BTreeSet::from([
+            ("POST", "/v1beta/interactions", Mode::Whole),
+            ("POST", "/v1beta/interactions", Mode::Stream),
+            ("GET", "/v1beta/interactions/{id}", Mode::Whole),
+            ("GET", "/v1beta/interactions/{id}", Mode::Stream),
+            ("DELETE", "/v1beta/interactions/{id}", Mode::Whole),
+            ("POST", "/v1beta/interactions/{id}/cancel", Mode::Whole),
+            ("POST", "/v1/llm/webhooks/openai", Mode::Whole),
+        ])
+    );
+}
+
 /// What the rows miss or misstate against the plane's declared surface.
 fn coverage(cells: &[Cell]) -> Vec<String> {
     let mut problems = Vec::new();
@@ -488,7 +563,9 @@ fn coverage(cells: &[Cell]) -> Vec<String> {
                 cell.line, cell.op
             )),
             Some((_, callers, _, streams)) => {
-                if !callers.contains(&cell.caller.as_str()) {
+                if !callers.contains(&cell.caller.as_str())
+                    || !applicable(&cell.op, &cell.caller, &cell.upstream)
+                {
                     problems.push(format!(
                         "cells.tsv:{}: {} has no {} route",
                         cell.line, cell.caller, cell.op
@@ -506,11 +583,15 @@ fn coverage(cells: &[Cell]) -> Vec<String> {
     for (op, callers, speakers, streams) in SURFACE {
         for caller in *callers {
             for upstream in DIALECTS {
+                if !applicable(op, caller, upstream) {
+                    continue;
+                }
                 let rows: Vec<&Cell> = cells
                     .iter()
                     .filter(|c| c.op == *op && c.caller == *caller && c.upstream == *upstream)
                     .collect();
-                let served = speakers.contains(upstream);
+                let served = speakers.contains(upstream)
+                    && native_owner(op).is_none_or(|owner| owner == *caller);
                 if rows.is_empty() {
                     problems.push(format!("{caller}->{upstream} {op}: no row"));
                     continue;
@@ -785,6 +866,12 @@ fn the_guard_refuses_what_the_table_must_not_hold() {
 /// `describe::id`: the route a caller's path arrives on.
 fn route_of(caller: &str, path: &str) -> u32 {
     let path = path.split('?').next().unwrap_or_default();
+    match path {
+        "/v1beta/interactions" => return 12,
+        "/v1/llm/webhooks/openai" => return 11,
+        _ if path.starts_with("/v1beta/interactions/") => return 13,
+        _ => {}
+    }
     match caller {
         "anthropic" if path.ends_with("/count_tokens") => 27,
         "anthropic" => 1,
@@ -815,6 +902,8 @@ fn route_of(caller: &str, path: &str) -> u32 {
 /// What the plane told core over one exchange.
 #[derive(Default, Debug)]
 struct Told {
+    native: native::Intents,
+    projected: bool,
     status: Option<u16>,
     headers: Vec<(String, Vec<u8>)>,
     body: Vec<u8>,
@@ -831,6 +920,14 @@ impl Told {
     fn take(&mut self, out: PlaneOut<'_>) {
         match out {
             PlaneOut::Respond { status } => self.status = Some(status),
+            PlaneOut::Fact(key, _)
+                if (busbar_plugin_abi::fail::fact::PJ_MODEL
+                    ..=busbar_plugin_abi::fail::fact::PJ_TEXT_COMPLETE)
+                    .contains(&key) =>
+            {
+                self.projected = true
+            }
+            PlaneOut::Conversation(_) => self.projected = true,
             PlaneOut::Header(name, value) => self.headers.push((name.to_owned(), value.to_vec())),
             PlaneOut::Body(bytes) => self.body.extend_from_slice(bytes),
             PlaneOut::Forward { .. } => self.forward = true,
@@ -847,7 +944,7 @@ impl Told {
             PlaneOut::Usage { class, amount, .. } => {
                 self.usage.insert(class.to_owned(), amount);
             }
-            _ => {}
+            other => self.native.take(other),
         }
     }
 
@@ -856,6 +953,11 @@ impl Told {
         self.headers.extend(later.headers);
         self.body.extend(later.body);
         self.forward |= later.forward;
+        self.projected |= later.projected;
+        self.native.receipts.extend(later.native.receipts);
+        for (class, amount) in later.native.counts {
+            *self.native.counts.entry(class).or_default() += amount;
+        }
         self.declined.extend(later.declined);
         self.audit.extend(later.audit);
         for (class, amount) in later.usage {
@@ -891,11 +993,11 @@ fn pairs(head: &[(String, Vec<u8>)]) -> Vec<Pair<'_>> {
 
 /// The plane, opened as `deploy.yaml` declares it (its `pools:` settings are the members' lane params
 /// here, as core hands them).
-fn port() -> Arc<dyn PlanePort> {
+fn port(settings: &[u8]) -> Arc<dyn PlanePort> {
     let harness = Harness::admit(&busbar_plane_models::PLUGIN, FakeNeeds::new())
         .unwrap_or_else(|refusal| panic!("xdialect: the image was refused: {refusal:?}"));
     harness
-        .open_plane("models", br#"{"format": 2}"#)
+        .open_plane("models", settings)
         .unwrap_or_else(|error| panic!("xdialect: open: {error:?}"))
 }
 
@@ -1368,6 +1470,97 @@ struct Served {
     usage: BTreeMap<String, u64>,
 }
 
+fn check_refusal(
+    table: &Table,
+    cell: &Cell,
+    caller: &Value,
+    read: &Told,
+    refusal: &spec::Refusal,
+    faults: &mut Vec<Fault>,
+) {
+    if read.status != Some(refusal.status) {
+        faults.push(fault(
+            4,
+            format!(
+                "refused with status {:?}, the table's refusal is {}",
+                read.status, refusal.status
+            ),
+        ));
+    }
+    match serde_json::from_slice::<Value>(&read.body) {
+        Err(_) => faults.push(fault(4, "the refusal's body is not JSON")),
+        Ok(body) => {
+            if let Err(why) = table
+                .shapes
+                .check(&cell.caller, &cell.op, MessageKind::Error, &body)
+            {
+                faults.push(fault(
+                    4,
+                    format!(
+                        "the refusal is not {}'s documented error: {why}",
+                        cell.caller
+                    ),
+                ));
+            }
+            let error = &caller["error"];
+            if refusal.kind != "-" {
+                let kind = error["kind"]
+                    .as_str()
+                    .and_then(|at| body.pointer(at))
+                    .and_then(Value::as_str);
+                if kind != Some(refusal.kind.as_str()) {
+                    faults.push(fault(
+                        4,
+                        format!(
+                            "the refusal's kind is {kind:?}, the table's is {}",
+                            refusal.kind
+                        ),
+                    ));
+                }
+            }
+            let words = error["words"]
+                .as_str()
+                .and_then(|at| body.pointer(at))
+                .and_then(Value::as_str);
+            if words != Some(refusal.words.as_str()) {
+                faults.push(fault(
+                    4,
+                    format!(
+                        "the refusal says {words:?}, the table's words are {:?}",
+                        refusal.words
+                    ),
+                ));
+            }
+        }
+    }
+    if let Some(action) = &refusal.audit {
+        if !read.audit.iter().any(|(a, _)| a == action) {
+            faults.push(fault(
+                4,
+                format!("the refusal wrote no `{action}` audit row"),
+            ));
+        }
+    }
+    let billed: BTreeMap<&String, &u64> = read
+        .usage
+        .iter()
+        .filter(|(class, amount)| **amount > 0 && class.as_str() != FEE_CLASS)
+        .collect();
+    if !billed.is_empty() {
+        faults.push(fault(4, format!("the refusal billed {billed:?}")));
+    }
+    if !faults.is_empty() {
+        println!(
+            "XDIALECT-PLANE-SEEN llm {} {} read {:?} {} audit {:?}",
+            cell.label(),
+            cell.case,
+            read.status,
+            String::from_utf8_lossy(&read.body),
+            read.audit
+        );
+    }
+}
+
 fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
     let case = &table.cases[&cell.case];
     let mode = cell.mode.word();
@@ -1394,7 +1587,8 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
         )
     } else {
         (
-            serde_json::to_vec(&side["body"]).expect("JSON"),
+            side.get("body")
+                .map_or_else(Vec::new, |body| serde_json::to_vec(body).expect("JSON")),
             "application/json".to_owned(),
         )
     };
@@ -1417,12 +1611,21 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
         (!side["form"].is_null()).then(|| side["form"].clone()),
     );
 
-    let port = port();
+    let native = native_owner(&cell.op).is_some();
+    let port = if native {
+        port(&table.native_settings)
+    } else {
+        port(br#"{"format": 2}"#)
+    };
     let heads = pairs(&head);
     let req = PlaneIn {
         route: route_of(&cell.caller, path),
-        flags: 0,
-        auth: AUTH_PRINCIPAL,
+        flags: if native { p::RQ_PROJECT } else { 0 },
+        auth: if cell.op == "webhook" && cell.caller == "responses" {
+            p::AUTH_SIGNED_INGRESS
+        } else {
+            AUTH_PRINCIPAL
+        },
         method: side["method"].as_str().unwrap_or("POST"),
         path,
         query,
@@ -1450,6 +1653,55 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
         port: Arc::clone(&port),
         session: Some(session),
     };
+    if native {
+        if cell.op == "webhook"
+            && (door.native.opened_work() || door.projected || door.status.is_none())
+        {
+            return (
+                vec![fault(
+                    3,
+                    "the webhook must answer locally without opening work or projecting content",
+                )],
+                None,
+            );
+        }
+        if let Err(why) = native::admit(
+            &mut flight,
+            &mut door,
+            side["owns_record"].as_bool().unwrap_or(false),
+        ) {
+            return (vec![fault(3, why)], None);
+        }
+        if door.status.is_some() {
+            let read = door.and(flight.end());
+            if read.forward
+                || read.up_path.is_some()
+                || !read.usage.is_empty()
+                || !read.native.counts.is_empty()
+            {
+                faults.push(fault(
+                    4,
+                    "a locally answered native request was forwarded or billed",
+                ));
+            }
+            match &cell.expect {
+                Expect::Refused(refusal) => {
+                    check_refusal(table, cell, &caller, &read, refusal, &mut faults)
+                }
+                Expect::Served => {
+                    if cell.op != "webhook"
+                        || read.projected
+                        || read.status != Some(200)
+                        || serde_json::from_slice::<Value>(&read.body).ok().as_ref()
+                            != Some(&side["local_answer"])
+                    {
+                        faults.push(fault(3, "expected the signed delivery to be acknowledged locally without hook facts"));
+                    }
+                }
+            }
+            return (faults, None);
+        }
+    }
     if !door.forward {
         let read = door.and(flight.end());
         return (
@@ -1466,7 +1718,14 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
     }
 
     // Core's walk reaches the member speaking the cell's upstream dialect.
-    let model = format!("xd-{}", cell.upstream);
+    let model = if native {
+        side["body"]["model"]
+            .as_str()
+            .unwrap_or("gemini-2.5-pro")
+            .to_owned()
+    } else {
+        format!("xd-{}", cell.upstream)
+    };
     let params_store: Vec<(String, Vec<u8>)> = vec![
         ("reasoning".into(), b"true".to_vec()),
         ("prompt_caching".into(), b"true".to_vec()),
@@ -1510,88 +1769,7 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
             Ok(told) => sent.and(told).and(flight.end()),
             Err(why) => return (vec![fault(4, why)], None),
         };
-        if read.status != Some(refusal.status) {
-            faults.push(fault(
-                4,
-                format!(
-                    "refused with status {:?}, the table's refusal is {}",
-                    read.status, refusal.status
-                ),
-            ));
-        }
-        match serde_json::from_slice::<Value>(&read.body) {
-            Err(_) => faults.push(fault(4, "the refusal's body is not JSON")),
-            Ok(body) => {
-                if let Err(why) =
-                    table
-                        .shapes
-                        .check(&cell.caller, &cell.op, MessageKind::Error, &body)
-                {
-                    faults.push(fault(
-                        4,
-                        format!(
-                            "the refusal is not {}'s documented error: {why}",
-                            cell.caller
-                        ),
-                    ));
-                }
-                let error = &caller["error"];
-                if refusal.kind != "-" {
-                    let kind = error["kind"]
-                        .as_str()
-                        .and_then(|at| body.pointer(at))
-                        .and_then(Value::as_str);
-                    if kind != Some(refusal.kind.as_str()) {
-                        faults.push(fault(
-                            4,
-                            format!(
-                                "the refusal's kind is {kind:?}, the table's is {}",
-                                refusal.kind
-                            ),
-                        ));
-                    }
-                }
-                let words = error["words"]
-                    .as_str()
-                    .and_then(|at| body.pointer(at))
-                    .and_then(Value::as_str);
-                if words != Some(refusal.words.as_str()) {
-                    faults.push(fault(
-                        4,
-                        format!(
-                            "the refusal says {words:?}, the table's words are {:?}",
-                            refusal.words
-                        ),
-                    ));
-                }
-            }
-        }
-        if let Some(action) = &refusal.audit {
-            if !read.audit.iter().any(|(a, _)| a == action) {
-                faults.push(fault(
-                    4,
-                    format!("the refusal wrote no `{action}` audit row"),
-                ));
-            }
-        }
-        let billed: BTreeMap<&String, &u64> = read
-            .usage
-            .iter()
-            .filter(|(class, amount)| **amount > 0 && class.as_str() != FEE_CLASS)
-            .collect();
-        if !billed.is_empty() {
-            faults.push(fault(4, format!("the refusal billed {billed:?}")));
-        }
-        if !faults.is_empty() {
-            println!(
-                "XDIALECT-PLANE-SEEN llm {} {} read {:?} {} audit {:?}",
-                cell.label(),
-                cell.case,
-                read.status,
-                String::from_utf8_lossy(&read.body),
-                read.audit
-            );
-        }
+        check_refusal(table, cell, &caller, &read, refusal, &mut faults);
         return (faults, None);
     }
 
@@ -1630,6 +1808,8 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
     let up_content_type = sent.header("content-type").unwrap_or_default();
     let (up_body, up_form) = if up_content_type.starts_with("multipart/form-data") {
         (None, form_of(&up_content_type, &up_bytes))
+    } else if side.get("body").is_none() && up_bytes.is_empty() {
+        (None, None)
     } else {
         match serde_json::from_slice::<Value>(&up_bytes) {
             Ok(body) => (Some(body), None),
@@ -1737,6 +1917,14 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
     if fed.is_ok() {
         fed = feed(&mut flight, p::P_END, &[]);
     }
+    if fed.is_ok() && !read.native.receipts.is_empty() {
+        let receipts = native::receipt(&read.native.receipts);
+        fed = flight
+            .piece(p::FROM_CORE, p::P_OBSERVED, receipts.as_bytes())
+            .map(|told| {
+                read = std::mem::take(&mut read).and(told);
+            });
+    }
     if fed.is_ok() && read.status.is_none() {
         // The member failed and core's walk found no other: the caller reads the failure the plane
         // classified, in its own dialect.
@@ -1750,7 +1938,10 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
                 read = taken.and(told);
             });
     }
-    let read = read.and(flight.end());
+    let mut read = read.and(flight.end());
+    for (class, amount) in std::mem::take(&mut read.native.counts) {
+        *read.usage.entry(class).or_default() += amount;
+    }
     if let Err(why) = fed {
         faults.push(fault(3, format!("the far end's answer was refused: {why}")));
         return (faults, None);
@@ -1788,6 +1979,11 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
     let mut content = None;
     let mut answer_env = None;
     match side["framing"].as_str() {
+        None if answer["raw"].as_str() == Some("") => {
+            if !read.body.is_empty() {
+                faults.push(fault(3, "expected an empty response"));
+            }
+        }
         None => {
             if !unpinned(&cell.caller, &cell.op, MessageKind::Answer) {
                 match serde_json::from_slice::<Value>(&read.body) {

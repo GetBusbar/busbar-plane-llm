@@ -120,10 +120,10 @@ fn append_piece(out: &mut Option<String>, piece: &str) {
 }
 
 /// The prompt view of `ir`: the system slot's text, and one `(role, text)` entry per turn.
-fn prompt(ir: &dyn IrFacts) -> (Option<String>, Vec<(String, String)>, bool) {
+fn prompt(ir: &dyn IrFacts, has_tools: bool) -> (Option<String>, Vec<(String, String)>, bool) {
     let mut system = None;
     let mut turns: Vec<(String, String)> = Vec::new();
-    let mut complete = !ir.shape().has_tools;
+    let mut complete = !has_tools;
     for item in ir.content() {
         complete &= matches!(
             &item,
@@ -202,14 +202,21 @@ pub fn project(arrived: &Arrived) -> HookView {
             ..HookView::default()
         };
     };
+    let mut view = from_ir(&*ir, normalized_complete, stream);
+    view.max_tokens = max_tokens;
+    view
+}
+
+/// Project a normalized request using the same conversation and shape for every hook.
+pub(crate) fn from_ir(ir: &dyn IrFacts, normalized_complete: bool, stream: bool) -> HookView {
     let shape = ir.shape();
-    let (system, turns, complete) = prompt(&*ir);
+    let (system, turns, complete) = prompt(ir, shape.has_tools);
     HookView {
         text_complete: normalized_complete && complete && turns.len() == shape.turn_count,
         turn_count: shape.turn_count,
         text_chars: shape.text_chars,
         has_tools: shape.has_tools,
-        max_tokens,
+        max_tokens: shape.max_tokens,
         stream,
         system,
         turns,

@@ -238,3 +238,20 @@ pub fn botocore_schemas(model: &Value) -> Value {
         .collect();
     json!({ "$defs": defs })
 }
+
+/// `const: v` said as the one-value `enum: [v]` it means, everywhere in `value`. The Interactions
+/// document declares OpenAPI 3.0.3, whose schema object (draft 4) has no `const`, yet it marks every
+/// stream event's `event_type` with one (95 times); read under draft 4 as written, the keyword would
+/// assert nothing and every `oneOf` of the event union would match more than one branch.
+pub fn const_as_enum(value: &mut Value) {
+    match value {
+        Value::Object(members) => {
+            if let Some(constant) = members.remove("const") {
+                members.insert("enum".into(), json!([constant]));
+            }
+            members.values_mut().for_each(const_as_enum);
+        }
+        Value::Array(items) => items.iter_mut().for_each(const_as_enum),
+        _ => {}
+    }
+}
