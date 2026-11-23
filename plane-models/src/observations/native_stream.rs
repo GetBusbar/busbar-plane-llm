@@ -133,7 +133,7 @@ pub struct StreamFrame {
     pub created_id: Option<Inline<MAX_ID>>,
     /// Hold this frame and all following bytes until EOF/settlement.
     pub terminal: bool,
-    /// Sticky profile issue visible at this frame, without modifying its wire bytes.
+    /// This frame’s own issue. The completion separately retains the first profile issue.
     pub issue: Option<StreamIssue>,
 }
 
@@ -383,11 +383,11 @@ impl NativeStream {
         self.diagnostics.frames = self.diagnostics.frames.saturating_add(1);
         // The joined-data buffer is lent to the frame's inspection and kept for the next frame.
         let mut joined = std::mem::take(&mut self.joined);
-        let created_id = match self.inspect(&wire, &mut joined) {
-            Ok(id) => id,
+        let (created_id, issue) = match self.inspect(&wire, &mut joined) {
+            Ok(id) => (id, None),
             Err(issue) => {
                 self.fail(issue);
-                None
+                (None, Some(issue))
             }
         };
         self.joined = joined;
@@ -395,7 +395,7 @@ impl NativeStream {
             wire,
             created_id,
             terminal: self.hold,
-            issue: self.diagnostics.issue,
+            issue,
         });
     }
 
