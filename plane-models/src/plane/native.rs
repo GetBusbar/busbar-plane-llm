@@ -513,28 +513,44 @@ pub fn request(
                 }
             };
             let served = match arrival {
-                Err(Unserved { model, .. }) | Ok(Create { model, .. }) if !enabled => {
-                    Err(Unserved {
-                        model,
-                        why: NOT_ENABLED,
-                    })
-                }
+                Err(Unserved { model, .. })
+                | Ok(interactions::CreateRequest {
+                    create: Create { model, .. },
+                    ..
+                }) if !enabled => Err(Unserved {
+                    model,
+                    why: NOT_ENABLED,
+                }),
                 Err(unserved) => Err(unserved),
-                Ok(create) => match settings.native.models.get(create.model.as_str()) {
-                    Some(opt_in) => Ok((create, opt_in)),
+                Ok(read) => match settings.native.models.get(read.create.model.as_str()) {
+                    Some(opt_in) => {
+                        let model = read.create.model;
+                        read.prompt()
+                            .map(|prompt| (read.create, prompt, opt_in))
+                            .map_err(|why| Unserved { model, why })
+                    }
                     None => Err(Unserved {
-                        model: create.model,
+                        model: read.create.model,
                         why: "native model is not enabled",
                     }),
                 },
             };
-            let (create, opt_in) = match served {
+            let (create, prompt, opt_in) = match served {
                 Ok(served) => served,
                 Err(unserved) => {
                     native.refuse_admitted(unserved.model.as_str(), 400, unserved.why, out)?;
                     return Ok(native);
                 }
             };
+            if req.flags & plane::RQ_PROJECT != 0 {
+                // The stored predecessor of a continuation is outside the text supplied on this request.
+                let view = super::project::from_ir(
+                    &prompt,
+                    create.previous_interaction_id.is_none(),
+                    create.stream,
+                );
+                super::put_projection(out, create.model.as_str(), &view, 0)?;
+            }
             native.body = bytes::Bytes::copy_from_slice(body);
             let opt_in = opt_in.clone();
             let previous = create.previous_interaction_id;

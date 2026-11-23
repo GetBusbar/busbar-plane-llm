@@ -17,7 +17,6 @@
 //! remain outside these text profiles.
 
 use super::interactions::{self, Binding, Create, Operation};
-use super::json_view::Node;
 pub(crate) use crate::codec::registry::native_observations::final_text_profile;
 use crate::exchange::attempt::{self, FarRequest};
 use crate::exchange::shaping::Lane;
@@ -86,13 +85,14 @@ fn check_create(
     continuation: Option<Continuation<'_>>,
 ) -> Result<bool, &'static str> {
     validate_lane(lane, opt_in)?;
-    if interactions::create(body)? != *create {
+    let read = interactions::arrive(body)?.map_err(|unserved| unserved.why)?;
+    if read.create != *create {
         return Err("create envelope differs from original request body");
     }
     if !opt_in.pricing_modes.contains(create.pricing_mode) {
         return Err("native service tier is not enabled");
     }
-    validate_plain_text(body)?;
+    read.prompt()?;
     match (create.previous_interaction_id.as_deref(), continuation) {
         (None, None) => {}
         (Some(id), Some(previous)) if id == previous.id && interactions::valid_id(id) => {
@@ -363,78 +363,6 @@ fn default_fields(lane: &Lane, stream: bool) -> Result<Vec<(String, Vec<u8>)>, &
         return Err("invalid native head field");
     }
     Ok(fields)
-}
-
-fn validate_plain_text(body: &[u8]) -> Result<(), &'static str> {
-    let root = Node::parse(body).ok_or("malformed native request")?;
-    if !root.is_object() {
-        return Err("native request is not an object");
-    }
-    let top = unique_object(body, 0)?;
-    let known = root.keys_within(&[
-        "model",
-        "input",
-        "system_instruction",
-        "generation_config",
-        "service_tier",
-        "store",
-        "background",
-        "stream",
-        "previous_interaction_id",
-    ]);
-    if known != Some(true) {
-        return Err("unsupported native tool, modality or request field");
-    }
-    if !root.get("input").is_some_and(Node::is_string)
-        || root
-            .get("system_instruction")
-            .is_some_and(|value| !value.is_string())
-    {
-        return Err("native profile requires plain text input");
-    }
-    if let Some(generation) = root.get("generation_config") {
-        if !generation.is_object() {
-            return Err("invalid native generation config");
-        }
-        let member = top
-            .last("generation_config")
-            .ok_or("missing generation config span")?;
-        unique_object(body, member.value_start)?;
-        let mut valid = true;
-        generation.each_key(|key, value| {
-            valid &= match key {
-                "seed" => value.as_i64().is_some(),
-                "max_output_tokens" => value.as_u64().is_some_and(|n| n > 0),
-                "stop_sequences" => value
-                    .elements()
-                    .is_some_and(|mut items| items.all(Node::is_string)),
-                "thinking_level" => value
-                    .as_str()
-                    .is_some_and(|v| matches!(&*v, "minimal" | "low" | "medium" | "high")),
-                "thinking_summaries" => value
-                    .as_str()
-                    .is_some_and(|v| matches!(&*v, "auto" | "none")),
-                _ => false,
-            };
-        });
-        if !valid {
-            return Err("unsupported native generation config");
-        }
-    }
-    Ok(())
-}
-
-fn unique_object(body: &[u8], start: usize) -> Result<spans::Object, &'static str> {
-    let object = spans::members(body, start).ok_or("invalid native object span")?;
-    let mut keys = BTreeSet::new();
-    if object
-        .members
-        .iter()
-        .any(|member| !keys.insert(member.key.as_str()))
-    {
-        return Err("duplicate native request field");
-    }
-    Ok(object)
 }
 
 #[cfg(test)]

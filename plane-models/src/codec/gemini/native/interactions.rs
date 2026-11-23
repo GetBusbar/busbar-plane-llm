@@ -7,10 +7,10 @@
 
 use crate::codec::ir::inline::Inline;
 use crate::codec::ir::json_view::Node;
-use busbar_contract::Count;
+use busbar_contract::{spans, Count};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A core-issued usage-observation custody scope (OBS_SCOPE_ID): 32 opaque bytes.
 pub type ScopeId = [u8; 32];
@@ -99,14 +99,17 @@ pub struct Unserved {
 /// Validate the supported model-run variant before any paid request.
 /// Stored execution is required for request-driven reconciliation; agent variants and opaque
 /// server continuation tokens need a separately approved identity/usage schema.
+#[cfg(test)]
 pub fn create(body: &[u8]) -> Result<Create, &'static str> {
-    arrive(body)?.map_err(|unserved| unserved.why)
+    arrive(body)?
+        .map(|read| read.create)
+        .map_err(|unserved| unserved.why)
 }
 
 /// A create's arrival, in core's order: the model is read before anything else in the body is judged.
 /// `Err` is a body whose model cannot be read, the one refusal that comes before core judged the model;
 /// `Ok(Err)` names the model with every other refusal of the body, answered after core admitted it.
-pub fn arrive(body: &[u8]) -> Result<Result<Create, Unserved>, &'static str> {
+pub fn arrive(body: &[u8]) -> Result<Result<CreateRequest<'_>, Unserved>, &'static str> {
     if body.len() > MAX_BODY {
         return Err("oversized create request");
     }
@@ -120,7 +123,102 @@ pub fn arrive(body: &[u8]) -> Result<Result<Create, Unserved>, &'static str> {
         .filter(|s| !s.is_empty() && s.len() <= MAX_MODEL)
         .and_then(|s| Inline::new(&s))
         .ok_or("create requires a model")?;
-    Ok(judge(root, model).map_err(|why| Unserved { model, why }))
+    Ok(judge(root, model)
+        .map(|create| CreateRequest { create, root, body })
+        .map_err(|why| Unserved { model, why }))
+}
+
+/// A create envelope and the same validated document it was read from.
+pub struct CreateRequest<'a> {
+    pub create: Create,
+    root: Node<'a>,
+    body: &'a [u8],
+}
+
+impl<'a> CreateRequest<'a> {
+    /// The text profile the native relay serves, read into the IR from the arrival document.
+    pub fn prompt(&self) -> Result<crate::codec::ir::projection::TextPrompt<'a>, &'static str> {
+        let root = self.root;
+        let body = self.body;
+        let top = unique_object(body, root.range().start)?;
+        let known = root.keys_within(&[
+            "model",
+            "input",
+            "system_instruction",
+            "generation_config",
+            "service_tier",
+            "store",
+            "background",
+            "stream",
+            "previous_interaction_id",
+        ]);
+        if known != Some(true) {
+            return Err("unsupported native tool, modality or request field");
+        }
+        let input = root
+            .get("input")
+            .and_then(Node::as_str)
+            .ok_or("native profile requires plain text input")?;
+        let system = root
+            .get("system_instruction")
+            .map(|value| {
+                value
+                    .as_str()
+                    .ok_or("native profile requires plain text input")
+            })
+            .transpose()?;
+        let mut cap = None;
+        if let Some(generation) = root.get("generation_config") {
+            if !generation.is_object() {
+                return Err("invalid native generation config");
+            }
+            let member = top
+                .last("generation_config")
+                .ok_or("missing generation config span")?;
+            unique_object(body, member.value_start)?;
+            let mut valid = true;
+            generation.each_key(|key, value| {
+                valid &= match key {
+                    "seed" => value.as_i64().is_some(),
+                    "max_output_tokens" => {
+                        cap = value.as_u64().filter(|n| *n > 0);
+                        cap.is_some()
+                    }
+                    "stop_sequences" => value
+                        .elements()
+                        .is_some_and(|mut items| items.all(Node::is_string)),
+                    "thinking_level" => value
+                        .as_str()
+                        .is_some_and(|v| matches!(&*v, "minimal" | "low" | "medium" | "high")),
+                    "thinking_summaries" => value
+                        .as_str()
+                        .is_some_and(|v| matches!(&*v, "auto" | "none")),
+                    _ => false,
+                };
+            });
+            if !valid {
+                return Err("unsupported native generation config");
+            }
+        }
+        Ok(crate::codec::ir::projection::TextPrompt {
+            input,
+            system,
+            max_tokens: cap.map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+        })
+    }
+}
+
+fn unique_object(body: &[u8], start: usize) -> Result<spans::Object, &'static str> {
+    let object = spans::members(body, start).ok_or("invalid native object span")?;
+    let mut keys = BTreeSet::new();
+    if object
+        .members
+        .iter()
+        .any(|member| !keys.insert(member.key.as_str()))
+    {
+        return Err("duplicate native request field");
+    }
+    Ok(object)
 }
 
 /// The body of a create whose model was read: everything the plane serves it by.

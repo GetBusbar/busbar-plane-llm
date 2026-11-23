@@ -579,7 +579,13 @@ impl Llm {
             }
         }
         if req.flags & plane::RQ_PROJECT != 0 {
-            put_projection(out, &arrived)?;
+            let view = project::project(&arrived);
+            put_projection(
+                out,
+                &arrived.model,
+                &view,
+                tool_count(&arrived, view.has_tools),
+            )?;
         }
         Ok(Session {
             kind: Kind::Relay(Box::new(Relay {
@@ -1355,15 +1361,19 @@ fn decline(out: &mut Out<'_>, class: u32, reason: &str) -> Result<(), Fail> {
 
 /// RQ_PROJECT: the hook projection (IF §4.1 PJ_* facts and one CONVERSATION) of the request as the caller
 /// sent it.
-fn put_projection(out: &mut Out<'_>, arrived: &Arrived) -> Result<(), Fail> {
-    let view = project::project(arrived);
-    if !arrived.model.is_empty() {
-        out.put_fact_text(fact::PJ_MODEL, &arrived.model)?;
+fn put_projection(
+    out: &mut Out<'_>,
+    model: &str,
+    view: &project::HookView,
+    tool_count: u64,
+) -> Result<(), Fail> {
+    if !model.is_empty() {
+        out.put_fact_text(fact::PJ_MODEL, model)?;
     }
     let system_chars = view.system.as_deref().map_or(0, |s| s.chars().count());
     out.put_fact(fact::PJ_TOTAL_CHARS, view.text_chars as u64)?;
     out.put_fact(fact::PJ_MESSAGE_COUNT, view.turn_count as u64)?;
-    out.put_fact(fact::PJ_TOOL_COUNT, tool_count(arrived, view.has_tools))?;
+    out.put_fact(fact::PJ_TOOL_COUNT, tool_count)?;
     out.put_fact(fact::PJ_SYSTEM_CHARS, system_chars as u64)?;
     out.put_fact(fact::PJ_STREAM, u64::from(view.stream))?;
     if let Some(cap) = view.max_tokens {

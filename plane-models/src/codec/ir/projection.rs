@@ -7,10 +7,55 @@
 
 use std::borrow::Cow;
 
-use crate::sdk::ir::facts::OPAQUE_CONTENT_MARKER;
+use crate::sdk::ir::facts::{ContentItem, IrFacts, Shape, Slot, OPAQUE_CONTENT_MARKER};
 use serde_json::Value;
 
 use crate::codec::keys;
+
+/// The one-turn plain text profile, borrowed from the request where its strings permit it.
+pub(crate) struct TextPrompt<'a> {
+    pub input: Cow<'a, str>,
+    pub system: Option<Cow<'a, str>>,
+    pub max_tokens: Option<u32>,
+}
+
+impl IrFacts for TextPrompt<'_> {
+    fn end_user(&self) -> Option<&str> {
+        None
+    }
+
+    fn shape(&self) -> Shape {
+        let system_chars = self
+            .system
+            .as_deref()
+            .map_or(0, |text| text.chars().count());
+        Shape {
+            turn_count: 1,
+            text_chars: system_chars + self.input.chars().count(),
+            system_chars,
+            max_tokens: self.max_tokens,
+            ..Shape::EMPTY
+        }
+    }
+
+    fn content(&self) -> Vec<ContentItem<'_>> {
+        let mut items = Vec::with_capacity(1 + usize::from(self.system.is_some()));
+        if let Some(text) = self.system.as_deref() {
+            items.push(ContentItem::Text {
+                author: "system",
+                slot: Slot::System,
+                text: Cow::Borrowed(text),
+            });
+        }
+        items.push(ContentItem::Text {
+            author: "user",
+            slot: Slot::Turn(0),
+            text: Cow::Borrowed(&self.input),
+        });
+        items
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Turns {
     Messages,

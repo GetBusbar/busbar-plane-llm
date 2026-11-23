@@ -202,14 +202,21 @@ pub fn project(arrived: &Arrived) -> HookView {
             ..HookView::default()
         };
     };
+    let mut view = from_ir(&*ir, normalized_complete, stream);
+    view.max_tokens = max_tokens;
+    view
+}
+
+/// Project a normalized request using the same conversation and shape for every hook.
+pub(crate) fn from_ir(ir: &dyn IrFacts, normalized_complete: bool, stream: bool) -> HookView {
     let shape = ir.shape();
-    let (system, turns, complete) = prompt(&*ir);
+    let (system, turns, complete) = prompt(ir);
     HookView {
         text_complete: normalized_complete && complete && turns.len() == shape.turn_count,
         turn_count: shape.turn_count,
         text_chars: shape.text_chars,
         has_tools: shape.has_tools,
-        max_tokens,
+        max_tokens: shape.max_tokens,
         stream,
         system,
         turns,
