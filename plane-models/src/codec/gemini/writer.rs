@@ -367,20 +367,18 @@ impl ProtocolWriter for GeminiWriter {
             gen_config.insert(FIELD_RESPONSE_LOGPROBS, Member::Bool(logprobs));
         }
         if let Some(top_logprobs) = req.top_logprobs {
-            const GEMINI_MAX_TOP_LOGPROBS: u32 = 5;
+            const GEMINI_MAX_TOP_LOGPROBS: u32 = 20;
             let clamped = top_logprobs.min(GEMINI_MAX_TOP_LOGPROBS);
             if clamped != top_logprobs {
                 crate::codec::drops::writer_drop!(
                     crate::codec::drops::TOP_LOGPROBS,
                     &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
                     [requested = top_logprobs, clamped,],
-                    "clamping top_logprobs to Gemini's max (5)"
+                    "clamping top_logprobs to Gemini's documented maximum"
                 );
             }
 
-            if clamped >= 1 {
-                gen_config.insert(keys::LOGPROBS, Member::Num(NumOut::U64(u64::from(clamped))));
-            }
+            gen_config.insert(keys::LOGPROBS, Member::Num(NumOut::U64(u64::from(clamped))));
         }
 
         if let Some(ask) = req.reasoning {

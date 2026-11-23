@@ -113,54 +113,45 @@ fn tts_instructions_prefix_the_prompt_not_language_code() {
 }
 
 #[test]
-fn top_logprobs_clamped_to_gemini_max_on_egress() {
-    let body = serde_json::json!({
-        "model": "m",
-        "messages": [{"role": "user", "content": "hi"}],
-        "logprobs": true, "top_logprobs": 20
-    });
-    let ir = super::super::openai_chat::OpenAiReader
-        .read_request(&body)
-        .expect("parses");
-    let out = Protocol::gemini()
-        .writer()
-        .write_request(crate::codec::test_host::HOST, &ir);
-    assert_eq!(out["generationConfig"]["logprobs"], 5);
-    assert_eq!(out["generationConfig"]["responseLogprobs"], true);
+fn top_logprobs_on_gemini_egress_preserves_the_documented_range() {
+    for (requested, expected) in [(0, 0), (3, 3), (6, 6), (20, 20), (21, 20)] {
+        let body = serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "logprobs": true, "top_logprobs": requested
+        });
+        let ir = super::super::openai_chat::OpenAiReader
+            .read_request(&body)
+            .expect("parses");
+        let out = Protocol::gemini()
+            .writer()
+            .write_request(crate::codec::test_host::HOST, &ir);
+        assert_eq!(out["generationConfig"]["logprobs"], expected, "{out}");
+        assert_eq!(out["generationConfig"]["responseLogprobs"], true);
+    }
 }
 
 #[test]
-fn top_logprobs_zero_omits_gemini_logprobs_count_but_forces_response_logprobs() {
-    let body = serde_json::json!({
-        "model": "m",
-        "messages": [{"role": "user", "content": "hi"}],
-        "logprobs": true, "top_logprobs": 0
-    });
-    let ir = super::super::openai_chat::OpenAiReader
-        .read_request(&body)
-        .expect("parses");
-    let out = Protocol::gemini()
-        .writer()
-        .write_request(crate::codec::test_host::HOST, &ir);
-    assert_eq!(out["generationConfig"]["responseLogprobs"], true);
-    assert!(
-        out["generationConfig"].get("logprobs").is_none(),
-        "logprobs:0 must be omitted, not sent (Gemini 400s): {out}"
-    );
-
-    let body3 = serde_json::json!({
-        "model": "m",
-        "messages": [{"role": "user", "content": "hi"}],
-        "logprobs": true, "top_logprobs": 3
-    });
-    let ir3 = super::super::openai_chat::OpenAiReader
-        .read_request(&body3)
-        .expect("parses");
-    let out3 = Protocol::gemini()
-        .writer()
-        .write_request(crate::codec::test_host::HOST, &ir3);
-    assert_eq!(out3["generationConfig"]["logprobs"], 3);
-    assert_eq!(out3["generationConfig"]["responseLogprobs"], true);
+fn native_gemini_alternative_counts_round_trip() {
+    let gemini = Protocol::gemini();
+    for requested in [None, Some(0), Some(20)] {
+        let mut body = serde_json::json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": {"responseLogprobs": true}
+        });
+        if let Some(requested) = requested {
+            body["generationConfig"]["logprobs"] = requested.into();
+        }
+        let ir = gemini.reader().read_request(&body).expect("parses");
+        let out = gemini
+            .writer()
+            .write_request(crate::codec::test_host::HOST, &ir);
+        assert_eq!(out["generationConfig"]["responseLogprobs"], true);
+        assert_eq!(
+            out["generationConfig"].get("logprobs"),
+            body["generationConfig"].get("logprobs")
+        );
+    }
 }
 
 #[test]
