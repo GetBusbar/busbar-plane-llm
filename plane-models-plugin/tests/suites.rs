@@ -237,6 +237,36 @@ fn the_image_states_its_members_groups_and_legacy_classes() {
     assert_eq!(legacy, expected);
 }
 
+/// MONEY-DECLARED-UNITS (DESIGN-REFINE point 8): the image states its money units per route
+/// (D_ROUTE_CHARGES) only where they differ from every declared class: the two token counts, each
+/// with no name (a counted unit, never priced, never refused for a budget). Every paid route states
+/// no item and so charges every class it did.
+#[test]
+fn the_image_states_the_token_counts_as_counted_units() {
+    use busbar_plugin_abi::plane::tag as t;
+    let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
+        &busbar_plane_models::PLUGIN,
+        FakeNeeds::new(),
+    )
+    .expect("admitted");
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("describe");
+    let mut counted: Vec<(u32, usize)> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == t::D_ROUTE_CHARGES)
+        .map(|(_, body)| {
+            let id = u32::from_le_bytes(body[..4].try_into().expect("a route id"));
+            (id, body.len() - 4)
+        })
+        .collect();
+    counted.sort_unstable();
+    // Anthropic's count (route 27) and Bedrock's CountTokens (route 31), each naming no class.
+    assert_eq!(counted, [(27, 0), (31, 0)]);
+}
+
 /// SIGV4-REFUSE-STATUS: every Bedrock runtime route (`/model/{model}/<op>`) asks core to render each of
 /// its refusals through the plane (D_REFUSAL_ENVELOPE, `RouteHeaderRec` with no tail), so a caller whose
 /// SigV4 signature core refuses before any dial hears Bedrock's documented 403 with
