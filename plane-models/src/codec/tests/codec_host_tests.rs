@@ -193,6 +193,7 @@ fn buffered_entropy_failure_is_not_http_success_and_retains_executed_usage() {
                 now_s: 1,
                 elapsed_ms: None,
                 translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+                keeps_output: false,
             };
             let good = whole::translate(&Fixed, &ctx, 200, &bytes);
             assert_eq!(good.end, WholeEnd::Delivered);

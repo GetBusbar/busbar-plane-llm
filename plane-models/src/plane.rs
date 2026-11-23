@@ -195,6 +195,10 @@ struct Relay {
     /// An attempt this plane declined because the member's dialect cannot carry the request: written
     /// (and audited) if core's walk ends without a member that can.
     refused: Option<(Rendered, Cow<'static, str>)>,
+    /// OUTPUT-GATE: core set RQ_OUTPUT (an output gate screens this unit): each attempt's answer keeps its
+    /// OUTPUT from the IR, stated with each answer carrying client records or the END (a stream's delta, a
+    /// whole answer's document). `false` = today's path, nothing kept.
+    screens_output: bool,
 }
 
 impl Relay {
@@ -600,6 +604,7 @@ impl Llm {
                 units: None,
                 failure: None,
                 refused: None,
+                screens_output: req.flags & plane::RQ_OUTPUT != 0,
             })),
         })
     }
@@ -839,7 +844,11 @@ impl Llm {
                 .iter()
                 .map(|(n, v)| (n.as_bytes(), *v))
                 .collect();
-            relay.reply = Some(Reply::new(host, &ctx, head.status, &fields));
+            let mut reply = Reply::new(host, &ctx, head.status, &fields);
+            if relay.screens_output {
+                reply.keep_output();
+            }
+            relay.reply = Some(reply);
         }
         let Some(reply) = relay.reply.as_mut() else {
             return Ok(());
@@ -1042,7 +1051,26 @@ fn write_piece(
     } else if relay.fee && piece.head.is_some() {
         put_usage(out, relay.units.as_ref(), relay.fee)?;
     }
-    if piece.done && relay.responded && !relay.ended {
+    let ends = piece.done && relay.responded && !relay.ended;
+    // OUTPUT-GATE: every answer that carries client records (a stream's BODY) or the END states the facts
+    // of those records as OUTPUT (a whole answer: its one document, with the END); core holds them in its
+    // window and gates the window's entries. Only an answer kept under RQ_OUTPUT has any.
+    if relay.screens_output && (ends || (!piece.bytes.is_empty() && relay.responded)) {
+        if let Some(entry) = relay.reply.as_mut().and_then(Reply::take_output) {
+            let tag = if entry.open {
+                tag::OUTPUT_OPEN
+            } else {
+                tag::OUTPUT
+            };
+            out.put(tag, &entry.bytes)?;
+            if entry.unread {
+                out.put(tag::OUTPUT_UNREAD, &[])?;
+            }
+        } else {
+            out.put(tag::OUTPUT_UNREAD, &[])?;
+        }
+    }
+    if ends {
         out.put(tag::END, &[])?;
         relay.ended = true;
     }
