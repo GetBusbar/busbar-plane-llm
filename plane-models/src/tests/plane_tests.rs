@@ -158,6 +158,61 @@ fn an_exact_count_keeps_its_fraction_and_one_out_of_range_is_refused() {
 }
 
 #[test]
+fn authoritative_usage_withdraws_the_prior_floor_at_its_own_source() {
+    use busbar_contract::Count;
+
+    let mut keys = BTreeMap::new();
+    let floor = Units {
+        tokens_in: 5,
+        floor: true,
+        ..Units::default()
+    };
+    let exact = Units {
+        exact_counts: Some(std::sync::Arc::new(BTreeMap::from([(
+            "input".to_owned(),
+            Count::parse("3.5").unwrap(),
+        )]))),
+        ..Units::default()
+    };
+    let units = |rows: Vec<UsageRow>| {
+        rows.into_iter()
+            .filter(|r| r.class == "input")
+            .map(|r| (r.amount, r.scale, r.source))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        units(reconcile_usage_rows(
+            &mut keys,
+            Some(&floor),
+            UsageUpdate::Retain
+        )),
+        [(5, 0, plane::SRC_FLOOR)]
+    );
+    let after = [
+        (3_500_000, 6, plane::SRC_REPORTED),
+        (0, 0, plane::SRC_FLOOR),
+    ];
+    assert_eq!(
+        units(reconcile_usage_rows(
+            &mut keys,
+            Some(&exact),
+            UsageUpdate::Snapshot
+        )),
+        after
+    );
+    assert_eq!(units(final_usage_rows(Some(&exact), &keys)), after);
+    assert_eq!(
+        units(reconcile_usage_rows(&mut keys, None, UsageUpdate::Refund)),
+        [(0, 0, plane::SRC_REPORTED)]
+    );
+    let mut final_rows = units(final_usage_rows(None, &keys));
+    let mut expected = [(0, 0, plane::SRC_FLOOR), (0, 0, plane::SRC_REPORTED)];
+    final_rows.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(final_rows, expected);
+}
+
+#[test]
 fn the_far_ends_head_reads_its_status_fields_and_retry_advice() {
     let mut head = Reply::new();
     head.put_pod(rtag::H_STATUS, &U32Rec { value: 429, _r: 0 })

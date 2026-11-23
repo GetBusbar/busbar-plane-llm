@@ -12,7 +12,7 @@ use crate::exchange::arrive::{arrive, Arrived};
 use crate::exchange::attempt::{build, stream_intent, upstream_path, FarRequest};
 use crate::exchange::handler_of;
 use crate::exchange::invoke::{self, Transcoder};
-use crate::exchange::reply::{At, Reply, ReplyCtx, Verdict};
+use crate::exchange::reply::{At, Fault, Reply, ReplyCtx, Units, Verdict};
 use crate::exchange::shaping::Shaping;
 use crate::sdk::operation::OpVerb;
 use common::TestHost;
@@ -216,7 +216,8 @@ fn a_stream_is_reframed_into_the_carried_dialects_events_byte_for_byte() {
     }
     for step in [1, 7, 64, wire.len()] {
         let mut t = Transcoder::new();
-        let got: Vec<u8> = wire.chunks(step).flat_map(|c| t.feed(c)).collect();
+        let mut got: Vec<u8> = wire.chunks(step).flat_map(|c| t.feed(c, false)).collect();
+        got.extend(t.feed(&[], true));
         assert_eq!(
             String::from_utf8_lossy(&got),
             String::from_utf8_lossy(&want),
@@ -230,7 +231,7 @@ fn a_mid_stream_exception_ends_the_stream_with_the_carried_dialects_error_event(
     let mut wire = chunk(&events()[0]);
     wire.extend(encode_exception_frame("ThrottlingException", "slow down"));
     wire.extend(chunk(&events()[1]));
-    let out = String::from_utf8(Transcoder::new().feed(&wire)).expect("utf-8");
+    let out = String::from_utf8(Transcoder::new().feed(&wire, true)).expect("utf-8");
     assert!(out.starts_with("event: message_start\n"), "{out}");
     assert!(
         out.ends_with("event: error\ndata: {\"error\":{\"message\":\"slow down\",\"type\":\"rate_limit_error\"},\"type\":\"error\"}\n\n"),
@@ -274,9 +275,15 @@ fn a_streamed_answer_meters_the_carried_dialects_usage() {
         caller_owned: false,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
     };
-    let head: &[(&[u8], &[u8])] = &[(b"content-type", invoke::EVENTSTREAM.as_bytes())];
-    let mut reply = Reply::new(HOST, &ctx, 200, head);
     let wire: Vec<u8> = events().iter().flat_map(chunk).collect();
+    let length = wire.len().to_string();
+    let head: &[(&[u8], &[u8])] = &[
+        (b"content-type", invoke::EVENTSTREAM.as_bytes()),
+        (b"Content-Length", length.as_bytes()),
+        (b"content-length", length.as_bytes()),
+        (b"Request-ID", b"req_invoke"),
+    ];
+    let mut reply = Reply::new(HOST, &ctx, 200, head);
     let pieces: Vec<&[u8]> = wire.chunks(50).collect();
     let mut out = Vec::new();
     let mut last_piece = None;
@@ -284,6 +291,14 @@ fn a_streamed_answer_meters_the_carried_dialects_usage() {
         let last = i + 1 == pieces.len();
         let piece = reply.feed(HOST, &ctx, p, last, At::default());
         if let Some(h) = &piece.head {
+            assert!(h
+                .fields
+                .iter()
+                .all(|(name, _)| !name.eq_ignore_ascii_case("content-length")));
+            assert!(h
+                .fields
+                .iter()
+                .any(|(name, value)| name == "request-id" && value == b"req_invoke"));
             let ct = h
                 .fields
                 .iter()
@@ -309,6 +324,120 @@ fn a_streamed_answer_meters_the_carried_dialects_usage() {
         text.contains("event: content_block_delta") && text.contains("pong"),
         "{text}"
     );
+}
+
+#[test]
+fn invoke_eof_drains_complete_frames_and_reports_one_truncation_error() {
+    let s = shaping();
+    let (arrived, _) = arrived(
+        r#"{"model":"claude-invoke","max_tokens":64,"stream":true,"messages":[]}"#,
+        &[],
+    );
+    let ctx = ReplyCtx {
+        arrived: &arrived,
+        lane: s.lane("claude-invoke").expect("invoke lane"),
+        intent: stream_intent(
+            handler_of(&arrived).expect("handler"),
+            arrived.parsed.as_ref(),
+        ),
+        caller_owned: false,
+        translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+    };
+    let head: &[(&[u8], &[u8])] = &[(b"content-type", invoke::EVENTSTREAM.as_bytes())];
+    let events = events();
+    let initial: Vec<u8> = events[..4].iter().flat_map(chunk).collect();
+    let usage = chunk(&events[4]);
+    let stop = chunk(&events[5]);
+    let mut final_frames = usage.clone();
+    final_frames.extend_from_slice(&stop[..stop.len() - 1]);
+
+    for empty_eof in [false, true] {
+        let mut reply = Reply::new(HOST, &ctx, 200, head);
+        let early = reply.feed(HOST, &ctx, &initial, false, At::default());
+        assert!(String::from_utf8_lossy(&early.bytes).contains("pong"));
+        let boundary = usage.len() - 1;
+        assert!(reply
+            .feed(HOST, &ctx, &final_frames[..boundary], false, At::default())
+            .bytes
+            .is_empty());
+        let (prefix, last) = if empty_eof {
+            let prefix = reply.feed(HOST, &ctx, &final_frames[boundary..], false, At::default());
+            (prefix.bytes.into_owned(), &[][..])
+        } else {
+            (Vec::new(), &final_frames[boundary..])
+        };
+        let terminal = reply.feed(HOST, &ctx, last, true, At::default());
+        let mut tail = prefix;
+        tail.extend_from_slice(&terminal.bytes);
+        let tail = String::from_utf8(tail).expect("SSE");
+        assert_eq!(tail.matches("event: error\n").count(), 1, "{tail}");
+        assert!(tail.contains("event: message_delta\n"), "{tail}");
+        assert!(tail.contains("\"type\":\"api_error\""), "{tail}");
+        assert!(
+            tail.ends_with("\n\n") && !tail.contains("event: message_stop"),
+            "{tail}"
+        );
+        assert_eq!(terminal.verdict, Verdict::Hard);
+        assert_eq!(
+            terminal.fault,
+            Some(Fault::Transient("stream-terminal-error"))
+        );
+        assert!(terminal.done);
+        assert_eq!(
+            terminal.usage_update,
+            crate::exchange::reply::UsageUpdate::Refund
+        );
+        assert_eq!(
+            terminal.units,
+            Units::default(),
+            "an interrupted stream refunds usage"
+        );
+    }
+}
+
+#[test]
+fn a_restated_invoke_error_has_one_length_for_the_final_body() {
+    let s = shaping();
+    let (arrived, _) = arrived(
+        r#"{"model":"claude-invoke","max_tokens":64,"messages":[]}"#,
+        &[],
+    );
+    let ctx = ReplyCtx {
+        arrived: &arrived,
+        lane: s.lane("claude-invoke").expect("invoke lane"),
+        intent: stream_intent(
+            handler_of(&arrived).expect("handler"),
+            arrived.parsed.as_ref(),
+        ),
+        caller_owned: false,
+        translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+    };
+    let body = br#"{"message":"max_tokens: field required"}"#;
+    let old = body.len().to_string();
+    let head: &[(&[u8], &[u8])] = &[
+        (b"content-type", b"application/json"),
+        (b"x-amzn-errortype", b"ValidationException"),
+        (b"Content-Length", old.as_bytes()),
+        (b"CONTENT-LENGTH", b"999"),
+        (b"request-id", b"req_invoke_error"),
+    ];
+    let mut reply = Reply::new(HOST, &ctx, 400, head);
+    let answer = reply.feed(HOST, &ctx, body, true, At::default());
+    let fields = answer.head.expect("refusal head").fields;
+    assert_ne!(answer.bytes.as_ref(), body);
+    assert_eq!(
+        tree::read(&answer.bytes)["error"]["type"],
+        "invalid_request_error"
+    );
+    let lengths: Vec<_> = fields
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map(|(_, value)| value.as_slice())
+        .collect();
+    assert_eq!(lengths, [answer.bytes.len().to_string().as_bytes()]);
+    assert!(fields
+        .iter()
+        .any(|(name, value)| name == "request-id" && value == b"req_invoke_error"));
 }
 
 /// THE KERNEL NEVER SEES THE ENVELOPE: it is no codec
@@ -341,10 +470,10 @@ fn invoke_event_types_cannot_inject_sse_fields() {
     ] {
         let mut transcoder = Transcoder::new();
         let wire = chunk(&json!({"type": kind}));
-        let text = String::from_utf8(transcoder.feed(&wire)).unwrap();
+        let text = String::from_utf8(transcoder.feed(&wire, false)).unwrap();
         assert!(text.starts_with("event: error\ndata: "), "{text}");
         assert_eq!(text.matches("event: ").count(), 1, "{text}");
         assert!(!text.contains("message_stop"), "{text}");
-        assert!(transcoder.feed(&chunk(&events()[0])).is_empty());
+        assert!(transcoder.feed(&chunk(&events()[0]), true).is_empty());
     }
 }

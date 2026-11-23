@@ -2,6 +2,7 @@
 //! (written as the caller's own stream when the caller asked for one).
 
 use crate::codec::cells::{OperationHandler, TranslatedResponse};
+use crate::codec::proto_codec::{with_reader, BodyRefused, CheckedEntropy, PROTO_GEMINI};
 use crate::codec::protocol::{APPLICATION_JSON, KIND_API_ERROR, KIND_NOT_FOUND, TEXT_EVENT_STREAM};
 use crate::sdk::operation::OpVerb;
 use busbar_contract::billing::Billing;
@@ -12,7 +13,6 @@ use super::super::decl;
 use super::super::refuse::{render, Rendered};
 use super::failure::request_id_field;
 use super::wire;
-use super::wire::head_field;
 use crate::codec::drops;
 use crate::codec::translate::{TranslateCodec as _, TranslateRespInput};
 
@@ -140,6 +140,92 @@ fn whole(end: WholeEnd, usage: Option<Billing>, answer: Rendered) -> Whole {
     }
 }
 
+fn synthesized_array(
+    host: &dyn crate::codec::cells::CodecHost,
+    ctx: &WholeCtx<'_>,
+    status: u16,
+    usage: Option<Billing>,
+    element: &[u8],
+) -> Whole {
+    let mut body = Vec::with_capacity(element.len().saturating_add(2));
+    body.push(b'[');
+    body.extend_from_slice(element);
+    body.push(b']');
+    Whole {
+        synthesized: true,
+        ..whole(
+            WholeEnd::Delivered,
+            usage,
+            delivered(host, ctx, status, APPLICATION_JSON.as_bytes(), body),
+        )
+    }
+}
+
+fn native_gemini_array(
+    host: &dyn crate::codec::cells::CodecHost,
+    ctx: &WholeCtx<'_>,
+    status: u16,
+    body: &[u8],
+) -> Whole {
+    use crate::sdk::ir::handle::IrHandle as _;
+
+    let checked = CheckedEntropy::new(host);
+    let read = with_reader(PROTO_GEMINI, |reader| {
+        reader.read_response_body(&checked, body)
+    })
+    .expect("the Gemini protocol has a reader");
+    match read {
+        Ok(ir) => {
+            let failed = ir.stop_reason == Some(crate::codec::ir::IrStopReason::Error);
+            let usage =
+                crate::codec::chat_handle::ChatRespHandle(ir, ctx.translate_cap, false).billing();
+            if failed {
+                whole(
+                    WholeEnd::FailedGeneration,
+                    usage,
+                    internal(host, ctx.ingress, 502),
+                )
+            } else if checked.failed() {
+                whole(
+                    WholeEnd::NotTranslatable,
+                    usage,
+                    internal(host, ctx.ingress, 500),
+                )
+            } else {
+                synthesized_array(host, ctx, status, usage, body)
+            }
+        }
+        Err(BodyRefused::Ir(error))
+            if error.provider_signal.as_deref()
+                != Some(crate::codec::framework::SIGNAL_IR_PARSE) =>
+        {
+            let usage = crate::codec::json::legacy::parse::<Value>(body)
+                .ok()
+                .and_then(|value| {
+                    with_reader(PROTO_GEMINI, |reader| reader.recover_response_usage(&value))
+                        .flatten()
+                })
+                .map(Billing::Tokens);
+            whole(
+                WholeEnd::FailedGeneration,
+                usage,
+                internal(host, ctx.ingress, 502),
+            )
+        }
+        Err(error) => Whole {
+            refused: Some(Refusal {
+                opaque: !matches!(error, BodyRefused::Ir(_)),
+                detail: error_text(&error),
+            }),
+            ..whole(
+                WholeEnd::NotTranslatable,
+                None,
+                internal(host, ctx.ingress, 500),
+            )
+        },
+    }
+}
+
 /// The body over the translation cap: our limit, not the far end's fault, and nothing delivered.
 #[must_use]
 pub fn over_cap(host: &dyn crate::codec::cells::CodecHost, ingress: &str) -> Whole {
@@ -163,6 +249,15 @@ pub fn translate(
     let same_protocol = ctx.ingress == ctx.egress;
     let egress_op = handler(ctx.egress, ctx.operation);
     let ingress_serves = handler(ctx.ingress, ctx.operation).is_some();
+    if same_protocol
+        && ctx.ingress == PROTO_GEMINI
+        && ctx.operation == OpVerb::CHAT
+        && ingress_serves
+        && ctx.wants_stream
+        && ctx.json_array
+    {
+        return native_gemini_array(host, ctx, status, bytes);
+    }
     let mut body_json = crate::codec::json::legacy::parse::<Value>(bytes);
     if ctx.egress == "responses" {
         if let Ok(value) = &mut body_json {
@@ -192,7 +287,7 @@ pub fn translate(
     }
     if let (Ok(rv), Some(eh)) = (&body_json, egress_op) {
         if decl(ctx.ingress).is_some_and(|d| d.codec.is_some()) {
-            match json(host, ctx, status, eh, ingress_serves, same_protocol, rv) {
+            match json(host, ctx, status, eh, ingress_serves, rv) {
                 Ok(Some(w)) => return w,
                 Ok(None) => {}
                 Err(detail) => {
@@ -279,10 +374,10 @@ fn json(
     status: u16,
     eh: &dyn OperationHandler,
     ingress_serves: bool,
-    same_protocol: bool,
     rv: &Value,
 ) -> Result<Option<Whole>, String> {
-    let read = || json_inner(host, ctx, status, eh, ingress_serves, same_protocol, rv);
+    let same_protocol = ctx.ingress == ctx.egress;
+    let read = || json_inner(host, ctx, status, eh, ingress_serves, rv);
     let (answer, dropped) = if same_protocol {
         (read(), Vec::new())
     } else {
@@ -310,12 +405,12 @@ fn json_inner(
     status: u16,
     eh: &dyn OperationHandler,
     ingress_serves: bool,
-    same_protocol: bool,
     rv: &Value,
 ) -> Result<Option<Whole>, String> {
     use crate::sdk::ir::handle::IrHandle as _;
 
     let checked = crate::codec::proto_codec::CheckedEntropy::new(host);
+    let same_protocol = ctx.ingress == ctx.egress;
     let decoded = (ctx.operation == OpVerb::CHAT)
         .then(|| {
             crate::codec::proto_codec::with_reader(ctx.egress, |reader| {
@@ -429,23 +524,21 @@ fn json_inner(
                     if let Some(dialect) = decl(ctx.ingress).and_then(|d| d.dialect()) {
                         dialect.inject_response_metrics(&mut translated, ctx.elapsed_ms);
                     }
-                    let answer = if ctx.json_array && ctx.wants_stream {
-                        // The one-element array, serialized from the translated answer in place.
-                        let body =
-                            crate::codec::json::legacy::to_vec(&[&translated]).unwrap_or_default();
-                        Rendered {
-                            status,
-                            fields: head_field("content-type", APPLICATION_JSON.as_bytes())
-                                .into_iter()
-                                .collect(),
-                            body,
+                    match crate::codec::json::legacy::to_vec(&translated) {
+                        Ok(body) if ctx.json_array && ctx.wants_stream => {
+                            synthesized_array(host, ctx, status, usage, &body)
                         }
-                    } else {
-                        let body =
-                            crate::codec::json::legacy::to_vec(&translated).unwrap_or_default();
-                        delivered(host, ctx, status, APPLICATION_JSON.as_bytes(), body)
-                    };
-                    whole(WholeEnd::Delivered, usage, answer)
+                        Ok(body) => whole(
+                            WholeEnd::Delivered,
+                            usage,
+                            delivered(host, ctx, status, APPLICATION_JSON.as_bytes(), body),
+                        ),
+                        Err(_) => whole(
+                            WholeEnd::NotTranslatable,
+                            usage,
+                            internal(host, ctx.ingress, 500),
+                        ),
+                    }
                 }
                 None => whole(
                     WholeEnd::NotTranslatable,

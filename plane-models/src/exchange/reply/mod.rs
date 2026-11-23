@@ -157,6 +157,18 @@ impl Units {
     }
 }
 
+/// Whether this piece can replace an earlier billable class that it no longer states.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UsageUpdate {
+    /// No change to classes omitted by this piece.
+    #[default]
+    Retain,
+    /// A new accepted cumulative exact snapshot, authoritative for omissions.
+    Snapshot,
+    /// Terminal refund of the usage published for this response.
+    Refund,
+}
+
 /// One piece of the caller's answer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Piece<'a> {
@@ -166,6 +178,8 @@ pub struct Piece<'a> {
     pub bytes: Cow<'a, [u8]>,
     /// The far end's cumulative reported units.
     pub units: Units,
+    /// Whether previous classes can be cleared at the ABI boundary.
+    pub usage_update: UsageUpdate,
     /// What the answer means for the walk.
     pub verdict: Verdict,
     /// What the far end's standing records, when the answer failed.
@@ -198,10 +212,17 @@ enum State {
         /// The far end's head, kept for a same-dialect answer to relay (empty across dialects).
         head: Vec<(Vec<u8>, Vec<u8>)>,
     },
+    GeminiArrayProbe {
+        status: u16,
+        leading: Vec<u8>,
+        head: Vec<(Vec<u8>, Vec<u8>)>,
+    },
     Relay {
         relay: Box<relay::Relay>,
         head: Option<Head>,
         units: Units,
+        /// Once the reply has refunded, later usage frames cannot make it payable again.
+        refunded: bool,
     },
     Done,
 }
@@ -219,6 +240,7 @@ impl std::fmt::Debug for Reply {
         let shape = match &self.state {
             State::Error { .. } => "error",
             State::Whole { .. } => "whole",
+            State::GeminiArrayProbe { .. } => "gemini array probe",
             State::Relay { .. } => "relay",
             State::Done => "done",
         };
@@ -237,15 +259,11 @@ fn json_array(ctx: &ReplyCtx<'_>) -> bool {
 /// states its length, so the caller is sent it under that length; a relayed answer states none and is sent as it is relayed.
 fn answered<'a>(r: Rendered, units: Units, verdict: Verdict, fault: Option<Fault>) -> Piece<'a> {
     let mut fields = r.fields;
-    if !fields
-        .iter()
-        .any(|(n, _)| n.eq_ignore_ascii_case("content-length"))
-    {
-        fields.push((
-            "content-length".to_string(),
-            r.body.len().to_string().into_bytes(),
-        ));
-    }
+    remove_content_length(&mut fields);
+    fields.push((
+        "content-length".to_string(),
+        r.body.len().to_string().into_bytes(),
+    ));
     Piece {
         head: Some(Head {
             status: r.status,
@@ -253,6 +271,7 @@ fn answered<'a>(r: Rendered, units: Units, verdict: Verdict, fault: Option<Fault
         }),
         bytes: Cow::Owned(r.body),
         units,
+        usage_update: UsageUpdate::Retain,
         verdict,
         fault,
         done: true,
@@ -260,6 +279,10 @@ fn answered<'a>(r: Rendered, units: Units, verdict: Verdict, fault: Option<Fault
         synthesized: false,
         tap_fault: None,
     }
+}
+
+fn remove_content_length(fields: &mut Vec<(String, Vec<u8>)>) {
+    fields.retain(|(name, _)| !name.eq_ignore_ascii_case("content-length"));
 }
 
 /// The transient reason a far end's reported generation failure is recorded under.
@@ -316,12 +339,24 @@ impl Reply {
             };
         };
 
-        if relay::takes_whole(
-            ingress,
-            egress,
-            far_is_stream,
-            ctx.intent.wants_stream && !json_array(ctx),
-        ) {
+        if !far_is_stream
+            && ingress == crate::codec::proto_codec::PROTO_GEMINI
+            && egress == ingress
+            && ctx.intent.wants_stream
+            && json_array(ctx)
+            && ctx.arrived.operation == crate::sdk::operation::OpVerb::CHAT
+        {
+            return Reply {
+                state: State::GeminiArrayProbe {
+                    status,
+                    leading: Vec::new(),
+                    head: head.iter().map(|(n, v)| (n.to_vec(), v.to_vec())).collect(),
+                },
+                invoke: None,
+            };
+        }
+
+        if relay::takes_whole(ingress, egress, far_is_stream, ctx.intent.wants_stream) {
             return Reply {
                 state: State::Whole {
                     status,
@@ -359,6 +394,11 @@ impl Reply {
         if ingress == egress {
             wire::relay_far_head(ingress, &mut fields, head);
         }
+        // Framing, edits such as Chat usage opt-out, and in-band errors on a cut can all
+        // change an incremental body after its head has been sent.
+        if far_is_stream {
+            remove_content_length(&mut fields);
+        }
         let mut relay = relay::Relay::new_for_operation(
             relay::RelayCtx {
                 ingress,
@@ -387,6 +427,7 @@ impl Reply {
                 relay: Box::new(relay),
                 head: Some(Head { status, fields }),
                 units: Units::default(),
+                refunded: false,
             },
             invoke: invoke_stream.then(invoke::Transcoder::new),
         }
@@ -407,7 +448,16 @@ impl Reply {
             speech_characters(ctx, &mut piece);
             return piece;
         };
-        let framed = transcoder.feed(bytes);
+        let framed = transcoder.feed(bytes, last);
+        if transcoder.truncated_at_eof() && matches!(self.state, State::Relay { head: Some(_), .. })
+        {
+            self.state = State::Done;
+            return incomplete_invoke(host, ctx, "stream-terminal-error");
+        }
+        if framed.is_empty() && !last {
+            transcoder.reuse(framed);
+            return pending();
+        }
         let piece = {
             let mut p = self.read(host, ctx, &framed, last, at);
             super::cache::enforce_usage(ctx, &mut p);
@@ -415,6 +465,7 @@ impl Reply {
                 head: p.head,
                 bytes: Cow::Owned(p.bytes.into_owned()),
                 units: p.units,
+                usage_update: p.usage_update,
                 verdict: p.verdict,
                 fault: p.fault,
                 done: p.done,
@@ -453,6 +504,52 @@ impl Reply {
                     pending()
                 }
             }
+            State::GeminiArrayProbe {
+                status,
+                leading,
+                head,
+            } => {
+                let token = bytes
+                    .iter()
+                    .copied()
+                    .find(|b| !matches!(*b, b' ' | b'\t' | b'\r' | b'\n'));
+                let fits = bytes.len() <= ctx.translate_cap.saturating_sub(leading.len());
+                if token.is_none() && fits && !last {
+                    leading.extend_from_slice(bytes);
+                    return pending();
+                }
+                let (status, leading, head) =
+                    (*status, std::mem::take(leading), std::mem::take(head));
+                // A native array is already framed. If whitespace alone outruns the probe's
+                // buffer, use the native relay so an array that follows can still pass intact.
+                self.state = if token == Some(b'[') || (token.is_none() && !fits) {
+                    let far_head: Vec<(&[u8], &[u8])> = head
+                        .iter()
+                        .map(|(n, v)| (n.as_slice(), v.as_slice()))
+                        .collect();
+                    let passthrough = ReplyCtx {
+                        intent: StreamIntent {
+                            wants_stream: false,
+                            ..ctx.intent
+                        },
+                        ..*ctx
+                    };
+                    let mut native = Self::new(host, &passthrough, status, &far_head);
+                    if !leading.is_empty() {
+                        let piece = native.read(host, &passthrough, &leading, false, at);
+                        // The native chat usage tap defers every byte of this bounded prefix.
+                        debug_assert!(piece.head.is_none() && piece.bytes.is_empty());
+                    }
+                    native.state
+                } else {
+                    State::Whole {
+                        status,
+                        body: leading,
+                        head,
+                    }
+                };
+                self.read(host, ctx, bytes, last, at)
+            }
             State::Whole { status, body, head } => {
                 if bytes.len() > ctx.translate_cap.saturating_sub(body.len()) {
                     self.state = State::Done;
@@ -471,7 +568,12 @@ impl Reply {
                     .collect();
                 whole_piece(host, ctx, status, &body, &far_head, at)
             }
-            State::Relay { relay, head, units } => {
+            State::Relay {
+                relay,
+                head,
+                units,
+                refunded,
+            } => {
                 let (fed, _) = relay.feed(host, bytes);
                 let mut out: Cow<'a, [u8]> = match fed {
                     relay::Fed::Bytes(b) => b,
@@ -482,9 +584,20 @@ impl Reply {
                 } else {
                     None
                 };
+                let newly_refunded = !*refunded && relay.provider_refunds_usage();
+                *refunded |= newly_refunded;
                 if !last {
-                    if let Some(u) = relay.streamed_usage_update(host) {
-                        *units = Units::of_owned(Some(u), BTreeMap::new());
+                    let mut usage_update = UsageUpdate::Retain;
+                    if newly_refunded {
+                        *units = Units::default();
+                        usage_update = UsageUpdate::Refund;
+                    } else if !*refunded {
+                        if let Some(u) = relay.streamed_usage_update(host) {
+                            *units = Units::of_owned(Some(u), BTreeMap::new());
+                            if units.exact_counts.is_some() {
+                                usage_update = UsageUpdate::Snapshot;
+                            }
+                        }
                     }
                     return Piece {
                         verdict: if head.is_some() {
@@ -495,6 +608,7 @@ impl Reply {
                         head,
                         bytes: out,
                         units: units.clone(),
+                        usage_update,
                         fault: None,
                         done: false,
                         dropped: Vec::new(),
@@ -502,7 +616,7 @@ impl Reply {
                         tap_fault: None,
                     };
                 }
-                let failed_generation = relay.failed_generation(ctx.lane.dialect);
+                let failed_generation = relay.failed_generation();
                 let end = relay.end(host);
                 if !end.bytes.is_empty() {
                     out.to_mut().extend_from_slice(&end.bytes);
@@ -513,7 +627,8 @@ impl Reply {
                 });
 
                 let translate_aborted = end.stream_fault == Some("stream-translate-abort");
-                let bills = end.stream_fault.is_none() || failed_generation || translate_aborted;
+                let bills = !*refunded
+                    && (end.stream_fault.is_none() || failed_generation || translate_aborted);
                 let units = if bills {
                     Units {
                         stated: units.floor,
@@ -522,11 +637,21 @@ impl Reply {
                 } else {
                     Units::default()
                 };
+                let usage_update = if !bills {
+                    UsageUpdate::Refund
+                } else if units.exact_counts.is_some() {
+                    // Incurred work can remain payable on a local translation abort.
+                    // Its accepted exact evidence is still the cumulative snapshot.
+                    UsageUpdate::Snapshot
+                } else {
+                    UsageUpdate::Retain
+                };
                 self.state = State::Done;
                 Piece {
                     head,
                     bytes: out,
                     units,
+                    usage_update,
                     verdict: if fault.is_some() {
                         Verdict::Hard
                     } else {
@@ -546,7 +671,10 @@ impl Reply {
     /// creation stamp and elapsed milliseconds).
     #[must_use]
     pub fn takes_time(&self, last: bool) -> bool {
-        last && matches!(self.state, State::Whole { .. })
+        last && matches!(
+            self.state,
+            State::Whole { .. } | State::GeminiArrayProbe { .. }
+        )
     }
 
     /// CUT the answer: the far end's transfer failed (`transport`) or the kernel's ceiling for it
@@ -557,13 +685,22 @@ impl Reply {
         ctx: &ReplyCtx<'_>,
         transport: bool,
     ) -> Piece<'static> {
+        if matches!(self.state, State::Relay { head: Some(_), .. })
+            && self
+                .invoke
+                .as_ref()
+                .is_some_and(invoke::Transcoder::has_pending_frame)
+        {
+            self.state = State::Done;
+            return incomplete_invoke(host, ctx, "pre-first-byte-transport");
+        }
         let mut piece = match std::mem::replace(&mut self.state, State::Done) {
             State::Done => pending(),
             state @ State::Error { .. } => {
                 self.state = state;
                 self.judge(host, ctx)
             }
-            State::Whole { .. } => {
+            State::Whole { .. } | State::GeminiArrayProbe { .. } => {
                 let w = whole::cut(host, ctx.arrived.dialect);
                 answered(
                     w.answer,
@@ -573,13 +710,25 @@ impl Reply {
                 )
             }
             State::Relay {
-                mut relay, head, ..
+                mut relay,
+                head,
+                refunded,
+                ..
             } => {
                 let cut = relay.cut(host, transport);
+                let (units, usage_update) = if refunded || cut.refund_usage {
+                    (Units::default(), UsageUpdate::Refund)
+                } else {
+                    (
+                        Units::of_owned(cut.usage, BTreeMap::new()),
+                        UsageUpdate::Retain,
+                    )
+                };
                 Piece {
                     head,
                     bytes: Cow::Owned(cut.bytes.unwrap_or_default()),
-                    units: Units::of_owned(cut.usage, BTreeMap::new()),
+                    units,
+                    usage_update,
                     verdict: Verdict::Hard,
                     fault: Some(Fault::Transient(cut.reason)),
                     done: true,
@@ -652,6 +801,19 @@ impl Reply {
             }),
         )
     }
+}
+
+fn incomplete_invoke<'a>(
+    host: &dyn crate::codec::cells::CodecHost,
+    ctx: &ReplyCtx<'_>,
+    reason: &'static str,
+) -> Piece<'a> {
+    answered(
+        whole::cut(host, ctx.arrived.dialect).answer,
+        Units::default(),
+        Verdict::Hard,
+        Some(Fault::Transient(reason)),
+    )
 }
 
 /// THE SPEECH REQUEST-SEAM METER (v1.5.5 `SpeechReq` billing, `Billing::Characters`): a speech answer
@@ -732,14 +894,6 @@ fn whole_piece<'a>(
         status,
         body,
     );
-
-    w.answer
-        .fields
-        .retain(|(n, _)| !n.eq_ignore_ascii_case("content-length"));
-    w.answer.fields.push((
-        "content-length".to_string(),
-        w.answer.body.len().to_string().into_bytes(),
-    ));
 
     let native_id = wire::ingress_relayed_response_header_names(ctx.arrived.dialect)
         .first()

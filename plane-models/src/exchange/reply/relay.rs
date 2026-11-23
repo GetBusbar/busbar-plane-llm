@@ -34,13 +34,8 @@ pub enum ContentType {
 /// 2026-10-27: busbar answers in the caller's dialect AND mode, so that caller reads its stream
 /// synthesised from the body, within one dialect too).
 #[must_use]
-pub fn takes_whole(
-    ingress: &str,
-    egress: &str,
-    far_is_stream: bool,
-    wants_event_stream: bool,
-) -> bool {
-    !far_is_stream && (ingress != egress || wants_event_stream)
+pub fn takes_whole(ingress: &str, egress: &str, far_is_stream: bool, wants_stream: bool) -> bool {
+    !far_is_stream && (ingress != egress || wants_stream)
 }
 
 /// The content type a relayed answer wears.
@@ -106,6 +101,8 @@ pub struct Cut {
     pub reason: &'static str,
     /// The usage the answer had incurred up to the cut.
     pub usage: Option<TokenUsage>,
+    /// A terminal provider error had already made this usage nonpayable.
+    pub refund_usage: bool,
 }
 
 /// THE RELAY of one far-end success answer.
@@ -562,6 +559,7 @@ impl Relay {
                         .map(|framer| framer.finish_for_translate(false)),
                     reason,
                     usage: if keep_usage { usage } else { None },
+                    refund_usage: !keep_usage,
                 };
             }
             let bytes = match self.json_array.as_mut() {
@@ -578,6 +576,7 @@ impl Relay {
                 bytes: Some(bytes),
                 reason: "mid-stream",
                 usage,
+                refund_usage: false,
             };
         }
         self.upstream_failed = had_first && transport;
@@ -589,6 +588,7 @@ impl Relay {
                 "pre-first-byte-transport"
             },
             usage: self.incurred_usage(host),
+            refund_usage: false,
         }
     }
 
@@ -596,15 +596,16 @@ impl Relay {
     /// stop token that reads as one (a Gemini `MALFORMED_FUNCTION_CALL`, a Cohere `ERROR`), which its
     /// reader surfaces as an error beside the reported usage, which is billed.
     #[must_use]
-    pub fn failed_generation(&self, far: &str) -> bool {
+    pub(super) fn failed_generation(&self) -> bool {
         self.translate
             .as_ref()
-            .and_then(|t| t.terminal_error())
-            .is_some_and(|signal| {
-                crate::codec::proto_codec::with_reader(far, |r| r.stop_reason_of_token(signal))
-                    .flatten()
-                    == Some(crate::codec::ir::IrStopReason::Error)
-            })
+            .is_some_and(StreamTranslate::provider_failed_generation)
+    }
+
+    pub(super) fn provider_refunds_usage(&self) -> bool {
+        self.translate
+            .as_ref()
+            .is_some_and(StreamTranslate::provider_refunds_usage)
     }
 
     /// The usage a stream's readers have read so far. A whole answer also exposes
