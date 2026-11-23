@@ -38,6 +38,20 @@ fn an_openai_cap_above_u32_saturates() {
 }
 
 #[test]
+fn a_null_legacy_chat_cap_preserves_the_modern_hook_projection() {
+    for (modern, expected) in [(0, 0), (16, 16), (u64::MAX, u32::MAX)] {
+        let body = json!({
+            "model":"m0","messages":[{"role":"user","content":"hi"}],
+            "max_tokens":null,"max_completion_tokens":modern
+        });
+        assert_eq!(
+            hook_max_tokens("/v1/chat/completions", body),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
 fn the_cap_is_read_under_the_dialects_own_key() {
     let responses = json!({"input": "hi", "max_tokens": 999, "max_output_tokens": 4096});
     assert_eq!(

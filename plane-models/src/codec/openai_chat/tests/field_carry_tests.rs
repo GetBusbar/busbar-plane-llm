@@ -30,6 +30,7 @@ fn openai_carry_request_sampling_and_output_controls() {
         "parallel_tool_calls": false,
         "user": "u1",
         "reasoning_effort": "high",
+        "max_tokens": null,
         "max_completion_tokens": 256
     });
     let ir = OpenAiReader.read_request(&body).expect("read");

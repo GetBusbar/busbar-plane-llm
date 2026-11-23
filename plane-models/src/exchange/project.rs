@@ -64,8 +64,7 @@ struct Unreadable;
 const BEDROCK: &str = "bedrock";
 const BEDROCK_CAP: &str = "/inferenceConfig/maxTokens";
 
-/// The output-cap signal: the dialect's cap key (`max_output_tokens` for responses, `max_tokens` for
-/// every other) off the caller's body, saturated.
+/// The caller's output cap, read with the dialect's field precedence and saturated for projection.
 #[must_use]
 pub fn max_tokens_for(v: &Value, dialect: &str) -> Option<u32> {
     let key = if dialect == RESPONSES {
@@ -73,26 +72,24 @@ pub fn max_tokens_for(v: &Value, dialect: &str) -> Option<u32> {
     } else {
         "max_tokens"
     };
-    v.get(key)
-        .or_else(|| {
-            if dialect == "openai" {
-                v.get("max_completion_tokens")
-            } else {
-                None
-            }
-        })
-        .and_then(Value::as_u64)
-        .or_else(|| {
-            if dialect == BEDROCK {
-                v.pointer(BEDROCK_CAP).and_then(Value::as_u64)
-            } else if dialect == "gemini" {
-                v.pointer("/generationConfig/maxOutputTokens")
-                    .and_then(Value::as_u64)
-            } else {
-                None
-            }
-        })
-        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+    let cap = if dialect == "openai" {
+        v.as_object()
+            .and_then(crate::codec::openai_chat::output_cap)
+            .map(|(_, limit)| limit)
+    } else {
+        v.get(key).and_then(Value::as_u64)
+    };
+    cap.or_else(|| {
+        if dialect == BEDROCK {
+            v.pointer(BEDROCK_CAP).and_then(Value::as_u64)
+        } else if dialect == "gemini" {
+            v.pointer("/generationConfig/maxOutputTokens")
+                .and_then(Value::as_u64)
+        } else {
+            None
+        }
+    })
+    .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
 }
 
 /// The facts the operation's reader reads off `arrived`; `Ok(None)` when there is no reader or no
