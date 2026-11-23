@@ -153,7 +153,7 @@ enum Stage {
 pub struct Native {
     op: Operation,
     create: Option<Create>,
-    body: Vec<u8>,
+    body: bytes::Bytes,
     recovery: bool,
     stage: Stage,
     caller: Vec<(String, Vec<u8>)>,
@@ -443,7 +443,7 @@ pub fn request(
     let mut native = Native {
         op: Operation::Create,
         create: None,
-        body: Vec::new(),
+        body: bytes::Bytes::new(),
         recovery: false,
         stage: Stage::Done,
         caller,
@@ -505,8 +505,7 @@ pub fn request(
                 put_rendered(out, &refusal(&host, 400, "native model is not enabled"))?;
                 return Ok(native);
             };
-            native.body.reserve_exact(body.len());
-            native.body.extend_from_slice(body);
+            native.body = bytes::Bytes::copy_from_slice(body);
             let opt_in = opt_in.clone();
             let previous = create.previous_interaction_id;
             native.create = Some(create);

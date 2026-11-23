@@ -114,23 +114,34 @@ pub fn prepare_create(
     lane: &Lane,
     opt_in: &NativeModel,
     create: &Create,
-    body: Vec<u8>,
+    body: impl Into<bytes::Bytes>,
     continuation: Option<Continuation<'_>>,
 ) -> Result<FarRequest, &'static str> {
+    let body: bytes::Bytes = body.into();
     let pristine = check_create(lane, opt_in, create, &body, continuation)?;
     let body = if pristine {
         body
     } else {
-        let model = crate::codec::json::legacy::to_vec(&lane.wire_model())
-            .map_err(|_| "cannot encode selected native model")?;
-        spans::apply_top(&body, &[Edit::Set("model", Cow::Borrowed(&model))])
-            .ok_or("cannot splice selected native model")?
+        spans::apply_top(
+            &body,
+            &[Edit::Set(
+                "model",
+                Cow::Owned(
+                    crate::codec::json::legacy::to_vec(&lane.wire_model())
+                        .map_err(|_| "cannot encode selected native model")?,
+                ),
+            )],
+        )
+        .ok_or("cannot splice selected native model")?
+        .into()
     };
+    let mut target = String::with_capacity(CREATE_TARGET.len());
+    target.push_str(CREATE_TARGET);
     Ok(FarRequest {
         verb: "POST",
-        target: CREATE_TARGET.into(),
+        target,
         fields: default_fields(lane, create.stream)?,
-        body: body.into(),
+        body,
         pristine,
         dropped_controls: Vec::new(),
     })
