@@ -30,7 +30,7 @@ use busbar_contract::spans::{self, Edit};
 pub const PROTOCOL: &str = "bedrock-invoke";
 
 /// The dialect the envelope carries: its bodies, events and usage are that dialect's own.
-pub const CARRIED: &str = "anthropic";
+pub const CARRIED: &str = crate::codec::registry::INVOKE_BODY;
 
 /// The API version the envelope's body states, as the JSON string it is stated in.
 const VERSION_JSON: &[u8] = b"\"bedrock-2023-05-31\"";

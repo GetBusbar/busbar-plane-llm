@@ -122,7 +122,7 @@ macro_rules! leaf_handles {
         }
     };
     (@fill EmbeddingsRespHandle, $host:ident, $proto:ident, $ir:expr) => {
-        super::cohere::handler::embeddings_response_with_id($host, $proto, $ir)
+        super::registry::embeddings_with_id($host, $proto, $ir)
     };
     (@fill $other:ident, $host:ident, $proto:ident, $ir:expr) => {
         None
@@ -132,7 +132,7 @@ macro_rules! leaf_handles {
             use busbar_contract::json::JsonValueTrait as _;
             // Gemini's `:batchEmbedContents` request is `requests[]`; its answer is the batch shape.
             self.0.batched = request
-                .get(crate::codec::gemini::FIELD_REQUESTS)
+                .get(crate::codec::keys::REQUESTS)
                 .is_some_and(|r| r.is_array());
         }
     };
@@ -164,7 +164,7 @@ macro_rules! leaf_handles {
     (@representable $other:ident) => {};
     (@prepare_model TranscriptionReqHandle, $ir:expr, $proto:ident, $model:ident) => {
         // OpenAI transcription writes multipart, whose model cannot be stamped as JSON later.
-        if $proto == super::proto_codec::PROTO_OPENAI {
+        if super::registry::multipart_transcription($proto) {
             $model.clone_into(&mut $ir.model);
         }
     };
@@ -212,7 +212,7 @@ macro_rules! leaf_handles {
 /// reconstructed.
 fn transcription_format_refusal(request: &TranscriptionReq, target: &str) -> Option<String> {
     let format = request.response_format.as_deref()?;
-    if target == crate::codec::proto_codec::PROTO_OPENAI || !matches!(format, "srt" | "vtt") {
+    if super::registry::multipart_transcription(target) || !matches!(format, "srt" | "vtt") {
         return None;
     }
     // TODO(cold): the refusal names the transcript format the target cannot carry.

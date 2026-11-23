@@ -5,6 +5,7 @@
 //! protocol's Reader/Writer maps to and from, so any ingress can reach any backend losslessly (see
 //! `docs/adr/0005-ir-fidelity.md`).
 
+pub(crate) mod arrival;
 pub mod audio;
 pub mod drops;
 pub mod embeddings;
@@ -13,6 +14,7 @@ mod facts_impl;
 pub mod image;
 pub mod moderation;
 pub mod open_class;
+pub(crate) mod projection;
 pub(crate) mod prompt_cache;
 pub mod rerank;
 /// IR-18: the busbar signature-provenance envelope for client carriers with no origin field.

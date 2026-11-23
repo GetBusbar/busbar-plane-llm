@@ -162,7 +162,11 @@ impl ProviderKeys {
         dialect: &str,
         invoke: bool,
     ) -> Result<Vec<SetOption>, String> {
-        let list = options::catalogue(if invoke { "bedrock" } else { dialect });
+        let list = options::catalogue(if invoke {
+            crate::codec::registry::INVOKE_SIGNER
+        } else {
+            dialect
+        });
         let mut named = Map::new();
         for (key, value) in &self.rest {
             let known = list.iter().any(|o| match o.place {
@@ -173,7 +177,15 @@ impl ProviderKeys {
                 named.insert(key.clone(), value.clone());
             }
         }
-        let set = options::read(member, if invoke { "bedrock" } else { dialect }, &named)?;
+        let set = options::read(
+            member,
+            if invoke {
+                crate::codec::registry::INVOKE_SIGNER
+            } else {
+                dialect
+            },
+            &named,
+        )?;
         Ok(set
             .into_iter()
             .filter(|o| invoke || !o.invoke_only)

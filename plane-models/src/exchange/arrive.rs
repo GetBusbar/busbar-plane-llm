@@ -8,8 +8,8 @@ use crate::sdk::operation::OpVerb;
 use serde_json::Value;
 
 use super::decl;
-use crate::codec::gemini::STREAM_QUERY;
-use crate::codec::proto_codec::{PROTO_BEDROCK, PROTO_GEMINI};
+pub use crate::codec::ir::arrival::{percent_decode, PathModel};
+use crate::codec::ir::arrival::{ModelSource, PathError};
 use crate::codec::DECLS;
 
 /// Why an arrival was refused. The values are stable and never zero; none is renumbered.
@@ -58,31 +58,6 @@ pub struct Declined {
     /// `arrive`, so the kernel judges the caller's identity and grant over it first and renders this
     /// refusal before admission (the ad-hoc route's governance guard runs before the mismatch is answered).
     pub entry: Option<String>,
-}
-
-/// Where the model came from, when the URL names it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PathModel {
-    /// The caller asked for a stream.
-    pub stream: bool,
-    /// The stream is a JSON array rather than an event stream (gemini asked without the query's event-stream switch).
-    pub json_array: bool,
-    /// The API version the dialect's own model-not-found sentence names, when it has one.
-    pub model_not_found_version: Option<&'static str>,
-}
-
-impl PathModel {
-    /// The dialect's own model-not-found sentence for `model`, when it has one: written only when a
-    /// refusal reads it.
-    #[must_use]
-    pub fn model_not_found_message(&self, model: &str) -> Option<String> {
-        let version = self.model_not_found_version?;
-        // TODO(cold): failure text naming the model; build it in the central cold module.
-        Some(format!(
-            "models/{model} is not found for API version {version}, \
-             or is not supported for the task you are trying to perform."
-        ))
-    }
 }
 
 /// An arrival the plane will serve.
@@ -160,15 +135,6 @@ pub fn envelope_for(path: &str) -> &'static str {
     residual(path)
         .or_else(|| DECLS.iter().find(|d| d.residual_default).map(|d| d.name))
         .unwrap_or("")
-}
-
-/// `%XX` decoding of a path segment; a malformed escape is left as it was. Invalid UTF-8
-/// produced by a valid escape (e.g. `%FF`) is replaced with U+FFFD.
-#[must_use]
-pub fn percent_decode(s: &str) -> String {
-    percent_encoding::percent_decode_str(s)
-        .decode_utf8_lossy()
-        .into_owned()
 }
 
 fn declined(
@@ -302,10 +268,8 @@ pub fn arrive(
             }
         }
     }
-    match proto {
-        PROTO_GEMINI => gemini_arrival(path, query, fields, body),
-        PROTO_BEDROCK => bedrock_arrival(path, query, fields, body),
-        _ => body_arrival(
+    match crate::codec::registry::model_source(d, path, query, body) {
+        Ok(ModelSource::Body) => body_arrival(
             proto,
             path,
             query,
@@ -314,6 +278,30 @@ pub fn arrive(
             None,
             catalogue.default_model(),
         ),
+        Ok(ModelSource::BodyWithHint(model)) => {
+            body_arrival(proto, path, query, fields, body, Some(model), None)
+        }
+        Ok(ModelSource::Path {
+            model,
+            operation,
+            facts,
+        }) => path_model_arrival(proto, path, query, fields, body, model, operation, facts),
+        Err(PathError::NotFound(message)) => Err(path_not_found(path, || message)),
+        Err(PathError::Unsupported) => Err(declined(
+            Decline::UnsupportedOperation,
+            404,
+            proto,
+            KIND_NOT_FOUND,
+            ENDPOINT_UNSUPPORTED,
+        )),
+        Err(PathError::InvalidInvoke(message)) => Err(declined(
+            Decline::InvokeBody,
+            400,
+            proto,
+            KIND_INVALID_REQUEST,
+            message,
+        )),
+        Err(PathError::NoResource) => Err(no_resource(path)),
     }
 }
 
@@ -414,22 +402,6 @@ fn body_arrival(
     })
 }
 
-fn query_asks_events(query: &str) -> bool {
-    query
-        .split('&')
-        .any(|pair| pair.split_once('=') == Some(STREAM_QUERY))
-}
-
-fn gemini_api_version(path: &str) -> &'static str {
-    if path.starts_with("/v1beta/") {
-        "v1beta"
-    } else if path.starts_with("/v1/") {
-        "v1"
-    } else {
-        "v1beta"
-    }
-}
-
 /// The not-found a path-model dialect answers for its own URL space: its native sentence when it has
 /// one, else the router's.
 fn path_not_found(path: &str, native: impl FnOnce() -> String) -> Declined {
@@ -451,128 +423,6 @@ fn path_not_found(path: &str, native: impl FnOnce() -> String) -> Declined {
             "the requested resource was not found",
         )
     }
-}
-
-/// GEMINI: `…/models/{model}:{action}`.
-fn gemini_arrival(
-    path: &str,
-    query: Option<&str>,
-    fields: HeadFields<'_>,
-    body: &[u8],
-) -> Result<Arrived, Declined> {
-    let rest = percent_decode(path.split("/models/").nth(1).unwrap_or(""));
-    let api_version = gemini_api_version(path);
-    let (model, action) = match rest.rsplit_once(':') {
-        Some((m, a)) if !m.is_empty() && !a.is_empty() => (m.to_string(), a.to_string()),
-        _ => {
-            // TODO(cold): failure text naming the path; build it in the central cold module.
-            return Err(path_not_found(path, || {
-                format!(
-                    "Invalid resource path: models/{rest} is not found for API version {api_version}."
-                )
-            }));
-        }
-    };
-    let operation = decl(PROTO_GEMINI)
-        .and_then(|d| d.handler)
-        .and_then(|rh| rh.resolve_operation(path, body));
-    let Some(operation) = operation else {
-        // TODO(cold): failure text naming the model and action; build it in the central cold module.
-        return Err(path_not_found(path, || {
-            format!(
-                "models/{model} is not found for API version {api_version}, \
-                 or is not supported for {action}."
-            )
-        }));
-    };
-    let stream = action == "streamGenerateContent";
-    let json_array = stream && !query.is_some_and(query_asks_events);
-    let facts = PathModel {
-        stream,
-        json_array,
-        model_not_found_version: Some(api_version),
-    };
-    path_model_arrival(
-        PROTO_GEMINI,
-        path,
-        query,
-        fields,
-        body,
-        model,
-        operation,
-        facts,
-    )
-}
-
-/// BEDROCK: `/model/{id}/converse`, `/converse-stream` and `/invoke`.
-fn bedrock_arrival(
-    path: &str,
-    query: Option<&str>,
-    fields: HeadFields<'_>,
-    body: &[u8],
-) -> Result<Arrived, Declined> {
-    let rh = decl(PROTO_BEDROCK).and_then(|d| d.handler);
-    let model_id = rh
-        .and_then(|rh| rh.path_model(path))
-        .map(percent_decode)
-        .unwrap_or_default();
-    let unsupported = || {
-        declined(
-            Decline::UnsupportedOperation,
-            404,
-            PROTO_BEDROCK,
-            KIND_NOT_FOUND,
-            ENDPOINT_UNSUPPORTED,
-        )
-    };
-    let converse = |suffix: &str, stream: bool| {
-        let op =
-            rh.and_then(|rh| rh.resolve_operation(&format!("/model/{model_id}/{suffix}"), body));
-        match op {
-            Some(op) => path_model_arrival(
-                PROTO_BEDROCK,
-                path,
-                query,
-                fields,
-                body,
-                model_id.clone(),
-                op,
-                PathModel {
-                    stream,
-                    json_array: false,
-                    model_not_found_version: None,
-                },
-            ),
-            None => Err(unsupported()),
-        }
-    };
-    if path.ends_with("/converse") {
-        return converse("converse", false);
-    }
-    if path.ends_with("/converse-stream") {
-        return converse("converse-stream", true);
-    }
-    if path.ends_with("/invoke") {
-        let Some(_operation) = rh.and_then(|rh| rh.resolve_operation(path, body)) else {
-            return Err(declined(
-                Decline::InvokeBody,
-                400,
-                PROTO_BEDROCK,
-                KIND_INVALID_REQUEST,
-                "InvokeModel body is not a supported operation (expected inputText or textToImageParams).",
-            ));
-        };
-        return body_arrival(
-            PROTO_BEDROCK,
-            path,
-            query,
-            fields,
-            body,
-            Some(model_id),
-            None,
-        );
-    }
-    Err(no_resource(path))
 }
 
 /// The path-model carry: the URL's facts (`model`, `stream`, and when asked the array-stream shim key)

@@ -164,10 +164,8 @@ pub fn translate(
     let egress_op = handler(ctx.egress, ctx.operation);
     let ingress_serves = handler(ctx.ingress, ctx.operation).is_some();
     let mut body_json = crate::codec::json::legacy::parse::<Value>(bytes);
-    if ctx.egress == "responses" {
-        if let Ok(value) = &mut body_json {
-            crate::codec::openai_responses::tool_usage::mask_ambiguous(bytes, value);
-        }
+    if let Ok(value) = &mut body_json {
+        crate::codec::registry::mask_ambiguous_usage(ctx.egress, bytes, value);
     }
     let mut refused = None;
     if body_json.is_err() {

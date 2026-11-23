@@ -87,6 +87,10 @@ fn residual_claims(path: &str) -> Option<crate::codec::protocol::ClaimStrength> 
 
 /// OpenAI's protocol declaration.
 pub const DECL: ProtocolDecl = ProtocolDecl {
+    projection: crate::codec::ir::projection::Projection {
+        alternate_cap: Some("max_completion_tokens"),
+        ..crate::codec::ir::projection::MESSAGES
+    },
     name: VENDOR_NAME,
     codec: dialect_codec!(VENDOR_NAME),
     handler: Some(&handler::OpenAiRequestHandler),

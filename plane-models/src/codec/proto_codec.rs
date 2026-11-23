@@ -119,6 +119,10 @@ impl BodyRefused {
 /// ProtocolReader extracts signals from wire responses (Stage 1a + 1b): provider-specific
 /// normalizers that feed the breaker's Stage 2 classifier.
 pub trait ProtocolReader: Send + Sync {
+    /// Decode the failure carried in a binary frame header.
+    fn framed_error_class(&self, _code: &str) -> busbar_contract::upstream::StatusClass {
+        busbar_contract::upstream::StatusClass::ServerError
+    }
     /// Extract raw error info from HTTP response without classifying.
     fn extract_error(
         &self,

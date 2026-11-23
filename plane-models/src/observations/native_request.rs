@@ -386,7 +386,11 @@ struct TextContent {
 }
 
 fn validate_lane(lane: &Lane, opt_in: &NativeModel) -> Result<(), &'static str> {
-    if lane.dialect != "gemini" || lane.invoke || lane.path.is_some() || lane.path_base.is_some() {
+    if lane.dialect != crate::codec::registry::INTERACTIONS_DIALECT
+        || lane.invoke
+        || lane.path.is_some()
+        || lane.path_base.is_some()
+    {
         return Err("native interactions require an unmodified Gemini lane");
     }
     if lane.model.is_empty() || lane.wire_model().is_empty() || lane.wire_model().len() > 256 {

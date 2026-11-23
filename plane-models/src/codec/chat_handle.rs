@@ -539,7 +539,7 @@ pub(crate) fn inspect_response_usage(
             );
             return Err(UsageTapFault::UnknownProtocol);
         };
-        if ingress_protocol == "anthropic"
+        if super::registry::requires_unique_json(ingress_protocol)
             && crate::codec::json::validate_unique_json(body).is_err()
         {
             return Err(UsageTapFault::BadJson);
@@ -556,9 +556,7 @@ pub(crate) fn inspect_response_usage(
                 return Err(UsageTapFault::BadJson);
             }
         };
-        if ingress_protocol == "responses" {
-            super::openai_responses::tool_usage::mask_ambiguous(body, &mut v);
-        }
+        super::registry::mask_ambiguous_usage(ingress_protocol, body, &mut v);
         match p.reader().read_response(host, &v) {
             Ok(ir) => Ok(Some(ir.usage.to_token_usage())),
             Err(e) => {
@@ -614,9 +612,7 @@ impl OperationHandler for ChatOperation {
         body: &[u8],
     ) -> Option<Billing> {
         let mut value = crate::codec::json::legacy::parse::<Value>(body).ok()?;
-        if self.0 == "responses" {
-            super::openai_responses::tool_usage::mask_ambiguous(body, &mut value);
-        }
+        super::registry::mask_ambiguous_usage(self.0, body, &mut value);
         let body = value;
         let protocol = self.proto()?;
         let reader = protocol.reader();
@@ -675,7 +671,7 @@ impl OperationHandler for ChatOperation {
         host: &dyn crate::codec::cells::CodecHost,
         wire: &[u8],
     ) -> Result<Box<dyn IrHandle>, CodecError> {
-        if self.0 == "anthropic" {
+        if super::registry::requires_unique_json(self.0) {
             crate::codec::json::validate_unique_json(wire).map_err(|_| {
                 CodecError::Malformed("ambiguous or malformed provider JSON".into())
             })?;

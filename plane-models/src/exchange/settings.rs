@@ -18,7 +18,7 @@ use crate::codec::DECLS;
 use crate::options::{self, SetOption};
 
 /// The dialect a provider speaks when it names none.
-const DEFAULT_PROTOCOL: &str = "anthropic";
+use crate::codec::registry::DEFAULT_PROVIDER as DEFAULT_PROTOCOL;
 /// The member of the settings that switches the webhook receivers on.
 const SECTION: &str = "webhooks";
 /// The connection-library fields of a provider entry (ARCH D2: the destination, the credential binding,

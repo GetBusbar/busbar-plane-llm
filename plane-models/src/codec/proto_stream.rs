@@ -205,7 +205,9 @@ impl StreamTranslate {
         data: &serde_json::Value,
         out: &mut Vec<u8>,
     ) {
-        if self.egress.name_static() == "responses" && self.message_stopped {
+        if super::registry::has_terminal_usage_snapshot(self.egress.name_static())
+            && self.message_stopped
+        {
             return;
         }
         let ingress_name = self.ingress.name_static();
@@ -566,7 +568,7 @@ impl StreamTranslate {
     // The ordinary metering carrier keeps completed-call facts even if no final usage frame
     // arrives. Both stream paths use the same bounded provider-owned accumulator.
     fn capture_responses_calls(&mut self, event: &str, data: &serde_json::Value) {
-        if self.egress.name_static() == "responses"
+        if super::registry::has_terminal_usage_snapshot(self.egress.name_static())
             && self.decode.responses_tool_calls.observe(event, data)
         {
             let mut usage = self.last_usage.clone().unwrap_or_default();
@@ -593,7 +595,9 @@ impl StreamTranslate {
         event_type: &str,
         data: &serde_json::Value,
     ) {
-        if self.egress.name_static() == "responses" && self.message_stopped {
+        if super::registry::has_terminal_usage_snapshot(self.egress.name_static())
+            && self.message_stopped
+        {
             return;
         }
         let events =
@@ -602,7 +606,7 @@ impl StreamTranslate {
                 .read_response_events(host, event_type, data, &mut self.decode);
         self.recover_unread_stream_usage(event_type, data, &events);
         for ev in events {
-            if self.egress.name_static() == "responses"
+            if super::registry::has_terminal_usage_snapshot(self.egress.name_static())
                 && matches!(ev, crate::codec::ir::IrStreamEvent::MessageStop)
             {
                 self.message_stopped = true;
@@ -872,7 +876,7 @@ impl StreamTranslate {
             if let Some(error) = error {
                 // TODO(cold): an AWS error frame with no code or message still names its failure.
                 let err = IrError {
-                    class: crate::codec::bedrock::stream_error_class(&event_type),
+                    class: self.egress.reader().framed_error_class(&event_type),
                     provider_signal: error
                         .message
                         .or(error.code)
@@ -979,7 +983,7 @@ impl StreamTranslate {
             if data.is_empty() || data == SSE_DONE_SENTINEL {
                 continue;
             }
-            if self.egress.name_static() == "anthropic"
+            if super::registry::requires_unique_json(self.egress.name_static())
                 && crate::codec::json::validate_unique_json(data.as_bytes())
                     .is_err_and(|e| e.is_data())
             {
@@ -998,12 +1002,11 @@ impl StreamTranslate {
                     self.abort();
                     break;
                 };
-                if self.egress.name_static() == "responses" {
-                    super::openai_responses::tool_usage::mask_ambiguous_event(
-                        data.as_bytes(),
-                        &mut value,
-                    );
-                }
+                super::registry::mask_ambiguous_event(
+                    self.egress.name_static(),
+                    data.as_bytes(),
+                    &mut value,
+                );
                 self.translate_event(host, event_type, &value, &mut out);
                 continue;
             }
@@ -1022,12 +1025,11 @@ impl StreamTranslate {
                 else {
                     continue;
                 };
-                if self.egress.name_static() == "responses" {
-                    super::openai_responses::tool_usage::mask_ambiguous_event(
-                        data.as_bytes(),
-                        &mut value,
-                    );
-                }
+                super::registry::mask_ambiguous_event(
+                    self.egress.name_static(),
+                    data.as_bytes(),
+                    &mut value,
+                );
                 self.extract_usage_only(host, event_type, &value);
             }
 

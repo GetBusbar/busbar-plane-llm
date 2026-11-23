@@ -6,6 +6,7 @@
 //! own tests.
 
 pub mod handler;
+mod projection;
 #[rustfmt::skip]
 #[path = "map.gen.rs"]
 mod map;
@@ -110,6 +111,10 @@ fn residual_claims(path: &str) -> Option<crate::codec::protocol::ClaimStrength> 
 }
 
 pub const DECL: ProtocolDecl = ProtocolDecl {
+    projection: crate::codec::ir::projection::Projection {
+        block: projection::block_text,
+        ..crate::codec::ir::projection::MESSAGES
+    },
     name: VENDOR_NAME,
     codec: dialect_codec!(VENDOR_NAME),
     handler: Some(&handler::AnthropicRequestHandler),

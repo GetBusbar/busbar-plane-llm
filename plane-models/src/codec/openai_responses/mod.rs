@@ -36,6 +36,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 mod map;
 pub mod handler;
 mod origin;
+mod projection;
 mod reader;
 mod response_id;
 mod slots;
@@ -69,6 +70,12 @@ fn residual_claims(path: &str) -> Option<crate::codec::protocol::ClaimStrength> 
 /// The `/v1/responses` declaration. Shares OpenAI's `call_…` tool-id shape but declares its own
 /// name, since a metric label is a protocol's own.
 pub const DECL: ProtocolDecl = ProtocolDecl {
+    projection: crate::codec::ir::projection::Projection {
+        block: projection::block_text,
+        cap: "max_output_tokens",
+        turns: crate::codec::ir::projection::Turns::Input,
+        ..crate::codec::ir::projection::MESSAGES
+    },
     name: VENDOR_NAME,
     codec: dialect_codec!(VENDOR_NAME),
     handler: Some(&handler::ResponsesRequestHandler),
@@ -307,14 +314,14 @@ const STATUS_FAILED: &str = "failed";
 const STATUS_INCOMPLETE: &str = "incomplete";
 
 /// Output item `type` values on the `/v1/responses` wire.
-pub const ITEM_TYPE_FUNCTION_CALL: &str = "function_call";
+pub const ITEM_TYPE_FUNCTION_CALL: &str = keys::FUNCTION_CALL;
 const ITEM_TYPE_MESSAGE: &str = keys::MESSAGE;
 /// A provider-run web search's output item.
 const ITEM_TYPE_WEB_SEARCH_CALL: &str = "web_search_call";
 pub const ITEM_TYPE_REASONING: &str = keys::REASONING;
 
 /// Content part `type` values on the `/v1/responses` wire.
-pub const CONTENT_TYPE_OUTPUT_TEXT: &str = "output_text";
+pub const CONTENT_TYPE_OUTPUT_TEXT: &str = keys::OUTPUT_TEXT;
 const CONTENT_TYPE_REASONING_TEXT: &str = "reasoning_text";
 const CONTENT_TYPE_INPUT_TEXT: &str = "input_text";
 

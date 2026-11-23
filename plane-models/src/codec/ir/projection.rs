@@ -11,24 +11,60 @@ use crate::sdk::ir::facts::OPAQUE_CONTENT_MARKER;
 use serde_json::Value;
 
 use crate::codec::keys;
-use crate::codec::openai_responses::{
-    read_reasoning_encrypted_content, read_reasoning_text, CONTENT_TYPE_OUTPUT_TEXT,
-    ITEM_TYPE_FUNCTION_CALL, ITEM_TYPE_REASONING,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Turns {
+    Messages,
+    Input,
+    Contents,
+}
+
+/// The raw-body grammar used when a request cannot be decoded into a full chat IR.
+pub(crate) struct Projection {
+    pub turns: Turns,
+    pub block: fn(&Value) -> BlockText<'_>,
+    pub cap: &'static str,
+    pub alternate_cap: Option<&'static str>,
+    pub nested_cap: Option<&'static str>,
+}
+
+pub(crate) const MESSAGES: Projection = Projection {
+    turns: Turns::Messages,
+    block: generic_block_text,
+    cap: "max_tokens",
+    alternate_cap: None,
+    nested_cap: None,
 };
-use crate::codec::proto_codec::{PROTO_ANTHROPIC, PROTO_BEDROCK, PROTO_GEMINI, PROTO_RESPONSES};
+
+fn grammar(name: &str) -> &'static Projection {
+    crate::codec::decl_of(name).map_or(&MESSAGES, |d| &d.projection)
+}
+
+pub(crate) fn max_tokens_for(v: &Value, dialect: &str) -> Option<u32> {
+    let grammar = grammar(dialect);
+    v.get(grammar.cap)
+        .or_else(|| grammar.alternate_cap.and_then(|key| v.get(key)))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            grammar
+                .nested_cap
+                .and_then(|p| v.pointer(p))
+                .and_then(Value::as_u64)
+        })
+        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+}
 
 /// What the raw body shows a hook.
-pub(super) struct RawView {
-    pub(super) turn_count: usize,
-    pub(super) text_chars: usize,
-    pub(super) has_tools: bool,
-    pub(super) system: Option<String>,
-    pub(super) turns: Vec<(String, String)>,
-    pub(super) end_user: Option<String>,
+pub(crate) struct RawView {
+    pub(crate) turn_count: usize,
+    pub(crate) text_chars: usize,
+    pub(crate) has_tools: bool,
+    pub(crate) system: Option<String>,
+    pub(crate) turns: Vec<(String, String)>,
+    pub(crate) end_user: Option<String>,
 }
 
 /// A block's screenable text.
-enum BlockText<'a> {
+pub(crate) enum BlockText<'a> {
     Text(Cow<'a, str>),
     Redacted,
     None,
@@ -54,70 +90,30 @@ impl<'a> BlockText<'a> {
 
 /// The body's conversation-turn array: `contents` (gemini), a list `input` (responses), else
 /// `messages`.
-fn conversation_turns<'a>(v: &'a Value, dialect: &str) -> Option<&'a Vec<Value>> {
-    let key = match dialect {
-        PROTO_GEMINI => "contents",
-        PROTO_RESPONSES => keys::INPUT,
+fn conversation_turns<'a>(v: &'a Value, dialect: &Projection) -> Option<&'a Vec<Value>> {
+    let key = match dialect.turns {
+        Turns::Contents => "contents",
+        Turns::Input => keys::INPUT,
         _ => keys::MESSAGES,
     };
     v.get(key).and_then(Value::as_array)
 }
 
 /// The turn count; a responses bare-string `input` is one turn.
-fn turn_count(v: &Value, dialect: &str) -> usize {
+fn turn_count(v: &Value, dialect: &Projection) -> usize {
     match conversation_turns(v, dialect) {
         Some(turns) => turns.len(),
         None => usize::from(
-            dialect == PROTO_RESPONSES && v.get(keys::INPUT).and_then(Value::as_str).is_some(),
+            dialect.turns == Turns::Input && v.get(keys::INPUT).and_then(Value::as_str).is_some(),
         ),
     }
 }
 
 /// A block carrying a plain `text` string.
-fn generic_block_text(b: &Value) -> BlockText<'_> {
+pub(crate) fn generic_block_text(b: &Value) -> BlockText<'_> {
     match b.get(keys::TEXT).and_then(Value::as_str) {
         Some(t) => BlockText::Text(Cow::Borrowed(t)),
         None => BlockText::None,
-    }
-}
-
-/// A block's text in `dialect`'s wire shapes, reasoning included, opaque reasoning marked.
-fn block_text<'a>(b: &'a Value, dialect: &str) -> BlockText<'a> {
-    match dialect {
-        PROTO_ANTHROPIC => match b.get(keys::TYPE).and_then(Value::as_str) {
-            Some(keys::THINKING) => match b.get(keys::THINKING).and_then(Value::as_str) {
-                Some(t) => BlockText::Text(Cow::Borrowed(t)),
-                None => BlockText::None,
-            },
-            Some("redacted_thinking") => BlockText::Redacted,
-            _ => generic_block_text(b),
-        },
-        PROTO_BEDROCK => {
-            if let Some(t) = b
-                .pointer("/reasoningContent/reasoningText/text")
-                .and_then(Value::as_str)
-            {
-                BlockText::Text(Cow::Borrowed(t))
-            } else if b.pointer("/reasoningContent/redactedContent").is_some() {
-                BlockText::Redacted
-            } else {
-                generic_block_text(b)
-            }
-        }
-        PROTO_RESPONSES => match b.get(keys::TYPE).and_then(Value::as_str) {
-            Some(ITEM_TYPE_REASONING) => {
-                let text = read_reasoning_text(b);
-                if !text.is_empty() {
-                    BlockText::Text(text)
-                } else if read_reasoning_encrypted_content(b).is_some() {
-                    BlockText::Redacted
-                } else {
-                    BlockText::None
-                }
-            }
-            _ => generic_block_text(b),
-        },
-        _ => generic_block_text(b),
     }
 }
 
@@ -132,7 +128,7 @@ fn append_pieces(out: &mut String, pieces: impl Iterator<Item = impl AsRef<str>>
 }
 
 /// A gemini Content object's `parts[].text`, joined by newlines.
-fn gemini_parts(c: &Value) -> String {
+fn parts_text(c: &Value) -> String {
     let mut text = String::new();
     if let Some(parts) = c.get("parts").and_then(Value::as_array) {
         append_pieces(
@@ -146,7 +142,7 @@ fn gemini_parts(c: &Value) -> String {
 }
 
 /// A gemini Content object's `parts[].text` characters.
-fn gemini_parts_chars(c: &Value) -> usize {
+fn parts_text_chars(c: &Value) -> usize {
     c.get("parts")
         .and_then(Value::as_array)
         .map(|parts| {
@@ -160,14 +156,14 @@ fn gemini_parts_chars(c: &Value) -> usize {
 }
 
 /// A content value: a bare string, or blocks whose texts join by newline.
-fn flatten_content(c: Option<&Value>, dialect: &str) -> String {
+fn flatten_content(c: Option<&Value>, dialect: &Projection) -> String {
     match c {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(blocks)) => {
             let mut text = String::new();
             append_pieces(
                 &mut text,
-                blocks.iter().filter_map(|b| block_text(b, dialect).text()),
+                blocks.iter().filter_map(|b| (dialect.block)(b).text()),
             );
             text
         }
@@ -176,18 +172,16 @@ fn flatten_content(c: Option<&Value>, dialect: &str) -> String {
 }
 
 /// The system prompt's characters.
-fn system_text_chars(v: &Value, dialect: &str) -> usize {
-    match dialect {
-        PROTO_GEMINI => v.get("systemInstruction").map_or(0, gemini_parts_chars),
-        PROTO_RESPONSES => v
+fn system_text_chars(v: &Value, dialect: &Projection) -> usize {
+    match dialect.turns {
+        Turns::Contents => v.get("systemInstruction").map_or(0, parts_text_chars),
+        Turns::Input => v
             .get(keys::INSTRUCTIONS)
             .and_then(Value::as_str)
             .map_or(0, |s| s.chars().count()),
         _ => match v.get(keys::SYSTEM) {
             Some(Value::String(s)) => s.chars().count(),
-            Some(Value::Array(blocks)) => {
-                blocks.iter().map(|b| block_text(b, dialect).chars()).sum()
-            }
+            Some(Value::Array(blocks)) => blocks.iter().map(|b| (dialect.block)(b).chars()).sum(),
             _ => 0,
         },
     }
@@ -195,20 +189,20 @@ fn system_text_chars(v: &Value, dialect: &str) -> usize {
 
 /// Whether a responses item is a reasoning item.
 fn is_reasoning_item(m: &Value) -> bool {
-    m.get(keys::TYPE).and_then(Value::as_str) == Some(ITEM_TYPE_REASONING)
+    m.get(keys::TYPE).and_then(Value::as_str) == Some(keys::REASONING)
 }
 
 /// The system prompt and every turn's characters.
-fn total_text_chars(v: &Value, dialect: &str, system_chars: usize) -> usize {
+fn total_text_chars(v: &Value, dialect: &Projection, system_chars: usize) -> usize {
     let mut total = system_chars;
     if let Some(turns) = conversation_turns(v, dialect) {
         for m in turns {
-            if dialect == PROTO_GEMINI {
-                total += gemini_parts_chars(m);
+            if dialect.turns == Turns::Contents {
+                total += parts_text_chars(m);
                 continue;
             }
-            if dialect == PROTO_RESPONSES && is_reasoning_item(m) {
-                total += block_text(m, PROTO_RESPONSES).chars();
+            if dialect.turns == Turns::Input && is_reasoning_item(m) {
+                total += (dialect.block)(m).chars();
                 continue;
             }
             match m.get(keys::CONTENT) {
@@ -216,14 +210,14 @@ fn total_text_chars(v: &Value, dialect: &str, system_chars: usize) -> usize {
                 Some(Value::Array(blocks)) => {
                     total += blocks
                         .iter()
-                        .map(|b| block_text(b, dialect).chars())
+                        .map(|b| (dialect.block)(b).chars())
                         .sum::<usize>();
                 }
-                _ if dialect == PROTO_RESPONSES => total += block_text(m, PROTO_RESPONSES).chars(),
+                _ if dialect.turns == Turns::Input => total += (dialect.block)(m).chars(),
                 _ => {}
             }
         }
-    } else if dialect == PROTO_RESPONSES {
+    } else if dialect.turns == Turns::Input {
         if let Some(s) = v.get(keys::INPUT).and_then(Value::as_str) {
             total += s.chars().count();
         }
@@ -246,12 +240,13 @@ fn body_end_user(v: &Value) -> Option<String> {
 }
 
 /// One turn's `(role, text)`, every turn kept (a turn with nothing readable reads empty).
-fn turn(m: &Value, dialect: &str) -> (String, String) {
-    let text = if dialect == PROTO_GEMINI {
-        gemini_parts(m)
-    } else if dialect == PROTO_RESPONSES && (is_reasoning_item(m) || m.get(keys::CONTENT).is_none())
+fn turn(m: &Value, dialect: &Projection) -> (String, String) {
+    let text = if dialect.turns == Turns::Contents {
+        parts_text(m)
+    } else if dialect.turns == Turns::Input
+        && (is_reasoning_item(m) || m.get(keys::CONTENT).is_none())
     {
-        block_text(m, PROTO_RESPONSES)
+        (dialect.block)(m)
             .text()
             .map(Cow::into_owned)
             .unwrap_or_default()
@@ -259,12 +254,10 @@ fn turn(m: &Value, dialect: &str) -> (String, String) {
         flatten_content(m.get(keys::CONTENT), dialect)
     };
     let role = match m.get(keys::ROLE).and_then(Value::as_str) {
-        Some(keys::MODEL) if dialect == PROTO_GEMINI => keys::ASSISTANT,
+        Some(keys::MODEL) if dialect.turns == Turns::Contents => keys::ASSISTANT,
         Some(role) => role,
-        None if dialect == PROTO_RESPONSES => match m.get(keys::TYPE).and_then(Value::as_str) {
-            Some(CONTENT_TYPE_OUTPUT_TEXT | ITEM_TYPE_REASONING | ITEM_TYPE_FUNCTION_CALL) => {
-                keys::ASSISTANT
-            }
+        None if dialect.turns == Turns::Input => match m.get(keys::TYPE).and_then(Value::as_str) {
+            Some(keys::OUTPUT_TEXT | keys::REASONING | keys::FUNCTION_CALL) => keys::ASSISTANT,
             _ => keys::USER,
         },
         None => "",
@@ -273,11 +266,12 @@ fn turn(m: &Value, dialect: &str) -> (String, String) {
 }
 
 /// The raw view of `v` (`Value::Null` for a body that is no JSON object: the empty view).
-pub(super) fn raw_view(v: &Value, dialect: &str) -> RawView {
+pub(crate) fn raw_view(v: &Value, dialect: &str) -> RawView {
+    let dialect = grammar(dialect);
     let system_chars = system_text_chars(v, dialect);
-    let system = match dialect {
-        PROTO_GEMINI => v.get("systemInstruction").map(gemini_parts),
-        PROTO_RESPONSES => v
+    let system = match dialect.turns {
+        Turns::Contents => v.get("systemInstruction").map(parts_text),
+        Turns::Input => v
             .get(keys::INSTRUCTIONS)
             .and_then(Value::as_str)
             .map(str::to_string),
@@ -288,7 +282,7 @@ pub(super) fn raw_view(v: &Value, dialect: &str) -> RawView {
     .filter(|s| !s.is_empty());
     let turns = match conversation_turns(v, dialect) {
         Some(turns) => turns.iter().map(|m| turn(m, dialect)).collect(),
-        None if dialect == PROTO_RESPONSES => v
+        None if dialect.turns == Turns::Input => v
             .get(keys::INPUT)
             .and_then(Value::as_str)
             .map(|s| vec![(keys::USER.to_string(), s.to_string())])
