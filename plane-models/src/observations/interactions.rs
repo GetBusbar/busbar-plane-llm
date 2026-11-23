@@ -310,18 +310,21 @@ impl Binding {
     /// Exact classes whose rates must be proved by the host before any dispatch. The pinned
     /// profile, rather than today's model configuration or a standard-tier fallback, determines
     /// reattachment requirements for an existing run.
-    pub fn required_classes(&self) -> Vec<u32> {
-        // Ordered and deduplicated at insert.
-        let mut classes: Vec<u32> = Vec::with_capacity(4);
-        for class in [self.input_class, self.output_class, self.cache_read_class]
-            .into_iter()
-            .chain(self.tool_use_class)
-        {
-            if let Err(at) = classes.binary_search(&class) {
-                classes.insert(at, class);
-            }
-        }
-        classes
+    pub fn required_classes(&self) -> impl Iterator<Item = u32> {
+        // One slot per declared component class, including the optional tool class.
+        let mut classes = [
+            Some(self.input_class),
+            Some(self.output_class),
+            Some(self.cache_read_class),
+            self.tool_use_class,
+        ];
+        classes.sort();
+        let mut previous = None;
+        classes.into_iter().flatten().filter(move |class| {
+            let distinct = previous != Some(*class);
+            previous = Some(*class);
+            distinct
+        })
     }
 }
 
