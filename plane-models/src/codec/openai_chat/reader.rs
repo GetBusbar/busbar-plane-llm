@@ -85,8 +85,10 @@ static STREAM_LOGPROBS_SOURCE: IrBlockSource = IrBlockSource {
     path: "choices[].logprobs.content[]",
 };
 
+use super::stream_tools::Fragment;
 use super::*;
 use crate::codec::dialect::ir_parse_error;
+use crate::codec::ir::{IrStopReason, StreamDecodeState};
 use crate::codec::ir_encode::{read_tool_arguments, synth_response_tool_call_id};
 use crate::codec::wire::{Raw, Str};
 
@@ -201,27 +203,24 @@ impl ProtocolReader for OpenAiReader {
     ) -> Vec<IrStreamEvent> {
         let mut out: Vec<IrStreamEvent> = Vec::new();
 
-        if data.as_str() == Some(crate::codec::dialect::SSE_DONE_SENTINEL) {
+        if let Some(error) = read_native_stream_error(data) {
+            state.chat_stream_tools.discard();
+            out.push(IrStreamEvent::Error(error));
+            return out;
+        }
+        if !data.is_object() {
+            return refuse_tool_stream(state, "OpenAI stream frame must be an object");
+        }
+        if state.chat_stream_tools.finished {
+            if let Ok(Some(usage)) = read_stream_usage(data) {
+                out.push(usage_delta(None, usage));
+            }
             return out;
         }
 
-        if let Some(error_obj) = data.get(keys::ERROR_WORD).and_then(|e| e.as_object()) {
-            let error_type = error_obj.get(keys::TYPE).and_then(|t| t.as_str());
-            let code = error_obj.get(keys::CODE).and_then(|c| c.as_str());
-
-            let provider_signal = code
-                .filter(|c| !c.is_empty())
-                .or(error_type)
-                .or_else(|| error_obj.get(keys::MESSAGE).and_then(|m| m.as_str()))
-                .map(String::from);
-            out.push(IrStreamEvent::Error(crate::codec::protocol::IrError {
-                class: stream_inline_error_class(error_type, code),
-                provider_signal,
-                retry_after: None,
-            }));
-            return out;
-        }
-
+        state
+            .chat_stream_tools
+            .observe_response_id(data.get(keys::ID).and_then(serde_json::Value::as_str));
         if !state.started {
             state.started = true;
             out.push(IrStreamEvent::MessageStart {
@@ -277,7 +276,7 @@ impl ProtocolReader for OpenAiReader {
                     close_text_block(state, &mut out);
                     let i = match state.claim_ir_index() {
                         Ok(index) => index,
-                        Err(error) => return vec![IrStreamEvent::Error(error)],
+                        Err(_) => return refuse_tool_stream(state, STREAM_BLOCK_LIMIT),
                     };
                     state.tool_ir_index.insert(LATE_THINKING_KEY, i);
                     i
@@ -337,7 +336,7 @@ impl ProtocolReader for OpenAiReader {
                 None => {
                     let i = match state.claim_ir_index() {
                         Ok(index) => index,
-                        Err(error) => return vec![IrStreamEvent::Error(error)],
+                        Err(_) => return refuse_tool_stream(state, STREAM_BLOCK_LIMIT),
                     };
                     state.text_index = Some(i);
                     i
@@ -384,7 +383,7 @@ impl ProtocolReader for OpenAiReader {
                     None => {
                         let index = match state.claim_ir_index() {
                             Ok(index) => index,
-                            Err(error) => return vec![IrStreamEvent::Error(error)],
+                            Err(_) => return refuse_tool_stream(state, STREAM_BLOCK_LIMIT),
                         };
                         state.text_index = Some(index);
                         index
@@ -429,7 +428,7 @@ impl ProtocolReader for OpenAiReader {
                         None => {
                             let index = match state.claim_ir_index() {
                                 Ok(index) => index,
-                                Err(error) => return vec![IrStreamEvent::Error(error)],
+                                Err(_) => return refuse_tool_stream(state, STREAM_BLOCK_LIMIT),
                             };
                             state.text_index = Some(index);
                             index
@@ -453,167 +452,63 @@ impl ProtocolReader for OpenAiReader {
             }
         }
 
-        let tool_items: Vec<(
-            usize,
-            Option<&str>,
-            Option<&serde_json::Value>,
-            &'static IrBlockSource,
-        )> = match delta
+        if let Some(tool_calls) = delta
             .and_then(|d| d.get(keys::TOOL_CALLS))
-            .and_then(|t| t.as_array())
+            .filter(|v| !v.is_null())
         {
-            Some(tcs) => tcs
-                .iter()
-                .map(|tc| {
-                    let oai_idx = tc
-                        .get(keys::INDEX)
-                        .and_then(|i| i.as_u64())
-                        .map_or(0, |v| v.min(MAX_TOOL_INDEX) as usize);
-                    (
-                        oai_idx,
-                        tc.get(keys::ID).and_then(|i| i.as_str()),
-                        tc.get(keys::FUNCTION),
-                        &STREAM_TOOL_SOURCE,
-                    )
-                })
-                .collect(),
-            None => delta
-                .and_then(|d| d.get(keys::FUNCTION_CALL))
-                .filter(|f| f.is_object())
-                .map(|f| {
-                    vec![(
-                        LEGACY_FUNCTION_CALL_KEY,
-                        None,
-                        Some(f),
-                        &STREAM_FUNCTION_SOURCE,
-                    )]
-                })
-                .unwrap_or_default(),
-        };
-        if !tool_items.is_empty() {
+            let Some(tool_calls) = tool_calls.as_array() else {
+                return refuse_tool_stream(state, "OpenAI stream tool_calls must be an array");
+            };
+            if !tool_calls.is_empty() {
+                close_thinking_block(state, &mut out);
+                close_text_block(state, &mut out);
+                if let Err(detail) = read_modern_tools(state, tool_calls, &mut out) {
+                    return refuse_tool_stream(state, detail);
+                }
+            }
+        } else if let Some(legacy) = delta
+            .and_then(|d| d.get(keys::FUNCTION_CALL))
+            .filter(|function| function.is_object())
+        {
             close_thinking_block(state, &mut out);
-
             close_text_block(state, &mut out);
-            for (oai_idx, tc_id, func, tool_source) in tool_items {
-                if let Some(name) = func
-                    .and_then(|f| f.get(keys::NAME))
-                    .and_then(|n| n.as_str())
-                {
-                    let already_open = state.open_tools.contains(&oai_idx);
-                    if !already_open && state.open_tools.len() < MAX_OPEN_TOOLS {
-                        let id = match tc_id {
-                            Some(id) => id.to_string(),
-                            None if oai_idx == LEGACY_FUNCTION_CALL_KEY => {
-                                synth_response_tool_call_id(0, name)
-                            }
-                            None => String::new(),
-                        };
-                        let ir_idx = match state.claim_ir_index() {
-                            Ok(index) => index,
-                            Err(error) => return vec![IrStreamEvent::Error(error)],
-                        };
-                        state.open_tools.insert(oai_idx);
-
-                        state.tool_ir_index.insert(oai_idx, ir_idx);
-                        state
-                            .block_origins
-                            .insert(ir_idx, IrBlockOrigin::at(tool_source));
-                        out.push(IrStreamEvent::BlockStart {
-                            index: ir_idx,
-                            block: crate::codec::ir::IrBlockMeta::ToolUse {
-                                id,
-                                name: name.to_string(),
-                            },
-                            refusal: false,
-                        });
-                    }
-                }
-                if let Some(args) = func
-                    .and_then(|f| f.get(keys::ARGUMENTS))
-                    .and_then(|a| a.as_str())
-                {
-                    let Some(&index) = state.tool_ir_index.get(&oai_idx) else {
-                        continue;
-                    };
-                    out.push(IrStreamEvent::BlockDelta {
-                        index,
-                        delta: crate::codec::ir::IrDelta::InputJsonDelta(args.to_string()),
-                    });
-                }
+            if let Err(error) = read_legacy_tool(state, legacy, &mut out) {
+                return refuse_tool_stream(state, error);
             }
         }
 
-        let chunk_usage = data
-            .get(keys::USAGE)
-            .filter(|u| u.is_object())
-            .map(|u| read_openai_usage(Some(u), data.get(keys::SERVICE_TIER)));
-        let chunk_usage = match chunk_usage.transpose() {
+        let chunk_usage = match read_stream_usage(data) {
             Ok(usage) => usage,
-            Err(refusal) => {
-                out.push(IrStreamEvent::Error(refusal));
-                return out;
-            }
+            Err(refusal) => return vec![IrStreamEvent::Error(refusal)],
         };
-
-        let finish_reason = choice0
-            .and_then(|c| c.get(keys::FINISH_REASON))
-            .and_then(|r| r.as_str());
-        if let Some(fr) = finish_reason {
-            close_thinking_block(state, &mut out);
-            if state.text_block_open {
-                state.text_block_open = false;
-
-                if let Some(ti) = state.text_index {
-                    out.push(IrStreamEvent::BlockStop { index: ti });
-                }
-            }
-
-            let tool_ir_index = std::mem::take(&mut state.tool_ir_index);
-            for oai_idx in std::mem::take(&mut state.open_tools) {
-                if let Some(&index) = tool_ir_index.get(&oai_idx) {
-                    out.push(IrStreamEvent::BlockStop { index });
-                }
-            }
-            let stop_reason = match read_openai_stop_reason(fr) {
-                crate::codec::ir::IrStopReason::EndTurn if state.refusal_seen => {
-                    Some(crate::codec::ir::IrStopReason::Refusal)
-                }
-                other => Some(other),
+        if let Some(reason) = choice0
+            .and_then(|choice| choice.get(keys::FINISH_REASON))
+            .and_then(serde_json::Value::as_str)
+        {
+            let reason = match read_openai_stop_reason(reason) {
+                IrStopReason::EndTurn if state.refusal_seen => IrStopReason::Refusal,
+                other => other,
             };
-            let usage = chunk_usage.unwrap_or_else(|| IrUsage {
-                input_tokens: 0,
-                output_tokens: 0,
-                cache_creation_input_tokens: None,
-                cache_read_input_tokens: None,
-
-                detail: crate::codec::ir::IrUsageDetail {
-                    service_tier: crate::codec::carry::read_word(
-                        super::map::WORDS_SERVED_TIER,
-                        data.get(keys::SERVICE_TIER),
-                    ),
-                    ..Default::default()
-                },
-            });
-            out.push(IrStreamEvent::MessageDelta {
-                stop_reason,
-
-                stop_sequence: None,
-                usage,
-                stop_detail: None,
-            });
-            out.push(IrStreamEvent::MessageStop);
+            let usage = chunk_usage.unwrap_or_else(|| empty_stream_usage(data));
+            if let Err(detail) = finish_chat_stream(state, reason, usage, &mut out) {
+                return refuse_tool_stream(state, detail);
+            }
         } else if let Some(usage) = chunk_usage {
-            // Providers can report cumulative usage beside content, not only on a
-            // trailing choices-empty chunk. Carry both exact counts and refusals.
-            out.push(IrStreamEvent::MessageDelta {
-                stop_reason: None,
-                stop_sequence: None,
-                usage,
-                stop_detail: None,
-            });
+            out.push(usage_delta(None, usage));
         }
 
         out
+    }
+
+    fn recover_stream_usage(
+        &self,
+        _event_type: &str,
+        data: &serde_json::Value,
+    ) -> Option<ReportedStreamUsage> {
+        read_stream_usage(data)
+            .ok()
+            .flatten()
+            .map(ReportedStreamUsage::Trailing)
     }
 
     /// A chunk bills or fails only through a top-level `error` OBJECT, a `usage` OBJECT, or a
@@ -906,6 +801,203 @@ const LATE_THINKING_KEY: usize = usize::MAX;
 
 /// The `open_tools` / `tool_ir_index` join key of a streamed legacy `delta.function_call` (OAI-08).
 const LEGACY_FUNCTION_CALL_KEY: usize = usize::MAX - 1;
+const STREAM_BLOCK_LIMIT: &str = "OpenAI stream lifetime block limit exceeded";
+
+fn read_stream_usage(data: &serde_json::Value) -> Result<Option<IrUsage>, IrError> {
+    data.get(keys::USAGE)
+        .filter(|usage| usage.is_object())
+        .map(|usage| read_openai_usage(Some(usage), data.get(keys::SERVICE_TIER)))
+        .transpose()
+}
+
+fn empty_stream_usage(data: &serde_json::Value) -> IrUsage {
+    IrUsage {
+        detail: crate::codec::ir::IrUsageDetail {
+            service_tier: crate::codec::carry::read_word(
+                super::map::WORDS_SERVED_TIER,
+                data.get(keys::SERVICE_TIER),
+            ),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+pub(crate) fn read_native_stream_usage(data: &serde_json::Value) -> Option<IrUsage> {
+    read_stream_usage(data).ok().flatten().or_else(|| {
+        data.get(CHOICES)
+            .and_then(serde_json::Value::as_array)
+            .and_then(|choices| choices.first())
+            .and_then(|choice| choice.get(keys::FINISH_REASON))
+            .and_then(serde_json::Value::as_str)?;
+        Some(empty_stream_usage(data))
+    })
+}
+
+pub(crate) fn read_native_stream_error(data: &serde_json::Value) -> Option<IrError> {
+    let error = data.get(keys::ERROR_WORD)?.as_object()?;
+    let error_type = error.get(keys::TYPE).and_then(serde_json::Value::as_str);
+    let code = error.get(keys::CODE).and_then(serde_json::Value::as_str);
+    let provider_signal = code
+        .filter(|code| !code.is_empty())
+        .or(error_type)
+        .or_else(|| error.get(keys::MESSAGE).and_then(serde_json::Value::as_str))
+        .map(String::from);
+    Some(IrError {
+        class: stream_inline_error_class(error_type, code),
+        provider_signal,
+        retry_after: None,
+    })
+}
+
+fn refuse_tool_stream(state: &mut StreamDecodeState, detail: &'static str) -> Vec<IrStreamEvent> {
+    state.chat_stream_tools.fail(detail);
+    vec![IrStreamEvent::Error(IrError {
+        class: StatusClass::ServerError,
+        provider_signal: Some(String::from(detail)),
+        retry_after: None,
+    })]
+}
+
+fn read_modern_tools(
+    state: &mut StreamDecodeState,
+    tools: &[serde_json::Value],
+    out: &mut Vec<IrStreamEvent>,
+) -> Result<(), &'static str> {
+    let legacy = state.open_tools.contains(&LEGACY_FUNCTION_CALL_KEY);
+    for tool in tools {
+        let fragment = Fragment::read(tool)?;
+        state.chat_stream_tools.observe(&fragment, legacy)?;
+        let mut arguments = fragment.arguments;
+        while let Some(key) = state.chat_stream_tools.next_ready() {
+            open_modern_tool(state, key, out)?;
+            if key == fragment.index {
+                if let Some(args) = arguments.take() {
+                    state.chat_stream_tools.push_arguments(key, args, out)?;
+                }
+            }
+        }
+        if let Some(args) = arguments {
+            state
+                .chat_stream_tools
+                .push_arguments(fragment.index, args, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn open_modern_tool(
+    state: &mut StreamDecodeState,
+    key: usize,
+    out: &mut Vec<IrStreamEvent>,
+) -> Result<(), &'static str> {
+    let index = state.claim_ir_index().map_err(|_| STREAM_BLOCK_LIMIT)?;
+    state.open_tools.insert(key);
+    state.tool_ir_index.insert(key, index);
+    state
+        .block_origins
+        .insert(index, IrBlockOrigin::at(&STREAM_TOOL_SOURCE));
+    state.chat_stream_tools.open(key, index, out);
+    Ok(())
+}
+
+fn read_legacy_tool(
+    state: &mut StreamDecodeState,
+    function: &serde_json::Value,
+    out: &mut Vec<IrStreamEvent>,
+) -> Result<(), &'static str> {
+    if state.chat_stream_tools.len() < MAX_OPEN_TOOLS
+        && !state.open_tools.contains(&LEGACY_FUNCTION_CALL_KEY)
+    {
+        if let Some(name) = function.get(keys::NAME).and_then(serde_json::Value::as_str) {
+            let index = state.claim_ir_index().map_err(|_| STREAM_BLOCK_LIMIT)?;
+            state.open_tools.insert(LEGACY_FUNCTION_CALL_KEY);
+            state.tool_ir_index.insert(LEGACY_FUNCTION_CALL_KEY, index);
+            state
+                .block_origins
+                .insert(index, IrBlockOrigin::at(&STREAM_FUNCTION_SOURCE));
+            out.push(IrStreamEvent::BlockStart {
+                index,
+                block: crate::codec::ir::IrBlockMeta::ToolUse {
+                    id: synth_response_tool_call_id(0, name),
+                    name: String::from(name),
+                },
+                refusal: false,
+            });
+        }
+    }
+    if let Some(&index) = state.tool_ir_index.get(&LEGACY_FUNCTION_CALL_KEY) {
+        if let Some(arguments) = function
+            .get(keys::ARGUMENTS)
+            .and_then(serde_json::Value::as_str)
+        {
+            out.push(IrStreamEvent::BlockDelta {
+                index,
+                delta: crate::codec::ir::IrDelta::InputJsonDelta(String::from(arguments)),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// A raw Chat SSE [DONE] terminator which arrived without an earlier finish reason.
+pub(crate) fn read_stream_done(state: &mut StreamDecodeState) -> Vec<IrStreamEvent> {
+    if !state.started || state.chat_stream_tools.finished {
+        return Vec::new();
+    }
+    let reason = if state.refusal_seen {
+        IrStopReason::Refusal
+    } else if !state.open_tools.is_empty() || state.chat_stream_tools.has_pending() {
+        IrStopReason::ToolUse
+    } else {
+        IrStopReason::EndTurn
+    };
+    let mut out = Vec::new();
+    if let Err(detail) = finish_chat_stream(state, reason, IrUsage::default(), &mut out) {
+        return refuse_tool_stream(state, detail);
+    }
+    out
+}
+
+fn finish_chat_stream(
+    state: &mut StreamDecodeState,
+    reason: IrStopReason,
+    usage: IrUsage,
+    out: &mut Vec<IrStreamEvent>,
+) -> Result<(), &'static str> {
+    close_thinking_block(state, out);
+    close_text_block(state, out);
+    if matches!(reason, IrStopReason::EndTurn | IrStopReason::ToolUse) {
+        state.chat_stream_tools.validate_pending_names()?;
+        while let Some(key) = state.chat_stream_tools.next_pending() {
+            open_modern_tool(state, key, out)?;
+        }
+    }
+    for key in state
+        .chat_stream_tools
+        .wire_order()
+        .chain(std::iter::once(LEGACY_FUNCTION_CALL_KEY))
+    {
+        if let Some(&index) = state.tool_ir_index.get(&key) {
+            out.push(IrStreamEvent::BlockStop { index });
+        }
+    }
+    state.chat_stream_tools.discard();
+    state.tool_ir_index.clear();
+    state.open_tools.clear();
+    out.push(usage_delta(Some(reason), usage));
+    out.push(IrStreamEvent::MessageStop);
+    Ok(())
+}
+
+fn usage_delta(stop_reason: Option<IrStopReason>, usage: IrUsage) -> IrStreamEvent {
+    IrStreamEvent::MessageDelta {
+        stop_reason,
+        stop_sequence: None,
+        stop_detail: None,
+        usage,
+    }
+}
 
 /// The `tool_ir_index` key that records the IR index of the text block opened for `delta.refusal`
 const REFUSAL_TEXT_KEY: usize = usize::MAX - 2;

@@ -2253,46 +2253,44 @@ fn write_response_maps_finish_reason_enum_values() {
 }
 
 #[test]
-fn stream_tool_call_index_u64_max_does_not_panic_or_wrap() {
-    let reader = OpenAiReader;
-    let mut st = crate::codec::ir::StreamDecodeState::default();
-    let evs = reader.read_response_events(
-        crate::codec::test_host::HOST,
-        "",
-        &serde_json::json!({
-            "id": "chatcmpl-ov",
-            "created": 1_700_000_000u64,
-            "model": "gpt-4o",
-            "choices": [{
-                "index": 0,
-                "delta": { "tool_calls": [{
-                    "index": u64::MAX,
-                    "id": "call_x",
-                    "function": { "name": "f", "arguments": "{}" }
-                }]},
-                "finish_reason": null
-            }]
-        }),
-        &mut st,
-    );
+fn stream_tool_call_rejects_missing_and_invalid_indices_without_aliasing_127() {
+    for invalid in [
+        None,
+        Some(serde_json::json!(-1)),
+        Some(serde_json::json!(0.5)),
+        Some(serde_json::json!(128)),
+        Some(serde_json::json!(u64::MAX)),
+        Some(serde_json::json!("127")),
+        Some(serde_json::Value::Null),
+    ] {
+        let reader = OpenAiReader;
+        let host = crate::codec::test_host::HOST;
+        let mut state = crate::codec::ir::StreamDecodeState::default();
+        let accepted = reader.read_response_events(
+            host,
+            "",
+            &serde_json::json!({"choices":[{"delta":{"tool_calls":[{
+                "index":127,"id":"call_127","function":{"name":"f","arguments":"{"}
+            }]}}]}),
+            &mut state,
+        );
+        assert!(accepted
+            .iter()
+            .any(|event| matches!(event, IrStreamEvent::BlockStart { .. })));
 
-    let start_idx = evs
-        .iter()
-        .find_map(|e| match e {
-            IrStreamEvent::BlockStart { index, .. } => Some(*index),
-            _ => None,
-        })
-        .expect("clamped tool-call still opens a block");
-    assert_eq!(start_idx, 0);
-
-    let delta_idx = evs.iter().find_map(|e| match e {
-        IrStreamEvent::BlockDelta {
-            index,
-            delta: IrDelta::InputJsonDelta(_),
-        } => Some(*index),
-        _ => None,
-    });
-    assert_eq!(delta_idx, Some(start_idx));
+        let mut next = serde_json::json!({"function":{"arguments":"wrong"}});
+        if let Some(index) = invalid {
+            next["index"] = index;
+        }
+        let events = reader.read_response_events(
+            host,
+            "",
+            &serde_json::json!({"choices":[{"delta":{"tool_calls":[next]}}]}),
+            &mut state,
+        );
+        assert!(matches!(events.as_slice(), [IrStreamEvent::Error(error)]
+            if error.provider_signal.as_deref().is_some_and(|signal| signal.contains("0 through 127"))));
+    }
 }
 
 #[test]
@@ -2309,7 +2307,7 @@ fn stream_tool_call_index_close_does_not_overflow_on_finish() {
             "choices": [{
                 "index": 0,
                 "delta": { "tool_calls": [{
-                    "index": u64::MAX,
+                    "index": MAX_TOOL_INDEX,
                     "id": "call_y",
                     "function": { "name": "g", "arguments": "{}" }
                 }]},
@@ -2722,41 +2720,29 @@ fn stream_tool_then_text_no_index_collision_and_stops_pair() {
 }
 
 #[test]
-fn stream_open_tools_is_capped() {
+fn stream_tool_budget_counts_legacy_open_and_modern_pending_together() {
     let reader = OpenAiReader;
-    let mut st = crate::codec::ir::StreamDecodeState::default();
-    let mut block_starts = 0usize;
-    for i in 0..(MAX_OPEN_TOOLS as u64 + 50) {
-        let evs = reader.read_response_events(
-            crate::codec::test_host::HOST,
-            "",
-            &serde_json::json!({
-                "id": "chatcmpl-cap",
-                "created": 1_700_000_000u64,
-                "model": "gpt-4o",
-                "choices": [{
-                    "index": 0,
-                    "delta": { "tool_calls": [{
-                        // Distinct indices, all within the clamp ceiling so the cap (not the
-                        // clamp) is what limits growth here.
-                        "index": i.min(MAX_TOOL_INDEX),
-                        "id": format!("call_{i}"),
-                        "function": { "name": "f", "arguments": "{}" }
-                    }]},
-                    "finish_reason": null
-                }]
-            }),
-            &mut st,
-        );
-        block_starts += evs
-            .iter()
-            .filter(|e| matches!(e, IrStreamEvent::BlockStart { .. }))
-            .count();
+    let host = crate::codec::test_host::HOST;
+    let mut state = crate::codec::ir::StreamDecodeState::default();
+    let legacy = serde_json::json!({"choices":[{"delta":{"function_call":{"name":"legacy"}}}]});
+    let events = reader.read_response_events(host, "", &legacy, &mut state);
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, IrStreamEvent::BlockStart { .. })));
+    for index in 0..MAX_TOOL_INDEX {
+        let pending = serde_json::json!({"choices":[{"delta":{"tool_calls":[{
+            "index":index, "function":{"name":"pending"}
+        }]}}]});
+        assert!(reader
+            .read_response_events(host, "", &pending, &mut state)
+            .is_empty());
     }
-
-    assert!(st.open_tools.len() <= MAX_OPEN_TOOLS);
-
-    assert!(block_starts <= MAX_OPEN_TOOLS);
+    let excess = serde_json::json!({"choices":[{"delta":{"tool_calls":[{
+        "index":MAX_TOOL_INDEX, "id":"call_excess","function":{"name":"excess"}
+    }]}}]});
+    let events = reader.read_response_events(host, "", &excess, &mut state);
+    assert!(matches!(events.as_slice(), [IrStreamEvent::Error(error)]
+        if error.provider_signal.as_deref().is_some_and(|signal| signal.contains("staging limit"))));
 }
 
 #[test]

@@ -3877,6 +3877,171 @@ mod rehomed_metering {
             .into_bytes()
     }
 
+    #[test]
+    fn chat_tool_translation_failure_preserves_same_frame_and_later_settlement() {
+        let (arrived, lane) = ask("anthropic", "openai", true);
+        let ctx = reply_ctx(&arrived, &lane);
+        let pending = data_frames(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"lookup","arguments":"{}"}}]}}]}"#,
+        ]);
+        let invalid = data_frames(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":128,"function":{"arguments":"bad"}}]}}],"usage":{"prompt_tokens":7,"completion_tokens":3}}"#,
+        ]);
+        let done = data_frames(&["[DONE]"]);
+        let later =
+            data_frames(&[r#"{"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":4}}"#]);
+        for (pieces, expected) in [
+            (
+                vec![pending.as_slice(), invalid.as_slice(), done.as_slice()],
+                (7, 3),
+            ),
+            (
+                vec![
+                    pending.as_slice(),
+                    invalid.as_slice(),
+                    later.as_slice(),
+                    done.as_slice(),
+                ],
+                (9, 4),
+            ),
+        ] {
+            let read = answer(&ctx, 200, SSE_HEAD, &pieces, false);
+            assert_eq!(read.end().verdict, Verdict::Hard);
+            assert_eq!(
+                read.end().fault,
+                Some(Fault::Transient("stream-translate-abort"))
+            );
+            assert_eq!(read.tokens(), expected);
+            assert_eq!(read.settlements(), 1);
+            let text = read.text();
+            assert_eq!(text.matches("event: error\n").count(), 1, "{text}");
+            assert!(
+                !text.contains("tool_use") && !text.contains("message_stop"),
+                "{text}"
+            );
+        }
+
+        for malformed in [
+            b"data: {malformed JSON\n\n".as_slice(),
+            b"data: {\"fragment\":\"\xff\"}\n\n".as_slice(),
+            b"data: \"[DONE]\"\n\n".as_slice(),
+        ] {
+            let read = answer(
+                &ctx,
+                200,
+                SSE_HEAD,
+                &[&pending, malformed, &later, &done],
+                false,
+            );
+            assert_eq!(
+                read.end().fault,
+                Some(Fault::Transient("stream-translate-abort"))
+            );
+            assert_eq!(read.tokens(), (9, 4));
+            let text = read.text();
+            assert_eq!(text.matches("event: error\n").count(), 1, "{text}");
+            assert!(
+                !text.contains("tool_use") && !text.contains("message_stop"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn unfinished_chat_tools_are_discarded_on_eof_upstream_error_and_cut() {
+        let (arrived, lane) = ask("anthropic", "openai", true);
+        let ctx = reply_ctx(&arrived, &lane);
+        let pending = data_frames(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"lookup","arguments":"{}"}}]}}],"usage":{"prompt_tokens":7,"completion_tokens":3}}"#,
+        ]);
+        let eof = answer(&ctx, 200, SSE_HEAD, &[&pending], false);
+        assert_eq!(
+            eof.end().fault,
+            Some(Fault::Transient("stream-translate-abort"))
+        );
+        assert_eq!(eof.tokens(), (7, 3));
+        assert!(!eof.text().contains("tool_use"));
+        let cut = answer(&ctx, 200, SSE_HEAD, &[&pending], true);
+        assert_eq!(cut.end().fault, Some(Fault::Transient("mid-stream")));
+        assert_eq!(cut.tokens(), (7, 3));
+        assert!(!cut.text().contains("tool_use"));
+        let error = data_frames(&[
+            r#"{"error":{"type":"server_error","message":"upstream failed"}}"#,
+            "[DONE]",
+        ]);
+        let failed = answer(&ctx, 200, SSE_HEAD, &[&pending, &error], false);
+        assert_eq!(
+            failed.end().fault,
+            Some(Fault::Transient("stream-terminal-error"))
+        );
+        assert_eq!(failed.tokens(), (0, 0));
+        assert!(!failed.text().contains("tool_use"));
+    }
+
+    #[test]
+    fn chat_provider_error_keeps_a_single_terminal_and_refunds_on_transport_cut() {
+        let (arrived, lane) = ask("anthropic", "openai", true);
+        let ctx = reply_ctx(&arrived, &lane);
+        let counted = data_frames(&[
+            r#"{"choices":[{"delta":{"content":"hello"}}],"usage":{"prompt_tokens":7,"completion_tokens":3}}"#,
+        ]);
+        let local = data_frames(&[r#"{"choices":[{"delta":{"tool_calls":[{"index":128}]}}]}"#]);
+        let provider =
+            data_frames(&[r#"{"error":{"type":"server_error","message":"failure at provider"}}"#]);
+        for (pieces, first_error) in [
+            (
+                vec![counted.as_slice(), provider.as_slice()],
+                "server_error",
+            ),
+            (
+                vec![counted.as_slice(), local.as_slice(), provider.as_slice()],
+                "0 through 127",
+            ),
+        ] {
+            let read = answer(&ctx, 200, SSE_HEAD, &pieces, true);
+            assert_eq!(
+                read.end().fault,
+                Some(Fault::Transient("stream-terminal-error"))
+            );
+            assert_eq!(read.tokens(), (0, 0));
+            let text = read.text();
+            assert!(text.contains(first_error), "{text}");
+            assert_eq!(text.matches("event: error\n").count(), 1, "{text}");
+            assert!(read.end().bytes.is_empty());
+        }
+    }
+
+    #[test]
+    fn native_chat_relay_preserves_tool_fragments_without_translation_validation() {
+        let (arrived, lane) = ask("openai", "openai", true);
+        let mut ctx = reply_ctx(&arrived, &lane);
+        ctx.intent.client_include_usage = true;
+        let mut far = data_frames(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":128,"function":{"arguments":"{}"}}]}}],"usage":{"prompt_tokens":7,"completion_tokens":3}}"#,
+        ]);
+        far.extend_from_slice(b"data: {\"fragment\":\"\xff\"}\n\n");
+        far.extend(data_frames(&[
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ]));
+        let late =
+            data_frames(&[r#"{"choices":[],"usage":{"prompt_tokens":99,"completion_tokens":99}}"#]);
+        let read = answer(&ctx, 200, SSE_HEAD, &[&far, &late], false);
+        assert_eq!(read.body, [far.as_slice(), late.as_slice()].concat());
+        assert_eq!(read.end().verdict, Verdict::Ok);
+        assert_eq!(read.tokens(), (7, 3));
+
+        ctx.intent.client_include_usage = false;
+        let read = answer(&ctx, 200, SSE_HEAD, &[&far, &late], false);
+        let text = read.text();
+        assert!(!text.contains("\"usage\""), "{text}");
+        assert!(
+            read.body.contains(&0xff),
+            "native relay preserves malformed UTF-8"
+        );
+        assert_eq!(read.tokens(), (7, 3));
+    }
+
     /// A cohere whole chat body with `finish_reason`, reporting 10 in / 5 out.
     fn cohere_body(finish_reason: &str) -> Vec<u8> {
         tree::bytes(&json!({

@@ -550,15 +550,18 @@ impl Relay {
         let had_first = self.first_byte;
         if had_first && self.far_is_stream {
             let usage = self.streamed_usage(host);
-            if let Some(reason) = self
+            if let Some((reason, keep_usage)) = self
                 .translate
-                .as_ref()
-                .and_then(StreamTranslate::bedrock_redacted_terminal_fault)
+                .as_mut()
+                .and_then(StreamTranslate::terminal_fault_for_cut)
             {
                 return Cut {
-                    bytes: None,
+                    bytes: self
+                        .json_array
+                        .as_mut()
+                        .map(|framer| framer.finish_for_translate(false)),
                     reason,
-                    usage,
+                    usage: if keep_usage { usage } else { None },
                 };
             }
             let bytes = match self.json_array.as_mut() {

@@ -6,7 +6,8 @@
 
 use crate::codec::bedrock::redacted_stream::{RedactedStream, RedactedStreamError};
 use crate::codec::dialect::{
-    line_spans, parse_sse_frame, sse_data_start, write_sse_frame, SSE_DONE_FRAME, SSE_DONE_SENTINEL,
+    line_spans, parse_sse_frame_checked, sse_data_start, write_sse_frame, SSE_DONE_FRAME,
+    SSE_DONE_SENTINEL,
 };
 use crate::codec::framework::STREAM_ABORT_DETAIL;
 use crate::codec::ir::{IrDelta, IrStreamEvent};
@@ -32,6 +33,8 @@ pub struct StreamTranslate {
     /// Set once the reassembly buffer exceeds `MAX_BUF` with no complete frame: the stream is
     /// abandoned so an upstream that never emits a terminator cannot exhaust memory.
     pub aborted: bool,
+    /// A raw OpenAI Chat SSE terminator seals translation and accounting for this turn.
+    chat_upstream_done: bool,
     /// ingress == "openai": the stream must end with `data: [DONE]\n\n`.
     emit_done: bool,
     /// egress == "bedrock": frames are binary `application/vnd.amazon.eventstream`, not SSE.
@@ -143,6 +146,7 @@ impl StreamTranslate {
             buf: Vec::new(),
             scanned: 0,
             aborted: false,
+            chat_upstream_done: false,
             emit_done,
             egress_eventstream,
             ingress_eventstream,
@@ -176,6 +180,7 @@ impl StreamTranslate {
     #[must_use]
     pub fn with_translate_cap(mut self, cap: usize) -> Self {
         self.ingress.writer().set_translate_cap(cap);
+        self.decode.chat_stream_tools.cap = cap;
         if let Some(staging) = &mut self.bedrock_gemini {
             staging.cap = cap;
         }
@@ -227,6 +232,15 @@ impl StreamTranslate {
         if self.egress.name_static() == "responses" && self.message_stopped {
             return;
         }
+        if self.egress.name_static() == super::proto_codec::PROTO_OPENAI
+            && (self.encoding_failed || self.upstream_error)
+        {
+            self.recover_unread_stream_usage(event_type, data, &[]);
+            if let Some(error) = super::openai_chat::read_native_stream_error(data) {
+                self.record_upstream_error(error.provider_signal);
+            }
+            return;
+        }
         let ingress_name = self.ingress.name_static();
 
         let seam = crate::codec::drops::Seam {
@@ -261,6 +275,10 @@ impl StreamTranslate {
             }
         };
         self.recover_unread_stream_usage(event_type, data, &events);
+        if let Some(detail) = self.decode.chat_stream_tools.failure {
+            self.fail_chat_stream(host, detail, out);
+            return;
+        }
         let failed_before_frame = self.upstream_error;
         for ev in events {
             if !failed_before_frame
@@ -275,6 +293,53 @@ impl StreamTranslate {
             }
         }
         self.capture_responses_calls(event_type, data);
+    }
+
+    fn finish_chat_done(&mut self, host: &dyn crate::codec::cells::CodecHost, out: &mut Vec<u8>) {
+        if self.encoding_failed || self.upstream_error {
+            return;
+        }
+        let events = super::openai_chat::read_stream_done(&mut self.decode);
+        if let Some(detail) = self.decode.chat_stream_tools.failure {
+            self.fail_chat_stream(host, detail, out);
+            return;
+        }
+        for event in events {
+            self.translate_ir_event(host, self.ingress.name_static(), event, out);
+        }
+    }
+
+    fn fail_chat_stream(
+        &mut self,
+        host: &dyn crate::codec::cells::CodecHost,
+        detail: &'static str,
+        out: &mut Vec<u8>,
+    ) {
+        if self.encoding_failed || self.upstream_error {
+            return;
+        }
+        self.decode.chat_stream_tools.fail(detail);
+        self.close_failed_blocks(host, out);
+        self.pending_terminal = None;
+        self.pending_stop = false;
+        self.terminal_error = Some(Cow::Borrowed(detail));
+        let error = IrError {
+            class: busbar_contract::upstream::StatusClass::ServerError,
+            provider_signal: Some(String::from(detail)),
+            retry_after: None,
+        };
+        let exception = self
+            .ingress_eventstream
+            .then(|| self.ingress.writer().write_response_exception(host, &error))
+            .flatten();
+        if let Some((event, message)) = exception {
+            out.extend_from_slice(&crate::codec::eventstream::encode_exception_frame(
+                &event, &message,
+            ));
+        } else {
+            self.emit_ir_event(host, &IrStreamEvent::Error(error), out);
+        }
+        self.encoding_failed = true;
     }
 
     fn fail_bedrock_redacted(
@@ -483,7 +548,18 @@ impl StreamTranslate {
             }
         }
         if let crate::codec::ir::IrStreamEvent::MessageDelta { stop_reason, .. } = &ev {
-            if self.message_stopped || !self.framing.emit_message_delta(stop_reason.is_some()) {
+            // Responses and Cohere turn a reasonless delta into a terminal event.
+            // Their final delta carries the cumulative Chat counts.
+            let defer_chat_usage = self.egress.name_static() == super::proto_codec::PROTO_OPENAI
+                && stop_reason.is_none()
+                && matches!(
+                    ingress_name,
+                    super::proto_codec::PROTO_RESPONSES | super::proto_codec::PROTO_COHERE
+                );
+            if defer_chat_usage
+                || self.message_stopped
+                || !self.framing.emit_message_delta(stop_reason.is_some())
+            {
                 return;
             }
         }
@@ -661,6 +737,15 @@ impl StreamTranslate {
         data: &serde_json::Value,
     ) {
         if self.egress.name_static() == "responses" && self.message_stopped {
+            return;
+        }
+        if self.egress.name_static() == super::proto_codec::PROTO_OPENAI {
+            if let Some(error) = super::openai_chat::read_native_stream_error(data) {
+                self.record_upstream_error(error.provider_signal);
+            }
+            if let Some(usage) = super::openai_chat::read_native_stream_usage(data) {
+                self.fold_reported_usage(&usage);
+            }
             return;
         }
         if self.egress.name_static() == super::proto_codec::PROTO_GEMINI {
@@ -879,7 +964,7 @@ impl StreamTranslate {
         host: &dyn crate::codec::cells::CodecHost,
         chunk: &'a [u8],
     ) -> Cow<'a, [u8]> {
-        if self.aborted {
+        if self.aborted || (self.chat_upstream_done && !self.same_proto) {
             return Cow::Borrowed(&[]);
         }
 
@@ -1030,6 +1115,7 @@ impl StreamTranslate {
         host: &dyn crate::codec::cells::CodecHost,
         src: &[u8],
     ) -> (usize, Option<Vec<u8>>) {
+        let is_chat = self.egress.name_static() == super::proto_codec::PROTO_OPENAI;
         let mut consumed = 0usize;
         let mut out: Vec<u8> = Vec::new();
 
@@ -1054,10 +1140,26 @@ impl StreamTranslate {
             let frame = &src[frame_start..end];
             consumed = end;
             self.scanned = end;
-            let Some((event_type, data)) = parse_sse_frame(frame) else {
-                continue;
+            let (event_type, data) = match parse_sse_frame_checked(frame) {
+                Ok(Some(frame)) => frame,
+                Err(_) if is_chat && !self.same_proto => {
+                    self.fail_chat_stream(host, STREAM_ABORT_DETAIL, &mut out);
+                    continue;
+                }
+                Ok(None) | Err(_) => continue,
             };
-            if data.is_empty() || data == SSE_DONE_SENTINEL {
+            if data == SSE_DONE_SENTINEL {
+                if is_chat {
+                    self.chat_upstream_done = true;
+                    if !self.same_proto {
+                        self.finish_chat_done(host, &mut out);
+                        consumed = src.len();
+                        break;
+                    }
+                }
+                continue;
+            }
+            if data.is_empty() {
                 continue;
             }
             if self.egress.name_static() == "anthropic"
@@ -1076,6 +1178,10 @@ impl StreamTranslate {
                 let Ok(mut value) =
                     crate::codec::json::legacy::parse_str::<serde_json::Value>(&data)
                 else {
+                    if self.egress.name_static() == super::proto_codec::PROTO_OPENAI {
+                        self.fail_chat_stream(host, STREAM_ABORT_DETAIL, &mut out);
+                        continue;
+                    }
                     self.abort();
                     break;
                 };
@@ -1091,10 +1197,11 @@ impl StreamTranslate {
             self.ingress
                 .writer()
                 .observe_relayed_frame(event_type, &data);
-            let reads = self
-                .egress
-                .reader()
-                .same_proto_reads(event_type, data.as_bytes());
+            let reads = !self.chat_upstream_done
+                && self
+                    .egress
+                    .reader()
+                    .same_proto_reads(event_type, data.as_bytes());
             if reads {
                 #[cfg(test)]
                 self.decode_calls.set(self.decode_calls.get() + 1);
@@ -1162,15 +1269,26 @@ impl StreamTranslate {
         self.encoding_failed && !self.upstream_error
     }
 
-    /// The fault already signalled by a redacted-block terminal frame, even if transport
-    /// subsequently fails before the far end reaches EOF.
-    pub(crate) fn bedrock_redacted_terminal_fault(&self) -> Option<&'static str> {
+    /// Drop pending calls on a transport cut. If a terminal error was already sent, keep its
+    /// disposition and avoid sending a duplicate terminal frame. The second value controls
+    /// whether the reported usage is settled.
+    pub(crate) fn terminal_fault_for_cut(&mut self) -> Option<(&'static str, bool)> {
+        self.decode.chat_stream_tools.discard();
+        if self.egress.name_static() == super::proto_codec::PROTO_OPENAI {
+            if self.upstream_error {
+                return Some(("stream-terminal-error", false));
+            }
+            if self.decode.chat_stream_tools.failure.is_some() {
+                return Some(("stream-translate-abort", true));
+            }
+        }
         self.bedrock_redacted_terminal.as_ref().map(|error| {
-            if matches!(error, RedactedStreamError::Limit) {
+            let reason = if matches!(error, RedactedStreamError::Limit) {
                 "stream-translate-abort"
             } else {
                 "stream-terminal-error"
-            }
+            };
+            (reason, true)
         })
     }
 
@@ -1189,6 +1307,7 @@ impl StreamTranslate {
     /// `feed()` is a no-op, and let `finish()` emit the ingress-native terminal error frame.
     fn abort(&mut self) {
         self.aborted = true;
+        self.decode.chat_stream_tools.discard();
         self.bedrock_gemini = None;
         self.bedrock_redacted = None;
         self.buf.clear();
@@ -1199,6 +1318,19 @@ impl StreamTranslate {
     /// Call once at end-of-stream to flush the ingress protocol's remaining frames.
     pub fn finish(&mut self, host: &dyn crate::codec::cells::CodecHost) -> Vec<u8> {
         let mut out: Vec<u8> = Vec::new();
+
+        if !self.same_proto && self.egress.name_static() == super::proto_codec::PROTO_OPENAI {
+            if self.decode.chat_stream_tools.has_pending() || !self.decode.open_tools.is_empty() {
+                self.fail_chat_stream(
+                    host,
+                    "OpenAI stream ended with an unfinished tool call",
+                    &mut out,
+                );
+            } else if self.buf.iter().any(|byte| !byte.is_ascii_whitespace()) {
+                self.fail_chat_stream(host, STREAM_ABORT_DETAIL, &mut out);
+            }
+        }
+        self.decode.chat_stream_tools.discard();
 
         if self
             .bedrock_redacted
@@ -1306,7 +1438,11 @@ impl StreamTranslate {
         }
 
         if let Some((reason, stop_sequence, usage, stop_detail)) = self.pending_terminal.take() {
-            let usage = self.decode.gemini_usage.latest().cloned().unwrap_or(usage);
+            let usage = if self.egress.name_static() == super::proto_codec::PROTO_OPENAI {
+                self.last_usage.clone().unwrap_or(usage)
+            } else {
+                self.decode.gemini_usage.latest().cloned().unwrap_or(usage)
+            };
             self.emit_ir_event(
                 host,
                 &crate::codec::ir::IrStreamEvent::MessageDelta {

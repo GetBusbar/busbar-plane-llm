@@ -261,68 +261,25 @@ fn openai_sparse_tool_indices_are_dense_from_zero() {
     );
 }
 
-/// REGRESSION PROOF. The current recomputed-base arithmetic happens to land on 2 here, a slot
-/// neither tool0 nor text ever claimed, so this passes today — but it FAILS against the withdrawn
-/// dense formula (`offset + text_index.is_some() + tool_ir_index.len()`), which computes 1 = text's own
-/// slot on this exact path, because the terminal branch's `mem::take` clears the tool maps but not
-/// `text_index`.
 #[test]
-fn openai_tool_after_finish_chunk_claims_a_fresh_index() {
+fn openai_tool_after_finish_is_ignored_while_trailing_usage_is_read() {
     let reader = OpenAiReader;
-    let mut st = StreamDecodeState::default();
-    let mut events: Vec<IrStreamEvent> = Vec::new();
+    let mut state = StreamDecodeState::default();
+    let host = crate::codec::test_host::HOST;
     for chunk in [
-        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":""}}]}}]}),
-        json!({"choices":[{"delta":{"content":"hi"}}]}),
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"get_weather"}}]}}]}),
         json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
-        json!({"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_2","type":"function","function":{"name":"get_time","arguments":""}}]}}]}),
     ] {
-        events.extend(reader.read_response_events(
-            crate::codec::test_host::HOST,
-            "",
-            &tree::shared(&chunk),
-            &mut st,
-        ));
+        let _ = reader.read_response_events(host, "", &tree::shared(&chunk), &mut state);
     }
-
-    let pre_finish_tool_index = events.iter().find_map(|e| match e {
-        IrStreamEvent::BlockStart {
-            index,
-            block: IrBlockMeta::ToolUse { name, .. },
-            refusal: _,
-        } if name == "get_weather" => Some(*index),
-        _ => None,
+    let late = json!({
+        "choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_2","function":{"name":"get_time"}}]}}],
+        "usage":{"prompt_tokens":7,"completion_tokens":3}
     });
-    let text_index = events.iter().find_map(|e| match e {
-        IrStreamEvent::BlockStart {
-            index,
-            block: IrBlockMeta::Text,
-            refusal: _,
-        } => Some(*index),
-        _ => None,
-    });
-
-    let post_finish_tool_index = events.iter().rev().find_map(|e| match e {
-        IrStreamEvent::BlockStart {
-            index,
-            block: IrBlockMeta::ToolUse { name, .. },
-            refusal: _,
-        } if name == "get_time" => Some(*index),
-        _ => None,
-    });
-
-    let post_finish_tool_index =
-        post_finish_tool_index.expect("the post-finish tool_calls chunk must still open a block");
-    let text_index = text_index.expect("the text chunk must open a text block");
-    let pre_finish_tool_index =
-        pre_finish_tool_index.expect("the pre-finish get_weather chunk must open a tool block");
-    assert_ne!(
-        post_finish_tool_index, text_index,
-        "the post-finish tool must NOT collide with the text block's index; got post-finish={post_finish_tool_index:?} text={text_index:?}, events={events:?}"
-    );
-    assert_ne!(
-        post_finish_tool_index, pre_finish_tool_index,
-        "the post-finish tool must NOT collide with the pre-finish tool's index; got post-finish={post_finish_tool_index:?} pre-finish={pre_finish_tool_index:?}, events={events:?}"
+    let events = reader.read_response_events(host, "", &tree::shared(&late), &mut state);
+    assert!(
+        matches!(events.as_slice(), [IrStreamEvent::MessageDelta { stop_reason:None, usage, .. }]
+        if (usage.input_tokens, usage.output_tokens) == (7, 3))
     );
 }
 
