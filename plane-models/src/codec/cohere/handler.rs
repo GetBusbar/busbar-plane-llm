@@ -10,7 +10,7 @@ use super::{
 use crate::codec::cells::{CodecError, IngressReject, RequestHandler};
 use crate::codec::cells::{EgressCtx, WireBody};
 use crate::codec::ir::embeddings::{
-    EmbInput, EmbeddingItem, EmbeddingsReq, EmbeddingsResp, EncFmt, VectorData,
+    EmbInput, EmbeddingItem, EmbeddingsOrigin, EmbeddingsReq, EmbeddingsResp, EncFmt, VectorData,
 };
 use crate::codec::json::Value;
 use crate::codec::keys;
@@ -95,19 +95,14 @@ const ALL_ENCODINGS: [EncFmt; 6] = [
 
 /// Inverse of [`cohere_embedding_type`]: the full 1:1 map (not only base64), so an `int8`/`uint8`/
 /// `binary`/`ubinary` ask is not collapsed to float on read.
-fn cohere_encoding_format(s: &str) -> EncFmt {
-    match s {
-        keys::BASE64 => EncFmt::Base64,
-        INT8 => EncFmt::Int8,
-        UINT8 => EncFmt::Uint8,
-        BINARY => EncFmt::Binary,
-        UBINARY => EncFmt::Ubinary,
-        _ => EncFmt::Float,
-    }
+fn cohere_encoding_format(s: &str) -> Option<EncFmt> {
+    ALL_ENCODINGS
+        .into_iter()
+        .find(|format| cohere_embedding_type(format) == s)
 }
 
-/// Cohere v2 embeddings (`/v2/embed`). `input_type` is required (default: a document role). As
-/// ingress: `texts[]` + required `input_type`.
+/// Cohere v2 embeddings (`/v2/embed`). Models v3 and newer require `input_type`. The writer uses
+/// a document role when none was provided.
 struct CohereEmbeddings;
 
 leaf_op! {
@@ -145,7 +140,7 @@ leaf_op! {
 pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
     let EmbInput::Text(texts) = &r.input;
     let texts = texts.clone();
-    let input_type = r.input_type.as_deref().unwrap_or("search_document");
+    let input_type = r.cohere_input_type().unwrap_or("search_document");
 
     let embedding_types: Vec<&str> = if r.encoding_formats.is_empty() {
         vec![FLOAT]
@@ -366,13 +361,25 @@ pub fn read_embeddings_request(
             "embed request requires `texts`".into(),
         ));
     }
-    let encoding_formats = wire
-        .get(EMBEDDING_TYPES)
+    let types = wire.get(EMBEDDING_TYPES);
+    // Retain the existing reader defaults and remember invalid explicit encodings for the egress
+    // representability check.
+    let mut invalid_encoding = types.is_some_and(|value| !value.is_array());
+    let encoding_formats = types
         .and_then(serde_json::Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str())
-                .map(cohere_encoding_format)
+        .map(|types| {
+            types
+                .iter()
+                .filter_map(|value| {
+                    let Some(name) = value.as_str() else {
+                        invalid_encoding = true;
+                        return None;
+                    };
+                    Some(cohere_encoding_format(name).unwrap_or_else(|| {
+                        invalid_encoding = true;
+                        EncFmt::Float
+                    }))
+                })
                 .collect()
         })
         .unwrap_or_else(|| vec![EncFmt::Float]);
@@ -396,6 +403,7 @@ pub fn read_embeddings_request(
             .and_then(serde_json::Value::as_str)
             .map(str::to_string),
         encoding_formats,
+        origin: EmbeddingsOrigin::Cohere { invalid_encoding },
         ..Default::default()
     })
 }

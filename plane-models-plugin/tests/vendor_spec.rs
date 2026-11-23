@@ -1756,6 +1756,223 @@ fn gemini_egress_embeddings_are_embed_content_requests() {
     let _ = flight.end();
 }
 
+fn forwarded_embedding(port: &Arc<dyn PlanePort>, call: &Call, dialect: &str) -> Value {
+    let mut flight = Flight::forwarded(port, call);
+    let sent = flight.upstream(dialect, "embed-wire");
+    let body = serde_json::from_slice(sent.sent()).expect("embedding request JSON");
+    let _ = flight.end();
+    body
+}
+
+fn assert_embedding_declined(port: &Arc<dyn PlanePort>, call: &Call, dialect: &str, reason: &str) {
+    let mut flight = Flight::forwarded(port, call);
+    let declined = flight.attempt(dialect, "embed-wire");
+    assert!(
+        declined.up_method.is_none() && declined.up_body.is_none(),
+        "{declined:?}"
+    );
+    assert_eq!(declined.attempts.len(), 1, "{declined:?}");
+    assert_eq!(declined.attempts[0].0, p::ATT_DECLINE, "{declined:?}");
+    assert!(declined.attempts[0].2.contains(reason), "{declined:?}");
+    assert_eq!(flight.exhausted().status, Some(400));
+    let _ = flight.end();
+}
+
+#[test]
+fn gemini_and_cohere_translate_equivalent_embedding_roles() {
+    let port = port(CANONICAL);
+    for (gemini, cohere) in [
+        ("RETRIEVAL_QUERY", "search_query"),
+        ("RETRIEVAL_DOCUMENT", "search_document"),
+        ("CLASSIFICATION", "classification"),
+        ("CLUSTERING", "clustering"),
+    ] {
+        for options in [
+            json!({"taskType": gemini}),
+            json!({"taskType": "FACT_VERIFICATION", "embedContentConfig": {"taskType": gemini}}),
+        ] {
+            let mut body = options;
+            body["content"] = json!({"parts": [{"text": "alpha"}]});
+            let call = post(route::GEMINI_BETA, "/v1beta/models/emb:embedContent", &body);
+            assert_eq!(
+                forwarded_embedding(&port, &call, "cohere")["input_type"],
+                cohere
+            );
+        }
+        let call = post(
+            route::COHERE_EMBED,
+            "/v2/embed",
+            &json!({"model": "emb", "texts": ["alpha"], "input_type": cohere}),
+        );
+        assert_eq!(
+            forwarded_embedding(&port, &call, "gemini")["taskType"],
+            gemini
+        );
+    }
+}
+
+#[test]
+fn embedding_roles_keep_existing_defaults_when_unset() {
+    let port = port(CANONICAL);
+    for mut body in [
+        json!({}),
+        json!({"taskType": "TASK_TYPE_UNSPECIFIED"}),
+        json!({"embedContentConfig": {"taskType": "TASK_TYPE_UNSPECIFIED"}}),
+    ] {
+        body["content"] = json!({"parts": [{"text": "alpha"}]});
+        let call = post(route::GEMINI_BETA, "/v1beta/models/emb:embedContent", &body);
+        assert_eq!(
+            forwarded_embedding(&port, &call, "cohere")["input_type"],
+            "search_document"
+        );
+    }
+    let call = post(
+        route::COHERE_EMBED,
+        "/v2/embed",
+        &json!({"model": "emb", "texts": ["alpha"]}),
+    );
+    assert!(forwarded_embedding(&port, &call, "gemini")
+        .get("taskType")
+        .is_none());
+}
+
+#[test]
+fn embedding_lanes_decline_explicit_roles_without_an_equivalent() {
+    let port = port(CANONICAL);
+    let gemini = post(
+        route::GEMINI_BETA,
+        "/v1beta/models/emb:embedContent",
+        &json!({"content": {"parts": [{"text": "alpha"}]}, "taskType": "SEMANTIC_SIMILARITY"}),
+    );
+    assert_embedding_declined(&port, &gemini, "cohere", "Gemini taskType");
+    assert_eq!(
+        forwarded_embedding(&port, &gemini, "gemini")["taskType"],
+        "SEMANTIC_SIMILARITY"
+    );
+    let cohere = post(
+        route::COHERE_EMBED,
+        "/v2/embed",
+        &json!({"model": "emb", "texts": ["alpha"], "input_type": "image"}),
+    );
+    assert_embedding_declined(&port, &cohere, "gemini", "Cohere input_type");
+}
+
+#[test]
+fn gemini_batches_need_one_role_to_translate_to_cohere() {
+    let port = port(CANONICAL);
+    for second_role in [
+        "RETRIEVAL_QUERY",
+        "RETRIEVAL_DOCUMENT",
+        "TASK_TYPE_UNSPECIFIED",
+    ] {
+        let call = post(
+            route::GEMINI_BETA,
+            "/v1beta/models/emb:batchEmbedContents",
+            &json!({"requests": [
+                {"model": "models/emb", "content": {"parts": [{"text": "alpha"}]},
+                 "taskType": "RETRIEVAL_QUERY"},
+                {"model": "models/emb", "content": {"parts": [{"text": "beta"}]},
+                 "embedContentConfig": {"taskType": second_role}}
+            ]}),
+        );
+        if second_role == "RETRIEVAL_QUERY" {
+            let sent = forwarded_embedding(&port, &call, "cohere");
+            assert_eq!(sent["texts"], json!(["alpha", "beta"]));
+            assert_eq!(sent["input_type"], "search_query");
+        } else {
+            assert_embedding_declined(&port, &call, "cohere", "entire Gemini embeddings batch");
+            assert_eq!(
+                forwarded_embedding(&port, &call, "openai")["input"],
+                json!(["alpha", "beta"])
+            );
+        }
+    }
+}
+
+#[test]
+fn cohere_embeddings_use_openai_only_when_all_requested_encodings_fit() {
+    let port = port(CANONICAL);
+    let mut body = json!({"model": "emb", "texts": ["alpha"]});
+    let default = post(route::COHERE_EMBED, "/v2/embed", &body);
+    assert!(forwarded_embedding(&port, &default, "openai")
+        .get("encoding_format")
+        .is_none());
+    for (formats, expected) in [
+        (json!([]), None),
+        (json!(["float", "float"]), None),
+        (json!(["base64", "base64"]), Some("base64")),
+    ] {
+        body["embedding_types"] = formats;
+        let call = post(route::COHERE_EMBED, "/v2/embed", &body);
+        let translated = forwarded_embedding(&port, &call, "openai");
+        assert_eq!(
+            translated.get("encoding_format").and_then(Value::as_str),
+            expected
+        );
+    }
+    for formats in [
+        json!(["float", "base64"]),
+        json!(["int8"]),
+        json!(["uint8"]),
+        json!(["binary"]),
+        json!(["ubinary"]),
+        json!(["base64", "int8"]),
+        json!(["unsupported"]),
+    ] {
+        body["embedding_types"] = formats;
+        let call = post(route::COHERE_EMBED, "/v2/embed", &body);
+        assert_embedding_declined(&port, &call, "openai", "single embeddings encoding format");
+        assert_eq!(
+            forwarded_embedding(&port, &call, "cohere")["embedding_types"],
+            body["embedding_types"]
+        );
+    }
+}
+
+#[test]
+fn cohere_embeddings_require_float_on_gemini_and_bedrock() {
+    let port = port(CANONICAL);
+    for (dialect, input_path) in [
+        ("gemini", "/content/parts/0/text"),
+        ("bedrock", "/inputText"),
+    ] {
+        for formats in [
+            None,
+            Some(json!([])),
+            Some(json!(["float"])),
+            Some(json!(["float", "float"])),
+        ] {
+            let mut body = json!({"model": "emb", "texts": ["alpha"]});
+            if let Some(formats) = formats {
+                body["embedding_types"] = formats;
+            }
+            let call = post(route::COHERE_EMBED, "/v2/embed", &body);
+            let sent = forwarded_embedding(&port, &call, dialect);
+            assert_eq!(
+                sent.pointer(input_path).and_then(Value::as_str),
+                Some("alpha")
+            );
+        }
+        for formats in [
+            json!(["base64"]),
+            json!(["int8"]),
+            json!(["uint8"]),
+            json!(["binary"]),
+            json!(["ubinary"]),
+            json!(["float", "base64"]),
+            json!(["float", "binary"]),
+            json!(["unsupported"]),
+        ] {
+            let call = post(
+                route::COHERE_EMBED,
+                "/v2/embed",
+                &json!({"model": "emb", "texts": ["alpha"], "embedding_types": formats}),
+            );
+            assert_embedding_declined(&port, &call, dialect, "supports only float encoding");
+        }
+    }
+}
+
 /// `Converse` and `ConverseStream`: an OpenAI chat request reaches a Bedrock member as the body of a
 /// `ConverseRequest` (`ConverseStreamRequest`), at the operation's `requestUri`.
 #[test]

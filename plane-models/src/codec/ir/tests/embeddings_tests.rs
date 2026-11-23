@@ -21,14 +21,21 @@ fn response_carries_multiple_typed_vectors_losslessly() {
 }
 
 #[test]
-fn input_type_and_task_type_are_separate_fields() {
-    let req = EmbeddingsReq {
+fn target_native_embedding_roles_take_precedence() {
+    let mut req = EmbeddingsReq {
         model: "embed-v4".into(),
         input_type: Some("search_document".into()),
-        task_type: Some("RETRIEVAL_DOCUMENT".into()),
+        task_type: Some("RETRIEVAL_QUERY".into()),
+        origin: EmbeddingsOrigin::Gemini {
+            mixed_task_types: false,
+        },
         ..Default::default()
     };
-    assert_ne!(req.input_type, req.task_type);
+    assert_eq!(req.cohere_input_type(), Some("search_document"));
+    req.origin = EmbeddingsOrigin::Cohere {
+        invalid_encoding: false,
+    };
+    assert_eq!(req.gemini_task_type(), Some("RETRIEVAL_QUERY"));
 }
 
 #[test]
