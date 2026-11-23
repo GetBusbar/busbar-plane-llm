@@ -67,9 +67,10 @@ leg negative "http://127.0.0.1:$PEER"
 # retrieve calls, and every name of the SDK's DEPRECATED_MODELS table (test_deprecated_model_warning).
 # Each is a configured pool of one lane at the mock that sends that same model id upstream, and the
 # caller key is granted exactly these pools. Retrieval still refuses every unconfigured model.
-MODELS=$( { printf '%s\n' claude-opus-5-5 model_id; sed -n '/^DEPRECATED_MODELS = {/,/^}/p' "$SDK/src/anthropic/resources/messages/messages.py" \
-  | sed -nE 's/^ +"([^"]+)": .*/\1/p'; } | sort -u)
-[ "$(printf '%s\n' "$MODELS" | wc -l)" -gt 1 ] || tp_die "the SDK's DEPRECATED_MODELS table was not read"
+DEPRECATED_MODELS=$(sed -n '/^DEPRECATED_MODELS = {/,/^}/p' "$SDK/src/anthropic/resources/messages/messages.py" \
+  | sed -nE 's/^ +"([^"]+)": .*/\1/p')
+[ -n "$DEPRECATED_MODELS" ] || tp_die "the SDK's DEPRECATED_MODELS table was not read"
+MODELS=$(printf '%s\n' claude-opus-5-5 model_id "$DEPRECATED_MODELS" | sort -u)
 lanes=""; pools=""; grant=""
 for m in $MODELS; do
   lanes="$lanes
