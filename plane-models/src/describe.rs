@@ -601,6 +601,15 @@ pub(crate) fn session_ceiling_item() -> Vec<u8> {
 /// Write everything the plane declares. A row that does not fit makes the whole answer FAILED F_LIMIT
 /// (the SDK's rule), never a short one.
 pub(crate) fn describe(d: &mut Describe<'_>) {
+    d.formats(busbar_plugin_abi::records::FormatsRec {
+        settings: 5,
+        settings_oldest: 0,
+        data: 0,
+        data_oldest: 0,
+        flags: busbar_plugin_abi::records::FMT_CHECK_SETTLES,
+        _r: 0,
+    });
+
     d.schema(INSTANCE_SCHEMA)
         .methods(METHODS)
         .facts(plane::FB_PROBES)

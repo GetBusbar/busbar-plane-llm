@@ -246,6 +246,14 @@ impl Open for Llm {
     }
 
     /// DRY_RUN: the bag reads (current or older). No endpoint: every dial is core's (its members).
+    fn check_settled(_h: &Host, config: &[u8], w: &mut Out<'_>) -> Result<(), Full> {
+        let converted = migrate::settle(config).map_err(|_| Full)?;
+        match converted.write_back {
+            Some(bag) => settled::config(w, &bag),
+            None => Ok(()),
+        }
+    }
+
     fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
         migrate::settle(config).map(|_| ())
     }
