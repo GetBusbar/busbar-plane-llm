@@ -24,12 +24,20 @@ pub fn image_url_from_ir(source: &crate::codec::ir::IrImageSource) -> Option<Str
 pub fn parse_image_url(url: &str) -> crate::codec::ir::IrImageSource {
     if let Some(rest) = url.strip_prefix("data:") {
         if let Some((meta, payload)) = rest.split_once(',') {
-            let media_type = meta.split(';').next().unwrap_or("").to_string();
-            if meta.contains("base64") && !media_type.is_empty() {
-                return crate::codec::ir::IrImageSource::Base64 {
-                    media_type,
-                    data: payload.to_string(),
-                };
+            if let Some((media_type, encoding)) = meta.rsplit_once(';') {
+                if encoding.eq_ignore_ascii_case("base64") {
+                    let media_type = if media_type.is_empty() {
+                        String::from("text/plain;charset=US-ASCII")
+                    } else if media_type.starts_with(';') {
+                        format!("text/plain{media_type}")
+                    } else {
+                        media_type.to_owned()
+                    };
+                    return crate::codec::ir::IrImageSource::Base64 {
+                        media_type,
+                        data: payload.to_owned(),
+                    };
+                }
             }
         }
     }

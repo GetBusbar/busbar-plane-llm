@@ -1093,7 +1093,9 @@ fn bedrock_document_format(source: &crate::codec::ir::IrImageSource) -> Option<&
         return Some(PDF);
     };
     let mut buf = [0u8; LOWER_TOKEN_MAX];
-    let f = match ascii_lower_in(media_type, &mut buf).unwrap_or("") {
+    let f = match ascii_lower_in(crate::codec::ir::media_type_essence(media_type), &mut buf)
+        .unwrap_or("")
+    {
         "application/pdf" => PDF,
         "text/csv" => "csv",
         keys::TEXT_PLAIN => "txt",
@@ -1123,7 +1125,8 @@ fn bedrock_video_format(source: &crate::codec::ir::IrImageSource) -> Option<&'st
         return Some(FORMAT_MP4);
     };
     let mut buf = [0u8; LOWER_TOKEN_MAX];
-    let subtype = ascii_lower_in(media_type, &mut buf).and_then(|m| m.strip_prefix("video/"));
+    let subtype = ascii_lower_in(crate::codec::ir::media_type_essence(media_type), &mut buf)
+        .and_then(|m| m.strip_prefix("video/"));
     let f = match subtype {
         Some(FORMAT_MP4) => FORMAT_MP4,
         Some("quicktime") | Some(MOV) => MOV,

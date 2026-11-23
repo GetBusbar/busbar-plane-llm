@@ -580,7 +580,8 @@ fn media_part_from_ir(
 /// `{wav, mp3}` enum.
 fn openai_audio_input_format(media_type: &str) -> Option<&'static str> {
     let mut buf = [0u8; ASCII_LOWER_MAX];
-    match ascii_lower(media_type, &mut buf)? {
+    let essence = crate::codec::ir::media_type_essence(media_type);
+    match ascii_lower(essence, &mut buf)? {
         keys::AUDIO_MPEG | "audio/mp3" | "audio/mpeg3" | "audio/x-mpeg-3" => Some(FORMAT_MP3),
         AUDIO_WAV | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" | "audio/x-pn-wav" => {
             Some(keys::WAV)
