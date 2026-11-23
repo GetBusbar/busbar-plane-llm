@@ -147,6 +147,54 @@ fn test_probe_signs_and_sends_same_encoded_path_for_reserved_chars() {
     assert_eq!(probe.target, "/model/anthropic.claude-3%3A0/converse");
 }
 
+#[test]
+fn bedrock_chat_requests_and_probes_encode_the_model_as_one_path_segment() {
+    use crate::exchange::{arrive::arrive, attempt::build};
+
+    let arn = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/demo";
+    let reserved = format!("{arn}%2Fvariant?revision");
+    let encoded = "arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Ainference-profile%2Fdemo";
+    let s = Shaping::from_settings(&tree::shared(&json!({
+        "providers": { "aws": { "protocol": "bedrock", "base_url": "https://bedrock.example" } },
+        "models": {
+            "converse": { "provider": "aws", "upstream_model": arn },
+            "invoke": { "provider": "aws", "protocol": "bedrock-invoke", "upstream_model": reserved }
+        }
+    }))).expect("reads");
+    let caller: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
+    for (member, expected_model, op, stream_op) in [
+        (
+            "converse",
+            encoded.to_string(),
+            "converse",
+            "converse-stream",
+        ),
+        (
+            "invoke",
+            format!("{encoded}%252Fvariant%3Frevision"),
+            "invoke",
+            "invoke-with-response-stream",
+        ),
+    ] {
+        let probe = request(HOST, s.lane(member).expect("lane")).expect("probed");
+        assert_eq!(probe.target, format!("/model/{expected_model}/{op}"));
+        for (stream, endpoint) in [(false, op), (true, stream_op)] {
+            let body = tree::bytes(&json!({
+                "model": member,
+                "max_tokens": 5,
+                "stream": stream,
+                "messages": [{ "role": "user", "content": "hi" }]
+            }));
+            let arrived = arrive("POST", "/v1/messages", caller, &body, &()).expect("arrives");
+            let organic = build(HOST, &arrived, caller, &s, "", member).expect("built");
+            assert_eq!(
+                organic.target,
+                format!("/model/{expected_model}/{endpoint}")
+            );
+        }
+    }
+}
+
 /// A probe of a lane carries the lane's declared static fields exactly as organic traffic on the
 /// lane does: an anthropic lane's probe without `anthropic-version` is answered 400 by the far end,
 /// and the breaker would read that refusal as the lane's health.

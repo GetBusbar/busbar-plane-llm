@@ -20,8 +20,11 @@
 )]
 
 use crate::codec::protocol::{APPLICATION_JSON, EGRESS_UA_DEFAULT};
+use crate::sdk::operation::OpVerb;
 
-use super::attempt::{default_head_fields, wire_path, with_option_query, FarRequest};
+use super::attempt::{
+    bedrock_wire_path, default_head_fields, wire_path, with_option_query, FarRequest,
+};
 use super::decl;
 use super::shaping::Lane;
 
@@ -57,17 +60,15 @@ pub fn request(host: &dyn crate::codec::cells::CodecHost, lane: &Lane) -> Option
         return None;
     }
 
-    let path = match &lane.path {
-        None if lane.invoke => super::invoke::path(lane.wire_model(), false),
-        _ => probe_path(lane),
-    };
     let body = probe_body(host, lane.dialect, lane.wire_model());
     let body = if lane.invoke {
         super::invoke::body(&body, &[])?
     } else {
         body
     };
-    let target = with_option_query(lane, wire_path(path));
+    let target =
+        bedrock_wire_path(lane, OpVerb::CHAT, false).unwrap_or_else(|| wire_path(probe_path(lane)));
+    let target = with_option_query(lane, target);
     let user_agent = decl(lane.dialect).map_or(EGRESS_UA_DEFAULT, |d| d.egress_user_agent);
 
     let (mut fields, forced) = default_head_fields(
