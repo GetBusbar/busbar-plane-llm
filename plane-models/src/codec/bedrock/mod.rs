@@ -28,7 +28,6 @@ use crate::codec::protocol::{
     ERR_TYPE_AUTHENTICATION, ERR_TYPE_INVALID_REQUEST, ERR_TYPE_NOT_FOUND, ERR_TYPE_PERMISSION,
     ERR_TYPE_RATE_LIMIT,
 };
-use crate::codec::wire::Json;
 #[cfg(test)]
 use crate::sdk::upstream::CanonicalSignal;
 use busbar_contract::http::{HeaderName, HeaderValue, StatusCode};
@@ -851,7 +850,7 @@ fn bedrock_document_text(source: Option<&serde_json::Value>) -> Option<std::borr
     let Some(second) = parts.next() else {
         return Some(std::borrow::Cow::Borrowed(first));
     };
-    let mut text = std::borrow::Cow::Owned(String::new());
+    let mut text: std::borrow::Cow<'_, str> = std::borrow::Cow::Owned(String::new());
     let joined = text.to_mut();
     joined.push_str(first);
     joined.push('\n');
@@ -1523,7 +1522,7 @@ const USAGE: &[UsageCount] = &[
 const BEDROCK_USAGE_IDENTITY: &str = "bedrock.usage";
 
 /// A Converse `usage` object (`None` when absent) to IR usage through [`USAGE`].
-fn read_bedrock_usage<'a, J: Json<'a>>(
+fn read_bedrock_usage<'a, J: crate::codec::wire::Json<'a>>(
     usage_obj: Option<J>,
 ) -> Result<crate::codec::ir::IrUsage, IrError> {
     let mut ir = crate::codec::usage_count::read_usage(VENDOR_NAME, usage_obj, USAGE)?;
@@ -1711,7 +1710,7 @@ fn write_cache_usage(usage_obj: &mut Map, usage: &crate::codec::ir::IrUsage) {
 const MAX_CONTENT_BLOCK_INDEX: u64 = 1023;
 
 /// Read a bounded stream block identity without aliasing malformed indices to live blocks.
-fn read_content_block_index<'a, J: Json<'a>>(data: J) -> Option<usize> {
+fn read_content_block_index<'a, J: crate::codec::wire::Json<'a>>(data: J) -> Option<usize> {
     let index = match data.member(CONTENT_BLOCK_INDEX) {
         Some(value) => value.as_u64()?,
         None => 0,
