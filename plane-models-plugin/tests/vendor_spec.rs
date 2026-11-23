@@ -1930,6 +1930,33 @@ fn cohere_embeddings_use_openai_only_when_all_requested_encodings_fit() {
 }
 
 #[test]
+fn openai_embeddings_require_float_on_gemini_and_bedrock() {
+    let port = port(CANONICAL);
+    let call = |body: Value| post(route::EMBEDDINGS, "/v1/embeddings", &body);
+    let default = call(json!({"model": "emb", "input": "alpha"}));
+    let float = call(json!({"model": "emb", "input": "alpha", "encoding_format": "float"}));
+    let base64 = call(json!({"model": "emb", "input": "alpha", "encoding_format": "base64"}));
+
+    for (dialect, input_path) in [
+        ("gemini", "/content/parts/0/text"),
+        ("bedrock", "/inputText"),
+    ] {
+        for request in [&default, &float] {
+            let sent = forwarded_embedding(&port, request, dialect);
+            assert_eq!(
+                sent.pointer(input_path).and_then(Value::as_str),
+                Some("alpha")
+            );
+        }
+        assert_embedding_declined(&port, &base64, dialect, "supports only float encoding");
+    }
+    assert_eq!(
+        forwarded_embedding(&port, &base64, "openai")["encoding_format"],
+        "base64"
+    );
+}
+
+#[test]
 fn cohere_embeddings_require_float_on_gemini_and_bedrock() {
     let port = port(CANONICAL);
     for (dialect, input_path) in [
