@@ -162,7 +162,7 @@ fn plane_words() -> String {
         .join(", ")
 }
 
-/// Whether `word` is one of this plane's dialect words (D_DIALECT).
+/// Whether `word` is one of this plane's dialect words (D_PROVIDER_PROTOCOL).
 pub(crate) fn speaks(word: &str) -> bool {
     crate::describe::dialect_words().any(|own| own == word)
 }

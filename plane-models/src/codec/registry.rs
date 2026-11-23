@@ -34,7 +34,7 @@ pub fn decl_of(name: &str) -> Option<&'static crate::codec::protocol::ProtocolDe
     super::proto_codec::entry_of(name).map(|e| e.decl)
 }
 
-/// Ingress-only registrations own neither provider configuration nor a D_DIALECT word.
+/// Ingress-only registrations own neither provider configuration nor a D_PROVIDER_PROTOCOL word.
 pub(crate) const CALLERS: &[&super::ir::caller::Caller] =
     &[&super::ag_ui::CALLER, &super::ui_message_stream::CALLER];
 

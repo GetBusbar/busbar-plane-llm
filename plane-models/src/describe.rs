@@ -147,8 +147,8 @@ pub(crate) const ADOPTED_ROOTS: &[(&str, &str)] = &[
     ("per_request_fee", "fees.per_request"),
 ];
 
-/// The dialect words this image encodes (D_DIALECT): the six codec dialects and the InvokeModel envelope,
-/// which carries the anthropic dialect.
+/// The provider-entry `protocol` words this image serves (D_PROVIDER_PROTOCOL): the six codec dialects and
+/// the InvokeModel envelope, which carries the anthropic dialect.
 pub(crate) fn dialect_words() -> impl Iterator<Item = &'static str> {
     DIALECTS
         .iter()
@@ -468,7 +468,7 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
         });
     }
     for dialect in dialect_words() {
-        d.item_text(tag::D_DIALECT, dialect);
+        d.item_text(tag::D_PROVIDER_PROTOCOL, dialect);
     }
     for (class, unit) in usage_classes() {
         let rec = UsageClassRec {
