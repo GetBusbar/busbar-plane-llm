@@ -175,8 +175,16 @@ impl CohereWriter {
                 crate::codec::ir::IrRole::Tool => keys::TOOL,
             };
 
+            let assistant = msg.role == crate::codec::ir::IrRole::Assistant;
+            let has_tool_calls = assistant
+                && msg
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, crate::codec::ir::IrBlock::ToolUse { .. }));
+            let mut tool_plan = String::new();
             let mut parts: Vec<Value> = Vec::new();
             let mut has_image = false;
+            let mut has_thinking = false;
             let documents_before = documents.len();
             for (block_index, b) in msg.content.iter().enumerate() {
                 let _block_origin =
@@ -185,6 +193,21 @@ impl CohereWriter {
                 match b {
                     crate::codec::ir::IrBlock::Text { text, .. } => {
                         parts.push(json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): text }));
+                    }
+
+                    crate::codec::ir::IrBlock::Thinking {
+                        text,
+                        redacted: false,
+                        ..
+                    } if assistant && !text.is_empty() => {
+                        if has_tool_calls {
+                            tool_plan.push_str(text);
+                        } else {
+                            has_thinking = true;
+                            parts.push(
+                                json!({ (keys::TYPE): keys::THINKING, (keys::THINKING): text }),
+                            );
+                        }
                     }
 
                     crate::codec::ir::IrBlock::Image { .. }
@@ -255,7 +278,7 @@ impl CohereWriter {
                 .collect();
 
             let content_val: Option<Value> = match text_blocks.as_slice() {
-                _ if has_image => Some(Value::from(parts)),
+                _ if has_image || has_thinking => Some(Value::from(parts)),
                 [] => None,
                 [single] => Some(Value::from(single.as_str())),
                 _ => Some(Value::from(parts)),
@@ -404,47 +427,8 @@ impl CohereWriter {
                 msg_obj.insert(keys::CONTENT, content_val);
             }
 
-            if msg.role == crate::codec::ir::IrRole::Assistant {
-                let thinking: Vec<&str> = msg
-                    .content
-                    .iter()
-                    .filter_map(|b| match b {
-                        crate::codec::ir::IrBlock::Thinking {
-                            text,
-                            redacted: false,
-                            ..
-                        } if !text.is_empty() => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                let has_tool_calls = msg
-                    .content
-                    .iter()
-                    .any(|b| matches!(b, crate::codec::ir::IrBlock::ToolUse { .. }));
-                if has_tool_calls {
-                    let plan: String = thinking.concat();
-                    if !plan.is_empty() {
-                        msg_obj.insert(TOOL_PLAN, json!(plan));
-                    }
-                } else if !thinking.is_empty() {
-                    let mut parts: Vec<Value> = thinking
-                        .iter()
-                        .map(|t| json!({ (keys::TYPE): keys::THINKING, (keys::THINKING): t }))
-                        .collect();
-                    match msg_obj.remove(&keys::CONTENT) {
-                        Some(content) if content.is_str() => {
-                            let text = content.as_str().unwrap_or_default();
-                            parts.push(json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): text }));
-                        }
-                        Some(content) => {
-                            if let Some(rest) = content.as_array() {
-                                parts.extend(rest.iter().cloned());
-                            }
-                        }
-                        None => {}
-                    }
-                    msg_obj.insert(keys::CONTENT, Value::from(parts));
-                }
+            if !tool_plan.is_empty() {
+                msg_obj.insert(TOOL_PLAN, json!(tool_plan));
             }
 
             let msg_citations = write_cohere_citations(&msg.content);

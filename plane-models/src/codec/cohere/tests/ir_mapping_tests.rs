@@ -432,8 +432,10 @@ fn coh07_history_thinking_without_tool_calls_is_a_thinking_part() {
         "messages": [
             {"role": "user", "content": "hi"},
             {"role": "assistant", "content": [
+                {"type": "text", "text": "First"},
                 {"type": "thinking", "thinking": "hmm", "signature": "sig"},
-                {"type": "text", "text": "ok"}]},
+                {"type": "text", "text": "Next"},
+                {"type": "thinking", "thinking": "think again", "signature": "sig2"}]},
             {"role": "user", "content": "more"}
         ]
     });
@@ -442,7 +444,12 @@ fn coh07_history_thinking_without_tool_calls_is_a_thinking_part() {
     assert!(turn.get("tool_plan").is_none(), "COH-07: {out}");
     assert_eq!(
         turn["content"],
-        json!([{"type": "thinking", "thinking": "hmm"}, {"type": "text", "text": "ok"}]),
+        json!([
+            {"type": "text", "text": "First"},
+            {"type": "thinking", "thinking": "hmm"},
+            {"type": "text", "text": "Next"},
+            {"type": "thinking", "thinking": "think again"}
+        ]),
         "COH-07: {out}"
     );
 
