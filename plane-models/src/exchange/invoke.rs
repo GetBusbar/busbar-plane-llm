@@ -173,13 +173,12 @@ struct EnvelopeError<'a> {
     kind: &'a str,
 }
 
-/// The Anthropic dialect's error envelope for a refusal's `kind` and `message`.
-fn envelope(kind: &str, message: &str) -> Vec<u8> {
-    let envelope = Envelope {
+/// The Anthropic dialect's borrowed error envelope for a refusal's `kind` and `message`.
+fn envelope<'a>(kind: &'a str, message: &'a str) -> Envelope<'a> {
+    Envelope {
         error: EnvelopeError { message, kind },
         kind: "error",
-    };
-    crate::codec::json::legacy::to_vec(&envelope).unwrap_or_default()
+    }
 }
 
 /// A refused answer's body, re-stated in the Anthropic dialect's error envelope from Bedrock's
@@ -204,7 +203,7 @@ pub fn restate_error(head: HeadFields<'_>, body: Vec<u8>) -> Vec<u8> {
         .map(|(_, v)| String::from_utf8_lossy(v))
         .unwrap_or_default();
     let message = message_member(&body).unwrap_or_else(|| String::from_utf8_lossy(&body));
-    envelope(kind_of(&exception), &message)
+    crate::codec::json::legacy::to_vec(&envelope(kind_of(&exception), &message)).unwrap_or_default()
 }
 
 /// One streamed answer's re-framing: AWS event-stream frames in, the Anthropic dialect's own
@@ -244,30 +243,26 @@ impl Transcoder {
                     None if payload.is_empty() => Cow::Borrowed("AWS event-stream error"),
                     None => String::from_utf8_lossy(&payload),
                 };
-                sse(
+                sse_error(
                     &mut out,
-                    "error",
-                    &envelope(kind_of(error.code.as_deref().unwrap_or("")), &message),
+                    kind_of(error.code.as_deref().unwrap_or("")),
+                    &message,
                 );
                 self.ended = true;
                 return out;
             }
             if event_type == CHUNK {
                 let Some(event) = chunk_event(&payload) else {
-                    sse(
-                        &mut out,
-                        "error",
-                        &envelope("api_error", "malformed InvokeModel stream chunk"),
-                    );
+                    sse_error(&mut out, "api_error", "malformed InvokeModel stream chunk");
                     self.ended = true;
                     return out;
                 };
                 let kind = last_str(event.as_slice(), "type").unwrap_or_default();
                 if kind.contains(['\r', '\n']) {
-                    sse(
+                    sse_error(
                         &mut out,
-                        "error",
-                        &envelope("api_error", "malformed InvokeModel stream event type"),
+                        "api_error",
+                        "malformed InvokeModel stream event type",
                     );
                     self.ended = true;
                     return out;
@@ -276,17 +271,13 @@ impl Transcoder {
             } else if !event_type.is_empty() {
                 let message =
                     message_member(&payload).unwrap_or_else(|| String::from_utf8_lossy(&payload));
-                sse(&mut out, "error", &envelope(kind_of(&event_type), &message));
+                sse_error(&mut out, kind_of(&event_type), &message);
                 self.ended = true;
                 return out;
             }
         }
         if status == DrainStatus::MalformedPrelude {
-            sse(
-                &mut out,
-                "error",
-                &envelope("api_error", "malformed InvokeModel stream frame"),
-            );
+            sse_error(&mut out, "api_error", "malformed InvokeModel stream frame");
             self.ended = true;
         }
         out
@@ -395,6 +386,13 @@ fn sse(out: &mut Vec<u8>, event: &str, data: &[u8]) {
     out.extend_from_slice(event.as_bytes());
     out.extend_from_slice(b"\ndata: ");
     out.extend_from_slice(data);
+    out.extend_from_slice(b"\n\n");
+}
+
+/// Write a refusal directly into the event output, without an intermediate JSON body.
+fn sse_error(out: &mut Vec<u8>, kind: &str, message: &str) {
+    out.extend_from_slice(b"event: error\ndata: ");
+    crate::codec::json::legacy::write_into(out, &envelope(kind, message));
     out.extend_from_slice(b"\n\n");
 }
 
