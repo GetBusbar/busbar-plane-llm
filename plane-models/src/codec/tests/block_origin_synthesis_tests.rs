@@ -16,7 +16,7 @@ fn actual_buffered_origins_follow_compacted_and_reordered_stream_indices() {
             ),
         )
         .expect("native buffered response");
-    let (events, origins) = response_to_ir_events_with_origins(&response);
+    let (events, origins) = response_to_ir_events_with_origins(&response, false);
     let opened: Vec<_> = events
         .iter()
         .filter_map(|event| match event {

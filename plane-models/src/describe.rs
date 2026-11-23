@@ -24,7 +24,7 @@ pub(crate) use crate::codec::ir::surface::id;
 #[cfg(test)]
 pub(crate) use crate::codec::ir::surface::POST;
 #[cfg(test)]
-use crate::codec::ir::surface::{Route, GET};
+pub(crate) use crate::codec::ir::surface::{Route, GET};
 use crate::codec::registry::DIALECT_AUTH;
 use crate::codec::registry::HEAD_SPANS;
 pub(crate) use crate::codec::registry::ROUTES;
