@@ -807,6 +807,37 @@ fn transcription_transcribe_round_trips_as_transcribe() {
 }
 
 #[test]
+fn non_english_translation_keeps_its_target_or_is_refused() {
+    use crate::codec::cells::EgressWire;
+    use crate::sdk::ir::handle::IrHandle as _;
+
+    let req = crate::codec::ir::audio::TranscriptionReq {
+        audio: Some(MediaBlob {
+            payload: MediaPayload::B64(base64_encode(b"audio-bytes")),
+            mime_type: "audio/mp3".to_owned(),
+            pcm: None,
+        }),
+        target_language: Some("es".into()),
+        ..Default::default()
+    };
+    let wire: Value = serde_json::from_slice(&write_transcription_request(&req)).unwrap();
+    assert_eq!(
+        wire["contents"][0]["parts"][0]["text"],
+        "Translate the following audio into es text."
+    );
+
+    let mut handle = crate::codec::leaf_handles::TranscriptionReqHandle(req);
+    assert!(!handle.translates_audio_to_english());
+    assert!(matches!(
+        handle.write_egress_request(crate::codec::test_host::HOST, "openai", "whisper-1"),
+        EgressWire::Unrepresentable { reason } if reason.contains("only English")
+    ));
+    assert!(handle
+        .write_egress_request_bytes("openai", "whisper-1")
+        .is_empty());
+}
+
+#[test]
 fn transcription_response_reads_no_audio_duration_member() {
     let wire = json!({
         "candidates": [{"content": {"parts": [{"text": "hello"}], "role": "model"}}],

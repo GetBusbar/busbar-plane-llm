@@ -32,6 +32,7 @@ fn prepare(req: &mut crate::codec::ir::IrRequest, ingress: &'static str, max_tok
     crate::codec::chat_handle::chat_prepare_for_egress(
         req,
         &crate::codec::egress_prep::EgressPrep {
+            ingress_audio_translation: false,
             thought_signature_fill: false,
             ingress_protocol: ingress,
             egress_requires_max_tokens: max_tokens,

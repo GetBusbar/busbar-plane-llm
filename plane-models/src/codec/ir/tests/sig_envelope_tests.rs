@@ -12,6 +12,7 @@ const CLAUDE_SIG: &str = "EqQBCkYIBxgCKkBv+9Zk/3mQ==";
 
 fn prep(ingress: &'static str) -> crate::codec::egress_prep::EgressPrep {
     crate::codec::egress_prep::EgressPrep {
+        ingress_audio_translation: false,
         thought_signature_fill: false,
         ingress_protocol: ingress,
         egress_requires_max_tokens: true,

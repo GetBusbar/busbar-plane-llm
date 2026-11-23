@@ -18,6 +18,7 @@ fn per_model_then_global_then_4096() {
 
     let prep = |proto: &'static str, lane_default: Option<u32>, global: u32| {
         crate::codec::egress_prep::EgressPrep {
+            ingress_audio_translation: false,
             thought_signature_fill: false,
             ingress_protocol: "openai",
             egress_requires_max_tokens: decl_for(proto).is_some_and(|d| d.requires_max_tokens),
@@ -138,6 +139,7 @@ fn cache_control_breakpoints_clamped_to_four_on_anthropic_egress() {
     assert_eq!(count_breakpoints(&ir), 6, "fixture carries 6 breakpoints");
 
     let prep = crate::codec::egress_prep::EgressPrep {
+        ingress_audio_translation: false,
         thought_signature_fill: false,
         ingress_protocol: "bedrock",
         egress_requires_max_tokens: true,

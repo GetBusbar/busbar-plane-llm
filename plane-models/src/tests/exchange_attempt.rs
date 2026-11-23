@@ -132,6 +132,7 @@ fn anthropic_cache_prewarming_requires_an_anthropic_egress() {
         translate_request(
             HOST,
             "anthropic",
+            "/v1/messages",
             OpVerb::CHAT,
             FarShape {
                 dialect: egress,

@@ -23,6 +23,7 @@ const SEAM: Seam<'static> = Seam {
 
 pub(super) fn prep(ingress: &str) -> EgressPrep {
     EgressPrep {
+        ingress_audio_translation: false,
         ingress_protocol: crate::codec::decl_of(ingress)
             .expect("known fixture dialect")
             .name,

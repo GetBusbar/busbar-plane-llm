@@ -14,6 +14,7 @@ use crate::sdk::ir::neutral_handles::InvokeReqHandle;
 
 fn prep() -> EgressPrep {
     EgressPrep {
+        ingress_audio_translation: false,
         ingress_protocol: "a-dialect",
         egress_requires_max_tokens: false,
         lane_default_max_tokens: None,

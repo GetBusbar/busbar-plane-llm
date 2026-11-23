@@ -718,6 +718,7 @@ fn gemini_cached_content_warns_naming_truncation_and_billing() {
     );
 
     let prep = crate::codec::egress_prep::EgressPrep {
+        ingress_audio_translation: false,
         thought_signature_fill: false,
         ingress_protocol: "gemini",
         egress_requires_max_tokens: false,
