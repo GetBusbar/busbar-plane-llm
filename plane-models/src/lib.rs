@@ -18,6 +18,7 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 #![deny(missing_docs)]
 
+mod calendar;
 #[allow(
     missing_docs,
     reason = "the dialect codecs are crate-internal; their items document the wire, not an API"
