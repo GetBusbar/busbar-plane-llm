@@ -62,9 +62,16 @@ tp_uv() { # tp_uv [<bundle>]: the pinned uv on PATH and its cache in the job's t
   export PATH UV_CACHE_DIR="${UV_CACHE_DIR:-${TMPDIR:-/tmp}/busbar-third-party-uv-cache}"
 }
 
-tp_wait_http() { # tp_wait_http <url> <seconds>: any HTTP status counts as up
-  local i
+tp_wait_http() { # tp_wait_http <url> <seconds> [<container>]: any HTTP status counts as up
+  # With <container>, a container that is no longer running (it exited, or --rm removed it) fails at once: waiting out
+  # the timeout for a listener that cannot come up only burns the job (plane-llm 38522: every suite waited 60 s on an
+  # engine that had refused its config and exited).
+  local i st
   for i in $(seq 1 "$2"); do
+    if [ -n "${3:-}" ]; then
+      st=$(docker inspect -f "{{.State.Running}}" "$3" 2> /dev/null || true)
+      [ "$st" = true ] || { echo "third-party: container $3 is not running (${st:-gone}); not waiting for $1" >&2; return 1; }
+    fi
     [ "$(curl -s -o /dev/null -w '%{http_code}' "$1" || true)" != 000 ] && return 0
     sleep 1
   done
@@ -115,7 +122,7 @@ EOF
   # no --validate: it does not open the secret instances a provider key needs; a refused config shows at boot
   "${run[@]}" -d --name "$cn" "$TP_ENGINE_IMAGE" /busbar > /dev/null
   TP_CONTAINERS="$TP_CONTAINERS $cn"
-  tp_wait_http "http://127.0.0.1:$data/livez" 60 || { docker logs "$cn" 2>&1 | tail -30 >&2; tp_die "the binary did not come up"; }
+  tp_wait_http "http://127.0.0.1:$data/livez" 60 "$cn" || { docker logs "$cn" 2>&1 | tail -30 >&2; tp_die "the binary did not come up"; }
 }
 
 tp_pools() { # tp_pools <provider> <pool>[=<upstream model>] ...: the 1.6 model plane section in TP_POOLS, its grant in TP_GRANT
@@ -149,17 +156,17 @@ tp_mint() { # tp_mint <admin port> <json body>: the caller key on stdout
     "http://127.0.0.1:$1/api/v1/admin/keys" | sed -n 's/.*"token"[ ]*:[ ]*"\([^"]*\)".*/\1/p'
 }
 
-tp_nginx() { # tp_nginx <name> <conf file>: the harness proxy (the pinned image, host network)
+tp_nginx() { # tp_nginx <name> <conf file>: the harness proxy (the pinned image, host network); its container in TP_NGINX_LAST
   local cn="tp-nginx-$1-$TP_PORT_BASE"
   docker run -d --rm --name "$cn" --network host -v "$2:/etc/nginx/nginx.conf:ro" "$TP_NGINX_IMAGE" > /dev/null
-  TP_CONTAINERS="$TP_CONTAINERS $cn"
+  TP_CONTAINERS="$TP_CONTAINERS $cn"; TP_NGINX_LAST=$cn
 }
 
 tp_nginx_404() { # tp_nginx_404 <port>: the negative-control peer, which answers 404 to every call
   local f="$TP_W/nginx-404-$1.conf"
   printf 'worker_processes 1;\npid /tmp/nginx-404-%s.pid;\nevents { worker_connections 64; }\nhttp { access_log off; server { listen 127.0.0.1:%s; location / { return 404; } } }\n' "$1" "$1" > "$f"
   tp_nginx "404-$1" "$f"
-  tp_wait_http "http://127.0.0.1:$1/" 30 || tp_die "the 404 peer did not come up"
+  tp_wait_http "http://127.0.0.1:$1/" 30 "$TP_NGINX_LAST" || tp_die "the 404 peer did not come up"
 }
 
 tp_verdict() { # tp_verdict <pass|fail|not-run> <armed true|false> <reason, no quotes>

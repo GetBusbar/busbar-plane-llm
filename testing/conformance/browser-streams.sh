@@ -24,7 +24,7 @@ http {
 }
 NGINX
 tp_nginx browser "$TP_W/nginx-browser.conf"
-tp_wait_http "http://127.0.0.1:$provider/v1/chat/completions" 30 || tp_die "provider unavailable"
+tp_wait_http "http://127.0.0.1:$provider/v1/chat/completions" 30 "$TP_NGINX_LAST" || tp_die "provider unavailable"
 tp_pools mock weather
 tp_engine browser "$data" "$admin" \
   "mock: { protocol: openai, base_url: http://127.0.0.1:$provider, error_map: {} }" \
