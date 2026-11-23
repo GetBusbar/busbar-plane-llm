@@ -546,12 +546,20 @@ fn gemini_predict_preserves_representable_images_and_empty_arrays() {
             r#"[{"b64_json":"QQ==","url":"https://images.example/1"},
                  {"url":"gs://images.example.com/path/image.png"},
                  {"b64_json":"Qg==","url":"gs://image-bucket/second.png"},
-                 {"b64_json":"Qw==","url":"gs://192.168.5.4/x"}]"#,
+                 {"b64_json":"Qw==","url":"gs://192.168.5.4/x"},
+                 {"url":"gs://google-cloud-aiplatform/東京 images/café.png"},
+                 {"url":"gs://bucket_name..example.com/.well-known/acme-challenge/caf%C3%A9.png"},
+                 {"url":"gs://image-bucket/\u2002"},
+                 {"url":"gs://image-bucket/folder/../image\u0085.png"}]"#,
             serde_json::json!([
                 {"bytesBase64Encoded":"QQ==","mimeType":"image/png"},
                 {"gcsUri":"gs://images.example.com/path/image.png","mimeType":"image/png"},
                 {"bytesBase64Encoded":"Qg==","gcsUri":"gs://image-bucket/second.png","mimeType":"image/png"},
-                {"bytesBase64Encoded":"Qw==","mimeType":"image/png"}
+                {"bytesBase64Encoded":"Qw==","mimeType":"image/png"},
+                {"gcsUri":"gs://google-cloud-aiplatform/東京 images/café.png","mimeType":"image/png"},
+                {"gcsUri":"gs://bucket_name..example.com/.well-known/acme-challenge/caf%C3%A9.png","mimeType":"image/png"},
+                {"gcsUri":"gs://image-bucket/\u{2002}","mimeType":"image/png"},
+                {"gcsUri":"gs://image-bucket/folder/../image\u{0085}.png","mimeType":"image/png"}
             ]),
         ),
         ("[]", serde_json::json!([])),
@@ -563,7 +571,7 @@ fn gemini_predict_preserves_representable_images_and_empty_arrays() {
         assert_eq!(answer.json()["predictions"], predictions);
         assert_eq!(answer.usage_of("per_request"), Some(1));
         if upstream != "[]" {
-            assert_eq!(answer.usage_of("images"), Some(4));
+            assert_eq!(answer.usage_of("images"), Some(8));
         }
     }
 }
@@ -577,7 +585,11 @@ fn gemini_predict_retries_unrepresentable_image_results_and_bills_the_fallback()
         r#"[{"url":"gs://image-bucket/"}]"#,
         r#"[{"url":"gs://a/x"}]"#,
         r#"[{"url":"gs://192.168.5.4/x"}]"#,
-        r#"[{"url":"gs://bucket..example.com/x"}]"#,
+        r#"[{"url":"gs://.bucket.example.com/x"}]"#,
+        r#"[{"url":"gs://bucket+name/x"}]"#,
+        r#"[{"url":"gs://010.023.5.004/x"}]"#,
+        r#"[{"url":"gs://image-bucket/line\nfeed"}]"#,
+        r#"[{"url":"gs://image-bucket/carriage\rreturn"}]"#,
         r#"[{"url":"gs://image-bucket/."}]"#,
         r#"[{"url":"gs://image-bucket/.."}]"#,
         r#"[{"b64_json":"***"}]"#,
