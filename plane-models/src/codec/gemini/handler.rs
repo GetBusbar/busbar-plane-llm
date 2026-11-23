@@ -27,6 +27,7 @@ use crate::codec::cells::OperationHandler;
 use crate::codec::cells::{EgressCtx, WireBody};
 use crate::codec::framework::MediaBlob;
 use crate::codec::framework::MediaPayload;
+use crate::codec::wire::{self, Raw, Str};
 use crate::sdk::operation::OpVerb;
 use busbar_contract::media::base64_encode;
 use busbar_contract::SlabBytes;
@@ -86,65 +87,71 @@ impl RequestHandler for GeminiRequestHandler {
         format!("{base}/{m}:{FIELD_GENERATE_CONTENT}")
     }
     fn resolve_operation(&self, path: &str, body: &[u8]) -> Option<OpVerb> {
-        if path.contains(":embedContent") || path.contains(":batchEmbedContents") {
-            return Some(OpVerb::EMBEDDINGS);
-        }
-        if path.contains(":predict") {
-            return Some(OpVerb::IMAGE);
-        }
-        if !(path.contains(":generateContent") || path.contains(":streamGenerateContent")) {
-            return None;
+        let (_, action) = model_and_action(path).ok()?;
+        match action {
+            "embedContent" | "batchEmbedContents" => return Some(OpVerb::EMBEDDINGS),
+            "predict" => return Some(OpVerb::IMAGE),
+            FIELD_GENERATE_CONTENT | FIELD_STREAM_GENERATE_CONTENT => {}
+            _ => return None,
         }
 
-        let hit = (0..body.len()).any(|i| {
-            let rest = &body[i..];
-            rest.starts_with(FIELD_RESPONSE_MODALITIES.as_bytes())
-                || rest.starts_with(FIELD_INLINE_DATA_SNAKE.as_bytes())
-                || rest.starts_with(FIELD_INLINE_DATA.as_bytes())
-        });
-        if hit {
-            // The body read where it lies, checked once: no tree.
-            if let Ok(v) = crate::codec::wire::document(body) {
-                let audio_out = v
-                    .at(&[FIELD_GENERATION_CONFIG, FIELD_RESPONSE_MODALITIES])
-                    .is_some_and(|m| {
-                        m.elems()
-                            .any(|x| x.str().is_some_and(|x| x.is(GEMINI_AUDIO)))
-                    });
-                if audio_out {
-                    return Some(OpVerb::SPEECH);
-                }
-                let audio_in = v
-                    .member(FIELD_CONTENTS)
-                    .and_then(|contents| contents.elems().next())
-                    .and_then(|first| first.member(FIELD_PARTS))
-                    .is_some_and(|parts| {
-                        parts.elems().any(|p| {
-                            let [snake, camel] =
-                                p.pick([FIELD_INLINE_DATA_SNAKE, FIELD_INLINE_DATA]);
-                            snake
-                                .or(camel)
-                                .and_then(|d| {
-                                    let [snake, camel] =
-                                        d.pick([FIELD_MIME_TYPE_SNAKE, FIELD_MIME_TYPE]);
-                                    snake.or(camel)
-                                })
-                                .and_then(crate::codec::wire::Raw::str)
-                                .is_some_and(|m| m.starts_with("audio/"))
-                        })
-                    });
-                if audio_in {
-                    return Some(OpVerb::TRANSCRIPTION);
-                }
+        if let Ok(request) = wire::document(body) {
+            let audio_out = request
+                .at(&[FIELD_GENERATION_CONFIG, FIELD_RESPONSE_MODALITIES])
+                .is_some_and(|modalities| {
+                    modalities
+                        .elems()
+                        .any(|value| value.str().is_some_and(|mode| mode.is(GEMINI_AUDIO)))
+                });
+            if audio_out {
+                return Some(OpVerb::SPEECH);
+            }
+            if content_parts(request)
+                .filter_map(inline_data)
+                .any(|data| audio_mime(data).is_some())
+            {
+                return Some(OpVerb::TRANSCRIPTION);
             }
         }
         Some(OpVerb::CHAT)
     }
     fn path_model<'p>(&self, path: &'p str) -> Option<&'p str> {
-        let rest = path.split("/models/").nth(1)?;
-        let (model, _action) = rest.rsplit_once(':')?;
-        (!model.is_empty()).then_some(model)
+        model_and_action(path).ok().map(|(model, _)| model)
     }
+}
+
+/// Borrow the URL model and action, or return the malformed resource for the Gemini error.
+pub(crate) fn model_and_action(path: &str) -> Result<(&str, &str), &str> {
+    let (_, resource) = path.split_once("/models/").ok_or("")?;
+    resource
+        .rsplit_once(':')
+        .filter(|(model, action)| !model.is_empty() && !action.is_empty())
+        .ok_or(resource)
+}
+
+fn content_parts(request: Raw<'_>) -> impl Iterator<Item = Raw<'_>> {
+    request
+        .member(FIELD_CONTENTS)
+        .into_iter()
+        .flat_map(Raw::elems)
+        .filter_map(|content| content.member(FIELD_PARTS))
+        .flat_map(Raw::elems)
+}
+
+fn inline_data(part: Raw<'_>) -> Option<Raw<'_>> {
+    let [snake, camel] = part.pick([FIELD_INLINE_DATA_SNAKE, FIELD_INLINE_DATA]);
+    snake.or(camel)
+}
+
+fn audio_mime(data: Raw<'_>) -> Option<Str<'_>> {
+    let [snake, camel] = data.pick([FIELD_MIME_TYPE_SNAKE, FIELD_MIME_TYPE]);
+    let mime = snake.or(camel)?.str()?;
+    let prefix = b"audio/";
+    mime.decoded()
+        .take(prefix.len())
+        .map(|byte| byte.to_ascii_lowercase())
+        .eq(prefix.iter().copied())
+        .then_some(mime)
 }
 
 /// Gemini transcription: audio understood via `models/{id}:generateContent` with inline audio.
@@ -596,63 +603,52 @@ pub fn read_transcription_request(
     body: &[u8],
     _content_type: &str,
 ) -> Result<crate::codec::ir::audio::TranscriptionReq, IngressReject> {
-    let wire: Value =
-        serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
+    let request = wire::document(body).map_err(|e| {
+        IngressReject::BadRequest(format!("invalid Gemini transcription body: {e:?}"))
+    })?;
     let mut audio = None;
     let mut prompt: Option<String> = None;
     let mut target_language = None;
-    if let Some(parts) = wire.pointer("/contents/0/parts").and_then(Value::as_array) {
-        for (index, p) in parts.iter().enumerate() {
-            let inline = p
-                .get(FIELD_INLINE_DATA_SNAKE)
-                .or_else(|| p.get(FIELD_INLINE_DATA));
-            if let Some(d) = inline {
-                let mime = d
-                    .get(FIELD_MIME_TYPE_SNAKE)
-                    .or_else(|| d.get(FIELD_MIME_TYPE))
-                    .and_then(Value::as_str)
-                    .unwrap_or("application/octet-stream");
-                if !super::starts_with_ascii_ci(mime, "audio/") {
+    for (index, part) in content_parts(request).enumerate() {
+        if let Some(inline) = inline_data(part) {
+            let Some(mime) = audio_mime(inline) else {
+                continue;
+            };
+            if audio.is_some() {
+                return Err(IngressReject::BadRequest(
+                    "Gemini transcription translation supports only one inline audio part".into(),
+                ));
+            }
+            let data = inline
+                .member(keys::DATA)
+                .and_then(Raw::str)
+                .map(Str::decode)
+                .unwrap_or_default();
+            if busbar_contract::media::base64_decode(&data).is_none() {
+                return Err(IngressReject::BadRequest(
+                    "inline_data.data is not valid base64".into(),
+                ));
+            }
+            audio = Some(MediaBlob {
+                payload: MediaPayload::B64(data),
+                mime_type: mime.decode(),
+                pcm: None,
+            });
+        } else if let Some(text) = part.member(keys::TEXT).and_then(Raw::str) {
+            if index == 0 {
+                if text.is(TRANSLATE_INSTRUCTION) || text.is(LEGACY_TRANSLATE_INSTRUCTION) {
+                    target_language = Some("en".into());
                     continue;
                 }
-
-                let data = d
-                    .get(keys::DATA)
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                if busbar_contract::media::base64_decode(&data).is_none() {
-                    return Err(IngressReject::BadRequest(
-                        "inline_data.data is not valid base64".into(),
-                    ));
+                if text.is(TRANSCRIBE_INSTRUCTION) {
+                    continue;
                 }
-                audio = Some(MediaBlob {
-                    payload: MediaPayload::B64(data),
-                    mime_type: d
-                        .get(FIELD_MIME_TYPE_SNAKE)
-                        .or_else(|| d.get(FIELD_MIME_TYPE))
-                        .and_then(Value::as_str)
-                        .unwrap_or("application/octet-stream")
-                        .to_string(),
-                    pcm: None,
-                });
-            } else if let Some(t) = p.get(keys::TEXT).and_then(Value::as_str) {
-                if index == 0 {
-                    match t {
-                        TRANSLATE_INSTRUCTION | LEGACY_TRANSLATE_INSTRUCTION => {
-                            target_language = Some("en".into());
-                            continue;
-                        }
-                        TRANSCRIBE_INSTRUCTION => continue,
-                        _ => {}
-                    }
-                }
-                if let Some(prompt) = prompt.as_mut() {
-                    prompt.push('\n');
-                    prompt.push_str(t);
-                } else {
-                    prompt = Some(t.to_string());
-                }
+            }
+            if let Some(prompt) = prompt.as_mut() {
+                prompt.push('\n');
+                text.decode_into(prompt);
+            } else {
+                prompt = Some(text.decode());
             }
         }
     }
@@ -661,9 +657,9 @@ pub fn read_transcription_request(
             "transcription requires an inline_data audio part".into(),
         ));
     };
-    let temperature = wire
-        .pointer("/generationConfig/temperature")
-        .and_then(Value::as_f64)
+    let temperature = request
+        .at(&[FIELD_GENERATION_CONFIG, "temperature"])
+        .and_then(Raw::as_f64)
         .map(|t| t as f32);
     Ok(crate::codec::ir::audio::TranscriptionReq {
         audio: Some(audio),

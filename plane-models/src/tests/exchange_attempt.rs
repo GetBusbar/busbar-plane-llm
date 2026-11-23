@@ -721,6 +721,48 @@ fn far_json(r: &FarRequest) -> Value {
     tree::read(&r.body)
 }
 
+#[test]
+fn gemini_transcription_translates_later_content_and_preserves_leading_intent() {
+    let h = head(&[("content-type", "application/json")]);
+    let s = one_lane("openai", "m", Some("whisper-1"), &[]);
+    let a = arrived(
+        "/v1beta/models/m:generateContent",
+        &h,
+        r#"{
+            "contents": [
+                {"parts":[{"text":"Translate the following audio into English text."},
+                          {"text":"Keep speaker labels."}]},
+                {"parts":[{"inlineD\u0061ta":{"mimeType":"Audio/WAV","data":"UklGRmZpeHR1cmU="}},
+                          {"text":"Keep accents."}]}
+            ]
+        }"#,
+    );
+    let far = build(HOST, &a, &h, &s, "p", "m").expect("translation comes from later content");
+    assert_eq!(far.target, "/v1/audio/translations");
+    let multipart = std::str::from_utf8(&far.body).expect("fixture audio bytes are ASCII");
+    assert!(multipart.contains("name=\"prompt\"\r\n\r\nKeep speaker labels.\nKeep accents.\r\n"));
+    assert!(multipart.contains("Content-Type: Audio/WAV\r\n\r\nRIFFfixture\r\n"));
+}
+
+#[test]
+fn gemini_transcription_declines_two_clips_only_when_translating() {
+    let h = head(&[("content-type", "application/json")]);
+    let openai = one_lane("openai", "m", Some("whisper-1"), &[]);
+    let gemini = one_lane("gemini", "m", Some("gemini-wire"), &[]);
+    let body = r#"{"contents":[
+        {"parts":[{"inlineData":{"mimeType":"Audio/WAV","data":"YQ=="}}]},
+        {"parts":[{"inline_data":{"mime_type":"audio/mpeg","data":"Yg=="}}]}
+    ]}"#;
+    let a = arrived("/v1beta/models/m:generateContent", &h, body);
+    assert_eq!(a.operation, crate::sdk::operation::OpVerb::TRANSCRIPTION);
+    let refused = build(HOST, &a, &h, &openai, "p", "m").expect_err("one-clip adapter");
+    assert_eq!((refused.status, refused.envelope), (400, "gemini"));
+
+    let far = build(HOST, &a, &h, &gemini, "p", "m").expect("native Gemini takes both clips");
+    assert_eq!(far.target, "/v1beta/models/gemini-wire%3AgenerateContent");
+    assert_eq!(far.body.as_ref(), body.as_bytes());
+}
+
 /// Rehomes `crates/busbar-llm/src/engine/tests/client_header_forwarding_tests.rs::same_dialect_anthropic_forwards_every_client_header`.
 #[test]
 fn a_same_dialect_anthropic_callers_own_version_beta_and_trace_go_out() {
