@@ -225,6 +225,22 @@ pub fn is_open() -> bool {
     OPEN.with(|o| o.borrow().is_some())
 }
 
+/// Inspect the target dialect of the current cross-protocol attempt.
+pub(crate) fn with_target<T>(f: impl FnOnce(Direction, &str) -> T) -> Option<T> {
+    OPEN.with(|slot| {
+        let slot = slot.borrow();
+        let open = slot.as_ref()?;
+        if open.ingress == open.egress {
+            return None;
+        }
+        let target = match open.direction {
+            Direction::Request => open.egress.as_ref(),
+            Direction::Response => open.ingress.as_ref(),
+        };
+        Some(f(open.direction, target))
+    })
+}
+
 /// The writer drop (and a reader's, via [`wire`]): a member or block that does not cross. Inside a
 /// translate attempt it is [`note`]d (one warn per path naming the source dialect's wire path, plus
 /// the audit); outside one (same-dialect write, direct writer call, relay tap) the writer's own warn

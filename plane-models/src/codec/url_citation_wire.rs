@@ -40,18 +40,46 @@ pub fn chat_url_annotations(
     base: usize,
     citations: &[crate::codec::ir::IrCitation],
 ) -> Vec<serde_json::Value> {
+    chat_annotations(text, |_| base, citations)
+}
+
+/// Chat annotations use message-global offsets, including for citations on later Cohere parts.
+pub(crate) fn chat_stream_url_annotations(
+    citations: &[crate::codec::ir::IrCitation],
+) -> Vec<serde_json::Value> {
+    chat_annotations(
+        "",
+        |citation| {
+            citation
+                .cohere
+                .as_ref()
+                .map_or(0, |source| source.answer_start)
+        },
+        citations,
+    )
+}
+
+fn chat_annotations(
+    text: &str,
+    base: impl Fn(&crate::codec::ir::IrCitation) -> usize,
+    citations: &[crate::codec::ir::IrCitation],
+) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
     for c in citations {
         let Some(url) = c.url.as_deref().filter(|u| !u.is_empty()) else {
             continue;
         };
+        let span = citation_span(text, base(c), c);
+        if c.cohere.is_some() && span.is_none() {
+            continue;
+        }
         let mut uc = serde_json::Map::new();
         uc.insert("url".to_string(), serde_json::json!(url));
         uc.insert(
             "title".to_string(),
             serde_json::json!(citation_title(c, url)),
         );
-        if let Some((start, end)) = citation_span(text, base, c) {
+        if let Some((start, end)) = span {
             uc.insert("start_index".to_string(), serde_json::json!(start));
             uc.insert("end_index".to_string(), serde_json::json!(end));
         }

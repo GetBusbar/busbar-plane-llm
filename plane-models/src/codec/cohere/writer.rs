@@ -758,7 +758,7 @@ impl CohereWriter {
                     }
 
                     crate::codec::ir::IrDelta::CitationsDelta(cits) if !cits.is_empty() => {
-                        let c = cits.first()?;
+                        let c = cits.iter().find(|c| !c.is_cohere_source_projection())?;
                         let span = self.citation_span(ir_index, c);
                         let Some(citation) = write_cohere_citation(c, span) else {
                             return self.event_tree(
@@ -923,7 +923,7 @@ impl CohereWriter {
             }
             let mut frames = Vec::with_capacity(cits.len() * 2);
 
-            for c in cits {
+            for c in cits.iter().filter(|c| !c.is_cohere_source_projection()) {
                 let one = IrStreamEvent::BlockDelta {
                     index: *index,
                     delta: crate::codec::ir::IrDelta::CitationsDelta(vec![c.clone()]),
