@@ -121,8 +121,8 @@ fn single_model_lookup_returns_only_a_caller_visible_model_object() {
 /// previous release answered (gemini: name,
 /// displayName, supportedGenerationMethods; openai: id, object, created, owned_by). ANTHROPIC is the
 /// one deliberate difference (PM decision, 19 Nov 2026 ~21:25): it answers the 1.5.5 members plus the
-/// three required nullable members of the Anthropic `ModelInfo` schema (capabilities,
-/// max_input_tokens, max_tokens) as explicit nulls, because spec conformance outranks byte parity.
+/// required metadata of the Anthropic `ModelInfo` schema: callable local aliases are active;
+/// unknown metadata is explicit null, because spec conformance outranks byte parity.
 #[test]
 fn model_catalog_list_shape_is_the_previous_releases_per_dialect() {
     let names = ["pool-a".to_string(), "m1".to_string()];
@@ -130,8 +130,8 @@ fn model_catalog_list_shape_is_the_previous_releases_per_dialect() {
     assert_eq!(
         String::from_utf8(anthropic.body).unwrap(),
         concat!(
-            r#"{"data":[{"capabilities":null,"created_at":"1970-01-01T00:00:00Z","display_name":"pool-a","id":"pool-a","max_input_tokens":null,"max_tokens":null,"type":"model"},"#,
-            r#"{"capabilities":null,"created_at":"1970-01-01T00:00:00Z","display_name":"m1","id":"m1","max_input_tokens":null,"max_tokens":null,"type":"model"}],"#,
+            r#"{"data":[{"capabilities":null,"created_at":"1970-01-01T00:00:00Z","deprecated_at":null,"display_name":"pool-a","id":"pool-a","lifecycle":"active","line":null,"max_input_tokens":null,"max_tokens":null,"retires_at":null,"type":"model"},"#,
+            r#"{"capabilities":null,"created_at":"1970-01-01T00:00:00Z","deprecated_at":null,"display_name":"m1","id":"m1","lifecycle":"active","line":null,"max_input_tokens":null,"max_tokens":null,"retires_at":null,"type":"model"}],"#,
             r#""first_id":"pool-a","has_more":false,"last_id":"m1"}"#
         )
     );
@@ -149,6 +149,45 @@ fn model_catalog_list_shape_is_the_previous_releases_per_dialect() {
         value["data"][1],
         json!({"id": "m1", "object": "model", "created": 0, "owned_by": "busbar"})
     );
+}
+
+#[test]
+fn anthropic_model_retrieval_uses_catalog_metadata_and_caller_visibility() {
+    let names = ["local:alias".to_string()];
+    for fields in [
+        head(&[("anthropic-version", "2023-06-01")]),
+        head(&[("x-api-key", "caller")]),
+    ] {
+        let listing = render_listing(PATH, &fields, &names);
+        let listed: Value = tree::read(&listing.body);
+        assert_eq!(listing.status, 200);
+        assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+        let model = &listed["data"][0];
+        assert_eq!(model["id"], "local:alias");
+        assert_eq!(model["display_name"], "local:alias");
+        assert_eq!(model["type"], "model");
+        assert_eq!(model["lifecycle"], "active");
+        for key in [
+            "capabilities",
+            "max_input_tokens",
+            "max_tokens",
+            "deprecated_at",
+            "retires_at",
+            "line",
+        ] {
+            assert_eq!(model.get(key), Some(&json!(null)), "unknown {key}");
+        }
+        let retrieved = render_listing("/v1/models/local%3Aalias", &fields, &names);
+        assert_eq!(retrieved.status, 200);
+        assert_eq!(tree::read(&retrieved.body), *model);
+        for path in ["/v1/models/hidden", "/v1/models/"] {
+            assert_eq!(render_listing(path, &fields, &names).status, 404);
+        }
+        assert_eq!(
+            render_listing("/v1/models/local%3Aalias", &fields, &[]).status,
+            404
+        );
+    }
 }
 
 /// A SCOPED KEY NEVER SEES A MODEL IT CANNOT CALL: the plane renders only the names the kernel
