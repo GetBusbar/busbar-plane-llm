@@ -2530,44 +2530,42 @@ fn gemini_stream_truncated_before_finish_reason_closes_blocks() {
     );
 }
 
-/// INV-A: same truncation hole in the OpenAI reader — a tool_calls stream that never reaches its
-/// `finish_reason` chunk (the only place the OpenAI reader closes tool blocks) must still be closed
-/// by `finish()`.
 #[test]
-fn openai_stream_truncated_tool_call_is_closed() {
-    let mut t = StreamTranslate::new("anthropic", "openai").expect("anthropic ingress translator");
-    let mut out = String::new();
-    out.push_str(&String::from_utf8_lossy(&t.feed(crate::codec::test_host::HOST,
-        b"data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"\"}}]}}]}\n\n",
-    )));
-    out.push_str(&String::from_utf8_lossy(&t.feed(crate::codec::test_host::HOST,
-        b"data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"city\\\":\\\"SF\\\"}\"}}]}}]}\n\n",
-    )));
-
-    out.push_str(&String::from_utf8_lossy(
-        &t.finish(crate::codec::test_host::HOST),
-    ));
-
-    let payloads = data_payloads(&out);
-    let starts: Vec<u64> = payloads
-        .iter()
-        .filter(|p| p.get("type").and_then(|t| t.as_str()) == Some("content_block_start"))
-        .filter_map(|p| p.get("index").and_then(|i| i.as_u64()))
-        .collect();
-    let stops: Vec<u64> = payloads
-        .iter()
-        .filter(|p| p.get("type").and_then(|t| t.as_str()) == Some("content_block_stop"))
-        .filter_map(|p| p.get("index").and_then(|i| i.as_u64()))
-        .collect();
-
-    assert!(
-        !starts.is_empty(),
-        "expected at least one content_block_start; got\n{out}"
-    );
-    assert_eq!(
-        starts, stops,
-        "every content_block_start must have a matching content_block_stop even with no finish_reason; got\n{out}"
-    );
+fn openai_eof_with_an_identified_open_tool_reports_error_without_completing_the_call() {
+    let host = crate::codec::test_host::HOST;
+    let call = b"data: {\"id\":\"x\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]}}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\n";
+    for ingress in ["anthropic", "gemini"] {
+        let mut t = StreamTranslate::new(ingress, "openai").unwrap();
+        let mut out = t.feed(host, call);
+        if ingress == "anthropic" {
+            let frames = decode_wire_frames(false, &out);
+            assert!(
+                frames
+                    .iter()
+                    .any(|(event, frame)| event == "content_block_start"
+                        && frame["content_block"]["name"] == "lookup"),
+                "{frames:?}"
+            );
+        }
+        out.extend(t.finish(host));
+        assert!(t.local_encoding_failure(), "{ingress}");
+        let frames = decode_wire_frames(false, &out);
+        assert!(
+            frames.iter().any(|(_, frame)| frame["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("unfinished tool call"))),
+            "{ingress}: {frames:?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .all(|(event, frame)| event != "content_block_stop"
+                    && !frame["candidates"][0]["content"]["parts"][0]["functionCall"].is_object()),
+            "{ingress}: {frames:?}"
+        );
+        let usage = t.usage().unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (7, 3));
+    }
 }
 
 /// INV-A, and the specific guard against the fatal v1 bug: tracking must happen on the IR event
@@ -5431,5 +5429,227 @@ fn standalone_gemini_usage_cannot_create_a_success_terminal() {
             }
             assert_eq!(t.usage().unwrap().output_tokens, 3, "{dialect}");
         }
+    }
+}
+
+#[test]
+fn chat_tool_fragments_keep_interleaved_arguments_and_the_original_ids() {
+    let host = crate::codec::test_host::HOST;
+    let mut translate = StreamTranslate::new("anthropic", "openai").unwrap();
+    let early = translate.feed(host, concat!(
+        "data: {\"id\":\"chatcmpl-fragments\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":127,\"id\":\"call_first\"},{\"index\":0,\"function\":{\"arguments\":\"{\\\"n\\\":\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":127,\"function\":{\"arguments\":\"{\\\"x\\\":\"}},{\"index\":0,\"function\":{\"name\":\"second\",\"arguments\":\"2}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_second\"}]}}]}\n\n",
+    ).as_bytes());
+    assert!(decode_wire_frames(false, &early)
+        .iter()
+        .all(|(_, frame)| frame["content_block"]["type"] != "tool_use"));
+
+    let first = translate.feed(host,
+        b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":127,\"function\":{\"name\":\"first\",\"arguments\":\"1}\"}}]}}]}\n\n");
+    assert!(decode_wire_frames(false, &first)
+        .iter()
+        .any(|(_, frame)| frame["content_block"]["name"] == "first"));
+
+    let mut rest = translate.feed(host, concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_second\",\"function\":{\"name\":\"second\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+    ).as_bytes());
+    rest.extend(translate.finish(host));
+    let frames = decode_wire_frames(false, &[first, rest].concat());
+    let calls: Vec<_> = frames
+        .iter()
+        .filter_map(|(event, frame)| {
+            let block = &frame["content_block"];
+            (event == "content_block_start" && block["type"] == "tool_use").then(|| {
+                (
+                    frame["index"].as_u64().unwrap(),
+                    block["name"].as_str().unwrap(),
+                    crate::codec::proto_codec::decode_native_tool_id(
+                        "anthropic",
+                        block["id"].as_str().unwrap(),
+                    )
+                    .unwrap(),
+                )
+            })
+        })
+        .collect();
+    assert_eq!(calls.len(), 2, "{frames:?}");
+    for ((index, name, id), (expected_name, expected_id, expected_args)) in calls.iter().zip([
+        ("first", "call_first", r#"{"x":1}"#),
+        ("second", "call_second", r#"{"n":2}"#),
+    ]) {
+        assert_eq!((*name, id.as_str()), (expected_name, expected_id));
+        let args: String = frames
+            .iter()
+            .filter_map(|(_, frame)| {
+                (frame["index"].as_u64() == Some(*index))
+                    .then(|| frame["delta"]["partial_json"].as_str())
+                    .flatten()
+            })
+            .collect();
+        assert_eq!(args, expected_args);
+    }
+}
+
+#[test]
+fn chat_tool_ids_are_synthesized_once_on_normal_finish_or_bare_done() {
+    let host = crate::codec::test_host::HOST;
+    let calls = b"data: {\"id\":\"chatcmpl-fallback\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":5,\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}},{\"index\":2,\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]}}]}\n\n";
+    for ending in [
+        b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n".as_slice(),
+        b"data: [DONE]\n\n".as_slice(),
+    ] {
+        let mut translate = StreamTranslate::new("anthropic", "openai").unwrap();
+        let early = translate.feed(host, calls);
+        assert!(decode_wire_frames(false, &early)
+            .iter().all(|(_, frame)| frame["content_block"]["type"] != "tool_use"));
+        let mut out = translate.feed(host, ending);
+        out.extend(translate.finish(host));
+        let frames = decode_wire_frames(false, &out);
+        let originals: Vec<_> = frames.iter().filter_map(|(_, frame)| {
+            let id = frame["content_block"]["id"].as_str()?;
+            crate::codec::proto_codec::decode_native_tool_id("anthropic", id)
+        }).collect();
+        assert_eq!(originals.len(), 2, "{frames:?}");
+        assert!(originals.iter().all(|id| id.starts_with("call_")));
+        assert_ne!(originals[0], originals[1]);
+        assert_eq!(frames.iter().filter(|(event, _)| event == "message_stop").count(), 1);
+    }
+}
+
+#[test]
+fn chat_gemini_tool_publication_at_finish_uses_first_seen_order() {
+    let host = crate::codec::test_host::HOST;
+    for ending in [
+        b"data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n\n".as_slice(),
+        b"data: [DONE]\n\n".as_slice(),
+    ] {
+        let mut t = StreamTranslate::new("gemini", "openai").unwrap();
+        let first = t.feed(host, b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":91,\"function\":{\"name\":\"seen_first\",\"arguments\":\"{}\"}},{\"index\":2,\"id\":\"call_second\",\"function\":{\"name\":\"seen_second\",\"arguments\":\"{}\"}}]}}]}\n\n");
+        assert!(decode_wire_frames(false, &first)
+            .iter()
+            .all(
+                |(_, frame)| !frame["candidates"][0]["content"]["parts"][0]["functionCall"]
+                    .is_object()
+            ));
+        let out = t.feed(host, ending);
+        let frames = decode_wire_frames(false, &out);
+        let names: Vec<_> = frames
+            .iter()
+            .filter_map(|(_, frame)| {
+                frame["candidates"][0]["content"]["parts"][0]["functionCall"]["name"].as_str()
+            })
+            .collect();
+        assert_eq!(names, ["seen_first", "seen_second"], "{frames:?}");
+    }
+}
+
+#[test]
+fn raw_chat_done_seals_translated_content_and_usage() {
+    let host = crate::codec::test_host::HOST;
+    let mut t = StreamTranslate::new("anthropic", "openai").unwrap();
+    let mut out = t.feed(host, concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"before\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\n",
+        "data: [DONE]\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"after\"}}],\"usage\":{\"prompt_tokens\":99,\"completion_tokens\":99}}\n\n",
+        "data: {incomplete after done",
+    ).as_bytes());
+    assert!(t
+        .feed(host, b"\ndata: {\"usage\":{\"prompt_tokens\":88}}\n\n")
+        .is_empty());
+    out.extend(t.finish(host));
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("before"), "{text}");
+    assert!(
+        !text.contains("after") && !text.contains("event: error"),
+        "{text}"
+    );
+    let usage = t.usage().unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (7, 3));
+    assert_eq!(text.matches("event: message_stop\n").count(), 1);
+}
+
+#[test]
+fn chat_usage_reaches_gemini_during_the_active_stream() {
+    let host = crate::codec::test_host::HOST;
+    let mut t = StreamTranslate::new("gemini", "openai").unwrap();
+    let active = t.feed(host, b"data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":5,\"completion_tokens_details\":{\"reasoning_tokens\":2}}}\n\n");
+    let frames = decode_wire_frames(false, &active);
+    let usage_frame = frames
+        .iter()
+        .find_map(|(_, frame)| frame.get("usageMetadata").map(|_| frame))
+        .expect("Gemini receives the usage frame while the stream is active");
+
+    assert!(usage_frame.get("candidates").is_none(), "{usage_frame}");
+    let usage = &usage_frame["usageMetadata"];
+    assert_eq!(usage["promptTokenCount"], 7);
+    assert_eq!(usage["candidatesTokenCount"], 3);
+    assert_eq!(usage["thoughtsTokenCount"], 2);
+    let billed = t.usage().unwrap().to_token_usage();
+    assert_eq!((billed.input, billed.output), (7, 5));
+}
+
+#[test]
+fn chat_pending_tools_fail_once_on_missing_name_conflicts_or_byte_exhaustion() {
+    let host = crate::codec::test_host::HOST;
+    for (first, last, cap, expected) in [
+        (
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_id"}]}}]}"#,
+            "[DONE]",
+            512,
+            "unnamed tool call",
+        ),
+        (
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_id"}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_conflict","function":{"name":"lookup"}}]}}]}"#,
+            512,
+            "conflicting identity",
+        ),
+        (
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"lookup"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"different"}}]}}]}"#,
+            512,
+            "conflicting identity",
+        ),
+        (
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_duplicate"}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_duplicate","function":{"name":"lookup"}}]}}]}"#,
+            512,
+            "conflicting identity",
+        ),
+        (
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}]}}]}"#,
+            200,
+            "staging limit",
+        ),
+    ] {
+        let mut translate = StreamTranslate::new("anthropic", "openai")
+            .unwrap()
+            .with_translate_cap(cap);
+        let first = translate.feed(host, format!("data: {first}\n\n").as_bytes());
+        assert!(!translate.local_encoding_failure(), "{expected}");
+        let mut out = translate.feed(host, format!("data: {last}\n\ndata: [DONE]\n\n").as_bytes());
+        out.extend(translate.finish(host));
+        assert!(translate.local_encoding_failure(), "{expected}");
+        let frames = decode_wire_frames(false, &[first, out].concat());
+        assert_eq!(
+            frames.iter().filter(|(event, _)| event == "error").count(),
+            1,
+            "{frames:?}"
+        );
+        assert!(
+            frames.iter().any(|(_, frame)| frame["error"]["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains(expected))),
+            "{frames:?}"
+        );
+        assert!(
+            frames.iter().all(|(event, frame)| event != "message_stop"
+                && frame["content_block"]["type"] != "tool_use"),
+            "{frames:?}"
+        );
     }
 }

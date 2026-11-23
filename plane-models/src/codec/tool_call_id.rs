@@ -27,3 +27,23 @@ pub(crate) fn response(ordinal: usize, name: &str) -> String {
     name.hash(&mut hasher);
     format!("call_{:016x}", hasher.finish())
 }
+
+/// Compact stream identity for a provider response ID. It need not be retained verbatim.
+pub(crate) fn stream_scope(response_id: &str) -> u64 {
+    let mut hasher = SipHasher13::new();
+    response_id.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Modern Chat fallback. A wire index and collision suffix keep IDs distinct within this turn.
+pub(crate) fn stream_response(
+    index: usize,
+    name: &str,
+    scope: Option<u64>,
+    suffix: usize,
+) -> String {
+    let mut hasher = SipHasher13::new();
+    scope.hash(&mut hasher);
+    name.hash(&mut hasher);
+    format!("call_bbstream_{index}_{suffix}_{:016x}", hasher.finish())
+}

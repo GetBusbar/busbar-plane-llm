@@ -330,7 +330,14 @@ pub(crate) fn sse_data_start(line: &[u8]) -> Option<usize> {
 /// Parse one SSE frame into `(event_type, data_payload)`, both borrowed: the payload is owned only
 /// when the frame has several `data:` lines, joined with `\n` per the SSE spec.
 pub fn parse_sse_frame(frame: &[u8]) -> Option<(&str, std::borrow::Cow<'_, str>)> {
-    let text = std::str::from_utf8(frame).ok()?;
+    parse_sse_frame_checked(frame).ok().flatten()
+}
+
+/// Like the SSE parser, with invalid UTF-8 distinct from frames carrying no data.
+pub(crate) fn parse_sse_frame_checked(
+    frame: &[u8],
+) -> Result<Option<(&str, std::borrow::Cow<'_, str>)>, std::str::Utf8Error> {
+    let text = std::str::from_utf8(frame)?;
     let mut event_type = "";
     let mut data: Option<std::borrow::Cow<'_, str>> = None;
     for (start, end) in line_spans(frame) {
@@ -350,7 +357,7 @@ pub fn parse_sse_frame(frame: &[u8]) -> Option<(&str, std::borrow::Cow<'_, str>)
             });
         }
     }
-    Some((event_type, data?))
+    Ok(data.map(|data| (event_type, data)))
 }
 
 /// Append an IR-derived `(event_type, data)` to `out` as ingress SSE bytes: a non-empty `event_type`

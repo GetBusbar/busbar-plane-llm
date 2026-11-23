@@ -568,8 +568,8 @@ fn garbage_non_json_sse_frames_refuse_without_forwarding_later_data() {
         assert!(!st.aborted());
         out.extend(st.feed(host, garbage));
         assert!(
-            st.aborted(),
-            "invalid translated JSON must not be silently discarded"
+            st.local_encoding_failure(),
+            "invalid Chat JSON terminates translation while metering can continue"
         );
         assert!(st
             .feed(

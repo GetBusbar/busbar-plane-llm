@@ -31,7 +31,11 @@ mod map;
 pub mod handler;
 mod reader;
 pub(crate) mod slots;
+mod stream_tools;
 mod writer;
+
+pub(crate) use reader::{read_native_stream_error, read_native_stream_usage, read_stream_done};
+pub(crate) use stream_tools::StreamTools;
 
 /// Build this dialect's wire codec (a fresh instance per resolution).
 pub fn protocol() -> Protocol {

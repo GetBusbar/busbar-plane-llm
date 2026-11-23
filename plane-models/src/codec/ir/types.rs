@@ -1527,6 +1527,8 @@ pub struct StreamDecodeState {
     pub(crate) walk_path: String,
     /// Provider-observed Responses tool-call identities, independent of content block lifetime.
     pub(crate) responses_tool_calls: crate::codec::openai_responses::tool_usage::StreamCalls,
+    /// Partial modern OpenAI Chat tool calls, tracked only during cross-protocol translation.
+    pub(crate) chat_stream_tools: crate::codec::openai_chat::StreamTools,
     /// Responses message parts retain distinct IR identities for the stream lifetime.
     pub responses_parts: std::collections::BTreeMap<(usize, usize), usize>,
     /// Responses blocks already stopped; late frames must not reopen their identities.
