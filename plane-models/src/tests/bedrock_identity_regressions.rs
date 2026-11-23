@@ -269,7 +269,6 @@ fn translate(
         now_s: 1,
         elapsed_ms: None,
         translate_cap: 65536,
-        keeps_output: false,
     };
     let (cap, cap_subscriber) = warnings();
     let result = tracing::dispatcher::with_default(&cap_subscriber, || {

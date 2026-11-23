@@ -199,10 +199,6 @@ mod regression_relay_over_cap_leaf_billing;
 mod regression_relay_over_cap_titan;
 
 #[cfg(test)]
-#[path = "tests/output_document.rs"]
-mod regression_output_document;
-
-#[cfg(test)]
 #[path = "tests/reported_model.rs"]
 mod regression_reported_model;
 

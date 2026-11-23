@@ -289,23 +289,6 @@ impl Relay {
         }
     }
 
-    pub(super) fn far_is_stream(&self) -> bool {
-        self.far_is_stream
-    }
-
-    /// Track the IR events that produced this stream's client bytes.
-    pub(super) fn keep_output(&mut self) {
-        if let Some(translate) = &mut self.translate {
-            translate.keep_output();
-        }
-    }
-
-    pub(super) fn take_output(&mut self) -> Option<super::output::Entry> {
-        self.translate
-            .as_mut()
-            .and_then(StreamTranslate::take_output)
-    }
-
     /// Hold a metered whole answer in its existing bounded usage copy until its
     /// report is checked. Larger answers retain the ordinary lossless relay.
     pub(super) fn defer_nonstream(&mut self) {
