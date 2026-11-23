@@ -512,15 +512,22 @@ fn display_text(e: &dyn std::fmt::Display) -> String {
 /// refused (it keeps no parser message) is named in the parser's own words, as a body the shared
 /// tree refused is (the error-text goldens, DES-PLANE-JSON r3 4.1): the refused bytes are parsed
 /// again only on this refusal path; the wire reader's own word stands when that parser takes them.
+/// A dialect refusal (Ir) takes the same path: the wire bound admits a document the parser refuses
+/// (its recursion limit), and that body keeps the parser's text.
 fn refused_text(body: &[u8], refused: &crate::codec::proto_codec::BodyRefused) -> String {
     use crate::codec::proto_codec::BodyRefused;
     match refused {
         BodyRefused::Tree(e) => display_text(e),
-        BodyRefused::Document(e) => match serde_json::from_slice::<Value>(body) {
-            Err(parser) => display_text(&parser),
-            Ok(_) => debug_text(e),
-        },
-        BodyRefused::Ir(e) => debug_text(e),
+        BodyRefused::Document(e) => parser_text_or(body, e),
+        BodyRefused::Ir(e) => parser_text_or(body, e),
+    }
+}
+
+/// The parser's text for a refused body it also refuses, else the reader's own refusal.
+fn parser_text_or(body: &[u8], refusal: &dyn std::fmt::Debug) -> String {
+    match serde_json::from_slice::<Value>(body) {
+        Err(parser) => display_text(&parser),
+        Ok(_) => debug_text(refusal),
     }
 }
 
