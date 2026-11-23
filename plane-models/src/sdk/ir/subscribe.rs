@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE SUBSCRIBE IR data — the `OpVerb::SUBSCRIBE` request/response pair.
+//! THE SUBSCRIBE IR data — the subscription request.
 
 use super::SourceScopedExtra;
-use serde_json::Value;
 
 /// WHICH WAY THE REGISTRATION MOVES. Not a boolean: `subscribe: false` reads as "this is not a
 /// subscription" at every call site, which is the opposite of what it would mean.
@@ -29,17 +28,6 @@ pub struct SubscribeReq {
     pub target: String,
     /// Unmodelled request members, kept keyed so a cross-protocol hop cannot leak a source-only key
     /// into a foreign dialect. Same discipline as every other operation's `extra`.
-    pub extra: SourceScopedExtra,
-}
-
-/// WHAT A SUBSCRIPTION REQUEST PRODUCED. The response half.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SubscribeResp {
-    /// The registration record the peer returned, when its wire returns one. `None` is the honest
-    /// answer for a protocol whose acknowledgement is empty, and it is deliberately distinct from
-    /// `Some({})`: one says the peer returns no record, the other says it returned an empty one.
-    pub registration: Option<Value>,
-    /// Unmodelled response members, source-keyed for the same reason as the request's.
     pub extra: SourceScopedExtra,
 }
 
