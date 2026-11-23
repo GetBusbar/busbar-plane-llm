@@ -1126,9 +1126,10 @@ fn read_anthropic_output_format(v: &Value) -> Option<crate::codec::ir::IrRespons
 
 /// Close every object schema (`additionalProperties: false`) in place. Anthropic rejects a
 /// structured-output schema without it, while OpenAI accepts an open object in non-strict mode.
-fn close_object_schemas(schema: &mut Value) {
+/// Returns whether an explicit allowance or schema for additional properties was replaced.
+fn close_object_schemas(schema: &mut Value) -> bool {
     if !schema.is_object() {
-        return;
+        return false;
     }
     let is_object = schema.get(keys::PROPERTIES).is_some()
         || match schema.get(keys::TYPE) {
@@ -1138,31 +1139,33 @@ fn close_object_schemas(schema: &mut Value) {
                 .is_some_and(|ts| ts.iter().any(|t| t.as_str() == Some(keys::OBJECT))),
             None => false,
         };
-    if is_object
-        && schema
-            .get(keys::ADDITIONAL_PROPERTIES)
-            .and_then(|v| v.as_bool())
-            != Some(false)
-    {
+    let additional = schema.get(keys::ADDITIONAL_PROPERTIES);
+    let mut lost_additional_properties = false;
+    if is_object && additional.and_then(|v| v.as_bool()) != Some(false) {
+        lost_additional_properties =
+            additional.is_some_and(|v| v.as_bool() == Some(true) || v.is_object());
         schema[keys::ADDITIONAL_PROPERTIES] = Value::from(false);
     }
     for key in [keys::PROPERTIES, "$defs", "definitions"] {
         if let Some(members) = schema.get_mut(key).and_then(|v| v.as_object_mut()) {
-            members
-                .iter_mut()
-                .for_each(|(_, member)| close_object_schemas(member));
+            for (_, member) in members.iter_mut() {
+                lost_additional_properties |= close_object_schemas(member);
+            }
         }
     }
     for key in ["anyOf", "allOf", "oneOf", "prefixItems"] {
         if let Some(arr) = schema.get_mut(key).and_then(|v| v.as_array_mut()) {
-            arr.iter_mut().for_each(close_object_schemas);
+            for sub in arr.iter_mut() {
+                lost_additional_properties |= close_object_schemas(sub);
+            }
         }
     }
     for key in ["items", "not"] {
         if let Some(sub) = schema.get_mut(key) {
-            close_object_schemas(sub);
+            lost_additional_properties |= close_object_schemas(sub);
         }
     }
+    lost_additional_properties
 }
 
 /// Request-side attachment filter shared by a message's content and a `tool_result`'s content.
