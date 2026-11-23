@@ -765,6 +765,8 @@ pub(super) fn write_gemini_citation(
 pub(super) fn read_grounding_record(
     candidate: &serde_json::Value,
 ) -> Option<crate::codec::ir::IrBlock> {
+    // These results and strings are the hosted record's final IR ownership, not an
+    // intermediate representation: the provider document is released after this read.
     let results: Vec<crate::codec::ir::IrSearchResult> = candidate
         .get(FIELD_GROUNDING_METADATA)?
         .get(FIELD_GROUNDING_CHUNKS)?
@@ -790,25 +792,37 @@ pub(super) fn read_grounding_record(
     })
 }
 
-/// The hosted web-search records of an answer as `groundingMetadata.groundingChunks` (`None` if none).
+/// Write hosted results directly into the candidate's final buffer, borrowing their text.
+/// An empty result sequence omits the entire grounding metadata member.
 pub(super) fn write_grounding_chunks(
+    candidate: &mut crate::codec::wire::Obj<'_, '_>,
     content: &[crate::codec::ir::IrBlock],
-) -> Option<serde_json::Value> {
-    let chunks: Vec<serde_json::Value> = content
+) {
+    let mut results = content
         .iter()
         .filter_map(|b| match b {
             crate::codec::ir::IrBlock::HostedToolRecord { results, .. } => Some(results),
             _ => None,
         })
-        .flatten()
-        .map(|r| {
-            let mut web = serde_json::Map::new();
-            web.insert(FIELD_URI.to_string(), serde_json::json!(r.url));
-            if let Some(title) = &r.title {
-                web.insert(keys::TITLE.to_string(), serde_json::json!(title));
+        .flatten();
+    let Some(first) = results.next() else {
+        return;
+    };
+    if let Some(mut metadata) = candidate.obj(FIELD_GROUNDING_METADATA) {
+        if let Some(mut chunks) = metadata.arr(FIELD_GROUNDING_CHUNKS) {
+            for result in std::iter::once(first).chain(results) {
+                let mut chunk = chunks.obj();
+                if let Some(mut web) = chunk.obj(keys::WEB) {
+                    if let Some(title) = &result.title {
+                        web.str(keys::TITLE, title);
+                    }
+                    web.str(FIELD_URI, &result.url);
+                    web.close();
+                }
+                chunk.close();
             }
-            serde_json::json!({ (keys::WEB): web })
-        })
-        .collect();
-    (!chunks.is_empty()).then(|| serde_json::json!({ (FIELD_GROUNDING_CHUNKS): chunks }))
+            chunks.close();
+        }
+        metadata.close();
+    }
 }
