@@ -8,6 +8,7 @@ use crate::sdk::operation::OpVerb;
 use serde_json::Value;
 
 use super::decl;
+use crate::codec::bedrock::handler::{invoke_operation, INVOKE_MEMBERS};
 use crate::codec::gemini::STREAM_QUERY;
 use crate::codec::proto_codec::{PROTO_BEDROCK, PROTO_GEMINI};
 use crate::codec::DECLS;
@@ -289,6 +290,22 @@ pub fn arrive(
         return Err(method_not_allowed(path));
     }
     let d = decl(proto).ok_or_else(|| no_resource(path))?;
+    if proto == PROTO_BEDROCK && path.ends_with("/invoke") {
+        // SigV4 can claim an unrelated path. Require a model before reading the InvokeModel body.
+        let model = d
+            .handler
+            .and_then(|rh| rh.path_model(path))
+            .ok_or_else(invoke_body_declined)?;
+        return body_arrival(
+            proto,
+            path,
+            query,
+            fields,
+            body,
+            Some(percent_decode(model)),
+            None,
+        );
+    }
     if let Some(rh) = d.handler {
         if let Some(op) = rh.resolve_operation(path, body) {
             if rh.operation_handler(op).is_none() {
@@ -317,6 +334,28 @@ pub fn arrive(
     }
 }
 
+fn parse_body(proto: &'static str, body: &[u8]) -> Result<Value, Declined> {
+    crate::codec::json::legacy::parse(body).map_err(|_| {
+        declined(
+            Decline::BodyParse,
+            400,
+            proto,
+            KIND_INVALID_REQUEST,
+            "We could not parse the JSON body of your request.",
+        )
+    })
+}
+
+fn invoke_body_declined() -> Declined {
+    declined(
+        Decline::InvokeBody,
+        400,
+        PROTO_BEDROCK,
+        KIND_INVALID_REQUEST,
+        "InvokeModel body is not a supported operation (expected inputText or textToImageParams).",
+    )
+}
+
 /// A body-model arrival: the operation off the path and body, then the arrival step (the body
 /// read), then the decode step (the handler, then the model ladder). `default_model` is read only for
 /// a JSON object with no `model` member: a `model` written empty, null or not a string stays refused.
@@ -330,8 +369,18 @@ fn body_arrival(
     default_model: Option<&str>,
 ) -> Result<Arrived, Declined> {
     let rh = decl(proto).and_then(|d| d.handler);
-    let Some(operation) = rh.and_then(|rh| rh.resolve_operation(path, body)) else {
-        return Err(no_resource(path));
+    let (operation, invoke_body) = if proto == PROTO_BEDROCK && path.ends_with("/invoke") {
+        let parsed = parse_body(proto, body)?;
+        let operation = parsed
+            .as_object()
+            .and_then(|object| invoke_operation(INVOKE_MEMBERS.map(|key| object.contains_key(key))))
+            .ok_or_else(invoke_body_declined)?;
+        (operation, Some(parsed))
+    } else {
+        let operation = rh
+            .and_then(|rh| rh.resolve_operation(path, body))
+            .ok_or_else(|| no_resource(path))?;
+        (operation, None)
     };
 
     let handled = match rh {
@@ -357,18 +406,10 @@ fn body_arrival(
     let parsed = if handled.is_ok()
         && (media_type.eq_ignore_ascii_case("application/json") || media_type.is_empty())
     {
-        match crate::codec::json::legacy::parse::<Value>(body) {
-            Ok(v) => Some(v),
-            Err(_) => {
-                return Err(declined(
-                    Decline::BodyParse,
-                    400,
-                    proto,
-                    KIND_INVALID_REQUEST,
-                    "We could not parse the JSON body of your request.",
-                ));
-            }
-        }
+        Some(match invoke_body {
+            Some(parsed) => parsed,
+            None => parse_body(proto, body)?,
+        })
     } else {
         None
     };
@@ -504,7 +545,7 @@ fn gemini_arrival(
     )
 }
 
-/// BEDROCK: `/model/{id}/converse`, `/converse-stream` and `/invoke`.
+/// BEDROCK: `/model/{id}/converse` and `/converse-stream`.
 fn bedrock_arrival(
     path: &str,
     query: Option<&str>,
@@ -551,26 +592,6 @@ fn bedrock_arrival(
     }
     if path.ends_with("/converse-stream") {
         return converse("converse-stream", true);
-    }
-    if path.ends_with("/invoke") {
-        let Some(_operation) = rh.and_then(|rh| rh.resolve_operation(path, body)) else {
-            return Err(declined(
-                Decline::InvokeBody,
-                400,
-                PROTO_BEDROCK,
-                KIND_INVALID_REQUEST,
-                "InvokeModel body is not a supported operation (expected inputText or textToImageParams).",
-            ));
-        };
-        return body_arrival(
-            PROTO_BEDROCK,
-            path,
-            query,
-            fields,
-            body,
-            Some(model_id),
-            None,
-        );
     }
     Err(no_resource(path))
 }
