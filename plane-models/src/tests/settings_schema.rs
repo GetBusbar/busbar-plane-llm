@@ -36,6 +36,16 @@ fn the_schema_and_open_agree_on_every_shape() {
         (r#"{"format":5,"models":null,"limits":null}"#, true),
         (r#"{"format":5,"models":[]}"#, false),
         (r#"{"format":5,"limits":{"max_inflight":3}}"#, false),
+        (r#"{"format":5,"limits":{"default_max_tokens":0}}"#, false),
+        (r#"{"format":5,"limits":{"default_max_tokens":1}}"#, true),
+        (
+            r#"{"format":5,"limits":{"reasoning_effort_budgets":{"minimal":0}}}"#,
+            false,
+        ),
+        (
+            r#"{"format":5,"limits":{"reasoning_effort_budgets":{"minimal":1}}}"#,
+            true,
+        ),
         (r#"{"format":5,"limits":{"default_max_tokens":-1}}"#, false),
         (
             r#"{"format":5,"limits":{"reasoning_effort_budgets":{"extreme":1}}}"#,
