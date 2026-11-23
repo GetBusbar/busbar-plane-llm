@@ -657,14 +657,28 @@ impl AnthropicReader {
 
         match self.read_event(host, event_type, data) {
             Some(ev) => {
-                if let IrStreamEvent::BlockStart { index, .. } = &ev {
-                    if let Some(kind) = data
-                        .get(super::CONTENT_BLOCK)
-                        .and_then(|block| block.get(keys::TYPE))
-                        .and_then(|kind| kind.as_str())
-                    {
-                        if let Some(origin) = stream_block_origin(kind) {
+                if let IrStreamEvent::BlockStart { index, block, .. } = &ev {
+                    if let Some(content) = data.get(super::CONTENT_BLOCK) {
+                        if let Some(origin) = content
+                            .get(keys::TYPE)
+                            .and_then(|kind| kind.as_str())
+                            .and_then(stream_block_origin)
+                        {
                             state.block_origins.insert(*index, origin);
+                        }
+                        if let Some(text) = content
+                            .get(keys::TEXT)
+                            .and_then(|text| text.as_str())
+                            .filter(|text| matches!(block, IrBlockMeta::Text) && !text.is_empty())
+                        {
+                            let index = *index;
+                            return vec![
+                                ev,
+                                IrStreamEvent::BlockDelta {
+                                    index,
+                                    delta: IrDelta::TextDelta(text.to_owned()),
+                                },
+                            ];
                         }
                     }
                 }

@@ -3002,8 +3002,12 @@ fn test_translate_anthropic_egress_to_openai_ingress() {
     let mut out = String::new();
     for frame in [
             "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"role\":\"assistant\"}}\n\n",
-            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n",
-            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"first\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"seed\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"last\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
             "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}\n\n",
             "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
         ] {
@@ -3016,12 +3020,11 @@ fn test_translate_anthropic_egress_to_openai_ingress() {
         "OpenAI output must have no event: lines; got {out}"
     );
     let payloads = data_payloads(&out);
-    assert!(
-        payloads.iter().any(
-            |p| tree::at(&p, "/choices/0/delta/content").and_then(|v| v.as_str()) == Some("hi")
-        ),
-        "translated content 'hi' missing; got {out}"
-    );
+    let content: Vec<_> = payloads
+        .iter()
+        .filter_map(|p| tree::at(p, "/choices/0/delta/content").and_then(|v| v.as_str()))
+        .collect();
+    assert_eq!(content, ["first", "seed", "last"]);
     assert!(
         payloads.iter().any(
             |p| tree::at(&p, "/choices/0/finish_reason").and_then(|v| v.as_str()) == Some("stop")
@@ -3031,6 +3034,52 @@ fn test_translate_anthropic_egress_to_openai_ingress() {
     assert!(
         out.trim_end().ends_with("data: [DONE]"),
         "OpenAI stream must end with data: [DONE]; got {out}"
+    );
+}
+
+#[test]
+fn cohere_text_start_seed_is_translated_once_at_the_reopened_index() {
+    let mut translator = StreamTranslate::new("anthropic", "cohere").expect("translator");
+    let mut upstream = Vec::new();
+    for frame in [
+        json!({"type": "message-start", "id": "run-1"}),
+        json!({"type": "content-start", "index": 0,
+            "delta": {"message": {"content": {"type": "text", "text": ""}}}}),
+        json!({"type": "content-end", "index": 0}),
+        json!({"type": "content-start", "index": 1,
+            "delta": {"message": {"content": {"type": "text", "text": "seed"}}}}),
+        json!({"type": "content-delta", "index": 1,
+            "delta": {"message": {"content": {"text": "tail"}}}}),
+        json!({"type": "content-end", "index": 1}),
+        json!({"type": "message-end", "delta": {"finish_reason": "COMPLETE"}}),
+    ] {
+        write_sse_frame(&mut upstream, "", &tree::shared(&frame));
+    }
+    let host = crate::codec::test_host::HOST;
+    let mut downstream = translator.feed(host, &upstream);
+    downstream.extend(translator.finish(host));
+    let frames = decode_wire_frames(false, &downstream);
+    let blocks: Vec<_> = frames
+        .iter()
+        .filter(|(event, _)| event.starts_with("content_block_"))
+        .map(|(event, data)| {
+            (
+                event.as_str(),
+                data["index"].as_u64().unwrap(),
+                tree::at(data, "/delta/text").and_then(|text| text.as_str()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        blocks,
+        [
+            ("content_block_start", 0, None),
+            ("content_block_stop", 0, None),
+            ("content_block_start", 1, None),
+            ("content_block_delta", 1, Some("seed")),
+            ("content_block_delta", 1, Some("tail")),
+            ("content_block_stop", 1, None),
+        ],
     );
 }
 
