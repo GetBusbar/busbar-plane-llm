@@ -81,6 +81,8 @@ enum Marker {
 
 /// Settle `bag` (the bound settings as JSON bytes; empty = no settings): the settings this instance serves
 /// with and, for an older bag, the canonical bag to write back.
+// The SDK ladder requires consecutive from -> from+1 rungs. Format 1 never shipped and
+// is refused here; preserving this gap also preserves current-bag normalization.
 pub fn settle(bag: &[u8]) -> Result<Settled, Fail> {
     if bag.iter().all(u8::is_ascii_whitespace) {
         return Ok(Settled {
@@ -512,3 +514,7 @@ mod discovery_migration_tests {
         assert_eq!(error.code(), refused::R_CONFIG);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/ladder_goldens.rs"]
+mod ladder_goldens;
