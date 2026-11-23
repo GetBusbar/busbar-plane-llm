@@ -11,8 +11,8 @@
 # scripts/mock-spec.json.gz, started with the arguments of scripts/mock), so Steady also validates the engine's egress
 # request against the spec. The SDK sends a fixed `x-api-key` (tests/conftest.py) and clears ANTHROPIC_* from the
 # environment, so the credential goes in through a harness proxy (the pinned nginx image) that rewrites x-api-key to a
-# caller key minted at run time, granted exactly the pools of the models the tests send (claude-opus-5-5 and the
-# SDK's DEPRECATED_MODELS, which test_deprecated_model_warning sends).
+# caller key minted at run time, granted exactly the pools of the models the tests send (claude-opus-5-5,
+# model_id from test_models.py, and the SDK's DEPRECATED_MODELS, which test_deprecated_model_warning sends).
 # Three legs, as every suite: CONTROL (the judge against its own mock), NEGATIVE CONTROL (a peer that answers 404 to
 # every call, which must grade red), SUBJECT (the judge through the proxy to the engine). Counts are the first pytest
 # run of the judge's script (the selected files); the script's own extra mcp run is not part of the count.
@@ -63,10 +63,11 @@ leg control "http://127.0.0.1:$MOCK"
 tp_nginx_404 "$PEER"
 leg negative "http://127.0.0.1:$PEER"
 
-# The models the tests send: claude-opus-5-5, and every name of the SDK's own DEPRECATED_MODELS table (read from the
-# pinned source; test_deprecated_model_warning sends each one). Each is a pool of one lane at the mock that sends that
-# same model id upstream, and the caller key is granted exactly these pools.
-MODELS=$( { echo claude-opus-5-5; sed -n '/^DEPRECATED_MODELS = {/,/^}/p' "$SDK/src/anthropic/resources/messages/messages.py" \
+# The models the pinned tests send: claude-opus-5-5, the literal model_id alias in test_models.py's
+# retrieve calls, and every name of the SDK's DEPRECATED_MODELS table (test_deprecated_model_warning).
+# Each is a configured pool of one lane at the mock that sends that same model id upstream, and the
+# caller key is granted exactly these pools. Retrieval still refuses every unconfigured model.
+MODELS=$( { printf '%s\n' claude-opus-5-5 model_id; sed -n '/^DEPRECATED_MODELS = {/,/^}/p' "$SDK/src/anthropic/resources/messages/messages.py" \
   | sed -nE 's/^ +"([^"]+)": .*/\1/p'; } | sort -u)
 [ "$(printf '%s\n' "$MODELS" | wc -l)" -gt 1 ] || tp_die "the SDK's DEPRECATED_MODELS table was not read"
 lanes=""; pools=""; grant=""

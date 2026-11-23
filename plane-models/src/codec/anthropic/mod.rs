@@ -53,27 +53,33 @@ const ANTHROPIC_PING_SSE_FRAME: &[u8] = b"event: ping\ndata: {\"type\":\"ping\"}
 /// Anthropic's `GET /v1/models` envelope: `model` objects in a single complete page
 /// (`data`, `has_more: false`, `first_id`, `last_id`).
 fn models_list_envelope(names: &[&str]) -> serde_json::Value {
-    let data: Vec<Value> = names
-        .iter()
-        .map(|id| {
-            json!({
-                (keys::TYPE): keys::MODEL,
-                (keys::ID): id,
-                "display_name": id,
-                "created_at": "1970-01-01T00:00:00Z",
-                "capabilities": null,
-                "max_input_tokens": null,
-                "max_tokens": null
-            })
-        })
-        .collect();
-    let envelope = json!({
+    let data: Vec<serde_json::Value> = names.iter().map(|id| model_object(id)).collect();
+    serde_json::json!({
         (keys::DATA): data,
         "has_more": false,
         "first_id": names.first(),
         "last_id": names.last(),
-    });
-    legacy::from_contract(&envelope).unwrap_or_default()
+    })
+}
+
+/// Metadata for a caller-visible, callable local catalog alias, shared by list and retrieve.
+/// The SDK's bf5a883f ModelInfo schema defines `active` as the default lifecycle. These aliases
+/// are configured for use and have no local deprecation/retirement schedule. This describes the
+/// alias, not an upstream provider's model lifecycle; unknown provider metadata stays null.
+fn model_object(id: &str) -> serde_json::Value {
+    serde_json::json!({
+        (keys::TYPE): keys::MODEL,
+        (keys::ID): id,
+        "display_name": id,
+        "created_at": "1970-01-01T00:00:00Z",
+        "capabilities": null,
+        "max_input_tokens": null,
+        "max_tokens": null,
+        "lifecycle": "active",
+        "deprecated_at": null,
+        "retires_at": null,
+        "line": null
+    })
 }
 
 /// Router detection: the `anthropic-version`/`anthropic-beta` headers (2), the `x-api-key`
@@ -139,6 +145,7 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     has_native_path_not_found: false,
     egress_stream_accept: crate::codec::protocol::TEXT_EVENT_STREAM,
     models_list_envelope: Some(models_list_envelope),
+    model_object: Some(model_object),
     claims: Some(claims),
     residual_claims: Some(residual_claims),
     residual_default: false,

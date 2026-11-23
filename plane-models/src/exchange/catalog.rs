@@ -3,8 +3,8 @@
 
 //! The list-models catalog, rendered: `GET /v1/models` and `GET /v1beta/models` answer the names the
 //! kernel lists for the caller in the envelope of the dialect the request names (answered with no
-//! unit; the plane renders, the kernel lists). OpenAI model retrieval selects one
-//! name from that same caller-visible list.
+//! unit; the plane renders, the kernel lists). Model retrieval selects one
+//! name from that same caller-visible list and uses the requested dialect's model object.
 
 use crate::codec::protocol::ProtocolDecl;
 
@@ -19,7 +19,7 @@ const SNIFF_PATH: &str = "/v1/models";
 pub const BETA_PATH: &str = "/v1beta/models";
 /// The listing route every dialect shares.
 pub const PATH: &str = "/v1/models";
-/// OpenAI's single-model lookup, using only the caller-visible catalog names.
+/// Single-model lookup, using only the caller-visible catalog names.
 pub const MODEL_PATH_PREFIX: &str = "/v1/models/";
 
 /// What the caller reads: the status, the head fields and the body.
@@ -87,7 +87,12 @@ pub fn render_listing(
                     "type": "invalid_request_error", "param": null, "code": "model_not_found"
                 }})
             },
-            |name| crate::codec::openai_chat::model_object(name),
+            |name| {
+                let build = dialect(path, fields)
+                    .and_then(|d| d.model_object)
+                    .unwrap_or(crate::codec::openai_chat::model_object);
+                build(name)
+            },
         );
         return ModelsCatalogAnswer {
             status: if found.is_some() { 200 } else { 404 },

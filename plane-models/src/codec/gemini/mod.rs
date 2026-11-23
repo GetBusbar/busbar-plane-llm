@@ -182,6 +182,7 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     has_native_path_not_found: true,
     egress_stream_accept: crate::codec::protocol::TEXT_EVENT_STREAM,
     models_list_envelope: Some(models_list_envelope),
+    model_object: None,
     claims: Some(claims),
     residual_claims: Some(residual_claims),
     residual_default: false,

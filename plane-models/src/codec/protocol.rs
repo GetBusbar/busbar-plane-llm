@@ -184,6 +184,9 @@ pub struct ProtocolDecl {
     /// This protocol's `GET /v1(beta)/models` (list-models) response ENVELOPE builder, or `None`
     pub models_list_envelope: Option<fn(&[&str]) -> serde_json::Value>,
 
+    /// This dialect's single caller-visible catalog model, shared by list and retrieve.
+    pub model_object: Option<fn(&str) -> serde_json::Value>,
+
     /// THE ROUTER detection predicate — how (and how tightly) this protocol claims an inbound
     pub claims: Option<ClaimsFn>,
 

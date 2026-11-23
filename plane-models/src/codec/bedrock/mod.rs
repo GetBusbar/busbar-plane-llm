@@ -245,6 +245,7 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     egress_stream_accept: APPLICATION_VND_AMAZON_EVENTSTREAM,
 
     models_list_envelope: None,
+    model_object: None,
     claims: Some(claims),
     residual_claims: Some(residual_claims),
     residual_default: false,
