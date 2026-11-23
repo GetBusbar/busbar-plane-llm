@@ -169,10 +169,10 @@ impl Refusals {
     }
 }
 
-fn reserved_route_name(name: &str) -> bool {
+fn reserved_route_prefix(name: &str) -> Option<&str> {
     name.split('/')
         .next()
-        .is_some_and(|first| RESERVED_ROUTE_SEGMENTS.contains(&first))
+        .filter(|first| RESERVED_ROUTE_SEGMENTS.contains(first))
 }
 
 /// The refusal of a block that is no map.
@@ -359,12 +359,14 @@ fn judge_model(name: &str, model: &Model, refusals: &mut Refusals) {
             ),
         );
     }
-    if reserved_route_name(name) {
+    if let Some(prefix) = reserved_route_prefix(name) {
         refusals.push(
             error::NAME_RESERVED_ROUTE,
             format!(
-                "model name '{name}' is reserved: its first segment is a path core serves itself, so a \
-                 model reachable via /{name}/v1/messages is unreachable to clients; rename it"
+                "model name '{name}' is reserved: '{prefix}' is a built-in management prefix (the auth \
+                 middleware routes /{prefix} and /{prefix}/* to the operator admin surface), so a model \
+                 reachable via /{name}/v1/messages is unreachable to clients and bypasses per-model \
+                 governance; rename it"
             ),
         );
     }
@@ -458,12 +460,14 @@ fn judge_pools(
                 ),
             );
         }
-        if reserved_route_name(pool) {
+        if let Some(prefix) = reserved_route_prefix(pool) {
             refusals.push(
                 error::NAME_RESERVED_ROUTE,
                 format!(
-                    "pool name '{pool}' is reserved: its first segment is a path core serves itself, so \
-                     a pool reachable via that path is unreachable to clients; rename it"
+                    "pool name '{pool}' is reserved: '{prefix}' is a built-in management prefix (the auth \
+                     middleware routes /{prefix} and /{prefix}/* to the operator admin surface), so a pool \
+                     reachable via that path is unreachable to clients and bypasses per-pool governance; \
+                     rename it"
                 ),
             );
         }
