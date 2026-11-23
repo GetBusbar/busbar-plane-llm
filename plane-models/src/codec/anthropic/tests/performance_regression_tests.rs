@@ -69,7 +69,7 @@ fn audit_anthropic_nested_document_prepared_once_and_invalid_utf8_dropped() {
         cache_control: None,
     };
     DOCUMENT_PREPARATIONS.with(|count| count.set(0));
-    let output = ser(&write_block(&block));
+    let output = wrote(|list| put_block(list.item(), &block));
     assert_eq!(output["content"].as_array().unwrap().len(), 1);
     assert_eq!(output["content"][0]["source"]["data"], text);
     DOCUMENT_PREPARATIONS.with(|count| assert_eq!(count.get(), 2));
@@ -82,7 +82,7 @@ fn audit_anthropic_document_preparation_reused_and_native_custody_preserved() {
         content: vec![document("aGVsbG8=".into())],
     };
     DOCUMENT_PREPARATIONS.with(|count| count.set(0));
-    let output = ser(&write_message(&msg, None, &[]));
+    let output = wrote(|list| put_message(list.item(), &msg, None, &[]));
     assert_eq!(output["content"][0]["source"]["data"], "hello");
     DOCUMENT_PREPARATIONS.with(|count| assert_eq!(count.get(), 1));
     let original = json!({"type": "document", "source": {"type": "text", "data": "hello"}, "citations": {"enabled": true}});
@@ -92,7 +92,7 @@ fn audit_anthropic_document_preparation_reused_and_native_custody_preserved() {
         json!({"m": 0, "i": 99, "block": {"type": "native-after"}, "insert": true}),
     ];
     let indexed = index_stash(&entries);
-    let output = ser(&write_message(&msg, indexed.get(&0), &[]));
+    let output = wrote(|list| put_message(list.item(), &msg, indexed.get(&0), &[]));
     assert_eq!(
         output["content"],
         json!([{"type": "native-before"}, original, {"type": "native-after"}])

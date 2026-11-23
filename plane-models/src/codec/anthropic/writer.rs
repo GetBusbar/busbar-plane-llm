@@ -684,11 +684,12 @@ struct ToolChoiceOut<'a> {
 
 /// The request body, written once by the W0 writer: a typed record, members in key order, over the
 /// carried rows and the caller's own members (a shared name keeps the caller's value, as when it
-/// was inserted last). Content blocks, messages, tools and the output schema are still the codec's
-/// trees, each written in place as an element or member.
+/// was inserted last). Content blocks, messages and tools are written by the W0 writer section by
+/// section in the order their drops are noted, each section then copied into the record at its
+/// key; the output schema is still the codec's tree, written in place as a member.
 fn write_request(req: &crate::codec::ir::IrRequest, caps: &LaneCaps) -> Result<Vec<u8>, IrError> {
     use crate::codec::json::write_into;
-    use crate::codec::wire::{Clash, Obj};
+    use crate::codec::wire::{Arr, Clash, Obj};
 
     validate_tool_inputs(&req.system)?;
     for message in &req.messages {
@@ -696,16 +697,14 @@ fn write_request(req: &crate::codec::ir::IrRequest, caps: &LaneCaps) -> Result<V
     }
     crate::codec::logprob_wire::drop_unrepresentable_ask(req, "anthropic", false);
 
-    let mut system_blocks: Vec<Value> = req
-        .system
-        .iter()
-        .enumerate()
-        .map(|(index, block)| {
-            crate::codec::drops::with_block_origin(req.block_origins.system.get(index), || {
-                write_block(block)
-            })
-        })
-        .collect();
+    // system: the request's system blocks, then those of every system-role message.
+    let mut system = Vec::new();
+    let mut list = Arr::open(&mut system);
+    for (index, block) in req.system.iter().enumerate() {
+        crate::codec::drops::with_block_origin(req.block_origins.system.get(index), || {
+            put_block(list.item(), block);
+        });
+    }
     for (message_index, msg) in req.messages.iter().enumerate() {
         let message_origins = req
             .block_origins
@@ -715,13 +714,15 @@ fn write_request(req: &crate::codec::ir::IrRequest, caps: &LaneCaps) -> Result<V
             .unwrap_or(&[]);
 
         if msg.role == crate::codec::ir::IrRole::System {
-            system_blocks.extend(msg.content.iter().enumerate().map(|(index, block)| {
+            for (index, block) in msg.content.iter().enumerate() {
                 crate::codec::drops::with_block_origin(message_origins.get(index), || {
-                    write_block(block)
-                })
-            }));
+                    put_block(list.item(), block);
+                });
+            }
         }
     }
+    let any_system = !list.is_empty();
+    list.close();
 
     let unmodeled_sentinel: &[serde_json::Value] = req
         .extra
@@ -730,44 +731,46 @@ fn write_request(req: &crate::codec::ir::IrRequest, caps: &LaneCaps) -> Result<V
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let stash = index_stash(unmodeled_sentinel);
-    let messages: Vec<_> = req
-        .messages
-        .iter()
-        .enumerate()
-        .filter(|(_, msg)| msg.role != crate::codec::ir::IrRole::System)
-        .map(|(m, msg)| {
-            write_message(
-                msg,
-                stash.get(&m),
-                req.block_origins
-                    .messages
-                    .get(m)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]),
-            )
-        })
-        .collect();
+    let mut messages = Vec::new();
+    let mut list = Arr::open(&mut messages);
+    for (m, msg) in req.messages.iter().enumerate() {
+        if msg.role == crate::codec::ir::IrRole::System {
+            continue;
+        }
+        put_message(
+            list.item(),
+            msg,
+            stash.get(&m),
+            req.block_origins
+                .messages
+                .get(m)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        );
+    }
+    list.close();
 
     crate::codec::dialect::warn_dropped(
         req.hosted_tools.iter().map(|h| h.kind_str()),
         &super::map::DROP_WARN,
     );
-    let tools: Vec<_> = req
-        .tools
-        .iter()
-        .filter(|t| {
-            t.hosted.is_some()
-                || req
-                    .allowed_tools
-                    .as_ref()
-                    .is_none_or(|allowed| allowed.contains(&t.name))
-        })
-        .filter_map(write_tool)
-        .collect();
+    let mut tools = Vec::new();
+    let mut list = Arr::open(&mut tools);
+    for tool in req.tools.iter().filter(|t| {
+        t.hosted.is_some()
+            || req
+                .allowed_tools
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(&t.name))
+    }) {
+        put_tool(&mut list, tool);
+    }
+    let any_tool = !list.is_empty();
+    list.close();
 
     let mut tool_choice = None;
     if let Some(tc) = &req.tool_choice {
-        if tools.is_empty() {
+        if !any_tool {
             crate::codec::drops::writer_drop!(
                 crate::codec::drops::TOOL_CHOICE,
                 &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
@@ -789,7 +792,7 @@ fn write_request(req: &crate::codec::ir::IrRequest, caps: &LaneCaps) -> Result<V
             });
         }
     } else if let Some(parallel) = req.parallel_tool_calls {
-        if !tools.is_empty() {
+        if any_tool {
             tool_choice = Some(ToolChoiceOut {
                 kind: keys::AUTO,
                 name: None,
@@ -931,11 +934,8 @@ fn write_request(req: &crate::codec::ir::IrRequest, caps: &LaneCaps) -> Result<V
     if let Some(max_tokens) = req.max_tokens {
         obj.u64(keys::MAX_TOKENS, u64::from(max_tokens));
     }
-    if let Some(mut list) = obj.arr(keys::MESSAGES) {
-        for message in &messages {
-            write_into(list.item(), message);
-        }
-        list.close();
+    if let Some(out) = obj.key(keys::MESSAGES) {
+        out.extend_from_slice(&messages);
     }
     if let Some(user) = &req.user {
         if let Some(mut metadata) = obj.obj(keys::METADATA) {
@@ -961,12 +961,9 @@ fn write_request(req: &crate::codec::ir::IrRequest, caps: &LaneCaps) -> Result<V
         }
     }
     obj.bool(keys::STREAM, req.stream);
-    if !system_blocks.is_empty() {
-        if let Some(mut list) = obj.arr(keys::SYSTEM) {
-            for block in &system_blocks {
-                write_into(list.item(), block);
-            }
-            list.close();
+    if any_system {
+        if let Some(out) = obj.key(keys::SYSTEM) {
+            out.extend_from_slice(&system);
         }
     }
     if let Some(thinking) = thinking {
@@ -994,12 +991,9 @@ fn write_request(req: &crate::codec::ir::IrRequest, caps: &LaneCaps) -> Result<V
             choice.close();
         }
     }
-    if !tools.is_empty() {
-        if let Some(mut list) = obj.arr(keys::TOOLS) {
-            for tool in &tools {
-                write_into(list.item(), tool);
-            }
-            list.close();
+    if any_tool {
+        if let Some(out) = obj.key(keys::TOOLS) {
+            out.extend_from_slice(&tools);
         }
     }
     obj.close();
