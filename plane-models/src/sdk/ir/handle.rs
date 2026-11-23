@@ -33,6 +33,11 @@ pub mod handle_impl {
             Vec::new()
         }
 
+        /// Whether this request asks for audio translation into English.
+        fn translates_audio_to_english(&self) -> bool {
+            false
+        }
+
         /// JSON egress path: value-first (a JSON body the router post-shapes) else `set_model` + final
         fn write_egress_request(
             &mut self,

@@ -17,6 +17,7 @@ fn xreq(ingress: &'static str, egress: &str, body: &serde_json::Value) -> serde_
     crate::codec::chat_handle::chat_prepare_for_egress(
         &mut req,
         &crate::codec::egress_prep::EgressPrep {
+            ingress_audio_translation: false,
             thought_signature_fill: false,
             ingress_protocol: ingress,
             egress_requires_max_tokens: egress_p.decl().is_some_and(|d| d.requires_max_tokens),

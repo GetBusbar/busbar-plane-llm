@@ -64,6 +64,7 @@ fn to_egress(egress: &str, body: &serde_json::Value) -> serde_json::Value {
     crate::codec::chat_handle::chat_prepare_for_egress(
         &mut ir,
         &crate::codec::egress_prep::EgressPrep {
+            ingress_audio_translation: false,
             thought_signature_fill: false,
             ingress_protocol: "openai",
             egress_requires_max_tokens: true,

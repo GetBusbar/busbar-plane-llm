@@ -43,6 +43,7 @@ macro_rules! leaf_handles {
 
         impl IrHandle for $req {
             leaf_handles!(@billing $req_billing);
+            leaf_handles!(@prep $req);
             leaf_handles!(@representable $req);
             fn facts(&self) -> Box<dyn IrFacts + Send + Sync> {
                 Box::new(self.0.clone())
@@ -159,6 +160,21 @@ macro_rules! leaf_handles {
         }
     };
     (@response_fill $other:ident) => {};
+    (@prep TranscriptionReqHandle) => {
+        fn prepare_for_egress(&mut self, context: &dyn std::any::Any) -> Result<(), crate::codec::cells::CodecError> {
+            if context
+                .downcast_ref::<crate::codec::egress_prep::EgressPrep>()
+                .is_some_and(|prep| prep.ingress_audio_translation)
+            {
+                self.0.target_language = Some("en".into());
+            }
+            Ok(())
+        }
+        fn translates_audio_to_english(&self) -> bool {
+            self.0.target_language.as_deref() == Some("en")
+        }
+    };
+    (@prep $other:ident) => {};
     (@representable EmbeddingsReqHandle) => {
         fn egress_representable(&self, target: &str) -> Result<(), String> {
             embeddings_representable(&self.0, target)
@@ -166,7 +182,7 @@ macro_rules! leaf_handles {
     };
     (@representable TranscriptionReqHandle) => {
         fn egress_representable(&self, target: &str) -> Result<(), String> {
-            transcription_format_refusal(&self.0, target).map_or(Ok(()), Err)
+            transcription_refusal(&self.0, target).map_or(Ok(()), Err)
         }
     };
     (@representable $other:ident) => {};
@@ -184,13 +200,13 @@ macro_rules! leaf_handles {
     };
     (@prepare_model $other:ident, $ir:expr, $proto:ident, $model:ident) => {};
     (@format TranscriptionReqHandle, $ir:expr, $proto:ident) => {
-        if let Some(reason) = transcription_format_refusal(&$ir, $proto) {
+        if let Some(reason) = transcription_refusal(&$ir, $proto) {
             return EgressWire::Unrepresentable { reason };
         }
     };
     (@format $other:ident, $ir:expr, $proto:ident) => {};
     (@format_bytes TranscriptionReqHandle, $ir:expr, $proto:ident) => {
-        if transcription_format_refusal(&$ir, $proto).is_some() {
+        if transcription_refusal(&$ir, $proto).is_some() {
             return SlabBytes::default();
         }
     };
@@ -276,10 +292,18 @@ fn embeddings_representable(request: &EmbeddingsReq, target: &str) -> Result<(),
     }
 }
 
-/// A plain foreign transcript has no timing information from which an SRT/VTT document can be
-/// reconstructed.
-fn transcription_format_refusal(request: &TranscriptionReq, target: &str) -> Option<String> {
+/// Reject a language or response format the destination cannot write.
+fn transcription_refusal(request: &TranscriptionReq, target: &str) -> Option<String> {
+    if target == super::proto_codec::PROTO_OPENAI
+        && request
+            .target_language
+            .as_deref()
+            .is_some_and(|language| language != "en")
+    {
+        return Some("OpenAI audio translation supports only English output".into());
+    }
     let format = request.response_format.as_deref()?;
+    // A plain foreign transcript has no timing information for an SRT/VTT document.
     if target == crate::codec::proto_codec::PROTO_OPENAI || !matches!(format, "srt" | "vtt") {
         return None;
     }

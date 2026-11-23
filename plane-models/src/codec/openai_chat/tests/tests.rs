@@ -3891,6 +3891,7 @@ fn test_n_gt_1_clamped_to_one_on_cross_protocol_egress() {
 
     fn prep() -> EgressPrep {
         EgressPrep {
+            ingress_audio_translation: false,
             thought_signature_fill: false,
             ingress_protocol: "openai",
             egress_requires_max_tokens: false,

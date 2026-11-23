@@ -6,6 +6,8 @@
 /// Plane-local resolved values for request preparation, never a core lane/config handle.
 pub struct EgressPrep {
     pub ingress_protocol: &'static str,
+    /// The caller selected OpenAI's dedicated English audio translation endpoint.
+    pub ingress_audio_translation: bool,
     pub egress_requires_max_tokens: bool,
     pub lane_default_max_tokens: Option<u32>,
     pub global_default_max_tokens: u32,

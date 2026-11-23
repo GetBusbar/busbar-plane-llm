@@ -34,9 +34,8 @@ const PATH_EMBEDDINGS: &str = "/v1/embeddings";
 const PATH_MODERATIONS: &str = "/v1/moderations";
 const PATH_IMAGES_GENERATIONS: &str = "/v1/images/generations";
 pub(crate) const PATH_AUDIO_TRANSCRIPTIONS: &str = "/v1/audio/transcriptions";
-/// Translation into English: the transcription form on its own path. It reads as TRANSCRIPTION, so
-/// the egress table names only the transcription path; a same-dialect relay keeps this one
-/// (`exchange::attempt::caller_operation_path`), as v1.5.5 did, so the member translates.
+/// Translation into English: the transcription form on its own path. Request preparation
+/// preserves this intent for cross-dialect calls, and the OpenAI path uses it on generated paths.
 pub(crate) const PATH_AUDIO_TRANSLATIONS: &str = "/v1/audio/translations";
 const PATH_AUDIO_SPEECH: &str = "/v1/audio/speech";
 /// Egress-only (OpenAI ships no rerank surface; the arm is unreachable in practice).

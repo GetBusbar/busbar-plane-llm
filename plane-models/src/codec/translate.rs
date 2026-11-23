@@ -35,6 +35,7 @@ pub enum TranslateReqInput<'a> {
 pub struct TranslatedRequest {
     pub wire: EgressWire,
     pub dropped_controls: Vec<String>,
+    pub audio_translation: bool,
 }
 
 /// Why a cross-protocol request translation could not proceed: three terminal outcomes. The seam
@@ -126,6 +127,7 @@ pub trait TranslateCodec: OperationHandler {
                 Ok(TranslatedRequest {
                     wire: EgressWire::Bytes(bytes),
                     dropped_controls: Vec::new(),
+                    audio_translation: ir.translates_audio_to_english(),
                 })
             }
             TranslateReqInput::Json(v) => {
@@ -162,9 +164,9 @@ pub trait TranslateCodec: OperationHandler {
                     if let EgressWire::Unrepresentable { reason } = wire {
                         return Err(TranslateReqReject::Unrepresentable(reason));
                     }
-                    Ok((wire, controls))
+                    Ok((wire, controls, ir.translates_audio_to_english()))
                 });
-                let (wire, controls) = written?;
+                let (wire, controls, audio_translation) = written?;
 
                 let dropped_controls = merge_dropped_paths(
                     controls.into_iter().map(|control| {
@@ -175,6 +177,7 @@ pub trait TranslateCodec: OperationHandler {
                 Ok(TranslatedRequest {
                     wire,
                     dropped_controls,
+                    audio_translation,
                 })
             }
         }

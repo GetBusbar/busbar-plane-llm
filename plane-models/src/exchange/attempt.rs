@@ -640,6 +640,8 @@ pub struct Translation<'a> {
     pub crossed: bool,
     /// What did not cross to the far end's dialect (see [`FarRequest::dropped_controls`]).
     pub dropped_controls: Vec<String>,
+    /// The operation asks for audio translation into English, which selects a distinct OpenAI path.
+    pub audio_translation: bool,
 }
 
 fn static_name(name: &str) -> &'static str {
@@ -652,6 +654,7 @@ fn static_name(name: &str) -> &'static str {
 pub fn translate_request<'a>(
     host: &dyn crate::codec::cells::CodecHost,
     ingress: &str,
+    ingress_path: &str,
     operation: OpVerb,
     lane: FarShape<'_>,
     default_max_tokens: u32,
@@ -662,10 +665,14 @@ pub fn translate_request<'a>(
     hop_bytes: &'a [u8],
 ) -> Translation<'a> {
     let envelope = static_name(ingress);
+    let audio_translation = ingress == crate::codec::proto_codec::PROTO_OPENAI
+        && operation == OpVerb::TRANSCRIPTION
+        && ingress_path.ends_with(crate::codec::openai_chat::handler::PATH_AUDIO_TRANSLATIONS);
     let mut t = Translation {
         outcome: Err(internal(envelope)),
         crossed: false,
         dropped_controls: Vec::new(),
+        audio_translation,
     };
     t.outcome = translate_into(
         host,
@@ -722,6 +729,7 @@ fn translate_into<'a>(
     let far = decl(egress);
     let prep = EgressPrep {
         ingress_protocol: envelope,
+        ingress_audio_translation: t.audio_translation,
         egress_requires_max_tokens: far.is_some_and(|d| d.requires_max_tokens),
         lane_default_max_tokens: lane.default_max_tokens,
         global_default_max_tokens: default_max_tokens,
@@ -760,6 +768,7 @@ fn translate_into<'a>(
                 lane.wire_model,
             )
             .map_err(|e| translate_reject(envelope, e))?;
+        t.audio_translation = translated.audio_translation;
         let bytes = match translated.wire {
             EgressWire::Bytes(b) => Cow::Owned(b.as_slice().to_vec()),
             EgressWire::Json(v) => {
@@ -804,6 +813,7 @@ fn translate_into<'a>(
             lane.wire_model,
         )
         .map_err(|e| translate_reject(envelope, e))?;
+    t.audio_translation = translated.audio_translation;
     t.dropped_controls = translated.dropped_controls;
     let mut body = match translated.wire {
         EgressWire::Json(written) => {
@@ -873,10 +883,14 @@ pub(super) fn bedrock_wire_path(lane: &Lane, operation: OpVerb, stream: bool) ->
     )
 }
 
-/// Keep the caller's endpoint variant for a same-dialect relay of an operation served on two paths.
-/// Only the action changes for a generated path, which already carries the selected model and
-/// path base. A provider's fixed path takes precedence.
-pub(crate) fn caller_operation_path(arrived: &Arrived, lane: &Lane, path: String) -> String {
+/// Select the generated endpoint for Gemini batch embeddings or OpenAI English audio translation.
+/// A fixed provider path takes precedence over either operation variant.
+pub(crate) fn caller_operation_path(
+    arrived: &Arrived,
+    lane: &Lane,
+    path: String,
+    audio_translation: bool,
+) -> String {
     use crate::codec::openai_chat::handler::{PATH_AUDIO_TRANSCRIPTIONS, PATH_AUDIO_TRANSLATIONS};
     if lane.path.is_some() {
         return path;
@@ -889,11 +903,12 @@ pub(crate) fn caller_operation_path(arrived: &Arrived, lane: &Lane, path: String
             _ => path,
         };
     }
-    let keeps = arrived.operation == OpVerb::TRANSCRIPTION
-        && arrived.dialect == lane.dialect
-        && arrived.path.ends_with(PATH_AUDIO_TRANSLATIONS);
+    let translates = audio_translation
+        && arrived.operation == OpVerb::TRANSCRIPTION
+        && lane.dialect == crate::codec::proto_codec::PROTO_OPENAI
+        && !lane.invoke;
     match path.strip_suffix(PATH_AUDIO_TRANSCRIPTIONS) {
-        Some(base) if keeps => format!("{base}{PATH_AUDIO_TRANSLATIONS}"),
+        Some(base) if translates => format!("{base}{PATH_AUDIO_TRANSLATIONS}"),
         _ => path,
     }
 }
@@ -1195,10 +1210,12 @@ fn head_fields(
 ) -> Result<Vec<(String, Vec<u8>)>, Answer> {
     let egress = lane.dialect;
     let far = decl(egress);
-    let content_type: &str = if body_is_json {
-        APPLICATION_JSON
-    } else if arrived.dialect == egress {
-        &arrived.content_type
+    let content_type: &str = if arrived.dialect == egress {
+        if body_is_json {
+            APPLICATION_JSON
+        } else {
+            &arrived.content_type
+        }
     } else {
         far.and_then(|d| d.handler)
             .and_then(|rh| rh.operation_handler(arrived.operation))
@@ -1344,6 +1361,7 @@ pub fn build(
     let t = translate_request(
         host,
         ingress,
+        &arrived.path,
         arrived.operation,
         lane.shape(),
         shaping.default_max_tokens,
@@ -1375,7 +1393,12 @@ pub fn build(
         } else {
             let path = upstream_path(lane, arrived.operation, intent.wants_stream)
                 .ok_or_else(|| internal(ingress))?;
-            wire_path(caller_operation_path(arrived, lane, path))
+            wire_path(caller_operation_path(
+                arrived,
+                lane,
+                path,
+                t.audio_translation,
+            ))
         };
     if ingress == lane.dialect {
         if let Some(t) = arrived

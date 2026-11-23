@@ -271,6 +271,7 @@ fn thinking_omits_top_k() {
 #[test]
 fn seam_gate_clears_or_stamps() {
     let prep = |allowed: bool| EgressPrep {
+        ingress_audio_translation: false,
         thought_signature_fill: false,
         ingress_protocol: "openai",
         egress_requires_max_tokens: true,

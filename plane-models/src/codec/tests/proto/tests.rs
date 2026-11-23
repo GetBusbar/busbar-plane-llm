@@ -559,6 +559,7 @@ fn cache_breakpoints_gated_by_lane_capability_on_bedrock() {
     });
 
     let prep = |allowed: bool| crate::codec::egress_prep::EgressPrep {
+        ingress_audio_translation: false,
         thought_signature_fill: false,
         ingress_protocol: "anthropic",
         egress_requires_max_tokens: false,

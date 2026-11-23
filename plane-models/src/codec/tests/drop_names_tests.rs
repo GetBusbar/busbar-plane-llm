@@ -46,6 +46,7 @@ fn translate(
         .and_then(|h| h.operation_handler(OpVerb::CHAT))
         .expect("a chat handler");
     let prep = EgressPrep {
+        ingress_audio_translation: false,
         reasoning_allowed: gates.reasoning,
         prompt_caching_allowed: gates.caching,
         ..prep(ingress)

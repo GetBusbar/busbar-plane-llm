@@ -170,11 +170,11 @@ leaf_op! {
     }
 }
 
-/// The two synthetic directive texts the transcription writer prepends, named so the reader can
-/// skip them when recovering the caller's own `prompt` (`read_transcription_request`); otherwise a
-/// round trip would mistake the directive for the prompt.
+/// Synthetic leading directives. The reader recognizes the previous translation spelling for
+/// requests emitted by older versions.
 const TRANSCRIBE_INSTRUCTION: &str = "Transcribe the following audio verbatim.";
-const TRANSLATE_INSTRUCTION: &str = "Translate the following audio to text.";
+const TRANSLATE_INSTRUCTION: &str = "Translate the following audio into English text.";
+const LEGACY_TRANSLATE_INSTRUCTION: &str = "Translate the following audio to text.";
 
 /// A media payload as the base64 text the wire carries: borrowed when it already is base64, encoded
 /// once otherwise.
@@ -192,10 +192,10 @@ pub fn write_transcription_request(r: &crate::codec::ir::audio::TranscriptionReq
         None => ("", std::borrow::Cow::Borrowed("")),
     };
 
-    let instruction = if r.target_language.is_some() {
-        TRANSLATE_INSTRUCTION
-    } else {
-        TRANSCRIBE_INSTRUCTION
+    let instruction: std::borrow::Cow<'_, str> = match r.target_language.as_deref() {
+        None => TRANSCRIBE_INSTRUCTION.into(),
+        Some("en") => TRANSLATE_INSTRUCTION.into(),
+        Some(language) => format!("Translate the following audio into {language} text.").into(),
     };
     let mut parts = vec![json!({ (keys::TEXT): instruction })];
 
@@ -604,7 +604,7 @@ pub fn read_transcription_request(
     let mut prompt: Option<String> = None;
     let mut target_language = None;
     if let Some(parts) = wire.pointer("/contents/0/parts").and_then(Value::as_array) {
-        for p in parts {
+        for (index, p) in parts.iter().enumerate() {
             let inline = p
                 .get(FIELD_INLINE_DATA_SNAKE)
                 .or_else(|| p.get(FIELD_INLINE_DATA));
@@ -639,15 +639,21 @@ pub fn read_transcription_request(
                     pcm: None,
                 });
             } else if let Some(t) = p.get(keys::TEXT).and_then(Value::as_str) {
-                if t == TRANSLATE_INSTRUCTION {
-                    target_language = Some("en".to_string());
-                } else if t != TRANSCRIBE_INSTRUCTION {
-                    if let Some(prompt) = prompt.as_mut() {
-                        prompt.push('\n');
-                        prompt.push_str(t);
-                    } else {
-                        prompt = Some(t.to_string());
+                if index == 0 {
+                    match t {
+                        TRANSLATE_INSTRUCTION | LEGACY_TRANSLATE_INSTRUCTION => {
+                            target_language = Some("en".into());
+                            continue;
+                        }
+                        TRANSCRIBE_INSTRUCTION => continue,
+                        _ => {}
                     }
+                }
+                if let Some(prompt) = prompt.as_mut() {
+                    prompt.push('\n');
+                    prompt.push_str(t);
+                } else {
+                    prompt = Some(t.to_string());
                 }
             }
         }

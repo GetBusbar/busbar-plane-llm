@@ -90,6 +90,7 @@ fn translate_request_a2o(body: &str) -> Vec<u8> {
     crate::codec::chat_handle::chat_prepare_for_egress(
         &mut req,
         &crate::codec::egress_prep::EgressPrep {
+            ingress_audio_translation: false,
             thought_signature_fill: false,
             ingress_protocol: "anthropic",
             egress_requires_max_tokens: openai.decl().is_some_and(|d| d.requires_max_tokens),

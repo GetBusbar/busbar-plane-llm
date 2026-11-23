@@ -29,6 +29,7 @@ use serde_json::Value;
 
 /// `describe::id`: the routes `PlaneReq.route` carries.
 mod route {
+    pub const GEMINI_BETA: u32 = 5;
     pub const TRANSCRIPTIONS: u32 = 20;
     pub const TRANSLATIONS: u32 = 21;
     pub const SPEECH: u32 = 22;
@@ -237,6 +238,16 @@ impl Flight {
 
     /// Core's walk reached `upstream`: a member speaking `dialect`, sent `model`.
     fn upstream(&mut self, dialect: &str, model: &str, upstream: &str) -> Told {
+        self.upstream_with_provider(dialect, model, upstream, "{}")
+    }
+
+    fn upstream_with_provider(
+        &mut self,
+        dialect: &str,
+        model: &str,
+        upstream: &str,
+        provider: &str,
+    ) -> Told {
         let target = TargetIn {
             attempt: 0,
             flags: 0,
@@ -244,7 +255,7 @@ impl Flight {
             model,
             base_path: "",
             upstream,
-            provider: "{}",
+            provider,
             params: &[],
             admission: &[],
         };
@@ -450,6 +461,139 @@ fn v155_routes_b_translation_keeps_its_path_and_bills_its_seconds() {
     let all = answer.and(flight.end());
     assert_eq!(all.usage_of("audio_ms"), Some(2000), "{:?}", all.usage);
     assert_eq!(all.usage_of("per_request"), Some(1));
+}
+
+const ENGLISH_TRANSLATION: &str = "Translate the following audio into English text.";
+const VERBATIM_TRANSCRIPTION: &str = "Transcribe the following audio verbatim.";
+const LEGACY_TRANSLATION: &str = "Translate the following audio to text.";
+
+#[test]
+fn openai_audio_routes_send_distinct_directives_to_gemini() {
+    let port = port();
+    for (route, path, directive) in [
+        (
+            route::TRANSLATIONS,
+            "/v1/audio/translations",
+            ENGLISH_TRANSLATION,
+        ),
+        (
+            route::TRANSCRIPTIONS,
+            "/v1/audio/transcriptions",
+            VERBATIM_TRANSCRIPTION,
+        ),
+    ] {
+        let body = audio_form(
+            "whisper-alias",
+            &[
+                ("response_format", "text"),
+                ("language", "es"),
+                ("prompt", LEGACY_TRANSLATION),
+            ],
+        );
+        let mut flight = Flight::open(&port, route, "POST", path, FORM, &body);
+        assert_forwarded(&flight, "whisper-alias");
+        let attempt = flight.upstream("gemini", "gemini-audio", "google");
+        assert_eq!(
+            attempt.header("content-type").as_deref(),
+            Some("application/json")
+        );
+        let sent: Value = serde_json::from_slice(&sent_to(
+            &attempt,
+            "/v1beta/models/gemini-audio:generateContent",
+        ))
+        .expect("JSON");
+        let parts = &sent["contents"][0]["parts"];
+        assert_eq!(parts[0]["text"], directive);
+        assert_eq!(parts[1]["text"], LEGACY_TRANSLATION);
+        assert_eq!(parts[2]["inline_data"]["mime_type"], "audio/mpeg");
+        assert_eq!(parts[2]["inline_data"]["data"], "SUQzBAD//oBhdWRpbw==");
+
+        let answer = flight.feed(
+            200,
+            JSON,
+            br#"{"candidates":[{"content":{"parts":[{"text":"good morning"}]}}],
+                "usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":2}}"#,
+        );
+        assert_eq!(answer.status, Some(200), "{}", answer.text());
+        assert_eq!(answer.header("content-type").as_deref(), Some("text/plain"));
+        assert_eq!(answer.body, b"good morning");
+        let all = answer.and(flight.end());
+        assert_eq!(all.usage_of("input"), Some(7));
+        assert_eq!(all.usage_of("output"), Some(2));
+        assert_eq!(all.usage_of("per_request"), Some(1));
+    }
+}
+
+#[test]
+fn gemini_audio_uses_openai_translations_for_recognized_leading_directives() {
+    let port = port();
+    let audio =
+        serde_json::json!({"inlineData":{"mimeType":"audio/mpeg","data":"SUQzBAD//oBhdWRpbw=="}});
+    for (parts, provider, path, prompt) in [
+        (
+            serde_json::json!([{"text":ENGLISH_TRANSLATION},{"text":"proper names"},audio]),
+            "{}",
+            "/v1/audio/translations",
+            "proper names",
+        ),
+        (
+            serde_json::json!([{"text":LEGACY_TRANSLATION},{"text":"proper names"},audio]),
+            "{}",
+            "/v1/audio/translations",
+            "proper names",
+        ),
+        (
+            serde_json::json!([{"text":ENGLISH_TRANSLATION},{"text":"proper names"},audio]),
+            r#"{"path":"/custom/audio"}"#,
+            "/custom/audio",
+            "proper names",
+        ),
+        (
+            serde_json::json!([{"text":"Please translate this into English."},audio]),
+            "{}",
+            "/v1/audio/transcriptions",
+            "Please translate this into English.",
+        ),
+        (
+            serde_json::json!([{"text":VERBATIM_TRANSCRIPTION},{"text":ENGLISH_TRANSLATION},audio]),
+            "{}",
+            "/v1/audio/transcriptions",
+            ENGLISH_TRANSLATION,
+        ),
+        (
+            serde_json::json!([audio,{"text":LEGACY_TRANSLATION}]),
+            "{}",
+            "/v1/audio/transcriptions",
+            LEGACY_TRANSLATION,
+        ),
+    ] {
+        let wire = serde_json::json!({"contents":[{"role":"user","parts":parts}]}).to_string();
+        let mut flight = Flight::open(
+            &port,
+            route::GEMINI_BETA,
+            "POST",
+            "/v1beta/models/audio-alias:generateContent",
+            JSON,
+            wire.as_bytes(),
+        );
+        assert_forwarded(&flight, "audio-alias");
+        let attempt = flight.upstream_with_provider("openai", "whisper-1", "oa", provider);
+        let sent = sent_to(&attempt, path);
+        let content_type = attempt
+            .header("content-type")
+            .expect("upstream request content type");
+        let boundary = content_type
+            .strip_prefix("multipart/form-data; boundary=")
+            .expect("multipart framing");
+        assert!(sent.starts_with(format!("--{boundary}\r\n").as_bytes()));
+        assert!(holds(&sent, b"name=\"model\"\r\n\r\nwhisper-1\r\n"));
+        assert!(holds(
+            &sent,
+            format!("name=\"prompt\"\r\n\r\n{prompt}\r\n").as_bytes()
+        ));
+        assert!(holds(&sent, AUDIO));
+        let _ = flight.end();
+    }
 }
 
 /// An audio form that names no model is refused at the door, 400 in OpenAI's envelope with v1.5.5's
