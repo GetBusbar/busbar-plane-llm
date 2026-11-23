@@ -216,8 +216,6 @@ skip = [
     { crate = "getrandom@0.2.17", reason = "busbar's own lock holds this duplicate" },
     { crate = "getrandom@0.3.4", reason = "busbar's own lock holds this duplicate" },
     { crate = "getrandom@0.4.3", reason = "busbar's own lock holds this duplicate" },
-    { crate = "hashbrown@0.16.1", reason = "busbar's own lock holds this duplicate" },
-    { crate = "hashbrown@0.17.1", reason = "busbar's own lock holds this duplicate" },
     { crate = "r-efi@5.3.0", reason = "busbar's own lock holds this duplicate" },
     { crate = "r-efi@6.0.0", reason = "busbar's own lock holds this duplicate" },
     { crate = "syn@2.0.117", reason = "busbar's own lock holds this duplicate" },
