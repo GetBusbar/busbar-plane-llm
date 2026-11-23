@@ -1,8 +1,8 @@
 //! Gemini response field and service tier mapping.
 
 use super::super::proto_codec::protocol_for;
-use crate::codec::ir::IrBlock;
-use serde_json::json;
+use crate::codec::ir::{IrBlock, IrStreamEvent, StreamDecodeState};
+use serde_json::{json, Value};
 
 fn read(body: &serde_json::Value) -> crate::codec::ir::IrResponse {
     protocol_for("gemini")
@@ -62,29 +62,110 @@ fn safety_ratings_read_as_verdicts_without_their_probability() {
 }
 
 #[test]
-fn modality_details_cross_both_ways() {
+fn gemini_usage_details_round_trip_in_buffered_and_streamed_answers() {
     let mut body = answer();
-    body["usageMetadata"]["promptTokensDetails"] = json!([
-        {"modality": "TEXT", "tokenCount": 7}, {"modality": "IMAGE", "tokenCount": 3}]);
+    let details = [
+        ("serviceTier", json!("priority")),
+        (
+            "promptTokensDetails",
+            json!([
+            {"modality": "TEXT", "tokenCount": 7}, {"modality": "IMAGE", "tokenCount": 3}]),
+        ),
+        (
+            "candidatesTokensDetails",
+            json!([{"modality": "AUDIO", "tokenCount": 4}]),
+        ),
+        (
+            "cacheTokensDetails",
+            json!([{"modality": "VIDEO", "tokenCount": 1}]),
+        ),
+    ];
+    for (field, value) in &details {
+        body["usageMetadata"][*field].clone_from(value);
+    }
     let resp = read(&body);
-    let m = resp.usage.detail.by_modality.clone().expect("by_modality");
-    assert_eq!((m.input.text, m.input.image), (Some(7), Some(3)));
-    let out = protocol_for("gemini")
-        .unwrap()
+    let gemini = protocol_for("gemini").unwrap();
+    let buffered = gemini
         .writer()
         .write_response(crate::codec::test_host::HOST, &resp);
-    assert_eq!(
-        out["usageMetadata"]["promptTokensDetails"][1]["tokenCount"], 3,
-        "{out}"
+    let events = gemini.reader().read_response_events(
+        crate::codec::test_host::HOST,
+        "",
+        &body,
+        &mut StreamDecodeState::default(),
     );
+    let streamed = gemini_usage_frame(&events);
+    for written in [buffered, streamed] {
+        for (field, expected) in &details {
+            assert_eq!(&written["usageMetadata"][*field], expected, "{written}");
+        }
+    }
+}
+
+fn gemini_usage_frame(events: &[IrStreamEvent]) -> Value {
+    let terminal = events
+        .iter()
+        .find(|event| matches!(event, IrStreamEvent::MessageDelta { .. }))
+        .expect("usage event");
+    protocol_for("gemini")
+        .unwrap()
+        .writer()
+        .write_response_event(crate::codec::test_host::HOST, terminal)
+        .expect("Gemini writes the usage frame")
+        .1
 }
 
 #[test]
-fn the_serving_tier_is_read() {
-    let mut body = answer();
-    body["usageMetadata"]["serviceTier"] = json!("flex");
-    assert_eq!(
-        read(&body).usage.detail.service_tier.as_deref(),
-        Some("flex")
-    );
+fn openai_served_tier_and_usage_modality_translate_to_gemini() {
+    let mut body = json!({
+        "id": "chatcmpl-x", "object": "chat.completion", "created": 1, "model": "m",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"},
+            "finish_reason": "stop"}],
+        "service_tier": "default",
+        "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14,
+            "prompt_tokens_details": {"text_tokens": 7, "audio_tokens": 3}}
+    });
+    let host = crate::codec::test_host::HOST;
+    let openai = protocol_for("openai").unwrap();
+    let resp = openai
+        .reader()
+        .read_response(host, &body)
+        .expect("OpenAI response");
+    let buffered = protocol_for("gemini")
+        .unwrap()
+        .writer()
+        .write_response(host, &resp);
+    body["object"] = json!("chat.completion.chunk");
+    body["choices"] = json!([{"index": 0, "delta": {"content": "hi"}, "finish_reason": "stop"}]);
+    let events =
+        openai
+            .reader()
+            .read_response_events(host, "", &body, &mut StreamDecodeState::default());
+    for written in [buffered, gemini_usage_frame(&events)] {
+        assert_eq!(written["usageMetadata"]["serviceTier"], "standard");
+        assert_eq!(
+            written["usageMetadata"]["promptTokensDetails"],
+            json!([
+            {"modality": "TEXT", "tokenCount": 7}, {"modality": "AUDIO", "tokenCount": 3}])
+        );
+    }
+}
+
+#[test]
+fn gemini_served_tiers_translate_to_the_openai_vocabulary() {
+    for (tier, expected) in [
+        ("standard", Some("default")),
+        ("unspecified", Some("default")),
+        ("flex", Some("flex")),
+        ("priority", Some("priority")),
+        ("unrecognized", None),
+    ] {
+        let mut body = answer();
+        body["usageMetadata"]["serviceTier"] = json!(tier);
+        let output = protocol_for("openai")
+            .unwrap()
+            .writer()
+            .write_response(crate::codec::test_host::HOST, &read(&body));
+        assert_eq!(output.get("service_tier").and_then(Value::as_str), expected);
+    }
 }

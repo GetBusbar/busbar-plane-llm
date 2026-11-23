@@ -992,9 +992,6 @@ fn write_response_json(
         .unwrap_or(GEMINI_FINISH_STOP);
 
     let (mut usage_metadata, total) = gemini_usage_metadata(&resp.usage, false);
-    if let Some(m) = &resp.usage.detail.by_modality {
-        super::usage::write_by_modality(m, &mut usage_metadata);
-    }
     if resp.created.is_some() || resp.model.is_some() {
         usage_metadata.insert(
             FIELD_TOTAL_TOKEN_COUNT.to_string(),
@@ -1343,6 +1340,20 @@ fn gemini_usage_metadata(
             FIELD_TRAFFIC_TYPE.to_string(),
             serde_json::json!(traffic_type),
         );
+    }
+    if let Some(tier) = usage
+        .detail
+        .service_tier
+        .as_deref()
+        .and_then(|tier| crate::codec::carry::word_out(super::usage::WORDS_SERVED_TIER, tier))
+    {
+        usage_metadata.insert(
+            super::usage::FIELD_SERVICE_TIER.to_owned(),
+            serde_json::json!(tier),
+        );
+    }
+    if let Some(modalities) = &usage.detail.by_modality {
+        super::usage::write_by_modality(modalities, &mut usage_metadata);
     }
     (usage_metadata, total)
 }
