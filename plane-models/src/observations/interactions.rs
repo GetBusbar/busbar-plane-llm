@@ -479,19 +479,18 @@ fn normalize_inner(
         return Err("cached input exceeds total input");
     }
     // These are preserved as evidence, never added to their parent totals.
-    for (field, total) in [
-        ("input_tokens_by_modality", input),
-        ("cached_tokens_by_modality", cache),
-        ("output_tokens_by_modality", output),
-        ("tool_use_tokens_by_modality", tools),
-    ] {
+    for (field, total) in MODALITY_FIELDS
+        .into_iter()
+        .zip([input, cache, output, tools])
+    {
         modality_breakdown(usage, field, total)?;
     }
     if let Some(total) = usage.get("total_tokens") {
         integer_value(total)?;
     }
-    let mut key = [0; MAX_KEY];
-    let key = economic_key(&binding.account_namespace, &id, &mut key)?;
+    // The host stores the SHA-256 of this preimage. The account and id are already bounded.
+    let key = serde_json::to_vec(&(binding.account_namespace.as_str(), id.as_ref()))
+        .map_err(|_| "cannot encode economic event identity")?;
     let mut observations = Vec::new();
     for (component, class, amount) in [
         ("prompt", binding.input_class, ordinary),
@@ -500,13 +499,13 @@ fn normalize_inner(
         ("thoughts", binding.output_class, thoughts),
     ] {
         observations.push(component_observation(
-            binding, key, component, class, amount, evidence,
+            binding, &key, component, class, amount, evidence,
         )?);
     }
     match binding.tool_use_class {
         Some(class) => observations.push(component_observation(
             binding,
-            key,
+            &key,
             "tool_use_prompt",
             class,
             tools,
@@ -519,23 +518,6 @@ fn normalize_inner(
         observations,
         usage: usage.range(),
     })
-}
-
-/// The host's bound on an economic key.
-const MAX_KEY: usize = 256;
-
-/// The economic key, `[account, id]` as JSON, the identity every component of one run shares,
-/// written into `buf`; a key past the host's bound does not fit.
-fn economic_key<'b>(
-    account: &str,
-    id: &str,
-    buf: &'b mut [u8; MAX_KEY],
-) -> Result<&'b [u8], &'static str> {
-    let mut rest = &mut buf[..];
-    serde_json::to_writer(&mut rest, &(account, id))
-        .map_err(|_| "economic key exceeds host bound")?;
-    let written = MAX_KEY - rest.len();
-    Ok(&buf[..written])
 }
 
 fn component_observation(
@@ -572,14 +554,46 @@ fn integer_value(value: Node<'_>) -> Result<Count, &'static str> {
     }
     Ok(count)
 }
-fn modality_breakdown(usage: Node<'_>, field: &str, total: Count) -> Result<(), &'static str> {
+pub(super) const MODALITY_FIELDS: [&str; 4] = [
+    "input_tokens_by_modality",
+    "cached_tokens_by_modality",
+    "output_tokens_by_modality",
+    "tool_use_tokens_by_modality",
+];
+
+/// Both the text proof and the normalizer must agree on which original members carry each row.
+pub(super) fn modality_rows<'a>(
+    usage: Node<'a>,
+    field: &str,
+) -> Result<Option<super::json_view::Elements<'a>>, &'static str> {
     let Some(value) = usage.get(field) else {
+        return Ok(None);
+    };
+    let rows = value.elements().ok_or("invalid modality breakdown")?;
+    for (index, row) in rows.clone().enumerate() {
+        if index >= 5 {
+            return Err("invalid modality breakdown");
+        }
+        let mut modality = false;
+        let mut tokens = false;
+        let mut duplicate = false;
+        row.each_key(|name, _| match name {
+            "modality" => duplicate |= std::mem::replace(&mut modality, true),
+            "tokens" => duplicate |= std::mem::replace(&mut tokens, true),
+            _ => (),
+        })
+        .ok_or("invalid modality breakdown")?;
+        if duplicate {
+            return Err("duplicate modality row member");
+        }
+    }
+    Ok(Some(rows))
+}
+
+fn modality_breakdown(usage: Node<'_>, field: &str, total: Count) -> Result<(), &'static str> {
+    let Some(rows) = modality_rows(usage, field)? else {
         return Ok(());
     };
-    let rows = value
-        .elements()
-        .filter(|rows| rows.clone().count() <= 5)
-        .ok_or("invalid modality breakdown")?;
     let mut seen = [false; 5];
     let mut sum = Count::ZERO;
     for row in rows {

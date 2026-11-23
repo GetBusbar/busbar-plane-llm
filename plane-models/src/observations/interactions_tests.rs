@@ -119,6 +119,94 @@ fn continuation_id_and_account_namespace_are_distinct() {
     assert_ne!(a[0].event_key, c[0].event_key);
 }
 #[test]
+fn full_length_economic_identity_uses_the_same_json_preimage_for_fetch_and_stream() {
+    let id = "x".repeat(MAX_ID);
+    let account = "\\\"".repeat(MAX_PARTITION / 2);
+    let mut locked = binding();
+    locked.account_namespace = Inline::new(&account).unwrap();
+    locked.tool_use_class = None;
+    let mut resource = body();
+    resource["id"] = json!(id);
+    resource["steps"] = json!([{"type":"model_output","content":[{"type":"text","text":"ok"}]}]);
+    resource["usage"]["total_tool_use_tokens"] = json!(0);
+    assert!(super::super::native_request::final_text_profile(
+        &serde_json::to_vec(&resource).unwrap()
+    )
+    .is_ok());
+    let event = json!({"event_type":"interaction.completed", "interaction":resource});
+    let expected = serde_json::to_vec(&(&account, &id)).unwrap();
+    assert!(expected.len() > 256);
+    for body in [resource, event] {
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let rows = finals(normalize(
+            &locked,
+            Evidence {
+                known_id: Some(&id),
+                http_status: 200,
+                body: &bytes,
+                evidence_ref: b"protected/ref",
+            },
+        ));
+        assert!(rows.iter().all(|row| row.event_key == expected));
+    }
+}
+
+#[test]
+fn opaque_provider_error_metadata_does_not_change_final_usage() {
+    let mut snapshot = body();
+    snapshot["status"] = json!("failed");
+    snapshot["steps"] = json!([]);
+    snapshot["usage"]["total_tool_use_tokens"] = json!(0);
+    snapshot["error"] = json!({"detail":"second"});
+    let original = serde_json::to_string(&snapshot).unwrap();
+    let raw = original.replace(
+        r#""detail":"second""#,
+        r#""detail":"first","detail":"second""#,
+    );
+    assert_ne!(original, raw);
+    assert!(super::super::native_request::final_text_profile(raw.as_bytes()).is_ok());
+    let mut locked = binding();
+    locked.tool_use_class = None;
+    let result = normalize(
+        &locked,
+        Evidence {
+            known_id: Some("interaction-a"),
+            http_status: 200,
+            body: raw.as_bytes(),
+            evidence_ref: b"protected/ref",
+        },
+    );
+    assert_eq!(finals(result), finals(normalized(&locked, &snapshot)));
+}
+
+#[test]
+fn ambiguous_modality_members_with_consistent_last_values_stay_pending() {
+    let original = serde_json::to_string(&body()).unwrap();
+    for (field, duplicate) in [
+        (
+            r#""modality":"text""#,
+            r#""modality":"image","modali\u0074y":"text""#,
+        ),
+        (r#""tokens":100"#, r#""tokens":1,"tokens":100"#),
+    ] {
+        let evidence = original.replace(field, duplicate);
+        assert_ne!(evidence, original);
+        assert!(matches!(
+            normalize(
+                &binding(),
+                Evidence {
+                    known_id: Some("interaction-a"),
+                    http_status: 200,
+                    body: evidence.as_bytes(),
+                    evidence_ref: b"protected/ref",
+                }
+            ),
+            Normalized::Pending(_)
+        ));
+    }
+}
+
+#[test]
 fn failed_cancelled_and_incomplete_with_usage_are_billable() {
     for status in ["failed", "cancelled", "incomplete", "budget_exceeded"] {
         let mut value = body();
