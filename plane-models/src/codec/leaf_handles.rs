@@ -129,11 +129,11 @@ macro_rules! leaf_handles {
     };
     (@response_echo EmbeddingsRespHandle) => {
         fn apply_request_echo(&mut self, request: &busbar_contract::json::Value) {
-            use busbar_contract::json::JsonValueTrait as _;
-            // Gemini's `:batchEmbedContents` request is `requests[]`; its answer is the batch shape.
-            self.0.batched = request
+            use busbar_contract::json::{JsonContainerTrait as _, JsonValueTrait as _};
+            self.0.gemini_batch_count = request
                 .get(crate::codec::gemini::FIELD_REQUESTS)
-                .is_some_and(|r| r.is_array());
+                .and_then(|r| r.as_array())
+                .map(|requests| requests.len());
         }
     };
     (@response_echo $other:ident) => {};

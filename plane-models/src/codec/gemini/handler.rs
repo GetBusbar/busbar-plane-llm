@@ -480,27 +480,45 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
     Bytes::from(crate::codec::json::legacy::to_vec(&body).unwrap_or_default())
 }
 
-/// One embedding's float vector (empty when it has none).
-fn float_values(item: &EmbeddingItem) -> &[f32] {
+fn float_values(item: &EmbeddingItem) -> Option<&[f32]> {
     match item.vectors.get(&EncFmt::Float) {
-        Some(VectorData::Float(v)) => v.as_slice(),
-        _ => &[],
+        Some(VectorData::Float(v)) => Some(v.as_slice()),
+        _ => None,
     }
+}
+
+fn batch_embeddings(items: &[EmbeddingItem], expected: usize) -> Option<Vec<Value>> {
+    if items.len() != expected {
+        return None;
+    }
+    let mut slots = vec![None; expected];
+    for item in items {
+        let slot = slots.get_mut(item.index)?;
+        if slot.replace(float_values(item)?).is_some() {
+            return None;
+        }
+    }
+    slots
+        .into_iter()
+        .map(|slot| slot.map(|values| json!({ (FIELD_VALUES): values })))
+        .collect()
 }
 
 /// IR to Gemini embeddings response wire (the embeddings `OperationHandler::write_response`): an
 /// `EmbedContentResponse` (`embedding.values`), or, for a caller's `:batchEmbedContents`, a
 /// `BatchEmbedContentsResponse` (`embeddings[].values`, one per request, in request order).
 pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
-    let body = if r.batched {
-        let embeddings: Vec<Value> = r
-            .embeddings
-            .iter()
-            .map(|item| json!({ (FIELD_VALUES): float_values(item) }))
-            .collect();
+    let body = if let Some(expected) = r.gemini_batch_count {
+        let Some(embeddings) = batch_embeddings(&r.embeddings, expected) else {
+            return WireBody::json(SlabBytes::default());
+        };
         json!({ (FIELD_EMBEDDINGS): embeddings })
     } else {
-        let values = r.embeddings.first().map(float_values).unwrap_or_default();
+        let values = r
+            .embeddings
+            .first()
+            .and_then(float_values)
+            .unwrap_or_default();
         json!({ (keys::EMBEDDING): { (FIELD_VALUES): values } })
     };
     WireBody::json(SlabBytes::from(

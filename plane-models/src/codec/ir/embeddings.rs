@@ -111,9 +111,9 @@ pub struct EmbeddingsResp {
     pub object_kind: Option<String>,
     pub embeddings: Vec<EmbeddingItem>,
     pub input_echo: Option<Vec<String>>,
-    /// The caller asked for one embedding per request of a batch (Gemini `:batchEmbedContents`,
-    /// whose body is `requests[]`): its dialect answers them as one list, in request order.
-    pub batched: bool,
+    /// Original Gemini `:batchEmbedContents` request count. The response must contain one
+    /// embedding per request, in request order.
+    pub gemini_batch_count: Option<usize>,
     pub usage: Option<TokenUsage>,
     pub extra: SourceScopedExtra,
 }

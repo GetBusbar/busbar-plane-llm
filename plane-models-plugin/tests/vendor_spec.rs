@@ -1393,6 +1393,15 @@ fn gemini_embeddings_are_the_documents_embed_responses() {
     assert_eq!(answer.status, Some(200), "{}", answer.text());
     gemini("EmbedContentResponse").holds("embedContent", &answer.body);
 
+    let upstream = br#"{
+        "object": "list",
+        "data": [
+            {"object": "embedding", "index": 1, "embedding": [0.75, 0.5]},
+            {"object": "embedding", "index": 0, "embedding": [0.25, 0.125]}
+        ],
+        "model": "wire-model",
+        "usage": {"prompt_tokens": 4, "total_tokens": 4}
+    }"#;
     let (_, answer) = exchange(
         CANONICAL,
         &post(
@@ -1406,14 +1415,14 @@ fn gemini_embeddings_are_the_documents_embed_responses() {
         "openai",
         200,
         JSON_HEAD,
-        &[&openai_embeddings(2)],
+        &[upstream],
     );
     assert_eq!(answer.status, Some(200), "{}", answer.text());
     gemini("BatchEmbedContentsResponse").holds("batchEmbedContents", &answer.body);
     let body: Value = serde_json::from_slice(&answer.body).expect("JSON");
     assert_eq!(
-        body["embeddings"].as_array().map(Vec::len),
-        Some(2),
+        body["embeddings"],
+        json!([{"values": [0.25, 0.125]}, {"values": [0.75, 0.5]}]),
         "one embedding per request, in order: {body}"
     );
 }
