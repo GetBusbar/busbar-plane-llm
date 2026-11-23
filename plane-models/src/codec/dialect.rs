@@ -321,6 +321,12 @@ pub(crate) fn line_spans(bytes: &[u8]) -> impl Iterator<Item = (usize, usize)> +
     })
 }
 
+/// The first byte of a `data:` field's value, after its optional separating space.
+pub(crate) fn sse_data_start(line: &[u8]) -> Option<usize> {
+    let value = line.strip_prefix(b"data:")?;
+    Some(line.len() - value.len() + usize::from(value.first() == Some(&b' ')))
+}
+
 /// Parse one SSE frame into `(event_type, data_payload)`, both borrowed: the payload is owned only
 /// when the frame has several `data:` lines, joined with `\n` per the SSE spec.
 pub fn parse_sse_frame(frame: &[u8]) -> Option<(&str, std::borrow::Cow<'_, str>)> {
@@ -331,8 +337,8 @@ pub fn parse_sse_frame(frame: &[u8]) -> Option<(&str, std::borrow::Cow<'_, str>)
         let line = &text[start..end];
         if let Some(rest) = line.strip_prefix("event:") {
             event_type = rest.trim();
-        } else if let Some(rest) = line.strip_prefix("data:") {
-            let rest = rest.strip_prefix(' ').unwrap_or(rest);
+        } else if let Some(start) = sse_data_start(line.as_bytes()) {
+            let rest = &line[start..];
             data = Some(match data {
                 None => std::borrow::Cow::Borrowed(rest),
                 Some(mut joined) => {
@@ -370,111 +376,26 @@ pub fn strip_top_level_usage_member(json: &str) -> Option<String> {
 /// The byte range [`strip_top_level_usage_member`] removes (the member and exactly one adjacent
 /// comma), so a writer can splice around it without building the stripped string.
 pub(crate) fn top_level_usage_cut(json: &str) -> Option<(usize, usize)> {
-    let bytes = json.as_bytes();
-    let n = bytes.len();
-
-    let mut i = 0usize;
-    while i < n && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if i >= n || bytes[i] != b'{' {
+    let mut previous_comma = None;
+    let mut usage_range = None;
+    let mut duplicate = false;
+    busbar_contract::spans::scan(json.as_bytes(), 0, |member| {
+        if member.is("usage") {
+            let cut = match previous_comma {
+                Some(comma) => (comma, member.value_end),
+                None => (
+                    member.key_start,
+                    member.comma.map_or(member.value_end, |comma| comma + 1),
+                ),
+            };
+            duplicate = usage_range.replace(cut).is_some();
+        }
+        previous_comma = member.comma;
+    })?;
+    if duplicate {
         return None;
     }
-    let obj_open = i;
-    i += 1;
-
-    let mut depth = 0usize;
-
-    let mut usage_range: Option<(usize, usize)> = None;
-
-    let mut expect_key = true;
-
-    let mut closed = false;
-
-    while i < n {
-        let b = bytes[i];
-        match b {
-            b'"' => {
-                let key_start = i;
-                let str_end = busbar_contract::spans::string_end(bytes, i)?;
-                if depth == 0 && expect_key {
-                    let is_usage = &bytes[key_start..str_end] == b"\"usage\"";
-
-                    let mut j = str_end;
-                    while j < n && bytes[j].is_ascii_whitespace() {
-                        j += 1;
-                    }
-                    if j >= n || bytes[j] != b':' {
-                        return None;
-                    }
-                    j += 1;
-
-                    let value_end = busbar_contract::spans::value_end(bytes, j)?;
-                    if is_usage {
-                        if usage_range.is_some() {
-                            return None;
-                        }
-                        usage_range = Some((key_start, value_end));
-                    }
-                    i = value_end;
-                    expect_key = false;
-                    continue;
-                }
-
-                i = str_end;
-            }
-            b'{' | b'[' => {
-                depth += 1;
-                expect_key = false;
-                i += 1;
-            }
-            b'}' | b']' => {
-                if depth == 0 {
-                    if b == b']' {
-                        return None;
-                    }
-                    closed = true;
-                    break;
-                }
-                depth -= 1;
-                i += 1;
-            }
-            b',' => {
-                if depth == 0 {
-                    expect_key = true;
-                }
-                i += 1;
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-
-    if !closed {
-        return None;
-    }
-    let (start, end) = usage_range?;
-
-    let mut cut_start = start;
-    let mut cut_end = end;
-
-    let mut k = start;
-    while k > obj_open + 1 && bytes[k - 1].is_ascii_whitespace() {
-        k -= 1;
-    }
-    if k > obj_open + 1 && bytes[k - 1] == b',' {
-        cut_start = k - 1;
-    } else {
-        let mut m = end;
-        while m < n && bytes[m].is_ascii_whitespace() {
-            m += 1;
-        }
-        if m < n && bytes[m] == b',' {
-            cut_end = m + 1;
-        }
-    }
-    Some((cut_start, cut_end))
+    usage_range
 }
 
 /// Drop the response-side provider metadata an egress dialect carries and no ingress dialect can

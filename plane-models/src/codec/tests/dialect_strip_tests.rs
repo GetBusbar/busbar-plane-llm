@@ -35,3 +35,14 @@ fn a_closed_object_still_strips_and_stays_parseable() {
     let first = strip_top_level_usage_member(r#"{"usage":null,"a":1}"#).expect("first member");
     assert_eq!(first, r#"{"a":1}"#);
 }
+
+#[test]
+fn repeated_usage_keys_are_refused_after_decoding() {
+    for input in [
+        r#"{"usage":null,"usage":{},"a":1}"#,
+        r#"{"usage":null,"us\u0061ge":{},"a":1}"#,
+        r#"{"u\u0073age":null,"us\u0061ge":{},"a":1}"#,
+    ] {
+        assert!(strip_top_level_usage_member(input).is_none(), "{input}");
+    }
+}

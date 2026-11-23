@@ -4356,6 +4356,65 @@ fn same_proto_openai_opted_out_strips_trailing_usage_chunk() {
     assert_eq!(u.input_tokens, 11, "billing input tokens from A-tap");
 }
 
+#[test]
+fn same_proto_openai_strips_escaped_usage_without_reencoding_the_frame() {
+    let frame = concat!(
+        "id: original\r\ndata:  ",
+        r#"{"id" : "r", "us\u0061ge":{"prompt_tokens":7,"completion_tokens":3}, "choices" : [{"delta":{"content":"Hi"}}], "extensions":{"\u0075sage":42}}"#,
+        "\r\n\r\n",
+    );
+    let stripped = concat!(
+        "id: original\r\ndata:  ",
+        r#"{"id" : "r", "choices" : [{"delta":{"content":"Hi"}}], "extensions":{"\u0075sage":42}}"#,
+        "\r\n\r\n",
+    );
+
+    let mut stream = StreamTranslate::new_same_proto("openai").expect("same-proto translator");
+    stream.set_client_include_usage(false);
+    let host = crate::codec::test_host::HOST;
+    assert_eq!(stream.feed(host, frame.as_bytes()), stripped.as_bytes());
+
+    stream.set_client_include_usage(true);
+    assert_eq!(stream.feed(host, frame.as_bytes()), frame.as_bytes());
+}
+
+#[test]
+fn same_proto_openai_strips_usage_across_data_lines_and_keeps_sse_fields() {
+    let frame = concat!(
+        "event: provider.chunk\r\n",
+        "id: original\r\n",
+        "data: {\"id\" : \"r\",\r\n",
+        ": original comment\r\n",
+        "data:  USAGE_KEY : {\r\n",
+        "data:\t\"prompt_tokens\": 7\r\n",
+        "retry: 100\r\n",
+        "data: } , \"choices\" : [{\"delta\":{\"content\":\"Hi\"}}], \"extension\":1e0}\r\n\r\n",
+    );
+    let expected = concat!(
+        "event: provider.chunk\r\n",
+        "id: original\r\n",
+        "data: {\"id\" : \"r\"\r\n",
+        ": original comment\r\n",
+        "data: \r\n",
+        "data:\r\n",
+        "retry: 100\r\n",
+        "data:  , \"choices\" : [{\"delta\":{\"content\":\"Hi\"}}], \"extension\":1e0}\r\n\r\n",
+    );
+    for key in [r#""usage""#, r#""us\u0061ge""#] {
+        let frame = frame.replace("USAGE_KEY", key);
+        let mut stream = StreamTranslate::new_same_proto("openai").expect("same-proto translator");
+        stream.set_client_include_usage(false);
+        let host = crate::codec::test_host::HOST;
+        let out = stream.feed(host, frame.as_bytes());
+        assert_eq!(out, expected.as_bytes());
+
+        let (_, data) = crate::codec::dialect::parse_sse_frame(&out).unwrap();
+        let chunk: Value = tree::read(data.as_bytes());
+        assert_eq!(chunk["choices"][0]["delta"]["content"], "Hi");
+        assert!(chunk.get("usage").is_none());
+    }
+}
+
 /// SAME-PROTOCOL verbatim, OPTED-IN client: when the client DID send
 /// `stream_options.include_usage:true`, the native trailing usage-only chunk is exactly what it asked
 /// for, so it must reach the client verbatim - AND billing still holds the usage.
