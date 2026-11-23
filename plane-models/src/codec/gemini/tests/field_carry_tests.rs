@@ -822,6 +822,31 @@ fn gemini_vertex_create_time_survives() {
     );
 }
 
+#[test]
+fn gemini_creation_time_requires_a_real_calendar_date() {
+    for (timestamp, expected) in [
+        ("2000-02-29T00:00:00Z", Some(951782400)),
+        ("2024-02-29T01:00:00+01:00", Some(1709164800)),
+        ("2100-02-29T00:00:00Z", None),
+        ("2026-02-29T00:00:00Z", None),
+        ("2026-04-31T00:00:00Z", None),
+    ] {
+        let body = json!({
+            "createTime": timestamp,
+            "candidates": [{"content":{"role":"model","parts":[{"text":"answer"}]}}]
+        });
+        let response = Protocol::gemini()
+            .reader()
+            .read_response(crate::codec::test_host::HOST, &body)
+            .expect("read response");
+        assert_eq!(response.created, expected, "{timestamp}");
+        assert_eq!(
+            response.usage.detail.create_time.as_deref(),
+            Some(timestamp)
+        );
+    }
+}
+
 /// `groundingMetadata.groundingChunks[].web.domain` reaches the IR (stashed in `IrCitation::raw` —
 /// there is no dedicated typed field; see `read_gemini_grounding_citations`'s `chunk_source` doc
 /// comment for why) and survives a write back out — a plain `citationSources[]` entry (no grounding
