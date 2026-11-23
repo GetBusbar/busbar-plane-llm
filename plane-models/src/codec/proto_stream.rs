@@ -51,7 +51,7 @@ pub struct StreamTranslate {
     /// reshaped again.
     ir_already_prepared: bool,
     /// A same-dialect whole answer re-emitted as its own stream: the far end's `id`/`created` ride
-    /// through on `MessageStart`, as on the relayed stream. Never set on a live stream.
+    /// through on `MessageStart`. Gated same-dialect streams preserve these fields too.
     keep_identity: bool,
     /// Input-token usage captured at `MessageStart.usage`, carried to the terminal `MessageDelta`.
     start_usage: Option<crate::codec::ir::IrUsage>,
@@ -257,7 +257,11 @@ impl StreamTranslate {
     pub fn keep_output(&mut self) {
         self.output = Some(crate::exchange::reply::output::StreamFacts::default());
         // Gated bytes are written from the same IR the gate reads.
-        self.same_proto = false;
+        if self.same_proto {
+            self.keep_identity = true;
+            self.ir_already_prepared = true;
+            self.same_proto = false;
+        }
     }
 
     /// OUTPUT-GATE: the facts read since the last call, as one OUTPUT sequence entry; `None` when no output
@@ -898,6 +902,9 @@ impl StreamTranslate {
                 error,
             } = frame;
             if let Some(error) = error {
+                if let Some(facts) = self.output.as_mut() {
+                    facts.observe_terminal();
+                }
                 // TODO(cold): an AWS error frame with no code or message still names its failure.
                 let err = IrError {
                     class: crate::codec::bedrock::stream_error_class(&event_type),
@@ -1005,9 +1012,20 @@ impl StreamTranslate {
             consumed = end;
             self.scanned = end;
             let Some((event_type, data)) = parse_sse_frame(frame) else {
+                if let Some(facts) = self.output.as_mut() {
+                    if std::str::from_utf8(frame).is_err() {
+                        facts.mark_unread();
+                    }
+                }
                 continue;
             };
-            if data.is_empty() || data == SSE_DONE_SENTINEL {
+            if data == SSE_DONE_SENTINEL {
+                if let Some(facts) = self.output.as_mut() {
+                    facts.observe_terminal();
+                }
+                continue;
+            }
+            if data.is_empty() {
                 continue;
             }
             if self.egress.name_static() == "anthropic"

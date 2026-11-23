@@ -237,6 +237,13 @@ impl StreamFacts {
         self.invalid_tool |= self.has_tool();
     }
 
+    /// A terminal frame cannot supply the missing stop of a tool block.
+    pub fn observe_terminal(&mut self) {
+        if self.has_tool() {
+            self.mark_unread();
+        }
+    }
+
     fn has_tool(&self) -> bool {
         self.blocks
             .values()
@@ -320,9 +327,7 @@ impl StreamFacts {
                     Some(_) => {}
                 }
             }
-            IrStreamEvent::Error(_) | IrStreamEvent::MessageStop if self.has_tool() => {
-                self.mark_unread()
-            }
+            IrStreamEvent::Error(_) | IrStreamEvent::MessageStop => self.observe_terminal(),
             _ => {}
         }
     }

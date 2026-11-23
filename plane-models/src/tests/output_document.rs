@@ -180,7 +180,7 @@ fn streamed(
         lane: &lane,
         intent: StreamIntent {
             wants_stream: true,
-            client_include_usage: false,
+            client_include_usage: true,
         },
         caller_owned: false,
         translate_cap: 1024 * 1024,
@@ -273,9 +273,34 @@ fn a_same_dialect_stream_states_its_output_delta_with_each_piece() {
         std::str::from_utf8(&unscreened).unwrap(),
         OPENAI_FRAMES.concat()
     );
-    let rendered = std::str::from_utf8(&caller).unwrap();
-    let (_, delivered) = streamed("openai", "openai", &[rendered], true);
-    assert_tool_call_facts(&delivered);
+    let mut text = String::new();
+    let mut arguments = String::new();
+    let mut names = Vec::new();
+    for data in std::str::from_utf8(&caller)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+    {
+        if data == "[DONE]" {
+            continue;
+        }
+        let doc = tree::read(data);
+        if let Some(fragment) = tree::at(&doc, "/choices/0/delta/content").and_then(|v| v.as_str())
+        {
+            text.push_str(fragment);
+        }
+        if let Some(function) = tree::at(&doc, "/choices/0/delta/tool_calls/0/function") {
+            if let Some(name) = tree::at(function, "/name").and_then(|v| v.as_str()) {
+                names.push(name.to_owned());
+            }
+            if let Some(fragment) = tree::at(function, "/arguments").and_then(|v| v.as_str()) {
+                arguments.push_str(fragment);
+            }
+        }
+    }
+    assert_eq!(text, "the answer is 42");
+    assert_eq!(names, ["lookup"]);
+    assert_eq!(arguments, r#"{"q":"secret"}"#);
     assert!(
         none.iter().all(Option::is_none),
         "an unscreened stream keeps nothing"
