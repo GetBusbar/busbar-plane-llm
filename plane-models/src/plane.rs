@@ -39,7 +39,9 @@ use crate::describe::{self, id, FEE_CLASS, TOKEN_CLASSES};
 use crate::exchange::arrive::{self, envelope_for, Arrived, Catalogue};
 use crate::exchange::attempt::{self, stream_intent, StreamIntent};
 use crate::exchange::refuse::{self, Rendered};
-use crate::exchange::reply::{At, Fault, Piece, Reply, ReplyCtx, Units, Verdict};
+use crate::exchange::reply::{
+    At, Fault, Piece, Reply, ReplyCtx, Units, Verdict, FAILED_GENERATION,
+};
 use crate::exchange::shaping::Shaping;
 use crate::exchange::{catalog, handler_of, probe, project, webhook};
 use crate::host::{LogBridge, PlaneHost};
@@ -190,11 +192,17 @@ struct Relay {
     fee: bool,
     /// The far end's last cumulative units.
     units: Option<Units>,
-    /// The last failure the plane classified, rendered for the caller: written if core's walk ends on it.
-    failure: Option<Rendered>,
+    /// The last failure the plane classified: written if core's walk ends on it.
+    failure: Option<SavedFailure>,
     /// An attempt this plane declined because the member's dialect cannot carry the request: written
     /// (and audited) if core's walk ends without a member that can.
     refused: Option<(Rendered, Cow<'static, str>)>,
+}
+
+struct SavedFailure {
+    rendered: Rendered,
+    /// Reported units from a buffered cross-dialect failed generation.
+    units: Option<Units>,
 }
 
 impl Relay {
@@ -842,6 +850,7 @@ impl Llm {
             return Ok(());
         };
         let last = flags & plane::P_END != 0;
+        let whole_end = reply.takes_time(last);
         // The one piece this call answers with. Its bytes are lent from core's own (`bytes`) whenever the reply
         // relays them unchanged, and are written to `out` from there: no copy of a relayed chunk is kept.
         let piece = if flags & plane::P_ERROR != 0 {
@@ -857,7 +866,7 @@ impl Llm {
             } else {
                 &[][..]
             };
-            let time = if reply.takes_time(last) {
+            let time = if whole_end {
                 At {
                     now_s: h.now_s(),
                     elapsed_ms: relay
@@ -872,9 +881,7 @@ impl Llm {
             return Ok(());
         };
         let dialect = lane.dialect;
-        let status = relay.far_status;
-        let retry_after = relay.retry_after_s;
-        write_piece(relay, piece, dialect, status, retry_after, out)
+        write_piece(relay, piece, dialect, whole_end, out)
     }
 }
 
@@ -961,8 +968,7 @@ fn write_piece(
     relay: &mut Relay,
     piece: Piece<'_>,
     dialect: &'static str,
-    status: u16,
-    retry_after_s: u64,
+    whole_end: bool,
     out: &mut Out<'_>,
 ) -> Result<(), Fail> {
     for refusal in &piece.units.refused_counts {
@@ -971,13 +977,13 @@ fn write_piece(
     }
     if !relay.responded {
         if let Some((verdict, class)) = attempt_of(&piece) {
-            let reason = fault_reason(piece.fault.as_ref(), status);
+            let reason = fault_reason(piece.fault.as_ref(), relay.far_status);
             out.put_pod_tail(
                 tag::ATTEMPT,
                 &AttemptRec {
                     verdict,
                     class,
-                    retry_after_s,
+                    retry_after_s: relay.retry_after_s,
                 },
                 cut(&reason, REASON_MAX).as_bytes(),
             )?;
@@ -991,7 +997,13 @@ fn write_piece(
                 relay.responded = true;
                 relay.ended = true;
             } else {
-                relay.failure = Some(rendered);
+                let units = (relay.bills
+                    && whole_end
+                    && dialect != relay.arrived.dialect
+                    && piece.fault == Some(Fault::Transient(FAILED_GENERATION))
+                    && !units_empty(&piece.units))
+                .then_some(piece.units);
+                relay.failure = Some(SavedFailure { rendered, units });
             }
             return Ok(());
         }
@@ -1058,8 +1070,11 @@ fn exhausted(
     if relay.responded {
         return Ok(());
     }
-    if let Some(failure) = relay.failure.take() {
-        put_rendered(out, &failure)?;
+    if let Some(failure) = &relay.failure {
+        put_rendered_with_usage(out, &failure.rendered, failure.units.as_ref())?;
+        if let Some(units) = relay.failure.take().and_then(|failure| failure.units) {
+            relay.units = Some(units);
+        }
     } else if let Some((rendered, reason)) = relay.refused.take() {
         let dialect = relay.lane().map_or("", |l| l.dialect);
         put_audit(
@@ -1329,9 +1344,20 @@ pub(crate) fn put_respond(
 
 /// A whole answer to the client: RESPOND, its head, its body and END.
 pub(crate) fn put_rendered(out: &mut Out<'_>, rendered: &Rendered) -> Result<(), Full> {
+    put_rendered_with_usage(out, rendered, None)
+}
+
+fn put_rendered_with_usage(
+    out: &mut Out<'_>,
+    rendered: &Rendered,
+    units: Option<&Units>,
+) -> Result<(), Full> {
     put_respond(out, rendered.status, &rendered.fields)?;
     if !rendered.body.is_empty() {
         out.put(tag::BODY, &rendered.body)?;
+    }
+    if let Some(units) = units {
+        put_usage(out, Some(units), false)?;
     }
     out.put(tag::END, &[])
 }
