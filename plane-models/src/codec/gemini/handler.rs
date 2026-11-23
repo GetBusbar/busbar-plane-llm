@@ -241,24 +241,10 @@ pub fn write_transcription_response(r: &crate::codec::ir::audio::TranscriptionRe
         // includes thinking, as the chat echo does. `TokenUsage` has no tool-use field, so a
         // nonzero `toolUsePromptTokenCount` echoes inside the prompt (transcription requests carry
         // no tools; the chat writer subtracts `exact_tool_use_prompt_tokens` for this).
-        let prompt = if r
-            .prompt_counts_refused
-            .unwrap_or(!t.refused_counts.is_empty())
-        {
-            Value::Null
-        } else {
-            crate::codec::usage_count::wire_known_token_sum(
-                t,
-                &["input", "cache_read", "cache_write"],
-                t.input
-                    .saturating_add(t.cache_read.unwrap_or(0))
-                    .saturating_add(t.cache_creation.unwrap_or(0)),
-            )
-        };
         body[FIELD_USAGE_METADATA] = json!({
-            (FIELD_PROMPT_TOKEN_COUNT): prompt,
+            (FIELD_PROMPT_TOKEN_COUNT): r.wire_input_tokens(t),
             (FIELD_CANDIDATES_TOKEN_COUNT): crate::codec::usage_count::wire_token_count(t, "output", t.output),
-            (FIELD_TOTAL_TOKEN_COUNT): crate::codec::usage_count::wire_token_total(t),
+            (FIELD_TOTAL_TOKEN_COUNT): r.wire_total_tokens(t),
         });
         if let Some(cached) = t.cache_read {
             body[FIELD_USAGE_METADATA][FIELD_CACHED_CONTENT_TOKEN_COUNT] =
@@ -729,6 +715,9 @@ pub fn read_transcription_response(
         prompt_counts_refused: usage
             .as_ref()
             .map(|u| u.detail.token_count_refusals.any_prompt()),
+        stated_token_total: usage
+            .as_ref()
+            .map_or(Default::default(), |u| u.detail.stated_token_total),
         usage: usage.map(|u| busbar_contract::billing::Billing::Tokens(u.to_token_usage())),
         ..Default::default()
     })
