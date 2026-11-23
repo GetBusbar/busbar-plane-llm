@@ -1070,6 +1070,12 @@ impl StreamFraming for OpenAiStreamFraming {
             None => SameProtoEdit::Keep,
         }
     }
+
+    /// A caller that asked for its usage reads every frame as sent; one that did not has the usage
+    /// busbar asked for on its behalf stripped, frame by frame.
+    fn same_proto_edits(&self) -> bool {
+        !self.client_include_usage
+    }
 }
 
 impl OpenAiStreamFraming {

@@ -27,6 +27,9 @@ pub struct StreamTranslate {
     /// How far into `buf` we have scanned for a frame terminator; scanning only the tail keeps
     /// `feed()` linear when one large frame arrives in many small chunks.
     pub scanned: usize,
+    /// A same-protocol stream relayed as it arrives: how many leading bytes of `buf` (an unfinished
+    /// frame, kept to be read) the caller already has.
+    forwarded_ahead: usize,
     /// Set once the reassembly buffer exceeds `MAX_BUF` with no complete frame: the stream is
     /// abandoned so an upstream that never emits a terminator cannot exhaust memory.
     pub aborted: bool,
@@ -138,6 +141,7 @@ impl StreamTranslate {
             },
             buf: Vec::new(),
             scanned: 0,
+            forwarded_ahead: 0,
             aborted: false,
             emit_done,
             egress_eventstream,
@@ -819,8 +823,24 @@ impl StreamTranslate {
         if self.started_at.is_none() && self.ingress_eventstream {
             self.started_at = host.monotonic_ns();
         }
+        // SAME PROTOCOL, SAME BYTES: a same-protocol stream whose framing edits no frame hands the
+        // caller each piece the far end sent, as it arrives (a piece boundary inside a frame too).
+        // Its frames are still reassembled on the side, so usage and a terminal failure are read as
+        // before; `forwarded_ahead` counts the unfinished frame's bytes the caller already has.
+        let relays_pieces = self.same_proto && !self.framing.same_proto_edits();
+        let ahead = std::mem::take(&mut self.forwarded_ahead);
         if self.egress_eventstream {
-            return Cow::Owned(self.feed_eventstream(host, chunk));
+            let framed = self.feed_eventstream(host, chunk);
+            if !relays_pieces {
+                return Cow::Owned(framed);
+            }
+            if self.aborted {
+                // A malformed frame: only the valid frames this piece completed reach the caller, less
+                // the part of them it already has; never the malformed remainder.
+                return Cow::Owned(framed.get(ahead..).map(<[u8]>::to_vec).unwrap_or_default());
+            }
+            self.forwarded_ahead = self.buf.len();
+            return Cow::Borrowed(chunk);
         }
 
         let mut buf = std::mem::take(&mut self.buf);
@@ -833,7 +853,14 @@ impl StreamTranslate {
         };
         let out = match edited {
             Some(out) => Cow::Owned(out),
+            None if relays_pieces && !self.aborted => Cow::Borrowed(chunk),
             None if fresh => Cow::Borrowed(&chunk[..consumed]),
+            // An abort while relaying pieces: the frames read up to it, less what the caller has.
+            None if relays_pieces => Cow::Owned(
+                buf.get(ahead..consumed)
+                    .map(<[u8]>::to_vec)
+                    .unwrap_or_default(),
+            ),
             None => Cow::Owned(buf[..consumed].to_vec()),
         };
 
@@ -849,6 +876,9 @@ impl StreamTranslate {
         self.buf = buf;
         if self.buf.len() > Self::MAX_BUF {
             self.abort();
+        }
+        if relays_pieces {
+            self.forwarded_ahead = self.buf.len();
         }
         out
     }
@@ -1102,6 +1132,7 @@ impl StreamTranslate {
         self.buf.clear();
         self.buf.shrink_to_fit();
         self.scanned = 0;
+        self.forwarded_ahead = 0;
     }
 
     /// Call once at end-of-stream. Returns the ingress terminator (OpenAI: `data: [DONE]\n\n`;

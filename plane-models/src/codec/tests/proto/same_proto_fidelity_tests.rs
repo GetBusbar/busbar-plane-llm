@@ -142,6 +142,130 @@ fn same_proto_cross_chunk_split_is_verbatim() {
     );
 }
 
+/// SAME PROTOCOL, SAME BYTES, piece for piece: a same-protocol stream whose framing edits no frame
+/// hands the caller each piece as the far end sent it, a boundary inside a frame too, at the moment
+/// it arrives; its usage is still read from the frames reassembled on the side.
+#[test]
+fn same_proto_pieces_reach_the_caller_as_they_arrive() {
+    let cases: [(&str, &[u8], (u64, u64)); 5] = [
+        (
+            "openai",
+            b"data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c\",\"choices\":[],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":9,\"total_tokens\":22}}\n\ndata: [DONE]\n\n",
+            (13, 9),
+        ),
+        (
+            "anthropic",
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":11,\"output_tokens\":1}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":7}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            (11, 7),
+        ),
+        (
+            "gemini",
+            b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hi\"}]}}]}\n\ndata: {\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"\"}]}}],\"usageMetadata\":{\"promptTokenCount\":15,\"candidatesTokenCount\":4,\"totalTokenCount\":19}}\n\n",
+            (15, 4),
+        ),
+        (
+            "cohere",
+            b"event: message-start\ndata: {\"type\":\"message-start\",\"id\":\"co_1\"}\n\nevent: message-end\ndata: {\"type\":\"message-end\",\"delta\":{\"finish_reason\":\"COMPLETE\",\"usage\":{\"tokens\":{\"input_tokens\":17,\"output_tokens\":6}}}}\n\n",
+            (17, 6),
+        ),
+        (
+            "responses",
+            b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":21,\"output_tokens\":8}}}\n\n",
+            (21, 8),
+        ),
+    ];
+    for (dialect, stream, (input, output)) in cases {
+        // Every boundary, inside a frame or between two.
+        for at in [1, 7, stream.len() / 3, stream.len() / 2, stream.len() - 1] {
+            let mut t = StreamTranslate::new_same_proto(dialect).expect("same-proto translator");
+            t.set_client_include_usage(true);
+            for piece in [&stream[..at], &stream[at..]] {
+                let out = t.feed_borrowed(crate::codec::test_host::HOST, piece);
+                assert!(
+                    matches!(out, std::borrow::Cow::Borrowed(b) if b == piece),
+                    "{dialect} split {at}: the piece reaches the caller as it came"
+                );
+            }
+            assert!(
+                t.finish(crate::codec::test_host::HOST).is_empty(),
+                "{dialect} split {at}: nothing is written after the far end's last piece"
+            );
+            let u = t.usage().expect("the usage is still read");
+            assert_eq!(
+                (u.input_tokens, u.output_tokens),
+                (input, output),
+                "{dialect} split {at}"
+            );
+        }
+    }
+}
+
+/// An OpenAI caller that did not ask for usage has the usage busbar asked for stripped frame by
+/// frame, so its stream is still relayed whole frames at a time: a piece ending inside a frame
+/// hands the caller nothing yet.
+#[test]
+fn same_proto_openai_opted_out_still_relays_whole_frames() {
+    let whole: &[u8] = b"data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n";
+    let mut t = StreamTranslate::new_same_proto("openai").expect("same-proto translator");
+    let split = whole.len() / 2;
+    assert!(t
+        .feed_borrowed(crate::codec::test_host::HOST, &whole[..split])
+        .is_empty());
+    assert_eq!(
+        &*t.feed_borrowed(crate::codec::test_host::HOST, &whole[split..]),
+        whole
+    );
+}
+
+/// A bedrock same-protocol stream relays its binary pieces as they arrive (a frame's prelude split
+/// from its body too), and a malformed frame after a forwarded partial one hands the caller only the
+/// rest of the valid frame, never the malformed bytes.
+#[test]
+fn same_proto_bedrock_pieces_reach_the_caller_as_they_arrive() {
+    use crate::codec::eventstream::encode_frame;
+    let first = encode_frame("messageStart", br#"{"role":"assistant"}"#);
+    let second = encode_frame(
+        "contentBlockDelta",
+        br#"{"contentBlockIndex":0,"delta":{"text":"hi"}}"#,
+    );
+    let third = encode_frame("messageStop", br#"{"stopReason":"end_turn"}"#);
+    let fourth = encode_frame(
+        "metadata",
+        br#"{"usage":{"inputTokens":31,"outputTokens":12},"metrics":{"latencyMs":5}}"#,
+    );
+    // The second frame's prelude arrives with the first; its body with the third.
+    let mut opening = first.clone();
+    opening.extend_from_slice(&second[..6]);
+    let mut middle = second[6..].to_vec();
+    middle.extend_from_slice(&third);
+    let mut t = StreamTranslate::new_same_proto("bedrock").expect("same-proto translator");
+    for piece in [&opening[..], &middle[..], &fourth[..]] {
+        let out = t.feed_borrowed(crate::codec::test_host::HOST, piece);
+        assert!(
+            matches!(out, std::borrow::Cow::Borrowed(b) if b == piece),
+            "the piece reaches the caller as it came"
+        );
+    }
+    let u = t.usage().expect("bedrock usage is still read");
+    assert_eq!((u.input_tokens, u.output_tokens), (31, 12));
+
+    let mut t = StreamTranslate::new_same_proto("bedrock").expect("same-proto translator");
+    let out = t.feed_borrowed(crate::codec::test_host::HOST, &first[..5]);
+    assert_eq!(&*out, &first[..5]);
+    let mut rest = first[5..].to_vec();
+    rest.extend_from_slice(&u32::MAX.to_be_bytes());
+    rest.extend_from_slice(&0u32.to_be_bytes());
+    rest.extend_from_slice(&[0, 0, 0, 0]);
+    rest.extend_from_slice(b"GARBAGE-MUST-NOT-REACH-CLIENT");
+    let out = t.feed_borrowed(crate::codec::test_host::HOST, &rest);
+    assert_eq!(
+        &*out,
+        &first[5..],
+        "only the rest of the valid frame, never the malformed remainder"
+    );
+    assert!(t.aborted(), "a malformed prelude aborts the stream");
+}
+
 /// BENCHMARK: same-proto streaming per-feed latency / throughput. The short-circuit's
 /// whole point is that it does NOT re-serialize the IR back to wire — it re-emits the retained
 /// original bytes.
