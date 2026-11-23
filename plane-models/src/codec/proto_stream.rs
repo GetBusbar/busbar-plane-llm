@@ -4,7 +4,9 @@
 //! Response-stream translation: the concrete `StreamTranslate` and its factory, driven by the
 //! relay (`exchange::reply::relay`).
 
-use crate::codec::dialect::{parse_sse_frame, write_sse_frame, SSE_DONE_FRAME, SSE_DONE_SENTINEL};
+use crate::codec::dialect::{
+    line_spans, parse_sse_frame, sse_data_start, write_sse_frame, SSE_DONE_FRAME, SSE_DONE_SENTINEL,
+};
 use crate::codec::framework::STREAM_ABORT_DETAIL;
 use crate::codec::ir::{IrDelta, IrStreamEvent};
 use crate::codec::protocol::{find_frame_terminator, IrError};
@@ -1426,39 +1428,37 @@ pub fn new_stream_translator_on(
     Some(st.with_translate_cap(translate_cap))
 }
 
-/// Write a same-protocol OpenAI SSE frame to `out` with its top-level `usage` member removed,
-/// preserving every other byte.
+/// Remove the top-level `usage` in the frame's parsed data while retaining its SSE fields and
+/// line endings.
 fn rewrite_frame_strip_usage(out: &mut Vec<u8>, frame: &[u8], data_str: &str) {
     let Some((cut_start, cut_end)) = crate::codec::dialect::top_level_usage_cut(data_str) else {
         out.extend_from_slice(frame);
         return;
     };
 
-    if let Ok(frame_str) = std::str::from_utf8(frame) {
-        if let Some(pos) = frame_str.find(data_str) {
-            if !frame_str[pos + data_str.len()..].contains(data_str) {
-                out.extend_from_slice(&frame[..pos + cut_start]);
-                out.extend_from_slice(&frame[pos + cut_end..]);
-                return;
-            }
+    let mut payload_start = 0;
+    let mut copied_through = 0;
+    for (line_start, line_end) in line_spans(frame) {
+        let Some(data_start) = sse_data_start(&frame[line_start..line_end]) else {
+            continue;
+        };
+        let data_start = line_start + data_start;
+        let payload_end = payload_start + (line_end - data_start);
+        let remove_start = cut_start.max(payload_start);
+        let remove_end = cut_end.min(payload_end);
+        if remove_start < remove_end {
+            let start = data_start + (remove_start - payload_start);
+            out.extend_from_slice(&frame[copied_through..start]);
+            copied_through = data_start + (remove_end - payload_start);
         }
+        if payload_end >= cut_end {
+            break;
+        }
+        // parse_sse_frame puts one LF between data values. Keeping the physical fields
+        // and line endings retains that LF as JSON whitespace, even across the cut.
+        payload_start = payload_end + 1;
     }
-
-    let terminator: &[u8] = if frame.ends_with(b"\r\n\r\n") {
-        b"\r\n\r\n"
-    } else if frame.ends_with(b"\n\n") {
-        b"\n\n"
-    } else if frame.ends_with(b"\r\n") {
-        b"\r\n"
-    } else if frame.ends_with(b"\n") {
-        b"\n"
-    } else {
-        b"\n\n"
-    };
-    out.extend_from_slice(b"data: ");
-    out.extend_from_slice(&data_str.as_bytes()[..cut_start]);
-    out.extend_from_slice(&data_str.as_bytes()[cut_end..]);
-    out.extend_from_slice(terminator);
+    out.extend_from_slice(&frame[copied_through..]);
 }
 
 #[cfg(test)]
