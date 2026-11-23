@@ -512,13 +512,15 @@ fn display_text(e: &dyn std::fmt::Display) -> String {
 /// JSON document carries its parser's message whichever way the dialect reads it: the in-place
 /// reader's check ([`crate::codec::wire::document`]) says only why, so the refusal is spelled by the
 /// parser the tree path reads with, the same words a tree-reading dialect gives for the same body.
+/// Read as the tree path reads it (a `Value`): `IgnoredAny` skips string bytes unchecked, so it
+/// would pass a body that is not UTF-8 and lose the parser's text for it.
 #[cold]
 #[inline(never)]
 fn refused_text(body: &[u8], refused: crate::codec::proto_codec::BodyRefused) -> String {
     use crate::codec::proto_codec::BodyRefused;
     match refused {
         BodyRefused::Tree(e) => display_text(&e),
-        BodyRefused::Document(why) => serde_json::from_slice::<serde::de::IgnoredAny>(body)
+        BodyRefused::Document(why) => serde_json::from_slice::<serde_json::Value>(body)
             .map_or_else(|e| display_text(&e), |_| debug_text(&why)),
         BodyRefused::Ir(e) => debug_text(&e),
     }
