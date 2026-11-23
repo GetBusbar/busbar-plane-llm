@@ -160,7 +160,7 @@ fn append_piece(out: &mut Option<String>, piece: &str) {
 /// The prompt view of `ir`: the system slot's text, and one `(role, text)` entry per turn.
 fn prompt(ir: &dyn IrFacts) -> (Option<String>, Vec<(String, String)>, bool) {
     let mut system = None;
-    let mut turns: Vec<(&'static str, Option<String>)> = Vec::new();
+    let mut turns: Vec<(String, String)> = Vec::new();
     let mut complete = !ir.shape().has_tools;
     for item in ir.content() {
         complete &= matches!(
@@ -177,20 +177,22 @@ fn prompt(ir: &dyn IrFacts) -> (Option<String>, Vec<(String, String)>, bool) {
             slot => {
                 let i = slot.turn_index().unwrap_or(0);
                 while turns.len() <= i {
-                    turns.push((item.author(), None));
+                    turns.push((item.author().to_string(), String::new()));
                 }
-                append_piece(&mut turns[i].1, &piece);
+                // Terminate each piece while building the final turn text. Even an empty
+                // piece contributes its separator; unvisited gaps remain empty.
+                let text = &mut turns[i].1;
+                text.push_str(&piece);
+                text.push('\n');
             }
         }
     }
-    (
-        system.filter(|s| !s.is_empty()),
-        turns
-            .into_iter()
-            .map(|(role, text)| (role.to_string(), text.unwrap_or_default()))
-            .collect(),
-        complete,
-    )
+    for (_, text) in &mut turns {
+        // Only the final terminator is extra. Earlier ones separate the pieces,
+        // including empty pieces and pieces that already end in a newline.
+        let _ = text.pop();
+    }
+    (system.filter(|s| !s.is_empty()), turns, complete)
 }
 
 /// Project one arrival for the hooks. Never fails.
