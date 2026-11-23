@@ -189,6 +189,8 @@ enum State {
         status: u16,
         head: Vec<(Vec<u8>, Vec<u8>)>,
         body: Vec<u8>,
+        /// The invoke envelope's error body re-stated in the carried dialect, written when judged.
+        restated: Vec<u8>,
     },
     Whole {
         status: u16,
@@ -282,6 +284,7 @@ impl Reply {
                     status,
                     head: head.iter().map(|(n, v)| (n.to_vec(), v.to_vec())).collect(),
                     body: Vec::new(),
+                    restated: Vec::new(),
                 },
                 invoke: None,
             };
@@ -595,7 +598,12 @@ impl Reply {
         host: &dyn crate::codec::cells::CodecHost,
         ctx: &ReplyCtx<'_>,
     ) -> Piece<'a> {
-        let State::Error { status, head, body } = std::mem::replace(&mut self.state, State::Done)
+        let State::Error {
+            status,
+            head,
+            body,
+            mut restated,
+        } = std::mem::replace(&mut self.state, State::Done)
         else {
             return pending();
         };
@@ -604,8 +612,8 @@ impl Reply {
             .map(|(n, v)| (n.as_slice(), v.as_slice()))
             .collect();
 
-        let body = if ctx.lane.invoke {
-            invoke::restate_error(&pairs, body)
+        let body = if ctx.lane.invoke && invoke::restate_error(&pairs, &body, &mut restated) {
+            restated
         } else {
             body
         };

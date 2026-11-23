@@ -22,7 +22,6 @@ use std::borrow::Cow;
 
 use crate::codec::protocol::HeadFields;
 use serde::Serialize;
-use serde_json::Value;
 
 use crate::codec::eventstream::{drain_frames_signaled, DrainStatus};
 use busbar_contract::spans::{self, Edit};
@@ -106,29 +105,60 @@ pub fn body_from_fields(messages: &[u8], fields: &[HeadField]) -> Option<Vec<u8>
     )
 }
 
-fn body_with_beta<'a>(messages: &[u8], beta: impl Iterator<Item = &'a [u8]>) -> Option<Vec<u8>> {
-    // The flags as one JSON array, written straight from the borrowed field text (no JSON tree).
-    let mut array = Vec::new();
+/// Each beta flag of the caller's fields (each field a comma-separated list), in order, trimmed and
+/// never empty, handed to `each` straight from the borrowed field text.
+fn each_flag<'a>(
+    beta: impl Iterator<Item = &'a [u8]>,
+    mut each: impl FnMut(&str) -> Option<()>,
+) -> Option<()> {
     for field in beta {
         let text = String::from_utf8_lossy(field);
         for flag in text.split(',').map(str::trim).filter(|f| !f.is_empty()) {
-            array.push(if array.is_empty() { b'[' } else { b',' });
-            serde_json::to_writer(&mut array, flag).ok()?;
+            each(flag)?;
         }
     }
-    let stated = if array.is_empty() {
-        3
-    } else {
-        array.push(b']');
-        4
-    };
+    Some(())
+}
+
+fn body_with_beta<'a>(
+    messages: &[u8],
+    beta: impl Iterator<Item = &'a [u8]> + Clone,
+) -> Option<Vec<u8>> {
+    let mut flags = 0_usize;
+    each_flag(beta.clone(), |_| {
+        flags += 1;
+        Some(())
+    })?;
+    // With flags the caller's own `anthropic_beta` member is replaced by the one written below.
     let edits = [
         Edit::Remove("model"),
         Edit::Remove("stream"),
         Edit::Set(VERSION_KEY, Cow::Borrowed(VERSION_JSON)),
-        Edit::Set(BETA_KEY, Cow::Borrowed(&array)),
+        Edit::Remove(BETA_KEY),
     ];
-    spans::apply_top(messages, &edits[..stated])
+    let stated = if flags == 0 { 3 } else { 4 };
+    let mut out = spans::apply_top(messages, &edits[..stated])?;
+    if flags == 0 {
+        return Some(out);
+    }
+    // The flags as one JSON array member written straight into the body being returned: appended
+    // past the end, then rotated in front of the object's closing brace (and any trailing space).
+    let close = out.iter().rposition(|b| *b == b'}')?;
+    let tail = out.len() - close;
+    out.push(b',');
+    serde_json::to_writer(&mut out, BETA_KEY).ok()?;
+    out.extend_from_slice(b":[");
+    let mut first = true;
+    each_flag(beta, |flag| {
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        serde_json::to_writer(&mut out, flag).ok()
+    })?;
+    out.push(b']');
+    out[close..].rotate_left(tail);
+    Some(out)
 }
 
 /// The Anthropic dialect's error kind for each Bedrock exception name, the name matched in any case.
@@ -186,24 +216,30 @@ fn envelope<'a>(kind: &'a str, message: &'a str) -> Envelope<'a> {
 #[cfg(test)]
 #[must_use]
 pub fn error_body(head: HeadFields<'_>, body: &[u8]) -> Vec<u8> {
-    restate_error(head, body.to_vec())
+    let mut out = Vec::new();
+    if restate_error(head, body, &mut out) {
+        out
+    } else {
+        body.to_vec()
+    }
 }
 
-/// A refused answer's body, re-stated in the Anthropic dialect's error envelope from Bedrock's
-/// `{"message": …}` and its `x-amzn-ErrorType` field; a body already in that envelope is handed
-/// back as it came, with no copy.
+/// A refused answer's body re-stated in the Anthropic dialect's error envelope from Bedrock's
+/// `{"message": …}` and its `x-amzn-ErrorType` field, written onto the end of `out`. `false`, with
+/// `out` untouched, when the body is already in that envelope: it is read as it came, with no copy.
 #[must_use]
-pub fn restate_error(head: HeadFields<'_>, body: Vec<u8>) -> Vec<u8> {
-    if last_str(&body, "type").as_deref() == Some("error") {
-        return body;
+pub fn restate_error(head: HeadFields<'_>, body: &[u8], out: &mut Vec<u8>) -> bool {
+    if last_str(body, "type").as_deref() == Some("error") {
+        return false;
     }
     let exception = head
         .iter()
         .find(|(n, _)| n.eq_ignore_ascii_case(ERROR_TYPE_FIELD.as_bytes()))
         .map(|(_, v)| String::from_utf8_lossy(v))
         .unwrap_or_default();
-    let message = message_member(&body).unwrap_or_else(|| String::from_utf8_lossy(&body));
-    crate::codec::json::legacy::to_vec(&envelope(kind_of(&exception), &message)).unwrap_or_default()
+    let message = message_member(body).unwrap_or_else(|| String::from_utf8_lossy(body));
+    crate::codec::json::legacy::write_into(out, &envelope(kind_of(&exception), &message));
+    true
 }
 
 /// One streamed answer's re-framing: AWS event-stream frames in, the Anthropic dialect's own
@@ -391,15 +427,20 @@ fn chunk_event(payload: &[u8]) -> Option<busbar_contract::bounded::SlabBytes> {
     let bytes = event.as_slice();
     busbar_contract::json::parse_foreign::<serde::de::IgnoredAny>(bytes).ok()?;
     if bytes.contains(&b'\n') || bytes.contains(&b'\r') {
-        return compact(bytes).map(busbar_contract::bounded::SlabBytes::from);
+        return Some(busbar_contract::bounded::SlabBytes::from(compact(bytes)));
     }
     Some(event)
 }
 
-/// A multi-line event written on one line, as its JSON tree re-serializes it.
-fn compact(event: &[u8]) -> Option<Vec<u8>> {
-    let parsed: Value = serde_json::from_slice(event).ok()?;
-    serde_json::to_vec(&parsed).ok()
+/// A multi-line event written on one line: the event's own bytes without its line breaks. The event
+/// is valid JSON already, where a raw line break can only be space between tokens (inside a string
+/// it is escaped), so dropping them leaves the same value and every other byte as it came.
+fn compact(event: &[u8]) -> Vec<u8> {
+    let mut flat = Vec::with_capacity(event.len());
+    for run in event.split(|b| matches!(b, b'\n' | b'\r')) {
+        flat.extend_from_slice(run);
+    }
+    flat
 }
 
 /// One server-sent event, the data written as it came.
