@@ -351,3 +351,64 @@ fn count_tokens_states_no_usage_and_no_fee_on_the_unit_it_opens() {
     let undeclared = describe::ROUTES.iter().map(|r| r.id).max().unwrap_or(0) + 1;
     assert!(route_bills(undeclared), "an undeclared route keeps billing");
 }
+
+/// GENERIC-MEMBERS L4: a size refusal (FC_CONTEXT_LENGTH, the walk goes on) raises the need
+/// `context_max=<the refused window + 1>`, so core's capacity rule skips every later member whose window is
+/// not larger. A member with no window raises nothing (core walks on as it did), and no other verdict or
+/// class raises a need: a relayed answer is the caller's, every other failure is not about size.
+#[test]
+fn a_size_refusal_raises_a_larger_window_for_the_later_members() {
+    use busbar_plugin_abi::plane::{
+        ATT_HARD, ATT_OK, ATT_RELAY, ATT_RETRY, FC_CLIENT, FC_CONTEXT_LENGTH, FC_RATE_LIMIT,
+        FC_SERVER,
+    };
+    assert_eq!(
+        size_need(ATT_RETRY, FC_CONTEXT_LENGTH, Some(128_000)).as_deref(),
+        Some("context_max=128001")
+    );
+    assert_eq!(
+        size_need(ATT_HARD, FC_CONTEXT_LENGTH, Some(0)).as_deref(),
+        Some("context_max=1")
+    );
+    assert_eq!(size_need(ATT_RETRY, FC_CONTEXT_LENGTH, None), None);
+    for (verdict, class) in [
+        (ATT_RELAY, FC_CONTEXT_LENGTH),
+        (ATT_OK, FC_CONTEXT_LENGTH),
+        (ATT_RETRY, FC_SERVER),
+        (ATT_RETRY, FC_RATE_LIMIT),
+        (ATT_RELAY, FC_CLIENT),
+    ] {
+        assert_eq!(
+            size_need(verdict, class, Some(1000)),
+            None,
+            "{verdict} {class}"
+        );
+    }
+    // The need's name is the want key the plane declares (D_WANT_KEY), and the text is the
+    // `<want-key>=<decimal u64>` shape core reads.
+    let need = size_need(ATT_RETRY, FC_CONTEXT_LENGTH, Some(1000)).expect("a need");
+    let (name, least) = need.split_once('=').expect("name=value");
+    assert!(describe::WANT_KEYS.contains(&name));
+    assert_eq!(least.parse::<u64>(), Ok(1001));
+    // A window with no larger u64 raises nothing.
+    if usize::BITS >= 64 {
+        assert_eq!(
+            size_need(ATT_RETRY, FC_CONTEXT_LENGTH, Some(usize::MAX)),
+            None
+        );
+    }
+}
+
+/// The far end's context-length answer is still FC_CONTEXT_LENGTH with the walk going on, and that verdict
+/// is exactly the one that raises the need.
+#[test]
+fn the_context_length_verdict_is_the_one_that_raises_the_need() {
+    use busbar_plugin_abi::plane::{ATT_RETRY, FC_CONTEXT_LENGTH};
+    let (verdict, class) = (ATT_RETRY, fc_of(StatusClass::ContextLength));
+    assert_eq!(class, FC_CONTEXT_LENGTH);
+    assert_eq!(
+        class_of_disposition(Disposition::ContextLength),
+        FC_CONTEXT_LENGTH
+    );
+    assert!(size_need(verdict, class, Some(8192)).is_some());
+}

@@ -114,6 +114,18 @@ pub(crate) const MEMBER_PATH: &str = "/models/*";
 /// entry. The block's reserved keys (`models`, `limits`, core's own words) carry no group setting.
 pub(crate) const GROUP_PATH: &str = "/*";
 
+/// The scope kinds this plane states for core to check a caller's grant under (D_CHECKED_KIND): `pool`, the
+/// member set a request names. Every walking route's admission states it already; stating it here makes the
+/// kind the plane's own declaration, so core keeps no literal for it.
+pub(crate) const CHECKED_KINDS: &[&str] = &["pool"];
+
+/// The capacity a request may need of a member (D_WANT_KEY): `context_max`, a model's context window in
+/// tokens. A member's `context_max:` is read as that capacity, and a size refusal raises it (W_NEEDS
+/// `context_max=<the refused window + 1>`), so core's walk skips every member whose window is not larger.
+pub(crate) const CONTEXT_MAX: &str = "context_max";
+/// Every want key this plane states (D_WANT_KEY).
+pub(crate) const WANT_KEYS: &[&str] = &[CONTEXT_MAX];
+
 /// The top-level config sections this plane requires a document to carry (D_REQUIRES_SECTION): core's
 /// `providers` catalogue, which every model's `provider` names. A document that omits it is refused at
 /// read with the 1.5.5 missing-field text. `models` is not required: a providers-only config serves.
@@ -247,6 +259,21 @@ pub(crate) fn provider_schema() -> String {
     schema.to_string()
 }
 
+/// The slot of the noun core says for one member set (`D_METRIC_LABEL`, GENERIC-MEMBERS 3.1). Spelled here
+/// until `busbar_contract::plane::metric_labels` names it.
+pub(crate) const NOUN_MEMBER_SET: &str = "noun.member_set";
+/// The slot of the noun core says for several member sets.
+pub(crate) const NOUN_MEMBER_SETS: &str = "noun.member_sets";
+/// The slot of the noun core says for one member; a set member may name its member under this word
+/// (`{model: x}`) as under `name`.
+pub(crate) const NOUN_MEMBER: &str = "noun.member";
+/// The slot of the noun core says for several members.
+pub(crate) const NOUN_MEMBERS: &str = "noun.members";
+/// The four noun slots, in the order they are stated.
+#[cfg(test)]
+pub(crate) const NOUN_SLOTS: [&str; 4] =
+    [NOUN_MEMBER_SET, NOUN_MEMBER_SETS, NOUN_MEMBER, NOUN_MEMBERS];
+
 /// THE METRIC WORDS THIS PLANE OWNS ON CORE'S SERIES (D287, one `D_METRIC_LABEL` item each): the label
 /// key core publishes a member set under (`pool`) and one member under (`model`), the name of this plane's
 /// producer drive in core's timing series, and the help text of every family whose help spells those
@@ -256,6 +283,12 @@ pub(crate) const METRIC_LABELS: &[(&str, &str)] = &[
     (metric_labels::MEMBER_SET_LABEL, "pool"),
     (metric_labels::MEMBER_LABEL, "model"),
     (metric_labels::PRODUCER_DRIVE, "LlmProducerDrive"),
+    // The nouns core's config texts, admin views and diagnostics say for a member set and a member
+    // (GENERIC-MEMBERS 3.1): text slots, so core keeps only the kind words `member set` and `member`.
+    (NOUN_MEMBER_SET, "pool"),
+    (NOUN_MEMBER_SETS, "pools"),
+    (NOUN_MEMBER, "model"),
+    (NOUN_MEMBERS, "models"),
     (
         "help.busbar_requests_total",
         "Total ingress requests, by ingress protocol, pool, and outcome",
@@ -376,6 +409,12 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     }
     d.upstream_path(MEMBER_PATH);
     d.item_text(tag::D_GROUP_PATH, GROUP_PATH);
+    for &kind in CHECKED_KINDS {
+        d.item_text(tag::D_CHECKED_KIND, kind);
+    }
+    for &key in WANT_KEYS {
+        d.item_text(tag::D_WANT_KEY, key);
+    }
     for &section in REQUIRED_SECTIONS {
         d.item_text(tag::D_REQUIRES_SECTION, section);
     }

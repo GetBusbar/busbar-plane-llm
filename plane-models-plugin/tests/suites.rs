@@ -337,6 +337,33 @@ fn the_plane_requires_the_providers_section_and_no_other() {
     assert_eq!(required, [b"providers".as_slice()]);
 }
 
+/// GENERIC-MEMBERS (pm/GENERIC-MEMBERS.md section 3.1): the image states its scope kind `pool`
+/// (D_CHECKED_KIND) and the one capacity a request may need of a member, `context_max` (D_WANT_KEY), each
+/// once, so core reads both from the declaration and names neither.
+#[test]
+fn the_image_states_its_scope_kind_and_its_want_key_once() {
+    use busbar_plugin_abi::plane::tag as t;
+    let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
+        &busbar_plane_models::PLUGIN,
+        FakeNeeds::new(),
+    )
+    .expect("admitted");
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("describe");
+    let bodies = |want: u16| -> Vec<&[u8]> {
+        described
+            .items
+            .iter()
+            .filter(|(tag, _)| *tag == want)
+            .map(|(_, body)| body.as_slice())
+            .collect()
+    };
+    assert_eq!(bodies(t::D_CHECKED_KIND), [b"pool".as_slice()]);
+    assert_eq!(bodies(t::D_WANT_KEY), [b"context_max".as_slice()]);
+}
+
 /// OUTPUT-GATE (pm/OUTPUT-GATE-DESIGN.md section 2.4): the plane states, once, the name of the output
 /// document it states as OUTPUT under RQ_OUTPUT (D_OUTPUT_CONTENT_TYPE), so core lets an output gate
 /// screen the scopes it serves instead of refusing the attachment at load.

@@ -694,6 +694,35 @@ fn every_route_states_the_caller_class_core_admits_it_by() {
     }
 }
 
+/// GENERIC-MEMBERS: the plane states its scope kind (D_CHECKED_KIND 0x019D) and its want key (D_WANT_KEY
+/// 0x01A3) in the grammar the loader admits: the kind `[a-z][a-z0-9_]{0,63}`, the key at most 64 bytes of
+/// `[A-Za-z0-9_.]`, none twice. `pool` is the walk kind of every walking route, so the stated kind adds no
+/// new grant; `context_max` is the capacity a size refusal raises.
+#[test]
+fn the_scope_kind_and_the_want_key_are_stated_in_the_loader_s_grammar() {
+    assert_eq!((tag::D_CHECKED_KIND, tag::D_WANT_KEY), (0x019D, 0x01A3));
+    assert_eq!(CHECKED_KINDS, ["pool"]);
+    assert_eq!(WANT_KEYS, ["context_max"]);
+    for kind in CHECKED_KINDS {
+        assert!(
+            busbar_plugin_abi::resource_admission::valid_kind(kind),
+            "{kind}"
+        );
+    }
+    for key in WANT_KEYS {
+        assert!(
+            (1..=64).contains(&key.len())
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.'),
+            "{key}"
+        );
+    }
+    assert!(ROUTES
+        .iter()
+        .any(|r| r.admission.scope == crate::route_record::Scope::Walk("pool")));
+}
+
 /// THE ADMIN VIEWS (ARCH D4): `/pools` and `/models` are the plane's ROUTE_ADMIN routes, and the OpenAPI
 /// fragment covers exactly them and states no `security` (core adds its admin auth).
 #[test]
@@ -885,7 +914,8 @@ fn every_route_states_its_money_units() {
 /// THE PLANE STATES THE METRIC WORDS CORE'S SERIES CARRY (D287, D_METRIC_LABEL 0x01B6 with nested ML_SLOT
 /// 0x01B7 and ML_WORD 0x01B8; 0x01B5 is D_OUTPUT_CONTENT_TYPE): the `pool` and `model` label keys, its producer drive's name and the help
 /// text of every family that spells them, each a pair the loader keeps (`metric_labels::pair_ok`), each
-/// slot once, the words the 1.5.5 exposition carries.
+/// slot once, the words the 1.5.5 exposition carries; and the four noun slots (GENERIC-MEMBERS 3.1) in the
+/// noun grammar core admits them under.
 #[test]
 fn the_plane_states_the_metric_words_of_core_s_series() {
     use busbar_contract::plane::metric_labels;
@@ -896,7 +926,19 @@ fn the_plane_states_the_metric_words_of_core_s_series() {
     let slots: BTreeSet<&str> = METRIC_LABELS.iter().map(|(slot, _)| *slot).collect();
     assert_eq!(slots.len(), METRIC_LABELS.len(), "a slot is stated twice");
     for &(slot, word) in METRIC_LABELS {
-        assert!(metric_labels::pair_ok(slot, word), "{slot} = {word:?}");
+        if NOUN_SLOTS.contains(&slot) {
+            // A noun word: 1..=64 bytes of `[a-z][a-z0-9_-]*` (the loader's noun grammar).
+            let b = word.as_bytes();
+            assert!(
+                (1..=64).contains(&b.len())
+                    && b[0].is_ascii_lowercase()
+                    && b.iter()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_-".contains(c)),
+                "{slot} = {word:?}"
+            );
+        } else {
+            assert!(metric_labels::pair_ok(slot, word), "{slot} = {word:?}");
+        }
     }
     let word = |slot: &str| {
         METRIC_LABELS
@@ -907,6 +949,10 @@ fn the_plane_states_the_metric_words_of_core_s_series() {
     assert_eq!(word("member_set_label"), Some("pool"));
     assert_eq!(word("member_label"), Some("model"));
     assert_eq!(word("producer_drive"), Some("LlmProducerDrive"));
+    assert_eq!(word("noun.member_set"), Some("pool"));
+    assert_eq!(word("noun.member_sets"), Some("pools"));
+    assert_eq!(word("noun.member"), Some("model"));
+    assert_eq!(word("noun.members"), Some("models"));
     let families: Vec<&str> = METRIC_LABELS
         .iter()
         .filter_map(|(slot, _)| metric_labels::help_family(slot))

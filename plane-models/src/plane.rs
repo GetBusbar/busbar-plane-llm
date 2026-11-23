@@ -912,9 +912,10 @@ impl Llm {
             return Ok(());
         };
         let dialect = lane.dialect;
+        let window = lane.context_max;
         let status = relay.far_status;
         let retry_after = relay.retry_after_s;
-        write_piece(relay, piece, dialect, status, retry_after, out)
+        write_piece(relay, piece, dialect, window, status, retry_after, out)
     }
 }
 
@@ -972,6 +973,20 @@ fn class_of_disposition(disposition: Disposition) -> u32 {
     }
 }
 
+/// The need a size refusal raises for the later members of the walk (W_NEEDS, `context_max=<window + 1>`):
+/// the far end refused the request as too large for its context window, so only a member whose window is
+/// larger may serve it, and core's capacity rule skips every member whose `context_max` is not. The
+/// refusal itself stays FC_CONTEXT_LENGTH (not the member's fault, never benched). `None` for any other
+/// verdict or class, for an answer the caller reads (ATT_RELAY), and for a member that states no window
+/// (`window`, the `context_max` core forwards as a member param): then nothing is raised.
+pub(crate) fn size_need(verdict: u32, class: u32, window: Option<usize>) -> Option<String> {
+    if class != plane::FC_CONTEXT_LENGTH || !matches!(verdict, plane::ATT_RETRY | plane::ATT_HARD) {
+        return None;
+    }
+    let larger = u64::try_from(window?).ok()?.checked_add(1)?;
+    Some(format!("{}={larger}", describe::CONTEXT_MAX))
+}
+
 /// The reason a judged failure states to the operator (the far-end fault reading, carried to core's
 /// breaker record): an exhausted account, a refused own credential, or another hard-down.
 fn fault_reason(fault: Option<&Fault>, status: u16) -> String {
@@ -996,11 +1011,13 @@ fn fault_reason(fault: Option<&Fault>, status: u16) -> String {
 }
 
 /// Write one reply piece: a failure before the client's response is classified for core's walk (and kept
-/// for the caller should the walk end on it); everything else reaches the client.
+/// for the caller should the walk end on it), a size refusal raising a larger `window` for the later members
+/// ([`size_need`]); everything else reaches the client.
 fn write_piece(
     relay: &mut Relay,
     piece: Piece<'_>,
     dialect: &'static str,
+    window: Option<usize>,
     status: u16,
     retry_after_s: u64,
     out: &mut Out<'_>,
@@ -1021,6 +1038,10 @@ fn write_piece(
                 },
                 cut(&reason, REASON_MAX).as_bytes(),
             )?;
+            // A size refusal: the later members must have a larger window than this one (GENERIC-MEMBERS L4).
+            if let Some(need) = size_need(verdict, class, window) {
+                out.put_fact_text(plane::W_NEEDS, &need)?;
+            }
             let rendered = Rendered {
                 status: piece.head.as_ref().map_or(502, |h| h.status),
                 fields: piece.head.map(|h| h.fields).unwrap_or_default(),
