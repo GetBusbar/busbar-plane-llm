@@ -322,3 +322,9 @@ pub fn generation_failed(
         .and_then(Result::ok)
         .is_some_and(|ir| ir.stop_reason == Some(crate::codec::ir::IrStopReason::Error))
 }
+
+pub(super) fn stream_headers(name: &str) -> impl Iterator<Item = (String, Vec<u8>)> {
+    crate::codec::registry::stream_headers(name)
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), v.as_bytes().to_vec()))
+}

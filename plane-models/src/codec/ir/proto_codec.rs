@@ -923,6 +923,7 @@ pub fn entry_of(name: &str) -> Option<&'static DialectEntry> {
     crate::codec::DIALECTS
         .iter()
         .copied()
+        .chain(crate::codec::registry::CALLERS.iter().map(|c| c.entry))
         .find(|d| d.decl.name == name)
 }
 

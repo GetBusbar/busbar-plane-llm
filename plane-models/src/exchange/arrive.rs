@@ -111,8 +111,7 @@ impl Catalogue for () {
 /// to the earlier declaration.
 #[must_use]
 pub fn detect(path: &str, fields: HeadFields<'_>) -> Option<&'static str> {
-    DECLS
-        .iter()
+    crate::codec::registry::arrivals()
         .filter_map(|d| d.claim_over(path, fields).map(|s| (s, d.name)))
         .min_by(|a, b| a.0.cmp(&b.0))
         .map(|(_, name)| name)
@@ -121,8 +120,7 @@ pub fn detect(path: &str, fields: HeadFields<'_>) -> Option<&'static str> {
 /// The dialect a path names from its shape alone.
 #[must_use]
 pub fn residual(path: &str) -> Option<&'static str> {
-    DECLS
-        .iter()
+    crate::codec::registry::arrivals()
         .filter_map(|d| d.residual_claims.and_then(|c| c(path)).map(|s| (s, d.name)))
         .min_by(|a, b| a.0.cmp(&b.0))
         .map(|(_, name)| name)

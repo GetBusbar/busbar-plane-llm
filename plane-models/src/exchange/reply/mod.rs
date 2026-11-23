@@ -343,6 +343,7 @@ impl Reply {
             )),
             relay::ContentType::Ingress(ct) => {
                 fields.push(("content-type".to_string(), ct.as_bytes().to_vec()));
+                fields.extend(wire::stream_headers(ingress));
             }
             relay::ContentType::Far => {
                 if let Some(ct) = far_ct {

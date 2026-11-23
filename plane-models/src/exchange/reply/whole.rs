@@ -121,6 +121,9 @@ fn delivered(
     body: Vec<u8>,
 ) -> Rendered {
     let mut fields = vec![("content-type".to_string(), content_type.to_vec())];
+    if content_type == TEXT_EVENT_STREAM.as_bytes() {
+        fields.extend(wire::stream_headers(ctx.ingress));
+    }
     fields.extend(request_id_field(host, ctx.ingress, &[]));
     Rendered {
         status,

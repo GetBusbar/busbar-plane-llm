@@ -26,6 +26,7 @@ path = "src/lib.rs"
 crate-type = ["rlib"]
 
 [dependencies]
+agui-sdk = "=0.9.1"
 # The ONE busbar crate a plugin names for its interface (IF §15 rule 1), pinned by git rev to `.busbar-ref`.
 busbar-plugin-abi = { workspace = true }
 # The dialect codecs' shared vocabulary (IR, usage, upstream classes, spans): pure helpers only, nothing
