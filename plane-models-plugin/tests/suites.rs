@@ -263,7 +263,7 @@ fn the_bedrock_routes_and_only_they_state_their_refusal_envelope() {
         .filter(|(_, body)| body[16..].starts_with(b"/model/"))
         .map(|(_, body)| word(body, 0))
         .collect();
-    bedrock.sort_unstable();
+    bedrock.sort();
     assert_eq!(bedrock.len(), 5, "the five Bedrock runtime operations");
     let envelopes: Vec<&Vec<u8>> = described
         .items
@@ -276,7 +276,7 @@ fn the_bedrock_routes_and_only_they_state_their_refusal_envelope() {
         "a refusal envelope item is one route id and a reserved zero"
     );
     let mut declared: Vec<u32> = envelopes.iter().map(|b| word(b, 0)).collect();
-    declared.sort_unstable();
+    declared.sort();
     assert_eq!(
         declared, bedrock,
         "exactly one per Bedrock route, none elsewhere"
