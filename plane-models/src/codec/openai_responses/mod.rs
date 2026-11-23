@@ -305,6 +305,7 @@ const STATUS_IN_PROGRESS: &str = "in_progress";
 const STATUS_COMPLETED: &str = "completed";
 const STATUS_FAILED: &str = "failed";
 const STATUS_INCOMPLETE: &str = "incomplete";
+const STATUS_SEARCHING: &str = "searching";
 
 /// Output item `type` values on the `/v1/responses` wire.
 pub const ITEM_TYPE_FUNCTION_CALL: &str = "function_call";
@@ -2162,14 +2163,22 @@ fn read_web_search_call(item: &Value) -> crate::codec::ir::IrBlock {
 }
 
 /// A hosted web-search record -> a `web_search_call` output item (`id` synthesized when the record
-/// carries none, `status` `completed` when it names none, its results as the search action's
-/// `sources`).
+/// carries none, its results as the search action's `sources`).
 fn write_web_search_call(
     host: &dyn crate::codec::cells::CodecHost,
     call_id: Option<&str>,
     status: Option<&str>,
     results: &[crate::codec::ir::IrSearchResult],
 ) -> Result<Value, IrError> {
+    let status = match status {
+        Some(
+            status @ (STATUS_COMPLETED | STATUS_FAILED | STATUS_IN_PROGRESS | STATUS_INCOMPLETE
+            | STATUS_SEARCHING),
+        ) => status,
+        // Anthropic records carry their provider error code here, outside the Responses enum.
+        Some(_) => STATUS_FAILED,
+        None => STATUS_COMPLETED,
+    };
     let sources: Vec<Value> = results
         .iter()
         .map(|r| json!({ (keys::TYPE): keys::URL, (keys::URL): r.url }))
@@ -2177,7 +2186,7 @@ fn write_web_search_call(
     Ok(json!({
         (keys::TYPE): ITEM_TYPE_WEB_SEARCH_CALL,
         (keys::ID): match call_id { Some(id) => id.to_string(), None => synthesize_item_id(host, ITEM_ID_PREFIX_WEB_SEARCH)? },
-        (keys::STATUS): status.unwrap_or(STATUS_COMPLETED),
+        (keys::STATUS): status,
         (ACTION): { (keys::TYPE): SEARCH, (SOURCES): sources },
     }))
 }
