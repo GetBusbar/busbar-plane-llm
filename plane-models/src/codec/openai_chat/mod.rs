@@ -440,7 +440,16 @@ fn read_openai_response_format(
             crate::codec::ir::IrResponseFormat::from_json_schema_members(o.get(keys::JSON_SCHEMA)),
         ),
 
-        Some(_) => Some(crate::codec::ir::IrResponseFormat::bare(true, None)),
+        Some(RESP_FORMAT_JSON_OBJECT) => Some(crate::codec::ir::IrResponseFormat::bare(true, None)),
+        Some(_) => {
+            crate::codec::drops::writer_drop!(
+                crate::codec::drops::wire(keys::RESPONSE_FORMAT),
+                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                [],
+                "dropping unrecognized OpenAI response_format type during translation"
+            );
+            None
+        }
         None => None,
     }
 }

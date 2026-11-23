@@ -628,6 +628,26 @@ fn legacy_request() -> Value {
     })
 }
 
+#[test]
+fn empty_modern_tool_calls_preserve_a_legacy_call_and_result_pair() {
+    use crate::codec::proto_codec::ProtocolReader;
+
+    for empty in [json!(null), json!([])] {
+        let mut request = legacy_request();
+        request["messages"][1]["tool_calls"] = empty;
+        let ir = super::OpenAiReader.read_request(&request).unwrap();
+        let crate::codec::ir::IrBlock::ToolUse { id: call_id, .. } = &ir.messages[1].content[0]
+        else {
+            panic!("expected legacy function call");
+        };
+        let crate::codec::ir::IrBlock::ToolResult { tool_use_id, .. } = &ir.messages[2].content[0]
+        else {
+            panic!("expected matching tool result");
+        };
+        assert_eq!(call_id, tool_use_id);
+    }
+}
+
 /// OAI-07. Legacy `functions` / `function_call` / `role:"function"` map onto the modern IR (tools,
 /// tool choice, a paired ToolUse / ToolResult) and reach a foreign lane; an OpenAI-origin
 /// re-serialize writes the legacy shape back unchanged.
