@@ -176,6 +176,12 @@ macro_rules! leaf_handles {
             $model.clone_into(&mut $ir.model);
         }
     };
+    (@prepare_model ImageReqHandle, $ir:expr, $proto:ident, $model:ident) => {
+        // The OpenAI image writer chooses the response format from the resolved wire model.
+        if $proto == super::proto_codec::PROTO_OPENAI {
+            $model.clone_into(&mut $ir.model);
+        }
+    };
     (@prepare_model $other:ident, $ir:expr, $proto:ident, $model:ident) => {};
     (@format TranscriptionReqHandle, $ir:expr, $proto:ident) => {
         if let Some(reason) = transcription_format_refusal(&$ir, $proto) {
@@ -287,7 +293,7 @@ leaf_handles!(EmbeddingsReqHandle(EmbeddingsReq), EmbeddingsRespHandle(Embedding
     req_billing: none, resp_billing: own, refuse_empty: no, refuse_empty_response: yes);
 leaf_handles!(ImageReqHandle(ImageReq), ImageRespHandle(ImageResp),
     image_write_request, image_write_response,
-    req_billing: none, resp_billing: own, refuse_empty: no, refuse_empty_response: no);
+    req_billing: none, resp_billing: own, refuse_empty: no, refuse_empty_response: yes);
 leaf_handles!(RerankReqHandle(RerankReq), RerankRespHandle(RerankResp),
     rerank_write_request, rerank_write_response,
     req_billing: none, resp_billing: own, refuse_empty: no, refuse_empty_response: no);

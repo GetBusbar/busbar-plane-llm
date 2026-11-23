@@ -898,6 +898,36 @@ fn image_response_writer_omits_usage_when_absent() {
 }
 
 #[test]
+fn image_handles_refuse_unrepresentable_predictions_on_both_wires() {
+    use crate::codec::cells::TranslatedResponse;
+    use crate::sdk::ir::handle::IrHandle as _;
+
+    let rejected =
+        crate::codec::leaf_handles::ImageRespHandle(crate::codec::ir::image::ImageResp {
+            images: vec![
+                crate::codec::framework::ImageOutput {
+                    b64: Some("QQ==".into()),
+                    ..Default::default()
+                },
+                crate::codec::framework::ImageOutput {
+                    url: Some("https://images.example/1".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+    let host = crate::codec::test_host::HOST;
+    assert!(matches!(
+        rejected.write_ingress_response(host, "gemini", true),
+        TranslatedResponse::Untranslatable
+    ));
+    assert!(matches!(
+        rejected.write_ingress_response_bytes(host, "gemini", true),
+        TranslatedResponse::Untranslatable
+    ));
+}
+
+#[test]
 fn embeddings_refuse_every_malformed_coordinate_and_recover_usage_independently() {
     for embedding in [
         json!(null),

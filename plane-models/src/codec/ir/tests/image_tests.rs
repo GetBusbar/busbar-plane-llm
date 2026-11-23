@@ -66,6 +66,7 @@ fn image_projection_covers_every_text_field() {
     let req = ImageReq {
         op: ImageOp::Generate,
         model: "gpt-image-1".into(),
+        from_gemini_predict: false,
         prompt: Some("PROMPT-TXT".into()),
         negative_prompt: Some("NEG-TXT".into()),
         n: Some(1),
