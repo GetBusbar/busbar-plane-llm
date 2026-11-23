@@ -51,6 +51,8 @@ tracing = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+proc-macro2 = { workspace = true }
+syn = { workspace = true }
 # The safe test host and its test-support rows (`Watch`, the one GlobalAlloc in test code); the only
 # busbar dev-dependency (IF §15 rule 1b).
 busbar-plugin-test = { workspace = true }
