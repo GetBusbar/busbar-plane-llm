@@ -473,6 +473,42 @@ fn embeddings_write_response_emits_the_float_vector() {
 }
 
 #[test]
+fn batch_embeddings_refuse_unmatched_or_non_float_results() {
+    let first = json!({"index": 0, "embedding": [0.25]});
+    for (case, data) in [
+        ("too few", json!([first])),
+        (
+            "too many",
+            json!([
+                first,
+                {"index": 1, "embedding": [0.5]},
+                {"index": 2, "embedding": [0.75]}
+            ]),
+        ),
+        (
+            "duplicate",
+            json!([first, {"index": 0, "embedding": [0.5]}]),
+        ),
+        (
+            "out of range",
+            json!([first, {"index": 2, "embedding": [0.5]}]),
+        ),
+        (
+            "base64",
+            json!([first, {"index": 1, "embedding": "AAAAAA=="}]),
+        ),
+    ] {
+        let wire = json!({"data": data}).to_string();
+        let mut response =
+            super::super::super::leaf_codec::embeddings_read_response("openai", wire.as_bytes())
+                .expect("the OpenAI reader can represent these results");
+        response.gemini_batch_count = Some(2);
+        let answer = write_embeddings_response(&response);
+        assert!(answer.bytes.is_empty(), "{case}: expected a write refusal");
+    }
+}
+
+#[test]
 fn image_write_request_carries_aspect_ratio_and_person_generation() {
     let ir = crate::codec::ir::image::ImageReq {
         prompt: Some("a fox".into()),
