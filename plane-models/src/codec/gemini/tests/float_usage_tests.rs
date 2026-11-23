@@ -320,3 +320,24 @@ fn gemini_transcription_echo_counts_cached_inside_prompt_and_thinking_inside_can
         })
     );
 }
+
+#[test]
+fn openai_transcription_usage_keeps_independent_counts_on_gemini_egress() {
+    use crate::codec::leaf_codec::{transcription_read_response, transcription_write_response};
+    use serde_json::{json, Value};
+
+    for (input, output, prompt, candidates) in [
+        (json!(5), json!("unknown"), json!(5), Value::Null),
+        (json!("unknown"), json!(2), Value::Null, json!(2)),
+    ] {
+        let source = json!({"text": "hi",
+            "usage": {"type": "tokens", "input_tokens": input, "output_tokens": output}});
+        let response =
+            transcription_read_response("openai", source.to_string().as_bytes()).expect("reads");
+        let wire = transcription_write_response("gemini", &response);
+        let value: Value = serde_json::from_slice(&wire.bytes).expect("valid JSON");
+        assert_eq!(value["usageMetadata"]["promptTokenCount"], prompt);
+        assert_eq!(value["usageMetadata"]["candidatesTokenCount"], candidates);
+        assert_eq!(value["usageMetadata"]["totalTokenCount"], Value::Null);
+    }
+}

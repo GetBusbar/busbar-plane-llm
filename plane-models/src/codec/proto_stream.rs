@@ -366,10 +366,19 @@ impl StreamTranslate {
 
         if let crate::codec::ir::IrStreamEvent::MessageDelta { usage, .. } = &mut ev {
             if let Some(start) = &self.start_usage {
-                backfill_from_start_usage(usage, start);
+                backfill_from_start_usage(usage, start, self.last_usage.as_ref());
             }
 
             self.fold_reported_usage(usage);
+            let stated = &mut usage.detail.stated_token_total;
+            use crate::codec::ir::StatedTokenTotal;
+            if *stated == StatedTokenTotal::Absent
+                && self.usage().is_some_and(|prior| {
+                    prior.detail.stated_token_total == StatedTokenTotal::Refused
+                })
+            {
+                *stated = StatedTokenTotal::Refused;
+            }
         }
 
         if self.upstream_error || self.bedrock_redacted_terminal.is_some() {
@@ -622,7 +631,7 @@ impl StreamTranslate {
             }
             Some(super::proto_codec::ReportedStreamUsage::Trailing(mut usage)) => {
                 if let Some(start) = &self.start_usage {
-                    backfill_from_start_usage(&mut usage, start);
+                    backfill_from_start_usage(&mut usage, start, self.last_usage.as_ref());
                 }
                 self.fold_reported_usage(&usage);
             }
@@ -693,7 +702,7 @@ impl StreamTranslate {
             if let crate::codec::ir::IrStreamEvent::MessageDelta { usage, .. } = &ev {
                 let mut trailing = usage.clone();
                 if let Some(start) = &self.start_usage {
-                    backfill_from_start_usage(&mut trailing, start);
+                    backfill_from_start_usage(&mut trailing, start, self.last_usage.as_ref());
                 }
                 self.fold_reported_usage(&trailing);
             }
@@ -1580,22 +1589,73 @@ fn rewrite_frame_strip_usage(out: &mut Vec<u8>, frame: &[u8], data_str: &str) {
 #[path = "tests/rewrite_frame_strip_usage_tests.rs"]
 mod rewrite_frame_strip_usage_tests;
 
-/// Merge a trailing usage-only chunk's counts into the deferred terminal usage (SSE terminal-usage
-/// fold), by the `last_usage` rule: a non-zero/`Some` trailing field overrides the terminal value,
-/// a zero/`None` one leaves it intact.
+/// Fill a sparse usage delta from the message start. Use the newest effective report for prompt
+/// constituents because later usage can supply or refuse them independently.
 fn backfill_from_start_usage(
     usage: &mut crate::codec::ir::IrUsage,
     start: &crate::codec::ir::IrUsage,
+    latest: Option<&crate::codec::ir::IrUsage>,
 ) {
-    if let Some(start_exact) = &start.detail.exact_counts {
+    use crate::codec::ir::open_class::{
+        CACHE_WRITE_12H_CLASS, CACHE_WRITE_30M_CLASS, UNITEMIZED_TOKENS_CLASS,
+    };
+
+    let latest = latest.unwrap_or(start);
+    let prompt = &latest.detail;
+    let has_input = usage.input_tokens != 0 || usage.has_exact_count("input");
+    let has_output = usage.output_tokens != 0 || usage.has_exact_count("output");
+    let has_cache_read =
+        usage.cache_read_input_tokens.is_some() || usage.has_exact_count("cache_read");
+    let has_cache_write =
+        usage.cache_creation_input_tokens.is_some() || usage.has_exact_count("cache_write");
+    usage.detail.token_count_refusals = usage
+        .detail
+        .token_count_refusals
+        .with_fallback(usage, prompt.token_count_refusals);
+    let refused = usage.detail.token_count_refusals;
+    if usage.detail.exact_tool_use_prompt_tokens.is_none()
+        && usage.detail.tool_use_prompt_tokens.is_none()
+        && !usage.detail.token_count_refusals.tool_use
+    {
+        usage.detail.exact_tool_use_prompt_tokens = prompt.exact_tool_use_prompt_tokens;
+        usage.detail.tool_use_prompt_tokens = prompt.tool_use_prompt_tokens;
+    }
+    // Keep each reported token count and its legacy projection together. Other classes still
+    // use the message-start fallback. Treat a cache write aggregate and its TTL slices as one count.
+    let cache_write = |class: &str| {
+        matches!(
+            class,
+            "cache_write" | CACHE_WRITE_12H_CLASS | CACHE_WRITE_30M_CLASS
+        )
+    };
+    let missing = |class: &str| match class {
+        "input" => !has_input && !refused.input,
+        "output" => !has_output && !refused.output,
+        "cache_read" => !has_cache_read && !refused.cache_read,
+        class if cache_write(class) => !has_cache_write && !refused.cache_write,
+        _ => false,
+    };
+    let token_class =
+        |class: &str| matches!(class, "input" | "output" | "cache_read") || cache_write(class);
+    if prompt.exact_counts.is_some() || start.detail.exact_counts.is_some() {
         let exact = usage
             .detail
             .exact_counts
             .get_or_insert_with(Default::default);
-        for (class, count) in start_exact {
-            exact.entry(class.clone()).or_insert(*count);
+        if let Some(counts) = &prompt.exact_counts {
+            for (class, count) in counts {
+                if missing(class) {
+                    exact.entry(class.clone()).or_insert(*count);
+                }
+            }
         }
-        use crate::codec::ir::open_class::{CACHE_WRITE_12H_CLASS, CACHE_WRITE_30M_CLASS};
+        if let Some(start_exact) = &start.detail.exact_counts {
+            for (class, count) in start_exact {
+                if !token_class(class) && class.as_str() != UNITEMIZED_TOKENS_CLASS {
+                    exact.entry(class.clone()).or_insert(*count);
+                }
+            }
+        }
         if exact.contains_key(CACHE_WRITE_30M_CLASS) && exact.contains_key(CACHE_WRITE_12H_CLASS) {
             exact.remove("cache_write");
         }
@@ -1608,47 +1668,131 @@ fn backfill_from_start_usage(
             usage.detail.refused_counts.push(rc.clone());
         }
     }
-    if usage.input_tokens == 0 {
-        usage.input_tokens = start.input_tokens;
+    if missing("input") {
+        usage.input_tokens = latest.input_tokens;
     }
-    if usage.cache_creation_input_tokens.is_none() {
-        usage.cache_creation_input_tokens = start.cache_creation_input_tokens;
+    if missing("output") {
+        usage.output_tokens = latest.output_tokens;
     }
-    if usage.cache_read_input_tokens.is_none() {
-        usage.cache_read_input_tokens = start.cache_read_input_tokens;
+    if missing("cache_read") {
+        usage.cache_read_input_tokens = latest.cache_read_input_tokens;
     }
-
-    if usage.detail.cache_creation_5m_input_tokens.is_none() {
-        usage.detail.cache_creation_5m_input_tokens = start.detail.cache_creation_5m_input_tokens;
+    if missing("cache_write") {
+        usage.cache_creation_input_tokens = latest.cache_creation_input_tokens;
+        let detail = &mut usage.detail;
+        detail.cache_creation_5m_input_tokens = detail
+            .cache_creation_5m_input_tokens
+            .or(prompt.cache_creation_5m_input_tokens);
+        detail.cache_creation_1h_input_tokens = detail
+            .cache_creation_1h_input_tokens
+            .or(prompt.cache_creation_1h_input_tokens);
+        detail.cache_creation_30m_input_tokens = detail
+            .cache_creation_30m_input_tokens
+            .or(prompt.cache_creation_30m_input_tokens);
+        detail.cache_creation_12h_input_tokens = detail
+            .cache_creation_12h_input_tokens
+            .or(prompt.cache_creation_12h_input_tokens);
     }
-    if usage.detail.cache_creation_1h_input_tokens.is_none() {
-        usage.detail.cache_creation_1h_input_tokens = start.detail.cache_creation_1h_input_tokens;
-    }
+    clear_refused_token_counts(usage);
 }
 
 fn merge_trailing_usage(acc: &mut crate::codec::ir::IrUsage, trailing: &crate::codec::ir::IrUsage) {
-    if trailing.input_tokens > 0 {
+    use crate::codec::ir::{open_class::UNITEMIZED_TOKENS_CLASS, StatedTokenTotal};
+
+    let stated = trailing.detail.stated_token_total;
+    acc.detail.stated_token_total = stated.with_fallback(acc.detail.stated_token_total);
+    acc.detail.token_count_refusals = trailing
+        .detail
+        .token_count_refusals
+        .with_fallback(trailing, acc.detail.token_count_refusals);
+    if trailing.input_tokens > 0 || trailing.has_exact_count("input") {
         acc.input_tokens = trailing.input_tokens;
     }
-    if trailing.output_tokens > 0 {
+    if trailing.output_tokens > 0 || trailing.has_exact_count("output") {
         acc.output_tokens = trailing.output_tokens;
     }
-    if trailing.cache_creation_input_tokens.is_some() {
+    if trailing.cache_creation_input_tokens.is_some() || trailing.has_exact_count("cache_write") {
         acc.cache_creation_input_tokens = trailing.cache_creation_input_tokens;
+        acc.detail.cache_creation_5m_input_tokens = None;
+        acc.detail.cache_creation_1h_input_tokens = None;
+        acc.detail.cache_creation_30m_input_tokens = None;
+        acc.detail.cache_creation_12h_input_tokens = None;
     }
-    if trailing.cache_read_input_tokens.is_some() {
+    if trailing.cache_read_input_tokens.is_some() || trailing.has_exact_count("cache_read") {
         acc.cache_read_input_tokens = trailing.cache_read_input_tokens;
     }
     merge_trailing_usage_detail(&mut acc.detail, &trailing.detail);
+    clear_refused_token_counts(acc);
 
-    let counted = trailing.input_tokens > 0
+    let refused = trailing.detail.token_count_refusals;
+    let updated = stated != StatedTokenTotal::Absent
+        || refused.any_prompt()
+        || refused.output
+        || trailing.input_tokens > 0
         || trailing.output_tokens > 0
         || trailing.cache_creation_input_tokens.is_some()
-        || trailing.cache_read_input_tokens.is_some();
-    if counted {
-        acc.detail
-            .usage_identity_note
-            .clone_from(&trailing.detail.usage_identity_note);
+        || trailing.cache_read_input_tokens.is_some()
+        || ["input", "output", "cache_read", "cache_write"]
+            .into_iter()
+            .any(|class| trailing.has_exact_count(class));
+    if updated {
+        if let Some(exact) = &mut acc.detail.exact_counts {
+            exact.remove(UNITEMIZED_TOKENS_CLASS);
+        }
+        let refused = acc.detail.token_count_refusals;
+        acc.detail.usage_identity_note = match stated {
+            StatedTokenTotal::Known {
+                count,
+                identity,
+                reconcile: true,
+            } if !refused.any_prompt() && !refused.output => {
+                crate::codec::usage_count::reconcile_stated_total(None, identity, count, acc)
+            }
+            StatedTokenTotal::Absent if !refused.any_prompt() && !refused.output => {
+                trailing.detail.usage_identity_note.clone()
+            }
+            _ => None,
+        };
+    }
+}
+
+fn clear_refused_token_counts(usage: &mut crate::codec::ir::IrUsage) {
+    use crate::codec::ir::open_class::{CACHE_WRITE_12H_CLASS, CACHE_WRITE_30M_CLASS};
+
+    let refused = usage.detail.token_count_refusals;
+    if let Some(exact) = &mut usage.detail.exact_counts {
+        for (class, refused) in [
+            ("input", refused.input),
+            ("output", refused.output),
+            ("cache_read", refused.cache_read),
+            ("cache_write", refused.cache_write),
+            (CACHE_WRITE_30M_CLASS, refused.cache_write),
+            (CACHE_WRITE_12H_CLASS, refused.cache_write),
+        ] {
+            if refused {
+                exact.remove(class);
+            }
+        }
+    }
+    if refused.input {
+        usage.input_tokens = 0;
+    }
+    if refused.output {
+        usage.output_tokens = 0;
+    }
+    if refused.cache_read {
+        usage.cache_read_input_tokens = None;
+    }
+    if refused.cache_write {
+        usage.cache_creation_input_tokens = None;
+        usage.detail.cache_creation_5m_input_tokens = None;
+        usage.detail.cache_creation_1h_input_tokens = None;
+        usage.detail.cache_creation_30m_input_tokens = None;
+        usage.detail.cache_creation_12h_input_tokens = None;
+    }
+    if refused.tool_use {
+        usage.detail.exact_tool_use_prompt_tokens = None;
+        usage.detail.tool_use_prompt_tokens = None;
     }
 }
 
@@ -1685,6 +1829,8 @@ fn merge_trailing_usage_detail(
         by_modality,
         exact_counts,
         refused_counts,
+        token_count_refusals: _,
+        stated_token_total: _,
         exact_tool_use_prompt_tokens,
     } = trailing;
 
@@ -1693,9 +1839,14 @@ fn merge_trailing_usage_detail(
     }
     if let Some(exact) = exact_counts {
         use crate::codec::ir::open_class::{CACHE_WRITE_12H_CLASS, CACHE_WRITE_30M_CLASS};
-        if exact.contains_key(CACHE_WRITE_30M_CLASS) && exact.contains_key(CACHE_WRITE_12H_CLASS) {
-            if let Some(previous) = &mut acc.exact_counts {
+        if let Some(previous) = &mut acc.exact_counts {
+            if exact.contains_key(CACHE_WRITE_30M_CLASS)
+                && exact.contains_key(CACHE_WRITE_12H_CLASS)
+            {
                 previous.remove("cache_write");
+            } else if exact.contains_key("cache_write") {
+                previous.remove(CACHE_WRITE_30M_CLASS);
+                previous.remove(CACHE_WRITE_12H_CLASS);
             }
         }
         acc.exact_counts

@@ -162,7 +162,7 @@ leaf_op! {
     TranscriptionRespHandle = read_transcription_response;
     // Metered in its own dialect as across one: a same-dialect transcription's body is buffered so
     // the relay bills the `usageMetadata` it reports through the same table the translated path
-    // uses ([`transcription_billing`]); without the tap the relay ended with no usage at all.
+    // uses ([`transcription_usage`]); without the tap the relay ended with no usage at all.
     fn taps_usage(&self) -> bool {
         true
     }
@@ -172,7 +172,10 @@ leaf_op! {
         body: &[u8],
     ) -> Option<busbar_contract::billing::Billing> {
         let value: Value = crate::codec::json::legacy::parse(body).ok()?;
-        transcription_billing(&value).ok().flatten()
+        transcription_usage(&value)
+            .ok()
+            .flatten()
+            .map(|u| busbar_contract::billing::Billing::Tokens(u.to_token_usage()))
     }
 }
 
@@ -238,14 +241,22 @@ pub fn write_transcription_response(r: &crate::codec::ir::audio::TranscriptionRe
         // includes thinking, as the chat echo does. `TokenUsage` has no tool-use field, so a
         // nonzero `toolUsePromptTokenCount` echoes inside the prompt (transcription requests carry
         // no tools; the chat writer subtracts `exact_tool_use_prompt_tokens` for this).
-        body[FIELD_USAGE_METADATA] = json!({
-            (FIELD_PROMPT_TOKEN_COUNT): crate::codec::usage_count::wire_token_sum(
+        let prompt = if r
+            .prompt_counts_refused
+            .unwrap_or(!t.refused_counts.is_empty())
+        {
+            Value::Null
+        } else {
+            crate::codec::usage_count::wire_known_token_sum(
                 t,
                 &["input", "cache_read", "cache_write"],
                 t.input
                     .saturating_add(t.cache_read.unwrap_or(0))
                     .saturating_add(t.cache_creation.unwrap_or(0)),
-            ),
+            )
+        };
+        body[FIELD_USAGE_METADATA] = json!({
+            (FIELD_PROMPT_TOKEN_COUNT): prompt,
             (FIELD_CANDIDATES_TOKEN_COUNT): crate::codec::usage_count::wire_token_count(t, "output", t.output),
             (FIELD_TOTAL_TOKEN_COUNT): crate::codec::usage_count::wire_token_total(t),
         });
@@ -682,14 +693,9 @@ pub fn read_transcription_request(
 /// count is refused per slot (warned, recorded in `refused_counts`) and the transcript is still
 /// served (LLM3#6). No `usageMetadata` is no usage. Shared by the cross-dialect reader and the
 /// same-dialect relay tap, so both seams bill the same.
-fn transcription_billing(
-    v: &Value,
-) -> Result<Option<busbar_contract::billing::Billing>, CodecError> {
+fn transcription_usage(v: &Value) -> Result<Option<crate::codec::ir::IrUsage>, CodecError> {
     v.get(FIELD_USAGE_METADATA)
-        .map(|_| {
-            super::usage::read_gemini_usage(v)
-                .map(|u| busbar_contract::billing::Billing::Tokens(u.to_token_usage()))
-        })
+        .map(|_| super::usage::read_gemini_usage(v))
         .transpose()
         .map_err(|e| CodecError::Malformed(format!("{e:?}")))
 }
@@ -716,11 +722,14 @@ pub fn read_transcription_response(
     for part in visible {
         text.push_str(part);
     }
-    let usage = transcription_billing(&v)?;
+    let usage = transcription_usage(&v)?;
 
     Ok(TranscriptionResp {
         text,
-        usage,
+        prompt_counts_refused: usage
+            .as_ref()
+            .map(|u| u.detail.token_count_refusals.any_prompt()),
+        usage: usage.map(|u| busbar_contract::billing::Billing::Tokens(u.to_token_usage())),
         ..Default::default()
     })
 }

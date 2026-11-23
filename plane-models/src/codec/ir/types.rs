@@ -1112,6 +1112,69 @@ pub struct IrUsage {
     pub detail: IrUsageDetail,
 }
 
+/// Refusals are independent so consecutive usage reports can resolve one count at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TokenCountRefusals {
+    pub input: bool,
+    pub cache_read: bool,
+    pub cache_write: bool,
+    pub tool_use: bool,
+    /// Tracked alongside the prompt constituents for reconstructing the overall usage total.
+    pub output: bool,
+}
+
+impl TokenCountRefusals {
+    pub fn any_prompt(self) -> bool {
+        self.input || self.cache_read || self.cache_write || self.tool_use
+    }
+
+    pub fn with_fallback(self, report: &IrUsage, earlier: Self) -> Self {
+        Self {
+            input: self.input
+                || (earlier.input && report.input_tokens == 0 && !report.has_exact_count("input")),
+            cache_read: self.cache_read
+                || (earlier.cache_read
+                    && report.cache_read_input_tokens.is_none()
+                    && !report.has_exact_count("cache_read")),
+            cache_write: self.cache_write
+                || (earlier.cache_write
+                    && report.cache_creation_input_tokens.is_none()
+                    && !report.has_exact_count("cache_write")),
+            tool_use: self.tool_use
+                || (earlier.tool_use
+                    && report.detail.exact_tool_use_prompt_tokens.is_none()
+                    && report.detail.tool_use_prompt_tokens.is_none()),
+            output: self.output
+                || (earlier.output
+                    && report.output_tokens == 0
+                    && !report.has_exact_count("output")),
+        }
+    }
+}
+
+/// Provenance of a provider's stated total, separate from the itemized counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StatedTokenTotal {
+    #[default]
+    Absent,
+    Known {
+        count: busbar_contract::Count,
+        identity: &'static str,
+        reconcile: bool,
+    },
+    Refused,
+}
+
+impl StatedTokenTotal {
+    pub fn with_fallback(self, earlier: Self) -> Self {
+        if self == Self::Absent {
+            earlier
+        } else {
+            self
+        }
+    }
+}
+
 /// Sub-bucket attribution for [`IrUsage`]. Most fields are a slice of a total, never an addition,
 /// and [`IrUsage::billable_tokens`] ignores the detail fields to avoid counting them twice.
 /// Responses 30m/12h writes replace their reporting aggregate in `exact_counts` for pricing.
@@ -1123,6 +1186,10 @@ pub struct IrUsage {
 pub struct IrUsageDetail {
     /// Reported usage values refused at exact count ingress; never replace these with a floor.
     pub refused_counts: Vec<String>,
+    /// Outstanding refusals of normalized token counts in the current report.
+    pub token_count_refusals: TokenCountRefusals,
+    /// The provider's latest explicit total and whether it was readable.
+    pub stated_token_total: StatedTokenTotal,
     /// Exact additive tool prompt term, retained to reverse normalization on Gemini egress.
     pub exact_tool_use_prompt_tokens: Option<busbar_contract::Count>,
     /// Authoritative exact billed counts. None is a legacy whole-count producer.
@@ -1254,6 +1321,14 @@ fn num_value(n: crate::codec::wire::NumOut) -> serde_json::Value {
 }
 
 impl IrUsage {
+    pub fn has_exact_count(&self, class: &str) -> bool {
+        self.detail
+            .exact_counts
+            .as_ref()
+            .and_then(|exact| crate::codec::usage_count::exact_class(exact, class))
+            .is_some()
+    }
+
     /// Exact JSON rendering of one normalized billed class; compatibility values are used only
     /// for a legacy producer. Unknown/refused exact counts remain null, never invented zero.
     pub fn wire_count(&self, class: &str, whole: u64) -> serde_json::Value {
@@ -1285,10 +1360,19 @@ impl IrUsage {
 
     /// [`IrUsage::wire_total`] as the number a writer writes (no tree).
     pub fn wire_total_out(&self, classes: &[&str], whole: u64) -> crate::codec::wire::NumOut {
-        use crate::codec::wire::NumOut;
         if !self.detail.refused_counts.is_empty() {
-            return NumOut::Null;
+            return crate::codec::wire::NumOut::Null;
         }
+        self.wire_known_total_out(classes, whole)
+    }
+
+    /// Exact total of classes known to have no outstanding refusal.
+    pub fn wire_known_total(&self, classes: &[&str], whole: u64) -> serde_json::Value {
+        num_value(self.wire_known_total_out(classes, whole))
+    }
+
+    fn wire_known_total_out(&self, classes: &[&str], whole: u64) -> crate::codec::wire::NumOut {
+        use crate::codec::wire::NumOut;
         match &self.detail.exact_counts {
             Some(exact) => {
                 let total = busbar_contract::Count::total(

@@ -1366,22 +1366,27 @@ fn read_responses_usage(
 ) -> Result<crate::codec::ir::IrUsage, IrError> {
     let mut ir = crate::codec::usage_count::read_usage(COUNT_LABEL, usage, USAGE)?;
     cache_writes::normalize(&cache_writes::RESPONSES, usage, &mut ir);
-    if usage.is_some_and(|v| !v.is_null() && !v.is_object()) {
+    let invalid_usage = usage.is_some_and(|v| !v.is_null() && !v.is_object());
+    if invalid_usage {
+        ir.detail.token_count_refusals.input = true;
+        ir.detail.token_count_refusals.output = true;
+        ir.detail.token_count_refusals.cache_read = true;
+        ir.detail.token_count_refusals.cache_write = true;
         ir.detail
             .refused_counts
             .push("Responses usage is not an unambiguous object".into());
     }
 
-    ir.detail.usage_identity_note = (!crate::codec::usage_count::refused_any(usage, USAGE))
-        .then(|| {
-            crate::codec::usage_count::stated_total_note(
-                COUNT_LABEL,
-                RESPONSES_USAGE_IDENTITY,
-                usage.and_then(|u| u.get(keys::TOTAL_TOKENS)),
-                &mut ir,
-            )
-        })
-        .flatten();
+    ir.detail.usage_identity_note = crate::codec::usage_count::stated_total_note_if(
+        COUNT_LABEL,
+        RESPONSES_USAGE_IDENTITY,
+        usage.and_then(|u| u.get(keys::TOTAL_TOKENS)),
+        &mut ir,
+        !crate::codec::usage_count::refused_any(usage, USAGE),
+    );
+    if invalid_usage {
+        ir.detail.stated_token_total = crate::codec::ir::StatedTokenTotal::Refused;
+    }
     tool_usage::read(response, &mut ir);
     ir.detail.service_tier = crate::codec::carry::read_word(
         map::WORDS_SERVED_TIER,
