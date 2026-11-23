@@ -73,6 +73,55 @@ fn an_anthropic_web_search_reaches_a_responses_client() {
 }
 
 #[test]
+fn an_anthropic_web_search_error_reaches_responses_as_failed() {
+    let protocol = protocol_for("responses").unwrap();
+    for code in ["too_many_requests", "unavailable"] {
+        let anthropic = json!({"id": "msg_1", "type": "message", "role": "assistant", "model": "m",
+            "content": [{"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1",
+                         "content": {"type": "web_search_tool_result_error", "error_code": code}}],
+            "stop_reason": "end_turn", "stop_sequence": null,
+            "usage": {"input_tokens": 1, "output_tokens": 1}});
+        let resp = protocol_for("anthropic")
+            .unwrap()
+            .reader()
+            .read_response(crate::codec::test_host::HOST, &anthropic)
+            .expect("reads");
+        let out = protocol
+            .writer()
+            .write_response(crate::codec::test_host::HOST, &resp);
+        let item = &out["output"][0];
+        assert_eq!(item["type"], "web_search_call");
+        assert_eq!(item["id"], "srvtoolu_1");
+        assert_eq!(item["status"], "failed");
+        assert_eq!(out["status"], "completed");
+        assert!(
+            matches!(&resp.content[0], IrBlock::HostedToolRecord { status: Some(s), .. }
+            if s == code)
+        );
+    }
+}
+
+#[test]
+fn a_native_web_search_call_keeps_its_status() {
+    let protocol = protocol_for("responses").unwrap();
+    for status in [
+        "completed",
+        "failed",
+        "in_progress",
+        "incomplete",
+        "searching",
+    ] {
+        let resp = read(&answer(json!([
+            {"type": "web_search_call", "id": "ws_1", "status": status,
+             "action": {"type": "search", "query": "q"}}])));
+        let out = protocol
+            .writer()
+            .write_response(crate::codec::test_host::HOST, &resp);
+        assert_eq!(out["output"][0]["status"], status);
+    }
+}
+
+#[test]
 fn file_citations_read_and_write() {
     let resp = read(&answer(json!([
         {"type": "message", "id": "m1", "status": "completed", "role": "assistant",

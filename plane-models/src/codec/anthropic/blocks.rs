@@ -644,6 +644,9 @@ fn read_web_search_tool_result(obj: &Value) -> crate::codec::ir::IrBlock {
         })
         .unwrap_or_default();
     let status = content
+        .filter(|c| {
+            c.get(keys::TYPE).and_then(|t| t.as_str()) == Some(WEB_SEARCH_TOOL_RESULT_ERROR)
+        })
         .and_then(|c| c.get(ERROR_CODE))
         .and_then(|e| e.as_str())
         .map(String::from);
@@ -660,6 +663,7 @@ fn read_web_search_tool_result(obj: &Value) -> crate::codec::ir::IrBlock {
 
 /// The error member of a `web_search_tool_result_error` content.
 const ERROR_CODE: &str = "error_code";
+const WEB_SEARCH_TOOL_RESULT_ERROR: &str = "web_search_tool_result_error";
 
 #[cfg(test)]
 #[path = "tests/blocks_origin_tests.rs"]
