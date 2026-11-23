@@ -52,6 +52,7 @@ pub(crate) use citations::GeminiCitationState;
 use citations::*;
 pub use framer::GeminiJsonArrayFramer;
 use schema::*;
+pub(crate) use slots::prepare_validated_tool_choice;
 use slots::*;
 use usage::*;
 
@@ -548,6 +549,7 @@ const GEMINI_ABORTED: &str = "ABORTED";
 const GEMINI_ANY: &str = "ANY";
 const GEMINI_AUDIO: &str = "AUDIO";
 const GEMINI_AUTO: &str = "AUTO";
+const GEMINI_VALIDATED: &str = "VALIDATED";
 const GEMINI_BLOCKLIST: &str = "BLOCKLIST";
 const GEMINI_CANCELLED: &str = "CANCELLED";
 const GEMINI_IMAGE_SAFETY: &str = "IMAGE_SAFETY";

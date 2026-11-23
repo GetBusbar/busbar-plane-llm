@@ -348,6 +348,9 @@ impl IrHandle for ChatReqHandle {
                 "LLM request preparation requires this plane's EgressPrep context".into(),
             )
         })?;
+        if prep.ingress_protocol == super::proto_codec::PROTO_GEMINI {
+            super::gemini::prepare_validated_tool_choice(&mut self.0)?;
+        }
         chat_prepare_for_egress(&mut self.0, prep);
         self.1 = prep.lane_caps;
         Ok(())
