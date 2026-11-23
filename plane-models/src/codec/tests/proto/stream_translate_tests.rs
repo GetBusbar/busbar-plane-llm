@@ -4910,7 +4910,7 @@ fn same_proto_reads_only_usage_and_failure_frames() {
                 "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"a\"}]}}],\"usageMetadata\":{\"promptTokenCount\":7,\"candidatesTokenCount\":1}}\n\n",
                 "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"b\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":7,\"candidatesTokenCount\":3,\"totalTokenCount\":10}}\n\n",
             ),
-            1,
+            2,
         ),
         (
             "cohere",
@@ -5221,4 +5221,215 @@ fn a_top_level_responses_error_is_terminal_on_native_and_translated_streams() {
         "{}",
         String::from_utf8_lossy(&output)
     );
+}
+
+const GEMINI_TEXT_FRAME: &[u8] =
+    b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello\"}]}}]}\n\n";
+const GEMINI_STOP_FRAME: &[u8] = b"data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n";
+const GEMINI_USAGE_FRAME: &[u8] = b"data: {\"usageMetadata\":{\"promptTokenCount\":7,\"candidatesTokenCount\":3,\"totalTokenCount\":10}}\n\n";
+
+#[test]
+fn standalone_gemini_usage_reaches_responses_cohere_and_bedrock_at_the_terminal() {
+    let host = crate::codec::test_host::HOST;
+    for dialect in ["responses", "cohere", "bedrock"] {
+        let mut t = StreamTranslate::new(dialect, "gemini").expect("translator");
+        assert!(t.feed(host, GEMINI_USAGE_FRAME).is_empty(), "{dialect}");
+        assert!(!t.feed(host, GEMINI_TEXT_FRAME).is_empty(), "{dialect}");
+        let after_stop = t.feed(host, GEMINI_STOP_FRAME);
+        let interim = decode_wire_frames(dialect == "bedrock", &after_stop);
+        assert!(
+            interim.iter().all(|(event, data)| {
+                !matches!(
+                    event.as_str(),
+                    "response.completed" | "messageStop" | "metadata"
+                ) && data["type"].as_str() != Some("message-end")
+            }),
+            "{dialect}: {interim:?}"
+        );
+        let usage_after_stop = b"data: {\"candidates\":[],\"usageMetadata\":{\"candidatesTokenCount\":5,\"totalTokenCount\":12}}\n\n";
+        assert!(t.feed(host, usage_after_stop).is_empty(), "{dialect}");
+
+        let frames = decode_wire_frames(dialect == "bedrock", &t.finish(host));
+        let usage = match dialect {
+            "responses" => {
+                assert_eq!(frames.len(), 1, "{frames:?}");
+                assert_eq!(frames[0].0, "response.completed");
+                &frames[0].1["response"]["usage"]
+            }
+            "cohere" => {
+                assert_eq!(frames.len(), 1, "{frames:?}");
+                assert_eq!(frames[0].1["type"], "message-end");
+                assert_eq!(frames[0].1["delta"]["finish_reason"], "COMPLETE");
+                &frames[0].1["delta"]["usage"]["tokens"]
+            }
+            "bedrock" => {
+                assert_eq!(
+                    frames
+                        .iter()
+                        .filter(|(event, _)| event == "metadata")
+                        .count(),
+                    1
+                );
+                assert_eq!(frames[frames.len() - 2].0, "messageStop");
+                assert_eq!(frames.last().unwrap().0, "metadata");
+                &frames.last().unwrap().1["usage"]
+            }
+            _ => unreachable!(),
+        };
+        let (input, output) = if dialect == "bedrock" {
+            ("inputTokens", "outputTokens")
+        } else {
+            ("input_tokens", "output_tokens")
+        };
+        assert_eq!(usage[input], 7, "{dialect}: {frames:?}");
+        assert_eq!(usage[output], 5, "{dialect}: {frames:?}");
+    }
+}
+
+#[test]
+fn standalone_gemini_usage_reconciles_and_replaces_refusals_on_the_native_billing_side_channel() {
+    use crate::codec::ir::open_class::UNITEMIZED_TOKENS_CLASS;
+
+    let host = crate::codec::test_host::HOST;
+    let mut t = StreamTranslate::new_same_proto("gemini").expect("native translator");
+    let observe = |t: &mut StreamTranslate, frame: &[u8]| {
+        assert!(
+            matches!(t.feed_borrowed(host, frame), std::borrow::Cow::Borrowed(bytes) if bytes == frame)
+        );
+    };
+    observe(
+        &mut t,
+        b"data: {\"usageMetadata\":{\"totalTokenCount\":10}}\n\n",
+    );
+    assert_eq!(
+        t.usage().unwrap().to_token_usage().open_units[UNITEMIZED_TOKENS_CLASS],
+        10
+    );
+
+    let prompt = b"data: {\"usageMetadata\":{\"promptTokenCount\":7}}\n\n".as_slice();
+    for (frame, residual) in [
+        (prompt, 3),
+        (prompt, 3),
+        (
+            b"data: {\"usageMetadata\":{\"candidatesTokenCount\":2}}\n\n".as_slice(),
+            1,
+        ),
+    ] {
+        observe(&mut t, frame);
+        let usage = t.usage().unwrap().to_token_usage();
+        assert_eq!(usage.open_units[UNITEMIZED_TOKENS_CLASS], residual);
+        assert_eq!(
+            usage.exact_counts.unwrap()[UNITEMIZED_TOKENS_CLASS],
+            residual
+        );
+    }
+
+    observe(&mut t, GEMINI_USAGE_FRAME);
+    observe(
+        &mut t,
+        b"data: {\"usageMetadata\":{\"unknown\":2,\"candidatesTokenCount\":null}}\n\n",
+    );
+    observe(&mut t, GEMINI_TEXT_FRAME);
+    let usage = t.usage().unwrap().to_token_usage();
+    assert_eq!((usage.input, usage.output), (7, 3));
+    assert!(!usage.open_units.contains_key(UNITEMIZED_TOKENS_CLASS));
+    assert!(!usage
+        .exact_counts
+        .unwrap()
+        .contains_key(UNITEMIZED_TOKENS_CLASS));
+
+    observe(&mut t, GEMINI_STOP_FRAME);
+    observe(
+        &mut t,
+        b"data: {\"usageMetadata\":{\"candidatesTokenCount\":\"invalid\"}}\n\n",
+    );
+    let usage = t.usage().unwrap().to_token_usage();
+    assert_eq!((usage.input, usage.output), (7, 0));
+    assert!(!usage.exact_counts.unwrap().contains_key("output"));
+    assert!(!usage.open_units.contains_key(UNITEMIZED_TOKENS_CLASS));
+    assert_eq!(usage.refused_counts.len(), 1);
+    assert!(usage.refused_counts[0].contains("candidatesTokenCount"));
+
+    observe(
+        &mut t,
+        b"data: {\"usageMetadata\":{\"candidatesTokenCount\":0,\"totalTokenCount\":7}}\n\n",
+    );
+    assert!(t.finish(host).is_empty());
+    let usage = t.usage().unwrap().to_token_usage();
+    assert_eq!((usage.input, usage.output), (7, 0));
+    assert_eq!(usage.exact_counts.unwrap()["output"], 0_u64);
+    assert!(usage.refused_counts.is_empty());
+}
+
+#[test]
+fn standalone_gemini_usage_empty_modality_list_clears_only_that_side() {
+    let host = crate::codec::test_host::HOST;
+    let mut t = StreamTranslate::new("openai", "gemini").expect("translator");
+    t.set_client_include_usage(true);
+    let metadata = json!({"usageMetadata":{
+        "promptTokenCount":7, "candidatesTokenCount":3, "totalTokenCount":10,
+        "promptTokensDetails":[{"modality":"AUDIO","tokenCount":2}],
+        "candidatesTokensDetails":[{"modality":"AUDIO","tokenCount":1},{"modality":"TEXT","tokenCount":2}]
+    }});
+    let mut out = t.feed(host, format!("data: {metadata}\n\n").as_bytes());
+    assert_eq!(t.usage().unwrap().detail.output_audio_tokens, Some(1));
+
+    out.extend(t.feed(host, GEMINI_TEXT_FRAME));
+    out.extend(t.feed(host, GEMINI_STOP_FRAME));
+    out.extend(t.feed(
+        host,
+        b"data: {\"usageMetadata\":{\"candidatesTokensDetails\":[]}}\n\n",
+    ));
+    let usage = t.usage().unwrap();
+    assert_eq!(usage.detail.input_audio_tokens, Some(2));
+    assert_eq!(usage.detail.output_audio_tokens, None);
+    assert_eq!(usage.detail.by_modality.as_ref().unwrap().output.text, None);
+
+    out.extend(t.finish(host));
+    let frames = decode_wire_frames(false, &out);
+    let usage = &frames.last().unwrap().1["usage"];
+    assert_eq!(usage["total_tokens"], 10);
+}
+
+#[test]
+fn standalone_gemini_usage_cannot_create_a_success_terminal() {
+    let host = crate::codec::test_host::HOST;
+    for dialect in ["responses", "cohere", "bedrock"] {
+        for ending in [
+            b"".as_slice(),
+            b"data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\ndata: {\"error\":{\"code\":500,\"message\":\"upstream failed\"}}\n\n",
+            b"data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\ndata: {\"usageMetadata\":",
+            b"data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n",
+        ] {
+            let mut t = StreamTranslate::new(dialect, "gemini").expect("translator");
+            let mut out = t.feed(host, GEMINI_TEXT_FRAME);
+            out.extend(t.feed(host, GEMINI_USAGE_FRAME));
+            out.extend(t.feed(host, ending));
+            out.extend(t.finish(host));
+
+            let frames = decode_wire_frames(dialect == "bedrock", &out);
+            let blocked = ending
+                .windows(b"SAFETY".len())
+                .any(|bytes| bytes == b"SAFETY");
+            assert!(
+                frames.iter().all(|(event, value)| {
+                    event != "response.completed"
+                        && value["delta"]["finish_reason"].as_str() != Some("COMPLETE")
+                        && (blocked || !matches!(event.as_str(), "messageStop" | "metadata"))
+                }),
+                "{dialect}: {ending:?}: {frames:?}"
+            );
+            if blocked {
+                assert!(frames.iter().any(|(event, value)| match dialect {
+                    "responses" => event == "response.incomplete"
+                        && value["response"]["incomplete_details"]["reason"] == "content_filter",
+                    "cohere" => value["type"] == "message-end"
+                        && value["delta"]["finish_reason"] == "ERROR",
+                    "bedrock" => event == "messageStop" && value["stopReason"] == "content_filtered",
+                    _ => unreachable!(),
+                }), "{dialect}: {frames:?}");
+            }
+            assert_eq!(t.usage().unwrap().output_tokens, 3, "{dialect}");
+        }
+    }
 }

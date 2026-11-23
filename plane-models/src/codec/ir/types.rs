@@ -1477,6 +1477,10 @@ pub struct StreamDecodeState {
     pub citations_emitted: usize,
     /// Gemini's response-wide grounding chunk indices and Part-relative text anchors.
     pub(crate) gemini_citations: crate::codec::gemini::GeminiCitationState,
+    /// Gemini's cumulative usage stream, independent of candidate and block lifetimes.
+    pub(crate) gemini_usage: crate::codec::gemini::StreamUsage,
+    /// Serving model observed before Gemini sends its first content or terminal frame.
+    pub(crate) gemini_pending_model: Option<String>,
     /// Answer text streamed so far (GEM-16). Gemini states streamed citation offsets as UTF-8 byte
     /// offsets into the whole response while [`IrCitation::start_index`] is a character offset, so
     /// converting needs this text. Gemini reader only.

@@ -239,63 +239,24 @@ impl ProtocolReader for GeminiReader {
             return out;
         }
 
-        if let Some(error_obj) = data.get(keys::ERROR_WORD).and_then(|e| e.as_object()) {
-            let status_str = error_obj.get(keys::STATUS).and_then(|s| s.as_str());
-            let code = error_obj.get(keys::CODE).and_then(|c| c.as_u64());
-            let class = gemini_error_status_class(status_str, code);
-            let message = error_obj
-                .get(keys::MESSAGE)
-                .and_then(|m| m.as_str())
-                .map(String::from)
-                .or_else(|| status_str.map(String::from));
-            out.push(IrStreamEvent::Error(crate::codec::protocol::IrError {
-                class,
-                provider_signal: message,
-                retry_after: None,
-            }));
+        state.gemini_usage.observe(data);
+
+        if let Some(error) = stream_error(data) {
+            out.push(IrStreamEvent::Error(error));
             return out;
         }
 
-        if candidates_absent(data) {
-            if let Some(block_reason) = prompt_block_reason(data) {
-                if !state.started {
-                    state.started = true;
-                    let id = data
-                        .get(FIELD_RESPONSE_ID)
-                        .and_then(|i| i.as_str())
-                        .map(String::from);
-                    let model = data
-                        .get(FIELD_MODEL_VERSION)
-                        .or_else(|| data.get(keys::MODEL))
-                        .and_then(|m| m.as_str())
-                        .map(String::from);
-                    out.push(IrStreamEvent::MessageStart {
-                        role: crate::codec::ir::IrRole::Assistant,
-                        usage: None,
-                        id,
-                        created: None,
-                        model,
-                    });
+        let candidates_absent = candidates_absent(data);
+        let block_reason = candidates_absent
+            .then(|| prompt_block_reason(data))
+            .flatten();
+        if candidates_absent && block_reason.is_none() && data.get(FIELD_USAGE_METADATA).is_some() {
+            if !state.started {
+                if let Some(model) = streamed_model_version(data) {
+                    state.gemini_pending_model = Some(String::from(model));
                 }
-
-                close_open_blocks(state, &mut out);
-
-                let usage = match read_gemini_usage(data) {
-                    Ok(usage) => usage,
-                    Err(refusal) => {
-                        out.push(IrStreamEvent::Error(refusal));
-                        return out;
-                    }
-                };
-                out.push(IrStreamEvent::MessageDelta {
-                    stop_reason: Some(prompt_block_stop_reason(block_reason)),
-                    stop_sequence: None,
-                    usage,
-                    stop_detail: None,
-                });
-                out.push(IrStreamEvent::MessageStop);
-                return out;
             }
+            return out;
         }
 
         if !state.started {
@@ -304,11 +265,15 @@ impl ProtocolReader for GeminiReader {
                 .get(FIELD_RESPONSE_ID)
                 .and_then(|i| i.as_str())
                 .map(String::from);
-            let model = data
-                .get(FIELD_MODEL_VERSION)
-                .or_else(|| data.get(keys::MODEL))
-                .and_then(|m| m.as_str())
-                .map(String::from);
+            let pending_model = state.gemini_pending_model.take();
+            let model = streamed_model_version(data)
+                .map(String::from)
+                .or(pending_model)
+                .or_else(|| {
+                    data.get(keys::MODEL)
+                        .and_then(|m| m.as_str())
+                        .map(String::from)
+                });
             out.push(IrStreamEvent::MessageStart {
                 role: crate::codec::ir::IrRole::Assistant,
                 usage: None,
@@ -316,6 +281,18 @@ impl ProtocolReader for GeminiReader {
                 created: None,
                 model,
             });
+        }
+
+        if let Some(block_reason) = block_reason {
+            close_open_blocks(state, &mut out);
+            out.push(IrStreamEvent::MessageDelta {
+                stop_reason: Some(prompt_block_stop_reason(block_reason)),
+                stop_sequence: None,
+                usage: state.gemini_usage.terminal_usage(),
+                stop_detail: None,
+            });
+            out.push(IrStreamEvent::MessageStop);
+            return out;
         }
 
         let candidates = data.get(FIELD_CANDIDATES).and_then(|c| c.as_array());
@@ -696,20 +673,12 @@ impl ProtocolReader for GeminiReader {
 
                 close_open_blocks(state, &mut out);
 
-                let usage = match read_gemini_usage(data) {
-                    Ok(usage) => usage,
-                    Err(refusal) => {
-                        out.push(IrStreamEvent::Error(refusal));
-                        return out;
-                    }
-                };
+                let usage = state.gemini_usage.terminal_usage();
 
                 if stop_reason == crate::codec::ir::IrStopReason::Error {
-                    out.push(IrStreamEvent::Error(IrError {
-                        class: busbar_contract::upstream::StatusClass::ServerError,
-                        provider_signal: Some(finish_reason_val.to_string()),
-                        retry_after: None,
-                    }));
+                    out.push(IrStreamEvent::Error(stream_generation_error(
+                        finish_reason_val,
+                    )));
                 }
 
                 out.push(IrStreamEvent::MessageDelta {
@@ -754,13 +723,13 @@ impl ProtocolReader for GeminiReader {
         Some(crate::codec::ir::IrSignatureOrigin::Gemini)
     }
 
-    /// A chunk bills or fails only via a top-level `error` object, a `promptFeedback` (prompt-blocked
-    /// envelope), or a `finishReason` string on `candidates[0]`; usage is read off those chunks alone.
+    /// Read usage reports and terminal signals. Content-only frames still relay without a decode.
     fn same_proto_reads(&self, _event_type: &str, payload: &[u8]) -> bool {
         use crate::codec::json_splice::{any_member, first_element};
         any_member(payload, |m, v| {
             (m.is(keys::ERROR_WORD) && v.starts_with(b"{"))
                 || m.is(FIELD_PROMPT_FEEDBACK)
+                || (m.is(FIELD_USAGE_METADATA) && v.starts_with(b"{"))
                 || (m.is(FIELD_CANDIDATES)
                     && first_element(v).is_some_and(|candidate| {
                         any_member(candidate, |m, v| {
@@ -776,6 +745,61 @@ impl ProtocolReader for GeminiReader {
 
     fn grammar(&self) -> &'static crate::codec::drops::Grammar {
         &GRAMMAR
+    }
+}
+
+/// Observe billing and native terminal signals without projecting content into translation IR.
+pub(crate) fn observe_native_stream_usage(
+    data: &serde_json::Value,
+    usage: &mut StreamUsage,
+) -> Option<IrError> {
+    usage.observe(data);
+    if let Some(error) = stream_error(data) {
+        return Some(error);
+    }
+    if let Some(reason) = data
+        .get(FIELD_CANDIDATES)
+        .and_then(serde_json::Value::as_array)
+        .and_then(|candidates| candidates.first())
+        .and_then(|candidate| candidate.get(FIELD_FINISH_REASON))
+        .and_then(serde_json::Value::as_str)
+    {
+        usage.note_terminal();
+        if map_gemini_finish_reason(reason) == crate::codec::ir::IrStopReason::Error {
+            return Some(stream_generation_error(reason));
+        }
+    } else if candidates_absent(data) && prompt_block_reason(data).is_some() {
+        usage.note_terminal();
+    }
+    None
+}
+
+fn streamed_model_version(data: &serde_json::Value) -> Option<&str> {
+    data.get(FIELD_MODEL_VERSION)
+        .and_then(serde_json::Value::as_str)
+        .filter(|model| !model.is_empty())
+}
+
+fn stream_error(data: &serde_json::Value) -> Option<IrError> {
+    let error = data.get(keys::ERROR_WORD)?.as_object()?;
+    let status = error.get(keys::STATUS).and_then(serde_json::Value::as_str);
+    let code = error.get(keys::CODE).and_then(serde_json::Value::as_u64);
+    let message = error
+        .get(keys::MESSAGE)
+        .and_then(serde_json::Value::as_str)
+        .or(status);
+    Some(IrError {
+        class: gemini_error_status_class(status, code),
+        provider_signal: message.map(String::from),
+        retry_after: None,
+    })
+}
+
+fn stream_generation_error(reason: &str) -> IrError {
+    IrError {
+        class: StatusClass::ServerError,
+        provider_signal: Some(String::from(reason)),
+        retry_after: None,
     }
 }
 

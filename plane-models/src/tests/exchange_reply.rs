@@ -3639,6 +3639,107 @@ mod rehomed_metering {
         assert_eq!(read.tokens().0 + read.tokens().1, 15);
     }
 
+    #[test]
+    fn native_gemini_usage_ignores_translation_block_limits_but_observes_upstream_finish() {
+        let (arrived, lane) = ask("gemini", "gemini", true);
+        let ctx = reply_ctx(&arrived, &lane);
+        let part =
+            json!({"fileData":{"mimeType":"image/png","fileUri":"gs://example.test/output.png"}});
+        let parts = vec![part; crate::codec::ir::MAX_STREAM_BLOCKS + 1];
+        let mut candidate = json!({
+            "candidates":[{"content":{"role":"model","parts":parts}}],
+            "usageMetadata":{"promptTokenCount":7}
+        });
+        for (reason, verdict, fault) in [
+            ("STOP", Verdict::Ok, None),
+            (
+                "MALFORMED_FUNCTION_CALL",
+                Verdict::Hard,
+                Some(Fault::Transient("stream-terminal-error")),
+            ),
+        ] {
+            candidate["candidates"][0]["finishReason"] = json!(reason);
+            let far = data_frames(&[
+                &candidate.to_string(),
+                r#"{"usageMetadata":{"candidatesTokenCount":5,"totalTokenCount":12}}"#,
+            ]);
+            let read = answer(&ctx, 200, SSE_HEAD, &[&far], false);
+            assert_eq!(read.status, 200);
+            assert_eq!(read.body, far);
+            assert_eq!(read.end().verdict, verdict);
+            assert_eq!(read.end().fault, fault);
+            assert_eq!(read.tokens(), (7, 5));
+        }
+
+        let far = data_frames(&[
+            r#"{"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":5}}"#,
+            r#"{"error":{"code":500,"message":"upstream error"}}"#,
+        ]);
+        let read = answer(&ctx, 200, SSE_HEAD, &[&far], false);
+        assert_eq!(read.body, far);
+        assert_eq!(read.end().verdict, Verdict::Hard);
+        assert_eq!(
+            read.end().fault,
+            Some(Fault::Transient("stream-terminal-error"))
+        );
+        assert_eq!(read.tokens(), (0, 0));
+    }
+
+    #[test]
+    fn gemini_late_usage_is_metered_and_chat_emits_one_opted_in_usage_chunk() {
+        let far = data_frames(&[
+            r#"{"modelVersion":"gemini-serving-version","usageMetadata":{"promptTokenCount":7,"totalTokenCount":7}}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":"hello"}]}}],"model":"content-fallback"}"#,
+            r#"{"candidates":[{"finishReason":"STOP"}]}"#,
+            r#"{"usageMetadata":{"candidatesTokenCount":5,"totalTokenCount":12}}"#,
+        ]);
+        let lane = lane("gemini");
+        for include_usage in [true, false] {
+            let mut request = chat_request("openai", true);
+            request["stream_options"] = json!({"include_usage": include_usage});
+            let arrived = arrived_for("openai", OpVerb::CHAT, Some(request), false);
+            let mut ctx = reply_ctx(&arrived, &lane);
+            ctx.intent = stream_intent(chat_handler("openai"), arrived.parsed.as_ref());
+
+            let read = answer(&ctx, 200, SSE_HEAD, &[&far], false);
+            assert_eq!(read.tokens(), (7, 5));
+            let text = read.text();
+            let chunks: Vec<Value> = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter(|data| *data != "[DONE]")
+                .map(tree::read_str)
+                .collect();
+            assert!(
+                chunks
+                    .iter()
+                    .all(|chunk| chunk["model"] == "gemini-serving-version"),
+                "{text}"
+            );
+            let counted: Vec<_> = chunks
+                .iter()
+                .filter(|chunk| chunk["usage"].is_object())
+                .collect();
+            assert_eq!(counted.len(), usize::from(include_usage), "{text}");
+            if let Some(chunk) = counted.first() {
+                assert_eq!(
+                    chunk["choices"].as_array().map(|choices| choices.len()),
+                    Some(0)
+                );
+                assert_eq!(chunk["usage"]["prompt_tokens"], 7);
+                assert_eq!(chunk["usage"]["completion_tokens"], 5);
+                assert_eq!(chunk["usage"]["total_tokens"], 12);
+                assert!(std::ptr::eq(*chunk, chunks.last().unwrap()), "{text}");
+            }
+            assert!(
+                chunks
+                    .iter()
+                    .any(|chunk| chunk["choices"][0]["finish_reason"] == "stop"),
+                "{text}"
+            );
+        }
+    }
+
     /// REHOMES `crates/busbar-llm/src/engine/engine_tests/crossproto_delivery_billing_tests.rs::delivered_cross_protocol_response_bills_once`
     #[test]
     fn delivered_cross_protocol_response_bills_once() {

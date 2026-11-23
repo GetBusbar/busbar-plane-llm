@@ -76,8 +76,8 @@ pub struct StreamTranslate {
     encoding_failed: bool,
     /// An upstream terminal error retains its refund semantics even if encoding also fails.
     upstream_error: bool,
-    /// Terminal-usage fold (SSE ingress: anthropic/gemini/cohere/responses; see
-    /// `StreamFraming::folds_terminal_usage`).
+    /// Terminal-usage fold (see `StreamFraming::folds_terminal_usage`). Gemini may report
+    /// cumulative usage after the stop reason, so also defer Chat framing for a live Gemini source.
     pending_terminal: Option<(
         crate::codec::ir::IrStopReason,
         Option<String>,
@@ -319,14 +319,9 @@ impl StreamTranslate {
         if let crate::codec::ir::IrStreamEvent::Error(err) = &ev {
             self.bedrock_gemini = None;
             self.close_failed_blocks(host, out);
-            self.upstream_error = true;
+            self.record_upstream_error(err.provider_signal.clone());
             self.pending_terminal = None;
             self.pending_stop = false;
-            self.terminal_error = Some(
-                err.provider_signal
-                    .clone()
-                    .map_or(Cow::Borrowed(UPSTREAM_STREAM_ERROR), Cow::Owned),
-            );
         }
 
         if self.ingress_eventstream {
@@ -385,7 +380,10 @@ impl StreamTranslate {
             self.close_open_blocks(host, out);
         }
 
-        if self.framing.folds_terminal_usage() {
+        if self.framing.folds_terminal_usage()
+            || (!self.ir_already_prepared
+                && self.egress.name_static() == super::proto_codec::PROTO_GEMINI)
+        {
             match &ev {
                 crate::codec::ir::IrStreamEvent::MessageDelta {
                     stop_reason: Some(reason),
@@ -530,6 +528,9 @@ impl StreamTranslate {
     /// non-zero/`Some`-wins merge (shared with the terminal-usage fold), so the cross- and
     /// same-protocol A-taps cannot drift and the detail buckets ride along.
     fn fold_reported_usage(&mut self, reported: &crate::codec::ir::IrUsage) {
+        if self.decode.gemini_usage.latest().is_some() {
+            return;
+        }
         let acc = self
             .last_usage
             .get_or_insert_with(crate::codec::ir::IrUsage::default);
@@ -601,6 +602,14 @@ impl StreamTranslate {
         if self.egress.name_static() == "responses" && self.message_stopped {
             return;
         }
+        if self.egress.name_static() == super::proto_codec::PROTO_GEMINI {
+            if let Some(error) =
+                super::gemini::observe_native_stream_usage(data, &mut self.decode.gemini_usage)
+            {
+                self.record_upstream_error(error.provider_signal);
+            }
+            return;
+        }
         let events =
             self.egress
                 .reader()
@@ -618,12 +627,7 @@ impl StreamTranslate {
             }
 
             if let crate::codec::ir::IrStreamEvent::Error(err) = &ev {
-                self.upstream_error = true;
-                self.terminal_error = Some(
-                    err.provider_signal
-                        .clone()
-                        .map_or(Cow::Borrowed(UPSTREAM_STREAM_ERROR), Cow::Owned),
-                );
+                self.record_upstream_error(err.provider_signal.clone());
             }
             if let crate::codec::ir::IrStreamEvent::MessageDelta { usage, .. } = &ev {
                 let mut trailing = usage.clone();
@@ -634,6 +638,11 @@ impl StreamTranslate {
             }
         }
         self.capture_responses_calls(event_type, data);
+    }
+
+    fn record_upstream_error(&mut self, signal: Option<String>) {
+        self.upstream_error = true;
+        self.terminal_error = Some(signal.map_or(Cow::Borrowed(UPSTREAM_STREAM_ERROR), Cow::Owned));
     }
 
     /// Write one IR event through the ingress writer and append its framed bytes to `out`. Branches
@@ -1064,10 +1073,13 @@ impl StreamTranslate {
         self.aborted
     }
 
-    /// The terminal IR-derived usage (Change A "A-tap"), or `None` if no usage-bearing terminal event
-    /// was seen.
+    /// Usage reported by the far end so far. Gemini's raw-field snapshot supersedes the generic
+    /// IR-event fold, which cannot distinguish absent fields from corrected counts or refusals.
     pub fn usage(&self) -> Option<&crate::codec::ir::IrUsage> {
-        self.last_usage.as_ref()
+        self.decode
+            .gemini_usage
+            .latest()
+            .or(self.last_usage.as_ref())
     }
 
     /// The terminal stream error message, or `None` for a clean stream (Change A). The
@@ -1112,6 +1124,13 @@ impl StreamTranslate {
                 out.extend_from_slice(SSE_DONE_FRAME);
             }
             return out;
+        }
+
+        if !self.same_proto
+            && self.egress.name_static() == super::proto_codec::PROTO_GEMINI
+            && self.buf.iter().any(|byte| !byte.is_ascii_whitespace())
+        {
+            self.abort();
         }
 
         if self.aborted {
@@ -1187,11 +1206,17 @@ impl StreamTranslate {
             }
         }
 
-        if let Some(trailing) = self.framing.on_finish(self.last_usage.as_ref()) {
+        let usage = self
+            .decode
+            .gemini_usage
+            .latest()
+            .or(self.last_usage.as_ref());
+        if let Some(trailing) = self.framing.on_finish(usage) {
             self.emit_ir_event(host, &trailing, &mut out);
         }
 
         if let Some((reason, stop_sequence, usage, stop_detail)) = self.pending_terminal.take() {
+            let usage = self.decode.gemini_usage.latest().cloned().unwrap_or(usage);
             self.emit_ir_event(
                 host,
                 &crate::codec::ir::IrStreamEvent::MessageDelta {
