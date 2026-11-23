@@ -512,3 +512,7 @@ mod discovery_migration_tests {
         assert_eq!(error.code(), refused::R_CONFIG);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/ladder_goldens.rs"]
+mod ladder_goldens;
