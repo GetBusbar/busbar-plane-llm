@@ -111,7 +111,7 @@ pub(crate) mod id {
     /// Anthropic Messages on a named pool or model (`/<pool>/v1/messages`).
     pub const NAMED: u32 = 15;
     /// Anthropic Messages on an ad-hoc provider and model (`/<provider>/<model>/v1/messages`).
-    pub const ADHOC: u32 = 16;
+    pub(super) const ADHOC: u32 = 16;
     /// OpenAI embeddings.
     pub const EMBEDDINGS: u32 = 17;
     /// OpenAI moderations.
@@ -139,9 +139,9 @@ pub(crate) mod id {
     /// Bedrock ConverseStream (`/model/{model}/converse-stream`).
     pub const BEDROCK_CONVERSE_STREAM: u32 = 29;
     /// Bedrock InvokeModelWithResponseStream (`/model/{model}/invoke-with-response-stream`).
-    pub const BEDROCK_INVOKE_STREAM: u32 = 30;
+    pub(super) const BEDROCK_INVOKE_STREAM: u32 = 30;
     /// Bedrock CountTokens (`/model/{model}/count-tokens`).
-    pub const BEDROCK_COUNT_TOKENS: u32 = 31;
+    pub(super) const BEDROCK_COUNT_TOKENS: u32 = 31;
 }
 
 /// The label facts this plane declares (D_FACT_KEY, FK_LABEL) and states in each request answer: the

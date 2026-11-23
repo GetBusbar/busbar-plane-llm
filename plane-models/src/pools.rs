@@ -75,17 +75,17 @@ const CORE_RESERVED: &[&str] = &[
 ];
 
 /// Diagnostic numbers (D_ERRORS), the numbers core gave these refusals before the plane owned them.
-pub mod error {
+mod error {
     /// A model entry does not read or holds a value out of range.
-    pub const MODEL_INVALID: u16 = 3102;
+    pub(super) const MODEL_INVALID: u16 = 3102;
     /// A model or pool name collides with a route prefix core serves.
-    pub const NAME_RESERVED_ROUTE: u16 = 3103;
+    pub(super) const NAME_RESERVED_ROUTE: u16 = 3103;
     /// A pool and a model share one name.
-    pub const NAME_CONFLICT: u16 = 3104;
+    pub(super) const NAME_CONFLICT: u16 = 3104;
     /// A pool's members do not name models of the block.
-    pub const POOL_MEMBERS_INVALID: u16 = 3105;
+    pub(super) const POOL_MEMBERS_INVALID: u16 = 3105;
     /// A `limits` value is out of range.
-    pub const SETTING_OUT_OF_RANGE: u16 = 3117;
+    pub(super) const SETTING_OUT_OF_RANGE: u16 = 3117;
 }
 
 /// The largest `max_concurrent` core's lane limiter holds: tokio's `Semaphore::MAX_PERMITS`
