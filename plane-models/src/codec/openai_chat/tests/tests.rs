@@ -4540,6 +4540,62 @@ fn write_request_stop_sequences_array_and_empty_omitted() {
 /// A structured-outputs / safety refusal arrives as `content: null` + `refusal: "..."` with
 /// `finish_reason: "stop"`.
 #[test]
+fn an_unknown_response_format_does_not_request_json_object() {
+    let body = serde_json::json!({"messages":[{"role":"user","content":"hi"}],
+        "response_format":{"type":"unrecognized"}});
+    let request = OpenAiReader.read_request(&body).unwrap();
+    assert!(request.response_format.is_none());
+}
+
+#[test]
+fn malformed_chat_messages_do_not_turn_into_empty_answers() {
+    for message in [
+        serde_json::json!(null),
+        serde_json::json!("scalar"),
+        serde_json::json!([]),
+    ] {
+        let body = serde_json::json!({"choices":[{"message":message,"finish_reason":"stop"}]});
+        assert!(OpenAiReader
+            .read_response(crate::codec::test_host::HOST, &body)
+            .is_err());
+    }
+}
+
+#[test]
+fn a_chat_refusal_content_part_promotes_only_an_ordinary_stop() {
+    for (finish, expected) in [
+        ("stop", crate::codec::ir::IrStopReason::Refusal),
+        ("length", crate::codec::ir::IrStopReason::MaxTokens),
+    ] {
+        let body = serde_json::json!({"choices":[{"message":{"role":"assistant","content":[
+            {"type":"refusal","refusal":"Declined"}
+        ]},"finish_reason":finish}]});
+        let response = OpenAiReader
+            .read_response(crate::codec::test_host::HOST, &body)
+            .unwrap();
+        assert_eq!(response.stop_reason, Some(expected));
+    }
+}
+
+#[test]
+fn a_chat_stream_reads_alternate_reasoning_after_an_empty_primary_field() {
+    let chunk = serde_json::json!({"choices":[{"index":0,"delta":{
+        "reasoning_content":"","reasoning":"alternate"
+    }}]});
+    let events = OpenAiReader.read_response_events(
+        crate::codec::test_host::HOST,
+        "",
+        &chunk,
+        &mut crate::codec::ir::StreamDecodeState::default(),
+    );
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, IrStreamEvent::BlockDelta {
+        delta:crate::codec::ir::IrDelta::ThinkingDelta(text), ..
+    } if text == "alternate")));
+}
+
+#[test]
 fn read_response_surfaces_a_refusal_as_text_and_promotes_the_stop_reason() {
     let body = serde_json::json!({
         "id": "chatcmpl-1",

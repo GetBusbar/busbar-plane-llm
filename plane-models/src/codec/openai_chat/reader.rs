@@ -255,18 +255,21 @@ impl ProtocolReader for OpenAiReader {
         let choice0 = choices_arr.and_then(|a| a.first());
         let delta = choice0.and_then(|c| c.get(keys::DELTA));
 
-        if let Some((reasoning, reasoning_source)) = delta
-            .and_then(|d| {
-                d.get(REASONING_CONTENT)
-                    .map(|v| (v, &STREAM_REASONING_CONTENT_SOURCE))
-                    .or_else(|| {
-                        d.get(keys::REASONING)
-                            .map(|v| (v, &STREAM_REASONING_SOURCE))
-                    })
+        let reasoning = delta.and_then(|delta| {
+            [
+                (REASONING_CONTENT, &STREAM_REASONING_CONTENT_SOURCE),
+                (keys::REASONING, &STREAM_REASONING_SOURCE),
+            ]
+            .into_iter()
+            .find_map(|(key, source)| {
+                delta
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|text| !text.is_empty())
+                    .map(|text| (text, source))
             })
-            .and_then(|(r, source)| r.as_str().map(|r| (r, source)))
-            .filter(|(r, _)| !r.is_empty())
-        {
+        });
+        if let Some((reasoning, reasoning_source)) = reasoning {
             if !state.thinking_block_open {
                 let answer_started = state.text_block_open
                     || state.text_block_closed
@@ -704,7 +707,9 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
 
     let [message_val, finish_val, logprobs_val] =
         choice.pick([keys::MESSAGE, keys::FINISH_REASON, keys::LOGPROBS]);
-    let message_val = message_val.ok_or_else(ir_parse_error)?;
+    let message_val = message_val
+        .filter(|value| value.is_object())
+        .ok_or_else(ir_parse_error)?;
     let [reasoning_content_val, reasoning_val, content_val, annotations_val, refusal_val, tool_calls_val, function_call_val, audio_val] =
         message_val.pick([
             REASONING_CONTENT,
@@ -740,6 +745,7 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
         }
     }
 
+    let mut saw_refusal = false;
     if let Some(content_val) = content_val {
         if let Some(text) = content_val.str() {
             if !text.is_empty() {
@@ -775,6 +781,7 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
                          emitted"
                     );
                 } else {
+                    saw_refusal |= matches!(&block, crate::codec::ir::IrBlock::Text { text, refusal: true, .. } if !text.is_empty());
                     content.push(block);
                     block_origins
                         .response
@@ -784,7 +791,6 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
         }
     }
 
-    let mut saw_refusal = false;
     if let Some(text) = refusal_val.and_then(Raw::str) {
         if !text.is_empty() {
             saw_refusal = true;
@@ -1163,7 +1169,9 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                 }
 
                 if role == crate::codec::ir::IrRole::Assistant
-                    && msg_val.member(keys::TOOL_CALLS).is_none()
+                    && msg_val.member(keys::TOOL_CALLS).is_none_or(|calls| {
+                        calls.is_null() || (calls.is_array() && calls.elems().next().is_none())
+                    })
                 {
                     if let Some(fc) = msg_val
                         .member(keys::FUNCTION_CALL)
