@@ -485,6 +485,7 @@ const REQUEST_BLOCKS: &[crate::codec::drops::Blocks] = &[
             REASONING_CONTENT,
             CITATIONS_CONTENT,
             CACHE_POINT,
+            SEARCH_RESULT_CAMEL,
         ],
         companions: &[],
     },
