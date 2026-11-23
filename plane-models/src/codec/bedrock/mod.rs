@@ -769,36 +769,19 @@ fn read_bedrock_search_result<'a, J: wire::Json<'a>>(sr: J) -> crate::codec::ir:
         .member(keys::TITLE)
         .and_then(wire::Json::text)
         .unwrap_or_default();
-    let mut block = crate::codec::ir::IrBlock::search_result(
+    let parts = sr
+        .member(keys::CONTENT)
+        .filter(|v| v.kind() == crate::codec::wire::Kind::Array)
+        .into_iter()
+        .flat_map(wire::Json::elems)
+        .filter_map(|p| p.member(keys::TEXT).and_then(wire::Json::text));
+    crate::codec::ir::IrBlock::search_result(
         source.as_ref(),
         title.as_ref(),
-        String::new(),
+        parts,
         sr.member(keys::CITATIONS).map(bedrock_owned_json),
         None,
-    );
-    if let crate::codec::ir::IrBlock::Text { text, .. } = &mut block {
-        let header_len = text.len();
-        if let Some(parts) = sr
-            .member(keys::CONTENT)
-            .filter(|v| v.kind() == crate::codec::wire::Kind::Array)
-        {
-            let mut first = true;
-            for part in parts
-                .elems()
-                .filter_map(|p| p.member(keys::TEXT).and_then(wire::Json::text))
-            {
-                if !first {
-                    text.push('\n');
-                }
-                text.push_str(&part);
-                first = false;
-            }
-        }
-        if header_len > 0 && text.len() > header_len {
-            text.insert(header_len, '\n');
-        }
-    }
-    block
+    )
 }
 
 /// The search-result slot to a Converse `{"searchResult": {...}}` block (inverse of
@@ -807,7 +790,12 @@ fn write_bedrock_search_result(sr: &crate::codec::ir::IrSearchResultParts<'_>) -
     let mut obj = Map::new();
     obj.insert(keys::SOURCE, json!(sr.source));
     obj.insert(keys::TITLE, json!(sr.title));
-    obj.insert(keys::CONTENT, json!([{ (keys::TEXT): sr.body }]));
+    let parts: Vec<Value> = sr
+        .parts
+        .iter()
+        .map(|text| json!({ (keys::TEXT): text }))
+        .collect();
+    obj.insert(keys::CONTENT, Value::from(parts));
     if let Some(cfg) = sr.citations_config {
         obj.insert(
             keys::CITATIONS,

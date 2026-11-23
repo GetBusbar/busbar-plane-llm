@@ -969,7 +969,8 @@ fn write_block_prepared<'a>(
                     .filter_map(|(index, b)| crate::codec::drops::with_child_origin(index, || {
                         let mut prepared_document = None;
                         if !attachment_is_sendable(b, &mut prepared_document)
-                            || matches!(b, crate::codec::ir::IrBlock::Text { text, .. } if text.is_empty()) {
+                            || (matches!(b, crate::codec::ir::IrBlock::Text { text, .. } if text.is_empty())
+                                && b.as_search_result().is_none()) {
                             return None;
                         }
                         Some(match b {
@@ -1252,8 +1253,7 @@ fn attachment_is_sendable<'a>(
     }
 }
 
-/// A native `search_result` block: `source`, `title`, the passage as one text part, the caller's
-/// `citations` switch and the cache breakpoint.
+/// A native `search_result` block with its original text parts, citation switch and cache breakpoint.
 fn write_search_result(
     sr: &crate::codec::ir::IrSearchResultParts<'_>,
     block: &crate::codec::ir::IrBlock,
@@ -1262,10 +1262,12 @@ fn write_search_result(
     obj.insert(keys::TYPE, json!(BLOCK_TYPE_SEARCH_RESULT));
     obj.insert(keys::SOURCE, json!(sr.source));
     obj.insert(keys::TITLE, json!(sr.title));
-    obj.insert(
-        keys::CONTENT,
-        json!([{ (keys::TYPE): keys::TEXT, (keys::TEXT): sr.body }]),
-    );
+    let parts: Vec<Value> = sr
+        .parts
+        .iter()
+        .map(|text| json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): text }))
+        .collect();
+    obj.insert(keys::CONTENT, Value::from(parts));
     if let Some(cfg) = sr.citations_config {
         obj.insert(
             keys::CITATIONS,
@@ -1573,7 +1575,8 @@ fn put_tool_result_content(out: &mut Vec<u8>, content: &[crate::codec::ir::IrBlo
         crate::codec::drops::with_child_origin(index, || {
             let mut prepared_document = None;
             if !attachment_is_sendable(b, &mut prepared_document)
-                || matches!(b, IrBlock::Text { text, .. } if text.is_empty())
+                || (matches!(b, IrBlock::Text { text, .. } if text.is_empty())
+                    && b.as_search_result().is_none())
             {
                 return;
             }
@@ -1599,8 +1602,7 @@ fn put_tool_result_content(out: &mut Vec<u8>, content: &[crate::codec::ir::IrBlo
     }
 }
 
-/// A native `search_result` request block written by the W0 writer: `source`, `title`, the passage
-/// as one text part, the caller's `citations` switch and the cache breakpoint.
+/// A native `search_result` request block written by the W0 writer with its original text parts.
 fn put_search_result(
     out: &mut Vec<u8>,
     sr: &crate::codec::ir::IrSearchResultParts<'_>,
@@ -1618,10 +1620,12 @@ fn put_search_result(
         legacy::put(obj.key(keys::CITATIONS), cfg);
     }
     if let Some(mut content) = obj.arr(keys::CONTENT) {
-        let mut part = content.obj();
-        part.str(keys::TEXT, sr.body);
-        part.str(keys::TYPE, keys::TEXT);
-        part.close();
+        for text in &sr.parts {
+            let mut part = content.obj();
+            part.str(keys::TEXT, text);
+            part.str(keys::TYPE, keys::TEXT);
+            part.close();
+        }
         content.close();
     }
     obj.str(keys::SOURCE, sr.source);
@@ -1689,7 +1693,7 @@ fn put_message(
                 if !attachment_is_sendable(block, &mut prepared_document) {
                     return;
                 }
-                if block.is_citation_carrier() {
+                if block.is_citation_carrier() && block.as_search_result().is_none() {
                     crate::codec::drops::writer_drop!(
                         crate::codec::drops::TEXT,
                         &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
