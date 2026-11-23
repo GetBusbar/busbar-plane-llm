@@ -126,7 +126,7 @@ const STREAM_REASONING_DELTA: BlockSource = BlockSource {
     dialect: VENDOR_NAME,
     path: "contentBlockDelta.delta.reasoningContent",
 };
-const STREAM_REDACTED_DELTA: BlockSource = BlockSource {
+pub(super) static STREAM_REDACTED_DELTA: BlockSource = BlockSource {
     dialect: VENDOR_NAME,
     path: "contentBlockDelta.delta.reasoningContent.redactedContent",
 };

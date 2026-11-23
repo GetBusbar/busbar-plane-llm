@@ -1137,6 +1137,333 @@ fn unknown_bedrock_events_keep_bounded_drops_without_parsing_payloads() {
     assert!(end.dropped.is_empty());
 }
 
+fn bedrock_redacted(index: usize, fragment: &str) -> Vec<u8> {
+    let payload = serde_json::json!({
+        "contentBlockIndex": index,
+        "delta": {"reasoningContent": {"redactedContent": fragment}}
+    });
+    crate::codec::eventstream::encode_frame("contentBlockDelta", payload.to_string().as_bytes())
+}
+
+fn bedrock_stop(index: usize) -> Vec<u8> {
+    let payload = serde_json::json!({"contentBlockIndex": index});
+    crate::codec::eventstream::encode_frame("contentBlockStop", payload.to_string().as_bytes())
+}
+
+fn bedrock_reply_start(cap: usize) -> Relay {
+    let mut ctx = relay_ctx("anthropic", "bedrock", true);
+    ctx.translate_cap = cap;
+    let mut relay = Relay::new(ctx);
+    let start = crate::codec::eventstream::encode_frame("messageStart", br#"{"role":"assistant"}"#);
+    assert!(matches!(relay.feed(HOST, &start).0, Fed::Bytes(_)));
+    relay
+}
+
+fn reply_payloads(bytes: &[u8]) -> Vec<serde_json::Value> {
+    std::str::from_utf8(bytes)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect()
+}
+
+#[test]
+fn bedrock_redacted_blobs_are_joined_by_source_index_at_the_wire_stop() {
+    let cap = crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT;
+    let mut relay = bedrock_reply_start(cap);
+    for (index, fragment) in [(3, "YQ=="), (9, "opaque-fixture"), (3, "YmM=")] {
+        for chunk in bedrock_redacted(index, fragment).chunks(11) {
+            assert_eq!(relay.feed(HOST, chunk).0, Fed::Nothing);
+        }
+    }
+
+    let stop = bedrock_stop(3);
+    let Fed::Bytes(wire) = relay.feed(HOST, &stop).0 else {
+        panic!("the source stop must release the assembled block");
+    };
+    let payloads = reply_payloads(&wire);
+    assert_eq!(payloads.len(), 2);
+    assert_eq!(payloads[0]["type"], "content_block_start");
+    assert_eq!(payloads[0]["index"], 0);
+    assert_eq!(payloads[0]["content_block"]["type"], "redacted_thinking");
+    assert_eq!(payloads[0]["content_block"]["data"], "YWJj");
+    assert_eq!(payloads[1]["type"], "content_block_stop");
+    assert_eq!(payloads[1]["index"], 0);
+    assert_eq!(relay.feed(HOST, &stop).0, Fed::Nothing);
+
+    let mut rest = bedrock_stop(9);
+    rest.extend(crate::codec::eventstream::encode_frame(
+        "contentBlockDelta",
+        br#"{"contentBlockIndex":10,"delta":{"text":"Done."}}"#,
+    ));
+    rest.extend(bedrock_stop(10));
+    rest.extend(crate::codec::eventstream::encode_frame(
+        "messageStop",
+        br#"{"stopReason":"end_turn"}"#,
+    ));
+    rest.extend(crate::codec::eventstream::encode_frame(
+        "metadata",
+        br#"{"usage":{"inputTokens":5,"outputTokens":2}}"#,
+    ));
+    let Fed::Bytes(wire) = relay.feed(HOST, &rest).0 else {
+        panic!("the second redacted block and ordinary text must be visible");
+    };
+    let payloads = reply_payloads(&wire);
+    assert_eq!(payloads.len(), 5);
+    assert_eq!(payloads[0]["content_block"]["data"], "opaque-fixture");
+    assert_eq!(payloads[0]["index"], 1);
+    assert_eq!(payloads[1]["type"], "content_block_stop");
+    assert_eq!(payloads[2]["content_block"]["type"], "text");
+    assert_eq!(payloads[3]["delta"]["text"], "Done.");
+    assert_eq!(payloads[4]["type"], "content_block_stop");
+    let end = relay.end(HOST);
+    assert!(!end.failed);
+    assert!(end.dropped.is_empty());
+    assert_eq!(reply_payloads(&end.bytes)[1]["type"], "message_stop");
+}
+
+#[test]
+fn bedrock_invalid_second_redacted_blob_ends_the_relay_without_exposing_fragments() {
+    let cap = crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT;
+    let mut relay = bedrock_reply_start(cap);
+    assert_eq!(
+        relay.feed(HOST, &bedrock_redacted(3, "YQ==")).0,
+        Fed::Nothing
+    );
+    let second = bedrock_redacted(3, "INVALID-SECOND");
+    let Fed::Bytes(wire) = relay.feed(HOST, &second).0 else {
+        panic!("an ambiguous blob must produce a terminal frame");
+    };
+    let payloads = reply_payloads(&wire);
+    assert_eq!(payloads.len(), 1);
+    assert_eq!(payloads[0]["type"], "error");
+    assert_eq!(
+        payloads[0]["error"]["message"],
+        "ambiguous Bedrock redacted reasoning fragments"
+    );
+    assert_eq!(relay.feed(HOST, &bedrock_stop(3)).0, Fed::Nothing);
+    let end = relay.end(HOST);
+    assert!(end.failed);
+    assert!(end.bytes.is_empty());
+}
+
+#[test]
+fn bedrock_redacted_interleaves_cannot_emit_a_later_content_block_first() {
+    let cap = crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT;
+    for later_is_redacted in [false, true] {
+        let mut relay = bedrock_reply_start(cap);
+        assert_eq!(
+            relay.feed(HOST, &bedrock_redacted(3, "YQ==")).0,
+            Fed::Nothing
+        );
+
+        let mut later = if later_is_redacted {
+            assert_eq!(
+                relay.feed(HOST, &bedrock_redacted(9, "YmM=")).0,
+                Fed::Nothing
+            );
+            bedrock_stop(9)
+        } else {
+            let mut text = crate::codec::eventstream::encode_frame(
+                "contentBlockDelta",
+                br#"{"contentBlockIndex":9,"delta":{"text":"Later text."}}"#,
+            );
+            text.extend(bedrock_stop(9));
+            text
+        };
+        later.extend(bedrock_stop(3));
+        let Fed::Bytes(wire) = relay.feed(HOST, &later).0 else {
+            panic!("out-of-order content must produce a terminal frame");
+        };
+        let payloads = reply_payloads(&wire);
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["type"], "error");
+        assert_eq!(
+            payloads[0]["error"]["message"],
+            "Bedrock redacted reasoning blocks interleaved before contentBlockStop"
+        );
+        if later_is_redacted {
+            let cut = relay.cut(HOST, true);
+            assert!(cut.bytes.is_none());
+            assert_eq!(cut.reason, "stream-terminal-error");
+        } else {
+            let end = relay.end(HOST);
+            assert!(end.failed);
+            assert!(end.bytes.is_empty());
+        }
+    }
+}
+
+#[test]
+fn bedrock_redacted_block_can_wait_for_an_earlier_text_block_to_close() {
+    let cap = crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT;
+    for reverse_stops in [false, true] {
+        let mut relay = bedrock_reply_start(cap);
+        let text = crate::codec::eventstream::encode_frame(
+            "contentBlockDelta",
+            br#"{"contentBlockIndex":0,"delta":{"text":"First"}}"#,
+        );
+        let Fed::Bytes(wire) = relay.feed(HOST, &text).0 else {
+            panic!("ordinary text begins streaming immediately");
+        };
+        let payloads = reply_payloads(&wire);
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[0]["type"], "content_block_start");
+        assert_eq!(payloads[1]["delta"]["text"], "First");
+        assert_eq!(
+            relay.feed(HOST, &bedrock_redacted(1, "YQ==")).0,
+            Fed::Nothing
+        );
+
+        let tail = crate::codec::eventstream::encode_frame(
+            "contentBlockDelta",
+            br#"{"contentBlockIndex":0,"delta":{"text":" continues."}}"#,
+        );
+        let Fed::Bytes(wire) = relay.feed(HOST, &tail).0 else {
+            panic!("the earlier text block must continue streaming");
+        };
+        let payloads = reply_payloads(&wire);
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["delta"]["text"], " continues.");
+        assert_eq!(
+            relay.feed(HOST, &bedrock_redacted(1, "YmM=")).0,
+            Fed::Nothing
+        );
+
+        let indices = if reverse_stops { [1, 0] } else { [0, 1] };
+        let mut stops = bedrock_stop(indices[0]);
+        stops.extend(bedrock_stop(indices[1]));
+        let Fed::Bytes(wire) = relay.feed(HOST, &stops).0 else {
+            panic!("the stops must emit a complete block or a terminal error");
+        };
+        let payloads = reply_payloads(&wire);
+        assert_eq!(payloads[0]["type"], "content_block_stop");
+        assert_eq!(payloads[0]["index"], 0);
+        if reverse_stops {
+            assert_eq!(payloads.len(), 2);
+            assert_eq!(payloads[1]["type"], "error");
+            assert_eq!(
+                payloads[1]["error"]["message"],
+                "Bedrock redacted reasoning blocks interleaved before contentBlockStop"
+            );
+            assert!(relay.end(HOST).failed);
+        } else {
+            assert_eq!(payloads.len(), 3);
+            assert_eq!(payloads[1]["type"], "content_block_start");
+            assert_eq!(payloads[1]["index"], 1);
+            assert_eq!(payloads[1]["content_block"]["type"], "redacted_thinking");
+            assert_eq!(payloads[1]["content_block"]["data"], "YWJj");
+            assert_eq!(payloads[2]["type"], "content_block_stop");
+            assert_eq!(payloads[2]["index"], 1);
+            assert!(!relay.end(HOST).failed);
+        }
+    }
+}
+
+#[test]
+fn bedrock_unstopped_redacted_blobs_are_discarded_on_eof_or_transport_cut() {
+    let cap = crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT;
+    for cutoff in [false, true] {
+        let mut relay = bedrock_reply_start(cap);
+        assert_eq!(
+            relay.feed(HOST, &bedrock_redacted(3, "YQ==")).0,
+            Fed::Nothing
+        );
+        assert_eq!(
+            relay.feed(HOST, &bedrock_redacted(3, "YmM=")).0,
+            Fed::Nothing
+        );
+        assert_eq!(relay.feed(HOST, &bedrock_stop(9)).0, Fed::Nothing);
+        let bytes = if cutoff {
+            relay.cut(HOST, true).bytes.expect("native transport error")
+        } else {
+            let end = relay.end(HOST);
+            assert!(end.failed);
+            end.bytes
+        };
+        let payloads = reply_payloads(&bytes);
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["type"], "error");
+        if !cutoff {
+            assert_eq!(
+                payloads[0]["error"]["message"],
+                "Bedrock redacted reasoning block ended before contentBlockStop"
+            );
+        }
+    }
+}
+
+#[test]
+fn bedrock_redacted_staging_caps_bytes_and_items_across_source_blocks() {
+    for (fragment, count) in [("YQ==".repeat(40), 2), (String::new(), 20)] {
+        let mut relay = bedrock_reply_start(256);
+        let mut failure = None;
+        for index in 0..count {
+            let frame = bedrock_redacted(index, &fragment);
+            if let Fed::Bytes(wire) = relay.feed(HOST, &frame).0 {
+                assert!(index > 0);
+                failure = Some(reply_payloads(&wire));
+                break;
+            }
+        }
+        let payloads = failure.expect("redacted blocks share the staging budget");
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["type"], "error");
+        assert_eq!(
+            payloads[0]["error"]["message"],
+            "Bedrock redacted reasoning staging limit exceeded"
+        );
+        assert_eq!(relay.feed(HOST, &bedrock_stop(0)).0, Fed::Nothing);
+        let end = relay.end(HOST);
+        assert!(end.failed);
+        assert_eq!(end.stream_fault, Some("stream-translate-abort"));
+        assert!(end.bytes.is_empty());
+    }
+}
+
+#[test]
+fn bedrock_redacted_cap_retains_its_terminal_disposition_and_late_usage() {
+    for cutoff in [false, true] {
+        let mut relay = bedrock_reply_start(256);
+        let oversized = bedrock_redacted(0, &"YQ==".repeat(80));
+        let Fed::Bytes(wire) = relay.feed(HOST, &oversized).0 else {
+            panic!("the cap must produce a terminal frame");
+        };
+        let payloads = reply_payloads(&wire);
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(
+            payloads[0]["error"]["message"],
+            "Bedrock redacted reasoning staging limit exceeded"
+        );
+
+        let exception = crate::codec::eventstream::encode_exception_frame(
+            "InternalServerException",
+            "late upstream failure",
+        );
+        assert_eq!(relay.feed(HOST, &exception).0, Fed::Nothing);
+        let usage = crate::codec::eventstream::encode_frame(
+            "metadata",
+            br#"{"usage":{"inputTokens":5,"outputTokens":2}}"#,
+        );
+        assert_eq!(relay.feed(HOST, &usage).0, Fed::Nothing);
+        let usage = if cutoff {
+            let cut = relay.cut(HOST, true);
+            assert!(cut.bytes.is_none());
+            assert_eq!(cut.reason, "stream-translate-abort");
+            cut.usage
+        } else {
+            let end = relay.end(HOST);
+            assert!(end.failed);
+            assert!(end.bytes.is_empty());
+            assert_eq!(end.stream_fault, Some("stream-translate-abort"));
+            end.usage
+        };
+        let usage = usage.expect("valid late Bedrock metadata is still read");
+        assert_eq!((usage.input, usage.output), (5, 2));
+    }
+}
+
 /// Responses refusal events are mapped content: the actual relay carries each text delta into
 /// Chat's refusal field, without treating it as plain content or an unmapped wire-path loss.
 #[test]

@@ -46,6 +46,7 @@ pub mod handler;
 #[path = "map.gen.rs"]
 mod map;
 mod reader;
+pub(crate) mod redacted_stream;
 mod writer;
 
 use self::citations::{
@@ -459,7 +460,7 @@ const ET_CONTENT_BLOCK_START: &str = "contentBlockStart";
 const ET_CONTENT_BLOCK_DELTA: &str = "contentBlockDelta";
 const ET_CONTENT_BLOCK_STOP: &str = "contentBlockStop";
 const ET_MESSAGE_STOP: &str = "messageStop";
-const ET_METADATA: &str = "metadata";
+pub(super) const ET_METADATA: &str = "metadata";
 
 /// The `metadata`-frame `metrics` object and its `latencyMs`, the stream's end-to-end latency
 /// (injected by `BedrockStreamFraming::inject_streaming_metrics`).
