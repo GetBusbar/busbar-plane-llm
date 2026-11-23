@@ -485,19 +485,23 @@ const STREAM_ERR_CODE_RATE_LIMIT: &str = "rate_limit_exceeded";
 
 /// Breaker class for an inline mid-stream `{"error":{...}}` chunk, from `error.code` / `error.type`.
 fn stream_inline_error_class(error_type: Option<&str>, code: Option<&str>) -> StatusClass {
-    let signal = code.filter(|c| !c.is_empty()).or(error_type);
-    match signal {
-        Some(crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH) => StatusClass::ContextLength,
-        Some(STREAM_ERR_CODE_RATE_LIMIT)
-        | Some(ERR_TYPE_RATE_LIMIT)
-        | Some(ERR_TYPE_INSUFFICIENT_QUOTA) => StatusClass::RateLimit,
-        Some(ERR_TYPE_AUTHENTICATION) | Some(ERR_TYPE_PERMISSION) => StatusClass::Auth,
-        Some(ERR_TYPE_OVERLOADED) => StatusClass::Overloaded,
-        Some(ERR_TYPE_INVALID_REQUEST) | Some(ERR_TYPE_NOT_FOUND) => StatusClass::ClientError,
-        Some(ERR_TYPE_SERVER_ERROR) => StatusClass::ServerError,
-        Some(_unrecognized) => StatusClass::ServerError,
-        None => StatusClass::ServerError,
-    }
+    let recognized = |signal: &str| {
+        Some(match signal {
+            crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH => StatusClass::ContextLength,
+            STREAM_ERR_CODE_RATE_LIMIT | ERR_TYPE_RATE_LIMIT => StatusClass::RateLimit,
+            ERR_TYPE_INSUFFICIENT_QUOTA => StatusClass::Billing,
+            crate::codec::dialect::CODE_INVALID_API_KEY
+            | ERR_TYPE_AUTHENTICATION
+            | ERR_TYPE_PERMISSION => StatusClass::Auth,
+            ERR_TYPE_OVERLOADED => StatusClass::Overloaded,
+            ERR_TYPE_INVALID_REQUEST | ERR_TYPE_NOT_FOUND => StatusClass::ClientError,
+            ERR_TYPE_SERVER_ERROR => StatusClass::ServerError,
+            _ => return None,
+        })
+    };
+    code.and_then(recognized)
+        .or_else(|| error_type.and_then(recognized))
+        .unwrap_or(StatusClass::ServerError)
 }
 
 /// OpenAI reader implementation.

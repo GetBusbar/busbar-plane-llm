@@ -3291,6 +3291,33 @@ fn test_read_request_array_input_no_unwrap() {
     assert_eq!(ir.messages[1].role, crate::codec::ir::IrRole::Assistant);
 }
 
+#[test]
+fn malformed_client_images_are_client_errors_in_whole_and_streamed_responses() {
+    for code in [
+        "invalid_base64_image",
+        "invalid_image_format",
+        "unsupported_image_media_type",
+    ] {
+        let body = serde_json::json!({
+            "status":"failed","error":{"code":code,"message":"Invalid image"}
+        });
+        let err = ResponsesReader
+            .read_response(crate::codec::test_host::HOST, &body)
+            .expect_err("failed response");
+        assert_eq!(err.class, StatusClass::ClientError);
+        assert_eq!(err.provider_signal.as_deref(), Some(code));
+        let event = serde_json::json!({"type":"response.failed","response":body});
+        let events = ResponsesReader.read_response_events(
+            crate::codec::test_host::HOST,
+            EVT_RESPONSE_FAILED,
+            &event,
+            &mut crate::codec::ir::StreamDecodeState::default(),
+        );
+        assert!(events.iter().any(|event| matches!(event, IrStreamEvent::Error(error)
+            if error.class == StatusClass::ClientError && error.provider_signal.as_deref() == Some(code))));
+    }
+}
+
 /// A `response.failed` terminal event with NO nested `response`
 #[test]
 fn test_failed_event_without_body_surfaces_error() {

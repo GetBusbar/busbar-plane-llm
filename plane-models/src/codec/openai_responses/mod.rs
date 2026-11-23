@@ -679,12 +679,19 @@ fn class_for_response_failed(signal: &str) -> StatusClass {
         crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH | ERR_CODE_STRING_ABOVE_MAX => {
             StatusClass::ContextLength
         }
-        "invalid_prompt" => StatusClass::ClientError,
-        ERR_TYPE_SERVER_ERROR | ERR_TYPE_OVERLOADED => StatusClass::ServerError,
-        other => {
-            let _ = other;
-            StatusClass::ServerError
-        }
+        "invalid_prompt"
+        | "empty_image_file"
+        | "image_file_too_large"
+        | "image_parse_error"
+        | "image_too_large"
+        | "image_too_small"
+        | "invalid_base64_image"
+        | "invalid_image"
+        | "invalid_image_format"
+        | "invalid_image_mode"
+        | "invalid_image_url"
+        | "unsupported_image_media_type" => StatusClass::ClientError,
+        _ => StatusClass::ServerError,
     }
 }
 

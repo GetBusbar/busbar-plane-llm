@@ -5462,7 +5462,23 @@ fn test_stream_inline_error_chunk_surfaces_ir_error() {
 /// bucket (the lane recovers via cooldown rather than being permanently penalized).
 #[test]
 fn test_stream_inline_error_class_derivation() {
-    let cases: [(serde_json::Value, StatusClass); 4] = [
+    let cases = [
+        (
+            serde_json::json!({"error":{"code":"invalid_api_key","type":"invalid_request_error"}}),
+            StatusClass::Auth,
+        ),
+        (
+            serde_json::json!({"error":{"code":"invalid_api_key"}}),
+            StatusClass::Auth,
+        ),
+        (
+            serde_json::json!({"error":{"type":"invalid_request_error","code":"invalid_value"}}),
+            StatusClass::ClientError,
+        ),
+        (
+            serde_json::json!({"error":{"type":"insufficient_quota","code":"insufficient_quota"}}),
+            StatusClass::Billing,
+        ),
         (
             serde_json::json!({"error": {"type": ERR_TYPE_RATE_LIMIT, "message": "slow down"}}),
             StatusClass::RateLimit,
@@ -5494,7 +5510,10 @@ fn test_stream_inline_error_class_derivation() {
         );
         match evs.as_slice() {
             [IrStreamEvent::Error(err)] => {
-                assert_eq!(err.class, expect, "wrong class for {chunk}: {evs:?}")
+                assert_eq!(err.class, expect, "wrong class for {chunk}: {evs:?}");
+                if let Some(code) = chunk["error"]["code"].as_str() {
+                    assert_eq!(err.provider_signal.as_deref(), Some(code));
+                }
             }
             other => panic!("expected one Error for {chunk}, got {other:?}"),
         }
