@@ -148,7 +148,7 @@ http {
 }
 EOF
 tp_nginx pathmap "$mconf"
-tp_wait_http "http://127.0.0.1:$MAPPED/" 30 || tp_die "the provider-side path map did not come up"
+tp_wait_http "http://127.0.0.1:$MAPPED/" 30 "$TP_NGINX_LAST" || tp_die "the provider-side path map did not come up"
 tp_engine openai "$DATA" "$ADMIN" \
   "openai:
   protocol: openai
@@ -244,7 +244,7 @@ http {
 EOF
 )
 tp_nginx subject "$nconf"
-tp_wait_http "http://127.0.0.1:$PROXY/" 30 || tp_die "the harness proxy did not come up"
+tp_wait_http "http://127.0.0.1:$PROXY/" 30 "$TP_NGINX_LAST" || tp_die "the harness proxy did not come up"
 leg subject "http://127.0.0.1:$PROXY/v1"
 docker logs "tp-engine-openai-$DATA" > "$CONFORMANCE_OUT/engine.log" 2>&1 || true
 docker logs "tp-engine-responses-$RESPONSES_DATA" > "$CONFORMANCE_OUT/engine-responses.log" 2>&1 || true

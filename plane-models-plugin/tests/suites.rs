@@ -237,6 +237,45 @@ fn the_image_states_its_members_groups_and_legacy_classes() {
     assert_eq!(legacy, expected);
 }
 
+/// GENERIC UNITS (D_UNIT_SUM): the admitted image states exactly one unit sum, `tokens`, over its four
+/// token classes, each one of its declared usage classes, as the engine's loader reads it.
+#[test]
+fn the_image_states_the_tokens_sum_over_its_token_classes() {
+    use busbar_plugin_abi::plane::tag as t;
+    use busbar_plugin_abi::unit_sum;
+    let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
+        &busbar_plane_models::PLUGIN,
+        FakeNeeds::new(),
+    )
+    .expect("admitted");
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("describe");
+    // A D_USAGE_CLASS body is the UsageClassRec followed by the class text.
+    let head = std::mem::size_of::<busbar_plugin_abi::plane::UsageClassRec>();
+    let declared: Vec<String> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == t::D_USAGE_CLASS)
+        .map(|(_, bytes)| String::from_utf8(bytes[head..].to_vec()).expect("class text"))
+        .collect();
+    let sums: Vec<&Vec<u8>> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == t::D_UNIT_SUM)
+        .map(|(_, bytes)| bytes)
+        .collect();
+    assert_eq!(sums.len(), 1, "one unit sum");
+    let sum = unit_sum::read(sums[0], &|class| declared.iter().any(|d| d == class))
+        .expect("a loadable sum");
+    assert_eq!(sum.name, "tokens");
+    assert_eq!(
+        sum.classes.collect::<Result<Vec<_>, _>>(),
+        Ok(vec!["input", "output", "cache_read", "cache_write"])
+    );
+}
+
 /// MONEY-DECLARED-UNITS (DESIGN-REFINE point 8): the image states its money units per route
 /// (D_ROUTE_CHARGES) only where they differ from every declared class: the two token counts, each
 /// with no name (a counted unit, never priced, never refused for a budget). Every paid route states
