@@ -30,7 +30,7 @@ use busbar_plugin_abi::need::ChainBytes;
 use busbar_plugin_abi::plane::{
     self, tag, AttemptRec, AuditRec, Forward, PlaneReq, RefusalRec, Respond, Target, UsageRec,
 };
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_abi::plugin::{BootLines, Describe, Endpoints, Lanes, Open};
 use busbar_plugin_abi::records::{settled, tag as rtag, Full, Out, Records, U32Rec, Writer};
 use busbar_plugin_abi::types::Bytes;
 use busbar_plugin_abi::Plane;
@@ -256,6 +256,20 @@ impl Open for Llm {
 
     fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
         migrate::settle(config).map(|_| ())
+    }
+
+    /// D295: the boot lines this bag means (models, exhaustion policies, the summary and the pools), over the
+    /// lanes core holds. Core ran `check` over this same bag first; a bag that does not settle narrates nothing.
+    fn narrate(
+        _h: &Host,
+        config: &[u8],
+        lanes: Lanes<'_>,
+        lines: &mut BootLines<'_>,
+    ) -> Result<(), Full> {
+        match migrate::settle(config) {
+            Ok(settled) => crate::narrate::narrate(&settled.settings.pools, lanes, lines),
+            Err(_) => Ok(()),
+        }
     }
 
     fn describe(d: &mut Describe<'_>) {
