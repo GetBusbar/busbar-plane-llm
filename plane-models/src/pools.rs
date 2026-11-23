@@ -65,7 +65,7 @@ pub const MEMBERS: &str = "members";
 
 /// The words core reserves at the top of every plane section (core `docs/configuration.md`, "Reserved at
 /// the top of every plane section" and the section-wide `rate_card`/`fees`): core's, skipped here.
-pub const CORE_RESERVED: &[&str] = &[
+const CORE_RESERVED: &[&str] = &[
     "hooks",
     "upstream_credentials",
     "usage_observations",

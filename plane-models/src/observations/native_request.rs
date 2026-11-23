@@ -77,7 +77,7 @@ pub struct Continuation<'a> {
 ///
 /// The already parsed envelope must still agree with these exact body bytes. Answers whether the
 /// body goes out as the caller sent it (its model is the selected lane's wire model).
-pub fn check_create(
+fn check_create(
     lane: &Lane,
     opt_in: &NativeModel,
     create: &Create,
@@ -145,7 +145,7 @@ const CREATE_TARGET: &str = "/v1beta/interactions";
 /// The runtime must verify the operation's ID owns `binding` before calling. This
 /// helper checks route/account/model/tier consistency but does not perform lookup.
 /// A changed configuration is refused; it never silently chooses a failover lane.
-pub fn check_stored(
+fn check_stored(
     lane: &Lane,
     opt_in: &NativeModel,
     binding: &Binding,
