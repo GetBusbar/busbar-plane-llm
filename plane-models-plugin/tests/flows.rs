@@ -77,8 +77,8 @@ impl Told {
                 self.model = Some(model.to_owned());
             }
             PlaneOut::Want(code, FactRef::U(n)) if code == p::W_STREAM => self.stream = n == 1,
-            PlaneOut::Want(code, FactRef::U(n)) if code == p::W_MAX_TOKENS => {
-                self.max_tokens = Some(n);
+            PlaneOut::ProjectField("max_tokens", cap) => {
+                self.max_tokens = Some(cap.parse().expect("a decimal cap"));
             }
             PlaneOut::Fact(code, FactRef::U(n)) if code == p::F_PROBE_OK => self.probe_ok = Some(n),
             PlaneOut::UpMethod(method) => self.up_method = Some(method.to_owned()),
@@ -341,7 +341,9 @@ fn a_cross_dialect_request_is_forwarded_written_for_the_member_and_answered_in_t
     );
     assert!(flight.told.forward, "the arrival is forwarded");
     assert_eq!(flight.told.model.as_deref(), Some("claude"));
-    assert_eq!(flight.told.max_tokens, Some(64));
+    // The cap is no routing want: it is stated only in the hook projection, which this arrival
+    // did not ask for.
+    assert_eq!(flight.told.max_tokens, None);
     assert!(!flight.told.stream);
     assert!(flight.told.status.is_none(), "nothing answered yet");
 
@@ -1220,6 +1222,7 @@ fn interactions_create_projects_the_native_prompt_only_when_requested() {
         };
         let mut facts = std::collections::BTreeMap::new();
         let mut model = None;
+        let mut fields = std::collections::BTreeMap::new();
         let mut conversation = None;
         let session = port
             .request(&req, body, &mut |out| match out {
@@ -1227,6 +1230,9 @@ fn interactions_create_projects_the_native_prompt_only_when_requested() {
                     facts.insert(key, n);
                 }
                 PlaneOut::Fact(fact::PJ_MODEL, FactRef::Text(s)) => model = Some(s.to_owned()),
+                PlaneOut::ProjectField(name, value) => {
+                    fields.insert(name.to_owned(), value.to_owned());
+                }
                 PlaneOut::Conversation(bytes) => {
                     conversation = Some(serde_json::from_slice::<Value>(bytes).unwrap())
                 }
@@ -1235,7 +1241,9 @@ fn interactions_create_projects_the_native_prompt_only_when_requested() {
             .unwrap();
         port.end(session, &mut |_| {}).unwrap();
         if flags == 0 {
-            assert!(facts.is_empty() && model.is_none() && conversation.is_none());
+            assert!(
+                facts.is_empty() && fields.is_empty() && model.is_none() && conversation.is_none()
+            );
         } else {
             assert_eq!(model.as_deref(), Some("gemini-pinned"));
             assert_eq!(facts[&fact::PJ_TOTAL_CHARS], 4);
@@ -1243,7 +1251,7 @@ fn interactions_create_projects_the_native_prompt_only_when_requested() {
             assert_eq!(facts[&fact::PJ_MESSAGE_COUNT], 1);
             assert_eq!(facts[&fact::PJ_TOOL_COUNT], 0);
             assert_eq!(facts[&fact::PJ_STREAM], 1);
-            assert_eq!(facts[&fact::PJ_MAX_TOKENS], 17);
+            assert_eq!(fields["max_tokens"], "17");
             assert_eq!(facts[&fact::PJ_TEXT_COMPLETE], complete);
             assert_eq!(
                 conversation.unwrap(),

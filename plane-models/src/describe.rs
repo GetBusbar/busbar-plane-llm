@@ -59,6 +59,11 @@ pub(crate) const METHODS: u64 = plane::M_REQUEST
 /// dialect the caller spoke and the operation it asked for. Core copies them, opaque, into the
 /// attributes of its `forward` span.
 pub(crate) const LABEL_FACTS: &[(u32, &str)] = &[(FACT_INGRESS, "ingress"), (FACT_OP, "op")];
+/// The request field the client's output cap is stated under (PROJECT_FIELD, decimal text), the name a
+/// hook reads it by.
+pub(crate) const FIELD_MAX_TOKENS: &str = "max_tokens";
+/// The projection keys this plane declares (D_PROJECT_KEY) and may state on RQ_PROJECT as PROJECT_FIELD.
+pub(crate) const PROJECT_KEYS: &[&str] = &[FIELD_MAX_TOKENS];
 /// The fact key of `ingress`.
 pub(crate) const FACT_INGRESS: u32 = plane::FACT_KEY_FIRST;
 /// The fact key of `op`.
@@ -415,6 +420,9 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
             flags: plane::FK_TEXT | source,
         };
         d.item(tag::D_FACT_KEY, &body_of(&rec, name.as_bytes()));
+    }
+    for key in PROJECT_KEYS {
+        d.item_text(tag::D_PROJECT_KEY, key);
     }
     for route in ROUTES {
         let rec = RouteRec {
