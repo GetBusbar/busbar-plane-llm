@@ -972,14 +972,16 @@ mod native_origin_tests;
 
 /// A refused request body's 400 carries the parser's own words where the parser refuses the body
 /// (ERROR-TEXT GOLDENS, DES-PLANE-JSON r3 §4.1: the text every request reader gives), the reader's
-/// refusal otherwise. Cold: only a refused body is read again, for its text.
+/// refusal otherwise. Cold: only a refused body is read again, for its text. Read as the trait's
+/// default reader reads it (a `Value`): `IgnoredAny` skips string bytes unchecked, so it would pass a
+/// body that is not UTF-8 and lose the parser's text for it.
 #[cold]
 #[inline(never)]
 fn parser_refusal(
     body: &[u8],
     refused: crate::codec::proto_codec::BodyRefused,
 ) -> crate::codec::proto_codec::BodyRefused {
-    serde_json::from_slice::<serde::de::IgnoredAny>(body)
+    serde_json::from_slice::<serde_json::Value>(body)
         .map_or_else(crate::codec::proto_codec::BodyRefused::Tree, |_| refused)
 }
 
