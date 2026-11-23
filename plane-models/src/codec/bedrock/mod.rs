@@ -408,7 +408,7 @@ fn attach_bedrock_error_headers(
 
 /// Map a mid-stream `IrError` to the ConverseStream output-union member name the SDK decoder
 /// recognizes, plus the message.
-fn bedrock_stream_exception_for(err: &crate::codec::protocol::IrError) -> (&'static str, String) {
+fn bedrock_stream_exception_for(err: &crate::codec::protocol::IrError) -> (&'static str, &str) {
     let exception_name = match err.class {
         StatusClass::RateLimit => EXC_THROTTLING,
         StatusClass::Overloaded => EXC_SERVICE_UNAVAILABLE,
@@ -419,11 +419,7 @@ fn bedrock_stream_exception_for(err: &crate::codec::protocol::IrError) -> (&'sta
         | StatusClass::ServerError
         | StatusClass::Network => EXC_INTERNAL_SERVER,
     };
-    // TODO(cold): a stream exception frame owns its message.
-    let message = err
-        .provider_signal
-        .clone()
-        .unwrap_or_else(|| exception_name.to_string());
+    let message = err.provider_signal.as_deref().unwrap_or(exception_name);
     (exception_name, message)
 }
 
@@ -1736,12 +1732,7 @@ impl super::proto_codec::StreamFraming for BedrockStreamFraming {
         if event_type != ET_METADATA {
             return;
         }
-        if let Some(mut tree) = legacy::to_contract(data) {
-            ensure_metrics(&mut tree, elapsed_ms);
-            if let Some(updated) = legacy::from_contract(&tree) {
-                *data = updated;
-            }
-        }
+        ensure_serde_metrics(data, elapsed_ms);
     }
 
     fn on_combined_stop_delta(
@@ -1885,11 +1876,11 @@ impl BedrockWriter {
 
 /// Wrap one non-stream `IrResponse` into a ConverseStream binary `eventstream`
 pub fn bedrock_response_to_eventstream(
-    host: &dyn crate::codec::cells::CodecHost,
+    _host: &dyn crate::codec::cells::CodecHost,
     ir: &crate::codec::ir::IrResponse,
     elapsed_ms: Option<u64>,
 ) -> Vec<u8> {
-    use crate::codec::ir::{IrBlock, IrBlockMeta, IrDelta, IrStreamEvent, IrUsage};
+    use crate::codec::ir::IrBlock;
     if ir.audio.is_some() {
         crate::codec::drops::writer_drop!(
             crate::codec::drops::wire("choices[].message.audio"),
@@ -1898,138 +1889,91 @@ pub fn bedrock_response_to_eventstream(
             "dropping native Chat audio on Bedrock stream synthesis: no native output-audio member"
         );
     }
-    let writer = BedrockWriter::new();
-    let mut out: Vec<u8> = Vec::new();
-
-    let push = |ev: &IrStreamEvent, out: &mut Vec<u8>| {
-        for (event_type, mut payload) in writer.events_tree(host, ev) {
-            if event_type == ET_METADATA {
-                ensure_metrics(&mut payload, elapsed_ms);
-            }
-            crate::codec::eventstream::write_frame(&event_type, out, |out| {
-                busbar_contract::json::to_writer(out, &payload).is_ok()
-            });
-        }
-    };
-
-    push(
-        &IrStreamEvent::MessageStart {
-            role: ir.role,
-            usage: None,
-            id: None,
-            created: None,
-            model: ir.model.clone(),
-        },
-        &mut out,
-    );
-
+    let mut out = Vec::new();
+    write_stream_frame(ET_MESSAGE_START, &mut out, |obj| {
+        obj.str(keys::ROLE, keys::ASSISTANT);
+    });
     let mut index = 0usize;
+    let mut has_tool = false;
     for (source_index, block) in ir.content.iter().enumerate() {
         let _origin = crate::codec::drops::block_scope(ir.block_origins.response.get(source_index));
         match block {
             IrBlock::Text {
                 text, citations, ..
             } => {
-                push(
-                    &IrStreamEvent::BlockStart {
-                        index,
-                        block: IrBlockMeta::Text,
-                        refusal: false,
-                    },
-                    &mut out,
-                );
-                push(
-                    &IrStreamEvent::BlockDelta {
-                        index,
-                        delta: IrDelta::TextDelta(text.clone()),
-                    },
-                    &mut out,
-                );
-
-                if !citations.is_empty() {
-                    push(
-                        &IrStreamEvent::BlockDelta {
-                            index,
-                            delta: IrDelta::CitationsDelta(citations.clone()),
-                        },
-                        &mut out,
-                    );
+                write_stream_delta(index, &mut out, |delta| delta.str(keys::TEXT, text));
+                for citation in citations {
+                    // Shared projection retains citation validation and drop diagnostics.
+                    if let Some(citation) = write_bedrock_citation(citation) {
+                        write_stream_delta(index, &mut out, |delta| {
+                            if let Some(out) = delta.key(keys::CITATION) {
+                                let _ = busbar_contract::json::to_writer(out, &citation);
+                            }
+                        });
+                    } else {
+                        crate::codec::drops::writer_drop!(
+                            crate::codec::drops::TEXT,
+                            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                            [],
+                            "dropping a streamed citation on a bedrock egress: it carried no \
+                             title, url, quoted text or resolvable character location, so there \
+                             is no populated member for the Converse `citation` delta union"
+                        );
+                    }
                 }
-                push(&IrStreamEvent::BlockStop { index }, &mut out);
-                index += 1;
             }
             IrBlock::ToolUse {
                 id, name, input, ..
             } => {
-                push(
-                    &IrStreamEvent::BlockStart {
-                        index,
-                        block: IrBlockMeta::ToolUse {
-                            id: id.clone(),
-                            name: name.clone(),
-                        },
-                        refusal: false,
-                    },
-                    &mut out,
-                );
-                push(
-                    &IrStreamEvent::BlockDelta {
-                        index,
-                        delta: IrDelta::InputJsonDelta(
-                            crate::codec::dialect::tool_arguments_to_string(input),
-                        ),
-                    },
-                    &mut out,
-                );
-                push(&IrStreamEvent::BlockStop { index }, &mut out);
-                index += 1;
+                has_tool = true;
+                write_stream_frame(ET_CONTENT_BLOCK_START, &mut out, |obj| {
+                    obj.u64(CONTENT_BLOCK_INDEX, index as u64);
+                    if let Some(mut start) = obj.obj(keys::START) {
+                        if let Some(mut tool) = start.obj(TOOL_USE_CAMEL) {
+                            tool.str(keys::NAME, name);
+                            tool.str(TOOL_USE_ID, id);
+                            tool.close();
+                        }
+                        start.close();
+                    }
+                });
+                write_stream_delta(index, &mut out, |delta| {
+                    if let Some(mut tool) = delta.obj(TOOL_USE_CAMEL) {
+                        crate::codec::dialect::write_tool_arguments(&mut tool, keys::INPUT, input);
+                        tool.close();
+                    }
+                });
             }
-
             IrBlock::Thinking {
                 text,
                 signature,
                 redacted,
-                kind,
                 ..
             } => {
-                push(
-                    &IrStreamEvent::BlockStart {
-                        index,
-                        block: IrBlockMeta::Thinking { kind: *kind },
-                        refusal: false,
-                    },
-                    &mut out,
-                );
-                if *redacted {
-                    push(
-                        &IrStreamEvent::BlockDelta {
-                            index,
-                            delta: IrDelta::RedactedReasoningDelta(text.clone()),
-                        },
-                        &mut out,
-                    );
-                } else {
-                    push(
-                        &IrStreamEvent::BlockDelta {
-                            index,
-                            delta: IrDelta::ThinkingDelta(text.clone()),
-                        },
-                        &mut out,
-                    );
-                    if let Some(sig) = signature {
-                        push(
-                            &IrStreamEvent::BlockDelta {
-                                index,
-                                delta: IrDelta::SignatureDelta(sig.clone()),
+                write_stream_delta(index, &mut out, |delta| {
+                    if let Some(mut reasoning) = delta.obj(REASONING_CONTENT) {
+                        reasoning.str(
+                            if *redacted {
+                                REDACTED_CONTENT
+                            } else {
+                                keys::TEXT
                             },
-                            &mut out,
+                            text,
                         );
+                        reasoning.close();
+                    }
+                });
+                if !redacted {
+                    if let Some(signature) = signature {
+                        write_stream_delta(index, &mut out, |delta| {
+                            if let Some(mut reasoning) = delta.obj(REASONING_CONTENT) {
+                                reasoning.str(keys::SIGNATURE, signature);
+                                reasoning.close();
+                            }
+                        });
                     }
                 }
-                push(&IrStreamEvent::BlockStop { index }, &mut out);
-                index += 1;
             }
-
             block @ (IrBlock::ToolResult { .. }
             | IrBlock::Image { .. }
             | IrBlock::Media { .. }
@@ -2041,39 +1985,171 @@ pub fn bedrock_response_to_eventstream(
                     [],
                     "dropping an answer block on Bedrock stream synthesis: no native delta member"
                 );
+                continue;
             }
         }
+        write_stream_frame(ET_CONTENT_BLOCK_STOP, &mut out, |obj| {
+            obj.u64(CONTENT_BLOCK_INDEX, index as u64);
+        });
+        index += 1;
     }
-
-    let default_stop_reason = if ir
-        .content
-        .iter()
-        .any(|b| matches!(b, IrBlock::ToolUse { .. }))
-    {
+    let default_stop_reason = if has_tool {
         crate::codec::ir::IrStopReason::ToolUse
     } else {
         crate::codec::ir::IrStopReason::EndTurn
     };
-    push(
-        &IrStreamEvent::MessageDelta {
-            stop_reason: ir.stop_reason.or(Some(default_stop_reason)),
-            usage: IrUsage::default(),
-            stop_sequence: None,
-
-            stop_detail: ir.stop_detail.clone(),
-        },
-        &mut out,
-    );
-    push(
-        &IrStreamEvent::MessageDelta {
-            stop_reason: None,
-            usage: ir.usage.clone(),
-            stop_sequence: None,
-            stop_detail: None,
-        },
-        &mut out,
-    );
+    write_stream_frame(ET_MESSAGE_STOP, &mut out, |obj| {
+        obj.str(
+            STOP_REASON,
+            stop_reason_reverse_detailed(
+                ir.stop_reason.unwrap_or(default_stop_reason),
+                ir.stop_detail.as_ref(),
+            ),
+        );
+    });
+    write_stream_frame(ET_METADATA, &mut out, |obj| {
+        if let Some(mut metrics) = obj.obj(FIELD_METRICS) {
+            metrics.u64(FIELD_LATENCY_MS, elapsed_ms.unwrap_or(0));
+            metrics.close();
+        }
+        write_stream_usage(obj, &ir.usage);
+    });
     out
+}
+
+/// Write a projected payload directly after its eventstream headers in the operation output.
+fn write_stream_frame(
+    event_type: &str,
+    out: &mut Vec<u8>,
+    payload: impl FnOnce(&mut crate::codec::wire::Obj<'_, '_>),
+) {
+    crate::codec::eventstream::write_frame(event_type, out, |out| {
+        let mut obj = crate::codec::wire::Obj::open(out);
+        payload(&mut obj);
+        obj.close();
+        true
+    });
+}
+
+/// A borrowed delta and its dense wire index, written in the tree writer's key order.
+fn write_stream_delta(
+    index: usize,
+    out: &mut Vec<u8>,
+    payload: impl FnOnce(&mut crate::codec::wire::Obj<'_, '_>),
+) {
+    write_stream_frame(ET_CONTENT_BLOCK_DELTA, out, |obj| {
+        obj.u64(CONTENT_BLOCK_INDEX, index as u64);
+        if let Some(mut delta) = obj.obj(keys::DELTA) {
+            payload(&mut delta);
+            delta.close();
+        }
+    });
+}
+
+/// Metadata's borrowed served tier and exact usage. Counts use the IR's authoritative exact
+/// projections, including null refusals and exact cache classes.
+fn write_stream_usage(
+    obj: &mut crate::codec::wire::Obj<'_, '_>,
+    usage: &crate::codec::ir::IrUsage,
+) {
+    if let Some(word) = usage
+        .detail
+        .service_tier
+        .as_deref()
+        .and_then(|tier| crate::codec::carry::word_out(map::WORDS_SERVICE_TIER, tier))
+    {
+        if let Some(mut tier) = obj.obj(SERVICE_TIER_CAMEL) {
+            tier.str(keys::TYPE, word);
+            tier.close();
+        }
+    }
+    if let Some(mut fields) = obj.obj(keys::USAGE) {
+        if usage.detail.cache_creation_1h_input_tokens.is_some()
+            || usage.detail.cache_creation_5m_input_tokens.is_some()
+        {
+            if let Some(mut details) = fields.arr(CACHE_DETAILS) {
+                for (count, ttl) in [
+                    (usage.detail.cache_creation_1h_input_tokens, CACHE_TTL_1H),
+                    (usage.detail.cache_creation_5m_input_tokens, CACHE_TTL_5M),
+                ] {
+                    if let Some(count) = count {
+                        let mut detail = details.obj();
+                        detail.u64(INPUT_TOKENS_CAMEL, count);
+                        detail.str(TTL, ttl);
+                        detail.close();
+                    }
+                }
+                details.close();
+            }
+        }
+        for (class, key, whole) in [
+            (
+                "cache_read",
+                CACHE_READ_INPUT_TOKENS,
+                usage.cache_read_input_tokens,
+            ),
+            (
+                "cache_write",
+                CACHE_WRITE_INPUT_TOKENS,
+                usage.cache_creation_input_tokens,
+            ),
+        ] {
+            if let Some(exact) = usage
+                .detail
+                .exact_counts
+                .as_ref()
+                .and_then(|counts| counts.get(class))
+            {
+                fields.num(key, crate::codec::wire::NumOut::Count(*exact));
+            } else if let Some(whole) = whole {
+                fields.num(key, usage.wire_count_out(class, whole));
+            }
+        }
+        fields.num(
+            INPUT_TOKENS_CAMEL,
+            usage.wire_count_out("input", usage.input_tokens),
+        );
+        fields.num(
+            OUTPUT_TOKENS_CAMEL,
+            usage.wire_count_out("output", usage.output_tokens),
+        );
+        fields.num(
+            TOTAL_TOKENS_CAMEL,
+            usage.wire_total_out(
+                &["input", "output", "cache_read", "cache_write"],
+                usage
+                    .input_tokens
+                    .saturating_add(usage.output_tokens)
+                    .saturating_add(usage.cache_read_input_tokens.unwrap_or(0))
+                    .saturating_add(usage.cache_creation_input_tokens.unwrap_or(0)),
+            ),
+        );
+        fields.close();
+    }
+}
+
+/// Preserve an upstream integer latency or fill the metadata object in place at the serde boundary.
+fn ensure_serde_metrics(value: &mut serde_json::Value, elapsed_ms: Option<u64>) {
+    if value
+        .get(FIELD_METRICS)
+        .and_then(|m| m.get(FIELD_LATENCY_MS))
+        .is_some_and(|ms| ms.is_u64() || ms.is_i64())
+    {
+        return;
+    }
+    if let Some(obj) = value.as_object_mut() {
+        let metrics = obj.entry(FIELD_METRICS).or_insert(serde_json::Value::Null);
+        if !metrics.is_object() {
+            *metrics = serde_json::Value::Object(Default::default());
+        }
+        if let Some(metrics) = metrics.as_object_mut() {
+            metrics.clear();
+            metrics.insert(
+                String::from(FIELD_LATENCY_MS),
+                serde_json::Value::from(elapsed_ms.unwrap_or(0)),
+            );
+        }
+    }
 }
 
 /// A `metrics` object carrying `latencyMs`, the one member the Converse `metrics` shape has.
