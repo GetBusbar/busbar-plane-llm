@@ -779,8 +779,12 @@ impl Flight {
 
     /// Core's walk reached a member speaking `dialect`: what the plane told core, declined or not.
     fn attempt(&mut self, dialect: &str, model: &str) -> Told {
+        self.attempt_at(0, dialect, model)
+    }
+
+    fn attempt_at(&mut self, attempt: u32, dialect: &str, model: &str) -> Told {
         let target = TargetIn {
-            attempt: 0,
+            attempt,
             flags: 0,
             dialect,
             model,
@@ -1425,6 +1429,64 @@ fn gemini_embeddings_are_the_documents_embed_responses() {
         json!([{"values": [0.25, 0.125]}, {"values": [0.75, 0.5]}]),
         "one embedding per request, in order: {body}"
     );
+}
+
+#[test]
+fn a_native_gemini_embedding_batch_keeps_its_shape_on_fallback() {
+    let port = port(br#"{"format":2,"limits":{"request_body_max_bytes":512}}"#);
+    let mut flight = Flight::forwarded(
+        &port,
+        &post(
+            route::GEMINI_BETA,
+            "/v1beta/models/emb:batchEmbedContents",
+            &json!({"requests": [
+                {"model": "models/emb", "content": {"parts": [{"text": "alpha"}]},
+                 "embedContentConfig": {"taskType": "RETRIEVAL_QUERY"}},
+                {"model": "models/emb", "content": {"parts": [{"text": "beta"}]},
+                 "embedContentConfig": {"taskType": "RETRIEVAL_DOCUMENT", "title": "Beta"}}
+            ]}),
+        ),
+    );
+    let oversized = flight.attempt_at(0, "gemini", &"long-embedding-model".repeat(16));
+    assert!(oversized.up_path.is_none() && oversized.up_body.is_none());
+    assert_eq!(oversized.attempts.len(), 1);
+    assert_eq!(oversized.attempts[0].0, p::ATT_DECLINE);
+    assert!(oversized.attempts[0].2.contains("request body limit"));
+
+    let shape = gemini("BatchEmbedContentsRequest");
+    for (attempt, model) in [(1, "primary-embed"), (2, "fallback-embed")] {
+        let sent = flight.attempt_at(attempt, "gemini", model);
+        assert!(sent.attempts.is_empty(), "{:?}", sent.attempts);
+        assert_eq!(
+            decoded(sent.up_path.as_deref().expect("Gemini batch URL")),
+            format!("/v1beta/models/{model}:batchEmbedContents")
+        );
+        shape.holds("BatchEmbedContentsRequest", sent.sent());
+        let body = document(sent.sent());
+        let requests = body["requests"].as_array().expect("batch requests");
+        assert_eq!(requests.len(), 2);
+        for request in requests {
+            assert_eq!(request["model"], json!(format!("models/{model}")));
+        }
+        assert_eq!(requests[0]["content"]["parts"][0]["text"], "alpha");
+        assert_eq!(requests[1]["content"]["parts"][0]["text"], "beta");
+        assert_eq!(requests[1]["embedContentConfig"]["title"], "Beta");
+        if attempt == 1 {
+            let failed = flight.feed(
+                429,
+                JSON_HEAD,
+                &[br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"rate limit"}}"#],
+            );
+            assert_eq!(failed.status, None);
+            assert_eq!(failed.attempts.len(), 1, "{:?}", failed.attempts);
+            assert_eq!(failed.attempts[0].0, p::ATT_RETRY);
+        }
+    }
+    let upstream = br#"{"embeddings":[{"values":[0.125]},{"values":[0.625]}]}"#;
+    let answer = flight.feed(200, JSON_HEAD, &[upstream]).and(flight.end());
+    assert_eq!(answer.status, Some(200));
+    gemini("BatchEmbedContentsResponse").holds("BatchEmbedContentsResponse", &answer.body);
+    assert_eq!(answer.body.as_slice(), upstream);
 }
 
 /// `models.countTokens`: the plane serves no Gemini token count (v1.5.5 served none); what it writes

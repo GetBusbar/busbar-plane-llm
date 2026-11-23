@@ -1406,6 +1406,119 @@ fn single_input_embeddings_to_gemini_are_written() {
     assert!(build(HOST, &a, &h, &s, "p", "text-embedding-004").is_ok());
 }
 
+#[test]
+fn native_gemini_embedding_batch_splices_only_model_values() {
+    let h = head(&[("content-type", "application/json")]);
+    let body = r#"{
+  "requests" : [
+    {"model" : "models/emb", "content": {"parts": [{"text":"models/emb"}]}, "vendor": 1.50},
+    {"mo\u0064el":"models\/emb", "content": {"parts": [{"text":"beta"}]}, "extra":{"model":"models/emb"}}
+  ], "extra" : true
+}"#;
+    let aliased = r#"{
+  "requests" : [
+    {"model" : "models/wire", "content": {"parts": [{"text":"models/emb"}]}, "vendor": 1.50},
+    {"mo\u0064el":"models/wire", "content": {"parts": [{"text":"beta"}]}, "extra":{"model":"models/emb"}}
+  ], "extra" : true
+}"#;
+    let a = arrived("/v1beta/models/emb:batchEmbedContents", &h, body);
+    for (wire, provider, path, expected) in [
+        (
+            None,
+            &[][..],
+            "/v1beta/models/emb%3AbatchEmbedContents",
+            body,
+        ),
+        (
+            Some("wire"),
+            &[("path_base", "/custom/models")][..],
+            "/custom/models/wire%3AbatchEmbedContents",
+            aliased,
+        ),
+        (
+            Some("wire"),
+            &[("path", "/fixed/embeddings")][..],
+            "/fixed/embeddings",
+            aliased,
+        ),
+    ] {
+        let s = one_lane("gemini", "emb", wire, provider);
+        let r = build(HOST, &a, &h, &s, "p", "emb").expect("native batch");
+        assert_eq!(r.target, path);
+        assert_eq!(&r.body[..], expected.as_bytes());
+    }
+}
+
+#[test]
+fn native_gemini_embedding_batch_bounds_the_escaped_rewrite() {
+    let h = head(&[("content-type", "application/json")]);
+    let body = r#"{"requests":[{"model":"models/emb","content":{"parts":[{"text":"alpha"}]}},{"model":"models/emb","content":{"parts":[{"text":"beta"}]}}]}"#;
+    let expected = br#"{"requests":[{"model":"models/wire\"model","content":{"parts":[{"text":"alpha"}]}},{"model":"models/wire\"model","content":{"parts":[{"text":"beta"}]}}]}"#;
+    let a = arrived("/v1beta/models/emb:batchEmbedContents", &h, body);
+    let mut s = one_lane("gemini", "emb", Some(r#"wire"model"#), &[]);
+
+    let cap = expected.len() - 1;
+    assert!(body.len() < cap);
+    s.request_body_max_bytes = Some(cap);
+    let refusal = build(HOST, &a, &h, &s, "p", "emb").expect_err("rewrite exceeds the cap");
+    assert_eq!(refusal.status, 413);
+    assert_eq!(refusal.kind, crate::codec::protocol::KIND_REQUEST_TOO_LARGE);
+    assert_eq!(refusal.envelope, "gemini");
+    assert_eq!(
+        refusal.message,
+        "request body exceeds the maximum allowed size"
+    );
+
+    s.request_body_max_bytes = Some(expected.len());
+    let r = build(HOST, &a, &h, &s, "p", "emb").expect("rewrite fits at the cap");
+    assert_eq!(&r.body[..], expected);
+
+    let mut native = one_lane("gemini", "emb", None, &[]);
+    native.request_body_max_bytes = Some(body.len() - 1);
+    let r = build(HOST, &a, &h, &native, "p", "emb").expect("native passthrough");
+    assert_eq!(&r.body[..], body.as_bytes());
+}
+
+#[test]
+fn native_gemini_embedding_batch_refuses_invalid_model_resources() {
+    let h = head(&[("content-type", "application/json")]);
+    let s = one_lane("gemini", "emb", Some("wire"), &[]);
+    for (body, repeated) in [
+        (r#"{"requests":[{"model":"models/wire"}]}"#, None),
+        (r#"{"requests":[{"model":"emb"}]}"#, None),
+        (r#"{"requests":[{"model":17}]}"#, None),
+        (r#"{"requests":[{}]}"#, None),
+        (
+            r#"{"requests":[{"model":"models/emb","m\u006fdel":"models/emb"}]}"#,
+            Some("requests[].model"),
+        ),
+        (
+            r#"{"requests":[],"requ\u0065sts":[{"model":"models/emb"}]}"#,
+            Some("requests"),
+        ),
+    ] {
+        let a = arrived("/v1beta/models/emb:batchEmbedContents", &h, body);
+        let refusal = build(HOST, &a, &h, &s, "p", "emb").expect_err("invalid batch");
+        assert_eq!(refusal.status, 400);
+        assert_eq!(refusal.envelope, "gemini");
+        match repeated {
+            Some(path) => assert!(refusal.audit.is_some_and(|reason| reason.contains(path))),
+            None => assert!(refusal.message.contains("must be the resource")),
+        }
+    }
+}
+
+#[test]
+fn native_gemini_single_embedding_keeps_its_operation() {
+    let h = head(&[("content-type", "application/json")]);
+    let s = one_lane("gemini", "emb", Some("wire"), &[]);
+    let body = r#"{"content":{"parts":[{"text":"alpha"}]},"requests":[{"model":"models/emb"}]}"#;
+    let a = arrived("/v1beta/models/emb:embedContent", &h, body);
+    let r = build(HOST, &a, &h, &s, "p", "emb").expect("native embedding");
+    assert_eq!(r.target, "/v1beta/models/wire%3AembedContent");
+    assert_eq!(&r.body[..], body.as_bytes());
+}
+
 /// The seven family operations the legacy parity test walked, each with a label for the table.
 const OPS: [(OpVerb, &str); 7] = [
     (OpVerb::CHAT, "chat"),
