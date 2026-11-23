@@ -1444,22 +1444,18 @@ fn imf_fixdate_unix(text: &str) -> Option<u64> {
     }
     let day: i64 = day.parse().ok()?;
     let month = i64::try_from(MONTHS.iter().position(|m| *m == month)?).ok()? + 1;
+    if year.len() != 4 || !year.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let year: i64 = year.parse().ok()?;
     let mut parts = clock.split(':');
     let hour: u64 = parts.next()?.parse().ok()?;
     let minute: u64 = parts.next()?.parse().ok()?;
     let second: u64 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60
-    {
+    if parts.next().is_some() || hour > 23 || minute > 59 || second > 60 {
         return None;
     }
-    // Days from 1970-01-01 to the civil date (proleptic Gregorian, March-based year).
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = u64::try_from(era * 146_097 + doe - 719_468).ok()?;
+    let days = u64::try_from(crate::calendar::epoch_days(year, month, day)?).ok()?;
     Some(days * 86_400 + hour * 3600 + minute * 60 + second)
 }
 

@@ -1053,14 +1053,8 @@ fn gemini_rfc3339_to_epoch(s: &str) -> Option<u64> {
     }
     let (year, month, day) = (num(0..4)?, num(5..7)?, num(8..10)?);
     let (hour, minute, second) = (num(11..13)?, num(14..16)?, num(17..19)?);
-    let last_day = match month {
-        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        _ => return None,
-    };
-    if !(1..=last_day).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+    let days = crate::calendar::epoch_days(year, month, day)?;
+    if hour > 23 || minute > 59 || second > 60 {
         return None;
     }
     let mut i = 19;
@@ -1091,13 +1085,6 @@ fn gemini_rfc3339_to_epoch(s: &str) -> Option<u64> {
         _ => return None,
     };
 
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (month + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
     let epoch = days * 86_400 + hour * 3600 + minute * 60 + second - offset_secs;
     u64::try_from(epoch).ok()
 }

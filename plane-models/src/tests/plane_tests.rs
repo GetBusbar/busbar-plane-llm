@@ -181,6 +181,25 @@ fn the_far_ends_head_reads_its_status_fields_and_retry_advice() {
 }
 
 #[test]
+fn retry_after_http_dates_apply_the_gregorian_month_bounds() {
+    for (date, expected) in [
+        ("Tue, 29 Feb 2000 00:00:00 GMT", Some(951_782_400)),
+        ("Thu, 29 Feb 2024 00:00:00 GMT", Some(1_709_164_800)),
+        ("Mon, 29 Feb 2100 00:00:00 GMT", None),
+        ("Tue, 30 Feb 2024 00:00:00 GMT", None),
+        ("Fri, 31 Apr 2026 00:00:00 GMT", None),
+    ] {
+        let mut head = Reply::new();
+        head.put_pod(rtag::H_STATUS, &U32Rec { value: 429, _r: 0 })
+            .unwrap();
+        head.put_pair(rtag::PAIR, "Retry-After", date.as_bytes())
+            .unwrap();
+        let read = head_of(head.as_bytes()).unwrap();
+        assert_eq!(read.retry_at_unix, expected, "{date}");
+    }
+}
+
+#[test]
 fn cores_refusal_reads_its_status_code_and_text() {
     let mut bytes = Reply::new();
     bytes
