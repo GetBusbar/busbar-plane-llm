@@ -22,8 +22,9 @@
 # before any call): every test_path_params_* of those files; audio/test_speech.py, whose cases answer from a local
 # transport mock (respx2_mock: they pass against the 404 peer and skip on aiohttp), so no speech request reaches a server.
 # Three legs: CONTROL (the judge against its own Steady), NEGATIVE CONTROL (a peer answering 404 to every call, which
-# must grade red), SUBJECT (the judge through the proxy to the engine, whose openai provider is that Steady behind a
-# provider-side path map, below).
+# must grade red), SUBJECT (the judge through the proxy to two instances of the same engine binary, whose native
+# openai and responses providers are that Steady behind a provider-side path map, below). The proxy dispatches by
+# operation path, preserving the request URI and body; the two dialects can use the same model name independently.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$here/third-party-lib.sh"
@@ -37,6 +38,7 @@ tp_uv openai-python
 export UV_PYTHON_DOWNLOADS=never
 ( cd "$SDK" && ./scripts/steady/install ) > "$CONFORMANCE_OUT/steady-install.log" 2>&1 || tp_die "the SDK's Steady did not install (log $CONFORMANCE_OUT/steady-install.log)"
 DATA=$TP_PORT_BASE; ADMIN=$((TP_PORT_BASE + 1)); PROXY=$((TP_PORT_BASE + 10)); PEER=$((TP_PORT_BASE + 11)); MOCK=$((TP_PORT_BASE + 12))
+RESPONSES_DATA=$((TP_PORT_BASE + 2)); RESPONSES_ADMIN=$((TP_PORT_BASE + 3))
 
 # scripts/mock's own steps on our port (it hard-codes 4010): the spec must match its generation metadata
 SPEC="$SDK/api_reference/openapi.transformed.yml"
@@ -164,6 +166,43 @@ llm:
   insecure_transport: { accept: plaintext, reason: \"loopback conformance upstream\" }"
 KEY=$(tp_mint "$ADMIN" "{\"name\":\"conformance\",\"group\":\"conformance\",\"allowed_pools\":[$grant],\"allowed_streams\":[\"gpt-realtime-lane\"]}")
 [ -n "$KEY" ] || tp_die "the admin API minted no caller key"
+# Chat and Responses share model ids in the SDK. A lane has one egress dialect, so keep a separate native
+# Responses configuration instead of translating these requests to Chat (in particular, prewarm must not cross
+# dialects). Both instances run BUSBAR_BIN and forward to the same pinned Steady; neither fabricates an answer.
+RESPONSES_MODELS=$(cd "$SDK" && grep -ohE 'model="[^"]+"|"model": "[^"]+"' "$R/test_responses.py" \
+  | sed -E 's/^model="([^"]+)"$/\1/; s/^"model": "([^"]+)"$/\1/' | grep -vxE 'model|x' | sort -u)
+[ -n "$RESPONSES_MODELS" ] || tp_die "the selected Responses tests' models were not read"
+mapfile -t responses_ms <<< "$RESPONSES_MODELS"
+responses_lanes=""; responses_pools=""; responses_grant=""
+for m in "${responses_ms[@]}"; do
+  responses_lanes="$responses_lanes
+  $m-lane:
+    provider: responses
+    upstream_model: \"$m\""
+  responses_pools="$responses_pools
+  \"$m\":
+    members: [{ model: $m-lane }]"
+  responses_grant="$responses_grant${responses_grant:+,}\"$m\""
+done
+if [ "${TP_DEFAULT_MODELS:-1}" = 1 ]; then
+  responses_pools="$responses_pools
+  default_models:
+    responses: \"gpt-6-astra\""
+fi
+tp_engine responses "$RESPONSES_DATA" "$RESPONSES_ADMIN" \
+  "responses:
+  protocol: responses
+  base_url: \"http://127.0.0.1:$MAPPED\"
+  error_map: {}" \
+  "providers:
+  responses:
+    api_key: none
+models:$responses_lanes
+pools:$responses_pools
+llm:
+  insecure_transport: { accept: plaintext, reason: \"loopback conformance upstream\" }"
+RESPONSES_KEY=$(tp_mint "$RESPONSES_ADMIN" "{\"name\":\"conformance\",\"group\":\"conformance\",\"allowed_pools\":[$responses_grant]}")
+[ -n "$RESPONSES_KEY" ] || tp_die "the Responses admin API minted no caller key"
 nconf="$TP_W/nginx-subject.conf"
 ( umask 077
   cat > "$nconf" << EOF
@@ -173,13 +212,21 @@ events { worker_connections 256; }
 http {
   access_log off;
   client_max_body_size 64m;
+  map \$uri \$subject_backend {
+    default 127.0.0.1:$DATA;
+    ~^/v1/responses(?:/|$) 127.0.0.1:$RESPONSES_DATA;
+  }
+  map \$uri \$subject_key {
+    default "$KEY";
+    ~^/v1/responses(?:/|$) "$RESPONSES_KEY";
+  }
   server {
     listen 127.0.0.1:$PROXY;
     location / {
-      proxy_pass http://127.0.0.1:$DATA;
+      proxy_pass http://\$subject_backend;
       proxy_http_version 1.1;
       proxy_set_header Host \$http_host;
-      proxy_set_header Authorization "Bearer $KEY";
+      proxy_set_header Authorization "Bearer \$subject_key";
       proxy_set_header Connection "";
       proxy_buffering off;
       proxy_request_buffering off;
@@ -193,7 +240,8 @@ tp_nginx subject "$nconf"
 tp_wait_http "http://127.0.0.1:$PROXY/" 30 || tp_die "the harness proxy did not come up"
 leg subject "http://127.0.0.1:$PROXY/v1"
 docker logs "tp-engine-openai-$DATA" > "$CONFORMANCE_OUT/engine.log" 2>&1 || true
-if grep -rqF "$KEY" "$CONFORMANCE_OUT"/*.log 2> /dev/null; then tp_die "the caller key appears in a log"; fi
+docker logs "tp-engine-responses-$RESPONSES_DATA" > "$CONFORMANCE_OUT/engine-responses.log" 2>&1 || true
+if grep -rqF -e "$KEY" -e "$RESPONSES_KEY" "$CONFORMANCE_OUT"/*.log 2> /dev/null; then tp_die "a caller key appears in a log"; fi
 
 if [ "$control_F" -ne 0 ] || [ "$control_P" -eq 0 ]; then
   tp_verdict fail true "the control (the judge against its own mock) did not pass: $control_P passed $control_F failed"
