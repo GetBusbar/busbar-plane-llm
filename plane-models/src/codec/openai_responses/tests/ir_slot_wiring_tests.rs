@@ -256,6 +256,59 @@ fn ir02_request_history_refusal_stays_a_refusal() {
     );
 }
 
+#[test]
+fn assistant_history_keeps_output_and_input_parts_in_wire_order() {
+    use crate::codec::ir::{IrBlock, IrImageSource, IrMessage, IrRole};
+
+    let request = request_with(vec![IrMessage {
+        role: IrRole::Assistant,
+        content: vec![
+            IrBlock::text("one"),
+            IrBlock::Text {
+                text: "declined".into(),
+                refusal: true,
+                citations: Vec::new(),
+                cache_control: None,
+            },
+            IrBlock::Image {
+                source: IrImageSource::Base64 {
+                    media_type: "image/png".into(),
+                    data: "QUJD".into(),
+                },
+                detail: None,
+                cache_control: None,
+            },
+            IrBlock::text("two"),
+        ],
+    }]);
+    let out = ResponsesWriter.write_request(crate::codec::test_host::HOST, &request);
+    let items = out["input"].as_array().expect("history items");
+    assert_eq!(items.len(), 3, "{out}");
+    for index in [0, 2] {
+        assert_eq!(items[index]["role"], "assistant");
+        assert_eq!(items[index]["type"], "message");
+        assert_eq!(items[index]["status"], "completed");
+        assert!(items[index]["id"].as_str().unwrap().starts_with("msg_"));
+        assert_eq!(
+            items[index]["content"][0],
+            serde_json::json!({
+                "type":"output_text", "text":if index == 0 {"one"} else {"two"},
+                "annotations":[], "logprobs":[]
+            })
+        );
+    }
+    assert_eq!(
+        items[0]["content"][1],
+        serde_json::json!({"type":"refusal", "refusal":"declined"})
+    );
+    assert_eq!(
+        items[1],
+        serde_json::json!({"role":"assistant", "content":[{
+            "type":"input_image", "image_url":"data:image/png;base64,QUJD", "detail":"auto"
+        }]})
+    );
+}
+
 /// IR-02: a buffered refusal answer reaches the Responses client as a refusal part, and the
 /// stream reader flags the refusal block the way the buffered read does.
 #[test]

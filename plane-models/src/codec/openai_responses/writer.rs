@@ -334,68 +334,88 @@ impl ResponsesWriter {
 
                     let mut content_arr: Vec<Value> = Vec::new();
 
-                    let flush_content = |content: &mut Vec<Value>, input: &mut Vec<Value>| {
+                    let mut assistant_output = false;
+                    let flush_content = |content: &mut Vec<Value>,
+                                         input: &mut Vec<Value>,
+                                         output|
+                     -> Result<(), IrError> {
                         if !content.is_empty() {
-                            input.push(json!({
-                                (keys::ROLE): role_str,
-                                (keys::CONTENT): std::mem::take(content),
-                            }));
+                            let parts = std::mem::take(content);
+                            let item = if output {
+                                json!({
+                                    (keys::TYPE): ITEM_TYPE_MESSAGE,
+                                    (keys::ID): synthesize_item_id(host, ITEM_ID_PREFIX_MSG)?,
+                                    (keys::ROLE): keys::ASSISTANT,
+                                    (keys::STATUS): STATUS_COMPLETED,
+                                    (keys::CONTENT): parts,
+                                })
+                            } else {
+                                json!({(keys::ROLE): role_str, (keys::CONTENT): parts})
+                            };
+                            input.push(item);
                         }
+                        Ok(())
                     };
                     for (block_index, block) in msg.content.iter().enumerate() {
                         let origin = message_origins.get(block_index);
                         let _block_scope = crate::codec::drops::block_scope(origin);
 
-                        match block {
+                        let (is_output, part) = match block {
                             crate::codec::ir::IrBlock::Text {
                                 text,
                                 refusal: true,
                                 ..
-                            } if msg.role == crate::codec::ir::IrRole::Assistant => {
-                                content_arr.push(json!({
-                                    (keys::TYPE): keys::REFUSAL,
-                                    (keys::REFUSAL): text
-                                }));
-                            }
+                            } if role_str == keys::ASSISTANT => (
+                                true,
+                                json!({
+                                    (keys::TYPE): keys::REFUSAL, (keys::REFUSAL): text
+                                }),
+                            ),
                             crate::codec::ir::IrBlock::Text {
                                 text, citations, ..
-                            } => {
-                                let type_str = if msg.role == crate::codec::ir::IrRole::User {
-                                    CONTENT_TYPE_INPUT_TEXT
-                                } else {
-                                    CONTENT_TYPE_OUTPUT_TEXT
-                                };
-                                let mut part = Map::new();
-                                part.insert(keys::TYPE, json!(type_str));
-                                part.insert(keys::TEXT, json!(text));
-
-                                if msg.role == crate::codec::ir::IrRole::Assistant
-                                    && !citations.is_empty()
-                                {
-                                    let annotations =
-                                        super::wire_url_annotations(text, 0, citations);
-                                    if !annotations.is_empty() {
-                                        part.insert(keys::ANNOTATIONS, Value::from(annotations));
-                                    }
-                                }
-                                content_arr.push(Value::from(part));
+                            } if role_str == keys::ASSISTANT => {
+                                let mut annotations =
+                                    super::wire_url_annotations(text, 0, citations);
+                                annotations.extend(super::file_annotations(citations));
+                                (
+                                    true,
+                                    json!({
+                                        (keys::TYPE): CONTENT_TYPE_OUTPUT_TEXT,
+                                        (keys::TEXT): text,
+                                        (keys::ANNOTATIONS): annotations,
+                                        (keys::LOGPROBS): [],
+                                    }),
+                                )
                             }
+                            crate::codec::ir::IrBlock::Text { text, .. } => (
+                                false,
+                                json!({
+                                    (keys::TYPE): CONTENT_TYPE_INPUT_TEXT, (keys::TEXT): text
+                                }),
+                            ),
                             crate::codec::ir::IrBlock::Image { source, detail, .. } => {
-                                content_arr.extend(input_image_part(source, *detail));
+                                let Some(part) = input_image_part(source, *detail) else {
+                                    continue;
+                                };
+                                (false, part)
                             }
-
                             crate::codec::ir::IrBlock::Media {
                                 kind, source, name, ..
                             } => {
-                                content_arr.extend(input_file_part(*kind, source, name.as_deref()));
+                                let Some(part) = input_file_part(*kind, source, name.as_deref())
+                                else {
+                                    continue;
+                                };
+                                (false, part)
                             }
                             crate::codec::ir::IrBlock::Json(_)
-                            | crate::codec::ir::IrBlock::HostedToolRecord { .. } => {}
+                            | crate::codec::ir::IrBlock::HostedToolRecord { .. } => continue,
                             crate::codec::ir::IrBlock::ToolUse {
                                 id, name, input, ..
                             } => {
-                                flush_content(&mut content_arr, &mut input_arr);
+                                flush_content(&mut content_arr, &mut input_arr, assistant_output)?;
                                 input_arr.push(function_call_item(None, id, name, input));
+                                continue;
                             }
                             crate::codec::ir::IrBlock::ToolResult {
                                 tool_use_id,
@@ -403,13 +423,14 @@ impl ResponsesWriter {
                                 is_error,
                                 ..
                             } => {
-                                flush_content(&mut content_arr, &mut input_arr);
+                                flush_content(&mut content_arr, &mut input_arr, assistant_output)?;
                                 input_arr.push(function_call_output_item(
                                     tool_use_id,
                                     content,
                                     *is_error,
                                     origin,
                                 ));
+                                continue;
                             }
 
                             crate::codec::ir::IrBlock::Thinking {
@@ -444,9 +465,14 @@ impl ResponsesWriter {
                                     if let Some(sig) = emit_sig {
                                         item.insert(ENCRYPTED_CONTENT, json!(sig));
                                     }
-                                    flush_content(&mut content_arr, &mut input_arr);
+                                    flush_content(
+                                        &mut content_arr,
+                                        &mut input_arr,
+                                        assistant_output,
+                                    )?;
                                     input_arr.push(Value::from(item));
                                 }
+                                continue;
                             }
 
                             crate::codec::ir::IrBlock::Thinking { redacted, .. } if !*redacted => {
@@ -458,13 +484,19 @@ impl ResponsesWriter {
                                      `reasoning` input item asserts it is the model's own prior \
                                      reasoning, which only an Assistant-role message can carry"
                                 );
+                                continue;
                             }
 
-                            crate::codec::ir::IrBlock::Thinking { .. } => {}
+                            crate::codec::ir::IrBlock::Thinking { .. } => continue,
+                        };
+                        if assistant_output != is_output {
+                            flush_content(&mut content_arr, &mut input_arr, assistant_output)?;
+                            assistant_output = is_output;
                         }
+                        content_arr.push(part);
                     }
 
-                    flush_content(&mut content_arr, &mut input_arr);
+                    flush_content(&mut content_arr, &mut input_arr, assistant_output)?;
                 }
 
                 crate::codec::ir::IrRole::Tool => {
