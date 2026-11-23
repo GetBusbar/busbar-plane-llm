@@ -123,6 +123,72 @@ fn a_cross_dialect_request_is_written_in_the_far_ends_dialect() {
 }
 
 #[test]
+fn anthropic_cache_prewarming_requires_an_anthropic_egress() {
+    use crate::exchange::shaping::FarShape;
+    use crate::sdk::operation::OpVerb;
+    use crate::settings::{DEFAULT_MAX_TOKENS, DEFAULT_REASONING_BUDGETS};
+
+    let translate = |egress: &'static str, raw: &'static [u8], body: Option<&serde_json::Value>| {
+        translate_request(
+            HOST,
+            "anthropic",
+            OpVerb::CHAT,
+            FarShape {
+                dialect: egress,
+                wire_model: "claude",
+                default_max_tokens: Some(321),
+                prompt_caching: true,
+                caps: Default::default(),
+                path_base: None,
+            },
+            DEFAULT_MAX_TOKENS,
+            DEFAULT_REASONING_BUDGETS,
+            false,
+            body,
+            "application/json",
+            raw,
+        )
+        .outcome
+    };
+    let prewarm =
+        r#"{ "model":"claude", "messages":[{"role":"user","content":"hi"}], "max_tokens":0 }"#;
+    let body = serde_json::from_str(prewarm).unwrap();
+    for parsed_body in [Some(&body), None] {
+        for egress in ["openai", "responses", "gemini", "bedrock", "cohere"] {
+            let refusal = translate(egress, prewarm.as_bytes(), parsed_body)
+                .expect_err("the request opts out of generation");
+            assert_eq!(refusal.status, 400, "{egress}");
+            assert_eq!(refusal.envelope, "anthropic");
+            assert!(refusal.message.contains("max_tokens: 0"), "{refusal:?}");
+            assert!(refusal.message.ends_with(egress), "{refusal:?}");
+            assert_eq!(refusal.audit.as_deref(), Some(refusal.message.as_ref()));
+        }
+        let native = translate("anthropic", prewarm.as_bytes(), parsed_body).expect("native relay");
+        assert!(native.pristine);
+        assert_eq!(native.bytes, prewarm.as_bytes());
+    }
+
+    for (raw, expected) in [
+        (
+            r#"{"model":"claude","messages":[{"role":"user","content":"hi"}],"max_tokens":16}"#,
+            Some(16),
+        ),
+        (
+            r#"{"model":"claude","messages":[{"role":"user","content":"hi"}]}"#,
+            None,
+        ),
+    ] {
+        let body = serde_json::from_str(raw).unwrap();
+        let translated = translate("openai", raw.as_bytes(), Some(&body)).expect("ordinary chat");
+        let body: serde_json::Value = serde_json::from_slice(&translated.bytes).unwrap();
+        assert_eq!(
+            body.get("max_tokens"),
+            expected.map(serde_json::Value::from).as_ref()
+        );
+    }
+}
+
+#[test]
 fn a_same_dialect_caller_s_fields_all_go_out_but_the_governed_ones() {
     let h = head(&[
         ("content-type", "application/json"),

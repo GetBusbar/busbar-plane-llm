@@ -352,6 +352,14 @@ impl IrHandle for ChatReqHandle {
         self.1 = prep.lane_caps;
         Ok(())
     }
+    fn egress_representable(&self, egress_proto: &str) -> Result<(), String> {
+        if self.0.max_tokens == Some(0) && egress_proto != super::proto_codec::PROTO_ANTHROPIC {
+            return Err(format!(
+                "Anthropic max_tokens: 0 requests cache prewarming without generation, which cannot be represented by {egress_proto}"
+            ));
+        }
+        Ok(())
+    }
     fn egress_dropped_controls(&self, egress_proto: &str) -> Vec<&'static str> {
         super::proto_codec::protocol_for(egress_proto)
             .map(|p| {
