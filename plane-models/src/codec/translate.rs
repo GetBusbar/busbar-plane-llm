@@ -81,25 +81,20 @@ pub trait TranslateCodec: OperationHandler {
         prep: &EgressPrep,
         model: &str,
     ) -> Result<TranslatedRequest, TranslateReqReject> {
-        match &input {
-            TranslateReqInput::Json(value) => crate::exchange::cache::validate_request_bytes(
+        if self.has_prompt_cache_controls() {
+            let (body, bytes) = match &input {
+                TranslateReqInput::Json(value) => (Some(*value), &[][..]),
+                TranslateReqInput::Opaque { bytes, .. } => (None, *bytes),
+            };
+            crate::exchange::cache::validate_request_bytes(
                 prep.ingress_protocol,
                 egress_proto.unwrap_or_default(),
                 prep.lane_caps,
-                Some(value),
-                &[],
-            ),
-            TranslateReqInput::Opaque { bytes, .. } => {
-                crate::exchange::cache::validate_request_bytes(
-                    prep.ingress_protocol,
-                    egress_proto.unwrap_or_default(),
-                    prep.lane_caps,
-                    None,
-                    bytes,
-                )
-            }
+                body,
+                bytes,
+            )
+            .map_err(|message| TranslateReqReject::Unrepresentable(message.into()))?;
         }
-        .map_err(|message| TranslateReqReject::Unrepresentable(message.into()))?;
         match input {
             TranslateReqInput::Opaque {
                 bytes,
