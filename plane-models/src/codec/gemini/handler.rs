@@ -137,10 +137,10 @@ impl RequestHandler for GeminiRequestHandler {
         }
         Some(OpVerb::CHAT)
     }
-    fn path_model(&self, path: &str) -> Option<String> {
+    fn path_model<'p>(&self, path: &'p str) -> Option<&'p str> {
         let rest = path.split("/models/").nth(1)?;
         let (model, _action) = rest.rsplit_once(':')?;
-        (!model.is_empty()).then(|| model.to_string())
+        (!model.is_empty()).then_some(model)
     }
 }
 

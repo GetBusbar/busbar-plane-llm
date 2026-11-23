@@ -11,11 +11,11 @@ fn path_model_extracts_the_segment_before_the_last_colon() {
     let h = GeminiRequestHandler;
     assert_eq!(
         h.path_model("/v1beta/models/gemini-2.0-flash:generateContent"),
-        Some("gemini-2.0-flash".to_string())
+        Some("gemini-2.0-flash")
     );
     assert_eq!(
         h.path_model("/v1beta/models/gemini-1.5-pro:streamGenerateContent"),
-        Some("gemini-1.5-pro".to_string())
+        Some("gemini-1.5-pro")
     );
 
     assert_eq!(h.path_model("/v1beta/foo:bar"), None);

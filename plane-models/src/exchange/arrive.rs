@@ -514,7 +514,7 @@ fn bedrock_arrival(
     let rh = decl(PROTO_BEDROCK).and_then(|d| d.handler);
     let model_id = rh
         .and_then(|rh| rh.path_model(path))
-        .map(|m| percent_decode(&m))
+        .map(percent_decode)
         .unwrap_or_default();
     let unsupported = || {
         declined(
