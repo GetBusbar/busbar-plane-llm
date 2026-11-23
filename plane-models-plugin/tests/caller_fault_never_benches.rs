@@ -20,6 +20,7 @@
 //! the caller-owned 401 case is R24's and R25's.
 
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use busbar_plugin_abi::plane::{self as p, AUTH_PRINCIPAL};
 use busbar_plugin_abi::records::Reply;
@@ -309,31 +310,35 @@ fn the_imf_fixdate_writer_matches_rfc_9110s_example() {
     assert_eq!(imf_fixdate(784_111_777), "Sun, 06 Nov 1994 08:49:37 GMT");
 }
 
-/// The HTTP-date form: `Retry-After: <now + N as an IMF-fixdate>` floors the member's recovery at N seconds
-/// on the plane's clock (the host's wall clock; one second of slack for a tick between the date's writing
-/// and the plane's reading). A date the plane cannot read as seconds is not "retry now".
+/// The HTTP-date form uses the host's wall clock to report how many seconds remain until the date.
 #[test]
 fn a_retry_after_http_date_floors_the_members_recovery() {
     let port = port();
     const N: u64 = 120;
-    for status in [429, 503] {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+    let unix_seconds = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
             .expect("after 1970")
-            .as_secs();
-        let date = imf_fixdate(now + N);
+            .as_secs()
+    };
+    for status in [429, 503] {
+        let before = unix_seconds();
+        let retry_at = before + N;
+        let date = imf_fixdate(retry_at);
         let answer = call(
             &port,
             status,
             &[("content-type", "application/json"), ("retry-after", date.as_str())],
             br#"{"error":{"message":"slow down","type":"rate_limit_error","param":null,"code":null}}"#,
         );
+        // The plane read the clock during the call, which may span several wall-clock seconds.
+        let minimum = retry_at.saturating_sub(unix_seconds());
         assert_eq!(answer.attempts.len(), 1, "{status}: {:?}", answer.attempts);
         let (verdict, _, retry_after) = answer.attempts[0];
         assert_eq!(verdict, p::ATT_RETRY, "{status}");
         assert!(
-            (N - 1..=N).contains(&retry_after),
-            "{status}: Retry-After {date} floors recovery at {N}s, stated {retry_after}s"
+            (minimum..=N).contains(&retry_after),
+            "{status}: Retry-After {date} should state {minimum}..={N}s, stated {retry_after}s"
         );
     }
 }
