@@ -286,9 +286,28 @@ impl NativeStream {
         self.push_into(chunk, &mut frames).map(|()| frames)
     }
 
+    /// Reconcile all model and tier evidence observed in this stream with the paid run's binding.
+    /// A terminal resource may omit either field even after an earlier event supplied it.
+    fn check_pricing_binding(&mut self, wire_model: &str, pricing_mode: &str) {
+        if self
+            .reported_model
+            .as_deref()
+            .is_some_and(|model| model != wire_model)
+        {
+            self.fail(StreamIssue::ModelMismatch);
+        }
+        if self.reported_tier.is_some_and(|tier| tier != pricing_mode) {
+            self.fail(StreamIssue::UnsupportedUsage);
+        }
+    }
+
     /// Finish at transport EOF, a last frame written into `frames` in place of what it held.
     /// Truncation or trailing semantic failures prevent proof.
-    pub fn finish_into(mut self, frames: &mut Vec<StreamFrame>) -> StreamCompletion {
+    pub fn finish_into(
+        mut self,
+        frames: &mut Vec<StreamFrame>,
+        pricing_binding: Option<(&str, &str)>,
+    ) -> StreamCompletion {
         frames.clear();
         if self.pending_cr {
             self.pending_cr = false;
@@ -296,6 +315,9 @@ impl NativeStream {
         }
         if !self.pending.is_empty() {
             self.fail(StreamIssue::CutFrame);
+        }
+        if let Some((model, tier)) = pricing_binding {
+            self.check_pricing_binding(model, tier);
         }
         let profile = if let Some(issue) = self.diagnostics.issue {
             ProfileVerdict::Unresolved(issue)
@@ -336,7 +358,7 @@ impl NativeStream {
     #[cfg(test)]
     pub fn finish(self) -> StreamCompletion {
         let mut frames = Vec::new();
-        let mut completion = self.finish_into(&mut frames);
+        let mut completion = self.finish_into(&mut frames, None);
         completion.frames = frames;
         completion
     }
@@ -1096,6 +1118,42 @@ mod tests {
         let frames = stream.push(&frame(&created(), "\n")).unwrap();
         assert!(frames[0].created_id.is_none());
         unresolved(&stream.finish(), StreamIssue::IdentityMismatch);
+    }
+
+    #[test]
+    fn terminal_omissions_preserve_earlier_reported_price_evidence() {
+        for full in [false, true] {
+            for (model, tier, issue) in [
+                ("gemini-pinned", "standard", None),
+                ("other-model", "standard", Some(StreamIssue::ModelMismatch)),
+                (
+                    "gemini-pinned",
+                    "priority",
+                    Some(StreamIssue::UnsupportedUsage),
+                ),
+            ] {
+                let mut first = created();
+                first["interaction"]["model"] = model.into();
+                first["interaction"]["service_tier"] = tier.into();
+                let mut last = completed(full);
+                let final_object = last["interaction"].as_object_mut().unwrap();
+                final_object.remove("model");
+                final_object.remove("service_tier");
+                let mut parser = NativeStream::new(StreamMode::Fresh, None).unwrap();
+                for event in [first, start(), delta(), stop(), last] {
+                    let frames = parser.push(&frame(&event, "\n")).unwrap();
+                    if event["event_type"] == "interaction.created" {
+                        assert_eq!(frames[0].created_id.as_deref(), Some("run-1"));
+                    }
+                }
+                let done = parser.finish_into(&mut Vec::new(), Some(("gemini-pinned", "standard")));
+                if let Some(reason) = issue {
+                    unresolved(&done, reason);
+                } else {
+                    assert!(matches!(done.profile, ProfileVerdict::Supported(_)));
+                }
+            }
+        }
     }
 
     #[test]
