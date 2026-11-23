@@ -88,6 +88,9 @@ pub struct StreamTranslate {
     /// The model a cross-protocol stream reports when the far end names none: the name the caller
     /// sent ([`StreamTranslate::set_reported_model`]). Never set on a same-protocol stream.
     reported_model: Option<String>,
+    /// OUTPUT-GATE: the facts of what the far end answered (text, refusal, tool calls), kept from the IR events
+    /// of this stream only when an output gate screens the unit (RQ_OUTPUT); `None` reads nothing more.
+    output: Option<crate::exchange::reply::output::StreamFacts>,
     /// Test-only: counts frames that reached the `crate::codec::json::legacy::parse_str` DOM parse in the
     /// SSE loop, proving the same-proto read probe elides the parse for frames with no usage or
     /// failure.
@@ -153,6 +156,7 @@ impl StreamTranslate {
             pending_stop: false,
             open_blocks: std::collections::BTreeMap::new(),
             reported_model: None,
+            output: None,
             #[cfg(test)]
             decode_calls: std::cell::Cell::new(0),
         })
@@ -226,6 +230,9 @@ impl StreamTranslate {
         self.recover_unread_stream_usage(event_type, data, &events);
         let failed_before_frame = self.upstream_error;
         for ev in events {
+            if let Some(facts) = self.output.as_mut() {
+                facts.observe(&ev);
+            }
             if !failed_before_frame
                 && self.upstream_error
                 && !self.message_stopped
@@ -238,6 +245,40 @@ impl StreamTranslate {
             }
         }
         self.capture_responses_calls(event_type, data);
+    }
+
+    /// OUTPUT-GATE: an output gate screens this unit (RQ_OUTPUT): keep the facts of what the far end answers
+    /// from this stream's IR events, on a same-protocol relay too. Called once, before the first byte.
+    pub fn keep_output(&mut self) {
+        self.output = Some(crate::exchange::reply::output::StreamFacts::default());
+    }
+
+    /// OUTPUT-GATE: the facts read since the last call, as one OUTPUT sequence entry; `None` when no output
+    /// gate screens the unit.
+    pub fn take_output(&mut self) -> Option<Vec<u8>> {
+        self.output
+            .as_mut()
+            .and_then(crate::exchange::reply::output::StreamFacts::take_entry)
+    }
+
+    /// OUTPUT-GATE: on a same-protocol stream, read a frame the usage side-channel does not (it carries
+    /// content, not usage) into the output facts only: nothing else of the stream changes.
+    fn observe_output_only(
+        &mut self,
+        host: &dyn crate::codec::cells::CodecHost,
+        event_type: &str,
+        data: &serde_json::Value,
+    ) {
+        let Some(facts) = self.output.as_mut() else {
+            return;
+        };
+        for ev in
+            self.egress
+                .reader()
+                .read_response_events(host, event_type, data, &mut self.decode)
+        {
+            facts.observe(&ev);
+        }
     }
 
     /// Far-end wire paths this stream dropped on its way to the caller, each warned once; the host
@@ -602,6 +643,9 @@ impl StreamTranslate {
                 .read_response_events(host, event_type, data, &mut self.decode);
         self.recover_unread_stream_usage(event_type, data, &events);
         for ev in events {
+            if let Some(facts) = self.output.as_mut() {
+                facts.observe(&ev);
+            }
             if self.egress.name_static() == "responses"
                 && matches!(ev, crate::codec::ir::IrStreamEvent::MessageStop)
             {
@@ -911,7 +955,10 @@ impl StreamTranslate {
                 }
                 continue;
             }
-            if self.same_proto && !self.egress.reader().same_proto_reads(&event_type, &payload) {
+            let reads =
+                !self.same_proto || self.egress.reader().same_proto_reads(&event_type, &payload);
+            // OUTPUT-GATE: a unit an output gate screens reads every same-protocol frame into the IR.
+            if !reads && self.output.is_none() {
                 continue;
             }
             let Ok(mut data) = serde_json::from_slice::<serde_json::Value>(&payload) else {
@@ -927,8 +974,10 @@ impl StreamTranslate {
                     serde_json::Value::String(event_type.clone()),
                 );
             }
-            if self.same_proto {
+            if self.same_proto && reads {
                 self.extract_usage_only(host, &event_type, &data);
+            } else if self.same_proto {
+                self.observe_output_only(host, &event_type, &data);
             } else {
                 self.translate_event(host, &event_type, &data, &mut out);
             }
@@ -1014,7 +1063,9 @@ impl StreamTranslate {
                 .egress
                 .reader()
                 .same_proto_reads(event_type, data.as_bytes());
-            if reads {
+            // OUTPUT-GATE: a unit an output gate screens reads every frame into the IR (a content frame
+            // carries what the gate reads); every other unit parses only what the usage side-channel reads.
+            if reads || self.output.is_some() {
                 #[cfg(test)]
                 self.decode_calls.set(self.decode_calls.get() + 1);
                 let Ok(mut value) =
@@ -1028,7 +1079,11 @@ impl StreamTranslate {
                         &mut value,
                     );
                 }
-                self.extract_usage_only(host, event_type, &value);
+                if reads {
+                    self.extract_usage_only(host, event_type, &value);
+                } else {
+                    self.observe_output_only(host, event_type, &value);
+                }
             }
 
             let edit = self.framing.same_proto_edit(data.as_bytes());

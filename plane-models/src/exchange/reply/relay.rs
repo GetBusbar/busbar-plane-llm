@@ -131,6 +131,11 @@ pub struct Relay {
     /// The translator's usage as [`Relay::streamed_usage_update`] last reported it, so a piece that
     /// moved no count re-derives nothing.
     reported_usage: Option<crate::codec::ir::IrUsage>,
+    /// OUTPUT-GATE: an output gate screens this same-dialect whole answer (RQ_OUTPUT): its usage tap's one
+    /// read into the IR also builds its OUTPUT document.
+    keeps_output: bool,
+    /// OUTPUT-GATE: that document ([`super::output::document`]), from [`Relay::end`] until taken.
+    output: Option<Vec<u8>>,
 }
 
 impl std::fmt::Debug for Relay {
@@ -278,6 +283,8 @@ impl Relay {
             upstream_failed: false,
             first_byte: false,
             reported_usage: None,
+            keeps_output: false,
+            output: None,
         }
     }
 
@@ -287,6 +294,32 @@ impl Relay {
         if let Some(t) = self.translate.as_mut() {
             t.set_stream_request_id(id);
         }
+    }
+
+    /// OUTPUT-GATE: an output gate screens this unit (RQ_OUTPUT): keep the IR facts of the far end's stream
+    /// (text and refusal deltas, tool call names and argument deltas), same-dialect and translated alike;
+    /// for a same-dialect whole answer, the document its usage tap reads from the IR at [`Relay::end`].
+    pub fn keep_output(&mut self) {
+        match self.translate.as_mut() {
+            Some(t) => t.keep_output(),
+            None => self.keeps_output = !self.far_is_stream,
+        }
+    }
+
+    /// OUTPUT-GATE: the stream's facts since the last call, one OUTPUT sequence entry, or a same-dialect
+    /// whole answer's document once it ended; `None` when no output gate screens the unit or none was read
+    /// (a body over the bounded copy, an answer the IR does not read): core's gate then refuses it.
+    pub fn take_output(&mut self) -> Option<Vec<u8>> {
+        match self.translate.as_mut() {
+            Some(t) => t.take_output(),
+            None => self.output.take(),
+        }
+    }
+
+    /// A far-end byte has arrived.
+    #[must_use]
+    pub fn had_first(&self) -> bool {
+        self.first_byte
     }
 
     /// Hold a metered whole answer in its existing bounded usage copy until its
@@ -425,10 +458,12 @@ impl Relay {
                 .and_then(root_usage::RootUsage::finish)
                 .and_then(|buf| {
                     if self.chat_usage {
-                        let (failed, tapped) = crate::codec::chat_handle::inspect_response_usage(
+                        // A body over the bounded copy states no OUTPUT (the root scan is not the answer).
+                        let (failed, tapped, _) = crate::codec::chat_handle::inspect_response_usage(
                             host,
                             self.ingress,
                             &buf,
+                            false,
                         );
                         return if failed {
                             None
@@ -470,8 +505,13 @@ impl Relay {
         } else if !self.far_is_stream && !self.nonstream_buf.is_empty() {
             let buf = std::mem::take(&mut self.nonstream_buf);
             if self.chat_usage {
-                let (failed, tapped) =
-                    crate::codec::chat_handle::inspect_response_usage(host, self.ingress, &buf);
+                let (failed, tapped, output) = crate::codec::chat_handle::inspect_response_usage(
+                    host,
+                    self.ingress,
+                    &buf,
+                    self.keeps_output,
+                );
+                self.output = output;
                 if failed {
                     None
                 } else {

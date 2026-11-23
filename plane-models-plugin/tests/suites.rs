@@ -237,6 +237,30 @@ fn the_image_states_its_members_groups_and_legacy_classes() {
     assert_eq!(legacy, expected);
 }
 
+/// OUTPUT-GATE (pm/OUTPUT-GATE-DESIGN.md section 2.4): the plane states, once, the name of the output
+/// document it states as OUTPUT under RQ_OUTPUT (D_OUTPUT_CONTENT_TYPE), so core lets an output gate
+/// screen the scopes it serves instead of refusing the attachment at load.
+#[test]
+fn the_image_states_its_output_document_type_once() {
+    use busbar_plugin_abi::plane::tag as t;
+    let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
+        &busbar_plane_llm::PLUGIN,
+        FakeNeeds::new(),
+    )
+    .expect("admitted");
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("describe");
+    let stated: Vec<&[u8]> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == t::D_OUTPUT_CONTENT_TYPE)
+        .map(|(_, bytes)| bytes.as_slice())
+        .collect();
+    assert_eq!(stated, [&b"llm.output+json-seq"[..]]);
+}
+
 /// SIGV4-REFUSE-STATUS: every Bedrock runtime route (`/model/{model}/<op>`) asks core to render each of
 /// its refusals through the plane (D_REFUSAL_ENVELOPE, `RouteHeaderRec` with no tail), so a caller whose
 /// SigV4 signature core refuses before any dial hears Bedrock's documented 403 with

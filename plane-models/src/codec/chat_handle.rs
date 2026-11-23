@@ -498,16 +498,21 @@ fn display_text(e: &dyn std::fmt::Display) -> String {
     e.to_string()
 }
 
-/// Validate a chat response once, retaining its provider-failure classification and usage tap.
+/// Validate a chat response once, retaining its provider-failure classification and usage tap; with
+/// `keeps_output` (an output gate screens the unit, RQ_OUTPUT) the same read into the IR also builds the
+/// answer's OUTPUT document ([`crate::exchange::reply::output::document`]).
 pub(crate) fn inspect_response_usage(
     host: &dyn crate::codec::cells::CodecHost,
     ingress_protocol: &str,
     body: &[u8],
+    keeps_output: bool,
 ) -> (
     bool,
     Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault>,
+    Option<Vec<u8>>,
 ) {
     let mut reported_failure = false;
+    let mut output = None;
     let tapped = (|| {
         use crate::codec::cells::UsageTapFault;
         let Some(p) = super::proto_codec::protocol_for(ingress_protocol) else {
@@ -540,7 +545,12 @@ pub(crate) fn inspect_response_usage(
             super::openai_responses::tool_usage::mask_ambiguous(body, &mut v);
         }
         match p.reader().read_response(host, &v) {
-            Ok(ir) => Ok(Some(ir.usage.to_token_usage())),
+            Ok(ir) => {
+                output = keeps_output
+                    .then(|| crate::exchange::reply::output::document(&ir))
+                    .flatten();
+                Ok(Some(ir.usage.to_token_usage()))
+            }
             Err(e) => {
                 reported_failure =
                     e.provider_signal.as_deref() != Some(crate::codec::framework::SIGNAL_IR_PARSE);
@@ -557,7 +567,7 @@ pub(crate) fn inspect_response_usage(
             }
         }
     })();
-    (reported_failure, tapped)
+    (reported_failure, tapped, output)
 }
 
 impl OperationHandler for ChatOperation {
@@ -585,7 +595,7 @@ impl OperationHandler for ChatOperation {
         body: &[u8],
     ) -> Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault>
     {
-        inspect_response_usage(host, ingress_protocol, body).1
+        inspect_response_usage(host, ingress_protocol, body, false).1
     }
 
     fn recover_response_billing(
