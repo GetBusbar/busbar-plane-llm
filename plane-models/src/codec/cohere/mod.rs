@@ -899,7 +899,7 @@ fn read_cohere_tool_result_document(doc: &Value) -> crate::codec::ir::IrBlock {
     }
 }
 
-/// The document object Cohere's top-level `documents` carries for an IR document Media (COH-18):
+/// The document object shared by top-level `documents` and tool-result document parts.
 fn write_cohere_document(
     source: &crate::codec::ir::IrImageSource,
     name: Option<&str>,
@@ -1507,3 +1507,7 @@ mod embedding_bytes_tests;
 #[cfg(test)]
 #[path = "tests/bridge_number_tests.rs"]
 mod bridge_number_tests;
+
+#[cfg(test)]
+#[path = "tests/request_media_tests.rs"]
+mod request_media_tests;
