@@ -69,8 +69,8 @@ fn audio_form(model: &str, extra: &[(&str, &str)]) -> Vec<u8> {
     body
 }
 
-/// Audio bytes that are not UTF-8: a lossy text pass anywhere would change them.
-const AUDIO: &[u8] = b"ID3\x04\x00\xff\xfe\x80audio";
+/// Non-UTF-8 audio with a backslash and cache-like bytes. It must bypass JSON prompt validation.
+const AUDIO: &[u8] = b"ID3\x04\x00\xff\xfe\x80audio\\prompt_cache_options";
 
 // ---- what the plane told core ----
 
@@ -506,7 +506,10 @@ fn openai_audio_routes_send_distinct_directives_to_gemini() {
         assert_eq!(parts[0]["text"], directive);
         assert_eq!(parts[1]["text"], LEGACY_TRANSLATION);
         assert_eq!(parts[2]["inline_data"]["mime_type"], "audio/mpeg");
-        assert_eq!(parts[2]["inline_data"]["data"], "SUQzBAD//oBhdWRpbw==");
+        assert_eq!(
+            parts[2]["inline_data"]["data"],
+            "SUQzBAD//oBhdWRpb1xwcm9tcHRfY2FjaGVfb3B0aW9ucw=="
+        );
 
         let answer = flight.feed(
             200,
@@ -527,8 +530,7 @@ fn openai_audio_routes_send_distinct_directives_to_gemini() {
 #[test]
 fn gemini_audio_uses_openai_translations_for_recognized_leading_directives() {
     let port = port();
-    let audio =
-        serde_json::json!({"inlineData":{"mimeType":"audio/mpeg","data":"SUQzBAD//oBhdWRpbw=="}});
+    let audio = serde_json::json!({"inlineData":{"mimeType":"audio/mpeg","data":"SUQzBAD//oBhdWRpb1xwcm9tcHRfY2FjaGVfb3B0aW9ucw=="}});
     for (parts, provider, path, prompt) in [
         (
             serde_json::json!([{"text":ENGLISH_TRANSLATION},{"text":"proper names"},audio]),

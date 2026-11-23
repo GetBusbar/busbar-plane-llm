@@ -591,6 +591,9 @@ pub(crate) fn inspect_response_usage(
 }
 
 impl OperationHandler for ChatOperation {
+    fn has_prompt_cache_controls(&self) -> bool {
+        matches!(self.0, "openai" | "responses")
+    }
     #[cfg(test)]
     fn streaming(&self) -> bool {
         true

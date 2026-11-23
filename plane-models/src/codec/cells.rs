@@ -53,6 +53,10 @@ pub type Cell = (OpVerb, &'static dyn OperationHandler);
 
 /// A pure per-(protocol × operation) codec. Feed it wire, assert the IR; feed it IR, assert the wire.
 pub trait OperationHandler: Send + Sync {
+    /// Whether the request carries the OpenAI Chat or Responses prompt-cache controls.
+    fn has_prompt_cache_controls(&self) -> bool {
+        false
+    }
     /// Can this operation produce a client-facing incremental stream?
     #[cfg(test)]
     fn streaming(&self) -> bool {
