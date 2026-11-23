@@ -1664,7 +1664,7 @@ fn a_translated_stream_states_its_usage_when_it_moves_not_on_every_chunk() {
         None,
     )
     .expect("a head fits");
-    let chunks: [&[u8]; 5] = [
+    let [message_start, content @ .., terminal]: [&[u8]; 5] = [
         b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-wire\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
         b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}\n\n",
         b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"lo\"}}\n\n",
@@ -1676,11 +1676,20 @@ fn a_translated_stream_states_its_usage_when_it_moves_not_on_every_chunk() {
     let mut text = String::new();
     let first = piece(&mut flight, p::P_HEAD, head.as_bytes());
     writes.push(first.usage);
-    for chunk in chunks {
+    let start = piece(&mut flight, p::P_BODY, message_start);
+    assert_eq!(start.usage_of("input"), Some(10), "message_start");
+    assert_eq!(start.usage_of("output"), Some(1), "message_start");
+    text.push_str(&start.text());
+    writes.push(start.usage);
+    for chunk in content {
         let told = piece(&mut flight, p::P_BODY, chunk);
         text.push_str(&told.text());
         writes.push(told.usage);
     }
+    let finish = piece(&mut flight, p::P_BODY, terminal);
+    assert_eq!(finish.usage_of("output"), Some(5), "message_delta");
+    text.push_str(&finish.text());
+    writes.push(finish.usage);
     let last = piece(&mut flight, p::P_END, &[]);
     text.push_str(&last.text());
     writes.push(last.usage);
