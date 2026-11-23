@@ -1230,8 +1230,10 @@ fn test_egress_eventstream_malformed_prelude_aborts_and_surfaces_error() {
 fn same_proto_bedrock_malformed_prelude_emits_only_valid_frames_not_garbage() {
     let mut st = StreamTranslate::new_same_proto("bedrock").expect("same-proto translator");
 
-    let valid =
-        crate::codec::eventstream::encode_frame("contentBlockDelta", br#"{"delta":{"text":"hi"}}"#);
+    let valid = crate::codec::eventstream::encode_frame(
+        "contentBlockDelta",
+        br#"{"contentBlockIndex":0,"delta":{"text":"hi"}}"#,
+    );
     let mut bytes = valid.clone();
     bytes.extend_from_slice(&u32::MAX.to_be_bytes());
     bytes.extend_from_slice(&0u32.to_be_bytes());

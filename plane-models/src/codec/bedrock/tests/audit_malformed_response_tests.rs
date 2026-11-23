@@ -102,6 +102,69 @@ fn invalid_stream_indices_cannot_mutate_live_tool_blocks() {
 }
 
 #[test]
+fn stream_block_events_require_an_explicit_index() {
+    let mut state = crate::codec::ir::StreamDecodeState {
+        started: true,
+        ..Default::default()
+    };
+    let frames = [
+        serde_json::json!({
+            "type": ET_CONTENT_BLOCK_START,
+            "start": {"toolUse": {"toolUseId": "fixture", "name": "lookup"}}
+        }),
+        serde_json::json!({
+            "type": ET_CONTENT_BLOCK_DELTA,
+            "delta": {"toolUse": {"input": "{}"}}
+        }),
+        serde_json::json!({"type": ET_CONTENT_BLOCK_STOP}),
+    ];
+
+    for mut frame in frames {
+        let was_open = state.open_tools.contains(&0);
+        let events = BedrockReader.read_response_events(
+            crate::codec::test_host::HOST,
+            "",
+            &frame,
+            &mut state,
+        );
+        assert!(
+            matches!(
+                events.as_slice(),
+                [IrStreamEvent::Error(error)]
+                    if error.class == StatusClass::ServerError
+                        && error.provider_signal.as_deref() == Some("invalid Bedrock contentBlockIndex")
+            ),
+            "missing index in {frame}: {events:?}"
+        );
+        assert_eq!(state.open_tools.contains(&0), was_open);
+
+        frame[CONTENT_BLOCK_INDEX] = serde_json::json!(0);
+        let events = BedrockReader.read_response_events(
+            crate::codec::test_host::HOST,
+            "",
+            &frame,
+            &mut state,
+        );
+        assert!(
+            matches!(
+                (frame["type"].as_str(), events.as_slice()),
+                (
+                    Some(ET_CONTENT_BLOCK_START),
+                    [IrStreamEvent::BlockStart { index: 0, .. }]
+                ) | (
+                    Some(ET_CONTENT_BLOCK_DELTA),
+                    [IrStreamEvent::BlockDelta { index: 0, .. }]
+                ) | (
+                    Some(ET_CONTENT_BLOCK_STOP),
+                    [IrStreamEvent::BlockStop { index: 0 }]
+                )
+            ),
+            "explicit zero in {frame}: {events:?}"
+        );
+    }
+}
+
+#[test]
 fn served_tier_is_not_declared_dropped() {
     assert!(!STREAM_DROPS.contains(&"metadata.serviceTier"));
 }
