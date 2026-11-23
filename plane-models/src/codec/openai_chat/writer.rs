@@ -706,7 +706,7 @@ impl ProtocolWriter for OpenAiWriter {
                 }
                 crate::codec::ir::IrDelta::CitationsDelta(cits) => {
                     let annotations =
-                        super::super::url_citation_wire::chat_url_annotations("", 0, cits);
+                        super::super::url_citation_wire::chat_stream_url_annotations(cits);
                     if annotations.is_empty() {
                         return Ok(Vec::new());
                     }

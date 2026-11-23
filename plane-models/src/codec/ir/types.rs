@@ -1034,6 +1034,8 @@ pub struct IrCitation {
     /// Verbatim source citation object for byte-exact same-protocol re-emission (Anthropic, and the
     /// Gemini `citationSources[]` entry). `None` for a citation synthesized from neutral fields.
     pub raw: Option<Value>,
+    /// Native Cohere group or a neutral projection of one of its additional sources.
+    pub cohere: Option<IrCohereCitation>,
     /// Byte lengths of the supplied search-result text parts, excluding inserted newlines.
     /// Only synthetic search-result provenance carries these. An empty list means zero parts.
     pub search_result_part_lengths: Option<Vec<usize>>,
@@ -1041,6 +1043,28 @@ pub struct IrCitation {
     pub domain: Option<String>,
     /// A citation of an uploaded file (Responses `file_citation` / `container_file_citation` / `file_path`).
     pub file: Option<IrFileLocation>,
+}
+
+/// The original Cohere group is kept outside the generic native payload so a foreign writer
+/// cannot mistake provider extension fields for its own citation object.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrCohereCitation {
+    /// The first projection owns the wire group. Its additional sources have no native payload.
+    pub(crate) group: Option<Value>,
+    /// Visible character count before this text block, used by the flat Chat streaming schema.
+    pub(crate) answer_start: usize,
+}
+
+impl IrCitation {
+    pub(crate) fn cohere_group(&self) -> Option<&Value> {
+        self.cohere.as_ref()?.group.as_ref()
+    }
+
+    pub(crate) fn is_cohere_source_projection(&self) -> bool {
+        self.cohere
+            .as_ref()
+            .is_some_and(|source| source.group.is_none())
+    }
 }
 
 /// Where in an uploaded file a citation points.
@@ -1475,6 +1499,8 @@ pub struct StreamDecodeState {
     /// Gemini restates the full cumulative `citationSources[]` list on every chunk, so this watermark
     /// makes each chunk emit only the tail it added. Gemini only.
     pub citations_emitted: usize,
+    /// Cohere's current visible content identity and bounded citation expansion.
+    pub(crate) cohere_citations: crate::codec::cohere::CohereStreamCitations,
     /// Gemini's response-wide grounding chunk indices and Part-relative text anchors.
     pub(crate) gemini_citations: crate::codec::gemini::GeminiCitationState,
     /// Answer text streamed so far (GEM-16). Gemini states streamed citation offsets as UTF-8 byte

@@ -194,19 +194,17 @@ fn citation_bytes(c: &crate::codec::ir::IrCitation) -> usize {
             Ok(())
         }
     }
-    let raw = c.raw.as_ref().map_or(0, |v| {
-        let mut n = Count(0);
-
-        let _ = serde_json::to_writer(&mut n, v);
-        n.0
-    });
+    let mut raw = Count(0);
+    for payload in c.raw.iter().chain(c.cohere_group()) {
+        let _ = serde_json::to_writer(&mut raw, payload);
+    }
     std::mem::size_of::<crate::codec::ir::IrCitation>()
         .saturating_add(len(&c.kind))
         .saturating_add(len(&c.cited_text))
         .saturating_add(len(&c.title))
         .saturating_add(len(&c.url))
         .saturating_add(len(&c.encrypted_index))
-        .saturating_add(raw)
+        .saturating_add(raw.0)
 }
 
 /// One message item's buffered citations with their carried text weight, kept per append so

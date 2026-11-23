@@ -173,6 +173,8 @@ fn crossing_citations_split_without_stale_raw_coordinates() {
             &busbar_contract::json::json!([{"start":3,"end":8,"text":"lowor","sources":[]}]),
         ),
         &mut CohereCitationBudget::default(),
+        &[],
+        SOURCE_RESPONSE_CITATIONS.path,
     )
     .unwrap();
     let wire = write_cohere_citations(&blocks);
