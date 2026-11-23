@@ -4,8 +4,8 @@
 pub mod arrive;
 pub mod attempt;
 pub mod catalog;
-pub mod invoke;
 pub(crate) use crate::codec::multipart;
+pub(crate) use crate::codec::registry::invoke;
 pub mod probe;
 pub mod project;
 pub mod refuse;
@@ -14,7 +14,7 @@ pub mod reply;
 #[cfg(test)]
 pub mod settings;
 pub mod shaping;
-pub mod webhook;
+pub(crate) use crate::codec::registry::webhook;
 
 use crate::codec::cells::OperationHandler;
 

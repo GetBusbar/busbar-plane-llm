@@ -19,6 +19,8 @@ use super::proto_codec::*;
 use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter};
 
 pub mod handler;
+mod provider;
+pub(super) mod routes;
 #[rustfmt::skip]
 #[path = "map.gen.rs"]
 mod map;
@@ -57,6 +59,7 @@ fn residual_claims(path: &str) -> Option<crate::codec::protocol::ClaimStrength> 
 
 /// Cohere's declaration.
 pub const DECL: ProtocolDecl = ProtocolDecl {
+    provider: &provider::PROVIDER,
     projection: crate::codec::ir::projection::MESSAGES,
     name: VENDOR_NAME,
     codec: dialect_codec!(VENDOR_NAME),

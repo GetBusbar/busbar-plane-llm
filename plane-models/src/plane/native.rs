@@ -57,7 +57,7 @@ use crate::codec::registry::INTERACTIONS_DIALECT;
 const MAX_RESPONSE: usize = 1024 * 1024;
 /// The refusal of every native operation while no model is opted in.
 const NOT_ENABLED: &str = "native interactions are not enabled";
-/// The recovery poll target prefix ([`describe::RECOVERY_PATH`]).
+/// The recovery poll target prefix ([`crate::codec::ir::surface::RECOVERY_PATH`]).
 const RECOVERY_PREFIX: &str = "/_busbar/llm/interactions/";
 /// The record key prefixes.
 const KEY_INTERACTION: &str = "ix/";

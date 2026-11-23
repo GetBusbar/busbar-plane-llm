@@ -29,7 +29,9 @@ use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter, StreamFraming
 #[path = "map.gen.rs"]
 mod map;
 pub mod handler;
+mod provider;
 mod reader;
+pub(super) mod routes;
 pub(crate) mod slots;
 mod writer;
 
@@ -87,6 +89,7 @@ fn residual_claims(path: &str) -> Option<crate::codec::protocol::ClaimStrength> 
 
 /// OpenAI's protocol declaration.
 pub const DECL: ProtocolDecl = ProtocolDecl {
+    provider: &provider::PROVIDER,
     projection: crate::codec::ir::projection::Projection {
         alternate_cap: Some("max_completion_tokens"),
         ..crate::codec::ir::projection::MESSAGES

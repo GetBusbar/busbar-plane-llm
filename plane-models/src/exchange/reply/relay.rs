@@ -670,20 +670,24 @@ impl Relay {
     /// An image answer whose usage only its op handler reads: OpenAI `usage` (tokens, refusals
     /// included) and Imagen (none). Bedrock image relays keep the dialect's reading.
     fn image_op_reads_usage(&self) -> bool {
-        self.image_usage && matches!(self.ingress, "openai" | "gemini")
+        use crate::codec::ir::provider::ImageArray;
+        self.image_usage
+            && matches!(
+                crate::codec::decl_of(self.ingress).and_then(|d| d.provider.image_array),
+                Some(ImageArray::Data | ImageArray::Predictions)
+            )
     }
 
     /// Note an Imagen answer's ignored `usageMetadata` where no reader runs on its full body (the
     /// over-cap image count, a cut): seen on the root scan, oversized or `null` included.
     fn note_unbilled_usage_metadata(&self) {
         if self.image_usage
-            && self.ingress == "gemini"
             && self
                 .root_usage
                 .as_ref()
                 .is_some_and(root_usage::RootUsage::usage_metadata_seen)
         {
-            crate::codec::gemini::handler::note_unbilled_usage_metadata();
+            crate::codec::registry::note_unbilled_image_metadata(self.ingress);
         }
     }
 }

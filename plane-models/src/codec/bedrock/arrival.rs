@@ -9,7 +9,7 @@ pub(crate) fn model_source(path: &str, body: &[u8]) -> Result<ModelSource, PathE
     match suffix {
         Some(suffix @ ("converse" | "converse-stream")) => {
             let operation = rh
-                .and_then(|rh| rh.resolve_operation(&format!("/model/{model}/{suffix}"), body))
+                .and_then(|rh| rh.resolve_operation(path, body))
                 .ok_or(PathError::Unsupported)?;
             Ok(ModelSource::Path {
                 model,

@@ -164,7 +164,7 @@ fn the_invoke_envelope_carries_anthropic_with_no_static_heads() {
     )
     .expect("served");
     assert!(lane.invoke);
-    assert_eq!(lane.dialect, crate::exchange::invoke::CARRIED);
+    assert_eq!(lane.dialect, crate::codec::registry::INVOKE_BODY);
     assert!(lane.statics.is_empty());
 }
 

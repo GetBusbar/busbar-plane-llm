@@ -14,10 +14,10 @@
 //! steps; `interaction.status_update` has `interaction_id`, not a complete resource.
 //! Missing history in a resumed stream cannot prove absent tool/media economics.
 
-use super::inline::Inline;
+use super::final_text_profile;
 use super::interactions::{valid_id, MAX_ID, MAX_MODEL};
-use super::json_view::Node;
-use super::native_request::final_text_profile;
+use crate::codec::ir::inline::Inline;
+use crate::codec::ir::json_view::Node;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 

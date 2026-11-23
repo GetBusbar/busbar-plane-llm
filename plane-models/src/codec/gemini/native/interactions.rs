@@ -5,8 +5,8 @@
 //! Thoughts are additional output. Tool-use prompts are an independent component whose rate
 //! must be configured explicitly. `total_tokens` and modality breakdowns are diagnostic only.
 
-use super::inline::Inline;
-use super::json_view::Node;
+use crate::codec::ir::inline::Inline;
+use crate::codec::ir::json_view::Node;
 use busbar_contract::Count;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -226,7 +226,7 @@ pub fn operation(method: &str, target: &str) -> Result<Operation, &'static str> 
     }
 }
 
-pub(super) fn valid_cursor(cursor: &str) -> bool {
+pub(crate) fn valid_cursor(cursor: &str) -> bool {
     !cursor.is_empty() && cursor.len() <= 1024 && !cursor.chars().any(char::is_control)
 }
 fn decode_cursor(value: &str) -> Result<Inline<MAX_CURSOR>, &'static str> {

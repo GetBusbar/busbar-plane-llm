@@ -642,7 +642,7 @@ impl Llm {
         out: &mut Out<'_>,
     ) -> Result<Session, Fail> {
         use crate::codec::registry::WEBHOOK_DIALECT;
-        let rendered = if !self.settings.webhooks.openai_responses
+        let rendered = if !self.settings.webhooks.enabled()
             || !webhook::is_receiver(req.method.get(), req.path.get())
         {
             refuse::render(

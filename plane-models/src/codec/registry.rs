@@ -5,30 +5,28 @@
 
 use super::{anthropic, bedrock, cohere, gemini, openai_chat, openai_responses, proto_codec};
 
-/// Every dialect this plugin declares, in operator-visible order.
-pub(crate) const DIALECTS: &[&proto_codec::DialectEntry] = &[
-    &anthropic::ENTRY,
-    &openai_chat::ENTRY,
-    &gemini::ENTRY,
-    &bedrock::ENTRY,
-    &openai_responses::ENTRY,
-    &cohere::ENTRY,
-];
+use super::ir::provider::{Dialect, Presentation};
 
-/// Every registered dialect's declaration, in [`DIALECTS`] order (the operator-visible order
-/// documented there).
-pub static DECLS: &[&crate::codec::protocol::ProtocolDecl] = &decls::<{ DIALECTS.len() }>();
-
-/// [`DIALECTS`]' declarations as an array, evaluated at compile time.
-const fn decls<const N: usize>() -> [&'static crate::codec::protocol::ProtocolDecl; N] {
-    let mut out = [DIALECTS[0].decl; N];
-    let mut i = 0;
-    while i < N {
-        out[i] = DIALECTS[i].decl;
-        i += 1;
-    }
-    out
+/// All ordered plane tables come from this one list, evaluated at compile time.
+macro_rules! register {
+    ($($dialect:ident),+ $(,)?) => {
+        pub(crate) const DIALECTS: &[&proto_codec::DialectEntry] = &[$(&$dialect::ENTRY),+];
+        pub static DECLS: &[&super::protocol::ProtocolDecl] = &[$(&$dialect::DECL),+];
+        pub(crate) const PROVIDERS: &[Dialect] = &[$(*$dialect::DECL.provider),+];
+        pub(crate) const DIALECT_AUTH: &[(&str, Presentation)] = &[
+            $(($dialect::DECL.name, $dialect::DECL.provider.presentation)),+,
+            (invoke::PROTOCOL, bedrock::DECL.provider.presentation),
+        ];
+    };
 }
+register!(
+    anthropic,
+    openai_chat,
+    gemini,
+    bedrock,
+    openai_responses,
+    cohere
+);
 
 /// This plane's own declaration of `name`, read off [`DECLS`]. Every codec lookup by dialect name
 /// (path-model shape, array-stream shim key, native tool-id prefix, provider-metadata reporter) is a
@@ -42,6 +40,7 @@ pub fn decl_of(name: &str) -> Option<&'static crate::codec::protocol::ProtocolDe
 pub(crate) const CATALOG_DEFAULT: &str = openai_chat::DECL.name;
 pub(crate) const WEBHOOK_DIALECT: &str = openai_responses::DECL.name;
 pub(crate) const INTERACTIONS_DIALECT: &str = gemini::DECL.name;
+#[cfg(test)]
 pub(crate) const DEFAULT_PROVIDER: &str = anthropic::DECL.name;
 pub(crate) const INVOKE_SIGNER: &str = bedrock::DECL.name;
 pub(crate) const INVOKE_BODY: &str = anthropic::DECL.name;
@@ -103,3 +102,110 @@ pub(crate) fn model_source(
         Ok(super::ir::arrival::ModelSource::Body)
     }
 }
+
+pub(crate) use bedrock::invoke;
+
+pub(crate) use openai_responses::webhook;
+
+pub(crate) fn note_unbilled_image_metadata(name: &str) {
+    if name == gemini::DECL.name {
+        gemini::handler::note_unbilled_usage_metadata();
+    }
+}
+
+/// The stable registration order of the native, shared and admin routes.
+pub(crate) const ROUTES: &[super::ir::surface::Route] = &[
+    anthropic::routes::MESSAGES,
+    openai_chat::routes::CHAT,
+    openai_responses::routes::RESPONSES,
+    cohere::routes::COHERE,
+    gemini::routes::GEMINI_BETA,
+    gemini::routes::GEMINI_STABLE,
+    bedrock::routes::BEDROCK,
+    bedrock::routes::BEDROCK_INVOKE_STREAM,
+    bedrock::routes::BEDROCK_COUNT_TOKENS,
+    bedrock::routes::BEDROCK_CONVERSE,
+    bedrock::routes::BEDROCK_CONVERSE_STREAM,
+    super::ir::surface::CATALOG,
+    super::ir::surface::CATALOG_BETA,
+    super::ir::surface::MODEL,
+    openai_responses::routes::WEBHOOK,
+    gemini::routes::INTERACTIONS,
+    gemini::routes::INTERACTION,
+    gemini::routes::RECOVERY,
+    anthropic::routes::NAMED,
+    anthropic::routes::ADHOC,
+    openai_chat::routes::EMBEDDINGS,
+    openai_chat::routes::MODERATIONS,
+    openai_chat::routes::IMAGES,
+    openai_chat::routes::TRANSCRIPTIONS,
+    openai_chat::routes::TRANSLATIONS,
+    openai_chat::routes::SPEECH,
+    cohere::routes::COHERE_EMBED,
+    cohere::routes::COHERE_RERANK,
+    super::ir::surface::ADMIN_POOLS,
+    super::ir::surface::ADMIN_MODELS,
+    anthropic::routes::COUNT_TOKENS,
+];
+
+/// The head rung of the dialect ladder (`arrive::detect`; 1.5.5 proto/detect.rs), in its order, as the
+/// entry-span rules core reads first (docs/observability.md: the entry is chosen by head fields first,
+/// then the path): a SigV4 `authorization` reads as Bedrock, which opens a span only on the two
+/// Converse routes (their own); `anthropic-version`, `anthropic-beta` and `x-api-key` read as
+/// Anthropic, which opens none; `x-goog-api-key` reads as Gemini, `gemini_ingress`.
+pub(crate) const HEAD_SPANS: &[super::ir::surface::HeadRule] = &[
+    (
+        "authorization",
+        Some("AWS4-HMAC-SHA256"),
+        None,
+        &[
+            super::ir::surface::id::BEDROCK_CONVERSE,
+            super::ir::surface::id::BEDROCK_CONVERSE_STREAM,
+        ],
+    ),
+    ("anthropic-version", None, None, &[]),
+    ("anthropic-beta", None, None, &[]),
+    ("x-goog-api-key", None, Some("gemini_ingress"), &[]),
+    ("x-api-key", None, None, &[]),
+];
+
+use super::{carry::Hook, ir::IrRequest};
+use serde_json::Value;
+
+impl Hook {
+    pub(super) fn read(self, raw: &Value, ir: &mut IrRequest) {
+        use openai_chat::slots;
+        match self {
+            Hook::ChatModalities => slots::read_modalities(raw, ir),
+            Hook::ChatWebSearch => slots::read_web_search(raw, ir),
+        }
+    }
+
+    pub(super) fn write(self, req: &IrRequest) -> Option<Value> {
+        use openai_chat::slots;
+        match self {
+            Hook::ChatModalities => slots::write_modalities(req),
+            Hook::ChatWebSearch => slots::write_web_search(req),
+        }
+    }
+}
+
+#[cfg(test)]
+pub const PROTO_ANTHROPIC: &str = anthropic::DECL.name;
+
+#[cfg(test)]
+pub const PROTO_OPENAI: &str = openai_chat::DECL.name;
+
+#[cfg(test)]
+pub const PROTO_GEMINI: &str = gemini::DECL.name;
+
+#[cfg(test)]
+pub const PROTO_BEDROCK: &str = bedrock::DECL.name;
+
+#[cfg(test)]
+pub const PROTO_COHERE: &str = cohere::DECL.name;
+
+#[cfg(test)]
+pub const PROTO_RESPONSES: &str = openai_responses::DECL.name;
+
+pub(crate) use gemini::native as native_observations;

@@ -26,7 +26,7 @@ pub use crate::codec::ir::prompt_cache::validate_request_bytes;
 /// Enforce the selected model's accounting contract on every live reply path, including cuts.
 /// The response's model name and the caller's requested lifetime cannot relax this requirement.
 pub fn enforce_usage(ctx: &super::reply::ReplyCtx<'_>, piece: &mut super::reply::Piece<'_>) {
-    if !ctx.lane.caps.responses_cache_ttl
+    if !ctx.lane.caps.requires_cache_partitions()
         || ctx.arrived.operation != crate::sdk::operation::OpVerb::CHAT
     {
         return;

@@ -29,9 +29,6 @@ use busbar_contract::spans::{self, Edit};
 /// The protocol a model names to be served over the envelope.
 pub const PROTOCOL: &str = "bedrock-invoke";
 
-/// The dialect the envelope carries: its bodies, events and usage are that dialect's own.
-pub const CARRIED: &str = crate::codec::registry::INVOKE_BODY;
-
 /// The API version the envelope's body states, as the JSON string it is stated in.
 const VERSION_JSON: &[u8] = b"\"bedrock-2023-05-31\"";
 /// The body member that states it.
@@ -57,7 +54,12 @@ pub fn path(model: &str, stream: bool) -> String {
     } else {
         "invoke"
     };
-    format!("/model/{model}/{op}")
+    let mut target = String::with_capacity("/model//".len() + model.len() + op.len());
+    target.push_str("/model/");
+    target.push_str(model);
+    target.push('/');
+    target.push_str(op);
+    target
 }
 
 /// One head field: its name and its value bytes.
@@ -460,7 +462,7 @@ fn sse_error(out: &mut Vec<u8>, kind: &str, message: &str) {
 }
 
 #[cfg(test)]
-#[path = "tests/audit_malformed_invoke_tests.rs"]
+#[path = "../../exchange/tests/audit_malformed_invoke_tests.rs"]
 mod audit_malformed_invoke_tests;
 
 #[cfg(test)]

@@ -286,7 +286,7 @@ pub fn arrive(
             operation,
             facts,
         }) => path_model_arrival(proto, path, query, fields, body, model, operation, facts),
-        Err(PathError::NotFound(message)) => Err(path_not_found(path, || message)),
+        Err(PathError::NotFound(message)) => Err(path_not_found(path, || message.to_string())),
         Err(PathError::Unsupported) => Err(declined(
             Decline::UnsupportedOperation,
             404,

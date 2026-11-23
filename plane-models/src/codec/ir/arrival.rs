@@ -9,8 +9,31 @@ pub(crate) enum ModelSource {
     },
 }
 
+pub(crate) struct MissingAction {
+    pub resource: String,
+    pub version: &'static str,
+    pub split: Option<usize>,
+}
+
+impl std::fmt::Display for MissingAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let resource = &self.resource;
+        let version = self.version;
+        if let Some(i) = self.split {
+            let model = &resource[..i];
+            let action = &resource[i + 1..];
+            write!(f, "models/{model} is not found for API version {version}, or is not supported for {action}.")
+        } else {
+            write!(
+                f,
+                "Invalid resource path: models/{resource} is not found for API version {version}."
+            )
+        }
+    }
+}
+
 pub(crate) enum PathError {
-    NotFound(String),
+    NotFound(MissingAction),
     Unsupported,
     InvalidInvoke(&'static str),
     NoResource,

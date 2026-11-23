@@ -73,6 +73,10 @@ pub struct LaneCaps {
 }
 
 impl LaneCaps {
+    pub(crate) fn requires_cache_partitions(self) -> bool {
+        self.responses_cache_ttl
+    }
+
     /// The capabilities of a lane that declares none — every pre-capability form. The same value as
     /// `LaneCaps::default()`, usable in a `const` (a static upstream table).
     pub const NONE: LaneCaps = LaneCaps {

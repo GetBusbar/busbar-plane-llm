@@ -23,13 +23,15 @@ pub fn is_authentication(code: u32) -> bool {
 /// is an application convention (HTTP reserves it), not a universal budget status.
 #[must_use]
 pub fn status_for(envelope: &str, code: u32, status: u16) -> u16 {
-    match envelope {
-        "bedrock" if is_authentication(code) => 403,
-        "anthropic" | "bedrock" if code == refused::R_BUDGET => 400,
-        "openai" | "responses" | "gemini" if code == refused::R_BUDGET => 429,
-        "cohere" if code == refused::R_BUDGET => 402,
-        "gemini" if is_authentication(code) => 400,
-        _ => status,
+    let Some(d) = crate::codec::decl_of(envelope) else {
+        return status;
+    };
+    if is_authentication(code) {
+        d.provider.auth_status.unwrap_or(status)
+    } else if code == refused::R_BUDGET {
+        d.provider.budget_status
+    } else {
+        status
     }
 }
 

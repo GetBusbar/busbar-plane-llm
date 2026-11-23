@@ -22,21 +22,33 @@ pub(crate) fn model_source(
     query: Option<&str>,
     body: &[u8],
 ) -> Result<ModelSource, PathError> {
-    let rest = percent_decode(path.split("/models/").nth(1).unwrap_or(""));
+    let mut rest = percent_decode(path.split("/models/").nth(1).unwrap_or(""));
     let api_version = gemini_api_version(path);
-    let (model, action) = rest
-        .rsplit_once(':')
-        .filter(|(m, a)| !m.is_empty() && !a.is_empty())
-        .ok_or_else(|| {
-            PathError::NotFound(format!(
-                "Invalid resource path: models/{rest} is not found for API version {api_version}."
-            ))
-        })?;
-    let operation = super::DECL.handler.and_then(|rh| rh.resolve_operation(path, body))
-        .ok_or_else(|| PathError::NotFound(format!("models/{model} is not found for API version {api_version}, or is not supported for {action}.")))?;
-    let stream = action == "streamGenerateContent";
+    let Some(split) = rest.rfind(':').filter(|&i| i != 0 && i + 1 < rest.len()) else {
+        return Err(PathError::NotFound(
+            crate::codec::ir::arrival::MissingAction {
+                resource: rest,
+                version: api_version,
+                split: None,
+            },
+        ));
+    };
+    let Some(operation) = super::DECL
+        .handler
+        .and_then(|rh| rh.resolve_operation(path, body))
+    else {
+        return Err(PathError::NotFound(
+            crate::codec::ir::arrival::MissingAction {
+                resource: rest,
+                version: api_version,
+                split: Some(split),
+            },
+        ));
+    };
+    let stream = &rest[split + 1..] == "streamGenerateContent";
+    rest.truncate(split);
     Ok(ModelSource::Path {
-        model: model.to_owned(),
+        model: rest,
         operation,
         facts: PathModel {
             stream,

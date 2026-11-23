@@ -130,25 +130,9 @@ pub enum Hook {
 }
 
 impl Hook {
-    fn read(self, raw: &Value, ir: &mut IrRequest) {
-        use crate::codec::openai_chat::slots;
-        match self {
-            Hook::ChatModalities => slots::read_modalities(raw, ir),
-            Hook::ChatWebSearch => slots::read_web_search(raw, ir),
-        }
-    }
-
     /// Whether the hook writes a member for `req`.
     fn applies(self, req: &IrRequest) -> bool {
         self.write(req).is_some()
-    }
-
-    fn write(self, req: &IrRequest) -> Option<Value> {
-        use crate::codec::openai_chat::slots;
-        match self {
-            Hook::ChatModalities => slots::write_modalities(req),
-            Hook::ChatWebSearch => slots::write_web_search(req),
-        }
     }
 }
 

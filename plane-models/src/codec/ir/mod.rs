@@ -12,14 +12,20 @@ pub mod embeddings;
 /// `IrRequest::facts_snapshot` + `project` — relocated with the concrete chat IR (G6 A4b).
 mod facts_impl;
 pub mod image;
+pub(crate) mod inline;
+pub(crate) mod json_view;
 pub mod moderation;
 pub mod open_class;
 pub(crate) mod projection;
 pub(crate) mod prompt_cache;
+pub(crate) mod provider;
+pub(crate) mod provider_settings;
 pub mod rerank;
+pub(crate) mod route_record;
 /// IR-18: the busbar signature-provenance envelope for client carriers with no origin field.
 pub mod sig_envelope;
 pub(crate) mod stream_state;
+pub(crate) mod surface;
 pub mod translate;
 #[cfg(test)]
 pub(crate) use facts_impl::project;

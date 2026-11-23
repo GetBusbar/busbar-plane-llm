@@ -29,12 +29,18 @@ pub const PATH: &str = "/v1/llm/webhooks/openai";
 
 /// The section's grammar: which receivers this deployment serves. Every receiver is off unless
 /// named `true`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Webhooks {
     /// Serve the OpenAI Responses background-turn webhook at [`PATH`].
     #[serde(default)]
     pub openai_responses: bool,
+}
+
+impl Webhooks {
+    pub(crate) fn enabled(&self) -> bool {
+        self.openai_responses
+    }
 }
 
 /// Whether `(method, path)` is the Responses receiver's arrival.

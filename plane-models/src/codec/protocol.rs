@@ -100,6 +100,7 @@ pub trait DialectCodec: Send + Sync {
 
 /// EVERYTHING CORE KNOWS ABOUT A PROTOCOL, declared once by the protocol itself.
 pub struct ProtocolDecl {
+    pub(crate) provider: &'static crate::codec::ir::provider::Dialect,
     pub(crate) projection: crate::codec::ir::projection::Projection,
     /// The registry key, and the metrics label. **OPERATOR-VISIBLE:** a protocol name appears in
     pub name: &'static str,

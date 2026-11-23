@@ -37,9 +37,12 @@ mod map;
 pub mod handler;
 mod origin;
 mod projection;
+mod provider;
 mod reader;
 mod response_id;
+pub(super) mod routes;
 mod slots;
+pub(crate) mod webhook;
 mod writer;
 
 /// Build this dialect's wire codec. A fresh instance per resolution: `ResponsesWriter` carries
@@ -70,6 +73,7 @@ fn residual_claims(path: &str) -> Option<crate::codec::protocol::ClaimStrength> 
 /// The `/v1/responses` declaration. Shares OpenAI's `call_…` tool-id shape but declares its own
 /// name, since a metric label is a protocol's own.
 pub const DECL: ProtocolDecl = ProtocolDecl {
+    provider: &provider::PROVIDER,
     projection: crate::codec::ir::projection::Projection {
         block: projection::block_text,
         cap: "max_output_tokens",

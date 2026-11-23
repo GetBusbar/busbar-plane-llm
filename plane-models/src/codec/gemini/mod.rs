@@ -41,6 +41,9 @@ pub(super) use arrival::model_source;
 mod citations;
 mod framer;
 pub mod handler;
+pub(crate) mod native;
+mod provider;
+pub(super) mod routes;
 #[rustfmt::skip]
 #[path = "map.gen.rs"]
 mod map;
@@ -141,6 +144,7 @@ fn residual_claims(path: &str) -> Option<crate::codec::protocol::ClaimStrength> 
 /// Gemini's declaration. The only protocol declaring an array-stream shim key, a declaration rather
 /// than a literal so `proxy` removes every declared shim key without naming one.
 pub const DECL: ProtocolDecl = ProtocolDecl {
+    provider: &provider::PROVIDER,
     projection: crate::codec::ir::projection::Projection {
         turns: crate::codec::ir::projection::Turns::Contents,
         nested_cap: Some("/generationConfig/maxOutputTokens"),

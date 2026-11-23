@@ -7,6 +7,8 @@
 
 pub mod handler;
 mod projection;
+mod provider;
+pub(super) mod routes;
 #[rustfmt::skip]
 #[path = "map.gen.rs"]
 mod map;
@@ -111,6 +113,7 @@ fn residual_claims(path: &str) -> Option<crate::codec::protocol::ClaimStrength> 
 }
 
 pub const DECL: ProtocolDecl = ProtocolDecl {
+    provider: &provider::PROVIDER,
     projection: crate::codec::ir::projection::Projection {
         block: projection::block_text,
         ..crate::codec::ir::projection::MESSAGES
