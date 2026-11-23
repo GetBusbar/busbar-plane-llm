@@ -270,10 +270,12 @@ pub fn final_text_profile(body: &[u8]) -> Result<(), &'static str> {
     if body.len() > 1024 * 1024 {
         return Err("oversized native final snapshot");
     }
-    // Apply the shared depth bound before the recursive typed parser. Typed structs
-    // also reject duplicate keys instead of allowing last-wins accounting evidence.
-    crate::codec::json::legacy::parse::<serde::de::IgnoredAny>(body)
-        .map_err(|_| "malformed native final snapshot")?;
+    let root = Node::parse(body).ok_or("malformed native final snapshot")?;
+    if let Some(usage) = root.get("usage") {
+        for field in interactions::MODALITY_FIELDS {
+            let _ = interactions::modality_rows(usage, field)?;
+        }
+    }
     let snapshot: TextSnapshot =
         serde_json::from_slice(body).map_err(|_| "unsupported native final snapshot shape")?;
     if !matches!(
@@ -951,6 +953,26 @@ mod tests {
             ),
             snapshot.replace("\"steps\":[", "\"steps\":[],\"steps\":["),
         ] {
+            assert!(final_text_profile(altered.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn text_profile_rejects_duplicate_modality_row_members() {
+        let mut snapshot = final_snapshot();
+        snapshot["usage"]["input_tokens_by_modality"] =
+            serde_json::json!([{"modality":"text", "tokens":20}]);
+        let valid = serde_json::to_string(&snapshot).unwrap();
+        assert!(final_text_profile(valid.as_bytes()).is_ok());
+        for (key, duplicate) in [
+            (
+                r#""modality":"text""#,
+                r#""modality":"image","modali\u0074y":"text""#,
+            ),
+            (r#""tokens":20"#, r#""tokens":1,"tokens":20"#),
+        ] {
+            let altered = valid.replace(key, duplicate);
+            assert_ne!(altered, valid);
             assert!(final_text_profile(altered.as_bytes()).is_err());
         }
     }

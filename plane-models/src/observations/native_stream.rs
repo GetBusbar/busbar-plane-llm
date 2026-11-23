@@ -15,7 +15,7 @@
 //! Missing history in a resumed stream cannot prove absent tool/media economics.
 
 use super::inline::Inline;
-use super::interactions::{valid_id, MAX_ID, MAX_MODEL};
+use super::interactions::{valid_cursor, valid_id, MAX_ID, MAX_MODEL};
 use super::json_view::Node;
 use super::native_request::final_text_profile;
 use serde::{Deserialize, Serialize};
@@ -175,7 +175,7 @@ pub struct NativeStream {
     provider_id: Option<Inline<MAX_ID>>,
     reported_model: Option<Inline<MAX_MODEL>>,
     reported_tier: Option<&'static str>,
-    event_ids: BTreeSet<Inline<MAX_ID>>,
+    event_ids: BTreeSet<Box<str>>,
     steps: BTreeMap<u32, (StepKind, bool)>,
     /// How many of `steps` have started but not stopped.
     open_steps: usize,
@@ -420,12 +420,10 @@ impl NativeStream {
             return Err(StreamIssue::MalformedEvent);
         }
         if let Some(id) = event_id.as_deref().or(frame.id) {
-            if !valid_id(id) {
+            if !valid_cursor(id) {
                 return Err(StreamIssue::MalformedEvent);
             }
-            // A valid ID is at most `MAX_ID` bytes.
-            let id = Inline::new(id).ok_or(StreamIssue::MalformedEvent)?;
-            if !self.event_ids.insert(id) {
+            if !self.event_ids.insert(Box::from(id)) {
                 return Err(StreamIssue::DuplicateEventId);
             }
         }
@@ -1096,6 +1094,38 @@ mod tests {
         let frames = stream.push(&frame(&created(), "\n")).unwrap();
         assert!(frames[0].created_id.is_none());
         unresolved(&stream.finish(), StreamIssue::IdentityMismatch);
+    }
+
+    #[test]
+    fn opaque_event_ids_use_the_resume_cursor_contract() {
+        for cursor in ["opaque:cursor/ä".to_owned(), "x".repeat(1024)] {
+            let mut event = created();
+            event["event_id"] = serde_json::json!(cursor);
+            let mut first = format!("id: {cursor}\n").into_bytes();
+            first.extend(frame(&event, "\n"));
+            let mut bytes = first.clone();
+            bytes.extend(frame(&completed(true), "\n"));
+            let (frames, result) = run(&bytes, StreamMode::Fresh);
+            assert_eq!(frames[0].created_id.as_deref(), Some("run-1"));
+            assert_eq!(
+                result.profile,
+                ProfileVerdict::Supported(ProofKind::FullSnapshot)
+            );
+            bytes = first.clone();
+            bytes.extend(first);
+            unresolved(
+                &run(&bytes, StreamMode::Fresh).1,
+                StreamIssue::DuplicateEventId,
+            );
+        }
+        for cursor in ["x".repeat(1025), "invalid\ncursor".into()] {
+            let mut event = created();
+            event["event_id"] = serde_json::json!(cursor);
+            unresolved(
+                &run(&frame(&event, "\n"), StreamMode::Fresh).1,
+                StreamIssue::MalformedEvent,
+            );
+        }
     }
 
     #[test]
