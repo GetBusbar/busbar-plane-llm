@@ -651,6 +651,71 @@ fn equal_vendor_images_from_distinct_native_containers_keep_distinct_drop_paths(
 }
 
 #[test]
+fn responses_warns_once_about_tool_result_error_flags_and_keeps_the_output() {
+    let body = |is_error| {
+        json!({"model": "m", "max_tokens": 100, "messages": [
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}},
+                {"type": "tool_use", "id": "toolu_2", "name": "lookup", "input": {}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "error one", "is_error": is_error},
+                {"type": "tool_result", "tool_use_id": "toolu_2", "content": "error two", "is_error": is_error}
+            ]}
+        ]})
+    };
+    let (wire, audited, cap) = translate_body("anthropic", "responses", &body(true));
+    let path = "messages[].content[].type=tool_result.is_error";
+    let warning = "dropping a tool result error flag on Responses egress";
+    assert_eq!(audited, [path]);
+    on_the_drop_path(&audited, &cap, path, "7085", warning);
+
+    let (control, paths, cap) = translate_body("anthropic", "responses", &body(false));
+    assert!(paths.is_empty(), "{paths:?}");
+    assert!(!diagnostic_texts(&cap)
+        .iter()
+        .any(|event| event.contains(warning)));
+    assert_eq!(wire["input"], control["input"]);
+    assert_eq!(
+        wire["input"][2],
+        json!({
+            "type": "function_call_output", "call_id": "toolu_1", "output": "error one"
+        })
+    );
+    assert_eq!(
+        wire["input"][3],
+        json!({
+            "type": "function_call_output", "call_id": "toolu_2", "output": "error two"
+        })
+    );
+}
+
+#[test]
+fn responses_preserves_gemini_tool_errors_without_a_drop() {
+    let body = json!({"contents": [
+        {"role": "model", "parts": [
+            {"functionCall": {"id": "c1", "name": "lookup", "args": {}}}
+        ]},
+        {"role": "user", "parts": [
+            {"functionResponse": {"id": "c1", "name": "lookup",
+                "response": {"error": {"message": "unavailable"}}}}
+        ]}
+    ]});
+    let (wire, audited, cap) = translate_body("gemini", "responses", &body);
+    assert!(audited.is_empty(), "{audited:?}");
+    assert!(!diagnostic_texts(&cap)
+        .iter()
+        .any(|event| event.contains("tool result error")));
+    assert_eq!(
+        wire["input"][1],
+        json!({
+            "type": "function_call_output", "call_id": "c1",
+            "output": r#"{"error":{"message":"unavailable"}}"#
+        })
+    );
+}
+
+#[test]
 fn text_only_tool_writers_report_the_actual_child_and_preserve_adjacent_text() {
     let body = json!({"model": "fixture-model", "input": [
         {"type": "function_call_output", "call_id": "fixture-call", "output": [
