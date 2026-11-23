@@ -151,6 +151,33 @@ fn codex_catalog_only_projects_visible_profiled_names_in_core_order() {
 }
 
 #[test]
+fn long_unprofiled_names_remain_visible_in_native_catalogs_and_are_omitted_from_codex() {
+    let plane = port(PROFILES);
+    let long_name = "é".repeat(129);
+    let names = [long_name.as_str(), "gemini"];
+
+    let native = render(&*plane, "/v1/models", "", &[], &names);
+    assert_eq!(native.status, Some(200));
+    let body = native.json();
+    let models = body["data"].as_array().expect("native models");
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0]["id"], long_name.as_str());
+    assert_eq!(models[1]["id"], "gemini");
+
+    let codex = render(&*plane, "/v1/models", QUERY, &[], &names);
+    assert_eq!(codex.status, Some(200));
+    let body = codex.json();
+    let models = body["models"].as_array().expect("Codex models");
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["slug"], "gemini");
+    assert_eq!(models[0]["priority"], 0);
+
+    let codex = render(&*plane, "/v1/models", QUERY, &[], &names[..1]);
+    assert_eq!(codex.status, Some(200));
+    assert_eq!(codex.json(), json!({"models":[]}));
+}
+
+#[test]
 fn ordinary_catalog_keeps_native_envelopes_and_ignores_unmarked_versions() {
     let plane = port(br#"{"format":2}"#);
     for headers in [
@@ -319,7 +346,7 @@ fn codex_profiles_enforce_utf8_bytes_and_whole_catalog_serialized_size() {
         .open_plane("models", &config(json!(profiles)))
         .is_err());
     // A small admitted set remains fully serializable; malformed inventory is never guessed.
-    for name in ["", " m", "m\n"] {
+    for name in ["", " m", "m ", "m\n", "m\u{007f}x"] {
         let answer = render(&*plane, "/v1/models", QUERY, &[], &[name]);
         assert_eq!(answer.status, Some(500));
         assert!(answer.json().get("models").is_none());
