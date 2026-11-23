@@ -298,7 +298,7 @@ const DEFAULT_MODEL: &str = crate::codec::dialect::FALLBACK_MODEL;
 /// `max_completion_tokens` into the one IR `max_tokens`, but o1/o3 reasoning models reject
 /// `max_tokens`, so the source spelling is recorded in `extra` for the writer to re-emit on a
 /// same-protocol passthrough.
-const MAX_COMPLETION_TOKENS_SENTINEL: &str = "__busbar_max_completion_tokens";
+pub(crate) const MAX_COMPLETION_TOKENS_SENTINEL: &str = "__busbar_max_completion_tokens";
 
 /// Sentinel key parking per-message provider-specific fields no typed IR models (an assistant
 /// turn's `audio` reference, legacy `function_call`, future keys), as an object keyed by IR-message

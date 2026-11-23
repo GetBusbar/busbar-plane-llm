@@ -21,7 +21,6 @@ use crate::codec::proto_codec::{PROTO_ANTHROPIC, PROTO_BEDROCK, PROTO_GEMINI, PR
 pub(super) struct RawView {
     pub(super) turn_count: usize,
     pub(super) text_chars: usize,
-    pub(super) has_tools: bool,
     pub(super) system: Option<String>,
     pub(super) turns: Vec<(String, String)>,
     pub(super) end_user: Option<String>,
@@ -298,10 +297,6 @@ pub(super) fn raw_view(v: &Value, dialect: &str) -> RawView {
     RawView {
         turn_count: turn_count(v, dialect),
         text_chars: total_text_chars(v, dialect, system_chars),
-        has_tools: v
-            .get(keys::TOOLS)
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty()),
         system,
         turns,
         end_user: body_end_user(v),

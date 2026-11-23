@@ -43,8 +43,8 @@ pub struct HookView {
     pub turn_count: usize,
     /// The screenable text's characters, system included.
     pub text_chars: usize,
-    /// The request declares tools.
-    pub has_tools: bool,
+    /// Number of declared tools visible to request hooks.
+    pub tool_count: usize,
     /// The caller's output cap, saturated.
     pub max_tokens: Option<u32>,
     /// The caller asked for a stream.
@@ -109,7 +109,11 @@ fn facts(arrived: &Arrived) -> Result<Option<ProjectionFacts>, Unreadable> {
                     use crate::codec::ir::{IrBlock, IrRole};
                     let complete = request.tools.is_empty()
                         && request.hosted_tools.is_empty()
-                        && request.extra.is_empty()
+                        && request.extra.keys().all(|key| {
+                            arrived.dialect == "openai"
+                                && key == crate::codec::openai_chat::MAX_COMPLETION_TOKENS_SENTINEL
+                                && value.get(key).is_none()
+                        })
                         && request
                             .system
                             .iter()
@@ -192,6 +196,28 @@ fn prompt(ir: &dyn IrFacts) -> (Option<String>, Vec<(String, String)>, bool) {
     (system.filter(|s| !s.is_empty()), turns, complete)
 }
 
+fn declared_tool_count(body: &Value, dialect: &str) -> usize {
+    if dialect == BEDROCK {
+        return body
+            .get(crate::codec::keys::TOOL_CONFIG)
+            .and_then(|config| config.get(crate::codec::keys::TOOLS))
+            .and_then(Value::as_array)
+            .map_or(0, |entries| {
+                entries
+                    .iter()
+                    .filter(|entry| {
+                        ["toolSpec", "systemTool"]
+                            .iter()
+                            .any(|key| entry.get(*key).is_some_and(Value::is_object))
+                    })
+                    .count()
+            });
+    }
+    body.get(crate::codec::keys::TOOLS)
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len)
+}
+
 /// Project one arrival for the hooks. Never fails.
 #[must_use]
 pub fn project(arrived: &Arrived) -> HookView {
@@ -202,6 +228,10 @@ pub fn project(arrived: &Arrived) -> HookView {
         .parsed
         .as_ref()
         .and_then(|v| max_tokens_for(v, arrived.dialect));
+    let declared = arrived
+        .parsed
+        .as_ref()
+        .map_or(0, |body| declared_tool_count(body, arrived.dialect));
     let read = match facts(arrived) {
         Ok(read) => read,
 
@@ -217,7 +247,7 @@ pub fn project(arrived: &Arrived) -> HookView {
                 text_complete: false,
                 turn_count: raw.turn_count,
                 text_chars: raw.text_chars,
-                has_tools: raw.has_tools,
+                tool_count: declared,
                 max_tokens,
                 stream,
                 system: raw.system,
@@ -231,7 +261,7 @@ pub fn project(arrived: &Arrived) -> HookView {
         return HookView {
             turn_count: shape.turn_count,
             text_chars: shape.text_chars,
-            has_tools: shape.has_tools,
+            tool_count: declared.max(usize::from(shape.has_tools)),
             max_tokens,
             stream,
             ..HookView::default()
@@ -240,10 +270,13 @@ pub fn project(arrived: &Arrived) -> HookView {
     let shape = ir.shape();
     let (system, turns, complete) = prompt(&*ir);
     HookView {
-        text_complete: normalized_complete && complete && turns.len() == shape.turn_count,
+        text_complete: declared == 0
+            && normalized_complete
+            && complete
+            && turns.len() == shape.turn_count,
         turn_count: shape.turn_count,
         text_chars: shape.text_chars,
-        has_tools: shape.has_tools,
+        tool_count: declared.max(usize::from(shape.has_tools)),
         max_tokens,
         stream,
         system,
