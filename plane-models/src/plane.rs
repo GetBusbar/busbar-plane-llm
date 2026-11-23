@@ -1127,13 +1127,17 @@ fn target_of(req: &PlaneReq<'_>) -> String {
 }
 
 /// Whether the plane states usage and the request fee on `route`: a declared route that opens a unit and
-/// whose far end bills its answer (not the token count, whose unit is counted but never priced). A route
-/// this plane does not declare keeps billing, so no request escapes its unit by its id.
+/// charges a money unit (D_ROUTE_CHARGES not stated, or naming at least one class; not the token count,
+/// whose unit is counted but never priced). A route this plane does not declare keeps billing, so no
+/// request escapes its unit by its id.
 fn route_bills(route: u32) -> bool {
     describe::ROUTES
         .iter()
         .find(|r| r.id == route)
-        .is_none_or(|r| r.admission.money == crate::route_record::Money::Unit && r.states_usage)
+        .is_none_or(|r| {
+            r.admission.money == crate::route_record::Money::Unit
+                && r.charges.is_none_or(|names| !names.is_empty())
+        })
 }
 
 /// Whether `units` states nothing.

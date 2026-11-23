@@ -341,6 +341,10 @@ fn chat_declares_its_capabilities() {
 #[test]
 fn count_tokens_states_no_usage_and_no_fee_on_the_unit_it_opens() {
     assert!(!route_bills(id::COUNT_TOKENS), "a count is never billed");
+    assert!(
+        !route_bills(id::BEDROCK_COUNT_TOKENS),
+        "a Bedrock count is never billed"
+    );
     assert!(route_bills(id::MESSAGES), "a message bills");
     assert!(route_bills(id::NAMED) && route_bills(id::MODERATIONS));
     assert!(!route_bills(id::CATALOG), "a listing opens no unit");

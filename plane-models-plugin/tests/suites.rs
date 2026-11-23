@@ -237,14 +237,15 @@ fn the_image_states_its_members_groups_and_legacy_classes() {
     assert_eq!(legacy, expected);
 }
 
-/// OUTPUT-GATE (pm/OUTPUT-GATE-DESIGN.md section 2.4): the plane states, once, the name of the output
-/// document it states as OUTPUT under RQ_OUTPUT (D_OUTPUT_CONTENT_TYPE), so core lets an output gate
-/// screen the scopes it serves instead of refusing the attachment at load.
+/// MONEY-DECLARED-UNITS (DESIGN-REFINE point 8): the image states its money units per route
+/// (D_ROUTE_CHARGES) only where they differ from every declared class: the two token counts, each
+/// with no name (a counted unit, never priced, never refused for a budget). Every paid route states
+/// no item and so charges every class it did.
 #[test]
-fn the_image_states_its_output_document_type_once() {
+fn the_image_states_the_token_counts_as_counted_units() {
     use busbar_plugin_abi::plane::tag as t;
     let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
-        &busbar_plane_llm::PLUGIN,
+        &busbar_plane_models::PLUGIN,
         FakeNeeds::new(),
     )
     .expect("admitted");
@@ -252,13 +253,18 @@ fn the_image_states_its_output_document_type_once() {
         .registry()
         .described(harness.identity())
         .expect("describe");
-    let stated: Vec<&[u8]> = described
+    let mut counted: Vec<(u32, usize)> = described
         .items
         .iter()
-        .filter(|(tag, _)| *tag == t::D_OUTPUT_CONTENT_TYPE)
-        .map(|(_, bytes)| bytes.as_slice())
+        .filter(|(tag, _)| *tag == t::D_ROUTE_CHARGES)
+        .map(|(_, body)| {
+            let id = u32::from_le_bytes(body[..4].try_into().expect("a route id"));
+            (id, body.len() - 4)
+        })
         .collect();
-    assert_eq!(stated, [&b"llm.output+json-seq"[..]]);
+    counted.sort_unstable();
+    // Anthropic's count (route 27) and Bedrock's CountTokens (route 31), each naming no class.
+    assert_eq!(counted, [(27, 0), (31, 0)]);
 }
 
 /// SIGV4-REFUSE-STATUS: every Bedrock runtime route (`/model/{model}/<op>`) asks core to render each of
@@ -305,4 +311,52 @@ fn the_bedrock_routes_and_only_they_state_their_refusal_envelope() {
         declared, bedrock,
         "exactly one per Bedrock route, none elsewhere"
     );
+}
+
+/// PLANE-LLM-REQUIRES-PROVIDERS (T33-S1): the plane states the one top-level config section it requires
+/// a document to carry (D_REQUIRES_SECTION, TEXT): `providers`, so core's read refuses a document that
+/// omits it with the 1.5.5 missing-field text. `models` is not required (a providers-only config serves).
+#[test]
+fn the_plane_requires_the_providers_section_and_no_other() {
+    use busbar_plugin_abi::plane::tag as t;
+    let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
+        &busbar_plane_models::PLUGIN,
+        FakeNeeds::new(),
+    )
+    .expect("admitted");
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("describe");
+    let required: Vec<&[u8]> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == t::D_REQUIRES_SECTION)
+        .map(|(_, body)| body.as_slice())
+        .collect();
+    assert_eq!(required, [b"providers".as_slice()]);
+}
+
+/// OUTPUT-GATE (pm/OUTPUT-GATE-DESIGN.md section 2.4): the plane states, once, the name of the output
+/// document it states as OUTPUT under RQ_OUTPUT (D_OUTPUT_CONTENT_TYPE), so core lets an output gate
+/// screen the scopes it serves instead of refusing the attachment at load.
+#[test]
+fn the_image_states_its_output_document_type_once() {
+    use busbar_plugin_abi::plane::tag as t;
+    let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
+        &busbar_plane_models::PLUGIN,
+        FakeNeeds::new(),
+    )
+    .expect("admitted");
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("describe");
+    let stated: Vec<&[u8]> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == t::D_OUTPUT_CONTENT_TYPE)
+        .map(|(_, bytes)| bytes.as_slice())
+        .collect();
+    assert_eq!(stated, [&b"llm.output+json-seq"[..]]);
 }

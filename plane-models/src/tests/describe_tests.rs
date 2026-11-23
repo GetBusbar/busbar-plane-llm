@@ -78,8 +78,8 @@ fn no_declared_path_continues_below_a_catch_all() {
         assert_eq!(r.cred_header, Some("authorization"), "{}", r.path);
         assert_eq!(r.methods, POST, "{}", r.path);
         assert_eq!(
-            r.states_usage,
-            !r.path.ends_with("/count-tokens"),
+            r.charges.is_some_and(|names| names.is_empty()),
+            r.path.ends_with("/count-tokens"),
             "Bedrock bills no token count: {}",
             r.path
         );
@@ -649,6 +649,68 @@ fn the_documented_spans_are_stated() {
         assert!((plane::FACT_KEY_FIRST..=plane::FACT_KEY_LAST).contains(&key));
         assert!(charset(name));
     }
+    // The record facts core fills (`model` served, `pool` named) take the next keys, one per source.
+    assert_eq!(
+        RECORD_FACTS.to_vec(),
+        [
+            (0x302, plane::FK_CORE_SERVED, "model"),
+            (0x303, plane::FK_CORE_NAMED, "pool"),
+        ]
+    );
+    for &(key, _, name) in RECORD_FACTS {
+        assert!((plane::FACT_KEY_FIRST..=plane::FACT_KEY_LAST).contains(&key));
+        assert!(charset(name));
+        assert!(LABEL_FACTS.iter().all(|&(label, _)| label != key));
+    }
+}
+
+/// THE ENTRY SPAN IS CHOSEN BY HEAD FIELDS FIRST (observability.md; 1.5.5 proto/detect.rs rung 1): the
+/// head rules are the ladder's head rung in its order; Bedrock's keeps the Converse routes' own spans
+/// and opens none elsewhere, Anthropic's open none, Gemini's opens `gemini_ingress`. They are read on
+/// every dialect arrival but the two convenience surfaces (read by their path ahead of the ladder) and
+/// the routes the plane answers itself.
+#[test]
+fn the_head_rules_are_the_ladders_head_rung() {
+    let rules: Vec<(&str, Option<&str>, Option<&str>)> = HEAD_SPANS
+        .iter()
+        .map(|&(field, prefix, span, _)| (field, prefix, span))
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            ("authorization", Some("AWS4-HMAC-SHA256"), None),
+            ("anthropic-version", None, None),
+            ("anthropic-beta", None, None),
+            ("x-goog-api-key", None, Some("gemini_ingress")),
+            ("x-api-key", None, None),
+        ]
+    );
+    let kept: Vec<Option<&str>> = HEAD_SPANS[0]
+        .3
+        .iter()
+        .map(|id| ROUTES.iter().find(|r| r.id == *id).and_then(|r| r.span))
+        .collect();
+    assert_eq!(
+        kept,
+        [Some("bedrock_converse"), Some("bedrock_converse_stream")]
+    );
+    assert!(HEAD_SPANS[1..].iter().all(|rule| rule.3.is_empty()));
+    let unread: Vec<&str> = ROUTES
+        .iter()
+        .filter(|r| !read_by_ladder(r.id))
+        .map(|r| r.path)
+        .collect();
+    for path in ["/{pool}/v1/messages", "/{provider}/{model}/v1/messages"] {
+        assert!(unread.contains(&path), "{path} is read ahead of the ladder");
+    }
+    for path in [
+        "/v1/messages",
+        "/v1/chat/completions",
+        "/v1beta/models/{*rest}",
+        "/model/{model}/converse",
+    ] {
+        assert!(!unread.contains(&path), "{path} is read by the ladder");
+    }
 }
 
 /// Every 1.5.5 usage column, API member and rate-card field maps to a class this plane declares, and
@@ -674,4 +736,33 @@ fn every_legacy_name_maps_to_a_declared_class() {
     }
     assert_eq!(MEMBER_PATH, "/models/*");
     assert_eq!(GROUP_PATH, "/*");
+}
+
+/// MONEY-DECLARED-UNITS (DESIGN-REFINE point 8): every route's money units, stated. The two token
+/// counts are counted units (D_ROUTE_CHARGES with no name): core admits them by grant, limits and
+/// audit and never prices them nor refuses them for a budget. Every other route that opens a unit
+/// states no item, so it charges every class this plane declares (tokens, open and tier classes, the
+/// request fee) exactly as before; a route that opens no unit states none either.
+#[test]
+fn every_route_states_its_money_units() {
+    use crate::route_record::Money;
+    let declared: BTreeSet<&str> = usage_classes().map(|(class, _)| class).collect();
+    for r in ROUTES {
+        let counted = matches!(r.id, id::COUNT_TOKENS | id::BEDROCK_COUNT_TOKENS);
+        let want: Option<&[&str]> = if counted { Some(&[]) } else { None };
+        assert_eq!(r.charges, want, "route {} {}", r.id, r.path);
+        if let Some(names) = r.charges {
+            assert_eq!(
+                r.admission.money,
+                Money::Unit,
+                "{}: charges where money moves",
+                r.path
+            );
+            assert!(
+                names.iter().all(|name| declared.contains(name)),
+                "{}: only declared classes",
+                r.path
+            );
+        }
+    }
 }

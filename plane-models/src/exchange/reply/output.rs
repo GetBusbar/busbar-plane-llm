@@ -183,3 +183,28 @@ impl StreamFacts {
         doc
     }
 }
+
+/// The OUTPUT document of a whole chat answer relayed byte for byte within one dialect: its `body` is read
+/// into the models IR by `dialect`'s reader (as an answer taken whole is), and the document is built from
+/// that IR, never from the dialect's bytes. `None` when the operation has no models IR or the body does not
+/// read: the plane then states no OUTPUT, and core's output gate refuses the answer (fail closed).
+#[must_use]
+pub fn of_body(
+    host: &dyn crate::codec::cells::CodecHost,
+    dialect: &str,
+    operation: crate::sdk::operation::OpVerb,
+    body: &[u8],
+) -> Option<Vec<u8>> {
+    if operation != crate::sdk::operation::OpVerb::CHAT {
+        return None;
+    }
+    let mut value = crate::codec::json::legacy::parse::<serde_json::Value>(body).ok()?;
+    if dialect == "responses" {
+        crate::codec::openai_responses::tool_usage::mask_ambiguous(body, &mut value);
+    }
+    crate::codec::proto_codec::with_reader(dialect, |reader| {
+        reader.read_response(host, &value).ok()
+    })
+    .flatten()
+    .and_then(|ir| document(&ir))
+}

@@ -67,10 +67,12 @@ pub(crate) struct Route {
     pub span: Option<&'static str>,
     /// The route's record: scope and money (`route_record`).
     pub admission: Admission,
-    /// On a route that opens a unit, the plane states the far end's usage and the request fee. `false`
-    /// only where the far end bills nothing for the answer (Anthropic's token count): the unit still
-    /// counts the request against the key's limits and is audited, and nothing is priced.
-    pub states_usage: bool,
+    /// The money units the route may charge (D_ROUTE_CHARGES, DESIGN-REFINE MONEY-DECLARED-UNITS).
+    /// `None` states no item: a route that opens a unit charges every class this plane declares (its
+    /// tokens, its open and tier classes and the request fee), so no paid route charges less than it did.
+    /// `Some(&[])` only where the far end bills nothing for the answer (a token count): a counted unit,
+    /// which core admits by grant, limits and audit, never prices and never refuses for a budget.
+    pub charges: Option<&'static [&'static str]>,
     /// The route asks core to render every refusal on it through `render(RENDER_REFUSAL)`
     /// (D_REFUSAL_ENVELOPE), those decided before the plane is called included: set where the route's
     /// dialect documents its own status for an unverified caller and core's verdict must wear it
@@ -153,6 +155,68 @@ pub(crate) const FACT_INGRESS: u32 = plane::FACT_KEY_FIRST;
 /// The fact key of `op`.
 pub(crate) const FACT_OP: u32 = plane::FACT_KEY_FIRST + 1;
 
+/// The facts this plane's unit records carry (D_FACT_KEY, FK_CORE_SERVED / FK_CORE_NAMED), filled by core
+/// from what it seals for every unit, never stated by the plane: `model`, the model that served the unit (the
+/// subject of its served lane), and `pool`, the pool the request named (the member of the routes' walk kind
+/// `pool`). The admin `/records` read serves them under a record's `attributes` and the plane's `/kinds`
+/// row lists them in `record_attributes`: core names neither (RULES D.1, D.6).
+pub(crate) const RECORD_FACTS: &[(u32, u32, &str)] = &[
+    (FACT_MODEL, plane::FK_CORE_SERVED, "model"),
+    (FACT_POOL, plane::FK_CORE_NAMED, "pool"),
+];
+/// The fact key of `model`.
+pub(crate) const FACT_MODEL: u32 = plane::FACT_KEY_FIRST + 2;
+/// The fact key of `pool`.
+pub(crate) const FACT_POOL: u32 = plane::FACT_KEY_FIRST + 3;
+
+/// One entry-span rule core reads before a route's own span (D_HEAD_SPAN): the head field, the first
+/// bytes its value must start with, the span it opens (`None`: none) and the routes on which it keeps
+/// the route's own span instead.
+pub(crate) type HeadRule = (
+    &'static str,
+    Option<&'static str>,
+    Option<&'static str>,
+    &'static [u32],
+);
+
+/// The head rung of the dialect ladder (`arrive::detect`; 1.5.5 proto/detect.rs), in its order, as the
+/// entry-span rules core reads first (docs/observability.md: the entry is chosen by head fields first,
+/// then the path): a SigV4 `authorization` reads as Bedrock, which opens a span only on the two
+/// Converse routes (their own); `anthropic-version`, `anthropic-beta` and `x-api-key` read as
+/// Anthropic, which opens none; `x-goog-api-key` reads as Gemini, `gemini_ingress`.
+pub(crate) const HEAD_SPANS: &[HeadRule] = &[
+    (
+        "authorization",
+        Some("AWS4-HMAC-SHA256"),
+        None,
+        &[id::BEDROCK_CONVERSE, id::BEDROCK_CONVERSE_STREAM],
+    ),
+    ("anthropic-version", None, None, &[]),
+    ("anthropic-beta", None, None, &[]),
+    ("x-goog-api-key", None, Some("gemini_ingress"), &[]),
+    ("x-api-key", None, None, &[]),
+];
+
+/// Whether an arrival on `route` is read through the dialect ladder, so its head fields choose its
+/// entry span: every dialect arrival but the two convenience surfaces, which are read ahead of the
+/// ladder by their path (`arrive::arrive`), and none of the routes `Llm::request_in` answers itself.
+pub(crate) fn read_by_ladder(route: u32) -> bool {
+    !matches!(
+        route,
+        id::WEBHOOK
+            | id::ADMIN_POOLS
+            | id::ADMIN_MODELS
+            | id::INTERACTIONS
+            | id::INTERACTION
+            | id::RECOVERY
+            | id::CATALOG
+            | id::CATALOG_BETA
+            | id::MODEL
+            | id::NAMED
+            | id::ADHOC
+    )
+}
+
 /// The recovery poll route's path pattern: core delivers `request` here with RQ_RECOVERY and the work
 /// reference in `PlaneReq.work` (§12.24).
 pub(crate) const RECOVERY_PATH: &str = "/_busbar/llm/interactions/{*intent}";
@@ -196,8 +260,8 @@ pub(crate) const ROUTES: &[Route] = &[
         // Bedrock does not bill a token count: the unit counts the request and seals its audit record,
         // and nothing is priced (as Anthropic's count).
         cred_header: Some("authorization"),
+        charges: Some(&[]),
         refusal_envelope: true,
-        states_usage: false,
         ..data(
             id::BEDROCK_COUNT_TOKENS,
             POST,
@@ -286,8 +350,8 @@ pub(crate) const ROUTES: &[Route] = &[
         // Beside Messages, for the same callers and with the same admission (owner ruling, 19 Nov): its
         // body's model is walked and judged under the key's pools exactly as chat's, and the unit it opens
         // counts it against the request limits and seals its audit record. Anthropic does not bill a
-        // count, so the plane states no usage and no request fee on that unit: nothing is priced.
-        states_usage: false,
+        // count: the route charges no money unit, so core never prices it nor refuses it for a budget.
+        charges: Some(&[]),
         ..data(id::COUNT_TOKENS, POST, "/v1/messages/count_tokens")
     },
 ];
@@ -309,7 +373,7 @@ const fn data(id: u32, methods: u32, path: &'static str) -> Route {
         cred_header: None,
         span: None,
         admission: Admission::walk(KIND_POOL),
-        states_usage: true,
+        charges: None,
         refusal_envelope: false,
     }
 }
@@ -327,7 +391,7 @@ const fn admin(id: u32, path: &'static str) -> Route {
         cred_header: None,
         span: None,
         admission: Admission::free(),
-        states_usage: false,
+        charges: None,
         refusal_envelope: false,
     }
 }
@@ -343,6 +407,11 @@ pub(crate) const MEMBER_PATH: &str = "/models/*";
 /// Where this plane's member groups sit in its `pools:` block (D_GROUP_PATH): every pool is a top-level
 /// entry. The block's reserved keys (`models`, `limits`, core's own words) carry no group setting.
 pub(crate) const GROUP_PATH: &str = "/*";
+
+/// The top-level config sections this plane requires a document to carry (D_REQUIRES_SECTION): core's
+/// `providers` catalogue, which every model's `provider` names. A document that omits it is refused at
+/// read with the 1.5.5 missing-field text. `models` is not required: a providers-only config serves.
+pub(crate) const REQUIRED_SECTIONS: &[&str] = &["providers"];
 
 /// The 1.5.5 names of this plane's billable classes (D_LEGACY_CLASS): the stored usage columns, the API
 /// members and the rate-card fields, each with the class it now is. Core's migrate reads only this map.
@@ -615,6 +684,9 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     }
     d.upstream_path(MEMBER_PATH);
     d.item_text(tag::D_GROUP_PATH, GROUP_PATH);
+    for &section in REQUIRED_SECTIONS {
+        d.item_text(tag::D_REQUIRES_SECTION, section);
+    }
     for &(from, class) in LEGACY_CLASSES {
         d.item_nested(tag::D_LEGACY_CLASS, |w| {
             w.put_text(tag::LG_FROM, from)?;
@@ -626,6 +698,13 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
         let rec = plane::KeyDeclRec {
             key,
             flags: plane::FK_TEXT | plane::FK_LABEL,
+        };
+        d.item(tag::D_FACT_KEY, &body_of(&rec, name.as_bytes()));
+    }
+    for &(key, source, name) in RECORD_FACTS {
+        let rec = plane::KeyDeclRec {
+            key,
+            flags: plane::FK_TEXT | source,
         };
         d.item(tag::D_FACT_KEY, &body_of(&rec, name.as_bytes()));
     }
@@ -661,6 +740,14 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
             };
             d.item(tag::D_ROUTE_SPAN, &body_of(&rec, span.as_bytes()));
         }
+        // The money units the route may charge, where it states them (a counted unit states none).
+        // A body that cannot be written states no item: the route then charges every class.
+        if let Some(body) = route
+            .charges
+            .and_then(|names| busbar_plugin_abi::vocab::route1::charges_body(route.id, names))
+        {
+            d.item(tag::D_ROUTE_CHARGES, &body);
+        }
         if route.refusal_envelope {
             let rec = plane::RouteHeaderRec {
                 route: route.id,
@@ -668,6 +755,25 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
             };
             d.item(tag::D_REFUSAL_ENVELOPE, &body_of(&rec, &[]));
         }
+    }
+    for &(field, prefix, span, own) in HEAD_SPANS {
+        d.item_nested(tag::D_HEAD_SPAN, |w| {
+            w.put_text(tag::HS_FIELD, field)?;
+            if let Some(prefix) = prefix {
+                w.put_text(tag::HS_PREFIX, prefix)?;
+            }
+            if let Some(span) = span {
+                w.put_text(tag::HS_SPAN, span)?;
+            }
+            for route in ROUTES.iter().filter(|r| read_by_ladder(r.id)) {
+                let at = plane::HeadRouteRec {
+                    route: route.id,
+                    own: u32::from(own.contains(&route.id)),
+                };
+                w.put_pod(tag::HS_ROUTE, &at)?;
+            }
+            Ok(())
+        });
     }
     for dialect in dialect_words() {
         d.item_text(tag::D_DIALECT, dialect);
