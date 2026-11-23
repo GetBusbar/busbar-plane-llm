@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE INVOKE IR data — the `OpVerb::INVOKE` request/response pair.
+//! THE INVOKE IR data — the tool-invocation request.
 
-use super::SourceScopedExtra;
 use crate::sdk::secret_json::SecretJson;
-use serde_json::Value;
 use std::collections::BTreeMap;
 use zeroize::Zeroize as _;
 
@@ -24,7 +22,7 @@ pub struct InvokeReq {
     /// THE ARGUMENTS, as the caller sent them, in canonical form. An arbitrary JSON document by the
     /// protocol's own definition, so it is carried whole and not modelled further: busbar
     /// validates arguments against the tool's declared schema, and validating is not the same as
-    /// reshaping. Read it borrowed ([`SecretJson::view`], [`SecretJson::decode`]).
+    /// reshaping. Read it borrowed ([`SecretJson::as_json`]).
     pub arguments: SecretJson,
     /// Unmodelled request members, kept keyed so a cross-protocol hop cannot leak a source-only
     /// key into a foreign dialect. Same discipline as chat's `extra`; the values are secret-bearing.
@@ -115,25 +113,6 @@ impl Drop for SecretScopedExtra {
             }
         }
     }
-}
-
-/// WHAT ONE TOOL CALL PRODUCED. The response half.
-#[derive(Debug, Clone, PartialEq)]
-pub struct InvokeResp {
-    /// The content the tool returned, verbatim. busbar is content-blind on this operation: it
-    /// decides WHETHER a call may happen and records THAT it happened, and rewriting a payload is
-    /// not a gateway's job.
-    pub content: Value,
-    /// THE TOOL FAILED, BUT THE CALL DID NOT. See the module note on the two error channels: this
-    /// is a successful protocol exchange reporting an unsuccessful tool. It must never be rendered
-    /// as a protocol-level error, and a protocol-level error must never be rendered as this.
-    pub is_error: bool,
-    /// Structured output, when the tool declares an output schema and returned one. `None` when it
-    /// does not — and note that busbar does not yet model output schemas at all, so this is
-    /// carried rather than validated. Stated here rather than left to be discovered.
-    pub structured: Option<Value>,
-    /// Unmodelled response members, source-keyed for the same reason as the request's.
-    pub extra: SourceScopedExtra,
 }
 
 /// THE INVOCATION FAMILY'S WALK — this IR's answer to [`crate::sdk::ir::facts::IrFacts`], the
