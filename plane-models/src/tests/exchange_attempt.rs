@@ -135,6 +135,35 @@ fn a_cross_dialect_request_is_written_in_the_far_ends_dialect() {
 }
 
 #[test]
+fn chat_assistant_history_reaches_the_responses_lane_as_completed_output() {
+    let settings = Shaping::from_settings(&tree::shared(&json!({
+        "providers": {"upstream": {"protocol":"responses","base_url":"https://api.example"}},
+        "models": {"m": {"provider":"upstream"}}
+    })))
+    .expect("Responses model");
+    let headers = head(&[("content-type", "application/json")]);
+    let incoming = arrived(
+        "/v1/chat/completions",
+        &headers,
+        r#"{"model":"m","messages":[{"role":"user","content":"question"},{"role":"assistant","content":"answer"}]}"#,
+    );
+    let sent = build(HOST, &incoming, &headers, &settings, "p", "m").expect("built");
+    assert_eq!(sent.target, "/v1/responses");
+    let body: serde_json::Value = serde_json::from_slice(&sent.body).unwrap();
+    let item = &body["input"][1];
+    assert!(item["id"].as_str().unwrap().starts_with("msg_"));
+    assert_eq!(item["role"], "assistant");
+    assert_eq!(item["type"], "message");
+    assert_eq!(item["status"], "completed");
+    assert_eq!(
+        item["content"],
+        serde_json::json!([{
+            "type":"output_text", "text":"answer", "annotations":[], "logprobs":[]
+        }])
+    );
+}
+
+#[test]
 fn anthropic_cache_prewarming_requires_an_anthropic_egress() {
     use crate::exchange::shaping::FarShape;
     use crate::sdk::operation::OpVerb;
