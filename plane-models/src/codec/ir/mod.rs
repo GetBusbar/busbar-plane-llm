@@ -5,13 +5,27 @@
 //! protocol's Reader/Writer maps to and from, so any ingress can reach any backend losslessly (see
 //! `docs/adr/0005-ir-fidelity.md`).
 
+// Keep the pre-existing tracing targets of these IR modules.
+pub use super::{
+    carry, chat_handle, diagnostics, dialect, drops, eventstream, ir_encode, logprob_wire,
+    proto_stream, usage_count,
+};
+
+pub mod json;
+pub mod json_splice;
+pub mod keys;
+pub(crate) mod multipart;
+pub mod rerank_wire;
+pub(crate) mod tool_call_id;
+pub mod url_citation_wire;
+pub mod usage_tail;
+pub mod wire;
+pub mod wire_shim;
+
 pub(crate) mod arrival;
 pub mod audio;
 pub(crate) mod cache_writes;
-pub mod carry;
 pub mod cells;
-pub mod chat_handle;
-pub mod drops;
 pub mod egress_prep;
 pub mod embeddings;
 /// `IrRequest::facts_snapshot` + `project` — relocated with the concrete chat IR (G6 A4b).
@@ -19,7 +33,6 @@ mod facts_impl;
 pub mod framework;
 pub mod image;
 pub(crate) mod inline;
-pub mod ir_encode;
 pub(crate) mod json_view;
 pub mod leaf_codec;
 pub mod leaf_handles;
@@ -28,7 +41,6 @@ pub mod open_class;
 pub(crate) mod projection;
 pub(crate) mod prompt_cache;
 pub mod proto_codec;
-pub mod proto_stream;
 pub mod protocol;
 pub(crate) mod provider;
 pub(crate) mod provider_settings;

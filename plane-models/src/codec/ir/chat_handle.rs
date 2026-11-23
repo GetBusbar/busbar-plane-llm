@@ -8,8 +8,8 @@
 
 use crate::codec::cells::{CodecError, IngressReject, OperationHandler};
 use crate::codec::cells::{EgressWire, TranslatedResponse};
-use crate::codec::drops::{self, Dropped};
 use crate::codec::egress_prep::EgressPrep;
+use crate::codec::ir::drops::{self, Dropped};
 use crate::codec::ir::{IrReasoningAsk, IrRequest, IrResponse};
 use crate::sdk::ir::facts::IrFacts;
 use crate::sdk::ir::handle::sealed::Sealed;

@@ -334,11 +334,11 @@ impl std::fmt::Display for ParseErrLog {
 }
 
 #[cfg(test)]
-#[path = "tests/json_seam_tests.rs"]
+#[path = "../tests/json_seam_tests.rs"]
 mod seam_tests;
 
 #[cfg(test)]
-#[path = "tests/json_golden_bytes_tests.rs"]
+#[path = "../tests/json_golden_bytes_tests.rs"]
 mod golden_bytes_tests;
 
 // Validate duplicates independently without retaining or reserializing generated text.

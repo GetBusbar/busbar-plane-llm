@@ -247,7 +247,7 @@ macro_rules! writer_drop {
 pub(crate) use writer_drop;
 
 /// The name resolver: the wire path (notation A, as its map file's rows spell it) at which request
-/// dialect `dialect` carries the IR name `name` ([`crate::codec::carry::wire_path`]; the first of
+/// dialect `dialect` carries the IR name `name` ([`crate::codec::ir::carry::wire_path`]; the first of
 /// `rows` it has a row for, when any), else `name`.
 pub fn wire_path(dialect: &str, name: &str, rows: &[&str]) -> String {
     resolve(dialect, name, rows).unwrap_or_else(|| name.to_string())
@@ -260,7 +260,7 @@ pub fn resolve(dialect: &str, name: &str, rows: &[&str]) -> Option<String> {
     let rows = if rows.is_empty() { &[name][..] } else { rows };
     crate::codec::proto_codec::with_reader(dialect, |r| {
         rows.iter().find_map(|n| {
-            crate::codec::carry::wire_path(r.grammar().request_map, n).or_else(|| {
+            crate::codec::ir::carry::wire_path(r.grammar().request_map, n).or_else(|| {
                 r.grammar()
                     .request_code_names
                     .iter()
@@ -854,7 +854,7 @@ pub struct Reroot {
 /// by code from a path no map row names (`("response_format", "output_config.format")`).
 #[derive(Clone, Copy)]
 pub struct Grammar {
-    pub request_map: crate::codec::carry::Table,
+    pub request_map: crate::codec::ir::carry::Table,
     pub parked: &'static [Parked],
     pub request_blocks: &'static [Blocks],
     pub response_blocks: &'static [Blocks],

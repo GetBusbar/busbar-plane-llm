@@ -103,7 +103,7 @@ pub(crate) struct DrainWork {
 }
 
 #[cfg(test)]
-include!("tests/eventstream_drainwork_helper.rs");
+include!("../tests/eventstream_drainwork_helper.rs");
 
 /// Remove the first `n` bytes of `buf`, counting the edit and the tail bytes it moves.
 fn consume_front(buf: &mut Vec<u8>, n: usize, work: &mut DrainWork) {
@@ -190,7 +190,7 @@ fn drain_frames_signaled_counted(
 }
 
 #[cfg(test)]
-include!("tests/eventstream_drain_frames_helper.rs");
+include!("../tests/eventstream_drain_frames_helper.rs");
 
 /// The framing headers `drain_frames_checked` reads: `:event-type`, plus `:message-type` and
 /// `:exception-type` that a modeled-exception frame carries instead. All optional strings, borrowed
@@ -214,7 +214,7 @@ fn frame_error(parsed: &FrameHeaders<'_>) -> FrameError {
 }
 
 #[cfg(test)]
-include!("tests/eventstream_event_type_for_frame_helper.rs");
+include!("../tests/eventstream_event_type_for_frame_helper.rs");
 
 fn event_type_from_headers(parsed: &FrameHeaders<'_>) -> String {
     let token = match parsed.message_type {
@@ -523,13 +523,13 @@ fn frame_size_ok(total_len: u64) -> bool {
 }
 
 #[cfg(test)]
-#[path = "tests/eventstream_drift_tests.rs"]
+#[path = "../tests/eventstream_drift_tests.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "tests/eventstream_tests.rs"]
+#[path = "../tests/eventstream_tests.rs"]
 mod unit_tests;
 
 #[cfg(test)]
-#[path = "tests/eventstream_member_tests.rs"]
+#[path = "../tests/eventstream_member_tests.rs"]
 mod member_tests;

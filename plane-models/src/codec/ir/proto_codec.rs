@@ -271,8 +271,8 @@ pub trait ProtocolReader: Send + Sync {
     fn clone_box(&self) -> Box<dyn ProtocolReader>;
 
     /// What a translate attempt cannot carry (`codec::drops`), declared per dialect as data.
-    fn grammar(&self) -> &'static crate::codec::drops::Grammar {
-        &crate::codec::drops::Grammar::NONE
+    fn grammar(&self) -> &'static crate::codec::ir::drops::Grammar {
+        &crate::codec::ir::drops::Grammar::NONE
     }
 }
 
@@ -1082,7 +1082,7 @@ pub struct ToolIdRemap {}
 
 /// The retention bound a [`ToolIdRemap`] must stay under. It retains nothing, so it is trivially met.
 #[cfg(test)]
-pub const TOOL_ID_REMAP_MAX_MEMO: usize = crate::codec::dialect::MAX_OPEN_TOOL_CALLS;
+pub const TOOL_ID_REMAP_MAX_MEMO: usize = crate::codec::ir::dialect::MAX_OPEN_TOOL_CALLS;
 
 /// Rewrite `id` in place to `<prefix><MARKER><lowercase hex(id)>`, growing its own buffer (no second
 /// string). Hex digits are written from the back: the hex pair of byte `i` lands at

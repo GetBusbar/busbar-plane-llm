@@ -129,7 +129,7 @@ pub fn isolate_tail_usage_object(tail: &[u8], key: &[u8]) -> Option<serde_json::
 }
 
 #[cfg(test)]
-#[path = "tests/usage_tail_root_tests.rs"]
+#[path = "../tests/usage_tail_root_tests.rs"]
 mod root_tests;
 
 /// The longest string value [`StopKeyScanner`] reads. A stop-reason token is a short enum member

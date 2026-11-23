@@ -128,12 +128,12 @@ pub trait TranslateCodec: OperationHandler {
                 })
             }
             TranslateReqInput::Json(v) => {
-                let seam = crate::codec::drops::Seam {
-                    direction: crate::codec::drops::Direction::Request,
+                let seam = crate::codec::ir::drops::Seam {
+                    direction: crate::codec::ir::drops::Direction::Request,
                     ingress: prep.ingress_protocol,
                     egress: egress_proto.unwrap_or_default(),
                 };
-                let (written, dropped) = crate::codec::drops::scope(seam, || {
+                let (written, dropped) = crate::codec::ir::drops::scope(seam, || {
                     let mut ir = self
                         .read_request_value(v)
                         .map_err(TranslateReqReject::Ingress)?;
@@ -143,10 +143,10 @@ pub trait TranslateCodec: OperationHandler {
                         })?;
 
                     crate::codec::proto_codec::with_reader(prep.ingress_protocol, |r| {
-                        crate::codec::drops::note_unmodelled_blocks(
+                        crate::codec::ir::drops::note_unmodelled_blocks(
                             r.grammar().request_blocks,
                             v,
-                            crate::codec::drops::UNMODELLED_REQUEST_BLOCK,
+                            crate::codec::ir::drops::UNMODELLED_REQUEST_BLOCK,
                         )
                     });
 
@@ -167,7 +167,7 @@ pub trait TranslateCodec: OperationHandler {
 
                 let dropped_controls = merge_dropped_paths(
                     controls.into_iter().map(|control| {
-                        crate::codec::drops::wire_path(prep.ingress_protocol, control, &[])
+                        crate::codec::ir::drops::wire_path(prep.ingress_protocol, control, &[])
                     }),
                     dropped,
                 );

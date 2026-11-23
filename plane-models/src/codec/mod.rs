@@ -5,6 +5,9 @@
 //! AWS Bedrock Converse, OpenAI Responses, Cohere v2) translated between any pair through one
 //! neutral IR.
 
+//! The IR owns the shared wire helpers and codec contracts. The exports here keep the paths used
+//! by generated mappings. Modules with tracing events retain their original log targets.
+
 /// The concrete chat IR and leaf-op IR (the substrate keeps the neutral `ir::facts`, `ir::handle`,
 /// `ir::invoke`, `ir::subscribe` traits).
 pub mod ir;
@@ -16,7 +19,8 @@ pub use ir::protocol;
 
 /// The chat `IrHandle` (`ChatReqHandle`/`ChatRespHandle`) and its `prepare_for_egress`/`_ingress`/
 /// `usage` bodies; the handle writes itself onto the egress dialect by protocol string.
-pub use ir::chat_handle;
+#[path = "ir/chat_handle.rs"]
+pub mod chat_handle;
 
 /// This plane's request preparation context and dialect writer capabilities.
 pub use ir::egress_prep;
@@ -111,10 +115,11 @@ mod openai_responses;
 pub(crate) mod openai_responses;
 
 /// The flat field carry: the slot schema, the per-dialect field-table types and the one walker.
-pub use ir::carry;
+#[path = "ir/carry.rs"]
+pub mod carry;
 
 /// The wire words two or more dialects spell alike, one const each.
-pub mod keys;
+pub use ir::keys;
 
 /// The dialect framework's plane-only items: codec-row lookups, media carriers, the duration
 /// rendering, and the shared error kinds, signals and head reader.
@@ -122,53 +127,60 @@ pub use ir::framework;
 
 /// The dialects' shared wire helpers: the OpenAI-family error helpers, the SSE `[DONE]` terminator
 /// and frame probe/parse/write, the base62 id alphabet, the `usage` stripper.
+#[path = "ir/dialect.rs"]
 pub mod dialect;
 
 /// The plane's own coded diagnostics, and the slice the composition root installs.
+#[path = "ir/diagnostics.rs"]
 pub mod diagnostics;
 
 /// The one drop path of a translate attempt: drop + warn + the path for the seam's audit, and the
 /// walkers that name what a dialect does not map.
-pub use ir::drops;
+#[path = "ir/drops.rs"]
+pub mod drops;
 
 /// The AWS event-stream framing codec the signing dialect streams in.
+#[path = "ir/eventstream.rs"]
 pub mod eventstream;
 
 /// The plane's own depth-guarded JSON seam.
-pub mod json;
-pub(crate) mod multipart;
+pub use ir::json;
+pub(crate) use ir::multipart;
 /// JSON read and written where it lies, with no tree (design `DESIGN-plane-llm.md` 1.3, step W0).
-pub mod wire;
+pub use ir::wire;
 
 /// Byte-level member splices: how a relayed body's governed members are edited.
-pub mod json_splice;
+pub use ir::json_splice;
 
 /// The cross-dialect translate pipeline (`TranslateCodec`).
 pub use ir::translate;
 
 /// The one seam every usage/billing count read goes through (see the module doc).
+#[path = "ir/usage_count.rs"]
 pub mod usage_count;
 
 /// Dialect-neutral tail-usage isolation, shared by every reader's `recover_truncated_usage`. Public
 /// because the plane's metering locators name the same isolation.
-pub mod usage_tail;
+pub use ir::usage_tail;
 
 /// The `url_citation` annotations wire mapping the Chat and Responses codecs share.
-pub mod url_citation_wire;
+pub use ir::url_citation_wire;
 
 /// The per-token logprob wire object (`{content: [{token, logprob, bytes, top_logprobs}]}`) the
 /// Chat and Responses dialects read and write alike.
+#[path = "ir/logprob_wire.rs"]
 pub mod logprob_wire;
 
 /// The rerank wire shape (`documents[]`, `results[]`) the rerank dialects read alike.
-pub mod rerank_wire;
+pub use ir::rerank_wire;
 
 /// IR → wire encode helpers (image source, tool-result detection, strict-drop warn) shared by the
 /// dialect writers.
-pub use ir::ir_encode;
+#[path = "ir/ir_encode.rs"]
+pub mod ir_encode;
 
 /// The one wire-compatible hasher: synthesized tool-call ids keep 1.5.5's bytes.
-pub(crate) mod tool_call_id;
+pub(crate) use ir::tool_call_id;
 
 /// The per-`(operation, egress-protocol)` leaf-op writer dispatch — the non-chat twin of chat's
 /// `protocol_for(proto).writer()`.
@@ -179,12 +191,13 @@ pub use ir::leaf_codec;
 pub use ir::proto_codec;
 
 /// The concrete streaming byte-translator (`StreamTranslate`) the relay drives.
-pub use ir::proto_stream;
+#[path = "ir/proto_stream.rs"]
+pub mod proto_stream;
 
 /// The two body-shaping helpers a caller needs on either side of a translate, kept here because
 /// they are pure over the protocol registry and the neutral billing carrier — and because the
 /// suites that pin them are codec suites.
-pub mod wire_shim;
+pub use ir::wire_shim;
 
 #[cfg(test)]
 #[path = "tests/codec_host_tests.rs"]

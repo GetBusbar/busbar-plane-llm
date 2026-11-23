@@ -23,7 +23,7 @@ use std::borrow::Cow;
 use crate::codec::protocol::HeadFields;
 use serde::Serialize;
 
-use crate::codec::eventstream::{drain_frames_signaled, DrainStatus};
+use crate::codec::ir::eventstream::{drain_frames_signaled, DrainStatus};
 use busbar_contract::spans::{self, Edit};
 
 /// The protocol a model names to be served over the envelope.
@@ -285,7 +285,7 @@ impl Transcoder {
         self.pending.extend_from_slice(bytes);
         let (frames, status, _) = drain_frames_signaled(&mut self.pending, None);
         for frame in frames {
-            let crate::codec::eventstream::DecodedFrame {
+            let crate::codec::ir::eventstream::DecodedFrame {
                 event_type,
                 payload,
                 error,

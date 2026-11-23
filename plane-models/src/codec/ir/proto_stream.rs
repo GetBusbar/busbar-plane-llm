@@ -4,8 +4,10 @@
 //! Response-stream translation: the concrete `StreamTranslate` and its factory, driven by the
 //! relay (`exchange::reply::relay`).
 
-use crate::codec::dialect::{parse_sse_frame, write_sse_frame, SSE_DONE_FRAME, SSE_DONE_SENTINEL};
 use crate::codec::framework::STREAM_ABORT_DETAIL;
+use crate::codec::ir::dialect::{
+    parse_sse_frame, write_sse_frame, SSE_DONE_FRAME, SSE_DONE_SENTINEL,
+};
 use crate::codec::protocol::{find_frame_terminator, IrError};
 
 use super::proto_codec::{protocol_for, Protocol, SameProtoEdit, StreamFraming, ToolIdRemap};
@@ -212,12 +214,12 @@ impl StreamTranslate {
         }
         let ingress_name = self.ingress.name_static();
 
-        let seam = crate::codec::drops::Seam {
-            direction: crate::codec::drops::Direction::Response,
+        let seam = crate::codec::ir::drops::Seam {
+            direction: crate::codec::ir::drops::Direction::Response,
             ingress: ingress_name,
             egress: self.egress.name_static(),
         };
-        let events = crate::codec::drops::read_stream_frame(
+        let events = crate::codec::ir::drops::read_stream_frame(
             host,
             seam,
             self.egress.reader(),
@@ -680,18 +682,18 @@ impl StreamTranslate {
             _ => None,
         };
         let encoded = if self.ingress.name_static() == self.egress.name_static() {
-            crate::codec::drops::with_block_origin(origin.as_ref(), || {
+            crate::codec::ir::drops::with_block_origin(origin.as_ref(), || {
                 self.ingress.writer().try_write_response_events(host, ev)
             })
         } else {
             let mut dropped = std::mem::take(&mut self.decode.dropped);
-            let seam = crate::codec::drops::Seam {
-                direction: crate::codec::drops::Direction::Response,
+            let seam = crate::codec::ir::drops::Seam {
+                direction: crate::codec::ir::drops::Direction::Response,
                 ingress: self.ingress.name_static(),
                 egress: self.egress.name_static(),
             };
-            let encoded = crate::codec::drops::scope_more(seam, &mut dropped, || {
-                crate::codec::drops::with_block_origin(origin.as_ref(), || {
+            let encoded = crate::codec::ir::drops::scope_more(seam, &mut dropped, || {
+                crate::codec::ir::drops::with_block_origin(origin.as_ref(), || {
                     self.ingress.writer().try_write_response_events(host, ev)
                 })
             });
@@ -890,17 +892,17 @@ impl StreamTranslate {
 
             if !self.egress.reader().reads_eventstream_event(&event_type) {
                 if !self.same_proto {
-                    let seam = crate::codec::drops::Seam {
-                        direction: crate::codec::drops::Direction::Response,
+                    let seam = crate::codec::ir::drops::Seam {
+                        direction: crate::codec::ir::drops::Direction::Response,
                         ingress: self.ingress.name_static(),
                         egress: self.egress.name_static(),
                     };
                     // The header alone names this loss; future payloads need not be JSON.
-                    crate::codec::drops::scope_more(seam, &mut self.decode.dropped, || {
-                        crate::codec::drops::note(crate::codec::drops::Dropped::new(
+                    crate::codec::ir::drops::scope_more(seam, &mut self.decode.dropped, || {
+                        crate::codec::ir::drops::note(crate::codec::ir::drops::Dropped::new(
                             event_type,
-                            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                            crate::codec::drops::UNMAPPED_ANSWER_MEMBER,
+                            &crate::codec::ir::diagnostics::IR_DROP_UNMODELED_KEYS,
+                            crate::codec::ir::drops::UNMAPPED_ANSWER_MEMBER,
                         ));
                     });
                 }
@@ -1183,9 +1185,9 @@ fn response_to_ir_events_with_origins(
     let mut events: Vec<IrStreamEvent> = Vec::new();
     let mut origins = std::collections::BTreeMap::new();
     if ir.audio.is_some() {
-        crate::codec::drops::writer_drop!(
-            crate::codec::drops::wire("choices[].message.audio"),
-            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+        crate::codec::ir::drops::writer_drop!(
+            crate::codec::ir::drops::wire("choices[].message.audio"),
+            &crate::codec::ir::diagnostics::IR_DROP_UNMODELED_KEYS,
             [],
             "dropping native Chat audio during stream synthesis: no streamed IR audio-output carrier"
         );
@@ -1254,7 +1256,7 @@ fn response_to_ir_events_with_origins(
                 events.push(IrStreamEvent::BlockDelta {
                     index,
                     delta: IrDelta::InputJsonDelta(
-                        crate::codec::dialect::tool_arguments_to_string(input),
+                        crate::codec::ir::dialect::tool_arguments_to_string(input),
                     ),
                 });
                 events.push(IrStreamEvent::BlockStop { index });
@@ -1305,11 +1307,12 @@ fn response_to_ir_events_with_origins(
             block @ (IrBlock::ToolResult { .. }
             | IrBlock::Json(_)
             | IrBlock::HostedToolRecord { .. }) => {
-                let _origin =
-                    crate::codec::drops::block_scope(ir.block_origins.response.get(source_index));
-                crate::codec::drops::writer_drop!(
-                    crate::codec::drops::block(block.kind_name()),
-                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                let _origin = crate::codec::ir::drops::block_scope(
+                    ir.block_origins.response.get(source_index),
+                );
+                crate::codec::ir::drops::writer_drop!(
+                    crate::codec::ir::drops::block(block.kind_name()),
+                    &crate::codec::ir::diagnostics::IR_DROP_UNMODELED_KEYS,
                     [],
                     "dropping an answer block during stream synthesis: no streamed IR analogue"
                 );
@@ -1377,7 +1380,8 @@ pub fn new_stream_translator_on(
 /// Write a same-protocol OpenAI SSE frame to `out` with its top-level `usage` member removed,
 /// preserving every other byte.
 fn rewrite_frame_strip_usage(out: &mut Vec<u8>, frame: &[u8], data_str: &str) {
-    let Some((cut_start, cut_end)) = crate::codec::dialect::top_level_usage_cut(data_str) else {
+    let Some((cut_start, cut_end)) = crate::codec::ir::dialect::top_level_usage_cut(data_str)
+    else {
         out.extend_from_slice(frame);
         return;
     };

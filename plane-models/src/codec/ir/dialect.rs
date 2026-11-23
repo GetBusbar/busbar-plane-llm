@@ -17,7 +17,7 @@ use crate::codec::protocol::{
 pub const CODE_INVALID_API_KEY: &str = "invalid_api_key";
 
 #[cfg(test)]
-include!("tests/dialect_provider_signal_context_length_helper.rs");
+include!("../tests/dialect_provider_signal_context_length_helper.rs");
 
 /// Busbar-internal `extra` key parking OpenAI Chat's per-message `messages[].name` (the optional
 /// participant name disambiguating several speakers in one role).
@@ -499,13 +499,13 @@ pub fn drop_untranslatable_response_metadata(egress: &str, body: &serde_json::Va
 }
 
 #[cfg(test)]
-#[path = "tests/dialect_drift_tests.rs"]
+#[path = "../tests/dialect_drift_tests.rs"]
 mod drift_tests;
 
 #[cfg(test)]
-#[path = "tests/dialect_strip_tests.rs"]
+#[path = "../tests/dialect_strip_tests.rs"]
 mod strip_tests;
 
 #[cfg(test)]
-#[path = "tests/dialect_sse_frame_tests.rs"]
+#[path = "../tests/dialect_sse_frame_tests.rs"]
 mod sse_frame_tests;

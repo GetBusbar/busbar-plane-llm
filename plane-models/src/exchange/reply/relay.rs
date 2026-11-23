@@ -13,7 +13,7 @@ use serde_json::Value;
 mod root_usage;
 
 use super::wire;
-use crate::codec::proto_stream::StreamTranslate;
+use crate::codec::ir::proto_stream::StreamTranslate;
 use crate::codec::usage_tail::StopKeyScanner;
 use crate::codec::DECLS;
 use crate::exchange::decl;
@@ -183,7 +183,7 @@ pub type Parts = (Option<StreamTranslate>, Option<Box<dyn ArrayStreamFramer>>);
 /// framer for a caller that asked for its stream as an array.
 #[must_use]
 pub fn parts(ctx: &RelayCtx<'_>) -> Parts {
-    let translate = crate::codec::proto_stream::new_stream_translator_on(
+    let translate = crate::codec::ir::proto_stream::new_stream_translator_on(
         ctx.ingress,
         ctx.egress,
         ctx.far_is_stream,

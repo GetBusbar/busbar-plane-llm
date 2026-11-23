@@ -609,7 +609,7 @@ fn doc_panics_on_a_refused_document() {
 
 #[test]
 fn the_module_names_no_other_json_library() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/codec/wire");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/codec/ir/wire");
     let needle = ["serde", "_json::"].concat();
     for file in ["mod.rs", "read.rs", "write.rs", "canon.rs"] {
         let text = std::fs::read_to_string(dir.join(file)).expect("a source file");

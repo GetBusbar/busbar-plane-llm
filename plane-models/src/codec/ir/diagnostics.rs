@@ -174,13 +174,13 @@ pub fn warn_error_map_class_unrecognized(value: &str) {
 }
 
 #[cfg(test)]
-#[path = "tests/diagnostics_warning_bound_tests.rs"]
+#[path = "../tests/diagnostics_warning_bound_tests.rs"]
 mod warning_bound_tests;
 
 #[cfg(test)]
-#[path = "tests/diagnostics_reentry_tests.rs"]
+#[path = "../tests/diagnostics_reentry_tests.rs"]
 mod reentry_tests;
 
 #[cfg(test)]
-#[path = "tests/diagnostics_drift_tests.rs"]
+#[path = "../tests/diagnostics_drift_tests.rs"]
 mod drift_tests;

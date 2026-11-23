@@ -99,5 +99,5 @@ pub fn strip_router_shim_keys(v: &mut Value, egress_protocol: &str) -> bool {
 pub const TRUNCATED_TAIL_BYTES_PER_TOKEN: u64 = 4;
 
 #[cfg(test)]
-#[path = "tests/wire_shim_tests.rs"]
+#[path = "../tests/wire_shim_tests.rs"]
 mod tests;

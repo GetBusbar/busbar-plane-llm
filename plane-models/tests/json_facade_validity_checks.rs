@@ -7,7 +7,7 @@
 use std::path::Path;
 
 const FILES: [&str; 4] = [
-    "src/codec/usage_tail.rs",
+    "src/codec/ir/usage_tail.rs",
     "src/codec/bedrock/invoke.rs",
     "src/exchange/reply/relay.rs",
     "src/exchange/reply/root_usage.rs",

@@ -820,13 +820,13 @@ pub fn stated_total_note<'a, J: Json<'a>>(
 }
 
 #[cfg(test)]
-#[path = "tests/usage_count_tests.rs"]
+#[path = "../tests/usage_count_tests.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "tests/usage_total_boundary_tests.rs"]
+#[path = "../tests/usage_total_boundary_tests.rs"]
 mod usage_total_boundary_tests;
 
 #[cfg(test)]
-#[path = "tests/exact_count_tests.rs"]
+#[path = "../tests/exact_count_tests.rs"]
 mod exact_count_tests;

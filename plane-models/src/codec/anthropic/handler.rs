@@ -31,8 +31,8 @@ pub(crate) const NO_COUNTING_MEMBER: &str = "This model's pool has no member tha
 pub struct AnthropicRequestHandler;
 /// This protocol's OWN chat instance — delete this line (and the registry arm) and this
 /// protocol's chat 404s via the standard no-handler path; everything else keeps working.
-static CHAT: super::super::chat_handle::ChatOperation =
-    super::super::chat_handle::ChatOperation(super::VENDOR_NAME);
+static CHAT: crate::codec::ir::chat_handle::ChatOperation =
+    crate::codec::ir::chat_handle::ChatOperation(super::VENDOR_NAME);
 static COUNT: CountTokens = CountTokens;
 
 /// Anthropic's row of the support matrix: two verbs. Every other verb is the standard no-handler 404.

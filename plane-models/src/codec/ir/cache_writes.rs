@@ -8,11 +8,11 @@
 //! prompt total (ordinary input = total - cached - written), so one rule serves both dialects; only
 //! the member names differ.
 
+use super::usage_count::exact_count_opt;
 use crate::codec::ir::{
     open_class::{CACHE_WRITE_12H_CLASS, CACHE_WRITE_30M_CLASS},
     IrUsage,
 };
-use crate::codec::usage_count::exact_count_opt;
 use busbar_contract::Count;
 use serde_json::Value;
 

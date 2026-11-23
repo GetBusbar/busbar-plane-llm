@@ -34,7 +34,8 @@ struct Layer<'a> {
 impl Layer<'_> {
     fn dependency(&mut self, name: &str) {
         if (self.rules.dialects.contains(name) && self.owner.as_deref() != Some(name))
-            || (self.owner.is_some() && name == "registry")
+            || (self.owner.is_some()
+                && matches!(name, "registry" | "DIALECTS" | "DECLS" | "decl_of"))
         {
             self.violations
                 .insert(format!("{} imports {name}", self.file.display()));
