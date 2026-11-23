@@ -73,6 +73,13 @@ fn tool(
     };
     let input = part
         .get("input")
+        .or_else(|| {
+            if state == "output-error" {
+                part.get("rawInput")
+            } else {
+                None
+            }
+        })
         .ok_or_else(|| invalid("missing tool input"))?;
     let input = RawJson::capture_text(input.to_string().as_bytes(), &mut Scratch::default())
         .ok_or_else(|| invalid("invalid tool input"))?;
@@ -81,7 +88,8 @@ fn tool(
         name: name.into(),
         input,
         thought_signature: part
-            .pointer("/providerMetadata/busbar/signature")
+            .pointer("/callProviderMetadata/busbar/signature")
+            .or_else(|| part.pointer("/providerMetadata/busbar/signature"))
             .and_then(Value::as_str)
             .map(str::to_owned),
         cache_control: None,
@@ -106,6 +114,19 @@ pub(super) fn read(body: &Value) -> Result<IrRequest, IrError> {
         user: body["user"].as_str().map(str::to_owned),
         ..IrRequest::default()
     };
+    for key in ["id", "messageId", "user"] {
+        if obj.contains_key(key) {
+            string(body, key)?;
+        }
+    }
+    if let Some(trigger) = obj.get("trigger") {
+        if !matches!(
+            trigger.as_str(),
+            Some("submit-message" | "regenerate-message")
+        ) {
+            return Err(invalid("unsupported useChat trigger"));
+        }
+    }
     for key in obj.keys() {
         if !matches!(
             key.as_str(),
@@ -156,6 +177,9 @@ pub(super) fn read(body: &Value) -> Result<IrRequest, IrError> {
     grounding(&mut ir, ground);
     for message in array(body, "messages")? {
         string(message, "id")?;
+        if message.get("metadata").is_some() {
+            dropped("messages[].metadata");
+        }
         let role = match string(message, "role")? {
             "user" => IrRole::User,
             "assistant" => IrRole::Assistant,

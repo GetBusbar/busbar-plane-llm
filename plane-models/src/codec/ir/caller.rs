@@ -176,6 +176,16 @@ impl ProtocolReader for Reader {
 struct Writer<S>(StreamCell<S>);
 
 impl<S: ClientStream> ProtocolWriter for Writer<S> {
+    fn requires_terminal_event(&self) -> bool {
+        true
+    }
+    fn encoding_error_frame(
+        &self,
+        host: &dyn CodecHost,
+        error: &IrError,
+    ) -> Option<(String, Value)> {
+        self.write_response_event(host, &IrStreamEvent::Error(error.clone()))
+    }
     fn carries_tool_signatures(&self) -> bool {
         true
     }

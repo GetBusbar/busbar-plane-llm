@@ -710,11 +710,16 @@ impl StreamTranslate {
         let frames = match encoded {
             Ok(frames) => frames,
             Err(error) => {
+                let native = self.ingress.writer().encoding_error_frame(host, &error);
                 self.encoding_failed = true;
                 if self.terminal_error.is_none() {
                     self.terminal_error = error.provider_signal.map(Cow::Owned);
                 }
 
+                if let Some((kind, frame)) = native {
+                    write_sse_frame(out, &kind, &frame);
+                    return;
+                }
                 let error = if let crate::codec::ir::IrStreamEvent::Error(original) = ev {
                     self.ingress.writer().write_error(
                         host,
@@ -1111,6 +1116,12 @@ impl StreamTranslate {
             return out;
         }
 
+        if self.ingress.writer().requires_terminal_event()
+            && !self.message_stopped
+            && !self.pending_stop
+        {
+            self.aborted = true;
+        }
         if self.aborted {
             const ABORT_DETAIL: &str = STREAM_ABORT_DETAIL;
             if let Some(exc_type) = self.framing.abort_exception_type() {

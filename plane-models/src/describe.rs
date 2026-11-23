@@ -37,7 +37,7 @@ use crate::route_record;
 pub const ERRORS: &[u16] = &[
     3102, 3103, 3104, 3105, 3117, 5001, 5002, 5003, 5004, 5010, 5011, 5012, 5013, 5014, 5015, 5016,
     5017, 5018, 5025, 5027, 5028, 5030, 5031, 7078, 7079, 7080, 7081, 7082, 7083, 7084, 7085, 7086,
-    7088, 9004, 9005, 9006,
+    7088, 7180, 9004, 9005, 9006,
 ];
 
 /// The JSON Schema of this instance's own settings (core validates the bag against it before `open`).
@@ -81,20 +81,23 @@ pub(crate) const FACT_POOL: u32 = plane::FACT_KEY_FIRST + 3;
 /// entry span: every dialect arrival but the two convenience surfaces, which are read ahead of the
 /// ladder by their path (`arrive::arrive`), and none of the routes `Llm::request_in` answers itself.
 pub(crate) fn read_by_ladder(route: u32) -> bool {
-    !matches!(
-        route,
-        id::WEBHOOK
-            | id::ADMIN_POOLS
-            | id::ADMIN_MODELS
-            | id::INTERACTIONS
-            | id::INTERACTION
-            | id::RECOVERY
-            | id::CATALOG
-            | id::CATALOG_BETA
-            | id::MODEL
-            | id::NAMED
-            | id::ADHOC
-    )
+    !crate::codec::registry::CALLERS
+        .iter()
+        .any(|c| c.route.id == route)
+        && !matches!(
+            route,
+            id::WEBHOOK
+                | id::ADMIN_POOLS
+                | id::ADMIN_MODELS
+                | id::INTERACTIONS
+                | id::INTERACTION
+                | id::RECOVERY
+                | id::CATALOG
+                | id::CATALOG_BETA
+                | id::MODEL
+                | id::NAMED
+                | id::ADHOC
+        )
 }
 
 /// The OpenAPI path fragment of the admin views (D_ADMIN_OPENAPI), keyed by their patterns relative to

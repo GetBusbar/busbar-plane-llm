@@ -28,9 +28,7 @@ register!(
     cohere
 );
 
-/// This plane's own declaration of `name`, read off [`DECLS`]. Every codec lookup by dialect name
-/// (path-model shape, array-stream shim key, native tool-id prefix, provider-metadata reporter) is a
-/// fact about one of these six dialects, so it reads this table, never the host's registry.
+/// The local declaration for a provider or a caller, including its ingress wire codec.
 #[must_use]
 pub fn decl_of(name: &str) -> Option<&'static crate::codec::protocol::ProtocolDecl> {
     super::proto_codec::entry_of(name).map(|e| e.decl)

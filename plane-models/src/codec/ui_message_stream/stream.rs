@@ -55,7 +55,12 @@ impl Stream {
         frames.push(json!({"type":"start-step"}));
         Ok(())
     }
-    fn delta(&mut self, index: usize, delta: &IrDelta, frames: &mut Vec<Value>) {
+    fn delta(
+        &mut self,
+        index: usize,
+        delta: &IrDelta,
+        frames: &mut Vec<Value>,
+    ) -> Result<(), IrError> {
         let id = format!("{}-{index}", self.prefix);
         match delta {
             IrDelta::TextDelta(s) => frames.push(json!({"type":"text-delta","id":id,"delta":s})),
@@ -70,9 +75,7 @@ impl Stream {
                             .unwrap_or(TRANSLATE_BODY_MAX_BYTES_DEFAULT)
                             .saturating_sub(self.retained)
                     {
-                        self.terminal = true;
-                        frames.push(json!({"type":"error","errorText":"tool input exceeded the translation limit"}));
-                        return;
+                        return Err(caller::invalid("tool input exceeded the translation limit"));
                     }
                     args.push_str(s);
                     self.retained += s.len();
@@ -126,6 +129,7 @@ impl Stream {
             }
             IrDelta::LogprobsDelta(_) => caller::dropped("logprobs"),
         }
+        Ok(())
     }
     fn close(&mut self, index: usize, frames: &mut Vec<Value>) {
         let id = format!("{}-{index}", self.prefix);
@@ -221,7 +225,7 @@ impl ClientStream for Stream {
                 };
                 self.parts.insert(*index, part);
             }
-            IrStreamEvent::BlockDelta { index, delta } => self.delta(*index, delta, &mut frames),
+            IrStreamEvent::BlockDelta { index, delta } => self.delta(*index, delta, &mut frames)?,
             IrStreamEvent::BlockStop { index } => self.close(*index, &mut frames),
             IrStreamEvent::MessageDelta {
                 stop_reason,

@@ -104,3 +104,52 @@ fn buffered_tool_call_yields_parsed_input_and_replay_metadata() {
         "signature"
     );
 }
+
+#[test]
+fn truncated_provider_stream_ends_in_a_ui_error() {
+    let mut stream = proto_stream::StreamTranslate::new(NAME, "openai").unwrap();
+    let frame = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"unfinished\"},\"finish_reason\":null}]}\n\n";
+    let mut bytes = stream.feed(HOST, frame);
+    bytes.extend(stream.finish(HOST));
+    let wire = std::str::from_utf8(&bytes).unwrap();
+    assert!(stream.aborted());
+    assert!(wire.contains("\"type\":\"error\""));
+    assert!(!wire.contains("\"type\":\"finish\""));
+    assert!(wire.ends_with("data: [DONE]\n\n"));
+}
+
+#[test]
+fn over_limit_tool_arguments_emit_one_native_error() {
+    let protocol = proto_codec::protocol_for(NAME).unwrap();
+    let writer = protocol.writer();
+    writer.set_translate_cap(2);
+    let start = IrStreamEvent::BlockStart {
+        index: 0,
+        block: IrBlockMeta::ToolUse {
+            id: "c".into(),
+            name: "weather".into(),
+        },
+        refusal: false,
+    };
+    writer.try_write_response_events(HOST, &start).unwrap();
+    let error = writer
+        .try_write_response_events(
+            HOST,
+            &IrStreamEvent::BlockDelta {
+                index: 0,
+                delta: IrDelta::InputJsonDelta("123".into()),
+            },
+        )
+        .unwrap_err();
+    let (event, chunk) = writer.encoding_error_frame(HOST, &error).unwrap();
+    assert!(event.is_empty());
+    assert_eq!(chunk["type"], "error");
+    assert!(chunk["errorText"]
+        .as_str()
+        .unwrap()
+        .contains("translation limit"));
+    assert!(writer
+        .try_write_response_events(HOST, &IrStreamEvent::MessageStop)
+        .unwrap()
+        .is_empty());
+}

@@ -277,6 +277,20 @@ pub trait ProtocolReader: Send + Sync {
 }
 
 pub trait ProtocolWriter: Send + Sync {
+    /// A client needs an explicit terminal IR event to distinguish completion from a cut.
+    fn requires_terminal_event(&self) -> bool {
+        false
+    }
+
+    /// An encoding error on an already-open stream, when the caller has a native error chunk.
+    fn encoding_error_frame(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        _error: &IrError,
+    ) -> Option<(String, serde_json::Value)> {
+        None
+    }
+
     /// The client carries opaque signatures on tool calls between turns.
     fn carries_tool_signatures(&self) -> bool {
         false

@@ -2,6 +2,7 @@
 use crate::codec::ir::{
     caller::{self, Caller, PoolPath},
     chat_handle::ChatOperation,
+    proto_codec::DialectEntry,
     protocol::ProtocolDecl,
     surface::{data, POST},
 };
@@ -10,15 +11,16 @@ mod stream;
 use stream::Stream;
 const NAME: &str = "ui-message-stream";
 static PATH: PoolPath = PoolPath("/v1/ui-message-stream/", ChatOperation(NAME));
-const DECL: ProtocolDecl = caller::declaration(
+static DECL: ProtocolDecl = caller::declaration(
     &PATH,
     dialect_codec!(NAME),
     |_, p| PATH.claim(p),
     |p| PATH.claim(p),
     true,
 );
+static ENTRY: DialectEntry = caller::entry::<Stream>(&DECL);
 pub(crate) const CALLER: Caller = Caller {
-    entry: &caller::entry::<Stream>(&DECL),
+    entry: &ENTRY,
     path: &PATH,
     route: data(33, POST, "/v1/ui-message-stream/{pool}"),
     headers: &[("x-vercel-ai-ui-message-stream", "v1")],

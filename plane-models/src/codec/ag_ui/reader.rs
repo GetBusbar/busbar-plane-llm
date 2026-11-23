@@ -88,9 +88,13 @@ pub(super) fn read(body: &Value) -> Result<IrRequest, IrError> {
         stream: true,
         ..IrRequest::default()
     };
-    ir.user = obj
-        .remove("user")
-        .and_then(|user| user.as_str().map(str::to_owned));
+    if let Some(user) = obj.remove("user") {
+        ir.user = Some(
+            user.as_str()
+                .ok_or_else(|| invalid("user must be a string"))?
+                .to_owned(),
+        );
+    }
     let sink = Arc::new(CollectingSink::new());
     let mut reporter = Reporter::new(
         sink.clone(),
@@ -112,7 +116,13 @@ pub(super) fn read(body: &Value) -> Result<IrRequest, IrError> {
         .as_deref()
         .is_some_and(|v| ProtocolVersion::parse(v).is_none_or(|v| v.major != 1))
     {
-        return Err(invalid("BUSBAR-7180: unsupported AG-UI protocolVersion"));
+        diagnostics::diag_warn!(
+            diagnostics::UNSUPPORTED_PROTOCOL_VERSION,
+            "unsupported AG-UI protocol version"
+        );
+        return Err(invalid(
+            "unsupported AG-UI protocolVersion (BUSBAR-busbar-plane-models-7180)",
+        ));
     }
     if !input.resume().is_empty() {
         dropped("resume");
@@ -126,10 +136,14 @@ pub(super) fn read(body: &Value) -> Result<IrRequest, IrError> {
     }
     grounding(&mut ir, ground);
     for t in input.tools.unwrap_or_default() {
+        let schema = t.parameters.unwrap_or_else(|| json!({"type":"object"}));
+        if !schema.is_object() {
+            return Err(invalid("tool parameters must be a JSON Schema object"));
+        }
         ir.tools.push(IrTool {
             name: t.name,
             description: Some(t.description),
-            input_schema: t.parameters.unwrap_or_else(|| json!({"type":"object"})),
+            input_schema: schema,
             ..IrTool::default()
         });
     }
@@ -170,15 +184,22 @@ pub(super) fn read(body: &Value) -> Result<IrRequest, IrError> {
                 }
                 (IrRole::Assistant, blocks)
             }
-            Message::Tool(m) => (
-                IrRole::Tool,
-                vec![IrBlock::ToolResult {
-                    tool_use_id: m.tool_call_id.as_str().into(),
-                    is_error: m.error.is_some(),
-                    content: content(m.content),
-                    cache_control: None,
-                }],
-            ),
+            Message::Tool(m) => {
+                let mut blocks = content(m.content);
+                let is_error = m.error.is_some();
+                if let Some(error) = m.error.filter(|e| !e.is_empty()) {
+                    blocks.push(IrBlock::text(error));
+                }
+                (
+                    IrRole::Tool,
+                    vec![IrBlock::ToolResult {
+                        tool_use_id: m.tool_call_id.as_str().into(),
+                        is_error,
+                        content: blocks,
+                        cache_control: None,
+                    }],
+                )
+            }
             Message::Reasoning(m) => (
                 IrRole::Assistant,
                 vec![thinking(m.content, m.encrypted_value)],

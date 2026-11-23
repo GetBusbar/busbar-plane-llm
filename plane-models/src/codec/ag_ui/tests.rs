@@ -44,7 +44,7 @@ fn tool_finish_is_valid_agui_and_includes_normalized_usage() {
             IrBlock::ToolUse {
                 id: "call".into(),
                 name: "weather".into(),
-                input: json::RawJson::empty_object(),
+                input: crate::codec::ir::json::RawJson::empty_object(),
                 thought_signature: Some("signed".into()),
                 cache_control: None,
             },
@@ -103,4 +103,66 @@ fn malformed_known_fields_refuse_and_unknown_material_is_audited() {
     body["protocolVersion"] = "1.0".into();
     body["messages"] = json!([{"id":"u","role":"user","content":false}]);
     assert!(reader::read(&body).is_err());
+}
+
+#[test]
+fn resume_and_activity_are_dropped_while_reasoning_and_tool_history_survive() {
+    let body = json!({"protocolVersion":"1.1","threadId":"t","runId":"r",
+    "resume":[{"interruptId":"i","status":"resolved","payload":"ok"}],
+    "messages":[
+        {"id":"activity","role":"activity","activityType":"status","content":{}},
+        {"id":"thought","role":"reasoning","content":"Checking","encryptedValue":"signed"},
+        {"id":"a","role":"assistant","toolCalls":[{"id":"c","type":"function","function":{"name":"read","arguments":"{}"},"encryptedValue":"tool-sig"}]},
+        {"id":"tool","role":"tool","toolCallId":"c","content":"unavailable","error":"failed"}
+    ]});
+    let (result, paths) = drops::scope(
+        drops::Seam {
+            direction: drops::Direction::Request,
+            ingress: NAME,
+            egress: "gemini",
+        },
+        || reader::read(&body),
+    );
+    let ir = result.unwrap();
+    assert!(paths.iter().any(|p| p == "resume"));
+    assert!(paths.iter().any(|p| p == "messages[].activity"));
+    assert!(
+        matches!(&ir.messages[0].content[0], IrBlock::Thinking{signature:Some(s),..} if s=="signed")
+    );
+    assert!(
+        matches!(&ir.messages[1].content[0], IrBlock::ToolUse{thought_signature:Some(s),..} if s=="tool-sig")
+    );
+    assert!(
+        matches!(&ir.messages[2].content[0], IrBlock::ToolResult{tool_use_id,is_error:true,..} if tool_use_id=="c")
+    );
+}
+
+#[test]
+fn live_tool_signature_and_identity_survive_provider_translation() {
+    let mut stream = proto_stream::StreamTranslate::new(NAME, "gemini").unwrap();
+    stream.set_request_echo(&json!({"threadId":"t","runId":"r","messages":[]}));
+    let frame = b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{}},\"thoughtSignature\":\"opaque\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+    let mut bytes = stream.feed(HOST, frame);
+    bytes.extend(stream.finish(HOST));
+    let events: Vec<Value> = std::str::from_utf8(&bytes)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let call = events
+        .iter()
+        .find(|e| e["type"] == "TOOL_CALL_START")
+        .unwrap();
+    let sig = events
+        .iter()
+        .find(|e| e["type"] == "REASONING_ENCRYPTED_VALUE")
+        .unwrap();
+    assert_eq!(sig["entityId"], call["toolCallId"]);
+    assert_eq!(sig["subtype"], "tool-call");
+    assert_eq!(sig["encryptedValue"], "opaque");
+    assert_eq!(
+        events.last().unwrap()["outcome"]["pendingToolCallIds"][0],
+        call["toolCallId"]
+    );
 }

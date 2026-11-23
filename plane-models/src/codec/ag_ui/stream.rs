@@ -67,7 +67,14 @@ fn usage(ir: &IrUsage, model: Option<&str>) -> Option<TokenUsage> {
         .input_tokens
         .zip(u.output_tokens)
         .and_then(|(i, o)| safe(i + o));
-    u.reasoning_tokens = ir.detail.reasoning_tokens.and_then(safe);
+    u.reasoning_tokens = ir.detail.reasoning_tokens.and_then(safe).filter(|n| {
+        if u.output_tokens.is_some_and(|output| *n > output) {
+            caller::dropped("usage.reasoning_tokens");
+            false
+        } else {
+            true
+        }
+    });
     Some(u)
 }
 
