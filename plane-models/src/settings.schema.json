@@ -262,7 +262,7 @@
               "anyOf": [
                 {
                   "type": "integer",
-                  "minimum": 0,
+                  "minimum": 1,
                   "maximum": 4294967295,
                   "x-busbar-integer-token": "unsigned"
                 },
@@ -501,7 +501,7 @@
       "anyOf": [
         {
           "type": "integer",
-          "minimum": 0,
+          "minimum": 1,
           "maximum": 4294967295,
           "x-busbar-integer-token": "unsigned"
         },
