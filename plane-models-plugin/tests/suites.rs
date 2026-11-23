@@ -7,7 +7,7 @@
 //! and C-ERRORS' plane arm. The plane's own flows are `tests/flows.rs`.
 
 use busbar_plugin_abi::fail::refused;
-use busbar_plugin_abi::plane::AUTH_PRINCIPAL;
+use busbar_plugin_abi::plane::CALLER_HOLDER;
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::errors;
 use busbar_plugin_test::fake_needs::FakeNeeds;
@@ -49,7 +49,7 @@ const fn req(route: u32, method: &'static str, path: &'static str) -> PlaneIn<'s
     PlaneIn {
         route,
         flags: 0,
-        auth: AUTH_PRINCIPAL,
+        auth: CALLER_HOLDER,
         method,
         path,
         query: "",

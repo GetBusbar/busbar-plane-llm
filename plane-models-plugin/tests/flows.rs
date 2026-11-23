@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use busbar_plugin_abi::fail::refused;
-use busbar_plugin_abi::plane::{self as p, AUTH_PRINCIPAL};
+use busbar_plugin_abi::plane::{self as p, CALLER_HOLDER};
 use busbar_plugin_abi::records::Reply;
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::fake_needs::FakeNeeds;
@@ -180,10 +180,10 @@ impl Flight {
         head: &[(&'static str, &'static str)],
         body: &[u8],
     ) -> Flight {
-        Flight::open_as(port, route, AUTH_PRINCIPAL, method, path, head, body)
+        Flight::open_as(port, route, CALLER_HOLDER, method, path, head, body)
     }
 
-    /// One arrival core admitted under the AUTH_* class `auth`.
+    /// One arrival core admitted under the caller class `auth` (`PlaneReq.auth`).
     fn open_as(
         port: &Arc<dyn PlanePort>,
         route: u32,
@@ -1207,7 +1207,7 @@ fn interactions_create_projects_the_native_prompt_only_when_requested() {
         let req = PlaneIn {
             route: route::INTERACTIONS,
             flags,
-            auth: AUTH_PRINCIPAL,
+            auth: CALLER_HOLDER,
             method: "POST",
             path: "/v1beta/interactions",
             query: "",
@@ -1429,12 +1429,12 @@ fn an_openai_webhook_delivery_core_did_not_verify_as_signed_is_refused_401_and_n
     let on = port(br#"{"format": 2, "webhooks": {"openai_responses": true}}"#);
     for auth in [
         0,
-        AUTH_PRINCIPAL,
+        p::AUTH_PRINCIPAL,
         p::AUTH_OPTIONAL,
         p::AUTH_PUBLIC,
         p::AUTH_TICKET,
         p::AUTH_OPERATOR,
-        AUTH_PRINCIPAL | p::AUTH_SIGNED_INGRESS,
+        p::AUTH_PRINCIPAL | p::AUTH_SIGNED_INGRESS,
     ] {
         let flight = Flight::open_as(
             &on,
@@ -1466,7 +1466,7 @@ fn render(port: &Arc<dyn PlanePort>, path: &str, what: u32, arg: &[u8]) -> Told 
     let req = PlaneIn {
         route: route::CATALOG,
         flags: 0,
-        auth: AUTH_PRINCIPAL,
+        auth: CALLER_HOLDER,
         method: "GET",
         path,
         query: "",

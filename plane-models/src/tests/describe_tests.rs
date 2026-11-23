@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::common::tree::{self, JsonContainerTrait, Value};
+use busbar_plugin_abi::vocab::route1::{WHO_OPERATOR, WHO_OPTIONAL, WHO_PRINCIPAL};
 use std::collections::BTreeSet;
 
 /// A describe TEXT: at most 128 bytes of `[A-Za-z0-9._-]`.
@@ -16,7 +17,7 @@ fn charset(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// The AUTH_* mask core reads for a route: the one it states, or, when it states 0, the one the loader
+/// The caller mask (`route1::WHO_*`) core reads for a route: the one it states, or, when it states 0, the one the loader
 /// gives it from its caller class (`route1::caller_mask`, the contract's one class-to-mask rule).
 fn mask(r: &Route) -> u32 {
     if r.auth == 0 {
@@ -152,8 +153,8 @@ fn the_routes_follow_the_describe_rules() {
             assert_eq!(r.methods, GET, "a recovery route is GET only");
             assert_eq!(
                 mask(r),
-                plane::AUTH_PRINCIPAL,
-                "a recovery route is AUTH_PRINCIPAL"
+                WHO_PRINCIPAL,
+                "a recovery route is a principal's (WHO_PRINCIPAL)"
             );
         } else if r.flags & plane::ROUTE_CATALOG != 0 {
             assert_eq!(special, 0);
@@ -167,15 +168,15 @@ fn the_routes_follow_the_describe_rules() {
             assert_eq!(r.methods, GET, "an admin view is GET only");
             assert_eq!(
                 mask(r),
-                plane::AUTH_OPERATOR,
-                "an admin route is AUTH_OPERATOR"
+                WHO_OPERATOR,
+                "an admin route is an operator's (WHO_OPERATOR)"
             );
             assert!(r.cred_header.is_none());
         }
         assert_eq!(r.flags & (plane::ROUTE_LINE | plane::ROUTE_UPGRADE), 0);
         assert!(r.path.starts_with('/'));
         if let Some(h) = r.cred_header {
-            assert!(mask(r) & (plane::AUTH_PRINCIPAL | plane::AUTH_OPTIONAL) != 0);
+            assert!(mask(r) & (WHO_PRINCIPAL | WHO_OPTIONAL) != 0);
             assert!(h.len() <= 128 && h.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'));
         }
     }
@@ -184,11 +185,42 @@ fn the_routes_follow_the_describe_rules() {
 #[test]
 fn only_the_webhook_receiver_is_core_verified_and_it_is_post_only() {
     for r in ROUTES {
-        let signed = r.auth == plane::AUTH_SIGNED_INGRESS;
+        let signed = r.caller == plane::CALLER_SIGNED;
         assert_eq!(signed, r.id == id::WEBHOOK, "route {}", r.id);
+        assert_eq!(
+            r.auth == plane::AUTH_SIGNED_INGRESS,
+            signed,
+            "route {}: only the signed class may state the signed-ingress mask",
+            r.id
+        );
         if signed {
             assert_eq!(r.methods, POST);
         }
+    }
+}
+
+/// E01 PHASE 2, WHAT IS LEFT TO RETIRE: today's core serves a signed sender only under the
+/// signed-ingress mask (the loader gives a bare CALLER_SIGNED the principal mask) and picks a
+/// route's chain by D_ROUTE_CRED_HEADER alone (without it the route takes the data chain), so the
+/// webhook's mask and the Bedrock routes' `authorization` header stay until core serves both from
+/// the class and the route's bound auth instances. No other route may state either.
+#[test]
+fn only_the_webhook_states_a_mask_and_only_bedrock_states_a_credential_header() {
+    let bedrock = [
+        id::BEDROCK,
+        id::BEDROCK_INVOKE_STREAM,
+        id::BEDROCK_COUNT_TOKENS,
+        id::BEDROCK_CONVERSE,
+        id::BEDROCK_CONVERSE_STREAM,
+    ];
+    for r in ROUTES {
+        assert_eq!(r.auth != 0, r.id == id::WEBHOOK, "route {} mask", r.id);
+        assert_eq!(
+            r.cred_header,
+            bedrock.contains(&r.id).then_some("authorization"),
+            "route {} credential header",
+            r.id
+        );
     }
 }
 
@@ -205,9 +237,9 @@ fn every_route_but_the_webhook_states_its_caller_class_alone() {
         assert_eq!(r.auth, 0, "route {} states a mask", r.id);
         assert_eq!(r.caller, plane::CALLER_HOLDER, "route {}", r.id);
         let before = if r.flags & plane::ROUTE_ADMIN != 0 {
-            plane::AUTH_OPERATOR
+            WHO_OPERATOR
         } else {
-            plane::AUTH_PRINCIPAL
+            WHO_PRINCIPAL
         };
         assert_eq!(mask(r), before, "route {}", r.id);
     }
@@ -465,7 +497,7 @@ fn the_eight_one_shot_endpoints_are_declared() {
             .unwrap_or_else(|| panic!("{path} is not declared"));
         assert_eq!(route.methods, POST, "{path}");
         assert_eq!(route.flags, 0, "{path}");
-        assert_eq!(mask(route), plane::AUTH_PRINCIPAL, "{path}");
+        assert_eq!(mask(route), WHO_PRINCIPAL, "{path}");
         assert_eq!(
             route.admission,
             Admission {
@@ -487,12 +519,11 @@ fn every_route_states_a_record_that_fits_its_class() {
         if route.flags & plane::ROUTE_CATALOG != 0 {
             assert_eq!(route.admission.scope, Scope::Walk("pool"), "{}", route.path);
             assert_eq!(route.admission.money, Money::None, "{}", route.path);
-        } else if route.auth == plane::AUTH_SIGNED_INGRESS || route.flags & plane::ROUTE_ADMIN != 0
-        {
+        } else if route.caller == plane::CALLER_SIGNED || route.flags & plane::ROUTE_ADMIN != 0 {
             assert_eq!(route.admission.scope, Scope::None, "{}", route.path);
             assert_eq!(route.admission.money, Money::None, "{}", route.path);
         } else {
-            assert_eq!(mask(route), plane::AUTH_PRINCIPAL, "{}", route.path);
+            assert_eq!(mask(route), WHO_PRINCIPAL, "{}", route.path);
             assert_eq!(route.admission.scope, Scope::Walk("pool"), "{}", route.path);
             // The token count included: a unit opens, so core counts it against the request limits.
             assert_eq!(route.admission.money, Money::Unit, "{}", route.path);

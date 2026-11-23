@@ -2,7 +2,7 @@ use crate::codec::ir::surface::*;
 
 // Bedrock's runtime operations, each declared explicitly (core's router refuses a `/model/{*rest}`
 // catch-all beside any `/model/{model}/<op>` path). A Bedrock caller signs each request with SigV4 in
-// `authorization`: not a Standard Webhooks signature, so AUTH_PRINCIPAL with the credential header
+// `authorization`: not a Standard Webhooks signature, so a credential holder (CALLER_HOLDER) with the header
 // stated (§12.11 route credential header). The two operations the documented spans name carry them.
 // Each states its refusal envelope: a caller core refuses unverified (no, bad or tampered signature)
 // hears Bedrock's documented 403 and `x-amzn-errortype` (`refusal::status_for`), not core's 401.

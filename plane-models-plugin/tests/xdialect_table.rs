@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use busbar_plugin_abi::fail::refused;
-use busbar_plugin_abi::plane::{self as p, AUTH_PRINCIPAL};
+use busbar_plugin_abi::plane::{self as p, CALLER_HOLDER};
 use busbar_plugin_abi::records::Reply;
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::fake_needs::FakeNeeds;
@@ -1624,7 +1624,7 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
         auth: if cell.op == "webhook" && cell.caller == "responses" {
             p::AUTH_SIGNED_INGRESS
         } else {
-            AUTH_PRINCIPAL
+            CALLER_HOLDER
         },
         method: side["method"].as_str().unwrap_or("POST"),
         path,

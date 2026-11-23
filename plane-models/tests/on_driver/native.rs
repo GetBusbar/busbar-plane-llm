@@ -9,7 +9,7 @@ use crate::host_seat::{
     FactRef, FakeNeeds, Harness, PlaneIn, PlaneOut, PlanePort, PlaneSession, PortError, TargetIn,
 };
 use busbar_plugin_abi::fail::fact;
-use busbar_plugin_abi::plane::AUTH_PRINCIPAL;
+use busbar_plugin_abi::plane::CALLER_HOLDER;
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use serde_json::Value;
 
@@ -128,7 +128,7 @@ impl Flight {
         let req = PlaneIn {
             route,
             flags,
-            auth: AUTH_PRINCIPAL,
+            auth: CALLER_HOLDER,
             method,
             path,
             query: "",
