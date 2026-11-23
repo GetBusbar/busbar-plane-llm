@@ -11,6 +11,7 @@ use crate::codec::cells::{CodecError, IngressReject, RequestHandler};
 use crate::codec::ir::moderation::{
     ModerationInput, ModerationReq, ModerationResp, ModerationResult,
 };
+use crate::codec::ir::StatedTokenTotal;
 use crate::codec::keys;
 use crate::codec::leaf_codec::LeafCodec;
 
@@ -189,7 +190,10 @@ leaf_op! {
         body: &[u8],
     ) -> Option<Billing> {
         let value: Value = crate::codec::json::legacy::parse(body).ok()?;
-        parse_transcription_usage(body, value.get(keys::USAGE)?).ok().flatten()
+        parse_transcription_usage(body, value.get(keys::USAGE)?)
+            .ok()
+            .flatten()
+            .map(|usage| usage.billing)
     }
     fn egress_request_content_type(&self) -> &'static str {
         // write_request rebuilds the multipart form around `TRANSCRIPTION_BOUNDARY`.
@@ -353,29 +357,23 @@ struct DurationUsageWire<'a> {
 
 /// A transcription answer's `usage`, borrowed from its billing: only the duration and token
 /// shapes have a wire form (the writer omits `usage` for any other).
-struct TranscriptionUsageWire<'a>(&'a Billing);
+struct TranscriptionUsageWire<'a> {
+    billing: &'a Billing,
+    response: &'a TranscriptionResp,
+}
 
 impl Serialize for TranscriptionUsageWire<'_> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        match self.0 {
+        match self.billing {
             Billing::Duration { seconds } => DurationUsageWire {
                 seconds,
                 kind: super::W_DURATION,
             }
             .serialize(s),
-            // OpenAI's `input_tokens` includes cached tokens (as the chat writer's `prompt_tokens`),
-            // so the uncached input and the cache classes are summed back into it and
-            // `input_tokens + output_tokens == total_tokens`.
             Billing::Tokens(t) => TokenUsageWire {
-                input_tokens: crate::codec::usage_count::wire_token_sum(
-                    t,
-                    &["input", "cache_read", "cache_write"],
-                    t.input
-                        .saturating_add(t.cache_read.unwrap_or(0))
-                        .saturating_add(t.cache_creation.unwrap_or(0)),
-                ),
+                input_tokens: self.response.wire_input_tokens(t),
                 output_tokens: crate::codec::usage_count::wire_token_count(t, "output", t.output),
-                total_tokens: crate::codec::usage_count::wire_token_total(t),
+                total_tokens: self.response.wire_total_tokens(t),
                 kind: "tokens",
             }
             .serialize(s),
@@ -465,7 +463,10 @@ pub fn write_transcription_response(r: &TranscriptionResp) -> WireBody {
             .usage
             .as_ref()
             .filter(|u| matches!(u, Billing::Duration { .. } | Billing::Tokens(_)))
-            .map(TranscriptionUsageWire),
+            .map(|billing| TranscriptionUsageWire {
+                billing,
+                response: r,
+            }),
         words: SeqWire(&r.words, word_wire),
     };
     WireBody::json(SlabBytes::from(
@@ -473,8 +474,17 @@ pub fn write_transcription_response(r: &TranscriptionResp) -> WireBody {
     ))
 }
 
-/// OpenAI transcription `usage` → `Billing`: `{type:"duration",seconds}` (whisper) or a token shape.
-fn parse_transcription_usage(wire: &[u8], u: &Value) -> Result<Option<Billing>, CodecError> {
+struct ParsedTranscriptionUsage {
+    billing: Billing,
+    prompt_counts_refused: Option<bool>,
+    stated_token_total: StatedTokenTotal,
+}
+
+/// OpenAI transcription duration or token usage, shared by the response codec and billing tap.
+fn parse_transcription_usage(
+    wire: &[u8],
+    u: &Value,
+) -> Result<Option<ParsedTranscriptionUsage>, CodecError> {
     match u.get(keys::TYPE).and_then(Value::as_str) {
         Some(super::W_DURATION) => {
             if u.get(super::SECONDS).is_none() {
@@ -486,18 +496,35 @@ fn parse_transcription_usage(wire: &[u8], u: &Value) -> Result<Option<Billing>, 
                 .ok_or_else(|| {
                     CodecError::Malformed("usage.seconds: located then lost".to_string())
                 })?;
-            Ok(Some(Billing::Duration { seconds }))
+            Ok(Some(ParsedTranscriptionUsage {
+                billing: Billing::Duration { seconds },
+                prompt_counts_refused: None,
+                stated_token_total: StatedTokenTotal::Absent,
+            }))
         }
 
-        _ => Ok(crate::codec::usage_count::token_usage(
-            super::VENDOR_NAME,
-            Some(u),
-            &[
-                (keys::INPUT_TOKENS, busbar_contract::records::UNIT_INPUT),
-                (keys::OUTPUT_TOKENS, busbar_contract::records::UNIT_OUTPUT),
-            ],
-        )
-        .map(Billing::Tokens)),
+        _ => {
+            use crate::codec::usage_count::{
+                read_usage, stated_total_note, CountRead, CountSlot, UsageCount,
+            };
+            const TOKEN_COUNTS: &[UsageCount] = &[
+                (CountSlot::Input, CountRead::Zero(&[keys::INPUT_TOKENS])),
+                (CountSlot::Output, CountRead::Zero(&[keys::OUTPUT_TOKENS])),
+            ];
+            let mut measured = read_usage(super::VENDOR_NAME, Some(u), TOKEN_COUNTS)
+                .map_err(|error| CodecError::Malformed(format!("{error:?}")))?;
+            measured.detail.usage_identity_note = stated_total_note(
+                super::VENDOR_NAME,
+                "openai.transcription.usage",
+                u.get(keys::TOTAL_TOKENS),
+                &mut measured,
+            );
+            Ok(Some(ParsedTranscriptionUsage {
+                billing: Billing::Tokens(measured.to_token_usage()),
+                prompt_counts_refused: Some(measured.detail.token_count_refusals.input),
+                stated_token_total: measured.detail.stated_token_total,
+            }))
+        }
     }
 }
 
@@ -1136,23 +1163,11 @@ pub fn read_transcription_response(
                 .collect()
         })
         .unwrap_or_default();
-    let wire_usage = v.get(keys::USAGE);
-    let usage = wire_usage
+    let measured = v
+        .get(keys::USAGE)
         .map(|u| parse_transcription_usage(wire, u))
         .transpose()?
         .flatten();
-    let prompt_counts_refused = match &usage {
-        Some(Billing::Tokens(tokens)) => Some(
-            wire_usage
-                .and_then(|u| u.get(keys::INPUT_TOKENS))
-                .is_some_and(|input| !input.is_null())
-                && tokens
-                    .exact_counts
-                    .as_ref()
-                    .is_none_or(|exact| !exact.contains_key(busbar_contract::records::UNIT_INPUT)),
-        ),
-        _ => None,
-    };
     Ok(TranscriptionResp {
         text,
         detected_language: v
@@ -1162,8 +1177,11 @@ pub fn read_transcription_response(
         duration_seconds: v.get(super::W_DURATION).and_then(Value::as_f64),
         segments,
         words,
-        usage,
-        prompt_counts_refused,
+        prompt_counts_refused: measured.as_ref().and_then(|u| u.prompt_counts_refused),
+        stated_token_total: measured
+            .as_ref()
+            .map_or(StatedTokenTotal::Absent, |u| u.stated_token_total),
+        usage: measured.map(|u| u.billing),
         ..Default::default()
     })
 }

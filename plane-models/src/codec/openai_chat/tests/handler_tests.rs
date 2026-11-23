@@ -753,6 +753,74 @@ fn image_response_usage_bills_its_stated_tokens() {
     assert_eq!((tapped.input, tapped.output), (20, 10));
 }
 
+#[test]
+fn transcription_stated_total_is_shared_by_native_billing_and_translated_usage() {
+    use crate::codec::ir::open_class::UNITEMIZED_TOKENS_CLASS;
+    use crate::codec::leaf_codec::transcription_write_response;
+    use busbar_contract::Count;
+
+    for (source_total, expected_wire_total, exact_gap) in [
+        (Some(json!(19.125)), json!(19.125), Some("1.125")),
+        (Some(json!(0)), json!(0), None),
+        (Some(json!("19")), Value::Null, None),
+        (None, json!(18), None),
+    ] {
+        let mut body = json!({"text": "hi",
+            "usage": {"type": "tokens", "input_tokens": 11, "output_tokens": 7}});
+        if let Some(total) = source_total {
+            body["usage"]["total_tokens"] = total;
+        }
+        let wire = serde_json::to_vec(&body).unwrap();
+        let response = super::read_transcription_response(&wire).expect("read transcription");
+        let tapped = crate::codec::cells::OperationHandler::recover_response_billing(
+            &super::OpenAiTranscription,
+            crate::codec::test_host::HOST,
+            &wire,
+        );
+        assert_eq!(tapped, response.billing());
+        let Some(Billing::Tokens(tokens)) = tapped else {
+            panic!("token billing expected");
+        };
+        let exact = tokens.exact_counts.unwrap();
+        assert_eq!(exact.get("input"), Some(&Count::from(11_u64)));
+        assert_eq!(exact.get("output"), Some(&Count::from(7_u64)));
+        assert_eq!(
+            exact.get(UNITEMIZED_TOKENS_CLASS).copied(),
+            exact_gap.map(|gap| Count::parse(gap).unwrap())
+        );
+        assert_eq!(
+            !tokens.refused_counts.is_empty(),
+            expected_wire_total.is_null()
+        );
+
+        for (protocol, usage, input, output, total) in [
+            (
+                "openai",
+                "usage",
+                "input_tokens",
+                "output_tokens",
+                "total_tokens",
+            ),
+            (
+                "gemini",
+                "usageMetadata",
+                "promptTokenCount",
+                "candidatesTokenCount",
+                "totalTokenCount",
+            ),
+        ] {
+            let response_wire = transcription_write_response(protocol, &response);
+            let answer: Value = serde_json::from_slice(&response_wire.bytes).unwrap();
+            assert_eq!(answer[usage][input], 11, "{protocol}: {answer}");
+            assert_eq!(answer[usage][output], 7, "{protocol}: {answer}");
+            assert_eq!(
+                answer[usage][total], expected_wire_total,
+                "{protocol}: {answer}"
+            );
+        }
+    }
+}
+
 /// RED at cae831d: `read_image_usage` (`openai_chat/handler.rs:1136-1145`) reads the counts into
 /// `ImageTokens`, which `ImageResp::billing` (`ir/image.rs:181-195`) records as residuals, so
 /// `Billing::Tokens` carries input 0 / output 0. OpenAI prices gpt-image-1 per token.
