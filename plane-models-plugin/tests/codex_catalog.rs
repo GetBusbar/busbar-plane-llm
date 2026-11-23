@@ -330,6 +330,10 @@ fn codex_profiles_enforce_utf8_bytes_and_whole_catalog_serialized_size() {
 fn codex_profile_keys_are_exact_and_generations_do_not_share_metadata() {
     let first = port(PROFILES);
     let second = port(br#"{"format":3}"#);
+    assert_eq!(
+        render(&*first, "/v1/models", QUERY, &[], &["GEMINI"]).json(),
+        json!({"models":[]})
+    );
     let names = ["GEMINI", "gemini", "claude-bedrock", "hidden"];
     assert_eq!(
         render(&*first, "/v1/models", QUERY, &[], &names).json()["models"]
@@ -344,7 +348,10 @@ fn codex_profile_keys_are_exact_and_generations_do_not_share_metadata() {
     );
     // A different caller's visible inventory does not reuse the first caller's projection.
     let restricted = render(&*first, "/v1/models", QUERY, &[], &["gemini"]);
-    assert_eq!(restricted.json()["models"].as_array().unwrap().len(), 1);
+    let body = restricted.json();
+    let models = body["models"].as_array().unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["slug"], "gemini");
     assert!(!String::from_utf8(restricted.body)
         .unwrap()
         .contains("Bedrock"));
