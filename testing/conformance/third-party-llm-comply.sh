@@ -97,6 +97,7 @@ for f in open-responses openai-chat; do leg "mock-$f" "$f" "$(base "$f" "127.0.0
 tp_nginx_404 "$PEER"
 for f in "${FORMATS[@]}"; do leg "negative-$f" "$f" "$(base "$f" "127.0.0.1:$PEER")" fixture-only; done
 
+tp_pools upstream "$MODEL"
 tp_engine same "$DATA" "$ADMIN" \
   "upstream:
   protocol: openai
@@ -105,17 +106,8 @@ tp_engine same "$DATA" "$ADMIN" \
   "providers:
   upstream:
     api_key: none
-models:
-  lane:
-    provider: upstream
-    max_concurrent: 50
-    upstream_model: $MODEL
-pools:
-  $MODEL:
-    members: [{ model: lane }]
-llm:
-  insecure_transport: { accept: plaintext, reason: \"loopback conformance upstream\" }"
-KEY=$(tp_mint "$ADMIN" '{"name":"conformance","group":"conformance"}')
+$TP_POOLS"
+KEY=$(tp_mint "$ADMIN" "{\"name\":\"conformance\",\"group\":\"conformance\",\"allowed_pools\":[$TP_GRANT]}")
 [ -n "$KEY" ] || tp_die "the admin API minted no caller key"
 for f in "${FORMATS[@]}"; do leg "subject-$f" "$f" "$(base "$f" "127.0.0.1:$DATA")" "$KEY"; done
 docker logs "tp-engine-same-$DATA" > "$CONFORMANCE_OUT/engine.log" 2>&1 || true

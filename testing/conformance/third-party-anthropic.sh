@@ -80,18 +80,8 @@ leg negative "http://127.0.0.1:$PEER"
 MODELS=$( { echo claude-opus-5-5; sed -n '/^DEPRECATED_MODELS = {/,/^}/p' "$SDK/src/anthropic/resources/messages/messages.py" \
   | sed -nE 's/^ +"([^"]+)": .*/\1/p'; } | sort -u)
 [ "$(printf '%s\n' "$MODELS" | wc -l)" -gt 1 ] || tp_die "the SDK's DEPRECATED_MODELS table was not read"
-lanes=""; pools=""; grant=""
-for m in $MODELS; do
-  lanes="$lanes
-  $m-lane:
-    provider: anthropic
-    max_concurrent: 50
-    upstream_model: \"$m\""
-  pools="$pools
-  \"$m\":
-    members: [{ model: $m-lane }]"
-  grant="$grant${grant:+,}\"$m\""
-done
+mapfile -t ms <<< "$MODELS"
+tp_pools anthropic "${ms[@]}"
 tp_engine anthropic "$DATA" "$ADMIN" \
   "anthropic:
   protocol: anthropic
@@ -100,11 +90,8 @@ tp_engine anthropic "$DATA" "$ADMIN" \
   "providers:
   anthropic:
     api_key: none
-models:$lanes
-pools:$pools
-llm:
-  insecure_transport: { accept: plaintext, reason: \"loopback conformance upstream\" }"
-KEY=$(tp_mint "$ADMIN" "{\"name\":\"conformance\",\"group\":\"conformance\",\"allowed_pools\":[$grant]}")
+$TP_POOLS"
+KEY=$(tp_mint "$ADMIN" "{\"name\":\"conformance\",\"group\":\"conformance\",\"allowed_pools\":[$TP_GRANT]}")
 [ -n "$KEY" ] || tp_die "the admin API minted no caller key"
 nconf="$TP_W/nginx-subject.conf"
 ( umask 077

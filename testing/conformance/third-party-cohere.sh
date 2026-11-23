@@ -41,6 +41,7 @@ tp_nginx_404 "$PEER"
 leg negative "http://127.0.0.1:$PEER" fixture-only
 
 tp_beranekio_mock "$UP"
+tp_pools openai command-a-03-2025=gpt-4o-mini
 tp_engine cohere "$DATA" "$ADMIN" \
   "openai:
   protocol: openai
@@ -49,17 +50,8 @@ tp_engine cohere "$DATA" "$ADMIN" \
   "providers:
   openai:
     api_key: none
-models:
-  command-lane:
-    provider: openai
-    max_concurrent: 50
-    upstream_model: gpt-4o-mini
-pools:
-  command-a-03-2025:
-    members: [{ model: command-lane }]
-llm:
-  insecure_transport: { accept: plaintext, reason: \"loopback conformance upstream\" }"
-KEY=$(tp_mint "$ADMIN" '{"name":"conformance","group":"conformance"}')
+$TP_POOLS"
+KEY=$(tp_mint "$ADMIN" "{\"name\":\"conformance\",\"group\":\"conformance\",\"allowed_pools\":[$TP_GRANT]}")
 [ -n "$KEY" ] || tp_die "the admin API minted no caller key"
 leg subject "http://127.0.0.1:$DATA" "$KEY"
 docker logs "tp-engine-cohere-$DATA" > "$CONFORMANCE_OUT/engine.log" 2>&1 || true

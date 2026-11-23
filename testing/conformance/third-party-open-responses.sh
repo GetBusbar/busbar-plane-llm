@@ -107,6 +107,7 @@ tp_nginx_404 "$PEER"
 leg negative "http://127.0.0.1:$PEER/v1" fixture-only
 
 subject() { # subject <leg name> <engine name> <data> <admin> <provider protocol>
+  tp_pools upstream gpt-4o-mini
   tp_engine "$2" "$3" "$4" \
     "upstream:
   protocol: $5
@@ -115,17 +116,8 @@ subject() { # subject <leg name> <engine name> <data> <admin> <provider protocol
     "providers:
   upstream:
     api_key: none
-models:
-  responses-lane:
-    provider: upstream
-    max_concurrent: 50
-    upstream_model: gpt-4o-mini
-pools:
-  gpt-4o-mini:
-    members: [{ model: responses-lane }]
-llm:
-  insecure_transport: { accept: plaintext, reason: \"loopback conformance upstream\" }"
-  KEY=$(tp_mint "$4" '{"name":"conformance","group":"conformance"}')
+$TP_POOLS"
+  KEY=$(tp_mint "$4" "{\"name\":\"conformance\",\"group\":\"conformance\",\"allowed_pools\":[$TP_GRANT]}")
   [ -n "$KEY" ] || tp_die "the admin API minted no caller key"
   leg "$1" "http://127.0.0.1:$3/v1" "$KEY"
   docker logs "tp-engine-$2-$3" > "$CONFORMANCE_OUT/engine-$2.log" 2>&1 || true

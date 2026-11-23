@@ -35,7 +35,15 @@ tp_uv openai-python
 # the judge pins its interpreter in .python-version; that exact version is installed and no other is fetched
 ( cd "$SDK" && uv python install "$(cat .python-version)" ) > "$CONFORMANCE_OUT/interpreter-install.log" 2>&1
 export UV_PYTHON_DOWNLOADS=never
-( cd "$SDK" && ./scripts/steady/install ) > "$CONFORMANCE_OUT/steady-install.log" 2>&1 || tp_die "the SDK's Steady did not install (log $CONFORMANCE_OUT/steady-install.log)"
+# Steady: in the CI job's bundle it is staged with the SDK (busbar-release ci/instruments/steady-stage.sh runs the SDK's own
+# ./scripts/steady/install at the pins of its scripts/steady/manifest.json, outside the forge's git rules, which refuse the
+# clone the install makes), and the SDK's ./scripts/run-steady verifies it (source sha256, Deno archive and binary) before
+# every start; nothing is fetched at run time. A bundle without it is refused; the conformance machine's clone installs it.
+case $SDK in
+  "${TP_INSTRUMENTS:-/opt/busbar-conformance}/openai-python/src")
+    [ -d "$SDK/scripts/steady/.cache" ] || tp_die "Steady is not staged in the openai-python bundle (busbar-release ci/instruments/steady-stage.sh)";;
+  *) ( cd "$SDK" && ./scripts/steady/install ) > "$CONFORMANCE_OUT/steady-install.log" 2>&1 || tp_die "the SDK's Steady did not install (log $CONFORMANCE_OUT/steady-install.log)";;
+esac
 DATA=$TP_PORT_BASE; ADMIN=$((TP_PORT_BASE + 1)); PROXY=$((TP_PORT_BASE + 10)); PEER=$((TP_PORT_BASE + 11)); MOCK=$((TP_PORT_BASE + 12))
 
 # scripts/mock's own steps on our port (it hard-codes 4010): the spec must match its generation metadata
@@ -83,35 +91,28 @@ leg control "http://127.0.0.1:$MOCK"
 tp_nginx_404 "$PEER"
 leg negative "http://127.0.0.1:$PEER/v1"
 
-# The models the selected tests send (model= and "model": literals of the selected files, read from the pinned
-# source; the placeholder "model" and "x" only appear in unselected or nested tool schemas). Each is a pool of one
-# lane at Steady sending that same model id; the realtime session model (`session.model` of the streaming plane's
-# section, named `streaming:` by the engine; plane-streaming docs/voice.md calls it `streams:`) is the gpt-realtime
-# lane, which the key holds under its `allowed_streams` grant (plane-streaming docs/voice.md).
+# The models the selected tests send to the model plane (model= and "model": literals of the selected files but the
+# realtime one, read from the pinned source; the placeholder "model" and "x" only appear in unselected or nested tool
+# schemas). Each is a pool of one lane at Steady sending that same model id (tp_pools). The realtime client secret is
+# the streaming plane's (plane-streaming docs/voice.md): its session model, the "model" literal of
+# realtime/test_client_secrets.py, is the one member of `streams.models`, on a provider of that plane's own word
+# (openai_realtime) at the same Steady, which the key holds under its `allowed_streams` grant.
 MODELS=$(cd "$SDK" && grep -ohE 'model="[^"]+"|"model": "[^"]+"' $R/test_embeddings.py $R/test_moderations.py \
-  $R/audio/test_transcriptions.py $R/audio/test_translations.py $R/realtime/test_client_secrets.py \
+  $R/audio/test_transcriptions.py $R/audio/test_translations.py \
   $R/chat/test_completions.py $R/test_responses.py $R/test_images.py \
   | sed -E 's/^model="([^"]+)"$/\1/; s/^"model": "([^"]+)"$/\1/' | grep -vxE 'model|x' | sort -u)
 MODELS=$(printf '%s\n%s\n' "$MODELS" "$(cd "$SDK" && sed -n '/def test_method_retrieve/,/)/p' $R/test_models.py | sed -nE 's/^ +"([^"]+)",$/\1/p')" | sort -u)
 [ "$(printf '%s\n' "$MODELS" | wc -l)" -gt 3 ] || tp_die "the selected tests' models were not read"
-lanes=""; pools=""; grant=""
-for m in $MODELS; do
-  lanes="$lanes
-  $m-lane:
-    provider: openai
-    max_concurrent: 50
-    upstream_model: \"$m\""
-  pools="$pools
-  \"$m\":
-    members: [{ model: $m-lane }]"
-  grant="$grant${grant:+,}\"$m\""
-done
+RT=$(cd "$SDK" && sed -nE 's/^ {16}"model": "([^"]+)",?$/\1/p' $R/realtime/test_client_secrets.py | sort -u)
+[ "$(printf '%s\n' "$RT" | wc -l)" -eq 1 ] && [ -n "$RT" ] || tp_die "the realtime test's one session model was not read (got: $RT)"
+mapfile -t ms <<< "$MODELS"
+tp_pools openai "${ms[@]}"
 # The OpenAI API lets moderations, images generations and responses omit `model`; plane-models routes such a request only
 # to an operator-named default (docs/configuration.md `default_models`, CF8-LLM-MODEL-OPTIONAL). Each default is the
 # pool of the model the judge's own all_params case sends for that operation, so nothing is invented and the key already
 # holds it. TP_DEFAULT_MODELS=0 leaves it out for a binary whose plane-models predates `default_models` (it refuses the key).
 if [ "${TP_DEFAULT_MODELS:-1}" = 1 ]; then
-  pools="$pools
+  TP_POOLS="$TP_POOLS
   default_models:
     moderations: \"omni-moderation-2024-09-26\"
     images_generations: \"gpt-image-2.5-flare\"
@@ -150,19 +151,25 @@ tp_engine openai "$DATA" "$ADMIN" \
   "openai:
   protocol: openai
   base_url: \"http://127.0.0.1:$MAPPED\"
-  error_map: {}" \
+  error_map: {}
+openai-realtime:
+  protocol: openai_realtime
+  base_url: \"http://127.0.0.1:$MAPPED\"
+  auth: bearer" \
   "providers:
   openai:
     api_key: none
-models:$lanes
-pools:$pools
-streaming:
-  session:
-    model: gpt-realtime-lane
+  openai-realtime:
+    api_key: none
+$TP_POOLS
+streams:
   insecure_transport: { accept: plaintext, reason: \"loopback conformance upstream\" }
-llm:
-  insecure_transport: { accept: plaintext, reason: \"loopback conformance upstream\" }"
-KEY=$(tp_mint "$ADMIN" "{\"name\":\"conformance\",\"group\":\"conformance\",\"allowed_pools\":[$grant],\"allowed_streams\":[\"gpt-realtime-lane\"]}")
+  models:
+    \"$RT\":
+      provider: openai-realtime
+  session:
+    model: \"$RT\""
+KEY=$(tp_mint "$ADMIN" "{\"name\":\"conformance\",\"group\":\"conformance\",\"allowed_pools\":[$TP_GRANT],\"allowed_streams\":[\"$RT\"]}")
 [ -n "$KEY" ] || tp_die "the admin API minted no caller key"
 nconf="$TP_W/nginx-subject.conf"
 ( umask 077
