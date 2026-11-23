@@ -462,33 +462,29 @@ fn is_gcs_object_uri(url: &str) -> bool {
     url.strip_prefix("gs://")
         .and_then(|rest| rest.split_once('/'))
         .is_some_and(|(bucket, object)| {
-            is_gcs_bucket_name(bucket)
-                && !object.trim().is_empty()
-                && object.len() <= 1024
+            is_gcs_bucket_reference(bucket)
+                && (1..=1024).contains(&object.len())
                 && !matches!(object, "." | "..")
-                && !object.starts_with(".well-known/acme-challenge/")
-                && !object.chars().any(char::is_control)
+                && !object.contains(['\r', '\n'])
         })
 }
 
-/// Dotted buckets use DNS labels. Validate the name locally without resolving it.
-fn is_gcs_bucket_name(bucket: &str) -> bool {
-    let dotted = bucket.contains('.');
-    let max_length = if dotted { 222 } else { 63 };
+/// Validate a read reference using the Cloud Storage SDK's bucket rules. Google-owned
+/// names and dotted components with underscores can appear in existing object locators.
+fn is_gcs_bucket_reference(bucket: &str) -> bool {
+    let components = bucket.split('.');
     let alphanumeric = |ch: char| ch.is_ascii_lowercase() || ch.is_ascii_digit();
-    (3..=max_length).contains(&bucket.len())
-        && !bucket.starts_with("goog")
-        && !bucket.contains("google")
-        && !bucket.contains("g00gle")
-        && bucket.parse::<std::net::Ipv4Addr>().is_err()
-        && bucket.split('.').all(|label| {
-            label.len() <= 63
-                && label.starts_with(alphanumeric)
-                && label.ends_with(alphanumeric)
-                && label
-                    .chars()
-                    .all(|ch| alphanumeric(ch) || ch == '-' || (!dotted && ch == '_'))
-        })
+    (3..=222).contains(&bucket.len())
+        && bucket.starts_with(alphanumeric)
+        && bucket.ends_with(alphanumeric)
+        && bucket
+            .chars()
+            .all(|ch| alphanumeric(ch) || matches!(ch, '-' | '_' | '.'))
+        && components.clone().all(|component| component.len() <= 63)
+        && !(components.count() == 4
+            && bucket
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'.'))
 }
 
 /// Gemini embeddings (`models/{id}:embedContent`). Single content in, `embedding.values` out.
