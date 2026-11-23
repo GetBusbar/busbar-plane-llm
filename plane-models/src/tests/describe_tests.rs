@@ -777,8 +777,8 @@ fn every_route_states_its_money_units() {
     }
 }
 
-/// THE PLANE STATES THE METRIC WORDS CORE'S SERIES CARRY (D287, D_METRIC_LABEL 0x01B5 with nested ML_SLOT
-/// 0x01B6 and ML_WORD 0x01B7): the `pool` and `model` label keys, its producer drive's name and the help
+/// THE PLANE STATES THE METRIC WORDS CORE'S SERIES CARRY (D287, D_METRIC_LABEL 0x01B6 with nested ML_SLOT
+/// 0x01B7 and ML_WORD 0x01B8; 0x01B5 is D_OUTPUT_CONTENT_TYPE): the `pool` and `model` label keys, its producer drive's name and the help
 /// text of every family that spells them, each a pair the loader keeps (`metric_labels::pair_ok`), each
 /// slot once, the words the 1.5.5 exposition carries.
 #[test]
@@ -786,7 +786,7 @@ fn the_plane_states_the_metric_words_of_core_s_series() {
     use busbar_contract::plane::metric_labels;
     assert_eq!(
         (tag::D_METRIC_LABEL, tag::ML_SLOT, tag::ML_WORD),
-        (0x01B5, 0x01B6, 0x01B7)
+        (0x01B6, 0x01B7, 0x01B8)
     );
     let slots: BTreeSet<&str> = METRIC_LABELS.iter().map(|(slot, _)| *slot).collect();
     assert_eq!(slots.len(), METRIC_LABELS.len(), "a slot is stated twice");
