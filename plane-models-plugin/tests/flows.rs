@@ -1192,6 +1192,64 @@ fn an_arrival_the_plane_cannot_read_is_answered_locally_in_the_callers_dialect()
 /// One native model opted in (`gemini-pinned`).
 const NATIVE: &[u8] = br#"{"format": 2, "interactions": {"models": {"gemini-pinned": {"account_namespace": "acct", "pricing_modes": ["standard"]}}}}"#;
 
+#[test]
+fn interactions_create_projects_the_native_prompt_only_when_requested() {
+    use busbar_plugin_abi::fail::fact;
+    let port = port(NATIVE);
+    let heads = pairs(JSON);
+    let body = br#"{"model":"gemini-pinned","input":"h\u00e9","system_instruction":"go","stream":true,"generation_config":{"max_output_tokens":17}}"#;
+    for flags in [p::RQ_PROJECT, 0] {
+        let req = PlaneIn {
+            route: route::INTERACTIONS,
+            flags,
+            auth: AUTH_PRINCIPAL,
+            method: "POST",
+            path: "/v1beta/interactions",
+            query: "",
+            headers: &heads,
+            identity: &[],
+            request_id: 1,
+            carrier: 0,
+            work: "",
+            ticket_record: &[],
+        };
+        let mut facts = std::collections::BTreeMap::new();
+        let mut model = None;
+        let mut conversation = None;
+        let session = port
+            .request(&req, body, &mut |out| match out {
+                PlaneOut::Fact(key, FactRef::U(n)) => {
+                    facts.insert(key, n);
+                }
+                PlaneOut::Fact(fact::PJ_MODEL, FactRef::Text(s)) => model = Some(s.to_owned()),
+                PlaneOut::Conversation(bytes) => {
+                    conversation = Some(serde_json::from_slice::<Value>(bytes).unwrap())
+                }
+                _ => {}
+            })
+            .unwrap();
+        port.end(session, &mut |_| {}).unwrap();
+        if flags == 0 {
+            assert!(facts.is_empty() && model.is_none() && conversation.is_none());
+        } else {
+            assert_eq!(model.as_deref(), Some("gemini-pinned"));
+            assert_eq!(facts[&fact::PJ_TOTAL_CHARS], 4);
+            assert_eq!(facts[&fact::PJ_SYSTEM_CHARS], 2);
+            assert_eq!(facts[&fact::PJ_MESSAGE_COUNT], 1);
+            assert_eq!(facts[&fact::PJ_TOOL_COUNT], 0);
+            assert_eq!(facts[&fact::PJ_STREAM], 1);
+            assert_eq!(facts[&fact::PJ_MAX_TOKENS], 17);
+            assert_eq!(facts[&fact::PJ_TEXT_COMPLETE], 1);
+            assert_eq!(
+                conversation.unwrap(),
+                serde_json::json!({
+                    "system": "go", "messages": [{"role":"user","content":"hé"}]
+                })
+            );
+        }
+    }
+}
+
 /// A native Interactions create names its model to core before the plane judges anything else in the
 /// body: FORWARD with W_MEMBER is all the request turn states. A model core does not grant ends on
 /// core's refusal and the plane states nothing more; a member core admits is declined unsent and the

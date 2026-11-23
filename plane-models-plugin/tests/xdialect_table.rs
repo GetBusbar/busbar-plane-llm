@@ -470,6 +470,31 @@ fn every_pair_of_every_operation_has_its_row() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
+#[test]
+fn native_surfaces_decide_every_caller() {
+    let table = table();
+    for (op, native) in [("interactions", "gemini"), ("webhook", "responses")] {
+        for &caller in DIALECTS {
+            let cell = table
+                .cells
+                .iter()
+                .find(|cell| {
+                    cell.op == op
+                        && cell.caller == caller
+                        && cell.upstream == native
+                        && cell.mode == Mode::Whole
+                })
+                .unwrap_or_else(|| panic!("missing {caller}->{native} {op}"));
+            assert_eq!(
+                matches!(cell.expect, Expect::Served),
+                caller == native,
+                "{}",
+                cell.label()
+            );
+        }
+    }
+}
+
 /// What the rows miss or misstate against the plane's declared surface.
 fn coverage(cells: &[Cell]) -> Vec<String> {
     let mut problems = Vec::new();
