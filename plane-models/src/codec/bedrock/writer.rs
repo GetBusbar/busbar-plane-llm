@@ -109,7 +109,8 @@ impl ProtocolWriter for BedrockWriter {
         _model: &str,
         caps: &LaneCaps,
     ) -> serde_json::Value {
-        legacy::from_contract(&self.write_request_with(req, caps)).unwrap_or_default()
+        let (body, _) = self.write_request_with(req, caps);
+        legacy::from_contract(&body).unwrap_or_default()
     }
 
     fn write_response_event(
@@ -164,9 +165,17 @@ impl ProtocolWriter for BedrockWriter {
         _model: &str,
         caps: &LaneCaps,
     ) -> Result<Option<Value>, IrError> {
-        Ok(crate::codec::json::to_contract(
-            self.write_request_with(req, caps),
-        ))
+        let (body, lost_all_message_content) = self.write_request_with(req, caps);
+        if lost_all_message_content {
+            return Err(IrError {
+                class: StatusClass::ClientError,
+                provider_signal: Some(
+                    "Bedrock Converse cannot represent any of the request's messages.".into(),
+                ),
+                retry_after: None,
+            });
+        }
+        Ok(crate::codec::json::to_contract(body))
     }
 
     fn try_write_response_contract(
@@ -634,8 +643,13 @@ impl BedrockWriter {
 
 impl BedrockWriter {
     /// The request write for a lane with the declared [`LaneCaps`] (the model gate has already
-    /// run — see `write_request_for_lane`).
-    fn write_request_with(&self, req: &crate::codec::ir::IrRequest, caps: &LaneCaps) -> Value {
+    /// run — see `write_request_for_lane`). Also reports whether all original message content was
+    /// lost during projection.
+    fn write_request_with(
+        &self,
+        req: &crate::codec::ir::IrRequest,
+        caps: &LaneCaps,
+    ) -> (Value, bool) {
         crate::codec::logprob_wire::drop_unrepresentable_ask(req, "bedrock", false);
         let mut out = Map::new();
 
@@ -746,6 +760,8 @@ impl BedrockWriter {
             }
         }
         let mut msgs_arr: Vec<Value> = Vec::new();
+        let mut dropped_nonempty_turn = false;
+        let mut wrote_nonempty_turn = false;
         for (msg_idx, msg) in req.messages.iter().enumerate() {
             let _message_origins = req
                 .block_origins
@@ -983,6 +999,15 @@ impl BedrockWriter {
 
             if let Some(for_this_msg) = markers_by_message.remove(&(msg_idx as u64)) {
                 splice_cache_points(&mut content_arr, &for_this_msg);
+            }
+
+            // A turn emptied by projection must not become a blank Converse text block.
+            if !msg.content.is_empty() {
+                if content_arr.is_empty() {
+                    dropped_nonempty_turn = true;
+                    continue;
+                }
+                wrote_nonempty_turn = true;
             }
 
             if let Some(prev_content) = msgs_arr
@@ -1256,7 +1281,10 @@ impl BedrockWriter {
             out.insert(key, legacy::to_contract(value).unwrap_or_default());
         }
 
-        Value::from(out)
+        (
+            Value::from(out),
+            dropped_nonempty_turn && !wrote_nonempty_turn,
+        )
     }
 }
 

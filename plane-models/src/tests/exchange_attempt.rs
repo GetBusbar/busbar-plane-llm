@@ -1133,6 +1133,81 @@ fn a_bedrock_same_dialect_relay_carries_no_routing_members() {
     assert_eq!(String::from_utf8_lossy(&r.body), body);
 }
 
+#[test]
+fn bedrock_translation_omits_audio_only_turns_and_merges_surviving_turns() {
+    let h = head(&[("content-type", "application/json")]);
+    let s = one_lane("bedrock", "foo", None, &[]);
+    let audio = json!({"type":"input_audio","input_audio":{"format":"wav","data":"AAA"}});
+    let body = json!({"model":"foo","messages":[
+        {"role":"user","content":[audio.clone()]},
+        {"role":"user","content":[{"type":"text","text":"first"},audio.clone()]},
+        {"role":"assistant","content":"reply"},
+        {"role":"user","content":[audio]},
+        {"role":"assistant","content":"continue"}
+    ]});
+    let a = arrived("/v1/chat/completions", &h, &body.to_string());
+    let r = build(HOST, &a, &h, &s, "p", "foo").expect("translated");
+
+    assert_eq!(
+        far_json(&r)["messages"],
+        json!([
+            {"role":"user","content":[{"text":"first"}]},
+            {"role":"assistant","content":[{"text":"reply"},{"text":"continue"}]}
+        ])
+    );
+    assert_eq!(r.dropped_controls, ["messages[].content[]"]);
+}
+
+#[test]
+fn bedrock_translation_refuses_when_audio_is_the_only_original_message_content() {
+    let h = head(&[("content-type", "application/json")]);
+    let s = one_lane("bedrock", "foo", None, &[]);
+    let audio_turn = json!({
+        "role":"user",
+        "content":[{"type":"input_audio","input_audio":{"format":"wav","data":"AAA"}}]
+    });
+    for messages in [
+        json!([audio_turn.clone()]),
+        json!([{"role":"user","content":[]}, audio_turn]),
+    ] {
+        let body = json!({"model":"foo","messages":messages});
+        let a = arrived("/v1/chat/completions", &h, &body.to_string());
+        let (cap, subscriber) = warnings();
+        let refused = tracing::dispatcher::with_default(&subscriber, || {
+            build(HOST, &a, &h, &s, "p", "foo").expect_err("there is no representable turn")
+        });
+        assert_eq!(refused.status, 400);
+        assert_eq!(refused.envelope, "openai");
+        assert_eq!(
+            refused.audit.as_deref(),
+            Some("Bedrock Converse cannot represent any of the request's messages.")
+        );
+        let warnings = diagnostic_texts(&cap);
+        assert!(
+            warnings
+                .iter()
+                .any(|message| message.contains("dropping audio attachment on Bedrock egress")),
+            "{warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn bedrock_translation_preserves_the_fallback_for_an_originally_empty_turn() {
+    let h = head(&[("content-type", "application/json")]);
+    let s = one_lane("bedrock", "foo", None, &[]);
+    let a = arrived(
+        "/v1/chat/completions",
+        &h,
+        r#"{"model":"foo","messages":[{"role":"user","content":[]}]}"#,
+    );
+    let r = build(HOST, &a, &h, &s, "p", "foo").expect("translated");
+    assert_eq!(
+        far_json(&r)["messages"],
+        json!([{"role":"user","content":[{"text":""}]}])
+    );
+}
+
 /// Rehomes `crates/busbar-llm/src/engine/tests/ingress_integration_tests.rs::test_gemini_json_array_shim_not_leaked_cross_protocol`.
 #[test]
 fn a_gemini_json_array_callers_router_key_never_reaches_a_body_model_far_end() {
