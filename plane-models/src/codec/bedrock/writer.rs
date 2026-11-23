@@ -144,7 +144,7 @@ impl ProtocolWriter for BedrockWriter {
         self.finish_stream();
         let (exception_name, message) = bedrock_stream_exception_for(err);
         // TODO(cold): the exception frame owns its member name.
-        Some((exception_name.to_string(), message))
+        Some((exception_name.to_string(), String::from(message)))
     }
 
     fn write_response(
@@ -216,12 +216,7 @@ impl ProtocolWriter for BedrockWriter {
     }
 
     fn inject_response_metrics(&self, value: &mut serde_json::Value, elapsed_ms: Option<u64>) {
-        if let Some(mut tree) = legacy::to_contract(value) {
-            super::ensure_metrics(&mut tree, elapsed_ms);
-            if let Some(updated) = legacy::from_contract(&tree) {
-                *value = updated;
-            }
-        }
+        super::ensure_serde_metrics(value, elapsed_ms);
     }
 
     fn ingress_response_request_id(
