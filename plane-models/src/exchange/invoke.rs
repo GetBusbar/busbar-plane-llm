@@ -68,22 +68,21 @@ pub type HeadField = (String, Vec<u8>);
 /// states the envelope's), the caller's beta flags are taken out to ride in the body, and a streamed
 /// answer is asked for in the event-stream framing.
 #[must_use]
-pub fn fields(fields: Vec<HeadField>, stream: bool) -> (Vec<HeadField>, Vec<Vec<u8>>) {
-    let (beta, rest): (Vec<_>, Vec<_>) = fields
-        .into_iter()
-        .filter(|(name, _)| !name.eq_ignore_ascii_case(VERSION_FIELD))
-        .partition(|(name, _)| name.eq_ignore_ascii_case(BETA_FIELD));
-    let out = rest
-        .into_iter()
-        .map(|(name, value)| {
-            if stream && name.eq_ignore_ascii_case("accept") {
-                (name, EVENTSTREAM.as_bytes().to_vec())
-            } else {
-                (name, value)
-            }
-        })
-        .collect();
-    (out, beta.into_iter().map(|(_, v)| v).collect())
+pub fn fields(mut fields: Vec<HeadField>, stream: bool) -> Vec<HeadField> {
+    fields.retain_mut(|(name, value)| {
+        if name.eq_ignore_ascii_case(VERSION_FIELD) {
+            return false;
+        }
+        if name.eq_ignore_ascii_case(BETA_FIELD) {
+            return false;
+        }
+        if stream && name.eq_ignore_ascii_case("accept") {
+            value.clear();
+            value.extend_from_slice(EVENTSTREAM.as_bytes());
+        }
+        true
+    });
+    fields
 }
 
 /// The far request's body over the envelope, a byte-level edit of the Messages body (never a
@@ -91,6 +90,23 @@ pub fn fields(fields: Vec<HeadField>, stream: bool) -> (Vec<HeadField>, Vec<Vec<
 /// flags (each field's comma-separated list, in order) as `anthropic_beta`.
 #[must_use]
 pub fn body(messages: &[u8], beta: &[Vec<u8>]) -> Option<Vec<u8>> {
+    body_with_beta(messages, beta.iter().map(Vec::as_slice))
+}
+
+/// Prepare the envelope body directly from the caller's beta fields, before they are removed
+/// from the far head. The field values stay borrowed; no intermediate beta list is gathered.
+#[must_use]
+pub fn body_from_fields(messages: &[u8], fields: &[HeadField]) -> Option<Vec<u8>> {
+    body_with_beta(
+        messages,
+        fields
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(BETA_FIELD))
+            .map(|(_, value)| value.as_slice()),
+    )
+}
+
+fn body_with_beta<'a>(messages: &[u8], beta: impl Iterator<Item = &'a [u8]>) -> Option<Vec<u8>> {
     // The flags as one JSON array, written straight from the borrowed field text (no JSON tree).
     let mut array = Vec::new();
     for field in beta {

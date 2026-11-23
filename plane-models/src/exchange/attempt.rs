@@ -1221,8 +1221,9 @@ pub fn build(
     )?;
 
     let (fields, body, pristine) = if lane.invoke {
-        let (fields, beta) = super::invoke::fields(fields, intent.wants_stream);
-        let body = super::invoke::body(&body, &beta).ok_or_else(|| internal(ingress))?;
+        let body =
+            super::invoke::body_from_fields(&body, &fields).ok_or_else(|| internal(ingress))?;
+        let fields = super::invoke::fields(fields, intent.wants_stream);
         (fields, body.into(), false)
     } else {
         (fields, body, pristine)
