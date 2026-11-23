@@ -184,13 +184,19 @@ impl ProtocolWriter for AnthropicWriter {
 
     fn try_write_request_contract(
         &self,
-        host: &dyn crate::codec::cells::CodecHost,
+        _host: &dyn crate::codec::cells::CodecHost,
         req: &crate::codec::ir::IrRequest,
-        model: &str,
+        _model: &str,
         caps: &LaneCaps,
     ) -> Result<Option<Value>, IrError> {
-        self.request_tree(host, req, model, caps)
-            .map(crate::codec::json::to_contract)
+        let bytes = write_request(req, caps)?;
+        crate::codec::json::parse::<Value>(&bytes)
+            .map(Some)
+            .map_err(|_| IrError {
+                class: StatusClass::ClientError,
+                provider_signal: Some("request encoding failed".into()),
+                retry_after: None,
+            })
     }
 
     fn write_response_event(
