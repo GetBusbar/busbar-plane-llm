@@ -103,6 +103,18 @@ fn the_wire_model_is_written_when_it_differs() {
 }
 
 #[test]
+fn mixed_case_json_content_type_still_rewrites_the_wire_model() {
+    let head = head(&[("content-type", "Application/JSON; charset=utf-8")]);
+    let arrival = arrived(
+        "/v1/chat/completions",
+        &head,
+        r#"{"model":"gpt-alias","messages":[]}"#,
+    );
+    let request = build(HOST, &arrival, &head, &shaping(), "p", "gpt-alias").expect("built");
+    assert_eq!(request.body, &br#"{"model":"gpt-4o","messages":[]}"#[..]);
+}
+
+#[test]
 fn a_cross_dialect_request_is_written_in_the_far_ends_dialect() {
     let h = head(&[("content-type", "application/json")]);
     let a = arrived(

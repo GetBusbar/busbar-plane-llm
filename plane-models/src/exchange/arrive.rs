@@ -404,10 +404,8 @@ fn body_arrival(
         }),
     };
     let ct = content_type(fields);
-    let media_type = ct.split(';').next().unwrap_or_default().trim();
-    let parsed = if handled.is_ok()
-        && (media_type.eq_ignore_ascii_case("application/json") || media_type.is_empty())
-    {
+    let media_type = crate::codec::ir::media_type_essence(&ct);
+    let parsed = if handled.is_ok() && json_or_unspecified(media_type) {
         Some(match invoke_body {
             Some(parsed) => parsed,
             None => parse_body(proto, body)?,
@@ -457,10 +455,18 @@ fn body_arrival(
     })
 }
 
+pub(super) fn json_or_unspecified(essence: &str) -> bool {
+    essence.is_empty() || essence.eq_ignore_ascii_case(crate::codec::protocol::APPLICATION_JSON)
+}
+
 fn query_asks_events(query: &str) -> bool {
     query
         .split('&')
-        .any(|pair| pair.split_once('=') == Some(STREAM_QUERY))
+        .filter_map(|pair| pair.split_once('='))
+        .any(|(name, value)| {
+            percent_encoding::percent_decode_str(name).eq(STREAM_QUERY.0.bytes())
+                && percent_encoding::percent_decode_str(value).eq(STREAM_QUERY.1.bytes())
+        })
 }
 
 fn gemini_api_version(path: &str) -> &'static str {
