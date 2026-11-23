@@ -446,7 +446,7 @@ impl BedrockWriter {
     }
 
     /// One stream event to its frames, as the plane's trees.
-    fn events_tree(
+    pub(super) fn events_tree(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         ev: &IrStreamEvent,

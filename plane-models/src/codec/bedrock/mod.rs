@@ -1998,22 +1998,17 @@ pub fn bedrock_response_to_eventstream(
             "dropping native Chat audio on Bedrock stream synthesis: no native output-audio member"
         );
     }
-    let writer = protocol();
-    let writer = writer.writer();
+    let writer = BedrockWriter::new();
     let mut out: Vec<u8> = Vec::new();
 
     let push = |ev: &IrStreamEvent, out: &mut Vec<u8>| {
-        for (event_type, payload) in writer.write_response_events(host, ev) {
-            let mut payload = legacy::to_contract(&payload).unwrap_or_default();
+        for (event_type, mut payload) in writer.events_tree(host, ev) {
             if event_type == ET_METADATA {
                 ensure_metrics(&mut payload, elapsed_ms);
             }
-            if let Ok(bytes) = crate::codec::json::to_vec(&payload) {
-                out.extend_from_slice(&crate::codec::eventstream::encode_frame(
-                    &event_type,
-                    &bytes,
-                ));
-            }
+            crate::codec::eventstream::write_frame(&event_type, out, |out| {
+                busbar_contract::json::to_writer(out, &payload).is_ok()
+            });
         }
     };
 

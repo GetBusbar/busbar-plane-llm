@@ -343,24 +343,67 @@ fn push_string_header(headers: &mut Vec<u8>, name: &str, value: &str) -> bool {
 /// (`application/json`) and `:message-type` (`event`). On the streaming hot path: arithmetic is
 /// `u64`-widened and bounded by `MAX_FRAME_BYTES`, so no cast wraps and it never panics.
 pub fn encode_frame(event_type: &str, payload: &[u8]) -> Vec<u8> {
-    let mut frame = frame_open();
+    let mut frame = Vec::new();
+    write_frame(event_type, &mut frame, |out| {
+        let total_len = out.len() as u64 + payload.len() as u64 + CRC_BYTES as u64;
+        if !frame_size_ok(total_len) {
+            return false;
+        }
+        out.extend_from_slice(payload);
+        true
+    });
+    frame
+}
 
-    if !push_string_header(&mut frame, HDR_EVENT_TYPE, event_type)
+/// Append a normal frame directly to the operation's output. `write_payload` serializes into
+/// that output after the headers; a failed payload or an oversized frame rolls back only this
+/// frame, leaving earlier frames intact.
+pub fn write_frame(
+    event_type: &str,
+    out: &mut Vec<u8>,
+    write_payload: impl FnOnce(&mut Vec<u8>) -> bool,
+) {
+    let start = out.len();
+    out.resize(start + PRELUDE_LEN, 0);
+
+    if !push_string_header(out, HDR_EVENT_TYPE, event_type)
         || !push_string_header(
-            &mut frame,
+            out,
             HDR_CONTENT_TYPE,
             crate::codec::protocol::APPLICATION_JSON,
         )
-        || !push_string_header(&mut frame, HDR_MESSAGE_TYPE, MSG_TYPE_EVENT)
+        || !push_string_header(out, HDR_MESSAGE_TYPE, MSG_TYPE_EVENT)
     {
         diag_debug!(
             EVENTSTREAM_EVENTTYPE_HEADER_OVERSIZE,
             event_type_len = event_type.len(),
             "event-stream :event-type header exceeds the type-7 string cap; dropping frame"
         );
-        return Vec::new();
+        out.truncate(start);
+        return;
     }
-    frame_close(frame, payload)
+    let headers_len = (out.len() - start - PRELUDE_LEN) as u64;
+    if !write_payload(out) {
+        out.truncate(start);
+        return;
+    }
+    close_written_frame(out, start, headers_len);
+}
+
+/// Backfill a frame already written at `start`, then checksum only that frame's bytes.
+fn close_written_frame(out: &mut Vec<u8>, start: usize, headers_len: u64) {
+    let total_len = (out.len() - start) as u64 + CRC_BYTES as u64;
+    if !frame_size_ok(total_len) {
+        out.truncate(start);
+        return;
+    }
+
+    out[start..start + 4].copy_from_slice(&(total_len as u32).to_be_bytes());
+    out[start + 4..start + 8].copy_from_slice(&(headers_len as u32).to_be_bytes());
+    let prelude_crc = crc32fast::hash(&out[start..start + 8]);
+    out[start + 8..start + PRELUDE_LEN].copy_from_slice(&prelude_crc.to_be_bytes());
+    let message_crc = crc32fast::hash(&out[start..]);
+    out.extend_from_slice(&message_crc.to_be_bytes());
 }
 
 /// Encode a modeled-exception event-stream message for a native Bedrock SDK client: AWS signals a
@@ -456,30 +499,27 @@ fn frame_close(mut frame: Vec<u8>, payload: &[u8]) -> Vec<u8> {
     let headers_len = (frame.len() - PRELUDE_LEN) as u64;
 
     let total_len = PRELUDE_LEN as u64 + headers_len + payload.len() as u64 + CRC_BYTES as u64;
-    if total_len > MAX_FRAME_BYTES as u64 {
-        diag_debug!(
-            EVENTSTREAM_FRAME_OVERSIZE,
-            total_len,
-            cap = MAX_FRAME_BYTES,
-            "event-stream frame exceeds MAX_FRAME_BYTES; dropping"
-        );
+    if !frame_size_ok(total_len) {
         return Vec::new();
     }
 
     frame.reserve(payload.len() + CRC_BYTES);
-
-    frame[0..4].copy_from_slice(&(total_len as u32).to_be_bytes());
-    frame[4..8].copy_from_slice(&(headers_len as u32).to_be_bytes());
-
-    let prelude_crc = crc32fast::hash(&frame[..8]);
-    frame[8..12].copy_from_slice(&prelude_crc.to_be_bytes());
-
     frame.extend_from_slice(payload);
-
-    let message_crc = crc32fast::hash(&frame);
-    frame.extend_from_slice(&message_crc.to_be_bytes());
-
+    close_written_frame(&mut frame, 0, headers_len);
     frame
+}
+
+fn frame_size_ok(total_len: u64) -> bool {
+    if total_len <= MAX_FRAME_BYTES as u64 {
+        return true;
+    }
+    diag_debug!(
+        EVENTSTREAM_FRAME_OVERSIZE,
+        total_len,
+        cap = MAX_FRAME_BYTES,
+        "event-stream frame exceeds MAX_FRAME_BYTES; dropping"
+    );
+    false
 }
 
 #[cfg(test)]
