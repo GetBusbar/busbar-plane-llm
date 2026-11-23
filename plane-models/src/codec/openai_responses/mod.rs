@@ -1301,7 +1301,16 @@ fn write_text_format(rf: &crate::codec::ir::IrResponseFormat) -> Value {
     }
 }
 
-pub(crate) mod cache_writes;
+use crate::codec::ir::cache_writes;
+
+/// Responses: `input_tokens_details` slices of `input_tokens`.
+const CACHE_WRITE_SLICES: cache_writes::CacheWriteSlices = cache_writes::CacheWriteSlices {
+    details: INPUT_TOKENS_DETAILS,
+    total: "input_tokens",
+    partition_refusal: "Responses cache write partition is missing, invalid, or inconsistent",
+    over_total_refusal: "Responses cached + cache-write tokens exceed the prompt total",
+};
+
 pub(crate) mod tool_usage;
 
 /// The Responses usage counts, as data. `input_tokens` includes the cached prefix, so
@@ -1370,7 +1379,7 @@ fn read_responses_usage(
     response: Option<&serde_json::Value>,
 ) -> Result<crate::codec::ir::IrUsage, IrError> {
     let mut ir = crate::codec::usage_count::read_usage(COUNT_LABEL, usage, USAGE)?;
-    cache_writes::normalize(&cache_writes::RESPONSES, usage, &mut ir);
+    cache_writes::normalize(&CACHE_WRITE_SLICES, usage, &mut ir);
     if usage.is_some_and(|v| !v.is_null() && !v.is_object()) {
         ir.detail
             .refused_counts

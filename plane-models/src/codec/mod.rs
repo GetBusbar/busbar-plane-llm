@@ -10,20 +10,20 @@
 pub mod ir;
 
 /// Plane-owned codec cell execution.
-pub mod cells;
+pub use ir::cells;
 /// Plane-owned dialect declarations.
-pub mod protocol;
+pub use ir::protocol;
 
 /// The chat `IrHandle` (`ChatReqHandle`/`ChatRespHandle`) and its `prepare_for_egress`/`_ingress`/
 /// `usage` bodies; the handle writes itself onto the egress dialect by protocol string.
-pub mod chat_handle;
+pub use ir::chat_handle;
 
 /// This plane's request preparation context and dialect writer capabilities.
-pub mod egress_prep;
+pub use ir::egress_prep;
 
 /// The six leaf-op `IrHandle`s (embeddings/image/rerank/moderation/transcription/speech), writing
 /// themselves onto the peer dialect via the `leaf_codec` `(op,proto)` dispatchers.
-pub mod leaf_handles;
+pub use ir::leaf_handles;
 
 /// One leaf operation's `OperationHandler`, written once for every dialect. Every leaf cell answers
 /// the same way: its error envelope is its protocol's, and its reads wrap the dialect's
@@ -84,22 +84,41 @@ pub(crate) mod registry;
 pub(crate) use registry::DIALECTS;
 pub use registry::{decl_of, DECLS};
 
-pub mod anthropic;
-pub mod bedrock;
-pub mod cohere;
-pub mod gemini;
-pub mod openai_chat;
-pub mod openai_responses;
+// Concrete modules are private in production. Unit fixtures exercise the individual readers and writers.
+#[cfg(not(test))]
+mod anthropic;
+#[cfg(test)]
+pub(crate) mod anthropic;
+#[cfg(not(test))]
+mod bedrock;
+#[cfg(test)]
+pub(crate) mod bedrock;
+#[cfg(not(test))]
+mod cohere;
+#[cfg(test)]
+pub(crate) mod cohere;
+#[cfg(not(test))]
+mod gemini;
+#[cfg(test)]
+pub(crate) mod gemini;
+#[cfg(not(test))]
+mod openai_chat;
+#[cfg(test)]
+pub(crate) mod openai_chat;
+#[cfg(not(test))]
+mod openai_responses;
+#[cfg(test)]
+pub(crate) mod openai_responses;
 
 /// The flat field carry: the slot schema, the per-dialect field-table types and the one walker.
-pub mod carry;
+pub use ir::carry;
 
 /// The wire words two or more dialects spell alike, one const each.
 pub mod keys;
 
 /// The dialect framework's plane-only items: codec-row lookups, media carriers, the duration
 /// rendering, and the shared error kinds, signals and head reader.
-pub mod framework;
+pub use ir::framework;
 
 /// The dialects' shared wire helpers: the OpenAI-family error helpers, the SSE `[DONE]` terminator
 /// and frame probe/parse/write, the base62 id alphabet, the `usage` stripper.
@@ -146,21 +165,21 @@ pub mod rerank_wire;
 
 /// IR → wire encode helpers (image source, tool-result detection, strict-drop warn) shared by the
 /// dialect writers.
-pub mod ir_encode;
+pub use ir::ir_encode;
 
 /// The one wire-compatible hasher: synthesized tool-call ids keep 1.5.5's bytes.
 pub(crate) mod tool_call_id;
 
 /// The per-`(operation, egress-protocol)` leaf-op writer dispatch — the non-chat twin of chat's
 /// `protocol_for(proto).writer()`.
-pub mod leaf_codec;
+pub use ir::leaf_codec;
 
 /// The concrete wire-codec surface (`ProtocolReader`/`ProtocolWriter`/`StreamFraming`/`Protocol`/
 /// `protocol_for`/`DialectRef`/`ToolIdRemap`).
-pub mod proto_codec;
+pub use ir::proto_codec;
 
 /// The concrete streaming byte-translator (`StreamTranslate`) the relay drives.
-pub mod proto_stream;
+pub use ir::proto_stream;
 
 /// The two body-shaping helpers a caller needs on either side of a translate, kept here because
 /// they are pure over the protocol registry and the neutral billing carrier — and because the

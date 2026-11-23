@@ -28,14 +28,6 @@ pub(crate) struct CacheWriteSlices {
     pub over_total_refusal: &'static str,
 }
 
-/// Responses: `input_tokens_details` slices of `input_tokens`.
-pub(crate) const RESPONSES: CacheWriteSlices = CacheWriteSlices {
-    details: super::INPUT_TOKENS_DETAILS,
-    total: "input_tokens",
-    partition_refusal: "Responses cache write partition is missing, invalid, or inconsistent",
-    over_total_refusal: "Responses cached + cache-write tokens exceed the prompt total",
-};
-
 pub(crate) fn normalize(slices: &CacheWriteSlices, wire: Option<&Value>, usage: &mut IrUsage) {
     let details = wire.and_then(|v| v.get(slices.details));
     // Legacy models retain their aggregate write semantics. A present partition, including a

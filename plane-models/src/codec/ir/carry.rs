@@ -1024,5 +1024,5 @@ pub fn keys(table: Table) -> impl Iterator<Item = &'static str> {
 }
 
 #[cfg(test)]
-#[path = "tests/carry_tests.rs"]
+#[path = "../tests/carry_tests.rs"]
 mod tests;

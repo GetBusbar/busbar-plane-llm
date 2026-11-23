@@ -205,7 +205,7 @@ impl StreamTranslate {
         data: &serde_json::Value,
         out: &mut Vec<u8>,
     ) {
-        if super::registry::has_terminal_usage_snapshot(self.egress.name_static())
+        if crate::codec::registry::has_terminal_usage_snapshot(self.egress.name_static())
             && self.message_stopped
         {
             return;
@@ -568,7 +568,7 @@ impl StreamTranslate {
     // The ordinary metering carrier keeps completed-call facts even if no final usage frame
     // arrives. Both stream paths use the same bounded provider-owned accumulator.
     fn capture_responses_calls(&mut self, event: &str, data: &serde_json::Value) {
-        if super::registry::has_terminal_usage_snapshot(self.egress.name_static())
+        if crate::codec::registry::has_terminal_usage_snapshot(self.egress.name_static())
             && self.decode.responses_tool_calls.observe(event, data)
         {
             let mut usage = self.last_usage.clone().unwrap_or_default();
@@ -595,7 +595,7 @@ impl StreamTranslate {
         event_type: &str,
         data: &serde_json::Value,
     ) {
-        if super::registry::has_terminal_usage_snapshot(self.egress.name_static())
+        if crate::codec::registry::has_terminal_usage_snapshot(self.egress.name_static())
             && self.message_stopped
         {
             return;
@@ -606,7 +606,7 @@ impl StreamTranslate {
                 .read_response_events(host, event_type, data, &mut self.decode);
         self.recover_unread_stream_usage(event_type, data, &events);
         for ev in events {
-            if super::registry::has_terminal_usage_snapshot(self.egress.name_static())
+            if crate::codec::registry::has_terminal_usage_snapshot(self.egress.name_static())
                 && matches!(ev, crate::codec::ir::IrStreamEvent::MessageStop)
             {
                 self.message_stopped = true;
@@ -983,7 +983,7 @@ impl StreamTranslate {
             if data.is_empty() || data == SSE_DONE_SENTINEL {
                 continue;
             }
-            if super::registry::requires_unique_json(self.egress.name_static())
+            if crate::codec::registry::requires_unique_json(self.egress.name_static())
                 && crate::codec::json::validate_unique_json(data.as_bytes())
                     .is_err_and(|e| e.is_data())
             {
@@ -1002,7 +1002,7 @@ impl StreamTranslate {
                     self.abort();
                     break;
                 };
-                super::registry::mask_ambiguous_event(
+                crate::codec::registry::mask_ambiguous_event(
                     self.egress.name_static(),
                     data.as_bytes(),
                     &mut value,
@@ -1025,7 +1025,7 @@ impl StreamTranslate {
                 else {
                     continue;
                 };
-                super::registry::mask_ambiguous_event(
+                crate::codec::registry::mask_ambiguous_event(
                     self.egress.name_static(),
                     data.as_bytes(),
                     &mut value,
@@ -1419,7 +1419,7 @@ fn rewrite_frame_strip_usage(out: &mut Vec<u8>, frame: &[u8], data_str: &str) {
 }
 
 #[cfg(test)]
-#[path = "tests/rewrite_frame_strip_usage_tests.rs"]
+#[path = "../tests/rewrite_frame_strip_usage_tests.rs"]
 mod rewrite_frame_strip_usage_tests;
 
 /// Merge a trailing usage-only chunk's counts into the deferred terminal usage (SSE terminal-usage
@@ -1643,13 +1643,13 @@ fn merge_trailing_usage_detail(
 }
 
 #[cfg(test)]
-#[path = "tests/merge_trailing_usage_tests.rs"]
+#[path = "../tests/merge_trailing_usage_tests.rs"]
 mod merge_trailing_usage_tests;
 
 #[cfg(test)]
-#[path = "tests/block_origin_synthesis_tests.rs"]
+#[path = "../tests/block_origin_synthesis_tests.rs"]
 mod block_origin_synthesis_tests;
 
 #[cfg(test)]
-#[path = "tests/audit_malformed_stream_tests.rs"]
+#[path = "../tests/audit_malformed_stream_tests.rs"]
 mod audit_malformed_stream_tests;

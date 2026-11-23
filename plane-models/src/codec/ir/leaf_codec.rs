@@ -125,7 +125,7 @@ pub fn moderation_write_response(proto: &str, r: &ModerationResp) -> WireBody {
 }
 
 #[cfg(test)]
-#[path = "tests/leaf_read.rs"]
+#[path = "../tests/leaf_read.rs"]
 mod leaf_read;
 #[cfg(test)]
 pub(crate) use leaf_read::*;

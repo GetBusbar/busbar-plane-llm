@@ -11,11 +11,11 @@ use busbar_contract::http::StatusCode;
 use crate::codec::egress_prep::LaneCaps;
 use crate::codec::protocol::{ArrayStreamFramer, DialectCodec, IrError};
 
+use crate::codec::ir::IrStreamEvent;
 #[cfg(test)]
-pub use super::registry::{
+pub use crate::codec::registry::{
     PROTO_ANTHROPIC, PROTO_BEDROCK, PROTO_COHERE, PROTO_GEMINI, PROTO_OPENAI, PROTO_RESPONSES,
 };
-use crate::codec::ir::IrStreamEvent;
 
 pub(crate) fn entropy_error() -> IrError {
     IrError {
@@ -68,7 +68,7 @@ use crate::sdk::upstream::CanonicalSignal;
 pub const LLM_CHAT_HEAD_KEYS: &[&str] = &["model", "stream", "stream_options", "system"];
 
 #[cfg(test)]
-#[path = "tests/protocol_fixtures.rs"]
+#[path = "../tests/protocol_fixtures.rs"]
 mod protocol_fixtures;
 
 /// Reported stream accounting whose unrelated content metadata could not become an IR event.

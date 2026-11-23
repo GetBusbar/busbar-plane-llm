@@ -17,30 +17,66 @@ fn test_only(attrs: &[Attribute]) -> bool {
     })
 }
 
+struct Rules {
+    src: PathBuf,
+    dialects: BTreeSet<String>,
+    wire_names: BTreeSet<String>,
+}
+
 struct Layer<'a> {
     file: PathBuf,
-    dialects: &'a BTreeSet<String>,
+    rules: &'a Rules,
+    core: bool,
     owner: Option<String>,
     violations: &'a mut BTreeSet<String>,
 }
 
 impl Layer<'_> {
     fn dependency(&mut self, name: &str) {
-        if self.dialects.contains(name) && self.owner.as_deref() != Some(name) {
+        if (self.rules.dialects.contains(name) && self.owner.as_deref() != Some(name))
+            || (self.owner.is_some() && name == "registry")
+        {
             self.violations
-                .insert(format!("{} reaches dialect {name}", self.file.display()));
+                .insert(format!("{} imports {name}", self.file.display()));
         }
     }
 
-    fn import(&mut self, tree: &UseTree) {
+    fn crate_child(&mut self, name: &str) {
+        if !self.core && !matches!(name, "codec" | "sdk" | "self") {
+            self.violations.insert(format!(
+                "{} imports plane core module {name}",
+                self.file.display()
+            ));
+        }
+    }
+
+    fn literal(&mut self, literal: &syn::LitStr) {
+        if self.core && self.rules.wire_names.contains(&literal.value()) {
+            self.violations.insert(format!(
+                "{} names dialect {}",
+                self.file.display(),
+                literal.value()
+            ));
+        }
+    }
+
+    fn import(&mut self, tree: &UseTree, at_crate: bool) {
+        if at_crate {
+            match tree {
+                UseTree::Path(p) => self.crate_child(&p.ident.to_string()),
+                UseTree::Name(n) => self.crate_child(&n.ident.to_string()),
+                UseTree::Rename(r) => self.crate_child(&r.ident.to_string()),
+                _ => {}
+            }
+        }
         match tree {
             UseTree::Path(p) => {
                 self.dependency(&p.ident.to_string());
-                self.import(&p.tree);
+                self.import(&p.tree, p.ident == "crate");
             }
             UseTree::Name(n) => self.dependency(&n.ident.to_string()),
             UseTree::Rename(r) => self.dependency(&r.ident.to_string()),
-            UseTree::Group(g) => g.items.iter().for_each(|i| self.import(i)),
+            UseTree::Group(g) => g.items.iter().for_each(|i| self.import(i, at_crate)),
             UseTree::Glob(_) => {}
         }
     }
@@ -50,6 +86,13 @@ impl Layer<'_> {
         let mut iter = tokens.into_iter().peekable();
         while let Some(token) = iter.next() {
             match token {
+                TokenTree::Literal(lit) if self.core => {
+                    if let Ok(text) =
+                        syn::parse2::<syn::LitStr>(TokenStream::from(TokenTree::Literal(lit)))
+                    {
+                        self.literal(&text);
+                    }
+                }
                 TokenTree::Group(g) => self.macro_paths(g.stream()),
                 TokenTree::Ident(id) if matches!(iter.peek(), Some(TokenTree::Punct(p)) if p.as_char() == ':' && p.spacing() == proc_macro2::Spacing::Joint) =>
                 {
@@ -64,11 +107,17 @@ impl Layer<'_> {
 impl<'ast> Visit<'ast> for Layer<'_> {
     fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
         if !test_only(&item.attrs) {
-            self.import(&item.tree);
+            self.import(&item.tree, false);
         }
     }
 
     fn visit_path(&mut self, path: &'ast syn::Path) {
+        let mut segments = path.segments.iter();
+        if segments.next().is_some_and(|s| s.ident == "crate") {
+            if let Some(child) = segments.next() {
+                self.crate_child(&child.ident.to_string());
+            }
+        }
         for segment in path
             .segments
             .iter()
@@ -79,7 +128,40 @@ impl<'ast> Visit<'ast> for Layer<'_> {
         visit::visit_path(self, path);
     }
 
+    fn visit_lit_str(&mut self, literal: &'ast syn::LitStr) {
+        self.literal(literal);
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        if !test_only(&item.attrs) {
+            visit::visit_item_fn(self, item);
+        }
+    }
+
+    fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+        if !test_only(&item.attrs) {
+            visit::visit_impl_item_fn(self, item);
+        }
+    }
+
+    fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
+        if !test_only(&item.attrs) {
+            visit::visit_item_macro(self, item);
+        }
+    }
+
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if mac.path.is_ident("include") {
+            let path = mac
+                .parse_body::<syn::LitStr>()
+                .expect("Rust source include path");
+            inspect(
+                &self.file.parent().unwrap().join(path.value()),
+                self.rules,
+                self.violations,
+            );
+            return;
+        }
         self.visit_path(&mac.path);
         self.macro_paths(mac.tokens.clone());
     }
@@ -121,21 +203,23 @@ impl<'ast> Visit<'ast> for Layer<'_> {
                 dir.join(&name).join("mod.rs")
             }
         };
-        inspect(&file, self.dialects, self.violations);
+        inspect(&file, self.rules, self.violations);
     }
 }
 
-fn inspect(file: &Path, dialects: &BTreeSet<String>, violations: &mut BTreeSet<String>) {
+fn inspect(file: &Path, rules: &Rules, violations: &mut BTreeSet<String>) {
     let source = fs::read_to_string(file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
     let ast = syn::parse_file(&source).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
-    let owner = file
+    let relative = file.strip_prefix(&rules.src).unwrap();
+    let owner = relative
         .components()
         .filter_map(|p| p.as_os_str().to_str())
-        .find(|p| dialects.contains(*p))
+        .find(|p| rules.dialects.contains(*p))
         .map(str::to_owned);
     let mut layer = Layer {
         file: file.to_owned(),
-        dialects,
+        rules,
+        core: !relative.starts_with("codec") && !relative.starts_with("sdk"),
         owner,
         violations,
     };
@@ -151,18 +235,38 @@ fn inspect(file: &Path, dialects: &BTreeSet<String>, violations: &mut BTreeSet<S
     }
 }
 
+fn file_stems(dir: &Path, suffix: &str) -> BTreeSet<String> {
+    let names: BTreeSet<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter_map(|e| {
+            e.file_name()
+                .to_str()?
+                .strip_suffix(suffix)
+                .map(str::to_owned)
+        })
+        .collect();
+    assert!(
+        !names.is_empty(),
+        "missing {suffix} inventory in {}",
+        dir.display()
+    );
+    names
+}
+
 #[test]
 fn only_the_registry_depends_on_concrete_dialects() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let dialects = fs::read_dir(src.join("codec"))
-        .unwrap()
-        .map(Result::unwrap)
-        .filter(|e| e.path().join("map.gen.rs").is_file())
-        .map(|e| e.file_name().into_string().unwrap())
-        .collect::<BTreeSet<_>>();
-    assert!(!dialects.is_empty());
+    let root = src.parent().unwrap();
+    let dialects = file_stems(&root.join("dialects"), ".toml");
+    let wire_names = file_stems(&root.join("tests/fixtures/wire-locks"), ".wire.json");
+    let rules = Rules {
+        src,
+        dialects,
+        wire_names,
+    };
     let mut violations = BTreeSet::new();
-    inspect(&src.join("lib.rs"), &dialects, &mut violations);
+    inspect(&rules.src.join("lib.rs"), &rules, &mut violations);
     assert!(
         violations.is_empty(),
         "{}",

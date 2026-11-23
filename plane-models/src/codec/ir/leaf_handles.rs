@@ -122,7 +122,7 @@ macro_rules! leaf_handles {
         }
     };
     (@fill EmbeddingsRespHandle, $host:ident, $proto:ident, $ir:expr) => {
-        super::registry::embeddings_with_id($host, $proto, $ir)
+        crate::codec::registry::embeddings_with_id($host, $proto, $ir)
     };
     (@fill $other:ident, $host:ident, $proto:ident, $ir:expr) => {
         None
@@ -164,7 +164,7 @@ macro_rules! leaf_handles {
     (@representable $other:ident) => {};
     (@prepare_model TranscriptionReqHandle, $ir:expr, $proto:ident, $model:ident) => {
         // OpenAI transcription writes multipart, whose model cannot be stamped as JSON later.
-        if super::registry::multipart_transcription($proto) {
+        if crate::codec::registry::multipart_transcription($proto) {
             $model.clone_into(&mut $ir.model);
         }
     };
@@ -212,7 +212,7 @@ macro_rules! leaf_handles {
 /// reconstructed.
 fn transcription_format_refusal(request: &TranscriptionReq, target: &str) -> Option<String> {
     let format = request.response_format.as_deref()?;
-    if super::registry::multipart_transcription(target) || !matches!(format, "srt" | "vtt") {
+    if crate::codec::registry::multipart_transcription(target) || !matches!(format, "srt" | "vtt") {
         return None;
     }
     // TODO(cold): the refusal names the transcript format the target cannot carry.
@@ -241,5 +241,5 @@ leaf_handles!(SpeechReqHandle(SpeechReq), SpeechRespHandle(SpeechResp),
     req_billing: own, resp_billing: own, refuse_empty: no, refuse_empty_response: yes);
 
 #[cfg(test)]
-#[path = "tests/allocation_wire_tests.rs"]
+#[path = "../tests/allocation_wire_tests.rs"]
 mod allocation_wire_tests;

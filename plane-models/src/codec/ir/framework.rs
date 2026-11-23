@@ -113,5 +113,5 @@ pub fn head_field<'a>(fields: HeadFields<'a>, name: &str) -> Option<&'a [u8]> {
 }
 
 #[cfg(test)]
-#[path = "tests/framework_tests.rs"]
+#[path = "../tests/framework_tests.rs"]
 mod tests;
