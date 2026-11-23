@@ -28,7 +28,7 @@ use crate::codec::protocol::{
     ERR_TYPE_AUTHENTICATION, ERR_TYPE_INVALID_REQUEST, ERR_TYPE_NOT_FOUND, ERR_TYPE_PERMISSION,
     ERR_TYPE_RATE_LIMIT,
 };
-use crate::codec::wire::Json;
+use crate::codec::wire;
 #[cfg(test)]
 use crate::sdk::upstream::CanonicalSignal;
 use busbar_contract::http::{HeaderName, HeaderValue, StatusCode};
@@ -609,7 +609,7 @@ const STREAM_DROPS: &[&str] = &[
 ];
 
 /// Own a retained JSON subtree in its final IR slot; request structure is read in place.
-fn bedrock_owned_json<'a, J: Json<'a>>(value: J) -> serde_json::Value {
+fn bedrock_owned_json<'a, J: wire::Json<'a>>(value: J) -> serde_json::Value {
     use crate::codec::wire::Kind;
     match value.kind() {
         Kind::Null => serde_json::Value::Null,
@@ -643,20 +643,20 @@ fn bedrock_owned_json<'a, J: Json<'a>>(value: J) -> serde_json::Value {
 
 /// Read a Converse `reasoningContent` block into an IR `Thinking`, or `None` when it carries
 /// neither known member (a future union member is left undecoded, not mis-mapped).
-fn read_bedrock_reasoning_block<'a, J: Json<'a>>(
+fn read_bedrock_reasoning_block<'a, J: wire::Json<'a>>(
     reasoning: J,
 ) -> Option<crate::codec::ir::IrBlock> {
     if let Some(reasoning_text) = reasoning.member(REASONING_TEXT) {
         let text = reasoning_text
             .member(keys::TEXT)
-            .and_then(Json::text)
+            .and_then(wire::Json::text)
             .unwrap_or_default()
             .into_owned();
 
         let (signature, signature_origin) = crate::codec::ir::sig_envelope::read_carried_opt(
             reasoning_text
                 .member(keys::SIGNATURE)
-                .and_then(Json::text)
+                .and_then(wire::Json::text)
                 .map(std::borrow::Cow::into_owned),
             None,
         );
@@ -669,7 +669,10 @@ fn read_bedrock_reasoning_block<'a, J: Json<'a>>(
             signature_origin,
         });
     }
-    if let Some(redacted) = reasoning.member(REDACTED_CONTENT).and_then(Json::text) {
+    if let Some(redacted) = reasoning
+        .member(REDACTED_CONTENT)
+        .and_then(wire::Json::text)
+    {
         return Some(crate::codec::ir::IrBlock::Thinking {
             text: redacted.into_owned(),
             signature: None,
@@ -759,14 +762,14 @@ const VENDOR_NAME: &str = "bedrock";
 
 /// A Converse `searchResult` block (`{source, title, content: [{text}], citations: {enabled}}`) to
 /// the search-result slot (`IrBlock::search_result`), shared with Anthropic `search_result`.
-fn read_bedrock_search_result<'a, J: Json<'a>>(sr: J) -> crate::codec::ir::IrBlock {
+fn read_bedrock_search_result<'a, J: wire::Json<'a>>(sr: J) -> crate::codec::ir::IrBlock {
     let source = sr
         .member(keys::SOURCE)
-        .and_then(Json::text)
+        .and_then(wire::Json::text)
         .unwrap_or_default();
     let title = sr
         .member(keys::TITLE)
-        .and_then(Json::text)
+        .and_then(wire::Json::text)
         .unwrap_or_default();
     let mut block = crate::codec::ir::IrBlock::search_result(
         source.as_ref(),
@@ -784,7 +787,7 @@ fn read_bedrock_search_result<'a, J: Json<'a>>(sr: J) -> crate::codec::ir::IrBlo
             let mut first = true;
             for part in parts
                 .elems()
-                .filter_map(|p| p.member(keys::TEXT).and_then(Json::text))
+                .filter_map(|p| p.member(keys::TEXT).and_then(wire::Json::text))
             {
                 if !first {
                     text.push('\n');
@@ -817,23 +820,23 @@ fn write_bedrock_search_result(sr: &crate::codec::ir::IrSearchResultParts<'_>) -
 }
 
 /// Read a Converse `document` / `video` block body into an [`crate::codec::ir::IrBlock::Media`].
-fn bedrock_media_block<'a, J: Json<'a>>(
+fn bedrock_media_block<'a, J: wire::Json<'a>>(
     kind: crate::codec::ir::IrMediaKind,
     value: J,
 ) -> crate::codec::ir::IrBlock {
     let format = value
         .member(keys::FORMAT)
-        .and_then(Json::text)
+        .and_then(wire::Json::text)
         .unwrap_or_default();
     let name = value
         .member(keys::NAME)
-        .and_then(Json::text)
+        .and_then(wire::Json::text)
         .filter(|s| !s.is_empty())
         .map(std::borrow::Cow::into_owned);
     let source = value.member(keys::SOURCE);
     let ir_source = match source
         .and_then(|s| s.member(keys::BYTES))
-        .and_then(Json::text)
+        .and_then(wire::Json::text)
     {
         Some(bytes) => crate::codec::ir::IrImageSource::Base64 {
             media_type: bedrock_media_type_for_format(kind, &format),
@@ -864,7 +867,7 @@ fn bedrock_media_block<'a, J: Json<'a>>(
                 .and_then(|e| e.as_bool()),
             value
                 .member(keys::CONTEXT)
-                .and_then(Json::text)
+                .and_then(wire::Json::text)
                 .map(std::borrow::Cow::into_owned),
         )
     } else {
@@ -881,9 +884,11 @@ fn bedrock_media_block<'a, J: Json<'a>>(
 }
 
 /// Inline text of a `DocumentSource` that carries text, not bytes: `text`, or `content[]` `{text}`
-fn bedrock_document_text<'a, J: Json<'a>>(source: Option<J>) -> Option<std::borrow::Cow<'a, str>> {
+fn bedrock_document_text<'a, J: wire::Json<'a>>(
+    source: Option<J>,
+) -> Option<std::borrow::Cow<'a, str>> {
     let source = source?;
-    if let Some(t) = source.member(keys::TEXT).and_then(Json::text) {
+    if let Some(t) = source.member(keys::TEXT).and_then(wire::Json::text) {
         return Some(t);
     }
     let content = source
@@ -891,12 +896,12 @@ fn bedrock_document_text<'a, J: Json<'a>>(source: Option<J>) -> Option<std::borr
         .filter(|v| v.kind() == crate::codec::wire::Kind::Array)?;
     let mut parts = content
         .elems()
-        .filter_map(|p| p.member(keys::TEXT).and_then(Json::text));
+        .filter_map(|p| p.member(keys::TEXT).and_then(wire::Json::text));
     let first = parts.next()?;
     let Some(second) = parts.next() else {
         return Some(first);
     };
-    let mut text = std::borrow::Cow::Owned(String::new());
+    let mut text: std::borrow::Cow<'a, str> = std::borrow::Cow::Owned(String::new());
     let joined = text.to_mut();
     joined.push_str(&first);
     joined.push('\n');
@@ -1161,7 +1166,7 @@ fn bedrock_cache_point() -> Value {
 
 /// Read `outputConfig.textFormat` (`{type: "json_schema", structure: {jsonSchema: {schema, name,
 /// description}}}`) into [`crate::codec::ir::IrResponseFormat`] (BED-08).
-fn read_bedrock_response_format<'a, J: Json<'a>>(
+fn read_bedrock_response_format<'a, J: wire::Json<'a>>(
     body: J,
 ) -> Option<crate::codec::ir::IrResponseFormat> {
     let tf = body.member(OUTPUT_CONFIG_CAMEL)?.member(TEXT_FORMAT)?;
@@ -1178,12 +1183,12 @@ fn read_bedrock_response_format<'a, J: Json<'a>>(
         schema: Some(schema),
         name: js
             .member(keys::NAME)
-            .and_then(Json::text)
+            .and_then(wire::Json::text)
             .map(std::borrow::Cow::into_owned),
         strict: None,
         description: js
             .member(keys::DESCRIPTION)
-            .and_then(Json::text)
+            .and_then(wire::Json::text)
             .map(std::borrow::Cow::into_owned),
     })
 }
@@ -1283,16 +1288,16 @@ fn merge_marker_entries(a: Option<&[Value]>, b: Option<&[Value]>) -> Vec<Value> 
 }
 
 /// Read a Converse `image` block into an `IrBlock::Image`, or `None` when it has no usable source.
-fn read_bedrock_image_block<'a, J: Json<'a>>(image: J) -> Option<crate::codec::ir::IrBlock> {
+fn read_bedrock_image_block<'a, J: wire::Json<'a>>(image: J) -> Option<crate::codec::ir::IrBlock> {
     let format_str = image
         .member(keys::FORMAT)
-        .and_then(Json::text)
+        .and_then(wire::Json::text)
         .unwrap_or_default();
     let source = image.member(keys::SOURCE);
 
     if let Some(bytes) = source
         .and_then(|s| s.member(keys::BYTES))
-        .and_then(Json::text)
+        .and_then(wire::Json::text)
     {
         return Some(crate::codec::ir::IrBlock::Image {
             source: crate::codec::ir::IrImageSource::Base64 {
@@ -1325,11 +1330,11 @@ fn read_bedrock_image_block<'a, J: Json<'a>>(image: J) -> Option<crate::codec::i
 
 /// A `guardContent` block's content (BED-02): `{text: {text, qualifiers}}` is prompt text and
 /// `{image: {format, source}}` a prompt image.
-fn guard_content_block<'a, J: Json<'a>>(guard: J) -> Option<crate::codec::ir::IrBlock> {
+fn guard_content_block<'a, J: wire::Json<'a>>(guard: J) -> Option<crate::codec::ir::IrBlock> {
     if let Some(t) = guard
         .member(keys::TEXT)
         .and_then(|t| t.member(keys::TEXT))
-        .and_then(Json::text)
+        .and_then(wire::Json::text)
     {
         return Some(crate::codec::ir::IrBlock::text(t.into_owned()));
     }
@@ -1354,7 +1359,7 @@ fn stashed_ir_indices<'a>(
 
 /// Normalize Converse `toolConfig.toolChoice` into the IR union: `{"auto":{}}` to `Auto`,
 /// `{"any":{}}` to `Required`, `{"tool":{"name":"X"}}` to `Tool{name:"X"}`.
-fn read_bedrock_tool_choice<'a, J: Json<'a>>(
+fn read_bedrock_tool_choice<'a, J: wire::Json<'a>>(
     tool_config: Option<J>,
 ) -> Option<crate::codec::ir::IrToolChoice> {
     let tc = tool_config?
@@ -1365,11 +1370,11 @@ fn read_bedrock_tool_choice<'a, J: Json<'a>>(
     } else if tc.member(keys::ANY).is_some() {
         Some(crate::codec::ir::IrToolChoice::Required)
     } else if let Some(tool) = tc.member(keys::TOOL) {
-        tool.member(keys::NAME).and_then(Json::text).map(|name| {
-            crate::codec::ir::IrToolChoice::Tool {
+        tool.member(keys::NAME)
+            .and_then(wire::Json::text)
+            .map(|name| crate::codec::ir::IrToolChoice::Tool {
                 name: name.into_owned(),
-            }
-        })
+            })
     } else {
         None
     }
@@ -1439,7 +1444,7 @@ fn bedrock_signature_origin(model: Option<&str>) -> Option<crate::codec::ir::IrS
 
 /// Converse `requestMetadata` (string to string) to the typed [`crate::codec::ir::IrRequest::metadata`]
 /// (IR-03).
-fn read_bedrock_request_metadata<'a, J: Json<'a>>(
+fn read_bedrock_request_metadata<'a, J: wire::Json<'a>>(
     body: J,
     slot: &mut Option<Vec<(String, String)>>,
 ) {
@@ -1589,7 +1594,7 @@ const USAGE: &[UsageCount] = &[
 const BEDROCK_USAGE_IDENTITY: &str = "bedrock.usage";
 
 /// A Converse `usage` object (`None` when absent) to IR usage through [`USAGE`].
-fn read_bedrock_usage<'a, J: Json<'a>>(
+fn read_bedrock_usage<'a, J: wire::Json<'a>>(
     usage_obj: Option<J>,
 ) -> Result<crate::codec::ir::IrUsage, IrError> {
     let mut ir = crate::codec::usage_count::read_usage(VENDOR_NAME, usage_obj, USAGE)?;
@@ -1784,7 +1789,7 @@ fn write_cache_usage(usage_obj: &mut Map, usage: &crate::codec::ir::IrUsage) {
 const MAX_CONTENT_BLOCK_INDEX: u64 = 1023;
 
 /// Read a bounded stream block identity without aliasing malformed indices to live blocks.
-fn read_content_block_index<'a, J: Json<'a>>(data: J) -> Option<usize> {
+fn read_content_block_index<'a, J: wire::Json<'a>>(data: J) -> Option<usize> {
     let index = match data.member(CONTENT_BLOCK_INDEX) {
         Some(value) => value.as_u64()?,
         None => 0,
