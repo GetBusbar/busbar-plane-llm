@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 use crate::codec::anthropic::handler as count;
 use crate::codec::cells::{EgressCtx, EgressWire, IngressReject, OperationHandler};
 use crate::codec::egress_prep::EgressPrep;
+use crate::codec::proto_codec::PROTO_BEDROCK;
 use crate::codec::protocol::{
     HeadFields, ProtocolDecl, APPLICATION_JSON, KIND_API_ERROR, KIND_INVALID_REQUEST,
     KIND_NOT_FOUND,
@@ -717,23 +718,38 @@ fn translate_into<'a>(
     })
 }
 
-/// The far end's path for `operation` on `lane`, composed here from the entry's projection (core
-/// composes none, DESIGN-REFINE PROVIDERS flag 8): the entry's fixed `path`, else the far end's dialect's
-/// own path for the wire model and the stream intent under the entry's `path_base`. Core appends it to
-/// the entry's destination verbatim, as 1.5.5 did (`base_url` + path).
+/// The far end's path before encoding: the entry's fixed `path`, else the far end's dialect's own
+/// path for the wire model and the stream intent under the entry's `path_base`.
 #[must_use]
 pub fn upstream_path(lane: &Lane, operation: OpVerb, stream: bool) -> Option<String> {
+    upstream_path_for(lane, operation, stream, lane.wire_model())
+}
+
+fn upstream_path_for(lane: &Lane, operation: OpVerb, stream: bool, model: &str) -> Option<String> {
     let rh = decl(lane.dialect).and_then(|d| d.handler)?;
     Some(match &lane.path {
         Some(p) => p.clone(),
-        None if lane.invoke => super::invoke::path(lane.wire_model(), stream),
+        None if lane.invoke => super::invoke::path(model, stream),
         None => rh.upstream_path(&EgressCtx {
             operation,
-            model: lane.wire_model(),
+            model,
             stream,
             path_base: lane.path_base.as_deref(),
         }),
     })
+}
+
+/// A generated Bedrock path ready to send. Its `modelId` is one URI segment, even for ARNs.
+pub(super) fn bedrock_wire_path(lane: &Lane, operation: OpVerb, stream: bool) -> Option<String> {
+    if lane.path.is_some() || !(lane.invoke || lane.dialect == PROTO_BEDROCK) {
+        return None;
+    }
+    upstream_path_for(
+        lane,
+        operation,
+        stream,
+        &encode_uri_component(lane.wire_model()),
+    )
 }
 
 /// The far end's path for a same-dialect relay of an operation its dialect serves on two paths: the
@@ -809,7 +825,11 @@ const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
 /// Whether `b` is a path byte RFC 3986 leaves unencoded (`/` kept).
 fn path_byte_unreserved(b: u8) -> bool {
-    matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/')
+    b == b'/' || uri_byte_unreserved(b)
+}
+
+fn uri_byte_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')
 }
 
 /// The path and query as they go on the wire ([`wire_and_canonical_path`]'s wire half), encoded in
@@ -998,7 +1018,7 @@ pub fn with_option_query(lane: &Lane, target: String) -> String {
             Precedence::CallerWins => {}
             Precedence::Forced => pairs.retain(|p| key(p) != o.wire),
         }
-        pairs.push(format!("{}={}", o.wire, query_encode(&o.value)));
+        pairs.push(format!("{}={}", o.wire, encode_uri_component(&o.value)));
     }
     if pairs.is_empty() {
         path.to_string()
@@ -1007,17 +1027,20 @@ pub fn with_option_query(lane: &Lane, target: String) -> String {
     }
 }
 
-/// RFC 3986 percent-encoding of a query value: every byte outside the unreserved set is `%XX`.
-fn query_encode(value: &str) -> String {
+/// RFC 3986 percent-encoding of a path segment or query value.
+fn encode_uri_component(value: &str) -> Cow<'_, str> {
+    if value.bytes().all(uri_byte_unreserved) {
+        return Cow::Borrowed(value);
+    }
     let mut out = String::with_capacity(value.len());
     for b in value.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+        if uri_byte_unreserved(b) {
             out.push(b as char);
         } else {
             let _ = write!(out, "%{b:02X}");
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// A value a head field can carry as text: visible ASCII and the tab.
@@ -1209,10 +1232,14 @@ pub fn build(
         Cow::Owned(bytes) => bytes.into(),
     };
     let body = inject_stream_usage(ingress, lane, &intent, body_is_json, body)?;
-    let path = upstream_path(lane, arrived.operation, intent.wants_stream)
-        .ok_or_else(|| internal(ingress))?;
-    let path = caller_operation_path(arrived, lane, path);
-    let mut target = wire_path(path);
+    let mut target =
+        if let Some(path) = bedrock_wire_path(lane, arrived.operation, intent.wants_stream) {
+            path
+        } else {
+            let path = upstream_path(lane, arrived.operation, intent.wants_stream)
+                .ok_or_else(|| internal(ingress))?;
+            wire_path(caller_operation_path(arrived, lane, path))
+        };
     if ingress == lane.dialect {
         if let Some(t) = arrived
             .query

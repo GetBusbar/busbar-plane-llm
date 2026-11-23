@@ -932,6 +932,23 @@ fn every_dialects_chat_target_is_its_released_path_both_stream_intents() {
     }
 }
 
+#[test]
+fn a_native_bedrock_invoke_encodes_the_model_as_one_path_segment() {
+    let s = one_lane(
+        "bedrock",
+        "embedding",
+        Some("arn:aws:bedrock:us-east-1::foundation-model/amazon.titan-embed-text-v2:0"),
+        &[],
+    );
+    let h = head(&[("content-type", "application/json")]);
+    let a = arrived("/model/embedding/invoke", &h, r#"{"inputText":"hi"}"#);
+    let r = build(HOST, &a, &h, &s, "p", "embedding").expect("built");
+    assert_eq!(
+        r.target,
+        "/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A%3Afoundation-model%2Famazon.titan-embed-text-v2%3A0/invoke"
+    );
+}
+
 /// Rehomes `crates/busbar-llm/src/engine/tests/egress_target_tests.rs::egress_targets_honor_azure_path_override_with_query`.
 #[test]
 fn a_provider_path_with_a_query_is_the_target_verbatim() {
