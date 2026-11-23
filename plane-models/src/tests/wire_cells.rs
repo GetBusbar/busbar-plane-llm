@@ -214,22 +214,14 @@ fn events_as_wire(proto: &Protocol, events: &[IrStreamEvent]) -> Vec<u8> {
             }
         }
     };
+    let mut final_usage = None;
     for ev in events {
         if let IrStreamEvent::MessageDelta {
-            stop_reason: Some(reason),
-            usage,
-            stop_sequence,
-            ..
+            stop_reason, usage, ..
         } = ev
         {
-            if let Some(subs) =
-                framing.on_combined_stop_delta(*reason, stop_sequence.clone(), usage)
-            {
-                for sub in &subs {
-                    if let Some((et, data)) = proto.writer().write_response_event(HOST, sub) {
-                        emit(framing.as_mut(), &et, tree::own(&data));
-                    }
-                }
+            final_usage = Some(usage);
+            if !framing.emit_message_delta(stop_reason.is_some()) {
                 continue;
             }
         }
@@ -237,7 +229,7 @@ fn events_as_wire(proto: &Protocol, events: &[IrStreamEvent]) -> Vec<u8> {
             emit(framing.as_mut(), &et, tree::own(&data));
         }
     }
-    if let Some(flush) = framing.on_finish() {
+    if let Some(flush) = framing.on_finish(final_usage) {
         if let Some((et, data)) = proto.writer().write_response_event(HOST, &flush) {
             emit(framing.as_mut(), &et, tree::own(&data));
         }

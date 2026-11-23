@@ -295,6 +295,11 @@ fn bedrock_exception_ends_stream_index_lifetime() {
         block: IrBlockMeta::Text,
         refusal: false,
     });
+    let frames = emit(&IrStreamEvent::BlockDelta {
+        index: 5,
+        delta: IrDelta::TextDelta("old stream".into()),
+    });
+    assert_eq!(mapped_stream_index(&frames[0]), Some(0));
     let error = crate::codec::protocol::IrError {
         class: busbar_contract::upstream::StatusClass::ServerError,
         provider_signal: Some("upstream failed".into()),
@@ -1675,11 +1680,18 @@ fn stream_block_mapping_survives_reverse_closes_late_citations_and_clone() {
                 },
             ),
         ] {
+            let is_text = matches!(block, IrBlockMeta::Text);
             emit(&IrStreamEvent::BlockStart {
                 index,
                 block,
                 refusal: false,
             });
+            if is_text {
+                emit(&IrStreamEvent::BlockDelta {
+                    index,
+                    delta: IrDelta::TextDelta("text".into()),
+                });
+            }
         }
         let args = emit(&IrStreamEvent::BlockDelta {
             index: 4,
@@ -1724,6 +1736,7 @@ fn stream_block_mapping_survives_reverse_closes_late_citations_and_clone() {
                     .all(|frame| mapped_stream_index(frame) == Some(1)),
                 "{name} {frames:?}"
             );
+            assert!(emit(&IrStreamEvent::BlockStop { index: 2 }).is_empty());
         }
         let frames: Vec<(String, Value)> = cloned
             .writer()

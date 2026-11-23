@@ -1,4 +1,5 @@
 use super::*;
+use crate::codec::ir::IrDelta;
 use crate::codec::keys;
 use crate::codec::wire::{Obj, Scratch};
 
@@ -277,10 +278,6 @@ impl BedrockWriter {
                 block,
                 refusal: _,
             } => match block {
-                crate::codec::ir::IrBlockMeta::Text => {
-                    self.mark_block_open(*index);
-                    None
-                }
                 crate::codec::ir::IrBlockMeta::ToolUse { id, name } => {
                     let index = self.mark_block_open(*index);
                     Some((
@@ -292,77 +289,48 @@ impl BedrockWriter {
                     ))
                 }
 
-                crate::codec::ir::IrBlockMeta::Thinking { .. }
-                | crate::codec::ir::IrBlockMeta::RedactedThinking => {
-                    self.mark_block_open(*index);
-                    None
-                }
-                crate::codec::ir::IrBlockMeta::Image => None,
+                crate::codec::ir::IrBlockMeta::Text
+                | crate::codec::ir::IrBlockMeta::Thinking { .. }
+                | crate::codec::ir::IrBlockMeta::RedactedThinking
+                | crate::codec::ir::IrBlockMeta::Image => None,
             },
 
             IrStreamEvent::BlockDelta { index, delta } => {
-                let index = self.wire_index(*index);
-                match delta {
-                    crate::codec::ir::IrDelta::TextDelta(text) => Some((
-                        ET_CONTENT_BLOCK_DELTA.to_string(),
-                        json!({
-                            (super::CONTENT_BLOCK_INDEX): index,
-                            (keys::DELTA): { (keys::TEXT): text }
-                        }),
-                    )),
-
-                    crate::codec::ir::IrDelta::InputJsonDelta(json_str) => Some((
-                        ET_CONTENT_BLOCK_DELTA.to_string(),
-                        json!({
-                            (super::CONTENT_BLOCK_INDEX): index,
-                            (keys::DELTA): { (super::TOOL_USE_CAMEL): { (keys::INPUT): json_str } }
-                        }),
-                    )),
-
-                    crate::codec::ir::IrDelta::ThinkingDelta(text) => Some((
-                        ET_CONTENT_BLOCK_DELTA.to_string(),
-                        json!({
-                            (super::CONTENT_BLOCK_INDEX): index,
-                            (keys::DELTA): { (super::REASONING_CONTENT): { (keys::TEXT): text } }
-                        }),
-                    )),
-
-                    crate::codec::ir::IrDelta::SignatureDelta(sig) => Some((
-                        ET_CONTENT_BLOCK_DELTA.to_string(),
-                        json!({
-                            (super::CONTENT_BLOCK_INDEX): index,
-                            (keys::DELTA): { (super::REASONING_CONTENT): { (keys::SIGNATURE): sig } }
-                        }),
-                    )),
-
-                    crate::codec::ir::IrDelta::MediaDelta(block) => {
+                let payload = match delta {
+                    IrDelta::TextDelta(text)
+                    | IrDelta::ThinkingDelta(text)
+                    | IrDelta::SignatureDelta(text)
+                    | IrDelta::RedactedReasoningDelta(text)
+                        if text.is_empty() =>
+                    {
+                        return None;
+                    }
+                    IrDelta::TextDelta(text) => json!({ (keys::TEXT): text }),
+                    IrDelta::InputJsonDelta(input) => {
+                        json!({ (super::TOOL_USE_CAMEL): { (keys::INPUT): input } })
+                    }
+                    IrDelta::ThinkingDelta(text) => {
+                        json!({ (super::REASONING_CONTENT): { (keys::TEXT): text } })
+                    }
+                    IrDelta::SignatureDelta(sig) => {
+                        json!({ (super::REASONING_CONTENT): { (keys::SIGNATURE): sig } })
+                    }
+                    IrDelta::MediaDelta(block) => {
                         crate::codec::drops::writer_drop!(
                             crate::codec::drops::block(block.kind_name()),
                             &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
                             [],
                             "dropping generated media on Bedrock streaming egress: no native media delta"
                         );
-                        None
+                        return None;
                     }
-                    crate::codec::ir::IrDelta::RedactedReasoningDelta(redacted) => Some((
-                        ET_CONTENT_BLOCK_DELTA.to_string(),
-                        json!({
-                            (super::CONTENT_BLOCK_INDEX): index,
-                            (keys::DELTA): { (super::REASONING_CONTENT): { (super::REDACTED_CONTENT): redacted } }
-                        }),
-                    )),
-
-                    crate::codec::ir::IrDelta::CitationsDelta(cits) => {
+                    IrDelta::RedactedReasoningDelta(redacted) => {
+                        json!({ (super::REASONING_CONTENT): { (super::REDACTED_CONTENT): redacted } })
+                    }
+                    IrDelta::CitationsDelta(cits) => {
                         let c = cits.first()?;
                         match super::write_bedrock_citation(c) {
-                            Some(citation) => Some((
-                                ET_CONTENT_BLOCK_DELTA.to_string(),
-                                json!({
-                                    (super::CONTENT_BLOCK_INDEX): index,
-                                    (keys::DELTA): { (keys::CITATION): citation }
-                                }),
-                            )),
-
+                            Some(citation) => json!({ (keys::CITATION): citation }),
                             None => {
                                 crate::codec::drops::writer_drop!(
                                     crate::codec::drops::TEXT,
@@ -372,13 +340,25 @@ impl BedrockWriter {
                                  title, url, quoted text or resolvable character location, so there \
                                  is no populated member for the Converse `citation` delta union"
                                 );
-                                None
+                                return None;
                             }
                         }
                     }
 
-                    crate::codec::ir::IrDelta::LogprobsDelta(_) => None,
-                }
+                    IrDelta::LogprobsDelta(_) => return None,
+                };
+                let index = if matches!(delta, IrDelta::InputJsonDelta(_)) {
+                    self.wire_index(*index)
+                } else {
+                    self.implicit_block_index(*index)
+                };
+                Some((
+                    ET_CONTENT_BLOCK_DELTA.to_string(),
+                    json!({
+                        (super::CONTENT_BLOCK_INDEX): index,
+                        (keys::DELTA): payload
+                    }),
+                ))
             }
 
             IrStreamEvent::BlockStop { index } => {
@@ -459,7 +439,7 @@ impl BedrockWriter {
     ) -> Vec<(String, Value)> {
         if let IrStreamEvent::BlockDelta {
             index,
-            delta: crate::codec::ir::IrDelta::CitationsDelta(cits),
+            delta: IrDelta::CitationsDelta(cits),
         } = ev
         {
             if cits.len() > 1 {
@@ -470,7 +450,7 @@ impl BedrockWriter {
                             host,
                             &IrStreamEvent::BlockDelta {
                                 index: *index,
-                                delta: crate::codec::ir::IrDelta::CitationsDelta(vec![c.clone()]),
+                                delta: IrDelta::CitationsDelta(vec![c.clone()]),
                             },
                         )
                     })

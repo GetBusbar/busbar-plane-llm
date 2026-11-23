@@ -40,6 +40,7 @@ use crate::codec::egress_prep::LaneCaps;
 use crate::codec::usage_count::{CountRead, CountSlot, UsageCount};
 
 mod citations;
+pub(crate) mod gemini_stream;
 pub mod handler;
 #[rustfmt::skip]
 #[path = "map.gen.rs"]
@@ -1799,22 +1800,14 @@ fn read_content_block_index<'a, J: wire::Json<'a>>(data: J) -> Option<usize> {
 #[derive(Clone)]
 pub struct BedrockReader;
 
-/// Bedrock-ingress per-stream framing state machine. A native ConverseStream ends with a
-/// `messageStop` frame followed by exactly one `metadata` (usage) frame, but the IR carries one
-/// combined `MessageDelta{stop_reason, usage}` and a foreign backend can split them. This fans the
-/// combined delta into a stop-only delta (`messageStop`) plus, when usage rode with the stop, a
-/// usage-only delta (`metadata`); otherwise it defers the metadata to a trailing usage-only delta
-/// (OpenAI `include_usage`) or, if none arrives, to the finish-time flush. `emitted`/`pending`
-/// enforce the one-metadata invariant. Built per stream via [`BedrockWriter::new_stream_framing`];
-/// Bedrock ingress only.
+/// A translated ConverseStream writes `messageStop` on the first terminal delta and writes
+/// `metadata` at clean EOF, after the translator has folded any trailing usage updates.
 #[derive(Default)]
-struct BedrockStreamFraming {
-    /// Whether a `metadata` frame was already emitted: suppresses a duplicate usage-only delta and the finish flush.
-    emitted: bool,
-    /// Set when a combined stop-delta had all-zero usage so `metadata` was deferred for a trailing
-    /// usage-only delta. If none arrives (default OpenAI streaming), `on_finish` flushes one
-    /// zero-usage `metadata` so the stream is never missing its terminal frame.
-    pending: bool,
+enum BedrockStreamFraming {
+    #[default]
+    Streaming,
+    Stopped,
+    Finished,
 }
 
 impl super::proto_codec::StreamFraming for BedrockStreamFraming {
@@ -1838,77 +1831,30 @@ impl super::proto_codec::StreamFraming for BedrockStreamFraming {
         ensure_serde_metrics(data, elapsed_ms);
     }
 
-    fn on_combined_stop_delta(
-        &mut self,
-        stop_reason: crate::codec::ir::IrStopReason,
-        stop_sequence: Option<String>,
-        usage: &crate::codec::ir::IrUsage,
-    ) -> Option<Vec<crate::codec::ir::IrStreamEvent>> {
-        let mut events = vec![crate::codec::ir::IrStreamEvent::MessageDelta {
-            stop_reason: Some(stop_reason),
-            stop_sequence: stop_sequence.clone(),
-            usage: crate::codec::ir::IrUsage::default(),
-            stop_detail: None,
-        }];
-
-        let has_usage = usage
-            .detail
-            .exact_counts
-            .as_ref()
-            .is_some_and(|exact| !exact.is_empty())
-            || !usage.detail.refused_counts.is_empty()
-            || usage.input_tokens != 0
-            || usage.output_tokens != 0
-            || usage.cache_read_input_tokens.unwrap_or(0) != 0
-            || usage.cache_creation_input_tokens.unwrap_or(0) != 0;
-        if !self.emitted {
-            if has_usage {
-                events.push(crate::codec::ir::IrStreamEvent::MessageDelta {
-                    stop_reason: None,
-                    stop_sequence,
-                    usage: usage.clone(),
-                    stop_detail: None,
-                });
-                self.emitted = true;
-                self.pending = false;
-            } else {
-                self.pending = true;
-            }
+    fn emit_message_delta(&mut self, has_stop_reason: bool) -> bool {
+        if !has_stop_reason || !matches!(self, Self::Streaming) {
+            return false;
         }
-        Some(events)
+        *self = Self::Stopped;
+        true
     }
 
-    fn on_usage_only_delta(&mut self) -> Option<bool> {
-        if self.emitted {
-            return Some(false);
-        }
-        self.emitted = true;
-        self.pending = false;
-        Some(true)
-    }
-
-    fn on_finish(&mut self) -> Option<crate::codec::ir::IrStreamEvent> {
-        if !self.pending || self.emitted {
+    fn on_finish(&mut self, usage: Option<&crate::codec::ir::IrUsage>) -> Option<IrStreamEvent> {
+        if !matches!(self, Self::Stopped) {
             return None;
         }
-        self.emitted = true;
-        self.pending = false;
-        Some(crate::codec::ir::IrStreamEvent::MessageDelta {
+        *self = Self::Finished;
+        Some(IrStreamEvent::MessageDelta {
             stop_reason: None,
             stop_sequence: None,
-            usage: crate::codec::ir::IrUsage::default(),
+            usage: usage.cloned().unwrap_or_default(),
             stop_detail: None,
         })
     }
 }
 
-/// Per-stream set of IR block indices this writer opened and so owes a closing `contentBlockStop`
-/// (Text / ToolUse / Thinking, not `Image`, whose `BlockStart` maps to `None`). Tracking does not
-/// mean a `contentBlockStart` was emitted: only `ToolUse` has a start frame; Text and Thinking open
-/// implicitly on their first `contentBlockDelta` (`ContentBlockStart$start` models only
-/// `toolUse`). `BlockStop` carries only the index, so without this it closed every index and
-/// emitted an orphan `contentBlockStop` for a block the client never saw opened. Mirrors
-/// `CohereWriter`'s guard (`cohere/mod.rs`).
+/// Tracks blocks that appeared on the wire and still owe a `contentBlockStop`.
+/// Tools open with `contentBlockStart`. Text and reasoning open on their first emitted delta.
 #[derive(Clone)]
 pub struct BedrockWriter {
     stream: StreamCell<BedrockStream>,
@@ -1962,10 +1908,19 @@ impl BedrockWriter {
         self.stream.lock().block_indices.wire(index)
     }
 
-    /// Record that block `index` was opened and owes a `contentBlockStop` (Text/Thinking open
-    /// implicitly, ToolUse emits a start).
+    /// Record the explicit start of a tool block and assign its wire index.
     fn mark_block_open(&self, index: usize) -> usize {
         let mut stream = self.stream.lock();
+        stream.open_block_indices.insert(index);
+        stream.block_indices.open(index)
+    }
+
+    /// Reuse the wire index of a closed block for late citations without reopening the block.
+    fn implicit_block_index(&self, index: usize) -> usize {
+        let mut stream = self.stream.lock();
+        if let Some(wire) = stream.block_indices.mapped(index) {
+            return wire;
+        }
         stream.open_block_indices.insert(index);
         stream.block_indices.open(index)
     }
