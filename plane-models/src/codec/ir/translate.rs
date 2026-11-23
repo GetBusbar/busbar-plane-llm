@@ -82,22 +82,20 @@ pub trait TranslateCodec: OperationHandler {
         model: &str,
     ) -> Result<TranslatedRequest, TranslateReqReject> {
         match &input {
-            TranslateReqInput::Json(value) => crate::exchange::cache::validate_request_bytes(
+            TranslateReqInput::Json(value) => super::prompt_cache::validate_request_bytes(
                 prep.ingress_protocol,
                 egress_proto.unwrap_or_default(),
                 prep.lane_caps,
                 Some(value),
                 &[],
             ),
-            TranslateReqInput::Opaque { bytes, .. } => {
-                crate::exchange::cache::validate_request_bytes(
-                    prep.ingress_protocol,
-                    egress_proto.unwrap_or_default(),
-                    prep.lane_caps,
-                    None,
-                    bytes,
-                )
-            }
+            TranslateReqInput::Opaque { bytes, .. } => super::prompt_cache::validate_request_bytes(
+                prep.ingress_protocol,
+                egress_proto.unwrap_or_default(),
+                prep.lane_caps,
+                None,
+                bytes,
+            ),
         }
         .map_err(|message| TranslateReqReject::Unrepresentable(message.into()))?;
         match input {
@@ -346,9 +344,9 @@ fn merge_dropped_paths(
 impl<T: OperationHandler + ?Sized> TranslateCodec for T {}
 
 #[cfg(test)]
-#[path = "tests/egress_wire_tests.rs"]
+#[path = "../tests/egress_wire_tests.rs"]
 mod egress_wire_tests;
 
 #[cfg(test)]
-#[path = "tests/drop_merge_tests.rs"]
+#[path = "../tests/drop_merge_tests.rs"]
 mod drop_merge_tests;

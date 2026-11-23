@@ -122,7 +122,7 @@ struct MultipartField<'a> {
 #[cfg(test)]
 fn parse_multipart<'a>(body: &'a [u8], content_type: &str) -> Vec<MultipartField<'a>> {
     let mut fields = Vec::new();
-    let complete = crate::exchange::multipart::visit_transcription_fields(
+    let complete = crate::codec::multipart::visit_transcription_fields(
         content_type,
         body,
         |name, _, value| {
@@ -1033,7 +1033,7 @@ pub fn read_transcription_request(
     content_type: &str,
 ) -> Result<crate::codec::ir::audio::TranscriptionReq, IngressReject> {
     let mut req = TranscriptionReq::default();
-    let complete = crate::exchange::multipart::visit_transcription_fields(
+    let complete = crate::codec::multipart::visit_transcription_fields(
         content_type,
         body,
         |name, content_type, value| match name {

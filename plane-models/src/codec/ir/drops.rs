@@ -1193,25 +1193,25 @@ pub fn read_stream_frame(
 }
 
 #[cfg(test)]
-#[path = "tests/drops_tests.rs"]
+#[path = "../tests/drops_tests.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "tests/drop_names_tests.rs"]
+#[path = "../tests/drop_names_tests.rs"]
 mod names_tests;
 
 #[cfg(test)]
-#[path = "tests/drop_writer_tests.rs"]
+#[path = "../tests/drop_writer_tests.rs"]
 mod writer_tests;
 
 #[cfg(test)]
-#[path = "tests/drop_census_tests.rs"]
+#[path = "../tests/drop_census_tests.rs"]
 mod census_tests;
 
 #[cfg(test)]
-#[path = "tests/drop_index_tests.rs"]
+#[path = "../tests/drop_index_tests.rs"]
 mod index_tests;
 
 #[cfg(test)]
-#[path = "tests/drop_bounds_tests.rs"]
+#[path = "../tests/drop_bounds_tests.rs"]
 mod bounds_tests;

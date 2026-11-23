@@ -48,7 +48,6 @@ mod slots;
 mod usage;
 mod writer;
 
-pub(crate) use citations::GeminiCitationState;
 use citations::*;
 pub use framer::GeminiJsonArrayFramer;
 use schema::*;

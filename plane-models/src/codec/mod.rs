@@ -80,6 +80,10 @@ macro_rules! dialect_identity {
     };
 }
 
+pub(crate) mod registry;
+pub(crate) use registry::DIALECTS;
+pub use registry::{decl_of, DECLS};
+
 pub mod anthropic;
 pub mod bedrock;
 pub mod cohere;
@@ -106,13 +110,14 @@ pub mod diagnostics;
 
 /// The one drop path of a translate attempt: drop + warn + the path for the seam's audit, and the
 /// walkers that name what a dialect does not map.
-pub mod drops;
+pub use ir::drops;
 
 /// The AWS event-stream framing codec the signing dialect streams in.
 pub mod eventstream;
 
 /// The plane's own depth-guarded JSON seam.
 pub mod json;
+pub(crate) mod multipart;
 /// JSON read and written where it lies, with no tree (design `DESIGN-plane-llm.md` 1.3, step W0).
 pub mod wire;
 
@@ -120,7 +125,7 @@ pub mod wire;
 pub mod json_splice;
 
 /// The cross-dialect translate pipeline (`TranslateCodec`).
-pub mod translate;
+pub use ir::translate;
 
 /// The one seam every usage/billing count read goes through (see the module doc).
 pub mod usage_count;
@@ -162,14 +167,6 @@ pub mod proto_stream;
 /// suites that pin them are codec suites.
 pub mod wire_shim;
 
-/// This plane's own declaration of `name`, read off [`DECLS`]. Every codec lookup by dialect name
-/// (path-model shape, array-stream shim key, native tool-id prefix, provider-metadata reporter) is a
-/// fact about one of these six dialects, so it reads this table, never the host's registry.
-#[must_use]
-pub fn decl_of(name: &str) -> Option<&'static crate::codec::protocol::ProtocolDecl> {
-    DECLS.iter().copied().find(|d| d.name == name)
-}
-
 #[cfg(test)]
 #[path = "tests/codec_host_tests.rs"]
 mod codec_host_tests;
@@ -184,31 +181,6 @@ pub(crate) mod test_host;
 #[cfg(test)]
 #[path = "tests/usage_census.rs"]
 pub(crate) mod usage_census;
-
-/// Every dialect this plugin declares, in operator-visible order.
-pub(crate) const DIALECTS: &[&proto_codec::DialectEntry] = &[
-    &anthropic::ENTRY,
-    &openai_chat::ENTRY,
-    &gemini::ENTRY,
-    &bedrock::ENTRY,
-    &openai_responses::ENTRY,
-    &cohere::ENTRY,
-];
-
-/// Every registered dialect's declaration, in [`DIALECTS`] order (the operator-visible order
-/// documented there).
-pub static DECLS: &[&crate::codec::protocol::ProtocolDecl] = &decls::<{ DIALECTS.len() }>();
-
-/// [`DIALECTS`]' declarations as an array, evaluated at compile time.
-const fn decls<const N: usize>() -> [&'static crate::codec::protocol::ProtocolDecl; N] {
-    let mut out = [DIALECTS[0].decl; N];
-    let mut i = 0;
-    while i < N {
-        out[i] = DIALECTS[i].decl;
-        i += 1;
-    }
-    out
-}
 
 #[cfg(test)]
 #[path = "tests/write_error_frame_tests.rs"]
