@@ -27,6 +27,8 @@ pub enum ImageSize {
 pub struct ImageReq {
     pub op: ImageOp,
     pub model: String,
+    /// The caller expects an Imagen prediction with image bytes or a Cloud Storage object.
+    pub(crate) from_gemini_predict: bool,
     pub prompt: Option<String>,
     pub negative_prompt: Option<String>,
     pub n: Option<u32>,

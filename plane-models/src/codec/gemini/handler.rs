@@ -405,23 +405,83 @@ pub fn write_image_request(r: &crate::codec::ir::image::ImageReq) -> Bytes {
 
 /// IR to Imagen `:predict` response wire ([`GeminiImage::write_response`]).
 pub fn write_image_response(r: &crate::codec::ir::image::ImageResp) -> WireBody {
-    let predictions: Vec<Value> = r
+    let predictions: Option<Vec<Value>> = r
         .images
         .iter()
         .map(|img| {
+            let b64 = img.b64.as_deref().filter(|b64| valid_prediction_bytes(b64));
+            let gcs_uri = img.url.as_deref().filter(|url| is_gcs_object_uri(url));
+            if b64.is_none() && gcs_uri.is_none() {
+                return None;
+            }
             let mut p = json!({});
-            if let Some(b64) = &img.b64 {
+            if let Some(b64) = b64 {
                 p[FIELD_BYTES_BASE64_ENCODED] = json!(b64);
             }
+            if let Some(gcs_uri) = gcs_uri {
+                p["gcsUri"] = json!(gcs_uri);
+            }
             p[FIELD_MIME_TYPE] = json!(img.mime_type.as_deref().unwrap_or("image/png"));
-            p
+            Some(p)
         })
         .collect();
 
+    let Some(predictions) = predictions else {
+        return WireBody::json(SlabBytes::default());
+    };
     let body = json!({ (FIELD_PREDICTIONS): predictions });
     WireBody::json(SlabBytes::from(
         crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
     ))
+}
+
+/// Validate the bytes carrier without allocating a decoded copy of the image.
+fn valid_prediction_bytes(b64: &str) -> bool {
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+    let engine = if b64.ends_with('=') {
+        &STANDARD
+    } else {
+        &STANDARD_NO_PAD
+    };
+    !b64.is_empty()
+        && std::io::copy(
+            &mut base64::read::DecoderReader::new(b64.as_bytes(), engine),
+            &mut std::io::sink(),
+        )
+        .is_ok()
+}
+
+fn is_gcs_object_uri(url: &str) -> bool {
+    url.strip_prefix("gs://")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(bucket, object)| {
+            is_gcs_bucket_name(bucket)
+                && !object.trim().is_empty()
+                && object.len() <= 1024
+                && !matches!(object, "." | "..")
+                && !object.starts_with(".well-known/acme-challenge/")
+                && !object.chars().any(char::is_control)
+        })
+}
+
+/// Dotted buckets use DNS labels. Validate the name locally without resolving it.
+fn is_gcs_bucket_name(bucket: &str) -> bool {
+    let dotted = bucket.contains('.');
+    let max_length = if dotted { 222 } else { 63 };
+    let alphanumeric = |ch: char| ch.is_ascii_lowercase() || ch.is_ascii_digit();
+    (3..=max_length).contains(&bucket.len())
+        && !bucket.starts_with("goog")
+        && !bucket.contains("google")
+        && !bucket.contains("g00gle")
+        && bucket.parse::<std::net::Ipv4Addr>().is_err()
+        && bucket.split('.').all(|label| {
+            label.len() <= 63
+                && label.starts_with(alphanumeric)
+                && label.ends_with(alphanumeric)
+                && label
+                    .chars()
+                    .all(|ch| alphanumeric(ch) || ch == '-' || (!dotted && ch == '_'))
+        })
 }
 
 /// Gemini embeddings (`models/{id}:embedContent`). Single content in, `embedding.values` out.
@@ -742,6 +802,7 @@ pub fn read_image_request(
     let params = wire.get(keys::PARAMETERS);
     let param = |key: &str| params.and_then(|p| p.get(key));
     Ok(crate::codec::ir::image::ImageReq {
+        from_gemini_predict: true,
         prompt: wire
             .pointer("/instances/0/prompt")
             .and_then(Value::as_str)

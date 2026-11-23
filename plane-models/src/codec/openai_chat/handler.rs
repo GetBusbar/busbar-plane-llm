@@ -776,6 +776,10 @@ struct ImageRequestWire<'a> {
 /// IR → openai image request wire (the body of [`OpenAiImage::write_request`], moved behind the
 /// `(image, openai)` key).
 pub fn write_image_request(r: &ImageReq) -> Bytes {
+    let response_format = r.response_format.as_deref().or_else(|| {
+        (r.from_gemini_predict && matches!(r.model.as_str(), "dall-e-2" | "dall-e-3"))
+            .then_some(super::B64_JSON)
+    });
     let body = ImageRequestWire {
         background: r.background.as_deref(),
         model: &r.model,
@@ -785,7 +789,7 @@ pub fn write_image_request(r: &ImageReq) -> Bytes {
         output_format: r.output_format.as_deref(),
         prompt: r.prompt.as_deref(),
         quality: r.quality.as_deref(),
-        response_format: r.response_format.as_deref(),
+        response_format,
         size: r.size.map(ImageSizeWire),
         style: r.style.as_deref(),
         user: r.user.as_deref(),
