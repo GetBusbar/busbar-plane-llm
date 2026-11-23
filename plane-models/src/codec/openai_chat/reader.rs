@@ -187,12 +187,9 @@ impl ProtocolReader for OpenAiReader {
         &self,
         body: &[u8],
     ) -> Result<crate::codec::ir::IrRequest, crate::codec::proto_codec::BodyRefused> {
-        use crate::codec::proto_codec::BodyRefused;
-        match crate::codec::wire::document(body) {
-            Ok(doc) => read_request_doc(doc).map_err(BodyRefused::Ir),
-            Err(refused) => Err(BodyRefused::Document(refused)),
-        }
-        .map_err(|refused| parser_refusal(body, refused))
+        let doc = crate::codec::wire::document(body)
+            .map_err(crate::codec::proto_codec::BodyRefused::Document)?;
+        read_request_doc(doc).map_err(crate::codec::proto_codec::BodyRefused::Ir)
     }
 
     /// OpenAI's flat stream → IR block-structured events. One chat.completion.chunk
@@ -944,19 +941,6 @@ fn unmodeled_tool_call<'a, J: crate::codec::wire::Json<'a>>(tc_val: J) -> bool {
 #[cfg(test)]
 #[path = "tests/reader_native_origin_tests.rs"]
 mod native_origin_tests;
-
-/// A refused request body's 400 carries the parser's own words where the parser refuses the body
-/// (ERROR-TEXT GOLDENS, DES-PLANE-JSON r3 §4.1: the text every request reader gives), the reader's
-/// refusal otherwise. Cold: only a refused body is read again, for its text.
-#[cold]
-#[inline(never)]
-fn parser_refusal(
-    body: &[u8],
-    refused: crate::codec::proto_codec::BodyRefused,
-) -> crate::codec::proto_codec::BodyRefused {
-    serde_json::from_slice::<serde::de::IgnoredAny>(body)
-        .map_or_else(crate::codec::proto_codec::BodyRefused::Tree, |_| refused)
-}
 
 /// The caller's request document read where it lies (design `DESIGN-plane-llm.md` 1.3, W0): the
 /// messages are walked as spans of `doc`, so a call's `arguments` are captured once with the numbers
