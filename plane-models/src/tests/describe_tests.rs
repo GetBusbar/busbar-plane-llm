@@ -191,13 +191,92 @@ fn every_route_but_the_webhook_is_a_credential_holders() {
     }
 }
 
+/// THE ADMITTED DESCRIBE STATES NO RETIRED ITEM (E01 phase 2, 1.6.0): the real describe entry point's
+/// answer holds no tag on `plane::RETIRED_TAGS` (no route mask item, no route credential header, no
+/// D_DIALECT* row, no CAT_MODEL), every D_ROUTE states `RouteRec.auth` 0, and each route states exactly
+/// one D_ROUTE_CALLER with a class core knows.
+#[test]
+fn the_describe_answer_states_no_retired_item_and_every_route_its_class_alone() {
+    use busbar_plugin_abi::host::{Host, HostFns};
+    use busbar_plugin_abi::plugin::__rt::{host::OutLease, image::Admitted};
+    use busbar_plugin_abi::records::Records;
+    use busbar_plugin_abi::types::Status;
+
+    static HOST: Host = Host::new(
+        0,
+        HostFns {
+            now: None,
+            mono: None,
+            random: None,
+            crypto: None,
+            log: None,
+            log_level: None,
+            grow: None,
+            deployment: None,
+            service: None,
+        },
+    );
+    let image = Admitted::linked(&crate::PLUGIN).expect("linked plane");
+    let mut out = OutLease::new(vec![0; 65536], 65536).expect("answer storage");
+    assert_eq!(image.describe(&HOST, &mut out), Status::OK);
+    let items: Vec<(u16, Vec<u8>)> = out.with_answer(|bytes| {
+        Records::new(bytes)
+            .map(|r| r.expect("describe record"))
+            .map(|r| (r.tag, r.body.to_vec()))
+            .collect()
+    });
+    let word = |body: &[u8], at: usize| {
+        u32::from_le_bytes(body[at * 4..at * 4 + 4].try_into().expect("a u32"))
+    };
+    for (tag, _) in &items {
+        assert!(
+            !plane::RETIRED_TAGS.contains(tag),
+            "the describe states retired tag {tag:#06x}"
+        );
+    }
+    let routes: Vec<&Vec<u8>> = items
+        .iter()
+        .filter(|(t, _)| *t == tag::D_ROUTE)
+        .map(|(_, b)| b)
+        .collect();
+    assert_eq!(routes.len(), ROUTES.len());
+    for body in routes {
+        let route = word(body, 0);
+        assert_eq!(word(body, 3), 0, "route {route} states a mask");
+        let classes: Vec<u32> = items
+            .iter()
+            .filter(|(t, b)| *t == tag::D_ROUTE_CALLER && word(b, 0) == route)
+            .map(|(_, b)| word(b, 1))
+            .collect();
+        let want = ROUTES
+            .iter()
+            .find(|r| r.id == route)
+            .expect("declared")
+            .caller;
+        assert_eq!(classes, vec![want], "route {route}");
+        assert!((plane::CALLER_HOLDER..=plane::CALLER_SIGNED).contains(&want));
+    }
+    // One D_PROTOCOL_AUTH per protocol word at most, each naming a word the describe states.
+    let words: BTreeSet<Vec<u8>> = items
+        .iter()
+        .filter(|(t, _)| *t == tag::D_PROVIDER_PROTOCOL)
+        .map(|(_, b)| b.clone())
+        .collect();
+    let bindings = items
+        .iter()
+        .filter(|(t, _)| *t == tag::D_PROTOCOL_AUTH)
+        .count();
+    assert_eq!(bindings, PROTOCOL_AUTH.len());
+    assert_eq!(words.len(), PROTOCOL_AUTH.len());
+}
+
 #[test]
 fn there_is_one_typed_credential_row_per_dialect_in_dialect_order() {
-    let rows: Vec<&str> = DIALECT_AUTH.iter().map(|(d, _)| *d).collect();
+    let rows: Vec<&str> = PROTOCOL_AUTH.iter().map(|(d, _)| *d).collect();
     let declared: BTreeSet<&str> = dialect_words().collect();
     assert_eq!(rows.len(), declared.len());
     assert_eq!(rows.iter().copied().collect::<BTreeSet<_>>(), declared);
-    for (dialect, presentation) in DIALECT_AUTH {
+    for (dialect, presentation) in PROTOCOL_AUTH {
         match presentation {
             Presentation::Header {
                 key_header,
@@ -230,12 +309,12 @@ fn there_is_one_typed_credential_row_per_dialect_in_dialect_order() {
     }
 }
 
-/// The six rows ARE the IF's (§12.18): anthropic with two key families, gemini on `x-goog-api-key` for
+/// The rows the plane binds from (D_PROTOCOL_AUTH): anthropic with two key families, gemini on `x-goog-api-key` for
 /// all three presentations, three bearer dialects, bedrock signing for `bedrock` in `us-east-1` by default.
 #[test]
 fn the_six_rows_are_the_ones_the_interface_states() {
     let row = |d: &str| {
-        DIALECT_AUTH
+        PROTOCOL_AUTH
             .iter()
             .find(|(n, _)| *n == d)
             .map(|(_, p)| *p)
@@ -402,8 +481,69 @@ fn the_invoke_envelope_is_declared_and_signed_as_bedrock() {
     let words: Vec<&str> = dialect_words().collect();
     assert!(words.contains(&crate::exchange::invoke::PROTOCOL));
     assert_eq!(words.len(), DIALECTS.len() + 1);
-    let row = |d: &str| DIALECT_AUTH.iter().find(|(n, _)| *n == d).map(|(_, p)| *p);
+    let row = |d: &str| PROTOCOL_AUTH.iter().find(|(n, _)| *n == d).map(|(_, p)| *p);
     assert_eq!(row(crate::exchange::invoke::PROTOCOL), row("bedrock"));
+}
+
+/// THE PLANE STATES ITS OWN OUTBOUND BINDINGS (E01 phase 2, 1.6.0: D_PROTOCOL_AUTH replaces the typed
+/// D_DIALECT_AUTH rows): per protocol word, the style and settings byte for byte what core derived from
+/// the row before, so a keyed provider entry with no `auth:` is bound exactly as in 1.5.5. Bedrock (and the
+/// InvokeModel envelope) states the signer's host-label rule instead of a region core read from the host.
+#[test]
+fn every_protocol_word_states_the_binding_core_derived_from_its_row() {
+    const SIGN: &str = r#"{"service":"bedrock","region_after":["bedrock-runtime","bedrock-runtime-fips","bedrock","bedrock-fips"],"region_default":"us-east-1"}"#;
+    let want: &[(&str, &str, &str)] = &[
+        (
+            "anthropic",
+            "api-key",
+            r#"{"header":"x-api-key","own":{"header":"x-api-key"},"passthrough":{},"families":[{"prefix":"sk-ant-api","header":"x-api-key","trim_start":true},{"prefix":"sk-ant-oat"}],"protocol":"anthropic"}"#,
+        ),
+        (
+            "openai",
+            "bearer",
+            r#"{"own":{},"passthrough":{},"families":[],"protocol":"openai"}"#,
+        ),
+        (
+            "responses",
+            "bearer",
+            r#"{"own":{},"passthrough":{},"families":[],"protocol":"responses"}"#,
+        ),
+        (
+            "cohere",
+            "bearer",
+            r#"{"own":{},"passthrough":{},"families":[],"protocol":"cohere"}"#,
+        ),
+        (
+            "gemini",
+            "api-key",
+            r#"{"header":"x-goog-api-key","own":{"header":"x-goog-api-key"},"passthrough":{"header":"x-goog-api-key"},"families":[],"protocol":"gemini"}"#,
+        ),
+        ("bedrock", "sigv4", SIGN),
+        (crate::exchange::invoke::PROTOCOL, "sigv4", SIGN),
+    ];
+    let stated: BTreeSet<&str> = PROTOCOL_AUTH.iter().map(|(w, _)| *w).collect();
+    assert_eq!(stated.len(), PROTOCOL_AUTH.len(), "a word is stated twice");
+    assert_eq!(
+        stated,
+        want.iter().map(|(w, _, _)| *w).collect::<BTreeSet<_>>()
+    );
+    for &(word, style, settings) in want {
+        let (_, presentation) = PROTOCOL_AUTH
+            .iter()
+            .find(|(w, _)| *w == word)
+            .expect("stated");
+        let (got_style, got_settings) = presentation.binding(word);
+        assert_eq!(got_style, style, "{word}");
+        assert_eq!(got_settings, settings, "{word}");
+        assert!(
+            settings.len() <= 4096,
+            "{word}: settings over the item bound"
+        );
+        assert!(
+            settings.starts_with('{') && tree::try_read(settings).is_some(),
+            "{word}: settings is a JSON object"
+        );
+    }
 }
 
 /// The 1.5.5 default routing score: the mean of a candidate's input and output token rates.

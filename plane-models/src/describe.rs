@@ -11,11 +11,12 @@
 //! SDK's `Describe`, the one writer.
 
 use busbar_contract::plane::metric_labels;
-use busbar_plugin_abi::plane::{self, tag, DaFamilyRec, RouteCallerRec, RouteRec, UsageClassRec};
+use busbar_plugin_abi::plane::{self, tag, RouteCallerRec, RouteRec, UsageClassRec};
 use busbar_plugin_abi::plugin::Describe;
-use busbar_plugin_abi::records::{tag as rec, FormatsRec, Pod, Reply, Writer, FMT_NARRATES};
+use busbar_plugin_abi::records::{tag as rec, FormatsRec, Pod, Writer, FMT_NARRATES};
 
 use crate::codec::ir::open_class::OPEN_CLASSES;
+#[cfg(test)]
 use crate::codec::ir::provider::Presentation;
 #[cfg(test)]
 use crate::codec::ir::provider::BEARER;
@@ -25,8 +26,8 @@ pub(crate) use crate::codec::ir::surface::id;
 pub(crate) use crate::codec::ir::surface::POST;
 #[cfg(test)]
 pub(crate) use crate::codec::ir::surface::{Route, GET};
-use crate::codec::registry::DIALECT_AUTH;
 use crate::codec::registry::HEAD_SPANS;
+use crate::codec::registry::PROTOCOL_AUTH;
 pub(crate) use crate::codec::registry::ROUTES;
 use crate::dialect::DIALECTS;
 use crate::observations::profiles::CLASSES as TIER_CLASSES;
@@ -486,53 +487,15 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
         tag::D_OUTPUT_CONTENT_TYPE,
         crate::exchange::reply::output::CONTENT_TYPE,
     );
-    for &(dialect, presentation) in DIALECT_AUTH {
-        // A row that does not fit sets the Describe's own full flag; nothing to do here.
-        d.item_nested(tag::D_DIALECT_AUTH, |w| {
-            w.put_text(rec::TEXT, dialect)?;
-            match presentation {
-                Presentation::Header {
-                    key_header,
-                    own_header,
-                    passthrough_header,
-                    families,
-                } => {
-                    w.put_text(rec::TEXT, "header")?;
-                    if let Some(h) = key_header {
-                        w.put_text(tag::DA_KEY_HEADER, h)?;
-                    }
-                    if let Some(h) = own_header {
-                        w.put_text(tag::DA_OWN_HEADER, h)?;
-                    }
-                    if let Some(h) = passthrough_header {
-                        w.put_text(tag::DA_PASSTHROUGH_HEADER, h)?;
-                    }
-                    for &(prefix, header, trim) in families {
-                        let head = DaFamilyRec {
-                            trim_start: u32::from(trim),
-                            _r: 0,
-                        };
-                        // DaFamilyRec, then the nested TEXT prefix and TEXT header (empty = bearer).
-                        let mut tail = Reply::new();
-                        tail.put_text(rec::TEXT, prefix)?;
-                        tail.put_text(rec::TEXT, header)?;
-                        w.put_pod_tail(tag::DA_FAMILY, &head, tail.as_bytes())?;
-                    }
-                    Ok(())
-                }
-                Presentation::Sign {
-                    service,
-                    region_after,
-                    region_default,
-                } => {
-                    w.put_text(rec::TEXT, "request-signature")?;
-                    w.put_text(tag::DA_SIGN_SERVICE, service)?;
-                    for label in region_after {
-                        w.put_text(tag::DA_REGION_AFTER, label)?;
-                    }
-                    w.put_text(tag::DA_REGION_DEFAULT, region_default)
-                }
-            }
+    // The default outbound binding of a keyed provider entry per protocol word (D_PROTOCOL_AUTH): the
+    // auth-kind style word and its settings, which core binds opaquely when an entry states a key and no
+    // `auth:`; the plane never sees the key. A row that does not fit sets the Describe's own full flag.
+    for &(word, presentation) in PROTOCOL_AUTH {
+        let (style, settings) = presentation.binding(word);
+        d.item_nested(tag::D_PROTOCOL_AUTH, |w| {
+            w.put_text(rec::TEXT, word)?;
+            w.put_text(rec::TEXT, style)?;
+            w.put_text(rec::TEXT, &settings)
         });
     }
 }

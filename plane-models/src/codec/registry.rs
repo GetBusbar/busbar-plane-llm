@@ -13,7 +13,7 @@ macro_rules! register {
         pub(crate) const DIALECTS: &[&proto_codec::DialectEntry] = &[$(&$dialect::ENTRY),+];
         pub static DECLS: &[&super::protocol::ProtocolDecl] = &[$(&$dialect::DECL),+];
         pub(crate) const PROVIDERS: &[Dialect] = &[$(*$dialect::DECL.provider),+];
-        pub(crate) const DIALECT_AUTH: &[(&str, Presentation)] = &[
+        pub(crate) const PROTOCOL_AUTH: &[(&str, Presentation)] = &[
             $(($dialect::DECL.name, $dialect::DECL.provider.presentation)),+,
             (invoke::PROTOCOL, bedrock::DECL.provider.presentation),
         ];

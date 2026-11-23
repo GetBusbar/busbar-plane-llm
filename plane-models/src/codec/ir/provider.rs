@@ -119,30 +119,135 @@ pub(crate) enum ImageArray {
     Predictions,
     Images,
 }
-/// How one dialect's upstream expects a credential, in core vocabulary only (IF §12.18).
+/// How one dialect's upstream expects a credential. The plane states it to core as the default outbound
+/// binding of a keyed provider entry speaking the word (D_PROTOCOL_AUTH: an auth-kind style word and its
+/// settings, [`Presentation::binding`]); core binds it opaquely and the plane never sees the key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Presentation {
-    /// `PRESENT_HEADER`: the operator's key in a header, with its families. All-empty = bearer.
+    /// The operator's key in a header, with its families. All-empty = bearer.
     Header {
-        /// DA_KEY_HEADER: the header the operator's key travels in (`None` = `Authorization: Bearer`).
+        /// The header the operator's key travels in (`None` = `Authorization: Bearer`).
         key_header: Option<&'static str>,
-        /// DA_OWN_HEADER: the header for the operator's own key when it differs.
+        /// The header for the operator's own key when it differs.
         own_header: Option<&'static str>,
-        /// DA_PASSTHROUGH_HEADER: a passthrough caller's credential (`None` = bearer).
+        /// A passthrough caller's credential (`None` = bearer).
         passthrough_header: Option<&'static str>,
-        /// DA_FAMILY: `(key prefix, header, trim_start)`; an empty header is a bearer.
+        /// `(key prefix, header, trim_start)`; an empty header is a bearer.
         families: &'static [(&'static str, &'static str, bool)],
     },
-    /// `PRESENT_SIGN` (`request-signature`): the signing service, the DNS labels of the upstream host
-    /// after which the region label sits, and the region when none does.
+    /// A request signature: the signing service, the DNS labels of the upstream host after which the
+    /// region label sits, and the region when none does (the signer reads the region from the host).
     Sign {
-        /// DA_SIGN_SERVICE.
+        /// The signing service name.
         service: &'static str,
-        /// DA_REGION_AFTER.
+        /// The host labels after which the region label sits.
         region_after: &'static [&'static str],
-        /// DA_REGION_DEFAULT.
+        /// The region when no such label exists.
         region_default: &'static str,
     },
+}
+
+/// The style word of a key presented as `Authorization: Bearer` (auth-kind outbound vocabulary).
+pub(crate) const STYLE_BEARER: &str = "bearer";
+/// The style word of a key presented in a named header.
+pub(crate) const STYLE_API_KEY: &str = "api-key";
+/// The style word of a SigV4 request signature.
+pub(crate) const STYLE_SIGV4: &str = "sigv4";
+
+/// A JSON string literal (RFC 8259 escaping of what a describe TEXT may hold).
+fn quote(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if u32::from(c) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// `{"header":"<h>"}`, or `{}` for none.
+fn header_object(out: &mut String, header: Option<&str>) {
+    out.push('{');
+    if let Some(h) = header {
+        out.push_str("\"header\":");
+        quote(out, h);
+    }
+    out.push('}');
+}
+
+impl Presentation {
+    /// The default outbound binding of a keyed provider entry speaking `protocol`: the style word and its
+    /// settings JSON, byte for byte what core derived from the 1.5 typed row (key order as written here).
+    /// A header row is `bearer` without a key header, else `api-key`; a signing row is `sigv4` with the
+    /// service and the host-label rule the signer applies (`region_after`, `region_default`).
+    pub(crate) fn binding(&self, protocol: &str) -> (&'static str, String) {
+        let mut s = String::from("{");
+        match *self {
+            Presentation::Header {
+                key_header,
+                own_header,
+                passthrough_header,
+                families,
+            } => {
+                if let Some(h) = key_header {
+                    s.push_str("\"header\":");
+                    quote(&mut s, h);
+                    s.push(',');
+                }
+                s.push_str("\"own\":");
+                header_object(&mut s, own_header);
+                s.push_str(",\"passthrough\":");
+                header_object(&mut s, passthrough_header);
+                s.push_str(",\"families\":[");
+                for (i, &(prefix, header, trim_start)) in families.iter().enumerate() {
+                    if i > 0 {
+                        s.push(',');
+                    }
+                    s.push_str("{\"prefix\":");
+                    quote(&mut s, prefix);
+                    if !header.is_empty() {
+                        s.push_str(",\"header\":");
+                        quote(&mut s, header);
+                    }
+                    if trim_start {
+                        s.push_str(",\"trim_start\":true");
+                    }
+                    s.push('}');
+                }
+                s.push_str("],\"protocol\":");
+                quote(&mut s, protocol);
+                s.push('}');
+                let style = if key_header.is_some() {
+                    STYLE_API_KEY
+                } else {
+                    STYLE_BEARER
+                };
+                (style, s)
+            }
+            Presentation::Sign {
+                service,
+                region_after,
+                region_default,
+            } => {
+                s.push_str("\"service\":");
+                quote(&mut s, service);
+                s.push_str(",\"region_after\":[");
+                for (i, label) in region_after.iter().enumerate() {
+                    if i > 0 {
+                        s.push(',');
+                    }
+                    quote(&mut s, label);
+                }
+                s.push_str("],\"region_default\":");
+                quote(&mut s, region_default);
+                s.push('}');
+                (STYLE_SIGV4, s)
+            }
+        }
+    }
 }
 
 /// The bearer presentation: a header row naming nothing.
