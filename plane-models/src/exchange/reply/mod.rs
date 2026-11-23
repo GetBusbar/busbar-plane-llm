@@ -454,12 +454,12 @@ impl Reply {
                 }
             }
             State::Whole { status, body, head } => {
-                body.extend_from_slice(bytes);
-                if body.len() > ctx.translate_cap {
+                if bytes.len() > ctx.translate_cap.saturating_sub(body.len()) {
                     self.state = State::Done;
                     let w = whole::over_cap(host, ctx.arrived.dialect);
                     return answered(w.answer, Units::default(), Verdict::Hard, None);
                 }
+                body.extend_from_slice(bytes);
                 if !last {
                     return pending();
                 }

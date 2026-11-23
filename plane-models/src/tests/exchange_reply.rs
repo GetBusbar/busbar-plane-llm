@@ -777,23 +777,23 @@ fn a_reply_relays_a_stream_piece_by_piece() {
     );
 }
 
-/// A whole answer: nothing for the caller until the last piece, then the head, the translated
-/// body, the usage and `Ok`; over the cap, the caller's 500 at once.
+/// A whole answer exactly at the translation cap yields nothing until the last piece, then the
+/// head, the translated body, the usage and `Ok`.
 #[test]
 fn a_reply_takes_a_whole_answer_whole() {
     let arrived = arrival("openai", false);
     let lane = lane("cohere");
+    let (_, far) = native_answers("cohere")
+        .into_iter()
+        .next()
+        .expect("an answer");
     let ctx = ReplyCtx {
         arrived: &arrived,
         lane: &lane,
         intent: stream_intent(chat_handler("openai"), arrived.parsed.as_ref()),
         caller_owned: false,
-        translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+        translate_cap: far.len(),
     };
-    let (_, far) = native_answers("cohere")
-        .into_iter()
-        .next()
-        .expect("an answer");
     let head: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
     let mut reply = Reply::new(HOST, &ctx, 200, head);
     let (a, b) = far.split_at(far.len() / 2);
