@@ -261,12 +261,10 @@ struct Rewrite {
 
 /// A rewrite as it crosses: the hook's `{messages, tools}`.
 fn read_rewrite(rewrite: &[u8]) -> Option<Rewrite> {
-    let v: Value = serde_json::from_slice(rewrite).ok()?;
-    let list = |k: &str| {
-        v.get(k)
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
+    let mut v: Value = serde_json::from_slice(rewrite).ok()?;
+    let mut list = |k: &str| match v.get_mut(k).map(Value::take) {
+        Some(Value::Array(items)) => items,
+        _ => Vec::new(),
     };
     Some(Rewrite {
         messages: list("messages"),
@@ -299,19 +297,15 @@ pub fn apply_rewrite_keeping(
         return None;
     }
 
-    let mut set = Vec::new();
+    let mut edits = Vec::new();
     for (key, value) in obj.iter() {
         if before.get(key) != Some(value) {
-            set.push((
+            edits.push(spans::Edit::Set(
                 key.as_str(),
-                crate::codec::json::legacy::to_vec(value).ok()?,
+                crate::codec::json::legacy::to_vec(value).ok()?.into(),
             ));
         }
     }
-    let mut edits: Vec<spans::Edit<'_>> = set
-        .iter()
-        .map(|(key, raw)| spans::Edit::Set(key, raw.as_slice().into()))
-        .collect();
     edits.extend(
         before
             .keys()
