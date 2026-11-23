@@ -680,24 +680,16 @@ pub trait StreamFraming: Send {
         None
     }
 
-    /// Combined-stop-delta seam (Bedrock ingress), called on a combined
-    /// `MessageDelta{stop_reason: Some, usage}`.
-    fn on_combined_stop_delta(
+    /// Whether to write a message delta after folding its usage into the stream totals.
+    fn emit_message_delta(&mut self, _has_stop_reason: bool) -> bool {
+        true
+    }
+
+    /// Finish seam, called on clean end of stream with the final folded usage.
+    fn on_finish(
         &mut self,
-        _stop_reason: crate::codec::ir::IrStopReason,
-        _stop_sequence: Option<String>,
-        _usage: &crate::codec::ir::IrUsage,
-    ) -> Option<Vec<crate::codec::ir::IrStreamEvent>> {
-        None
-    }
-
-    /// Usage-only-delta seam (Bedrock ingress), called for a trailing `MessageDelta{stop_reason:
-    fn on_usage_only_delta(&mut self) -> Option<bool> {
-        None
-    }
-
-    /// Finish seam (Bedrock ingress), called once at end of stream. `Some(event)` when a `metadata`
-    fn on_finish(&mut self) -> Option<crate::codec::ir::IrStreamEvent> {
+        _usage: Option<&crate::codec::ir::IrUsage>,
+    ) -> Option<crate::codec::ir::IrStreamEvent> {
         None
     }
 
@@ -811,7 +803,11 @@ impl EmittedBlockIndices {
     }
 
     pub(crate) fn wire(&self, index: usize) -> usize {
-        self.indices.get(&index).copied().unwrap_or(index)
+        self.mapped(index).unwrap_or(index)
+    }
+
+    pub(crate) fn mapped(&self, index: usize) -> Option<usize> {
+        self.indices.get(&index).copied()
     }
 
     pub(crate) fn finish(&mut self) {

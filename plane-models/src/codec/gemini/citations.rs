@@ -235,6 +235,8 @@ struct PartSpan {
 /// Private Gemini stream state: the wire's global chunk registry and Part-to-answer coordinates.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct GeminiCitationState {
+    /// Last text index and answer-relative start after its active index was retired.
+    pub(super) last_closed_text: Option<(usize, usize)>,
     chunks: Vec<serde_json::Value>,
     supports: std::collections::BTreeSet<String>,
     parts: std::collections::BTreeMap<usize, Vec<PartSpan>>,

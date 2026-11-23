@@ -590,12 +590,13 @@ impl ProtocolReader for GeminiReader {
                 let (target, start) = c
                     .start_index
                     .and_then(|start| state.gemini_citations.owner(start))
-                    .unwrap_or_else(|| {
-                        (
-                            state.text_index.unwrap_or(usize::MAX),
-                            state.text_block_start,
-                        )
-                    });
+                    .or_else(|| {
+                        state
+                            .text_index
+                            .map(|index| (index, state.text_block_start))
+                    })
+                    .or(state.gemini_citations.last_closed_text)
+                    .unwrap_or((usize::MAX, state.text_block_start));
                 let block_start = i64::try_from(start).unwrap_or(i64::MAX);
                 if block_start > 0 {
                     c.start_index = c.start_index.map(|s| (s - block_start).max(0));
@@ -791,8 +792,12 @@ fn close_open_blocks(
     }
     if state.text_block_open {
         state.text_block_open = false;
-        let ti = state.text_index.take().unwrap_or(0);
-        out.push(IrStreamEvent::BlockStop { index: ti });
+        let index = state.text_index.take();
+        state.gemini_citations.last_closed_text =
+            index.map(|index| (index, state.text_block_start));
+        out.push(IrStreamEvent::BlockStop {
+            index: index.unwrap_or(0),
+        });
     }
     for oai_idx in std::mem::take(&mut state.open_tools) {
         out.push(IrStreamEvent::BlockStop { index: oai_idx });

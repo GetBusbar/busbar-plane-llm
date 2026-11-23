@@ -6,6 +6,7 @@
 
 use crate::codec::dialect::{parse_sse_frame, write_sse_frame, SSE_DONE_FRAME, SSE_DONE_SENTINEL};
 use crate::codec::framework::STREAM_ABORT_DETAIL;
+use crate::codec::ir::{IrDelta, IrStreamEvent};
 use crate::codec::protocol::{find_frame_terminator, IrError};
 
 use super::proto_codec::{protocol_for, Protocol, SameProtoEdit, StreamFraming, ToolIdRemap};
@@ -40,8 +41,9 @@ pub struct StreamTranslate {
     /// Per-stream ingress-keyed framing state. The protocol-specific stream-shape decisions (OpenAI
     /// per-chunk identity replay and `include_usage` un-fold, Bedrock messageStop/metadata deferral
     /// and finish flush) live behind this vtable in the owning protocol's module
-    /// ([`StreamFraming`]), so the translator names no wire quirk.
+    /// ([`StreamFraming`]).
     framing: Box<dyn StreamFraming>,
+    bedrock_gemini: Option<crate::codec::bedrock::gemini_stream::GeminiStream>,
     /// Cross-protocol tool-id native remap: reshapes each egress `tool_use` id (OpenAI `call_…`) to
     /// the ingress client's native shape (Anthropic `toolu_…`) so a foreign id never reaches the
     /// client.
@@ -81,9 +83,7 @@ pub struct StreamTranslate {
         Option<crate::codec::ir::IrStopDetail>,
     )>,
     pending_stop: bool,
-    /// IR block indices whose BlockStart was translated and BlockStop has not. Anything left at the
-    /// terminal frame was never closed by the egress reader (truncated upstream, or a terminal branch
-    /// that does not drain every block, e.g. cohere `message-end` closes only text).
+    /// IR block indices whose BlockStart was translated and BlockStop has not.
     open_blocks: std::collections::BTreeMap<usize, bool>,
     /// The model a cross-protocol stream reports when the far end names none: the name the caller
     /// sent ([`StreamTranslate::set_reported_model`]). Never set on a same-protocol stream.
@@ -126,6 +126,8 @@ impl StreamTranslate {
             .is_some_and(|d| d.ingress_is_eventstream);
 
         let framing = ingress_proto.writer().new_stream_framing();
+        let bedrock_gemini = (ingress == "bedrock" && egress == "gemini")
+            .then(crate::codec::bedrock::gemini_stream::GeminiStream::default);
         Some(Self {
             ingress: ingress_proto,
             egress: egress_proto,
@@ -138,6 +140,7 @@ impl StreamTranslate {
             ingress_eventstream,
             started_at: None,
             framing,
+            bedrock_gemini,
             tool_id_remap: ToolIdRemap::default(),
 
             ir_already_prepared: false,
@@ -158,11 +161,14 @@ impl StreamTranslate {
         })
     }
 
-    /// The translator whose ingress writer bounds each per-item accumulator at `cap`: the
+    /// The translator whose encoding accumulators are bounded by `cap`, the
     /// translation cap the plane enforces (`limits.request_body_max_bytes`).
     #[must_use]
-    pub fn with_translate_cap(self, cap: usize) -> Self {
+    pub fn with_translate_cap(mut self, cap: usize) -> Self {
         self.ingress.writer().set_translate_cap(cap);
+        if let Some(staging) = &mut self.bedrock_gemini {
+            staging.cap = cap;
+        }
         self
     }
 
@@ -309,6 +315,7 @@ impl StreamTranslate {
         }
 
         if let crate::codec::ir::IrStreamEvent::Error(err) = &ev {
+            self.bedrock_gemini = None;
             self.close_failed_blocks(host, out);
             self.upstream_error = true;
             self.pending_terminal = None;
@@ -321,6 +328,9 @@ impl StreamTranslate {
         }
 
         if self.ingress_eventstream {
+            if self.encoding_failed {
+                return;
+            }
             if let crate::codec::ir::IrStreamEvent::Error(err) = &ev {
                 if let Some((exc_name, message)) =
                     self.ingress.writer().write_response_exception(host, err)
@@ -333,6 +343,36 @@ impl StreamTranslate {
             }
         }
 
+        let close_gemini_tool = if let Some(staging) = &mut self.bedrock_gemini {
+            ev = match staging.stage(ev) {
+                Ok(Some(event)) => event,
+                Ok(None) => return,
+                Err(()) => {
+                    self.bedrock_gemini = None;
+                    self.encoding_failed = true;
+                    let detail = "Bedrock response stream staging limit exceeded";
+                    self.terminal_error = Some(Cow::Borrowed(detail));
+                    if let Some(name) = self.framing.abort_exception_type() {
+                        out.extend_from_slice(&crate::codec::eventstream::encode_exception_frame(
+                            name, detail,
+                        ));
+                    }
+                    return;
+                }
+            };
+            // For a Gemini functionCall, one delta contains the entire argument object.
+            // Close an unstaged tool before any subsequent block is written.
+            match &ev {
+                IrStreamEvent::BlockDelta {
+                    index,
+                    delta: IrDelta::InputJsonDelta(_),
+                } => Some(*index),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
         if matches!(
             ev,
             crate::codec::ir::IrStreamEvent::MessageDelta {
@@ -341,34 +381,6 @@ impl StreamTranslate {
             } | crate::codec::ir::IrStreamEvent::MessageStop
         ) {
             self.close_open_blocks(host, out);
-        }
-
-        if let crate::codec::ir::IrStreamEvent::MessageDelta {
-            stop_reason: Some(reason),
-            usage,
-            stop_sequence,
-            stop_detail,
-        } = &ev
-        {
-            if let Some(mut events) =
-                self.framing
-                    .on_combined_stop_delta(*reason, stop_sequence.clone(), usage)
-            {
-                for emit in &mut events {
-                    if let crate::codec::ir::IrStreamEvent::MessageDelta {
-                        stop_reason: Some(_),
-                        stop_detail: d,
-                        ..
-                    } = emit
-                    {
-                        d.clone_from(stop_detail);
-                    }
-                }
-                for emit in &events {
-                    self.emit_ir_event(host, emit, out);
-                }
-                return;
-            }
         }
 
         if self.framing.folds_terminal_usage() {
@@ -409,22 +421,10 @@ impl StreamTranslate {
                 _ => {}
             }
         }
-        if let crate::codec::ir::IrStreamEvent::MessageDelta {
-            stop_reason: None, ..
-        } = &ev
-        {
-            if let Some(should_emit) = self.framing.on_usage_only_delta() {
-                if should_emit {
-                    self.emit_ir_event(host, &ev, out);
-                }
+        if let crate::codec::ir::IrStreamEvent::MessageDelta { stop_reason, .. } = &ev {
+            if self.message_stopped || !self.framing.emit_message_delta(stop_reason.is_some()) {
                 return;
             }
-        }
-
-        if self.message_stopped
-            && matches!(ev, crate::codec::ir::IrStreamEvent::MessageDelta { .. })
-        {
-            return;
         }
         if matches!(ev, crate::codec::ir::IrStreamEvent::MessageStop) {
             self.message_stopped = true;
@@ -451,6 +451,9 @@ impl StreamTranslate {
 
         let is_message_start = matches!(ev, crate::codec::ir::IrStreamEvent::MessageStart { .. });
         self.emit_ir_event(host, &ev, out);
+        if let Some(index) = close_gemini_tool {
+            self.emit_ir_event(host, &IrStreamEvent::BlockStop { index }, out);
+        }
 
         if is_message_start && !self.encoding_failed {
             if let Some(frame) = self
@@ -754,8 +757,8 @@ impl StreamTranslate {
         }
     }
 
-    /// Close every block the egress reader left open. `mem::take` first so re-entrant
-    /// `emit_ir_event` calls cannot re-insert (idempotent).
+    /// Close every block awaiting a stop. `mem::take` first so re-entrant `emit_ir_event` calls
+    /// cannot re-insert (idempotent).
     fn close_open_blocks(&mut self, host: &dyn crate::codec::cells::CodecHost, out: &mut Vec<u8>) {
         for (index, _) in std::mem::take(&mut self.open_blocks) {
             self.emit_ir_event(
@@ -1092,13 +1095,13 @@ impl StreamTranslate {
     /// `feed()` is a no-op, and let `finish()` emit the ingress-native terminal error frame.
     fn abort(&mut self) {
         self.aborted = true;
+        self.bedrock_gemini = None;
         self.buf.clear();
         self.buf.shrink_to_fit();
         self.scanned = 0;
     }
 
-    /// Call once at end-of-stream. Returns the ingress terminator (OpenAI: `data: [DONE]\n\n`;
-    /// Anthropic: empty, `message_stop` already terminates).
+    /// Call once at end-of-stream to flush the ingress protocol's remaining frames.
     pub fn finish(&mut self, host: &dyn crate::codec::cells::CodecHost) -> Vec<u8> {
         let mut out: Vec<u8> = Vec::new();
 
@@ -1138,9 +1141,51 @@ impl StreamTranslate {
             return out;
         }
 
-        self.close_open_blocks(host, &mut out);
+        let bedrock_stop = if let Some(staging) = self.bedrock_gemini.take() {
+            let (first_index, blocks, stop_reason) = staging.finish();
+            for (slot, block) in blocks.into_iter().enumerate() {
+                let index = first_index + slot;
+                if let Some((block, refusal)) = block.start {
+                    self.emit_ir_event(
+                        host,
+                        &IrStreamEvent::BlockStart {
+                            index,
+                            block,
+                            refusal,
+                        },
+                        &mut out,
+                    );
+                }
+                for delta in block.deltas {
+                    self.emit_ir_event(host, &IrStreamEvent::BlockDelta { index, delta }, &mut out);
+                }
+                self.emit_ir_event(host, &IrStreamEvent::BlockStop { index }, &mut out);
+            }
+            stop_reason
+        } else {
+            None
+        };
 
-        if let Some(trailing) = self.framing.on_finish() {
+        self.close_open_blocks(host, &mut out);
+        if let Some(stop_reason) = bedrock_stop {
+            if self.framing.emit_message_delta(true) {
+                // Gemini's original usage was folded before staging. This delta only writes stop.
+                self.emit_ir_event(
+                    host,
+                    &IrStreamEvent::MessageDelta {
+                        stop_reason: Some(stop_reason),
+                        stop_sequence: None,
+                        stop_detail: None,
+                        usage: crate::codec::ir::IrUsage::default(),
+                    },
+                    &mut out,
+                );
+                self.message_stopped = true;
+                self.emit_ir_event(host, &IrStreamEvent::MessageStop, &mut out);
+            }
+        }
+
+        if let Some(trailing) = self.framing.on_finish(self.last_usage.as_ref()) {
             self.emit_ir_event(host, &trailing, &mut out);
         }
 
