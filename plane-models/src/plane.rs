@@ -405,7 +405,10 @@ impl Plane for Llm {
             match what {
                 plane::RENDER_REFUSAL => {
                     let refusal = refusal_of(arg.get())?;
+                    // The head and path first (a caller's SigV4 head reads as Bedrock anywhere), then
+                    // the dialect the route itself states its refusals in, then the residual default.
                     let envelope = arrive::detect(req.path.get(), &fields)
+                        .or_else(|| crate::codec::registry::refusal_dialect(req.route))
                         .unwrap_or_else(|| envelope_for(req.path.get()));
                     let rendered = refuse::core_refusal(
                         &host,

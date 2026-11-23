@@ -837,3 +837,33 @@ fn the_plane_states_the_metric_words_of_core_s_series() {
         Some("Per-pool requests currently parked in the on_exhausted queue bounded wait (scrape-time)")
     );
 }
+
+/// A ROUTE THAT STATES ITS REFUSAL ENVELOPE NAMES THE DIALECT ITS REFUSALS WEAR: core renders an
+/// unverified caller's refusal through `render(RENDER_REFUSAL)` with no head the caller did not send,
+/// and the path ladder names only Bedrock's Converse and `invoke` operations, so the route's own
+/// dialect is what keeps InvokeModelWithResponseStream and CountTokens in Bedrock's 403 (PM
+/// D-ENGINE-OWNER-Q-2) instead of the residual default's 401. No other route names one.
+#[test]
+fn every_refusal_envelope_route_names_its_refusal_dialect() {
+    use crate::codec::registry::refusal_dialect;
+    for r in ROUTES {
+        assert_eq!(
+            refusal_dialect(r.id).is_some(),
+            r.refusal_envelope,
+            "{}",
+            r.path
+        );
+        if let Some(dialect) = refusal_dialect(r.id) {
+            assert_eq!(
+                crate::refusal::status_for(
+                    dialect,
+                    busbar_plugin_abi::fail::refused::R_AUTH_REQUIRED,
+                    401
+                ),
+                403,
+                "an unverified caller of {} hears Bedrock's 403",
+                r.path
+            );
+        }
+    }
+}

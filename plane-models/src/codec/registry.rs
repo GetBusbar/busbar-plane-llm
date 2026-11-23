@@ -216,6 +216,25 @@ pub(crate) const HEAD_SPANS: &[super::ir::surface::HeadRule] = &[
     ("x-api-key", None, None, &[]),
 ];
 
+/// The dialect a refusal on `route` is rendered in when neither its head nor its path names one: the
+/// dialect of a route that states its refusal envelope (`Route::refusal_envelope`). Bedrock's runtime
+/// operations are each that dialect's own, so a refusal on any of them wears Bedrock's words and status
+/// (403 to an unverified caller), never the residual default's. The path ladder alone names only the
+/// Converse and `invoke` operations (`bedrock::claims`), and an unverified caller presents no SigV4
+/// head, so InvokeModelWithResponseStream and CountTokens rest on this. `None` for every other route.
+pub(crate) fn refusal_dialect(route: u32) -> Option<&'static str> {
+    use super::ir::surface::id;
+    matches!(
+        route,
+        id::BEDROCK
+            | id::BEDROCK_INVOKE_STREAM
+            | id::BEDROCK_COUNT_TOKENS
+            | id::BEDROCK_CONVERSE
+            | id::BEDROCK_CONVERSE_STREAM
+    )
+    .then_some(bedrock::DECL.name)
+}
+
 use super::{carry::Hook, ir::IrRequest};
 use serde_json::Value;
 
