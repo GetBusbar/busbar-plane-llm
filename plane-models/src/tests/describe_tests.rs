@@ -609,6 +609,40 @@ fn the_admin_views_are_declared_with_their_fragment() {
     assert!(!ADMIN_OPENAPI.contains("\"security\""));
 }
 
+#[test]
+fn the_admin_models_schema_accepts_explicit_nulls_in_the_view() {
+    use serde_json::json;
+
+    let block = json!({
+        "models": {
+            "named": {
+                "provider": "p",
+                "protocol": null,
+                "upstream_model": null,
+                "default_max_tokens": null,
+                "max_concurrent": null,
+                "max_requests": 12,
+                "attempt_timeout_ms": null,
+                "reasoning": null,
+                "prompt_caching": null,
+                "resource": null
+            },
+            "inline": { "provider": null, "protocol": "openai" }
+        }
+    });
+    let settings = crate::settings::Settings::read(block.clone()).unwrap();
+    let mut view = settings.pools.models_view();
+    assert_eq!(view, block);
+
+    let fragment: serde_json::Value = serde_json::from_str(ADMIN_OPENAPI).unwrap();
+    let model_schema = &fragment["components"]["schemas"]["LlmModels"];
+    let validator = jsonschema::draft202012::new(model_schema).unwrap();
+    validator.validate(&view).unwrap();
+
+    view["models"]["named"]["max_requests"] = serde_json::Value::Null;
+    assert!(!validator.is_valid(&view));
+}
+
 /// THE DOCUMENTED SPANS ARE STATED (observability.md, request-path spans): `named`, `adhoc`,
 /// `gemini_ingress`, `bedrock_converse` and `bedrock_converse_stream` each on their route, the Anthropic
 /// Messages route none, and the two label facts `ingress` and `op` are declared (FK_LABEL) so core's
