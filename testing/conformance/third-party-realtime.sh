@@ -10,7 +10,7 @@
 # The realtime model defaults to `gpt-realtime`. It covers only POST /v1/realtime/client_secrets; its own text says
 # "WebSocket session behavior is not exercised". Legs: CONTROL (the tester against its own mockserver), NEGATIVE
 # CONTROL (the same server under a path it does not serve: every call 404, which must grade red), SUBJECT (the tester
-# against the engine, whose `streaming.session.model` lane is backed by that mockserver).
+# against the engine, whose `streams.session.model` member is on an openai_realtime provider at that mockserver).
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$here/third-party-lib.sh"
@@ -33,23 +33,20 @@ leg control "http://127.0.0.1:$UP/v1" fixture-only
 leg negative "http://127.0.0.1:$UP/not-served/v1" fixture-only
 
 tp_engine realtime "$DATA" "$ADMIN" \
-  "openai:
-  protocol: openai
+  "openai-realtime:
+  protocol: openai_realtime
   base_url: \"http://127.0.0.1:$UP\"
-  error_map: {}" \
+  auth: bearer" \
   "providers:
-  openai:
+  openai-realtime:
     api_key: none
-models:
-  gpt-realtime:
-    provider: openai
-    max_concurrent: 50
-streaming:
-  session:
-    model: gpt-realtime
+streams:
   insecure_transport: { accept: plaintext, reason: \"loopback conformance upstream\" }
-llm:
-  insecure_transport: { accept: plaintext, reason: \"loopback conformance upstream\" }"
+  models:
+    gpt-realtime:
+      provider: openai-realtime
+  session:
+    model: gpt-realtime"
 KEY=$(tp_mint "$ADMIN" '{"name":"conformance","group":"conformance","allowed_streams":["gpt-realtime"]}')
 [ -n "$KEY" ] || tp_die "the admin API minted no caller key"
 leg subject "http://127.0.0.1:$DATA/v1" "$KEY"

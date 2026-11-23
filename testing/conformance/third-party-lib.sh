@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Shared steps of the third-party judge launchers (third-party-anthropic.sh, third-party-cohere.sh,
-# third-party-realtime.sh): they run on the conformance build machine (the conformance-product job),
+# Shared steps of the third-party judge launchers (third-party-anthropic.sh, third-party-cohere.sh, third-party-openai-sdk.sh,
+# third-party-open-responses.sh, third-party-realtime.sh, third-party-llm-comply.sh): they run on the conformance build machine (the conformance-product job),
 # where a third party's suite runs AS ITS AUTHORS PROVIDE IT. Nothing here edits a judge: a launcher
 # stages the pinned source, boots the binary under test, and gives the judge an address and a key.
 #
@@ -110,6 +110,32 @@ EOF
   "${run[@]}" -d --name "$cn" "$TP_ENGINE_IMAGE" /busbar > /dev/null
   TP_CONTAINERS="$TP_CONTAINERS $cn"
   tp_wait_http "http://127.0.0.1:$data/livez" 60 || { docker logs "$cn" 2>&1 | tail -30 >&2; tp_die "the binary did not come up"; }
+}
+
+tp_pools() { # tp_pools <provider> <pool>[=<upstream model>] ...: the 1.6 model plane section in TP_POOLS, its grant in TP_GRANT
+  # The one shape every launcher writes (plane-llm docs/configuration.md; busbar-release drive.rs beranekio_blocks, the
+  # passing llm-openai subject): everything under the root `pools:` (1.6 has no root `models:` or `llm:`), the plane's
+  # acceptance of the plaintext loopback upstream, the lanes under `pools.models`, and one pool row per model the judge
+  # sends, whose one member is the lane `<pool>-lane` at <provider> sending <upstream model> (default: the pool name) on
+  # the wire. TP_GRANT is those pool names as JSON strings, comma-separated, for the caller key's `allowed_pools`. A
+  # launcher appends further keys of the section (`default_models:`) at two spaces of indent.
+  local provider=$1 a pool up lanes="" rows=""; shift
+  TP_GRANT=""
+  for a in "$@"; do
+    pool=${a%%=*}; up=${a#*=}
+    lanes="$lanes
+    $pool-lane:
+      provider: $provider
+      max_concurrent: 50
+      upstream_model: \"$up\""
+    rows="$rows
+  \"$pool\":
+    members: [{ model: $pool-lane }]"
+    TP_GRANT="$TP_GRANT${TP_GRANT:+,}\"$pool\""
+  done
+  TP_POOLS="pools:
+  insecure_transport: { accept: plaintext, reason: \"loopback conformance upstream\" }
+  models:$lanes$rows"
 }
 
 tp_mint() { # tp_mint <admin port> <json body>: the caller key on stdout
