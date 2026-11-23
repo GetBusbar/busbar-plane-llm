@@ -1,6 +1,7 @@
 //! Gemini `usageMetadata` → [`crate::codec::ir::IrUsage`].
 
 use super::*;
+use crate::codec::carry::{Dir, Word};
 use crate::codec::usage_count::{read_usage, CountRead, CountSlot, UsageCount};
 
 /// Gemini's usage counts, as data. `cachedContentTokenCount` is a slice inside `promptTokenCount`, so
@@ -81,15 +82,24 @@ pub(super) fn read_gemini_usage(
     usage.detail.create_time = read_gemini_create_time(data);
     usage.detail.by_modality = u.and_then(read_by_modality);
 
-    usage.detail.service_tier = u
-        .and_then(|u| u.get(FIELD_SERVICE_TIER))
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
+    usage.detail.service_tier = crate::codec::carry::read_word(
+        WORDS_SERVED_TIER,
+        u.and_then(|u| u.get(FIELD_SERVICE_TIER)),
+    );
     Ok(usage)
 }
 
 /// The `usageMetadata` member naming the tier that served the turn.
 pub(super) const FIELD_SERVICE_TIER: &str = "serviceTier";
+
+/// The response normalizes the actual serving tier to the shared response vocabulary.
+pub(super) const WORDS_SERVED_TIER: &[Word] = &[
+    ("standard", "standard", Dir::Both),
+    ("unspecified", "standard", Dir::Read),
+    ("standard", "default", Dir::Write),
+    ("flex", "flex", Dir::Both),
+    ("priority", "priority", Dir::Both),
+];
 
 /// The per-modality detail lists of `usageMetadata`, in the IR's input / output / cache order.
 pub(super) const MODALITY_LISTS: [&str; 3] = [
