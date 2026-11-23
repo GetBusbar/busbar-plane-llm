@@ -11,7 +11,8 @@
         "path": "/v1beta/interactions/run-1/cancel",
         "method": "POST",
         "content": "/steps/0/content/0/text",
-        "route": "/v1beta/interactions/{id}/cancel"
+        "route": "/v1beta/interactions/{id}/cancel",
+        "owns_record": true
       }
     }
   },

@@ -1198,7 +1198,12 @@ fn interactions_create_projects_the_native_prompt_only_when_requested() {
     let port = port(NATIVE);
     let heads = pairs(JSON);
     let body = br#"{"model":"gemini-pinned","input":"h\u00e9","system_instruction":"go","stream":true,"generation_config":{"max_output_tokens":17}}"#;
-    for flags in [p::RQ_PROJECT, 0] {
+    let continuation = br#"{"model":"gemini-pinned","input":"h\u00e9","system_instruction":"go","stream":true,"previous_interaction_id":"prior","generation_config":{"max_output_tokens":17}}"#;
+    for (flags, body, complete) in [
+        (p::RQ_PROJECT, body.as_slice(), 1),
+        (p::RQ_PROJECT, continuation.as_slice(), 0),
+        (0, body.as_slice(), 1),
+    ] {
         let req = PlaneIn {
             route: route::INTERACTIONS,
             flags,
@@ -1239,7 +1244,7 @@ fn interactions_create_projects_the_native_prompt_only_when_requested() {
             assert_eq!(facts[&fact::PJ_TOOL_COUNT], 0);
             assert_eq!(facts[&fact::PJ_STREAM], 1);
             assert_eq!(facts[&fact::PJ_MAX_TOKENS], 17);
-            assert_eq!(facts[&fact::PJ_TEXT_COMPLETE], 1);
+            assert_eq!(facts[&fact::PJ_TEXT_COMPLETE], complete);
             assert_eq!(
                 conversation.unwrap(),
                 serde_json::json!({

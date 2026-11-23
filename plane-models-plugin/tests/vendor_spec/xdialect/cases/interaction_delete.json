@@ -10,7 +10,8 @@
       "whole": {
         "path": "/v1beta/interactions/run-1",
         "method": "DELETE",
-        "route": "/v1beta/interactions/{id}"
+        "route": "/v1beta/interactions/{id}",
+        "owns_record": true
       }
     }
   },

@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The hook view of a body the operation's reader refuses, read off the raw body. The projection
-//! never fails: a turn whose role no reader knows (`role: "wizard"`) is screened under its own
-//! role and the request goes on.
+//! Request facts for hooks. The text profile exposes its typed prompt directly. A chat request
+//! its reader refuses still exposes the screenable portions of its raw body.
 
 use std::borrow::Cow;
 

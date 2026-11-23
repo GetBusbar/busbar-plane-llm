@@ -549,7 +549,12 @@ pub fn request(
                     create.previous_interaction_id.is_none(),
                     create.stream,
                 );
-                super::put_projection(out, create.model.as_str(), &view, 0)?;
+                super::put_projection(
+                    out,
+                    create.model.as_str(),
+                    &view,
+                    u64::from(view.has_tools),
+                )?;
             }
             native.body = bytes::Bytes::copy_from_slice(body);
             let opt_in = opt_in.clone();

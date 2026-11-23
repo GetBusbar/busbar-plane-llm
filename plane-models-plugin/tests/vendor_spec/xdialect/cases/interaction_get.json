@@ -11,7 +11,8 @@
         "path": "/v1beta/interactions/run-1",
         "method": "GET",
         "content": "/steps/0/content/0/text",
-        "route": "/v1beta/interactions/{id}"
+        "route": "/v1beta/interactions/{id}",
+        "owns_record": true
       }
     },
     "anthropic": {
@@ -23,7 +24,8 @@
         "path": "/v1beta/interactions/run-1",
         "method": "GET",
         "content": "/steps/0/content/0/text",
-        "route": "/v1beta/interactions/{id}"
+        "route": "/v1beta/interactions/{id}",
+        "owns_record": false
       }
     },
     "openai": {
@@ -35,7 +37,8 @@
         "path": "/v1beta/interactions/run-1",
         "method": "GET",
         "content": "/steps/0/content/0/text",
-        "route": "/v1beta/interactions/{id}"
+        "route": "/v1beta/interactions/{id}",
+        "owns_record": false
       }
     },
     "responses": {
@@ -47,7 +50,8 @@
         "path": "/v1beta/interactions/run-1",
         "method": "GET",
         "content": "/steps/0/content/0/text",
-        "route": "/v1beta/interactions/{id}"
+        "route": "/v1beta/interactions/{id}",
+        "owns_record": false
       }
     },
     "bedrock": {
@@ -59,7 +63,8 @@
         "path": "/v1beta/interactions/run-1",
         "method": "GET",
         "content": "/steps/0/content/0/text",
-        "route": "/v1beta/interactions/{id}"
+        "route": "/v1beta/interactions/{id}",
+        "owns_record": false
       }
     },
     "cohere": {
@@ -71,7 +76,8 @@
         "path": "/v1beta/interactions/run-1",
         "method": "GET",
         "content": "/steps/0/content/0/text",
-        "route": "/v1beta/interactions/{id}"
+        "route": "/v1beta/interactions/{id}",
+        "owns_record": false
       }
     }
   },

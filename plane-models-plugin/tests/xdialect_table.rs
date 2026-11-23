@@ -215,6 +215,7 @@ struct Table {
     cells: Vec<Cell>,
     cases: BTreeMap<String, Case>,
     shapes: Shapes,
+    native_settings: Vec<u8>,
 }
 
 fn table() -> Table {
@@ -239,6 +240,7 @@ fn table() -> Table {
         cells,
         cases,
         shapes,
+        native_settings: native::settings(),
     }
 }
 
@@ -520,6 +522,27 @@ fn native_surfaces_decide_every_caller() {
             );
         }
     }
+    let mut native_routes = BTreeSet::new();
+    for cell in &table.cells {
+        if native_owner(&cell.op).is_some() && matches!(cell.expect, Expect::Served) {
+            let side = &table.cases[&cell.case].raw["caller"][&cell.caller][cell.mode.word()];
+            let path = side["path"].as_str().unwrap().split('?').next().unwrap();
+            let route = side["route"].as_str().unwrap_or(path);
+            native_routes.insert((side["method"].as_str().unwrap_or("POST"), route, cell.mode));
+        }
+    }
+    assert_eq!(
+        native_routes,
+        BTreeSet::from([
+            ("POST", "/v1beta/interactions", Mode::Whole),
+            ("POST", "/v1beta/interactions", Mode::Stream),
+            ("GET", "/v1beta/interactions/{id}", Mode::Whole),
+            ("GET", "/v1beta/interactions/{id}", Mode::Stream),
+            ("DELETE", "/v1beta/interactions/{id}", Mode::Whole),
+            ("POST", "/v1beta/interactions/{id}/cancel", Mode::Whole),
+            ("POST", "/v1/llm/webhooks/openai", Mode::Whole),
+        ])
+    );
 }
 
 /// What the rows miss or misstate against the plane's declared surface.
@@ -1590,9 +1613,7 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
 
     let native = native_owner(&cell.op).is_some();
     let port = if native {
-        port(&native::settings(
-            side["body"]["model"].as_str().unwrap_or("gemini-2.5-pro"),
-        ))
+        port(&table.native_settings)
     } else {
         port(br#"{"format": 2}"#)
     };
@@ -1633,7 +1654,22 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
         session: Some(session),
     };
     if native {
-        if let Err(why) = native::admit(&mut flight, &mut door, cell) {
+        if cell.op == "webhook"
+            && (door.native.opened_work() || door.projected || door.status.is_none())
+        {
+            return (
+                vec![fault(
+                    3,
+                    "the webhook must answer locally without opening work or projecting content",
+                )],
+                None,
+            );
+        }
+        if let Err(why) = native::admit(
+            &mut flight,
+            &mut door,
+            side["owns_record"].as_bool().unwrap_or(false),
+        ) {
             return (vec![fault(3, why)], None);
         }
         if door.status.is_some() {
@@ -1657,9 +1693,9 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
                         || read.projected
                         || read.status != Some(200)
                         || serde_json::from_slice::<Value>(&read.body).ok().as_ref()
-                            != side.get("local_answer")
+                            != Some(&side["local_answer"])
                     {
-                        faults.push(fault(3, "expected the signed receiver’s local acknowledgement without hook facts"));
+                        faults.push(fault(3, "expected the signed delivery to be acknowledged locally without hook facts"));
                     }
                 }
             }

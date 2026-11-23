@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! Core's work, caller-scoped lookup and observation answers for the native cells.
-use super::{Cell, Flight, Told};
+use super::{Flight, Told};
 use busbar_plugin_abi::plane as p;
 use busbar_plugin_abi::records::Reply;
 use busbar_ports::codec::plane::{encode_lookup_hits, encode_observed, encode_work_answers};
@@ -10,12 +10,24 @@ use busbar_ports::plane::{ObservedAnswer, PlaneOut, WorkAnswer};
 use serde_json::json;
 use std::collections::BTreeMap;
 
-pub(super) fn settings(model: &str) -> Vec<u8> {
+/// Use exactly the opt-ins configured in the matrix deployment.
+pub(super) fn settings() -> Vec<u8> {
+    fn yaml(bytes: &[u8]) -> serde_json::Value {
+        let tree = busbar_plugin_test::spec::tree("deploy.yaml", bytes).expect("matrix deployment");
+        serde_json::from_str(&tree.to_string()).expect("deployment as JSON")
+    }
+    let deploy = yaml(include_bytes!("deploy.yaml"));
+    let config = yaml(
+        deploy["config"]
+            .as_str()
+            .expect("deployment config")
+            .as_bytes(),
+    );
+    let pools = &config["pools"];
     serde_json::to_vec(&json!({
-        "format": 2,
-        "interactions": {"models": {(model): {"account_namespace": "matrix", "pricing_modes": ["standard"]}}},
-        "webhooks": {"openai_responses": true}
-    })).expect("native settings are JSON")
+        "format": 2, "interactions": pools["interactions"], "webhooks": pools["webhooks"]
+    }))
+    .expect("native settings are JSON")
 }
 
 #[derive(Default, Debug)]
@@ -28,6 +40,13 @@ pub(super) struct Intents {
 }
 
 impl Intents {
+    pub(super) fn opened_work(&self) -> bool {
+        self.work.is_some()
+            || self.scope.is_some()
+            || self.lookup.is_some()
+            || !self.receipts.is_empty()
+    }
+
     pub(super) fn take(&mut self, out: PlaneOut<'_>) {
         match out {
             PlaneOut::Work {
@@ -63,14 +82,14 @@ impl Intents {
     }
 }
 
-pub(super) fn admit(flight: &mut Flight, door: &mut Told, cell: &Cell) -> Result<(), String> {
+pub(super) fn admit(flight: &mut Flight, door: &mut Told, owns_record: bool) -> Result<(), String> {
     let scope = [7; 32];
     if let Some(key) = &door.native.lookup {
         let mut reply = Reply::new();
         if key.as_slice() != b"ix/run-1" {
             return Err(format!("unexpected stored interaction lookup {key:?}"));
         }
-        if cell.caller == "gemini" {
+        if owns_record {
             let record = serde_json::to_vec(&json!({
                 "v":1, "model":"gemini-2.5-pro", "upstream":"far-gemini", "wire_model":"gemini-2.5-pro",
                 "account_namespace":"matrix", "pricing_mode":"standard", "scope":"07".repeat(32),
