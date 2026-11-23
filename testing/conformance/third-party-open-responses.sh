@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Suite llm-open-responses: the Open Responses project's own compliance runner as a third-party judge, run AS ITS
-# AUTHORS PROVIDE IT on the conformance build machine (line `conf`, /srv/eb/conformance); never on a developer's Mac.
+# AUTHORS PROVIDE IT on the conformance build machine (the conformance-product job); never on a developer's Mac.
 #
 # Judge: github.com/openresponses/openresponses (Apache-2.0) at commit dce9ddb91921427c2ba06901c7dfaf0cc7056799 (the
 # repository has no release tag; commit and archive digest are pinned in judges.json), its own

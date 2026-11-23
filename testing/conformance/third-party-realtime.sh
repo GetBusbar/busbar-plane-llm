@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Suite voice-openai-realtime-secrets: the third-party judge for OpenAI Realtime ticket minting, run AS ITS AUTHORS
-# PROVIDE IT on the conformance build machine (line `conf`, /srv/eb/conformance).
+# PROVIDE IT on the conformance build machine (the conformance-product job).
 #
 # Judge: beranekio/openai-compatibility-tester @65fbb9b836e8f3ce417d10bca1b06a8a789eb528 (MIT; the pin and archive
 # digest of plane-models testing/external-compatibility/judges.json), built unmodified from its own source:

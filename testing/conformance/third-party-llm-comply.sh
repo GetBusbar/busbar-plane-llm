@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Suite llm-comply: Oaklight/llm-comply as an INDEPENDENT check of the Gemini generateContent and Gemini Interactions
-# dialects (and the three others it tests), run AS ITS AUTHORS PROVIDE IT on the conformance build machine (line `conf`,
-# /srv/eb/conformance); third-party suites are exempt from the no-Python rule only there, never on a developer's Mac.
+# dialects (and the three others it tests), run AS ITS AUTHORS PROVIDE IT in the conformance-product job (see third-party-lib.sh),
+# third-party suites are exempt from the no-Python rule only there, never on a developer's Mac.
 # It is NOT an established third-party suite (4 stars on 19 Nov 2026): the owner decides whether it may be shown as
 # third-party conformance. Until then the Gemini rows keep `no established third-party suite exists` and this result is
 # listed as an independent check (design flag 5: ASSESS, do not promote).
@@ -33,7 +33,7 @@ LC_URL=https://files.pythonhosted.org/packages/98/81/195f3fc977d02f627e012ea19d8
 FORMATS=(open-responses openai-chat anthropic google-genai google-interactions)
 MODEL=gpt-4o-mini
 
-export PATH="/srv/eb/conformance/uv/bin:$PATH" UV_CACHE_DIR="/srv/eb/conformance/uv/cache"
+tp_uv
 L="$TP_HOME/llm-comply"; mkdir -p "$L"
 w="$L/llm_comply-$LC_VERSION-py3-none-any.whl"
 [ -f "$w" ] || curl -fsSL --max-time 120 -o "$w" "$LC_URL"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Suite llm-cohere-sdk: the third-party judge for the Cohere dialect, run AS ITS AUTHORS PROVIDE IT on the conformance
-# build machine (line `conf`, /srv/eb/conformance). Third-party suites are exempt from the no-Python rule only there.
+# build machine (the conformance-product job). Third-party suites are exempt from the no-Python rule only there.
 #
 # Judge: cohere-ai/cohere-python 7.3.3 (9e042ec65c7b9620b6b0566e55d129649d165b8a, MIT; Fern), its own
 #   CO_API_URL=<address> CO_API_KEY=<key> poetry run pytest -rP \
@@ -20,7 +20,8 @@ tp_setup "${CONFORMANCE_SUITE:-llm-cohere-sdk}"
 SDK="$TP_HOME/src/cohere"
 SDK=$(tp_source cohere-python "$SDK" https://github.com/cohere-ai/cohere-python 9e042ec65c7b9620b6b0566e55d129649d165b8a)
 tp_beranekio
-export PATH="$TP_HOME/tools/bin:/srv/eb/conformance/uv/bin:$PATH" UV_CACHE_DIR="/srv/eb/conformance/uv/cache"
+tp_uv cohere-python
+export PATH="$TP_HOME/tools/bin:$PATH"
 export UV_TOOL_DIR="$TP_HOME/tools/uv" UV_TOOL_BIN_DIR="$TP_HOME/tools/bin"
 export POETRY_CACHE_DIR="$TP_HOME/tools/poetry-cache" POETRY_VIRTUALENVS_PATH="$TP_HOME/tools/poetry-venvs"
 command -v poetry > /dev/null || uv tool install poetry > "$CONFORMANCE_OUT/poetry-install.log" 2>&1
