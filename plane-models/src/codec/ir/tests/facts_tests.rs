@@ -198,7 +198,7 @@ fn tool_arguments_and_results_carry_the_turn_they_belong_to() {
                 vec![IrBlock::ToolUse {
                     id: "c1".to_string(),
                     name: "search".to_string(),
-                    input: json!({"q": "ARGUMENT PAYLOAD"}),
+                    input: json!({"q": "ARGUMENT PAYLOAD"}).into(),
                     cache_control: None,
                     thought_signature: None,
                 }],

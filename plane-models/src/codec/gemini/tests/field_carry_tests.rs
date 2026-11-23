@@ -333,7 +333,7 @@ fn gemini_request_content_parts_survive() {
     assert!(
         model_turn.iter().any(|b| matches!(
             b, crate::codec::ir::IrBlock::ToolUse { name, input, .. }
-            if name == "search" && input["q"] == "rust"
+            if name == "search" && crate::codec::json::legacy::tree(input.canon().raw())["q"] == "rust"
         )),
         "parts[].functionCall name+args must reach the IR ToolUse carrier"
     );

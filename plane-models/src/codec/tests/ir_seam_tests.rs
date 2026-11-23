@@ -1439,7 +1439,7 @@ fn cohere_writer_refuses_tools_and_citations_that_lose_ir_meaning() {
     let call = |id: &str, input: Value| IrBlock::ToolUse {
         id: id.into(),
         name: "f".into(),
-        input: tree::shared(&input),
+        input: tree::shared(&input).into(),
         cache_control: None,
         thought_signature: None,
     };

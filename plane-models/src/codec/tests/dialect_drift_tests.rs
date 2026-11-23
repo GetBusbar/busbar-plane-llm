@@ -80,7 +80,7 @@ fn value_projections_and_the_usage_strip_agree() {
     let doc = fixture();
     for r in rows(&doc, "tool_arguments_to_string") {
         assert_eq!(
-            tool_arguments_to_string(&tree::shared(&r["input"])),
+            tool_arguments_to_string(&tree::shared(&r["input"]).into()),
             r["arguments"]
         );
     }

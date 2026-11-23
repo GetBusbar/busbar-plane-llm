@@ -807,7 +807,7 @@ fn streamed_tool_arguments_use_the_buffered_object_coercion() {
             content: vec![crate::codec::ir::IrBlock::ToolUse {
                 id: "call_args".into(),
                 name: "f".into(),
-                input,
+                input: input.into(),
                 cache_control: None,
                 thought_signature: None,
             }],
@@ -2608,7 +2608,9 @@ fn test_read_response_zero_arg_function_call_input_is_empty_object_not_null() {
         .read_response(crate::codec::test_host::HOST, &body)
         .expect("read_response");
     let input = ir.content.iter().find_map(|b| match b {
-        crate::codec::ir::IrBlock::ToolUse { input, .. } => Some(input.clone()),
+        crate::codec::ir::IrBlock::ToolUse { input, .. } => {
+            Some(crate::codec::json::legacy::tree(input.canon().raw()))
+        }
         _ => None,
     });
     assert_eq!(
@@ -3089,7 +3091,7 @@ fn test_write_response_tool_use_maps_to_stop() {
             thought_signature: None,
             id: "call_1".to_string(),
             name: "get_weather".to_string(),
-            input: serde_json::json!({"city": "SF"}),
+            input: serde_json::json!({"city": "SF"}).into(),
             cache_control: None,
         }],
         stop_reason: Some(crate::codec::ir::IrStopReason::ToolUse),
@@ -3521,7 +3523,7 @@ fn test_assistant_tool_use_stays_model_role() {
                 thought_signature: None,
                 id: "call_1".to_string(),
                 name: "get_weather".to_string(),
-                input: serde_json::json!({ "city": "SF" }),
+                input: serde_json::json!({ "city": "SF" }).into(),
                 cache_control: None,
             }],
         }],
@@ -3719,7 +3721,7 @@ fn test_write_request_cross_protocol_function_response_name_matches_call() {
                     thought_signature: None,
                     id: synthetic_id.clone(),
                     name: "get_weather".to_string(),
-                    input: serde_json::json!({ "city": "SF" }),
+                    input: serde_json::json!({ "city": "SF" }).into(),
                     cache_control: None,
                 }],
             },
@@ -3962,7 +3964,7 @@ fn test_tool_use_array_input_coerced_to_object_args() {
         thought_signature: None,
         id: "call_1".to_string(),
         name: "do_thing".to_string(),
-        input: serde_json::json!([1, 2, 3]),
+        input: serde_json::json!([1, 2, 3]).into(),
         cache_control: None,
     };
 
@@ -4018,7 +4020,7 @@ fn test_tool_use_object_input_passes_through_unchanged() {
             thought_signature: None,
             id: "call_1".to_string(),
             name: "do_thing".to_string(),
-            input: serde_json::json!({"city": "SF", "unit": "C"}),
+            input: serde_json::json!({"city": "SF", "unit": "C"}).into(),
             cache_control: None,
         }],
         stop_reason: Some(crate::codec::ir::IrStopReason::ToolUse),
@@ -5887,7 +5889,7 @@ fn test_outage_cross_protocol_tool_use_gets_sentinel_thought_signature() {
             content: vec![crate::codec::ir::IrBlock::ToolUse {
                 id: "call_1".to_string(),
                 name: "get_weather".to_string(),
-                input: serde_json::json!({"city": "SF"}),
+                input: serde_json::json!({"city": "SF"}).into(),
                 cache_control: None,
                 // No foreign protocol has a thoughtSignature concept to read — this is exactly
                 // what an OpenAI/Anthropic/etc. reader produces.
@@ -5944,7 +5946,7 @@ fn test_prepare_for_egress_does_not_overwrite_real_thought_signature() {
             content: vec![crate::codec::ir::IrBlock::ToolUse {
                 id: "call_1".to_string(),
                 name: "get_weather".to_string(),
-                input: serde_json::json!({"city": "SF"}),
+                input: serde_json::json!({"city": "SF"}).into(),
                 cache_control: None,
                 thought_signature: Some("a-genuinely-real-signature".to_string()),
             }],
@@ -5989,7 +5991,7 @@ fn test_vertex_lane_gets_no_sentinel_thought_signature() {
             content: vec![crate::codec::ir::IrBlock::ToolUse {
                 id: "call_1".to_string(),
                 name: "get_weather".to_string(),
-                input: serde_json::json!({"city": "SF"}),
+                input: serde_json::json!({"city": "SF"}).into(),
                 cache_control: None,
                 thought_signature: None,
             }],
@@ -6033,14 +6035,14 @@ fn test_prepare_for_egress_fills_only_missing_signatures_in_parallel_calls() {
                 crate::codec::ir::IrBlock::ToolUse {
                     id: "call_1".to_string(),
                     name: "get_weather".to_string(),
-                    input: serde_json::json!({"city": "SF"}),
+                    input: serde_json::json!({"city": "SF"}).into(),
                     cache_control: None,
                     thought_signature: Some("only-the-first-is-signed".to_string()),
                 },
                 crate::codec::ir::IrBlock::ToolUse {
                     id: "call_2".to_string(),
                     name: "get_time".to_string(),
-                    input: serde_json::json!({"city": "SF"}),
+                    input: serde_json::json!({"city": "SF"}).into(),
                     cache_control: None,
                     thought_signature: None,
                 },
@@ -6097,7 +6099,7 @@ fn test_write_response_emits_real_signature_never_sentinel() {
         content: vec![crate::codec::ir::IrBlock::ToolUse {
             id: "call_1".to_string(),
             name: "get_weather".to_string(),
-            input: serde_json::json!({"city": "SF"}),
+            input: serde_json::json!({"city": "SF"}).into(),
             cache_control: None,
             thought_signature: Some("real-response-sig".to_string()),
         }],
@@ -6121,7 +6123,7 @@ fn test_write_response_emits_real_signature_never_sentinel() {
         content: vec![crate::codec::ir::IrBlock::ToolUse {
             id: "call_1".to_string(),
             name: "get_weather".to_string(),
-            input: serde_json::json!({"city": "SF"}),
+            input: serde_json::json!({"city": "SF"}).into(),
             cache_control: None,
             thought_signature: None,
         }],

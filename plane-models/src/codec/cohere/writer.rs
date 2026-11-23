@@ -414,8 +414,7 @@ impl CohereWriter {
                         id, name, input, ..
                     } = block
                     {
-                        let args_str = crate::codec::dialect::tool_arguments_to_string(input);
-                        tool_calls_arr.push(json!({ (keys::ID): id, (keys::TYPE): keys::FUNCTION, (keys::FUNCTION): { (keys::NAME): name, (keys::ARGUMENTS): args_str }}));
+                        tool_calls_arr.push(json!({ (keys::ID): id, (keys::TYPE): keys::FUNCTION, (keys::FUNCTION): crate::codec::dialect::function_call_value(name, input) }));
                     }
                 }
                 if !tool_calls_arr.is_empty() {
@@ -972,12 +971,13 @@ impl CohereWriter {
                 crate::codec::ir::IrBlock::ToolUse {
                     id, name, input, ..
                 } => {
-                    let bad_arguments = match input {
-                        serde_json::Value::String(arguments) => {
-                            crate::codec::json::parse_str::<Value>(arguments).is_err()
-                        }
-                        _ => false,
-                    };
+                    let bad_arguments = input.canon().raw().str().is_some_and(|arguments| {
+                        crate::codec::json::RawJson::capture_embedded(
+                            arguments,
+                            &mut crate::codec::wire::Scratch::default(),
+                        )
+                        .is_none()
+                    });
                     if id.is_empty() || name.is_empty() || bad_arguments {
                         return Err(response_projection_error());
                     }
@@ -1003,9 +1003,7 @@ impl CohereWriter {
                 crate::codec::ir::IrBlock::ToolUse {
                     id, name, input, ..
                 } => {
-                    let args_str = crate::codec::dialect::tool_arguments_to_string(input);
-
-                    tool_calls_arr.push(json!({ (keys::ID): id, (keys::TYPE): keys::FUNCTION, (keys::FUNCTION): { (keys::NAME): name, (keys::ARGUMENTS): args_str }}));
+                    tool_calls_arr.push(json!({ (keys::ID): id, (keys::TYPE): keys::FUNCTION, (keys::FUNCTION): crate::codec::dialect::function_call_value(name, input) }));
                 }
 
                 crate::codec::ir::IrBlock::Thinking {

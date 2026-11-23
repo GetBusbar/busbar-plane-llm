@@ -25,7 +25,7 @@ fn tool(input: Value) -> IrBlock {
     IrBlock::ToolUse {
         id: "toolu_1".into(),
         name: "weather".into(),
-        input,
+        input: input.into(),
         cache_control: None,
         thought_signature: None,
     }

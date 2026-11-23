@@ -313,7 +313,7 @@ fn request_and_snapshot_shape_stream_large_structured_content_counts() {
             content: vec![IrBlock::ToolUse {
                 id: "call".into(),
                 name: "tool".into(),
-                input: tree::shared(&data),
+                input: tree::shared(&data).into(),
                 cache_control: None,
                 thought_signature: None,
             }],

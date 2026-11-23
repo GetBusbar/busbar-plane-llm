@@ -652,7 +652,7 @@ fn anthropic_response_carries_every_spec_required_member_with_default_shapes() {
             crate::codec::ir::IrBlock::ToolUse {
                 id: "toolu_1".into(),
                 name: "f".into(),
-                input: serde_json::json!({}),
+                input: serde_json::json!({}).into(),
                 cache_control: None,
                 thought_signature: None,
             },
