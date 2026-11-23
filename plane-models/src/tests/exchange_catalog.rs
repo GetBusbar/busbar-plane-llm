@@ -18,7 +18,7 @@ fn head<'a>(pairs: &[(&'a str, &'a str)]) -> Vec<(&'a [u8], &'a [u8])> {
 }
 
 fn body(path: &str, pairs: &[(&str, &str)]) -> String {
-    let rendered = render_listing(path, &head(pairs), &[]);
+    let rendered = render_listing(crate::codec::test_host::HOST, path, &head(pairs), &[]);
     assert_eq!(rendered.status, 200, "{path} {pairs:?}");
     assert_eq!(
         rendered.fields,
@@ -51,7 +51,7 @@ fn an_empty_listing_is_the_previous_releases_bytes_in_each_dialect() {
 #[test]
 fn the_names_are_rendered_in_the_order_the_kernel_hands_them() {
     let names = ["pool-b".to_string(), "pool-a".to_string(), "m".to_string()];
-    let rendered = render_listing(BETA_PATH, &head(&[]), &names);
+    let rendered = render_listing(crate::codec::test_host::HOST, BETA_PATH, &head(&[]), &names);
     let value: Value = tree::read(&rendered.body);
     let got: Vec<&str> = value["models"]
         .as_array()
@@ -100,7 +100,7 @@ fn single_model_lookup_returns_only_a_caller_visible_model_object() {
         ("/v1/models/visible", "visible"),
         ("/v1/models/ft%3Amodel%3Atenant", "ft:model:tenant"),
     ] {
-        let answer = render_listing(path, &[], &names);
+        let answer = render_listing(crate::codec::test_host::HOST, path, &[], &names);
         assert_eq!(answer.status, 200);
         let body: Value = tree::read(&answer.body);
         assert_eq!(
@@ -109,7 +109,7 @@ fn single_model_lookup_returns_only_a_caller_visible_model_object() {
         );
     }
     for path in ["/v1/models/hidden", "/v1/models/"] {
-        let answer = render_listing(path, &[], &names);
+        let answer = render_listing(crate::codec::test_host::HOST, path, &[], &names);
         assert_eq!(answer.status, 404);
         let body: Value = tree::read(&answer.body);
         assert_eq!(body["error"]["code"], "model_not_found");
@@ -126,7 +126,12 @@ fn single_model_lookup_returns_only_a_caller_visible_model_object() {
 #[test]
 fn model_catalog_list_shape_is_the_previous_releases_per_dialect() {
     let names = ["pool-a".to_string(), "m1".to_string()];
-    let anthropic = render_listing(PATH, &head(&[("anthropic-version", "2023-06-01")]), &names);
+    let anthropic = render_listing(
+        crate::codec::test_host::HOST,
+        PATH,
+        &head(&[("anthropic-version", "2023-06-01")]),
+        &names,
+    );
     assert_eq!(
         String::from_utf8(anthropic.body).unwrap(),
         concat!(
@@ -135,14 +140,14 @@ fn model_catalog_list_shape_is_the_previous_releases_per_dialect() {
             r#""first_id":"pool-a","has_more":false,"last_id":"m1"}"#
         )
     );
-    let gemini = render_listing(BETA_PATH, &head(&[]), &names);
+    let gemini = render_listing(crate::codec::test_host::HOST, BETA_PATH, &head(&[]), &names);
     let value: Value = tree::read(&gemini.body);
     assert_eq!(
         value["models"][0],
         json!({"name": "models/pool-a", "displayName": "pool-a",
                "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]})
     );
-    let openai = render_listing(PATH, &head(&[]), &names);
+    let openai = render_listing(crate::codec::test_host::HOST, PATH, &head(&[]), &names);
     let value: Value = tree::read(&openai.body);
     assert_eq!(value["object"], "list");
     assert_eq!(
@@ -158,7 +163,7 @@ fn anthropic_model_retrieval_uses_catalog_metadata_and_caller_visibility() {
         head(&[("anthropic-version", "2023-06-01")]),
         head(&[("x-api-key", "caller")]),
     ] {
-        let listing = render_listing(PATH, &fields, &names);
+        let listing = render_listing(crate::codec::test_host::HOST, PATH, &fields, &names);
         let listed: Value = tree::read(&listing.body);
         assert_eq!(listing.status, 200);
         assert_eq!(listed["data"].as_array().unwrap().len(), 1);
@@ -177,14 +182,29 @@ fn anthropic_model_retrieval_uses_catalog_metadata_and_caller_visibility() {
         ] {
             assert_eq!(model.get(key), Some(&json!(null)), "unknown {key}");
         }
-        let retrieved = render_listing("/v1/models/local%3Aalias", &fields, &names);
+        let retrieved = render_listing(
+            crate::codec::test_host::HOST,
+            "/v1/models/local%3Aalias",
+            &fields,
+            &names,
+        );
         assert_eq!(retrieved.status, 200);
         assert_eq!(tree::read(&retrieved.body), *model);
         for path in ["/v1/models/hidden", "/v1/models/"] {
-            assert_eq!(render_listing(path, &fields, &names).status, 404);
+            let missing = render_listing(crate::codec::test_host::HOST, path, &fields, &names);
+            assert_eq!(missing.status, 404);
+            let error: Value = tree::read(&missing.body);
+            assert_eq!(error["type"], "error");
+            assert_eq!(error["error"]["type"], "not_found_error");
         }
         assert_eq!(
-            render_listing("/v1/models/local%3Aalias", &fields, &[]).status,
+            render_listing(
+                crate::codec::test_host::HOST,
+                "/v1/models/local%3Aalias",
+                &fields,
+                &[]
+            )
+            .status,
             404
         );
     }
@@ -202,14 +222,27 @@ fn model_catalog_never_renders_a_name_the_kernel_did_not_hand_over() {
         (PATH, vec![("x-goog-api-key", "k")]),
         (BETA_PATH, vec![]),
     ] {
-        let text = String::from_utf8(render_listing(path, &head(&pairs), &shown).body).unwrap();
+        let text = String::from_utf8(
+            render_listing(crate::codec::test_host::HOST, path, &head(&pairs), &shown).body,
+        )
+        .unwrap();
         assert!(text.contains("allowed"), "{path} {pairs:?}");
         assert!(!text.contains("secret-pool"), "{path} {pairs:?}");
     }
-    let lookup = render_listing("/v1/models/secret-pool", &[], &shown);
+    let lookup = render_listing(
+        crate::codec::test_host::HOST,
+        "/v1/models/secret-pool",
+        &[],
+        &shown,
+    );
     assert_eq!(lookup.status, 404);
     let text = String::from_utf8(lookup.body).unwrap();
     assert!(!text.contains("allowed") && !text.contains("secret-pool"));
-    let empty = render_listing("/v1/models/allowed", &[], &[]);
+    let empty = render_listing(
+        crate::codec::test_host::HOST,
+        "/v1/models/allowed",
+        &[],
+        &[],
+    );
     assert_eq!(empty.status, 404);
 }

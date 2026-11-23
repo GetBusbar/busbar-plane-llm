@@ -441,15 +441,8 @@ impl Plane for Llm {
                         put_rendered(out, &rendered)?;
                         return Ok(());
                     }
-                    let listing = catalog::render_listing(req.path.get(), &fields, &names);
-                    put_rendered(
-                        out,
-                        &Rendered {
-                            status: listing.status,
-                            fields: listing.fields,
-                            body: listing.body,
-                        },
-                    )?;
+                    let listing = catalog::render_listing(&host, req.path.get(), &fields, &names);
+                    put_rendered(out, &listing)?;
                     Ok(())
                 }
                 _ => Err(Fail::unsupported()),

@@ -2148,6 +2148,7 @@ mod rehomed_answers {
             (502, "api_error"),
             (503, "overloaded"),
             (504, "timeout"),
+            (408, "timeout"),
             (400, "invalid_request_error"),
             (404, "invalid_request_error"),
         ] {
@@ -2159,7 +2160,11 @@ mod rehomed_answers {
     #[test]
     fn test_shape_cross_protocol_error_auth_kinds() {
         let body = br#"{"error":{"message":"nope"}}"#;
-        for (status, kind) in [(401, "authentication_error"), (403, "permission_error")] {
+        for (status, kind) in [
+            (401, "authentication_error"),
+            (403, "permission_error"),
+            (408, "timeout_error"),
+        ] {
             let far = FarError {
                 status,
                 head: JSON_HEAD,
@@ -3404,13 +3409,15 @@ mod rehomed_answers {
     fn a_far_end_errors_relay_is_the_engines() {
         let body = br#"{"error":{"message":"slow down"}}"#;
         let mut checked = 0;
-        for (status, kind) in [
+        let statuses = [
             (429u16, "rate_limit_error"),
             (500, "api_error"),
             (503, "overloaded"),
             (504, "timeout"),
+            (408, "timeout"),
             (529, "api_error"),
-        ] {
+        ];
+        for (status, kind) in statuses {
             for far in SIX {
                 for caller in SIX {
                     let far_error = FarError {
@@ -3445,7 +3452,7 @@ mod rehomed_answers {
                 }
             }
         }
-        assert_eq!(checked, 5 * 36);
+        assert_eq!(checked, statuses.len() * SIX.len() * SIX.len());
     }
 }
 
