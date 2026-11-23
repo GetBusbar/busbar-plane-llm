@@ -213,6 +213,8 @@ pub fn restate_error(head: HeadFields<'_>, body: Vec<u8>) -> Vec<u8> {
 #[derive(Debug, Default)]
 pub struct Transcoder {
     pending: Vec<u8>,
+    /// The server-sent events of the piece being re-framed, cleared per piece.
+    framed: Vec<u8>,
     ended: bool,
 }
 
@@ -223,11 +225,24 @@ impl Transcoder {
         Self::default()
     }
 
-    /// The server-sent events the frames completed by `bytes` re-frame to.
+    /// The server-sent events the frames completed by `bytes` re-frame to. The events are written
+    /// into the re-framing's own output buffer and handed over whole; give the buffer back with
+    /// [`Transcoder::reuse`] once read, so the next piece is written into the same storage.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
+        self.framed.clear();
+        self.reframe(bytes);
+        std::mem::take(&mut self.framed)
+    }
+
+    /// Take back the storage `feed` handed over, to be written into by the next piece.
+    pub fn reuse(&mut self, framed: Vec<u8>) {
+        self.framed = framed;
+    }
+
+    /// Re-frame `bytes` into `self.framed`.
+    fn reframe(&mut self, bytes: &[u8]) {
         if self.ended {
-            return out;
+            return;
         }
         self.pending.extend_from_slice(bytes);
         let (frames, status, _) = drain_frames_signaled(&mut self.pending, None);
@@ -244,43 +259,50 @@ impl Transcoder {
                     None => String::from_utf8_lossy(&payload),
                 };
                 sse_error(
-                    &mut out,
+                    &mut self.framed,
                     kind_of(error.code.as_deref().unwrap_or("")),
                     &message,
                 );
                 self.ended = true;
-                return out;
+                return;
             }
             if event_type == CHUNK {
                 let Some(event) = chunk_event(&payload) else {
-                    sse_error(&mut out, "api_error", "malformed InvokeModel stream chunk");
+                    sse_error(
+                        &mut self.framed,
+                        "api_error",
+                        "malformed InvokeModel stream chunk",
+                    );
                     self.ended = true;
-                    return out;
+                    return;
                 };
                 let kind = last_str(event.as_slice(), "type").unwrap_or_default();
                 if kind.contains(['\r', '\n']) {
                     sse_error(
-                        &mut out,
+                        &mut self.framed,
                         "api_error",
                         "malformed InvokeModel stream event type",
                     );
                     self.ended = true;
-                    return out;
+                    return;
                 }
-                sse(&mut out, &kind, event.as_slice());
+                sse(&mut self.framed, &kind, event.as_slice());
             } else if !event_type.is_empty() {
                 let message =
                     message_member(&payload).unwrap_or_else(|| String::from_utf8_lossy(&payload));
-                sse_error(&mut out, kind_of(&event_type), &message);
+                sse_error(&mut self.framed, kind_of(&event_type), &message);
                 self.ended = true;
-                return out;
+                return;
             }
         }
         if status == DrainStatus::MalformedPrelude {
-            sse_error(&mut out, "api_error", "malformed InvokeModel stream frame");
+            sse_error(
+                &mut self.framed,
+                "api_error",
+                "malformed InvokeModel stream frame",
+            );
             self.ended = true;
         }
-        out
     }
 }
 

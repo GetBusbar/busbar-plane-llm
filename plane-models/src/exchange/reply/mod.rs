@@ -405,19 +405,25 @@ impl Reply {
             return piece;
         };
         let framed = transcoder.feed(bytes);
-        let mut p = self.read(host, ctx, &framed, last, at);
-        super::cache::enforce_usage(ctx, &mut p);
-        Piece {
-            head: p.head,
-            bytes: Cow::Owned(p.bytes.into_owned()),
-            units: p.units,
-            verdict: p.verdict,
-            fault: p.fault,
-            done: p.done,
-            dropped: p.dropped,
-            synthesized: p.synthesized,
-            tap_fault: p.tap_fault,
+        let piece = {
+            let mut p = self.read(host, ctx, &framed, last, at);
+            super::cache::enforce_usage(ctx, &mut p);
+            Piece {
+                head: p.head,
+                bytes: Cow::Owned(p.bytes.into_owned()),
+                units: p.units,
+                verdict: p.verdict,
+                fault: p.fault,
+                done: p.done,
+                dropped: p.dropped,
+                synthesized: p.synthesized,
+                tap_fault: p.tap_fault,
+            }
+        };
+        if let Some(transcoder) = self.invoke.as_mut() {
+            transcoder.reuse(framed);
         }
+        piece
     }
 
     /// READ one piece in the answer's own framing.
