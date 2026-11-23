@@ -1506,14 +1506,6 @@ const BEDROCK_USAGE_IDENTITY: &str = "bedrock.usage";
 
 /// A Converse `usage` object (`None` when absent) to IR usage through [`USAGE`].
 fn read_bedrock_usage(usage_obj: Option<&Value>) -> Result<crate::codec::ir::IrUsage, IrError> {
-    // The shared count readers take the serde tree: the whole function is a bridge at that boundary.
-    let usage_obj = usage_obj.and_then(legacy::from_contract);
-    read_bedrock_usage_serde(usage_obj.as_ref())
-}
-
-fn read_bedrock_usage_serde(
-    usage_obj: Option<&serde_json::Value>,
-) -> Result<crate::codec::ir::IrUsage, IrError> {
     let mut ir = crate::codec::usage_count::read_usage(VENDOR_NAME, usage_obj, USAGE)?;
 
     ir.detail.usage_identity_note = (!crate::codec::usage_count::refused_any(usage_obj, USAGE))
@@ -1554,11 +1546,10 @@ fn guardrail_units(holder: &Value) -> Result<busbar_contract::billing::TokenUsag
     let Some(guardrail) = holder.get(TRACE).and_then(|t| t.get(GUARDRAIL)) else {
         return Ok(units);
     };
-    let usage_of = |a: &Value| {
+    fn usage_of(a: &Value) -> Option<&Value> {
         a.get(GUARDRAIL_INVOCATION_METRICS)
             .and_then(|m| m.get(keys::USAGE))
-            .and_then(legacy::from_contract)
-    };
+    }
     let input = guardrail
         .get(GUARDRAIL_INPUT_ASSESSMENT)
         .and_then(|m| m.as_object())
@@ -1575,7 +1566,7 @@ fn guardrail_units(holder: &Value) -> Result<busbar_contract::billing::TokenUsag
         .filter_map(usage_of);
     for usage in input.chain(output) {
         for &(count, class) in crate::codec::ir::open_class::GUARDRAIL_COUNT_CLASSES {
-            match crate::codec::usage_count::exact_count_opt(Some(&usage), count) {
+            match crate::codec::usage_count::exact_count_opt(Some(usage), count) {
                 Ok(Some(n)) => {
                     let exact = units
                         .exact_counts
@@ -1632,9 +1623,8 @@ fn apply_guardrail_usage(
 fn read_served_tier(answer: &Value) -> Option<String> {
     let word = answer
         .get(SERVICE_TIER_CAMEL)
-        .and_then(|t| t.get(keys::TYPE))
-        .and_then(legacy::from_contract);
-    crate::codec::carry::read_word(map::WORDS_SERVICE_TIER, word.as_ref())
+        .and_then(|t| t.get(keys::TYPE));
+    crate::codec::carry::read_word(map::WORDS_SERVICE_TIER, word)
 }
 
 /// The `serviceTier` member for `usage`'s served tier, when the dialect has a word for it.
@@ -1908,22 +1898,17 @@ pub fn bedrock_response_to_eventstream(
             "dropping native Chat audio on Bedrock stream synthesis: no native output-audio member"
         );
     }
-    let writer = protocol();
-    let writer = writer.writer();
+    let writer = BedrockWriter::new();
     let mut out: Vec<u8> = Vec::new();
 
     let push = |ev: &IrStreamEvent, out: &mut Vec<u8>| {
-        for (event_type, payload) in writer.write_response_events(host, ev) {
-            let mut payload = legacy::to_contract(&payload).unwrap_or_default();
+        for (event_type, mut payload) in writer.events_tree(host, ev) {
             if event_type == ET_METADATA {
                 ensure_metrics(&mut payload, elapsed_ms);
             }
-            if let Ok(bytes) = crate::codec::json::to_vec(&payload) {
-                out.extend_from_slice(&crate::codec::eventstream::encode_frame(
-                    &event_type,
-                    &bytes,
-                ));
-            }
+            crate::codec::eventstream::write_frame(&event_type, out, |out| {
+                busbar_contract::json::to_writer(out, &payload).is_ok()
+            });
         }
     };
 
