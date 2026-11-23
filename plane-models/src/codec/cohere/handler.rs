@@ -15,6 +15,7 @@ use crate::codec::ir::embeddings::{
 use crate::codec::json::Value;
 use crate::codec::keys;
 use crate::codec::leaf_codec::LeafCodec;
+use crate::codec::protocol::IrError;
 use crate::sdk::operation::OpVerb;
 use busbar_contract::json::json;
 use busbar_contract::SlabBytes;
@@ -172,20 +173,20 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
 
 /// A Cohere caller's embed answer always names its `id` (`EmbedByTypeResponse` requires it): where
 /// the far end named none (another dialect's answer), one is minted as Cohere's own ids are, a
-/// UUIDv4 from the host's entropy. `None` when the answer needs nothing (another caller, or an id the
-/// far end gave).
+/// UUIDv4 from the host's entropy. Returns `Ok(None)` when the caller uses another protocol or the
+/// far end supplied an id, and an error when the host cannot supply entropy for a required id.
 pub(crate) fn embeddings_response_with_id(
     host: &dyn crate::codec::cells::CodecHost,
     ingress_proto: &str,
     r: &EmbeddingsResp,
-) -> Option<EmbeddingsResp> {
+) -> Result<Option<EmbeddingsResp>, IrError> {
     if ingress_proto != super::VENDOR_NAME || r.id.is_some() {
-        return None;
+        return Ok(None);
     }
-    let id = super::synthesize_cohere_id(host).ok()?;
+    let id = super::synthesize_cohere_id(host)?;
     let mut filled = r.clone();
     filled.id = Some(id);
-    Some(filled)
+    Ok(Some(filled))
 }
 
 /// IR to Cohere v2 embed response wire ([`CohereEmbeddings::write_response`]).
