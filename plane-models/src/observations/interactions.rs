@@ -88,10 +88,25 @@ pub struct Create {
     pub stream: bool,
 }
 
-/// Validate the supported model-run variant before admission and any paid request.
+/// A create whose model was read but which the plane will not serve: the model core judges first, then
+/// why the plane refuses the body once core admitted it.
+#[derive(Debug, Clone, Copy)]
+pub struct Unserved {
+    pub model: Inline<MAX_MODEL>,
+    pub why: &'static str,
+}
+
+/// Validate the supported model-run variant before any paid request.
 /// Stored execution is required for request-driven reconciliation; agent variants and opaque
 /// server continuation tokens need a separately approved identity/usage schema.
 pub fn create(body: &[u8]) -> Result<Create, &'static str> {
+    arrive(body)?.map_err(|unserved| unserved.why)
+}
+
+/// A create's arrival, in core's order: the model is read before anything else in the body is judged.
+/// `Err` is a body whose model cannot be read, the one refusal that comes before core judged the model;
+/// `Ok(Err)` names the model with every other refusal of the body, answered after core admitted it.
+pub fn arrive(body: &[u8]) -> Result<Result<Create, Unserved>, &'static str> {
     if body.len() > MAX_BODY {
         return Err("oversized create request");
     }
@@ -103,7 +118,13 @@ pub fn create(body: &[u8]) -> Result<Create, &'static str> {
         .get("model")
         .and_then(Node::as_str)
         .filter(|s| !s.is_empty() && s.len() <= MAX_MODEL)
+        .and_then(|s| Inline::new(&s))
         .ok_or("create requires a model")?;
+    Ok(judge(root, model).map_err(|why| Unserved { model, why }))
+}
+
+/// The body of a create whose model was read: everything the plane serves it by.
+fn judge(root: Node<'_>, model: Inline<MAX_MODEL>) -> Result<Create, &'static str> {
     if root.get("agent").is_some() || root.get("continuation_token").is_some() {
         return Err("unsupported agent or continuation-token variant");
     }
@@ -124,8 +145,7 @@ pub fn create(body: &[u8]) -> Result<Create, &'static str> {
         .ok_or("invalid previous interaction ID")?,
     };
     Ok(Create {
-        // A model is at most `MAX_MODEL` bytes, checked above.
-        model: Inline::new(&model).ok_or("create requires a model")?,
+        model,
         pricing_mode: pricing_mode(root.get("service_tier"))?,
         previous_interaction_id,
         background: boolean("background", false)?,
