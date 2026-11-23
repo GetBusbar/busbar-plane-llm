@@ -151,24 +151,10 @@ fn unpinned(dialect: &str, op: &str, kind: MessageKind) -> bool {
         .any(|(d, o, k, _)| *d == dialect && *o == op && *k == kind)
 }
 
-/// The one event a dialect's documentation defines outside its pinned document's event union, and the
-/// line of the plane's documentation that says the plane writes it: Anthropic's streaming guide
-/// documents `ping` (exactly `{"type":"ping"}`, under its own SSE event name) beside the published
-/// `MessageStreamEvent` union, which omits it, and real Anthropic streams carry it; the plane keeps
-/// writing it on a translated Anthropic stream (docs/protocols.md, Spec fidelity). An Anthropic
-/// caller's stream is read against both documents; any other event still holds to the union.
-const STREAMING_GUIDE_EVENT: (&str, &str, &str) = ("anthropic", "ping", r#"{"type":"ping"}"#);
 const STREAMING_GUIDE_DOC: (&str, &str) = (
     "docs/protocols.md",
     "the two events its streaming guide documents outside it (`ping`, exactly",
 );
-
-fn streaming_guide_event(caller: &str, name: Option<&str>, data: &Value) -> bool {
-    let (dialect, event, body) = STREAMING_GUIDE_EVENT;
-    caller == dialect
-        && name == Some(event)
-        && serde_json::from_str::<Value>(body).is_ok_and(|want| *data == want)
-}
 
 /// The audit action a dropped control or member writes (`plane.rs` DROPPED_CONTROL).
 const DROPPED: &str = "egress.control_unrepresentable";
@@ -415,6 +401,34 @@ impl Shapes {
         }
         Err(why.join(" | "))
     }
+
+    /// Anthropic names each SSE event after its JSON discriminator. Its streaming guide adds
+    /// `ping` and `error` to the pinned `MessageStreamEvent` union (see `STREAMING_GUIDE_DOC`).
+    fn check_stream_event(
+        &self,
+        dialect: &str,
+        op: &str,
+        name: Option<&str>,
+        data: &Value,
+    ) -> Result<(), String> {
+        if dialect != "anthropic" {
+            return self.check(dialect, op, MessageKind::Event, data);
+        }
+        let event_type = data["type"]
+            .as_str()
+            .ok_or_else(|| "Anthropic SSE data has no string type".to_owned())?;
+        if name != Some(event_type) {
+            return Err(format!(
+                "Anthropic SSE event name {name:?} does not match JSON type {event_type:?}"
+            ));
+        }
+        match event_type {
+            "ping" if data == &json!({"type": "ping"}) => Ok(()),
+            "ping" => Err(r#"Anthropic ping data must be {"type":"ping"}"#.into()),
+            "error" => self.check(dialect, op, MessageKind::Error, data),
+            _ => self.check(dialect, op, MessageKind::Event, data),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -441,6 +455,28 @@ fn expand(value: &Value, caller: &str, upstream: &str) -> Value {
         ),
         other => other.clone(),
     }
+}
+
+fn check_scripted_event(
+    shapes: &Shapes,
+    dialect: &str,
+    op: &str,
+    fixture: &Value,
+) -> Result<(), String> {
+    if unpinned(dialect, op, MessageKind::Event) {
+        return Ok(());
+    }
+    if dialect == "anthropic" {
+        let event = Event::scripted(fixture);
+        let data = serde_json::from_slice(&event.data)
+            .map_err(|why| format!("Anthropic SSE data is not JSON: {why}"))?;
+        return shapes.check_stream_event(dialect, op, event.name.as_deref(), &data);
+    }
+    let data = &fixture["data"];
+    if data.is_null() {
+        return Ok(());
+    }
+    shapes.check_stream_event(dialect, op, None, data)
 }
 
 /// The data events of a scripted stream (`events[].data`).
@@ -544,11 +580,8 @@ fn coverage(cells: &[Cell]) -> Vec<String> {
 fn every_spelling_is_its_dialects_documented_message() {
     let table = table();
     let mut problems = Vec::new();
-    let mut check = |dialect: &str, op: &str, kind: MessageKind, what: String, value: &Value| {
-        if unpinned(dialect, op, kind) {
-            return;
-        }
-        if let Err(why) = table.shapes.check(dialect, op, kind, value) {
+    let mut record = |what: String, result: Result<(), String>| {
+        if let Err(why) = result {
             problems.push(format!("{what}: {why}"));
         }
     };
@@ -561,13 +594,10 @@ fn every_spelling_is_its_dialects_documented_message() {
                     continue;
                 }
                 let body = expand(&side["body"], dialect, dialect);
-                if !body.is_null() {
-                    check(
-                        dialect,
-                        op,
-                        MessageKind::Request,
+                if !body.is_null() && !unpinned(dialect, op, MessageKind::Request) {
+                    record(
                         format!("{id}: the {dialect} caller's {mode} request"),
-                        &body,
+                        table.shapes.check(dialect, op, MessageKind::Request, &body),
                     );
                 }
             }
@@ -583,22 +613,21 @@ fn every_spelling_is_its_dialects_documented_message() {
                 } else {
                     MessageKind::Answer
                 };
-                if !answer["body"].is_null() {
-                    check(
-                        dialect,
-                        op,
-                        kind,
+                if !answer["body"].is_null() && !unpinned(dialect, op, kind) {
+                    record(
                         format!("{id}: the {dialect} far end's {mode} answer"),
-                        &answer["body"],
+                        table.shapes.check(dialect, op, kind, &answer["body"]),
                     );
                 }
-                for (at, event) in data_events(answer).iter().enumerate() {
-                    check(
-                        dialect,
-                        op,
-                        MessageKind::Event,
+                for (at, event) in answer["events"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                {
+                    record(
                         format!("{id}: the {dialect} far end's stream event {at}"),
-                        event,
+                        check_scripted_event(&table.shapes, dialect, op, event),
                     );
                 }
             }
@@ -677,7 +706,7 @@ fn every_dropped_fact_names_a_line_of_the_plane_documentation() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let (guide_doc, guide_says) = STREAMING_GUIDE_DOC;
     spec::named_line(guide_doc, &read(&root.join(guide_doc)), guide_says)
-        .unwrap_or_else(|e| panic!("the streaming-guide event the cells admit: {e}"));
+        .unwrap_or_else(|e| panic!("the streaming-guide events the cells admit: {e}"));
     for case in table.cases.values() {
         for dropped in &case.read.dropped {
             let doc = read(&root.join(&dropped.doc));
@@ -689,6 +718,57 @@ fn every_dropped_fact_names_a_line_of_the_plane_documentation() {
                 case.read.id
             );
         }
+    }
+}
+
+#[test]
+fn anthropic_stream_events_use_documented_names_and_shapes() {
+    let table = table();
+    let block_stop = json!({"type": "content_block_stop", "index": 0});
+    let ping = json!({"type": "ping"});
+    let error = json!({
+        "type": "error",
+        "error": {"type": "overloaded_error", "message": "Overloaded"},
+        "request_id": null
+    });
+    let mut incomplete_error = error.clone();
+    incomplete_error
+        .as_object_mut()
+        .expect("error envelope")
+        .remove("request_id");
+    let fixtures = [
+        (Some("content_block_stop"), &block_stop, true),
+        (None, &block_stop, false),
+        (Some("content_block_delta"), &block_stop, false),
+        (Some("content_block_stop "), &block_stop, false),
+        (Some("ping"), &ping, true),
+        (None, &ping, false),
+        (Some("ping"), &json!({"type": "ping", "extra": true}), false),
+        (Some("error"), &error, true),
+        (Some("ping"), &error, false),
+        (Some("error"), &incomplete_error, false),
+        (
+            Some("future_event"),
+            &json!({"type": "future_event"}),
+            false,
+        ),
+    ];
+    for (name, data, accepted) in fixtures {
+        let fixture = json!({"name": name, "data": data});
+        let result = check_scripted_event(&table.shapes, "anthropic", "chat", &fixture);
+        assert_eq!(result.is_ok(), accepted, "scripted {fixture}: {result:?}");
+
+        let bytes = encode("sse", &[Event::scripted(&fixture)]).concat();
+        let (events, cut) = decode("anthropic", "sse", &bytes);
+        assert!(cut.is_none(), "{cut:?}");
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        let body = serde_json::from_slice(&event.data).expect("test event data is JSON");
+        let result =
+            table
+                .shapes
+                .check_stream_event("anthropic", "chat", event.name.as_deref(), &body);
+        assert_eq!(result.is_ok(), accepted, "decoded {fixture}: {result:?}");
     }
 }
 
@@ -1044,6 +1124,18 @@ struct Event {
     data: Vec<u8>,
 }
 
+impl Event {
+    fn scripted(fixture: &Value) -> Self {
+        Self {
+            name: fixture["name"].as_str().map(str::to_owned),
+            data: fixture["raw"].as_str().map_or_else(
+                || serde_json::to_vec(&fixture["data"]).expect("JSON"),
+                |raw| raw.as_bytes().to_vec(),
+            ),
+        }
+    }
+}
+
 /// The IEEE CRC-32 the AWS event-stream encoding states for its prelude and message checksums.
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;
@@ -1128,7 +1220,7 @@ fn encode(framing: &str, events: &[Event]) -> Vec<Vec<u8>> {
 }
 
 /// A caller's stream read back as events: whole events, and why the bytes after them are none.
-fn decode(framing: &str, bytes: &[u8]) -> (Vec<Event>, Option<String>) {
+fn decode(dialect: &str, framing: &str, bytes: &[u8]) -> (Vec<Event>, Option<String>) {
     match framing {
         "sse" => {
             let text = String::from_utf8_lossy(bytes).replace("\r\n", "\n");
@@ -1139,7 +1231,12 @@ fn decode(framing: &str, bytes: &[u8]) -> (Vec<Event>, Option<String>) {
                 let mut data: Vec<&str> = Vec::new();
                 for line in block.lines() {
                     if let Some(n) = line.strip_prefix("event:") {
-                        name = Some(n.trim().to_owned());
+                        let name_field = if dialect == "anthropic" {
+                            n.strip_prefix(' ').unwrap_or(n)
+                        } else {
+                            n.trim()
+                        };
+                        name = Some(name_field.to_owned());
                     } else if let Some(d) = line.strip_prefix("data:") {
                         data.push(d.strip_prefix(' ').unwrap_or(d));
                     }
@@ -1669,13 +1766,7 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
                 .as_array()
                 .expect("a scripted stream lists its events")
                 .iter()
-                .map(|e| Event {
-                    name: e["name"].as_str().map(str::to_owned),
-                    data: e["raw"].as_str().map_or_else(
-                        || serde_json::to_vec(&e["data"]).expect("JSON"),
-                        |raw| raw.as_bytes().to_vec(),
-                    ),
-                })
+                .map(Event::scripted)
                 .collect();
             (
                 encode(framing, &events),
@@ -1820,7 +1911,7 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
             }
         }
         Some(framing) => {
-            let (events, cut) = decode(framing, &read.body);
+            let (events, cut) = decode(&cell.caller, framing, &read.body);
             if let Some(cut) = cut {
                 faults.push(fault(
                     5,
@@ -1831,7 +1922,9 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
             let sentinel = end["data"].as_str();
             let mut text = String::new();
             for (at, event) in events.iter().enumerate() {
-                if sentinel.is_some_and(|s| event.data == s.as_bytes()) {
+                if cell.caller != "anthropic"
+                    && sentinel.is_some_and(|s| event.data == s.as_bytes())
+                {
                     continue;
                 }
                 match serde_json::from_slice::<Value>(&event.data) {
@@ -1839,14 +1932,12 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
                         faults.push(fault(3, format!("event {at} the caller reads is not JSON")))
                     }
                     Ok(json) => {
-                        if streaming_guide_event(&cell.caller, event.name.as_deref(), &json) {
-                            continue;
-                        }
-                        if let Err(why) =
-                            table
-                                .shapes
-                                .check(&cell.caller, &cell.op, MessageKind::Event, &json)
-                        {
+                        if let Err(why) = table.shapes.check_stream_event(
+                            &cell.caller,
+                            &cell.op,
+                            event.name.as_deref(),
+                            &json,
+                        ) {
                             faults.push(fault(
                                 3,
                                 format!(
