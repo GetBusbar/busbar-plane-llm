@@ -193,7 +193,13 @@ tp_pytest_count() { # tp_pytest_count <log>: "<passed> <failed+errors> <skipped>
 # unmodified from its own source with its own go.mod (the pinned golang image on the host network is the toolchain).
 TP_BERANEKIO_REF=65fbb9b836e8f3ce417d10bca1b06a8a789eb528
 TP_BERANEKIO_SHA256=5a9c223879739cd9f1383ca9ba9e509d634ccbb661fef0de8c286f899357f09b
-tp_beranekio() { # builds $TP_HOME/beranekio/{tester,mock}
+tp_beranekio() { # builds $TP_HOME/beranekio/{tester,mock} once, one builder at a time: the CI conformance job runs a
+  # repository's suites in parallel (busbar-release ci/conformance.yml) and four of them share this build directory.
+  mkdir -p "$TP_HOME"
+  if command -v flock > /dev/null; then (flock 8 && tp_beranekio_build) 8> "$TP_HOME/beranekio.lock" || exit 1
+  else tp_beranekio_build; fi
+}
+tp_beranekio_build() {
   local d="$TP_HOME/beranekio" a
   if [ -x "$d/tester" ] && [ -x "$d/mock" ] && [ "$(cat "$d/revision" 2> /dev/null)" = "$TP_BERANEKIO_REF" ]; then return 0; fi
   mkdir -p "$d/src"
