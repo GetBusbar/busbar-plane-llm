@@ -65,9 +65,8 @@ pub enum TranslateRespInput<'a> {
 pub trait TranslateCodec: OperationHandler {
     /// Cross-protocol request translation: `self` is the ingress codec (it reads), `egress` the
     /// lane's codec (it writes).
-    ///   - Opaque: read, `prepare_for_egress`, `set_model`, egress `write_request` (bytes). No
-    ///     representability guard or dropped controls (an opaque body has none); `egress` is
-    ///     resolved and 404-checked by the caller, so it is always `Some` here.
+    ///   - Opaque: read, `prepare_for_egress`, representability guard, egress byte write with the
+    ///     lane model. The caller resolves and 404-checks `egress`, so it is always `Some` here.
     ///   - JSON: read, `prepare_for_egress`, (egress absent gives [`TranslateReqReject::EgressUnsupported`]),
     ///     representability guard, collect dropped controls, egress `write_request_value` (`Some` is a
     ///     JSON body the router still post-shapes; `None` is `set_model` + `write_request` bytes).

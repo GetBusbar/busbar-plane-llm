@@ -198,16 +198,17 @@ impl ProtocolReader for AnthropicReader {
             }
         }
 
+        // An explicit zero prewarms the prompt cache without generating a response.
         let max_tokens = obj
             .get(keys::MAX_TOKENS)
-            .and_then(|v| v.as_u64())
-            .and_then(|v| u32::try_from(v).ok())
-            .filter(|&v| v > 0);
-        if obj.get(keys::MAX_TOKENS).is_some_and(|value| {
-            !value.is_null() && value.as_u64().and_then(|v| u32::try_from(v).ok()).is_none()
-        }) {
-            return Err(ir_parse_error());
-        }
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                value
+                    .as_u64()
+                    .and_then(|value| u32::try_from(value).ok())
+                    .ok_or_else(ir_parse_error)
+            })
+            .transpose()?;
 
         let tool_choice = read_anthropic_tool_choice(obj.get(keys::TOOL_CHOICE));
         if obj

@@ -2522,17 +2522,14 @@ fn test_clamp_temperature_for_anthropic_passes_through_non_finite() {
 }
 
 #[test]
-fn test_anthropic_reader_max_tokens_zero_yields_none() {
+fn anthropic_reader_preserves_explicit_zero_max_tokens() {
     let wire = serde_json::json!({
         "model": "claude-3-5-sonnet",
         "max_tokens": 0,
         "messages": [{"role": "user", "content": "hi"}]
     });
     let ir = AnthropicReader.read_request(&wire).expect("read_request");
-    assert_eq!(
-        ir.max_tokens, None,
-        "max_tokens: 0 must be treated as absent (None), matching the sibling readers"
-    );
+    assert_eq!(ir.max_tokens, Some(0));
 
     let wire_ok = serde_json::json!({
         "model": "claude-3-5-sonnet",
