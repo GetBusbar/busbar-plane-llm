@@ -42,7 +42,18 @@ if [ "$(cat "$L/revision" 2> /dev/null)" != "$LC_SHA256" ]; then
   find "$L/venv" -mindepth 1 -delete 2> /dev/null || true
   uv python install 3.12 > "$CONFORMANCE_OUT/interpreter-install.log" 2>&1
   uv venv --python 3.12 "$L/venv" >> "$CONFORMANCE_OUT/interpreter-install.log" 2>&1
-  uv pip install --python "$L/venv/bin/python" "$w" > "$CONFORMANCE_OUT/install.log" 2>&1 || tp_die "llm-comply did not install (log $CONFORMANCE_OUT/install.log)"
+  # Its dependencies come through the Artifact Registry pypi pull-through repository (busbar-release
+  # ci/instruments/registry.sh in the policy checkout P), pypi.org last. The token goes to uv in a netrc outside the
+  # evidence directory, never in a URL or a log, and is gone before the judge runs.
+  . "$P/ci/instruments/registry.sh"
+  N=$(mktemp -d); t=$(ar_token); ok=0
+  [ -z "$t" ] || ( umask 077; printf 'machine us-west1-python.pkg.dev login oauth2accesstoken password %s\n' "$t" > "$N/netrc" )
+  [ -s "$N/netrc" ] && NETRC="$N/netrc" UV_INDEX_URL="https://us-west1-python.pkg.dev/$AR_PROJECT/pypi/simple/" \
+    uv pip install --python "$L/venv/bin/python" "$w" > "$CONFORMANCE_OUT/install.log" 2>&1 && ok=1 &&
+    echo "registry: llm-comply's dependencies from us-west1-python.pkg.dev/$AR_PROJECT/pypi"
+  rm -f "$N/netrc"; rmdir "$N"; t=
+  [ "$ok" = 1 ] || { echo "registry: llm-comply's dependencies from pypi.org"
+    uv pip install --python "$L/venv/bin/python" "$w" >> "$CONFORMANCE_OUT/install.log" 2>&1; } || tp_die "llm-comply did not install (log $CONFORMANCE_OUT/install.log)"
   echo "$LC_SHA256" > "$L/revision"
 fi
 uv pip freeze --python "$L/venv/bin/python" > "$CONFORMANCE_OUT/installed.txt" 2>&1 || true

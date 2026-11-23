@@ -36,7 +36,18 @@ MOCK=$((TP_PORT_BASE + 12)); PROXY=$((TP_PORT_BASE + 10)); DATA=$TP_PORT_BASE; A
 sd="$TP_W/steady"; mkdir -p "$sd"
 cp "$SDK/scripts/mock-lock.json" "$sd/package-lock.json"
 echo '{"dependencies":{"@stdy/cli":"0.22.2"}}' > "$sd/package.json"
-( cd "$sd" && npm ci --ignore-scripts --no-audit --no-fund --loglevel=error )
+# Steady's packages come through the Artifact Registry npmjs pull-through repository (busbar-release
+# ci/instruments/registry.sh in the policy checkout P), registry.npmjs.org last; npm checks the lockfile integrity
+# whatever served them. The token's .npmrc lives outside the evidence directory and is gone before the judge runs.
+. "$P/ci/instruments/registry.sh"
+NR=$(mktemp -d); ar_npmrc "$NR"; rc=0
+( cd "$sd" && npm ci --ignore-scripts --no-audit --no-fund --loglevel=error ) || rc=$?
+rm -f "$NR/.npmrc"; rmdir "$NR"
+if [ "$rc" != 0 ] && [ -n "${NPM_CONFIG_USERCONFIG:-}" ]; then
+  echo "registry: npm ci through Artifact Registry failed (exit $rc); falling back to registry.npmjs.org"; unset NPM_CONFIG_USERCONFIG
+  ( cd "$sd" && npm ci --ignore-scripts --no-audit --no-fund --loglevel=error )
+elif [ "$rc" != 0 ]; then exit "$rc"; fi
+unset NPM_CONFIG_USERCONFIG
 gunzip -c "$SDK/scripts/mock-spec.json.gz" > "$sd/spec.json"
 "$sd/node_modules/.bin/steady" --host 127.0.0.1 -p "$MOCK" --validator-query-array-format=brackets --validator-form-array-format=brackets \
   --validator-query-object-format=brackets --validator-form-object-format=brackets "$sd/spec.json" > "$CONFORMANCE_OUT/steady.log" 2>&1 &
