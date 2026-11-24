@@ -21,6 +21,7 @@ fn record() -> Record {
         scope: "ab".repeat(32),
         id: "interaction-1".to_owned(),
         intent: "intent-1".to_owned(),
+        claim_generation: None,
         state: "live".to_owned(),
     }
 }
