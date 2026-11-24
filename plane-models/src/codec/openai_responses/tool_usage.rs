@@ -10,7 +10,7 @@
 use crate::codec::ir::{open_class::RESPONSES_TOOL_CLASSES as C, IrUsage};
 use busbar_contract::Count;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 type Object = serde_json::Map<String, Value>;
 
@@ -71,34 +71,56 @@ fn pair(value: Option<&Value>, a: &str, b: &str) -> Result<[Option<u64>; 2], &'s
 fn sum(a: u64, b: u64) -> Result<u64, &'static str> {
     a.checked_add(b).ok_or(BAD)
 }
-fn equal_if_known(total: Option<u64>, a: Option<u64>, b: Option<u64>) -> Result<(), &'static str> {
-    if total.is_some_and(|t| a.is_some_and(|a| a > t) || b.is_some_and(|b| b > t)) {
-        return Err(BAD);
+/// A stated total must equal a known sum, or cover all the parts that were reported.
+fn total_fits(total: u64, lower: u128, complete: bool) -> bool {
+    if complete {
+        u128::from(total) == lower
+    } else {
+        u128::from(total) >= lower
     }
-    if let (Some(t), Some(a), Some(b)) = (total, a, b) {
-        if t != sum(a, b)? {
+}
+
+/// Two nonoverlapping parts of an inclusive count. A partial breakdown supplies a lower
+/// bound for consistency checks but does not invent a quantity to bill.
+#[derive(Clone, Copy)]
+struct Component {
+    exact: Option<u64>,
+    lower: u64,
+    parts: [Option<u64>; 2],
+}
+impl Component {
+    fn read(
+        image: &Object,
+        scalar: &str,
+        details: &str,
+        keys: [&str; 2],
+    ) -> Result<Self, &'static str> {
+        let total = number(image.get(scalar))?;
+        let [a, b] = pair(image.get(details), keys[0], keys[1])?;
+        let parts_sum = sum(a.unwrap_or(0), b.unwrap_or(0))?;
+        let complete = a.is_some() && b.is_some();
+        if total.is_some_and(|n| !total_fits(n, u128::from(parts_sum), complete)) {
             return Err(BAD);
         }
+        let exact = total.or(complete.then_some(parts_sum));
+        Ok(Self {
+            exact,
+            lower: exact.unwrap_or(parts_sum),
+            parts: [a, b],
+        })
     }
-    Ok(())
+
+    /// A scalar and one part also constrain the other part, even when its attribution is
+    /// omitted on the wire.
+    fn constrained_parts(self) -> [Option<u64>; 2] {
+        match (self.exact, self.parts) {
+            (Some(total), [Some(a), None]) => [Some(a), Some(total - a)],
+            (Some(total), [None, Some(b)]) => [Some(total - b), Some(b)],
+            _ => self.parts,
+        }
+    }
 }
-// A missing scalar can be reconstructed only from both reported modality parts.
-// A partial component supplies a lower bound for consistency checking, never an exact total.
-fn component_total(
-    image: &Object,
-    scalar: &str,
-    details: &str,
-) -> Result<(Option<u64>, u64), &'static str> {
-    let total = number(image.get(scalar))?;
-    let [a, b] = pair(image.get(details), "text_tokens", "image_tokens")?;
-    equal_if_known(total, a, b)?;
-    let exact = match (total, a, b) {
-        (Some(n), _, _) => Some(n),
-        (None, Some(a), Some(b)) => Some(sum(a, b)?),
-        _ => None,
-    };
-    Ok((exact, exact.unwrap_or(sum(a.unwrap_or(0), b.unwrap_or(0))?)))
-}
+
 fn partition(
     out: &mut Quantities,
     total: u64,
@@ -113,32 +135,35 @@ fn partition(
     }
     Ok(())
 }
-fn input(image: &Object) -> Result<Quantities, &'static str> {
-    let total = number(image.get("input_tokens"))?;
-    let [text, picture] = pair(
-        image.get("input_tokens_details"),
-        "text_tokens",
-        "image_tokens",
+fn input(
+    image: &Object,
+    counts: Component,
+    ceiling: Option<u64>,
+) -> Result<Quantities, &'static str> {
+    let cache = Component::read(
+        image,
+        "cached_tokens",
+        "cached_tokens_details",
+        ["cached_text_tokens", "cached_image_tokens"],
     )?;
-    let cached = number(image.get("cached_tokens"))?;
-    let [cached_text, cached_image] = pair(
-        image.get("cached_tokens_details"),
-        "cached_text_tokens",
-        "cached_image_tokens",
-    )?;
-    equal_if_known(total, text, picture)?;
-    equal_if_known(cached, cached_text, cached_image)?;
-    for (part, cache) in [
-        (total, cached),
-        (text, cached_text),
-        (picture, cached_image),
-    ] {
-        if let (Some(part), Some(cache)) = (part, cache) {
-            if cache > part {
-                return Err(BAD);
-            }
+    let mut minimum = 0;
+    for (part, cached) in counts.parts.into_iter().zip(cache.constrained_parts()) {
+        if part.zip(cached).is_some_and(|(part, cached)| cached > part) {
+            return Err(BAD);
         }
+        minimum = sum(minimum, part.unwrap_or(0).max(cached.unwrap_or(0)))?;
     }
+    // An overall image-tool total can also bound input after the measured output is reserved.
+    if counts
+        .exact
+        .or(ceiling)
+        .is_some_and(|n| n < minimum.max(cache.lower))
+    {
+        return Err(BAD);
+    }
+    let [text, picture] = counts.parts;
+    let [cached_text, cached_image] = cache.parts;
+    let cached = cache.exact;
     let mut out = Quantities::default();
     match (text, picture) {
         (Some(text), Some(picture)) => {
@@ -151,15 +176,11 @@ fn input(image: &Object) -> Result<Quantities, &'static str> {
                 partition(&mut out, picture, cached_image, 3)?;
             }
         }
-        _ if total.is_some() => {
-            let cached = match (cached, cached_text, cached_image) {
-                (Some(n), _, _) => Some(n),
-                (None, Some(a), Some(b)) => Some(sum(a, b)?),
-                _ => None,
-            };
-            partition(&mut out, total.unwrap(), cached, 6)?;
-        }
         _ => {
+            if let Some(total) = counts.exact {
+                partition(&mut out, total, cached, 6)?;
+                return Ok(out);
+            }
             if let Some(n) = text {
                 partition(&mut out, n, cached_text, 0)?;
             }
@@ -170,21 +191,15 @@ fn input(image: &Object) -> Result<Quantities, &'static str> {
     }
     Ok(out)
 }
-fn output(image: &Object) -> Result<Quantities, &'static str> {
-    let total = number(image.get("output_tokens"))?;
-    let [text, picture] = pair(
-        image.get("output_tokens_details"),
-        "text_tokens",
-        "image_tokens",
-    )?;
-    equal_if_known(total, text, picture)?;
-    Ok(match (text, picture, total) {
+fn output(counts: Component) -> Quantities {
+    let [text, picture] = counts.parts;
+    match (text, picture, counts.exact) {
         (Some(a), Some(b), _) => Quantities::of(&[(9, a), (10, b)]),
         (_, _, Some(n)) => Quantities::of(&[(11, n)]),
         (Some(n), None, None) => Quantities::of(&[(9, n)]),
         (None, Some(n), None) => Quantities::of(&[(10, n)]),
         _ => Quantities::default(),
-    })
+    }
 }
 fn identity(value: Option<&Value>) -> Result<&str, &'static str> {
     value
@@ -255,9 +270,6 @@ fn call_rows(items: &BTreeMap<String, CallFact>, snapshot: bool) -> Quantities {
     let mut counts = [0u64; 3];
     let mut unknown = [false; 3];
     for item in items.values() {
-        if item.kind == 2 && item.environment.is_none() {
-            unknown[2] = true;
-        }
         if item.final_status != Some("completed") {
             continue;
         }
@@ -266,6 +278,7 @@ fn call_rows(items: &BTreeMap<String, CallFact>, snapshot: bool) -> Quantities {
             1 if item.container.is_some() => counts[1] += 1,
             1 => unknown[1] = true,
             2 if matches!(item.environment, Some(ShellEnvironment::Container(_))) => counts[2] += 1,
+            2 if item.environment.is_none() => unknown[2] = true,
             _ => {}
         }
     }
@@ -277,42 +290,99 @@ fn call_rows(items: &BTreeMap<String, CallFact>, snapshot: bool) -> Quantities {
     }
     rows
 }
-fn snapshot_calls(response: &Value) -> Result<Option<BTreeMap<String, CallFact>>, &'static str> {
-    let Some(output) = response.get("output") else {
+
+/// Bind every streamed output position to its kind and optional ID. A non-tool occupies its
+/// position just as a hosted call does. Keep only bounded identity metadata, never item payload.
+#[derive(Debug, Clone, Default)]
+struct ItemBindings {
+    positions: BTreeMap<u64, (String, Option<String>)>,
+    identities: BTreeMap<String, (String, u64)>,
+}
+
+impl ItemBindings {
+    fn bind_item(&mut self, index: u64, item: &Value) -> Result<(), &'static str> {
+        let kind = identity(item.get("type"))?;
+        let id = item
+            .get("id")
+            .filter(|value| !value.is_null())
+            .map(|value| identity(Some(value)))
+            .transpose()?;
+        self.bind(index, kind, id)
+    }
+
+    // Both callers validate kinds and supplied IDs before storing them.
+    fn bind(&mut self, index: u64, kind: &str, id: Option<&str>) -> Result<(), &'static str> {
+        if index >= 4096 {
+            return Err(BAD);
+        }
+        if let Some(id) = id {
+            if let Some((prior_kind, prior_index)) = self.identities.get(id) {
+                if prior_kind != kind || *prior_index != index {
+                    return Err(BAD);
+                }
+            } else {
+                if self.identities.len() == 4096 {
+                    return Err(BAD);
+                }
+                self.identities
+                    .insert(id.to_owned(), (kind.to_owned(), index));
+            }
+        }
+        let (prior_kind, prior_id) = self
+            .positions
+            .entry(index)
+            .or_insert_with(|| (kind.to_owned(), None));
+        if prior_kind.as_str() != kind
+            || prior_id
+                .as_deref()
+                .zip(id)
+                .is_some_and(|(old, new)| old != new)
+        {
+            return Err(BAD);
+        }
+        if prior_id.is_none() {
+            *prior_id = id.map(str::to_owned);
+        }
+        Ok(())
+    }
+}
+
+fn snapshot_calls(
+    response: &Value,
+    mut bindings: Option<&mut ItemBindings>,
+) -> Result<Option<BTreeMap<String, CallFact>>, &'static str> {
+    let Some(output) = response.as_object().ok_or(BAD)?.get("output") else {
         return Ok(None);
     };
-    let Some(output) = output.as_array() else {
-        return Ok(None);
-    };
+    let output = output.as_array().ok_or(BAD)?;
+    if bindings
+        .as_ref()
+        .and_then(|bindings| bindings.positions.last_key_value())
+        .is_some_and(|(&index, _)| index >= output.len() as u64)
+    {
+        return Err(BAD);
+    }
     let mut items = BTreeMap::new();
-    let mut kinds = BTreeMap::new();
-    for item in output {
-        let Some(kind) = item.get("type").and_then(Value::as_str) else {
-            continue;
-        };
-        if let Some(id) = item.get("id").and_then(Value::as_str) {
-            if kinds
-                .insert(id, kind)
-                .is_some_and(|previous| previous != kind)
-                || kinds.len() > 4096
-            {
+    let mut ids = BTreeSet::new();
+    for (index, item) in output.iter().enumerate() {
+        let fact = call_fact(item, true)?;
+        if let Some(bindings) = bindings.as_deref_mut() {
+            bindings.bind_item(index as u64, item)?;
+        } else if let Some(id) = item.get("id").and_then(Value::as_str) {
+            // Every position in a buffered output array is distinct.
+            if !ids.insert(id) || ids.len() > 4096 {
                 return Err(BAD);
             }
         }
-        if let Some((id, fact)) = call_fact(item, true)? {
-            if items
-                .insert(id, fact.clone())
-                .is_some_and(|previous| previous != fact)
-                || items.len() > 4096
-            {
-                return Err(BAD);
-            }
+        if let Some((id, fact)) = fact {
+            items.insert(id, fact);
         }
     }
     Ok(Some(items))
 }
 fn calls(response: &Value) -> Result<Quantities, &'static str> {
-    Ok(snapshot_calls(response)?.map_or_else(Quantities::default, |items| call_rows(&items, true)))
+    Ok(snapshot_calls(response, None)?
+        .map_or_else(Quantities::default, |items| call_rows(&items, true)))
 }
 
 /// Bounded call metadata observed on one provider stream. Payloads are never retained.
@@ -320,7 +390,7 @@ fn calls(response: &Value) -> Result<Quantities, &'static str> {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct StreamCalls {
     items: BTreeMap<String, CallFact>,
-    indices: BTreeMap<u64, String>,
+    bindings: ItemBindings,
     snapshot: bool,
     refused: bool,
 }
@@ -353,27 +423,13 @@ impl StreamCalls {
         }
         Ok(())
     }
-    fn bind_index(&mut self, index: u64, id: &str) -> Result<(), &'static str> {
-        if index >= 4096 {
-            return Err(BAD);
-        }
-        if let Some(previous) = self.indices.get(&index) {
-            if previous != id {
-                return Err(BAD);
-            }
-        } else {
-            self.indices.insert(index, id.to_owned());
-        }
-        Ok(())
-    }
     fn event(&mut self, event: &str, data: &Value) -> Result<(), &'static str> {
         match event {
             "response.output_item.added" | "response.output_item.done" => {
                 let index = event_index(data)?;
-                if let Some((id, fact)) =
-                    call_fact(data.get("item").ok_or(BAD)?, event.ends_with(".done"))?
-                {
-                    self.bind_index(index, &id)?;
+                let item = data.get("item").ok_or(BAD)?;
+                self.bindings.bind_item(index, item)?;
+                if let Some((id, fact)) = call_fact(item, event.ends_with(".done"))? {
                     self.insert(id, fact)?;
                 }
             }
@@ -381,7 +437,12 @@ impl StreamCalls {
             | "response.code_interpreter_call.completed" => {
                 let index = event_index(data)?;
                 let id = identity(data.get("item_id"))?.to_owned();
-                self.bind_index(index, &id)?;
+                let kind = if event == "response.image_generation_call.completed" {
+                    "image_generation_call"
+                } else {
+                    "code_interpreter_call"
+                };
+                self.bindings.bind(index, kind, Some(&id))?;
                 self.insert(
                     id,
                     CallFact {
@@ -393,23 +454,10 @@ impl StreamCalls {
                 )?;
             }
             _ => {
-                let response = data.get("response").ok_or(BAD)?;
-                if let Some(items) = snapshot_calls(response)? {
-                    for (index, item) in response
-                        .get("output")
-                        .and_then(Value::as_array)
-                        .ok_or(BAD)?
-                        .iter()
-                        .enumerate()
-                    {
-                        if let Some(id) = item
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .filter(|id| items.contains_key(*id))
-                        {
-                            self.bind_index(index as u64, id)?;
-                        }
-                    }
+                let Some(response) = data.get("response") else {
+                    return Ok(());
+                };
+                if let Some(items) = snapshot_calls(response, Some(&mut self.bindings))? {
                     for (id, fact) in items {
                         self.insert(id, fact)?;
                     }
@@ -512,24 +560,32 @@ pub(super) fn read(response: Option<&Value>, ir: &mut IrUsage) {
         .and_then(|tools| object(tools.and_then(|t| t.get("image_gen"))));
     match image {
         Ok(Some(image)) => {
-            let total_check = (|| {
-                let total = number(image.get("total_tokens"))?;
-                let (input, input_lower) =
-                    component_total(image, "input_tokens", "input_tokens_details")?;
-                let (output, output_lower) =
-                    component_total(image, "output_tokens", "output_tokens_details")?;
-                if total.is_some_and(|n| {
-                    u128::from(n) < u128::from(input_lower) + u128::from(output_lower)
-                }) {
-                    return Err(BAD);
+            let keys = ["text_tokens", "image_tokens"];
+            let incoming = Component::read(image, "input_tokens", "input_tokens_details", keys);
+            let outgoing = Component::read(image, "output_tokens", "output_tokens_details", keys);
+            let total = match number(image.get("total_tokens")) {
+                Ok(total) => total,
+                Err(reason) => {
+                    record(ir, Err(reason));
+                    None
                 }
-                equal_if_known(total, input, output)
-            })();
-            if let Err(reason) = total_check {
-                record(ir, Err(reason));
+            };
+            // Only readable components constrain each other. A malformed side is refused
+            // independently unless the other side itself exceeds the authoritative total.
+            let input_bound = incoming.ok();
+            let output_bound = outgoing.ok();
+            let output_min = output_bound.map_or(0, |v| v.lower);
+            let minimum = u128::from(input_bound.map_or(0, |v| v.lower)) + u128::from(output_min);
+            let complete = input_bound.and_then(|v| v.exact).is_some()
+                && output_bound.and_then(|v| v.exact).is_some();
+            if total.is_some_and(|n| !total_fits(n, minimum, complete)) {
+                record(ir, Err(BAD));
             } else {
-                record(ir, input(image));
-                record(ir, output(image));
+                record(
+                    ir,
+                    incoming.and_then(|counts| input(image, counts, total.map(|n| n - output_min))),
+                );
+                record(ir, outgoing.map(output));
             }
         }
         Ok(None) => {}

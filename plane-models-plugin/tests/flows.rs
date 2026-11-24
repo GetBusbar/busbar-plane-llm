@@ -1696,6 +1696,323 @@ fn piece(flight: &mut Flight, flags: u32, bytes: &[u8]) -> Told {
     told
 }
 
+const HOSTED_RESPONSES_REQUEST: &[u8] = br#"{"model":"gpt","input":"hi"}"#;
+const HOSTED_RESPONSES_STREAM: &[u8] = br#"{"model":"gpt","stream":true,"input":"hi"}"#;
+const HOSTED_ANTHROPIC_STREAM: &[u8] =
+    br#"{"model":"gpt","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+
+fn hosted_responses_flight(port: &Arc<dyn PlanePort>, caller: Lane, request: &[u8]) -> Flight {
+    let mut flight = Flight::open(
+        port,
+        caller.route,
+        "POST",
+        caller.target,
+        caller.head,
+        request,
+    );
+    let attempt = flight.upstream(0, "responses", "gpt-wire", "rs", "{}");
+    assert!(attempt.attempts.is_empty() && attempt.up_body.is_some());
+    flight
+}
+
+// Required members of the pinned Response, ResponseUsage, OutputMessage and OutputTextContent.
+fn hosted_response(status: &str, output: Value) -> Value {
+    let mut response = serde_json::json!({
+        "id":"resp_fixture","object":"response","created_at":1,"model":"gpt-wire","status":status,
+        "error":null,"incomplete_details":null,"instructions":null,"tools":[],"output":output,
+        "parallel_tool_calls":true,"metadata":{},"tool_choice":"auto","temperature":1,"top_p":1
+    });
+    if status == "completed" {
+        response["completed_at"] = Value::from(2);
+        response["usage"] = serde_json::json!({
+            "input_tokens":11,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},
+            "output_tokens":2,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":13
+        });
+    }
+    response
+}
+
+fn hosted_message(id: &str) -> Value {
+    serde_json::json!({"id":id,"type":"message","role":"assistant","status":"completed",
+        "content":[{"type":"output_text","text":"done","annotations":[],"logprobs":[]}]})
+}
+
+#[test]
+fn responses_image_partitions_and_hosted_shell_counts_reach_buffered_and_synthesized_replies() {
+    use serde_json::json;
+
+    let port = port(CANONICAL);
+    let action = json!({"commands":["pwd"],"timeout_ms":null,"max_output_length":null});
+    let output = json!([
+        hosted_message("msg"),
+        {"type":"shell_call","id":"sh1","call_id":"call1","action":action,"status":"completed",
+         "environment":{"type":"container_reference","container_id":"c1"}},
+        {"type":"shell_call","id":"sh2","call_id":"call2","action":action,"status":"incomplete",
+         "environment":null}
+    ]);
+    for (image, input_rows, output_tokens) in [
+        (
+            json!({"input_tokens":"bad","output_tokens":7}),
+            vec![],
+            Some(7),
+        ),
+        (
+            json!({"input_tokens":10,"input_tokens_details":{"text_tokens":8,"image_tokens":2},
+                "cached_tokens":6,"cached_tokens_details":{"cached_text_tokens":1},"output_tokens":7}),
+            vec![],
+            Some(7),
+        ),
+        (
+            json!({"input_tokens":10,"input_tokens_details":{"text_tokens":8,"image_tokens":2},
+                "cached_tokens":6,"cached_tokens_details":{"cached_image_tokens":2},"output_tokens":"bad"}),
+            vec![
+                ("image_tool_uncached_input_tokens", 4),
+                ("image_tool_cached_input_tokens", 6),
+            ],
+            None,
+        ),
+        (
+            json!({"input_tokens_details":{"text_tokens":8},"cached_tokens":6,
+                   "cached_tokens_details":{"cached_text_tokens":1},"output_tokens":7,"total_tokens":17}),
+            vec![],
+            Some(7),
+        ),
+        (
+            json!({"input_tokens":"bad","output_tokens":7,"total_tokens":5}),
+            vec![],
+            None,
+        ),
+        (
+            json!({"input_tokens":10,"output_tokens":7,"total_tokens":"bad"}),
+            vec![("image_tool_input_cache_unknown_tokens", 10)],
+            Some(7),
+        ),
+        (
+            json!({"input_tokens":10,"output_tokens":7,"total_tokens":13}),
+            vec![],
+            None,
+        ),
+    ] {
+        let mut response = hosted_response("completed", output.clone());
+        response["tool_usage"] = json!({"image_gen":image});
+        let wire = serde_json::to_vec(&response).unwrap();
+        for (caller, request) in [
+            (RESPONSES, HOSTED_RESPONSES_REQUEST),
+            (ANTHROPIC, HOSTED_ANTHROPIC_STREAM),
+        ] {
+            let mut flight = hosted_responses_flight(&port, caller, request);
+            let delivered = flight.feed(200, JSON, &wire);
+            assert_eq!(delivered.status, Some(200));
+            if caller.route == RESPONSES.route {
+                assert_eq!(delivered.body, wire);
+            } else {
+                assert!(delivered.text().contains("event: message_stop"));
+            }
+            for settlement in [delivered, flight.end()] {
+                assert_eq!(settlement.usage_of("input"), Some(11));
+                assert_eq!(settlement.usage_of("output"), Some(2));
+                assert_eq!(settlement.usage_of("hosted_shell_completed_calls"), Some(1));
+                assert_eq!(
+                    settlement.usage_of("image_tool_output_tokens"),
+                    output_tokens
+                );
+                let mut expected = input_rows.clone();
+                if let Some(n) = output_tokens {
+                    expected.push(("image_tool_output_tokens", n));
+                }
+                let mut actual: Vec<_> = settlement
+                    .usage
+                    .iter()
+                    .filter(|(class, _, _, _)| class.starts_with("image_tool_"))
+                    .map(|(class, n, scale, source)| {
+                        assert_eq!((*scale, *source), (0, p::SRC_REPORTED));
+                        (class.as_str(), *n)
+                    })
+                    .collect();
+                expected.sort_unstable();
+                actual.sort_unstable();
+                assert_eq!(actual, expected, "{image}");
+            }
+        }
+    }
+}
+
+#[test]
+fn responses_buffered_repeated_item_id_at_different_positions_refuses_call_counts() {
+    let port = port(CANONICAL);
+    let image = serde_json::json!({"type":"image_generation_call","id":"ig1",
+        "status":"completed","result":"Zg=="});
+    let response = hosted_response("completed", serde_json::json!([image, image]));
+    let wire = serde_json::to_vec(&response).unwrap();
+    let mut flight = hosted_responses_flight(&port, RESPONSES, HOSTED_RESPONSES_REQUEST);
+    let delivered = flight.feed(200, JSON, &wire);
+    assert_eq!(delivered.body, wire);
+    for report in [delivered, flight.end()] {
+        assert_eq!(report.usage_of("image_generation_completed_calls"), None);
+        assert_eq!(report.usage_of("input"), Some(11));
+        assert_eq!(report.usage_of("output"), Some(2));
+    }
+}
+
+fn hosted_responses_stream(port: &Arc<dyn PlanePort>, caller: Lane, request: &[u8]) -> Flight {
+    let mut flight = hosted_responses_flight(port, caller, request);
+    let mut head = Reply::new();
+    encode_upstream_head(
+        &mut head,
+        200,
+        &pairs(&[("content-type", "text/event-stream")]),
+        None,
+        None,
+    )
+    .unwrap();
+    let _ = piece(&mut flight, p::P_HEAD, head.as_bytes());
+    let opened = serde_json::json!({"type":"response.created","sequence_number":0,
+        "response":hosted_response("in_progress",serde_json::json!([]))});
+    let _ = piece(
+        &mut flight,
+        p::P_BODY,
+        format!("data: {opened}\n\n").as_bytes(),
+    );
+    flight
+}
+
+#[test]
+fn responses_completed_item_replay_keeps_its_original_output_index_on_a_cut() {
+    const CLASS: &str = "image_generation_completed_calls";
+    let port = port(CANONICAL);
+    let mut refusal = Reply::new();
+    encode_refusal(
+        &mut refusal,
+        503,
+        refused::R_NO_ROUTE,
+        "upstream transfer cut",
+    )
+    .unwrap();
+    let event = |index, sequence| {
+        let data = serde_json::json!({"type":"response.image_generation_call.completed",
+            "output_index":index,"item_id":"ig1","sequence_number":sequence});
+        format!("data: {data}\n\n")
+    };
+    for (caller, request) in [
+        (RESPONSES, HOSTED_RESPONSES_STREAM),
+        (ANTHROPIC, HOSTED_ANTHROPIC_STREAM),
+    ] {
+        for (replay_index, expected) in [(0, 1), (1, 0)] {
+            let mut flight = hosted_responses_stream(&port, caller, request);
+            let first = piece(&mut flight, p::P_BODY, event(0, 1).as_bytes());
+            assert_eq!(first.usage_of(CLASS), Some(1));
+            let replay = piece(&mut flight, p::P_BODY, event(replay_index, 2).as_bytes());
+            if replay_index != 0 {
+                assert_eq!(replay.usage_of(CLASS), Some(0));
+                if caller.route == RESPONSES.route {
+                    assert!(!replay.body.is_empty() && !replay.usage_after_body);
+                }
+            }
+            assert!(piece(&mut flight, p::P_ERROR, refusal.as_bytes()).ended);
+            let settled = flight.end();
+            assert_eq!(settled.usage_of(CLASS), Some(expected));
+            assert_eq!(settled.usage_of("per_request"), Some(1));
+        }
+    }
+}
+
+#[test]
+fn responses_terminal_output_withdraws_conflicting_call_counts_in_one_snapshot() {
+    use serde_json::json;
+    const CLASS: &str = "image_generation_completed_calls";
+    let frame = |data: &Value| format!("data: {data}\n\n");
+    let call = frame(&json!({"type":"response.image_generation_call.completed",
+        "sequence_number":1,"output_index":0,"item_id":"ig1"}));
+    let prior_message = frame(
+        &json!({"type":"response.output_item.done","sequence_number":2,
+        "output_index":1,"item":hosted_message("msg")}),
+    );
+    let image = |id: &str| json!({"type":"image_generation_call","id":id,"status":"completed","result":"Zg=="});
+    let response = |output: Value| {
+        let mut data = hosted_response("completed", output);
+        data["tool_usage"] = json!({"image_gen":{"output_tokens":7}});
+        data
+    };
+    let mut absent_output = response(Value::Null);
+    absent_output.as_object_mut().unwrap().remove("output");
+    let port = port(CANONICAL);
+    for (caller, request) in [
+        (RESPONSES, HOSTED_RESPONSES_STREAM),
+        (ANTHROPIC, HOSTED_ANTHROPIC_STREAM),
+    ] {
+        for (include_message, snapshot, expected) in [
+            (false, None, 1),
+            (false, Some(Value::Null), 0),
+            (false, Some(json!(false)), 0),
+            (false, Some(json!([])), 0),
+            (false, Some(absent_output.clone()), 1),
+            (false, Some(response(json!([image("ig1")]))), 1),
+            (
+                false,
+                Some(response(json!([image("ig1"), image("ig1")]))),
+                0,
+            ),
+            (
+                false,
+                Some(response(json!([hosted_message("different")]))),
+                0,
+            ),
+            (false, Some(response(json!([hosted_message("ig1")]))), 0),
+            (false, Some(response(json!([]))), 0),
+            (false, Some(response(json!([{}]))), 0),
+            (false, Some(response(Value::Null)), 0),
+            (false, Some(response(json!(false))), 0),
+            (false, Some(response(json!("duplicate-test"))), 0),
+            (
+                true,
+                Some(response(json!([image("ig1"), hosted_message("msg")]))),
+                1,
+            ),
+            (
+                true,
+                Some(response(json!([image("ig1"), image("different")]))),
+                0,
+            ),
+            (true, Some(response(json!([image("ig1"), image("msg")]))), 0),
+        ] {
+            let reports_usage = snapshot.as_ref().is_some_and(|r| r.get("usage").is_some());
+            let mut terminal = json!({"type":"response.completed","sequence_number":3});
+            if let Some(snapshot) = snapshot {
+                terminal["response"] = snapshot;
+            }
+            // Exercise the raw duplicate-key mask, which precedes the parsed metering view.
+            let terminal = frame(&terminal).replace(
+                r#""output":"duplicate-test""#,
+                &format!(r#""output":[],"output":[{}]"#, image("ig1")),
+            );
+            let mut flight = hosted_responses_stream(&port, caller, request);
+            let initial = piece(&mut flight, p::P_BODY, call.as_bytes());
+            assert_eq!(initial.usage_of(CLASS), Some(1));
+            if include_message {
+                let _ = piece(&mut flight, p::P_BODY, prior_message.as_bytes());
+            }
+            // Translated streams release their terminal bytes at EOF. Core sees a genuine
+            // BODY in this callback for both dialects.
+            let corrected = piece(&mut flight, p::P_BODY | p::P_END, terminal.as_bytes());
+            assert!(corrected.ended && !corrected.body.is_empty(), "{terminal}");
+            if expected == 0 {
+                assert_eq!(corrected.usage_of(CLASS), Some(0), "{terminal}");
+                assert!(!corrected.usage_after_body, "{terminal}");
+            }
+            let settled = flight.end();
+            assert_eq!(settled.usage_of(CLASS), Some(expected), "{terminal}");
+            assert_eq!(settled.usage_of("per_request"), Some(1));
+            if reports_usage {
+                for settlement in [corrected, settled] {
+                    assert_eq!(settlement.usage_of("image_tool_output_tokens"), Some(7));
+                    assert_eq!(settlement.usage_of("input"), Some(11));
+                    assert_eq!(settlement.usage_of("output"), Some(2));
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_responses_stream_refunds_only_published_usage_after_a_provider_failure() {
     const OPEN: &[u8] = b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_failed\",\"model\":\"gpt-wire\"}}\n\n";
@@ -2054,6 +2371,41 @@ fn native_gemini_array_flight(port: &Arc<dyn PlanePort>) -> Flight {
     encode_upstream_head(&mut head, 200, &pairs(JSON), None, None).unwrap();
     piece(&mut flight, p::P_HEAD, head.as_bytes());
     flight
+}
+
+#[test]
+fn cumulative_decreases_precede_body_across_usage_scales() {
+    let port = port(CANONICAL);
+    let mut flight = native_gemini_array_flight(&port);
+    for (bytes, amount, scale, after_body) in [
+        (
+            br#"[{"usageMetadata":{"promptTokenCount":4}}"#.as_slice(),
+            4,
+            0,
+            true,
+        ),
+        (
+            br#",{"usageMetadata":{"promptTokenCount":3.5}}"#,
+            3_500_000,
+            6,
+            false,
+        ),
+        (br#",{"usageMetadata":{"promptTokenCount":5}}"#, 5, 0, true),
+        (
+            br#",{"usageMetadata":{"promptTokenCount":0}}]"#,
+            0,
+            0,
+            false,
+        ),
+    ] {
+        let sent = piece(&mut flight, p::P_BODY, bytes);
+        assert_eq!(sent.body, bytes);
+        assert_eq!(sent.usage_after_body, after_body);
+        assert!(sent.usage.iter().any(|(class, n, s, src)| class == "input"
+            && (*n, *s, *src) == (amount, scale, p::SRC_REPORTED)));
+    }
+    assert!(piece(&mut flight, p::P_END, &[]).ended);
+    assert_eq!(flight.end().usage_of("input"), Some(0));
 }
 
 #[test]
