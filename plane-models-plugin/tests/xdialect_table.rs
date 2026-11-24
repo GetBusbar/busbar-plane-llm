@@ -332,8 +332,12 @@ fn mapping_names_branch(reference: &str, target: &str) -> bool {
             .is_some_and(|name| !name.contains('/') && name == escape(target))
 }
 
-/// Reconcile two internal contradictions in the pinned Cohere schemas before compiling them.
+/// Reconcile contradictions in the pinned schemas before compiling them.
 fn amend(document: &str, said: &mut Value) {
+    if document == "openai-openapi-91cc0564.yaml" {
+        amend_openai_embeddings(said);
+        return;
+    }
     if document != "cohere-openapi.yaml" {
         return;
     }
@@ -369,6 +373,32 @@ fn amend(document: &str, said: &mut Value) {
             .all(|branch| branch["$ref"] != reference.as_str()));
         branches.push(json!({"$ref": reference}));
     }
+}
+
+fn amend_openai_embeddings(document: &mut Value) {
+    let schemas = &mut document["components"]["schemas"];
+    // CreateEmbeddingRequest explicitly advertises a base64 response format, while
+    // CreateEmbeddingResponse uses the float-only Embedding component for every data item.
+    let format = &schemas["CreateEmbeddingRequest"]["properties"]["encoding_format"];
+    assert_eq!(format["enum"], json!(["float", "base64"]));
+    assert_eq!(format["default"], "float");
+    assert_eq!(
+        schemas["CreateEmbeddingResponse"]["properties"]["data"]["items"]["$ref"],
+        "#/components/schemas/Embedding"
+    );
+
+    let vector = &mut schemas["Embedding"]["properties"]["embedding"];
+    assert_eq!(vector["type"], "array");
+    assert_eq!(vector["items"]["type"], "number");
+    // Require standard base64, including canonical padding bits. contentEncoding alone
+    // is an annotation and would let arbitrary strings pass qualification.
+    let base64 = json!({
+        "type": "string",
+        "minLength": 4,
+        "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$",
+        "not": {"pattern": "[^A-Za-z0-9+/=]"}
+    });
+    *vector = json!({"oneOf": [std::mem::take(vector), base64]});
 }
 
 /// A document as its reader says it in JSON Schema.
@@ -775,6 +805,55 @@ fn every_spelling_is_its_dialects_documented_message() {
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn openai_embedding_shapes_allow_float_vectors_and_base64() {
+    let table = table();
+    let shapes = &table.shapes;
+    let case = &table.cases["embeddings_base64"];
+    let request = &case.raw["caller"]["openai"]["whole"]["body"];
+    for format in [None, Some("float"), Some("base64")] {
+        let mut request = request.clone();
+        match format {
+            Some(format) => request["encoding_format"] = json!(format),
+            None => {
+                request.as_object_mut().unwrap().remove("encoding_format");
+            }
+        }
+        assert!(shapes
+            .check("openai", "embeddings", MessageKind::Request, &request)
+            .is_ok());
+    }
+
+    let answer = &case.raw["upstream"]["openai"]["whole"]["answer"]["body"];
+    // The matrix's base64_vector_bytes fact compares the complete string in each direction.
+    // Keep its decoded fixture tied to the two coordinates in the float control.
+    let vector = answer["data"][0]["embedding"].as_str().unwrap();
+    assert_eq!(
+        base64_decode(vector),
+        [0.5_f32.to_le_bytes(), 0.25_f32.to_le_bytes()].concat()
+    );
+    for (vector, accepted) in [
+        (json!([0.5, 0.25]), true),
+        (answer["data"][0]["embedding"].clone(), true),
+        (json!("AAAAPw=="), true),
+        (json!("AAAAPwAAgD4AAIA/"), true),
+        (json!(""), false),
+        (json!("AAAAPwAAgD4"), false),
+        (json!("AAAAPwAAgD5="), false),
+        (json!("AAAAPwAAgD4=\n"), false),
+        (json!("not base64"), false),
+        (json!([0.5, "0.25"]), false),
+        (json!({"values": [0.5, 0.25]}), false),
+        (json!(42), false),
+        (Value::Null, false),
+    ] {
+        let mut actual = answer.clone();
+        actual["data"][0]["embedding"] = vector;
+        let check = shapes.check("openai", "embeddings", MessageKind::Answer, &actual);
+        assert_eq!(check.is_ok(), accepted, "{actual}: {check:?}");
+    }
 }
 
 #[test]
