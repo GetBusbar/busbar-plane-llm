@@ -785,7 +785,27 @@ impl Llm {
     ) -> Result<(), Fail> {
         let host = PlaneHost::new(h);
         match from {
-            plane::FROM_UPSTREAM => self.far_piece(h, &host, relay, flags, bytes, out),
+            plane::FROM_UPSTREAM => {
+                let mut remaining = bytes;
+                if flags & plane::P_BODY != 0 && flags & (plane::P_HEAD | plane::P_ERROR) == 0 {
+                    while let Some(split) =
+                        relay.reply.as_ref().zip(relay.shaping.as_ref()).and_then(
+                            |(reply, shaping)| {
+                                reply.gemini_padding_split(
+                                    remaining,
+                                    shaping.translate_cap(),
+                                    flags & plane::P_END != 0,
+                                )
+                            },
+                        )
+                    {
+                        let (prefix, suffix) = remaining.split_at(split);
+                        self.far_piece(h, &host, relay, flags & !plane::P_END, prefix, out)?;
+                        remaining = suffix;
+                    }
+                }
+                self.far_piece(h, &host, relay, flags, remaining, out)
+            }
             plane::FROM_CORE if flags & plane::P_EXHAUSTED != 0 => {
                 exhausted(&host, relay, bytes, out)
             }

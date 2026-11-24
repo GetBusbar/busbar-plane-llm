@@ -101,7 +101,11 @@ pub struct WholeCtx<'a> {
 }
 
 /// The caller's error for an answer that could not be relayed.
-fn internal(host: &dyn crate::codec::cells::CodecHost, ingress: &str, status: u16) -> Rendered {
+pub(super) fn internal(
+    host: &dyn crate::codec::cells::CodecHost,
+    ingress: &str,
+    status: u16,
+) -> Rendered {
     render(
         host,
         ingress,

@@ -210,12 +210,15 @@ enum State {
         restated: Vec<u8>,
     },
     Whole {
+        /// The native Gemini caller is already reading whitespace under an array response head.
+        committed_array: bool,
         status: u16,
         body: Vec<u8>,
         /// The far end's head, kept for a same-dialect answer to relay (empty across dialects).
         head: Vec<(Vec<u8>, Vec<u8>)>,
     },
     GeminiArrayProbe {
+        committed_array: bool,
         status: u16,
         leading: Vec<u8>,
         head: Vec<(Vec<u8>, Vec<u8>)>,
@@ -288,6 +291,39 @@ fn remove_content_length(fields: &mut Vec<(String, Vec<u8>)>) {
     fields.retain(|(name, _)| !name.eq_ignore_ascii_case("content-length"));
 }
 
+fn json_padding(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .unwrap_or(bytes.len())
+}
+
+fn prepend_bytes(mut prefix: Vec<u8>, bytes: &[u8]) -> Cow<'_, [u8]> {
+    if prefix.is_empty() {
+        Cow::Borrowed(bytes)
+    } else {
+        prefix.extend_from_slice(bytes);
+        Cow::Owned(prefix)
+    }
+}
+
+/// Once whitespace reached the caller, the HTTP status is fixed. A successful whole has
+/// already become an array; any terminal failure becomes its single Gemini error element.
+fn after_array_head(mut piece: Piece<'_>, committed: bool) -> Piece<'_> {
+    if committed {
+        piece.head = None;
+        if !piece.synthesized {
+            let mut body = Vec::with_capacity(piece.bytes.len().saturating_add(2));
+            body.push(b'[');
+            body.extend_from_slice(&piece.bytes);
+            body.push(b']');
+            piece.bytes = Cow::Owned(body);
+            piece.verdict = Verdict::Committed;
+        }
+    }
+    piece
+}
+
 /// The transient reason a far end's reported generation failure is recorded under.
 pub(crate) const FAILED_GENERATION: &str = "upstream-generation-failed";
 
@@ -334,6 +370,7 @@ impl Reply {
         let Some(op) = super::handler_of(ctx.arrived) else {
             return Reply {
                 state: State::Whole {
+                    committed_array: false,
                     status,
                     body: Vec::new(),
                     head: Vec::new(),
@@ -351,6 +388,7 @@ impl Reply {
         {
             return Reply {
                 state: State::GeminiArrayProbe {
+                    committed_array: false,
                     status,
                     leading: Vec::new(),
                     head: head.iter().map(|(n, v)| (n.to_vec(), v.to_vec())).collect(),
@@ -362,6 +400,7 @@ impl Reply {
         if relay::takes_whole(ingress, egress, far_is_stream, ctx.intent.wants_stream) {
             return Reply {
                 state: State::Whole {
+                    committed_array: false,
                     status,
                     body: Vec::new(),
                     head: if ingress == egress {
@@ -507,68 +546,21 @@ impl Reply {
                     pending()
                 }
             }
-            State::GeminiArrayProbe {
+            State::GeminiArrayProbe { .. } => self.gemini_front(host, ctx, bytes, last, at),
+            State::Whole {
                 status,
-                leading,
+                body,
                 head,
+                committed_array,
             } => {
-                let token = bytes
-                    .iter()
-                    .copied()
-                    .find(|b| !matches!(*b, b' ' | b'\t' | b'\r' | b'\n'));
-                let fits = bytes.len() <= ctx.translate_cap.saturating_sub(leading.len());
-                if token.is_none() && fits && !last {
-                    leading.extend_from_slice(bytes);
-                    return pending();
-                }
-                let (status, leading, head) =
-                    (*status, std::mem::take(leading), std::mem::take(head));
-                // A native array is already framed. If whitespace alone outruns the probe's
-                // buffer, use the native relay so an array that follows can still pass intact.
-                self.state = if token == Some(b'[') || (token.is_none() && !fits) {
-                    let far_head: Vec<(&[u8], &[u8])> = head
-                        .iter()
-                        .map(|(n, v)| (n.as_slice(), v.as_slice()))
-                        .collect();
-                    let passthrough = ReplyCtx {
-                        intent: StreamIntent {
-                            wants_stream: false,
-                            ..ctx.intent
-                        },
-                        ..*ctx
-                    };
-                    let mut native = Self::new(host, &passthrough, status, &far_head);
-                    if let State::Relay { relay, .. } = &mut native.state {
-                        if wire::head_value(&far_head, "content-type")
-                            .and_then(wire::head_text)
-                            .is_some_and(|ct| {
-                                crate::codec::ir::media_type_essence(ct)
-                                    .eq_ignore_ascii_case(crate::codec::protocol::APPLICATION_JSON)
-                            })
-                        {
-                            relay.probe_native_gemini_array();
-                        }
-                    }
-                    if !leading.is_empty() {
-                        let piece = native.read(host, &passthrough, &leading, false, at);
-                        // The native chat usage tap defers every byte of this bounded prefix.
-                        debug_assert!(piece.head.is_none() && piece.bytes.is_empty());
-                    }
-                    native.state
-                } else {
-                    State::Whole {
-                        status,
-                        body: leading,
-                        head,
-                    }
-                };
-                self.read(host, ctx, bytes, last, at)
-            }
-            State::Whole { status, body, head } => {
+                let committed = *committed_array;
                 if bytes.len() > ctx.translate_cap.saturating_sub(body.len()) {
                     self.state = State::Done;
                     let w = whole::over_cap(host, ctx.arrived.dialect);
-                    return answered(w.answer, Units::default(), Verdict::Hard, None);
+                    return after_array_head(
+                        answered(w.answer, Units::default(), Verdict::Hard, None),
+                        committed,
+                    );
                 }
                 body.extend_from_slice(bytes);
                 if !last {
@@ -580,7 +572,10 @@ impl Reply {
                     .iter()
                     .map(|(n, v)| (n.as_slice(), v.as_slice()))
                     .collect();
-                whole_piece(host, ctx, status, &body, &far_head, at)
+                after_array_head(
+                    whole_piece(host, ctx, status, &body, &far_head, at),
+                    committed,
+                )
             }
             State::Relay {
                 relay,
@@ -693,6 +688,206 @@ impl Reply {
         }
     }
 
+    /// A boundary at which the plugin can write a borrowed padding slice directly to core.
+    /// Release any small saved prefix first, then forward arbitrarily large padding and
+    /// a potentially transformed object separately. At most three subpieces are needed.
+    pub(crate) fn gemini_padding_split(
+        &self,
+        bytes: &[u8],
+        cap: usize,
+        last: bool,
+    ) -> Option<usize> {
+        let State::GeminiArrayProbe {
+            committed_array,
+            leading,
+            ..
+        } = &self.state
+        else {
+            return None;
+        };
+        let pad = json_padding(bytes);
+        let room = cap.saturating_sub(leading.len());
+        let split = if !*committed_array && !leading.is_empty() && pad > room {
+            room + 1
+        } else if *committed_array || pad > room {
+            pad
+        } else if !leading.is_empty() && bytes.get(pad) == Some(&b'[') {
+            pad + 1
+        } else {
+            return None;
+        };
+        // A final padding-only callback needs an empty EOF subpiece to write its error
+        // element without copying an arbitrary caller-provided slice to append that error.
+        (split != 0 && (split < bytes.len() || (last && pad == bytes.len()))).then_some(split)
+    }
+
+    /// Leading JSON whitespace is valid before either representation. Once it exceeds the
+    /// cap, forward it under a length-free JSON head and keep looking for the first token.
+    /// The preserved prefix then consumes no space in the bounded whole-object decoder.
+    fn gemini_front<'a>(
+        &mut self,
+        host: &dyn crate::codec::cells::CodecHost,
+        ctx: &ReplyCtx<'_>,
+        bytes: &'a [u8],
+        last: bool,
+        at: At,
+    ) -> Piece<'a> {
+        let State::GeminiArrayProbe {
+            status,
+            leading,
+            head,
+            committed_array,
+        } = &mut self.state
+        else {
+            unreachable!("the Gemini framing probe owns this callback")
+        };
+        let status = *status;
+        let pad = json_padding(bytes);
+        let token = bytes.get(pad).copied();
+        let committed = *committed_array || pad > ctx.translate_cap.saturating_sub(leading.len());
+        if !committed && token.is_none() && !last {
+            leading.extend_from_slice(bytes);
+            return pending();
+        }
+        let first_head = (committed && !*committed_array).then(|| {
+            let far: Vec<_> = head
+                .iter()
+                .map(|(n, v)| (n.as_slice(), v.as_slice()))
+                .collect();
+            let mut fields = vec![(
+                "content-type".into(),
+                crate::codec::protocol::APPLICATION_JSON.as_bytes().to_vec(),
+            )];
+            fields.extend(failure::request_id_field(host, ctx.arrived.dialect, &far));
+            wire::relay_far_head(ctx.arrived.dialect, &mut fields, &far);
+            // The representation may be wrapped or replaced by an in-band error. Keep
+            // the provider's request id and other metadata, removing byte-specific headers.
+            fields.retain(|(name, _)| {
+                !matches!(
+                    name.as_str(),
+                    "content-length"
+                        | "content-range"
+                        | "content-encoding"
+                        | "content-md5"
+                        | "digest"
+                        | "content-digest"
+                        | "repr-digest"
+                        | "etag"
+                        | "transfer-encoding"
+                        | "trailer"
+                )
+            });
+            Head { status, fields }
+        });
+        let mut held = std::mem::take(leading);
+        if committed && token.is_none() && !last {
+            *committed_array = true;
+            return Piece {
+                head: first_head,
+                bytes: prepend_bytes(held, bytes),
+                verdict: Verdict::Ok,
+                ..Piece::default()
+            };
+        }
+        let far_head = std::mem::take(head);
+        // Native arrays keep their original bytes and live metering. Only the object path
+        // performs synthesis; it can still fail before any object bytes reach the caller.
+        let mut result = if token == Some(b'[') {
+            let far: Vec<_> = far_head
+                .iter()
+                .map(|(n, v)| (n.as_slice(), v.as_slice()))
+                .collect();
+            let passthrough = ReplyCtx {
+                intent: StreamIntent {
+                    wants_stream: false,
+                    ..ctx.intent
+                },
+                ..*ctx
+            };
+            let mut native = Self::new(host, &passthrough, status, &far);
+            if let State::Relay { relay, head, .. } = &mut native.state {
+                if wire::head_value(&far, "content-type")
+                    .and_then(wire::head_text)
+                    .is_some_and(|ct| {
+                        crate::codec::ir::media_type_essence(ct)
+                            .eq_ignore_ascii_case(crate::codec::protocol::APPLICATION_JSON)
+                    })
+                {
+                    relay.probe_native_gemini_array();
+                }
+                if committed {
+                    *head = None;
+                }
+            }
+            if !committed && !held.is_empty() {
+                let prefix = native.read(host, &passthrough, &held, false, at);
+                debug_assert!(prefix.head.is_none() && prefix.bytes.is_empty());
+                held.clear();
+            }
+            self.state = native.state;
+            // Pass this callback's whitespace directly to the native relay. A large already
+            // framed array or padding-only chunk need not be copied to strip and rejoin it.
+            let mut piece = self.read(host, ctx, bytes, last, at);
+            if !held.is_empty() {
+                held.extend_from_slice(&piece.bytes);
+                piece.bytes = Cow::Owned(held);
+            }
+            piece
+        } else if !committed {
+            self.state = State::Whole {
+                status,
+                body: held,
+                head: far_head,
+                committed_array: false,
+            };
+            return self.read(host, ctx, bytes, last, at);
+        } else {
+            let mut piece = if token == Some(b'{') {
+                self.state = State::Whole {
+                    status,
+                    body: Vec::new(),
+                    head: Vec::new(),
+                    committed_array: true,
+                };
+                self.read(host, ctx, &bytes[pad..], last, at)
+            } else {
+                self.state = State::Done;
+                // No valid element began. Return the same dialect error as the bounded
+                // decoder would for a malformed whole body without forwarding malformed bytes.
+                after_array_head(
+                    answered(
+                        whole::internal(host, ctx.arrived.dialect, 500),
+                        Units::default(),
+                        Verdict::Hard,
+                        Some(Fault::Transient("untranslatable-2xx")),
+                    ),
+                    true,
+                )
+            };
+            if !held.is_empty() || pad != 0 {
+                if piece.bytes.is_empty() {
+                    piece.bytes = prepend_bytes(held, &bytes[..pad]);
+                } else {
+                    held.extend_from_slice(&bytes[..pad]);
+                    held.extend_from_slice(&piece.bytes);
+                    piece.bytes = Cow::Owned(held);
+                }
+            }
+            piece
+        };
+        if first_head.is_some() {
+            result.head = first_head;
+            result.verdict = if result.fault.is_some()
+                || matches!(result.verdict, Verdict::Hard | Verdict::Committed)
+            {
+                Verdict::Committed
+            } else {
+                Verdict::Ok
+            };
+        }
+        result
+    }
+
     /// The piece fed next reads its [`At`]: only the last piece of an answer taken whole (its
     /// creation stamp and elapsed milliseconds).
     #[must_use]
@@ -732,13 +927,21 @@ impl Reply {
                 self.state = state;
                 self.judge(host, ctx)
             }
-            State::Whole { .. } | State::GeminiArrayProbe { .. } => {
+            State::Whole {
+                committed_array, ..
+            }
+            | State::GeminiArrayProbe {
+                committed_array, ..
+            } => {
                 let w = whole::cut(host, ctx.arrived.dialect);
-                answered(
-                    w.answer,
-                    Units::default(),
-                    Verdict::Hard,
-                    Some(Fault::Transient("transport")),
+                after_array_head(
+                    answered(
+                        w.answer,
+                        Units::default(),
+                        Verdict::Hard,
+                        Some(Fault::Transient("transport")),
+                    ),
+                    committed_array,
                 )
             }
             State::Relay {
