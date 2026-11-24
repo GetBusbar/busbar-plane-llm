@@ -654,6 +654,23 @@ impl Native {
         let Some(create) = &self.create else {
             return Err(Fail::failed(failed::F_INTERNAL));
         };
+        let profile =
+            native_request::check_create_profile(opt_in, create, &self.body).and_then(|()| {
+                match &self.found {
+                    Some(previous) => {
+                        native_request::check_binding_profile(opt_in, &previous.binding()?)
+                    }
+                    None => Ok(()),
+                }
+            });
+        if let Err(why) = profile {
+            // Keep the requested model, streaming want and original continuation member
+            // for core's admission. Every admitted candidate is declined without a head.
+            self.forward(out)?;
+            self.judged = Some((400, why));
+            self.stage = Stage::Refusing;
+            return Ok(());
+        }
         let intent = hex::encode(h.random::<32>()?);
         let mut poll = String::with_capacity(RECOVERY_PREFIX.len() + intent.len());
         poll.push_str(RECOVERY_PREFIX);
@@ -712,6 +729,7 @@ impl Native {
             .as_ref()
             .map(|r| r.model.as_str())
             .or_else(|| self.record.as_ref().map(|r| r.model.as_str()))
+            .or_else(|| self.create.as_ref().map(|create| create.model.as_str()))
             .unwrap_or_default();
         if !model.is_empty() {
             out.put_fact_text(plane::W_MEMBER, model)?;

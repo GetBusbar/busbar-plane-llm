@@ -2478,6 +2478,95 @@ fn native_create_before_receipts(
 }
 
 #[test]
+fn an_unsendable_native_create_never_opens_work_or_custody() {
+    let port = port(NATIVE);
+    for body in [
+        br#"{"model":"gemini-pinned","input":"hi","tools":[{"type":"google_search"}]}"#.as_slice(),
+        br#"{"model":"gemini-pinned","input":[{"type":"image","data":"x"}]}"#,
+        br#"{"model":"gemini-pinned","input":"hi","service_tier":"priority"}"#,
+        br#"{"model":"gemini-pinned","input":"hi","generation_config":{"seed":1,"seed":2}}"#,
+        br#"{"model":"gemini-pinned","input":"hi","generation_config":{"max_output_tokens":0}}"#,
+    ] {
+        let mut flight = Flight::open(
+            &port,
+            &Call {
+                route: route::INTERACTIONS,
+                method: "POST",
+                path: "/v1beta/interactions",
+                query: "",
+                body: body.to_vec(),
+            },
+        );
+        assert!(flight.told.forward && flight.told.status.is_none());
+        assert!(flight.told.work_ops.is_empty() && flight.told.scope_ops.is_empty());
+        assert!(flight.told.lookups.is_empty() && flight.told.stores.is_empty());
+        let attempt = flight.attempt("gemini", "gemini-2.5-pro");
+        assert_eq!(attempt.attempts[0].0, p::ATT_DECLINE);
+        assert!(attempt.up_method.is_none() && attempt.up_body.is_none());
+        let refused = flight.exhausted();
+        assert_eq!(refused.status, Some(400));
+        assert!(refused.work_ops.is_empty() && refused.scope_ops.is_empty());
+        let _ = flight.end();
+    }
+}
+
+#[test]
+fn native_continuation_preflight_uses_the_authenticated_predecessor() {
+    let (_, made) = native_create(
+        false,
+        JSON_HEAD,
+        &[br#"{"id":"run-1","status":"in_progress","model":"gemini-2.5-pro"}"#],
+    );
+    let (_, public) = made
+        .stores
+        .iter()
+        .find(|(key, _)| key.as_slice() == b"ix/run-1")
+        .unwrap();
+    let original: Value = serde_json::from_slice(public).unwrap();
+    let port = port(NATIVE);
+    let call = post(
+        route::INTERACTIONS,
+        "/v1beta/interactions",
+        &json!({"model":"gemini-pinned","input":"more","previous_interaction_id":"run-1"}),
+    );
+    for (field, value) in [
+        ("account_namespace", json!("different-account")),
+        ("pricing_mode", json!("priority")),
+        ("scope", json!("00".repeat(32))),
+        ("account_namespace", original["account_namespace"].clone()),
+    ] {
+        let mut flight = Flight::open(&port, &call);
+        assert_eq!(flight.told.lookups, [b"ix/run-1".to_vec()]);
+        assert!(flight.told.scope_ops.is_empty() && flight.told.work_ops.is_empty());
+        let mut row = original.clone();
+        row[field] = value;
+        let mut answer = Reply::new();
+        encode_lookup_hits(
+            &mut answer,
+            &[(0, b"ix/run-1", &serde_json::to_vec(&row).unwrap())],
+        )
+        .unwrap();
+        let projected = flight.piece(p::FROM_CORE, p::P_LOOKUP, answer.as_bytes());
+        if row == original {
+            assert_eq!(projected.scope_ops, [(p::OBS_CREATE, None)]);
+            assert!(projected.work_ops.iter().any(|(op, _)| *op == p::WORK_OPEN));
+        } else {
+            assert!(
+                projected.forward
+                    && projected.work_ops.is_empty()
+                    && projected.scope_ops.is_empty()
+            );
+            assert_eq!(
+                flight.attempt("gemini", "gemini-2.5-pro").attempts[0].0,
+                p::ATT_DECLINE
+            );
+            assert_eq!(flight.exhausted().status, Some(400));
+        }
+        let _ = flight.end();
+    }
+}
+
+#[test]
 fn confirmed_delete_stops_native_recovery_without_closing_custody_or_settling_work() {
     let (_, made) = native_create(
         false,
