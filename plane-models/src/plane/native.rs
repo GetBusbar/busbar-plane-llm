@@ -70,6 +70,15 @@ const NOT_TERMINAL: &str = "run has no authoritative terminal snapshot";
 /// An OBS_EVIDENCE is at most this many bytes.
 const EVIDENCE_MAX: usize = 256;
 
+fn response_id(body: &[u8]) -> Option<String> {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()?
+        .get("id")?
+        .as_str()
+        .filter(|id| interactions::valid_id(id))
+        .map(str::to_owned)
+}
+
 /// One stored record (`ix/<id>`, `in/<intent>`): the binding a run was created under, which member served
 /// it, and where it stands.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,7 +291,7 @@ fn put_store(out: &mut Out<'_>, key: &[u8], record: &Record) -> Result<(), Fail>
 }
 
 /// WORK(op) with its nested texts.
-fn put_work(out: &mut Out<'_>, op: u32, texts: &[(u16, &str)]) -> Result<(), Fail> {
+fn put_work(out: &mut impl Writer, op: u32, texts: &[(u16, &str)]) -> Result<(), Fail> {
     let mut tail = Reply::new();
     for (t, text) in texts {
         tail.put_text(*t, text)?;
@@ -300,7 +309,7 @@ fn put_work(out: &mut Out<'_>, op: u32, texts: &[(u16, &str)]) -> Result<(), Fai
 
 /// OBS_SCOPE(op) with its scope id (ATTACH, CLOSE) and the classes it requires priced.
 fn put_scope(
-    out: &mut Out<'_>,
+    out: &mut impl Writer,
     op: u32,
     scope: Option<&ScopeId>,
     require: &[u32],
@@ -1026,9 +1035,7 @@ impl Native {
         };
         if !(200..300).contains(&self.status) {
             // The run was not created (or the stored operation failed): nothing paid to recover.
-            if self.create.is_some() && self.found.is_none() {
-                self.release(out)?;
-            }
+            self.release_rejected_create(out)?;
             return self.answer(out, &rendered);
         }
         if matches!(self.op, Operation::Delete { .. }) {
@@ -1039,14 +1046,7 @@ impl Native {
             return self.answer(out, &rendered);
         }
         if self.create.is_some() {
-            let id = serde_json::from_slice::<serde_json::Value>(&rendered.body)
-                .ok()
-                .and_then(|v| {
-                    v.get("id")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                })
-                .filter(|id| interactions::valid_id(id));
+            let id = response_id(&rendered.body);
             let Some(id) = id else {
                 put_audit(
                     out,
@@ -1179,8 +1179,16 @@ impl Native {
         Ok(())
     }
 
+    /// A definite rejection releases this create's work, even when it has a predecessor.
+    fn release_rejected_create(&mut self, out: &mut impl Writer) -> Result<(), Fail> {
+        if self.create.is_some() && self.found.is_none() {
+            self.release(out)?;
+        }
+        Ok(())
+    }
+
     /// Release what a create opened when no paid run exists.
-    fn release(&mut self, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn release(&mut self, out: &mut impl Writer) -> Result<(), Fail> {
         if let Some(scope) = self.scope.take() {
             put_scope(out, plane::OBS_CLOSE, Some(&scope), &[])?;
         }
