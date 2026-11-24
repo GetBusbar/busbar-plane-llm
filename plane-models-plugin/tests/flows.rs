@@ -1499,3 +1499,64 @@ fn a_translated_stream_states_its_usage_when_it_moves_not_on_every_chunk() {
     assert_eq!(all.usage_of("output"), Some(5));
     assert_eq!(all.usage_of("per_request"), Some(1), "the request fee");
 }
+
+/// `POST /{provider}/{model}/v1/messages` routes to that provider with that model: a provider that does
+/// not serve the model is refused at the attempt (400 in the caller's dialect, no write upstream, audited
+/// once on the model), while the serving provider and the one-segment form are unaffected.
+#[test]
+fn adhoc_provider_that_does_not_serve_the_model_is_refused_at_the_attempt() {
+    const BODY: &[u8] = br#"{"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
+    let port = port(CANONICAL);
+    let open = |path: &str, route: u32| {
+        let flight = Flight::open(&port, route, "POST", path, ANTHROPIC_HEAD, BODY);
+        assert!(
+            flight.told.forward,
+            "{path}: forwarded: {:?} {}",
+            flight.told.status,
+            flight.told.text()
+        );
+        assert_eq!(flight.told.model.as_deref(), Some("m"), "{path}");
+        flight
+    };
+
+    // Core's walk reaches member `right`, the provider that serves `m`; the path named `wrong`.
+    let mut flight = open("/wrong/m/v1/messages", route::ADHOC);
+    let attempt = flight.upstream(0, "anthropic", "m", "right", "{}");
+    assert!(
+        attempt.up_body.is_none() && attempt.up_method.is_none() && attempt.up_path.is_none(),
+        "nothing is written upstream for a wrong provider"
+    );
+    assert_eq!(attempt.attempts.len(), 1, "{:?}", attempt.attempts);
+    assert_eq!(
+        (attempt.attempts[0].0, attempt.attempts[0].1),
+        (p::ATT_DECLINE, p::FC_CLIENT)
+    );
+    let last = flight.exhausted();
+    assert_eq!(last.status, Some(400), "{}", last.text());
+    let body = last.json();
+    assert_eq!(body["type"], "error", "{}", last.text());
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert_eq!(
+        body["error"]["message"],
+        "The model 'm' does not exist or you do not have access to it."
+    );
+    assert_eq!(last.audits.len(), 1, "{:?}", last.audits);
+    assert!(
+        last.audits[0].2.starts_with('m'),
+        "the audit entry is the model: {:?}",
+        last.audits
+    );
+
+    // The provider that serves it is forwarded.
+    let mut flight = open("/right/m/v1/messages", route::ADHOC);
+    let attempt = flight.upstream(0, "anthropic", "m", "right", "{}");
+    assert!(attempt.attempts.is_empty(), "{:?}", attempt.attempts);
+    assert_eq!(attempt.up_method.as_deref(), Some("POST"));
+    assert!(attempt.up_body.is_some());
+
+    // The one-segment form names no provider: unaffected.
+    let mut flight = open("/m/v1/messages", route::NAMED);
+    let attempt = flight.upstream(0, "anthropic", "m", "right", "{}");
+    assert!(attempt.attempts.is_empty(), "{:?}", attempt.attempts);
+    assert!(attempt.up_body.is_some());
+}
