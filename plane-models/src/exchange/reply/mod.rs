@@ -579,7 +579,7 @@ impl Reply {
                 Piece {
                     head,
                     bytes: Cow::Owned(cut.bytes.unwrap_or_default()),
-                    units: Units::of_owned(cut.usage, BTreeMap::new()),
+                    units: Units::of_owned(cut.usage, cut.open_units),
                     verdict: Verdict::Hard,
                     fault: Some(Fault::Transient(cut.reason)),
                     done: true,

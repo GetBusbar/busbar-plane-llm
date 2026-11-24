@@ -6,7 +6,7 @@ use crate::common;
 use crate::exchange::reply::relay::{End, Relay, RelayCtx};
 use crate::sdk::operation::OpVerb;
 
-fn delivered(protocol: &str, operation: OpVerb, body: &[u8], cap: usize, chunk: usize) -> End {
+fn native_relay(protocol: &str, operation: OpVerb, cap: usize) -> Relay {
     let handler = crate::codec::DECLS
         .iter()
         .find(|d| d.name == protocol)
@@ -15,7 +15,7 @@ fn delivered(protocol: &str, operation: OpVerb, body: &[u8], cap: usize, chunk: 
         .unwrap()
         .operation_handler(operation)
         .unwrap();
-    let mut relay = Relay::new_for_operation(
+    Relay::new_for_operation(
         RelayCtx {
             ingress: protocol,
             egress: protocol,
@@ -29,7 +29,11 @@ fn delivered(protocol: &str, operation: OpVerb, body: &[u8], cap: usize, chunk: 
             reported_model: "",
         },
         operation,
-    );
+    )
+}
+
+fn delivered(protocol: &str, operation: OpVerb, body: &[u8], cap: usize, chunk: usize) -> End {
+    let mut relay = native_relay(protocol, operation, cap);
     for piece in body.chunks(chunk) {
         let _ = relay.feed(&common::TestHost, piece);
     }
@@ -51,6 +55,32 @@ fn capped_transcription_recovers_reported_audio_duration_and_tokens() {
             let end = delivered("openai", OpVerb::TRANSCRIPTION, body.as_bytes(), 128, chunk);
             assert_eq!(end.open_units.get("audio_ms").copied(), audio_ms);
             assert_eq!(end.usage.map(|u| u.input), input);
+        }
+    }
+}
+
+#[test]
+fn a_cut_after_a_complete_native_leaf_keeps_measured_duration_and_image_classes() {
+    let duration = format!(
+        r#"{{"text":"{}","usage":{{"type":"duration","seconds":1.25}}}}"#,
+        "x".repeat(2000)
+    );
+    let image = format!(
+        r#"{{"predictions":[{{"bytesBase64Encoded":"{}"}},{{"bytesBase64Encoded":"BBBB"}}],"usageMetadata":{{"promptTokenCount":7}}}}"#,
+        "A".repeat(2000)
+    );
+    for (protocol, op, body, class, amount) in [
+        ("openai", OpVerb::TRANSCRIPTION, &duration, "audio_ms", 1250),
+        ("gemini", OpVerb::IMAGE, &image, "images", 2),
+    ] {
+        for cap in [128, body.len() + 1] {
+            let mut relay = native_relay(protocol, op, cap);
+            for piece in body.as_bytes().chunks(17) {
+                let _ = relay.feed(&common::TestHost, piece);
+            }
+            let cut = relay.cut(&common::TestHost, true);
+            assert_eq!(cut.open_units.get(class), Some(&amount));
+            assert!(cut.usage.is_none());
         }
     }
 }

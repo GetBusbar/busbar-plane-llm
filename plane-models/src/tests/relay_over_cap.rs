@@ -73,6 +73,75 @@ fn a_body_past_the_usage_taps_cap_and_one_under_it_bill_reported_usage() {
 }
 
 #[test]
+fn a_transport_cut_after_a_complete_over_cap_root_keeps_its_reported_tokens() {
+    let large = body(200);
+    for step in [1, 19, large.len()] {
+        let mut r = relay();
+        for piece in large.chunks(step) {
+            let _ = r.feed(HOST, piece);
+        }
+        assert_eq!(
+            r.cut(HOST, true)
+                .usage
+                .expect("reported usage at cut")
+                .input,
+            5
+        );
+    }
+    for invalid in [
+        large[..large.len() - 1].to_vec(),
+        [large.as_slice(), b"x"].concat(),
+    ] {
+        let mut r = relay();
+        let _ = r.feed(HOST, &invalid);
+        assert!(r.cut(HOST, true).usage.is_none());
+    }
+}
+
+#[test]
+fn a_completed_chat_usage_projection_has_equal_counts_at_transport_cut_and_eof() {
+    let handler = crate::codec::DECLS
+        .iter()
+        .find(|decl| decl.name == "openai")
+        .and_then(|decl| decl.handler)
+        .and_then(|handler| handler.operation_handler(OpVerb::CHAT))
+        .unwrap();
+    let body = format!(
+        r#"{{"id":"c","model":"m","choices":[{{"index":0,"message":{{"role":"assistant","content":"{}"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":11,"completion_tokens":3,"total_tokens":14}}}}"#,
+        "x".repeat(512)
+    );
+    for step in [1, body.len()] {
+        for cut in [false, true] {
+            let mut r = Relay::new_for_operation(
+                RelayCtx {
+                    ingress: "openai",
+                    egress: "openai",
+                    far_is_stream: false,
+                    json_array: false,
+                    client_include_usage: false,
+                    request: None,
+                    handler,
+                    meter: true,
+                    translate_cap: 128,
+                    reported_model: "",
+                },
+                OpVerb::CHAT,
+            );
+            for piece in body.as_bytes().chunks(step) {
+                let _ = r.feed(HOST, piece);
+            }
+            let usage = if cut {
+                r.cut(HOST, true).usage
+            } else {
+                r.end(HOST).usage
+            }
+            .unwrap();
+            assert_eq!((usage.input, usage.output), (11, 3));
+        }
+    }
+}
+
+#[test]
 fn capped_usage_is_chunk_independent_and_never_nested_or_fabricated() {
     let reported = body(200);
     for size in [1, 2, 7, 64, reported.len()] {
