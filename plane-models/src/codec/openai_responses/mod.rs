@@ -2389,3 +2389,7 @@ mod buffered_audit_tests;
 #[cfg(test)]
 #[path = "tests/audit_request_regressions.rs"]
 mod audit_request_regressions;
+
+#[cfg(test)]
+#[path = "tests/stream_reconciliation_tests.rs"]
+mod stream_reconciliation_tests;
