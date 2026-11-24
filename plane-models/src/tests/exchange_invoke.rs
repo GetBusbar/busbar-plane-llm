@@ -67,7 +67,7 @@ fn field<'a>(r: &'a FarRequest, name: &str) -> Vec<&'a [u8]> {
 fn a_model_naming_the_envelope_is_served_in_the_carried_dialect_over_it() {
     let s = shaping();
     let lane = s.lane("claude-invoke").expect("the lane");
-    assert_eq!(lane.dialect, invoke::CARRIED);
+    assert_eq!(lane.dialect, crate::codec::registry::INVOKE_BODY);
     assert!(lane.invoke);
     assert!(
         lane.statics.is_empty(),

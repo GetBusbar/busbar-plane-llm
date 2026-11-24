@@ -1,6 +1,6 @@
 use super::*;
 use crate::codec::dialect::ir_parse_error;
-use crate::codec::ir_encode::{synth_response_tool_call_id, tool_input_from_arguments};
+use crate::codec::ir::ir_encode::{synth_response_tool_call_id, tool_input_from_arguments};
 use crate::codec::wire::{Raw, Str};
 
 /// Preserve the legacy item index for the first part and reserve a disjoint, bounded

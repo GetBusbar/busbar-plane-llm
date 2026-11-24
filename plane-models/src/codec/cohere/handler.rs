@@ -168,14 +168,13 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
 
 /// A Cohere caller's embed answer always names its `id` (`EmbedByTypeResponse` requires it): where
 /// the far end named none (another dialect's answer), one is minted as Cohere's own ids are, a
-/// UUIDv4 from the host's entropy. Returns `Ok(None)` when the caller uses another protocol or the
-/// far end supplied an id, and an error when the host cannot supply entropy for a required id.
+/// UUIDv4 from the host's entropy. Returns `Ok(None)` when the far end supplied an id and an
+/// error when the host cannot supply entropy for a required id.
 pub(crate) fn embeddings_response_with_id(
     host: &dyn crate::codec::cells::CodecHost,
-    ingress_proto: &str,
     r: &EmbeddingsResp,
 ) -> Result<Option<EmbeddingsResp>, IrError> {
-    if ingress_proto != super::VENDOR_NAME || r.id.is_some() {
+    if r.id.is_some() {
         return Ok(None);
     }
     let id = super::synthesize_cohere_id(host)?;
@@ -416,7 +415,10 @@ fn read_embeddings_usage(
         value
             .get(keys::META)
             .and_then(|m| m.get(keys::BILLED_UNITS)),
-        &[(keys::INPUT_TOKENS, busbar_contract::records::UNIT_INPUT)],
+        &[(
+            keys::INPUT_TOKENS,
+            crate::codec::ir::open_class::INPUT_CLASS,
+        )],
     )
 }
 

@@ -498,6 +498,19 @@ impl ProtocolReader for GeminiReader {
                                         refusal: false,
                                     });
 
+                                    if state.carries_tool_signatures {
+                                        if let Some(sig) = part
+                                            .get(FIELD_THOUGHT_SIGNATURE)
+                                            .and_then(|v| v.as_str())
+                                        {
+                                            out.push(IrStreamEvent::BlockDelta {
+                                                index: ir_idx,
+                                                delta: crate::codec::ir::IrDelta::SignatureDelta(
+                                                    sig.to_owned(),
+                                                ),
+                                            });
+                                        }
+                                    }
                                     let args_str = crate::codec::json::legacy::to_string(&args)
                                         .unwrap_or_default();
                                     out.push(IrStreamEvent::BlockDelta {

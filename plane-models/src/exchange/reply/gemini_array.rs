@@ -3,8 +3,8 @@
 
 //! Read native streamGenerateContent JSON-array elements alongside the bytes sent to the caller.
 use super::root_usage::RootUsage;
-use crate::codec::gemini::{observe_native_stream_usage, StreamFailure, StreamUsage};
 use crate::codec::ir::IrUsage;
+use crate::codec::registry::{observe_native_stream_usage, StreamFailure, StreamUsage};
 use serde_json::Value;
 use std::collections::BTreeMap;
 

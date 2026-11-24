@@ -5,14 +5,15 @@ use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::fmt::Write as _;
 
-use crate::codec::anthropic::handler as count;
 use crate::codec::cells::{EgressCtx, EgressWire, IngressReject, OperationHandler};
 use crate::codec::egress_prep::EgressPrep;
-use crate::codec::gemini::handler::{BATCH_EMBED_CONTENTS_ACTION, EMBED_CONTENT_ACTION};
-use crate::codec::proto_codec::{PROTO_BEDROCK, PROTO_GEMINI};
 use crate::codec::protocol::{
     HeadFields, ProtocolDecl, APPLICATION_JSON, KIND_API_ERROR, KIND_INVALID_REQUEST,
     KIND_NOT_FOUND, KIND_REQUEST_TOO_LARGE,
+};
+use crate::codec::registry::{
+    BATCH_EMBED_CONTENTS_ACTION, EMBED_CONTENT_ACTION, PROTO_BEDROCK, PROTO_GEMINI, PROTO_OPENAI,
+    TRANSCRIPT_PATH, TRANSLATION_PATH,
 };
 use crate::sdk::operation::OpVerb;
 use serde_json::Value;
@@ -389,11 +390,10 @@ fn relay_gemini_batch_models(
     wire_model: &str,
     cap: usize,
 ) -> Result<(), Answer> {
-    use crate::codec::gemini::FIELD_REQUESTS;
     use crate::codec::{keys, wire::Raw};
 
     let bytes = translated.bytes.as_ref();
-    let requests = batch_member(bytes, FIELD_REQUESTS, FIELD_REQUESTS)?
+    let requests = batch_member(bytes, keys::REQUESTS, keys::REQUESTS)?
         .map(Raw::new)
         .filter(|requests| requests.is_array())
         .ok_or_else(|| {
@@ -477,7 +477,7 @@ pub fn relay_request<'a>(
         return Ok(unchanged);
     };
     if !relays_json(lane.dialect, content_type) {
-        if lane.dialect == "openai"
+        if crate::codec::registry::multipart_transcription(lane.dialect)
             && content_type
                 .split(';')
                 .next()
@@ -664,9 +664,9 @@ pub fn translate_request<'a>(
     hop_bytes: &'a [u8],
 ) -> Translation<'a> {
     let envelope = static_name(ingress);
-    let audio_translation = ingress == crate::codec::proto_codec::PROTO_OPENAI
+    let audio_translation = ingress == PROTO_OPENAI
         && operation == OpVerb::TRANSCRIPTION
-        && ingress_path.ends_with(crate::codec::openai_chat::handler::PATH_AUDIO_TRANSLATIONS);
+        && ingress_path.ends_with(TRANSLATION_PATH);
     let mut t = Translation {
         outcome: Err(internal(envelope)),
         crossed: false,
@@ -890,7 +890,6 @@ pub(crate) fn caller_operation_path(
     path: String,
     audio_translation: bool,
 ) -> String {
-    use crate::codec::openai_chat::handler::{PATH_AUDIO_TRANSCRIPTIONS, PATH_AUDIO_TRANSLATIONS};
     if lane.path.is_some() {
         return path;
     }
@@ -904,10 +903,10 @@ pub(crate) fn caller_operation_path(
     }
     let translates = audio_translation
         && arrived.operation == OpVerb::TRANSCRIPTION
-        && lane.dialect == crate::codec::proto_codec::PROTO_OPENAI
+        && lane.dialect == PROTO_OPENAI
         && !lane.invoke;
-    match path.strip_suffix(PATH_AUDIO_TRANSCRIPTIONS) {
-        Some(base) if translates => format!("{base}{PATH_AUDIO_TRANSLATIONS}"),
+    match path.strip_suffix(TRANSCRIPT_PATH) {
+        Some(base) if translates => format!("{base}{TRANSLATION_PATH}"),
         _ => path,
     }
 }
@@ -1336,16 +1335,15 @@ pub fn build(
 ) -> Result<FarRequest, Answer> {
     let ingress = arrived.dialect;
     let lane = shaping.lane(member).ok_or_else(|| internal(ingress))?;
-    if arrived.operation == count::COUNT_TOKENS && !count::counts_tokens(lane) {
+    if let Some((message, audit)) = crate::codec::registry::native_operation_refusal(
+        arrived.operation,
+        lane.dialect,
+        lane.invoke || lane.path.is_some() || lane.path_base.is_some(),
+    ) {
         // A count goes only where the far end counts it; no member's dialect stands in for it.
         return Err(Answer {
-            audit: Some("token count needs an anthropic member at its own messages path".into()),
-            ..answer(
-                ingress,
-                400,
-                KIND_INVALID_REQUEST,
-                count::NO_COUNTING_MEMBER,
-            )
+            audit: Some(audit.into()),
+            ..answer(ingress, 400, KIND_INVALID_REQUEST, message)
         });
     }
     let handler = decl(ingress)

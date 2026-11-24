@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use busbar_plugin_abi::fail::refused;
-use busbar_plugin_abi::plane::{self as p, AUTH_PRINCIPAL};
+use busbar_plugin_abi::plane::{self as p, CALLER_HOLDER};
 use busbar_plugin_abi::records::Reply;
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::fake_needs::FakeNeeds;
@@ -79,8 +79,8 @@ impl Told {
                 self.model = Some(model.to_owned());
             }
             PlaneOut::Want(code, FactRef::U(n)) if code == p::W_STREAM => self.stream = n == 1,
-            PlaneOut::Want(code, FactRef::U(n)) if code == p::W_MAX_TOKENS => {
-                self.max_tokens = Some(n);
+            PlaneOut::ProjectField("max_tokens", cap) => {
+                self.max_tokens = Some(cap.parse().expect("a decimal cap"));
             }
             PlaneOut::Fact(code, FactRef::U(n)) if code == p::F_PROBE_OK => self.probe_ok = Some(n),
             PlaneOut::UpMethod(method) => self.up_method = Some(method.to_owned()),
@@ -186,10 +186,10 @@ impl Flight {
         head: &[(&'static str, &'static str)],
         body: &[u8],
     ) -> Flight {
-        Flight::open_as(port, route, AUTH_PRINCIPAL, method, path, head, body)
+        Flight::open_as(port, route, CALLER_HOLDER, method, path, head, body)
     }
 
-    /// One arrival core admitted under the AUTH_* class `auth`.
+    /// One arrival core admitted under the caller class `auth` (`PlaneReq.auth`).
     fn open_as(
         port: &Arc<dyn PlanePort>,
         route: u32,
@@ -214,10 +214,14 @@ impl Flight {
             work: "",
             ticket_record: &[],
         };
+        Self::request(port, &req, body)
+    }
+
+    fn request(port: &Arc<dyn PlanePort>, req: &PlaneIn<'_>, body: &[u8]) -> Flight {
         let mut told = Told::default();
         let session = port
-            .request(&req, body, &mut |out| told.take(out))
-            .unwrap_or_else(|error| panic!("flows: request {path}: {}", why(&error)));
+            .request(req, body, &mut |out| told.take(out))
+            .unwrap_or_else(|error| panic!("flows: request {}: {}", req.path, why(&error)));
         Flight {
             port: Arc::clone(port),
             session: Some(session),
@@ -333,8 +337,23 @@ impl Flight {
 #[test]
 fn null_legacy_chat_cap_preserves_the_route_fact_and_anthropic_limit() {
     let port = port(CANONICAL);
-    let mut flight = Flight::open(
-        &port, route::CHAT, "POST", "/v1/chat/completions", JSON,
+    let heads = pairs(JSON);
+    let req = PlaneIn {
+        route: route::CHAT,
+        flags: p::RQ_PROJECT,
+        auth: CALLER_HOLDER,
+        method: "POST",
+        path: "/v1/chat/completions",
+        query: "",
+        headers: &heads,
+        identity: &[],
+        request_id: 1,
+        carrier: 0,
+        work: "",
+        ticket_record: &[],
+    };
+    let mut flight = Flight::request(
+        &port, &req,
         br#"{"model":"claude","max_tokens":null,"max_completion_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
     );
     assert_eq!(flight.told.max_tokens, Some(16));
@@ -361,7 +380,9 @@ fn a_cross_dialect_request_is_forwarded_written_for_the_member_and_answered_in_t
     );
     assert!(flight.told.forward, "the arrival is forwarded");
     assert_eq!(flight.told.model.as_deref(), Some("claude"));
-    assert_eq!(flight.told.max_tokens, Some(64));
+    // The cap is no routing want: it is stated only in the hook projection, which this arrival
+    // did not ask for.
+    assert_eq!(flight.told.max_tokens, None);
     assert!(!flight.told.stream);
     assert!(flight.told.status.is_none(), "nothing answered yet");
 
@@ -1346,6 +1367,75 @@ fn an_arrival_the_plane_cannot_read_is_answered_locally_in_the_callers_dialect()
 /// One native model opted in (`gemini-pinned`).
 const NATIVE: &[u8] = br#"{"format": 2, "interactions": {"models": {"gemini-pinned": {"account_namespace": "acct", "pricing_modes": ["standard"]}}}}"#;
 
+#[test]
+fn interactions_create_projects_the_native_prompt_only_when_requested() {
+    use busbar_plugin_abi::fail::fact;
+    let port = port(NATIVE);
+    let heads = pairs(JSON);
+    let body = br#"{"model":"gemini-pinned","input":"h\u00e9","system_instruction":"go","stream":true,"generation_config":{"max_output_tokens":17}}"#;
+    let continuation = br#"{"model":"gemini-pinned","input":"h\u00e9","system_instruction":"go","stream":true,"previous_interaction_id":"prior","generation_config":{"max_output_tokens":17}}"#;
+    for (flags, body, complete) in [
+        (p::RQ_PROJECT, body.as_slice(), 1),
+        (p::RQ_PROJECT, continuation.as_slice(), 0),
+        (0, body.as_slice(), 1),
+    ] {
+        let req = PlaneIn {
+            route: route::INTERACTIONS,
+            flags,
+            auth: CALLER_HOLDER,
+            method: "POST",
+            path: "/v1beta/interactions",
+            query: "",
+            headers: &heads,
+            identity: &[],
+            request_id: 1,
+            carrier: 0,
+            work: "",
+            ticket_record: &[],
+        };
+        let mut facts = std::collections::BTreeMap::new();
+        let mut model = None;
+        let mut fields = std::collections::BTreeMap::new();
+        let mut conversation = None;
+        let session = port
+            .request(&req, body, &mut |out| match out {
+                PlaneOut::Fact(key, FactRef::U(n)) => {
+                    facts.insert(key, n);
+                }
+                PlaneOut::Fact(fact::PJ_MODEL, FactRef::Text(s)) => model = Some(s.to_owned()),
+                PlaneOut::ProjectField(name, value) => {
+                    fields.insert(name.to_owned(), value.to_owned());
+                }
+                PlaneOut::Conversation(bytes) => {
+                    conversation = Some(serde_json::from_slice::<Value>(bytes).unwrap())
+                }
+                _ => {}
+            })
+            .unwrap();
+        port.end(session, &mut |_| {}).unwrap();
+        if flags == 0 {
+            assert!(
+                facts.is_empty() && fields.is_empty() && model.is_none() && conversation.is_none()
+            );
+        } else {
+            assert_eq!(model.as_deref(), Some("gemini-pinned"));
+            assert_eq!(facts[&fact::PJ_TOTAL_CHARS], 4);
+            assert_eq!(facts[&fact::PJ_SYSTEM_CHARS], 2);
+            assert_eq!(facts[&fact::PJ_MESSAGE_COUNT], 1);
+            assert_eq!(facts[&fact::PJ_TOOL_COUNT], 0);
+            assert_eq!(facts[&fact::PJ_STREAM], 1);
+            assert_eq!(fields["max_tokens"], "17");
+            assert_eq!(facts[&fact::PJ_TEXT_COMPLETE], complete);
+            assert_eq!(
+                conversation.unwrap(),
+                serde_json::json!({
+                    "system": "go", "messages": [{"role":"user","content":"hé"}]
+                })
+            );
+        }
+    }
+}
+
 /// A native Interactions create names its model to core before the plane judges anything else in the
 /// body: FORWARD with W_MEMBER is all the request turn states. A model core does not grant ends on
 /// core's refusal and the plane states nothing more; a member core admits is declined unsent and the
@@ -1528,12 +1618,12 @@ fn an_openai_webhook_delivery_core_did_not_verify_as_signed_is_refused_401_and_n
     let on = port(br#"{"format": 2, "webhooks": {"openai_responses": true}}"#);
     for auth in [
         0,
-        AUTH_PRINCIPAL,
+        p::AUTH_PRINCIPAL,
         p::AUTH_OPTIONAL,
         p::AUTH_PUBLIC,
         p::AUTH_TICKET,
         p::AUTH_OPERATOR,
-        AUTH_PRINCIPAL | p::AUTH_SIGNED_INGRESS,
+        p::AUTH_PRINCIPAL | p::AUTH_SIGNED_INGRESS,
     ] {
         let flight = Flight::open_as(
             &on,
@@ -1565,7 +1655,7 @@ fn render(port: &Arc<dyn PlanePort>, path: &str, what: u32, arg: &[u8]) -> Told 
     let req = PlaneIn {
         route: route::CATALOG,
         flags: 0,
-        auth: AUTH_PRINCIPAL,
+        auth: CALLER_HOLDER,
         method: "GET",
         path,
         query: "",

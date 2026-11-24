@@ -241,7 +241,7 @@ fn declared_formats_and_check_records_match_open_for_all_goldens() {
             0,
             0,
             0,
-            FMT_CHECK_SETTLES,
+            FMT_CHECK_SETTLES | busbar_plugin_abi::records::FMT_NARRATES,
             0
         ]
     );

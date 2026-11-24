@@ -60,7 +60,7 @@ fn render(
     let request = PlaneIn {
         route: 8,
         flags: 0,
-        auth: p::AUTH_PRINCIPAL,
+        auth: p::CALLER_HOLDER,
         method: "GET",
         path,
         query,

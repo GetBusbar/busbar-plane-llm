@@ -22,7 +22,7 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use busbar_plugin_abi::plane::{self as p, AUTH_PRINCIPAL};
+use busbar_plugin_abi::plane::{self as p, CALLER_HOLDER};
 use busbar_plugin_abi::records::Reply;
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::fake_needs::FakeNeeds;
@@ -107,7 +107,7 @@ fn call(port: &Arc<dyn PlanePort>, status: u16, head: &[(&str, &str)], body: &[u
     let req = PlaneIn {
         route: CHAT,
         flags: 0,
-        auth: AUTH_PRINCIPAL,
+        auth: CALLER_HOLDER,
         method: "POST",
         path: "/v1/chat/completions",
         query: "",

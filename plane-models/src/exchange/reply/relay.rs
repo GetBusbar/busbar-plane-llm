@@ -17,7 +17,7 @@ use gemini_array::GeminiArray;
 mod root_usage;
 
 use super::wire;
-use crate::codec::proto_stream::StreamTranslate;
+use crate::codec::ir::proto_stream::StreamTranslate;
 use crate::codec::usage_tail::StopKeyScanner;
 use crate::codec::DECLS;
 use crate::exchange::decl;
@@ -74,6 +74,8 @@ pub enum Fed<'a> {
 /// How a relayed answer ended cleanly.
 #[derive(Debug, PartialEq)]
 pub struct End {
+    /// Output facts from the complete response IR, only when an output gate requested them.
+    pub output: Option<Vec<u8>>,
     /// The caller's terminator and any deferred frames.
     pub bytes: Vec<u8>,
     /// The far end's stream failed after the caller had bytes (its reader saw a terminal error, or
@@ -113,6 +115,7 @@ pub struct Cut {
 
 /// THE RELAY of one far-end success answer.
 pub struct Relay {
+    keeps_output: bool,
     ingress: &'static str,
     ingress_eventstream: bool,
     far_is_stream: bool,
@@ -189,7 +192,7 @@ pub type Parts = (Option<StreamTranslate>, Option<Box<dyn ArrayStreamFramer>>);
 /// framer for a caller that asked for its stream as an array.
 #[must_use]
 pub fn parts(ctx: &RelayCtx<'_>) -> Parts {
-    let translate = crate::codec::proto_stream::new_stream_translator_on(
+    let translate = crate::codec::ir::proto_stream::new_stream_translator_on(
         ctx.ingress,
         ctx.egress,
         ctx.far_is_stream,
@@ -263,6 +266,7 @@ impl Relay {
             })
             .flatten();
         Relay {
+            keeps_output: false,
             ingress: ingress_decl
                 .map(|d| d.name)
                 .or_else(|| DECLS.iter().find(|d| d.residual_default).map(|d| d.name))
@@ -328,6 +332,11 @@ impl Relay {
 
     pub(super) fn defers_head(&self) -> bool {
         self.defer_nonstream
+    }
+
+    /// Retain output facts from the same IR decode used to inspect whole-response usage.
+    pub(super) fn keep_output(&mut self) {
+        self.keeps_output = true;
     }
 
     /// FEED one far-end piece. The second value is `true` on the one piece that first pushed the
@@ -410,6 +419,7 @@ impl Relay {
         if let Some(array) = &self.native_array {
             let stream_fault = array.fault(false);
             return End {
+                output: None,
                 bytes: Vec::new(),
                 stream_fault,
                 generation_failed: array.failed_generation(),
@@ -475,6 +485,7 @@ impl Relay {
             == Some(crate::codec::ir::IrStopReason::Error);
         let mut open_billing: Option<Billing> = None;
         let mut tap_fault = None;
+        let mut output = None;
         let usage = if !self.meter {
             None
         } else if let Some(t) = self.translate.as_ref() {
@@ -501,8 +512,16 @@ impl Relay {
         } else if !self.far_is_stream && !self.nonstream_buf.is_empty() {
             let buf = std::mem::take(&mut self.nonstream_buf);
             if self.chat_usage {
-                let (failed, tapped) =
-                    crate::codec::chat_handle::inspect_response_usage(host, self.ingress, &buf);
+                let (failed, tapped) = crate::codec::chat_handle::inspect_response_usage(
+                    host,
+                    self.ingress,
+                    &buf,
+                    |ir| {
+                        if self.keeps_output {
+                            output = super::output::document(ir);
+                        }
+                    },
+                );
                 if failed {
                     None
                 } else {
@@ -562,6 +581,7 @@ impl Relay {
             || translate_aborted
             || generation_failed;
         End {
+            output,
             bytes,
             stream_fault,
             generation_failed,
@@ -790,7 +810,7 @@ impl Relay {
     ) -> Option<Billing> {
         if self.chat_usage {
             let (failed, tapped) =
-                crate::codec::chat_handle::inspect_response_usage(host, self.ingress, buf);
+                crate::codec::chat_handle::inspect_response_usage(host, self.ingress, buf, |_| {});
             if failed {
                 return None;
             }
@@ -872,7 +892,7 @@ impl Relay {
 
     fn prefix_usage(&self, buf: &[u8]) -> Option<TokenUsage> {
         if self.openai_embeddings {
-            crate::codec::openai_chat::handler::truncated_embeddings_usage(buf)
+            crate::codec::registry::truncated_embeddings_usage(buf)
         } else {
             wire::reported_usage(self.ingress, buf)
         }
@@ -881,20 +901,24 @@ impl Relay {
     /// An image answer whose usage only its op handler reads: OpenAI `usage` (tokens, refusals
     /// included) and Imagen (none). Bedrock image relays keep the dialect's reading.
     fn image_op_reads_usage(&self) -> bool {
-        self.image_usage && matches!(self.ingress, "openai" | "gemini")
+        use crate::codec::ir::provider::ImageArray;
+        self.image_usage
+            && matches!(
+                crate::codec::decl_of(self.ingress).and_then(|d| d.provider.image_array),
+                Some(ImageArray::Data | ImageArray::Predictions)
+            )
     }
 
     /// Note an Imagen answer's ignored `usageMetadata` where no reader runs on its full body (the
     /// over-cap image count, a cut): seen on the root scan, oversized or `null` included.
     fn note_unbilled_usage_metadata(&self) {
         if self.image_usage
-            && self.ingress == "gemini"
             && self
                 .root_usage
                 .as_ref()
                 .is_some_and(root_usage::RootUsage::usage_metadata_seen)
         {
-            crate::codec::gemini::handler::note_unbilled_usage_metadata();
+            crate::codec::registry::note_unbilled_image_metadata(self.ingress);
         }
     }
 }

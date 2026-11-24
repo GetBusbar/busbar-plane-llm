@@ -21,9 +21,8 @@
     )
 )]
 
-pub mod inline;
-pub mod interactions;
-mod json_view;
+pub(crate) use crate::codec::ir::inline;
+pub(crate) use crate::codec::registry::native_observations::{
+    interactions, native_stream, profiles,
+};
 pub mod native_request;
-pub mod native_stream;
-pub mod profiles;

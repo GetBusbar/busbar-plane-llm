@@ -23,6 +23,7 @@ fn context(egress: &str, wants_stream: bool) -> WholeCtx<'_> {
         now_s: 1,
         elapsed_ms: None,
         translate_cap: 1024 * 1024,
+        keeps_output: false,
     }
 }
 

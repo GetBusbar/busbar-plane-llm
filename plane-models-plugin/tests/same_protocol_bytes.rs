@@ -25,7 +25,7 @@
 
 use std::sync::Arc;
 
-use busbar_plugin_abi::plane::{self as p, AUTH_PRINCIPAL};
+use busbar_plugin_abi::plane::{self as p, CALLER_HOLDER};
 use busbar_plugin_abi::records::Reply;
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::fake_needs::FakeNeeds;
@@ -338,7 +338,7 @@ impl Flight {
         let req = PlaneIn {
             route,
             flags: 0,
-            auth: AUTH_PRINCIPAL,
+            auth: CALLER_HOLDER,
             method: "POST",
             path,
             query,
@@ -722,9 +722,22 @@ fn a_same_protocol_call_is_forwarded_byte_for_byte_and_answered_byte_for_byte() 
         let opened = flight.head(200, &far_head("application/json"));
         let mut answer = flight.piece(p::P_BODY, &far);
         let last = flight.piece(p::P_END, &[]);
-        answer.status = answer.status.or(opened.status);
+        // A metered whole answer is held until its end, so its usage report (and a failed generation,
+        // which another member may still serve) is read before the caller's response begins: the
+        // head may come with the END piece, beside the body.
+        assert!(
+            [&opened, &answer, &last]
+                .iter()
+                .filter(|told| told.status.is_some())
+                .count()
+                == 1,
+            "{}: the caller's response begins once",
+            lane.dialect
+        );
+        answer.status = answer.status.or(opened.status).or(last.status);
         let mut head_fields = opened.headers;
         head_fields.extend(std::mem::take(&mut answer.headers));
+        head_fields.extend(last.headers.iter().cloned());
         answer.headers = head_fields;
         let mut body = opened.body;
         body.extend_from_slice(&answer.body);

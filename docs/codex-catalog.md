@@ -1,6 +1,6 @@
 # Codex catalog projection
 
-The LLM plane supports an explicit Codex representation at
+The models plane supports an explicit Codex representation at
 `GET /v1/models?catalog=codex&client_version=0.169.0`. This is a projection of
 core's authorized inventory, using operator-declared profiles. It does not create
 models, grant access, change routing, or establish Responses/tool compatibility.

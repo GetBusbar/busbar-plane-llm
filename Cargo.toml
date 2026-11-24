@@ -58,6 +58,7 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
+agui-sdk = { version = "=0.9.1", default-features = false }
 busbar-contract = { git = "https://github.com/GetBusbar/busbar.git", rev = "09adcbccc184d9393abe744f3f6eb7bcbd5364ca" }
 busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar.git", rev = "09adcbccc184d9393abe744f3f6eb7bcbd5364ca" }
 busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar.git", rev = "09adcbccc184d9393abe744f3f6eb7bcbd5364ca" }
@@ -184,6 +185,3 @@ granit-parser = { git = "https://github.com/MattJackson/granit-parser", rev = "6
 # JSON (SERDE-NUMBERS r17 P0-P3): sonic-rs 0.5.11 plus exact numbers through foreign deserializers
 # (serde buffering, YAML) and an authenticated Value hand-off, offered upstream (cloudwego/sonic-rs).
 sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef83686109f820825206f56ff470f67" }
-# Canonical JSON: olpc-cjson 0.1.4 with serde_json optional and a sonic-rs Formatter, offered upstream
-# (awslabs/tough). busbar's workspace row turns its default (serde_json) off and takes the sonic-rs formatter.
-olpc-cjson = { git = "https://github.com/MattJackson/olpc-cjson", rev = "0a96a65b1122a2bbb93fd36cae3b36dd2b045c7e" }

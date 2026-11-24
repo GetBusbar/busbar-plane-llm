@@ -5,9 +5,10 @@ use super::{
     FIELD_CITATION_METADATA, FIELD_CITATION_SOURCES, FIELD_END_INDEX, FIELD_PARTS,
     FIELD_RETRIEVED_CONTEXT, FIELD_START_INDEX, FIELD_THOUGHT, FIELD_URI,
 };
+use crate::codec::ir::stream_state::{CitationState, PartSpan, SourceOccurrences};
 use crate::codec::ir::{IrCitation, IrGeminiCitationSource};
 use crate::codec::keys;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Byte-to-character offset index for one response text, built in one ordered pass over
 /// `char_indices()` and answering each citation offset by binary search.
@@ -121,7 +122,7 @@ pub(super) fn read_gemini_streamed_citations(
     candidate: &serde_json::Value,
     text: &str,
     marks: &[usize],
-    state: &mut GeminiCitationState,
+    state: &mut CitationState,
     cloned_bytes: &mut usize,
 ) -> Result<Vec<crate::codec::ir::IrCitation>, Vec<crate::codec::ir::IrCitation>> {
     let anchor = Anchor {
@@ -213,51 +214,7 @@ pub(super) fn read_gemini_streamed_citations(
     Ok(out)
 }
 
-#[derive(Debug, Clone)]
-struct PartSpan {
-    part_start: usize,
-    answer_start: usize,
-    bytes: usize,
-    block: usize,
-}
-
-/// Private Gemini stream state: the wire's global chunk registry and Part-to-answer coordinates.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct GeminiCitationState {
-    /// Last text index and answer-relative start after its active index was retired.
-    pub(super) last_closed_text: Option<(usize, usize)>,
-    chunks: Vec<serde_json::Value>,
-    // Count occurrences within each list: a replay must preserve its original multiplicity.
-    source_lists: usize,
-    sources: BTreeMap<String, SourceOccurrences>,
-    source_loss_reported: bool,
-    // Source offsets are valid only inside the contiguous text with recorded block ownership.
-    indexed_bytes: usize,
-    text_truncated: bool,
-    // A support is a segment/chunk association. The same index may support several segments,
-    // and a later registry entry resolves each waiting association exactly once.
-    segment_ids: BTreeMap<String, usize>,
-    segments: Vec<serde_json::Value>,
-    linked: BTreeSet<(usize, usize)>,
-    pending: BTreeMap<usize, Vec<usize>>,
-    // Chunk is known. Wake each link only when its native Part has the required byte extent.
-    pending_text: BTreeMap<(usize, u64), Vec<(usize, usize)>>,
-    text_ready: Vec<(usize, usize)>,
-    parts: std::collections::BTreeMap<usize, Vec<PartSpan>>,
-    pub(super) blocks: TextBlockRanges,
-    retained_bytes: usize,
-    overflowed: bool,
-    loss_reported: bool,
-}
-
-#[derive(Clone, Debug, Default)]
-struct SourceOccurrences {
-    list: usize,
-    count: usize,
-    emitted: usize,
-}
-
-impl GeminiCitationState {
+impl CitationState {
     fn retention_loss(
         &mut self,
         citations: Vec<crate::codec::ir::IrCitation>,

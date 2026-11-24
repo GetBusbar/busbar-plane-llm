@@ -372,7 +372,7 @@ impl ProtocolReader for OpenAiReader {
         let lp_entries = if state.text_block_closed {
             Vec::new()
         } else {
-            crate::codec::logprob_wire::read_token_logprobs(
+            crate::codec::ir::logprob_wire::read_token_logprobs(
                 choice0.and_then(|c| c.get(keys::LOGPROBS)),
             )
         };
@@ -775,7 +775,7 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
     let created = created_val.and_then(Raw::as_u64);
     let system_fingerprint = fingerprint_val.and_then(Raw::str).map(Str::decode);
 
-    let logprobs = crate::codec::logprob_wire::read_token_logprobs(logprobs_val);
+    let logprobs = crate::codec::ir::logprob_wire::read_token_logprobs(logprobs_val);
 
     Ok(crate::codec::ir::IrResponse {
         block_origins,

@@ -8,9 +8,8 @@ use crate::sdk::operation::OpVerb;
 use serde_json::Value;
 
 use super::decl;
-use crate::codec::bedrock::handler::{invoke_operation, INVOKE_MEMBERS};
-use crate::codec::gemini::{handler::model_and_action, STREAM_QUERY};
-use crate::codec::proto_codec::{PROTO_BEDROCK, PROTO_GEMINI};
+pub use crate::codec::ir::arrival::{percent_decode, PathModel};
+use crate::codec::ir::arrival::{ModelSource, PathError};
 use crate::codec::DECLS;
 
 /// Why an arrival was refused. The values are stable and never zero; none is renumbered.
@@ -59,31 +58,6 @@ pub struct Declined {
     /// `arrive`, so the kernel judges the caller's identity and grant over it first and renders this
     /// refusal before admission (the ad-hoc route's governance guard runs before the mismatch is answered).
     pub entry: Option<String>,
-}
-
-/// Where the model came from, when the URL names it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PathModel {
-    /// The caller asked for a stream.
-    pub stream: bool,
-    /// The stream is a JSON array rather than an event stream (gemini asked without the query's event-stream switch).
-    pub json_array: bool,
-    /// The API version the dialect's own model-not-found sentence names, when it has one.
-    pub model_not_found_version: Option<&'static str>,
-}
-
-impl PathModel {
-    /// The dialect's own model-not-found sentence for `model`, when it has one: written only when a
-    /// refusal reads it.
-    #[must_use]
-    pub fn model_not_found_message(&self, model: &str) -> Option<String> {
-        let version = self.model_not_found_version?;
-        // TODO(cold): failure text naming the model; build it in the central cold module.
-        Some(format!(
-            "models/{model} is not found for API version {version}, \
-             or is not supported for the task you are trying to perform."
-        ))
-    }
 }
 
 /// An arrival the plane will serve.
@@ -137,8 +111,7 @@ impl Catalogue for () {
 /// to the earlier declaration.
 #[must_use]
 pub fn detect(path: &str, fields: HeadFields<'_>) -> Option<&'static str> {
-    DECLS
-        .iter()
+    crate::codec::registry::arrivals()
         .filter_map(|d| d.claim_over(path, fields).map(|s| (s, d.name)))
         .min_by(|a, b| a.0.cmp(&b.0))
         .map(|(_, name)| name)
@@ -147,8 +120,7 @@ pub fn detect(path: &str, fields: HeadFields<'_>) -> Option<&'static str> {
 /// The dialect a path names from its shape alone.
 #[must_use]
 pub fn residual(path: &str) -> Option<&'static str> {
-    DECLS
-        .iter()
+    crate::codec::registry::arrivals()
         .filter_map(|d| d.residual_claims.and_then(|c| c(path)).map(|s| (s, d.name)))
         .min_by(|a, b| a.0.cmp(&b.0))
         .map(|(_, name)| name)
@@ -161,15 +133,6 @@ pub fn envelope_for(path: &str) -> &'static str {
     residual(path)
         .or_else(|| DECLS.iter().find(|d| d.residual_default).map(|d| d.name))
         .unwrap_or("")
-}
-
-/// `%XX` decoding of a path segment; a malformed escape is left as it was. Invalid UTF-8
-/// produced by a valid escape (e.g. `%FF`) is replaced with U+FFFD.
-#[must_use]
-pub fn percent_decode(s: &str) -> String {
-    percent_encoding::percent_decode_str(s)
-        .decode_utf8_lossy()
-        .into_owned()
 }
 
 fn declined(
@@ -281,7 +244,7 @@ pub fn arrive(
                 model
             }
         };
-        return body_arrival(proto, path, query, fields, body, Some(hint), None);
+        return body_arrival(proto, path, query, fields, body, BodyModel::Hint(hint));
     }
     let Some(proto) = detect(path, fields) else {
         return Err(no_resource(path));
@@ -289,73 +252,75 @@ pub fn arrive(
     if method != "POST" {
         return Err(method_not_allowed(path));
     }
-    if proto == PROTO_GEMINI {
-        return gemini_arrival(path, query, fields, body);
-    }
     let d = decl(proto).ok_or_else(|| no_resource(path))?;
-    if proto == PROTO_BEDROCK && path.ends_with("/invoke") {
-        // SigV4 can claim an unrelated path. Require a model before reading the InvokeModel body.
-        let model = d
-            .handler
-            .and_then(|rh| rh.path_model(path))
-            .ok_or_else(invoke_body_declined)?;
-        return body_arrival(
+    match crate::codec::registry::model_source(d, path, query, body) {
+        Ok(ModelSource::Body) => body_arrival(
             proto,
             path,
             query,
             fields,
             body,
-            Some(percent_decode(model)),
-            None,
-        );
-    }
-    if let Some(rh) = d.handler {
-        if let Some(op) = rh.resolve_operation(path, body) {
-            if rh.operation_handler(op).is_none() {
-                return Err(declined(
-                    Decline::UnsupportedOperation,
-                    404,
-                    proto,
-                    KIND_NOT_FOUND,
-                    ENDPOINT_UNSUPPORTED,
-                ));
-            }
-        }
-    }
-    match proto {
-        PROTO_BEDROCK => bedrock_arrival(path, query, fields, body),
-        _ => body_arrival(
-            proto,
-            path,
-            query,
-            fields,
-            body,
-            None,
-            catalogue.default_model(),
+            BodyModel::Default(catalogue.default_model()),
         ),
-    }
-}
-
-fn parse_body(proto: &'static str, body: &[u8]) -> Result<Value, Declined> {
-    crate::codec::json::legacy::parse(body).map_err(|_| {
-        declined(
-            Decline::BodyParse,
+        Ok(ModelSource::ParsedBody {
+            model,
+            operation,
+            parsed,
+        }) => body_arrival(
+            proto,
+            path,
+            query,
+            fields,
+            body,
+            BodyModel::Parsed {
+                model,
+                operation,
+                parsed,
+            },
+        ),
+        Ok(ModelSource::Path {
+            model,
+            operation,
+            facts,
+        }) => path_model_arrival(proto, path, query, fields, body, model, operation, facts),
+        Err(PathError::NotFound(message)) => Err(path_not_found(path, || message.to_string())),
+        Err(PathError::Unsupported) => Err(declined(
+            Decline::UnsupportedOperation,
+            404,
+            proto,
+            KIND_NOT_FOUND,
+            ENDPOINT_UNSUPPORTED,
+        )),
+        Err(PathError::BodyParse) => Err(body_parse_declined(proto)),
+        Err(PathError::InvalidInvoke(message)) => Err(declined(
+            Decline::InvokeBody,
             400,
             proto,
             KIND_INVALID_REQUEST,
-            "We could not parse the JSON body of your request.",
-        )
-    })
+            message,
+        )),
+        Err(PathError::NoResource) => Err(no_resource(path)),
+    }
 }
 
-fn invoke_body_declined() -> Declined {
+fn body_parse_declined(proto: &'static str) -> Declined {
     declined(
-        Decline::InvokeBody,
+        Decline::BodyParse,
         400,
-        PROTO_BEDROCK,
+        proto,
         KIND_INVALID_REQUEST,
-        "InvokeModel body is not a supported operation (expected inputText or textToImageParams).",
+        "We could not parse the JSON body of your request.",
     )
+}
+
+enum BodyModel<'a> {
+    Default(Option<&'a str>),
+    Hint(String),
+    Parsed {
+        model: String,
+        operation: OpVerb,
+        parsed: Value,
+    },
 }
 
 /// A body-model arrival: the operation off the path and body, then the arrival step (the body
@@ -367,22 +332,21 @@ fn body_arrival(
     query: Option<&str>,
     fields: HeadFields<'_>,
     body: &[u8],
-    model_hint: Option<String>,
-    default_model: Option<&str>,
+    source: BodyModel<'_>,
 ) -> Result<Arrived, Declined> {
     let rh = decl(proto).and_then(|d| d.handler);
-    let (operation, invoke_body) = if proto == PROTO_BEDROCK && path.ends_with("/invoke") {
-        let parsed = parse_body(proto, body)?;
-        let operation = parsed
-            .as_object()
-            .and_then(|object| invoke_operation(INVOKE_MEMBERS.map(|key| object.contains_key(key))))
-            .ok_or_else(invoke_body_declined)?;
-        (operation, Some(parsed))
-    } else {
-        let operation = rh
-            .and_then(|rh| rh.resolve_operation(path, body))
-            .ok_or_else(|| no_resource(path))?;
-        (operation, None)
+    let resolve = || {
+        rh.and_then(|rh| rh.resolve_operation(path, body))
+            .ok_or_else(|| no_resource(path))
+    };
+    let (model_hint, default_model, operation, parsed_body) = match source {
+        BodyModel::Default(default) => (None, default, resolve()?, None),
+        BodyModel::Hint(model) => (Some(model), None, resolve()?, None),
+        BodyModel::Parsed {
+            model,
+            operation,
+            parsed,
+        } => (Some(model), None, operation, Some(parsed)),
     };
 
     let handled = match rh {
@@ -406,9 +370,11 @@ fn body_arrival(
     let ct = content_type(fields);
     let media_type = crate::codec::ir::media_type_essence(&ct);
     let parsed = if handled.is_ok() && json_or_unspecified(media_type) {
-        Some(match invoke_body {
+        Some(match parsed_body {
             Some(parsed) => parsed,
-            None => parse_body(proto, body)?,
+            None => {
+                crate::codec::json::legacy::parse(body).map_err(|_| body_parse_declined(proto))?
+            }
         })
     } else {
         None
@@ -459,26 +425,6 @@ pub(super) fn json_or_unspecified(essence: &str) -> bool {
     essence.is_empty() || essence.eq_ignore_ascii_case(crate::codec::protocol::APPLICATION_JSON)
 }
 
-fn query_asks_events(query: &str) -> bool {
-    query
-        .split('&')
-        .filter_map(|pair| pair.split_once('='))
-        .any(|(name, value)| {
-            percent_encoding::percent_decode_str(name).eq(STREAM_QUERY.0.bytes())
-                && percent_encoding::percent_decode_str(value).eq(STREAM_QUERY.1.bytes())
-        })
-}
-
-fn gemini_api_version(path: &str) -> &'static str {
-    if path.starts_with("/v1beta/") {
-        "v1beta"
-    } else if path.starts_with("/v1/") {
-        "v1"
-    } else {
-        "v1beta"
-    }
-}
-
 /// The not-found a path-model dialect answers for its own URL space: its native sentence when it has
 /// one, else the router's.
 fn path_not_found(path: &str, native: impl FnOnce() -> String) -> Declined {
@@ -500,109 +446,6 @@ fn path_not_found(path: &str, native: impl FnOnce() -> String) -> Declined {
             "the requested resource was not found",
         )
     }
-}
-
-/// GEMINI: `…/models/{model}:{action}`.
-fn gemini_arrival(
-    path: &str,
-    query: Option<&str>,
-    fields: HeadFields<'_>,
-    body: &[u8],
-) -> Result<Arrived, Declined> {
-    let api_version = gemini_api_version(path);
-    let (model, action) = match model_and_action(path) {
-        Ok((model, action)) => (percent_decode(model), action),
-        Err(resource) => {
-            // TODO(cold): failure text naming the path; build it in the central cold module.
-            return Err(path_not_found(path, || {
-                let rest = percent_decode(resource);
-                format!(
-                    "Invalid resource path: models/{rest} is not found for API version {api_version}."
-                )
-            }));
-        }
-    };
-    let operation = decl(PROTO_GEMINI)
-        .and_then(|d| d.handler)
-        .and_then(|rh| rh.resolve_operation(path, body));
-    let Some(operation) = operation else {
-        // TODO(cold): failure text naming the model and action; build it in the central cold module.
-        return Err(path_not_found(path, || {
-            let action = percent_decode(action);
-            format!(
-                "models/{model} is not found for API version {api_version}, \
-                 or is not supported for {action}."
-            )
-        }));
-    };
-    let stream = action == "streamGenerateContent";
-    let json_array = stream && !query.is_some_and(query_asks_events);
-    let facts = PathModel {
-        stream,
-        json_array,
-        model_not_found_version: Some(api_version),
-    };
-    path_model_arrival(
-        PROTO_GEMINI,
-        path,
-        query,
-        fields,
-        body,
-        model,
-        operation,
-        facts,
-    )
-}
-
-/// BEDROCK: `/model/{id}/converse` and `/converse-stream`.
-fn bedrock_arrival(
-    path: &str,
-    query: Option<&str>,
-    fields: HeadFields<'_>,
-    body: &[u8],
-) -> Result<Arrived, Declined> {
-    let rh = decl(PROTO_BEDROCK).and_then(|d| d.handler);
-    let model_id = rh
-        .and_then(|rh| rh.path_model(path))
-        .map(percent_decode)
-        .unwrap_or_default();
-    let unsupported = || {
-        declined(
-            Decline::UnsupportedOperation,
-            404,
-            PROTO_BEDROCK,
-            KIND_NOT_FOUND,
-            ENDPOINT_UNSUPPORTED,
-        )
-    };
-    let converse = |suffix: &str, stream: bool| {
-        let op =
-            rh.and_then(|rh| rh.resolve_operation(&format!("/model/{model_id}/{suffix}"), body));
-        match op {
-            Some(op) => path_model_arrival(
-                PROTO_BEDROCK,
-                path,
-                query,
-                fields,
-                body,
-                model_id.clone(),
-                op,
-                PathModel {
-                    stream,
-                    json_array: false,
-                    model_not_found_version: None,
-                },
-            ),
-            None => Err(unsupported()),
-        }
-    };
-    if path.ends_with("/converse") {
-        return converse("converse", false);
-    }
-    if path.ends_with("/converse-stream") {
-        return converse("converse-stream", true);
-    }
-    Err(no_resource(path))
 }
 
 /// The path-model carry: the URL's facts (`model`, `stream`, and when asked the array-stream shim key)
@@ -642,6 +485,18 @@ fn path_model_arrival(
     operation: OpVerb,
     facts: PathModel,
 ) -> Result<Arrived, Declined> {
+    let handled = decl(proto)
+        .and_then(|d| d.handler)
+        .and_then(|rh| rh.operation_handler(operation));
+    if handled.is_none() {
+        return Err(declined(
+            Decline::UnsupportedOperation,
+            404,
+            proto,
+            KIND_NOT_FOUND,
+            ENDPOINT_UNSUPPORTED,
+        ));
+    }
     let refuse =
         |why, message: &'static str| Err(declined(why, 400, proto, KIND_INVALID_REQUEST, message));
     let mut v: Value = match crate::codec::json::legacy::parse(body) {
@@ -675,18 +530,6 @@ fn path_model_arrival(
             "The request body could not be processed.",
         );
     };
-    let handled = decl(proto)
-        .and_then(|d| d.handler)
-        .and_then(|rh| rh.operation_handler(operation));
-    if handled.is_none() {
-        return Err(declined(
-            Decline::UnsupportedOperation,
-            404,
-            proto,
-            KIND_NOT_FOUND,
-            ENDPOINT_UNSUPPORTED,
-        ));
-    }
     Ok(Arrived {
         dialect: proto,
         operation,

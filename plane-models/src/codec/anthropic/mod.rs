@@ -5,7 +5,12 @@
 //! `writer.rs` is IR to wire, `handler.rs` names the operations it serves, and `tests/` holds its
 //! own tests.
 
+pub(super) const ACCOUNT_RATE_LIMIT_PREFIX: &str = "anthropic-ratelimit-";
+
 pub mod handler;
+mod projection;
+mod provider;
+pub(super) mod routes;
 #[rustfmt::skip]
 #[path = "map.gen.rs"]
 mod map;
@@ -110,6 +115,11 @@ fn residual_claims(path: &str) -> Option<crate::codec::protocol::ClaimStrength> 
 }
 
 pub const DECL: ProtocolDecl = ProtocolDecl {
+    provider: &provider::PROVIDER,
+    projection: crate::codec::ir::projection::Projection {
+        block: projection::block_text,
+        ..crate::codec::ir::projection::MESSAGES
+    },
     name: VENDOR_NAME,
     codec: dialect_codec!(VENDOR_NAME),
     handler: Some(&handler::AnthropicRequestHandler),

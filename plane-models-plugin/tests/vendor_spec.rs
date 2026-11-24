@@ -50,7 +50,7 @@
 use std::sync::Arc;
 
 use busbar_plugin_abi::fail::refused;
-use busbar_plugin_abi::plane::{self as p, AUTH_PRINCIPAL};
+use busbar_plugin_abi::plane::{self as p, CALLER_HOLDER};
 use busbar_plugin_abi::records::{commit, tag as rec_tag, RecPredRec, RecPutRec, Records, Reply};
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::fake_needs::FakeNeeds;
@@ -269,26 +269,9 @@ fn cohere_answer(path: &str) -> Shape {
     ))
 }
 
-/// `const: v` said as the one-value `enum: [v]` it means, everywhere in `value`. The Interactions
-/// document declares OpenAPI 3.0.3, whose schema object (draft 4) has no `const`, yet it marks every
-/// stream event's `event_type` with one (95 times); read under draft 4 as written, the keyword would
-/// assert nothing and every `oneOf` of the event union would match more than one branch.
-fn const_as_enum(value: &mut Value) {
-    match value {
-        Value::Object(members) => {
-            if let Some(constant) = members.remove("const") {
-                members.insert("enum".into(), json!([constant]));
-            }
-            members.values_mut().for_each(const_as_enum);
-        }
-        Value::Array(items) => items.iter_mut().for_each(const_as_enum),
-        _ => {}
-    }
-}
-
 fn interactions(pointer: &str) -> Shape {
     let mut doc = document(INTERACTIONS);
-    const_as_enum(&mut doc);
+    readers::const_as_enum(&mut doc);
     Shape::of(
         INTERACTIONS_NAME,
         &serde_json::to_vec(&doc).expect("JSON"),
@@ -815,7 +798,7 @@ impl Flight {
         let req = PlaneIn {
             route: call.route,
             flags: if work.is_empty() { 0 } else { p::RQ_RECOVERY },
-            auth: AUTH_PRINCIPAL,
+            auth: CALLER_HOLDER,
             method: call.method,
             path: call.path,
             query: call.query,
@@ -1075,7 +1058,7 @@ fn render(route: u32, path: &str, what: u32, arg: &[u8]) -> Told {
     let req = PlaneIn {
         route,
         flags: 0,
-        auth: AUTH_PRINCIPAL,
+        auth: CALLER_HOLDER,
         method: if what == p::RENDER_CATALOG {
             "GET"
         } else {

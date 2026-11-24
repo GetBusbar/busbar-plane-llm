@@ -5,10 +5,10 @@
 //! exchange ([`crate::exchange`]) and the six dialect codecs ([`crate::codec`]).
 //!
 //! - `request` reads one arrival in its dialect and answers FORWARD with what core chooses candidates by
-//!   (W_MEMBER, W_STREAM, W_MAX_TOKENS, W_STICKY on RQ_AFFINITY) and, on RQ_PROJECT, the hook projection
-//!   (PJ_* facts and one CONVERSATION); an arrival the plane refuses is answered locally in the caller's
-//!   envelope. The webhook receiver answers locally; native Interactions run their own session
-//!   ([`native`]).
+//!   (W_MEMBER, W_STREAM, W_STICKY on RQ_AFFINITY) and, on RQ_PROJECT, the hook projection (PJ_*
+//!   facts, the `max_tokens` PROJECT_FIELD and one CONVERSATION); an arrival the plane refuses is
+//!   answered locally in the caller's envelope. The webhook receiver answers locally; native
+//!   Interactions run their own session ([`native`]).
 //! - `upstream` writes one attempt for the member core chose (`Target`, [`lane`]): its method, path, head
 //!   fields and body; a member this plane will not write to is declined (ATTEMPT(ATT_DECLINE)).
 //! - `piece` reads the far end's answer through the reply engine: a failure before the client response is
@@ -31,7 +31,7 @@ use busbar_plugin_abi::need::ChainBytes;
 use busbar_plugin_abi::plane::{
     self, tag, AttemptRec, AuditRec, Forward, PlaneReq, RefusalRec, Respond, Target, UsageRec,
 };
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_abi::plugin::{BootLines, Describe, Endpoints, Lanes, Open};
 use busbar_plugin_abi::records::{settled, tag as rtag, Full, Out, Records, U32Rec, Writer};
 use busbar_plugin_abi::types::Bytes;
 use busbar_plugin_abi::Plane;
@@ -105,6 +105,7 @@ impl std::fmt::Debug for Session {
             Kind::Relay(_) => "relay",
             Kind::Native(_) => "native",
             Kind::Probe(_) => "probe",
+            Kind::Pools => "pools",
         };
         f.debug_struct("Session").field("kind", &kind).finish()
     }
@@ -119,6 +120,8 @@ enum Kind {
     Native(Box<native::Native>),
     /// A health probe of one member.
     Probe(Box<ProbeState>),
+    /// The `pools` admin view, waiting for core's answers to its POOL_HEALTH intents (P_POOL).
+    Pools,
 }
 
 /// A probe's far end and what it answered.
@@ -200,6 +203,9 @@ struct Relay {
     /// An attempt this plane declined because the member's dialect cannot carry the request: written
     /// (and audited) if core's walk ends without a member that can.
     refused: Option<(Rendered, Cow<'static, str>)>,
+    /// OUTPUT-GATE: core set RQ_OUTPUT (an output gate screens this unit): each attempt's answer keeps its
+    /// OUTPUT document from the IR, stated with the to-client END. `false` = today's path, nothing kept.
+    screens_output: bool,
 }
 
 struct SavedFailure {
@@ -269,6 +275,20 @@ impl Open for Llm {
         migrate::settle(config).map(|_| ())
     }
 
+    /// D295: the boot lines this bag means (models, exhaustion policies, the summary and the pools), over the
+    /// lanes core holds. Core ran `check` over this same bag first; a bag that does not settle narrates nothing.
+    fn narrate(
+        _h: &Host,
+        config: &[u8],
+        lanes: Lanes<'_>,
+        lines: &mut BootLines<'_>,
+    ) -> Result<(), Full> {
+        match migrate::settle(config) {
+            Ok(settled) => crate::narrate::narrate(&settled.settings.pools, lanes, lines),
+            Err(_) => Ok(()),
+        }
+    }
+
     fn describe(d: &mut Describe<'_>) {
         describe::describe(d);
     }
@@ -307,18 +327,30 @@ impl Plane for Llm {
         bytes: Bytes<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        tracing::dispatcher::with_default(&self.logs, || match &mut s.kind {
-            Kind::Relay(relay) if exchange == 0 => {
-                self.relay_piece(h, relay, from, flags, bytes.get(), out)
+        tracing::dispatcher::with_default(&self.logs, || {
+            if matches!(s.kind, Kind::Pools)
+                && from == plane::FROM_CORE
+                && flags & plane::P_POOL != 0
+            {
+                s.kind = Kind::Local;
+                let view = self.settings.pools.pools_view_answered(bytes.get());
+                return admin_json(&view, out);
             }
-            Kind::Native(native) => {
-                native.piece(h, &self.settings, from, exchange, flags, bytes.get(), out)
+            match &mut s.kind {
+                Kind::Relay(relay) if exchange == 0 => {
+                    self.relay_piece(h, relay, from, flags, bytes.get(), out)
+                }
+                Kind::Native(native) => {
+                    native.piece(h, &self.settings, from, exchange, flags, bytes.get(), out)
+                }
+                Kind::Probe(probe)
+                    if from == plane::FROM_UPSTREAM && flags & plane::P_HEAD != 0 =>
+                {
+                    probe.status = head_of(bytes.get())?.status;
+                    Ok(())
+                }
+                _ => Ok(()),
             }
-            Kind::Probe(probe) if from == plane::FROM_UPSTREAM && flags & plane::P_HEAD != 0 => {
-                probe.status = head_of(bytes.get())?.status;
-                Ok(())
-            }
-            _ => Ok(()),
         })
     }
 
@@ -337,7 +369,7 @@ impl Plane for Llm {
                 )?;
                 Ok(())
             }
-            Kind::Local => Ok(()),
+            Kind::Local | Kind::Pools => Ok(()),
         })
     }
 
@@ -385,7 +417,10 @@ impl Plane for Llm {
             match what {
                 plane::RENDER_REFUSAL => {
                     let refusal = refusal_of(arg.get())?;
+                    // The head and path first (a caller's SigV4 head reads as Bedrock anywhere), then
+                    // the dialect the route itself states its refusals in, then the residual default.
                     let envelope = arrive::detect(req.path.get(), &fields)
+                        .or_else(|| crate::codec::registry::refusal_dialect(req.route))
                         .unwrap_or_else(|| envelope_for(req.path.get()));
                     let rendered = refuse::core_refusal(
                         &host,
@@ -403,7 +438,9 @@ impl Plane for Llm {
                         crate::discovery::selected(req.path.get(), req.query.get(), &fields);
                     if let Err(message) = selected {
                         let envelope = catalog::dialect(req.path.get(), &fields)
-                            .map_or("openai", |dialect| dialect.name);
+                            .map_or(crate::codec::registry::CATALOG_DEFAULT, |dialect| {
+                                dialect.name
+                            });
                         let rendered = refuse::render(
                             &host,
                             envelope,
@@ -435,7 +472,7 @@ impl Plane for Llm {
                             },
                             Err(message) => refuse::render(
                                 &host,
-                                "openai",
+                                crate::codec::registry::CATALOG_DEFAULT,
                                 500,
                                 crate::codec::protocol::KIND_API_ERROR,
                                 message,
@@ -565,13 +602,6 @@ impl Llm {
         if intent.wants_stream {
             out.put_fact(plane::W_STREAM, 1)?;
         }
-        if let Some(cap) = arrived
-            .parsed
-            .as_ref()
-            .and_then(|v| project::max_tokens_for(v, arrived.dialect))
-        {
-            out.put_fact(plane::W_MAX_TOKENS, u64::from(cap))?;
-        }
         if req.flags & plane::RQ_AFFINITY != 0 {
             if let Some(key) = handler
                 .zip(arrived.parsed.as_ref())
@@ -582,7 +612,8 @@ impl Llm {
             }
         }
         if req.flags & plane::RQ_PROJECT != 0 {
-            put_projection(out, &arrived)?;
+            let view = project::project(&arrived);
+            put_projection(out, &arrived.model, &view)?;
         }
         Ok(Session {
             kind: Kind::Relay(Box::new(Relay {
@@ -604,32 +635,24 @@ impl Llm {
                 reported_classes: BTreeMap::new(),
                 failure: None,
                 refused: None,
+                screens_output: req.flags & plane::RQ_OUTPUT != 0,
             })),
         })
     }
 
     /// An admin view of the plane's own block (ROUTE_ADMIN, ARCH D4): core ran its admin chain; the plane
-    /// answers the pools or the models of its `pools:` block as JSON.
+    /// answers the pools or the models of its `pools:` block as JSON. The pools view first asks core how
+    /// each pool is doing now (one POOL_HEALTH per pool) and answers on core's P_POOL piece.
     fn admin_view(&self, route: u32, out: &mut Out<'_>) -> Result<Session, Fail> {
         let view = if route == id::ADMIN_POOLS {
+            if self.settings.pools.state_pool_health(out)? > 0 {
+                return Ok(Session { kind: Kind::Pools });
+            }
             self.settings.pools.pools_view()
         } else {
             self.settings.pools.models_view()
         };
-        let body = crate::codec::json::legacy::to_vec(&view)
-            .map_err(|_| Fail::failed(busbar_plugin_abi::fail::failed::F_INTERNAL))?;
-        let rendered = Rendered {
-            status: 200,
-            fields: vec![
-                (
-                    "content-type".to_owned(),
-                    crate::codec::protocol::APPLICATION_JSON.as_bytes().to_vec(),
-                ),
-                ("cache-control".to_owned(), b"private, no-store".to_vec()),
-            ],
-            body,
-        };
-        put_rendered(out, &rendered)?;
+        admin_json(&view, out)?;
         Ok(Session { kind: Kind::Local })
     }
 
@@ -645,13 +668,13 @@ impl Llm {
         body: &[u8],
         out: &mut Out<'_>,
     ) -> Result<Session, Fail> {
-        const RESPONSES: &str = "responses";
-        let rendered = if !self.settings.webhooks.openai_responses
+        use crate::codec::registry::WEBHOOK_DIALECT;
+        let rendered = if !self.settings.webhooks.enabled()
             || !webhook::is_receiver(req.method.get(), req.path.get())
         {
             refuse::render(
                 host,
-                RESPONSES,
+                WEBHOOK_DIALECT,
                 404,
                 crate::codec::protocol::KIND_NOT_FOUND,
                 "no webhook receiver is served here",
@@ -660,7 +683,7 @@ impl Llm {
         } else if req.auth != plane::AUTH_SIGNED_INGRESS {
             refuse::render(
                 host,
-                RESPONSES,
+                WEBHOOK_DIALECT,
                 401,
                 crate::codec::protocol::KIND_AUTHENTICATION,
                 webhook::UNVERIFIED,
@@ -685,7 +708,7 @@ impl Llm {
                     &arrive::Declined {
                         why: arrive::Decline::WebhookBody,
                         status: 400,
-                        envelope: RESPONSES,
+                        envelope: WEBHOOK_DIALECT,
                         kind: crate::codec::protocol::KIND_INVALID_REQUEST,
                         message: Cow::Borrowed(message),
                         entry: None,
@@ -726,15 +749,16 @@ impl Llm {
             let fields = relay.caller.fields();
             attempt::build(&host, &relay.arrived, &fields, &shaping, "", &relay.member)
         };
-        let anthropic_far = shaping
+        let requires_unique_json = shaping
             .lane(&relay.member)
-            .is_some_and(|l| l.dialect == "anthropic");
+            .is_some_and(|l| crate::codec::registry::requires_unique_json(l.dialect));
         relay.shaping = Some(shaping);
         let request = match built {
             Ok(request) => request,
             Err(refusal) => return self.declined_attempt(&host, relay, &refusal, out),
         };
-        if anthropic_far && crate::codec::json::validate_unique_json(&request.body).is_err() {
+        if requires_unique_json && crate::codec::json::validate_unique_json(&request.body).is_err()
+        {
             let refusal = attempt::Answer {
                 status: 400,
                 envelope: relay.arrived.dialect,
@@ -862,7 +886,11 @@ impl Llm {
                 .iter()
                 .map(|(n, v)| (n.as_bytes(), *v))
                 .collect();
-            relay.reply = Some(Reply::new(host, &ctx, head.status, &fields));
+            let mut reply = Reply::new(host, &ctx, head.status, &fields);
+            if relay.screens_output {
+                reply.keep_output();
+            }
+            relay.reply = Some(reply);
         }
         let Some(reply) = relay.reply.as_mut() else {
             return Ok(());
@@ -1093,6 +1121,11 @@ fn write_piece(
         put_usage_rows(out, &rows, relay.fee)?;
     }
     if piece.done && relay.responded && !relay.ended {
+        // OUTPUT-GATE: the answer's OUTPUT document rides the answer that carries END (core holds the
+        // attempt's records until then and gates it); only an answer kept under RQ_OUTPUT has one.
+        if let Some(document) = relay.reply.as_mut().and_then(Reply::take_output) {
+            out.put(tag::OUTPUT, &document)?;
+        }
         out.put(tag::END, &[])?;
         relay.ended = true;
     }
@@ -1449,6 +1482,25 @@ pub(crate) fn put_respond(
     Ok(())
 }
 
+/// An admin view's answer: 200, the view as JSON, never cached.
+fn admin_json(view: &serde_json::Value, out: &mut Out<'_>) -> Result<(), Fail> {
+    let body = crate::codec::json::legacy::to_vec(view)
+        .map_err(|_| Fail::failed(busbar_plugin_abi::fail::failed::F_INTERNAL))?;
+    let rendered = Rendered {
+        status: 200,
+        fields: vec![
+            (
+                "content-type".to_owned(),
+                crate::codec::protocol::APPLICATION_JSON.as_bytes().to_vec(),
+            ),
+            ("cache-control".to_owned(), b"private, no-store".to_vec()),
+        ],
+        body,
+    };
+    put_rendered(out, &rendered)?;
+    Ok(())
+}
+
 /// A whole answer to the client: RESPOND, its head, its body and END.
 pub(crate) fn put_rendered(out: &mut impl Writer, rendered: &Rendered) -> Result<(), Full> {
     put_rendered_with_usage(out, rendered, None)
@@ -1483,12 +1535,11 @@ fn decline(out: &mut Out<'_>, class: u32, reason: &str) -> Result<(), Fail> {
     Ok(())
 }
 
-/// RQ_PROJECT: the hook projection (IF §4.1 PJ_* facts and one CONVERSATION) of the request as the caller
-/// sent it.
-fn put_projection(out: &mut Out<'_>, arrived: &Arrived) -> Result<(), Fail> {
-    let view = project::project(arrived);
-    if !arrived.model.is_empty() {
-        out.put_fact_text(fact::PJ_MODEL, &arrived.model)?;
+/// RQ_PROJECT: the hook projection (IF §4.1 PJ_* facts, the client's output cap as the PROJECT_FIELD
+/// `max_tokens`, and one CONVERSATION) of the request as the caller sent it.
+fn put_projection(out: &mut Out<'_>, model: &str, view: &project::HookView) -> Result<(), Fail> {
+    if !model.is_empty() {
+        out.put_fact_text(fact::PJ_MODEL, model)?;
     }
     let system_chars = view.system.as_deref().map_or(0, |s| s.chars().count());
     out.put_fact(fact::PJ_TOTAL_CHARS, view.text_chars as u64)?;
@@ -1497,7 +1548,12 @@ fn put_projection(out: &mut Out<'_>, arrived: &Arrived) -> Result<(), Fail> {
     out.put_fact(fact::PJ_SYSTEM_CHARS, system_chars as u64)?;
     out.put_fact(fact::PJ_STREAM, u64::from(view.stream))?;
     if let Some(cap) = view.max_tokens {
-        out.put_fact(fact::PJ_MAX_TOKENS, u64::from(cap))?;
+        // The client's output cap, under the name a hook reads it by (no generic key carries it).
+        out.put_pair(
+            tag::PROJECT_FIELD,
+            describe::FIELD_MAX_TOKENS,
+            cap.to_string().as_bytes(),
+        )?;
     }
     if let Some(user) = view.end_user.as_deref() {
         out.put_fact_text(fact::PJ_END_USER, user)?;

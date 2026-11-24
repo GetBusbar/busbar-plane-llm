@@ -1122,7 +1122,7 @@ fn read_embeddings_usage(v: &Value) -> Option<busbar_contract::billing::TokenUsa
         v.get(FIELD_USAGE_METADATA),
         &[(
             FIELD_PROMPT_TOKEN_COUNT,
-            busbar_contract::records::UNIT_INPUT,
+            crate::codec::ir::open_class::INPUT_CLASS,
         )],
     )
 }

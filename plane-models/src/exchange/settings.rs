@@ -18,7 +18,7 @@ use crate::codec::DECLS;
 use crate::options::{self, SetOption};
 
 /// The dialect a provider speaks when it names none.
-const DEFAULT_PROTOCOL: &str = "anthropic";
+use crate::codec::registry::DEFAULT_PROVIDER as DEFAULT_PROTOCOL;
 /// The member of the settings that switches the webhook receivers on.
 const SECTION: &str = "webhooks";
 /// The connection-library fields of a provider entry (ARCH D2: the destination, the credential binding,
@@ -351,7 +351,7 @@ impl Shaping {
 
             let invoke = m.protocol.as_deref() == Some(super::invoke::PROTOCOL);
             let asked = if invoke {
-                super::invoke::CARRIED
+                crate::codec::registry::INVOKE_BODY
             } else {
                 asked
             };
@@ -366,7 +366,7 @@ impl Shaping {
             let statics = if invoke { &[][..] } else { decl.static_headers };
             let wire = m.upstream_model.as_deref().unwrap_or(&name);
             let caps = lane_caps(p, wire);
-            if caps.responses_cache_ttl && dialect != "responses" {
+            if caps.responses_cache_ttl && !decl.provider.cache_lifetimes {
                 return Err(format!("model '{name}' declares responses_cache_ttl but does not use the responses protocol"));
             }
             let lane = Lane {

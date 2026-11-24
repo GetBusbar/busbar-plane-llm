@@ -47,6 +47,9 @@ fn switched_on_the_receiver_is_one_core_verified_post_route() {
         .collect();
     assert_eq!(routes.len(), 1);
     assert_eq!(routes[0].methods, crate::describe::POST);
+    assert_eq!(routes[0].caller, busbar_plugin_abi::plane::CALLER_SIGNED);
+    // Still the signed-ingress mask: today's core mounts a signed route only under it (E01 phase 2
+    // drops it once core serves the signed class through the route's bound auth instances).
     assert_eq!(
         routes[0].auth,
         busbar_plugin_abi::plane::AUTH_SIGNED_INGRESS

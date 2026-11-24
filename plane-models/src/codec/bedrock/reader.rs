@@ -169,6 +169,9 @@ fn normalize_error_identity(value: &str) -> Option<&str> {
 }
 
 impl ProtocolReader for BedrockReader {
+    fn framed_error_class(&self, code: &str) -> StatusClass {
+        stream_error_class(code)
+    }
     fn recover_truncated_usage(&self, tail: &[u8]) -> Option<busbar_contract::billing::TokenUsage> {
         let v = super::super::usage_tail::isolate_tail_usage_object(tail, b"\"usage\"")?;
         if !TOKEN_USAGE_MEMBERS.iter().any(|k| v.get(*k).is_some()) {

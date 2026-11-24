@@ -1638,13 +1638,15 @@ pub enum IrDelta {
 /// OpenAI's flat stream uses it to synthesize block boundaries from chunks.
 #[derive(Debug, Clone, Default)]
 pub struct StreamDecodeState {
+    /// Include a tool's opaque signature in the IR stream for clients that can replay it.
+    pub carries_tool_signatures: bool,
     /// The drop walk's path buffer, kept for the stream's life so walking each frame allocates no
     /// path (its content is scratch, rewritten by every walk).
     pub(crate) walk_path: String,
     /// Provider-observed Responses tool-call identities, independent of content block lifetime.
-    pub(crate) responses_tool_calls: crate::codec::openai_responses::tool_usage::StreamCalls,
+    pub(crate) responses_tool_calls: super::stream_state::StreamCalls,
     /// Partial modern OpenAI Chat tool calls, tracked only during cross-protocol translation.
-    pub(crate) chat_stream_tools: crate::codec::openai_chat::StreamTools,
+    pub(crate) chat_stream_tools: crate::codec::registry::StreamTools,
     /// Responses message parts retain distinct IR identities for the stream lifetime.
     pub responses_parts: std::collections::BTreeMap<(usize, usize), usize>,
     /// Responses blocks already stopped; late frames must not reopen their identities.
@@ -1707,11 +1709,11 @@ pub struct StreamDecodeState {
     /// which slots are spent, so a chunk after finish cannot re-claim an index. OpenAI Chat only.
     pub next_ir_index: usize,
     /// Cohere's current visible content identity and bounded citation expansion.
-    pub(crate) cohere_citations: crate::codec::cohere::CohereStreamCitations,
+    pub(crate) cohere_citations: crate::codec::registry::CohereStreamCitations,
     /// Gemini's response-wide grounding chunk indices and Part-relative text anchors.
-    pub(crate) gemini_citations: crate::codec::gemini::GeminiCitationState,
+    pub(crate) gemini_citations: super::stream_state::CitationState,
     /// Gemini's cumulative usage stream, independent of candidate and block lifetimes.
-    pub(crate) gemini_usage: crate::codec::gemini::StreamUsage,
+    pub(crate) gemini_usage: crate::codec::registry::StreamUsage,
     /// Serving model observed before Gemini sends its first content or terminal frame.
     pub(crate) gemini_pending_model: Option<String>,
     /// Answer text streamed so far (GEM-16). Gemini states streamed citation offsets as UTF-8 byte

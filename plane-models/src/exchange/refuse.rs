@@ -149,8 +149,10 @@ pub fn core_refusal(
         let message = d.map_or("authentication failed", |d| d.auth_failure_message);
         return render(host, envelope, status, kind, message, retry_after_s);
     }
-    let kind = if envelope == "anthropic" && code == refused::R_BUDGET {
-        KIND_INVALID_REQUEST
+    let kind = if code == refused::R_BUDGET {
+        decl(envelope)
+            .and_then(|d| d.provider.budget_kind)
+            .unwrap_or_else(|| kind_of(code, status))
     } else {
         kind_of(code, status)
     };

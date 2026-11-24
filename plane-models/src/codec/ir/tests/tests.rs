@@ -240,8 +240,8 @@ fn to_token_usage_copies_the_readers_count_and_never_rechooses_billed_units() {
     let u = |k: &str| tier.usage_units.get(k).copied().unwrap_or(0);
     assert_eq!(
         (
-            u(busbar_contract::records::UNIT_INPUT),
-            u(busbar_contract::records::UNIT_OUTPUT)
+            u(crate::codec::ir::open_class::INPUT_CLASS),
+            u(crate::codec::ir::open_class::OUTPUT_CLASS)
         ),
         (100, 40)
     );

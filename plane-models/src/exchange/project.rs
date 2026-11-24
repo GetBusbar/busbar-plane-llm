@@ -18,6 +18,7 @@
     )
 )]
 
+use crate::codec::registry::{MAX_COMPLETION_TOKENS_SENTINEL, PROTO_BEDROCK, PROTO_OPENAI};
 use crate::sdk::ir::facts::{ContentItem, IrFacts, Shape, Slot};
 use crate::sdk::operation::OpVerb;
 use serde_json::Value;
@@ -28,11 +29,8 @@ use super::{decl, handler_of};
 use crate::codec::translate::TranslateCodec;
 use busbar_contract::spans;
 
-#[path = "project_raw.rs"]
-mod raw;
-
-/// The dialect whose output cap is read under `max_output_tokens`.
-const RESPONSES: &str = "responses";
+use crate::codec::ir::projection as raw;
+pub(crate) use raw::max_tokens_for;
 
 /// What a hook is shown of one arrival.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -60,38 +58,6 @@ pub struct HookView {
 /// The operation's reader refused the body.
 struct Unreadable;
 
-/// The dialect that spells its cap inside a nested config object, and where.
-const BEDROCK: &str = "bedrock";
-const BEDROCK_CAP: &str = "/inferenceConfig/maxTokens";
-
-/// The caller's output cap, read with the dialect's field precedence and saturated for projection.
-#[must_use]
-pub fn max_tokens_for(v: &Value, dialect: &str) -> Option<u32> {
-    let key = if dialect == RESPONSES {
-        "max_output_tokens"
-    } else {
-        "max_tokens"
-    };
-    let cap = if dialect == "openai" {
-        v.as_object()
-            .and_then(crate::codec::openai_chat::output_cap)
-            .map(|(_, limit)| limit)
-    } else {
-        v.get(key).and_then(Value::as_u64)
-    };
-    cap.or_else(|| {
-        if dialect == BEDROCK {
-            v.pointer(BEDROCK_CAP).and_then(Value::as_u64)
-        } else if dialect == "gemini" {
-            v.pointer("/generationConfig/maxOutputTokens")
-                .and_then(Value::as_u64)
-        } else {
-            None
-        }
-    })
-    .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
-}
-
 /// The facts the operation's reader reads off `arrived`; `Ok(None)` when there is no reader or no
 /// body to read.
 type ProjectionFacts = (Box<dyn IrFacts + Send + Sync>, bool);
@@ -110,8 +76,8 @@ fn facts(arrived: &Arrived) -> Result<Option<ProjectionFacts>, Unreadable> {
                     let complete = request.tools.is_empty()
                         && request.hosted_tools.is_empty()
                         && request.extra.keys().all(|key| {
-                            arrived.dialect == "openai"
-                                && key == crate::codec::openai_chat::MAX_COMPLETION_TOKENS_SENTINEL
+                            arrived.dialect == PROTO_OPENAI
+                                && key == MAX_COMPLETION_TOKENS_SENTINEL
                                 && value.get(key).is_none()
                         })
                         && request
@@ -159,10 +125,10 @@ fn append_piece(out: &mut Option<String>, piece: &str) {
 }
 
 /// The prompt view of `ir`: the system slot's text, and one `(role, text)` entry per turn.
-fn prompt(ir: &dyn IrFacts) -> (Option<String>, Vec<(String, String)>, bool) {
+fn prompt(ir: &dyn IrFacts, has_tools: bool) -> (Option<String>, Vec<(String, String)>, bool) {
     let mut system = None;
     let mut turns: Vec<(String, String)> = Vec::new();
-    let mut complete = !ir.shape().has_tools;
+    let mut complete = !has_tools;
     for item in ir.content() {
         complete &= matches!(
             &item,
@@ -197,7 +163,7 @@ fn prompt(ir: &dyn IrFacts) -> (Option<String>, Vec<(String, String)>, bool) {
 }
 
 fn declared_tool_count(body: &Value, dialect: &str) -> usize {
-    if dialect == BEDROCK {
+    if dialect == PROTO_BEDROCK {
         return body
             .get(crate::codec::keys::TOOL_CONFIG)
             .and_then(|config| config.get(crate::codec::keys::TOOLS))
@@ -267,17 +233,23 @@ pub fn project(arrived: &Arrived) -> HookView {
             ..HookView::default()
         };
     };
+    let mut view = from_ir(&*ir, normalized_complete, stream);
+    view.text_complete &= declared == 0;
+    view.tool_count = view.tool_count.max(declared);
+    view.max_tokens = max_tokens;
+    view
+}
+
+/// Project a normalized request using the same conversation and shape for every hook.
+pub(crate) fn from_ir(ir: &dyn IrFacts, normalized_complete: bool, stream: bool) -> HookView {
     let shape = ir.shape();
-    let (system, turns, complete) = prompt(&*ir);
+    let (system, turns, complete) = prompt(ir, shape.has_tools);
     HookView {
-        text_complete: declared == 0
-            && normalized_complete
-            && complete
-            && turns.len() == shape.turn_count,
+        text_complete: normalized_complete && complete && turns.len() == shape.turn_count,
         turn_count: shape.turn_count,
         text_chars: shape.text_chars,
-        tool_count: declared.max(usize::from(shape.has_tools)),
-        max_tokens,
+        tool_count: shape.tool_count.max(usize::from(shape.has_tools)),
+        max_tokens: shape.max_tokens,
         stream,
         system,
         turns,

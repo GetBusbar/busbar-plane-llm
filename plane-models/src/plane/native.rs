@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! NATIVE GEMINI INTERACTIONS on the MIN-3 intents (IF §8.6 mapping rows, §12.4, §12.24; round 18
+//! Native Interactions on the MIN-3 intents (IF §8.6 mapping rows, §12.4, §12.24; round 18
 //! deferred FORWARD). Provider semantics stay here; ownership, custody, recovery and prices are core's:
 //!
 //! - **Create** (`POST /v1beta/interactions`): the model must be opted in (`interactions.models`). The
@@ -54,13 +54,12 @@ use self::index::{Change, Publication};
 use super::lane;
 use super::{put_audit, put_rendered, put_respond};
 
-/// The dialect native Interactions answer in.
-const GEMINI: &str = "gemini";
+use crate::codec::registry::INTERACTIONS_DIALECT;
 /// The largest buffered provider answer.
 const MAX_RESPONSE: usize = 1024 * 1024;
 /// The refusal of every native operation while no model is opted in.
 const NOT_ENABLED: &str = "native interactions are not enabled";
-/// The recovery poll target prefix ([`describe::RECOVERY_PATH`]).
+/// The recovery poll target prefix ([`crate::codec::ir::surface::RECOVERY_PATH`]).
 const RECOVERY_PREFIX: &str = "/_busbar/llm/interactions/";
 /// The record key prefixes.
 const KEY_INTERACTION: &str = "ix/";
@@ -278,7 +277,7 @@ fn refusal(host: &PlaneHost<'_>, status: u16, message: &str) -> Rendered {
         400 => crate::codec::protocol::KIND_INVALID_REQUEST,
         _ => crate::codec::protocol::KIND_OVERLOADED,
     };
-    refuse::render(host, GEMINI, status, kind, message, 0)
+    refuse::render(host, INTERACTIONS_DIALECT, status, kind, message, 0)
 }
 
 /// 1.5.5's fail-closed answer: 503 in Gemini's `UNAVAILABLE` shape.
@@ -591,28 +590,44 @@ pub fn request(
                 }
             };
             let served = match arrival {
-                Err(Unserved { model, .. }) | Ok(Create { model, .. }) if !enabled => {
-                    Err(Unserved {
-                        model,
-                        why: NOT_ENABLED,
-                    })
-                }
+                Err(Unserved { model, .. })
+                | Ok(interactions::CreateRequest {
+                    create: Create { model, .. },
+                    ..
+                }) if !enabled => Err(Unserved {
+                    model,
+                    why: NOT_ENABLED,
+                }),
                 Err(unserved) => Err(unserved),
-                Ok(create) => match settings.native.models.get(create.model.as_str()) {
-                    Some(opt_in) => Ok((create, opt_in)),
+                Ok(read) => match settings.native.models.get(read.create.model.as_str()) {
+                    Some(opt_in) => {
+                        let model = read.create.model;
+                        read.prompt()
+                            .map(|prompt| (read.create, prompt, opt_in))
+                            .map_err(|why| Unserved { model, why })
+                    }
                     None => Err(Unserved {
-                        model: create.model,
+                        model: read.create.model,
                         why: "native model is not enabled",
                     }),
                 },
             };
-            let (create, opt_in) = match served {
+            let (create, prompt, opt_in) = match served {
                 Ok(served) => served,
                 Err(unserved) => {
                     native.refuse_admitted(unserved.model.as_str(), 400, unserved.why, out)?;
                     return Ok(native);
                 }
             };
+            if req.flags & plane::RQ_PROJECT != 0 {
+                // The stored predecessor of a continuation is outside the text supplied on this request.
+                let view = super::project::from_ir(
+                    &prompt,
+                    create.previous_interaction_id.is_none(),
+                    create.stream,
+                );
+                super::put_projection(out, create.model.as_str(), &view)?;
+            }
             native.body = bytes::Bytes::copy_from_slice(body);
             let opt_in = opt_in.clone();
             let previous = create.previous_interaction_id;
@@ -835,7 +850,14 @@ impl Native {
                 Some(rendered) => rendered,
                 None => {
                     let core = super::refusal_of(bytes)?;
-                    refuse::core_refusal(&host, GEMINI, core.code, core.status, core.text, 0)
+                    refuse::core_refusal(
+                        &host,
+                        INTERACTIONS_DIALECT,
+                        core.code,
+                        core.status,
+                        core.text,
+                        0,
+                    )
                 }
             };
             if matches!(self.op, Operation::Delete { .. })
@@ -1223,8 +1245,8 @@ impl Native {
             .get(&entry)
             .ok_or("selected native model not enabled")?;
         let view = super::target_view(target);
-        let lane =
-            lane::of_target(&view, GEMINI, &entry).map_err(|_| "selected native model missing")?;
+        let lane = lane::of_target(&view, INTERACTIONS_DIALECT, &entry)
+            .map_err(|_| "selected native model missing")?;
         let mut request = if let Some(create) = &self.create {
             // The new run's record names the member that serves it and the model it was sent.
             if let Some(record) = self.record.as_mut() {

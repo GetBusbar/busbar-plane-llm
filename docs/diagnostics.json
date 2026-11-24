@@ -363,6 +363,17 @@
     "retired": false
   },
   {
+    "code": "BUSBAR-busbar-plane-models-7180",
+    "number": 7180,
+    "plugin": "busbar-plane-models",
+    "slug": "unsupported-protocol-version",
+    "title": "Unsupported caller protocol version",
+    "summary": "The requested AG-UI protocol major version cannot be translated to a model run. The caller receives HTTP 400.",
+    "action": "Send an AG-UI 1.x run or omit protocolVersion for the default version.",
+    "since": "1.6.0",
+    "retired": false
+  },
+  {
     "code": "BUSBAR-busbar-plane-models-9004",
     "number": 9004,
     "plugin": "busbar-plane-models",

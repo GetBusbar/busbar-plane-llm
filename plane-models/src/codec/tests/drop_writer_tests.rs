@@ -52,6 +52,7 @@ fn answer(egress: &str, ingress: &str, body: &Value) -> (Vec<String>, Diagnostic
         now_s: 1,
         elapsed_ms: None,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+        keeps_output: false,
     };
     let bytes = tree::bytes(body);
     let (cap, cap_subscriber) = warnings();

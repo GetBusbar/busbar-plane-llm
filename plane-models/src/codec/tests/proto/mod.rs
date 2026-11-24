@@ -10,7 +10,7 @@
 
 pub use crate::codec::proto_codec::*;
 pub use crate::codec::proto_stream::*;
-pub use crate::codec::{bedrock, chat_handle, gemini, openai_chat, openai_responses};
+pub(crate) use crate::codec::{bedrock, chat_handle, gemini, openai_chat, openai_responses};
 
 pub use crate::codec::anthropic::{synth_anthropic_request_id, AnthropicReader, AnthropicWriter};
 

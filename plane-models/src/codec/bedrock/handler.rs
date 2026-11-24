@@ -652,7 +652,7 @@ fn read_embeddings_usage(v: Raw<'_>) -> Option<busbar_contract::billing::TokenUs
         Some(v),
         &[(
             super::INPUT_TEXT_TOKEN_COUNT,
-            busbar_contract::records::UNIT_INPUT,
+            crate::codec::ir::open_class::INPUT_CLASS,
         )],
     )
 }

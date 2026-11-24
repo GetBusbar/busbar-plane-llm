@@ -17,7 +17,7 @@
 //! remain outside these text profiles.
 
 use super::interactions::{self, Binding, Create, Operation};
-use super::json_view::Node;
+pub(crate) use crate::codec::registry::native_observations::final_text_profile;
 use crate::exchange::attempt::{self, FarRequest};
 use crate::exchange::shaping::Lane;
 use crate::options::Place;
@@ -85,9 +85,6 @@ fn check_create(
     continuation: Option<Continuation<'_>>,
 ) -> Result<bool, &'static str> {
     validate_lane(lane, opt_in)?;
-    if interactions::create(body)? != *create {
-        return Err("create envelope differs from original request body");
-    }
     check_create_profile(opt_in, create, body)?;
     match (create.previous_interaction_id.as_deref(), continuation) {
         (None, None) => {}
@@ -106,10 +103,14 @@ pub(crate) fn check_create_profile(
     create: &Create,
     body: &[u8],
 ) -> Result<(), &'static str> {
+    let read = interactions::arrive(body)?.map_err(|unserved| unserved.why)?;
+    if read.create != *create {
+        return Err("create envelope differs from original request body");
+    }
     if !opt_in.pricing_modes.contains(create.pricing_mode) {
         return Err("native service tier is not enabled");
     }
-    validate_plain_text(body)
+    read.prompt().map(|_| ())
 }
 
 /// Prepare one new paid create after route selection and predecessor ownership lookup.
@@ -267,138 +268,13 @@ pub fn prepare_stored(
     Ok(request)
 }
 
-/// Check a complete buffered final snapshot for the supported text-only economics.
-///
-/// Call on original provider bytes before redaction and alongside `interactions::normalize`.
-/// Success alone proves neither usage totals, ownership, rates nor complete lifecycle.
-/// The complete documented `steps` collection is required; legacy/unknown `outputs`,
-/// hidden tool charges, non-text content, citations and unknown fields stay unresolved.
-/// The caller must persist this validation outcome with the protected evidence before
-/// submitting its final manifest, rather than reconstructing success from redacted text.
-pub fn final_text_profile(body: &[u8]) -> Result<(), &'static str> {
-    if body.len() > 1024 * 1024 {
-        return Err("oversized native final snapshot");
-    }
-    let root = Node::parse(body).ok_or("malformed native final snapshot")?;
-    if let Some(usage) = root.get("usage") {
-        for field in interactions::MODALITY_FIELDS {
-            let _ = interactions::modality_rows(usage, field)?;
-        }
-    }
-    let snapshot: TextSnapshot =
-        serde_json::from_slice(body).map_err(|_| "unsupported native final snapshot shape")?;
-    if !matches!(
-        snapshot.status.as_str(),
-        "completed" | "failed" | "cancelled" | "incomplete" | "budget_exceeded"
-    ) {
-        return Err("native snapshot is not terminal");
-    }
-    if snapshot.usage.total_tool_use_tokens != busbar_contract::Count::ZERO
-        || snapshot
-            .usage
-            .grounding_tool_count
-            .is_some_and(|rows| !rows.is_empty())
-    {
-        return Err("native final snapshot contains unsupported tool economics");
-    }
-    for step in snapshot.steps {
-        let content = match step {
-            TextStep::ModelOutput { content } | TextStep::UserInput { content } => content,
-            TextStep::Thought { summary, .. } => summary.unwrap_or_default(),
-        };
-        for block in content {
-            if block.kind != "text" || block.annotations.is_some_and(|rows| !rows.is_empty()) {
-                return Err("native final snapshot contains unsupported content economics");
-            }
-        }
-    }
-    Ok(())
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TextSnapshot {
-    #[serde(rename = "id")]
-    _id: String,
-    #[serde(rename = "model")]
-    _model: Option<String>,
-    #[serde(rename = "object")]
-    _object: Option<String>,
-    #[serde(rename = "created")]
-    _created: Option<String>,
-    #[serde(rename = "updated")]
-    _updated: Option<String>,
-    #[serde(rename = "previous_interaction_id")]
-    _previous_interaction_id: Option<String>,
-    #[serde(rename = "service_tier")]
-    _service_tier: Option<String>,
-    #[serde(rename = "output_text")]
-    _output_text: Option<String>,
-    #[serde(rename = "error")]
-    _error: Option<serde::de::IgnoredAny>,
-    status: String,
-    steps: Vec<TextStep>,
-    usage: TextUsage,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TextUsage {
-    #[serde(rename = "total_input_tokens")]
-    _total_input_tokens: busbar_contract::Count,
-    #[serde(rename = "total_cached_tokens")]
-    _total_cached_tokens: busbar_contract::Count,
-    #[serde(rename = "total_output_tokens")]
-    _total_output_tokens: busbar_contract::Count,
-    #[serde(rename = "total_thought_tokens")]
-    _total_thought_tokens: busbar_contract::Count,
-    total_tool_use_tokens: busbar_contract::Count,
-    #[serde(rename = "total_tokens")]
-    _total_tokens: Option<busbar_contract::Count>,
-    #[serde(rename = "initial_input_tokens")]
-    _initial_input_tokens: Option<busbar_contract::Count>,
-    // The authoritative usage adapter validates these partitions and rejects any
-    // nonzero non-text component. This shape check does not replace normalization.
-    #[serde(rename = "input_tokens_by_modality")]
-    _input_tokens_by_modality: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "cached_tokens_by_modality")]
-    _cached_tokens_by_modality: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "output_tokens_by_modality")]
-    _output_tokens_by_modality: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "tool_use_tokens_by_modality")]
-    _tool_use_tokens_by_modality: Option<serde::de::IgnoredAny>,
-    grounding_tool_count: Option<Vec<serde::de::IgnoredAny>>,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum TextStep {
-    ModelOutput {
-        content: Vec<TextContent>,
-    },
-    UserInput {
-        content: Vec<TextContent>,
-    },
-    Thought {
-        summary: Option<Vec<TextContent>>,
-        #[serde(rename = "signature")]
-        _signature: Option<String>,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TextContent {
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(rename = "text")]
-    _text: String,
-    annotations: Option<Vec<serde::de::IgnoredAny>>,
-}
-
 fn validate_lane(lane: &Lane, opt_in: &NativeModel) -> Result<(), &'static str> {
-    if lane.dialect != "gemini" || lane.invoke || lane.path.is_some() || lane.path_base.is_some() {
-        return Err("native interactions require an unmodified Gemini lane");
+    if lane.dialect != crate::codec::registry::INTERACTIONS_DIALECT
+        || lane.invoke
+        || lane.path.is_some()
+        || lane.path_base.is_some()
+    {
+        return Err(crate::codec::registry::native_observations::INVALID_LANE);
     }
     if lane.model.is_empty() || lane.wire_model().is_empty() || lane.wire_model().len() > 256 {
         return Err("invalid selected native model");
@@ -507,78 +383,6 @@ fn default_fields(lane: &Lane, stream: bool) -> Result<Vec<(String, Vec<u8>)>, &
         return Err("invalid native head field");
     }
     Ok(fields)
-}
-
-fn validate_plain_text(body: &[u8]) -> Result<(), &'static str> {
-    let root = Node::parse(body).ok_or("malformed native request")?;
-    if !root.is_object() {
-        return Err("native request is not an object");
-    }
-    let top = unique_object(body, 0)?;
-    let known = root.keys_within(&[
-        "model",
-        "input",
-        "system_instruction",
-        "generation_config",
-        "service_tier",
-        "store",
-        "background",
-        "stream",
-        "previous_interaction_id",
-    ]);
-    if known != Some(true) {
-        return Err("unsupported native tool, modality or request field");
-    }
-    if !root.get("input").is_some_and(Node::is_string)
-        || root
-            .get("system_instruction")
-            .is_some_and(|value| !value.is_string())
-    {
-        return Err("native profile requires plain text input");
-    }
-    if let Some(generation) = root.get("generation_config") {
-        if !generation.is_object() {
-            return Err("invalid native generation config");
-        }
-        let member = top
-            .last("generation_config")
-            .ok_or("missing generation config span")?;
-        unique_object(body, member.value_start)?;
-        let mut valid = true;
-        generation.each_key(|key, value| {
-            valid &= match key {
-                "seed" => value.as_i64().is_some(),
-                "max_output_tokens" => value.as_u64().is_some_and(|n| n > 0),
-                "stop_sequences" => value
-                    .elements()
-                    .is_some_and(|mut items| items.all(Node::is_string)),
-                "thinking_level" => value
-                    .as_str()
-                    .is_some_and(|v| matches!(&*v, "minimal" | "low" | "medium" | "high")),
-                "thinking_summaries" => value
-                    .as_str()
-                    .is_some_and(|v| matches!(&*v, "auto" | "none")),
-                _ => false,
-            };
-        });
-        if !valid {
-            return Err("unsupported native generation config");
-        }
-    }
-    Ok(())
-}
-
-fn unique_object(body: &[u8], start: usize) -> Result<spans::Object, &'static str> {
-    let object = spans::members(body, start).ok_or("invalid native object span")?;
-    let mut keys = BTreeSet::new();
-    if object
-        .members
-        .iter()
-        .any(|member| !keys.insert(member.key.as_str()))
-    {
-        return Err("duplicate native request field");
-    }
-    Ok(object)
 }
 
 #[cfg(test)]

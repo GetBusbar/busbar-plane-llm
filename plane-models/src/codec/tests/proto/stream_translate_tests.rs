@@ -1099,10 +1099,11 @@ fn native_chat_final_blank_cr_preserves_wire_usage_opt_in_and_accounting() {
                 let mut stream = StreamTranslate::new_same_proto("openai").unwrap();
                 stream.set_client_include_usage(include);
                 assert_eq!(stream.feed(host, prefix), prefix);
-                assert!(stream.feed(host, &frame.as_bytes()[..split]).is_empty());
-                assert!(stream.feed(host, &frame.as_bytes()[split..]).is_empty());
-                let tail = stream.finish(host);
-                assert_eq!(tail, if include { frame.as_bytes() } else { &[][..] });
+                for piece in [&frame.as_bytes()[..split], &frame.as_bytes()[split..]] {
+                    assert_eq!(stream.feed(host, piece), if include { piece } else { &[] });
+                }
+                assert!(stream.usage().is_none());
+                assert!(stream.finish(host).is_empty());
                 let usage = stream.usage().unwrap();
                 assert_eq!((usage.input_tokens, usage.output_tokens), (7, 3));
                 assert!(stream.finish(host).is_empty());

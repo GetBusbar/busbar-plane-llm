@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use busbar_plugin_abi::fail::refused;
-use busbar_plugin_abi::plane::{self as p, AUTH_PRINCIPAL};
+use busbar_plugin_abi::plane::{self as p, CALLER_HOLDER};
 use busbar_plugin_abi::records::Reply;
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::fake_needs::FakeNeeds;
@@ -146,7 +146,7 @@ impl Flight {
         let req = PlaneIn {
             route,
             flags: 0,
-            auth: AUTH_PRINCIPAL,
+            auth: CALLER_HOLDER,
             method,
             path,
             query: "",

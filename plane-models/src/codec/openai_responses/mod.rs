@@ -39,9 +39,13 @@ pub(super) const MIN_OUTPUT_TOKENS: u32 = 16;
 mod map;
 pub mod handler;
 mod origin;
+mod projection;
+mod provider;
 mod reader;
 mod response_id;
+pub(super) mod routes;
 mod slots;
+pub(crate) mod webhook;
 mod writer;
 
 /// The SSE event name is authoritative if present, including an empty name. A data-only
@@ -120,6 +124,13 @@ fn residual_claims(path: &str) -> Option<crate::codec::protocol::ClaimStrength> 
 /// The `/v1/responses` declaration. Shares OpenAI's `call_…` tool-id shape but declares its own
 /// name, since a metric label is a protocol's own.
 pub const DECL: ProtocolDecl = ProtocolDecl {
+    provider: &provider::PROVIDER,
+    projection: crate::codec::ir::projection::Projection {
+        block: projection::block_text,
+        cap: "max_output_tokens",
+        turns: crate::codec::ir::projection::Turns::Input,
+        ..crate::codec::ir::projection::MESSAGES
+    },
     name: VENDOR_NAME,
     codec: dialect_codec!(VENDOR_NAME),
     handler: Some(&handler::ResponsesRequestHandler),
@@ -357,14 +368,14 @@ const STATUS_INCOMPLETE: &str = "incomplete";
 const STATUS_SEARCHING: &str = "searching";
 
 /// Output item `type` values on the `/v1/responses` wire.
-pub const ITEM_TYPE_FUNCTION_CALL: &str = "function_call";
+pub const ITEM_TYPE_FUNCTION_CALL: &str = keys::FUNCTION_CALL;
 const ITEM_TYPE_MESSAGE: &str = keys::MESSAGE;
 /// A provider-run web search's output item.
 const ITEM_TYPE_WEB_SEARCH_CALL: &str = "web_search_call";
 pub const ITEM_TYPE_REASONING: &str = keys::REASONING;
 
 /// Content part `type` values on the `/v1/responses` wire.
-pub const CONTENT_TYPE_OUTPUT_TEXT: &str = "output_text";
+pub const CONTENT_TYPE_OUTPUT_TEXT: &str = keys::OUTPUT_TEXT;
 const CONTENT_TYPE_REASONING_TEXT: &str = "reasoning_text";
 const CONTENT_TYPE_INPUT_TEXT: &str = "input_text";
 
@@ -874,7 +885,7 @@ fn responses_block_with_origin(
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
             {
-                super::openai_chat::openai_file_data(data, name.as_deref())
+                crate::codec::ir_encode::openai_file_data(data, name.as_deref())
             } else if let Some(url) = obj
                 .get(FILE_URL)
                 .and_then(|v| v.as_str())
@@ -1334,7 +1345,16 @@ fn write_text_format(rf: &crate::codec::ir::IrResponseFormat) -> Value {
     }
 }
 
-pub(crate) mod cache_writes;
+use crate::codec::ir::cache_writes;
+
+/// Responses: `input_tokens_details` slices of `input_tokens`.
+const CACHE_WRITE_SLICES: cache_writes::CacheWriteSlices = cache_writes::CacheWriteSlices {
+    details: INPUT_TOKENS_DETAILS,
+    total: "input_tokens",
+    partition_refusal: "Responses cache write partition is missing, invalid, or inconsistent",
+    over_total_refusal: "Responses cached + cache-write tokens exceed the prompt total",
+};
+
 pub(crate) mod tool_usage;
 
 /// The Responses usage counts, as data. `input_tokens` includes the cached prefix, so
@@ -1403,7 +1423,7 @@ fn read_responses_usage(
     response: Option<&serde_json::Value>,
 ) -> Result<crate::codec::ir::IrUsage, IrError> {
     let mut ir = crate::codec::usage_count::read_usage(COUNT_LABEL, usage, USAGE)?;
-    cache_writes::normalize(&cache_writes::RESPONSES, usage, &mut ir);
+    cache_writes::normalize(&CACHE_WRITE_SLICES, usage, &mut ir);
     let invalid_usage = usage.is_some_and(|v| !v.is_null() && !v.is_object());
     if invalid_usage {
         use crate::codec::ir::{

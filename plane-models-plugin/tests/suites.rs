@@ -7,7 +7,7 @@
 //! and C-ERRORS' plane arm. The plane's own flows are `tests/flows.rs`.
 
 use busbar_plugin_abi::fail::refused;
-use busbar_plugin_abi::plane::AUTH_PRINCIPAL;
+use busbar_plugin_abi::plane::CALLER_HOLDER;
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::errors;
 use busbar_plugin_test::fake_needs::FakeNeeds;
@@ -49,7 +49,7 @@ const fn req(route: u32, method: &'static str, path: &'static str) -> PlaneIn<'s
     PlaneIn {
         route,
         flags: 0,
-        auth: AUTH_PRINCIPAL,
+        auth: CALLER_HOLDER,
         method,
         path,
         query: "",
@@ -237,6 +237,29 @@ fn the_image_states_its_members_groups_and_legacy_classes() {
     assert_eq!(legacy, expected);
 }
 
+/// The admitted image declares one projection key, `max_tokens` (D_PROJECT_KEY), as the engine's loader
+/// reads it: the name its RQ_PROJECT answer states the client's output cap under (PROJECT_FIELD).
+#[test]
+fn the_image_declares_max_tokens_as_its_projection_key() {
+    use busbar_plugin_abi::plane::tag as t;
+    let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
+        &busbar_plane_models::PLUGIN,
+        FakeNeeds::new(),
+    )
+    .expect("admitted");
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("describe");
+    let keys: Vec<&[u8]> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == t::D_PROJECT_KEY)
+        .map(|(_, bytes)| bytes.as_slice())
+        .collect();
+    assert_eq!(keys, [b"max_tokens".as_slice()]);
+}
+
 /// MONEY-DECLARED-UNITS (DESIGN-REFINE point 8): the image states its money units per route
 /// (D_ROUTE_CHARGES) only where they differ from every declared class: the two token counts, each
 /// with no name (a counted unit, never priced, never refused for a budget). Every paid route states
@@ -335,4 +358,28 @@ fn the_plane_requires_the_providers_section_and_no_other() {
         .map(|(_, body)| body.as_slice())
         .collect();
     assert_eq!(required, [b"providers".as_slice()]);
+}
+
+/// OUTPUT-GATE (pm/OUTPUT-GATE-DESIGN.md section 2.4): the plane states, once, the name of the output
+/// document it states as OUTPUT under RQ_OUTPUT (D_OUTPUT_CONTENT_TYPE), so core lets an output gate
+/// screen the scopes it serves instead of refusing the attachment at load.
+#[test]
+fn the_image_states_its_output_document_type_once() {
+    use busbar_plugin_abi::plane::tag as t;
+    let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
+        &busbar_plane_models::PLUGIN,
+        FakeNeeds::new(),
+    )
+    .expect("admitted");
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("describe");
+    let stated: Vec<&[u8]> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == t::D_OUTPUT_CONTENT_TYPE)
+        .map(|(_, bytes)| bytes.as_slice())
+        .collect();
+    assert_eq!(stated, [&b"llm.output+json"[..]]);
 }

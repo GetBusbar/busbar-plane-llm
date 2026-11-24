@@ -59,6 +59,9 @@ pub struct Whole {
     pub dropped: Vec<String>,
     /// Whether the caller reads a stream synthesized from this whole response.
     pub synthesized: bool,
+    /// OUTPUT-GATE: the answer's OUTPUT document ([`super::output::document`]), built from its IR only
+    /// when [`WholeCtx::keeps_output`] asked and the answer was read into the models IR.
+    pub output: Option<Vec<u8>>,
 }
 
 /// The far end's dialect refusing a whole body.
@@ -98,6 +101,9 @@ pub struct WholeCtx<'a> {
     /// ([`crate::exchange::shaping::Shaping::translate_cap`]): a writer re-emitting the answer as a
     /// stream bounds what it accumulates there.
     pub translate_cap: usize,
+    /// OUTPUT-GATE: an output gate screens this unit (RQ_OUTPUT): keep the answer's OUTPUT document from
+    /// its IR. `false` builds nothing (every unit no output gate screens).
+    pub keeps_output: bool,
 }
 
 /// The caller's error for an answer that could not be relayed.
@@ -125,6 +131,9 @@ fn delivered(
     body: Vec<u8>,
 ) -> Rendered {
     let mut fields = vec![("content-type".to_string(), content_type.to_vec())];
+    if content_type == TEXT_EVENT_STREAM.as_bytes() {
+        fields.extend(wire::stream_headers(ctx.ingress));
+    }
     fields.extend(request_id_field(host, ctx.ingress, &[]));
     Rendered {
         status,
@@ -141,6 +150,7 @@ fn whole(end: WholeEnd, usage: Option<Billing>, answer: Rendered) -> Whole {
         refused: None,
         dropped: Vec::new(),
         synthesized: false,
+        output: None,
     }
 }
 
@@ -263,10 +273,8 @@ pub fn translate(
         return native_gemini_array(host, ctx, status, bytes);
     }
     let mut body_json = crate::codec::json::legacy::parse::<Value>(bytes);
-    if ctx.egress == "responses" {
-        if let Ok(value) = &mut body_json {
-            crate::codec::openai_responses::tool_usage::mask_ambiguous(bytes, value);
-        }
+    if let Ok(value) = &mut body_json {
+        crate::codec::registry::mask_ambiguous_usage(ctx.egress, bytes, value);
     }
     let mut refused = None;
     if body_json.is_err() {
@@ -413,6 +421,7 @@ fn json_inner(
 ) -> Result<Option<Whole>, String> {
     use crate::sdk::ir::handle::IrHandle as _;
 
+    let mut output = None;
     let checked = crate::codec::proto_codec::CheckedEntropy::new(host);
     let same_protocol = ctx.ingress == ctx.egress;
     let decoded = (ctx.operation == OpVerb::CHAT)
@@ -442,6 +451,12 @@ fn json_inner(
                 )))
             }
         };
+        // OUTPUT-GATE: the output document is read off the IR the answer was decoded into (a same-dialect
+        // relay included), before the writer consumes it; nothing is built unless an output gate asked.
+        output = ctx
+            .keeps_output
+            .then(|| super::output::document(&ir.0))
+            .flatten();
         if ingress_serves && ir.0.stop_reason == Some(crate::codec::ir::IrStopReason::Error) {
             return Ok(Some(whole(
                 WholeEnd::FailedGeneration,
@@ -559,7 +574,7 @@ fn json_inner(
             internal(host, ctx.ingress, 500),
         ),
     };
-    Ok(Some(w))
+    Ok(Some(Whole { output, ..w }))
 }
 
 /// An error the whole path cannot read past, as the text its caller is answered with.

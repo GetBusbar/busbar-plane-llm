@@ -16,6 +16,7 @@ use super::refuse::Rendered;
 use super::shaping::Lane;
 
 pub mod failure;
+pub mod output;
 pub mod relay;
 pub mod whole;
 pub mod wire;
@@ -239,6 +240,21 @@ pub struct Reply {
     /// A streamed answer over the invoke envelope, re-framed into its carried dialect's events
     /// before it is read ([`invoke::Transcoder`]).
     invoke: Option<invoke::Transcoder>,
+    /// OUTPUT-GATE: what this answer keeps for core's output gate (RQ_OUTPUT), set by [`Reply::keep_output`].
+    output: Output,
+}
+
+/// The OUTPUT document an answer keeps: nothing unless its unit asked (RQ_OUTPUT), so every other unit
+/// builds nothing.
+#[derive(Debug, Default)]
+enum Output {
+    /// No output gate screens this unit.
+    #[default]
+    Off,
+    /// An output gate screens this unit; the answer has not been read whole yet.
+    Wanted,
+    /// The answer's document ([`output::document`]), until the plane states it with END.
+    Stated(Vec<u8>),
 }
 
 impl std::fmt::Debug for Reply {
@@ -349,6 +365,7 @@ impl Reply {
                     restated: Vec::new(),
                 },
                 invoke: None,
+                output: Output::Off,
             };
         }
         let far_ct = wire::head_value(head, "content-type");
@@ -376,6 +393,7 @@ impl Reply {
                     head: Vec::new(),
                 },
                 invoke: None,
+                output: Output::Off,
             };
         };
 
@@ -394,6 +412,7 @@ impl Reply {
                     head: head.iter().map(|(n, v)| (n.to_vec(), v.to_vec())).collect(),
                 },
                 invoke: None,
+                output: Output::Off,
             };
         }
 
@@ -410,6 +429,7 @@ impl Reply {
                     },
                 },
                 invoke: None,
+                output: Output::Off,
             };
         }
         let mut fields = Vec::new();
@@ -420,6 +440,7 @@ impl Reply {
             )),
             relay::ContentType::Ingress(ct) => {
                 fields.push(("content-type".to_string(), ct.as_bytes().to_vec()));
+                fields.extend(wire::stream_headers(ingress));
             }
             relay::ContentType::Far => {
                 if let Some(ct) = far_ct {
@@ -472,6 +493,7 @@ impl Reply {
                 refunded: false,
             },
             invoke: invoke_stream.then(invoke::Transcoder::new),
+            output: Output::Off,
         }
     }
 
@@ -572,10 +594,13 @@ impl Reply {
                     .iter()
                     .map(|(n, v)| (n.as_slice(), v.as_slice()))
                     .collect();
-                after_array_head(
-                    whole_piece(host, ctx, status, &body, &far_head, at),
-                    committed,
-                )
+                let keeps_output = matches!(self.output, Output::Wanted);
+                let (piece, output) =
+                    whole_piece(host, ctx, status, &body, &far_head, at, keeps_output);
+                if let Some(document) = output {
+                    self.output = Output::Stated(document);
+                }
+                after_array_head(piece, committed)
             }
             State::Relay {
                 relay,
@@ -629,6 +654,9 @@ impl Reply {
                 }
                 let end = relay.end(host);
                 let failed_generation = relay.failed_generation();
+                if let Some(document) = end.output {
+                    self.output = Output::Stated(document);
+                }
                 if !end.bytes.is_empty() {
                     out.to_mut().extend_from_slice(&end.bytes);
                 }
@@ -901,6 +929,25 @@ impl Reply {
         )
     }
 
+    /// OUTPUT-GATE: an output gate screens this unit (core set RQ_OUTPUT): keep the answer's OUTPUT
+    /// document, built from its IR when it is read whole or relayed. Called once, before the first piece.
+    pub fn keep_output(&mut self) {
+        self.output = Output::Wanted;
+        if let State::Relay { relay, .. } = &mut self.state {
+            relay.keep_output();
+        }
+    }
+
+    /// OUTPUT-GATE: the answer's OUTPUT document, once, for the plane to state with the to-client END.
+    /// `None` when no output gate screens the unit, or the answer stated none (a stream, an operation
+    /// with no models IR): core's gate then refuses it (fail closed).
+    pub fn take_output(&mut self) -> Option<Vec<u8>> {
+        match std::mem::take(&mut self.output) {
+            Output::Stated(document) => Some(document),
+            _ => None,
+        }
+    }
+
     /// CUT the answer: the far end's transfer failed (`transport`) or the kernel's ceiling for it
     /// expired, before its last piece.
     pub fn cut(
@@ -1099,7 +1146,8 @@ fn whole_piece<'a>(
     body: &[u8],
     far_head: HeadFields<'_>,
     at: At,
-) -> Piece<'a> {
+    keeps_output: bool,
+) -> (Piece<'a>, Option<Vec<u8>>) {
     let multipart_echo = (ctx.arrived.operation == crate::sdk::operation::OpVerb::TRANSCRIPTION)
         .then(|| {
             super::multipart::multipart_field(
@@ -1128,6 +1176,7 @@ fn whole_piece<'a>(
             now_s: at.now_s,
             elapsed_ms: at.elapsed_ms,
             translate_cap: ctx.translate_cap,
+            keeps_output,
         },
         status,
         body,
@@ -1175,9 +1224,15 @@ fn whole_piece<'a>(
         whole::WholeEnd::IngressUnsupported | whole::WholeEnd::OverCap => (Verdict::Hard, None),
     };
     let synthesized = w.end == whole::WholeEnd::Delivered && w.synthesized;
-    Piece {
+    // OUTPUT-GATE: only a delivered answer states its output; any other end is the caller's failure.
+    let output = match w.end {
+        whole::WholeEnd::Delivered => w.output.take(),
+        _ => None,
+    };
+    let piece = Piece {
         dropped,
         synthesized,
         ..answered(w.answer, units, verdict, fault)
-    }
+    };
+    (piece, output)
 }

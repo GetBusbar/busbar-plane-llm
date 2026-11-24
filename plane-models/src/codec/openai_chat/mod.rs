@@ -8,6 +8,9 @@
 
 use crate::codec::dialect::ir_parse_error;
 use crate::codec::ir::{IrStreamEvent, IrUsage};
+use crate::codec::ir_encode::{
+    ascii_lower, openai_file_data, ASCII_LOWER_MAX, AUDIO_WAV, FORMAT_MP3,
+};
 use crate::codec::keys;
 use busbar_contract::http::StatusCode;
 
@@ -29,7 +32,9 @@ use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter, StreamFraming
 #[path = "map.gen.rs"]
 mod map;
 pub mod handler;
+mod provider;
 mod reader;
+pub(super) mod routes;
 pub(crate) mod slots;
 mod stream_tools;
 mod writer;
@@ -91,6 +96,11 @@ fn residual_claims(path: &str) -> Option<crate::codec::protocol::ClaimStrength> 
 
 /// OpenAI's protocol declaration.
 pub const DECL: ProtocolDecl = ProtocolDecl {
+    provider: &provider::PROVIDER,
+    projection: crate::codec::ir::projection::Projection {
+        alternate_cap: Some("max_completion_tokens"),
+        ..crate::codec::ir::projection::MESSAGES
+    },
     name: VENDOR_NAME,
     codec: dialect_codec!(VENDOR_NAME),
     handler: Some(&handler::OpenAiRequestHandler),
@@ -170,7 +180,7 @@ const MAX_OPEN_TOOLS: usize = crate::codec::dialect::MAX_OPEN_TOOL_CALLS;
 /// the IR's additive cache read and cache write, as on Responses (owner LEDGER-100: every count a
 /// provider reports is ledgered under its own class; OpenAI bills a write at its own rate). A TTL
 /// partition of the write meters by TTL through the shared Responses rule
-/// ([`crate::codec::openai_responses::cache_writes`]).
+/// ([`crate::codec::ir::cache_writes`]).
 const USAGE: &[UsageCount] = &[
     (
         CountSlot::CacheWrite30m,
@@ -229,8 +239,8 @@ const USAGE: &[UsageCount] = &[
 ];
 
 /// Chat's cache slices: `prompt_tokens_details` slices of `prompt_tokens`.
-const CACHE_WRITE_SLICES: crate::codec::openai_responses::cache_writes::CacheWriteSlices =
-    crate::codec::openai_responses::cache_writes::CacheWriteSlices {
+const CACHE_WRITE_SLICES: crate::codec::ir::cache_writes::CacheWriteSlices =
+    crate::codec::ir::cache_writes::CacheWriteSlices {
         details: PROMPT_TOKENS_DETAILS,
         total: PROMPT_TOKENS,
         partition_refusal: "OpenAI Chat cache write partition is missing, invalid, or inconsistent",
@@ -248,7 +258,7 @@ fn read_openai_usage(
     tier: Option<&serde_json::Value>,
 ) -> Result<crate::codec::ir::IrUsage, IrError> {
     let mut ir = crate::codec::usage_count::read_usage(VENDOR_NAME, usage, USAGE)?;
-    crate::codec::openai_responses::cache_writes::normalize(&CACHE_WRITE_SLICES, usage, &mut ir);
+    crate::codec::ir::cache_writes::normalize(&CACHE_WRITE_SLICES, usage, &mut ir);
 
     ir.detail.usage_identity_note = crate::codec::usage_count::stated_total_note_if(
         VENDOR_NAME,
@@ -367,7 +377,6 @@ const CATEGORIES: &str = "categories";
 const CATEGORY_SCORES: &str = "category_scores";
 const CATEGORY_APPLIED_INPUT_TYPES: &str = "category_applied_input_types";
 const FILE: &str = "file";
-const AUDIO_WAV: &str = "audio/wav";
 const PROMPT_TOKENS_DETAILS: &str = "prompt_tokens_details";
 const COMPLETION_TOKENS: &str = "completion_tokens";
 const COMPLETION_TOKENS_DETAILS: &str = "completion_tokens_details";
@@ -375,7 +384,6 @@ const AUDIO_TOKENS: &str = "audio_tokens";
 const ACCEPTED_PREDICTION_TOKENS: &str = "accepted_prediction_tokens";
 const REJECTED_PREDICTION_TOKENS: &str = "rejected_prediction_tokens";
 const AUDIO: &str = "audio";
-const FORMAT_MP3: &str = "mp3";
 const CHOICES: &str = "choices";
 const MAX_COMPLETION_TOKENS: &str = "max_completion_tokens";
 const FUNCTIONS: &str = "functions";
@@ -592,18 +600,6 @@ fn openai_audio_input_format(media_type: &str) -> Option<&'static str> {
         }
         _ => None,
     }
-}
-
-/// The longest word [`ascii_lower`] folds; every mime and extension this dialect matches is shorter.
-const ASCII_LOWER_MAX: usize = 32;
-
-/// `word` ASCII-lowercased into `buf` (the bytes `str::to_ascii_lowercase` yields, without a heap
-/// copy), or `None` when it is longer than the buffer and so matches no listed word.
-fn ascii_lower<'b>(word: &str, buf: &'b mut [u8; ASCII_LOWER_MAX]) -> Option<&'b str> {
-    let out = buf.get_mut(..word.len())?;
-    out.copy_from_slice(word.as_bytes());
-    out.make_ascii_lowercase();
-    std::str::from_utf8(out).ok()
 }
 
 /// The Chat content-part kinds this reader models.
@@ -825,49 +821,6 @@ fn read_openai_block(block_val: &serde_json::Value) -> Result<crate::codec::ir::
     }
 }
 
-/// Decode attachment bytes from the shared OpenAI Chat and Responses file-data field.
-pub(super) fn openai_file_data(data: &str, name: Option<&str>) -> crate::codec::ir::IrImageSource {
-    if data.starts_with("data:") || data.starts_with("https://") || data.starts_with("http://") {
-        super::ir_encode::parse_image_url(data)
-    } else {
-        crate::codec::ir::IrImageSource::Base64 {
-            media_type: file_media_type_from_name(name).into(),
-            data: data.into(),
-        }
-    }
-}
-
-/// The media type of a bare-base64 `file.file_data` payload, from its `filename` extension;
-/// `application/octet-stream` when there is none or it is unlisted (no type is invented).
-fn file_media_type_from_name(name: Option<&str>) -> &'static str {
-    let mut buf = [0u8; ASCII_LOWER_MAX];
-    let ext = match name.and_then(|n| n.rsplit_once('.')) {
-        Some((_, e)) => match ascii_lower(e, &mut buf) {
-            Some(e) => e,
-            None => return keys::APPLICATION_OCTET_STREAM,
-        },
-        None => "",
-    };
-    const CHAT_MEDIA_TYPES: &[(&str, &str)] = &[
-        ("htm", "text/html"),
-        ("json", "application/json"),
-        ("xml", "application/xml"),
-        ("jpg", keys::IMAGE_JPEG),
-        ("jpeg", keys::IMAGE_JPEG),
-        (keys::WAV, AUDIO_WAV),
-        (FORMAT_MP3, keys::AUDIO_MPEG),
-    ];
-    crate::codec::dialect::media_type(
-        &[
-            crate::codec::dialect::DOCUMENT_MEDIA_TYPES,
-            crate::codec::dialect::IMAGE_MEDIA_TYPES,
-            CHAT_MEDIA_TYPES,
-        ],
-        ext,
-    )
-    .unwrap_or(keys::APPLICATION_OCTET_STREAM)
-}
-
 /// Read an OpenAI-format tool from JSON.
 fn read_openai_tool(tool_val: &serde_json::Value) -> Result<crate::codec::ir::IrTool, IrError> {
     let obj = tool_val.as_object().ok_or_else(ir_parse_error)?;
@@ -1081,6 +1034,12 @@ impl StreamFraming for OpenAiStreamFraming {
             None if usage.starts_with(b"{") => SameProtoEdit::Drop,
             None => SameProtoEdit::Keep,
         }
+    }
+
+    /// A caller that asked for its usage reads every frame as sent; one that did not has the usage
+    /// busbar asked for on its behalf stripped, frame by frame.
+    fn same_proto_edits(&self) -> bool {
+        !self.client_include_usage
     }
 }
 

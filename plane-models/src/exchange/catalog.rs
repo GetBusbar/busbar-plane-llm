@@ -93,7 +93,7 @@ pub fn render_listing(
             |name| {
                 let build = dialect
                     .and_then(|d| d.model_object)
-                    .unwrap_or(crate::codec::openai_chat::model_object);
+                    .unwrap_or(crate::codec::registry::default_model_object);
                 build(name)
             },
         );

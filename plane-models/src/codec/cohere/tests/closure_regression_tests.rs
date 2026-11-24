@@ -222,6 +222,7 @@ fn whole_delivery_failure_keeps_reported_usage_in_both_cohere_directions() {
                     now_s: 1,
                     elapsed_ms: None,
                     translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+                    keeps_output: false,
                 };
                 let bytes = serde_json::to_vec(&source).unwrap();
                 let good = whole::translate(&Entropy::new(true), &ctx, 200, &bytes);

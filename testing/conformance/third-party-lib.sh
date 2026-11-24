@@ -62,9 +62,16 @@ tp_uv() { # tp_uv [<bundle>]: the pinned uv on PATH and its cache in the job's t
   export PATH UV_CACHE_DIR="${UV_CACHE_DIR:-${TMPDIR:-/tmp}/busbar-third-party-uv-cache}"
 }
 
-tp_wait_http() { # tp_wait_http <url> <seconds>: any HTTP status counts as up
-  local i
+tp_wait_http() { # tp_wait_http <url> <seconds> [<container>]: any HTTP status counts as up
+  # With <container>, a container that is no longer running (it exited, or --rm removed it) fails at once: waiting out
+  # the timeout for a listener that cannot come up only burns the job (plane-llm 38522: every suite waited 60 s on an
+  # engine that had refused its config and exited).
+  local i st
   for i in $(seq 1 "$2"); do
+    if [ -n "${3:-}" ]; then
+      st=$(docker inspect -f "{{.State.Running}}" "$3" 2> /dev/null || true)
+      [ "$st" = true ] || { echo "third-party: container $3 is not running (${st:-gone}); not waiting for $1" >&2; return 1; }
+    fi
     [ "$(curl -s -o /dev/null -w '%{http_code}' "$1" || true)" != 000 ] && return 0
     sleep 1
   done
@@ -83,6 +90,11 @@ tp_engine() { # tp_engine <name> <data port> <admin port> <providers.yaml text> 
   ( umask 077; printf '%s' "$TP_ADMIN_TOKEN" > "$w/operator-token" )
   asha=$(printf '%s' "$TP_ADMIN_TOKEN" | sha256sum | cut -c1-64)
   printf '%s\n' "$providers" > "$w/providers.yaml"
+  local cors="" chain="[keys]"
+  if [[ -n ${TP_BROWSER_ORIGIN:-} ]]; then
+    cors="  cors: { module: cors, settings: { allowed_origins: ['$TP_BROWSER_ORIGIN'], allow_methods: [POST], allow_headers: [authorization, content-type], expose_headers: [x-vercel-ai-ui-message-stream] } }"
+    chain="[cors, keys]"
+  fi
   cat > "$w/config.yaml" << EOF
 config_version: 1
 providers_file: "/work/providers.yaml"
@@ -93,9 +105,10 @@ admin_listen_insecure_transport: { accept: [plaintext], reason: "loopback confor
 store: { module: memory }
 public_url: "http://127.0.0.1:$data"
 identity-providers:
+$cors
   admin-tokens: { module: admin-tokens, settings: { sha256: "$asha" } }
 auth:
-  chain: [keys]
+  chain: $chain
   signing_key: { file: "/work/signing.key" }
   admin_auth: [admin-tokens]
 groups:
@@ -109,7 +122,7 @@ EOF
   # no --validate: it does not open the secret instances a provider key needs; a refused config shows at boot
   "${run[@]}" -d --name "$cn" "$TP_ENGINE_IMAGE" /busbar > /dev/null
   TP_CONTAINERS="$TP_CONTAINERS $cn"
-  tp_wait_http "http://127.0.0.1:$data/livez" 60 || { docker logs "$cn" 2>&1 | tail -30 >&2; tp_die "the binary did not come up"; }
+  tp_wait_http "http://127.0.0.1:$data/livez" 60 "$cn" || { docker logs "$cn" 2>&1 | tail -30 >&2; tp_die "the binary did not come up"; }
 }
 
 tp_pools() { # tp_pools <provider> <pool>[=<upstream model>] ...: the 1.6 model plane section in TP_POOLS, its grant in TP_GRANT
@@ -143,17 +156,17 @@ tp_mint() { # tp_mint <admin port> <json body>: the caller key on stdout
     "http://127.0.0.1:$1/api/v1/admin/keys" | sed -n 's/.*"token"[ ]*:[ ]*"\([^"]*\)".*/\1/p'
 }
 
-tp_nginx() { # tp_nginx <name> <conf file>: the harness proxy (the pinned image, host network)
+tp_nginx() { # tp_nginx <name> <conf file>: the harness proxy (the pinned image, host network); its container in TP_NGINX_LAST
   local cn="tp-nginx-$1-$TP_PORT_BASE"
   docker run -d --rm --name "$cn" --network host -v "$2:/etc/nginx/nginx.conf:ro" "$TP_NGINX_IMAGE" > /dev/null
-  TP_CONTAINERS="$TP_CONTAINERS $cn"
+  TP_CONTAINERS="$TP_CONTAINERS $cn"; TP_NGINX_LAST=$cn
 }
 
 tp_nginx_404() { # tp_nginx_404 <port>: the negative-control peer, which answers 404 to every call
   local f="$TP_W/nginx-404-$1.conf"
   printf 'worker_processes 1;\npid /tmp/nginx-404-%s.pid;\nevents { worker_connections 64; }\nhttp { access_log off; server { listen 127.0.0.1:%s; location / { return 404; } } }\n' "$1" "$1" > "$f"
   tp_nginx "404-$1" "$f"
-  tp_wait_http "http://127.0.0.1:$1/" 30 || tp_die "the 404 peer did not come up"
+  tp_wait_http "http://127.0.0.1:$1/" 30 "$TP_NGINX_LAST" || tp_die "the 404 peer did not come up"
 }
 
 tp_verdict() { # tp_verdict <pass|fail|not-run> <armed true|false> <reason, no quotes>
@@ -180,7 +193,13 @@ tp_pytest_count() { # tp_pytest_count <log>: "<passed> <failed+errors> <skipped>
 # unmodified from its own source with its own go.mod (the pinned golang image on the host network is the toolchain).
 TP_BERANEKIO_REF=65fbb9b836e8f3ce417d10bca1b06a8a789eb528
 TP_BERANEKIO_SHA256=5a9c223879739cd9f1383ca9ba9e509d634ccbb661fef0de8c286f899357f09b
-tp_beranekio() { # builds $TP_HOME/beranekio/{tester,mock}
+tp_beranekio() { # builds $TP_HOME/beranekio/{tester,mock} once, one builder at a time: the CI conformance job runs a
+  # repository's suites in parallel (busbar-release ci/conformance.yml) and four of them share this build directory.
+  mkdir -p "$TP_HOME"
+  if command -v flock > /dev/null; then (flock 8 && tp_beranekio_build) 8> "$TP_HOME/beranekio.lock" || exit 1
+  else tp_beranekio_build; fi
+}
+tp_beranekio_build() {
   local d="$TP_HOME/beranekio" a
   if [ -x "$d/tester" ] && [ -x "$d/mock" ] && [ "$(cat "$d/revision" 2> /dev/null)" = "$TP_BERANEKIO_REF" ]; then return 0; fi
   mkdir -p "$d/src"

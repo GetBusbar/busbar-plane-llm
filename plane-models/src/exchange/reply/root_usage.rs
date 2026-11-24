@@ -6,7 +6,7 @@
 //! Every byte is walked from the opening root object, including discarded payloads. A fixed
 //! nesting limit and bounded scalar/capture buffers make memory independent of response size.
 
-use crate::codec::gemini::{stream_field, StreamField};
+use crate::codec::registry::{stream_field, StreamField};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
@@ -741,11 +741,14 @@ impl RootUsage {
         if self.bad || !self.done || self.string || !self.scalar.is_empty() {
             return None;
         }
-        let index = match protocol {
-            "openai" if !(self.usage_seen && !self.values.contains_key("usage")) => 0,
-            "gemini" => 1,
-            "bedrock" => 2,
-            _ => return None,
+        use crate::codec::ir::provider::ImageArray;
+        let index = match crate::codec::decl_of(protocol)?.provider.image_array? {
+            ImageArray::Data if self.usage_seen && !self.values.contains_key("usage") => {
+                return None
+            }
+            ImageArray::Data => 0,
+            ImageArray::Predictions => 1,
+            ImageArray::Images => 2,
         };
         let (count, valid) = self.arrays[index]?;
         valid.then_some(count)

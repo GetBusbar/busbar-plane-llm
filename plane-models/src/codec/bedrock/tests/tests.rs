@@ -5009,25 +5009,25 @@ fn bedrock_input_tier_excludes_cache_at_billing_boundary() {
     let tier = crate::codec::usage_census::tier_usage(&tu);
     let u = |k: &str| tier.usage_units.get(k).copied().unwrap_or(0);
     assert_eq!(
-        u(busbar_contract::records::UNIT_INPUT),
+        u(crate::codec::ir::open_class::INPUT_CLASS),
         10,
         "the INPUT tier must be Bedrock's raw uncached inputTokens (10), NOT input+cache — cache \
          folded into input would over-bill the input rate on cache tokens"
     );
     assert_eq!(
-        u(busbar_contract::records::UNIT_CACHE_READ),
+        u(crate::codec::ir::open_class::CACHE_READ_CLASS),
         1000,
         "cache-read tokens must bill under the cache_read tier, not input"
     );
     assert_eq!(
-        u(busbar_contract::records::UNIT_CACHE_WRITE),
+        u(crate::codec::ir::open_class::CACHE_WRITE_CLASS),
         200,
         "cache-write tokens must bill under the cache_write tier, not input"
     );
-    assert_eq!(u(busbar_contract::records::UNIT_OUTPUT), 5);
+    assert_eq!(u(crate::codec::ir::open_class::OUTPUT_CLASS), 5);
 
     assert_ne!(
-        u(busbar_contract::records::UNIT_INPUT),
+        u(crate::codec::ir::open_class::INPUT_CLASS),
         10 + 1000 + 200,
         "inputTokens must never be treated as cache-INCLUSIVE for Bedrock (additive convention)"
     );
