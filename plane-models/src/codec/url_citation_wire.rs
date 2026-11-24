@@ -53,7 +53,7 @@ pub(crate) fn chat_stream_url_annotations(
             citation
                 .cohere
                 .as_ref()
-                .map_or(0, |source| source.answer_start)
+                .map_or(citation.gemini_answer_start, |source| source.answer_start)
         },
         citations,
     )

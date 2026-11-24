@@ -653,6 +653,12 @@ pub trait ProtocolWriter: Send + Sync {
     /// byte ceiling any one per-item accumulator may reach over a stream.
     fn set_translate_cap(&self, _cap: usize) {}
 
+    /// Retire a source text block while keeping its client item available for citations that
+    /// Gemini may send later. Its eventual BlockStop finalizes the item at transport EOF.
+    fn defer_text_stop_for_citations(&self, _index: usize) -> bool {
+        false
+    }
+
     /// Clone this writer as a trait object.
     fn clone_box(&self) -> Box<dyn ProtocolWriter>;
 }

@@ -1495,6 +1495,7 @@ struct ResponsesStream {
     /// `output_item.done`), since the SDK builds `output[]` from the added/done pair. Lets
     /// `BlockStop` emit the terminal frames for this index only.
     open_text_indices: std::collections::BTreeSet<usize>,
+    deferred_text: std::collections::BTreeMap<usize, DeferredText>,
     /// IR-02: open text indices flagged `refusal` at `BlockStart`; their part is a `refusal` part
     /// from `content_part.added` to `output_item.done`.
     refusal_indices: std::collections::BTreeSet<usize>,
@@ -1542,6 +1543,15 @@ struct ResponsesStream {
     /// `tools`). Streaming twin of `IrResponse::request_echo`. `None` when never set; the spec
     /// defaults then apply.
     request_echo: Option<Value>,
+}
+
+/// A retired Gemini text item awaiting late citations. Move its existing accumulators out of
+/// the active-item maps; their original lifetime byte and block charges continue to apply.
+#[derive(Clone)]
+struct DeferredText {
+    text: Option<String>,
+    citations: CitationAccum,
+    logprobs: Option<LogprobAccum>,
 }
 
 /// Accumulated function-call item fields for one open `output_index`, finalized into the
@@ -1593,6 +1603,7 @@ impl ResponsesStream {
         model: None,
         open_tool_indices: std::collections::BTreeSet::new(),
         open_text_indices: std::collections::BTreeSet::new(),
+        deferred_text: std::collections::BTreeMap::new(),
         refusal_indices: std::collections::BTreeSet::new(),
         item_ids: std::collections::BTreeMap::new(),
         wire_indices: std::collections::BTreeMap::new(),
@@ -1827,31 +1838,60 @@ impl ResponsesWriter {
             .map(citation_bytes)
             .fold(0usize, usize::saturating_add);
         let cap = self.accum_byte_cap();
-        let map = &mut self.stream().citation_accum;
-        match map.get_mut(&index) {
-            Some(entry) => {
-                let held = entry.bytes.saturating_add(added);
-                if held <= cap {
-                    entry.items.extend_from_slice(cits);
-                    entry.bytes = held;
-                } else {
-                    return false;
-                }
-            }
-            None => {
-                if map.len() >= MAX_OPEN_TOOLS || added > cap {
-                    return false;
-                }
-                map.insert(
-                    index,
-                    CitationAccum {
-                        items: cits.to_vec(),
-                        bytes: added,
-                    },
-                );
-            }
+        if added > cap {
+            return false;
         }
+        let stream = &mut *self.stream();
+        let entry = if let Some(text) = stream.deferred_text.get_mut(&index) {
+            &mut text.citations
+        } else {
+            let map = &mut stream.citation_accum;
+            if !map.contains_key(&index) && map.len() >= MAX_OPEN_TOOLS {
+                return false;
+            }
+            map.entry(index).or_default()
+        };
+        let held = entry.bytes.saturating_add(added);
+        if held > cap {
+            return false;
+        }
+        entry.items.extend_from_slice(cits);
+        entry.bytes = held;
         true
+    }
+
+    fn defer_text(&self, index: usize) -> bool {
+        let mut stream = self.stream();
+        if stream.deferred_text.contains_key(&index) {
+            return true;
+        }
+        if !stream.open_text_indices.remove(&index) {
+            return false;
+        }
+        let text = DeferredText {
+            text: stream.text_accum.remove(&index),
+            citations: stream.citation_accum.remove(&index).unwrap_or_default(),
+            logprobs: stream.logprob_accum.remove(&index),
+        };
+        stream.deferred_text.insert(index, text);
+        true
+    }
+
+    fn restore_deferred_text(&self, index: usize) {
+        let mut stream = self.stream();
+        let Some(slot) = stream.deferred_text.remove(&index) else {
+            return;
+        };
+        stream.open_text_indices.insert(index);
+        if let Some(text) = slot.text {
+            stream.text_accum.insert(index, text);
+        }
+        if !slot.citations.items.is_empty() {
+            stream.citation_accum.insert(index, slot.citations);
+        }
+        if let Some(logprobs) = slot.logprobs {
+            stream.logprob_accum.insert(index, logprobs);
+        }
     }
 
     /// Remove and return the accumulated citations for the message item at `index`.
