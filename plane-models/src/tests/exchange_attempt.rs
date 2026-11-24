@@ -22,6 +22,7 @@ fn shaping() -> Shaping {
     Shaping::from_settings(&tree::shared(&json!({
         "providers": {
             "oai": { "protocol": "openai", "base_url": "https://api.example" },
+            "responses": { "protocol": "responses", "base_url": "https://api.example" },
             "ant": { "protocol": "anthropic", "base_url": "https://anthropic.example" },
             "ant-key": { "protocol": "anthropic", "base_url": "https://az.example", "auth": "api-key" },
             "ant-bearer": { "protocol": "anthropic", "base_url": "https://b.example", "auth": "bearer" },
@@ -30,6 +31,7 @@ fn shaping() -> Shaping {
         },
         "models": {
             "gpt": { "provider": "oai" },
+            "resp-model": { "provider": "responses" },
             "gpt-alias": { "provider": "oai", "upstream_model": "gpt-4o" },
             "claude": { "provider": "ant", "default_max_tokens": 321 },
             "claude-key": { "provider": "ant-key", "default_max_tokens": 321 },
@@ -512,6 +514,18 @@ fn the_callers_query_goes_out_on_a_same_dialect_attempt() {
     assert_eq!(same.target, "/v1/messages?beta=true");
     let crossed = build(HOST, &a, &h, &shaping(), "p", "gpt").expect("built");
     assert_eq!(crossed.target, "/v1/chat/completions");
+
+    let response = arrive(
+        "POST",
+        "/v1/responses?beta=true",
+        &h,
+        br#"{"model":"resp-model","input":"hello"}"#,
+        &(),
+    )
+    .expect("Responses beta arrives");
+    let native =
+        build(HOST, &response, &h, &shaping(), "p", "resp-model").expect("Responses upstream");
+    assert_eq!(native.target, "/v1/responses?beta=true");
 }
 
 /// A signed dialect's attempt carries no caller query until its signer signs the canonical query

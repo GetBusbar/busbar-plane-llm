@@ -9,20 +9,6 @@ fn event(name: &'static str, mut data: Value) -> (String, Value) {
     (name.to_string(), data)
 }
 
-/// The `sequence_number` a relayed Responses frame carries, read without parsing the frame: the
-/// first `"sequence_number":` member (inside a JSON string its quotes would be escaped, so a match
-/// is a real member; Responses events carry it only at the top level), then its ASCII digits. An
-/// absent, non-numeric or overflowing value is `None`.
-fn relayed_sequence_number(data: &str) -> Option<u64> {
-    const KEY: &str = "\"sequence_number\":";
-    let at = data.find(KEY)? + KEY.len();
-    let rest = data[at..].trim_start_matches(|c: char| c.is_ascii_whitespace());
-    let digits = rest
-        .find(|c: char| !c.is_ascii_digit())
-        .map_or(rest, |end| &rest[..end]);
-    digits.parse().ok()
-}
-
 /// A `response.*` event's data, `{"response": <resp>}`, with the response object moved in
 /// (`json!` would re-serialize, i.e. deep-copy, the whole response with its output items).
 fn response_data(resp: Map) -> Value {
@@ -54,7 +40,12 @@ impl ProtocolWriter for ResponsesWriter {
     /// Preserve the relayed sequence number and latch identity if the first frame opens
     /// the response. The relay resolves the event name before passing it to this writer.
     fn observe_relayed_frame(&self, event_type: &str, data: &str) {
-        if let Some(n) = relayed_sequence_number(data) {
+        if let Some(n) =
+            super::unique_stream_member(data.as_bytes(), "sequence_number").and_then(|raw| {
+                raw.as_u64()
+                    .or_else(|| crate::codec::usage_count::read_count_u64(raw))
+            })
+        {
             self.sequence
                 .fetch_max(n.saturating_add(1), Ordering::Relaxed);
         }

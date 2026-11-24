@@ -1469,25 +1469,28 @@ const DELIVERY: &[u8] =
 #[test]
 fn an_openai_webhook_delivery_core_verified_as_signed_is_acknowledged() {
     let on = port(br#"{"format": 2, "webhooks": {"openai_responses": true}}"#);
-    let flight = Flight::open_as(
-        &on,
-        route::WEBHOOK,
-        p::AUTH_SIGNED_INGRESS,
-        "POST",
-        "/v1/llm/webhooks/openai",
-        JSON,
-        DELIVERY,
-    );
-    assert_eq!(flight.told.status, Some(200), "{}", flight.told.text());
-    assert!(
-        !flight.told.forward,
-        "a delivery is answered here, never forwarded"
-    );
-    assert_eq!(
-        flight.told.text(),
-        r#"{"received":true,"response_id":"resp_abc","type":"response.completed"}"#
-    );
-    let _ = flight.end();
+    let incomplete: &[u8] = br#"{"id":"evt_2","object":"event","type":"response.incomplete","created_at":1719000001,"data":{"id":"resp_abc"}}"#;
+    for (delivery, kind) in [
+        (DELIVERY, "response.completed"),
+        (incomplete, "response.incomplete"),
+    ] {
+        let flight = Flight::open_as(
+            &on,
+            route::WEBHOOK,
+            p::AUTH_SIGNED_INGRESS,
+            "POST",
+            "/v1/llm/webhooks/openai",
+            JSON,
+            delivery,
+        );
+        assert_eq!(flight.told.status, Some(200), "{}", flight.told.text());
+        assert!(!flight.told.forward, "a delivery is answered here");
+        assert_eq!(
+            flight.told.text(),
+            format!(r#"{{"received":true,"response_id":"resp_abc","type":"{kind}"}}"#)
+        );
+        let _ = flight.end();
+    }
 }
 
 #[test]
