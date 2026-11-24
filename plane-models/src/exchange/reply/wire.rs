@@ -17,6 +17,14 @@ use crate::codec::wire_shim::TRUNCATED_TAIL_BYTES_PER_TOKEN;
 use crate::codec::DECLS;
 use crate::exchange::decl;
 
+/// The delta-seconds Retry-After spelling supported by the plane's timing path.
+/// HTTP dates and unreadable values do not supply a delay.
+pub(crate) fn retry_after_seconds(value: &[u8]) -> Option<u64> {
+    std::str::from_utf8(value)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+}
+
 /// The message a far-end error with no readable message of its own is answered with.
 pub const GENERIC_REJECTED_DETAIL: &str = "The request could not be processed.";
 

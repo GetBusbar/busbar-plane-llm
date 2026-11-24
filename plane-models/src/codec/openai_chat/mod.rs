@@ -474,9 +474,8 @@ fn stream_inline_error_class(error_type: Option<&str>, code: Option<&str>) -> St
     let signal = code.filter(|c| !c.is_empty()).or(error_type);
     match signal {
         Some(crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH) => StatusClass::ContextLength,
-        Some(STREAM_ERR_CODE_RATE_LIMIT)
-        | Some(ERR_TYPE_RATE_LIMIT)
-        | Some(ERR_TYPE_INSUFFICIENT_QUOTA) => StatusClass::RateLimit,
+        Some(STREAM_ERR_CODE_RATE_LIMIT) | Some(ERR_TYPE_RATE_LIMIT) => StatusClass::RateLimit,
+        Some(ERR_TYPE_INSUFFICIENT_QUOTA) => StatusClass::Billing,
         Some(ERR_TYPE_AUTHENTICATION) | Some(ERR_TYPE_PERMISSION) => StatusClass::Auth,
         Some(ERR_TYPE_OVERLOADED) => StatusClass::Overloaded,
         Some(ERR_TYPE_INVALID_REQUEST) | Some(ERR_TYPE_NOT_FOUND) => StatusClass::ClientError,

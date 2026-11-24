@@ -551,15 +551,15 @@ impl ProtocolReader for GeminiReader {
                     });
                 }
 
-                close_open_blocks(state, &mut out);
-
                 let usage = match read_gemini_usage(data) {
                     Ok(usage) => usage,
                     Err(refusal) => {
                         out.push(IrStreamEvent::Error(refusal));
+                        close_open_blocks(state, &mut out);
                         return out;
                     }
                 };
+                close_open_blocks(state, &mut out);
                 out.push(IrStreamEvent::MessageDelta {
                     stop_reason: Some(prompt_block_stop_reason(block_reason)),
                     stop_sequence: None,
@@ -966,16 +966,6 @@ impl ProtocolReader for GeminiReader {
                     stop_reason = crate::codec::ir::IrStopReason::ToolUse;
                 }
 
-                close_open_blocks(state, &mut out);
-
-                let usage = match read_gemini_usage(data) {
-                    Ok(usage) => usage,
-                    Err(refusal) => {
-                        out.push(IrStreamEvent::Error(refusal));
-                        return out;
-                    }
-                };
-
                 if stop_reason == crate::codec::ir::IrStopReason::Error {
                     out.push(IrStreamEvent::Error(IrError {
                         class: busbar_contract::upstream::StatusClass::ServerError,
@@ -984,6 +974,16 @@ impl ProtocolReader for GeminiReader {
                     }));
                 }
 
+                let usage = match read_gemini_usage(data) {
+                    Ok(usage) => usage,
+                    Err(refusal) => {
+                        out.push(IrStreamEvent::Error(refusal));
+                        close_open_blocks(state, &mut out);
+                        return out;
+                    }
+                };
+
+                close_open_blocks(state, &mut out);
                 out.push(IrStreamEvent::MessageDelta {
                     stop_reason: Some(stop_reason),
 

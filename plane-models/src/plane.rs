@@ -1410,10 +1410,8 @@ pub(crate) fn head_of(bytes: &[u8]) -> Result<Head<'_>, Fail> {
             rtag::PAIR => {
                 let (name, value) = record.pair()?;
                 if name.eq_ignore_ascii_case("retry-after") {
-                    head.retry_after_s = std::str::from_utf8(value)
-                        .ok()
-                        .and_then(|v| v.trim().parse().ok())
-                        .unwrap_or(0);
+                    head.retry_after_s =
+                        crate::exchange::reply::wire::retry_after_seconds(value).unwrap_or(0);
                 }
                 head.fields.push((name, value));
             }
