@@ -114,7 +114,7 @@ if grep -rqF "$KEY" "$CONFORMANCE_OUT"/*.log 2> /dev/null; then tp_die "the call
 # well-formed body whose only shortfall is that behaviour: then `needs a real model`. The first error names which.
 : > "$CONFORMANCE_OUT/blame.tsv"
 for f in "${FORMATS[@]}"; do
-  grep -P '^failed\t' "$CONFORMANCE_OUT/subject-$f.tests.tsv" | while IFS=$'\t' read -r _ id err; do
+  tp_failed_rows failed "$CONFORMANCE_OUT/subject-$f.tests.tsv" | while IFS=$'\t' read -r _ id err; do
     tag=wire
     case "$id" in
       *tool-calling | *thinking* | *reasoning-summary) case "$err" in HTTP* | exception*) ;; *) tag="needs a real model" ;; esac ;;
@@ -128,9 +128,18 @@ summary=""
 for f in "${FORMATS[@]}"; do
   v=${f//-/_}; p=subject_${v}_P; t=subject_${v}_T; summary="$summary $f ${!p} of ${!t};"
 done
-neg=0; for f in "${FORMATS[@]}"; do p=negative_${f//-/_}_P; neg=$((neg + ${!p})); done
-if [ "$neg" -ne 0 ]; then
-  tp_verdict fail true "a negative control (a peer answering 404) was not red: $neg tests passed"
+neg_valid=true
+for f in "${FORMATS[@]}"; do
+  v=${f//-/_}; p=negative_${v}_P; failed=negative_${v}_F; skipped=negative_${v}_S; total=negative_${v}_T; expected=subject_${v}_T
+  if ! tp_negative_complete "${!expected}" "${!p}" "${!failed}" "${!skipped}" "${!total}" ||
+     ! tp_roster_complete "${!expected}" "$(cut -f2 "$CONFORMANCE_OUT/subject-$f.tests.tsv")" ||
+     ! tp_roster_matches "$(cut -f2 "$CONFORMANCE_OUT/subject-$f.tests.tsv")" "$(cut -f2 "$CONFORMANCE_OUT/negative-$f.tests.tsv")" ||
+     ! tp_status_counts "${!p}" "${!failed}" "${!skipped}" "$CONFORMANCE_OUT/negative-$f.tests.tsv"; then
+    neg_valid=false
+  fi
+done
+if [ "$neg_valid" = false ]; then
+  tp_verdict fail true "a negative control did not complete the matching subject roster with genuine failures and zero passes"
 else
   tp_verdict not-run false "llm-comply $LC_VERSION is unarmed (the tool ships no reference endpoint) and an independent check only; subject passes:$summary $wire failing ids wire, $model needs a real model; see blame.tsv"
 fi

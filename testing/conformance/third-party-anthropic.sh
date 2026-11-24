@@ -128,8 +128,8 @@ if grep -rqF "$KEY" "$CONFORMANCE_OUT"/*.log 2> /dev/null; then tp_die "the call
 
 if [ "$control_F" -ne 0 ] || [ "$control_P" -eq 0 ]; then
   tp_verdict fail true "the control (the judge against its own mock) did not pass: $control_P passed $control_F failed"
-elif [ "$negative_P" -ne 0 ]; then
-  tp_verdict fail true "the negative control (a peer answering 404) was not red: $negative_P passed"
+elif ! tp_pytest_negative "$CONFORMANCE_OUT/control.log" "$CONFORMANCE_OUT/negative.log" "$control_T" "$negative_P" "$negative_F" "$negative_S" "$negative_T"; then
+  tp_verdict fail true "the negative control did not complete the control selection with genuine failures: $negative_P passed $negative_F failed-or-errors $negative_S skipped of $negative_T; expected $control_T"
 elif [ "$subject_F" -ne 0 ] || [ "$subject_S" -ne 0 ] || [ "$subject_T" -ne "$control_T" ]; then
   tp_verdict fail true "subject $subject_P of $subject_T passed ($subject_F failed, $subject_S skipped), control $control_P of $control_T"
 else

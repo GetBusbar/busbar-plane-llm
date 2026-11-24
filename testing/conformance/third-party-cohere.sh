@@ -65,8 +65,8 @@ leg subject "http://127.0.0.1:$DATA" "$KEY"
 docker logs "tp-engine-cohere-$DATA" > "$CONFORMANCE_OUT/engine.log" 2>&1 || true
 if grep -rqF "$KEY" "$CONFORMANCE_OUT"/*.log 2> /dev/null; then tp_die "the caller key appears in a log"; fi
 
-if [ "$negative_P" -ne 0 ]; then
-  tp_verdict fail true "the negative control (a peer answering 404) was not red: $negative_P passed"
+if ! tp_negative_complete "${#IDS[@]}" "$negative_P" "$negative_F" "$negative_S" "$negative_T" || [ "$(tp_pytest_failed_count < "$CONFORMANCE_OUT/negative.log")" -ne "$negative_F" ]; then
+  tp_verdict fail true "the negative control did not complete the selected ${#IDS[@]} cases with genuine failures: $negative_P passed $negative_F failed-or-errors $negative_S skipped of $negative_T"
 elif [ "$subject_F" -ne 0 ] || [ "$subject_T" -eq 0 ]; then
   tp_verdict fail true "subject $subject_P of $subject_T passed ($subject_F failed)"
 else

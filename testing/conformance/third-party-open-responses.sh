@@ -86,7 +86,7 @@ leg() { # leg <name> <base url> <key>: the runner's own command, one run
   S=$(printf '%s' "$line" | sed -nE 's/.* ([0-9]+) skipped.*/\1/p'); T=$(printf '%s' "$line" | sed -nE 's/.* ([0-9]+) total$/\1/p')
   P=${P:-0}; F=${F:-0}; S=${S:-0}; T=${T:-0}
   # per test: status <TAB> id <TAB> name (final lines only: the runner also prints running/pending rows)
-  grep -E '^(✓|✗) ' "$CONFORMANCE_OUT/$1.log" | sed -E 's/ \([0-9]+ms\)( \[[0-9]+ events\])?$//; s/ \[[0-9]+ events\]$//' | while IFS= read -r l; do
+  awk '/^(✓|✗) /' "$CONFORMANCE_OUT/$1.log" | sed -E 's/ \([0-9]+ms\)( \[[0-9]+ events\])?$//; s/ \[[0-9]+ events\]$//' | while IFS= read -r l; do
     st=pass; [ "${l:0:1}" = "✗" ] && st=fail; nm=${l:2}
     printf '%s\t%s\t%s\n' "$st" "$(awk -F'\t' -v n="$nm" '$2 == n { print $1; exit }' "$CONFORMANCE_OUT/ids.tsv")" "$nm"
   done > "$CONFORMANCE_OUT/$1.tests.tsv"
@@ -131,7 +131,7 @@ subject xlate xlate "$DATA2" "$ADMIN2" openai
 # blame: a test red on a subject is Busbar's unless it is red on the control too (the mockserver's or the judge's)
 : > "$CONFORMANCE_OUT/blame.tsv"
 for s in same xlate; do
-  grep -P '^fail\t' "$CONFORMANCE_OUT/$s.tests.tsv" | while IFS=$'\t' read -r _ id nm; do
+  tp_failed_rows fail "$CONFORMANCE_OUT/$s.tests.tsv" | while IFS=$'\t' read -r _ id nm; do
     if grep -qP "^pass\t$id\t" "$CONFORMANCE_OUT/control.tests.tsv"; then who=busbar-plane-models
     else who="not busbar: also red on the control (the beranekio mockserver or the judge)"; fi
     printf '%s\t%s\t%s\t%s\n' "$s" "$id" "$nm" "$who"
@@ -142,8 +142,8 @@ red_ids=$(cut -f1,2 "$CONFORMANCE_OUT/blame.tsv" | tr '\t' ':' | paste -sd, - | 
 unserved=$(cut -f1 "$CONFORMANCE_OUT/not-served.tsv" | paste -sd, -)
 
 armed=true; { [ "$control_F" -ne 0 ] || [ "$control_P" -eq 0 ] || [ "$control_S" -ne 0 ]; } && armed=false
-if [ "$negative_P" -ne 0 ]; then
-  tp_verdict fail true "the negative control (a peer answering 404) was not red: $negative_P passed"
+if ! tp_negative_complete "${#HTTP_IDS[@]}" "$negative_P" "$negative_F" "$negative_S" "$negative_T" || ! tp_roster_matches "$(printf '%s\n' "${HTTP_IDS[@]}")" "$(cut -f2 "$CONFORMANCE_OUT/negative.tests.tsv")" || ! tp_status_counts "$negative_P" "$negative_F" "$negative_S" "$CONFORMANCE_OUT/negative.tests.tsv"; then
+  tp_verdict fail true "the negative control did not complete the HTTP roster: $negative_P passed $negative_F failed $negative_S skipped of $negative_T"
 elif [ "$same_F" -ne 0 ] || [ "$xlate_F" -ne 0 ] || [ "$same_T" -eq 0 ] || [ "$xlate_T" -eq 0 ] || [ "$same_S" -ne 0 ] || [ "$xlate_S" -ne 0 ]; then
   tp_verdict fail "$armed" "Open Responses compliance, HTTP ids only (not served: $unserved): same-dialect $same_P of $same_T passed, translated $xlate_P of $xlate_T passed, control $control_P of $control_T; red (leg:id): $red_ids; see blame.tsv"
 elif [ "$armed" = false ]; then

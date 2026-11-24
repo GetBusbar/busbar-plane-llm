@@ -24,6 +24,7 @@ leg() { # leg <name> <base url> <key>: the tester, one run; its rows are `  [PAS
   local p f
   p=$(grep -cE '^  \[PASS\] ' "$CONFORMANCE_OUT/$1.log" || true)
   f=$(grep -cE '^  \[FAIL\] ' "$CONFORMANCE_OUT/$1.log" || true)
+  sed -nE 's/^  \[(PASS|FAIL)\] ([^:]+)(: .*)?$/\2/p' "$CONFORMANCE_OUT/$1.log" > "$CONFORMANCE_OUT/$1.ids"
   tp_result "$1" "$p" "$f" "$(( p + f ))" "$CONFORMANCE_OUT/$1.log"
   eval "$1_P=$p $1_F=$f $1_T=$(( p + f ))"
 }
@@ -58,8 +59,8 @@ if grep -rqF "$KEY" "$CONFORMANCE_OUT"/*.log 2> /dev/null; then tp_die "the call
 
 if [ "$control_F" -ne 0 ] || [ "$control_P" -eq 0 ]; then
   tp_verdict fail true "the control (the tester against its own mockserver) did not pass: $control_P passed $control_F failed"
-elif [ "$negative_P" -ne 0 ]; then
-  tp_verdict fail true "the negative control (a peer answering 404) was not red: $negative_P passed"
+elif ! tp_negative_complete "$control_T" "$negative_P" "$negative_F" 0 "$negative_T" || ! tp_roster_complete "$control_T" "$(cat "$CONFORMANCE_OUT/control.ids")" || ! tp_roster_matches "$(cat "$CONFORMANCE_OUT/control.ids")" "$(cat "$CONFORMANCE_OUT/negative.ids")"; then
+  tp_verdict fail true "the negative control did not complete the control roster: $negative_P passed $negative_F failed of $negative_T; expected $control_T"
 elif [ "$subject_F" -ne 0 ] || [ "$subject_T" -ne "$control_T" ]; then
   tp_verdict fail true "subject $subject_P of $subject_T suites passed ($subject_F failed), control $control_P of $control_T"
 else

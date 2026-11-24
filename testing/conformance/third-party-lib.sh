@@ -22,6 +22,8 @@ tp_die() { echo "third-party: $*" >&2; exit 1; }
 
 tp_setup() { # tp_setup <suite id>
   TP_SUITE=$1
+  # Offline parser/verdict regressions run through the existing conformance CI entry.
+  bash "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/tests/verdict-fixtures.sh"
   : "${CONFORMANCE_OUT:?the evidence directory}" "${BUSBAR_BIN:?the busbar binary under test}"
   [ -x "$BUSBAR_BIN" ] || tp_die "$BUSBAR_BIN is not an executable file"
   mkdir -p "$CONFORMANCE_OUT"; mkdir -p "$TP_HOME/src" 2> /dev/null || true  # absent off the conformance machine: tp_source then reads the staged bundle
@@ -173,4 +175,69 @@ tp_beranekio_mock() { # tp_beranekio_mock <port>: the tester's own mockserver, i
   "$TP_HOME/beranekio/mock" -addr "127.0.0.1:$1" > "$CONFORMANCE_OUT/mock-$1.log" 2>&1 &
   TP_PIDS="$TP_PIDS $!"
   tp_wait_http "http://127.0.0.1:$1/v1/models" 30 || tp_die "the tester's mockserver did not come up"
+}
+
+# A negative leg must execute the same nonempty selection, with at least one
+# genuine failure. Existing launcher policy permits skips, but never passes.
+tp_negative_complete() { # expected passed failed skipped total
+  local expected=$1 p=$2 f=$3 s=$4 t=$5 n
+  for n in "$expected" "$p" "$f" "$s" "$t"; do [[ "$n" =~ ^[0-9]+$ ]] || return 1; done
+  [ "$expected" -gt 0 ] && [ "$t" -eq "$expected" ] && [ "$p" -eq 0 ] && [ "$f" -gt 0 ] && [ "$((p + f + s))" -eq "$t" ]
+}
+
+tp_roster_matches() { # newline-separated expected IDs, actual IDs; duplicate/missing IDs fail closed
+  local expected actual
+  [ -n "$1" ] && [ -n "$2" ] || return 1
+  expected=$(printf '%s\n' "$1" | LC_ALL=C sort)
+  actual=$(printf '%s\n' "$2" | LC_ALL=C sort)
+  [ "$expected" = "$actual" ] &&
+    [ "$expected" = "$(printf '%s\n' "$1" | LC_ALL=C sort -u)" ] &&
+    ! printf '%s\n' "$expected" | awk 'length($0) == 0 { found = 1 } END { exit !found }'
+}
+
+tp_failed_rows() { # failure status [TSV file]; unlike grep, empty selection succeeds under pipefail
+  awk -F '\t' -v status="$1" '$1 == status' "${2:--}"
+}
+
+tp_pytest_failed_count() { # stdin: only test failures, not collection/setup errors
+  sed 's/\x1b\[[0-9;]*m//g' | awk '!done && /^=+ .* in [0-9.]+s/ {
+    for (i = 2; i <= NF; i++) if ($i ~ /^failed,?$/) { print $(i-1); found = 1; break }
+    if (!found) print 0; done = 1
+  } END { if (!done) print 0 }'
+}
+
+tp_pytest_roster() { # first selected pytest run only; -rA summary IDs
+  sed 's/\x1b\[[0-9;]*m//g' "$1" | awk '
+    /^=+ .* in [0-9.]+s/ { done = 1 }
+    !done && /^(PASSED|FAILED|ERROR|XFAIL|XPASS) tests\// { print $2 }'
+}
+
+tp_pytest_negative() { # control-log negative-log expected passed failed+errors skipped total
+  local control=$1 negative=$2 expected=$3 p=$4 f=$5 s=$6 t=$7 real
+  tp_negative_complete "$expected" "$p" "$f" "$s" "$t" || return 1
+  real=$(tp_pytest_failed_count < "$negative")
+  [ "$real" -gt 0 ] && [ "$real" -eq "$f" ] || return 1
+  # Pytest's skipped summary reports a source location, not the parametrized
+  # node ID. Preserve the existing skip policy using count equality in that case.
+  if [ "$s" -eq 0 ]; then
+    tp_roster_complete "$expected" "$(tp_pytest_roster "$control")" || return 1
+    tp_roster_complete "$expected" "$(tp_pytest_roster "$negative")" || return 1
+    tp_roster_matches "$(tp_pytest_roster "$control")" "$(tp_pytest_roster "$negative")"
+  fi
+}
+
+tp_roster_complete() { # expected count, newline-separated IDs
+  local count
+  tp_roster_matches "$2" "$2" || return 1
+  count=$(printf '%s\n' "$2" | awk 'END { print NR }')
+  [ "$count" -eq "$1" ]
+}
+
+tp_status_counts() { # passed failed skipped TSV-file; rows must agree with the tool's summary
+  awk -F '\t' -v p="$1" -v f="$2" -v s="$3" '
+    $1 == "pass" || $1 == "passed" { pp++; next }
+    $1 == "fail" || $1 == "failed" { ff++; next }
+    $1 == "skip" || $1 == "skipped" { ss++; next }
+    { invalid = 1 }
+    END { exit (invalid || pp != p || ff != f || ss != s) }' "$4"
 }
