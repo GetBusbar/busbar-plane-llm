@@ -1362,6 +1362,12 @@ pub struct StreamDecodeState {
     pub(crate) responses_text: std::collections::BTreeMap<usize, (usize, u64)>,
     pub(crate) responses_logprobs: std::collections::BTreeMap<usize, usize>,
     pub(crate) responses_citations: std::collections::BTreeMap<usize, usize>,
+    /// At most full and summary blocks per bounded output item.
+    pub(crate) responses_reasoning: std::collections::BTreeMap<(usize, bool), usize>,
+    pub(crate) responses_reasoning_headers: std::collections::BTreeSet<usize>,
+    /// Bounded reasoning-part prefix fingerprints, never retained payloads.
+    pub(crate) responses_reasoning_parts:
+        std::collections::BTreeMap<(usize, bool, usize), (usize, u64)>,
 
     /// Native origins recorded at the reader's block creation sites, keyed by that exact IR
     /// stream index. Retained through late citations until this decoder is dropped.

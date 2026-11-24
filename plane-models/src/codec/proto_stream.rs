@@ -777,7 +777,9 @@ impl StreamTranslate {
         out: &mut Vec<u8>,
     ) {
         for (index, tool) in std::mem::take(&mut self.open_blocks) {
-            if !tool {
+            if tool {
+                self.ingress.writer().discard_deferred_tool(index);
+            } else {
                 self.emit_ir_event(
                     host,
                     &crate::codec::ir::IrStreamEvent::BlockStop { index },
@@ -1147,6 +1149,25 @@ impl StreamTranslate {
     pub fn finish(&mut self, host: &dyn crate::codec::cells::CodecHost) -> Vec<u8> {
         let mut out: Vec<u8> = Vec::new();
 
+        if self.egress.name_static() == "responses"
+            && !self.same_proto
+            && !self.aborted
+            && !self.upstream_error
+            && !self.encoding_failed
+            && self.open_blocks.values().any(|&tool| tool)
+        {
+            // EOF without a provider close cannot establish that a function call is runnable.
+            self.translate_ir_event(
+                host,
+                self.ingress.name_static(),
+                crate::codec::ir::IrStreamEvent::Error(IrError {
+                    class: busbar_contract::upstream::StatusClass::ServerError,
+                    provider_signal: Some("unfinished_response_tool".to_string()),
+                    retry_after: None,
+                }),
+                &mut out,
+            );
+        }
         if !self.same_proto && (self.upstream_error || self.encoding_failed) {
             if self.emit_done {
                 out.extend_from_slice(SSE_DONE_FRAME);
@@ -1352,7 +1373,22 @@ fn response_to_ir_events_with_origins(
                 index += 1;
             }
 
-            IrBlock::Image { .. } | IrBlock::Media { .. } => {}
+            IrBlock::Image { .. } | IrBlock::Media { .. } => {
+                if let Some(origin) = ir.block_origins.response.get(source_index) {
+                    origins.insert(index, origin.clone());
+                }
+                events.push(IrStreamEvent::BlockStart {
+                    index,
+                    block: IrBlockMeta::Image,
+                    refusal: false,
+                });
+                events.push(IrStreamEvent::BlockDelta {
+                    index,
+                    delta: IrDelta::MediaDelta(Box::new(block.clone())),
+                });
+                events.push(IrStreamEvent::BlockStop { index });
+                index += 1;
+            }
 
             block @ (IrBlock::ToolResult { .. }
             | IrBlock::Json(_)
@@ -1366,25 +1402,6 @@ fn response_to_ir_events_with_origins(
                     "dropping an answer block during stream synthesis: no streamed IR analogue"
                 );
             }
-        }
-    }
-
-    for (source_index, block) in ir.content.iter().enumerate() {
-        if matches!(block, IrBlock::Image { .. } | IrBlock::Media { .. }) {
-            if let Some(origin) = ir.block_origins.response.get(source_index) {
-                origins.insert(index, origin.clone());
-            }
-            events.push(IrStreamEvent::BlockStart {
-                index,
-                block: IrBlockMeta::Image,
-                refusal: false,
-            });
-            events.push(IrStreamEvent::BlockDelta {
-                index,
-                delta: IrDelta::MediaDelta(Box::new(block.clone())),
-            });
-            events.push(IrStreamEvent::BlockStop { index });
-            index += 1;
         }
     }
 

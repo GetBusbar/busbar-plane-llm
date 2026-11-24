@@ -40,19 +40,18 @@ fn sort_run(object: &[u8], entries: &mut Vec<Entry>) -> Option<(usize, usize)> {
             key: (m.key_start, m.key_start + m.raw_key.len()),
             value: (m.value_start, m.value_end),
         };
-        // Ordered at insert by unescaped name; a repeated name goes after its earlier members, so
-        // those stay in the order written.
-        let at = base
-            + entries[base..].partition_point(|e| {
-                Unescaped::of(key_bytes(object, e)).cmp(Unescaped::of(key_bytes(object, &new)))
-                    != core::cmp::Ordering::Greater
-            });
-        entries.insert(at, new);
+        entries.push(new);
     });
     if walked.is_none() {
         entries.truncate(base);
         return None;
     }
+    // Offsets resolve equal decoded names in source order so the final occurrence wins.
+    entries[base..].sort_unstable_by(|left, right| {
+        Unescaped::of(key_bytes(object, left))
+            .cmp(Unescaped::of(key_bytes(object, right)))
+            .then_with(|| left.key.0.cmp(&right.key.0))
+    });
     Some((base, entries.len()))
 }
 

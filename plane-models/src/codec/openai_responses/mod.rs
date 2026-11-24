@@ -205,6 +205,9 @@ fn citation_bytes(c: &crate::codec::ir::IrCitation) -> usize {
         .saturating_add(len(&c.title))
         .saturating_add(len(&c.url))
         .saturating_add(len(&c.encrypted_index))
+        .saturating_add(c.file.as_ref().map_or(0, |file| {
+            len(&file.file_id).saturating_add(len(&file.filename))
+        }))
         .saturating_add(raw)
 }
 
@@ -679,7 +682,19 @@ fn class_for_response_failed(signal: &str) -> StatusClass {
         crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH | ERR_CODE_STRING_ABOVE_MAX => {
             StatusClass::ContextLength
         }
-        "invalid_prompt" => StatusClass::ClientError,
+        "invalid_prompt"
+        | "empty_image_file"
+        | "image_file_not_found"
+        | "image_file_too_large"
+        | "image_parse_error"
+        | "image_too_large"
+        | "image_too_small"
+        | "invalid_base64_image"
+        | "invalid_image"
+        | "invalid_image_format"
+        | "invalid_image_mode"
+        | "invalid_image_url"
+        | "unsupported_image_media_type" => StatusClass::ClientError,
         ERR_TYPE_SERVER_ERROR | ERR_TYPE_OVERLOADED => StatusClass::ServerError,
         other => {
             let _ = other;

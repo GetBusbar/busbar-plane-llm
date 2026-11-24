@@ -671,6 +671,9 @@ impl ProtocolReader for OpenAiReader {
         let choice = &choices[0];
 
         let message_val = choice.get(keys::MESSAGE).ok_or_else(ir_parse_error)?;
+        if !message_val.is_object() {
+            return Err(ir_parse_error());
+        }
 
         let mut content: Vec<crate::codec::ir::IrBlock> = Vec::new();
         let mut block_origins = IrBlockOrigins::default();

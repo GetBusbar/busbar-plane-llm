@@ -36,25 +36,6 @@ fn stream_signature(item: &EventValue) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-fn stream_reasoning_kind(item: &EventValue) -> Option<crate::codec::ir::IrThinkingKind> {
-    let has_text = |key: &str| {
-        item.get(key)
-            .and_then(EventValue::as_array)
-            .is_some_and(|parts| {
-                parts.iter().any(|part| {
-                    part.get(keys::TEXT)
-                        .and_then(EventValue::as_str)
-                        .is_some_and(|s| !s.is_empty())
-                })
-            })
-    };
-    match (has_text(keys::CONTENT), has_text(SUMMARY)) {
-        (true, false) => Some(crate::codec::ir::IrThinkingKind::Full),
-        (false, true) => Some(crate::codec::ir::IrThinkingKind::Summary),
-        _ => None,
-    }
-}
-
 fn wire_index(data: &EventValue, key: &str) -> Option<usize> {
     let value = match data.get(key) {
         None => return None,
@@ -134,6 +115,194 @@ fn stream_annotation(a: &EventValue) -> Option<crate::codec::ir::IrCitation> {
     } else {
         None
     }
+}
+
+fn start_reasoning(
+    output: usize,
+    summary: bool,
+    state: &mut crate::codec::ir::StreamDecodeState,
+    out: &mut Vec<IrStreamEvent>,
+) -> Option<usize> {
+    if output > MAX_OUTPUT_INDEX {
+        out.push(invalid_stream_index());
+        return None;
+    }
+    if state.responses_closed_items.contains(&output) {
+        return None;
+    }
+    if let Some(&index) = state.responses_reasoning.get(&(output, summary)) {
+        return Some(index);
+    }
+    if state
+        .responses_kinds
+        .get(&output)
+        .is_some_and(|kind| !matches!(kind, crate::codec::ir::IrBlockMeta::Thinking { .. }))
+    {
+        out.push(stream_payload_error());
+        return None;
+    }
+    if state.open_tools.len() >= MAX_OPEN_TOOLS {
+        out.push(invalid_stream_index());
+        return None;
+    }
+    // Message-part identities occupy 0..256; a second reasoning kind gets 256..384.
+    let index = if state.responses_reasoning.contains_key(&(output, !summary)) {
+        2 * (MAX_OUTPUT_INDEX + 1) + output
+    } else {
+        output
+    };
+    let from_header = state.responses_reasoning_headers.contains(&output);
+    let kind = if summary {
+        crate::codec::ir::IrThinkingKind::Summary
+    } else {
+        crate::codec::ir::IrThinkingKind::Full
+    };
+    let meta = crate::codec::ir::IrBlockMeta::Thinking { kind: Some(kind) };
+    let source = if from_header {
+        &origin::STREAM_REASONING
+    } else if summary {
+        &origin::STREAM_REASONING_SUMMARY
+    } else {
+        &origin::STREAM_REASONING_TEXT
+    };
+    state.responses_reasoning.insert((output, summary), index);
+    state.responses_kinds.insert(index, meta.clone());
+    state.open_tools.insert(index);
+    state
+        .block_origins
+        .insert(index, crate::codec::ir::IrBlockOrigin::at(source));
+    out.push(IrStreamEvent::BlockStart {
+        index,
+        block: meta,
+        refusal: false,
+    });
+    Some(index)
+}
+
+fn emit_reasoning(
+    output: usize,
+    summary: bool,
+    part: usize,
+    text: &str,
+    snapshot: bool,
+    state: &mut crate::codec::ir::StreamDecodeState,
+    out: &mut Vec<IrStreamEvent>,
+) {
+    if state.responses_closed_items.contains(&output) {
+        return;
+    }
+    if part > MAX_OUTPUT_INDEX {
+        out.push(invalid_stream_index());
+        return;
+    }
+    let key = (output, summary, part);
+    let seen = state
+        .responses_reasoning_parts
+        .get(&key)
+        .copied()
+        .unwrap_or_default();
+    let Some(delta) = snapshot_suffix(text, seen, snapshot) else {
+        out.push(stream_payload_error());
+        return;
+    };
+    if delta.is_empty() {
+        return;
+    }
+    // Once a later part has emitted bytes, appending an earlier part's unseen
+    // suffix would reorder the provider's reasoning. Reject that contradictory
+    // snapshot rather than silently concatenate it after the later part.
+    if state
+        .responses_reasoning_parts
+        .range((output, summary, part.saturating_add(1))..=(output, summary, usize::MAX))
+        .next()
+        .is_some()
+    {
+        out.push(stream_payload_error());
+        return;
+    }
+    if !state.responses_reasoning_parts.contains_key(&key)
+        && state.responses_reasoning_parts.len() >= MAX_OPEN_TOOLS
+    {
+        out.push(invalid_stream_index());
+        return;
+    }
+    let Some(index) = start_reasoning(output, summary, state, out) else {
+        return;
+    };
+    state
+        .responses_reasoning_parts
+        .insert(key, (seen.0 + delta.len(), text_fingerprint(seen.1, delta)));
+    out.push(IrStreamEvent::BlockDelta {
+        index,
+        delta: crate::codec::ir::IrDelta::ThinkingDelta(delta.to_string()),
+    });
+}
+
+fn reconcile_reasoning_item(
+    output: usize,
+    item: &EventValue,
+    state: &mut crate::codec::ir::StreamDecodeState,
+    out: &mut Vec<IrStreamEvent>,
+) {
+    if output > MAX_OUTPUT_INDEX {
+        out.push(invalid_stream_index());
+        return;
+    }
+    if state.responses_closed_items.contains(&output) {
+        return;
+    }
+    for (summary, field, expected_type) in [
+        (false, keys::CONTENT, CONTENT_TYPE_REASONING_TEXT),
+        (true, SUMMARY, SUMMARY_TEXT),
+    ] {
+        if let Some(parts) = item.get(field).and_then(EventValue::as_array) {
+            for (part_index, part) in parts.iter().enumerate() {
+                if part
+                    .get(keys::TYPE)
+                    .and_then(EventValue::as_str)
+                    .is_none_or(|kind| kind == expected_type)
+                {
+                    if let Some(text) = part.get(keys::TEXT).and_then(EventValue::as_str) {
+                        emit_reasoning(output, summary, part_index, text, true, state, out);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(signature) = stream_signature(item) {
+        // The encrypted item belongs to full reasoning when both forms are present.
+        let index = state
+            .responses_reasoning
+            .get(&(output, false))
+            .or_else(|| state.responses_reasoning.get(&(output, true)))
+            .copied();
+        let index = index.or_else(|| start_reasoning(output, false, state, out));
+        if let Some(index) = index {
+            out.push(IrStreamEvent::BlockDelta {
+                index,
+                delta: crate::codec::ir::IrDelta::SignatureDelta(signature.to_string()),
+            });
+        }
+    }
+}
+
+fn close_reasoning_item(
+    output: usize,
+    state: &mut crate::codec::ir::StreamDecodeState,
+    out: &mut Vec<IrStreamEvent>,
+) {
+    if output > MAX_OUTPUT_INDEX {
+        return;
+    }
+    for summary in [false, true] {
+        if let Some(&index) = state.responses_reasoning.get(&(output, summary)) {
+            if state.open_tools.remove(&index) {
+                state.responses_closed.insert(index);
+                out.push(IrStreamEvent::BlockStop { index });
+            }
+        }
+    }
+    state.responses_closed_items.insert(output);
 }
 
 fn emit_text(
@@ -1135,6 +1304,9 @@ impl ResponsesReader {
                     | EVT_FUNCTION_CALL_ARGS_DONE
                     | EVT_REASONING_TEXT_DELTA
                     | EVT_REASONING_SUMMARY_TEXT_DELTA
+                    | EVT_REASONING_TEXT_DONE
+                    | EVT_REASONING_SUMMARY_TEXT_DONE
+                    | EVT_REASONING_SUMMARY_PART_DONE
             );
         let output = wire_index(data, OUTPUT_INDEX);
         let content = wire_index(data, "content_index");
@@ -1229,6 +1401,7 @@ impl ResponsesReader {
                             emit_arguments(idx, args, true, state, &mut out);
                         }
                     } else if kind == Some(ITEM_TYPE_REASONING) {
+                        state.responses_reasoning_headers.insert(idx);
                         // Delay the start until the first delta determines full versus summary.
                         if let Some(existing) = state.responses_kinds.get(&idx) {
                             if !matches!(existing, crate::codec::ir::IrBlockMeta::Thinking { .. }) {
@@ -1237,69 +1410,58 @@ impl ResponsesReader {
                         } else {
                             state.responses_kinds.insert(
                                 idx,
-                                crate::codec::ir::IrBlockMeta::Thinking {
-                                    kind: stream_reasoning_kind(item),
-                                },
+                                crate::codec::ir::IrBlockMeta::Thinking { kind: None },
                             );
                         }
                     }
                 }
             }
-            EVT_REASONING_TEXT_DELTA | EVT_REASONING_SUMMARY_TEXT_DELTA => {
-                let idx = output.unwrap();
-                if state.responses_closed.contains(&idx) {
-                    return out;
-                }
-                let delta = data
-                    .get(keys::DELTA)
+            EVT_REASONING_TEXT_DELTA
+            | EVT_REASONING_SUMMARY_TEXT_DELTA
+            | EVT_REASONING_TEXT_DONE
+            | EVT_REASONING_SUMMARY_TEXT_DONE
+            | EVT_REASONING_SUMMARY_PART_DONE => {
+                let summary = matches!(
+                    event_type,
+                    EVT_REASONING_SUMMARY_TEXT_DELTA
+                        | EVT_REASONING_SUMMARY_TEXT_DONE
+                        | EVT_REASONING_SUMMARY_PART_DONE
+                );
+                let snapshot = !matches!(
+                    event_type,
+                    EVT_REASONING_TEXT_DELTA | EVT_REASONING_SUMMARY_TEXT_DELTA
+                );
+                let coordinate = if summary {
+                    "summary_index"
+                } else {
+                    "content_index"
+                };
+                let part = if data.get(coordinate).is_some() {
+                    let Some(part) = wire_index(data, coordinate) else {
+                        return vec![invalid_stream_index()];
+                    };
+                    part
+                } else {
+                    0
+                };
+                let payload = if event_type == EVT_REASONING_SUMMARY_PART_DONE {
+                    data.get("part").unwrap_or(data)
+                } else {
+                    data
+                };
+                let text = payload
+                    .get(if snapshot { keys::TEXT } else { keys::DELTA })
                     .and_then(EventValue::as_str)
                     .unwrap_or("");
-                if delta.is_empty() {
-                    return out;
-                }
-                let kind = if event_type == EVT_REASONING_TEXT_DELTA {
-                    crate::codec::ir::IrThinkingKind::Full
-                } else {
-                    crate::codec::ir::IrThinkingKind::Summary
-                };
-                let meta = crate::codec::ir::IrBlockMeta::Thinking { kind: Some(kind) };
-                if let Some(existing) = state.responses_kinds.get(&idx) {
-                    if existing != &meta
-                        && !matches!(
-                            existing,
-                            crate::codec::ir::IrBlockMeta::Thinking { kind: None }
-                        )
-                    {
-                        return vec![stream_payload_error()];
-                    }
-                }
-                if !state.open_tools.contains(&idx) {
-                    if state.open_tools.len() >= MAX_OPEN_TOOLS {
-                        return vec![invalid_stream_index()];
-                    }
-                    let from_header = state.responses_kinds.contains_key(&idx);
-                    state.open_tools.insert(idx);
-                    state.responses_kinds.insert(idx, meta.clone());
-                    let source = if from_header {
-                        &origin::STREAM_REASONING
-                    } else if event_type == EVT_REASONING_TEXT_DELTA {
-                        &origin::STREAM_REASONING_TEXT
-                    } else {
-                        &origin::STREAM_REASONING_SUMMARY
-                    };
-                    state
-                        .block_origins
-                        .insert(idx, crate::codec::ir::IrBlockOrigin::at(source));
-                    out.push(IrStreamEvent::BlockStart {
-                        index: idx,
-                        block: meta,
-                        refusal: false,
-                    });
-                }
-                out.push(IrStreamEvent::BlockDelta {
-                    index: idx,
-                    delta: crate::codec::ir::IrDelta::ThinkingDelta(delta.to_string()),
-                });
+                emit_reasoning(
+                    output.unwrap(),
+                    summary,
+                    part,
+                    text,
+                    snapshot,
+                    state,
+                    &mut out,
+                );
             }
             EVT_OUTPUT_TEXT_DELTA | EVT_OUTPUT_TEXT_DONE | EVT_REFUSAL_DELTA | EVT_REFUSAL_DONE => {
                 let refusal = matches!(event_type, EVT_REFUSAL_DELTA | EVT_REFUSAL_DONE);
@@ -1382,9 +1544,28 @@ impl ResponsesReader {
             }
             EVT_OUTPUT_ITEM_DONE | EVT_CONTENT_PART_DONE => {
                 let output = output.unwrap();
+                if event_type == EVT_OUTPUT_ITEM_DONE
+                    && data
+                        .get(ITEM)
+                        .and_then(|item| item.get(keys::TYPE))
+                        .and_then(EventValue::as_str)
+                        == Some(ITEM_TYPE_REASONING)
+                {
+                    reconcile_reasoning_item(output, data.get(ITEM).unwrap(), state, &mut out);
+                    close_reasoning_item(output, state, &mut out);
+                    return out;
+                }
                 if event_type == EVT_CONTENT_PART_DONE {
                     let content = content.unwrap();
                     if let Some(part) = data.get("part") {
+                        if part.get(keys::TYPE).and_then(EventValue::as_str)
+                            == Some(CONTENT_TYPE_REASONING_TEXT)
+                        {
+                            if let Some(text) = part.get(keys::TEXT).and_then(EventValue::as_str) {
+                                emit_reasoning(output, false, content, text, true, state, &mut out);
+                            }
+                            return out;
+                        }
                         reconcile_part(output, content, part, state, &mut out);
                     }
                     state.responses_closed_parts.insert((output, content));
@@ -1540,6 +1721,14 @@ impl ResponsesReader {
                     } else {
                         status
                     };
+                    if matches!(status, "in_progress" | "queued" | "cancelled")
+                        || (event_type == EVT_RESPONSE_COMPLETED
+                            && response_obj
+                                .get(keys::STATUS)
+                                .is_some_and(|v| !v.is_string() && !v.is_null()))
+                    {
+                        return vec![stream_payload_error(), IrStreamEvent::MessageStop];
+                    }
                     let stop_reason = match status {
                         STATUS_COMPLETED | "" => Some(crate::codec::ir::IrStopReason::EndTurn),
 
@@ -1569,6 +1758,13 @@ impl ResponsesReader {
 
                     if let Some(items) = response_obj.get(keys::OUTPUT).and_then(|o| o.as_array()) {
                         for (item_pos, item) in items.iter().enumerate() {
+                            if item.get(keys::TYPE).and_then(EventValue::as_str)
+                                == Some(ITEM_TYPE_REASONING)
+                            {
+                                reconcile_reasoning_item(item_pos, item, state, &mut out);
+                                close_reasoning_item(item_pos, state, &mut out);
+                                continue;
+                            }
                             let Some(content) = item.get(keys::CONTENT).and_then(|c| c.as_array())
                             else {
                                 continue;
@@ -1654,7 +1850,8 @@ impl ResponsesReader {
                             crate::codec::ir::IrStopReason::EndTurn
                         });
                     let usage = crate::codec::ir::IrUsage::default();
-                    close_open_blocks(&mut out, state, event_type == EVT_RESPONSE_INCOMPLETE);
+                    // A compact terminal has no completed tool item to validate an open call.
+                    close_open_blocks(&mut out, state, true);
                     out.push(IrStreamEvent::MessageDelta {
                         stop_reason,
                         stop_sequence: None,

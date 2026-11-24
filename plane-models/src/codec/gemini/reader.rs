@@ -1060,6 +1060,9 @@ impl ProtocolReader for GeminiReader {
         }
 
         let candidate = &candidates[0];
+        if !candidate.is_object() {
+            return Err(ir_parse_error());
+        }
 
         let mut content: Vec<crate::codec::ir::IrBlock> = Vec::new();
         let mut block_origins = IrBlockOrigins::default();
