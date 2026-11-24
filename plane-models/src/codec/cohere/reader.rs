@@ -1037,23 +1037,24 @@ impl ProtocolReader for CohereReader {
             }
 
             ET_CITATION_START => {
-                if state.text_block_open && !state.thinking_block_open {
-                    if let Some(raw) = data
-                        .get(keys::DELTA)
-                        .and_then(|d| d.get(keys::MESSAGE))
-                        .and_then(|m| m.get(keys::CITATIONS))
+                if let Some(raw) = data
+                    .get(keys::DELTA)
+                    .and_then(|d| d.get(keys::MESSAGE))
+                    .and_then(|m| m.get(keys::CITATIONS))
+                {
+                    if raw
+                        .as_array()
+                        .is_some_and(|citations| citations.len() > MAX_COHERE_CITATIONS)
                     {
-                        let cits = if raw.is_array() {
-                            super::read_cohere_citations(raw)
-                        } else {
-                            super::read_cohere_citations(&Value::from(vec![raw.clone()]))
-                        };
-                        if !cits.is_empty() {
-                            out.push(IrStreamEvent::BlockDelta {
-                                index: state.text_index.unwrap_or(0),
-                                delta: crate::codec::ir::IrDelta::CitationsDelta(cits),
-                            });
-                        }
+                        return vec![IrStreamEvent::Error(ir_parse_error())];
+                    }
+                    let citations = if raw.is_array() {
+                        super::read_cohere_citations(raw)
+                    } else {
+                        super::read_cohere_citations(&Value::from(vec![raw.clone()]))
+                    };
+                    if let Err(error) = state.cohere_citations.attach(citations, &mut out) {
+                        return vec![IrStreamEvent::Error(error)];
                     }
                 }
             }
@@ -1061,6 +1062,9 @@ impl ProtocolReader for CohereReader {
             ET_CITATION_END => {}
 
             _ => {}
+        }
+        if let Err(error) = state.cohere_citations.record(&out) {
+            return vec![IrStreamEvent::Error(error)];
         }
         out
     }

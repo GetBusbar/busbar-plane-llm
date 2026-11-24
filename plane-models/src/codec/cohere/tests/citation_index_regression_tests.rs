@@ -200,3 +200,92 @@ fn crossing_citation_without_a_matching_quote_keeps_only_local_coordinates() {
         assert!(citations[0].cited_text.is_none());
     }
 }
+
+#[test]
+fn streaming_citation_anchors_and_split_output_are_bounded() {
+    use crate::codec::ir::IrBlockMeta;
+    let mut state = CohereStreamCitations::default();
+    for index in 0..crate::codec::ir::MAX_STREAM_BLOCKS {
+        state
+            .record(&[IrStreamEvent::BlockStart {
+                index,
+                block: IrBlockMeta::Text,
+                refusal: false,
+            }])
+            .unwrap();
+    }
+    assert_eq!(state.ranges.len(), crate::codec::ir::MAX_STREAM_BLOCKS);
+    assert!(state
+        .record(&[IrStreamEvent::BlockStart {
+            index: crate::codec::ir::MAX_STREAM_BLOCKS,
+            block: IrBlockMeta::Text,
+            refusal: false
+        }])
+        .is_err());
+    let mut state = CohereStreamCitations::default();
+    state.ranges = vec![(0, 1), (1, 2)];
+    state.budget.items = MAX_COHERE_CITATIONS - 1;
+    let mut events = Vec::new();
+    assert!(state
+        .attach(
+            vec![IrCitation {
+                start_index: Some(0),
+                end_index: Some(2),
+                cited_text: Some("é🙂".into()),
+                ..Default::default()
+            }],
+            &mut events
+        )
+        .is_err());
+    assert!(
+        events.is_empty(),
+        "split budget is checked before cloning output"
+    );
+}
+
+#[test]
+fn reopened_text_slots_use_fresh_ir_indices_and_compact_anchors() {
+    let mut state = crate::codec::ir::StreamDecodeState::default();
+    for part in 0..8 {
+        let start = reader_frame(
+            &mut state,
+            serde_json::json!({"type":"content-start","index":part,"delta":{"message":{"content":{"type":"text","text":"é"}}}}),
+        );
+        let index = start
+            .iter()
+            .find_map(|event| match event {
+                IrStreamEvent::BlockStart { index, .. } => Some(*index),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(state.cohere_citations.ranges.len(), part + 1);
+        assert_eq!(
+            state.cohere_citations.ranges.last(),
+            Some(&(index, (part + 1) as i64))
+        );
+        if part > 0 {
+            assert!(index > state.cohere_citations.ranges[part - 1].0);
+        }
+        reader_frame(
+            &mut state,
+            serde_json::json!({"type":"content-end","index":part}),
+        );
+    }
+}
+
+#[test]
+fn split_citation_byte_budget_covers_quote_and_metadata_before_cloning() {
+    let citation = IrCitation {
+        start_index: Some(0),
+        end_index: Some(2),
+        cited_text: Some("é🙂".into()),
+        ..Default::default()
+    };
+    let cost = cohere_citation_cost(&citation).unwrap();
+    let mut state = CohereStreamCitations::default();
+    state.ranges = vec![(0, 1), (1, 2)];
+    state.budget.bytes = crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT - cost * 2 + 1;
+    let mut events = Vec::new();
+    assert!(state.attach(vec![citation], &mut events).is_err());
+    assert!(events.is_empty());
+}

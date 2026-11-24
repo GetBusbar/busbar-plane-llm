@@ -173,6 +173,155 @@ pub fn read_cohere_citations(citations: &Value) -> Vec<crate::codec::ir::IrCitat
     out
 }
 
+const MAX_COHERE_CITATIONS: usize = 65_536;
+
+/// Stream anchors retain coordinates only, at most MAX_STREAM_BLOCKS pairs.
+/// No text or per-character index is retained on ordinary no-citation traffic.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CohereStreamCitations {
+    ranges: Vec<(usize, i64)>,
+    budget: CohereCitationBudget,
+}
+
+impl CohereStreamCitations {
+    fn record(&mut self, events: &[IrStreamEvent]) -> Result<(), IrError> {
+        use crate::codec::ir::{IrBlockMeta, IrDelta};
+        for event in events {
+            match event {
+                IrStreamEvent::BlockStart {
+                    index,
+                    block: IrBlockMeta::Text,
+                    ..
+                } => {
+                    // Cohere assigns a fresh IR index when a closed text slot reopens.
+                    // Repeated starts can only refer to the current, last slot.
+                    if self.ranges.last().is_none_or(|range| range.0 != *index) {
+                        if self.ranges.len() >= crate::codec::ir::MAX_STREAM_BLOCKS {
+                            return Err(crate::codec::dialect::ir_parse_error());
+                        }
+                        let end = self.ranges.last().map_or(0, |range| range.1);
+                        self.ranges.push((*index, end));
+                    }
+                }
+                IrStreamEvent::BlockDelta {
+                    index,
+                    delta: IrDelta::TextDelta(text),
+                } => {
+                    if let Some(range) = self.ranges.last_mut().filter(|range| range.0 == *index) {
+                        let count = i64::try_from(text.chars().count())
+                            .map_err(|_| crate::codec::dialect::ir_parse_error())?;
+                        range.1 = range
+                            .1
+                            .checked_add(count)
+                            .ok_or_else(crate::codec::dialect::ir_parse_error)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn attach(
+        &mut self,
+        citations: Vec<crate::codec::ir::IrCitation>,
+        out: &mut Vec<IrStreamEvent>,
+    ) -> Result<(), IrError> {
+        use crate::codec::ir::IrDelta;
+        let Some(&(first, _)) = self.ranges.first() else {
+            return Ok(());
+        };
+        for citation in citations {
+            let span = citation
+                .start_index
+                .zip(citation.end_index)
+                .filter(|(start, end)| *start >= 0 && end >= start);
+            let overlaps = if let Some((start, end)) = span {
+                let first = self.ranges.partition_point(|range| range.1 <= start);
+                // A block's base is the preceding exclusive end (zero for the first).
+                let last = self
+                    .ranges
+                    .partition_point(|range| range.1 < end)
+                    .saturating_add(1)
+                    .min(self.ranges.len());
+                first..last.max(first)
+            } else {
+                0..0
+            };
+            let copies = overlaps.len().max(1);
+            self.budget.charge(
+                cohere_citation_cost(&citation)?.saturating_mul(copies),
+                copies,
+            )?;
+            if overlaps.is_empty() {
+                out.push(IrStreamEvent::BlockDelta {
+                    index: first,
+                    delta: IrDelta::CitationsDelta(vec![citation]),
+                });
+                continue;
+            }
+            let (start, end) = span.unwrap();
+            let mut template = citation;
+            let original_quote = template.cited_text.take();
+            // A quoted span can be clipped without retaining answer text only if
+            // its Unicode length agrees with its provider coordinates.
+            let quote = original_quote
+                .as_deref()
+                .filter(|quote| i64::try_from(quote.chars().count()).ok() == Some(end - start));
+            let mut boundaries = quote
+                .unwrap_or("")
+                .char_indices()
+                .map(|(byte, _)| byte)
+                .skip(1)
+                .chain(std::iter::once(quote.map_or(0, str::len)));
+            let (mut quote_char, mut quote_byte) = (0i64, 0usize);
+            for position in overlaps {
+                let (index, stop) = self.ranges[position];
+                let base = position
+                    .checked_sub(1)
+                    .map_or(0, |previous| self.ranges[previous].1);
+                let left = start.max(base);
+                let right = end.min(stop);
+                let clipped = start < base || end > stop;
+                let replacement = if clipped {
+                    if let Some(quote) = quote {
+                        while quote_char < left - start {
+                            quote_byte = boundaries.next().unwrap_or(quote.len());
+                            quote_char += 1;
+                        }
+                        let byte_start = quote_byte;
+                        while quote_char < right - start {
+                            quote_byte = boundaries.next().unwrap_or(quote.len());
+                            quote_char += 1;
+                        }
+                        self.budget.charge(quote_byte - byte_start, 0)?;
+                        Some(quote[byte_start..quote_byte].to_string())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                // Clone metadata without making and immediately discarding another
+                // copy of the full quoted text for each clipped fragment.
+                let mut local = template.clone();
+                local.start_index = Some(left - base);
+                local.end_index = Some(right - base);
+                local.cited_text = if clipped {
+                    replacement
+                } else {
+                    original_quote.clone()
+                };
+                out.push(IrStreamEvent::BlockDelta {
+                    index,
+                    delta: IrDelta::CitationsDelta(vec![local]),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Precomputed Unicode boundaries make both block selection and clipped text extraction
 /// independent of the amount of answer text preceding a citation.
 struct CohereCitationRange {
@@ -216,7 +365,7 @@ fn cohere_citation_overlap(
     &ranges[first..first + count]
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 struct CohereCitationBudget {
     bytes: usize,
     items: usize,
@@ -226,7 +375,8 @@ impl CohereCitationBudget {
     fn charge(&mut self, bytes: usize, items: usize) -> Result<(), IrError> {
         self.bytes = self.bytes.saturating_add(bytes);
         self.items = self.items.saturating_add(items);
-        if self.bytes > crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT || self.items > 65536
+        if self.bytes > crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT
+            || self.items > MAX_COHERE_CITATIONS
         {
             return Err(crate::codec::dialect::ir_parse_error());
         }
