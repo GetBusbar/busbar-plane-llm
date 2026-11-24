@@ -1152,10 +1152,8 @@ impl BedrockReader {
                     crate::codec::drops::wire(dropped),
                     &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
                     [field = dropped,],
-                    "dropping Bedrock-only Converse response member `{dropped}` on a cross-protocol \
-                     egress: it has no neutral-IR carrier and no equivalent in any other protocol, \
-                     so it cannot be projected to a non-Bedrock client (a same-protocol \
-                     Bedrock->Bedrock hop preserves it byte-verbatim via the proxy short-circuit)"
+                    "the raw Bedrock Converse response member `{dropped}` has no cross-dialect \
+                     representation; modeled fields within it are projected separately"
                 );
             }
         }

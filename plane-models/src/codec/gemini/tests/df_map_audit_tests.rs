@@ -58,7 +58,10 @@ fn safety_ratings_read_as_verdicts_without_their_probability() {
         .write_response(crate::codec::test_host::HOST, &resp);
     let ratings = &out["candidates"][0]["safetyRatings"];
     assert_eq!(ratings[0]["category"], "HARM_CATEGORY_HARASSMENT");
-    assert!(ratings[0].get("probability").is_none(), "{out}");
+    assert_eq!(
+        ratings[0]["probability"], "HARM_PROBABILITY_UNSPECIFIED",
+        "{out}"
+    );
 }
 
 #[test]
