@@ -1151,7 +1151,7 @@ pub(crate) fn units_empty(units: &Units) -> bool {
 
 /// One USAGE record.
 fn put_one_usage(
-    out: &mut Out<'_>,
+    out: &mut impl Writer,
     class: &str,
     amount: u64,
     scale: u32,
@@ -1266,7 +1266,11 @@ pub(crate) fn usage_rows(units: &Units) -> Vec<UsageRow> {
 
 /// The far end's cumulative units as USAGE (IF §8.6, round 11: each USAGE states the running total of
 /// its class and replaces the last; [`usage_rows`]), and the request fee once it is incurred.
-pub(crate) fn put_usage(out: &mut Out<'_>, units: Option<&Units>, fee: bool) -> Result<(), Full> {
+pub(crate) fn put_usage(
+    out: &mut impl Writer,
+    units: Option<&Units>,
+    fee: bool,
+) -> Result<(), Full> {
     for row in units.map(usage_rows).unwrap_or_default() {
         put_one_usage(out, row.class, row.amount, row.scale, row.source)?;
     }
@@ -1278,7 +1282,7 @@ pub(crate) fn put_usage(out: &mut Out<'_>, units: Option<&Units>, fee: bool) -> 
 
 /// One AUDIT row: the action, then the resource made of `parts` (at most [`AUDIT_RESOURCE_MAX`] bytes).
 pub(crate) fn put_audit(
-    out: &mut Out<'_>,
+    out: &mut impl Writer,
     verdict: u32,
     action: &str,
     parts: &[&str],
@@ -1315,7 +1319,7 @@ fn cut(text: &str, max: usize) -> &str {
 
 /// RESPOND and the client's head fields (every field but the hop-by-hop ones core's transport frames).
 pub(crate) fn put_respond(
-    out: &mut Out<'_>,
+    out: &mut impl Writer,
     status: u16,
     fields: &[(String, Vec<u8>)],
 ) -> Result<(), Full> {
@@ -1336,12 +1340,12 @@ pub(crate) fn put_respond(
 }
 
 /// A whole answer to the client: RESPOND, its head, its body and END.
-pub(crate) fn put_rendered(out: &mut Out<'_>, rendered: &Rendered) -> Result<(), Full> {
+pub(crate) fn put_rendered(out: &mut impl Writer, rendered: &Rendered) -> Result<(), Full> {
     put_rendered_with_usage(out, rendered, None)
 }
 
 fn put_rendered_with_usage(
-    out: &mut Out<'_>,
+    out: &mut impl Writer,
     rendered: &Rendered,
     units: Option<&Units>,
 ) -> Result<(), Full> {

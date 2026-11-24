@@ -51,13 +51,14 @@ use std::sync::Arc;
 
 use busbar_plugin_abi::fail::refused;
 use busbar_plugin_abi::plane::{self as p, AUTH_PRINCIPAL};
-use busbar_plugin_abi::records::Reply;
+use busbar_plugin_abi::records::{commit, tag as rec_tag, RecPredRec, RecPutRec, Records, Reply};
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::fake_needs::FakeNeeds;
 use busbar_plugin_test::spec;
 use busbar_plugin_test::suites::harness::Harness;
 use busbar_ports::codec::plane::{
-    encode_catalog, encode_observed, encode_refusal, encode_upstream_head, encode_work_answers,
+    encode_catalog, encode_committed, encode_lookup_hits, encode_observed, encode_refusal,
+    encode_upstream_head, encode_work_answers,
 };
 use busbar_ports::plane::{
     ObservedAnswer, PlaneIn, PlaneOut, PlanePort, PlaneSession, TargetIn, WorkAnswer,
@@ -615,6 +616,8 @@ struct Told {
     attempts: Vec<(u32, u32, String)>,
     observes: Vec<u32>,
     stores: Vec<(Vec<u8>, Vec<u8>)>,
+    lookups: Vec<Vec<u8>>,
+    commit: Option<(u32, Vec<u8>)>,
 }
 
 impl Told {
@@ -638,6 +641,8 @@ impl Told {
                 ..
             } => self.attempts.push((verdict, class, reason.to_owned())),
             PlaneOut::Observe { check, .. } => self.observes.push(check),
+            PlaneOut::Lookup { key, .. } => self.lookups.push(key.to_vec()),
+            PlaneOut::Commit { check, ops } => self.commit = Some((check, ops.rest().to_vec())),
             PlaneOut::Store { key, value, .. } => self.stores.push((key.to_vec(), value.to_vec())),
             _ => {}
         }
@@ -722,6 +727,8 @@ struct Flight {
     port: Arc<dyn PlanePort>,
     session: Option<PlaneSession>,
     told: Told,
+    native_records: Option<std::collections::BTreeMap<Vec<u8>, Vec<u8>>>,
+    native_conflicts: u8,
 }
 
 impl Flight {
@@ -748,6 +755,8 @@ impl Flight {
         Flight {
             port: Arc::clone(port),
             session: Some(session),
+            native_records: None,
+            native_conflicts: 0,
             told,
         }
     }
@@ -804,7 +813,83 @@ impl Flight {
         told
     }
 
+    /// Exercise the plugin callback contract with caller-scoped conditional records.
+    /// This fixture supplies the lifecycle receipts directly.
     fn piece(&mut self, from: u32, flags: u32, bytes: &[u8]) -> Told {
+        let mut told = self.raw_piece(from, flags, bytes);
+        let Some(mut records) = self.native_records.take() else {
+            return told;
+        };
+        let mut applied = Vec::new();
+        for _ in 0..16 {
+            if !told.lookups.is_empty() {
+                assert!(
+                    told.status.is_none()
+                        && told.body.is_empty()
+                        && !told.ended
+                        && told.observes.is_empty()
+                );
+                let mut answer = Reply::new();
+                for (i, key) in told.lookups.iter().enumerate() {
+                    if let Some(value) = records.get(key) {
+                        encode_lookup_hits(&mut answer, &[(i as u32, key, value)])
+                            .expect("lookup fits");
+                    }
+                }
+                told = self.raw_piece(p::FROM_CORE, p::P_LOOKUP, answer.as_bytes());
+                continue;
+            }
+            let Some((check, ops)) = told.commit.take() else {
+                told.stores.extend(applied);
+                self.native_records = Some(records);
+                return told;
+            };
+            assert!(
+                told.status.is_none()
+                    && told.body.is_empty()
+                    && !told.ended
+                    && told.observes.is_empty()
+            );
+            let mut writes = Vec::new();
+            for rec in Records::new(&ops) {
+                let rec = rec.unwrap();
+                match rec.tag {
+                    rec_tag::REC_PRED => {
+                        let (pred, rest) = rec.pod_tail::<RecPredRec>().unwrap();
+                        let (key, expected) = rest.split_at(pred.key_len as usize);
+                        assert_ne!(pred.flags & commit::REC_CALLER, 0);
+                        let want = match pred.flags & commit::PRED_MASK {
+                            commit::PRED_ABSENT => None,
+                            commit::PRED_EQUALS => Some(expected),
+                            other => panic!("unexpected predicate {other}"),
+                        };
+                        assert_eq!(records.get(key).map(Vec::as_slice), want);
+                    }
+                    rec_tag::REC_PUT => {
+                        let (put, rest) = rec.pod_tail::<RecPutRec>().unwrap();
+                        assert_ne!(put.flags & commit::REC_CALLER, 0);
+                        let (key, value) = rest.split_at(put.key_len as usize);
+                        writes.push((key.to_vec(), value.to_vec()));
+                    }
+                    other => panic!("unexpected op {other}"),
+                }
+            }
+            let outcome = if self.native_conflicts == 0 {
+                records.extend(writes.iter().cloned());
+                applied.extend(writes);
+                commit::APPLIED
+            } else {
+                self.native_conflicts -= 1;
+                commit::CONFLICT
+            };
+            let mut answer = Reply::new();
+            encode_committed(&mut answer, &[(check, outcome, 0, 0)]).expect("commit fits");
+            told = self.raw_piece(p::FROM_CORE, p::P_COMMITTED, answer.as_bytes());
+        }
+        panic!("record callbacks did not finish")
+    }
+
+    fn raw_piece(&mut self, from: u32, flags: u32, bytes: &[u8]) -> Told {
         let port = Arc::clone(&self.port);
         let mut told = Told::default();
         port.piece(self.session(), from, 0, flags, bytes, &mut |out| {
@@ -1647,6 +1732,15 @@ fn native_create(
     head: &[(&'static str, &'static str)],
     events: &[&[u8]],
 ) -> (Told, Told) {
+    native_create_with_conflicts(stream, head, events, 0)
+}
+
+fn native_create_with_conflicts(
+    stream: bool,
+    head: &[(&'static str, &'static str)],
+    events: &[&[u8]],
+    conflicts: u8,
+) -> (Told, Told) {
     let port = port(NATIVE);
     let call = post(
         route::INTERACTIONS,
@@ -1687,6 +1781,8 @@ fn native_create(
         opened.status,
         opened.text()
     );
+    flight.native_records = Some(opened.stores.into_iter().collect());
+    flight.native_conflicts = conflicts;
     let sent = flight.upstream("gemini", "gemini-2.5-pro");
     let mut answer = flight.feed(200, head, events);
     if answer.status.is_none() || (stream && !answer.ended) {
@@ -1704,6 +1800,18 @@ fn native_create(
         answer = answer.and(flight.piece(p::FROM_CORE, 0, bytes.as_bytes()));
     }
     (sent, answer.and(flight.end()))
+}
+
+#[test]
+fn native_create_releases_its_id_only_after_a_successful_conditional_commit() {
+    let response = br#"{"id":"run-1","status":"in_progress","model":"gemini-2.5-pro"}"#;
+    let (_, retried) = native_create_with_conflicts(false, JSON_HEAD, &[response], 1);
+    assert_eq!(retried.status, Some(200));
+    assert_eq!(retried.body, response);
+    let (_, refused) = native_create_with_conflicts(false, JSON_HEAD, &[response], u8::MAX);
+    assert_eq!(refused.status, Some(503));
+    assert!(!refused.text().contains("run-1"));
+    assert!(refused.observes.is_empty() && refused.stores.is_empty());
 }
 
 #[test]

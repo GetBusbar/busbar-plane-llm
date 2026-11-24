@@ -24,7 +24,7 @@
 //!   settles the work. Unresolved evidence is audited degraded, never billed as zero.
 //!
 //! Records (the plane's namespace, scoped to the caller by core): `ix/<interaction id>` and
-//! `in/<intent>`, each one JSON [`Record`].
+//! `in/<intent>` hold the frozen [`Record`]. An ambiguous public index counts unresolved public claims.
 
 use busbar_plugin_abi::fail::{failed, refused, Fail};
 use busbar_plugin_abi::host::{Hash, Host, HostExt};
@@ -47,6 +47,9 @@ use crate::observations::native_request::{self, Continuation, NativeModel};
 use crate::observations::native_stream::{NativeStream, StreamFrame, StreamIssue, StreamMode};
 use crate::observations::profiles;
 use crate::settings::Settings;
+
+mod index;
+use self::index::{Change, Publication};
 
 use super::lane;
 use super::{put_audit, put_rendered, put_respond};
@@ -100,6 +103,9 @@ pub(crate) struct Record {
     /// The durable-work intent the run was created under.
     #[serde(default)]
     pub intent: String,
+    /// Generation of the public ambiguity marker counting this private intent's live claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_generation: Option<String>,
     /// `live`, `final` (its usage settled) or `deleted`.
     pub state: String,
 }
@@ -169,6 +175,8 @@ pub struct Native {
     found: Option<Record>,
     /// This run's record (a create's, once its custody is open; a stored run's, as found).
     record: Option<Record>,
+    publication: Option<Box<Publication>>,
+    change: Option<Change>,
     work_ref: Option<String>,
     /// The custody scope this session holds (a create's new one, or a stored run's reattached one).
     scope: Option<ScopeId>,
@@ -292,7 +300,7 @@ fn put_store(out: &mut Out<'_>, key: &[u8], record: &Record) -> Result<(), Fail>
 }
 
 /// WORK(op) with its nested texts.
-fn put_work(out: &mut Out<'_>, op: u32, texts: &[(u16, &str)]) -> Result<(), Fail> {
+fn put_work(out: &mut impl Writer, op: u32, texts: &[(u16, &str)]) -> Result<(), Fail> {
     let mut tail = Reply::new();
     for (t, text) in texts {
         tail.put_text(*t, text)?;
@@ -310,7 +318,7 @@ fn put_work(out: &mut Out<'_>, op: u32, texts: &[(u16, &str)]) -> Result<(), Fai
 
 /// OBS_SCOPE(op) with its scope id (ATTACH, CLOSE) and the classes it requires priced.
 fn put_scope(
-    out: &mut Out<'_>,
+    out: &mut impl Writer,
     op: u32,
     scope: Option<&ScopeId>,
     require: impl IntoIterator<Item = u32>,
@@ -335,7 +343,7 @@ fn put_scope(
 
 /// One OBSERVE(OBS_FINAL) per economic component. The event identity is the SHA-256 of the run's
 /// economic key, the same for every component and every replay of one run.
-fn put_observations(h: &Host, out: &mut Out<'_>, rows: &[Observation]) -> Result<(), Fail> {
+fn put_observations(h: &Host, out: &mut impl Writer, rows: &[Observation]) -> Result<(), Fail> {
     for (check, row) in (10_u32..).zip(rows) {
         let event = h.digest(Hash::Sha256, &row.event_key)?;
         let mut tail = Reply::new();
@@ -459,6 +467,8 @@ pub fn request(
         caller,
         found: None,
         record: None,
+        publication: None,
+        change: None,
         work_ref: None,
         scope: None,
         status: 0,
@@ -595,6 +605,7 @@ impl Native {
             scope: String::new(),
             id: String::new(),
             intent,
+            claim_generation: None,
             state: "live".to_owned(),
         });
         self.stage = Stage::Opening;
@@ -649,7 +660,7 @@ impl Native {
     }
 
     /// Answer the client now and end the session's work.
-    fn answer(&mut self, out: &mut Out<'_>, rendered: &Rendered) -> Result<(), Fail> {
+    fn answer(&mut self, out: &mut impl Writer, rendered: &Rendered) -> Result<(), Fail> {
         put_rendered(out, rendered)?;
         self.stage = Stage::Done;
         Ok(())
@@ -671,6 +682,21 @@ impl Native {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let host = PlaneHost::new(h);
+        if let Some(mut publication) = self.publication.take() {
+            let result = publication.advance(from, flags, bytes, out);
+            return match result {
+                Ok(true) => index::send(&publication.held, out),
+                Ok(false) => {
+                    self.publication = Some(publication);
+                    Ok(())
+                }
+                Err(_) => self.failed(
+                    out,
+                    "native interaction record publication failed",
+                    publication.head_sent,
+                ),
+            };
+        }
         if self.stage == Stage::Done {
             return Ok(());
         }
@@ -699,9 +725,23 @@ impl Native {
                     _ => self.answer(out, &unavailable("usage observation custody unavailable")),
                 }
             }
-            (plane::FROM_CORE, Stage::Observing) => self.receipted(h, bytes, out),
+            (plane::FROM_CORE, Stage::Observing) => {
+                let head_sent = self.stream.as_ref().is_some_and(|stream| stream.head_sent);
+                let mut held = Reply::new();
+                self.receipted(h, bytes, &mut held)?;
+                self.publish_or_send(held, head_sent, out)
+            }
             (plane::FROM_UPSTREAM, Stage::Forwarded) if exchange == 0 => {
-                self.far_end(h, flags, bytes, out)
+                let may_publish = self.record.as_ref().is_some_and(|r| r.id.is_empty())
+                    || matches!(self.op, Operation::Delete { .. });
+                if may_publish {
+                    let head_sent = self.stream.as_ref().is_some_and(|stream| stream.head_sent);
+                    let mut held = Reply::new();
+                    self.far_end(h, flags, bytes, &mut held)?;
+                    self.publish_or_send(held, head_sent, out)
+                } else {
+                    self.far_end(h, flags, bytes, out)
+                }
             }
             _ => Ok(()),
         }
@@ -761,18 +801,43 @@ impl Native {
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        let answers = read_core(bytes)?;
-        let Some(record) = answers
-            .hit
-            .as_deref()
-            .and_then(|v| serde_json::from_slice::<Record>(v).ok())
-        else {
-            return self.refuse(
-                host,
-                404,
-                "interaction is not attributable to this caller",
-                out,
-            );
+        let id = match &self.op {
+            Operation::Create => self
+                .create
+                .as_ref()
+                .and_then(|create| create.previous_interaction_id.as_ref())
+                .map(|previous| previous.as_str()),
+            Operation::Get { id, .. } | Operation::Cancel { id } | Operation::Delete { id } => {
+                Some(id.as_str())
+            }
+        }
+        .ok_or_else(|| Fail::failed(failed::F_INTERNAL))?;
+        let record = match index::read_public(id, bytes) {
+            Ok(index::Public::Run(record)) => record,
+            Err(_) => {
+                return self.refuse(
+                    host,
+                    503,
+                    "original interaction binding is unavailable",
+                    out,
+                )
+            }
+            Ok(index::Public::Missing) => {
+                return self.refuse(
+                    host,
+                    404,
+                    "interaction is not attributable to this caller",
+                    out,
+                )
+            }
+            Ok(index::Public::Ambiguous) => {
+                return self.refuse(
+                    host,
+                    409,
+                    "interaction ID is ambiguous for this caller",
+                    out,
+                )
+            }
         };
         if !settings.native.models.contains_key(&record.model) {
             return self.refuse(host, 400, "original native model is not enabled", out);
@@ -1034,7 +1099,7 @@ impl Native {
         h: &Host,
         flags: u32,
         bytes: &[u8],
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
     ) -> Result<(), Fail> {
         if flags & plane::P_HEAD != 0 {
             let head = super::head_of(bytes)?;
@@ -1083,7 +1148,7 @@ impl Native {
     }
 
     /// A buffered answer, complete.
-    fn whole(&mut self, h: &Host, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn whole(&mut self, h: &Host, out: &mut impl Writer) -> Result<(), Fail> {
         let body = std::mem::take(&mut self.response);
         let rendered = Rendered {
             status: self.status,
@@ -1098,10 +1163,7 @@ impl Native {
             return self.answer(out, &rendered);
         }
         if matches!(self.op, Operation::Delete { .. }) {
-            if let Some(mut record) = self.record.clone() {
-                "deleted".clone_into(&mut record.state);
-                put_store(out, &key(KEY_INTERACTION, &record.id), &record)?;
-            }
+            self.change = Some(Change::Delete);
             return self.answer(out, &rendered);
         }
         if self.create.is_some() {
@@ -1122,7 +1184,7 @@ impl Native {
                 )?;
                 return self.answer(out, &rendered);
             };
-            self.bind(&id, out)?;
+            self.bind(&id);
         }
         let profile = native_request::final_text_profile(&rendered.body).is_ok();
         match self.settle_usage(h, out, rendered.status, &rendered.body, profile)? {
@@ -1134,17 +1196,32 @@ impl Native {
         }
     }
 
-    /// The created run's provider id is learned: both records name it.
-    fn bind(&mut self, id: &str, out: &mut Out<'_>) -> Result<(), Fail> {
+    /// The provider ID is local until the public claim and private intent commit atomically.
+    fn bind(&mut self, id: &str) {
         if let Some(record) = self.record.as_mut() {
-            if record.id == id {
-                return Ok(());
+            if record.id != id {
+                id.clone_into(&mut record.id);
+                self.change = Some(Change::Bind);
             }
-            id.clone_into(&mut record.id);
-            let record = record.clone();
-            put_store(out, &key(KEY_INTERACTION, id), &record)?;
-            put_store(out, &key(KEY_INTENT, &record.intent), &record)?;
         }
+    }
+
+    fn publish_or_send(
+        &mut self,
+        held: Reply,
+        head_sent: bool,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        let Some(change) = self.change.take() else {
+            return index::send(&held, out);
+        };
+        let record = self
+            .record
+            .clone()
+            .ok_or(Fail::failed(failed::F_INTERNAL))?;
+        let publication = Publication::new(change, record, held, head_sent);
+        publication.lookup(out)?;
+        self.publication = Some(Box::new(publication));
         Ok(())
     }
 
@@ -1154,7 +1231,7 @@ impl Native {
     fn settle_usage(
         &mut self,
         h: &Host,
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
         status: u16,
         body: &[u8],
         profile: bool,
@@ -1202,20 +1279,13 @@ impl Native {
     }
 
     /// The final observation's receipts: write the held answer; an accepted final settles the run.
-    fn receipted(&mut self, h: &Host, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
+    fn receipted(&mut self, h: &Host, bytes: &[u8], out: &mut impl Writer) -> Result<(), Fail> {
         let _ = h;
         let answers = read_core(bytes)?;
         let accepted = !answers.receipts.is_empty()
             && answers.receipts.iter().all(|s| *s == plane::OBS_ACCEPTED);
         if accepted && self.settles {
-            if let Some(mut record) = self.record.clone() {
-                "final".clone_into(&mut record.state);
-                put_store(out, &key(KEY_INTERACTION, &record.id), &record)?;
-                if !record.intent.is_empty() {
-                    put_store(out, &key(KEY_INTENT, &record.intent), &record)?;
-                }
-                self.record = Some(record);
-            }
+            self.change = Some(Change::Final);
         } else {
             put_audit(
                 out,
@@ -1247,7 +1317,7 @@ impl Native {
     }
 
     /// Release what a create opened when no paid run exists.
-    fn release(&mut self, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn release(&mut self, out: &mut impl Writer) -> Result<(), Fail> {
         if let Some(scope) = self.scope.take() {
             put_scope(out, plane::OBS_CLOSE, Some(&scope), [])?;
         }
@@ -1259,13 +1329,18 @@ impl Native {
 
     /// The far end failed mid-answer: accounting stays unresolved (custody and work are kept for core's
     /// reconciliation); the client reads the failure in its stream, or a 503.
-    fn interrupted(&mut self, out: &mut Out<'_>, message: &str) -> Result<(), Fail> {
+    fn interrupted(&mut self, out: &mut impl Writer, message: &str) -> Result<(), Fail> {
         let head_sent = self.stream.as_ref().is_some_and(|s| s.head_sent);
         self.failed(out, message, head_sent)
     }
 
     /// [`Self::interrupted`], knowing whether the client's head was already written.
-    fn failed(&mut self, out: &mut Out<'_>, message: &str, head_sent: bool) -> Result<(), Fail> {
+    fn failed(
+        &mut self,
+        out: &mut impl Writer,
+        message: &str,
+        head_sent: bool,
+    ) -> Result<(), Fail> {
         put_audit(out, plane::AUDIT_DEGRADED, USAGE_UNRESOLVED, &[message])?;
         self.stream = None;
         if head_sent {
@@ -1286,7 +1361,6 @@ impl Native {
         state: &mut StreamState,
         output: &mut Vec<u8>,
         frames: impl Iterator<Item = StreamFrame>,
-        out: &mut Out<'_>,
     ) -> Result<(), &'static str> {
         for frame in frames {
             if matches!(
@@ -1307,8 +1381,7 @@ impl Native {
                     return Err("native stream changed identity");
                 }
                 if self.create.is_some() {
-                    self.bind(id.as_str(), out)
-                        .map_err(|_| "cannot bind the created run")?;
+                    self.bind(id.as_str());
                 }
                 state.created = Some(id);
             }
@@ -1328,7 +1401,7 @@ impl Native {
         h: &Host,
         body: &[u8],
         last: bool,
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
     ) -> Result<(), Fail> {
         let Some(mut state) = self.stream.take() else {
             return Ok(());
@@ -1350,7 +1423,7 @@ impl Native {
         state: &mut StreamState,
         body: &[u8],
         last: bool,
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
     ) -> Result<(), &'static str> {
         if !state.head_sent && state.prelude.is_empty() && !body.is_empty() {
             let event_stream = self.fields.iter().any(|(name, value)| {
@@ -1375,7 +1448,7 @@ impl Native {
                 .as_mut()
                 .ok_or("native stream already ended")?
                 .push_into(body, &mut frames);
-            self.add_frames(state, &mut output, frames.drain(..), out)?;
+            self.add_frames(state, &mut output, frames.drain(..))?;
             parsed.map_err(|_| "native stream exceeds bounded framing")?;
         }
         let mut completion = None;
@@ -1386,7 +1459,7 @@ impl Native {
                 .as_ref()
                 .map(|record| (record.wire_model.as_str(), record.pricing_mode.as_str()));
             let done = parser.finish_into(&mut frames, binding);
-            self.add_frames(state, &mut output, frames.drain(..), out)?;
+            self.add_frames(state, &mut output, frames.drain(..))?;
             // A partial line cannot precede the locally generated terminal error as a complete SSE event.
             if done.terminal.is_some() {
                 append(&mut state.terminal, &done.tail)?;
