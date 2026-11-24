@@ -1433,7 +1433,7 @@ impl Native {
     fn add_frames(
         &mut self,
         state: &mut StreamState,
-        output: &mut Vec<u8>,
+        output: &mut Vec<Vec<u8>>,
         frames: impl Iterator<Item = StreamFrame>,
     ) -> Result<(), &'static str> {
         for frame in frames {
@@ -1461,8 +1461,12 @@ impl Native {
             }
             if frame.terminal {
                 append(&mut state.terminal, &frame.wire)?;
+            } else if self.record.as_ref().is_some_and(|r| !r.id.is_empty()) {
+                // Live frames belong to this answer. They may include a previous piece's
+                // incomplete frame as well as every complete frame in the new input.
+                output.push(frame.wire);
             } else {
-                append(output, &frame.wire)?;
+                append(&mut state.prelude, &frame.wire)?;
             }
         }
         Ok(())
@@ -1543,23 +1547,24 @@ impl Native {
         state.frames = frames;
         let bound = self.record.as_ref().is_some_and(|r| !r.id.is_empty());
         if !bound && !last {
-            append(&mut state.prelude, &output)?;
             return Ok(());
         }
         if !bound {
             return Err("native stream ended without attributable provider identity");
         }
-        if !state.prelude.is_empty() {
-            let mut joined = std::mem::take(&mut state.prelude);
-            append(&mut joined, &output)?;
-            output = joined;
-        }
-        if !state.head_sent && (!output.is_empty() || last) {
+        let prelude = std::mem::take(&mut state.prelude);
+        let has_output = !prelude.is_empty() || !output.is_empty();
+        if !state.head_sent && (has_output || last) {
             put_respond(out, self.status, &self.fields).map_err(|_| "answer does not fit")?;
             state.head_sent = true;
         }
-        if !output.is_empty() {
-            out.put(tag::BODY, &output)
+        if has_output {
+            // The writer reserves the whole BODY before copying any frame. First-ID
+            // publication can then hold this answer until its conditional write succeeds.
+            let parts: Vec<_> = std::iter::once(prelude.as_slice())
+                .chain(output.iter().map(Vec::as_slice))
+                .collect();
+            out.put_parts(tag::BODY, &parts)
                 .map_err(|_| "answer does not fit")?;
         }
         let Some(completion) = completion else {

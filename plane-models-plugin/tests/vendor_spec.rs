@@ -2505,6 +2505,77 @@ fn native_create_releases_its_id_only_after_a_successful_conditional_commit() {
 }
 
 #[test]
+fn native_live_frames_can_share_a_callback_larger_than_one_retained_frame() {
+    let created = b"data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"run-1\",\"status\":\"in_progress\"}}\n\n".as_slice();
+    let steps = json!([{"type":"model_output","content":[{"type":"text","text":"answer"}]}]);
+    let completed = format!(
+        "data: {}\n\n",
+        json!({
+            "event_type":"interaction.completed", "interaction":interaction("completed", steps)
+        })
+    )
+    .into_bytes();
+    let comment = |byte| {
+        let mut wire = vec![byte; 600 * 1024];
+        wire[0] = b':';
+        wire.extend_from_slice(b"\n\n");
+        wire
+    };
+    let first = comment(b'a');
+    let second = comment(b'b');
+    let split = 400 * 1024;
+    let joined = [&first[split..], &second].concat();
+    let created_and_second = [created, &second].concat();
+    // All pieces and all frames are below 1 MiB. The two complete comments from the
+    // coalesced piece, or the saved prelude plus newly bound output, are above 1 MiB.
+    for (mut pieces, expected) in [
+        (
+            vec![created, &first, &second],
+            [created, &first, &second].concat(),
+        ),
+        (
+            vec![created, &first[..split], &joined],
+            [created, &first, &second].concat(),
+        ),
+        (
+            vec![&first[..], &created_and_second],
+            [&first[..], created, &second].concat(),
+        ),
+    ] {
+        pieces.push(&completed);
+        let (_, answer) = native_create_before_receipts(true, SSE_HEAD, &pieces, 0, |pending| {
+            assert_eq!(pending.status, Some(200));
+            assert!(!pending.ended && pending.body == expected);
+            assert_eq!(pending.observed_components.len(), 4);
+            assert!(pending.work_ops.is_empty() && pending.scope_ops.is_empty());
+        });
+        assert!(answer.ended && answer.body == [&expected[..], &completed].concat());
+        assert!(answer
+            .stores
+            .iter()
+            .any(|(key, _)| key.as_slice() == b"ix/run-1"));
+        assert_eq!(answer.work_ops, [(p::WORK_SETTLE, Some("work-1".into()))]);
+    }
+
+    let (_, refused) =
+        native_create_with_conflicts(true, SSE_HEAD, &[&first, &created_and_second], u8::MAX);
+    assert_eq!(refused.status, Some(503));
+    assert!(!refused.body.starts_with(&first) && refused.observes.is_empty());
+
+    // The same amounts of data are still bounded when they actually need retention.
+    let unfinished = &first[..first.len() - 2];
+    for pieces in [
+        vec![created, unfinished, &second],         // one oversized frame
+        vec![created, &completed, &first, &second], // held terminal bytes
+        vec![&first[..], &second],                  // prelude before any ID
+    ] {
+        let (_, failed) = native_create(true, SSE_HEAD, &pieces);
+        assert!(failed.ended && failed.observes.is_empty() && failed.work_ops.is_empty());
+        assert!(failed.body.len() < first.len());
+    }
+}
+
+#[test]
 fn native_stream_preserves_a_validated_creation_before_a_later_frame_fails() {
     let created = b"data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"run-1\",\"model\":\"gemini-2.5-pro\",\"status\":\"in_progress\"}}\n\n";
     let bad = b"data: {\n\n";
