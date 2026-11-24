@@ -726,7 +726,7 @@ impl Reply {
                     (Units::default(), UsageUpdate::Refund)
                 } else {
                     (
-                        Units::of_owned(cut.usage, BTreeMap::new()),
+                        Units::of_owned(cut.usage, cut.open_units),
                         UsageUpdate::Retain,
                     )
                 };

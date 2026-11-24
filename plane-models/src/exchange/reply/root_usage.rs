@@ -459,6 +459,9 @@ impl RootUsage {
         if self.stack.len() == 1 && self.capturing {
             if !self.oversized {
                 let unique = crate::codec::json::validate_unique_json(&self.capture).is_ok();
+                if self.name.as_deref() == Some("usageMetadata") && !unique {
+                    self.ambiguous.insert("usageMetadata".into());
+                }
                 if self.name.as_deref() == Some("usage") && !unique {
                     self.bad = true;
                     return;
@@ -512,6 +515,15 @@ impl RootUsage {
         };
         let (count, valid) = self.arrays[index]?;
         valid.then_some(count)
+    }
+
+    pub(super) fn stopped(&self) -> bool {
+        self.bad
+    }
+
+    /// The provider repeated its usage object or a key inside that object.
+    pub(super) fn ambiguous_gemini_usage(&self) -> bool {
+        self.ambiguous.contains("usageMetadata")
     }
 
     /// A root `usageMetadata` member was seen, whatever its value or size.
