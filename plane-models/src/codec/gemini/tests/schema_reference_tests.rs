@@ -7,6 +7,10 @@ use crate::codec::proto_codec::protocol_for;
 use serde_json::{json, Value};
 
 fn assert_projection(schema: Value, expected: Value) {
+    assert_wire_projection(schema, expected, false);
+}
+
+fn assert_wire_projection(schema: Value, expected: Value, json_schema: bool) {
     let mut request = protocol_for("openai")
         .unwrap()
         .reader()
@@ -19,11 +23,23 @@ fn assert_projection(schema: Value, expected: Value) {
     request.extra.clear();
     let writer = GeminiWriter;
     let wire = writer.write_request(crate::codec::test_host::HOST, &request);
-    for path in [
-        "/generationConfig/responseSchema",
-        "/tools/0/functionDeclarations/0/parameters",
+    for (typed, json) in [
+        (
+            "/generationConfig/responseSchema",
+            "/generationConfig/responseJsonSchema",
+        ),
+        (
+            "/tools/0/functionDeclarations/0/parameters",
+            "/tools/0/functionDeclarations/0/parametersJsonSchema",
+        ),
     ] {
-        assert_eq!(wire.pointer(path), Some(&expected), "{path}");
+        let (sent, omitted) = if json_schema {
+            (json, typed)
+        } else {
+            (typed, json)
+        };
+        assert_eq!(wire.pointer(sent), Some(&expected), "{sent}");
+        assert!(wire.pointer(omitted).is_none(), "{omitted}");
     }
     assert_eq!(request.tools[0].input_schema, schema);
 }
@@ -107,8 +123,8 @@ fn unrepresentable_intersections_preserve_both_constraints() {
         (
             json!({"properties": {"a": {"type": "string"}}, "additionalProperties": false}),
             json!({"properties": {"b": {"type": "string"}}}),
-            json!([{"properties": {"a": {"type": "STRING"}}, "additionalProperties": false},
-                {"properties": {"b": {"type": "STRING"}}}]),
+            json!([{"properties": {"a": {"type": "string"}}, "additionalProperties": false},
+                {"properties": {"b": {"type": "string"}}}]),
         ),
         (
             json!({"if": {"type": "string"}}),
@@ -119,7 +135,11 @@ fn unrepresentable_intersections_preserve_both_constraints() {
         let mut schema = sibling.clone();
         schema["$defs"] = json!({"T": target});
         schema["$ref"] = json!("#/$defs/T");
-        assert_projection(schema, json!({"allOf": expected}));
+        assert_wire_projection(
+            schema,
+            json!({"allOf": expected}),
+            target.get("additionalProperties").is_some(),
+        );
     }
 }
 
@@ -174,11 +194,12 @@ fn exhausted_literal_or_schema_budget_refuses_the_entire_projection() {
 
 #[test]
 fn annotation_siblings_preserve_closed_object_projection() {
-    assert_projection(
+    assert_wire_projection(
         json!({"$defs": {"O": {"type": "object", "properties": {}, "additionalProperties": false}},
             "$ref": "#/$defs/O", "description": "local description"}),
-        json!({"type": "OBJECT", "properties": {}, "additionalProperties": false,
+        json!({"type": "object", "properties": {}, "additionalProperties": false,
             "description": "local description"}),
+        true,
     );
 }
 

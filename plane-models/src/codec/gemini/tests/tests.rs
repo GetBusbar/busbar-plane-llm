@@ -4955,8 +4955,11 @@ fn test_write_request_strips_rejected_schema_keywords() {
         let __w = GeminiWriter;
         __w.write_request(crate::codec::test_host::HOST, &req)
     };
-    let params = wire
+    assert!(wire
         .pointer("/tools/0/functionDeclarations/0/parameters")
+        .is_none());
+    let params = wire
+        .pointer("/tools/0/functionDeclarations/0/parametersJsonSchema")
         .expect("parameters");
     assert!(
         params.get("$schema").is_none(),
@@ -4969,11 +4972,11 @@ fn test_write_request_strips_rejected_schema_keywords() {
         "boolean additionalProperties is accepted by Gemini and must survive: {wire}"
     );
 
-    assert_eq!(params.get("type"), Some(&serde_json::json!("OBJECT")));
+    assert_eq!(params.get("type"), Some(&serde_json::json!("object")));
     assert_eq!(params.get("required"), Some(&serde_json::json!(["loc"])));
     assert_eq!(
         params.pointer("/properties/loc/type"),
-        Some(&serde_json::json!("STRING"))
+        Some(&serde_json::json!("string"))
     );
 
     assert_eq!(
@@ -4983,7 +4986,7 @@ fn test_write_request_strips_rejected_schema_keywords() {
     );
     assert_eq!(
         params.pointer("/properties/nested/type"),
-        Some(&serde_json::json!("OBJECT"))
+        Some(&serde_json::json!("object"))
     );
 }
 

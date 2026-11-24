@@ -276,12 +276,12 @@ impl ProtocolWriter for GeminiWriter {
                                 decl.str(keys::DESCRIPTION, desc);
                             }
                             decl.str(keys::NAME, &tool.name);
-                            legacy::put(
-                                decl.key(keys::PARAMETERS),
-                                &sanitize_gemini_schema(&resolve_gemini_schema_refs(
-                                    &tool.input_schema,
-                                )),
+                            let (field, schema) = project_gemini_schema(
+                                &tool.input_schema,
+                                keys::PARAMETERS,
+                                "parametersJsonSchema",
                             );
+                            legacy::put(decl.key(field), &schema);
                             decl.close();
                         }
                         decls.close();
@@ -465,9 +465,19 @@ impl ProtocolWriter for GeminiWriter {
         if !gen_config.is_empty() || caller_filled(FIELD_GENERATION_CONFIG) {
             let over = caller_object(FIELD_GENERATION_CONFIG)
                 .map_or_else(RawJson::empty_object, |gc| legacy::raw(gc, &mut scratch));
-            if let Some(mut config) =
-                obj.obj_over(FIELD_GENERATION_CONFIG, over.canon(), &[], Clash::FixedWins)
-            {
+            let skip: &[&str] = if gen_config.contains_key(FIELD_RESPONSE_JSON_SCHEMA) {
+                &[FIELD_RESPONSE_SCHEMA]
+            } else if gen_config.contains_key(FIELD_RESPONSE_SCHEMA) {
+                &[FIELD_RESPONSE_JSON_SCHEMA]
+            } else {
+                &[]
+            };
+            if let Some(mut config) = obj.obj_over(
+                FIELD_GENERATION_CONFIG,
+                over.canon(),
+                skip,
+                Clash::FixedWins,
+            ) {
                 for (key, member) in &gen_config {
                     member.write_to(&mut config, key);
                 }
