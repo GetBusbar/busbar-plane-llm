@@ -216,19 +216,30 @@ struct Shapes {
     by: BTreeMap<(String, String, MessageKind), Vec<SchemaShape>>,
 }
 
-/// An OpenAPI document read as OpenAPI means it, before its schemas are compiled as JSON Schema:
-/// `nullable: true` (OpenAPI 3.0's keyword, which OpenAI's 3.1 document still writes) is a `null`
-/// type beside the stated one, and a `oneOf` with a `discriminator` holds the one branch the
-/// discriminator names (`anyOf`: OpenAI's and Cohere's unions list branches that overlap on every
-/// member but the discriminator's, which JSON Schema's `oneOf` alone would refuse as ambiguous).
+/// An OpenAPI document read as OpenAPI means it, before its schemas are compiled as JSON Schema.
+/// `nullable: true` adds a null type. A discriminated union can contain overlapping branches;
+/// its explicit mapping selects which branch validates a tagged object.
 fn openapi_reading(value: &mut Value) {
     match value {
         Value::Array(items) => items.iter_mut().for_each(openapi_reading),
         Value::Object(members) => {
             members.values_mut().for_each(openapi_reading);
-            if members.contains_key("discriminator") {
-                if let Some(branches) = members.remove("oneOf") {
-                    members.insert("anyOf".into(), branches);
+            if let Some(discriminator) = members.get("discriminator").cloned() {
+                if let Some(branches) = members.get_mut("anyOf") {
+                    apply_discriminator(branches, &discriminator);
+                }
+                if let Some(mut branches) = members.remove("oneOf") {
+                    apply_discriminator(&mut branches, &discriminator);
+                    if members.contains_key("anyOf") {
+                        members
+                            .entry("allOf")
+                            .or_insert_with(|| json!([]))
+                            .as_array_mut()
+                            .expect("allOf is an array of schemas")
+                            .push(json!({"anyOf": branches}));
+                    } else {
+                        members.insert("anyOf".into(), branches);
+                    }
                 }
             }
             if members.get("nullable").and_then(Value::as_bool) == Some(true) {
@@ -262,14 +273,72 @@ fn openapi_reading(value: &mut Value) {
     }
 }
 
-/// The one requirement a pinned document contradicts itself on, struck as `vendor_spec.rs` strikes it:
-/// Cohere's `EmbedByTypeResponse` lists `api_version` among its required members yet declares no
-/// such member (every `/v2/embed` example carries it as `meta.api_version`, where `ApiMeta` defines
-/// it).
+/// Attach the discriminator rule to each union branch without changing the referenced schema.
+fn apply_discriminator(branches: &mut Value, discriminator: &Value) {
+    let Some(property) = discriminator["propertyName"].as_str() else {
+        return;
+    };
+    let Some(mapping) = discriminator["mapping"].as_object() else {
+        // The implicit unions already describe their tags or allowed primitive shapes.
+        return;
+    };
+    let Some(branches) = branches.as_array_mut() else {
+        return;
+    };
+    let mapping: Vec<_> = mapping
+        .iter()
+        .filter_map(|(tag, target)| Some((tag.as_str(), target.as_str()?)))
+        .collect();
+    if mapping.is_empty() {
+        return;
+    }
+
+    let known_tags: Vec<_> = mapping.iter().map(|(tag, _)| *tag).collect();
+    let guard = |tags: &[&str]| {
+        json!({
+            "required": [property],
+            "properties": {(property): {"enum": tags}}
+        })
+    };
+    let mut mapped_object = guard(&known_tags);
+    mapped_object["type"] = json!("object");
+    for branch in branches {
+        let tags: Vec<_> = branch
+            .get("$ref")
+            .and_then(Value::as_str)
+            .into_iter()
+            .flat_map(|reference| {
+                mapping.iter().filter_map(move |&(tag, target)| {
+                    mapping_names_branch(reference, target).then_some(tag)
+                })
+            })
+            .collect();
+        let constraint = if tags.is_empty() {
+            // An unmapped branch still validates its implicit tags or non-object instances.
+            // A known tag cannot fall through to it when the mapped branch refuses the body.
+            json!({"not": mapped_object})
+        } else {
+            // Object keywords leave a branch's scalar instances to its original schema.
+            guard(&tags)
+        };
+        *branch = json!({"allOf": [std::mem::take(branch), constraint]});
+    }
+}
+
+fn mapping_names_branch(reference: &str, target: &str) -> bool {
+    reference == target
+        || reference
+            .strip_prefix("#/components/schemas/")
+            .is_some_and(|name| !name.contains('/') && name == escape(target))
+}
+
+/// Reconcile two internal contradictions in the pinned Cohere schemas before compiling them.
 fn amend(document: &str, said: &mut Value) {
     if document != "cohere-openapi.yaml" {
         return;
     }
+    // The embed examples and ApiMeta place api_version under meta. vendor_spec.rs
+    // makes the same correction to the undeclared top-level requirement.
     let embed = &mut said["components"]["schemas"]["EmbedByTypeResponse"];
     assert!(
         embed["properties"].get("api_version").is_none(),
@@ -277,6 +346,28 @@ fn amend(document: &str, said: &mut Value) {
     );
     if let Some(required) = embed["required"].as_array_mut() {
         required.retain(|name| name != "api_version");
+    }
+
+    // The v2 stream discriminator and shared event enum list both citation events.
+    // Its oneOf omits just those references, even though their components define the wire shapes.
+    for (tag, component) in [
+        ("citation-start", "CitationStartEvent"),
+        ("citation-end", "CitationEndEvent"),
+    ] {
+        let reference = format!("#/components/schemas/{component}");
+        assert!(said["components"]["schemas"][component].is_object());
+        let stream = &mut said["components"]["schemas"]["StreamedChatResponseV2"];
+        assert_eq!(
+            stream["discriminator"]["mapping"][tag].as_str(),
+            Some(reference.as_str())
+        );
+        let branches = stream["oneOf"]
+            .as_array_mut()
+            .expect("Cohere v2 event union");
+        assert!(branches
+            .iter()
+            .all(|branch| branch["$ref"] != reference.as_str()));
+        branches.push(json!({"$ref": reference}));
     }
 }
 
@@ -347,10 +438,10 @@ impl Shapes {
             let (said, said_bytes) = read.entry(key).or_insert_with(|| {
                 let tree = spec::tree(&row.document, bytes)
                     .unwrap_or_else(|e| panic!("shapes.tsv:{}: {e}", row.line));
-                let document: Value =
+                let mut document: Value =
                     serde_json::from_str(&tree.to_string()).expect("a document is JSON");
-                let mut said = read_as(&row.reader, document);
-                amend(&row.document, &mut said);
+                amend(&row.document, &mut document);
+                let said = read_as(&row.reader, document);
                 let said_bytes = serde_json::to_vec(&said).expect("JSON");
                 (said, said_bytes)
             });
@@ -770,6 +861,135 @@ fn anthropic_stream_events_use_documented_names_and_shapes() {
                 .check_stream_event("anthropic", "chat", event.name.as_deref(), &body);
         assert_eq!(result.is_ok(), accepted, "decoded {fixture}: {result:?}");
     }
+}
+
+#[test]
+fn cohere_stream_events_validate_only_the_branch_named_by_type() {
+    let table = table();
+    let script = &table.cases["chat_text_stream"].raw["upstream"]["cohere"]["stream"]["answer"];
+    let delta = script["events"]
+        .as_array()
+        .expect("scripted Cohere events")
+        .iter()
+        .find(|event| event["data"]["type"] == "content-delta")
+        .expect("a documented content delta");
+    let mut wrong_index = delta.clone();
+    wrong_index["data"]["index"] = json!("0");
+    let mut overlapping_start = wrong_index.clone();
+    overlapping_start["data"]["type"] = json!("message-start");
+    let mut unknown = delta.clone();
+    unknown["data"]["type"] = json!("future-event");
+    let citation_start = json!({"data": {"type": "citation-start", "index": 0, "delta": {
+        "message": {"citations": {"start": 0, "end": 5, "text": "Hello",
+            "sources": [{"type": "document", "id": "source-1", "document": {"title": "Source"}}],
+            "type": "TEXT_CONTENT"}}
+    }}});
+    let citation_end = json!({"data": {"type": "citation-end", "index": 0}});
+    let mut wrong_start = citation_start.clone();
+    wrong_start["data"]["index"] = json!("0");
+    let mut wrong_end = citation_end.clone();
+    wrong_end["data"]["index"] = json!("0");
+    let mut wrong_citation = citation_start.clone();
+    wrong_citation["data"]["delta"]["message"]["citations"] = json!([]);
+
+    for (fixture, accepted) in [
+        (delta, true),
+        (&wrong_index, false),
+        (&overlapping_start, true),
+        (&unknown, false),
+        (&citation_start, true),
+        (&citation_end, true),
+        (&wrong_start, false),
+        (&wrong_end, false),
+        (&wrong_citation, false),
+    ] {
+        let result = check_scripted_event(&table.shapes, "cohere", "chat", fixture);
+        assert_eq!(result.is_ok(), accepted, "scripted {fixture}: {result:?}");
+
+        let bytes = encode("sse", &[Event::scripted(fixture)]).concat();
+        let (events, cut) = decode("cohere", "sse", &bytes);
+        assert!(cut.is_none(), "{cut:?}");
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        let data = serde_json::from_slice(&event.data).expect("event JSON");
+        let result =
+            table
+                .shapes
+                .check_stream_event("cohere", "chat", event.name.as_deref(), &data);
+        assert_eq!(result.is_ok(), accepted, "decoded {fixture}: {result:?}");
+    }
+}
+
+#[test]
+fn explicit_discriminator_aliases_are_local_to_the_union() {
+    let document = json!({
+        "openapi": "3.0.3",
+        "components": {"schemas": {
+            "Count": {
+                "type": "object",
+                "properties": {"count": {"type": "integer"}},
+                "required": ["count"]
+            },
+            "Scalar": {"type": "string"},
+            "Legacy": {"type": "object"},
+            "Implicit": {
+                "oneOf": [
+                    {"type": "object", "properties": {"kind": {"enum": ["legacy-wire"]}},
+                     "required": ["kind"]},
+                    {"$ref": "#/components/schemas/Scalar"}
+                ],
+                "discriminator": {"propertyName": "kind"}
+            },
+            "Explicit": {
+                "oneOf": [
+                    {"$ref": "#/components/schemas/Count"},
+                    {"$ref": "#/components/schemas/Scalar"},
+                    {"$ref": "#/components/schemas/Legacy"}
+                ],
+                "discriminator": {"propertyName": "kind", "mapping": {
+                    "counted": "#/components/schemas/Count",
+                    "counted-alias": "Count",
+                    "scalar": "#/components/schemas/Scalar"
+                }}
+            }
+        }}
+    });
+    let normalized = serde_json::to_vec(&read_as("schema", document)).expect("schema JSON");
+    let check = |schema: &str, cases: &[(Value, bool)]| {
+        let pointer = format!("#/components/schemas/{schema}");
+        let shape =
+            spec::schema("local OpenAPI example", &normalized, &pointer).expect("OpenAPI compiles");
+        for (value, accepted) in cases {
+            let tree = spec::tree(
+                "instance.json",
+                &serde_json::to_vec(value).expect("instance"),
+            )
+            .expect("instance JSON");
+            let result = shape.check(&tree);
+            assert_eq!(result.is_ok(), *accepted, "{schema} {value}: {result:?}");
+        }
+    };
+    check(
+        "Explicit",
+        &[
+            (json!({"kind": "counted", "count": 1}), true),
+            (json!({"kind": "counted-alias", "count": 1}), true),
+            (json!({"kind": "counted-alias", "count": "one"}), false),
+            (json!({"kind": "counted", "count": "one"}), false),
+            (json!({"kind": "scalar"}), false),
+            (json!("primitive"), true),
+            (json!({"kind": "legacy-wire"}), true),
+        ],
+    );
+    check(
+        "Implicit",
+        &[
+            (json!("primitive"), true),
+            (json!({"kind": "legacy-wire"}), true),
+            (json!({"kind": "new-wire"}), false),
+        ],
+    );
+    check("Count", &[(json!({"kind": "elsewhere", "count": 1}), true)]);
 }
 
 /// The guard bites: a table missing a pair, a spelling its document refuses, a document that is not
