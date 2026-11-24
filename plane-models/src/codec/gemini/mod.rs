@@ -346,7 +346,6 @@ const RESPONSE_DROPS: &[&str] = &[
     "candidates[].groundingMetadata.groundingChunks[].retrievedContext.pageNumber",
     "candidates[].groundingMetadata.groundingSupports[].confidenceScores",
     "candidates[].groundingMetadata.groundingSupports[].renderedParts",
-    "candidates[].groundingMetadata.groundingSupports[].segment.partIndex",
     "candidates[].groundingMetadata.imageSearchQueries",
     "candidates[].groundingMetadata.retrievalMetadata",
     "candidates[].groundingMetadata.searchEntryPoint",
@@ -1314,7 +1313,7 @@ fn map_gemini_finish_reason(finish_reason: &str) -> crate::codec::ir::IrStopReas
 
 /// Map a `promptFeedback.blockReason` to a canonical IR stop reason. A prompt block refuses the
 /// input on content policy, so the well-known reasons surface as `safety` (as candidate-level
-/// `SAFETY` does); any other reason is lowercased so a novel one is surfaced, not dropped.
+/// `SAFETY` does). Other reasons use the generic `Other` stop.
 fn prompt_block_stop_reason(block_reason: &str) -> crate::codec::ir::IrStopReason {
     use crate::codec::ir::IrStopReason as S;
     match block_reason {

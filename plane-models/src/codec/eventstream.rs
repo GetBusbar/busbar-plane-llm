@@ -6,12 +6,9 @@
 //! (CRC-32/ISO-HDLC); the drift test beside this module holds every encoded frame byte-identical to
 //! the frames the host's (now deleted) copy wrote.
 //!
-//! `drain_frames_signaled` is the production decoder: it pulls events and explicit header-only
-//! errors out of ConverseStream and InvokeModel responses. `drain_frames_checked` retains the
-//! event/payload projection for consumers needing only those bytes. Incremental (a trailing partial
-//! frame stays buffered); CRCs are
-//! not validated on decode (a client consuming well-formed AWS frames). `drain_frames` is a
-//! test-only wrapper that discards the consumed-byte count.
+//! `drain_frames_signaled` decodes ordinary events and header-only AWS errors for both production
+//! stream consumers. A trailing partial frame stays buffered. The decoder trusts its input CRCs.
+//! Tests also use event/payload projections of the same decoder.
 //!
 //! The `event_type` is normally the `:event-type` header. A mid-stream modeled exception instead
 //! carries `:message-type: exception` and `:exception-type: <Name>` with no `:event-type`; for those
@@ -43,7 +40,7 @@ use crate::codec::diagnostics::{
     EVENTSTREAM_FRAME_OVERSIZE,
 };
 
-/// Why a [`drain_frames_checked`] pass stopped. The egress reassembler (`StreamTranslate::feed`)
+/// Why a [`drain_frames_signaled`] pass stopped. The egress reassembler (`StreamTranslate::feed`)
 /// keys off this explicit abandonment signal; inferring an abort from an emptied buffer is fragile,
 /// since a clean full drain also leaves it empty.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,7 +189,7 @@ fn drain_frames_signaled_counted(
 #[cfg(test)]
 include!("tests/eventstream_drain_frames_helper.rs");
 
-/// The framing headers `drain_frames_checked` reads: `:event-type`, plus `:message-type` and
+/// The framing headers the production decoder reads: `:event-type`, plus `:message-type` and
 /// `:exception-type` that a modeled-exception frame carries instead. All optional strings, borrowed
 /// from the frame's header block.
 #[derive(Default)]
@@ -330,8 +327,7 @@ fn push_string_header(headers: &mut Vec<u8>, name: &str, value: &str) -> bool {
     true
 }
 
-/// Encode one AWS event-stream message, the exact inverse of one [`drain_frames_checked`]
-/// iteration, with real CRC32 (SDK clients validate both CRCs).
+/// Encode one AWS event-stream message with both CRC32 values required by SDK clients.
 ///
 /// Wire layout:
 /// ```text
