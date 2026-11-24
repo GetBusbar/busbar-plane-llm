@@ -70,13 +70,23 @@ const NOT_TERMINAL: &str = "run has no authoritative terminal snapshot";
 /// An OBS_EVIDENCE is at most this many bytes.
 const EVIDENCE_MAX: usize = 256;
 
+/// Read only the last root id of ordinary provider responses, without retaining their payload.
 fn response_id(body: &[u8]) -> Option<String> {
-    serde_json::from_slice::<serde_json::Value>(body)
-        .ok()?
-        .get("id")?
-        .as_str()
-        .filter(|id| interactions::valid_id(id))
-        .map(str::to_owned)
+    // Preserve the former Value reader's Unicode escapes, private map-key conventions and
+    // recursion boundary. These uncommon responses still pay the original tree allocation cost.
+    if body.iter().any(|byte| matches!(byte, b'\\' | b'$'))
+        || busbar_contract::json::exceeds_max_depth(body, 64)
+    {
+        return serde_json::from_slice::<serde_json::Value>(body)
+            .ok()?
+            .get("id")?
+            .as_str()
+            .filter(|id| interactions::valid_id(id))
+            .map(str::to_owned);
+    }
+    let root = crate::codec::wire::document(body).ok()?;
+    let id = root.member("id")?.str()?.decode();
+    interactions::valid_id(&id).then_some(id)
 }
 
 /// One stored record (`ix/<id>`, `in/<intent>`): the binding a run was created under, which member served
@@ -1181,14 +1191,9 @@ impl Native {
 
     /// A definite rejection releases this create's work, even when it has a predecessor.
     fn release_rejected_create(&mut self, out: &mut impl Writer) -> Result<(), Fail> {
-        if self.create.is_some() && self.found.is_none() {
-            self.release(out)?;
+        if self.create.is_none() {
+            return Ok(());
         }
-        Ok(())
-    }
-
-    /// Release what a create opened when no paid run exists.
-    fn release(&mut self, out: &mut impl Writer) -> Result<(), Fail> {
         if let Some(scope) = self.scope.take() {
             put_scope(out, plane::OBS_CLOSE, Some(&scope), &[])?;
         }
