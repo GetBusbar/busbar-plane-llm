@@ -1519,6 +1519,12 @@ pub fn read_image_response(wire: &[u8]) -> Result<crate::codec::ir::image::Image
     // TODO(cold): the parse refusal carries the decoder's message.
     let v: Value =
         serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
+    let mime_type = match v.get(keys::OUTPUT_FORMAT).and_then(Value::as_str) {
+        Some("jpeg") => Some(keys::IMAGE_JPEG),
+        Some("webp") => Some("image/webp"),
+        Some("png") => Some("image/png"),
+        _ => None,
+    };
     let images: Vec<ImageOutput> = v
         .get(keys::DATA)
         .and_then(Value::as_array)
@@ -1533,6 +1539,7 @@ pub fn read_image_response(wire: &[u8]) -> Result<crate::codec::ir::image::Image
                 ));
             }
             Ok(ImageOutput {
+                mime_type: mime_type.map(str::to_owned),
                 b64: b64.map(str::to_string),
                 url: url.map(str::to_string),
                 revised_prompt: d

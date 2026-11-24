@@ -539,6 +539,22 @@ fn gemini_predict_requests_bytes_only_on_models_that_accept_the_format() {
 }
 
 #[test]
+fn gemini_predict_labels_openai_images_with_the_reported_format() {
+    let port = port();
+    for (format, mime, data) in [
+        ("jpeg", "image/jpeg", "/9j/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAALCAABAAEBAREA/8QAJgABAAAAAAAAAAAAAAAAAAAAABABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAAPwA//9k="),
+        ("webp", "image/webp", "UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA=="),
+    ] {
+        let mut flight = gemini_image_flight(&port);
+        assert_sent_to(&flight.upstream("openai", "gpt-image-1"), IMAGES_PATH);
+        let response = serde_json::json!({"created": 1,"data":[{"b64_json":data}],"output_format":format});
+        let answer = answered(flight, 200, &response.to_string());
+        assert_eq!(answer.status, Some(200));
+        assert_eq!(answer.json()["predictions"],serde_json::json!([{"bytesBase64Encoded":data,"mimeType":mime}]));
+    }
+}
+
+#[test]
 fn gemini_predict_preserves_representable_images_and_empty_arrays() {
     let port = port();
     for (upstream, predictions) in [
