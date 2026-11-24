@@ -236,25 +236,30 @@ fn unknown_stop_reason_degrades_to_other_not_reject() {
     }
 }
 
-/// The Responses API's terminal vocabulary is `status`, not a stop-reason token. An unknown status
-/// is not a completion signal, so it degrades to `stop_reason: None` (still a clean, valid IR — no
-/// reject, no panic).
+/// A buffered answer needs a recognized terminal status before it can be served as complete.
 #[test]
-fn responses_unknown_status_degrades_to_none() {
+fn responses_unknown_terminal_status_returns_a_parse_error() {
     let proto = protocol_for("responses").expect("responses");
     let body = json!({
-        "id": "r", "object": "response", "status": "made_up_status",
-        "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hi"}]}],
-        "usage": {"input_tokens": 1, "output_tokens": 1}
+        "id":"r", "object":"response", "status":"made_up_status",
+        "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}],
+        "usage":{"input_tokens":1,"output_tokens":1}
     });
-    let ir = proto
+    let host = crate::codec::test_host::HOST;
+    let mut wire = tree::shared(&body);
+    let error = proto
         .reader()
-        .read_response(crate::codec::test_host::HOST, &tree::shared(&body))
-        .unwrap_or_else(|e| panic!("responses: unknown status must degrade, not reject: {e:?}"));
+        .read_response(host, &wire)
+        .expect_err("unknown status");
+    assert_eq!(error.provider_signal.as_deref(), Some("ir_parse"));
+    wire["status"] = serde_json::json!("completed");
     assert_eq!(
-        ir.stop_reason, None,
-        "responses: unknown status carries no stop reason; got {:?}",
-        ir.stop_reason
+        proto
+            .reader()
+            .read_response(host, &wire)
+            .expect("completed")
+            .stop_reason,
+        Some(crate::codec::ir::IrStopReason::EndTurn)
     );
 }
 

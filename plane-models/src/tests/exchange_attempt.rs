@@ -103,6 +103,19 @@ fn the_wire_model_is_written_when_it_differs() {
 }
 
 #[test]
+fn relay_rewrites_an_alias_for_mixed_case_json_media_types() {
+    let h = head(&[("content-type", "Application/JSON; charset=utf-8")]);
+    let a = arrived(
+        "/v1/chat/completions",
+        &h,
+        r#"{"model":"gpt-alias","messages":[]}"#,
+    );
+    let r = build(HOST, &a, &h, &shaping(), "p", "gpt-alias").expect("built");
+    let v: Value = tree::read(&r.body);
+    assert_eq!(v["model"], "gpt-4o");
+}
+
+#[test]
 fn a_cross_dialect_request_is_written_in_the_far_ends_dialect() {
     let h = head(&[("content-type", "application/json")]);
     let a = arrived(

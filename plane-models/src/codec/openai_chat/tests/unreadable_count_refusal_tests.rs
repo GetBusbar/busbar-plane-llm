@@ -181,3 +181,94 @@ fn cache_write_tokens_keep_their_own_tier_on_every_path() {
         }
     }
 }
+
+#[test]
+fn cache_write_attribution_round_trips_buffered_and_streamed_chat_output() {
+    let host = crate::codec::test_host::HOST;
+    for wire_usage in [
+        serde_json::json!({"prompt_tokens":100,"completion_tokens":9,
+            "prompt_tokens_details":{"cached_tokens":20,"cache_write_tokens":30,"audio_tokens":4,"text_tokens":90,"image_tokens":6}}),
+        serde_json::json!({"prompt_tokens":0,"completion_tokens":0}),
+        serde_json::json!({"prompt_tokens":0,"completion_tokens":0,
+            "prompt_tokens_details":{"cache_write_tokens":0}}),
+        serde_json::from_str(r#"{"prompt_tokens":18446744073709551646,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":20,"cache_write_tokens":18446744073709551616}}"#).unwrap(),
+        serde_json::json!({"prompt_tokens":100,"completion_tokens":9,
+            "prompt_tokens_details":{"cached_tokens":20,"cache_write_tokens":30,
+                "cache_write_tokens_details":{"ttl_30m_tokens":0,"ttl_12h_tokens":30}}}),
+        serde_json::json!({"prompt_tokens":100,"completion_tokens":9,
+            "prompt_tokens_details":{"cached_tokens":20,"cache_write_tokens":30,
+                "cache_write_tokens_details":{"ttl_30m_tokens":10.125,"ttl_12h_tokens":19.875}}}),
+    ] {
+        let response = OpenAiReader.read_response(host, &chat_body(wire_usage.clone())).unwrap();
+        assert!(response.usage.detail.refused_counts.is_empty());
+        let buffered = openai_writer().write_response(host, &response);
+        let (_, streamed) = openai_writer().write_response_event(host, &IrStreamEvent::MessageDelta {
+            stop_reason: Some(crate::codec::ir::IrStopReason::EndTurn),
+            stop_sequence: None,
+            usage: response.usage.clone(),
+            stop_detail: None,
+        }).expect("usage frame");
+        for output in [&buffered, &streamed] {
+            assert_eq!(output["usage"]["prompt_tokens"], wire_usage["prompt_tokens"]);
+            for key in ["cached_tokens", "cache_write_tokens", "cache_write_tokens_details"] {
+                assert_eq!(
+                    output["usage"]["prompt_tokens_details"].get(key),
+                    wire_usage["prompt_tokens_details"].get(key),
+                    "{key}: {output}"
+                );
+            }
+        }
+        for key in ["audio_tokens", "text_tokens", "image_tokens"] {
+            assert_eq!(buffered["usage"]["prompt_tokens_details"].get(key),
+                wire_usage["prompt_tokens_details"].get(key));
+        }
+        let reread = OpenAiReader.read_response(host, &buffered).unwrap();
+        let events = OpenAiReader.read_response_events(host, "", &streamed,
+            &mut crate::codec::ir::StreamDecodeState::default());
+        let streamed_usage = events.iter().find_map(|event| match event {
+            IrStreamEvent::MessageDelta { usage, .. } => Some(usage),
+            _ => None,
+        }).expect("reread usage");
+        for usage in [&reread.usage, streamed_usage] {
+            assert_eq!(usage.detail.exact_counts, response.usage.detail.exact_counts);
+            assert_eq!(usage.input_tokens, response.usage.input_tokens);
+            assert_eq!(usage.cache_read_input_tokens, response.usage.cache_read_input_tokens);
+            assert_eq!(usage.cache_creation_input_tokens, response.usage.cache_creation_input_tokens);
+            assert!(usage.detail.refused_counts.is_empty());
+        }
+    }
+}
+
+#[test]
+fn legacy_cache_write_zero_is_reported_without_inventing_absent_writes() {
+    let host = crate::codec::test_host::HOST;
+    for writes in [None, Some(0), Some(30)] {
+        let response = crate::codec::ir::IrResponse {
+            usage: crate::codec::ir::IrUsage {
+                cache_creation_input_tokens: writes,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let buffered = openai_writer().write_response(host, &response);
+        let (_, streamed) = openai_writer()
+            .write_response_event(
+                host,
+                &IrStreamEvent::MessageDelta {
+                    stop_reason: Some(crate::codec::ir::IrStopReason::EndTurn),
+                    stop_sequence: None,
+                    usage: response.usage,
+                    stop_detail: None,
+                },
+            )
+            .expect("terminal frame");
+        for output in [&buffered, &streamed] {
+            assert_eq!(
+                output["usage"]["prompt_tokens_details"]
+                    .get("cache_write_tokens")
+                    .and_then(serde_json::Value::as_u64),
+                writes
+            );
+        }
+    }
+}
