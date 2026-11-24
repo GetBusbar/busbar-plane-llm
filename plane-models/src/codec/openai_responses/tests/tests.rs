@@ -4544,7 +4544,7 @@ fn test_writer_open_text_indices_capped() {
         },
     );
     let mut opened = 0usize;
-    for i in 0..(MAX_OPEN_TOOLS + 200) {
+    for i in 0..(crate::codec::ir::MAX_STREAM_BLOCKS + 200) {
         if writer
             .write_response_event(
                 crate::codec::test_host::HOST,
@@ -4560,8 +4560,8 @@ fn test_writer_open_text_indices_capped() {
         }
     }
     assert!(
-        opened <= MAX_OPEN_TOOLS,
-        "writer must open at most MAX_OPEN_TOOLS text items, opened {opened}"
+        opened <= crate::codec::ir::MAX_STREAM_BLOCKS,
+        "writer must open at most crate::codec::ir::MAX_STREAM_BLOCKS text items, opened {opened}"
     );
 }
 
@@ -8156,7 +8156,7 @@ fn writer_accumulators_are_bounded_in_entry_count() {
         raw: None,
         ..Default::default()
     };
-    for index in 0..(MAX_OPEN_TOOLS + 50) {
+    for index in 0..(crate::codec::ir::MAX_STREAM_BLOCKS + 50) {
         writer.append_tool_arguments(index, "{}");
         writer.append_text(index, "hi");
         writer.append_citations(index, std::slice::from_ref(&citation));
@@ -8169,12 +8169,12 @@ fn writer_accumulators_are_bounded_in_entry_count() {
         writer.stream().tool_calls.len()
     );
     assert!(
-        writer.stream().text_accum.len() <= MAX_OPEN_TOOLS,
+        writer.stream().text_accum.len() <= crate::codec::ir::MAX_STREAM_BLOCKS,
         "text_accum grew past the cap: {}",
         writer.stream().text_accum.len()
     );
     assert!(
-        writer.stream().citation_accum.len() <= MAX_OPEN_TOOLS,
+        writer.stream().citation_accum.len() <= crate::codec::ir::MAX_STREAM_BLOCKS,
         "citation_accum grew past the cap: {}",
         writer.stream().citation_accum.len()
     );
@@ -8186,8 +8186,8 @@ fn writer_accumulators_are_bounded_in_entry_count() {
 
     assert_eq!(
         writer.stream().text_accum.len(),
-        MAX_OPEN_TOOLS,
-        "the cap admits exactly MAX_OPEN_TOOLS distinct items"
+        crate::codec::ir::MAX_STREAM_BLOCKS,
+        "the cap admits exactly MAX_STREAM_BLOCKS text items"
     );
 }
 
