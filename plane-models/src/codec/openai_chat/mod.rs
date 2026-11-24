@@ -1210,7 +1210,7 @@ struct OpenAiStream {
     /// block frame to carry the flag, so the writer remembers it.
     refusal_blocks: std::collections::BTreeSet<usize>,
     /// Character coordinates only, retained after close for late citations. The usual single
-    /// text block lives inline; additional anchors are bounded by MAX_OPEN_TOOLS.
+    /// text block lives inline; additional anchors share the MAX_STREAM_BLOCKS lifetime bound.
     text_chars: usize,
     text_overflowed: bool,
     first_text: Option<(usize, ChatTextAnchor)>,
@@ -1307,7 +1307,7 @@ impl OpenAiWriter {
             stream.first_text.as_mut().map(|(_, anchor)| anchor)
         } else if stream.other_text.contains_key(&index) {
             stream.other_text.get_mut(&index)
-        } else if stream.other_text.len() < MAX_OPEN_TOOLS - 1 {
+        } else if stream.other_text.len() < crate::codec::ir::MAX_STREAM_BLOCKS - 1 {
             stream.other_text.insert(index, new);
             return;
         } else {

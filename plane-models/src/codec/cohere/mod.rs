@@ -248,12 +248,22 @@ impl CohereStreamCitations {
             } else {
                 0..0
             };
-            let copies = overlaps.len().max(1);
+            // Binary bounds enclose candidates, including zero-width blocks
+            // between covered text blocks. Only positive intersections own a copy.
+            let ranges = &self.ranges;
+            let overlaps = overlaps.filter(|&position| {
+                let base = position
+                    .checked_sub(1)
+                    .map_or(0, |previous| ranges[previous].1);
+                span.is_some_and(|(start, stop)| start.max(base) < stop.min(ranges[position].1))
+            });
+            let covered = overlaps.clone().count();
+            let copies = covered.max(1);
             self.budget.charge(
                 cohere_citation_cost(&citation)?.saturating_mul(copies),
                 copies,
             )?;
-            if overlaps.is_empty() {
+            if covered == 0 {
                 out.push(IrStreamEvent::BlockDelta {
                     index: first,
                     delta: IrDelta::CitationsDelta(vec![citation]),
@@ -472,14 +482,17 @@ fn attach_cohere_citations(
         let overlaps = span
             .map(|(start, stop)| cohere_citation_overlap(&ranges, start, stop))
             .unwrap_or(&[]);
-        let copies = overlaps.len().max(1);
+        let overlaps = overlaps.iter().filter(|range| {
+            span.is_some_and(|(start, stop)| start.max(range.base) < stop.min(range.end))
+        });
+        let copies = overlaps.clone().count().max(1);
         budget.charge(
             cohere_citation_cost(&citation)?.saturating_mul(copies),
             copies,
         )?;
         // Account for replacement quoted text before cloning any citation metadata.
         if let Some((start, stop)) = span {
-            for range in overlaps {
+            for range in overlaps.clone() {
                 if start < range.base || stop > range.end {
                     let left = (start.max(range.base) - range.base) as usize;
                     let right = (stop.min(range.end) - range.base) as usize;
@@ -489,7 +502,7 @@ fn attach_cohere_citations(
         }
         let mut attached = false;
         if let Some((start, stop)) = span {
-            for range in cohere_citation_overlap(&ranges, start, stop) {
+            for range in overlaps {
                 let IrBlock::Text {
                     text, citations, ..
                 } = &mut blocks[range.block]

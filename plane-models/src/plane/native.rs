@@ -70,15 +70,17 @@ const NOT_TERMINAL: &str = "run has no authoritative terminal snapshot";
 /// An OBS_EVIDENCE is at most this many bytes.
 const EVIDENCE_MAX: usize = 256;
 
+/// Keep serde's Unicode, private map-key and recursion semantics on their compatibility path.
+/// Ordinary JSON escapes and dollar signs in generated text do not require a payload tree.
 fn response_id_needs_tree(body: &[u8]) -> bool {
-    body.iter().any(|byte| matches!(byte, b'\\' | b'$'))
-        || busbar_contract::json::exceeds_max_depth(body, 64)
+    body.iter().enumerate().any(|(at, byte)| {
+        (*byte == b'\\' && body.get(at + 1) == Some(&b'u'))
+            || (*byte == b'$' && body[at..].starts_with(b"$serde_json::private::"))
+    }) || busbar_contract::json::exceeds_max_depth(body, 64)
 }
 
 /// Read only the last root id of ordinary provider responses, without retaining their payload.
 fn response_id(body: &[u8]) -> Option<String> {
-    // Preserve the former Value reader's Unicode escapes, private map-key conventions and
-    // recursion boundary. These uncommon responses still pay the original tree allocation cost.
     if response_id_needs_tree(body) {
         return serde_json::from_slice::<serde_json::Value>(body)
             .ok()?
@@ -985,7 +987,7 @@ impl Native {
     }
 
     /// Accept the provider head before reading (or losing) any of its error body.
-    fn accept_head(&mut self, bytes: &[u8], _out: &mut impl Writer) -> Result<(), Fail> {
+    fn accept_head(&mut self, bytes: &[u8], out: &mut impl Writer) -> Result<(), Fail> {
         let head = super::head_of(bytes)?;
         self.status = head.status;
         self.fields = head
@@ -998,9 +1000,10 @@ impl Native {
             })
             .map(|(n, v)| ((*n).to_owned(), v.to_vec()))
             .collect();
-        if !(200..300).contains(&self.status) {
+        if self.status >= 300 {
             // A provider error is the provider's own answer, read whole.
             self.stream = None;
+            self.release_rejected_create(out)?;
         }
         Ok(())
     }
@@ -1200,7 +1203,7 @@ impl Native {
 
     /// A definite rejection releases this create's work, even when it has a predecessor.
     fn release_rejected_create(&mut self, out: &mut impl Writer) -> Result<(), Fail> {
-        if self.create.is_none() {
+        if self.status < 300 || self.create.is_none() {
             return Ok(());
         }
         if let Some(scope) = self.scope.take() {
