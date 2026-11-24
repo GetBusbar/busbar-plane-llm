@@ -2102,21 +2102,22 @@ fn classify_faults(
     still_red: &mut BTreeSet<usize>,
     unexpected: &mut Vec<String>,
 ) {
-    let listed: Vec<usize> = reds
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.label == label && r.case == case)
-        .filter(|(_, r)| {
-            faults
-                .iter()
-                .any(|f| f.check == r.check && f.why.contains(&r.words))
-        })
-        .map(|(i, _)| i)
-        .collect();
-    if listed.is_empty() {
-        unexpected.push(format!("{} {}", label, case));
+    for fault in faults {
+        let mut matched = false;
+        for (i, red) in reds.iter().enumerate() {
+            if red.label == label
+                && red.case == case
+                && red.check == fault.check
+                && fault.why.contains(&red.words)
+            {
+                still_red.insert(i);
+                matched = true;
+            }
+        }
+        if !matched {
+            unexpected.push(format!("{label} {case} [{}] {}", fault.check, fault.why));
+        }
     }
-    still_red.extend(listed);
 }
 
 #[test]
