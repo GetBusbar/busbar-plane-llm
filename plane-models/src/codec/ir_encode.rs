@@ -46,7 +46,7 @@ pub fn parse_image_url(url: &str) -> crate::codec::ir::IrImageSource {
 }
 
 /// Signal that this egress dialect cannot express [`crate::codec::ir::IrTool::strict`], naming the
-/// tools whose strict-schema guarantee is dropped.
+/// tools whose explicit strict setting is omitted.
 pub fn warn_dropped_tool_strict<'a, I>(tools: I, egress: &'static str)
 where
     I: IntoIterator<Item = &'a crate::codec::ir::IrTool>,
@@ -61,9 +61,7 @@ where
         crate::codec::drops::STRICT,
         &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
         [egress = %egress, tools = %named,],
-        "dropping `tools[].strict` on this egress: the target protocol has no per-tool strict-schema \
-         flag, so the model's arguments are NO LONGER GUARANTEED to conform to the tool schema. \
-         Validate tool arguments on this route, or pin the request to an openai/responses lane"
+        "dropping explicit `tools[].strict` settings for these tools; the target applies its own schema validation policy"
     );
 }
 
