@@ -146,6 +146,14 @@ const TOOL_OUTPUT_AUDIO: IrBlockSource = IrBlockSource {
     path: "input[].type=function_call_output.output[].type=input_audio",
 };
 
+/// A file attachment may contain audio or video bytes while retaining its original file carrier.
+pub(super) fn is_input_file(origin: Option<&IrBlockOrigin>) -> bool {
+    origin.and_then(|o| o.source).is_some_and(|source| {
+        source.dialect == VENDOR_NAME
+            && (source.path == MESSAGE_FILE.path || source.path == TOOL_OUTPUT_FILE.path)
+    })
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum PartSite {
     Message,

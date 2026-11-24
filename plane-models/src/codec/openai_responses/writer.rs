@@ -396,7 +396,8 @@ impl ResponsesWriter {
                             crate::codec::ir::IrBlock::Media {
                                 kind, source, name, ..
                             } => {
-                                let Some(part) = input_file_part(*kind, source, name.as_deref())
+                                let Some(part) =
+                                    input_file_part(*kind, source, name.as_deref(), origin)
                                 else {
                                     continue;
                                 };
@@ -1618,8 +1619,9 @@ fn input_file_part(
     kind: crate::codec::ir::IrMediaKind,
     source: &crate::codec::ir::IrImageSource,
     name: Option<&str>,
+    origin: Option<&crate::codec::ir::IrBlockOrigin>,
 ) -> Option<Value> {
-    if kind != crate::codec::ir::IrMediaKind::Document {
+    if kind != crate::codec::ir::IrMediaKind::Document && !origin::is_input_file(origin) {
         crate::codec::drops::writer_drop!(
             crate::codec::drops::block(kind.as_str()),
             &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
@@ -1694,16 +1696,22 @@ fn function_call_output_item(
              function_call_output has no tool error field"
         );
     }
+    let children = origin
+        .map(|origin| origin.children.as_slice())
+        .unwrap_or_default();
     json!({
         (keys::TYPE): FUNCTION_CALL_OUTPUT,
         (CALL_ID): tool_use_id,
-        (keys::OUTPUT): function_call_output_value(content)
+        (keys::OUTPUT): function_call_output_value(content, children)
     })
 }
 
 /// A `ToolResult`'s content as the `function_call_output.output` value (RSP-10): a string, or an
 /// array of `input_text` / `input_image` / `input_file` parts.
-fn function_call_output_value(content: &[crate::codec::ir::IrBlock]) -> Value {
+fn function_call_output_value(
+    content: &[crate::codec::ir::IrBlock],
+    origins: &[crate::codec::ir::IrBlockOrigin],
+) -> Value {
     let text_of = |b: &crate::codec::ir::IrBlock| -> Option<String> {
         match b {
             crate::codec::ir::IrBlock::Text { text, .. } => Some(text.clone()),
@@ -1730,7 +1738,12 @@ fn function_call_output_value(content: &[crate::codec::ir::IrBlock]) -> Value {
             }
             crate::codec::ir::IrBlock::Media {
                 kind, source, name, ..
-            } => parts.extend(input_file_part(*kind, source, name.as_deref())),
+            } => parts.extend(input_file_part(
+                *kind,
+                source,
+                name.as_deref(),
+                origins.get(block_index),
+            )),
             other => {
                 if let Some(text) = text_of(other) {
                     parts

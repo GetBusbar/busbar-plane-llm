@@ -787,18 +787,7 @@ fn read_openai_block(block_val: &serde_json::Value) -> Result<crate::codec::ir::
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
             {
-                Some(data_uri)
-                    if data_uri.starts_with("data:")
-                        || data_uri.starts_with("https://")
-                        || data_uri.starts_with("http://") =>
-                {
-                    super::ir_encode::parse_image_url(data_uri)
-                }
-
-                Some(bare_base64) => crate::codec::ir::IrImageSource::Base64 {
-                    media_type: file_media_type_from_name(name.as_deref()).to_string(),
-                    data: bare_base64.to_string(),
-                },
+                Some(data) => openai_file_data(data, name.as_deref()),
                 None => {
                     let file_id = file_obj
                         .get(keys::FILE_ID)
@@ -843,6 +832,18 @@ fn read_openai_block(block_val: &serde_json::Value) -> Result<crate::codec::ir::
         }
 
         _ => Err(ir_parse_error()),
+    }
+}
+
+/// Decode attachment bytes from the shared OpenAI Chat and Responses file-data field.
+pub(super) fn openai_file_data(data: &str, name: Option<&str>) -> crate::codec::ir::IrImageSource {
+    if data.starts_with("data:") || data.starts_with("https://") || data.starts_with("http://") {
+        super::ir_encode::parse_image_url(data)
+    } else {
+        crate::codec::ir::IrImageSource::Base64 {
+            media_type: file_media_type_from_name(name).into(),
+            data: data.into(),
+        }
     }
 }
 

@@ -240,6 +240,86 @@ fn ir11_hosted_tools_cross_the_seam() {
     assert!(ir.tools[0].hosted.is_some());
 }
 
+#[test]
+fn dated_web_search_tools_translate_across_the_responses_seam() {
+    for (kind, native_kind) in [
+        ("web_search_2025_08_26", "web_search_2025_08_26"),
+        (
+            "web_search_preview_2025_03_11",
+            "web_search_preview_2025_03_11",
+        ),
+        ("web_search_preview", "web_search"),
+        ("web_search", "web_search"),
+    ] {
+        let body = serde_json::json!({"model":"gpt","input":"hi","tools":[{"type":kind}]});
+        assert_eq!(
+            seam("gemini", &body)["tools"],
+            serde_json::json!([{"googleSearch":{}}])
+        );
+        let ir = ResponsesReader.read_request(&body).expect("read");
+        let native = ResponsesWriter.write_request(crate::codec::test_host::HOST, &ir);
+        assert_eq!(native["tools"], serde_json::json!([{"type":native_kind}]));
+    }
+    for tool in [
+        serde_json::json!({"type":"web_search_future"}),
+        serde_json::json!({"type":"web_search_2025_08_26","future_option":true}),
+    ] {
+        let ir = ResponsesReader
+            .read_request(&serde_json::json!({"model":"gpt","input":"hi","tools":[tool]}))
+            .expect("read");
+        assert!(ir.hosted_tools.is_empty());
+        assert!(ir.tools[0].hosted.is_some());
+    }
+}
+
+#[test]
+fn responses_input_file_carriers_survive_messages_and_tool_outputs() {
+    let file = |name: &str, data: &str| {
+        serde_json::json!({
+            "type":"input_file", "filename":name, "file_data":data
+        })
+    };
+    let bare = file("clip.WAV", "UklGRg==");
+    let explicit = file("clip.bin", "data:audio/mpeg;base64,AQID");
+    let url = serde_json::json!({"type":"input_file","file_url":"https://example.org/doc.pdf"});
+    let handle = serde_json::json!({"type":"input_file","file_id":"file-1"});
+    let inputs = serde_json::json!([bare, explicit, url, handle]);
+    let body = serde_json::json!({"model":"gpt","input":[
+        {"role":"user","content":inputs},
+        {"type":"function_call","call_id":"c","name":"files","arguments":"{}"},
+        {"type":"function_call_output","call_id":"c","output":inputs}
+    ]});
+    let ir = ResponsesReader
+        .read_request(&body)
+        .expect("read native files");
+    let out = ResponsesWriter.write_request(crate::codec::test_host::HOST, &ir);
+    let expected = serde_json::json!([
+        file("clip.WAV", "data:audio/wav;base64,UklGRg=="),
+        explicit,
+        url,
+        handle
+    ]);
+    assert_eq!(out["input"][0]["content"], expected);
+    assert_eq!(out["input"][2]["output"], expected);
+}
+
+#[test]
+fn foreign_audio_keeps_the_responses_writer_drop_policy() {
+    let gemini = crate::codec::proto_codec::protocol_for("gemini").expect("Gemini codec");
+    let body = serde_json::json!({"contents":[{"role":"user","parts":[
+        {"text":"context"}, {"inlineData":{"mimeType":"audio/wav","data":"UklGRg=="}}
+    ]}]});
+    let req = gemini
+        .reader()
+        .read_request(&body)
+        .expect("read Gemini audio");
+    let out = ResponsesWriter.write_request(crate::codec::test_host::HOST, &req);
+    assert_eq!(
+        out["input"][0]["content"],
+        serde_json::json!([{"type":"input_text","text":"context"}])
+    );
+}
+
 /// IR-02: an assistant-history refusal part goes back as a refusal part.
 #[test]
 fn ir02_request_history_refusal_stays_a_refusal() {
