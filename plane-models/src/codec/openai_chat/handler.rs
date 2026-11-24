@@ -608,7 +608,7 @@ leaf_op! {
     ) -> Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault> {
         let value: Value = crate::codec::json::legacy::parse(body)
             .map_err(|_| crate::codec::cells::UsageTapFault::Decode)?;
-        Ok(read_embeddings_usage(&value))
+        Ok(read_embeddings_usage(value.get(keys::USAGE)).map(|usage| usage.to_token_usage()))
     }
     fn recover_response_billing(
         &self,
@@ -616,7 +616,7 @@ leaf_op! {
         body: &[u8],
     ) -> Option<busbar_contract::billing::Billing> {
         let value: Value = crate::codec::json::legacy::parse(body).ok()?;
-        read_embeddings_usage(&value).map(busbar_contract::billing::Billing::Tokens)
+        read_embeddings_usage(value.get(keys::USAGE)).map(|usage| Billing::Tokens(usage.to_token_usage()))
     }
 
 }
@@ -723,8 +723,14 @@ pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
         model: r.model.as_deref(),
         object: super::LIST,
         usage: r.usage.as_ref().map(|u| EmbeddingsUsageWire {
-            prompt_tokens: crate::codec::usage_count::wire_token_count(u, "input", u.input),
-            total_tokens: crate::codec::usage_count::wire_token_total(u),
+            prompt_tokens: match r.prompt_count_refused {
+                Some(true) => Value::Null,
+                Some(false) => {
+                    crate::codec::usage_count::wire_known_token_sum(u, &["input"], u.input)
+                }
+                None => crate::codec::usage_count::wire_token_count(u, "input", u.input),
+            },
+            total_tokens: r.stated_token_total.wire_total(u),
         }),
     };
     WireBody::json(SlabBytes::from(
@@ -1358,7 +1364,7 @@ pub fn read_embeddings_response(
         })
         .collect::<Result<Vec<_>, CodecError>>()?;
 
-    let usage = read_embeddings_usage(&v);
+    let usage = read_embeddings_usage(v.get(keys::USAGE));
     Ok(EmbeddingsResp {
         model: v
             .get(keys::MODEL)
@@ -1366,17 +1372,37 @@ pub fn read_embeddings_response(
             .map(str::to_string),
         object_kind: Some(super::LIST.into()),
         embeddings,
-        usage,
+        usage: usage
+            .as_ref()
+            .map(crate::codec::ir::IrUsage::to_token_usage),
+        prompt_count_refused: usage.as_ref().map(|u| u.detail.token_count_refusals.input),
+        stated_token_total: usage.map_or(StatedTokenTotal::Absent, |u| u.detail.stated_token_total),
         ..Default::default()
     })
 }
 
-fn read_embeddings_usage(v: &Value) -> Option<busbar_contract::billing::TokenUsage> {
-    crate::codec::usage_count::token_usage(
+/// A complete root usage member can survive a cut before the containing embedding answer ends.
+pub(crate) fn truncated_embeddings_usage(
+    prefix: &[u8],
+) -> Option<busbar_contract::billing::TokenUsage> {
+    let usage = crate::codec::usage_tail::isolate_tail_usage_object(prefix, b"\"usage\"")?;
+    read_embeddings_usage(Some(&usage)).map(|u| u.to_token_usage())
+}
+
+fn read_embeddings_usage(usage: Option<&Value>) -> Option<crate::codec::ir::IrUsage> {
+    use crate::codec::usage_count::{
+        read_usage, stated_total_note, CountRead, CountSlot, UsageCount,
+    };
+    const COUNTS: &[UsageCount] = &[(CountSlot::Input, CountRead::Zero(&[super::PROMPT_TOKENS]))];
+    let usage = usage?;
+    let mut measured = read_usage(super::VENDOR_NAME, Some(usage), COUNTS).ok()?;
+    measured.detail.usage_identity_note = stated_total_note(
         super::VENDOR_NAME,
-        v.get(keys::USAGE),
-        &[(super::PROMPT_TOKENS, busbar_contract::records::UNIT_INPUT)],
-    )
+        "openai.embeddings.usage",
+        usage.get(keys::TOTAL_TOKENS),
+        &mut measured,
+    );
+    Some(measured)
 }
 
 /// Wire -> concrete `ImageReq` parse, extracted from the `OperationHandler::read_request`

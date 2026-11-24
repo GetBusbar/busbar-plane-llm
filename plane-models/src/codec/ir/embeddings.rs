@@ -162,6 +162,10 @@ pub struct EmbeddingsResp {
     /// embedding per request, in request order.
     pub gemini_batch_count: Option<usize>,
     pub usage: Option<TokenUsage>,
+    /// The source's stated token total, independent of its itemized prompt.
+    pub stated_token_total: crate::codec::ir::StatedTokenTotal,
+    /// Whether the reported prompt count was unreadable. None means only billing was supplied.
+    pub prompt_count_refused: Option<bool>,
     pub extra: SourceScopedExtra,
 }
 
