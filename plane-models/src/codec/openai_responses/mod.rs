@@ -460,7 +460,7 @@ fn build_responses_usage(usage: &crate::codec::ir::IrUsage) -> Value {
         (keys::OUTPUT_TOKENS_DETAILS): {
             (keys::REASONING_TOKENS): usage.detail.reasoning_tokens.unwrap_or(0),
         },
-        "total_tokens": wire_total(usage, &["input", "output", "cache_read", "cache_write"], total),
+        "total_tokens": wire_total(usage, crate::codec::ir::RESPONSES_TOTAL_TOKEN_CLASSES, total),
     });
     use crate::codec::ir::open_class::{CACHE_WRITE_12H_CLASS, CACHE_WRITE_30M_CLASS};
     if usage.detail.exact_counts.as_ref().is_some_and(|e| {
