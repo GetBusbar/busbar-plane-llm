@@ -57,13 +57,14 @@ pub struct MediaBlob {
 }
 
 /// A single generated image. `b64` and `url` may both be present and are both kept (some upstreams
-/// return a URL, others a bucket URI); the other fields are upstream extras kept for round-trip.
+/// return a URL, others a bucket URI). Codec support for the optional metadata varies by dialect.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImageOutput {
     pub b64: Option<String>,
     pub url: Option<String>,
     pub mime_type: Option<String>,
     pub revised_prompt: Option<String>,
+    /// Reserved image-result metadata. Current response codecs leave these fields unset.
     pub seed: Option<u64>,
     pub finish_reason: Option<String>,
 }

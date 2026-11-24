@@ -217,11 +217,28 @@ fn two_parts() -> Value {
 
 #[test]
 fn buffered_grounding_offsets_are_utf8_bytes_inside_the_named_part() {
+    let mut candidate = two_parts();
+    candidate["groundingMetadata"]["groundingSupports"][0]["confidenceScores"] = json!([0.9]);
+    let body = json!({"candidates":[candidate]});
+    let dropped = GeminiReader
+        .grammar()
+        .response_carried
+        .expect("Gemini response map")
+        .unmapped("", &body);
+    assert!(
+        !dropped
+            .iter()
+            .any(|path| path.ends_with(".segment.partIndex")),
+        "{dropped:?}"
+    );
+    assert!(
+        dropped
+            .iter()
+            .any(|path| path.ends_with(".confidenceScores")),
+        "{dropped:?}"
+    );
     let response = GeminiReader
-        .read_response(
-            crate::codec::test_host::HOST,
-            &json!({"candidates":[two_parts()]}),
-        )
+        .read_response(crate::codec::test_host::HOST, &body)
         .expect("buffered answer");
     let texts: Vec<_> = response
         .content

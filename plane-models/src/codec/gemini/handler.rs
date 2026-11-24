@@ -257,7 +257,7 @@ pub fn write_transcription_response(r: &crate::codec::ir::audio::TranscriptionRe
 }
 
 /// Gemini speech (TTS): `models/{id}:generateContent` with `responseModalities: [AUDIO]`. It returns
-/// inline base64 PCM; a raw-binary body (mock/other) is wrapped verbatim.
+/// inline base64 audio in its JSON response.
 struct GeminiSpeech;
 
 leaf_op! {
