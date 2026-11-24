@@ -121,6 +121,12 @@ fn bedrock_binary_eventstream_round_trip_byte_exact() {
         br#"{"usage":{"inputTokens":31,"outputTokens":12},"metrics":{"latencyMs":5}}"#,
     ));
 
+    let mut aligned = StreamTranslate::new_same_proto("bedrock").unwrap();
+    assert!(matches!(
+        aligned.feed_borrowed(crate::codec::test_host::HOST, &input),
+        std::borrow::Cow::Borrowed(bytes) if bytes.as_ptr() == input.as_ptr() && bytes.len() == input.len()
+    ));
+
     let mid = input.len() / 2;
     let (out, t) = run_same_proto("bedrock", &[&input[..mid], &input[mid..]]);
     assert_eq!(

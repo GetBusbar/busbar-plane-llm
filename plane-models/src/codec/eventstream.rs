@@ -68,24 +68,25 @@ pub fn drain_frames_checked(
 }
 
 /// A decoded frame retaining an explicit AWS error independently of its optional JSON payload.
-pub(crate) struct DecodedFrame {
-    pub event_type: String,
-    pub payload: Vec<u8>,
-    pub error: Option<FrameError>,
+pub(crate) struct DecodedFrame<'a> {
+    pub event_type: std::borrow::Cow<'a, str>,
+    pub payload: &'a [u8],
+    pub error: Option<FrameError<'a>>,
 }
 
 /// `:message-type: error` is a failure even when its code is unknown or absent.
-pub(crate) struct FrameError {
-    pub code: Option<String>,
-    pub message: Option<String>,
+pub(crate) struct FrameError<'a> {
+    pub code: Option<&'a str>,
+    pub message: Option<&'a str>,
 }
 
 /// The production decoder, retaining the header-only error signal for both stream consumers.
 pub(crate) fn drain_frames_signaled(
     buf: &mut Vec<u8>,
-    consumed_sink: Option<&mut Vec<u8>>,
-) -> (Vec<DecodedFrame>, DrainStatus, usize) {
-    drain_frames_signaled_counted(buf, consumed_sink, &mut DrainWork::default())
+    chunk: &[u8],
+    visit: impl FnMut(&[u8], DecodedFrame<'_>),
+) -> (DrainStatus, usize) {
+    drain_frames_signaled_counted(buf, chunk, visit, &mut DrainWork::default())
 }
 
 /// The work one drain pass did on its buffer, counted where done: the measure the complexity test
@@ -122,31 +123,43 @@ fn clear_all(buf: &mut Vec<u8>, work: &mut DrainWork) {
 #[cfg(test)]
 pub(crate) fn drain_frames_counted(
     buf: &mut Vec<u8>,
-    consumed_sink: Option<&mut Vec<u8>>,
+    mut consumed_sink: Option<&mut Vec<u8>>,
     work: &mut DrainWork,
 ) -> (Vec<(String, Vec<u8>)>, DrainStatus, usize) {
-    let (frames, status, consumed) = drain_frames_signaled_counted(buf, consumed_sink, work);
-    (
-        frames
-            .into_iter()
-            .map(|f| (f.event_type, f.payload))
-            .collect(),
-        status,
-        consumed,
-    )
+    let mut frames = Vec::new();
+    let (status, consumed) = drain_frames_signaled_counted(
+        buf,
+        &[],
+        |wire, frame| {
+            if let Some(sink) = consumed_sink.as_deref_mut() {
+                sink.extend_from_slice(wire);
+            }
+            frames.push((frame.event_type.into_owned(), frame.payload.to_vec()));
+        },
+        work,
+    );
+    (frames, status, consumed)
 }
 
 fn drain_frames_signaled_counted(
     buf: &mut Vec<u8>,
-    mut consumed_sink: Option<&mut Vec<u8>>,
+    chunk: &[u8],
+    mut visit: impl FnMut(&[u8], DecodedFrame<'_>),
     work: &mut DrainWork,
-) -> (Vec<DecodedFrame>, DrainStatus, usize) {
-    let mut out = Vec::new();
+) -> (DrainStatus, usize) {
+    // A chunk on a frame boundary is already contiguous. Only a split frame needs reassembly.
+    let fresh = buf.is_empty();
+    let bytes = if fresh {
+        chunk
+    } else {
+        buf.extend_from_slice(chunk);
+        buf.as_slice()
+    };
     let mut status = DrainStatus::Ok;
 
     let mut pos = 0usize;
     loop {
-        let rem = &buf[pos..];
+        let rem = &bytes[pos..];
         if rem.len() < PRELUDE_LEN {
             break;
         }
@@ -166,27 +179,30 @@ fn drain_frames_signaled_counted(
         let headers = &rem[PRELUDE_LEN..PRELUDE_LEN + headers_len];
         let parsed = parse_frame_headers(headers);
         let event_type = event_type_from_headers(&parsed);
-        let error = (parsed.message_type == Some(MSG_TYPE_ERROR)).then(|| frame_error(&parsed));
-        let payload = rem[PRELUDE_LEN + headers_len..total_len - CRC_BYTES].to_vec();
-        out.push(DecodedFrame {
-            event_type,
-            payload,
-            error,
+        let error = (parsed.message_type == Some(MSG_TYPE_ERROR)).then_some(FrameError {
+            code: parsed.error_code,
+            message: parsed.error_message,
         });
-
-        if let Some(sink) = consumed_sink.as_deref_mut() {
-            sink.extend_from_slice(&rem[..total_len]);
-        }
+        let payload = &rem[PRELUDE_LEN + headers_len..total_len - CRC_BYTES];
+        visit(
+            &rem[..total_len],
+            DecodedFrame {
+                event_type,
+                payload,
+                error,
+            },
+        );
         pos += total_len;
         work.frames += 1;
         work.scanned += total_len;
     }
 
     match status {
+        DrainStatus::Ok if fresh => buf.extend_from_slice(&chunk[pos..]),
         DrainStatus::Ok => consume_front(buf, pos, work),
         DrainStatus::MalformedPrelude => clear_all(buf, work),
     }
-    (out, status, pos)
+    (status, pos)
 }
 
 #[cfg(test)]
@@ -204,29 +220,22 @@ struct FrameHeaders<'a> {
     error_message: Option<&'a str>,
 }
 
-/// The explicit AWS error a `:message-type: error` frame carries, owned past its frame.
-fn frame_error(parsed: &FrameHeaders<'_>) -> FrameError {
-    // TODO(cold): an error frame's code and message outlive the drained buffer.
-    FrameError {
-        code: parsed.error_code.map(str::to_string),
-        message: parsed.error_message.map(str::to_string),
-    }
-}
-
 #[cfg(test)]
 include!("tests/eventstream_event_type_for_frame_helper.rs");
 
-fn event_type_from_headers(parsed: &FrameHeaders<'_>) -> String {
+fn event_type_from_headers<'a>(parsed: &FrameHeaders<'a>) -> std::borrow::Cow<'a, str> {
     let token = match parsed.message_type {
         Some(MSG_TYPE_ERROR) => parsed.error_code.map(bare_error_token),
         Some(MSG_TYPE_EXCEPTION) => parsed.exception_type.map(bare_error_token),
         _ => None,
     };
-    let mut event_type = String::from(token.or(parsed.event_type).unwrap_or_default());
-    if token.is_some() {
-        lowercase_first(&mut event_type);
+    if let Some(token) = token {
+        let mut name = token.to_owned();
+        lowercase_first(&mut name);
+        name.into()
+    } else {
+        parsed.event_type.unwrap_or_default().into()
     }
-    event_type
 }
 
 /// An AWS failure-name header (`:exception-type` or `:error-code`) without its namespace /

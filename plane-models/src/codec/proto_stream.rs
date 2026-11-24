@@ -811,7 +811,7 @@ impl StreamTranslate {
             self.started_at = host.monotonic_ns();
         }
         if self.egress_eventstream {
-            return Cow::Owned(self.feed_eventstream(host, chunk));
+            return self.feed_eventstream(host, chunk);
         }
 
         let mut buf = std::mem::take(&mut self.buf);
@@ -847,99 +847,114 @@ impl StreamTranslate {
     /// Egress is binary AWS event-stream framing (Bedrock ConverseStream). The event name is in the
     /// `:event-type` header, not the payload; the Bedrock reader keys off a `type` field, so the
     /// header is folded into the payload.
-    fn feed_eventstream(
+    fn feed_eventstream<'a>(
         &mut self,
         host: &dyn crate::codec::cells::CodecHost,
-        chunk: &[u8],
-    ) -> Vec<u8> {
-        self.buf.extend_from_slice(chunk);
-        let mut out: Vec<u8> = Vec::new();
+        chunk: &'a [u8],
+    ) -> Cow<'a, [u8]> {
+        let mut buf = std::mem::take(&mut self.buf);
+        let borrow_wire = self.same_proto && buf.is_empty();
+        let mut out = Vec::new();
+        let (status, consumed) =
+            crate::codec::eventstream::drain_frames_signaled(&mut buf, chunk, |wire, frame| {
+                if self.same_proto && !borrow_wire {
+                    out.extend_from_slice(wire);
+                }
+                if !self.aborted {
+                    self.read_eventstream_frame(host, frame, &mut out);
+                }
+            });
+        if !self.aborted {
+            self.buf = buf;
+            if status == crate::codec::eventstream::DrainStatus::MalformedPrelude
+                || self.buf.len() > Self::MAX_BUF
+            {
+                self.abort();
+            }
+        }
+        if borrow_wire {
+            Cow::Borrowed(&chunk[..consumed])
+        } else {
+            Cow::Owned(out)
+        }
+    }
 
-        let (frames, status, _valid_consumed) = crate::codec::eventstream::drain_frames_signaled(
-            &mut self.buf,
-            if self.same_proto {
-                Some(&mut out)
-            } else {
-                None
-            },
-        );
-        for frame in frames {
-            let crate::codec::eventstream::DecodedFrame {
-                event_type,
-                payload,
-                error,
-            } = frame;
-            if let Some(error) = error {
-                // TODO(cold): an AWS error frame with no code or message still names its failure.
-                let err = IrError {
-                    class: crate::codec::bedrock::stream_error_class(&event_type),
-                    provider_signal: error
+    fn read_eventstream_frame(
+        &mut self,
+        host: &dyn crate::codec::cells::CodecHost,
+        frame: crate::codec::eventstream::DecodedFrame<'_>,
+        out: &mut Vec<u8>,
+    ) {
+        let crate::codec::eventstream::DecodedFrame {
+            event_type,
+            payload,
+            error,
+        } = frame;
+        if let Some(error) = error {
+            // TODO(cold): an AWS error frame with no code or message still names its failure.
+            let err = IrError {
+                class: crate::codec::bedrock::stream_error_class(&event_type),
+                provider_signal: Some(
+                    error
                         .message
                         .or(error.code)
-                        .or_else(|| Some("AWS event-stream error".to_string())),
-                    retry_after: None,
-                };
-                if self.same_proto {
-                    self.upstream_error = true;
-                    self.terminal_error = err.provider_signal.map(Cow::Owned);
-                } else {
-                    self.translate_ir_event(
-                        host,
-                        self.ingress.name_static(),
-                        crate::codec::ir::IrStreamEvent::Error(err),
-                        &mut out,
-                    );
-                }
-                continue;
-            }
-
-            if !self.egress.reader().reads_eventstream_event(&event_type) {
-                if !self.same_proto {
-                    let seam = crate::codec::drops::Seam {
-                        direction: crate::codec::drops::Direction::Response,
-                        ingress: self.ingress.name_static(),
-                        egress: self.egress.name_static(),
-                    };
-                    // The header alone names this loss; future payloads need not be JSON.
-                    crate::codec::drops::scope_more(seam, &mut self.decode.dropped, || {
-                        crate::codec::drops::note(crate::codec::drops::Dropped::new(
-                            event_type,
-                            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                            crate::codec::drops::UNMAPPED_ANSWER_MEMBER,
-                        ));
-                    });
-                }
-                continue;
-            }
-            if self.same_proto && !self.egress.reader().same_proto_reads(&event_type, &payload) {
-                continue;
-            }
-            let Ok(mut data) = serde_json::from_slice::<serde_json::Value>(&payload) else {
-                if !self.same_proto {
-                    self.abort();
-                    break;
-                }
-                continue;
+                        .unwrap_or("AWS event-stream error")
+                        .to_owned(),
+                ),
+                retry_after: None,
             };
-            if let Some(obj) = data.as_object_mut() {
-                obj.insert(
-                    "type".to_string(),
-                    serde_json::Value::String(event_type.clone()),
+            if self.same_proto {
+                self.upstream_error = true;
+                self.terminal_error = err.provider_signal.map(Cow::Owned);
+            } else {
+                self.translate_ir_event(
+                    host,
+                    self.ingress.name_static(),
+                    crate::codec::ir::IrStreamEvent::Error(err),
+                    out,
                 );
             }
-            if self.same_proto {
-                self.extract_usage_only(host, &event_type, &data);
-            } else {
-                self.translate_event(host, &event_type, &data, &mut out);
-            }
+            return;
         }
 
-        if status == crate::codec::eventstream::DrainStatus::MalformedPrelude
-            || self.buf.len() > Self::MAX_BUF
-        {
-            self.abort();
+        if !self.egress.reader().reads_eventstream_event(&event_type) {
+            if !self.same_proto {
+                let seam = crate::codec::drops::Seam {
+                    direction: crate::codec::drops::Direction::Response,
+                    ingress: self.ingress.name_static(),
+                    egress: self.egress.name_static(),
+                };
+                // The header alone names this loss; future payloads need not be JSON.
+                crate::codec::drops::scope_more(seam, &mut self.decode.dropped, || {
+                    crate::codec::drops::note(crate::codec::drops::Dropped::new(
+                        event_type.into_owned(),
+                        &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                        crate::codec::drops::UNMAPPED_ANSWER_MEMBER,
+                    ));
+                });
+            }
+            return;
         }
-        out
+        if self.same_proto && !self.egress.reader().same_proto_reads(&event_type, payload) {
+            return;
+        }
+        let Ok(mut data) = serde_json::from_slice::<serde_json::Value>(payload) else {
+            if !self.same_proto {
+                self.abort();
+            }
+            return;
+        };
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert(
+                "type".to_string(),
+                serde_json::Value::String(event_type.to_string()),
+            );
+        }
+        if self.same_proto {
+            self.extract_usage_only(host, &event_type, &data);
+        } else {
+            self.translate_event(host, &event_type, &data, out);
+        }
     }
 
     /// Drain every complete blank-line-delimited SSE frame of `src` (the buffer, or a piece on a

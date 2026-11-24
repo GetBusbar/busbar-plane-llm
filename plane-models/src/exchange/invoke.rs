@@ -214,9 +214,10 @@ impl Transcoder {
         if self.ended {
             return out;
         }
-        self.pending.extend_from_slice(bytes);
-        let (frames, status, _) = drain_frames_signaled(&mut self.pending, None);
-        for frame in frames {
+        let (status, _) = drain_frames_signaled(&mut self.pending, bytes, |_, frame| {
+            if self.ended {
+                return;
+            }
             let crate::codec::eventstream::DecodedFrame {
                 event_type,
                 payload,
@@ -224,27 +225,27 @@ impl Transcoder {
             } = frame;
             if let Some(error) = error {
                 let message: Cow<'_, str> = match error.message {
-                    Some(message) => Cow::Owned(message),
+                    Some(message) => Cow::Borrowed(message),
                     None if payload.is_empty() => Cow::Borrowed("AWS event-stream error"),
-                    None => String::from_utf8_lossy(&payload),
+                    None => String::from_utf8_lossy(payload),
                 };
                 sse(
                     &mut out,
                     "error",
-                    &envelope(kind_of(error.code.as_deref().unwrap_or("")), &message),
+                    &envelope(kind_of(error.code.unwrap_or("")), &message),
                 );
                 self.ended = true;
-                return out;
+                return;
             }
             if event_type == CHUNK {
-                let Some(event) = chunk_event(&payload) else {
+                let Some(event) = chunk_event(payload) else {
                     sse(
                         &mut out,
                         "error",
                         &envelope("api_error", "malformed InvokeModel stream chunk"),
                     );
                     self.ended = true;
-                    return out;
+                    return;
                 };
                 let kind = last_str(event.as_slice(), "type").unwrap_or_default();
                 if kind.contains(['\r', '\n']) {
@@ -254,18 +255,17 @@ impl Transcoder {
                         &envelope("api_error", "malformed InvokeModel stream event type"),
                     );
                     self.ended = true;
-                    return out;
+                    return;
                 }
                 sse(&mut out, &kind, event.as_slice());
             } else if !event_type.is_empty() {
                 let message =
-                    message_member(&payload).unwrap_or_else(|| String::from_utf8_lossy(&payload));
+                    message_member(payload).unwrap_or_else(|| String::from_utf8_lossy(payload));
                 sse(&mut out, "error", &envelope(kind_of(&event_type), &message));
                 self.ended = true;
-                return out;
             }
-        }
-        if status == DrainStatus::MalformedPrelude {
+        });
+        if !self.ended && status == DrainStatus::MalformedPrelude {
             sse(
                 &mut out,
                 "error",

@@ -4,5 +4,5 @@
 /// `internalServerException`) so it matches the reader's exception arms.
 #[cfg(test)]
 fn event_type_for_frame(headers: &[u8]) -> String {
-    event_type_from_headers(&parse_frame_headers(headers))
+    event_type_from_headers(&parse_frame_headers(headers)).into_owned()
 }
