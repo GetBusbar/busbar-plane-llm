@@ -28,7 +28,6 @@
 use std::collections::BTreeMap;
 
 use busbar_contract::member_set::MEMBER_NAME_KEY;
-use busbar_contract::section::POOL_MEMBER_MODEL_KEY;
 use busbar_plugin_abi::fail::{refused, Fail};
 use busbar_plugin_abi::plane::{tag, MemberSetAns, MemberSetRec};
 use busbar_plugin_abi::records::{Full, Records, Writer};
@@ -65,6 +64,9 @@ pub const SETTINGS: &[&str] = &[
 ];
 /// The key that makes an entry of the block a pool: its member list (core's group rule).
 pub const MEMBERS: &str = "members";
+/// The 1.5.5 key an object member names its model by (`{model: x}`), read after core's
+/// [`MEMBER_NAME_KEY`]. The plane's own key: core reads no member key of this plane.
+const POOL_MEMBER_MODEL_KEY: &str = "model";
 
 /// The words core reserves at the top of every plane section (core `docs/configuration.md`, "Reserved at
 /// the top of every plane section" and the section-wide `rate_card`/`fees`): core's, skipped here.
