@@ -5,11 +5,10 @@ use busbar_plugin_abi::plane;
 pub(crate) const RESPONSES: Route = data(id::RESPONSES, POST, "/v1/responses");
 
 pub(crate) const WEBHOOK: Route = Route {
+    // A signed sender: core verifies the delivery through the auth instances the operator binds to
+    // this route (`pools.routes.11.auth_instances`) before the plane sees a byte, and serves nothing
+    // here until one is bound.
     caller: plane::CALLER_SIGNED,
-    // The one route that still states a mask: in phase 1 the loader reads a bare CALLER_SIGNED as a
-    // principal, and core verifies a signed sender itself only under this mask, so dropping it waits
-    // for core to serve the signed class through the route's bound auth instances.
-    auth: plane::AUTH_SIGNED_INGRESS,
     // The sender's signature admits it; no key is judged and no unit is opened here (the
     // turn it reports was billed when it was accepted).
     admission: Admission::free(),

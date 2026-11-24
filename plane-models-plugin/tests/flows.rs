@@ -246,8 +246,8 @@ impl Flight {
         let target = TargetIn {
             attempt,
             flags: 0,
-            dialect,
-            model,
+            protocol: dialect,
+            member: model,
             base_path: "",
             upstream,
             provider,
@@ -1402,7 +1402,7 @@ fn interactions_create_projects_the_native_prompt_only_when_requested() {
                 PlaneOut::Fact(key, FactRef::U(n)) => {
                     facts.insert(key, n);
                 }
-                PlaneOut::Fact(fact::PJ_MODEL, FactRef::Text(s)) => model = Some(s.to_owned()),
+                PlaneOut::Fact(fact::PJ_MEMBER, FactRef::Text(s)) => model = Some(s.to_owned()),
                 PlaneOut::ProjectField(name, value) => {
                     fields.insert(name.to_owned(), value.to_owned());
                 }
@@ -1422,7 +1422,7 @@ fn interactions_create_projects_the_native_prompt_only_when_requested() {
             assert_eq!(facts[&fact::PJ_TOTAL_CHARS], 4);
             assert_eq!(facts[&fact::PJ_SYSTEM_CHARS], 2);
             assert_eq!(facts[&fact::PJ_MESSAGE_COUNT], 1);
-            assert_eq!(facts[&fact::PJ_TOOL_COUNT], 0);
+            assert_eq!(fields["tool_count"], "0");
             assert_eq!(facts[&fact::PJ_STREAM], 1);
             assert_eq!(fields["max_tokens"], "17");
             assert_eq!(facts[&fact::PJ_TEXT_COMPLETE], complete);
@@ -1556,7 +1556,7 @@ fn the_openai_webhook_receiver_serves_nothing_until_switched_on_and_refuses_what
     let flight = Flight::open_as(
         &off,
         route::WEBHOOK,
-        p::AUTH_SIGNED_INGRESS,
+        p::CALLER_SIGNED,
         "POST",
         "/v1/llm/webhooks/openai",
         JSON,
@@ -1568,7 +1568,7 @@ fn the_openai_webhook_receiver_serves_nothing_until_switched_on_and_refuses_what
     let flight = Flight::open_as(
         &on,
         route::WEBHOOK,
-        p::AUTH_SIGNED_INGRESS,
+        p::CALLER_SIGNED,
         "POST",
         "/v1/llm/webhooks/openai",
         JSON,
@@ -1581,7 +1581,7 @@ fn the_openai_webhook_receiver_serves_nothing_until_switched_on_and_refuses_what
 /// SIGNED INGRESS (COMPLIANCE L3): OpenAI signs each delivery per Standard Webhooks (webhook-id,
 /// webhook-timestamp, webhook-signature over id.timestamp.body); core verifies that signature over the
 /// exact body and claims the webhook-id against replay before the plane sees a byte. The plane serves
-/// a delivery only when core says it applied AUTH_SIGNED_INGRESS to this request.
+/// a delivery only when core says it admitted this request as a signed sender (CALLER_SIGNED).
 const DELIVERY: &[u8] =
     br#"{"id":"evt_1","type":"response.completed","created_at":1719000000,"data":{"id":"resp_abc"}}"#;
 
@@ -1596,7 +1596,7 @@ fn an_openai_webhook_delivery_core_verified_as_signed_is_acknowledged() {
         let flight = Flight::open_as(
             &on,
             route::WEBHOOK,
-            p::AUTH_SIGNED_INGRESS,
+            p::CALLER_SIGNED,
             "POST",
             "/v1/llm/webhooks/openai",
             JSON,
@@ -1618,12 +1618,15 @@ fn an_openai_webhook_delivery_core_did_not_verify_as_signed_is_refused_401_and_n
     let on = port(br#"{"format": 2, "webhooks": {"openai_responses": true}}"#);
     for auth in [
         0,
-        p::AUTH_PRINCIPAL,
-        p::AUTH_OPTIONAL,
-        p::AUTH_PUBLIC,
-        p::AUTH_TICKET,
-        p::AUTH_OPERATOR,
-        p::AUTH_PRINCIPAL | p::AUTH_SIGNED_INGRESS,
+        CALLER_HOLDER,
+        p::CALLER_ANYONE,
+        // Never a signed sender: the old mask bits (4, 8, 16, 32) and anything but CALLER_SIGNED
+        // exactly; 16 was the retired signed-ingress bit and must not pass for a signature now.
+        4,
+        8,
+        16,
+        32,
+        CALLER_HOLDER | p::CALLER_SIGNED | 16,
     ] {
         let flight = Flight::open_as(
             &on,
@@ -1732,8 +1735,8 @@ fn a_probe_states_whether_the_member_answered() {
         let target = TargetIn {
             attempt: 0,
             flags: 0,
-            dialect,
-            model: "gpt-4o",
+            protocol: dialect,
+            member: "gpt-4o",
             base_path: "",
             upstream: "oa",
             provider: "{}",

@@ -120,7 +120,7 @@ enum Kind {
     Native(Box<native::Native>),
     /// A health probe of one member.
     Probe(Box<ProbeState>),
-    /// The `pools` admin view, waiting for core's answers to its POOL_HEALTH intents (P_POOL).
+    /// The `pools` admin view, waiting for core's answers to its MEMBER_SET_HEALTH intents (P_SET).
     Pools,
 }
 
@@ -330,7 +330,7 @@ impl Plane for Llm {
         tracing::dispatcher::with_default(&self.logs, || {
             if matches!(s.kind, Kind::Pools)
                 && from == plane::FROM_CORE
-                && flags & plane::P_POOL != 0
+                && flags & plane::P_SET != 0
             {
                 s.kind = Kind::Local;
                 let view = self.settings.pools.pools_view_answered(bytes.get());
@@ -420,7 +420,7 @@ impl Plane for Llm {
                     // The head and path first (a caller's SigV4 head reads as Bedrock anywhere), then
                     // the dialect the route itself states its refusals in, then the residual default.
                     let envelope = arrive::detect(req.path.get(), &fields)
-                        .or_else(|| crate::codec::registry::refusal_dialect(req.route))
+                        .or_else(|| crate::codec::registry::refusal_protocol(req.route))
                         .unwrap_or_else(|| envelope_for(req.path.get()));
                     let rendered = refuse::core_refusal(
                         &host,
@@ -496,7 +496,7 @@ impl Plane for Llm {
     fn probe(&self, h: &Host, target: &Target<'_>, out: &mut Out<'_>) -> Result<Session, Fail> {
         tracing::dispatcher::with_default(&self.logs, || {
             let view = target_view(target);
-            let lane = lane::of_target(&view, "", view.model)
+            let lane = lane::of_target(&view, "", view.member)
                 .map_err(|why| Fail::refused_because(refused::R_UNSUPPORTED, why.0))?;
             let request = probe::request(&PlaneHost::new(h), &lane).ok_or_else(|| {
                 Fail::refused_because(
@@ -520,8 +520,8 @@ impl Plane for Llm {
 /// The `Target` as the lane reader takes it.
 fn target_view<'a>(target: &'a Target<'a>) -> TargetView<'a> {
     TargetView {
-        dialect: target.dialect.get(),
-        model: target.model.get(),
+        protocol: target.protocol.get(),
+        member: target.member.get(),
         base_path: target.base_path.get(),
         upstream: target.upstream.get(),
         provider: target.provider.get(),
@@ -642,7 +642,7 @@ impl Llm {
 
     /// An admin view of the plane's own block (ROUTE_ADMIN, ARCH D4): core ran its admin chain; the plane
     /// answers the pools or the models of its `pools:` block as JSON. The pools view first asks core how
-    /// each pool is doing now (one POOL_HEALTH per pool) and answers on core's P_POOL piece.
+    /// each pool is doing now (one MEMBER_SET_HEALTH per pool) and answers on core's P_SET piece.
     fn admin_view(&self, route: u32, out: &mut Out<'_>) -> Result<Session, Fail> {
         let view = if route == id::ADMIN_POOLS {
             if self.settings.pools.state_pool_health(out)? > 0 {
@@ -656,11 +656,11 @@ impl Llm {
         Ok(Session { kind: Kind::Local })
     }
 
-    /// The OpenAI Responses webhook receiver: core verified the sender (AUTH_SIGNED_INGRESS: the
-    /// Standard Webhooks signature over the exact body, and the webhook-id claimed against replay); the
-    /// plane acknowledges a delivery that reads, refuses one that does not, refuses with the one 401
-    /// any delivery core did not admit as signed ingress, and serves nothing when the instance's
-    /// `webhooks` section did not switch the receiver on.
+    /// The OpenAI Responses webhook receiver: core verified the sender (PlaneReq.auth CALLER_SIGNED: the
+    /// route's bound auth instance checked the Standard Webhooks signature over the exact body and claimed
+    /// the webhook-id against replay); the plane acknowledges a delivery that reads, refuses one that
+    /// does not, refuses with the one 401 any delivery core did not admit as a signed sender, and serves
+    /// nothing when the instance's `webhooks` section did not switch the receiver on.
     fn webhook(
         &self,
         host: &PlaneHost<'_>,
@@ -680,7 +680,7 @@ impl Llm {
                 "no webhook receiver is served here",
                 0,
             )
-        } else if req.auth != plane::AUTH_SIGNED_INGRESS {
+        } else if req.auth != plane::CALLER_SIGNED {
             refuse::render(
                 host,
                 WEBHOOK_DIALECT,
@@ -927,7 +927,8 @@ impl Llm {
             return Ok(());
         };
         let dialect = lane.dialect;
-        write_piece(relay, piece, dialect, whole_end, out)
+        let window = lane.context_max;
+        write_piece(relay, piece, dialect, window, whole_end, out)
     }
 }
 
@@ -985,6 +986,20 @@ fn class_of_disposition(disposition: Disposition) -> u32 {
     }
 }
 
+/// The need a size refusal raises for the later members of the walk (W_NEEDS, `context_max=<window + 1>`):
+/// the far end refused the request as too large for its context window, so only a member whose window is
+/// larger may serve it, and core's capacity rule skips every member whose `context_max` is not. The
+/// refusal itself stays FC_CONTEXT_LENGTH (not the member's fault, never benched). `None` for any other
+/// verdict or class, for an answer the caller reads (ATT_RELAY), and for a member that states no window
+/// (`window`, the `context_max` core forwards as a member param): then nothing is raised.
+pub(crate) fn size_need(verdict: u32, class: u32, window: Option<usize>) -> Option<String> {
+    if class != plane::FC_CONTEXT_LENGTH || !matches!(verdict, plane::ATT_RETRY | plane::ATT_HARD) {
+        return None;
+    }
+    let larger = u64::try_from(window?).ok()?.checked_add(1)?;
+    Some(format!("{}={larger}", describe::CONTEXT_MAX))
+}
+
 /// The reason a judged failure states to the operator (the far-end fault reading, carried to core's
 /// breaker record): an exhausted account, a refused own credential, or another hard-down.
 fn fault_reason(fault: Option<&Fault>, status: u16) -> String {
@@ -1009,11 +1024,13 @@ fn fault_reason(fault: Option<&Fault>, status: u16) -> String {
 }
 
 /// Write one reply piece: a failure before the client's response is classified for core's walk (and kept
-/// for the caller should the walk end on it); everything else reaches the client.
+/// for the caller should the walk end on it), a size refusal raising a larger `window` for the later members
+/// ([`size_need`]); everything else reaches the client.
 fn write_piece(
     relay: &mut Relay,
     piece: Piece<'_>,
     dialect: &'static str,
+    window: Option<usize>,
     whole_end: bool,
     out: &mut Out<'_>,
 ) -> Result<(), Fail> {
@@ -1033,6 +1050,10 @@ fn write_piece(
                 },
                 cut(&reason, REASON_MAX).as_bytes(),
             )?;
+            // A size refusal: the later members must have a larger window than this one (GENERIC-MEMBERS L4).
+            if let Some(need) = size_need(verdict, class, window) {
+                out.put_fact_text(plane::W_NEEDS, &need)?;
+            }
             let rendered = Rendered {
                 status: piece.head.as_ref().map_or(502, |h| h.status),
                 fields: piece.head.map(|h| h.fields).unwrap_or_default(),
@@ -1539,12 +1560,16 @@ fn decline(out: &mut Out<'_>, class: u32, reason: &str) -> Result<(), Fail> {
 /// `max_tokens`, and one CONVERSATION) of the request as the caller sent it.
 fn put_projection(out: &mut Out<'_>, model: &str, view: &project::HookView) -> Result<(), Fail> {
     if !model.is_empty() {
-        out.put_fact_text(fact::PJ_MODEL, model)?;
+        out.put_fact_text(fact::PJ_MEMBER, model)?;
     }
     let system_chars = view.system.as_deref().map_or(0, |s| s.chars().count());
     out.put_fact(fact::PJ_TOTAL_CHARS, view.text_chars as u64)?;
     out.put_fact(fact::PJ_MESSAGE_COUNT, view.turn_count as u64)?;
-    out.put_fact(fact::PJ_TOOL_COUNT, view.tool_count as u64)?;
+    out.put_pair(
+        tag::PROJECT_FIELD,
+        describe::FIELD_TOOL_COUNT,
+        view.tool_count.to_string().as_bytes(),
+    )?;
     out.put_fact(fact::PJ_SYSTEM_CHARS, system_chars as u64)?;
     out.put_fact(fact::PJ_STREAM, u64::from(view.stream))?;
     if let Some(cap) = view.max_tokens {

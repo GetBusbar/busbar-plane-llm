@@ -13,7 +13,7 @@ macro_rules! register {
         pub(crate) const DIALECTS: &[&proto_codec::DialectEntry] = &[$(&$dialect::ENTRY),+];
         pub static DECLS: &[&super::protocol::ProtocolDecl] = &[$(&$dialect::DECL),+];
         pub(crate) const PROVIDERS: &[Dialect] = &[$(*$dialect::DECL.provider),+];
-        pub(crate) const DIALECT_AUTH: &[(&str, Presentation)] = &[
+        pub(crate) const PROTOCOL_AUTH: &[(&str, Presentation)] = &[
             $(($dialect::DECL.name, $dialect::DECL.provider.presentation)),+,
             (invoke::PROTOCOL, bedrock::DECL.provider.presentation),
         ];
@@ -34,7 +34,7 @@ pub fn decl_of(name: &str) -> Option<&'static crate::codec::protocol::ProtocolDe
     super::proto_codec::entry_of(name).map(|e| e.decl)
 }
 
-/// Ingress-only registrations own neither provider configuration nor a D_DIALECT word.
+/// Ingress-only registrations own neither provider configuration nor a D_PROVIDER_PROTOCOL word.
 pub(crate) const CALLERS: &[&super::ir::caller::Caller] =
     &[&super::ag_ui::CALLER, &super::ui_message_stream::CALLER];
 
@@ -246,7 +246,7 @@ pub(crate) const HEAD_SPANS: &[super::ir::surface::HeadRule] = &[
 /// (403 to an unverified caller), never the residual default's. The path ladder alone names only the
 /// Converse and `invoke` operations (`bedrock::claims`), and an unverified caller presents no SigV4
 /// head, so InvokeModelWithResponseStream and CountTokens rest on this. `None` for every other route.
-pub(crate) fn refusal_dialect(route: u32) -> Option<&'static str> {
+pub(crate) fn refusal_protocol(route: u32) -> Option<&'static str> {
     use super::ir::surface::id;
     matches!(
         route,

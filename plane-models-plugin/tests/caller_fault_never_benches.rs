@@ -126,8 +126,8 @@ fn call(port: &Arc<dyn PlanePort>, status: u16, head: &[(&str, &str)], body: &[u
     let target = TargetIn {
         attempt: 0,
         flags: 0,
-        dialect: "",
-        model: MEMBER,
+        protocol: "",
+        member: MEMBER,
         base_path: "",
         upstream: MEMBER,
         provider: "{}",

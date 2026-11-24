@@ -859,8 +859,8 @@ impl Flight {
         let target = TargetIn {
             attempt,
             flags: 0,
-            dialect,
-            model,
+            protocol: dialect,
+            member: model,
             base_path: "",
             upstream: "far-end",
             provider: "{}",
