@@ -958,12 +958,12 @@ fn actual_interleaved_responses_blocks_drop_unresolvable_coordinates_without_cha
         ),
         (
             "response.output_text.annotation.added",
-            json!({"type":"response.output_text.annotation.added","output_index":0,
+            json!({"type":"response.output_text.annotation.added","output_index":0,"content_index":0,
             "annotation":{"type":"url_citation","url":"https://interleaved","title":"Source","start_index":3,"end_index":6}}),
         ),
         (
             "response.output_text.annotation.added",
-            json!({"type":"response.output_text.annotation.added","output_index":1,
+            json!({"type":"response.output_text.annotation.added","output_index":1,"content_index":0,
             "annotation":{"type":"url_citation","url":"https://contiguous","title":"Source","start_index":0,"end_index":3}}),
         ),
     ];
