@@ -954,3 +954,61 @@ fn buffered_empty_and_safety_candidates_remain_supported() {
         assert!(ir.stop_reason.is_some());
     }
 }
+
+#[test]
+fn native_tool_failure_precedes_block_closure_and_preserves_usage() {
+    use crate::codec::ir::{IrBlockMeta, IrStopReason, IrStreamEvent, StreamDecodeState};
+    let protocol = Protocol::gemini();
+    let reader = protocol.reader();
+    for (finish, expected_error) in [("MALFORMED_FUNCTION_CALL", true), ("STOP", false)] {
+        let mut state = StreamDecodeState::default();
+        let opened = reader.read_response_events(
+            crate::codec::test_host::HOST,
+            "",
+            &json!({
+                "candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup","args":{}}}]}}]
+            }),
+            &mut state,
+        );
+        let index = opened
+            .iter()
+            .find_map(|event| match event {
+                IrStreamEvent::BlockStart {
+                    index,
+                    block: IrBlockMeta::ToolUse { .. },
+                    ..
+                } => Some(*index),
+                _ => None,
+            })
+            .expect("tool opened");
+        let events = reader.read_response_events(
+            crate::codec::test_host::HOST,
+            "",
+            &json!({
+                "candidates":[{"finishReason":finish}],
+                "usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":3}
+            }),
+            &mut state,
+        );
+        let close = events
+            .iter()
+            .position(|event| matches!(event, IrStreamEvent::BlockStop {index:i} if *i == index))
+            .expect("tool closed");
+        let error = events
+            .iter()
+            .position(|event| matches!(event, IrStreamEvent::Error(_)));
+        if expected_error {
+            assert!(
+                error.expect("native error") < close,
+                "error must precede tool flush: {events:?}"
+            );
+            assert!(events.iter().any(|event| matches!(event, IrStreamEvent::Error(err) if err.provider_signal.as_deref() == Some(finish))));
+        } else {
+            assert!(error.is_none());
+        }
+        assert!(events.iter().any(|event| matches!(event, IrStreamEvent::MessageDelta {usage, stop_reason, ..}
+            if usage.input_tokens == 12 && usage.output_tokens == 3 && *stop_reason == Some(if expected_error {IrStopReason::Error} else {IrStopReason::ToolUse}))));
+        assert!(state.open_tools.is_empty());
+        assert!(matches!(events.last(), Some(IrStreamEvent::MessageStop)));
+    }
+}

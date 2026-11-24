@@ -1630,6 +1630,50 @@ mod rehomed_answers {
         assert_eq!(read.body, body, "the far end's bytes");
     }
 
+    #[test]
+    fn translated_errors_keep_delta_seconds_retry_after() {
+        for status in [429, 503] {
+            for (header, expected) in [
+                (" 7 ", Some("7")),
+                ("invalid", None),
+                ("Wed, 21 Oct 2015 07:28:00 GMT", None),
+                ("18446744073709551616", None),
+                ("0", None),
+                ("4294967296", Some("4294967295")),
+            ] {
+                let (arrived, lane) = ask("anthropic", "responses", false);
+                let ctx = reply_ctx(&arrived, &lane, false);
+                let head = [(b"ReTrY-AfTeR".as_slice(), header.as_bytes())];
+                let body = br#"{"error":{"message":"busy","type":"server_error"}}"#;
+                let read = answer(&ctx, status, &head, &[body], false);
+                assert_eq!(read.status, status);
+                assert_eq!(
+                    read.value("retry-after").as_deref(),
+                    expected,
+                    "status={status}, header={header}"
+                );
+                assert_eq!(read.end().verdict, Verdict::Retry);
+            }
+        }
+    }
+
+    #[test]
+    fn same_protocol_error_keeps_retry_after_verbatim() {
+        let (arrived, lane) = ask("responses", "responses", false);
+        let ctx = reply_ctx(&arrived, &lane, false);
+        let head = [(
+            b"retry-after".as_slice(),
+            b"Wed, 21 Oct 2015 07:28:00 GMT".as_slice(),
+        )];
+        let body = br#"{"error":{"message":"busy","type":"server_error"}}"#;
+        let read = answer(&ctx, 503, &head, &[body], false);
+        assert_eq!(
+            read.value("retry-after").as_deref(),
+            Some("Wed, 21 Oct 2015 07:28:00 GMT")
+        );
+        assert_eq!(read.body, body);
+    }
+
     /// REHOMES `crates/busbar-llm/src/engine/tests/client_header_forwarding_tests.rs::a_translated_answer_relays_no_upstream_head`
     #[test]
     fn a_translated_answer_relays_no_upstream_head() {

@@ -5461,7 +5461,15 @@ fn test_stream_inline_error_chunk_surfaces_ir_error() {
 /// bucket (the lane recovers via cooldown rather than being permanently penalized).
 #[test]
 fn test_stream_inline_error_class_derivation() {
-    let cases: [(serde_json::Value, StatusClass); 4] = [
+    let cases: [(serde_json::Value, StatusClass); 6] = [
+        (
+            serde_json::json!({"error":{"type":"insufficient_quota"}}),
+            StatusClass::Billing,
+        ),
+        (
+            serde_json::json!({"error":{"type":"rate_limit_error","code":"insufficient_quota"}}),
+            StatusClass::Billing,
+        ),
         (
             serde_json::json!({"error": {"type": ERR_TYPE_RATE_LIMIT, "message": "slow down"}}),
             StatusClass::RateLimit,
