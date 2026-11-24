@@ -67,6 +67,22 @@ pub(crate) const FIELD_MAX_TOKENS: &str = "max_tokens";
 pub(crate) const FIELD_TOOL_COUNT: &str = "tool_count";
 /// The projection keys this plane declares (D_PROJECT_KEY) and may state on RQ_PROJECT as PROJECT_FIELD.
 pub(crate) const PROJECT_KEYS: &[&str] = &[FIELD_MAX_TOKENS, FIELD_TOOL_COUNT];
+/// The client head fields this plane reads (D_HEAD_READ; a trailing `*` is a prefix). Core lends a plane no
+/// client head field it did not state, and never a credential carrier. The plane reads `content-type` to
+/// classify an arrival, and a same-protocol relay hands the far end the caller's own head (busbar is invisible
+/// to upstreams): the vendor SDK families (`anthropic-version`, `anthropic-beta`, `openai-beta`,
+/// `x-stainless-*`, `x-goog-api-client`, Cohere's `x-client-name`) and the caller's `user-agent`. A carrier
+/// inside a prefix (`x-goog-api-key`) is withheld by core whatever is stated here.
+pub const HEAD_READ: &[&str] = &[
+    "content-type",
+    "user-agent",
+    "x-client-name",
+    "anthropic-*",
+    "openai-*",
+    "x-stainless-*",
+    "x-goog-*",
+];
+
 /// The fact key of `ingress`.
 pub(crate) const FACT_INGRESS: u32 = plane::FACT_KEY_FIRST;
 /// The fact key of `op`.
@@ -465,6 +481,9 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     }
     for key in PROJECT_KEYS {
         d.item_text(tag::D_PROJECT_KEY, key);
+    }
+    for name in HEAD_READ {
+        plane::head_read(d, name);
     }
     for route in ROUTES {
         let rec = RouteRec {
