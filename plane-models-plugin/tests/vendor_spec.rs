@@ -899,7 +899,11 @@ impl Flight {
             return told;
         };
         let mut applied = Vec::new();
+        let mut forward = false;
         for _ in 0..16 {
+            // A caller-scoped record COMMIT can accompany a deferred FORWARD. Its
+            // receipt runs before the walk, and core retains the original FORWARD.
+            forward |= told.forward;
             if !told.lookups.is_empty() {
                 assert!(
                     told.status.is_none()
@@ -920,6 +924,7 @@ impl Flight {
                 continue;
             }
             let Some((check, ops)) = told.commit.take() else {
+                told.forward |= forward;
                 told.stores.extend(applied);
                 self.native_records = Some(records);
                 return told;
@@ -2430,6 +2435,35 @@ fn confirmed_delete_stops_native_recovery_without_closing_custody_or_settling_wo
             .as_deref(),
         Some("DELETE")
     );
+    let pending = delete.native_records.as_ref().unwrap().clone();
+    let reserved: Value = serde_json::from_slice(&pending[&private]).unwrap();
+    assert!(reserved["delete_intent"]["generation"].is_string());
+    assert_eq!(reserved["state"], "live");
+    assert_eq!(reserved["content"], "bound");
+    // A second attempt in this session cannot replay the DELETE.
+    let retry = delete.attempt_at(1, "gemini", "gemini-2.5-pro");
+    assert!(retry.up_method.is_none());
+    assert_eq!(retry.attempts[0].0, p::ATT_DECLINE);
+
+    // Another session finds the reservation even if the DELETE's response was lost.
+    for method in ["DELETE", "GET"] {
+        let mut contender = Flight::open(
+            &port,
+            &Call {
+                route: route::INTERACTION,
+                method,
+                path: "/v1beta/interactions/run-1",
+                query: "",
+                body: Vec::new(),
+            },
+        );
+        let mut answer = Reply::new();
+        encode_lookup_hits(&mut answer, &[(0, &key, &pending[&key])]).unwrap();
+        let blocked = contender.piece(p::FROM_CORE, p::P_LOOKUP, answer.as_bytes());
+        assert_eq!(blocked.status, Some(503));
+        assert!(!blocked.forward && blocked.scope_ops.is_empty() && blocked.commit.is_none());
+        let _ = contender.end();
+    }
     let deleted = delete.feed(204, JSON_HEAD, &[]);
     assert_eq!(deleted.status, Some(204));
     assert!(
@@ -2450,7 +2484,7 @@ fn confirmed_delete_stops_native_recovery_without_closing_custody_or_settling_wo
     old_public.as_object_mut().unwrap().remove("content");
     old.insert(key.clone(), serde_json::to_vec(&old_public).unwrap());
     old.insert(private.clone(), serde_json::to_vec(&legacy).unwrap());
-    for durable in [after, old] {
+    for (durable, expected) in [(pending, &reserved), (after, &saved), (old, &saved)] {
         let mut recovery = Flight::open_with_work(
             &port,
             &Call {
@@ -2487,8 +2521,131 @@ fn confirmed_delete_stops_native_recovery_without_closing_custody_or_settling_wo
         assert!(held.text().contains("requires reconciliation"));
         let retained: Value =
             serde_json::from_slice(&recovery.native_records.as_ref().unwrap()[&private]).unwrap();
-        assert_eq!(retained, saved);
+        assert_eq!(&retained, expected);
         let _ = recovery.end();
+    }
+}
+
+/// Exercise the pre-dispatch contract on an already-settled run. No custody attachment
+/// is needed. The caller and target still go through the regular public lookup.
+#[test]
+fn native_delete_dispatch_requires_its_own_applied_commit_and_proof_to_undo() {
+    use busbar_plugin_abi::fail::{fact::FACT_UNSENT, unsent::UN_NO_ROUTE};
+    use busbar_plugin_abi::records::Writer;
+
+    let (_, created) = native_create(
+        false,
+        JSON_HEAD,
+        &[br#"{"id":"run-1","status":"in_progress","model":"gemini-2.5-pro"}"#],
+    );
+    let records: std::collections::BTreeMap<_, _> = created
+        .stores
+        .into_iter()
+        .map(|(key, value)| {
+            let mut row: Value = serde_json::from_slice(&value).unwrap();
+            row["state"] = json!("final");
+            (key, serde_json::to_vec(&row).unwrap())
+        })
+        .collect();
+    let port = port(NATIVE);
+    let key = b"ix/run-1".to_vec();
+    let mut lookup = Reply::new();
+    encode_lookup_hits(&mut lookup, &[(0, &key, &records[&key])]).unwrap();
+    let open = || {
+        Flight::open(
+            &port,
+            &Call {
+                route: route::INTERACTION,
+                method: "DELETE",
+                path: "/v1beta/interactions/run-1",
+                query: "",
+                body: Vec::new(),
+            },
+        )
+    };
+    let mut conflict = open();
+    let lookups = conflict
+        .raw_piece(p::FROM_CORE, p::P_LOOKUP, lookup.as_bytes())
+        .lookups;
+    assert_eq!(lookups.len(), 2);
+    let mut snapshots = Reply::new();
+    for (i, key) in lookups.iter().enumerate() {
+        encode_lookup_hits(&mut snapshots, &[(i as u32, key, &records[key])]).unwrap();
+    }
+    let reservation = conflict.raw_piece(p::FROM_CORE, p::P_LOOKUP, snapshots.as_bytes());
+    assert!(reservation.forward && reservation.status.is_none());
+    let (check, _) = reservation.commit.unwrap();
+    assert_eq!(
+        conflict.attempt("gemini", "gemini-2.5-pro").attempts[0].0,
+        p::ATT_DECLINE
+    );
+    let mut result = Reply::new();
+    encode_committed(&mut result, &[(check, commit::CONFLICT, 0, 0)]).unwrap();
+    let lost = conflict.raw_piece(p::FROM_CORE, p::P_COMMITTED, result.as_bytes());
+    assert!(lost.commit.is_none() && lost.status.is_none() && !lost.forward);
+    let declined = conflict.attempt("gemini", "gemini-2.5-pro");
+    assert_eq!(declined.attempts[0].0, p::ATT_DECLINE);
+    assert!(declined.up_method.is_none());
+    assert_eq!(conflict.exhausted().status, Some(503));
+    let _ = conflict.end();
+
+    // Only a proven unsent walk can undo an issued head. Before the head is supplied,
+    // the plane can independently prove that this session sent nothing.
+    for (issue_head, core_unsent) in [(false, false), (true, true), (true, false)] {
+        let mut delete = open();
+        delete.native_records = Some(records.clone());
+        let armed = delete.piece(p::FROM_CORE, p::P_LOOKUP, lookup.as_bytes());
+        assert!(armed.forward && armed.status.is_none());
+        if issue_head {
+            assert_eq!(
+                delete
+                    .upstream("gemini", "gemini-2.5-pro")
+                    .up_method
+                    .as_deref(),
+                Some("DELETE")
+            );
+        }
+        let mut refused = Reply::new();
+        encode_refusal(&mut refused, 503, refused::R_NO_ROUTE, "no service").unwrap();
+        if core_unsent {
+            refused
+                .put_fact(FACT_UNSENT, u64::from(UN_NO_ROUTE))
+                .unwrap();
+        }
+        let result = delete.piece(p::FROM_CORE, p::P_EXHAUSTED, refused.as_bytes());
+        assert_eq!(result.status, Some(503));
+        assert!(result.work_ops.is_empty() && result.scope_ops.is_empty());
+        for value in delete.native_records.as_ref().unwrap().values() {
+            let row: Value = serde_json::from_slice(value).unwrap();
+            assert_eq!(row["state"], "final");
+            assert_eq!(row["delete_intent"].is_object(), issue_head && !core_unsent);
+        }
+        let _ = delete.end();
+    }
+    for provider_status in [None, Some(202), Some(404), Some(503)] {
+        let mut delete = open();
+        delete.native_records = Some(records.clone());
+        assert!(
+            delete
+                .piece(p::FROM_CORE, p::P_LOOKUP, lookup.as_bytes())
+                .forward
+        );
+        assert!(delete
+            .upstream("gemini", "gemini-2.5-pro")
+            .up_method
+            .is_some());
+        let pending = delete.native_records.clone();
+        let result = match provider_status {
+            None => delete.piece(p::FROM_UPSTREAM, p::P_ERROR, &[]),
+            Some(status) => delete.feed(status, JSON_HEAD, &[b"original response"]),
+        };
+        assert_eq!(result.status, Some(provider_status.unwrap_or(503)));
+        if provider_status.is_some() {
+            assert_eq!(result.body.as_slice(), b"original response");
+        }
+        assert_eq!(delete.native_records, pending);
+        assert!(result.work_ops.is_empty() && result.scope_ops.is_empty());
+        let _ = delete.end();
     }
 }
 

@@ -12,6 +12,8 @@ const MAX_ATTEMPTS: u8 = 4;
 pub(super) enum Change {
     Bind,
     Final,
+    ArmDelete,
+    UndoDelete,
     Delete,
 }
 
@@ -93,10 +95,7 @@ fn private_record(intent: &str, bytes: &[u8]) -> Result<Record, Fail> {
 
 /// A legacy public row may omit the intent. The provider ID and original host-issued scope,
 /// account, route, member, model and tier must still match the authenticated private binding.
-pub(super) fn deleted_run(public: &Record, private: &Record) -> bool {
-    if public.state != "deleted" {
-        return false;
-    }
+pub(super) fn same_public_run(public: &Record, private: &Record) -> bool {
     if public.intent.is_empty() {
         let mut public = public.clone();
         private.intent.clone_into(&mut public.intent);
@@ -243,7 +242,9 @@ impl Publication {
         }
         match answer.outcome {
             commit::APPLIED => Ok(true),
-            commit::CONFLICT if self.attempts < MAX_ATTEMPTS => {
+            commit::CONFLICT
+                if self.change != Change::ArmDelete && self.attempts < MAX_ATTEMPTS =>
+            {
                 self.awaiting_commit = false;
                 self.lookup(out)?;
                 Ok(false)
@@ -302,11 +303,82 @@ fn record(bytes: &[u8]) -> Result<Record, Fail> {
 }
 
 fn transitioned(mut row: Record, state: &str) -> Result<Write, Fail> {
-    if row.state == state || row.state == "deleted" {
+    let cleared = state == "deleted" && row.delete_intent.take().is_some();
+    if !cleared && (row.state == state || row.state == "deleted") {
         return Ok(None);
     }
     state.clone_into(&mut row.state);
     encode(&row, false)
+}
+
+fn owns_delete(row: &Record, run: &Record) -> bool {
+    row.delete_intent.as_ref().map(|i| &i.generation)
+        == run.delete_intent.as_ref().map(|i| &i.generation)
+}
+
+fn encode_private(row: &Record) -> Result<Write, Fail> {
+    encode(
+        row,
+        !row.settled()
+            || row.content == Content::DeletedWithPendingUsage
+            || row
+                .delete_intent
+                .as_ref()
+                .is_some_and(|intent| intent.unsettled),
+    )
+}
+
+/// Arm only a current singleton with its own private intent. Undo may still release
+/// that private intent after the public key collides, expires, or is reassigned.
+fn reserve_delete(
+    change: Change,
+    run: &Record,
+    public: Option<&[u8]>,
+    private: Option<Record>,
+) -> Result<[Write; 2], Fail> {
+    let intent = run.delete_intent.as_ref().ok_or_else(invalid)?;
+    let mut private = private
+        .filter(|row| same_bound(row, run))
+        .ok_or_else(invalid)?;
+    let singleton = match public {
+        Some(bytes) if serde_json::from_slice::<Ambiguous>(bytes).is_err() => {
+            Some(public_record(bytes, &run.id)?)
+        }
+        _ => None,
+    };
+    let mut current = singleton.filter(|row| same_bound(row, run));
+    if change == Change::ArmDelete {
+        let row = current.as_mut().ok_or_else(invalid)?;
+        if row.state != run.state
+            || row.delete_intent.is_some()
+            || private.delete_intent.is_some()
+            || (row.state != "deleted" && (row.state != private.state || private.content.deleted()))
+        {
+            return Err(invalid());
+        }
+        row.delete_intent = Some(intent.clone());
+        // A public legacy tombstone can outlive a still-live private economic row.
+        private.delete_intent = Some(DeleteIntent {
+            generation: intent.generation.clone(),
+            unsettled: !private.settled(),
+        });
+    } else {
+        if !owns_delete(&private, run) {
+            return Err(invalid());
+        }
+        private.delete_intent = None;
+        if let Some(row) = current.as_mut() {
+            if row.delete_intent.as_ref() != Some(intent) {
+                return Err(invalid());
+            }
+            row.delete_intent = None;
+        }
+    }
+    let public_write = match current {
+        Some(row) => encode(&row, !row.settled())?,
+        None => None,
+    };
+    Ok([public_write, encode_private(&private)?])
 }
 
 fn writes(
@@ -318,6 +390,17 @@ fn writes(
     let private = private
         .map(|bytes| private_record(&run.intent, bytes))
         .transpose()?;
+    if matches!(change, Change::ArmDelete | Change::UndoDelete) {
+        return reserve_delete(change, run, public, private);
+    }
+    if change == Change::Delete
+        && match &private {
+            Some(row) => !owns_delete(row, run),
+            None => run.delete_intent.is_some(),
+        }
+    {
+        return Err(invalid());
+    }
     let first_bind = change == Change::Bind && private.as_ref().is_some_and(|p| p.id.is_empty());
     let mut next_private = match (&private, change) {
         (None, _) if run.intent.is_empty() && change != Change::Bind => None,
@@ -338,16 +421,22 @@ fn writes(
             Some(final_row)
         }
         (Some(p), Change::Delete)
-            if same_bound(p, run) && (!p.content.deleted() || p.claim_generation.is_some()) =>
+            if same_bound(p, run)
+                && (!p.content.deleted()
+                    || p.claim_generation.is_some()
+                    || p.delete_intent.is_some()) =>
         {
             let mut tombstone = p.clone();
             if !tombstone.content.deleted() {
-                tombstone.content = if p.state == "final" {
+                tombstone.content = if p.state == "final"
+                    && !p.delete_intent.as_ref().is_some_and(|i| i.unsettled)
+                {
                     Content::Deleted
                 } else {
                     Content::DeletedWithPendingUsage
                 };
             }
+            tombstone.delete_intent = None;
             tombstone.claim_generation = None;
             Some(tombstone)
         }
@@ -370,6 +459,7 @@ fn writes(
                     }
                     Change::Bind => false,
                     Change::Final | Change::Delete => marker.retire(run, private.as_ref())?,
+                    Change::ArmDelete | Change::UndoDelete => return Err(invalid()),
                 };
                 if changed {
                     encode(&marker, marker.has_live_claims())?
@@ -383,7 +473,12 @@ fn writes(
                     match change {
                         Change::Bind => None,
                         Change::Final => transitioned(current, "final")?,
-                        Change::Delete => transitioned(current, "deleted")?,
+                        Change::Delete if current.delete_intent == run.delete_intent => {
+                            transitioned(current, "deleted")?
+                        }
+                        Change::Delete | Change::ArmDelete | Change::UndoDelete => {
+                            return Err(invalid())
+                        }
                     }
                 } else if change == Change::Bind {
                     if !first_bind || current.scope == run.scope {
@@ -404,10 +499,7 @@ fn writes(
         },
     };
     let intent = match &next_private {
-        Some(row) => encode(
-            row,
-            !row.settled() || row.content == Content::DeletedWithPendingUsage,
-        )?,
+        Some(row) => encode_private(row)?,
         None => None,
     };
     Ok([index, intent])
@@ -429,6 +521,7 @@ mod tests {
             id: "provider-id".into(),
             intent: format!("{scope:064x}"),
             claim_generation: None,
+            delete_intent: None,
             content: Content::Untracked,
             state: "live".into(),
         }
@@ -560,6 +653,65 @@ mod tests {
             .is_none());
         let [index, _] = writes(Change::Final, &stale, None, Some(&bytes(&stale))).unwrap();
         assert!(index.is_none());
+    }
+
+    #[test]
+    fn a_delete_reservation_preserves_custody_and_releases_only_its_own_run() {
+        let run = make_run("original", 1);
+        let mut owner = run.clone();
+        owner.delete_intent = Some(DeleteIntent {
+            generation: "operation-1".into(),
+            unsettled: true,
+        });
+        let mut other_op = owner.clone();
+        other_op.delete_intent.as_mut().unwrap().generation = "operation-2".into();
+        let live = bytes(&run);
+        let [public, private] =
+            writes(Change::ArmDelete, &owner, Some(&live), Some(&live)).unwrap();
+        let (public, public_ttl) = public.unwrap();
+        let (private, private_ttl) = private.unwrap();
+        assert_eq!((public_ttl, private_ttl), (0, 0));
+        for action in [Change::ArmDelete, Change::UndoDelete, Change::Delete] {
+            assert!(writes(action, &other_op, Some(&public), Some(&private)).is_err());
+        }
+        assert!(writes(Change::ArmDelete, &owner, Some(&live), None).is_err());
+
+        // A poll already in flight can settle genuine evidence. Its update preserves the
+        // marker. Only a proven unsent disposition can release its exceptional retention.
+        let [public, private] = writes(Change::Final, &run, Some(&public), Some(&private)).unwrap();
+        let (public, public_ttl) = public.unwrap();
+        let (private, private_ttl) = private.unwrap();
+        assert_eq!((public_ttl, private_ttl), (SETTLED_TTL_S, 0));
+        for (action, expected_ttl, content) in [
+            (Change::Delete, 0, Content::DeletedWithPendingUsage),
+            (Change::UndoDelete, SETTLED_TTL_S, Content::Untracked),
+        ] {
+            let [_, result] = writes(action, &owner, Some(&public), Some(&private)).unwrap();
+            let (result, ttl) = result.unwrap();
+            assert_eq!(ttl, expected_ttl);
+            let row = record(&result).unwrap();
+            assert_eq!(
+                (row.state.as_str(), row.content, row.delete_intent),
+                ("final", content, None)
+            );
+        }
+
+        let other = make_run("other", 2);
+        let [marker, other_private] =
+            writes(Change::Bind, &other, Some(&public), Some(&pending(&other))).unwrap();
+        let (marker, _) = marker.unwrap();
+        let (other_private, _) = other_private.unwrap();
+        assert!(writes(Change::ArmDelete, &owner, Some(&marker), Some(&private)).is_err());
+        for foreign_public in [
+            Some(marker.as_slice()),
+            Some(other_private.as_slice()),
+            None,
+        ] {
+            let [index, own] =
+                writes(Change::UndoDelete, &owner, foreign_public, Some(&private)).unwrap();
+            assert!(index.is_none());
+            assert!(record(&own.unwrap().0).unwrap().delete_intent.is_none());
+        }
     }
 
     #[test]

@@ -22,6 +22,7 @@ fn record() -> Record {
         id: "interaction-1".to_owned(),
         intent: "intent-1".to_owned(),
         claim_generation: None,
+        delete_intent: None,
         content: Content::Untracked,
         state: "live".to_owned(),
     }
