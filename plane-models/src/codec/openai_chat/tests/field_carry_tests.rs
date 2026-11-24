@@ -577,3 +577,51 @@ fn openai_response_provider_specific_fields_drop_only_on_cross_proto_reserialize
         "choices[].message.audio drops on cross-protocol re-serialize (no IR carrier): {out}"
     );
 }
+
+#[test]
+fn buffered_message_must_be_an_object() {
+    for message in [
+        json!(null),
+        json!(false),
+        json!(42),
+        json!("answer"),
+        json!([]),
+    ] {
+        let body = json!({"choices":[{"message":message,"finish_reason":"stop"}]});
+        assert!(
+            OpenAiReader
+                .read_response(crate::codec::test_host::HOST, &body)
+                .is_err(),
+            "malformed message: {body}"
+        );
+    }
+}
+
+#[test]
+fn buffered_nontext_message_objects_remain_supported() {
+    for (message, finish_reason, blocks) in [
+        (json!({"role":"assistant","content":""}), "stop", 0),
+        (
+            json!({"role":"assistant","content":null}),
+            "content_filter",
+            0,
+        ),
+        (
+            json!({"role":"assistant","content":null,"refusal":"Cannot answer"}),
+            "stop",
+            1,
+        ),
+        (
+            json!({"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}),
+            "tool_calls",
+            1,
+        ),
+    ] {
+        let body = json!({"choices":[{"message":message,"finish_reason":finish_reason}]});
+        let ir = OpenAiReader
+            .read_response(crate::codec::test_host::HOST, &body)
+            .expect("valid nontext message");
+        assert_eq!(ir.content.len(), blocks);
+        assert!(ir.stop_reason.is_some());
+    }
+}

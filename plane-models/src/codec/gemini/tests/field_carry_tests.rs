@@ -918,3 +918,39 @@ fn gemini_vertex_grounding_chunk_domain_survives() {
         "no domain must be fabricated: {out2}"
     );
 }
+
+#[test]
+fn buffered_candidate_must_be_an_object() {
+    for candidate in [
+        json!(null),
+        json!(false),
+        json!(42),
+        json!("answer"),
+        json!([]),
+    ] {
+        let body = json!({"candidates":[candidate]});
+        assert!(
+            Protocol::gemini()
+                .reader()
+                .read_response(crate::codec::test_host::HOST, &body)
+                .is_err(),
+            "malformed candidate: {body}"
+        );
+    }
+}
+
+#[test]
+fn buffered_empty_and_safety_candidates_remain_supported() {
+    for body in [
+        json!({"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"STOP"}]}),
+        json!({"candidates":[{"finishReason":"SAFETY"}]}),
+        json!({"promptFeedback":{"blockReason":"SAFETY"}}),
+    ] {
+        let ir = Protocol::gemini()
+            .reader()
+            .read_response(crate::codec::test_host::HOST, &body)
+            .expect("valid empty or blocked response");
+        assert!(ir.content.is_empty());
+        assert!(ir.stop_reason.is_some());
+    }
+}

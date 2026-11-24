@@ -399,3 +399,32 @@ fn test_anthropic_read_events_wraps_singular() {
         Vec::<IrStreamEvent>::new()
     );
 }
+
+#[test]
+fn buffered_stream_preserves_interleaved_text_and_media_order() {
+    use crate::codec::ir::{IrBlock, IrImageSource, IrResponse};
+    let image = IrBlock::Image {
+        source: IrImageSource::Url("https://example.test/image.png".into()),
+        detail: None,
+        cache_control: None,
+    };
+    let reply = IrResponse {
+        content: vec![IrBlock::text("before"), image, IrBlock::text("after")],
+        ..Default::default()
+    };
+    let positions: Vec<_> = response_to_ir_events(&reply)
+        .into_iter()
+        .filter_map(|event| match event {
+            IrStreamEvent::BlockStart { index, block, .. } => Some((index, block)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        positions,
+        [
+            (0, IrBlockMeta::Text),
+            (1, IrBlockMeta::Image),
+            (2, IrBlockMeta::Text)
+        ]
+    );
+}

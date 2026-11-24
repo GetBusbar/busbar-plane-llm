@@ -189,3 +189,162 @@ fn signature_only_reasoning_keeps_header_origin_and_signature() {
         "response.output_item.added.item.type=reasoning"
     );
 }
+
+#[test]
+fn mixed_reasoning_kinds_have_distinct_indices_and_signature_targets_full() {
+    let mut state = StreamDecodeState::default();
+    frame(
+        &mut state,
+        EVT_OUTPUT_ITEM_ADDED,
+        serde_json::json!({"output_index":0,"item":{"type":"reasoning"}}),
+    );
+    let summary = frame(
+        &mut state,
+        EVT_REASONING_SUMMARY_TEXT_DELTA,
+        serde_json::json!({"output_index":0,"summary_index":0,"delta":"sum"}),
+    );
+    let full = frame(
+        &mut state,
+        EVT_REASONING_TEXT_DELTA,
+        serde_json::json!({"output_index":0,"content_index":0,"delta":"rea"}),
+    );
+    let index = |events: &[IrStreamEvent], expected| {
+        events
+            .iter()
+            .find_map(|event| match event {
+                IrStreamEvent::BlockStart {
+                    index,
+                    block: IrBlockMeta::Thinking { kind: Some(kind) },
+                    ..
+                } if *kind == expected => Some(*index),
+                _ => None,
+            })
+            .expect("typed reasoning start")
+    };
+    let summary_index = index(&summary, IrThinkingKind::Summary);
+    let full_index = index(&full, IrThinkingKind::Full);
+    assert_ne!(summary_index, full_index);
+    let done = frame(
+        &mut state,
+        EVT_OUTPUT_ITEM_DONE,
+        serde_json::json!({"output_index":0,"item":{"type":"reasoning","content":[{"type":"reasoning_text","text":"reason"}],"summary":[{"type":"summary_text","text":"summary"}],"encrypted_content":"sig"}}),
+    );
+    assert!(done.iter().any(|e| matches!(e, IrStreamEvent::BlockDelta { index, delta: IrDelta::ThinkingDelta(text) } if *index == full_index && text == "son")));
+    assert!(done.iter().any(|e| matches!(e, IrStreamEvent::BlockDelta { index, delta: IrDelta::ThinkingDelta(text) } if *index == summary_index && text == "mary")));
+    assert!(done.iter().any(|e| matches!(e, IrStreamEvent::BlockDelta { index, delta: IrDelta::SignatureDelta(text) } if *index == full_index && text == "sig")));
+    assert_eq!(
+        done.iter()
+            .filter(|e| matches!(e, IrStreamEvent::BlockStop { .. }))
+            .count(),
+        2
+    );
+    assert!(!done.iter().any(|e| matches!(e, IrStreamEvent::Error(_))));
+}
+
+#[test]
+fn reasoning_done_and_final_snapshots_reconcile_per_part_without_duplicates() {
+    let mut state = StreamDecodeState::default();
+    frame(
+        &mut state,
+        EVT_REASONING_TEXT_DELTA,
+        serde_json::json!({"output_index":0,"content_index":0,"delta":"first"}),
+    );
+    let done = frame(
+        &mut state,
+        EVT_REASONING_TEXT_DONE,
+        serde_json::json!({"output_index":0,"content_index":0,"text":"first part"}),
+    );
+    assert!(
+        matches!(done.as_slice(), [IrStreamEvent::BlockDelta { delta: IrDelta::ThinkingDelta(text), .. }] if text == " part")
+    );
+    let second = frame(
+        &mut state,
+        EVT_REASONING_TEXT_DONE,
+        serde_json::json!({"output_index":0,"content_index":1,"text":"second"}),
+    );
+    assert!(
+        matches!(second.as_slice(), [IrStreamEvent::BlockDelta { delta: IrDelta::ThinkingDelta(text), .. }] if text == "second")
+    );
+    let summary = frame(
+        &mut state,
+        EVT_REASONING_SUMMARY_TEXT_DONE,
+        serde_json::json!({"output_index":0,"summary_index":0,"text":"summary"}),
+    );
+    assert!(matches!(
+        summary.first(),
+        Some(IrStreamEvent::BlockStart {
+            block: IrBlockMeta::Thinking {
+                kind: Some(IrThinkingKind::Summary)
+            },
+            ..
+        })
+    ));
+    let terminal = frame(
+        &mut state,
+        EVT_RESPONSE_COMPLETED,
+        serde_json::json!({"response":{"status":"completed","output":[{"type":"reasoning","content":[{"type":"reasoning_text","text":"first part"},{"type":"reasoning_text","text":"second"}],"summary":[{"type":"summary_text","text":"summary"}]}]}}),
+    );
+    assert!(!terminal.iter().any(|e| matches!(
+        e,
+        IrStreamEvent::BlockDelta {
+            delta: IrDelta::ThinkingDelta(_),
+            ..
+        } | IrStreamEvent::Error(_)
+    )));
+    assert_eq!(
+        terminal
+            .iter()
+            .filter(|e| matches!(e, IrStreamEvent::BlockStop { .. }))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn snapshot_only_reasoning_carries_both_arrays() {
+    let mut state = StreamDecodeState::default();
+    let events = frame(
+        &mut state,
+        EVT_OUTPUT_ITEM_DONE,
+        serde_json::json!({"output_index":1,"item":{"type":"reasoning","content":[{"type":"reasoning_text","text":"full"}],"summary":[{"type":"summary_text","text":"brief"}]}}),
+    );
+    let thoughts: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            IrStreamEvent::BlockDelta {
+                delta: IrDelta::ThinkingDelta(text),
+                ..
+            } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(thoughts, ["full", "brief"]);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, IrStreamEvent::BlockStop { .. }))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn earlier_reasoning_part_cannot_append_after_later_part() {
+    let mut state = StreamDecodeState::default();
+    frame(
+        &mut state,
+        EVT_REASONING_TEXT_DELTA,
+        serde_json::json!({"output_index":0,"content_index":0,"delta":"first"}),
+    );
+    frame(
+        &mut state,
+        EVT_REASONING_TEXT_DELTA,
+        serde_json::json!({"output_index":0,"content_index":1,"delta":"second"}),
+    );
+    let events = frame(
+        &mut state,
+        EVT_REASONING_TEXT_DONE,
+        serde_json::json!({"output_index":0,"content_index":0,"text":"first suffix"}),
+    );
+    assert!(matches!(events.as_slice(), [IrStreamEvent::Error(_)]));
+}
