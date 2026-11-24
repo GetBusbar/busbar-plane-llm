@@ -534,13 +534,27 @@ impl StreamTranslate {
             None
         };
 
+        // Responses publishes annotations on the finalized output_text part. A Gemini source
+        // may still revise citations for earlier text after other blocks or its finish reason.
+        let late_text_citations = self.egress.name_static() == super::proto_codec::PROTO_GEMINI
+            && ingress_name == super::proto_codec::PROTO_RESPONSES
+            && !self.ir_already_prepared;
+        if late_text_citations {
+            if let IrStreamEvent::BlockStop { index } = &ev {
+                if self.ingress.writer().defer_text_stop_for_citations(*index) {
+                    return;
+                }
+            }
+        }
+
         if matches!(
             ev,
             crate::codec::ir::IrStreamEvent::MessageDelta {
                 stop_reason: Some(_),
                 ..
             } | crate::codec::ir::IrStreamEvent::MessageStop
-        ) {
+        ) && !late_text_citations
+        {
             self.close_open_blocks(host, out);
         }
 
@@ -1473,6 +1487,22 @@ impl StreamTranslate {
 
         if self.same_proto {
             return out;
+        }
+
+        if self.decode.gemini_citations.has_unresolved_supports() {
+            let seam = crate::codec::drops::Seam {
+                direction: crate::codec::drops::Direction::Response,
+                ingress: self.ingress.name_static(),
+                egress: self.egress.name_static(),
+            };
+            crate::codec::drops::scope_more(seam, &mut self.decode.dropped, || {
+                crate::codec::drops::writer_drop!(
+                    crate::codec::drops::wire("candidates[].groundingMetadata.groundingSupports"),
+                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                    [],
+                    "grounding support references a chunk or text range missing at end of stream"
+                );
+            });
         }
 
         let bedrock_stop = if let Some(staging) = self.bedrock_gemini.take() {

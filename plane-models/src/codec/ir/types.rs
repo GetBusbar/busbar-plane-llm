@@ -1043,6 +1043,10 @@ pub struct IrCitation {
     /// Verbatim source citation object for byte-exact same-protocol re-emission (Anthropic, and the
     /// Gemini `citationSources[]` entry). `None` for a citation synthesized from neutral fields.
     pub raw: Option<Value>,
+    /// Character offset of the Gemini text block in the answer, used by flat streaming writers.
+    pub gemini_answer_start: usize,
+    /// Reassembly of one native, candidate-wide citation split across multiple IR text blocks.
+    pub gemini_source: Option<IrGeminiCitationSource>,
     /// Native Cohere group or a neutral projection of one of its additional sources.
     pub cohere: Option<IrCohereCitation>,
     /// Byte lengths of the supplied search-result text parts, excluding inserted newlines.
@@ -1052,6 +1056,13 @@ pub struct IrCitation {
     pub domain: Option<String>,
     /// A citation of an uploaded file (Responses `file_citation` / `container_file_citation` / `file_path`).
     pub file: Option<IrFileLocation>,
+}
+
+/// Candidate-wide Gemini citation sources are written once even when their local spans cover several blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IrGeminiCitationSource {
+    Original,
+    Continuation,
 }
 
 /// The original Cohere group is kept outside the generic native payload so a foreign writer
@@ -1697,10 +1708,6 @@ pub struct StreamDecodeState {
     /// the OpenAI Chat terminal `mem::take` of `open_tools`/`tool_ir_index` clears who is open, not
     /// which slots are spent, so a chunk after finish cannot re-claim an index. OpenAI Chat only.
     pub next_ir_index: usize,
-    /// How many candidate-level citation sources this stream already carried in a `CitationsDelta`.
-    /// Gemini restates the full cumulative `citationSources[]` list on every chunk, so this watermark
-    /// makes each chunk emit only the tail it added. Gemini only.
-    pub citations_emitted: usize,
     /// Cohere's current visible content identity and bounded citation expansion.
     pub(crate) cohere_citations: crate::codec::cohere::CohereStreamCitations,
     /// Gemini's response-wide grounding chunk indices and Part-relative text anchors.

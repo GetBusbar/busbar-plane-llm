@@ -89,6 +89,10 @@ impl ProtocolWriter for ResponsesWriter {
         }
     }
 
+    fn defer_text_stop_for_citations(&self, index: usize) -> bool {
+        self.defer_text(index)
+    }
+
     /// Latch the stream's translation cap from the plane's settings.
     fn set_translate_cap(&self, cap: usize) {
         self.store_translate_cap(cap);
@@ -1015,6 +1019,7 @@ impl ResponsesWriter {
             },
 
             IrStreamEvent::BlockStop { index } => {
+                self.restore_deferred_text(*index);
                 if self.take_reasoning_open(*index) {
                     let item_id = self.item_id_for(host, ITEM_ID_PREFIX_RS, *index)?;
                     let text = self.take_reasoning_accum(*index);

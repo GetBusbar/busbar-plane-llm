@@ -34,28 +34,17 @@ fn cumulative_sources_only_walk_new_citation_offsets() {
     let mut chars = 0;
     extend_char_marks(&mut marks, &mut chars, 0, &text);
     let mut state = citations::GeminiCitationState::default();
-    let mut emitted = 0;
     let source = serde_json::json!({"uri":"https://example.com", "startIndex": 999});
     let candidate = serde_json::json!({"citationMetadata":{"citationSources":vec![source; 100]}});
     assert_eq!(
-        citations::read_gemini_streamed_citations(
-            &candidate,
-            &text,
-            &marks,
-            &mut state,
-            &mut emitted
-        )
-        .unwrap()
-        .len(),
+        citations::read_gemini_streamed_citations(&candidate, &text, &marks, &mut state, &mut 0)
+            .unwrap()
+            .len(),
         100
     );
     citations::CHARS_WALKED.with(|count| count.set(0));
     assert!(citations::read_gemini_streamed_citations(
-        &candidate,
-        &text,
-        &marks,
-        &mut state,
-        &mut emitted
+        &candidate, &text, &marks, &mut state, &mut 0
     )
     .unwrap()
     .is_empty());

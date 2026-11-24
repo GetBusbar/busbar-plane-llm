@@ -399,8 +399,9 @@ impl ProtocolReader for GeminiReader {
                                         });
                                     }
 
-                                    if state.streamed_text.len().saturating_add(text.len())
-                                        <= crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT
+                                    if state
+                                        .gemini_citations
+                                        .retain_text_fragment(state.streamed_text.len(), text.len())
                                     {
                                         let answer_start = state.streamed_text.len();
                                         let char_start = state.streamed_chars;
@@ -541,12 +542,13 @@ impl ProtocolReader for GeminiReader {
                 }
             }
 
+            let mut cloned_bytes = 0;
             let all_citations = match read_gemini_streamed_citations(
                 candidate,
                 &state.streamed_text,
                 &state.streamed_char_marks,
                 &mut state.gemini_citations,
-                &mut state.citations_emitted,
+                &mut cloned_bytes,
             ) {
                 Ok(citations) => citations,
                 Err(citations) => {
@@ -562,24 +564,19 @@ impl ProtocolReader for GeminiReader {
             };
             let mut by_block: std::collections::BTreeMap<usize, Vec<crate::codec::ir::IrCitation>> =
                 std::collections::BTreeMap::new();
-            for mut c in all_citations {
-                let (target, start) = c
-                    .start_index
-                    .and_then(|start| state.gemini_citations.owner(start))
-                    .or_else(|| {
-                        state
-                            .text_index
-                            .map(|index| (index, state.text_block_start))
-                    })
-                    .or(state.gemini_citations.last_closed_text)
-                    .unwrap_or((usize::MAX, state.text_block_start));
-                let block_start = i64::try_from(start).unwrap_or(i64::MAX);
-                if block_start > 0 {
-                    c.start_index = c.start_index.map(|s| (s - block_start).max(0));
-                    c.end_index = c.end_index.map(|e| (e - block_start).max(0));
-                }
-                by_block.entry(target).or_default().push(c);
-            }
+            let fallback = state
+                .text_index
+                .map(|i| (i, state.text_block_start))
+                .or(state.gemini_citations.last_closed_text)
+                .unwrap_or((usize::MAX, state.text_block_start));
+            project_citations(
+                all_citations,
+                &state.gemini_citations.blocks,
+                |_| fallback,
+                &GeminiCharIndex::from_marks(&state.streamed_text, &state.streamed_char_marks),
+                &mut cloned_bytes,
+                |target, c| by_block.entry(target).or_default().push(c),
+            );
             for (target, citations) in by_block {
                 if target != usize::MAX && state.text_index != Some(target) {
                     out.push(IrStreamEvent::BlockDelta {
