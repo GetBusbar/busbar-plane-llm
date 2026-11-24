@@ -92,12 +92,6 @@ impl ProtocolWriter for OpenAiWriter {
         PATH_UPSTREAM
     }
 
-    /// The candidate count is top-level `n`. `Some(k)` only for `k > 1`; absent, 1 or unparseable
-    /// is `None`.
-    fn requested_candidate_count(&self, body: &serde_json::Value) -> Option<u64> {
-        body.get(W_N).and_then(|v| v.as_u64()).filter(|&k| k > 1)
-    }
-
     /// A hosted tool Chat has no built-in for (code execution, web fetch) is dropped by the writer;
     /// the seam records each as a dropped control.
     fn dropped_egress_controls(&self, req: &crate::codec::ir::IrRequest) -> Vec<&'static str> {

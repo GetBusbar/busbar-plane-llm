@@ -69,7 +69,6 @@ pub trait DialectCodec: Send + Sync {
         kind: &str,
         message: &str,
     ) -> serde_json::Value;
-    fn requested_candidate_count(&self, body: &serde_json::Value) -> Option<u64>;
     fn write_response_exception(
         &self,
         host: &dyn CodecHost,

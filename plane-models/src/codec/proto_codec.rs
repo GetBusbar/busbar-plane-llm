@@ -591,12 +591,6 @@ pub trait ProtocolWriter: Send + Sync {
         false
     }
 
-    /// The number of response candidates this ingress request asks for, when the caller set it above
-    /// one.
-    fn requested_candidate_count(&self, _body: &serde_json::Value) -> Option<u64> {
-        None
-    }
-
     /// Capture the original ingress request body so this writer can mirror client-set values the
     /// spec requires on the response (OpenAI Responses: `temperature`, `top_p`, `instructions`,
     /// `metadata`, `tool_choice`, `parallel_tool_calls`, `tools`).
@@ -971,9 +965,6 @@ impl DialectCodec for DialectRef {
         message: &str,
     ) -> serde_json::Value {
         with_writer(self.0, |w| w.write_error(host, status, kind, message)).unwrap_or_default()
-    }
-    fn requested_candidate_count(&self, body: &serde_json::Value) -> Option<u64> {
-        with_writer(self.0, |w| w.requested_candidate_count(body)).flatten()
     }
     fn write_response_exception(
         &self,

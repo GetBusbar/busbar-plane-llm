@@ -433,18 +433,13 @@ fn test_oversized_header_value_drops_frame() {
     assert!(!ok.is_empty());
 }
 
-/// `encode_frame` must DROP the whole frame (empty `Vec`) when the caller-supplied `:event-type`
+/// An oversized event type leaves all prior output intact.
 #[test]
 fn test_encode_frame_oversized_event_type_drops_frame() {
     let huge_event_type = "e".repeat(u16::MAX as usize + 1);
-    let frame = encode_frame(&huge_event_type, br#"{"x":1}"#);
-    assert!(
-        frame.is_empty(),
-        "an oversized :event-type header must drop the frame, not truncate the string"
-    );
-
-    let ok = encode_frame("contentBlockDelta", br#"{"x":1}"#);
-    assert!(!ok.is_empty());
+    let mut out = b"prior output".to_vec();
+    append_frame(&mut out, &huge_event_type, br#"{"x":1}"#);
+    assert_eq!(out.as_slice(), b"prior output");
 }
 
 /// The encoder carries the three Bedrock framing headers (`:event-type`, `:content-type`,
@@ -500,7 +495,9 @@ fn test_drain_frames_minimum_valid_frame() {
 fn test_encode_frame_byte_for_byte_matches_reference() {
     let event_type = "contentBlockDelta";
     let payload = br#"{"delta":{"text":"hi"}}"#;
-    let got = encode_frame(event_type, payload);
+    let mut got = b"earlier frame".to_vec();
+    let start = got.len();
+    append_frame(&mut got, event_type, payload);
 
     let mut headers = Vec::new();
     headers.extend_from_slice(&string_header(":event-type", event_type));
@@ -521,9 +518,11 @@ fn test_encode_frame_byte_for_byte_matches_reference() {
     want.extend_from_slice(&message_crc.to_be_bytes());
 
     assert_eq!(
-        got, want,
-        "single-buffer encode_frame must be byte-for-byte identical to the reference encoding"
+        &got[start..],
+        want.as_slice(),
+        "lengths and checksums must cover exactly the appended frame"
     );
+    assert_eq!(&got[..start], b"earlier frame");
 }
 
 /// When an oversized `:event-type` makes `push_string_header` reject the header, `encode_frame`

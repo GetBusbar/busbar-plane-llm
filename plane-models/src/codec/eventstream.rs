@@ -19,7 +19,7 @@
 //! `internalServerException`) so it matches the reader's exception arms and surfaces as an error
 //! rather than a dropped typeless frame.
 //!
-//! [`encode_frame`](crate::codec::eventstream::encode_frame) is the production encoder (exact
+//! [`append_frame`] is the production encoder (exact
 //! inverse of the decoder) for Bedrock ingress streaming: a native AWS SDK client needs byte-exact
 //! frames with valid CRC32.
 //! Frame layout:
@@ -342,25 +342,34 @@ fn push_string_header(headers: &mut Vec<u8>, name: &str, value: &str) -> bool {
 /// A ConverseStream frame carries three string headers: `:event-type`, `:content-type`
 /// (`application/json`) and `:message-type` (`event`). On the streaming hot path: arithmetic is
 /// `u64`-widened and bounded by `MAX_FRAME_BYTES`, so no cast wraps and it never panics.
-pub fn encode_frame(event_type: &str, payload: &[u8]) -> Vec<u8> {
-    let mut frame = frame_open();
+pub(crate) fn append_frame(out: &mut Vec<u8>, event_type: &str, payload: &[u8]) {
+    let start = out.len();
+    out.extend_from_slice(&[0; PRELUDE_LEN]);
 
-    if !push_string_header(&mut frame, HDR_EVENT_TYPE, event_type)
+    if !push_string_header(out, HDR_EVENT_TYPE, event_type)
         || !push_string_header(
-            &mut frame,
+            out,
             HDR_CONTENT_TYPE,
             crate::codec::protocol::APPLICATION_JSON,
         )
-        || !push_string_header(&mut frame, HDR_MESSAGE_TYPE, MSG_TYPE_EVENT)
+        || !push_string_header(out, HDR_MESSAGE_TYPE, MSG_TYPE_EVENT)
     {
         diag_debug!(
             EVENTSTREAM_EVENTTYPE_HEADER_OVERSIZE,
             event_type_len = event_type.len(),
             "event-stream :event-type header exceeds the type-7 string cap; dropping frame"
         );
-        return Vec::new();
+        out.truncate(start);
+        return;
     }
-    frame_close(frame, payload)
+    finish_frame(out, start, payload);
+}
+
+#[cfg(test)]
+pub fn encode_frame(event_type: &str, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::new();
+    append_frame(&mut frame, event_type, payload);
+    frame
 }
 
 /// Encode a modeled-exception event-stream message for a native Bedrock SDK client: AWS signals a
@@ -378,7 +387,7 @@ pub fn encode_exception_frame(exception_type: &str, message: &str) -> Vec<u8> {
     let payload = crate::codec::json::legacy::to_vec(&ExceptionBody { message });
     let payload = payload.as_deref().unwrap_or(FALLBACK_BODY);
 
-    let mut frame = frame_open();
+    let mut frame = vec![0; PRELUDE_LEN];
     let exception_pushed = push_string_header(&mut frame, HDR_EXCEPTION_TYPE, exception_type);
     if exception_pushed && !exception_type.is_empty() {
         // The `:exception-type` value is the union-member token: its first ASCII letter lowered in
@@ -401,7 +410,8 @@ pub fn encode_exception_frame(exception_type: &str, message: &str) -> Vec<u8> {
         );
         return Vec::new();
     }
-    frame_close(frame, payload)
+    finish_frame(&mut frame, 0, payload);
+    frame
 }
 
 /// Length of the fixed event-stream prelude: `total_len:u32 + headers_len:u32 + prelude_crc:u32`.
@@ -444,16 +454,9 @@ const HDR_ERROR_MESSAGE: &str = ":error-message";
 /// AWS event-stream value-type byte for a UTF-8 string header (type 7 per the spec).
 const HDR_TYPE_STRING: u8 = 7;
 
-/// Open a frame buffer with the 12-byte prelude (`total_len`, `headers_len`, `prelude_crc`) reserved
-/// as a zeroed placeholder.
-fn frame_open() -> Vec<u8> {
-    vec![0u8; PRELUDE_LEN]
-}
-
-/// Close a frame from [`frame_open`] after its headers are appended: backfill the prelude
-/// (`total_len`, `headers_len`, real `prelude_crc`), append `payload`, then the real `message_crc`.
-fn frame_close(mut frame: Vec<u8>, payload: &[u8]) -> Vec<u8> {
-    let headers_len = (frame.len() - PRELUDE_LEN) as u64;
+/// Complete the frame starting at `start`. Its lengths and checksums cover this frame alone.
+fn finish_frame(out: &mut Vec<u8>, start: usize, payload: &[u8]) {
+    let headers_len = (out.len() - start - PRELUDE_LEN) as u64;
 
     let total_len = PRELUDE_LEN as u64 + headers_len + payload.len() as u64 + CRC_BYTES as u64;
     if total_len > MAX_FRAME_BYTES as u64 {
@@ -463,23 +466,23 @@ fn frame_close(mut frame: Vec<u8>, payload: &[u8]) -> Vec<u8> {
             cap = MAX_FRAME_BYTES,
             "event-stream frame exceeds MAX_FRAME_BYTES; dropping"
         );
-        return Vec::new();
+        out.truncate(start);
+        return;
     }
 
-    frame.reserve(payload.len() + CRC_BYTES);
+    out.reserve(payload.len() + CRC_BYTES);
+    let prelude = &mut out[start..start + PRELUDE_LEN];
 
-    frame[0..4].copy_from_slice(&(total_len as u32).to_be_bytes());
-    frame[4..8].copy_from_slice(&(headers_len as u32).to_be_bytes());
+    prelude[0..4].copy_from_slice(&(total_len as u32).to_be_bytes());
+    prelude[4..8].copy_from_slice(&(headers_len as u32).to_be_bytes());
 
-    let prelude_crc = crc32fast::hash(&frame[..8]);
-    frame[8..12].copy_from_slice(&prelude_crc.to_be_bytes());
+    let prelude_crc = crc32fast::hash(&prelude[..8]);
+    prelude[8..PRELUDE_LEN].copy_from_slice(&prelude_crc.to_be_bytes());
 
-    frame.extend_from_slice(payload);
+    out.extend_from_slice(payload);
 
-    let message_crc = crc32fast::hash(&frame);
-    frame.extend_from_slice(&message_crc.to_be_bytes());
-
-    frame
+    let message_crc = crc32fast::hash(&out[start..]);
+    out.extend_from_slice(&message_crc.to_be_bytes());
 }
 
 #[cfg(test)]

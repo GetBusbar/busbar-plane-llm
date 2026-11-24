@@ -680,12 +680,12 @@ impl StreamTranslate {
             crate::codec::ir::IrStreamEvent::BlockStart { index, .. }
             | crate::codec::ir::IrStreamEvent::BlockDelta { index, .. }
             | crate::codec::ir::IrStreamEvent::BlockStop { index } => {
-                self.decode.block_origins.get(index).cloned()
+                self.decode.block_origins.get(index)
             }
             _ => None,
         };
         let encoded = if self.ingress.name_static() == self.egress.name_static() {
-            crate::codec::drops::with_block_origin(origin.as_ref(), || {
+            crate::codec::drops::with_block_origin(origin, || {
                 self.ingress.writer().try_write_response_events(host, ev)
             })
         } else {
@@ -696,7 +696,7 @@ impl StreamTranslate {
                 egress: self.egress.name_static(),
             };
             let encoded = crate::codec::drops::scope_more(seam, &mut dropped, || {
-                crate::codec::drops::with_block_origin(origin.as_ref(), || {
+                crate::codec::drops::with_block_origin(origin, || {
                     self.ingress.writer().try_write_response_events(host, ev)
                 })
             });
@@ -742,7 +742,7 @@ impl StreamTranslate {
                     .inject_streaming_metrics(&out_et, &mut out_data, elapsed_ms);
                 let payload = crate::codec::json::legacy::to_vec(&out_data).unwrap_or_default();
 
-                out.extend_from_slice(&crate::codec::eventstream::encode_frame(&out_et, &payload));
+                crate::codec::eventstream::append_frame(out, &out_et, &payload);
             } else {
                 if let Some(trailing) = self.framing.on_egress_chunk(&mut out_data) {
                     write_sse_frame(out, &out_et, &out_data);

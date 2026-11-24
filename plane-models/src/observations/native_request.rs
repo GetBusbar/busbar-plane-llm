@@ -16,7 +16,9 @@
 //! agents, multimodal input/output controls and arbitrary query/path overrides
 //! remain outside these text profiles.
 
-use super::interactions::{self, Binding, Create, Operation};
+use super::interactions::{
+    self, Binding, Create, Operation, MAX_BODY_BYTES, MAX_MODEL, MAX_PARTITION,
+};
 use super::json_view::Node;
 use crate::exchange::attempt::{self, FarRequest};
 use crate::exchange::shaping::Lane;
@@ -54,7 +56,7 @@ impl NativeConfig {
     /// on every attempt, against the `Target` core chose.
     pub fn validate_shape(&self) -> Result<(), &'static str> {
         for (model, opt_in) in &self.models {
-            if model.is_empty() || model.len() > super::interactions::MAX_MODEL {
+            if model.is_empty() || model.len() > MAX_MODEL {
                 return Err("invalid native model entry");
             }
             validate_opt_in(opt_in)?;
@@ -256,7 +258,7 @@ pub fn prepare_stored(
 /// The caller must persist this validation outcome with the protected evidence before
 /// submitting its final manifest, rather than reconstructing success from redacted text.
 pub fn final_text_profile(body: &[u8]) -> Result<(), &'static str> {
-    if body.len() > 1024 * 1024 {
+    if body.len() > MAX_BODY_BYTES {
         return Err("oversized native final snapshot");
     }
     // Apply the shared depth bound before the recursive typed parser. Typed structs
@@ -378,7 +380,8 @@ fn validate_lane(lane: &Lane, opt_in: &NativeModel) -> Result<(), &'static str> 
     if lane.dialect != "gemini" || lane.invoke || lane.path.is_some() || lane.path_base.is_some() {
         return Err("native interactions require an unmodified Gemini lane");
     }
-    if lane.model.is_empty() || lane.wire_model().is_empty() || lane.wire_model().len() > 256 {
+    if lane.model.is_empty() || lane.wire_model().is_empty() || lane.wire_model().len() > MAX_MODEL
+    {
         return Err("invalid selected native model");
     }
     validate_opt_in(opt_in)?;
@@ -397,7 +400,7 @@ fn validate_lane(lane: &Lane, opt_in: &NativeModel) -> Result<(), &'static str> 
 /// An opt-in's own fields: a bounded, trimmed account namespace and at least one known pricing mode.
 fn validate_opt_in(opt_in: &NativeModel) -> Result<(), &'static str> {
     if opt_in.account_namespace.is_empty()
-        || opt_in.account_namespace.len() > 128
+        || opt_in.account_namespace.len() > MAX_PARTITION
         || opt_in.account_namespace.trim() != opt_in.account_namespace
         || opt_in.account_namespace.chars().any(char::is_control)
     {

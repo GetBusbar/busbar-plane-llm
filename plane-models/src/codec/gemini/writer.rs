@@ -61,15 +61,6 @@ impl ProtocolWriter for GeminiWriter {
         GEMINI_PATH_BASE
     }
 
-    /// Gemini expresses the candidate count as `generationConfig.candidateCount` (the snake_case
-    /// `candidate_count` is also tolerated).
-    fn requested_candidate_count(&self, body: &serde_json::Value) -> Option<u64> {
-        body.pointer("/generationConfig/candidateCount")
-            .or_else(|| body.pointer("/generationConfig/candidate_count"))
-            .and_then(|v| v.as_u64())
-            .filter(|&k| k > 1)
-    }
-
     /// Gemini's URL embeds the model AND the stream mode. Streaming requests go to
     /// `:streamGenerateContent?alt=sse` (the gemini reader already decodes those SSE chunks);
     /// non-streaming to `:generateContent`.

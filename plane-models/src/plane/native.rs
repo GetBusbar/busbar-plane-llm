@@ -648,7 +648,7 @@ impl Native {
                     _ => self.answer(out, &unavailable("usage observation custody unavailable")),
                 }
             }
-            (plane::FROM_CORE, Stage::Observing) => self.receipted(h, bytes, out),
+            (plane::FROM_CORE, Stage::Observing) => self.receipted(bytes, out),
             (plane::FROM_UPSTREAM, Stage::Forwarded) if exchange == 0 => {
                 self.far_end(h, flags, bytes, out)
             }
@@ -1136,8 +1136,7 @@ impl Native {
     }
 
     /// The final observation's receipts: write the held answer; an accepted final settles the run.
-    fn receipted(&mut self, h: &Host, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
-        let _ = h;
+    fn receipted(&mut self, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
         let answers = read_core(bytes)?;
         let accepted = !answers.receipts.is_empty()
             && answers.receipts.iter().all(|s| *s == plane::OBS_ACCEPTED);

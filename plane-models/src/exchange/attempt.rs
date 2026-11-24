@@ -654,15 +654,14 @@ fn translate_into<'a>(
         });
     };
     t.crossed = true;
-    let Some(ingress_dialect) = decl(ingress).and_then(|d| d.dialect()) else {
+    if decl(ingress).and_then(|d| d.dialect()).is_none() {
         return Err(answer(
             envelope,
             400,
             KIND_INVALID_REQUEST,
             DETAIL_INTERNAL_ERROR,
         ));
-    };
-    let _ = ingress_dialect.requested_candidate_count(body);
+    }
     let Some(ingress_handler) = handler_of(ingress) else {
         return Err(answer(
             envelope,

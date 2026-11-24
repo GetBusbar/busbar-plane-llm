@@ -33,7 +33,8 @@ pub struct Observation {
     pub evidence: Vec<u8>,
 }
 
-const MAX_BODY: usize = 1024 * 1024;
+/// Maximum size of a native Interactions JSON body.
+pub(super) const MAX_BODY_BYTES: usize = 1024 * 1024;
 /// The longest provider account namespace a binding holds.
 pub const MAX_PARTITION: usize = 128;
 /// The longest model name a create may select.
@@ -43,7 +44,7 @@ pub const MAX_ID: usize = 192;
 /// The longest provider event cursor.
 pub const MAX_CURSOR: usize = 1024;
 /// The longest encoded event cursor a query may carry.
-const MAX_ENCODED_CURSOR: usize = 3072;
+const MAX_ENCODED_CURSOR: usize = 3 * MAX_CURSOR;
 /// The one usage interpretation this adapter normalizes.
 pub const USAGE_SCHEMA: &str = "gemini-interactions-2026-11-10";
 
@@ -92,7 +93,7 @@ pub struct Create {
 /// Stored execution is required for request-driven reconciliation; agent variants and opaque
 /// server continuation tokens need a separately approved identity/usage schema.
 pub fn create(body: &[u8]) -> Result<Create, &'static str> {
-    if body.len() > MAX_BODY {
+    if body.len() > MAX_BODY_BYTES {
         return Err("oversized create request");
     }
     let root = Node::parse(body).ok_or("malformed create request")?;
@@ -207,7 +208,7 @@ pub fn operation(method: &str, target: &str) -> Result<Operation, &'static str> 
 }
 
 pub(super) fn valid_cursor(cursor: &str) -> bool {
-    !cursor.is_empty() && cursor.len() <= 1024 && !cursor.chars().any(char::is_control)
+    !cursor.is_empty() && cursor.len() <= MAX_CURSOR && !cursor.chars().any(char::is_control)
 }
 fn decode_cursor(value: &str) -> Result<Inline<MAX_CURSOR>, &'static str> {
     if value.len() > MAX_ENCODED_CURSOR {
@@ -377,12 +378,12 @@ fn normalize_inner(
     bytes: &[u8],
     evidence: &[u8],
 ) -> Result<Normalized, &'static str> {
-    if bytes.len() > MAX_BODY {
+    if bytes.len() > MAX_BODY_BYTES {
         return Err("oversized interaction evidence");
     }
     if binding.scope == [0; 32]
         || binding.account_namespace.is_empty()
-        || binding.account_namespace.len() > 128
+        || binding.account_namespace.len() > MAX_PARTITION
         || binding.model.is_empty()
         || evidence.is_empty()
         || evidence.len() > 1024
