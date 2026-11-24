@@ -314,7 +314,7 @@ fn emit_text(
     state: &mut crate::codec::ir::StreamDecodeState,
     out: &mut Vec<IrStreamEvent>,
 ) {
-    if state.responses_closed.contains(&index) {
+    if state.responses_closed.contains(&index) || state.open_tools.contains(&index) {
         return;
     }
     if let Some(kind) = state.responses_kinds.get(&index) {
@@ -1479,6 +1479,10 @@ impl ResponsesReader {
                     if refusal && done {
                         state.responses_closed_parts.insert(pair);
                     }
+                    return out;
+                }
+                // The first part shares its item's slot with streamed tools and reasoning.
+                if pair.1 == 0 && state.open_tools.contains(&pair.0) {
                     return out;
                 }
                 let Some(idx) = part_index_at(pair.0, pair.1, state) else {
