@@ -1209,6 +1209,19 @@ struct OpenAiStream {
     /// true}`). Their deltas are written as `delta.refusal`, not `delta.content`; the wire has no
     /// block frame to carry the flag, so the writer remembers it.
     refusal_blocks: std::collections::BTreeSet<usize>,
+    /// Character coordinates only, retained after close for late citations. The usual single
+    /// text block lives inline; additional anchors are bounded by MAX_OPEN_TOOLS.
+    text_chars: usize,
+    text_overflowed: bool,
+    first_text: Option<(usize, ChatTextAnchor)>,
+    other_text: std::collections::BTreeMap<usize, ChatTextAnchor>,
+}
+
+#[derive(Clone, Copy)]
+struct ChatTextAnchor {
+    start: usize,
+    end: usize,
+    contiguous: bool,
 }
 
 /// Test-only value-namespace constructor for [`OpenAiWriter`]: a `const` and a struct may
@@ -1226,6 +1239,10 @@ impl OpenAiWriter {
             stream: StreamCell::new(OpenAiStream {
                 chunk_id: None,
                 refusal_blocks: std::collections::BTreeSet::new(),
+                text_chars: 0,
+                text_overflowed: false,
+                first_text: None,
+                other_text: std::collections::BTreeMap::new(),
             }),
         }
     }
@@ -1254,6 +1271,65 @@ impl OpenAiWriter {
         let id = mint()?;
         stream.chunk_id = Some(id.clone());
         Ok(id)
+    }
+
+    fn record_text_delta(&self, index: usize, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let mut stream = self.stream.lock();
+        if stream.refusal_blocks.contains(&index) || stream.text_overflowed {
+            return;
+        }
+        let start = stream.text_chars;
+        let Some(end) = start
+            .checked_add(text.chars().count())
+            .filter(|&n| n <= i64::MAX as usize)
+        else {
+            stream.text_overflowed = true;
+            return;
+        };
+        stream.text_chars = end;
+        let new = ChatTextAnchor {
+            start,
+            end,
+            contiguous: true,
+        };
+        if stream.first_text.is_none() {
+            stream.first_text = Some((index, new));
+            return;
+        }
+        let anchor = if stream
+            .first_text
+            .as_ref()
+            .is_some_and(|(first, _)| *first == index)
+        {
+            stream.first_text.as_mut().map(|(_, anchor)| anchor)
+        } else if stream.other_text.contains_key(&index) {
+            stream.other_text.get_mut(&index)
+        } else if stream.other_text.len() < MAX_OPEN_TOOLS - 1 {
+            stream.other_text.insert(index, new);
+            return;
+        } else {
+            return;
+        };
+        if let Some(anchor) = anchor {
+            anchor.contiguous &= anchor.end == start;
+            anchor.end = end;
+        }
+    }
+
+    fn text_anchor(&self, index: usize) -> Option<ChatTextAnchor> {
+        let stream = self.stream.lock();
+        if stream.text_overflowed || stream.refusal_blocks.contains(&index) {
+            return None;
+        }
+        stream
+            .first_text
+            .filter(|(first, _)| *first == index)
+            .map(|(_, anchor)| anchor)
+            .or_else(|| stream.other_text.get(&index).copied())
+            .filter(|anchor| anchor.contiguous)
     }
 
     /// Remember that the text block at `index` is a refusal (IR-02).

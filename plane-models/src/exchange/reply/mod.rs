@@ -210,6 +210,36 @@ pub struct Reply {
     /// A streamed answer over the invoke envelope, re-framed into its carried dialect's events
     /// before it is read ([`invoke::Transcoder`]).
     invoke: Option<invoke::Transcoder>,
+    buffered_array: BufferedArray,
+}
+
+/// Native JSON-array mode needs only two delimiters around a buffered object.
+/// Inspect emitted bytes so usage custody and the lossless over-cap relay stay unchanged.
+#[derive(Default)]
+enum BufferedArray {
+    #[default]
+    Passthrough,
+    Detect,
+    Object,
+}
+
+impl BufferedArray {
+    fn frame(&mut self, piece: &mut Piece<'_>) {
+        if matches!(self, Self::Detect) {
+            if let Some(first) = piece.bytes.iter().position(|b| !b.is_ascii_whitespace()) {
+                if piece.bytes[first] == b'{' {
+                    piece.bytes.to_mut().insert(first, b'[');
+                    *self = Self::Object;
+                } else {
+                    *self = Self::Passthrough;
+                }
+            }
+        }
+        if piece.done && matches!(self, Self::Object) {
+            piece.bytes.to_mut().push(b']');
+            *self = Self::Passthrough;
+        }
+    }
 }
 
 impl std::fmt::Debug for Reply {
@@ -284,6 +314,7 @@ impl Reply {
                     body: Vec::new(),
                 },
                 invoke: None,
+                buffered_array: BufferedArray::Passthrough,
             };
         }
         let far_ct = wire::head_value(head, "content-type");
@@ -310,6 +341,7 @@ impl Reply {
                     head: Vec::new(),
                 },
                 invoke: None,
+                buffered_array: BufferedArray::Passthrough,
             };
         };
 
@@ -330,8 +362,11 @@ impl Reply {
                     },
                 },
                 invoke: None,
+                buffered_array: BufferedArray::Passthrough,
             };
         }
+        let buffered_array =
+            ingress == egress && !far_is_stream && ctx.intent.wants_stream && json_array(ctx);
         let mut fields = Vec::new();
         match relay::content_type(ingress, egress, far_is_stream, json_array(ctx)) {
             relay::ContentType::Json => fields.push((
@@ -355,6 +390,10 @@ impl Reply {
         fields.extend(rid);
         if ingress == egress {
             wire::relay_far_head(ingress, &mut fields, head);
+        }
+        if buffered_array {
+            // The first non-whitespace byte can arrive after the head is released.
+            fields.retain(|(name, _)| !name.eq_ignore_ascii_case("content-length"));
         }
         let mut relay = relay::Relay::new_for_operation(
             relay::RelayCtx {
@@ -386,6 +425,11 @@ impl Reply {
                 units: Units::default(),
             },
             invoke: invoke_stream.then(invoke::Transcoder::new),
+            buffered_array: if buffered_array {
+                BufferedArray::Detect
+            } else {
+                BufferedArray::Passthrough
+            },
         }
     }
 
@@ -400,6 +444,7 @@ impl Reply {
     ) -> Piece<'a> {
         let Some(transcoder) = self.invoke.as_mut() else {
             let mut piece = self.read(host, ctx, bytes, last, at);
+            self.buffered_array.frame(&mut piece);
             super::cache::enforce_usage(ctx, &mut piece);
             speech_characters(ctx, &mut piece);
             return piece;

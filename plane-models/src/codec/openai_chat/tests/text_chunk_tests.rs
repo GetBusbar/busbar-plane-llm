@@ -267,3 +267,36 @@ fn translated_fast_text_tracks_contiguous_and_interleaved_citation_offsets() {
         assert!(translator.terminal_error().is_none(), "{wire}");
     }
 }
+
+#[test]
+fn stream_citation_anchor_storage_is_bounded_and_single_block_is_inline() {
+    let writer = OpenAiWriter;
+    let send_text = |index| {
+        writer.write_response_event(
+            &Host,
+            &IrStreamEvent::BlockDelta {
+                index,
+                delta: IrDelta::TextDelta("xyz".into()),
+            },
+        )
+    };
+    send_text(0);
+    assert!(writer.stream.lock().other_text.is_empty());
+    for index in 1..=MAX_OPEN_TOOLS {
+        send_text(index);
+    }
+    assert_eq!(writer.stream.lock().other_text.len(), MAX_OPEN_TOOLS - 1);
+    let (_, chunk) = writer
+        .write_response_event(
+            &Host,
+            &IrStreamEvent::BlockDelta {
+                index: MAX_OPEN_TOOLS,
+                delta: IrDelta::CitationsDelta(vec![test_url_citation()]),
+            },
+        )
+        .unwrap();
+    let citation = &chunk["choices"][0]["delta"]["annotations"][0]["url_citation"];
+    assert_eq!(citation["url"], "https://example.test/source");
+    assert!(citation.get("start_index").is_none());
+    assert!(citation.get("end_index").is_none());
+}

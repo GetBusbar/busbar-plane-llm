@@ -86,8 +86,7 @@ macro_rules! leaf_handles {
                 if !serves_op {
                     return TranslatedResponse::IngressUnsupported;
                 }
-                let filled = leaf_handles!(@fill $resp, _host, ingress_proto, &self.0);
-                let wb = super::leaf_codec::$write_resp(ingress_proto, filled.as_ref().unwrap_or(&self.0));
+                let wb = leaf_handles!(@write_response $resp, $write_resp, _host, ingress_proto, &self.0);
                 leaf_handles!(@refuse_response $resp_refuse wb);
                 if wb.content_type.as_bytes() != crate::codec::protocol::APPLICATION_JSON.as_bytes() {
                     return TranslatedResponse::Typed(wb);
@@ -106,8 +105,7 @@ macro_rules! leaf_handles {
                 if !serves_op {
                     return TranslatedResponse::Untranslatable;
                 }
-                let filled = leaf_handles!(@fill $resp, _host, ingress_proto, &self.0);
-                let wb = super::leaf_codec::$write_resp(ingress_proto, filled.as_ref().unwrap_or(&self.0));
+                let wb = leaf_handles!(@write_response $resp, $write_resp, _host, ingress_proto, &self.0);
                 leaf_handles!(@refuse_response $resp_refuse wb);
                 TranslatedResponse::Typed(wb)
             }
@@ -121,11 +119,16 @@ macro_rules! leaf_handles {
             }
         }
     };
-    (@fill EmbeddingsRespHandle, $host:ident, $proto:ident, $ir:expr) => {
-        super::cohere::handler::embeddings_response_with_id($host, $proto, $ir)
-    };
-    (@fill $other:ident, $host:ident, $proto:ident, $ir:expr) => {
-        None
+    (@write_response EmbeddingsRespHandle, $writer:ident, $host:ident, $proto:ident, $ir:expr) => {{
+        if $proto == super::proto_codec::PROTO_COHERE {
+            let id = super::cohere::handler::embeddings_response_id($host, $ir);
+            super::cohere::handler::write_embeddings_response_with_id($ir, id.as_deref())
+        } else {
+            super::leaf_codec::$writer($proto, $ir)
+        }
+    }};
+    (@write_response $other:ident, $writer:ident, $host:ident, $proto:ident, $ir:expr) => {
+        super::leaf_codec::$writer($proto, $ir)
     };
     (@response_echo EmbeddingsRespHandle) => {
         fn apply_request_echo(&mut self, request: &busbar_contract::json::Value) {

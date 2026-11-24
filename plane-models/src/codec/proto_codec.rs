@@ -253,6 +253,10 @@ pub trait ProtocolWriter: Send + Sync {
         None
     }
 
+    /// Observe a text delta after the framing fast path emitted it without calling the writer.
+    /// Writers that retain text coordinates implement this as well as their ordinary JSON path.
+    fn observe_framed_text_delta(&self, _index: usize, _text: &str) {}
+
     /// Frame a plain text delta of stream block `index` straight onto `out` as SSE, byte-identical
     /// to [`Self::try_write_response_events`] under this writer's own (pass-through) framing and the
     /// SSE frame; `false` (the default): nothing written, the general path frames it.

@@ -87,6 +87,57 @@ fn a_rerank_response_writes_its_results_in_key_order() {
 }
 
 #[test]
+fn reordered_dense_mixed_encoding_batch_preserves_exact_bytes_with_an_injected_id() {
+    let mut second = EmbeddingItem {
+        index: 1,
+        ..Default::default()
+    };
+    second
+        .vectors
+        .insert(EncFmt::Float, VectorData::Float(vec![0.1, -1.5e-7]));
+    second
+        .vectors
+        .insert(EncFmt::Base64, VectorData::Base64("AACAPw==".into()));
+    second
+        .vectors
+        .insert(EncFmt::Int8, VectorData::Int(vec![-128, 127]));
+    let mut first = EmbeddingItem {
+        index: 0,
+        ..Default::default()
+    };
+    first
+        .vectors
+        .insert(EncFmt::Float, VectorData::Float(vec![0.25, 0.0]));
+    first
+        .vectors
+        .insert(EncFmt::Base64, VectorData::Base64("AAAAAA==".into()));
+    first
+        .vectors
+        .insert(EncFmt::Int8, VectorData::Int(vec![0, 1]));
+    let response = EmbeddingsResp {
+        embeddings: vec![second, first],
+        input_echo: Some(vec!["first".into(), "second".into()]),
+        ..Default::default()
+    };
+    let wire = super::handler::write_embeddings_response_with_id(&response, Some("minted"));
+    assert_eq!(
+        std::str::from_utf8(&wire.bytes).unwrap(),
+        r#"{"embeddings":{"base64":["AAAAAA==","AACAPw=="],"float":[[0.25,0.0],[0.1,-1.5e-7]],"int8":[[0,1],[-128,127]]},"id":"minted","response_type":"embeddings_by_type","texts":["first","second"]}"#
+    );
+    assert!(response.id.is_none());
+    assert_eq!(
+        response.embeddings[0].index, 1,
+        "serialization must not reorder the borrowed IR"
+    );
+    let mut response = response;
+    response.id = Some("native".into());
+    assert_eq!(
+        super::handler::write_embeddings_response_with_id(&response, Some("ignored")).bytes,
+        write_embeddings_response(&response).bytes
+    );
+}
+
+#[test]
 fn embedding_leaf_mints_only_a_missing_cohere_id_and_preserves_entropy_fallback() {
     use crate::codec::cells::{CodecHost, TranslatedResponse};
     use crate::codec::leaf_handles::EmbeddingsRespHandle;

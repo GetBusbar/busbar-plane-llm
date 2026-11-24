@@ -673,6 +673,7 @@ impl StreamTranslate {
                 }
                 if let Some(key) = writer.stream_text_delta_key(*index) {
                     if self.framing.write_text_chunk(key, text, out) {
+                        writer.observe_framed_text_delta(*index, text);
                         return;
                     }
                 }

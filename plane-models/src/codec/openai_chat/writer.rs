@@ -121,6 +121,10 @@ impl ProtocolWriter for OpenAiWriter {
         })
     }
 
+    fn observe_framed_text_delta(&self, index: usize, text: &str) {
+        self.record_text_delta(index, text);
+    }
+
     fn upstream_path(&self) -> &str {
         PATH_UPSTREAM
     }
@@ -702,6 +706,7 @@ impl ProtocolWriter for OpenAiWriter {
             },
             IrStreamEvent::BlockDelta { index, delta } => match delta {
                 crate::codec::ir::IrDelta::TextDelta(text) => {
+                    self.record_text_delta(*index, text);
                     let delta_obj = if self.is_refusal_block(*index) {
                         serde_json::json!({ (keys::REFUSAL): text })
                     } else {
@@ -732,8 +737,42 @@ impl ProtocolWriter for OpenAiWriter {
                     None
                 }
                 crate::codec::ir::IrDelta::CitationsDelta(cits) => {
-                    let annotations =
-                        super::super::url_citation_wire::chat_url_annotations("", 0, cits);
+                    let anchor = self.text_anchor(*index);
+                    let mut annotations = super::super::url_citation_wire::chat_url_annotations(
+                        "",
+                        anchor.map_or(0, |anchor| anchor.start),
+                        cits,
+                    );
+                    for (annotation, citation) in annotations.iter_mut().zip(
+                        cits.iter()
+                            .filter(|c| c.url.as_deref().is_some_and(|url| !url.is_empty())),
+                    ) {
+                        let anchored = anchor.is_some_and(|anchor| {
+                            matches!((citation.start_index, citation.end_index),
+                                (Some(start), Some(end)) if start >= 0 && end >= start
+                                    && end as u64 <= (anchor.end - anchor.start) as u64)
+                        });
+                        if !anchored {
+                            if let Some(body) = annotation
+                                .get_mut("url_citation")
+                                .and_then(serde_json::Value::as_object_mut)
+                            {
+                                body.remove("start_index");
+                                body.remove("end_index");
+                            }
+                            if citation.start_index.is_some()
+                                || citation.end_index.is_some()
+                                || citation.cited_text.is_some()
+                            {
+                                crate::codec::drops::writer_drop!(
+                                    crate::codec::drops::member("citations"),
+                                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                                    [],
+                                    "dropping unanchored citation coordinates on OpenAI Chat stream egress"
+                                );
+                            }
+                        }
+                    }
                     if annotations.is_empty() {
                         return Ok(Vec::new());
                     }
