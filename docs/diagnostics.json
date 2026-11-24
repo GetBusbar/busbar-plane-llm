@@ -324,7 +324,7 @@
     "plugin": "busbar-plane-models",
     "slug": "ir-drop-cached-content",
     "title": "Cross-protocol transcode dropped a provider cachedContent reference",
-    "summary": "A provider `cachedContent` reference was dropped on the cross-protocol seam because the referenced context cache lives server-side at the origin provider and cannot be projected into `contents`: the backend answers on the visible history only and the caller is billed full uncached input. Warned on every translated request it affects (one drop path, `codec::drops`), and recorded in the audit log as `egress.control_unrepresentable` naming the wire path.",
+    "summary": "A provider `cachedContent` reference was dropped on the cross-protocol seam because the referenced context cache lives server-side at the origin provider and cannot be projected into `contents`: the backend receives only the visible history. Prompt-cache charges follow that backend's reported usage. Warned on every translated request it affects (one drop path, `codec::drops`), and recorded in the audit log as `egress.control_unrepresentable` naming the wire path.",
     "action": "None — self-heals. Route cachedContent requests to a same-protocol lane to use the cache.",
     "since": "1.6.0",
     "retired": false

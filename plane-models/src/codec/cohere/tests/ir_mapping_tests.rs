@@ -1182,6 +1182,51 @@ fn ir10_allowed_tools_send_only_the_listed_tools() {
     assert_eq!(out["tool_choice"], json!("REQUIRED"), "IR-10: {out}");
 }
 
+#[test]
+fn excluded_tool_strictness_is_absent_from_the_drop_audit() {
+    use crate::codec::drops::{self, Direction, Seam};
+
+    let mut hidden = function_tool("hidden");
+    hidden.strict = Some(true);
+    let mut request = crate::codec::ir::IrRequest {
+        tools: vec![hidden, function_tool("shown")],
+        allowed_tools: Some(vec!["shown".into()]),
+        ..Default::default()
+    };
+    for choice in [None, Some(crate::codec::ir::IrToolChoice::Required)] {
+        request.tool_choice = choice;
+        for target in ["cohere", "gemini"] {
+            let seam = Seam {
+                direction: Direction::Request,
+                ingress: "openai",
+                egress: target,
+            };
+            let protocol = crate::codec::proto_codec::protocol_for(target).unwrap();
+            let write = |request: &crate::codec::ir::IrRequest| {
+                drops::scope(seam, || {
+                    protocol
+                        .writer()
+                        .write_request(crate::codec::test_host::HOST, request)
+                })
+            };
+            let (_, paths) = write(&request);
+            assert!(
+                !paths.iter().any(|path| path == "strict"),
+                "{target}: {paths:?}"
+            );
+            if target == "gemini" {
+                request.tools[1].strict = Some(true);
+                let (_, paths) = write(&request);
+                assert!(
+                    paths.iter().any(|path| path == "strict"),
+                    "{target}: {paths:?}"
+                );
+                request.tools[1].strict = None;
+            }
+        }
+    }
+}
+
 /// The request slots Cohere has no form for (metadata, service_tier, store, safety_identifier,
 /// prompt_cache_key, verbosity, a non-text output modality, hosted tools) are reported by
 /// `dropped_egress_controls` so the seam audits them, and are not written.

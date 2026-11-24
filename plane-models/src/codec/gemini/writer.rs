@@ -252,8 +252,6 @@ impl ProtocolWriter for GeminiWriter {
         });
         let contents = any_content.then_some(contents);
 
-        super::super::ir_encode::warn_dropped_tool_strict(&req.tools, COUNT_LABEL);
-
         let omit_to_subset = match (&req.allowed_tools, &req.tool_choice) {
             (Some(names), None | Some(crate::codec::ir::IrToolChoice::Auto)) => Some(names),
             _ => None,
@@ -261,6 +259,14 @@ impl ProtocolWriter for GeminiWriter {
         let offered = |tool: &crate::codec::ir::IrTool| {
             omit_to_subset.is_none_or(|names| names.contains(&tool.name))
         };
+        super::super::ir_encode::warn_dropped_tool_strict(
+            req.tools.iter().filter(|tool| {
+                req.allowed_tools
+                    .as_ref()
+                    .is_none_or(|names| names.contains(&tool.name))
+            }),
+            COUNT_LABEL,
+        );
         let has_func_tools = req.tools.iter().any(offered);
         let hosted_entries = write_gemini_hosted_tools(&req.hosted_tools);
         // tools: the offered function declarations in one entry, then one `{key: {}}` per hosted tool.

@@ -966,19 +966,6 @@ const INPUT_KINDS: &[&str] = &[
     keys::INPUT_AUDIO,
 ];
 
-/// How this dialect spells each IR content-block kind (a dropped block's warn names it so).
-const IR_BLOCK_KINDS: &[(&str, &str)] = &[
-    (crate::codec::drops::kind::TEXT, "type=input_text"),
-    (crate::codec::drops::kind::IMAGE, "type=input_image"),
-    (crate::codec::drops::kind::DOCUMENT, "type=input_file"),
-    (crate::codec::drops::kind::THINKING, "type=reasoning"),
-    (crate::codec::drops::kind::TOOL_USE, "type=function_call"),
-    (
-        crate::codec::drops::kind::TOOL_RESULT,
-        "type=function_call_output",
-    ),
-];
-
 /// IR request members the reader carries by code from a path no map-file row names.
 const REQUEST_CODE_NAMES: &[(&str, &str)] = &[
     (crate::codec::drops::name::RESPONSE_FORMAT, "text.format"),

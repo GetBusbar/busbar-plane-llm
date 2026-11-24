@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The LLM plane's own error numbers (PLUGIN-ERROR-CODES r4, IF §50): the thirty-one numbers this plane
+//! The LLM plane's own error numbers (PLUGIN-ERROR-CODES r4, IF §50): the numbers this plane
 //! may raise, each one row of the repo's `docs/diagnostics.json` (code `BUSBAR-busbar-plane-models-NNNN`,
 //! slug, title, summary and action live there, never in the binary). The plane states them in
 //! `describe` (`D_ERRORS`, [`crate::describe::ERRORS`]); a coded line is a `tracing` event with a
@@ -167,7 +167,7 @@ pub fn warn_error_map_class_unrecognized(value: &str) {
         tracing::warn!(
             error_map_value = value,
             "error_map maps an error to an unrecognized status class; the mapping is IGNORED and \
-             classification falls through to HTTP status. Valid classes: rate_limit, overloaded, \
+             classification continues with the remaining provider and HTTP rules. Valid classes: rate_limit, overloaded, \
              server_error, timeout, network, auth, billing, client_error, context_length"
         );
     }
