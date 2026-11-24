@@ -124,6 +124,13 @@ pub struct ProfileDiagnostics {
     pub issue: Option<StreamIssue>,
 }
 
+/// Repeated deltas reuse the recorded label without allocating a duplicate string.
+fn record_type(seen: &mut BTreeSet<String>, name: &str) {
+    if !seen.contains(name) {
+        seen.insert(name.to_owned());
+    }
+}
+
 /// One complete, untouched SSE frame, ready for runtime-controlled forwarding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamFrame {
@@ -435,7 +442,7 @@ impl NativeStream {
         match kind {
             "interaction.created" | "interaction.completed" => {
                 only_keys(root, &["event_type", "event_id", "interaction"])?;
-                self.diagnostics.event_types.insert(kind.into());
+                record_type(&mut self.diagnostics.event_types, kind);
                 let interaction = root.get("interaction").ok_or(StreamIssue::MalformedEvent)?;
                 let id = self.identity(interaction.get("id"))?;
                 self.model(interaction.get("model"))?;
@@ -495,7 +502,7 @@ impl NativeStream {
                         "usage",
                     ],
                 )?;
-                self.diagnostics.event_types.insert(kind.into());
+                record_type(&mut self.diagnostics.event_types, kind);
                 self.identity(root.get("interaction_id"))?;
                 let status = root
                     .get("status")
@@ -512,7 +519,7 @@ impl NativeStream {
                 Ok(None)
             }
             "step.start" | "step.delta" | "step.stop" => {
-                self.diagnostics.event_types.insert(kind.into());
+                record_type(&mut self.diagnostics.event_types, kind);
                 if !self.diagnostics.saw_created {
                     self.history_complete = false;
                 }
@@ -526,7 +533,7 @@ impl NativeStream {
                         only_keys(root, &["event_type", "event_id", "index", "step"])?;
                         let step = root.get("step").ok_or(StreamIssue::MalformedEvent)?;
                         let (step_kind, name) = step_profile(step)?;
-                        self.diagnostics.step_types.insert(name.into());
+                        record_type(&mut self.diagnostics.step_types, name);
                         // A start opens its step, even over one already recorded.
                         let replaced = self.steps.insert(index, (step_kind, false));
                         if !matches!(replaced, Some((_, false))) {
@@ -547,7 +554,7 @@ impl NativeStream {
                         )?;
                         let delta = root.get("delta").ok_or(StreamIssue::MalformedEvent)?;
                         let (delta_kind, name) = delta_profile(delta)?;
-                        self.diagnostics.delta_types.insert(name.into());
+                        record_type(&mut self.diagnostics.delta_types, name);
                         match self.steps.get(&index) {
                             Some((step_kind, false)) if *step_kind == delta_kind => {}
                             Some(_) => return Err(StreamIssue::InvalidSequence),

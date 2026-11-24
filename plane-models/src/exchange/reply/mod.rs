@@ -445,12 +445,16 @@ impl Reply {
                 }
             }
             State::Whole { status, body, head } => {
-                body.extend_from_slice(bytes);
-                if body.len() > ctx.translate_cap {
+                if body
+                    .len()
+                    .checked_add(bytes.len())
+                    .is_none_or(|len| len > ctx.translate_cap)
+                {
                     self.state = State::Done;
                     let w = whole::over_cap(host, ctx.arrived.dialect);
                     return answered(w.answer, Units::default(), Verdict::Hard, None);
                 }
+                body.extend_from_slice(bytes);
                 if !last {
                     return pending();
                 }
@@ -496,7 +500,11 @@ impl Reply {
                 let failed_generation = relay.failed_generation(ctx.lane.dialect);
                 let end = relay.end(host);
                 if !end.bytes.is_empty() {
-                    out.to_mut().extend_from_slice(&end.bytes);
+                    if out.is_empty() {
+                        out = Cow::Owned(end.bytes);
+                    } else {
+                        out.to_mut().extend_from_slice(&end.bytes);
+                    }
                 }
                 let fault = end.stream_fault.map(Fault::Transient).or_else(|| {
                     end.generation_failed

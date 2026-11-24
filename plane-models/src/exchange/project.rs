@@ -262,11 +262,11 @@ struct Rewrite {
 
 /// A rewrite as it crosses: the hook's `{messages, tools}`.
 fn read_rewrite(rewrite: &[u8]) -> Option<Rewrite> {
-    let v: Value = serde_json::from_slice(rewrite).ok()?;
-    let list = |k: &str| {
-        v.get(k)
-            .and_then(Value::as_array)
-            .cloned()
+    let mut v: Value = serde_json::from_slice(rewrite).ok()?;
+    let mut list = |k: &str| {
+        v.get_mut(k)
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
             .unwrap_or_default()
     };
     Some(Rewrite {

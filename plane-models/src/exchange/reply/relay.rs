@@ -325,22 +325,27 @@ impl Relay {
             if let Some(scan) = &mut self.root_usage {
                 scan.feed(chunk);
             }
-            let cap = self.translate_cap;
-            let available = cap.saturating_sub(self.nonstream_buf.len());
-            self.nonstream_buf
-                .extend_from_slice(&chunk[..chunk.len().min(available)]);
-            if chunk.len() > available && !self.nonstream_buf_truncated {
-                self.nonstream_buf_truncated = true;
-                truncated_now = true;
-            }
-            if self.defer_nonstream {
-                if !self.nonstream_buf_truncated {
-                    return (Fed::Nothing, false);
+            if !self.nonstream_buf_truncated {
+                let available = self.translate_cap.saturating_sub(self.nonstream_buf.len());
+                if chunk.len() <= available {
+                    self.nonstream_buf.extend_from_slice(chunk);
+                    if self.defer_nonstream {
+                        return (Fed::Nothing, false);
+                    }
+                } else {
+                    // From here only the independent root scan can supply billing.
+                    self.nonstream_buf_truncated = true;
+                    truncated_now = true;
+                    let mut prefix = std::mem::take(&mut self.nonstream_buf);
+                    if self.defer_nonstream {
+                        self.defer_nonstream = false;
+                        if prefix.is_empty() {
+                            return (Fed::Bytes(Cow::Borrowed(chunk)), true);
+                        }
+                        prefix.extend_from_slice(chunk);
+                        return (Fed::Bytes(Cow::Owned(prefix)), true);
+                    }
                 }
-                self.defer_nonstream = false;
-                let mut released = self.nonstream_buf.clone();
-                released.extend_from_slice(&chunk[available..]);
-                return (Fed::Bytes(Cow::Owned(released)), truncated_now);
             }
         }
         if let Some(framer) = self.json_array.as_mut() {
@@ -357,10 +362,7 @@ impl Relay {
             .as_mut()
             .map(|t| t.finish(host))
             .unwrap_or_default();
-        if self.defer_nonstream {
-            tail.extend_from_slice(&self.nonstream_buf);
-            self.defer_nonstream = false;
-        }
+        let buf = std::mem::take(&mut self.nonstream_buf);
         let translate_aborted = self.translate.as_ref().is_some_and(|t| t.aborted());
         let encoding_failed = self
             .translate
@@ -383,17 +385,6 @@ impl Relay {
                 } else {
                     None
                 });
-        let bytes = if let Some(framer) = self.json_array.as_mut() {
-            let mut wrapped = if translate_aborted {
-                Vec::new()
-            } else {
-                framer.feed(&tail)
-            };
-            wrapped.extend_from_slice(&framer.finish_for_translate(translate_aborted));
-            wrapped
-        } else {
-            tail
-        };
         let generation_failed = self
             .stop_scan
             .as_ref()
@@ -419,7 +410,6 @@ impl Relay {
                 t.usage().map(|u| u.to_token_usage())
             }
         } else if !self.far_is_stream && self.nonstream_buf_truncated {
-            self.nonstream_buf.clear();
             self.root_usage
                 .as_ref()
                 .and_then(root_usage::RootUsage::finish)
@@ -467,8 +457,7 @@ impl Relay {
                         }
                     })
                 })
-        } else if !self.far_is_stream && !self.nonstream_buf.is_empty() {
-            let buf = std::mem::take(&mut self.nonstream_buf);
+        } else if !self.far_is_stream && !buf.is_empty() {
             if self.chat_usage {
                 let (failed, tapped) =
                     crate::codec::chat_handle::inspect_response_usage(host, self.ingress, &buf);
@@ -528,6 +517,25 @@ impl Relay {
             .is_some()
             || translate_aborted
             || generation_failed;
+        if self.defer_nonstream {
+            self.defer_nonstream = false;
+            if tail.is_empty() {
+                tail = buf;
+            } else {
+                tail.extend_from_slice(&buf);
+            }
+        }
+        let bytes = if let Some(framer) = self.json_array.as_mut() {
+            let mut wrapped = if translate_aborted {
+                Vec::new()
+            } else {
+                framer.feed(&tail)
+            };
+            wrapped.extend_from_slice(&framer.finish_for_translate(translate_aborted));
+            wrapped
+        } else {
+            tail
+        };
         End {
             bytes,
             stream_fault,

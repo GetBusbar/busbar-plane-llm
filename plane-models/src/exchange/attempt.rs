@@ -21,7 +21,7 @@ use super::shaping::{FarShape, Lane, Shaping};
 use crate::codec::translate::{TranslateCodec as _, TranslateReqInput, TranslateReqReject};
 use crate::codec::DECLS;
 use crate::dialect::DIALECTS;
-use crate::options::{Place, Precedence, SetOption};
+use crate::options::{Place, Precedence};
 use busbar_contract::spans::{self, Edit};
 
 /// A refusal the attempt answers the caller with instead of reaching the far end.
@@ -862,7 +862,11 @@ pub fn governed_query(dialect: &str, name: &str) -> bool {
 }
 
 /// Decode query names for policy comparisons; the forwarded pair retains its original bytes.
-fn decode_query_name(name: &str) -> String {
+fn query_name(pair: &str) -> Cow<'_, str> {
+    let name = pair.split_once('=').map_or(pair, |(key, _)| key);
+    if !name.bytes().any(|byte| matches!(byte, b'%' | b'+')) {
+        return Cow::Borrowed(name);
+    }
     let mut bytes = name.bytes();
     let mut decoded = Vec::with_capacity(name.len());
     while let Some(byte) = bytes.next() {
@@ -879,7 +883,10 @@ fn decode_query_name(name: &str) -> String {
         }
         decoded.push(if byte == b'+' { b' ' } else { byte });
     }
-    String::from_utf8_lossy(&decoded).into_owned()
+    Cow::Owned(
+        String::from_utf8(decoded)
+            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()),
+    )
 }
 
 /// The far end's target with the caller's own query on a same-dialect attempt (busbar is invisible to
@@ -890,27 +897,26 @@ pub fn with_caller_query(dialect: &str, target: &str, caller_query: &str) -> Opt
     if crate::dialect::dialect(dialect).is_some_and(|d| d.fixed_target) {
         return None;
     }
-    let key = |pair: &str| {
-        let name = pair.split_once('=').map_or(pair, |(k, _)| k);
-        decode_query_name(name)
-    };
-    let own: Vec<String> = target
+    let own: Vec<Cow<'_, str>> = target
         .split_once('?')
-        .map(|(_, q)| q.split('&').map(key).collect())
+        .map(|(_, q)| q.split('&').map(query_name).collect())
         .unwrap_or_default();
-    let added: Vec<&str> = caller_query
+    let mut added = caller_query
         .split('&')
         .filter(|p| !p.is_empty())
         .filter(|p| {
-            let k = key(p);
+            let k = query_name(p);
             !governed_query(dialect, &k) && !own.contains(&k)
-        })
-        .collect();
-    if added.is_empty() {
-        return None;
+        });
+    let first = added.next()?;
+    let mut out = target.to_owned();
+    out.push(if target.contains('?') { '&' } else { '?' });
+    out.push_str(first);
+    for pair in added {
+        out.push('&');
+        out.push_str(pair);
     }
-    let sep = if target.contains('?') { '&' } else { '?' };
-    Some(format!("{target}{sep}{}", added.join("&")))
+    Some(out)
 }
 
 /// The provider's static head-field options for `lane` ([`crate::options`]) as `(name, value)`, split
@@ -918,17 +924,16 @@ pub fn with_caller_query(dialect: &str, target: &str, caller_query: &str) -> Opt
 /// them) and the forced ones (sent whatever the caller sent; the dialect governs them).
 #[must_use]
 pub(crate) fn option_fields(lane: &Lane) -> (Vec<HeadField>, Vec<HeadField>) {
-    let (forced, defaults): (Vec<_>, Vec<_>) = lane
-        .options
-        .iter()
-        .filter(|o| o.place == Place::Header)
-        .partition(|o| o.precedence == Precedence::Forced);
-    let pairs = |v: Vec<&SetOption>| -> Vec<HeadField> {
-        v.into_iter()
-            .map(|o| (o.wire.clone(), o.value.as_bytes().to_vec()))
-            .collect()
-    };
-    (pairs(defaults), pairs(forced))
+    let mut defaults = Vec::new();
+    let mut forced = Vec::new();
+    for option in lane.options.iter().filter(|o| o.place == Place::Header) {
+        let fields = match option.precedence {
+            Precedence::CallerWins => &mut defaults,
+            Precedence::Forced => &mut forced,
+        };
+        fields.push((option.wire.clone(), option.value.as_bytes().to_vec()));
+    }
+    (defaults, forced)
 }
 
 /// Native static fields and option defaults, followed by the separately returned forced options.
@@ -973,23 +978,18 @@ pub fn with_option_query(lane: &Lane, target: String) -> String {
         return target;
     }
     let (path, query) = target.split_once('?').unwrap_or((&target, ""));
-    let key = |pair: &str| {
-        let name = pair.split_once('=').map_or(pair, |(k, _)| k);
-        decode_query_name(name)
-    };
-    let mut pairs: Vec<String> = query
+    let mut pairs: Vec<Cow<'_, str>> = query
         .split('&')
         .filter(|p| !p.is_empty())
-        .map(str::to_string)
+        .map(Cow::Borrowed)
         .collect();
     for o in opts {
-        let present = pairs.iter().any(|p| key(p) == o.wire);
         match o.precedence {
-            Precedence::CallerWins if present => continue,
+            Precedence::CallerWins if pairs.iter().any(|p| query_name(p) == o.wire) => continue,
             Precedence::CallerWins => {}
-            Precedence::Forced => pairs.retain(|p| key(p) != o.wire),
+            Precedence::Forced => pairs.retain(|p| query_name(p) != o.wire),
         }
-        pairs.push(format!("{}={}", o.wire, query_encode(&o.value)));
+        pairs.push(Cow::Owned(format!("{}={}", o.wire, query_encode(&o.value))));
     }
     if pairs.is_empty() {
         path.to_string()
