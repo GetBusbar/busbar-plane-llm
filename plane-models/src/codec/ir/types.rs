@@ -1121,6 +1121,15 @@ pub struct IrUsage {
     pub detail: IrUsageDetail,
 }
 
+/// The Responses total includes separately measured tokens outside the four itemized classes.
+pub(crate) const RESPONSES_TOTAL_TOKEN_CLASSES: &[&str] = &[
+    "input",
+    "output",
+    "cache_read",
+    "cache_write",
+    crate::codec::ir::open_class::UNITEMIZED_TOKENS_CLASS,
+];
+
 /// Refusals are independent so consecutive usage reports can resolve one count at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TokenCountRefusals {
@@ -1436,7 +1445,21 @@ impl IrUsage {
 
     /// [`IrUsage::wire_total`] as the number a writer writes (no tree).
     pub fn wire_total_out(&self, classes: &[&str], whole: u64) -> crate::codec::wire::NumOut {
-        if !self.detail.refused_counts.is_empty() {
+        let refused = self.detail.token_count_refusals;
+        let itemized_total = classes == ["input", "output", "cache_read", "cache_write"];
+        if itemized_total && self.detail.stated_token_total == StatedTokenTotal::Refused {
+            return crate::codec::wire::NumOut::Null;
+        }
+        if classes.iter().any(|class| match *class {
+            "input" => refused.input || refused.tool_use,
+            "output" => refused.output,
+            "cache_read" => refused.cache_read,
+            "cache_write" => refused.cache_write,
+            crate::codec::ir::open_class::UNITEMIZED_TOKENS_CLASS => {
+                self.detail.stated_token_total == StatedTokenTotal::Refused
+            }
+            _ => !self.detail.refused_counts.is_empty(),
+        }) {
             return crate::codec::wire::NumOut::Null;
         }
         self.wire_known_total_out(classes, whole)
@@ -1457,6 +1480,12 @@ impl IrUsage {
                         .filter_map(|c| crate::codec::usage_count::exact_class(exact, c)),
                 );
                 total.map_or(NumOut::Null, NumOut::Count)
+            }
+            None if classes.contains(&crate::codec::ir::open_class::UNITEMIZED_TOKENS_CLASS) => {
+                let gap = self.detail.usage_identity_note.as_ref().map_or(0, |note| {
+                    note.reported_total.saturating_sub(note.summed_total)
+                });
+                whole.checked_add(gap).map_or(NumOut::Null, NumOut::U64)
             }
             None => NumOut::U64(whole),
         }

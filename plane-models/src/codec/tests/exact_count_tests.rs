@@ -85,6 +85,67 @@ fn fractional_cache_normalization_and_total_reconciliation_stay_exact() {
 }
 
 #[test]
+fn responses_reports_the_measured_remainder_while_itemized_dialects_preserve_their_totals() {
+    let raw = tree::read_exact_str(r#"{"input":27.5,"output":27.1,"cache":0.5,"total":55.1}"#);
+    let mut usage = read_usage("test", Some(&tree::shared(&raw)), TABLE).unwrap();
+    usage.detail.usage_identity_note = stated_total_note(
+        "test",
+        "test.usage",
+        raw.get("total").map(tree::shared).as_ref(),
+        &mut usage,
+    );
+    let ir = crate::codec::ir::IrResponse {
+        id: Some("count-test".into()),
+        model: Some("count-model".into()),
+        usage,
+        ..Default::default()
+    };
+    for (protocol, total, expected) in [
+        ("openai", "/usage/total_tokens", "54.6"),
+        ("responses", "/usage/total_tokens", "55.1"),
+        ("gemini", "/usageMetadata/totalTokenCount", "54.6"),
+        ("bedrock", "/usage/totalTokens", "54.6"),
+    ] {
+        let codec = crate::codec::proto_codec::protocol_for(protocol).unwrap();
+        let wire = codec
+            .writer()
+            .write_response(crate::codec::test_host::HOST, &ir);
+        let bytes = tree::shared_bytes(&wire);
+        assert_eq!(
+            Count::read_at(&bytes, total).unwrap(),
+            Some(Count::parse(expected).unwrap()),
+            "{protocol}: {wire}"
+        );
+    }
+}
+
+#[test]
+fn an_unreadable_hosted_tool_counter_keeps_independent_chat_prompt_and_total() {
+    let source = crate::codec::proto_codec::protocol_for("anthropic").unwrap();
+    let raw = tree::read_exact_str(
+        r#"{"type":"message","id":"a","model":"m","role":"assistant","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":2,"cache_read_input_tokens":3,"server_tool_use":{"code_execution_requests":"unknown"}}}"#,
+    );
+    let ir = source
+        .reader()
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&raw))
+        .unwrap();
+    assert!(!ir.usage.detail.refused_counts.is_empty());
+    let chat = crate::codec::proto_codec::protocol_for("openai").unwrap();
+    let wire = chat
+        .writer()
+        .write_response(crate::codec::test_host::HOST, &ir);
+    let bytes = tree::shared_bytes(&wire);
+    assert_eq!(
+        Count::read_at(&bytes, "/usage/prompt_tokens").unwrap(),
+        Some(Count::from_integer(8).unwrap())
+    );
+    assert_eq!(
+        Count::read_at(&bytes, "/usage/total_tokens").unwrap(),
+        Some(Count::from_integer(10).unwrap())
+    );
+}
+
+#[test]
 fn every_chat_writer_emits_exact_decimal_totals() {
     let raw = tree::read_exact_str(r#"{"input":27.5,"output":27.1}"#);
     let ir = crate::codec::ir::IrResponse {
