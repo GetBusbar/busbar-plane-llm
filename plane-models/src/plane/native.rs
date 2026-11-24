@@ -70,13 +70,16 @@ const NOT_TERMINAL: &str = "run has no authoritative terminal snapshot";
 /// An OBS_EVIDENCE is at most this many bytes.
 const EVIDENCE_MAX: usize = 256;
 
+fn response_id_needs_tree(body: &[u8]) -> bool {
+    body.iter().any(|byte| matches!(byte, b'\\' | b'$'))
+        || busbar_contract::json::exceeds_max_depth(body, 64)
+}
+
 /// Read only the last root id of ordinary provider responses, without retaining their payload.
 fn response_id(body: &[u8]) -> Option<String> {
     // Preserve the former Value reader's Unicode escapes, private map-key conventions and
     // recursion boundary. These uncommon responses still pay the original tree allocation cost.
-    if body.iter().any(|byte| matches!(byte, b'\\' | b'$'))
-        || busbar_contract::json::exceeds_max_depth(body, 64)
-    {
+    if response_id_needs_tree(body) {
         return serde_json::from_slice::<serde_json::Value>(body)
             .ok()?
             .get("id")?
@@ -981,6 +984,27 @@ impl Native {
         }
     }
 
+    /// Accept the provider head before reading (or losing) any of its error body.
+    fn accept_head(&mut self, bytes: &[u8], _out: &mut impl Writer) -> Result<(), Fail> {
+        let head = super::head_of(bytes)?;
+        self.status = head.status;
+        self.fields = head
+            .fields
+            .iter()
+            .filter(|(n, _)| {
+                !n.eq_ignore_ascii_case("content-length")
+                    && !n.eq_ignore_ascii_case("transfer-encoding")
+                    && !n.eq_ignore_ascii_case("connection")
+            })
+            .map(|(n, v)| ((*n).to_owned(), v.to_vec()))
+            .collect();
+        if !(200..300).contains(&self.status) {
+            // A provider error is the provider's own answer, read whole.
+            self.stream = None;
+        }
+        Ok(())
+    }
+
     /// The far end's answer, piece by piece.
     fn far_end(
         &mut self,
@@ -990,22 +1014,7 @@ impl Native {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         if flags & plane::P_HEAD != 0 {
-            let head = super::head_of(bytes)?;
-            self.status = head.status;
-            self.fields = head
-                .fields
-                .iter()
-                .filter(|(n, _)| {
-                    !n.eq_ignore_ascii_case("content-length")
-                        && !n.eq_ignore_ascii_case("transfer-encoding")
-                        && !n.eq_ignore_ascii_case("connection")
-                })
-                .map(|(n, v)| ((*n).to_owned(), v.to_vec()))
-                .collect();
-            if !(200..300).contains(&self.status) {
-                // A provider error is the provider's own answer, read whole.
-                self.stream = None;
-            }
+            self.accept_head(bytes, out)?;
         }
         if flags & plane::P_ERROR != 0 {
             return self.interrupted(

@@ -234,7 +234,9 @@ fn rejected_creates_release_only_the_current_runs_work_and_custody() {
         let predecessor = run.found.clone();
         let current = run.record.clone();
         let mut out = Reply::new();
-        run.release_rejected_create(&mut out).unwrap();
+        run.status = 0;
+        let head = response_head(400);
+        run.accept_head(head.as_bytes(), &mut out).unwrap();
         assert!(run.scope.is_none() && run.work_ref.is_none());
         assert_eq!(run.found, predecessor, "the predecessor is untouched");
         assert_eq!(run.record, current, "no stored record is rewritten");
@@ -262,6 +264,19 @@ fn rejected_creates_release_only_the_current_runs_work_and_custody() {
     assert!(out.as_bytes().is_empty());
     assert_eq!(get.scope, Some([0xcd; 32]));
     assert_eq!(get.work_ref.as_deref(), Some("new-work"));
+}
+
+fn response_head(status: u32) -> Reply {
+    let mut head = Reply::new();
+    head.put_pod(
+        rtag::H_STATUS,
+        &busbar_plugin_abi::records::U32Rec {
+            value: status,
+            _r: 0,
+        },
+    )
+    .unwrap();
+    head
 }
 
 fn rejection_run(create: bool, continuation: bool) -> Native {
@@ -298,6 +313,43 @@ fn rejection_run(create: bool, continuation: bool) -> Native {
         settles: false,
         refused: None,
     }
+}
+
+#[test]
+fn response_identity_keeps_multiline_code_and_dollar_text_off_the_tree_path() {
+    // A body-sized quoted code answer must not be copied merely to read its short root id.
+    let text = "line one\n\tprint(\"$price\")\r\nC:\\tmp\\answer\n".repeat(16_000);
+    let body = serde_json::to_vec(&serde_json::json!({
+        "id": "interaction-ordinary",
+        "output_text": text,
+    }))
+    .unwrap();
+    assert!(!response_id_needs_tree(&body));
+    assert_eq!(response_id(&body).as_deref(), Some("interaction-ordinary"));
+    for body in [
+        br#"{"id":"ordinary","text":"$shell $serde_json::ordinary \n \t \r \b \f \/ \" \\"}"#
+            .as_slice(),
+        br#"{"id":"first","id":"last","text":"line one\nline two"}"#,
+    ] {
+        assert!(!response_id_needs_tree(body));
+        let prior = serde_json::from_slice::<serde_json::Value>(body).unwrap();
+        assert_eq!(response_id(body).as_deref(), prior["id"].as_str());
+    }
+    // Unicode escapes (including invalid surrogates), special aliases and depth still use serde.
+    for body in [
+        br#"{"id":"good","text":"\ud800"}"#.as_slice(),
+        br#"{"\u0069d":"escaped"}"#,
+        br#"{"id":"good","content":{"$serde_json::private::Number":"bad"}}"#,
+        br#"{"$serde_json::private::RawValue":"{\"id\":\"embedded\"}"}"#,
+    ] {
+        assert!(response_id_needs_tree(body));
+    }
+    let nested = format!(
+        "{{\"id\":\"deep\",\"content\":{}0{}}}",
+        "[".repeat(65),
+        "]".repeat(65)
+    );
+    assert!(response_id_needs_tree(nested.as_bytes()));
 }
 
 #[test]
@@ -358,4 +410,63 @@ fn response_identity_matches_the_previous_tree_read_without_retaining_payloads()
         response_id(br#"{"id":"first","\u0069d":"last"}"#).as_deref(),
         Some("last")
     );
+}
+
+#[test]
+fn rejected_create_head_releases_before_an_error_body_can_be_cut_or_exceed_the_cap() {
+    for continuation in [false, true] {
+        for status in [400, 429, 503] {
+            for oversized in [false, true] {
+                let mut run = rejection_run(true, continuation);
+                run.status = 0;
+                let predecessor = run.found.clone();
+                let head = response_head(status);
+                let mut out = Reply::new();
+                run.accept_head(head.as_bytes(), &mut out).unwrap();
+                assert!(
+                    run.scope.is_none() && run.work_ref.is_none(),
+                    "released before any body"
+                );
+                assert_eq!(Records::new(out.as_bytes()).count(), 2);
+                // No whole() call: a truncated body never completes; an oversized one is refused.
+                if oversized {
+                    assert!(append(&mut run.response, &vec![b'x'; MAX_RESPONSE + 1]).is_err());
+                } else {
+                    append(&mut run.response, b"{\"error\":").unwrap();
+                }
+                assert!(run.scope.is_none() && run.work_ref.is_none());
+                assert_eq!(run.found, predecessor);
+                // The whole-response cleanup is harmless after the head has already released.
+                let mut whole = Reply::new();
+                run.release_rejected_create(&mut whole).unwrap();
+                assert!(whole.as_bytes().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn no_final_rejection_keeps_create_custody_and_work_unresolved() {
+    for continuation in [false, true] {
+        for status in [0, 100, 103, 200, 202] {
+            let mut run = rejection_run(true, continuation);
+            run.status = 0;
+            let mut out = Reply::new();
+            if status != 0 {
+                let head = response_head(status);
+                run.accept_head(head.as_bytes(), &mut out).unwrap();
+            }
+            run.release_rejected_create(&mut out).unwrap();
+            assert!(out.as_bytes().is_empty(), "status {status}");
+            assert_eq!(run.scope, Some([0xcd; 32]));
+            assert_eq!(run.work_ref.as_deref(), Some("new-work"));
+        }
+    }
+    let mut get = rejection_run(false, true);
+    let head = response_head(404);
+    let mut out = Reply::new();
+    get.accept_head(head.as_bytes(), &mut out).unwrap();
+    assert!(out.as_bytes().is_empty());
+    assert_eq!(get.scope, Some([0xcd; 32]));
+    assert_eq!(get.work_ref.as_deref(), Some("new-work"));
 }

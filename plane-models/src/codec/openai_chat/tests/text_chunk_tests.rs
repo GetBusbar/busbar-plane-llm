@@ -270,6 +270,7 @@ fn translated_fast_text_tracks_contiguous_and_interleaved_citation_offsets() {
 
 #[test]
 fn stream_citation_anchor_storage_is_bounded_and_single_block_is_inline() {
+    use crate::codec::ir::MAX_STREAM_BLOCKS;
     let writer = OpenAiWriter;
     let send_text = |index| {
         writer.write_response_event(
@@ -278,19 +279,36 @@ fn stream_citation_anchor_storage_is_bounded_and_single_block_is_inline() {
                 index,
                 delta: IrDelta::TextDelta("xyz".into()),
             },
-        )
+        );
+        writer.write_response_event(&Host, &IrStreamEvent::BlockStop { index });
     };
     send_text(0);
     assert!(writer.stream.lock().other_text.is_empty());
-    for index in 1..=MAX_OPEN_TOOLS {
+    for index in 1..=MAX_STREAM_BLOCKS {
         send_text(index);
     }
-    assert_eq!(writer.stream.lock().other_text.len(), MAX_OPEN_TOOLS - 1);
+    assert_eq!(writer.stream.lock().other_text.len(), MAX_STREAM_BLOCKS - 1);
+    // Both the 129th block and the final retained block remain anchorable after close,
+    // even after a later block exceeded the lifetime budget.
+    for index in [128, MAX_STREAM_BLOCKS - 1] {
+        let (_, chunk) = writer
+            .write_response_event(
+                &Host,
+                &IrStreamEvent::BlockDelta {
+                    index,
+                    delta: IrDelta::CitationsDelta(vec![test_url_citation()]),
+                },
+            )
+            .unwrap();
+        let citation = &chunk["choices"][0]["delta"]["annotations"][0]["url_citation"];
+        assert_eq!(citation["start_index"], serde_json::json!(index * 3));
+        assert_eq!(citation["end_index"], serde_json::json!(index * 3 + 3));
+    }
     let (_, chunk) = writer
         .write_response_event(
             &Host,
             &IrStreamEvent::BlockDelta {
-                index: MAX_OPEN_TOOLS,
+                index: MAX_STREAM_BLOCKS,
                 delta: IrDelta::CitationsDelta(vec![test_url_citation()]),
             },
         )

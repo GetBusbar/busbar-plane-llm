@@ -289,3 +289,154 @@ fn split_citation_byte_budget_covers_quote_and_metadata_before_cloning() {
     assert!(state.attach(vec![citation], &mut events).is_err());
     assert!(events.is_empty());
 }
+
+#[test]
+fn empty_middle_text_block_neither_owns_nor_spends_a_citation_copy() {
+    use crate::codec::ir::IrBlock;
+    for (left, right) in [("a", "b"), ("é", "🙂")] {
+        let quote = format!("{left}{right}");
+        let citation = serde_json::json!({"start":0,"end":2,"text":quote,"sources":[{"document":{"url":"https://example.com/source"}}]});
+        let body = serde_json::json!({"id":"c","finish_reason":"COMPLETE","message":{"role":"assistant","content":[{"type":"text","text":left},{"type":"text","text":""},{"type":"text","text":right}],"citations":[citation.clone()]}});
+        let response = CohereReader
+            .read_response(crate::codec::test_host::HOST, &body)
+            .unwrap();
+        for (position, block) in response.content.iter().enumerate() {
+            let IrBlock::Text { citations, .. } = block else {
+                panic!("text")
+            };
+            assert_eq!(citations.len(), usize::from(position != 1));
+            if let Some(citation) = citations.first() {
+                assert_eq!(
+                    (citation.start_index, citation.end_index),
+                    (Some(0), Some(1))
+                );
+                assert_eq!(
+                    citation.cited_text.as_deref(),
+                    Some(if position == 0 { left } else { right })
+                );
+            }
+        }
+        let mut blocks = vec![
+            IrBlock::text(left),
+            IrBlock::text(String::new()),
+            IrBlock::text(right),
+        ];
+        let mut budget = CohereCitationBudget {
+            items: MAX_COHERE_CITATIONS - 2,
+            ..Default::default()
+        };
+        attach_cohere_citations(
+            &mut blocks,
+            vec![IrCitation {
+                start_index: Some(0),
+                end_index: Some(2),
+                cited_text: Some(quote.clone()),
+                ..Default::default()
+            }],
+            &mut budget,
+        )
+        .unwrap();
+        assert_eq!(budget.items, MAX_COHERE_CITATIONS);
+
+        let mut frames = vec![
+            serde_json::json!({"type":"message-start","id":"c","delta":{"message":{"role":"assistant"}}}),
+        ];
+        for (index, text) in [left, "", right].into_iter().enumerate() {
+            frames.push(serde_json::json!({"type":"content-start","index":index,"delta":{"message":{"content":{"type":"text","text":text}}}}));
+            frames.push(serde_json::json!({"type":"content-end","index":index}));
+        }
+        let mut state = crate::codec::ir::StreamDecodeState::default();
+        for frame in &frames {
+            reader_frame(&mut state, frame.clone());
+        }
+        state.cohere_citations.budget.items = MAX_COHERE_CITATIONS - 2;
+        let citation_frame =
+            serde_json::json!({"type":"citation-start","delta":{"message":{"citations":citation}}});
+        let events = reader_frame(&mut state, citation_frame.clone());
+        assert_eq!(events.len(), 2);
+        let owners: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                IrStreamEvent::BlockDelta {
+                    index,
+                    delta: IrDelta::CitationsDelta(citations),
+                } => {
+                    assert_eq!(citations.len(), 1);
+                    Some(*index)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            owners,
+            vec![
+                state.cohere_citations.ranges[0].0,
+                state.cohere_citations.ranges[2].0
+            ]
+        );
+        assert_eq!(state.cohere_citations.budget.items, MAX_COHERE_CITATIONS);
+        frames.push(citation_frame);
+        frames.push(serde_json::json!({"type":"message-end","delta":{"finish_reason":"COMPLETE"}}));
+        let raw: String = frames
+            .iter()
+            .map(|frame| {
+                format!(
+                    "event: {}\ndata: {frame}\n\n",
+                    frame["type"].as_str().unwrap()
+                )
+            })
+            .collect();
+        let mut translator =
+            crate::codec::proto_stream::StreamTranslate::new("openai", "cohere").unwrap();
+        let mut wire = translator.feed(crate::codec::test_host::HOST, raw.as_bytes());
+        wire.extend(translator.finish(crate::codec::test_host::HOST));
+        let annotations: Vec<serde_json::Value> = String::from_utf8(wire)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+            .flat_map(|frame| {
+                frame["choices"][0]["delta"]["annotations"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert_eq!(
+            annotations.len(),
+            2,
+            "empty text must not become a Chat annotation"
+        );
+        for (position, annotation) in annotations.iter().enumerate() {
+            assert_eq!(annotation["url_citation"]["start_index"], position);
+            assert_eq!(annotation["url_citation"]["end_index"], position + 1);
+        }
+    }
+}
+
+#[test]
+fn citation_without_any_covered_character_keeps_the_first_text_fallback() {
+    use crate::codec::ir::IrBlock;
+    let citation = IrCitation {
+        start_index: Some(7),
+        end_index: Some(8),
+        cited_text: Some("x".into()),
+        ..Default::default()
+    };
+    let mut blocks = vec![IrBlock::text(String::new()), IrBlock::text(String::new())];
+    let mut budget = CohereCitationBudget::default();
+    attach_cohere_citations(&mut blocks, vec![citation.clone()], &mut budget).unwrap();
+    assert_eq!(budget.items, 1);
+    let IrBlock::Text { citations, .. } = &blocks[0] else {
+        panic!("text")
+    };
+    assert_eq!(citations, &vec![citation.clone()]);
+    let mut state = CohereStreamCitations::default();
+    state.ranges = vec![(0, 0), (1, 0)];
+    let mut events = Vec::new();
+    state.attach(vec![citation.clone()], &mut events).unwrap();
+    assert!(
+        matches!(events.as_slice(),[IrStreamEvent::BlockDelta{index:0,delta:IrDelta::CitationsDelta(citations)}] if citations==&vec![citation])
+    );
+    assert_eq!(state.budget.items, 1);
+}
