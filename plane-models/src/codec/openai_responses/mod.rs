@@ -2381,3 +2381,11 @@ fn write_allowed_tools_tree(
     slots::write_allowed_tools(names, choice, &mut bytes);
     crate::codec::json::parse::<Value>(&bytes).unwrap_or_default()
 }
+
+#[cfg(test)]
+#[path = "tests/buffered_audit_tests.rs"]
+mod buffered_audit_tests;
+
+#[cfg(test)]
+#[path = "tests/audit_request_regressions.rs"]
+mod audit_request_regressions;

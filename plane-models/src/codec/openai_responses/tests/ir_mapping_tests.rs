@@ -742,3 +742,71 @@ fn invalid_responses_identity_aborts_before_successful_completion() {
     assert_eq!(payloads.iter().filter(|p| p["type"] == "error").count(), 1);
     assert!(!payloads.iter().any(|p| p["type"] == "message_delta"));
 }
+
+#[test]
+fn failure_and_incomplete_event_names_survive_missing_or_conflicting_status() {
+    use crate::codec::ir::{IrStopReason, IrStreamEvent, StreamDecodeState};
+    for status in [serde_json::Value::Null, serde_json::json!("completed")] {
+        let failed = ResponsesReader.read_response_events(
+            crate::codec::test_host::HOST, "response.failed",
+            &serde_json::json!({"response":{"status":status,"error":{"code":"insufficient_quota"}}}),
+            &mut StreamDecodeState::default(),
+        );
+        assert!(
+            matches!(failed.first(), Some(IrStreamEvent::Error(e)) if e.class == StatusClass::Billing)
+        );
+        let partial = ResponsesReader.read_response_events(
+            crate::codec::test_host::HOST, "response.incomplete",
+            &serde_json::json!({"response":{"status":status,"incomplete_details":{"reason":"max_output_tokens"}}}),
+            &mut StreamDecodeState::default(),
+        );
+        assert!(partial.iter().any(|e| matches!(
+            e,
+            IrStreamEvent::MessageDelta {
+                stop_reason: Some(IrStopReason::MaxTokens),
+                ..
+            }
+        )));
+    }
+}
+
+#[test]
+fn completed_responses_terminal_survives_late_frames_while_anthropic_stop_is_buffered() {
+    let raw = sse(&[
+        responses_created(),
+        responses_completed(serde_json::json!([])),
+        (
+            "response.output_text.delta",
+            serde_json::json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"late"}),
+        ),
+        (
+            "error",
+            serde_json::json!({"type":"error","code":"server_error"}),
+        ),
+    ]);
+    let (out, error) = xstream("responses", "anthropic", &raw);
+    assert!(error.is_none(), "{error:?}");
+    assert!(!out.contains("late"));
+    assert!(out.contains("end_turn"));
+}
+
+#[test]
+fn a_truncated_responses_tool_is_never_published_as_a_complete_gemini_call() {
+    for item_done in [false, true] {
+        let mut frames = vec![
+            responses_created(),
+            (
+                "response.output_item.added",
+                serde_json::json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","name":"weather","call_id":"c1","arguments":""}}),
+            ),
+        ];
+        if item_done {
+            frames.push(("response.output_item.done", serde_json::json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","name":"weather","call_id":"c1","status":"incomplete","arguments":""}})));
+        }
+        frames.push(("response.incomplete", serde_json::json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}})));
+        let (out, error) = xstream("responses", "gemini", &sse(&frames));
+        assert!(error.is_none(), "{error:?}");
+        assert!(!out.contains("functionCall"), "{out}");
+        assert!(out.contains("MAX_TOKENS"), "{out}");
+    }
+}
