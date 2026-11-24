@@ -53,11 +53,15 @@ pub(crate) fn stream_event_name<'a>(
         return Some(std::borrow::Cow::Borrowed(name));
     }
 
-    let bytes = payload.as_bytes();
+    unique_stream_member(payload.as_bytes(), keys::TYPE)?.text()
+}
+
+/// A unique top-level event member, retaining the wire representation for typed reads.
+fn unique_stream_member<'a>(bytes: &'a [u8], key: &str) -> Option<crate::codec::wire::Raw<'a>> {
     let mut field = None;
     let mut duplicate = false;
     busbar_contract::spans::scan(bytes, 0, |member| {
-        if member.is(keys::TYPE) {
+        if member.is(key) {
             duplicate |= field
                 .replace(&bytes[member.value_start..member.value_end])
                 .is_some();
@@ -66,7 +70,7 @@ pub(crate) fn stream_event_name<'a>(
     if duplicate {
         return None;
     }
-    crate::codec::wire::document(field?).ok()?.text()
+    crate::codec::wire::document(field?).ok()
 }
 
 /// Prepare the internal event view for both the reader and the drop walker. The latter

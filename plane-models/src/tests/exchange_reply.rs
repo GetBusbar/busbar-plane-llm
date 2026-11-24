@@ -6473,6 +6473,27 @@ mod stream_identity {
         assert_continues_the_far_stream(true);
     }
 
+    #[test]
+    fn responses_disconnect_numbers_follow_the_top_level_sequence() {
+        for event_line in ["event: response.output_text.delta\n", ""] {
+            for (member, next) in [
+                (r#""sequence_number" : 7"#, 8),
+                (r#""sequence_\u006eumber" : 12"#, 13),
+                (r#""sequence_number":7.0"#, 8),
+                (r#""sequence_number":1.2e1"#, 13),
+                (r#""sequence_number":7.5"#, 0),
+            ] {
+                let json = format!(
+                    r#"{{"type":"response.output_text.delta","item_id":"msg_123","output_index":0,"content_index":0,"logprobs":[],"nested":{{"sequence_number":61}},{member},"delta":"hi"}}"#
+                );
+                let far = format!("{event_line}data: {json}\n\n").into_bytes();
+                let (_, relayed, cut) = cut_after(HOST, "responses", "responses", SSE, &far);
+                assert_eq!(relayed, far);
+                assert_eq!(failed_frame(&cut)["sequence_number"], next);
+            }
+        }
+    }
+
     /// T2b: the same with event-less frames (a Responses payload always names its `type`).
     #[test]
     fn an_event_less_responses_cut_continues_the_streams_identity() {
