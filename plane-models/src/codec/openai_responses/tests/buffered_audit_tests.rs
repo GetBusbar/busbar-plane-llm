@@ -66,3 +66,57 @@ fn buffered_tool_arguments_keep_embedded_json_and_invalid_text() {
         assert_eq!(input.to_tree(), expected);
     }
 }
+
+#[test]
+fn citation_weight_charges_file_strings() {
+    let mut citation = crate::codec::ir::IrCitation::default();
+    let base = citation_bytes(&citation);
+    citation.file = Some(crate::codec::ir::IrFileLocation {
+        file_id: Some("file_123".into()),
+        filename: Some("é.pdf".into()),
+        index: Some(0),
+    });
+    assert_eq!(
+        citation_bytes(&citation),
+        base + "file_123".len() + "é.pdf".len()
+    );
+}
+
+#[test]
+fn image_validation_failures_are_client_errors() {
+    for code in [
+        "empty_image_file",
+        "image_file_not_found",
+        "image_file_too_large",
+        "image_parse_error",
+        "image_too_large",
+        "image_too_small",
+        "invalid_base64_image",
+        "invalid_image",
+        "invalid_image_format",
+        "invalid_image_mode",
+        "invalid_image_url",
+        "unsupported_image_media_type",
+    ] {
+        let err = ResponsesReader
+            .read_response(
+                crate::codec::test_host::HOST,
+                &serde_json::json!({"status":"failed","error":{"code":code}}),
+            )
+            .expect_err("provider failure");
+        assert_eq!(err.class, StatusClass::ClientError, "{code}");
+        assert_eq!(err.provider_signal.as_deref(), Some(code));
+    }
+    for code in [
+        "failed_to_download_image",
+        "vector_store_timeout",
+        "server_error",
+        "unknown_error",
+    ] {
+        assert_eq!(
+            class_for_response_failed(code),
+            StatusClass::ServerError,
+            "{code}"
+        );
+    }
+}

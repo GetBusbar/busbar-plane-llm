@@ -810,3 +810,41 @@ fn a_truncated_responses_tool_is_never_published_as_a_complete_gemini_call() {
         assert!(out.contains("MAX_TOKENS"), "{out}");
     }
 }
+
+#[test]
+fn unfinished_tool_on_transport_eof_or_bodyless_completion_is_not_published() {
+    for completion in [false, true] {
+        let mut frames = vec![
+            responses_created(),
+            (
+                "response.output_item.added",
+                serde_json::json!({"type":"response.output_item.added","output_index":0,
+                "item":{"type":"function_call","name":"weather","call_id":"c1","arguments":""}}),
+            ),
+        ];
+        if completion {
+            frames.push(("response.completed", serde_json::json!({})));
+        }
+        let (out, _) = xstream("responses", "gemini", &sse(&frames));
+        assert!(!out.contains("functionCall"), "{out}");
+    }
+}
+
+#[test]
+fn completed_event_with_an_explicit_nonterminal_status_is_a_stream_error() {
+    for status in ["in_progress", "queued", "cancelled"] {
+        let (out, error) = xstream(
+            "responses",
+            "anthropic",
+            &sse(&[
+                responses_created(),
+                (
+                    "response.completed",
+                    serde_json::json!({"response":{"status":status}}),
+                ),
+            ]),
+        );
+        assert!(error.is_some(), "{out}");
+        assert!(!out.contains("end_turn"), "{out}");
+    }
+}

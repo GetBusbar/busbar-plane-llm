@@ -271,10 +271,6 @@ fn terminal_refusal_snapshot_origins_follow_the_actual_event_without_reopening()
             "response.completed.response.output[].content[].type=refusal",
         ),
         (
-            EVT_RESPONSE_FAILED,
-            "response.failed.response.output[].content[].type=refusal",
-        ),
-        (
             EVT_RESPONSE_INCOMPLETE,
             "response.incomplete.response.output[].content[].type=refusal",
         ),
@@ -300,20 +296,15 @@ fn terminal_refusal_snapshot_origins_follow_the_actual_event_without_reopening()
             path
         );
     }
-    let mut failed = frame;
-    failed
-        .get_mut(keys::RESPONSE)
-        .unwrap()
-        .as_object_mut()
-        .unwrap()
-        .insert(keys::STATUS.to_string(), json!(STATUS_FAILED));
-    let mut state = StreamDecodeState::default();
-    let events =
-        ResponsesReader.read_response_events(host, EVT_RESPONSE_FAILED, &failed, &mut state);
-    assert!(events
-        .iter()
-        .any(|event| matches!(event, crate::codec::ir::IrStreamEvent::Error(_))));
-    assert!(state.block_origins.is_empty());
+    for failed in [frame, json!({"response": {"status": STATUS_FAILED}})] {
+        let mut state = StreamDecodeState::default();
+        let events =
+            ResponsesReader.read_response_events(host, EVT_RESPONSE_FAILED, &failed, &mut state);
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, crate::codec::ir::IrStreamEvent::Error(_))));
+        assert!(state.block_origins.is_empty());
+    }
 }
 
 #[test]
