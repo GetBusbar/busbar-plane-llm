@@ -242,6 +242,9 @@ pub trait ProtocolReader: Send + Sync {
 }
 
 pub trait ProtocolWriter: Send + Sync {
+    /// Drop arguments buffered for an unfinished call before the ordinary block close.
+    fn discard_deferred_tool(&self, _index: usize) {}
+
     /// The delta member a plain text delta of stream block `index` is written under, when this
     /// writer's whole answer to that event is the one chunk [`StreamFraming::write_text_chunk`]
     /// frames; `None` (the default) sends every event through

@@ -316,7 +316,7 @@ fn valid_text_delta_frames(dialect: &str) -> Vec<(&'static str, Value)> {
             ),
             (
                 "response.output_text.delta",
-                json!({"output_index": 0, "delta": "ok"}),
+                json!({"output_index": 0, "content_index": 0, "delta": "ok"}),
             ),
         ],
         "cohere" => vec![

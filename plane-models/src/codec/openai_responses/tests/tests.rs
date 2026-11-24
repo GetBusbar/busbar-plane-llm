@@ -624,7 +624,7 @@ fn refusal_deltas_arrive_immediately_and_terminal_snapshots_do_not_repeat_them()
     let mut state = StreamDecodeState::default();
     let normal = reader_read_response_events(
         EVT_OUTPUT_TEXT_DELTA,
-        &serde_json::json!({"output_index": 0, "delta": "é "}),
+        &serde_json::json!({"output_index": 0, "content_index": 0, "delta": "é "}),
         &mut state,
     );
     assert!(normal.iter().any(|event| matches!(
@@ -637,7 +637,7 @@ fn refusal_deltas_arrive_immediately_and_terminal_snapshots_do_not_repeat_them()
     )));
     let annotation = reader_read_response_events(
         EVT_OUTPUT_TEXT_ANNOTATION_ADDED,
-        &serde_json::json!({"output_index": 0, "annotation": {
+        &serde_json::json!({"output_index": 0, "content_index": 0, "annotation": {
             "type": "url_citation", "url": "https://example.com", "title": "source",
             "start_index": 0, "end_index": 1
         }}),
@@ -648,7 +648,7 @@ fn refusal_deltas_arrive_immediately_and_terminal_snapshots_do_not_repeat_them()
             if citations[0].start_index == Some(0) && citations[0].end_index == Some(1))));
     reader_read_response_events(
         EVT_CONTENT_PART_DONE,
-        &serde_json::json!({"output_index": 0}),
+        &serde_json::json!({"output_index": 0, "content_index": 0}),
         &mut state,
     );
     let mut emitted = Vec::new();
@@ -759,7 +759,7 @@ fn refusal_deltas_survive_failed_and_incomplete_terminals_with_usage() {
         let mut state = StreamDecodeState::default();
         let events = reader_read_response_events(
             EVT_REFUSAL_DELTA,
-            &serde_json::json!({"output_index": 0, "delta": "No."}),
+            &serde_json::json!({"output_index": 0, "content_index": 0, "delta": "No."}),
             &mut state,
         );
         assert!(events.iter().any(|event| matches!(event,
@@ -793,7 +793,7 @@ fn refusal_events_respect_existing_block_limit_and_tool_collision() {
         for event_type in [EVT_REFUSAL_DELTA, EVT_REFUSAL_DONE] {
             let events = reader_read_response_events(
                 event_type,
-                &serde_json::json!({"output_index": MAX_OUTPUT_INDEX, "delta": "No.", "refusal": "No."}),
+                &serde_json::json!({"output_index": MAX_OUTPUT_INDEX, "content_index": 0, "delta": "No.", "refusal": "No."}),
                 state,
             );
             assert!(
@@ -1904,7 +1904,7 @@ fn test_text_delta_index_pairing_nonzero() {
     let mut state = crate::codec::ir::StreamDecodeState::default();
     let events = reader_read_response_events(
         EVT_OUTPUT_TEXT_DELTA,
-        &serde_json::json!({"output_index": 2, "delta": "hello"}),
+        &serde_json::json!({"output_index": 2, "content_index": 0, "delta": "hello"}),
         &mut state,
     );
     assert_eq!(events.len(), 2, "expected lazy BlockStart + BlockDelta");
@@ -1929,7 +1929,7 @@ fn test_empty_delta_keepalive_emits_nothing() {
 
     let opened = reader_read_response_events(
         EVT_OUTPUT_TEXT_DELTA,
-        &serde_json::json!({"output_index": 0, "delta": "x"}),
+        &serde_json::json!({"output_index": 0, "content_index": 0, "delta": "x"}),
         &mut state,
     );
     assert_eq!(opened.len(), 2);
@@ -1937,7 +1937,7 @@ fn test_empty_delta_keepalive_emits_nothing() {
 
     let keepalive = reader_read_response_events(
         EVT_OUTPUT_TEXT_DELTA,
-        &serde_json::json!({"output_index": 0, "delta": ""}),
+        &serde_json::json!({"output_index": 0, "content_index": 0, "delta": ""}),
         &mut state,
     );
     assert!(
@@ -1948,7 +1948,7 @@ fn test_empty_delta_keepalive_emits_nothing() {
     let mut fresh = crate::codec::ir::StreamDecodeState::default();
     let pre = reader_read_response_events(
         EVT_OUTPUT_TEXT_DELTA,
-        &serde_json::json!({"output_index": 0, "delta": ""}),
+        &serde_json::json!({"output_index": 0, "content_index": 0, "delta": ""}),
         &mut fresh,
     );
     assert!(pre.is_empty());
@@ -1962,7 +1962,7 @@ fn test_done_clears_text_block_open() {
     let mut state = crate::codec::ir::StreamDecodeState::default();
     let _ = reader_read_response_events(
         EVT_OUTPUT_TEXT_DELTA,
-        &serde_json::json!({"output_index": 0, "delta": "a"}),
+        &serde_json::json!({"output_index": 0, "content_index": 0, "delta": "a"}),
         &mut state,
     );
     assert!(state.open_tools.contains(&TEXT_INDEX_KEY_OFFSET));
@@ -1983,7 +1983,7 @@ fn test_done_clears_text_block_open() {
 
     let reopen = reader_read_response_events(
         EVT_OUTPUT_TEXT_DELTA,
-        &serde_json::json!({"output_index": 1, "delta": "b"}),
+        &serde_json::json!({"output_index": 1, "content_index": 0, "delta": "b"}),
         &mut state,
     );
     assert_eq!(reopen.len(), 2);
@@ -2105,7 +2105,7 @@ fn test_terminal_closes_open_blocks_balanced() {
 
         all.extend(reader_read_response_events(
             EVT_OUTPUT_TEXT_DELTA,
-            &serde_json::json!({"output_index": 0, "delta": "partial"}),
+            &serde_json::json!({"output_index": 0, "content_index": 0, "delta": "partial"}),
             &mut state,
         ));
 
@@ -2208,12 +2208,12 @@ fn test_content_part_done_closes_block() {
     let mut state = crate::codec::ir::StreamDecodeState::default();
     let _ = reader_read_response_events(
         EVT_OUTPUT_TEXT_DELTA,
-        &serde_json::json!({"output_index": 0, "delta": "a"}),
+        &serde_json::json!({"output_index": 0, "content_index": 0, "delta": "a"}),
         &mut state,
     );
     let done = reader_read_response_events(
         "response.content_part.done",
-        &serde_json::json!({"output_index": 0}),
+        &serde_json::json!({"output_index": 0, "content_index": 0}),
         &mut state,
     );
     assert_eq!(done.len(), 1);
@@ -4224,14 +4224,14 @@ fn test_paired_content_and_item_done_emits_single_block_stop() {
 
     let _ = reader_read_response_events(
         EVT_OUTPUT_TEXT_DELTA,
-        &serde_json::json!({"output_index": 0, "delta": "a"}),
+        &serde_json::json!({"output_index": 0, "content_index": 0, "delta": "a"}),
         &mut state,
     );
     assert!(state.open_tools.contains(&TEXT_INDEX_KEY_OFFSET));
 
     let first = reader_read_response_events(
         "response.content_part.done",
-        &serde_json::json!({"output_index": 0}),
+        &serde_json::json!({"output_index": 0, "content_index": 0}),
         &mut state,
     );
     assert_eq!(
@@ -5364,7 +5364,7 @@ fn test_reader_multiple_text_items_distinct_indices() {
 
     let a = reader_read_response_events(
         EVT_OUTPUT_TEXT_DELTA,
-        &serde_json::json!({"output_index": 0, "delta": "alpha"}),
+        &serde_json::json!({"output_index": 0, "content_index": 0, "delta": "alpha"}),
         &mut state,
     );
     assert_eq!(a.len(), 2, "first delta opens its block then writes");
@@ -5375,7 +5375,7 @@ fn test_reader_multiple_text_items_distinct_indices() {
 
     let b = reader_read_response_events(
         EVT_OUTPUT_TEXT_DELTA,
-        &serde_json::json!({"output_index": 1, "delta": "beta"}),
+        &serde_json::json!({"output_index": 1, "content_index": 0, "delta": "beta"}),
         &mut state,
     );
     assert_eq!(b.len(), 2, "a new index must lazily open its own block");
@@ -5437,7 +5437,7 @@ fn test_reader_text_and_tool_indices_coexist() {
 
     let t = reader_read_response_events(
         EVT_OUTPUT_TEXT_DELTA,
-        &serde_json::json!({"output_index": 1, "delta": "hi"}),
+        &serde_json::json!({"output_index": 1, "content_index": 0, "delta": "hi"}),
         &mut state,
     );
     assert!(matches!(
@@ -6094,7 +6094,7 @@ fn test_same_output_index_tool_and_text_single_open_single_close() {
 
     let text = reader_read_response_events(
         EVT_OUTPUT_TEXT_DELTA,
-        &serde_json::json!({"output_index": 0, "delta": "hi"}),
+        &serde_json::json!({"output_index": 0, "content_index": 0, "delta": "hi"}),
         &mut state,
     );
     assert!(
@@ -6164,7 +6164,7 @@ fn test_tool_open_suppressed_when_text_block_open_at_index() {
 
     let text = reader_read_response_events(
         EVT_OUTPUT_TEXT_DELTA,
-        &serde_json::json!({"output_index": 0, "delta": "a"}),
+        &serde_json::json!({"output_index": 0, "content_index": 0, "delta": "a"}),
         &mut state,
     );
     assert!(state.open_tools.contains(&TEXT_INDEX_KEY_OFFSET));
@@ -6695,17 +6695,7 @@ fn test_streaming_reasoning_round_trip() {
         }),
         &mut state,
     );
-    assert!(
-        added.iter().any(|e| matches!(
-            e,
-            crate::codec::ir::IrStreamEvent::BlockStart {
-                index: 0,
-                block: crate::codec::ir::IrBlockMeta::Thinking { kind: None },
-                refusal: _,
-            }
-        )),
-        "reasoning item.added opens a Thinking block at index 0: {added:?}"
-    );
+    assert!(added.is_empty(), "reasoning start waits for its kind");
 
     let delta = reader.read_response_events(
         crate::codec::test_host::HOST,

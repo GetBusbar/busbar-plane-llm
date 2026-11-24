@@ -371,8 +371,9 @@ impl ResponsesWriter {
                                 if msg.role == crate::codec::ir::IrRole::Assistant
                                     && !citations.is_empty()
                                 {
-                                    let annotations =
+                                    let mut annotations =
                                         super::wire_url_annotations(text, 0, citations);
+                                    annotations.extend(super::file_annotations(citations));
                                     if !annotations.is_empty() {
                                         part.insert(keys::ANNOTATIONS, Value::from(annotations));
                                     }

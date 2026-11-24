@@ -946,15 +946,15 @@ fn actual_interleaved_responses_blocks_drop_unresolvable_coordinates_without_cha
         ),
         (
             "response.output_text.delta",
-            json!({"type":"response.output_text.delta","output_index":0,"delta":"foo"}),
+            json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"foo"}),
         ),
         (
             "response.output_text.delta",
-            json!({"type":"response.output_text.delta","output_index":1,"delta":"bar"}),
+            json!({"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"bar"}),
         ),
         (
             "response.output_text.delta",
-            json!({"type":"response.output_text.delta","output_index":0,"delta":"baz"}),
+            json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"baz"}),
         ),
         (
             "response.output_text.annotation.added",

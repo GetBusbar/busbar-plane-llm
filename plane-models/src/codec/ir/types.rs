@@ -1350,10 +1350,19 @@ pub struct StreamDecodeState {
     pub(crate) walk_path: String,
     /// Provider-observed Responses tool-call identities, independent of content block lifetime.
     pub(crate) responses_tool_calls: crate::codec::openai_responses::tool_usage::StreamCalls,
+    /// Tool blocks the provider stopped before their arguments were complete.
+    pub(crate) responses_incomplete_tools: std::collections::BTreeSet<usize>,
     /// Responses message parts retain distinct IR identities for the stream lifetime.
     pub responses_parts: std::collections::BTreeMap<(usize, usize), usize>,
     /// Responses blocks already stopped; late frames must not reopen their identities.
     pub responses_closed: std::collections::BTreeSet<usize>,
+    pub(crate) responses_closed_parts: std::collections::BTreeSet<(usize, usize)>,
+    pub(crate) responses_closed_items: std::collections::BTreeSet<usize>,
+    pub(crate) responses_kinds: std::collections::BTreeMap<usize, IrBlockMeta>,
+    pub(crate) responses_text: std::collections::BTreeMap<usize, (usize, u64)>,
+    pub(crate) responses_logprobs: std::collections::BTreeMap<usize, usize>,
+    pub(crate) responses_citations: std::collections::BTreeMap<usize, usize>,
+
     /// Native origins recorded at the reader's block creation sites, keyed by that exact IR
     /// stream index. Retained through late citations until this decoder is dropped.
     pub block_origins: std::collections::BTreeMap<usize, IrBlockOrigin>,

@@ -134,6 +134,7 @@ park = true
 "type=response.output_text.done" = { prim = "done" }
 "type=response.function_call_arguments.delta" = { prim = "delta" }
 "type=response.reasoning_summary_text.delta" = { prim = "delta" }
+"type=response.reasoning_text.delta" = { prim = "delta" }
 "type=response.completed" = { prim = "completed" }
 "type=response.failed" = { prim = "failed" }
 "type=response.incomplete" = { prim = "incomplete" }

@@ -791,11 +791,11 @@ fn responses_block_with_origin(
             let text_val = obj.get(keys::TEXT);
             let text = text_val.and_then(|t| t.as_str()).unwrap_or("").to_string();
 
-            let citations = obj
+            let mut citations = obj
                 .get(keys::ANNOTATIONS)
-                // The shared annotation reader takes the serde tree (a bridge, #13 F4 deletes it).
                 .map(url_annotations)
                 .unwrap_or_default();
+            citations.extend(read_file_annotations(obj.get(keys::ANNOTATIONS)));
             Ok(crate::codec::ir::IrBlock::Text {
                 text,
                 cache_control: None,
@@ -1342,17 +1342,6 @@ const RESPONSES_USAGE_IDENTITY: &str = "openai_responses.usage";
 
 /// A Responses `usage` object (`None` when absent) to IR usage through [`USAGE`]; the served tier
 /// (RSP-17) is a word on `response`, not a count.
-fn read_usage_tree(
-    usage: Option<&Value>,
-    response: Option<&Value>,
-) -> Result<crate::codec::ir::IrUsage, IrError> {
-    // Every reader below takes the serde tree (the shared count readers, `tool_usage`, the carry words): the
-    // whole function is a bridge at that boundary, #13 F4 deletes it.
-    let usage = usage.and_then(legacy::from_contract);
-    let response = response.and_then(legacy::from_contract);
-    read_responses_usage(usage.as_ref(), response.as_ref())
-}
-
 fn read_responses_usage(
     usage: Option<&serde_json::Value>,
     response: Option<&serde_json::Value>,

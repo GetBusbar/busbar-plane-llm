@@ -729,7 +729,7 @@ fn invalid_responses_identity_aborts_before_successful_completion() {
         responses_created(),
         (
             "response.output_text.delta",
-            serde_json::json!({"output_index":128,"delta":"lost"}),
+            serde_json::json!({"output_index":128, "content_index": 0,"delta":"lost"}),
         ),
         (
             "response.completed",

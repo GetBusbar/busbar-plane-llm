@@ -225,12 +225,12 @@ fn refusal_delta_and_done_keep_the_first_native_source_across_close_and_repeat()
     for (event_type, first_frame, path) in [
         (
             EVT_REFUSAL_DELTA,
-            json!({"output_index": 0, "delta": "refused"}),
+            json!({"output_index": 0, "content_index": 0, "delta": "refused"}),
             "response.refusal.delta.delta",
         ),
         (
             EVT_REFUSAL_DONE,
-            json!({"output_index": 0, "refusal": "refused"}),
+            json!({"output_index": 0, "content_index": 0, "refusal": "refused"}),
             "response.refusal.done.refusal",
         ),
     ] {
@@ -241,7 +241,7 @@ fn refusal_delta_and_done_keep_the_first_native_source_across_close_and_repeat()
         let source = state.block_origins.get(&index).unwrap().source.unwrap();
         assert_eq!(source.dialect, "responses");
         assert_eq!(source.path, path);
-        let done = json!({"output_index": 0, "refusal": "refused"});
+        let done = json!({"output_index": 0, "content_index": 0, "refusal": "refused"});
         ResponsesReader.read_response_events(host, EVT_REFUSAL_DONE, &done, &mut state);
         let repeated =
             ResponsesReader.read_response_events(host, EVT_REFUSAL_DONE, &done, &mut state);
@@ -322,9 +322,12 @@ fn frames_without_a_native_start_do_not_invent_block_origins() {
     for (event_type, frame) in [
         (
             EVT_OUTPUT_TEXT_DELTA,
-            json!({"output_index": 0, "delta": ""}),
+            json!({"output_index": 0, "content_index": 0, "delta": ""}),
         ),
-        (EVT_REFUSAL_DONE, json!({"output_index": 0, "refusal": ""})),
+        (
+            EVT_REFUSAL_DONE,
+            json!({"output_index": 0, "content_index": 0, "refusal": ""}),
+        ),
         (
             EVT_OUTPUT_ITEM_ADDED,
             json!({"output_index": 0, "item": {"type": "future_fixture"}}),

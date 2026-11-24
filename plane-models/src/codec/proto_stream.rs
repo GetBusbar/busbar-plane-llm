@@ -205,7 +205,7 @@ impl StreamTranslate {
         data: &serde_json::Value,
         out: &mut Vec<u8>,
     ) {
-        if self.egress.name_static() == "responses" && self.message_stopped {
+        if self.egress.name_static() == "responses" && (self.message_stopped || self.pending_stop) {
             return;
         }
         let ingress_name = self.ingress.name_static();
@@ -652,6 +652,9 @@ impl StreamTranslate {
                 );
             }
             crate::codec::ir::IrStreamEvent::BlockStop { index } => {
+                if self.decode.responses_incomplete_tools.remove(index) {
+                    self.ingress.writer().discard_deferred_tool(*index);
+                }
                 self.open_blocks.remove(index);
             }
             _ => {}
@@ -814,6 +817,31 @@ impl StreamTranslate {
             return self.feed_eventstream(host, chunk);
         }
 
+        if !self.buf.is_empty() && chunk.len() > Self::MAX_BUF.saturating_sub(self.buf.len()) {
+            // A chunk can contain many valid frames. Fill only the current partial frame's
+            // remaining budget, then resume borrowing once a frame boundary is reached.
+            let mut remaining = chunk;
+            let mut out = Vec::new();
+            while !remaining.is_empty() && !self.aborted {
+                let n = if self.buf.is_empty() {
+                    remaining.len()
+                } else {
+                    remaining.len().min(Self::MAX_BUF + 1 - self.buf.len())
+                };
+                let (piece, rest) = remaining.split_at(n);
+                out.extend_from_slice(&self.feed_sse_piece(host, piece));
+                remaining = rest;
+            }
+            return Cow::Owned(out);
+        }
+        self.feed_sse_piece(host, chunk)
+    }
+
+    fn feed_sse_piece<'a>(
+        &mut self,
+        host: &dyn crate::codec::cells::CodecHost,
+        chunk: &'a [u8],
+    ) -> Cow<'a, [u8]> {
         let mut buf = std::mem::take(&mut self.buf);
         let fresh = buf.is_empty();
         let (consumed, edited) = if fresh {
@@ -831,6 +859,11 @@ impl StreamTranslate {
         if self.aborted {
             return out;
         }
+        let input_len = if fresh { chunk.len() } else { buf.len() };
+        if input_len - consumed > Self::MAX_BUF {
+            self.abort();
+            return out;
+        }
         if fresh {
             buf.extend_from_slice(&chunk[consumed..]);
         } else {
@@ -838,9 +871,6 @@ impl StreamTranslate {
         }
         self.scanned = buf.len();
         self.buf = buf;
-        if self.buf.len() > Self::MAX_BUF {
-            self.abort();
-        }
         out
     }
 
@@ -976,14 +1006,14 @@ impl StreamTranslate {
             };
             let end = search_from + rel + term_len;
             let frame_start = consumed;
+            if end - frame_start > Self::MAX_BUF {
+                self.abort();
+                break;
+            }
             if !self.same_proto && out.capacity() == 0 {
                 // One allocation for the piece's translated frames, sized for an event's usual
                 // growth across dialects, rather than a doubling per frame.
-                out.reserve(
-                    (src.len() - frame_start)
-                        .saturating_mul(2)
-                        .saturating_add(64),
-                );
+                out.reserve((end - frame_start).saturating_mul(2).saturating_add(64));
             }
             let frame = &src[frame_start..end];
             consumed = end;

@@ -39,6 +39,10 @@ fn model_part_frame(part: serde_json::Value) -> (String, serde_json::Value) {
 }
 
 impl ProtocolWriter for GeminiWriter {
+    fn discard_deferred_tool(&self, index: usize) {
+        self.stream.lock().open_tools.remove(&index);
+    }
+
     /// Latch the stream's translation cap, the one its plane's settings carry.
     fn set_translate_cap(&self, cap: usize) {
         self.stream.lock().translate_cap = cap;
