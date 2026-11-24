@@ -2094,6 +2094,55 @@ fn red_rows() -> Vec<Red> {
     out
 }
 
+fn classify_faults(
+    label: &str,
+    case: &str,
+    faults: &[Fault],
+    reds: &[Red],
+    still_red: &mut BTreeSet<usize>,
+    unexpected: &mut Vec<String>,
+) {
+    let listed: Vec<usize> = reds
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.label == label && r.case == case)
+        .filter(|(_, r)| {
+            faults
+                .iter()
+                .any(|f| f.check == r.check && f.why.contains(&r.words))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if listed.is_empty() {
+        unexpected.push(format!("{} {}", label, case));
+    }
+    still_red.extend(listed);
+}
+
+#[test]
+fn a_known_fault_cannot_hide_an_additional_fault_in_the_same_cell() {
+    let red = Red {
+        label: "pair".into(),
+        case: "scenario".into(),
+        check: 4,
+        words: "missing field".into(),
+        needs: "existing issue".into(),
+    };
+    let mut matched = BTreeSet::new();
+    let mut unexpected = Vec::new();
+    classify_faults(
+        "pair",
+        "scenario",
+        &[fault(4, "missing field"), fault(6, "wrong bill")],
+        &[red],
+        &mut matched,
+        &mut unexpected,
+    );
+    assert_eq!(matched, BTreeSet::from([0]));
+    assert_eq!(unexpected.len(), 1);
+    assert!(unexpected[0].contains("wrong bill"));
+}
+
 #[test]
 fn every_cell_holds_in_the_plane() {
     let table = table();
@@ -2170,21 +2219,14 @@ fn every_cell_holds_in_the_plane() {
                 f.why
             );
         }
-        let listed: Vec<usize> = reds
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.label == cell.label() && r.case == cell.case)
-            .filter(|(_, r)| {
-                faults
-                    .iter()
-                    .any(|f| f.check == r.check && f.why.contains(&r.words))
-            })
-            .map(|(i, _)| i)
-            .collect();
-        if listed.is_empty() {
-            unexpected.push(format!("{} {}", cell.label(), cell.case));
-        }
-        still_red.extend(listed);
+        classify_faults(
+            &cell.label(),
+            &cell.case,
+            faults,
+            &reds,
+            &mut still_red,
+            &mut unexpected,
+        );
     }
     let healed: Vec<String> = reds
         .iter()
