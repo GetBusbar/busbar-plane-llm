@@ -2995,3 +2995,159 @@ fn bedrock_failures_are_converse_exceptions_with_their_defined_status() {
         }
     }
 }
+
+/// The typed plugin may receive padding by itself or in the same callback as the reply.
+fn gemini_padded_flight(port: &Arc<dyn PlanePort>) -> Flight {
+    let call = post(
+        route::GEMINI_BETA,
+        "/v1beta/models/m:streamGenerateContent",
+        &gemini_request(),
+    );
+    let mut flight = Flight::forwarded(port, &call);
+    let attempted = flight.upstream("gemini", "wire-model");
+    assert!(attempted.attempts.is_empty());
+    let mut bytes = Reply::new();
+    let headers = pairs(&[
+        ("content-type", "application/json"),
+        ("Content-Length", "1024"),
+        ("CONTENT-LENGTH", "2048"),
+        ("request-id", "upstream-gemini"),
+    ]);
+    encode_upstream_head(&mut bytes, 200, &headers, None, None).expect("upstream head");
+    let first = flight.piece(p::FROM_UPSTREAM, p::P_HEAD, bytes.as_bytes());
+    assert!(first.status.is_none() && first.body.is_empty());
+    flight
+}
+
+#[test]
+fn gemini_padding_past_the_cap_keeps_array_and_object_framing_independent_of_callbacks() {
+    const CAP: usize = 512;
+    let port = port(br#"{"format":2,"limits":{"request_body_max_bytes":512}}"#);
+    let mut pad = b" \r\n\t".repeat(129);
+    pad.push(b'\n');
+    let object = br#"{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}}"#;
+    let native = [b"[ ".as_slice(), object, b" ]"].concat();
+    let mut at_cap = object.to_vec();
+    at_cap.resize(CAP, b' ');
+    let over_cap = [at_cap.as_slice(), b" "].concat();
+    let failed = std::str::from_utf8(object)
+        .unwrap()
+        .replace("STOP", "MALFORMED_FUNCTION_CALL");
+    for (tail, synthesized, error, counts) in [
+        (native.as_slice(), false, None, Some((5, 2))),
+        (object.as_slice(), true, None, Some((5, 2))),
+        (at_cap.as_slice(), true, None, Some((5, 2))),
+        (over_cap.as_slice(), false, Some(500), None),
+        (failed.as_bytes(), false, Some(502), Some((5, 2))),
+        (b"{", false, Some(500), None),
+        (b"! invalid [", false, Some(500), None),
+        (b"", false, Some(500), None),
+    ] {
+        let wire = [pad.as_slice(), tail].concat();
+        for split in [false, true] {
+            let mut flight = gemini_padded_flight(&port);
+            let answer = if split {
+                let held = flight.piece(p::FROM_UPSTREAM, p::P_BODY, &pad[..CAP]);
+                assert!(held.status.is_none() && held.body.is_empty());
+                let opened = flight.piece(p::FROM_UPSTREAM, p::P_BODY, &pad[CAP..]);
+                assert_eq!(opened.status, Some(200));
+                assert_eq!(opened.body, pad);
+                let mid = tail.len() / 2;
+                opened
+                    .and(flight.piece(p::FROM_UPSTREAM, p::P_BODY, &tail[..mid]))
+                    .and(flight.piece(p::FROM_UPSTREAM, p::P_BODY | p::P_END, &tail[mid..]))
+            } else {
+                flight.piece(p::FROM_UPSTREAM, p::P_BODY | p::P_END, &wire)
+            }
+            .and(flight.end());
+            assert_eq!(answer.status, Some(200));
+            assert!(answer.ended && answer.attempts.is_empty());
+            assert_eq!(
+                header(&answer.headers, "content-type"),
+                Some(b"application/json".as_slice())
+            );
+            assert!(header(&answer.headers, "content-length").is_none());
+            assert_eq!(
+                header(&answer.headers, "request-id"),
+                Some(b"upstream-gemini".as_slice())
+            );
+            assert!(answer.body.starts_with(&pad));
+            let body: Value = serde_json::from_slice(&answer.body).expect("valid Gemini array");
+            assert_eq!(body.as_array().map(Vec::len), Some(1));
+            if let Some(code) = error {
+                assert_eq!(body[0]["error"]["code"].as_u64(), Some(code));
+            } else if synthesized {
+                assert_eq!(
+                    &answer.body[pad.len()..],
+                    [b"[".as_slice(), tail, b"]"].concat().as_slice()
+                );
+            } else {
+                assert_eq!(answer.body, wire);
+            }
+            assert_eq!(
+                answer
+                    .audits
+                    .iter()
+                    .filter(|a| a.as_str() == "egress.stream_synthesized")
+                    .count(),
+                usize::from(synthesized)
+            );
+            let last = |class| {
+                answer
+                    .usage
+                    .iter()
+                    .rev()
+                    .find(|row| row.0 == class)
+                    .map(|row| row.1)
+            };
+            assert_eq!(last("input"), counts.map(|(i, _)| i));
+            assert_eq!(last("output"), counts.map(|(_, o)| o));
+            assert_eq!(last("per_request"), Some(1));
+            assert!(answer.usage.iter().all(|r| r.3 == p::SRC_REPORTED));
+        }
+    }
+}
+
+#[test]
+fn gemini_cut_after_padding_uses_the_object_error_or_preserves_the_active_native_stream() {
+    let port = port(br#"{"format":2,"limits":{"request_body_max_bytes":512}}"#);
+    let pad = vec![b' '; 513];
+    for (tail, native) in [
+        (b"".as_slice(), false),
+        (b"{\"candidates\":", false),
+        (
+            br#"[{"usageMetadata":{"promptTokenCount":7}},{"content":"#,
+            true,
+        ),
+    ] {
+        let mut flight = gemini_padded_flight(&port);
+        let answer = flight
+            .piece(p::FROM_UPSTREAM, p::P_BODY, &pad)
+            .and(flight.piece(p::FROM_UPSTREAM, p::P_BODY, tail))
+            .and(flight.piece(p::FROM_UPSTREAM, p::P_ERROR, &[]))
+            .and(flight.end());
+        assert_eq!(answer.status, Some(200));
+        assert!(answer.ended && answer.attempts.is_empty());
+        assert!(header(&answer.headers, "content-length").is_none());
+        assert!(answer
+            .audits
+            .iter()
+            .all(|a| a != "egress.stream_synthesized"));
+        if native {
+            assert_eq!(answer.body, [pad.as_slice(), tail].concat());
+            assert!(answer
+                .usage
+                .iter()
+                .any(|r| r.0 == "input" && r.1 == 7 && r.3 == p::SRC_REPORTED));
+        } else {
+            let array: Value =
+                serde_json::from_slice(&answer.body).expect("complete in-band error");
+            assert_eq!(array[0]["error"]["code"].as_u64(), Some(502));
+            assert!(answer.usage.iter().all(|r| r.0 == "per_request"));
+        }
+        assert!(answer
+            .usage
+            .iter()
+            .any(|r| r.0 == "per_request" && r.1 == 1));
+    }
+}
