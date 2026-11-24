@@ -262,3 +262,25 @@ fn native_openai_and_cohere_response_bytes_and_billing_are_unchanged() {
         assert_eq!((piece.units.tokens_in,piece.units.tokens_out),(17,0));
     }
 }
+
+#[test]
+fn total_only_openai_embeddings_report_the_same_units_to_native_and_translated_callers() {
+    use crate::codec::ir::open_class::UNITEMIZED_TOKENS_CLASS;
+    let raw = br#"{ "data":[{"index":0,"embedding":[1.0]},{"index":1,"embedding":[2.0]}],"usage":{"total_tokens":12} }"#;
+    for ingress in ["openai", "cohere"] {
+        let piece = answer(ingress, "openai", raw);
+        assert_eq!(piece.head.as_ref().unwrap().status, 200);
+        let counts = piece.units.exact_counts.as_deref().unwrap();
+        assert_eq!(counts.len(), 1);
+        assert_eq!(
+            counts[UNITEMIZED_TOKENS_CLASS],
+            busbar_contract::Count::from(12_u64)
+        );
+        if ingress == "openai" {
+            assert_eq!(piece.bytes.as_ref(), raw);
+        } else {
+            let body: Value = tree::read(&piece.bytes);
+            assert_eq!(body["embeddings"]["float"], json!([[1.0], [2.0]]));
+        }
+    }
+}

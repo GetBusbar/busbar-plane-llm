@@ -1190,6 +1190,17 @@ pub enum StatedTokenTotal {
 }
 
 impl StatedTokenTotal {
+    pub(crate) fn wire_total(
+        self,
+        tokens: &busbar_contract::billing::TokenUsage,
+    ) -> serde_json::Value {
+        match self {
+            Self::Known { count, .. } => serde_json::json!(count),
+            Self::Refused => serde_json::Value::Null,
+            Self::Absent => crate::codec::usage_count::wire_token_total(tokens),
+        }
+    }
+
     pub fn with_fallback(self, earlier: Self) -> Self {
         if self == Self::Absent {
             earlier

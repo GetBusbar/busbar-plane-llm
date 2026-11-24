@@ -119,6 +119,7 @@ pub struct Relay {
     handler: &'static dyn OperationHandler,
     chat_usage: bool,
     image_usage: bool,
+    openai_embeddings: bool,
     meter: bool,
     translate_cap: usize,
     translate: Option<StreamTranslate>,
@@ -236,6 +237,8 @@ impl Relay {
         let mut relay = Self::new(ctx);
         relay.chat_usage = operation == crate::sdk::operation::OpVerb::CHAT;
         relay.image_usage = operation == crate::sdk::operation::OpVerb::IMAGE;
+        relay.openai_embeddings =
+            relay.ingress == "openai" && operation == crate::sdk::operation::OpVerb::EMBEDDINGS;
         relay
     }
 
@@ -269,6 +272,7 @@ impl Relay {
             handler,
             chat_usage: false,
             image_usage: false,
+            openai_embeddings: false,
             meter,
             translate_cap,
             translate,
@@ -538,10 +542,12 @@ impl Relay {
                                 }
                             }
                         }
-                        Err(_) if cut_short(&buf) => wire::reported_usage(self.ingress, &buf),
+                        Err(_) if cut_short(&buf) => self.prefix_usage(&buf),
                         Err(_) => {
                             fault_unreadable(self.ingress, buf.len());
-                            Some(wire::unrecovered_usage(self.ingress, &buf))
+                            Some(self.prefix_usage(&buf).unwrap_or_else(|| {
+                                wire::estimate_usage_from_truncated_tail(buf.len())
+                            }))
                         }
                     })
             }
@@ -675,8 +681,7 @@ impl Relay {
     /// The usage a stream's readers have read so far. A whole answer also exposes
     /// a refused report as soon as its original JSON root completes, before the
     /// final body bytes can escape while transport EOF is still pending.
-    /// An OpenAI or Imagen image answer is judged by its op handler, not the chat dialect's usage
-    /// table, so the verdict never depends on how the body was framed.
+    /// OpenAI embeddings and OpenAI or Imagen images use their own operation's count fields.
     #[must_use]
     fn streamed_usage(&self, host: &dyn crate::codec::cells::CodecHost) -> Option<TokenUsage> {
         if let Some(t) = &self.translate {
@@ -689,7 +694,7 @@ impl Relay {
             .as_ref()
             .and_then(root_usage::RootUsage::finish)
             .and_then(|body| {
-                if self.image_op_reads_usage() {
+                if self.image_op_reads_usage() || self.openai_embeddings {
                     match self.handler.recover_response_billing(host, &body) {
                         Some(Billing::Tokens(tokens)) => Some(tokens),
                         _ => None,
@@ -862,7 +867,15 @@ impl Relay {
                 .recover_response_billing(host, &self.nonstream_buf)
                 .filter(|billing| matches!(billing, Billing::Tokens(_)));
         }
-        wire::reported_usage(self.ingress, &self.nonstream_buf).map(Billing::Tokens)
+        self.prefix_usage(&self.nonstream_buf).map(Billing::Tokens)
+    }
+
+    fn prefix_usage(&self, buf: &[u8]) -> Option<TokenUsage> {
+        if self.openai_embeddings {
+            crate::codec::openai_chat::handler::truncated_embeddings_usage(buf)
+        } else {
+            wire::reported_usage(self.ingress, buf)
+        }
     }
 
     /// An image answer whose usage only its op handler reads: OpenAI `usage` (tokens, refusals

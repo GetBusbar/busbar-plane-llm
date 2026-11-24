@@ -124,11 +124,7 @@ impl TranscriptionResp {
     }
 
     pub(crate) fn wire_total_tokens(&self, tokens: &TokenUsage) -> serde_json::Value {
-        match self.stated_token_total {
-            StatedTokenTotal::Known { count, .. } => serde_json::json!(count),
-            StatedTokenTotal::Refused => serde_json::Value::Null,
-            StatedTokenTotal::Absent => crate::codec::usage_count::wire_token_total(tokens),
-        }
+        self.stated_token_total.wire_total(tokens)
     }
 }
 
