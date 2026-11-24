@@ -3878,6 +3878,77 @@ mod rehomed_metering {
     }
 
     #[test]
+    fn responses_terminal_settles_through_a_later_transport_cut() {
+        let opening = data_frames(&[
+            r#"{"type":"response.created","response":{"id":"resp_far","model":"served"}}"#,
+            r#"{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"retained text"}"#,
+        ]);
+        let completed = data_frames(&[
+            r#"{"type":"response.completed","response":{"id":"resp_far","status":"completed","usage":{"input_tokens":7,"output_tokens":3}}}"#,
+        ]);
+        let failed = data_frames(&[
+            r#"{"type":"response.failed","response":{"id":"resp_far","status":"failed","error":{"code":"server_error","message":"provider failure"},"usage":{"input_tokens":7,"output_tokens":3}}}"#,
+        ]);
+
+        for caller in ["responses", "anthropic"] {
+            let (arrived, lane) = ask(caller, "responses", true);
+            let ctx = reply_ctx(&arrived, &lane);
+            let success = answer(&ctx, 200, SSE_HEAD, &[&opening, &completed], true);
+            assert_eq!(success.settlements(), 1);
+            assert_eq!(success.end().verdict, Verdict::Ok);
+            assert_eq!(success.end().fault, None);
+            assert_eq!(success.tokens(), (7, 3));
+
+            let failure = answer(&ctx, 200, SSE_HEAD, &[&opening, &failed], true);
+            assert_eq!(failure.settlements(), 1);
+            assert_eq!(failure.end().verdict, Verdict::Hard);
+            assert_eq!(
+                failure.end().fault,
+                Some(Fault::Transient("stream-terminal-error"))
+            );
+            assert_eq!(failure.tokens(), (0, 0));
+            assert!(crate::plane::units_empty(&failure.end().units));
+
+            if caller == "responses" {
+                assert_eq!(
+                    success.body,
+                    [opening.as_slice(), completed.as_slice()].concat()
+                );
+                assert_eq!(
+                    failure.body,
+                    [opening.as_slice(), failed.as_slice()].concat()
+                );
+                assert!(success.end().bytes.is_empty());
+                assert!(failure.end().bytes.is_empty());
+            } else {
+                let text = success.text();
+                assert!(text.contains("retained text"), "{text}");
+                assert_eq!(text.matches("event: message_stop\n").count(), 1, "{text}");
+                assert!(!text.contains("event: error\n"), "{text}");
+                assert_eq!(
+                    String::from_utf8_lossy(&success.end().bytes)
+                        .matches("event: message_stop\n")
+                        .count(),
+                    1,
+                    "the cut flushes the deferred terminal"
+                );
+                let text = failure.text();
+                assert_eq!(text.matches("event: error\n").count(), 1, "{text}");
+                assert!(text.contains("server_error"), "{text}");
+            }
+
+            let preterminal = answer(&ctx, 200, SSE_HEAD, &[&opening], true);
+            assert_eq!(preterminal.settlements(), 1);
+            assert_eq!(preterminal.end().verdict, Verdict::Hard);
+            assert_eq!(
+                preterminal.end().fault,
+                Some(Fault::Transient("mid-stream"))
+            );
+            assert!(!preterminal.end().bytes.is_empty());
+        }
+    }
+
+    #[test]
     fn chat_tool_translation_failure_preserves_same_frame_and_later_settlement() {
         let (arrived, lane) = ask("anthropic", "openai", true);
         let ctx = reply_ctx(&arrived, &lane);

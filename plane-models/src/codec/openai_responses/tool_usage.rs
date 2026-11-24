@@ -419,19 +419,19 @@ impl StreamCalls {
         }
         Ok(())
     }
-    /// Return whether this event carries call evidence; malformed relevant evidence is sticky.
-    pub(crate) fn observe(&mut self, event: &str, data: &Value) -> bool {
-        if !matches!(
-            event,
+    /// Observe item evidence and snapshots from terminal events accepted by the decoder.
+    /// Malformed relevant evidence is sticky.
+    pub(crate) fn observe(&mut self, event: &str, data: &Value, accepted_terminal: bool) -> bool {
+        match event {
             "response.output_item.added"
-                | "response.output_item.done"
-                | "response.image_generation_call.completed"
-                | "response.code_interpreter_call.completed"
-                | "response.completed"
-                | "response.incomplete"
-                | "response.failed"
-        ) {
-            return false;
+            | "response.output_item.done"
+            | "response.image_generation_call.completed"
+            | "response.code_interpreter_call.completed" => {}
+            super::EVT_RESPONSE_COMPLETED
+            | super::EVT_RESPONSE_INCOMPLETE
+            | super::EVT_RESPONSE_FAILED
+                if accepted_terminal => {}
+            _ => return false,
         }
         if !self.refused && self.event(event, data).is_err() {
             self.refused = true;

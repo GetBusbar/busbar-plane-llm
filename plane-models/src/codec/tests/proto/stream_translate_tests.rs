@@ -5653,3 +5653,238 @@ fn chat_pending_tools_fail_once_on_missing_name_conflicts_or_byte_exhaustion() {
         );
     }
 }
+
+#[test]
+fn responses_writer_ignores_usage_without_draining_finalized_items() {
+    use crate::codec::ir::IrStopReason;
+
+    let host = crate::codec::test_host::HOST;
+    let protocol = Protocol::responses();
+    let writer = protocol.writer();
+    let events = canonical_text_events("retained text");
+    let mut sequence = None;
+    for event in &events[..4] {
+        for (_, frame) in writer.try_write_response_events(host, event).unwrap() {
+            sequence = frame["sequence_number"].as_u64();
+        }
+    }
+
+    let delta = |stop_reason| IrStreamEvent::MessageDelta {
+        stop_reason,
+        stop_sequence: None,
+        stop_detail: None,
+        usage: crate::codec::ir::IrUsage {
+            input_tokens: 7,
+            output_tokens: 3,
+            ..Default::default()
+        },
+    };
+    assert!(writer
+        .try_write_response_events(host, &delta(None))
+        .unwrap()
+        .is_empty());
+
+    let frames = writer
+        .try_write_response_events(host, &delta(Some(IrStopReason::EndTurn)))
+        .unwrap();
+    assert_eq!(frames.len(), 1);
+    let (event, frame) = &frames[0];
+    assert_eq!(event, "response.completed");
+    assert_eq!(frame["sequence_number"].as_u64(), sequence.map(|n| n + 1));
+    assert_eq!(
+        frame["response"]["output"][0]["content"][0]["text"],
+        "retained text"
+    );
+}
+
+#[test]
+fn responses_finishes_chat_only_after_the_real_stop_and_retains_trailing_usage() {
+    let host = crate::codec::test_host::HOST;
+    let mut t = StreamTranslate::new("responses", "openai").unwrap();
+    let first = t.feed(host, b"data: {\"choices\":[{\"delta\":{\"content\":\"early \"}}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\n");
+    let events = decode_wire_frames(false, &first);
+    assert!(events
+        .iter()
+        .any(|(event, _)| event == "response.output_text.delta"));
+    assert!(!events
+        .iter()
+        .any(|(event, _)| event == "response.completed"));
+    assert_eq!(t.usage().unwrap().output_tokens, 3);
+    let tail = t.feed(
+        host,
+        concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"late\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":5}}\n\n",
+        "data: [DONE]\n\n",
+    )
+        .as_bytes(),
+    );
+    assert!(!decode_wire_frames(false, &tail)
+        .iter()
+        .any(|(event, _)| event == "response.completed"));
+
+    let frames = decode_wire_frames(false, &t.finish(host));
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0].0, "response.completed");
+    let response = &frames[0].1["response"];
+    assert_eq!(response["output"][0]["content"][0]["text"], "early late");
+    assert_eq!(response["usage"]["input_tokens"], 11);
+    assert_eq!(response["usage"]["output_tokens"], 5);
+    let usage = t.usage().unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (11, 5));
+}
+
+#[test]
+fn responses_resolves_one_root_type_only_when_the_sse_event_field_is_absent() {
+    const PREFIX: &[u8] = concat!(
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_test\",\"model\":\"served\"}}\n\n",
+        "event:\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":99}}}\n\n",
+        "event\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":98}}}\n\n",
+        "event: keepalive\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":97}}}\n\n",
+        "data: {\"type\":\"response.completed\",\"t\\u0079pe\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":96}}}\n\n",
+        "data: {\"type\":5,\"nested\":{\"type\":\"response.completed\"},\"response\":{\"usage\":{\"input_tokens\":95}}}\n\n",
+        "data: {\"type\":\"response.output_text.delt\\u0061\",\"output_index\":0,\"content_index\":0,\"delta\":\"alpha \"}\n\n",
+        "event: response.output_text.delta\ndata: {\"type\":\"response.completed\",\"output_index\":0,\"content_index\":0,\"delta\":\"beta\"}\n\n",
+        "event: response.output_text.annotation.added\ndata: {\"type\":\"response.completed\",\"output_index\":0,\"content_index\":0,\"annotation_index\":4}\n\n",
+        "data: {\"type\":\"response.image_generation_call.completed\",\"output_index\":1,\"item_id\":\"ig_one\"}\n\n",
+    ).as_bytes();
+    const FINISH: &[u8] = b"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":7,\"output_tokens\":3,\"total_tokens\":10}}}\n\n";
+    let host = crate::codec::test_host::HOST;
+    let mut native = StreamTranslate::new_same_proto("responses").unwrap();
+    let mut cross = StreamTranslate::new("anthropic", "responses").unwrap();
+
+    assert!(
+        matches!(native.feed_borrowed(host, PREFIX), std::borrow::Cow::Borrowed(bytes) if bytes == PREFIX)
+    );
+    let mut out = cross.feed(host, PREFIX);
+    // Only the data-only image completion reaches native content/usage decoding.
+    assert_eq!(native.decode_calls.get(), 1);
+    assert!(cross
+        .dropped()
+        .iter()
+        .any(|path| path == "type=response.output_text.annotation.added.annotation_index"));
+    for usage in [native.usage().unwrap(), cross.usage().unwrap()] {
+        assert_eq!((usage.input_tokens, usage.output_tokens), (0, 0));
+        assert_eq!(
+            usage.detail.open_units["image_generation_completed_calls"],
+            1
+        );
+    }
+
+    assert_eq!(native.feed(host, FINISH), FINISH);
+    out.extend(cross.feed(host, FINISH));
+    out.extend(cross.finish(host));
+    assert!(native.finish(host).is_empty());
+    assert_eq!(native.decode_calls.get(), 2);
+    for usage in [native.usage().unwrap(), cross.usage().unwrap()] {
+        assert_eq!((usage.input_tokens, usage.output_tokens), (7, 3));
+        assert_eq!(
+            usage.detail.open_units["image_generation_completed_calls"],
+            1
+        );
+    }
+
+    let frames = decode_wire_frames(false, &out);
+    let text: String = frames
+        .iter()
+        .filter_map(|(_, frame)| frame["delta"]["text"].as_str())
+        .collect();
+    assert_eq!(text, "alpha beta");
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|(event, _)| event == "message_stop")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn responses_closes_source_accounting_after_the_first_accepted_terminal() {
+    const FIRST: &[u8] = concat!(
+        // A terminal name alone, with a non-object payload, does not close the reader.
+        "event: response.completed\ndata: null\n\n",
+        "event: response.created\ndata: {\"response\":{\"id\":\"resp_test\",\"model\":\"served\"}}\n\n",
+        "event: response.completed\ndata: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":7,\"output_tokens\":3},\"output\":[{\"type\":\"image_generation_call\",\"id\":\"ig_one\",\"status\":\"completed\"}]}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":77,\"output_tokens\":33},\"output\":[{\"type\":\"image_generation_call\",\"id\":\"ig_one\",\"status\":\"completed\"},{\"type\":\"image_generation_call\",\"id\":\"ig_replay\",\"status\":\"completed\"}]}}\n\n",
+        "event: error\ndata: {\"code\":\"discarded_late_error\"}\n\n",
+    ).as_bytes();
+    const LATE: &[u8] = b"data: {malformed late event\n\n";
+    let host = crate::codec::test_host::HOST;
+    let mut native = StreamTranslate::new_same_proto("responses").unwrap();
+    let mut cross = StreamTranslate::new("anthropic", "responses").unwrap();
+
+    assert!(
+        matches!(native.feed_borrowed(host, FIRST), std::borrow::Cow::Borrowed(bytes) if bytes == FIRST)
+    );
+    assert_eq!(native.feed(host, LATE), LATE);
+    let first = cross.feed(host, FIRST);
+    assert!(!decode_wire_frames(false, &first)
+        .iter()
+        .any(|(event, _)| event == "message_stop"));
+    assert!(cross.feed(host, LATE).is_empty());
+    assert_eq!(
+        native.decode_calls.get(),
+        2,
+        "non-object and accepted terminal"
+    );
+    assert_eq!(cross.decode_calls.get(), 3, "plus response.created");
+    assert!(!cross.aborted());
+    assert!(cross.terminal_error().is_none());
+
+    for usage in [native.usage().unwrap(), cross.usage().unwrap()] {
+        assert_eq!((usage.input_tokens, usage.output_tokens), (7, 3));
+        assert_eq!(
+            usage.detail.open_units["image_generation_completed_calls"],
+            1
+        );
+    }
+    let out = cross.finish(host);
+    let frames = decode_wire_frames(false, &out);
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|(event, _)| event == "message_stop")
+            .count(),
+        1
+    );
+    let (_, delta) = frames
+        .iter()
+        .find(|(event, _)| event == "message_delta")
+        .unwrap();
+    assert_eq!(delta["usage"]["input_tokens"], 7);
+    assert_eq!(delta["usage"]["output_tokens"], 3);
+}
+
+#[test]
+fn responses_only_applies_snapshots_from_accepted_terminals() {
+    let host = crate::codec::test_host::HOST;
+    let completed = b"data: {\"type\":\"response.image_generation_call.completed\",\"output_index\":0,\"item_id\":\"ig_one\"}\n\n";
+    let rejected = b"event: response.completed\ndata: null\n\n";
+    let malformed_snapshot = b"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":7,\"output_tokens\":3},\"output\":[{\"type\":\"image_generation_call\",\"id\":\"ig_one\",\"status\":\"invalid\"}]}}\n\n";
+    let call_unit = "image_generation_completed_calls";
+
+    for mut translate in [
+        StreamTranslate::new_same_proto("responses").unwrap(),
+        StreamTranslate::new("anthropic", "responses").unwrap(),
+    ] {
+        translate.feed(host, completed);
+        assert_eq!(translate.usage().unwrap().detail.open_units[call_unit], 1);
+        translate.feed(host, rejected);
+        assert!(!translate.responses_source_ended());
+        let usage = translate.usage().unwrap();
+        assert_eq!(usage.detail.open_units[call_unit], 1);
+        assert!(usage.detail.refused_counts.is_empty());
+
+        translate.feed(host, malformed_snapshot);
+        assert!(translate.responses_source_ended());
+        let usage = translate.usage().unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (7, 3));
+        assert!(!usage.detail.open_units.contains_key(call_unit));
+        assert!(usage
+            .detail
+            .refused_counts
+            .iter()
+            .any(|reason| reason == "Responses hosted-tool quantity is malformed or inconsistent"));
+    }
+}

@@ -1652,6 +1652,107 @@ fn piece(flight: &mut Flight, flags: u32, bytes: &[u8]) -> Told {
     told
 }
 
+#[test]
+fn a_responses_stream_refunds_only_published_usage_after_a_provider_failure() {
+    const OPEN: &[u8] = b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_failed\",\"model\":\"gpt-wire\"}}\n\n";
+    const CALLS: &[u8] = concat!(
+        r#"data: {"type":"response.image_generation_call.completed","output_index":0,"item_id":"ig_one"}"#, "\n\n",
+        r#"data: {"type":"response.output_item.done","output_index":1,"item":{"type":"code_interpreter_call","id":"ci_one","status":"completed","container_id":"cntr_one"}}"#, "\n\n",
+    ).as_bytes();
+    const FAILED: &[u8] = b"data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_failed\",\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"provider failure\"},\"usage\":{\"input_tokens\":7,\"output_tokens\":3},\"output\":[{\"type\":\"image_generation_call\",\"id\":\"ig_one\",\"status\":\"completed\"},{\"type\":\"code_interpreter_call\",\"id\":\"ci_one\",\"status\":\"completed\",\"container_id\":\"cntr_one\"},{\"type\":\"image_generation_call\",\"id\":\"ig_final\",\"status\":\"completed\"}]}}\n\n";
+    const TOOL_CLASSES: [&str; 2] = [
+        "image_generation_completed_calls",
+        "code_interpreter_completed_calls",
+    ];
+
+    let port = port(CANONICAL);
+    let mut head = Reply::new();
+    encode_upstream_head(
+        &mut head,
+        200,
+        &pairs(&[("content-type", "text/event-stream")]),
+        None,
+        None,
+    )
+    .expect("a head fits");
+    let mut refusal = Reply::new();
+    encode_refusal(
+        &mut refusal,
+        503,
+        refused::R_NO_ROUTE,
+        "upstream transfer cut",
+    )
+    .expect("a refusal fits");
+
+    for (caller, request) in [
+        (RESPONSES, br#"{"model":"gpt","stream":true,"input":"hi"}"#.as_slice()),
+        (ANTHROPIC, br#"{"model":"gpt","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#.as_slice()),
+    ] {
+        for (terminal, payload) in [(p::P_END, &[][..]), (p::P_ERROR, refusal.as_bytes())] {
+            let mut flight = Flight::open(
+                &port, caller.route, "POST", caller.target, caller.head, request,
+            );
+            assert!(flight.told.stream && flight.told.forward);
+            let attempt = flight.upstream(0, "responses", "gpt-wire", "rs", "{}");
+            assert!(attempt.attempts.is_empty() && attempt.up_body.is_some());
+
+            let upstream_head = piece(&mut flight, p::P_HEAD, head.as_bytes());
+            let open = piece(&mut flight, p::P_BODY, OPEN);
+            assert_eq!(open.status, Some(200));
+            let evidence = piece(&mut flight, p::P_BODY, CALLS);
+            for class in TOOL_CLASSES {
+                assert_eq!(evidence.usage_of(class), Some(1), "{:?}", evidence.usage);
+            }
+            let failed = piece(&mut flight, p::P_BODY, FAILED);
+            for class in TOOL_CLASSES {
+                assert_eq!(failed.usage_of(class), Some(0), "{:?}", failed.usage);
+            }
+            let sealed = piece(&mut flight, terminal, payload);
+            assert!(sealed.ended && !sealed.usage_after_end);
+            for class in TOOL_CLASSES {
+                assert_eq!(sealed.usage_of(class), None, "{:?}", sealed.usage);
+            }
+            assert!(!open.ended && !evidence.ended && !failed.ended);
+
+            let end = flight.end();
+            for class in TOOL_CLASSES {
+                assert_eq!(end.usage_of(class), Some(0), "{:?}", end.usage);
+            }
+            let callbacks = [
+                (&upstream_head, 0),
+                (&open, 0),
+                (&evidence, 1),
+                (&failed, 0),
+                (&sealed, 0),
+                (&end, 0),
+            ];
+            for (callback, expected_amount) in callbacks {
+                assert!(callback.attempts.is_empty(), "{:?}", callback.attempts);
+                for (class, amount, scale, source) in &callback.usage {
+                    if class != "per_request" {
+                        assert!(TOOL_CLASSES.contains(&class.as_str()), "{:?}", callback.usage);
+                        assert_eq!((*scale, *source), (0, p::SRC_REPORTED));
+                        assert_eq!(*amount, expected_amount, "{:?}", callback.usage);
+                    }
+                }
+            }
+
+            let body: Vec<u8> = callbacks
+                .iter()
+                .flat_map(|(callback, _)| callback.body.iter().copied())
+                .collect();
+            if caller.dialect == "responses" {
+                assert_eq!(body, [OPEN, CALLS, FAILED].concat());
+            } else {
+                let text = String::from_utf8_lossy(&body);
+                assert_eq!(text.matches("event: error\n").count(), 1, "{text}");
+                assert!(text.contains("server_error"), "{text}");
+                assert!(sealed.body.is_empty(), "{}", sealed.text());
+            }
+        }
+    }
+}
+
 /// USAGE is cumulative and core keeps the last value per class, so a translated stream states its usage when
 /// the far end first reports it and again when it moves: never the same totals again on every chunk between.
 #[test]

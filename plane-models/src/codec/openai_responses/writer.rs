@@ -51,31 +51,25 @@ impl ProtocolWriter for ResponsesWriter {
         self.seed_model(model);
     }
 
-    /// A same-dialect frame relayed past this writer: carry its `sequence_number` (so a frame this
-    /// writer writes later numbers last+1), and on the first data frame only, latch the stream's
-    /// `response.id`, `model` and `created_at` from a lifecycle frame. Keyed on the payload's
-    /// `type`, not the optional SSE `event:` line.
-    fn observe_relayed_frame(&self, _event_type: &str, data: &str) {
+    /// Preserve the relayed sequence number and latch identity if the first frame opens
+    /// the response. The relay resolves the event name before passing it to this writer.
+    fn observe_relayed_frame(&self, event_type: &str, data: &str) {
         if let Some(n) = relayed_sequence_number(data) {
             self.sequence
                 .fetch_max(n.saturating_add(1), Ordering::Relaxed);
         }
-        if self.started.swap(true, Ordering::Relaxed) {
+        if self.started.swap(true, Ordering::Relaxed)
+            || !matches!(
+                event_type,
+                EVT_RESPONSE_CREATED | "response.in_progress" | "response.queued"
+            )
+        {
             return;
         }
         let Ok(value) = crate::codec::json::parse_str::<Value>(data) else {
             return;
         };
-        let lifecycle = value
-            .get(keys::TYPE)
-            .and_then(|v| v.as_str())
-            .is_some_and(|t| {
-                matches!(
-                    t,
-                    EVT_RESPONSE_CREATED | "response.in_progress" | "response.queued"
-                )
-            });
-        let Some(response) = value.get(keys::RESPONSE).filter(|_| lifecycle) else {
+        let Some(response) = value.get(keys::RESPONSE) else {
             return;
         };
         let text = |key: &str| {
@@ -705,6 +699,16 @@ impl ResponsesWriter {
         host: &dyn crate::codec::cells::CodecHost,
         ev: &IrStreamEvent,
     ) -> Result<Vec<(String, Value)>, IrError> {
+        if matches!(
+            ev,
+            IrStreamEvent::MessageDelta {
+                stop_reason: None,
+                ..
+            }
+        ) {
+            return Ok(Vec::new());
+        }
+
         let opening = matches!(ev, IrStreamEvent::MessageStart { .. })
             && !self.started.swap(true, Ordering::Relaxed);
         if opening {
@@ -1189,7 +1193,7 @@ impl ResponsesWriter {
             }
 
             IrStreamEvent::MessageDelta {
-                stop_reason,
+                stop_reason: Some(stop_reason),
                 usage,
                 stop_sequence: _,
                 stop_detail: _,
@@ -1198,14 +1202,8 @@ impl ResponsesWriter {
                     return Ok(Vec::new());
                 }
 
-                let generation_failed = *stop_reason == Some(crate::codec::ir::IrStopReason::Error);
-                let status = if generation_failed {
-                    STATUS_FAILED
-                } else {
-                    stop_reason
-                        .map(write_responses_status)
-                        .unwrap_or(STATUS_COMPLETED)
-                };
+                let generation_failed = *stop_reason == crate::codec::ir::IrStopReason::Error;
+                let status = write_responses_status(*stop_reason);
 
                 let mut resp_obj = Map::new();
 
@@ -1219,9 +1217,7 @@ impl ResponsesWriter {
                 resp_obj.insert(keys::MODEL, Value::from(self.carried_model().as_str()));
 
                 if status == STATUS_INCOMPLETE {
-                    let reason = stop_reason
-                        .map(write_responses_incomplete_reason)
-                        .unwrap_or(INCOMPLETE_REASON_OTHER);
+                    let reason = write_responses_incomplete_reason(*stop_reason);
                     let mut incomplete_details = Map::new();
                     incomplete_details.insert(keys::REASON, json!(reason));
                     resp_obj.insert(INCOMPLETE_DETAILS, Value::from(incomplete_details));
@@ -1261,7 +1257,10 @@ impl ResponsesWriter {
                 vec![event(event_name, response_data(resp_obj))]
             }
 
-            IrStreamEvent::MessageStop => Vec::new(),
+            IrStreamEvent::MessageDelta {
+                stop_reason: None, ..
+            }
+            | IrStreamEvent::MessageStop => Vec::new(),
 
             IrStreamEvent::Error(err) => {
                 let message = err.provider_signal.as_deref().unwrap_or(keys::ERROR_WORD);

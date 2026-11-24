@@ -544,6 +544,13 @@ impl Relay {
         }
     }
 
+    /// An accepted Responses terminal supplies the stream outcome even if the transport cuts.
+    pub(super) fn responses_source_ended(&self) -> bool {
+        self.translate
+            .as_ref()
+            .is_some_and(StreamTranslate::responses_source_ended)
+    }
+
     /// CUT the relay: the far end's transport failed (`transport`), or the stream's ceiling
     /// expired.
     pub fn cut(&mut self, host: &dyn crate::codec::cells::CodecHost, transport: bool) -> Cut {
@@ -638,10 +645,20 @@ impl Relay {
     pub fn streamed_usage_update(
         &mut self,
         host: &dyn crate::codec::cells::CodecHost,
+        far: &str,
     ) -> Option<TokenUsage> {
         let Some(t) = &self.translate else {
             return self.streamed_usage(host);
         };
+        // A sealed Responses error already has its settlement disposition. Leave the
+        // previous running total in place until the reply ends and settles the refund.
+        if t.responses_source_ended()
+            && t.terminal_error().is_some()
+            && !t.local_encoding_failure()
+            && !self.failed_generation(far)
+        {
+            return None;
+        }
         let now = t.usage();
         if now == self.reported_usage.as_ref() {
             return None;

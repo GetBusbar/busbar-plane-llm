@@ -483,7 +483,7 @@ impl Reply {
                     None
                 };
                 if !last {
-                    if let Some(u) = relay.streamed_usage_update(host) {
+                    if let Some(u) = relay.streamed_usage_update(host, ctx.lane.dialect) {
                         *units = Units::of_owned(Some(u), BTreeMap::new());
                     }
                     return Piece {
@@ -557,6 +557,12 @@ impl Reply {
         ctx: &ReplyCtx<'_>,
         transport: bool,
     ) -> Piece<'static> {
+        if matches!(&self.state, State::Relay { relay, .. } if relay.responses_source_ended()) {
+            // An accepted Responses terminal is enough to finalize the relay and settle usage.
+            // Only whole replies consume At.
+            return self.feed(host, ctx, &[], true, At::default());
+        }
+
         let mut piece = match std::mem::replace(&mut self.state, State::Done) {
             State::Done => pending(),
             state @ State::Error { .. } => {
