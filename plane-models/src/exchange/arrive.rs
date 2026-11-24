@@ -32,8 +32,6 @@ pub enum Decline {
     PathNotFound = 7,
     /// An InvokeModel body names no supported operation.
     InvokeBody = 8,
-    /// The ad-hoc surface names a model another provider serves.
-    ProviderMismatch = 9,
     /// A dialect path hit with a method other than POST.
     MethodNotAllowed = 10,
     /// A webhook delivery whose body does not read ([`super::webhook::read_event`]).
@@ -63,6 +61,9 @@ pub struct Declined {
 /// An arrival the plane will serve.
 #[derive(Clone, Debug)]
 pub struct Arrived {
+    /// The provider an ad-hoc route (`/{provider}/{model}/v1/messages`) names; the attempt refuses a
+    /// member that is not this provider. `None` for every other arrival.
+    pub adhoc_provider: Option<String>,
     /// The dialect it speaks.
     pub dialect: &'static str,
     /// The operation it asks for.
@@ -87,11 +88,9 @@ pub struct Arrived {
     pub path_model: Option<PathModel>,
 }
 
-/// What the plane knows of the configured catalogue, for the one surface that checks it at the door.
+/// What the plane knows of the configured catalogue at the door: the operator's default model. Which
+/// models and providers exist is core's; an ad-hoc route's provider is checked at the attempt.
 pub trait Catalogue {
-    /// The provider serving `model`, when a configured model of that name exists.
-    fn provider_of(&self, model: &str) -> Option<&str>;
-
     /// The model or pool the operator configured for this arrival's route when its JSON body has no
     /// `model` member (`default_models`, on the routes whose specification makes `model` optional):
     /// read as if the body had named it. `None` (the default) keeps the missing-model refusal.
@@ -100,12 +99,8 @@ pub trait Catalogue {
     }
 }
 
-/// No catalogue: every ad-hoc route is taken as asked.
-impl Catalogue for () {
-    fn provider_of(&self, _model: &str) -> Option<&str> {
-        None
-    }
-}
+/// No catalogue: every route is taken as asked.
+impl Catalogue for () {}
 
 /// THE DETECTION FOLD: every dialect's claim on `(fields, path)`, the tightest winning, a tie going
 /// to the earlier declaration.
@@ -225,26 +220,20 @@ pub fn arrive(
             return Err(method_not_allowed(path));
         }
         let proto = residual("/v1/messages").unwrap_or("");
+        let mut adhoc_provider = None;
         let hint = match c {
             Convenience::Named(name) => name,
             Convenience::Adhoc(provider, model) => {
-                if let Some(serving) = catalogue.provider_of(&model) {
-                    if serving != provider {
-                        let mut refused = declined(
-                            Decline::ProviderMismatch,
-                            400,
-                            proto,
-                            KIND_INVALID_REQUEST,
-                            super::refuse::model_not_found(&model, None),
-                        );
-                        refused.entry = Some(model);
-                        return Err(refused);
-                    }
-                }
+                adhoc_provider = Some(provider);
                 model
             }
         };
-        return body_arrival(proto, path, query, fields, body, BodyModel::Hint(hint));
+        return body_arrival(proto, path, query, fields, body, BodyModel::Hint(hint)).map(
+            |mut a| {
+                a.adhoc_provider = adhoc_provider;
+                a
+            },
+        );
     }
     let Some(proto) = detect(path, fields) else {
         return Err(no_resource(path));
@@ -417,6 +406,7 @@ fn body_arrival(
         parsed,
         path: path.to_string(),
         query: query.map(str::to_string),
+        adhoc_provider: None,
         path_model: None,
     })
 }
@@ -539,6 +529,7 @@ fn path_model_arrival(
         parsed: Some(v),
         path: path.to_string(),
         query: query.map(str::to_string),
+        adhoc_provider: None,
         path_model: Some(facts),
     })
 }

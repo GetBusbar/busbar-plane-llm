@@ -101,24 +101,21 @@ fn the_named_surface_takes_its_model_from_the_path() {
     assert_eq!(a.model, "some/model");
 }
 
-struct One;
-impl Catalogue for One {
-    fn provider_of(&self, model: &str) -> Option<&str> {
-        (model == "m").then_some("right")
-    }
-}
-
 #[test]
-fn the_adhoc_surface_refuses_a_model_another_provider_serves() {
-    let d = arrive("POST", "/wrong/m/v1/messages", &json(), b"{}", &One).expect_err("refused");
-    assert_eq!((d.why, d.status), (Decline::ProviderMismatch, 400));
-
-    assert_eq!(d.entry.as_deref(), Some("m"));
+fn the_adhoc_surface_states_the_provider_its_path_names() {
+    // The door takes the route as asked; the attempt compares the provider (`plane.rs` `upstream_in`).
+    let a = arrive("POST", "/wrong/m/v1/messages", &json(), b"{}", &()).expect("taken as asked");
     assert_eq!(
-        d.message,
-        "The model 'm' does not exist or you do not have access to it."
+        (a.model.as_str(), a.adhoc_provider.as_deref()),
+        ("m", Some("wrong"))
     );
-    assert!(arrive("POST", "/right/m/v1/messages", &json(), b"{}", &One).is_ok());
+    let a = arrive("POST", "/right/m/v1/messages", &json(), b"{}", &()).expect("taken");
+    assert_eq!(a.adhoc_provider.as_deref(), Some("right"));
+    let a = arrive("POST", "/m/v1/messages", &json(), b"{}", &()).expect("taken");
+    assert_eq!(
+        a.adhoc_provider, None,
+        "the one-segment form names no provider"
+    );
 }
 
 #[test]
@@ -373,15 +370,17 @@ fn the_adhoc_route_reaches_configured_models_only() {
     );
     assert_eq!(r.status, 404);
 
-    let d = arrive(
+    // A wrong provider on a configured model is refused at the attempt, not the door: the plugin flow
+    // test `adhoc_provider_that_does_not_serve_the_model_is_refused_at_the_attempt`.
+    let a = arrive(
         "POST",
         "/wrong-provider/test-model/v1/messages",
         &json(),
         br#"{"messages":[]}"#,
         &catalogue,
     )
-    .expect_err("refused at the door");
-    assert_eq!((d.why, d.status), (Decline::ProviderMismatch, 400));
+    .expect("the door takes the route as asked");
+    assert_eq!(a.adhoc_provider.as_deref(), Some("wrong-provider"));
 }
 
 /// Rehomes `crates/busbar-llm/src/engine/tests/ingress_integration_tests.rs::test_gemini_path_resolves_model_and_stream`.
