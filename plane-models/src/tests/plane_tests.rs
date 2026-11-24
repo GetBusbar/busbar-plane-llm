@@ -181,30 +181,20 @@ fn authoritative_usage_withdraws_the_prior_floor_at_its_own_source() {
             .collect::<Vec<_>>()
     };
     assert_eq!(
-        units(reconcile_usage_rows(
-            &mut keys,
-            Some(&floor),
-            UsageUpdate::Retain
-        )),
+        units(reconcile_usage_rows(&mut keys, Some(&floor), UsageUpdate::Retain).0),
         [(5, 0, plane::SRC_FLOOR)]
     );
     let after = [
         (3_500_000, 6, plane::SRC_REPORTED),
         (0, 0, plane::SRC_FLOOR),
     ];
-    assert_eq!(
-        units(reconcile_usage_rows(
-            &mut keys,
-            Some(&exact),
-            UsageUpdate::Snapshot
-        )),
-        after
-    );
+    let (rows, decreases) = reconcile_usage_rows(&mut keys, Some(&exact), UsageUpdate::Snapshot);
+    assert!(decreases);
+    assert_eq!(units(rows), after);
     assert_eq!(units(final_usage_rows(Some(&exact), &keys)), after);
-    assert_eq!(
-        units(reconcile_usage_rows(&mut keys, None, UsageUpdate::Refund)),
-        [(0, 0, plane::SRC_REPORTED)]
-    );
+    let (rows, decreases) = reconcile_usage_rows(&mut keys, None, UsageUpdate::Refund);
+    assert!(decreases);
+    assert_eq!(units(rows), [(0, 0, plane::SRC_REPORTED)]);
     let mut final_rows = units(final_usage_rows(None, &keys));
     let mut expected = [(0, 0, plane::SRC_FLOOR), (0, 0, plane::SRC_REPORTED)];
     final_rows.sort_unstable();

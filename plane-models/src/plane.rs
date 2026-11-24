@@ -193,8 +193,8 @@ struct Relay {
     fee: bool,
     /// The far end's last cumulative units.
     units: Option<Units>,
-    /// Core keys USAGE by class and source. A true entry records a local zero replacement.
-    reported_classes: BTreeMap<(&'static str, u32), bool>,
+    /// Last amounts published to core, including authoritative withdrawals.
+    reported_classes: ReportedClasses,
     /// The last failure the plane classified: written if core's walk ends on it.
     failure: Option<SavedFailure>,
     /// An attempt this plane declined because the member's dialect cannot carry the request: written
@@ -1060,33 +1060,37 @@ fn write_piece(
             relay.fee |= relay.bills && (200..=299).contains(&head.status);
         }
     }
-    let refund = relay.bills && piece.usage_update == UsageUpdate::Refund;
-    if refund {
-        // Publish the withdrawal before the error bytes. The client may cancel as soon as it
-        // sees the error and there need not be another upstream callback.
-        let rows = reconcile_usage_rows(&mut relay.reported_classes, None, piece.usage_update);
+    let mut after_body = None;
+    if relay.bills && piece.usage_update == UsageUpdate::Refund {
+        let (rows, _) = reconcile_usage_rows(&mut relay.reported_classes, None, piece.usage_update);
         relay.units = None;
         put_usage_rows(out, &rows, relay.fee)?;
-    }
-    if !piece.bytes.is_empty() && relay.responded {
-        out.put(tag::BODY, &piece.bytes)?;
-    }
-    // A route that bills nothing states no usage: no unit is open to carry it, or (the token count)
-    // its unit is counted but never priced.
-    if !refund && relay.bills && !units_empty(&piece.units) {
+    } else if relay.bills && !units_empty(&piece.units) {
         // The head also writes the fee row. Otherwise, an identical cumulative report is already
         // on file in core.
         if piece.head.is_some() || relay.units.as_ref() != Some(&piece.units) {
-            let rows = reconcile_usage_rows(
+            let (rows, decreases) = reconcile_usage_rows(
                 &mut relay.reported_classes,
                 Some(&piece.units),
                 piece.usage_update,
             );
-            put_usage_rows(out, &rows, relay.fee)?;
+            // A client may cancel as soon as it sees this body. Publish the whole corrected
+            // snapshot, including any withdrawals, before exposing the contradicting evidence.
+            if decreases {
+                put_usage_rows(out, &rows, relay.fee)?;
+            } else {
+                after_body = Some(rows);
+            }
             relay.units = Some(piece.units);
         }
-    } else if !refund && relay.fee && piece.head.is_some() {
-        put_usage(out, relay.units.as_ref(), relay.fee)?;
+    } else if relay.fee && piece.head.is_some() {
+        after_body = Some(relay.units.as_ref().map(usage_rows).unwrap_or_default());
+    }
+    if !piece.bytes.is_empty() && relay.responded {
+        out.put(tag::BODY, &piece.bytes)?;
+    }
+    if let Some(rows) = after_body {
+        put_usage_rows(out, &rows, relay.fee)?;
     }
     if piece.done && relay.responded && !relay.ended {
         out.put(tag::END, &[])?;
@@ -1308,42 +1312,50 @@ pub(crate) fn usage_rows(units: &Units) -> Vec<UsageRow> {
     rows
 }
 
+/// A stated amount in micro-units, or None for a locally issued withdrawal. Legacy whole
+/// quantities can span u64, so widening before scaling preserves exact ordering.
+type ReportedClasses = BTreeMap<(&'static str, u32), Option<u128>>;
+
 /// Core keeps the last count per class and source. Only an authoritative snapshot or a refund
 /// can replace omissions. A later explicit report restores its key, even if it reports zero.
 fn reconcile_usage_rows(
-    reported_classes: &mut BTreeMap<(&'static str, u32), bool>,
+    reported_classes: &mut ReportedClasses,
     units: Option<&Units>,
     update: UsageUpdate,
-) -> Vec<UsageRow> {
+) -> (Vec<UsageRow>, bool) {
     let mut rows = units.map(usage_rows).unwrap_or_default();
+    let mut decreases = false;
     for row in &rows {
-        reported_classes.insert((row.class, row.source), false);
+        let micros = if row.scale == 0 {
+            u128::from(row.amount) * 1_000_000
+        } else {
+            u128::from(row.amount)
+        };
+        let prior = reported_classes.insert((row.class, row.source), Some(micros));
+        decreases |= prior.flatten().is_some_and(|old| old > micros);
     }
     if update != UsageUpdate::Retain {
         let reported = rows.len();
-        for (&key, zeroed) in reported_classes {
-            if !*zeroed
+        for (&key, amount) in reported_classes {
+            if amount.is_some()
                 && !rows[..reported]
                     .iter()
                     .any(|row| (row.class, row.source) == key)
             {
+                decreases |= amount.take().is_some_and(|old| old > 0);
                 rows.push(zero_usage_row(key));
-                *zeroed = true;
             }
         }
     }
-    rows
+    (rows, decreases)
 }
 
-fn final_usage_rows(
-    units: Option<&Units>,
-    reported_classes: &BTreeMap<(&'static str, u32), bool>,
-) -> Vec<UsageRow> {
+fn final_usage_rows(units: Option<&Units>, reported_classes: &ReportedClasses) -> Vec<UsageRow> {
     let mut rows = units.map(usage_rows).unwrap_or_default();
     rows.extend(
         reported_classes
             .iter()
-            .filter(|(_, zeroed)| **zeroed)
+            .filter(|(_, amount)| amount.is_none())
             .map(|(&key, _)| zero_usage_row(key)),
     );
     rows
