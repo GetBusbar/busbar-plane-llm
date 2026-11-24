@@ -31,12 +31,11 @@ pub struct IrRequest {
     /// Top-k cutoff (`top_k`). OpenAI has no top_k, so its writer omits it and its reader never
     /// sets it.
     pub top_k: Option<u32>,
-    /// `frequency_penalty`. Written only by protocols that model it (OpenAI/Responses/Cohere).
+    /// `frequency_penalty`. Carried by OpenAI Chat, Gemini and Cohere.
     pub frequency_penalty: Option<f64>,
-    /// `presence_penalty`. Written only by protocols that model it (OpenAI/Responses/Cohere).
+    /// `presence_penalty`. Carried by OpenAI Chat, Gemini and Cohere.
     pub presence_penalty: Option<f64>,
-    /// `seed`. Written only by protocols that model it (OpenAI/Responses, Gemini). `i64` keeps the
-    /// full JSON integer range.
+    /// Signed generation seed carried by OpenAI Chat, Gemini and Cohere.
     pub seed: Option<i64>,
     /// Candidate count (OpenAI `n`, Gemini `candidateCount`). Cohere v2 has no `n` parameter, so the
     /// Cohere reader and writer omit it, like Anthropic/Bedrock/Responses.
@@ -1315,8 +1314,7 @@ pub struct IrUsageDetail {
     pub web_fetch_requests: Option<u64>,
     /// Anthropic server execution requests. Absent is unknown; not duration or invoice units.
     pub code_execution_requests: Option<u64>,
-    /// Anthropic `usage.service_tier` (`standard` / `priority` / `batch`): the tier that served and
-    /// billed the request. Only the Anthropic reader and writer touch it.
+    /// Normalized serving tier reported by the provider and projected into supporting response dialects.
     pub service_tier: Option<String>,
 
     /// OpenAI `usage.prompt_tokens_details.audio_tokens`: the audio slice of the input tokens.
@@ -1611,8 +1609,8 @@ pub enum IrDelta {
     RedactedReasoningDelta(String),
     /// Streaming citations, carried as [`crate::codec::ir::IrCitation`]. The Anthropic reader maps
     /// `citations_delta` here (one per delta); the Gemini reader maps a late chunk's
-    /// `citationMetadata` (possibly several). Anthropic and Gemini writers re-emit it; others do
-    /// not emit it. Attached to the active text block's index.
+    /// `citationMetadata` (possibly several). The event index identifies the cited text block.
+    /// Writers project supported citation fields into their native annotations or citation events.
     CitationsDelta(Vec<IrCitation>),
     /// Streaming per-token logprobs on the active text block (OpenAI `choices[].logprobs.content[]`,
     /// Gemini `logprobsResult`). OpenAI and Gemini writers re-emit it.

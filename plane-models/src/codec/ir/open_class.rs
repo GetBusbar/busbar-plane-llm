@@ -17,7 +17,7 @@ pub const WEB_FETCH_REQUESTS_CLASS: &str = "web_fetch_requests";
 /// Anthropic server-side execution requests, exactly as reported; not execution duration.
 pub const CODE_EXECUTION_REQUESTS_CLASS: &str = "code_execution_requests";
 
-/// Response-aggregate tool quantities. Stable appended ABI indices 29 through 43.
+/// Responses tool quantities, published under these class names by the plugin declaration.
 pub const RESPONSES_TOOL_CLASSES: [&str; 15] = [
     "image_tool_uncached_text_input_tokens",
     "image_tool_cached_text_input_tokens",
