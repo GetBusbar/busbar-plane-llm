@@ -895,3 +895,31 @@ fn embeddings_refuse_every_malformed_coordinate_and_recover_usage_independently(
         Some(&VectorData::Float(vec![]))
     );
 }
+
+#[test]
+fn transcription_prompt_blocks_preserve_provider_reason_as_an_error() {
+    for reason in ["SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "OTHER"] {
+        for candidates in [None, Some(json!([]))] {
+            let mut wire = json!({"promptFeedback":{"blockReason":reason}});
+            if let Some(candidates) = candidates {
+                wire["candidates"] = candidates;
+            }
+            let error = read_transcription_response(&serde_json::to_vec(&wire).unwrap())
+                .expect_err("a blocked prompt did not produce a transcript");
+            assert!(matches!(error, CodecError::Malformed(message) if message.contains(reason)));
+        }
+    }
+}
+
+#[test]
+fn transcription_silence_remains_a_successful_empty_transcript() {
+    for wire in [
+        json!({"candidates":[{"content":{"parts":[{"text":""}]},"finishReason":"STOP"}]}),
+        json!({"candidates":[],"promptFeedback":{"blockReason":""}}),
+        json!({"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":0}}),
+    ] {
+        let response = read_transcription_response(&serde_json::to_vec(&wire).unwrap())
+            .expect("silence without a provider block is valid");
+        assert!(response.text.is_empty());
+    }
+}

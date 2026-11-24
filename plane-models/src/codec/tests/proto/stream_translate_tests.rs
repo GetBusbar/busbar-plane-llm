@@ -2383,6 +2383,19 @@ fn openai_stream_truncated_tool_call_is_closed() {
     );
 }
 
+#[test]
+fn transport_eof_does_not_publish_a_deferred_gemini_call() {
+    let host = crate::codec::test_host::HOST;
+    let mut translator = StreamTranslate::new("gemini", "anthropic").expect("translator");
+    let mut bytes = translator.feed(
+        host,
+        b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tool_1\",\"name\":\"weather\",\"input\":{}}}\n\n",
+    );
+    bytes.extend(translator.finish(host));
+    assert!(translator.terminal_error().is_some());
+    assert!(!String::from_utf8_lossy(&bytes).contains("functionCall"));
+}
+
 /// INV-A, and the specific guard against the fatal v1 bug: tracking must happen on the IR event
 /// BEFORE the writer runs.
 #[test]

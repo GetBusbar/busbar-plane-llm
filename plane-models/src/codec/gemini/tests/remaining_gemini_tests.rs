@@ -1037,3 +1037,81 @@ fn empty_gemini_writer_text_deltas_do_not_allocate_citation_anchors() {
     }
     assert!(writer.stream.lock().stream_text.block_starts.is_empty());
 }
+
+#[test]
+fn citation_ownership_skips_empty_ranges_and_preserves_end_fallback() {
+    // Each source begins exactly at a text-part boundary. Empty parts share those boundaries.
+    let mut content = Vec::new();
+    let mut sources = Vec::new();
+    for index in 0..64 {
+        content.push(IrBlock::text(String::new()));
+        content.push(IrBlock::text("éx".to_string()));
+        sources.push(json!({"uri":format!("https://source/{index}"),
+            "startIndex":index * 3,"endIndex":index * 3 + 2}));
+    }
+    content.push(IrBlock::text(String::new()));
+    sources.push(json!({"uri":"https://source/interior","startIndex":2,"endIndex":3}));
+    sources.push(json!({"uri":"https://source/end","startIndex":192,"endIndex":192}));
+    sources.push(json!({"uri":"https://source/beyond","startIndex":10000,"endIndex":10001}));
+    super::super::citations::attach_gemini_citations_to_text_blocks(
+        &json!({"citationMetadata":{"citationSources":sources}}),
+        &mut content,
+    );
+    for index in 0..64 {
+        let IrBlock::Text {
+            citations: empty, ..
+        } = &content[index * 2]
+        else {
+            panic!("text")
+        };
+        assert!(empty.is_empty());
+        let IrBlock::Text { citations, .. } = &content[index * 2 + 1] else {
+            panic!("text")
+        };
+        assert_eq!(
+            citations[0].url.as_deref(),
+            Some(format!("https://source/{index}").as_str())
+        );
+        assert_eq!(
+            (citations[0].start_index, citations[0].end_index),
+            (Some(0), Some(1))
+        );
+        assert_eq!(citations.len(), if index == 0 { 2 } else { 1 });
+    }
+    let IrBlock::Text { citations, .. } = &content[1] else {
+        panic!("text")
+    };
+    assert_eq!(
+        (citations[1].start_index, citations[1].end_index),
+        (Some(1), Some(2))
+    );
+    let IrBlock::Text { citations, .. } = content.last().unwrap() else {
+        panic!("text")
+    };
+    assert_eq!(
+        citations.len(),
+        2,
+        "end and beyond-end sources fall back to the last text block, even when empty"
+    );
+    for citation in citations {
+        assert_eq!(
+            (citation.start_index, citation.end_index),
+            (Some(0), Some(0))
+        );
+    }
+
+    let mut empty = vec![IrBlock::text(String::new()), IrBlock::text(String::new())];
+    super::super::citations::attach_gemini_citations_to_text_blocks(
+        &json!({"citationMetadata":{"citationSources":[{"uri":"https://source/empty"}]}}),
+        &mut empty,
+    );
+    let IrBlock::Text { citations, .. } = &empty[0] else {
+        panic!("text")
+    };
+    assert!(citations.is_empty());
+    let IrBlock::Text { citations, .. } = &empty[1] else {
+        panic!("text")
+    };
+    assert_eq!(citations.len(), 1);
+    assert_eq!(citations[0].start_index, None);
+}

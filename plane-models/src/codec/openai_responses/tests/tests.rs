@@ -672,7 +672,7 @@ fn refusal_deltas_arrive_immediately_and_terminal_snapshots_do_not_repeat_them()
     for event_type in [EVT_CONTENT_PART_DONE, EVT_OUTPUT_ITEM_DONE] {
         assert!(reader_read_response_events(
             event_type,
-            &serde_json::json!({"output_index": 1}),
+            &serde_json::json!({"output_index": 1, "content_index": 0}),
             &mut state
         )
         .is_empty());
@@ -1721,7 +1721,8 @@ fn test_stream_fanout() {
         crate::codec::ir::IrStreamEvent::BlockStart { .. }
     ));
 
-    let delta_json = |d: &str| serde_json::json!({"output_index": 0, "delta": d});
+    let delta_json =
+        |d: &str| serde_json::json!({"output_index": 0, "content_index": 0, "delta": d});
     let events3a = reader_read_response_events(EVT_OUTPUT_TEXT_DELTA, &delta_json("H"), &mut state);
     assert_eq!(events3a.len(), 2);
     assert!(matches!(
@@ -5791,10 +5792,9 @@ fn test_read_request_system_and_developer_turns_feed_system() {
     );
 }
 
-/// `max_output_tokens` was read via
-/// `.as_i64()...map(|v| v as u32)`, silently truncating a value larger than `u32::MAX`.
+/// An explicit output limit must fit the canonical positive token count.
 #[test]
-fn test_read_request_max_output_tokens_out_of_range_drops_to_none() {
+fn test_read_request_rejects_out_of_range_max_output_tokens() {
     let reader = ResponsesReader;
 
     let big = u64::from(u32::MAX) + 1;
@@ -5803,11 +5803,8 @@ fn test_read_request_max_output_tokens_out_of_range_drops_to_none() {
         "input": "hi",
         "max_output_tokens": big
     });
-    let req_big = reader.read_request(&body_big).expect("request must parse");
-    assert_eq!(
-        req_big.max_tokens, None,
-        "an out-of-range max_output_tokens must drop to None, not truncate"
-    );
+    let err = reader.read_request(&body_big).expect_err("oversized limit");
+    assert_eq!(err.provider_signal.as_deref(), Some("ir_parse"));
 
     let body_ok = serde_json::json!({
         "model": "gpt-4o",
