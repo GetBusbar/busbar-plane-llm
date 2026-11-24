@@ -169,6 +169,49 @@ pub(crate) const LEGACY_CLASSES: &[(&str, &str)] = &[
     ("per_request_fee", FEE_CLASS),
 ];
 
+/// MIGRATION DATA (RULING (c) EXACT PER PROTOCOL; engine pm/designs/UNITS-CACHE-WRITE.md): for each 1.5.5
+/// rate-card field and each 1.5.5 protocol word, the class 1.5.5 billed that field's tokens in on that
+/// protocol, as `D_LEGACY_CLASS` rows `<field>.<protocol>`. Core's migrate converts a lane's field by
+/// the row for the lane's 1.5.5 protocol (its own class: the figure as written, 0 when omitted;
+/// another class: the lane's figure for that class) and refuses a lane whose protocol has none. Read
+/// from the v1.5.5 readers and this plane's usage tables:
+/// - `anthropic`, `bedrock`: every tier its own count (v1.5.5 proto/anthropic/reader.rs
+///   `cache_creation_input_tokens`; proto/bedrock/mod.rs `cacheWriteInputTokens`), as here.
+/// - `openai`, `responses`: v1.5.5 read no write count (`input = prompt_tokens - cached_tokens`), so
+///   cache writes were billed inside the input; this plane counts them apart and takes them out of
+///   the input (codec/openai_chat `USAGE`, codec/openai_responses `USAGE`): `cache_write` -> `input`.
+/// - `gemini`: every tier its own; no write count in either release (the class is never metered).
+/// - `cohere`: v1.5.5 read no cached count (`input = tokens.input_tokens`), so cached reads were
+///   billed inside the input; this plane counts `usage.cached_tokens` apart (codec/cohere `USAGE`):
+///   `cache_read` -> `input`. No write count in either release.
+/// Kept apart from the frozen [`LEGACY_CLASSES`] (the first rung's map).
+pub(crate) const LEGACY_PROTOCOL_CLASSES: &[(&str, &str)] = &[
+    ("input_utok.anthropic", "input"),
+    ("output_utok.anthropic", "output"),
+    ("cache_read_utok.anthropic", "cache_read"),
+    ("cache_write_utok.anthropic", "cache_write"),
+    ("input_utok.bedrock", "input"),
+    ("output_utok.bedrock", "output"),
+    ("cache_read_utok.bedrock", "cache_read"),
+    ("cache_write_utok.bedrock", "cache_write"),
+    ("input_utok.openai", "input"),
+    ("output_utok.openai", "output"),
+    ("cache_read_utok.openai", "cache_read"),
+    ("cache_write_utok.openai", "input"),
+    ("input_utok.responses", "input"),
+    ("output_utok.responses", "output"),
+    ("cache_read_utok.responses", "cache_read"),
+    ("cache_write_utok.responses", "input"),
+    ("input_utok.gemini", "input"),
+    ("output_utok.gemini", "output"),
+    ("cache_read_utok.gemini", "cache_read"),
+    ("cache_write_utok.gemini", "cache_write"),
+    ("input_utok.cohere", "input"),
+    ("output_utok.cohere", "output"),
+    ("cache_read_utok.cohere", "input"),
+    ("cache_write_utok.cohere", "cache_write"),
+];
+
 /// The legacy (1.5.5) root keys core's migrate moves into this plane's block (D_ADOPTS_ROOT), as
 /// `(from, into)` dotted paths. `limits.request_body_max_bytes` is not one: it stays core's inbound
 /// body cap as well (the 1.5.5 value is copied into `pools.limits`, never moved).
@@ -451,7 +494,7 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     for &section in REQUIRED_SECTIONS {
         d.item_text(tag::D_REQUIRES_SECTION, section);
     }
-    for &(from, class) in LEGACY_CLASSES {
+    for &(from, class) in LEGACY_CLASSES.iter().chain(LEGACY_PROTOCOL_CLASSES) {
         d.item_nested(tag::D_LEGACY_CLASS, |w| {
             w.put_text(tag::LG_FROM, from)?;
             w.put_text(tag::LG_CLASS, class)

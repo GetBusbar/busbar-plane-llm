@@ -234,6 +234,30 @@ fn the_image_states_its_members_groups_and_legacy_classes() {
     .iter()
     .map(|(from, class)| ((*from).to_owned(), (*class).to_owned()))
     .collect();
+    // Then the 1.5.5 rate fields qualified by 1.5.5 protocol (RULING (c)): the class 1.5.5 billed each
+    // field's tokens in on that protocol.
+    let mut expected = expected;
+    for protocol in [
+        "anthropic",
+        "bedrock",
+        "openai",
+        "responses",
+        "gemini",
+        "cohere",
+    ] {
+        for (field, own) in [
+            ("input_utok", "input"),
+            ("output_utok", "output"),
+            ("cache_read_utok", "cache_read"),
+            ("cache_write_utok", "cache_write"),
+        ] {
+            let inside_input = (field == "cache_write_utok"
+                && matches!(protocol, "openai" | "responses"))
+                || (field == "cache_read_utok" && protocol == "cohere");
+            let class = if inside_input { "input" } else { own };
+            expected.push((format!("{field}.{protocol}"), class.to_owned()));
+        }
+    }
     assert_eq!(legacy, expected);
 }
 

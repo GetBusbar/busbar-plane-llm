@@ -924,6 +924,61 @@ fn every_legacy_name_maps_to_a_declared_class() {
     assert_eq!(GROUP_PATH, "/*");
 }
 
+/// RULING (c) EXACT PER PROTOCOL: every 1.5.5 rate-card field this plane maps has, for every 1.5.5
+/// protocol word, one row `<field>.<protocol>` naming a declared token class, and the rows are the truth
+/// table read from the v1.5.5 readers (writes inside input on `openai`/`responses`, cached reads inside
+/// input on `cohere`, every other tier its own); the legacy names stay unique and within 64.
+#[test]
+fn every_1_5_5_rate_field_converts_by_every_1_5_5_protocol() {
+    let fields = [
+        "input_utok",
+        "output_utok",
+        "cache_read_utok",
+        "cache_write_utok",
+    ];
+    let protocols = [
+        "anthropic",
+        "bedrock",
+        "openai",
+        "responses",
+        "gemini",
+        "cohere",
+    ];
+    let all: Vec<&str> = LEGACY_CLASSES
+        .iter()
+        .chain(LEGACY_PROTOCOL_CLASSES)
+        .map(|(from, _)| *from)
+        .collect();
+    let unique: BTreeSet<&str> = all.iter().copied().collect();
+    assert_eq!(unique.len(), all.len(), "a legacy name is listed twice");
+    assert!(all.len() <= 64);
+    assert_eq!(
+        LEGACY_PROTOCOL_CLASSES.len(),
+        fields.len() * protocols.len()
+    );
+    for field in fields {
+        let own = LEGACY_CLASSES
+            .iter()
+            .find(|(from, _)| *from == field)
+            .map(|(_, class)| *class)
+            .expect("the field is mapped");
+        for protocol in protocols {
+            let qualified = format!("{field}.{protocol}");
+            let class = LEGACY_PROTOCOL_CLASSES
+                .iter()
+                .find(|(from, _)| *from == qualified)
+                .map(|(_, class)| *class)
+                .unwrap_or_else(|| panic!("{qualified} is stated"));
+            assert!(TOKEN_CLASSES.contains(&class), "{qualified} -> {class}");
+            let inside_input = (field == "cache_write_utok"
+                && matches!(protocol, "openai" | "responses"))
+                || (field == "cache_read_utok" && protocol == "cohere");
+            let want = if inside_input { "input" } else { own };
+            assert_eq!(class, want, "{qualified}");
+        }
+    }
+}
+
 /// MONEY-DECLARED-UNITS (DESIGN-REFINE point 8): every route's money units, stated. The two token
 /// counts are counted units (D_ROUTE_CHARGES with no name): core admits them by grant, limits and
 /// audit and never prices them nor refuses them for a budget. Every other route that opens a unit
