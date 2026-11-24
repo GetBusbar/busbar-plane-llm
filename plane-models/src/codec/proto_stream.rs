@@ -84,7 +84,7 @@ pub struct StreamTranslate {
     /// IR block indices whose BlockStart was translated and BlockStop has not. Anything left at the
     /// terminal frame was never closed by the egress reader (truncated upstream, or a terminal branch
     /// that does not drain every block, e.g. cohere `message-end` closes only text).
-    open_blocks: std::collections::BTreeMap<usize, bool>,
+    open_blocks: std::collections::BTreeMap<usize, OpenBlock>,
     /// The model a cross-protocol stream reports when the far end names none: the name the caller
     /// sent ([`StreamTranslate::set_reported_model`]). Never set on a same-protocol stream.
     reported_model: Option<String>,
@@ -93,6 +93,15 @@ pub struct StreamTranslate {
     /// failure.
     #[cfg(test)]
     pub decode_calls: std::cell::Cell<usize>,
+}
+
+/// A destination block's close policy. Cohere's reader bounds held text anchors by
+/// MAX_STREAM_BLOCKS; no text is buffered here.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenBlock {
+    Tool,
+    HoldText,
+    Other,
 }
 
 impl StreamTranslate {
@@ -306,6 +315,14 @@ impl StreamTranslate {
 
         if self.upstream_error {
             return;
+        }
+
+        if let crate::codec::ir::IrStreamEvent::BlockStop { index } = &ev {
+            if self.open_blocks.get(index) == Some(&OpenBlock::HoldText) {
+                // Text streams immediately. Terminal/error drains call emit_ir_event directly,
+                // so late citations reach their indexed block before its single close.
+                return;
+            }
         }
 
         if let crate::codec::ir::IrStreamEvent::Error(err) = &ev {
@@ -646,10 +663,18 @@ impl StreamTranslate {
 
         match ev {
             crate::codec::ir::IrStreamEvent::BlockStart { index, block, .. } => {
-                self.open_blocks.insert(
-                    *index,
-                    matches!(block, crate::codec::ir::IrBlockMeta::ToolUse { .. }),
-                );
+                let kind = match block {
+                    crate::codec::ir::IrBlockMeta::ToolUse { .. } => OpenBlock::Tool,
+                    crate::codec::ir::IrBlockMeta::Text
+                        if !self.same_proto
+                            && self.egress.name_static() == "cohere"
+                            && matches!(self.ingress.name_static(), "responses" | "bedrock") =>
+                    {
+                        OpenBlock::HoldText
+                    }
+                    _ => OpenBlock::Other,
+                };
+                self.open_blocks.insert(*index, kind);
             }
             crate::codec::ir::IrStreamEvent::BlockStop { index } => {
                 if self.decode.responses_incomplete_tools.remove(index) {
@@ -777,8 +802,8 @@ impl StreamTranslate {
         host: &dyn crate::codec::cells::CodecHost,
         out: &mut Vec<u8>,
     ) {
-        for (index, tool) in std::mem::take(&mut self.open_blocks) {
-            if tool {
+        for (index, kind) in std::mem::take(&mut self.open_blocks) {
+            if kind == OpenBlock::Tool {
                 self.ingress.writer().discard_deferred_tool(index);
             } else {
                 self.emit_ir_event(
@@ -1155,7 +1180,10 @@ impl StreamTranslate {
             && !self.aborted
             && !self.upstream_error
             && !self.encoding_failed
-            && self.open_blocks.values().any(|&tool| tool)
+            && self
+                .open_blocks
+                .values()
+                .any(|kind| *kind == OpenBlock::Tool)
         {
             // EOF without a provider close cannot establish that a function call is runnable.
             self.translate_ir_event(

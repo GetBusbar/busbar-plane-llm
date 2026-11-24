@@ -137,13 +137,14 @@ const DEFAULT_MODEL: &str = crate::codec::dialect::FALLBACK_MODEL;
 const MAX_OPEN_TOOLS: usize = crate::codec::dialect::MAX_OPEN_TOOL_CALLS;
 
 /// Append `fragment` to the buffer at `index`, honouring both bounds: a new index is refused once
-/// `MAX_OPEN_TOOLS` items accumulate, and a buffer stops growing at `cap`
+/// `max_items` items accumulate, and a buffer stops growing at `cap`
 /// ([`ResponsesWriter::accum_byte_cap`]).
 fn append_capped(
     map: &mut std::collections::BTreeMap<usize, String>,
     index: usize,
     fragment: &str,
     cap: usize,
+    max_items: usize,
 ) -> bool {
     match map.get_mut(&index) {
         Some(buf) => {
@@ -154,7 +155,7 @@ fn append_capped(
             }
         }
         None => {
-            if map.len() >= MAX_OPEN_TOOLS || fragment.len() > cap {
+            if map.len() >= max_items || fragment.len() > cap {
                 return false;
             }
             map.entry(index).or_default().push_str(fragment);
@@ -1759,7 +1760,13 @@ impl ResponsesWriter {
     /// `response.output` carries the complete text.
     fn append_text(&self, index: usize, fragment: &str) -> bool {
         let cap = self.accum_byte_cap();
-        append_capped(&mut self.stream().text_accum, index, fragment, cap)
+        append_capped(
+            &mut self.stream().text_accum,
+            index,
+            fragment,
+            cap,
+            crate::codec::ir::MAX_STREAM_BLOCKS,
+        )
     }
 
     /// Buffer streamed citations for the message item at `index` until `BlockStop` assembles the
@@ -1785,7 +1792,7 @@ impl ResponsesWriter {
                 }
             }
             None => {
-                if map.len() >= MAX_OPEN_TOOLS || added > cap {
+                if map.len() >= crate::codec::ir::MAX_STREAM_BLOCKS || added > cap {
                     return false;
                 }
                 map.insert(
@@ -1944,7 +1951,13 @@ impl ResponsesWriter {
     /// Mark a text message item open at `index` if it is not open and under the cap; true when this
     /// call opened it (so the caller emits `output_item.added`/`content_part.added` once).
     fn open_text_item(&self, index: usize) -> bool {
-        open_bounded(&mut self.stream().open_text_indices, index)
+        // Text may remain open for late source metadata. Lifetime payload and block
+        // budgets already bound the retained response, including these open items.
+        let mut stream = self.stream();
+        if stream.open_text_indices.len() >= crate::codec::ir::MAX_STREAM_BLOCKS {
+            return false;
+        }
+        stream.open_text_indices.insert(index)
     }
 
     /// IR-02: record that the text item at `index` is a refusal (its BlockStart said so).
@@ -1997,7 +2010,13 @@ impl ResponsesWriter {
     /// Append a streamed reasoning-text fragment for the item at `index`. Bounded as `append_text` is.
     fn append_reasoning(&self, index: usize, fragment: &str) -> bool {
         let cap = self.accum_byte_cap();
-        append_capped(&mut self.stream().reasoning_accum, index, fragment, cap)
+        append_capped(
+            &mut self.stream().reasoning_accum,
+            index,
+            fragment,
+            cap,
+            MAX_OPEN_TOOLS,
+        )
     }
 
     /// Remove and return the accumulated reasoning text for `index`, empty if none.
@@ -2015,7 +2034,13 @@ impl ResponsesWriter {
             return true;
         }
         let cap = self.accum_byte_cap();
-        append_capped(&mut self.stream().reasoning_sig_accum, index, fragment, cap)
+        append_capped(
+            &mut self.stream().reasoning_sig_accum,
+            index,
+            fragment,
+            cap,
+            MAX_OPEN_TOOLS,
+        )
     }
 
     /// Refuse an unrepresentable stream through the existing fallible encoding contract. Keeping
