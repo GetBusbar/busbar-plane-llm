@@ -12,7 +12,7 @@
         "body": {
           "model": "xd-{upstream}",
           "prompt": "A teal square.",
-          "n": 1
+          "n": 2
         },
         "content_type": "application/json"
       }
@@ -32,7 +32,7 @@
             }
           ],
           "parameters": {
-            "sampleCount": 1
+            "sampleCount": 2
           }
         },
         "content_type": "application/json"
@@ -57,7 +57,7 @@
             "text": "A teal square."
           },
           "imageGenerationConfig": {
-            "numberOfImages": 1
+            "numberOfImages": 2
           }
         },
         "content_type": "application/json"
@@ -76,6 +76,9 @@
             "data": [
               {
                 "b64_json": "iVBORw0KGgo="
+              },
+              {
+                "b64_json": "iVBORw0KGgoBAg=="
               }
             ]
           }
@@ -93,6 +96,10 @@
               {
                 "bytesBase64Encoded": "iVBORw0KGgo=",
                 "mimeType": "image/png"
+              },
+              {
+                "bytesBase64Encoded": "iVBORw0KGgoBAg==",
+                "mimeType": "image/png"
               }
             ]
           }
@@ -107,7 +114,8 @@
           "content_type": "application/json",
           "body": {
             "images": [
-              "iVBORw0KGgo="
+              "iVBORw0KGgo=",
+              "iVBORw0KGgoBAg=="
             ]
           }
         }
@@ -163,9 +171,18 @@
         "gemini": "/body/predictions/0/bytesBase64Encoded",
         "bedrock": "/body/images/0"
       }
+    },
+    {
+      "id": "second_image",
+      "on": "answer",
+      "at": {
+        "openai": "/body/data/1/b64_json",
+        "gemini": "/body/predictions/1/bytesBase64Encoded",
+        "bedrock": "/body/images/1"
+      }
     }
   ],
   "units": {
-    "images": 1
+    "images": 2
   }
 }
