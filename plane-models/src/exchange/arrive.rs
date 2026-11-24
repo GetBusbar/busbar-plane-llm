@@ -212,6 +212,11 @@ fn method_not_allowed(path: &str) -> Declined {
     )
 }
 
+/// Empty and JSON media types share the JSON request path on arrival and relay.
+pub(super) fn json_media_type(token: &str) -> bool {
+    token.is_empty() || token.eq_ignore_ascii_case(crate::codec::protocol::APPLICATION_JSON)
+}
+
 /// The first `content-type` field's text, or empty.
 fn content_type(fields: HeadFields<'_>) -> String {
     fields
@@ -354,9 +359,7 @@ fn body_arrival(
     };
     let ct = content_type(fields);
     let media_type = ct.split(';').next().unwrap_or_default().trim();
-    let parsed = if handled.is_ok()
-        && (media_type.eq_ignore_ascii_case("application/json") || media_type.is_empty())
-    {
+    let parsed = if handled.is_ok() && json_media_type(media_type) {
         match crate::codec::json::legacy::parse::<Value>(body) {
             Ok(v) => Some(v),
             Err(_) => {

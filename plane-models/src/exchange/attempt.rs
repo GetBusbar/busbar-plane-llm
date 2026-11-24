@@ -155,8 +155,7 @@ pub(crate) fn translate_reject(envelope: &'static str, reject: TranslateReqRejec
 /// none.
 fn relays_json(ingress: &str, content_type: &str) -> bool {
     decl(ingress).is_some_and(|d| d.has_model_in_url)
-        || content_type.starts_with(APPLICATION_JSON)
-        || content_type.is_empty()
+        || super::arrive::json_media_type(content_type.split(';').next().unwrap_or_default().trim())
 }
 
 /// The members a far end at a `path_base` needs reshaped, read off its own writer: each member the
