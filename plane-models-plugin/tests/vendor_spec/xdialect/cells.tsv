@@ -110,6 +110,8 @@ cohere	responses	embeddings	whole	embeddings_text	refused	404 - This model does 
 cohere	gemini	embeddings	whole	embeddings_text	served	-	-
 cohere	bedrock	embeddings	whole	embeddings_text	served	-	-
 cohere	cohere	embeddings	whole	embeddings_text	served	-	-
+openai	cohere	embeddings	whole	embeddings_base64	served	-	-
+cohere	openai	embeddings	whole	embeddings_base64	served	-	-
 openai	anthropic	image	whole	image_generate	refused	404 not_found_error This model does not support that operation.	egress.unrepresentable
 openai	openai	image	whole	image_generate	served	-	-
 openai	responses	image	whole	image_generate	refused	404 not_found_error This model does not support that operation.	egress.unrepresentable
