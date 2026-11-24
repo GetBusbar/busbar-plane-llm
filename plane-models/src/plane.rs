@@ -515,8 +515,8 @@ impl Plane for Llm {
 /// The `Target` as the lane reader takes it.
 fn target_view<'a>(target: &'a Target<'a>) -> TargetView<'a> {
     TargetView {
-        dialect: target.protocol.get(),
-        model: target.member.get(),
+        protocol: target.protocol.get(),
+        member: target.member.get(),
         base_path: target.base_path.get(),
         upstream: target.upstream.get(),
         provider: target.provider.get(),

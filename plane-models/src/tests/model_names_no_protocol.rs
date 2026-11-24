@@ -165,8 +165,8 @@ fn a_shipped_entry_with_path_composes_the_1_5_5_url() {
         ),
     ] {
         let view = TargetView {
-            dialect: "openai",
-            model,
+            protocol: "openai",
+            member: model,
             base_path: "",
             upstream: entry,
             provider: r#"{"path":"/chat/completions","error_map":{"rate_limit_exceeded":"rate_limit"}}"#,
@@ -181,8 +181,8 @@ fn a_shipped_entry_with_path_composes_the_1_5_5_url() {
 
     // path_base: the Vertex AI layout of docs/configuration.md, the model kept in the path.
     let vertex = TargetView {
-        dialect: "gemini",
-        model: "gemini-2.5-pro",
+        protocol: "gemini",
+        member: "gemini-2.5-pro",
         base_path: "",
         upstream: "vertex",
         provider: r#"{"path_base":"/v1/projects/p/locations/l/publishers/google/models"}"#,
@@ -199,8 +199,8 @@ fn a_shipped_entry_with_path_composes_the_1_5_5_url() {
         r#"{"path_base":"v1/models"}"#,
     ] {
         let view = TargetView {
-            dialect: "openai",
-            model: "m",
+            protocol: "openai",
+            member: "m",
             base_path: "",
             upstream: "bad",
             provider: bad,

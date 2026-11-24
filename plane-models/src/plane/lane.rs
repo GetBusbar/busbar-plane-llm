@@ -101,9 +101,9 @@ impl<'a> Params<'a> {
 /// The far end of one attempt, as core states it.
 pub struct TargetView<'a> {
     /// `Target.protocol` (empty = the caller's own dialect).
-    pub dialect: &'a str,
+    pub protocol: &'a str,
     /// `Target.member` (empty = the model the caller named).
-    pub model: &'a str,
+    pub member: &'a str,
     /// `Target.base_path`.
     pub base_path: &'a str,
     /// `Target.upstream`: the configured member name.
