@@ -203,17 +203,13 @@ impl Relay {
     }
 }
 
-/// The plane checks no catalogue at the door (which models and providers exist is core's); it knows
-/// only the operator's default model for the arrival's route (`default_models`), when configured.
+/// The plane checks no catalogue at the door (which models and providers exist is core's, and an
+/// ad-hoc route's provider is checked at the attempt); it knows only the operator's default model for the arrival's route (`default_models`), when configured.
 struct NoCatalogue<'a> {
     default_model: Option<&'a str>,
 }
 
 impl Catalogue for NoCatalogue<'_> {
-    fn provider_of(&self, _model: &str) -> Option<&str> {
-        None
-    }
-
     fn default_model(&self) -> Option<&str> {
         self.default_model
     }
@@ -701,6 +697,23 @@ impl Llm {
             Ok(lane) => lane,
             Err(why) => return decline(out, plane::FC_PROTOCOL, &why.0),
         };
+        // An ad-hoc route names its provider: a member that is not that provider does not serve this URL.
+        if relay
+            .arrived
+            .adhoc_provider
+            .as_deref()
+            .is_some_and(|named| named != lane.provider)
+        {
+            let model = relay.arrived.model.clone();
+            let refusal = attempt::Answer {
+                status: 400,
+                envelope: relay.arrived.dialect,
+                kind: crate::codec::protocol::KIND_INVALID_REQUEST,
+                message: refuse::model_not_found(&model, None).into(),
+                audit: Some(model.into()),
+            };
+            return self.declined_attempt(&host, relay, &refusal, out);
+        }
         relay.member.clear();
         relay.member.push_str(&lane.provider);
         relay.reply = None;

@@ -20,6 +20,7 @@ fn arrived(dialect: &'static str, request: Value) -> Arrived {
         parsed: Some(tree::shared(&request)),
         path: "/v1/responses".into(),
         query: None,
+        adhoc_provider: None,
         path_model: None,
     }
 }

@@ -21,6 +21,7 @@ fn arrived(dialect: &'static str, body: &[u8], parsed: Option<Value>) -> Arrived
         parsed: parsed.as_ref().map(tree::shared),
         path: "/v1/embeddings".to_string(),
         query: None,
+        adhoc_provider: None,
         path_model: None,
     }
 }

@@ -810,7 +810,6 @@ fn refusal_family(why: Decline) -> &'static str {
         Decline::NoResource
         | Decline::PathNotFound
         | Decline::InvokeBody
-        | Decline::ProviderMismatch
         | Decline::MethodNotAllowed
         | Decline::WebhookBody => "other",
     }
