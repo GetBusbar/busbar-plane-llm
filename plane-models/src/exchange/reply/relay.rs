@@ -9,6 +9,10 @@ use crate::codec::protocol::ArrayStreamFramer;
 use busbar_contract::billing::{Billing, TokenUsage};
 use serde_json::Value;
 
+#[path = "gemini_array.rs"]
+mod gemini_array;
+use gemini_array::GeminiArray;
+
 #[path = "root_usage.rs"]
 mod root_usage;
 
@@ -123,6 +127,8 @@ pub struct Relay {
     nonstream_buf_truncated: bool,
     defer_nonstream: bool,
     root_usage: Option<root_usage::RootUsage>,
+    probe_gemini_array: bool,
+    native_array: Option<Box<GeminiArray>>,
     stop_scan: Option<StopKeyScanner>,
     upstream_bytes: usize,
     upstream_failed: bool,
@@ -272,6 +278,8 @@ impl Relay {
             defer_nonstream: false,
             root_usage: (!far_is_stream && handler.taps_usage() && meter)
                 .then(|| root_usage::RootUsage::new(translate_cap)),
+            probe_gemini_array: false,
+            native_array: None,
             stop_scan,
             upstream_bytes: 0,
             upstream_failed: false,
@@ -294,6 +302,26 @@ impl Relay {
         self.defer_nonstream = !self.far_is_stream && self.handler.taps_usage() && self.meter;
     }
 
+    /// The route requested native Gemini JSON-array framing. An over-budget whitespace
+    /// prefix can already have been forwarded before the first non-whitespace byte arrives.
+    pub(super) fn probe_native_gemini_array(&mut self) {
+        self.probe_gemini_array = true;
+    }
+
+    pub(super) fn native_gemini_array(&self) -> bool {
+        self.native_array.is_some()
+    }
+
+    pub(super) fn append_array_refusals(&mut self, refused: &mut Vec<String>) {
+        if let Some(array) = &mut self.native_array {
+            for cause in array.take_observed_refusals() {
+                if !refused.contains(&cause) {
+                    refused.push(cause);
+                }
+            }
+        }
+    }
+
     pub(super) fn defers_head(&self) -> bool {
         self.defer_nonstream
     }
@@ -308,6 +336,30 @@ impl Relay {
     ) -> (Fed<'a>, bool) {
         self.first_byte = true;
         self.upstream_bytes = self.upstream_bytes.saturating_add(chunk.len());
+        if self.probe_gemini_array {
+            if let Some(first) = chunk
+                .iter()
+                .find(|b| !matches!(**b, b' ' | b'\t' | b'\r' | b'\n'))
+            {
+                self.probe_gemini_array = false;
+                if *first == b'[' {
+                    self.native_array = Some(Box::new(GeminiArray::new(self.translate_cap)));
+                    self.root_usage = None;
+                    self.stop_scan = None;
+                }
+            }
+        }
+        if let Some(array) = &mut self.native_array {
+            array.feed(chunk);
+            // The whole-body tap can have deferred exactly the whitespace before '['.
+            // Release it once, alongside the first native array bytes.
+            if std::mem::take(&mut self.defer_nonstream) && !self.nonstream_buf.is_empty() {
+                let mut prefix = std::mem::take(&mut self.nonstream_buf);
+                prefix.extend_from_slice(chunk);
+                return (Fed::Bytes(Cow::Owned(prefix)), false);
+            }
+            return (Fed::Bytes(Cow::Borrowed(chunk)), false);
+        }
         if let Some(t) = self.translate.as_mut() {
             let out = t.feed_borrowed(host, chunk);
             if let Some(framer) = self.json_array.as_mut() {
@@ -351,6 +403,19 @@ impl Relay {
 
     /// END the relay cleanly: the far end's body is complete.
     pub fn end(&mut self, host: &dyn crate::codec::cells::CodecHost) -> End {
+        if let Some(array) = &self.native_array {
+            let stream_fault = array.fault(false);
+            return End {
+                bytes: Vec::new(),
+                stream_fault,
+                generation_failed: array.failed_generation(),
+                failed: stream_fault.is_some(),
+                usage: array.usage().map(crate::codec::ir::IrUsage::to_token_usage),
+                open_units: BTreeMap::new(),
+                dropped: Vec::new(),
+                tap_fault: None,
+            };
+        }
         let mut tail = self
             .translate
             .as_mut()
@@ -516,6 +581,17 @@ impl Relay {
     /// CUT the relay: the far end's transport failed (`transport`), or the stream's ceiling
     /// expired.
     pub fn cut(&mut self, host: &dyn crate::codec::cells::CodecHost, transport: bool) -> Cut {
+        if let Some(array) = &self.native_array {
+            // Already-forwarded bytes can end inside an arbitrary JSON string; appending
+            // an SSE error or an array element there would corrupt the caller's wire bytes.
+            return Cut {
+                bytes: None,
+                reason: array.fault(true).unwrap_or("mid-stream"),
+                usage: array.usage().map(crate::codec::ir::IrUsage::to_token_usage),
+                refund_usage: array.refunds(),
+                open_units: BTreeMap::new(),
+            };
+        }
         let had_first = self.first_byte;
         if had_first && self.far_is_stream {
             let usage = self.streamed_usage(host);
@@ -580,12 +656,20 @@ impl Relay {
         self.translate
             .as_ref()
             .is_some_and(StreamTranslate::provider_failed_generation)
+            || self
+                .native_array
+                .as_ref()
+                .is_some_and(|array| array.failed_generation())
     }
 
     pub(super) fn provider_refunds_usage(&self) -> bool {
         self.translate
             .as_ref()
             .is_some_and(StreamTranslate::provider_refunds_usage)
+            || self
+                .native_array
+                .as_ref()
+                .is_some_and(|array| array.refunds())
     }
 
     /// The usage a stream's readers have read so far. A whole answer also exposes
@@ -623,19 +707,22 @@ impl Relay {
         &mut self,
         host: &dyn crate::codec::cells::CodecHost,
     ) -> Option<TokenUsage> {
-        let Some(t) = &self.translate else {
+        let now = if let Some(t) = &self.translate {
+            // The reply owns withdrawal of previously published classes on this terminal.
+            // Its usage snapshot cannot introduce new charges from the same failed event.
+            if t.responses_source_ended()
+                && t.terminal_error().is_some()
+                && !t.local_encoding_failure()
+                && !t.provider_failed_generation()
+            {
+                return None;
+            }
+            t.usage()
+        } else if let Some(array) = &self.native_array {
+            array.usage()
+        } else {
             return self.streamed_usage(host);
         };
-        // The reply owns withdrawal of previously published classes on this terminal.
-        // Its usage snapshot cannot introduce new charges from the same failed event.
-        if t.responses_source_ended()
-            && t.terminal_error().is_some()
-            && !t.local_encoding_failure()
-            && !t.provider_failed_generation()
-        {
-            return None;
-        }
-        let now = t.usage();
         if now == self.reported_usage.as_ref() {
             return None;
         }
@@ -746,6 +833,9 @@ impl Relay {
     }
 
     fn incurred_billing(&self, host: &dyn crate::codec::cells::CodecHost) -> Option<Billing> {
+        if let Some(array) = &self.native_array {
+            return array.usage().map(|u| Billing::Tokens(u.to_token_usage()));
+        }
         if let Some(t) = self.translate.as_ref() {
             return t.usage().map(|u| Billing::Tokens(u.to_token_usage()));
         }
