@@ -54,7 +54,7 @@ fn with(mut body: Value, key: &str, v: Value) -> Value {
 
 /// Buffered backend response → ingress seam → Anthropic client writer.
 fn resp_to_anthropic(resp: &mut crate::codec::ir::IrResponse) -> Value {
-    super::super::chat_handle::chat_prepare_for_ingress(resp, "anthropic", 1_752_000_000);
+    super::super::chat_handle::chat_prepare_for_ingress(resp, "anthropic", 1_752_000_000).unwrap();
     protocol_for("anthropic")
         .unwrap()
         .writer()

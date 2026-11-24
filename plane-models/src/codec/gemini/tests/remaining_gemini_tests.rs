@@ -691,7 +691,8 @@ fn document_coordinates_are_replaced_only_by_an_unambiguous_answer_quote() {
 
             for ingress in ["cohere", "gemini"] {
                 let mut prepared = response.clone();
-                crate::codec::chat_handle::chat_prepare_for_ingress(&mut prepared, ingress, 1);
+                crate::codec::chat_handle::chat_prepare_for_ingress(&mut prepared, ingress, 1)
+                    .unwrap();
                 let stream = crate::codec::proto_stream::StreamTranslate::synthesize_from_response(
                     crate::codec::test_host::HOST,
                     ingress,

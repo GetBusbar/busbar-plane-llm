@@ -240,7 +240,7 @@ fn refused_response_keeps_the_upstream_billable_usage() {
         .read_response_value(HOST, &body)
         .unwrap();
     let before = handle.billing().expect("reported usage");
-    handle.prepare_for_ingress("anthropic", 0);
+    handle.prepare_for_ingress("anthropic", 0).unwrap();
     assert!(matches!(
         handle.write_ingress_response(HOST, "anthropic", true),
         TranslatedResponse::Untranslatable

@@ -153,10 +153,11 @@ macro_rules! leaf_handles {
     // ImagesResponse requires `created`: a far end whose answer states none (Bedrock, Gemini
     // `:predict`) is stamped when the plane answers, as a chat answer is.
     (@response_fill ImageRespHandle) => {
-        fn prepare_for_ingress(&mut self, _ingress_protocol: &str, now_epoch: u64) {
+        fn prepare_for_ingress(&mut self, _ingress_protocol: &str, now_epoch: u64) -> Result<(), &'static str> {
             if self.0.created.is_none() {
                 self.0.created = Some(now_epoch);
             }
+            Ok(())
         }
     };
     (@response_fill $other:ident) => {};

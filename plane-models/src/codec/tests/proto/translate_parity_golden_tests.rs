@@ -127,7 +127,7 @@ fn translate_response_o2a(body: &str) -> Vec<u8> {
         .read_response(crate::codec::test_host::HOST, &v)
         .expect("reads");
     let mut resp = ir;
-    crate::codec::chat_handle::chat_prepare_for_ingress(&mut resp, "anthropic", FIXED_NOW);
+    crate::codec::chat_handle::chat_prepare_for_ingress(&mut resp, "anthropic", FIXED_NOW).unwrap();
     let ir = resp;
     let mut out = anthropic
         .writer()
@@ -250,7 +250,7 @@ fn malformed_openai_tool_arguments_refuse_anthropic_conversion_without_inventing
         .reader()
         .read_response(crate::codec::test_host::HOST, &body)
         .unwrap();
-    crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir, "anthropic", FIXED_NOW);
+    crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir, "anthropic", FIXED_NOW).unwrap();
     let error = anthropic
         .writer()
         .try_write_response(crate::codec::test_host::HOST, &ir)

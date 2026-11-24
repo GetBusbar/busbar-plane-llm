@@ -174,7 +174,7 @@ fn translate_response(egress: &str, ingress: &'static str, body: &str) -> Vec<u8
         .reader()
         .read_response(crate::codec::test_host::HOST, &v)
         .expect("reads");
-    crate::codec::chat_handle::chat_prepare_for_ingress(&mut resp, ingress, FIXED_NOW);
+    crate::codec::chat_handle::chat_prepare_for_ingress(&mut resp, ingress, FIXED_NOW).unwrap();
     let mut out = ingress_p
         .writer()
         .write_response(crate::codec::test_host::HOST, &resp);
@@ -612,5 +612,54 @@ fn resp_openai_to_cohere() {
     for (name, body) in OPENAI_RESPONSE_CORPUS {
         let out = translate_response("openai", "cohere", body);
         check_golden(&format!("resp_o2c_{name}.json"), &out);
+    }
+}
+
+#[test]
+fn bedrock_tool_history_restores_legacy_and_compact_ids_for_openai() {
+    let foreign = "a".repeat(27);
+    let authored = format!("tooluse_.{foreign}");
+    let compact = format!("tooluse_bb1.{foreign}");
+    let long_native = format!("tooluse_{}", "x".repeat(48));
+    let sources = [
+        "call_short",
+        "call_01234567890123456789012",
+        "call/01234567890123456789012",
+        &foreign,
+        &authored,
+        &compact,
+        &long_native,
+    ];
+    let mut calls = Vec::new();
+    let mut results = Vec::new();
+    let mut wire_ids = std::collections::BTreeSet::new();
+    for source in sources {
+        let mut native = source.to_string();
+        crate::codec::proto_codec::ToolIdRemap::default()
+            .remap_id("bedrock", &mut native)
+            .unwrap();
+        if source == foreign {
+            assert_eq!(native, compact);
+        } else if source == authored || source == long_native {
+            // These are ordinary native IDs that may also have arrived via native relay.
+            assert_eq!(native, source);
+        }
+        assert!(wire_ids.insert(native.clone()));
+        calls.push(json!({"toolUse":{"toolUseId":native,"name":"lookup","input":{}}}));
+        results.push(json!({"toolResult":{"toolUseId":native,"content":[{"text":"ok"}]}}));
+    }
+    let request = json!({"messages":[{"role":"user","content":[{"text":"lookup"}]},
+        {"role":"assistant","content":calls},{"role":"user","content":results}]});
+    let wire = translate_request("bedrock", "openai", &request.to_string());
+    let decoded: Value = serde_json::from_slice(&wire).unwrap();
+    for (index, source) in sources.iter().enumerate() {
+        assert_eq!(
+            decoded["messages"][1]["tool_calls"][index]["id"].as_str(),
+            Some(*source)
+        );
+        assert_eq!(
+            decoded["messages"][2 + index]["tool_call_id"].as_str(),
+            Some(*source)
+        );
     }
 }

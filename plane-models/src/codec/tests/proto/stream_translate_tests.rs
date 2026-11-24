@@ -4185,7 +4185,9 @@ fn test_tool_id_remap_response_round_trip_through_seam() {
             })),
         )
         .expect("OpenAI read");
-    ToolIdRemap::default().remap_response("anthropic", &mut ir);
+    ToolIdRemap::default()
+        .remap_response("anthropic", &mut ir)
+        .unwrap();
     let client_id = match &ir.content[0] {
         crate::codec::ir::IrBlock::ToolUse { id, .. } => id.clone(),
         other => panic!("expected ToolUse, got {other:?}"),
@@ -4226,7 +4228,9 @@ fn test_tool_id_remap_event_reshapes_block_start() {
         },
         refusal: false,
     };
-    ToolIdRemap::default().remap_event("anthropic", &mut ev);
+    ToolIdRemap::default()
+        .remap_event("anthropic", &mut ev)
+        .unwrap();
     match ev {
         IrStreamEvent::BlockStart {
             block: IrBlockMeta::ToolUse { id, .. },
@@ -5012,7 +5016,8 @@ fn test_buffered_as_stream_remaps_tool_ids_exactly_once() {
         ..Default::default()
     };
 
-    crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir, "anthropic", 1_700_000_001);
+    crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir, "anthropic", 1_700_000_001)
+        .unwrap();
     let prepared_id = match &ir.content[0] {
         crate::codec::ir::IrBlock::ToolUse { id, .. } => id.clone(),
         other => panic!("expected a tool_use block, got {other:?}"),
@@ -5156,7 +5161,8 @@ fn an_anthropic_tool_call_id_reaches_an_openai_client_remapped_and_unleaked() {
         )
         .expect("anthropic read");
     let mut ir_resp = ir_resp;
-    crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir_resp, "openai", 1_752_000_000);
+    crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir_resp, "openai", 1_752_000_000)
+        .unwrap();
     let body = crate::codec::proto_codec::protocol_for("openai")
         .expect("openai")
         .writer()
