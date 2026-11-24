@@ -3,8 +3,8 @@
 
 //! The OpenAI Responses webhook receiver, ported from the retiring engine crate's
 //! `openai_responses_webhook.rs` onto this plane: the instance's own `webhooks` member switches it
-//! on, core verifies the sender (the route is AUTH_SIGNED_INGRESS), and the plane reads the delivery
-//! and acknowledges it.
+//! on, core verifies the sender (the route is CALLER_SIGNED, bound to the operator's auth instances),
+//! and the plane reads the delivery and acknowledges it.
 
 use crate::exchange::webhook::{ack, is_receiver, read_event, Event, Webhooks, MALFORMED, PATH};
 use crate::migrate::settle;
@@ -47,9 +47,15 @@ fn switched_on_the_receiver_is_one_core_verified_post_route() {
         .collect();
     assert_eq!(routes.len(), 1);
     assert_eq!(routes[0].methods, crate::describe::POST);
+    assert_eq!(routes[0].caller, busbar_plugin_abi::plane::CALLER_SIGNED);
     assert_eq!(
-        routes[0].auth,
-        busbar_plugin_abi::plane::AUTH_SIGNED_INGRESS
+        routes[0].flags, 0,
+        "a data route, not an admin or catalog one"
+    );
+    assert_eq!(
+        routes[0].admission,
+        crate::route_record::Admission::free(),
+        "signed: scope none, money none (the unbilled signed-ingress path)"
     );
 }
 

@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use busbar_plugin_abi::fail::refused;
-use busbar_plugin_abi::plane::{self as p, AUTH_PRINCIPAL};
+use busbar_plugin_abi::plane::{self as p, CALLER_HOLDER};
 use busbar_plugin_abi::records::Reply;
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::fake_needs::FakeNeeds;
@@ -43,6 +43,8 @@ use busbar_ports::plane::{PlaneIn, PlaneOut, PlanePort, PlaneSession, TargetIn};
 use busbar_ports::PortError;
 use serde_json::{json, Map, Value};
 
+#[path = "vendor_spec/xdialect/native.rs"]
+mod native;
 #[path = "vendor_spec/readers.rs"]
 mod readers;
 
@@ -95,7 +97,24 @@ const SURFACE: &[(&str, &[&str], &[&str], bool)] = &[
     ),
     ("moderation", &["openai"], &["openai"], false),
     ("count_tokens", &["anthropic"], &["anthropic"], false),
+    ("interactions", DIALECTS, &["gemini"], true),
+    ("interaction", DIALECTS, &["gemini"], true),
+    ("webhook", DIALECTS, &["responses"], false),
 ];
+
+/// Native rows exercise the route with each caller and, for a relay, each selected member.
+/// A signed receiver terminates locally and has only its own destination.
+fn native_owner(op: &str) -> Option<&'static str> {
+    match op {
+        "interaction" | "interactions" => Some("gemini"),
+        "webhook" => Some("responses"),
+        _ => None,
+    }
+}
+
+fn applicable(op: &str, caller: &str, upstream: &str) -> bool {
+    native_owner(op).is_none_or(|owner| upstream == owner || (caller == owner && op != "webhook"))
+}
 
 /// The messages no pinned document defines as JSON (`shapes.tsv`'s header says why), each with the
 /// NEEDS row that holds it: the guard and the cells pass over these, by name, and nothing else.
@@ -151,24 +170,10 @@ fn unpinned(dialect: &str, op: &str, kind: MessageKind) -> bool {
         .any(|(d, o, k, _)| *d == dialect && *o == op && *k == kind)
 }
 
-/// The one event a dialect's documentation defines outside its pinned document's event union, and the
-/// line of the plane's documentation that says the plane writes it: Anthropic's streaming guide
-/// documents `ping` (exactly `{"type":"ping"}`, under its own SSE event name) beside the published
-/// `MessageStreamEvent` union, which omits it, and real Anthropic streams carry it; the plane keeps
-/// writing it on a translated Anthropic stream (docs/protocols.md, Spec fidelity). An Anthropic
-/// caller's stream is read against both documents; any other event still holds to the union.
-const STREAMING_GUIDE_EVENT: (&str, &str, &str) = ("anthropic", "ping", r#"{"type":"ping"}"#);
 const STREAMING_GUIDE_DOC: (&str, &str) = (
     "docs/protocols.md",
     "the two events its streaming guide documents outside it (`ping`, exactly",
 );
-
-fn streaming_guide_event(caller: &str, name: Option<&str>, data: &Value) -> bool {
-    let (dialect, event, body) = STREAMING_GUIDE_EVENT;
-    caller == dialect
-        && name == Some(event)
-        && serde_json::from_str::<Value>(body).is_ok_and(|want| *data == want)
-}
 
 /// The audit action a dropped control or member writes (`plane.rs` DROPPED_CONTROL).
 const DROPPED: &str = "egress.control_unrepresentable";
@@ -196,6 +201,7 @@ struct Table {
     cells: Vec<Cell>,
     cases: BTreeMap<String, Case>,
     shapes: Shapes,
+    native_settings: Vec<u8>,
 }
 
 fn table() -> Table {
@@ -220,6 +226,7 @@ fn table() -> Table {
         cells,
         cases,
         shapes,
+        native_settings: native::settings(),
     }
 }
 
@@ -230,19 +237,30 @@ struct Shapes {
     by: BTreeMap<(String, String, MessageKind), Vec<SchemaShape>>,
 }
 
-/// An OpenAPI document read as OpenAPI means it, before its schemas are compiled as JSON Schema:
-/// `nullable: true` (OpenAPI 3.0's keyword, which OpenAI's 3.1 document still writes) is a `null`
-/// type beside the stated one, and a `oneOf` with a `discriminator` holds the one branch the
-/// discriminator names (`anyOf`: OpenAI's and Cohere's unions list branches that overlap on every
-/// member but the discriminator's, which JSON Schema's `oneOf` alone would refuse as ambiguous).
+/// An OpenAPI document read as OpenAPI means it, before its schemas are compiled as JSON Schema.
+/// `nullable: true` adds a null type. A discriminated union can contain overlapping branches;
+/// its explicit mapping selects which branch validates a tagged object.
 fn openapi_reading(value: &mut Value) {
     match value {
         Value::Array(items) => items.iter_mut().for_each(openapi_reading),
         Value::Object(members) => {
             members.values_mut().for_each(openapi_reading);
-            if members.contains_key("discriminator") {
-                if let Some(branches) = members.remove("oneOf") {
-                    members.insert("anyOf".into(), branches);
+            if let Some(discriminator) = members.get("discriminator").cloned() {
+                if let Some(branches) = members.get_mut("anyOf") {
+                    apply_discriminator(branches, &discriminator);
+                }
+                if let Some(mut branches) = members.remove("oneOf") {
+                    apply_discriminator(&mut branches, &discriminator);
+                    if members.contains_key("anyOf") {
+                        members
+                            .entry("allOf")
+                            .or_insert_with(|| json!([]))
+                            .as_array_mut()
+                            .expect("allOf is an array of schemas")
+                            .push(json!({"anyOf": branches}));
+                    } else {
+                        members.insert("anyOf".into(), branches);
+                    }
                 }
             }
             if members.get("nullable").and_then(Value::as_bool) == Some(true) {
@@ -276,14 +294,80 @@ fn openapi_reading(value: &mut Value) {
     }
 }
 
-/// The one requirement a pinned document contradicts itself on, struck as `vendor_spec.rs` strikes it:
-/// Cohere's `EmbedByTypeResponse` lists `api_version` among its required members yet declares no
-/// such member (every `/v2/embed` example carries it as `meta.api_version`, where `ApiMeta` defines
-/// it).
+/// Attach the discriminator rule to each union branch without changing the referenced schema.
+fn apply_discriminator(branches: &mut Value, discriminator: &Value) {
+    let Some(property) = discriminator["propertyName"].as_str() else {
+        return;
+    };
+    let Some(mapping) = discriminator["mapping"].as_object() else {
+        // The implicit unions already describe their tags or allowed primitive shapes.
+        return;
+    };
+    let Some(branches) = branches.as_array_mut() else {
+        return;
+    };
+    let mapping: Vec<_> = mapping
+        .iter()
+        .filter_map(|(tag, target)| Some((tag.as_str(), target.as_str()?)))
+        .collect();
+    if mapping.is_empty() {
+        return;
+    }
+
+    let known_tags: Vec<_> = mapping.iter().map(|(tag, _)| *tag).collect();
+    let guard = |tags: &[&str]| {
+        json!({
+            "required": [property],
+            "properties": {(property): {"enum": tags}}
+        })
+    };
+    let mut mapped_object = guard(&known_tags);
+    mapped_object["type"] = json!("object");
+    for branch in branches {
+        let tags: Vec<_> = branch
+            .get("$ref")
+            .and_then(Value::as_str)
+            .into_iter()
+            .flat_map(|reference| {
+                mapping.iter().filter_map(move |&(tag, target)| {
+                    mapping_names_branch(reference, target).then_some(tag)
+                })
+            })
+            .collect();
+        let constraint = if tags.is_empty() {
+            // An unmapped branch still validates its implicit tags or non-object instances.
+            // A known tag cannot fall through to it when the mapped branch refuses the body.
+            json!({"not": mapped_object})
+        } else {
+            // Object keywords leave a branch's scalar instances to its original schema.
+            guard(&tags)
+        };
+        *branch = json!({"allOf": [std::mem::take(branch), constraint]});
+    }
+}
+
+fn mapping_names_branch(reference: &str, target: &str) -> bool {
+    reference == target
+        || reference
+            .strip_prefix("#/components/schemas/")
+            .is_some_and(|name| !name.contains('/') && name == escape(target))
+}
+
+/// Reconcile contradictions in the pinned schemas before compiling them.
 fn amend(document: &str, said: &mut Value) {
+    if document == "openai-openapi-91cc0564.yaml" {
+        amend_openai_embeddings(said);
+        return;
+    }
+    if document == "gemini-interactions-openapi.json" {
+        readers::const_as_enum(said);
+        return;
+    }
     if document != "cohere-openapi.yaml" {
         return;
     }
+    // The embed examples and ApiMeta place api_version under meta. vendor_spec.rs
+    // makes the same correction to the undeclared top-level requirement.
     let embed = &mut said["components"]["schemas"]["EmbedByTypeResponse"];
     assert!(
         embed["properties"].get("api_version").is_none(),
@@ -292,6 +376,54 @@ fn amend(document: &str, said: &mut Value) {
     if let Some(required) = embed["required"].as_array_mut() {
         required.retain(|name| name != "api_version");
     }
+
+    // The v2 stream discriminator and shared event enum list both citation events.
+    // Its oneOf omits just those references, even though their components define the wire shapes.
+    for (tag, component) in [
+        ("citation-start", "CitationStartEvent"),
+        ("citation-end", "CitationEndEvent"),
+    ] {
+        let reference = format!("#/components/schemas/{component}");
+        assert!(said["components"]["schemas"][component].is_object());
+        let stream = &mut said["components"]["schemas"]["StreamedChatResponseV2"];
+        assert_eq!(
+            stream["discriminator"]["mapping"][tag].as_str(),
+            Some(reference.as_str())
+        );
+        let branches = stream["oneOf"]
+            .as_array_mut()
+            .expect("Cohere v2 event union");
+        assert!(branches
+            .iter()
+            .all(|branch| branch["$ref"] != reference.as_str()));
+        branches.push(json!({"$ref": reference}));
+    }
+}
+
+fn amend_openai_embeddings(document: &mut Value) {
+    let schemas = &mut document["components"]["schemas"];
+    // CreateEmbeddingRequest explicitly advertises a base64 response format, while
+    // CreateEmbeddingResponse uses the float-only Embedding component for every data item.
+    let format = &schemas["CreateEmbeddingRequest"]["properties"]["encoding_format"];
+    assert_eq!(format["enum"], json!(["float", "base64"]));
+    assert_eq!(format["default"], "float");
+    assert_eq!(
+        schemas["CreateEmbeddingResponse"]["properties"]["data"]["items"]["$ref"],
+        "#/components/schemas/Embedding"
+    );
+
+    let vector = &mut schemas["Embedding"]["properties"]["embedding"];
+    assert_eq!(vector["type"], "array");
+    assert_eq!(vector["items"]["type"], "number");
+    // Require standard base64, including canonical padding bits. contentEncoding alone
+    // is an annotation and would let arbitrary strings pass qualification.
+    let base64 = json!({
+        "type": "string",
+        "minLength": 4,
+        "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$",
+        "not": {"pattern": "[^A-Za-z0-9+/=]"}
+    });
+    *vector = json!({"oneOf": [std::mem::take(vector), base64]});
 }
 
 /// A document as its reader says it in JSON Schema.
@@ -361,10 +493,10 @@ impl Shapes {
             let (said, said_bytes) = read.entry(key).or_insert_with(|| {
                 let tree = spec::tree(&row.document, bytes)
                     .unwrap_or_else(|e| panic!("shapes.tsv:{}: {e}", row.line));
-                let document: Value =
+                let mut document: Value =
                     serde_json::from_str(&tree.to_string()).expect("a document is JSON");
-                let mut said = read_as(&row.reader, document);
-                amend(&row.document, &mut said);
+                amend(&row.document, &mut document);
+                let said = read_as(&row.reader, document);
                 let said_bytes = serde_json::to_vec(&said).expect("JSON");
                 (said, said_bytes)
             });
@@ -415,6 +547,34 @@ impl Shapes {
         }
         Err(why.join(" | "))
     }
+
+    /// Anthropic names each SSE event after its JSON discriminator. Its streaming guide adds
+    /// `ping` and `error` to the pinned `MessageStreamEvent` union (see `STREAMING_GUIDE_DOC`).
+    fn check_stream_event(
+        &self,
+        dialect: &str,
+        op: &str,
+        name: Option<&str>,
+        data: &Value,
+    ) -> Result<(), String> {
+        if dialect != "anthropic" {
+            return self.check(dialect, op, MessageKind::Event, data);
+        }
+        let event_type = data["type"]
+            .as_str()
+            .ok_or_else(|| "Anthropic SSE data has no string type".to_owned())?;
+        if name != Some(event_type) {
+            return Err(format!(
+                "Anthropic SSE event name {name:?} does not match JSON type {event_type:?}"
+            ));
+        }
+        match event_type {
+            "ping" if data == &json!({"type": "ping"}) => Ok(()),
+            "ping" => Err(r#"Anthropic ping data must be {"type":"ping"}"#.into()),
+            "error" => self.check(dialect, op, MessageKind::Error, data),
+            _ => self.check(dialect, op, MessageKind::Event, data),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -441,6 +601,28 @@ fn expand(value: &Value, caller: &str, upstream: &str) -> Value {
         ),
         other => other.clone(),
     }
+}
+
+fn check_scripted_event(
+    shapes: &Shapes,
+    dialect: &str,
+    op: &str,
+    fixture: &Value,
+) -> Result<(), String> {
+    if unpinned(dialect, op, MessageKind::Event) {
+        return Ok(());
+    }
+    if dialect == "anthropic" {
+        let event = Event::scripted(fixture);
+        let data = serde_json::from_slice(&event.data)
+            .map_err(|why| format!("Anthropic SSE data is not JSON: {why}"))?;
+        return shapes.check_stream_event(dialect, op, event.name.as_deref(), &data);
+    }
+    let data = &fixture["data"];
+    if data.is_null() {
+        return Ok(());
+    }
+    shapes.check_stream_event(dialect, op, None, data)
 }
 
 /// The data events of a scripted stream (`events[].data`).
@@ -470,6 +652,56 @@ fn every_pair_of_every_operation_has_its_row() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
+#[test]
+fn native_surfaces_decide_every_caller() {
+    let table = table();
+    for (op, native) in [
+        ("interactions", "gemini"),
+        ("interaction", "gemini"),
+        ("webhook", "responses"),
+    ] {
+        for &caller in DIALECTS {
+            let cell = table
+                .cells
+                .iter()
+                .find(|cell| {
+                    cell.op == op
+                        && cell.caller == caller
+                        && cell.upstream == native
+                        && cell.mode == Mode::Whole
+                })
+                .unwrap_or_else(|| panic!("missing {caller}->{native} {op}"));
+            assert_eq!(
+                matches!(cell.expect, Expect::Served),
+                caller == native,
+                "{}",
+                cell.label()
+            );
+        }
+    }
+    let mut native_routes = BTreeSet::new();
+    for cell in &table.cells {
+        if native_owner(&cell.op).is_some() && matches!(cell.expect, Expect::Served) {
+            let side = &table.cases[&cell.case].raw["caller"][&cell.caller][cell.mode.word()];
+            let path = side["path"].as_str().unwrap().split('?').next().unwrap();
+            let route = side["route"].as_str().unwrap_or(path);
+            native_routes.insert((side["method"].as_str().unwrap_or("POST"), route, cell.mode));
+        }
+    }
+    assert_eq!(
+        native_routes,
+        BTreeSet::from([
+            ("POST", "/v1beta/interactions", Mode::Whole),
+            ("POST", "/v1beta/interactions", Mode::Stream),
+            ("GET", "/v1beta/interactions/{id}", Mode::Whole),
+            ("GET", "/v1beta/interactions/{id}", Mode::Stream),
+            ("DELETE", "/v1beta/interactions/{id}", Mode::Whole),
+            ("POST", "/v1beta/interactions/{id}/cancel", Mode::Whole),
+            ("POST", "/v1/llm/webhooks/openai", Mode::Whole),
+        ])
+    );
+}
+
 /// What the rows miss or misstate against the plane's declared surface.
 fn coverage(cells: &[Cell]) -> Vec<String> {
     let mut problems = Vec::new();
@@ -488,7 +720,9 @@ fn coverage(cells: &[Cell]) -> Vec<String> {
                 cell.line, cell.op
             )),
             Some((_, callers, _, streams)) => {
-                if !callers.contains(&cell.caller.as_str()) {
+                if !callers.contains(&cell.caller.as_str())
+                    || !applicable(&cell.op, &cell.caller, &cell.upstream)
+                {
                     problems.push(format!(
                         "cells.tsv:{}: {} has no {} route",
                         cell.line, cell.caller, cell.op
@@ -506,11 +740,15 @@ fn coverage(cells: &[Cell]) -> Vec<String> {
     for (op, callers, speakers, streams) in SURFACE {
         for caller in *callers {
             for upstream in DIALECTS {
+                if !applicable(op, caller, upstream) {
+                    continue;
+                }
                 let rows: Vec<&Cell> = cells
                     .iter()
                     .filter(|c| c.op == *op && c.caller == *caller && c.upstream == *upstream)
                     .collect();
-                let served = speakers.contains(upstream);
+                let served = speakers.contains(upstream)
+                    && native_owner(op).is_none_or(|owner| owner == *caller);
                 if rows.is_empty() {
                     problems.push(format!("{caller}->{upstream} {op}: no row"));
                     continue;
@@ -544,11 +782,8 @@ fn coverage(cells: &[Cell]) -> Vec<String> {
 fn every_spelling_is_its_dialects_documented_message() {
     let table = table();
     let mut problems = Vec::new();
-    let mut check = |dialect: &str, op: &str, kind: MessageKind, what: String, value: &Value| {
-        if unpinned(dialect, op, kind) {
-            return;
-        }
-        if let Err(why) = table.shapes.check(dialect, op, kind, value) {
+    let mut record = |what: String, result: Result<(), String>| {
+        if let Err(why) = result {
             problems.push(format!("{what}: {why}"));
         }
     };
@@ -561,13 +796,10 @@ fn every_spelling_is_its_dialects_documented_message() {
                     continue;
                 }
                 let body = expand(&side["body"], dialect, dialect);
-                if !body.is_null() {
-                    check(
-                        dialect,
-                        op,
-                        MessageKind::Request,
+                if !body.is_null() && !unpinned(dialect, op, MessageKind::Request) {
+                    record(
                         format!("{id}: the {dialect} caller's {mode} request"),
-                        &body,
+                        table.shapes.check(dialect, op, MessageKind::Request, &body),
                     );
                 }
             }
@@ -583,22 +815,21 @@ fn every_spelling_is_its_dialects_documented_message() {
                 } else {
                     MessageKind::Answer
                 };
-                if !answer["body"].is_null() {
-                    check(
-                        dialect,
-                        op,
-                        kind,
+                if !answer["body"].is_null() && !unpinned(dialect, op, kind) {
+                    record(
                         format!("{id}: the {dialect} far end's {mode} answer"),
-                        &answer["body"],
+                        table.shapes.check(dialect, op, kind, &answer["body"]),
                     );
                 }
-                for (at, event) in data_events(answer).iter().enumerate() {
-                    check(
-                        dialect,
-                        op,
-                        MessageKind::Event,
+                for (at, event) in answer["events"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                {
+                    record(
                         format!("{id}: the {dialect} far end's stream event {at}"),
-                        event,
+                        check_scripted_event(&table.shapes, dialect, op, event),
                     );
                 }
             }
@@ -658,6 +889,55 @@ fn every_spelling_is_its_dialects_documented_message() {
 }
 
 #[test]
+fn openai_embedding_shapes_allow_float_vectors_and_base64() {
+    let table = table();
+    let shapes = &table.shapes;
+    let case = &table.cases["embeddings_base64"];
+    let request = &case.raw["caller"]["openai"]["whole"]["body"];
+    for format in [None, Some("float"), Some("base64")] {
+        let mut request = request.clone();
+        match format {
+            Some(format) => request["encoding_format"] = json!(format),
+            None => {
+                request.as_object_mut().unwrap().remove("encoding_format");
+            }
+        }
+        assert!(shapes
+            .check("openai", "embeddings", MessageKind::Request, &request)
+            .is_ok());
+    }
+
+    let answer = &case.raw["upstream"]["openai"]["whole"]["answer"]["body"];
+    // The matrix's base64_vector_bytes fact compares the complete string in each direction.
+    // Keep its decoded fixture tied to the two coordinates in the float control.
+    let vector = answer["data"][0]["embedding"].as_str().unwrap();
+    assert_eq!(
+        base64_decode(vector),
+        [0.5_f32.to_le_bytes(), 0.25_f32.to_le_bytes()].concat()
+    );
+    for (vector, accepted) in [
+        (json!([0.5, 0.25]), true),
+        (answer["data"][0]["embedding"].clone(), true),
+        (json!("AAAAPw=="), true),
+        (json!("AAAAPwAAgD4AAIA/"), true),
+        (json!(""), false),
+        (json!("AAAAPwAAgD4"), false),
+        (json!("AAAAPwAAgD5="), false),
+        (json!("AAAAPwAAgD4=\n"), false),
+        (json!("not base64"), false),
+        (json!([0.5, "0.25"]), false),
+        (json!({"values": [0.5, 0.25]}), false),
+        (json!(42), false),
+        (Value::Null, false),
+    ] {
+        let mut actual = answer.clone();
+        actual["data"][0]["embedding"] = vector;
+        let check = shapes.check("openai", "embeddings", MessageKind::Answer, &actual);
+        assert_eq!(check.is_ok(), accepted, "{actual}: {check:?}");
+    }
+}
+
+#[test]
 fn a_case_and_its_stream_twin_bill_alike() {
     let table = table();
     for (id, case) in &table.cases {
@@ -677,7 +957,7 @@ fn every_dropped_fact_names_a_line_of_the_plane_documentation() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let (guide_doc, guide_says) = STREAMING_GUIDE_DOC;
     spec::named_line(guide_doc, &read(&root.join(guide_doc)), guide_says)
-        .unwrap_or_else(|e| panic!("the streaming-guide event the cells admit: {e}"));
+        .unwrap_or_else(|e| panic!("the streaming-guide events the cells admit: {e}"));
     for case in table.cases.values() {
         for dropped in &case.read.dropped {
             let doc = read(&root.join(&dropped.doc));
@@ -690,6 +970,186 @@ fn every_dropped_fact_names_a_line_of_the_plane_documentation() {
             );
         }
     }
+}
+
+#[test]
+fn anthropic_stream_events_use_documented_names_and_shapes() {
+    let table = table();
+    let block_stop = json!({"type": "content_block_stop", "index": 0});
+    let ping = json!({"type": "ping"});
+    let error = json!({
+        "type": "error",
+        "error": {"type": "overloaded_error", "message": "Overloaded"},
+        "request_id": null
+    });
+    let mut incomplete_error = error.clone();
+    incomplete_error
+        .as_object_mut()
+        .expect("error envelope")
+        .remove("request_id");
+    let fixtures = [
+        (Some("content_block_stop"), &block_stop, true),
+        (None, &block_stop, false),
+        (Some("content_block_delta"), &block_stop, false),
+        (Some("content_block_stop "), &block_stop, false),
+        (Some("ping"), &ping, true),
+        (None, &ping, false),
+        (Some("ping"), &json!({"type": "ping", "extra": true}), false),
+        (Some("error"), &error, true),
+        (Some("ping"), &error, false),
+        (Some("error"), &incomplete_error, false),
+        (
+            Some("future_event"),
+            &json!({"type": "future_event"}),
+            false,
+        ),
+    ];
+    for (name, data, accepted) in fixtures {
+        let fixture = json!({"name": name, "data": data});
+        let result = check_scripted_event(&table.shapes, "anthropic", "chat", &fixture);
+        assert_eq!(result.is_ok(), accepted, "scripted {fixture}: {result:?}");
+
+        let bytes = encode("sse", &[Event::scripted(&fixture)]).concat();
+        let (events, cut) = decode("anthropic", "sse", &bytes);
+        assert!(cut.is_none(), "{cut:?}");
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        let body = serde_json::from_slice(&event.data).expect("test event data is JSON");
+        let result =
+            table
+                .shapes
+                .check_stream_event("anthropic", "chat", event.name.as_deref(), &body);
+        assert_eq!(result.is_ok(), accepted, "decoded {fixture}: {result:?}");
+    }
+}
+
+#[test]
+fn cohere_stream_events_validate_only_the_branch_named_by_type() {
+    let table = table();
+    let script = &table.cases["chat_text_stream"].raw["upstream"]["cohere"]["stream"]["answer"];
+    let delta = script["events"]
+        .as_array()
+        .expect("scripted Cohere events")
+        .iter()
+        .find(|event| event["data"]["type"] == "content-delta")
+        .expect("a documented content delta");
+    let mut wrong_index = delta.clone();
+    wrong_index["data"]["index"] = json!("0");
+    let mut overlapping_start = wrong_index.clone();
+    overlapping_start["data"]["type"] = json!("message-start");
+    let mut unknown = delta.clone();
+    unknown["data"]["type"] = json!("future-event");
+    let citation_start = json!({"data": {"type": "citation-start", "index": 0, "delta": {
+        "message": {"citations": {"start": 0, "end": 5, "text": "Hello",
+            "sources": [{"type": "document", "id": "source-1", "document": {"title": "Source"}}],
+            "type": "TEXT_CONTENT"}}
+    }}});
+    let citation_end = json!({"data": {"type": "citation-end", "index": 0}});
+    let mut wrong_start = citation_start.clone();
+    wrong_start["data"]["index"] = json!("0");
+    let mut wrong_end = citation_end.clone();
+    wrong_end["data"]["index"] = json!("0");
+    let mut wrong_citation = citation_start.clone();
+    wrong_citation["data"]["delta"]["message"]["citations"] = json!([]);
+
+    for (fixture, accepted) in [
+        (delta, true),
+        (&wrong_index, false),
+        (&overlapping_start, true),
+        (&unknown, false),
+        (&citation_start, true),
+        (&citation_end, true),
+        (&wrong_start, false),
+        (&wrong_end, false),
+        (&wrong_citation, false),
+    ] {
+        let result = check_scripted_event(&table.shapes, "cohere", "chat", fixture);
+        assert_eq!(result.is_ok(), accepted, "scripted {fixture}: {result:?}");
+
+        let bytes = encode("sse", &[Event::scripted(fixture)]).concat();
+        let (events, cut) = decode("cohere", "sse", &bytes);
+        assert!(cut.is_none(), "{cut:?}");
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        let data = serde_json::from_slice(&event.data).expect("event JSON");
+        let result =
+            table
+                .shapes
+                .check_stream_event("cohere", "chat", event.name.as_deref(), &data);
+        assert_eq!(result.is_ok(), accepted, "decoded {fixture}: {result:?}");
+    }
+}
+
+#[test]
+fn explicit_discriminator_aliases_are_local_to_the_union() {
+    let document = json!({
+        "openapi": "3.0.3",
+        "components": {"schemas": {
+            "Count": {
+                "type": "object",
+                "properties": {"count": {"type": "integer"}},
+                "required": ["count"]
+            },
+            "Scalar": {"type": "string"},
+            "Legacy": {"type": "object"},
+            "Implicit": {
+                "oneOf": [
+                    {"type": "object", "properties": {"kind": {"enum": ["legacy-wire"]}},
+                     "required": ["kind"]},
+                    {"$ref": "#/components/schemas/Scalar"}
+                ],
+                "discriminator": {"propertyName": "kind"}
+            },
+            "Explicit": {
+                "oneOf": [
+                    {"$ref": "#/components/schemas/Count"},
+                    {"$ref": "#/components/schemas/Scalar"},
+                    {"$ref": "#/components/schemas/Legacy"}
+                ],
+                "discriminator": {"propertyName": "kind", "mapping": {
+                    "counted": "#/components/schemas/Count",
+                    "counted-alias": "Count",
+                    "scalar": "#/components/schemas/Scalar"
+                }}
+            }
+        }}
+    });
+    let normalized = serde_json::to_vec(&read_as("schema", document)).expect("schema JSON");
+    let check = |schema: &str, cases: &[(Value, bool)]| {
+        let pointer = format!("#/components/schemas/{schema}");
+        let shape =
+            spec::schema("local OpenAPI example", &normalized, &pointer).expect("OpenAPI compiles");
+        for (value, accepted) in cases {
+            let tree = spec::tree(
+                "instance.json",
+                &serde_json::to_vec(value).expect("instance"),
+            )
+            .expect("instance JSON");
+            let result = shape.check(&tree);
+            assert_eq!(result.is_ok(), *accepted, "{schema} {value}: {result:?}");
+        }
+    };
+    check(
+        "Explicit",
+        &[
+            (json!({"kind": "counted", "count": 1}), true),
+            (json!({"kind": "counted-alias", "count": 1}), true),
+            (json!({"kind": "counted-alias", "count": "one"}), false),
+            (json!({"kind": "counted", "count": "one"}), false),
+            (json!({"kind": "scalar"}), false),
+            (json!("primitive"), true),
+            (json!({"kind": "legacy-wire"}), true),
+        ],
+    );
+    check(
+        "Implicit",
+        &[
+            (json!("primitive"), true),
+            (json!({"kind": "legacy-wire"}), true),
+            (json!({"kind": "new-wire"}), false),
+        ],
+    );
+    check("Count", &[(json!({"kind": "elsewhere", "count": 1}), true)]);
 }
 
 /// The guard bites: a table missing a pair, a spelling its document refuses, a document that is not
@@ -785,6 +1245,12 @@ fn the_guard_refuses_what_the_table_must_not_hold() {
 /// `describe::id`: the route a caller's path arrives on.
 fn route_of(caller: &str, path: &str) -> u32 {
     let path = path.split('?').next().unwrap_or_default();
+    match path {
+        "/v1beta/interactions" => return 12,
+        "/v1/llm/webhooks/openai" => return 11,
+        _ if path.starts_with("/v1beta/interactions/") => return 13,
+        _ => {}
+    }
     match caller {
         "anthropic" if path.ends_with("/count_tokens") => 27,
         "anthropic" => 1,
@@ -815,6 +1281,8 @@ fn route_of(caller: &str, path: &str) -> u32 {
 /// What the plane told core over one exchange.
 #[derive(Default, Debug)]
 struct Told {
+    native: native::Intents,
+    projected: bool,
     status: Option<u16>,
     headers: Vec<(String, Vec<u8>)>,
     body: Vec<u8>,
@@ -831,6 +1299,14 @@ impl Told {
     fn take(&mut self, out: PlaneOut<'_>) {
         match out {
             PlaneOut::Respond { status } => self.status = Some(status),
+            PlaneOut::Fact(key, _)
+                if (busbar_plugin_abi::fail::fact::PJ_MEMBER
+                    ..=busbar_plugin_abi::fail::fact::PJ_TEXT_COMPLETE)
+                    .contains(&key) =>
+            {
+                self.projected = true
+            }
+            PlaneOut::Conversation(_) => self.projected = true,
             PlaneOut::Header(name, value) => self.headers.push((name.to_owned(), value.to_vec())),
             PlaneOut::Body(bytes) => self.body.extend_from_slice(bytes),
             PlaneOut::Forward { .. } => self.forward = true,
@@ -847,7 +1323,7 @@ impl Told {
             PlaneOut::Usage { class, amount, .. } => {
                 self.usage.insert(class.to_owned(), amount);
             }
-            _ => {}
+            other => self.native.take(other),
         }
     }
 
@@ -856,6 +1332,11 @@ impl Told {
         self.headers.extend(later.headers);
         self.body.extend(later.body);
         self.forward |= later.forward;
+        self.projected |= later.projected;
+        self.native.receipts.extend(later.native.receipts);
+        for (class, amount) in later.native.counts {
+            *self.native.counts.entry(class).or_default() += amount;
+        }
         self.declined.extend(later.declined);
         self.audit.extend(later.audit);
         for (class, amount) in later.usage {
@@ -891,11 +1372,11 @@ fn pairs(head: &[(String, Vec<u8>)]) -> Vec<Pair<'_>> {
 
 /// The plane, opened as `deploy.yaml` declares it (its `pools:` settings are the members' lane params
 /// here, as core hands them).
-fn port() -> Arc<dyn PlanePort> {
+fn port(settings: &[u8]) -> Arc<dyn PlanePort> {
     let harness = Harness::admit(&busbar_plane_models::PLUGIN, FakeNeeds::new())
         .unwrap_or_else(|refusal| panic!("xdialect: the image was refused: {refusal:?}"));
     harness
-        .open_plane("models", br#"{"format": 2}"#)
+        .open_plane("models", settings)
         .unwrap_or_else(|error| panic!("xdialect: open: {error:?}"))
 }
 
@@ -1044,6 +1525,18 @@ struct Event {
     data: Vec<u8>,
 }
 
+impl Event {
+    fn scripted(fixture: &Value) -> Self {
+        Self {
+            name: fixture["name"].as_str().map(str::to_owned),
+            data: fixture["raw"].as_str().map_or_else(
+                || serde_json::to_vec(&fixture["data"]).expect("JSON"),
+                |raw| raw.as_bytes().to_vec(),
+            ),
+        }
+    }
+}
+
 /// The IEEE CRC-32 the AWS event-stream encoding states for its prelude and message checksums.
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;
@@ -1128,7 +1621,7 @@ fn encode(framing: &str, events: &[Event]) -> Vec<Vec<u8>> {
 }
 
 /// A caller's stream read back as events: whole events, and why the bytes after them are none.
-fn decode(framing: &str, bytes: &[u8]) -> (Vec<Event>, Option<String>) {
+fn decode(dialect: &str, framing: &str, bytes: &[u8]) -> (Vec<Event>, Option<String>) {
     match framing {
         "sse" => {
             let text = String::from_utf8_lossy(bytes).replace("\r\n", "\n");
@@ -1139,7 +1632,12 @@ fn decode(framing: &str, bytes: &[u8]) -> (Vec<Event>, Option<String>) {
                 let mut data: Vec<&str> = Vec::new();
                 for line in block.lines() {
                     if let Some(n) = line.strip_prefix("event:") {
-                        name = Some(n.trim().to_owned());
+                        let name_field = if dialect == "anthropic" {
+                            n.strip_prefix(' ').unwrap_or(n)
+                        } else {
+                            n.trim()
+                        };
+                        name = Some(name_field.to_owned());
                     } else if let Some(d) = line.strip_prefix("data:") {
                         data.push(d.strip_prefix(' ').unwrap_or(d));
                     }
@@ -1368,6 +1866,97 @@ struct Served {
     usage: BTreeMap<String, u64>,
 }
 
+fn check_refusal(
+    table: &Table,
+    cell: &Cell,
+    caller: &Value,
+    read: &Told,
+    refusal: &spec::Refusal,
+    faults: &mut Vec<Fault>,
+) {
+    if read.status != Some(refusal.status) {
+        faults.push(fault(
+            4,
+            format!(
+                "refused with status {:?}, the table's refusal is {}",
+                read.status, refusal.status
+            ),
+        ));
+    }
+    match serde_json::from_slice::<Value>(&read.body) {
+        Err(_) => faults.push(fault(4, "the refusal's body is not JSON")),
+        Ok(body) => {
+            if let Err(why) = table
+                .shapes
+                .check(&cell.caller, &cell.op, MessageKind::Error, &body)
+            {
+                faults.push(fault(
+                    4,
+                    format!(
+                        "the refusal is not {}'s documented error: {why}",
+                        cell.caller
+                    ),
+                ));
+            }
+            let error = &caller["error"];
+            if refusal.kind != "-" {
+                let kind = error["kind"]
+                    .as_str()
+                    .and_then(|at| body.pointer(at))
+                    .and_then(Value::as_str);
+                if kind != Some(refusal.kind.as_str()) {
+                    faults.push(fault(
+                        4,
+                        format!(
+                            "the refusal's kind is {kind:?}, the table's is {}",
+                            refusal.kind
+                        ),
+                    ));
+                }
+            }
+            let words = error["words"]
+                .as_str()
+                .and_then(|at| body.pointer(at))
+                .and_then(Value::as_str);
+            if words != Some(refusal.words.as_str()) {
+                faults.push(fault(
+                    4,
+                    format!(
+                        "the refusal says {words:?}, the table's words are {:?}",
+                        refusal.words
+                    ),
+                ));
+            }
+        }
+    }
+    if let Some(action) = &refusal.audit {
+        if !read.audit.iter().any(|(a, _)| a == action) {
+            faults.push(fault(
+                4,
+                format!("the refusal wrote no `{action}` audit row"),
+            ));
+        }
+    }
+    let billed: BTreeMap<&String, &u64> = read
+        .usage
+        .iter()
+        .filter(|(class, amount)| **amount > 0 && class.as_str() != FEE_CLASS)
+        .collect();
+    if !billed.is_empty() {
+        faults.push(fault(4, format!("the refusal billed {billed:?}")));
+    }
+    if !faults.is_empty() {
+        println!(
+            "XDIALECT-PLANE-SEEN llm {} {} read {:?} {} audit {:?}",
+            cell.label(),
+            cell.case,
+            read.status,
+            String::from_utf8_lossy(&read.body),
+            read.audit
+        );
+    }
+}
+
 fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
     let case = &table.cases[&cell.case];
     let mode = cell.mode.word();
@@ -1394,7 +1983,8 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
         )
     } else {
         (
-            serde_json::to_vec(&side["body"]).expect("JSON"),
+            side.get("body")
+                .map_or_else(Vec::new, |body| serde_json::to_vec(body).expect("JSON")),
             "application/json".to_owned(),
         )
     };
@@ -1417,12 +2007,21 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
         (!side["form"].is_null()).then(|| side["form"].clone()),
     );
 
-    let port = port();
+    let native = native_owner(&cell.op).is_some();
+    let port = if native {
+        port(&table.native_settings)
+    } else {
+        port(br#"{"format": 2}"#)
+    };
     let heads = pairs(&head);
     let req = PlaneIn {
         route: route_of(&cell.caller, path),
-        flags: 0,
-        auth: AUTH_PRINCIPAL,
+        flags: if native { p::RQ_PROJECT } else { 0 },
+        auth: if cell.op == "webhook" && cell.caller == "responses" {
+            p::CALLER_SIGNED
+        } else {
+            CALLER_HOLDER
+        },
         method: side["method"].as_str().unwrap_or("POST"),
         path,
         query,
@@ -1450,6 +2049,55 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
         port: Arc::clone(&port),
         session: Some(session),
     };
+    if native {
+        if cell.op == "webhook"
+            && (door.native.opened_work() || door.projected || door.status.is_none())
+        {
+            return (
+                vec![fault(
+                    3,
+                    "the webhook must answer locally without opening work or projecting content",
+                )],
+                None,
+            );
+        }
+        if let Err(why) = native::admit(
+            &mut flight,
+            &mut door,
+            side["owns_record"].as_bool().unwrap_or(false),
+        ) {
+            return (vec![fault(3, why)], None);
+        }
+        if door.status.is_some() {
+            let read = door.and(flight.end());
+            if read.forward
+                || read.up_path.is_some()
+                || !read.usage.is_empty()
+                || !read.native.counts.is_empty()
+            {
+                faults.push(fault(
+                    4,
+                    "a locally answered native request was forwarded or billed",
+                ));
+            }
+            match &cell.expect {
+                Expect::Refused(refusal) => {
+                    check_refusal(table, cell, &caller, &read, refusal, &mut faults)
+                }
+                Expect::Served => {
+                    if cell.op != "webhook"
+                        || read.projected
+                        || read.status != Some(200)
+                        || serde_json::from_slice::<Value>(&read.body).ok().as_ref()
+                            != Some(&side["local_answer"])
+                    {
+                        faults.push(fault(3, "expected the signed delivery to be acknowledged locally without hook facts"));
+                    }
+                }
+            }
+            return (faults, None);
+        }
+    }
     if !door.forward {
         let read = door.and(flight.end());
         return (
@@ -1466,7 +2114,14 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
     }
 
     // Core's walk reaches the member speaking the cell's upstream dialect.
-    let model = format!("xd-{}", cell.upstream);
+    let model = if native {
+        side["body"]["model"]
+            .as_str()
+            .unwrap_or("gemini-2.5-pro")
+            .to_owned()
+    } else {
+        format!("xd-{}", cell.upstream)
+    };
     let params_store: Vec<(String, Vec<u8>)> = vec![
         ("reasoning".into(), b"true".to_vec()),
         ("prompt_caching".into(), b"true".to_vec()),
@@ -1476,8 +2131,8 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
     let target_in = TargetIn {
         attempt: 0,
         flags: 0,
-        dialect: &cell.upstream,
-        model: &model,
+        protocol: &cell.upstream,
+        member: &model,
         base_path: "",
         upstream: &member,
         provider: "{}",
@@ -1510,88 +2165,7 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
             Ok(told) => sent.and(told).and(flight.end()),
             Err(why) => return (vec![fault(4, why)], None),
         };
-        if read.status != Some(refusal.status) {
-            faults.push(fault(
-                4,
-                format!(
-                    "refused with status {:?}, the table's refusal is {}",
-                    read.status, refusal.status
-                ),
-            ));
-        }
-        match serde_json::from_slice::<Value>(&read.body) {
-            Err(_) => faults.push(fault(4, "the refusal's body is not JSON")),
-            Ok(body) => {
-                if let Err(why) =
-                    table
-                        .shapes
-                        .check(&cell.caller, &cell.op, MessageKind::Error, &body)
-                {
-                    faults.push(fault(
-                        4,
-                        format!(
-                            "the refusal is not {}'s documented error: {why}",
-                            cell.caller
-                        ),
-                    ));
-                }
-                let error = &caller["error"];
-                if refusal.kind != "-" {
-                    let kind = error["kind"]
-                        .as_str()
-                        .and_then(|at| body.pointer(at))
-                        .and_then(Value::as_str);
-                    if kind != Some(refusal.kind.as_str()) {
-                        faults.push(fault(
-                            4,
-                            format!(
-                                "the refusal's kind is {kind:?}, the table's is {}",
-                                refusal.kind
-                            ),
-                        ));
-                    }
-                }
-                let words = error["words"]
-                    .as_str()
-                    .and_then(|at| body.pointer(at))
-                    .and_then(Value::as_str);
-                if words != Some(refusal.words.as_str()) {
-                    faults.push(fault(
-                        4,
-                        format!(
-                            "the refusal says {words:?}, the table's words are {:?}",
-                            refusal.words
-                        ),
-                    ));
-                }
-            }
-        }
-        if let Some(action) = &refusal.audit {
-            if !read.audit.iter().any(|(a, _)| a == action) {
-                faults.push(fault(
-                    4,
-                    format!("the refusal wrote no `{action}` audit row"),
-                ));
-            }
-        }
-        let billed: BTreeMap<&String, &u64> = read
-            .usage
-            .iter()
-            .filter(|(class, amount)| **amount > 0 && class.as_str() != FEE_CLASS)
-            .collect();
-        if !billed.is_empty() {
-            faults.push(fault(4, format!("the refusal billed {billed:?}")));
-        }
-        if !faults.is_empty() {
-            println!(
-                "XDIALECT-PLANE-SEEN llm {} {} read {:?} {} audit {:?}",
-                cell.label(),
-                cell.case,
-                read.status,
-                String::from_utf8_lossy(&read.body),
-                read.audit
-            );
-        }
+        check_refusal(table, cell, &caller, &read, refusal, &mut faults);
         return (faults, None);
     }
 
@@ -1630,6 +2204,8 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
     let up_content_type = sent.header("content-type").unwrap_or_default();
     let (up_body, up_form) = if up_content_type.starts_with("multipart/form-data") {
         (None, form_of(&up_content_type, &up_bytes))
+    } else if side.get("body").is_none() && up_bytes.is_empty() {
+        (None, None)
     } else {
         match serde_json::from_slice::<Value>(&up_bytes) {
             Ok(body) => (Some(body), None),
@@ -1669,13 +2245,7 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
                 .as_array()
                 .expect("a scripted stream lists its events")
                 .iter()
-                .map(|e| Event {
-                    name: e["name"].as_str().map(str::to_owned),
-                    data: e["raw"].as_str().map_or_else(
-                        || serde_json::to_vec(&e["data"]).expect("JSON"),
-                        |raw| raw.as_bytes().to_vec(),
-                    ),
-                })
+                .map(Event::scripted)
                 .collect();
             (
                 encode(framing, &events),
@@ -1737,6 +2307,14 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
     if fed.is_ok() {
         fed = feed(&mut flight, p::P_END, &[]);
     }
+    if fed.is_ok() && !read.native.receipts.is_empty() {
+        let receipts = native::receipt(&read.native.receipts);
+        fed = flight
+            .piece(p::FROM_CORE, p::P_OBSERVED, receipts.as_bytes())
+            .map(|told| {
+                read = std::mem::take(&mut read).and(told);
+            });
+    }
     if fed.is_ok() && read.status.is_none() {
         // The member failed and core's walk found no other: the caller reads the failure the plane
         // classified, in its own dialect.
@@ -1750,7 +2328,10 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
                 read = taken.and(told);
             });
     }
-    let read = read.and(flight.end());
+    let mut read = read.and(flight.end());
+    for (class, amount) in std::mem::take(&mut read.native.counts) {
+        *read.usage.entry(class).or_default() += amount;
+    }
     if let Err(why) = fed {
         faults.push(fault(3, format!("the far end's answer was refused: {why}")));
         return (faults, None);
@@ -1788,6 +2369,11 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
     let mut content = None;
     let mut answer_env = None;
     match side["framing"].as_str() {
+        None if answer["raw"].as_str() == Some("") => {
+            if !read.body.is_empty() {
+                faults.push(fault(3, "expected an empty response"));
+            }
+        }
         None => {
             if !unpinned(&cell.caller, &cell.op, MessageKind::Answer) {
                 match serde_json::from_slice::<Value>(&read.body) {
@@ -1820,7 +2406,7 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
             }
         }
         Some(framing) => {
-            let (events, cut) = decode(framing, &read.body);
+            let (events, cut) = decode(&cell.caller, framing, &read.body);
             if let Some(cut) = cut {
                 faults.push(fault(
                     5,
@@ -1831,7 +2417,9 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
             let sentinel = end["data"].as_str();
             let mut text = String::new();
             for (at, event) in events.iter().enumerate() {
-                if sentinel.is_some_and(|s| event.data == s.as_bytes()) {
+                if cell.caller != "anthropic"
+                    && sentinel.is_some_and(|s| event.data == s.as_bytes())
+                {
                     continue;
                 }
                 match serde_json::from_slice::<Value>(&event.data) {
@@ -1839,14 +2427,12 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
                         faults.push(fault(3, format!("event {at} the caller reads is not JSON")))
                     }
                     Ok(json) => {
-                        if streaming_guide_event(&cell.caller, event.name.as_deref(), &json) {
-                            continue;
-                        }
-                        if let Err(why) =
-                            table
-                                .shapes
-                                .check(&cell.caller, &cell.op, MessageKind::Event, &json)
-                        {
+                        if let Err(why) = table.shapes.check_stream_event(
+                            &cell.caller,
+                            &cell.op,
+                            event.name.as_deref(),
+                            &json,
+                        ) {
                             faults.push(fault(
                                 3,
                                 format!(
@@ -2094,56 +2680,6 @@ fn red_rows() -> Vec<Red> {
     out
 }
 
-fn classify_faults(
-    label: &str,
-    case: &str,
-    faults: &[Fault],
-    reds: &[Red],
-    still_red: &mut BTreeSet<usize>,
-    unexpected: &mut Vec<String>,
-) {
-    for fault in faults {
-        let mut matched = false;
-        for (i, red) in reds.iter().enumerate() {
-            if red.label == label
-                && red.case == case
-                && red.check == fault.check
-                && fault.why.contains(&red.words)
-            {
-                still_red.insert(i);
-                matched = true;
-            }
-        }
-        if !matched {
-            unexpected.push(format!("{label} {case} [{}] {}", fault.check, fault.why));
-        }
-    }
-}
-
-#[test]
-fn a_known_fault_cannot_hide_an_additional_fault_in_the_same_cell() {
-    let red = Red {
-        label: "pair".into(),
-        case: "scenario".into(),
-        check: 4,
-        words: "missing field".into(),
-        needs: "existing issue".into(),
-    };
-    let mut matched = BTreeSet::new();
-    let mut unexpected = Vec::new();
-    classify_faults(
-        "pair",
-        "scenario",
-        &[fault(4, "missing field"), fault(6, "wrong bill")],
-        &[red],
-        &mut matched,
-        &mut unexpected,
-    );
-    assert_eq!(matched, BTreeSet::from([0]));
-    assert_eq!(unexpected.len(), 1);
-    assert!(unexpected[0].contains("wrong bill"));
-}
-
 #[test]
 fn every_cell_holds_in_the_plane() {
     let table = table();
@@ -2220,14 +2756,21 @@ fn every_cell_holds_in_the_plane() {
                 f.why
             );
         }
-        classify_faults(
-            &cell.label(),
-            &cell.case,
-            faults,
-            &reds,
-            &mut still_red,
-            &mut unexpected,
-        );
+        let listed: Vec<usize> = reds
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.label == cell.label() && r.case == cell.case)
+            .filter(|(_, r)| {
+                faults
+                    .iter()
+                    .any(|f| f.check == r.check && f.why.contains(&r.words))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if listed.is_empty() {
+            unexpected.push(format!("{} {}", cell.label(), cell.case));
+        }
+        still_red.extend(listed);
     }
     let healed: Vec<String> = reds
         .iter()

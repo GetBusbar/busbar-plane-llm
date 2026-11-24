@@ -18,6 +18,7 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 #![deny(missing_docs)]
 
+use codec::ir::calendar;
 #[allow(
     missing_docs,
     reason = "the dialect codecs are crate-internal; their items document the wire, not an API"
@@ -29,12 +30,13 @@ mod discovery;
 mod exchange;
 mod host;
 mod migrate;
+mod narrate;
 mod observations;
 mod options;
 mod plane;
 mod pools;
 mod refusal;
-mod route_record;
+use codec::ir::route_record;
 mod sdk;
 mod settings;
 
@@ -61,6 +63,10 @@ mod settings_schema_tests;
 #[cfg(test)]
 #[path = "tests/pools_block.rs"]
 mod pools_block;
+
+#[cfg(test)]
+#[path = "tests/model_names_no_protocol.rs"]
+mod model_names_no_protocol;
 
 #[cfg(test)]
 #[path = "tests/alloc_gate.rs"]
@@ -193,6 +199,10 @@ mod regression_relay_over_cap_leaf_billing;
 #[cfg(test)]
 #[path = "tests/relay_over_cap_titan.rs"]
 mod regression_relay_over_cap_titan;
+
+#[cfg(test)]
+#[path = "tests/output_document.rs"]
+mod regression_output_document;
 
 #[cfg(test)]
 #[path = "tests/reported_model.rs"]

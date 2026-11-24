@@ -511,6 +511,135 @@ fn embeddings_taps_usage_and_extract_usage_reads_prompt_tokens() {
 }
 
 #[test]
+fn embeddings_stated_total_and_prompt_survive_billing_and_openai_projection() {
+    use crate::codec::ir::open_class::UNITEMIZED_TOKENS_CLASS;
+    use busbar_contract::Count;
+
+    for (source, prompt, total, input, gap, refused) in [
+        (json!({}), json!(0), json!(0), None, None, false),
+        (
+            json!({"total_tokens":12}),
+            json!(0),
+            json!(12),
+            None,
+            Some("12"),
+            false,
+        ),
+        (
+            json!({"prompt_tokens":3.5}),
+            json!(3.5),
+            json!(3.5),
+            Some("3.5"),
+            None,
+            false,
+        ),
+        (
+            json!({"prompt_tokens":5,"total_tokens":5}),
+            json!(5),
+            json!(5),
+            Some("5"),
+            None,
+            false,
+        ),
+        (
+            json!({"prompt_tokens":3.5,"total_tokens":5.625}),
+            json!(3.5),
+            json!(5.625),
+            Some("3.5"),
+            Some("2.125"),
+            false,
+        ),
+        (
+            json!({"prompt_tokens":5,"total_tokens":2}),
+            json!(5),
+            json!(2),
+            Some("5"),
+            None,
+            false,
+        ),
+        (
+            json!({"prompt_tokens":"5","total_tokens":12}),
+            Value::Null,
+            json!(12),
+            None,
+            None,
+            true,
+        ),
+        (
+            json!({"prompt_tokens":5,"total_tokens":"12"}),
+            json!(5),
+            Value::Null,
+            Some("5"),
+            None,
+            true,
+        ),
+        (
+            json!({"total_tokens":"12"}),
+            json!(0),
+            Value::Null,
+            None,
+            None,
+            true,
+        ),
+    ] {
+        let wire =
+            serde_json::to_vec(&json!({"data":[{"index":0,"embedding":[0.5]}],"usage":source}))
+                .unwrap();
+        let response = super::read_embeddings_response(&wire).expect("read embedding");
+        let tokens = response.usage.as_ref().unwrap();
+        assert_eq!(
+            OpenAiEmbeddings
+                .extract_usage(crate::codec::test_host::HOST, "openai", &wire)
+                .unwrap()
+                .as_ref(),
+            Some(tokens)
+        );
+        assert_eq!(
+            OpenAiEmbeddings.recover_response_billing(crate::codec::test_host::HOST, &wire),
+            response.billing()
+        );
+        let expected: BTreeMap<_, _> = [("input", input), (UNITEMIZED_TOKENS_CLASS, gap)]
+            .into_iter()
+            .filter_map(|(class, amount)| {
+                amount.map(|a| (class.to_owned(), Count::parse(a).unwrap()))
+            })
+            .collect();
+        assert_eq!(tokens.exact_counts.as_ref(), Some(&expected), "{source}");
+        assert_eq!(!tokens.refused_counts.is_empty(), refused, "{source}");
+        let written = super::write_embeddings_response(&response);
+        let parsed: Value = serde_json::from_slice(&written.bytes).unwrap();
+        assert_eq!(
+            parsed["usage"],
+            json!({"prompt_tokens":prompt,"total_tokens":total}),
+            "{source}"
+        );
+    }
+
+    let missing = super::read_embeddings_response(br#"{"data":[]}"#).unwrap();
+    assert!(missing.billing().is_none());
+    let written = super::write_embeddings_response(&missing);
+    assert!(serde_json::from_slice::<Value>(&written.bytes)
+        .unwrap()
+        .get("usage")
+        .is_none());
+}
+
+#[test]
+fn embeddings_writer_accepts_legacy_whole_token_usage() {
+    let response = EmbeddingsResp {
+        usage: Some(busbar_contract::billing::TokenUsage {
+            input: 7,
+            output: 2,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let wire = super::write_embeddings_response(&response);
+    let parsed: Value = serde_json::from_slice(&wire.bytes).unwrap();
+    assert_eq!(parsed["usage"], json!({"prompt_tokens":7,"total_tokens":9}));
+}
+
+#[test]
 fn transcription_taps_usage_in_its_own_dialect() {
     assert!(OpenAiTranscription.taps_usage());
     let tokens = br#"{"text":"hi","usage":{"type":"tokens","input_tokens":14,"output_tokens":3,"total_tokens":17}}"#;
@@ -751,6 +880,74 @@ fn image_response_usage_bills_its_stated_tokens() {
     .expect("the tap reads the body")
     .expect("the tap reads the answer");
     assert_eq!((tapped.input, tapped.output), (20, 10));
+}
+
+#[test]
+fn transcription_stated_total_is_shared_by_native_billing_and_translated_usage() {
+    use crate::codec::ir::open_class::UNITEMIZED_TOKENS_CLASS;
+    use crate::codec::leaf_codec::transcription_write_response;
+    use busbar_contract::Count;
+
+    for (source_total, expected_wire_total, exact_gap) in [
+        (Some(json!(19.125)), json!(19.125), Some("1.125")),
+        (Some(json!(0)), json!(0), None),
+        (Some(json!("19")), Value::Null, None),
+        (None, json!(18), None),
+    ] {
+        let mut body = json!({"text": "hi",
+            "usage": {"type": "tokens", "input_tokens": 11, "output_tokens": 7}});
+        if let Some(total) = source_total {
+            body["usage"]["total_tokens"] = total;
+        }
+        let wire = serde_json::to_vec(&body).unwrap();
+        let response = super::read_transcription_response(&wire).expect("read transcription");
+        let tapped = crate::codec::cells::OperationHandler::recover_response_billing(
+            &super::OpenAiTranscription,
+            crate::codec::test_host::HOST,
+            &wire,
+        );
+        assert_eq!(tapped, response.billing());
+        let Some(Billing::Tokens(tokens)) = tapped else {
+            panic!("token billing expected");
+        };
+        let exact = tokens.exact_counts.unwrap();
+        assert_eq!(exact.get("input"), Some(&Count::from(11_u64)));
+        assert_eq!(exact.get("output"), Some(&Count::from(7_u64)));
+        assert_eq!(
+            exact.get(UNITEMIZED_TOKENS_CLASS).copied(),
+            exact_gap.map(|gap| Count::parse(gap).unwrap())
+        );
+        assert_eq!(
+            !tokens.refused_counts.is_empty(),
+            expected_wire_total.is_null()
+        );
+
+        for (protocol, usage, input, output, total) in [
+            (
+                "openai",
+                "usage",
+                "input_tokens",
+                "output_tokens",
+                "total_tokens",
+            ),
+            (
+                "gemini",
+                "usageMetadata",
+                "promptTokenCount",
+                "candidatesTokenCount",
+                "totalTokenCount",
+            ),
+        ] {
+            let response_wire = transcription_write_response(protocol, &response);
+            let answer: Value = serde_json::from_slice(&response_wire.bytes).unwrap();
+            assert_eq!(answer[usage][input], 11, "{protocol}: {answer}");
+            assert_eq!(answer[usage][output], 7, "{protocol}: {answer}");
+            assert_eq!(
+                answer[usage][total], expected_wire_total,
+                "{protocol}: {answer}"
+            );
+        }
+    }
 }
 
 /// RED at cae831d: `read_image_usage` (`openai_chat/handler.rs:1136-1145`) reads the counts into

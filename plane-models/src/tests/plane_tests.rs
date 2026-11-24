@@ -158,6 +158,51 @@ fn an_exact_count_keeps_its_fraction_and_one_out_of_range_is_refused() {
 }
 
 #[test]
+fn authoritative_usage_withdraws_the_prior_floor_at_its_own_source() {
+    use busbar_contract::Count;
+
+    let mut keys = BTreeMap::new();
+    let floor = Units {
+        tokens_in: 5,
+        floor: true,
+        ..Units::default()
+    };
+    let exact = Units {
+        exact_counts: Some(std::sync::Arc::new(BTreeMap::from([(
+            "input".to_owned(),
+            Count::parse("3.5").unwrap(),
+        )]))),
+        ..Units::default()
+    };
+    let units = |rows: Vec<UsageRow>| {
+        rows.into_iter()
+            .filter(|r| r.class == "input")
+            .map(|r| (r.amount, r.scale, r.source))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        units(reconcile_usage_rows(&mut keys, Some(&floor), UsageUpdate::Retain).0),
+        [(5, 0, plane::SRC_FLOOR)]
+    );
+    let after = [
+        (3_500_000, 6, plane::SRC_REPORTED),
+        (0, 0, plane::SRC_FLOOR),
+    ];
+    let (rows, decreases) = reconcile_usage_rows(&mut keys, Some(&exact), UsageUpdate::Snapshot);
+    assert!(decreases);
+    assert_eq!(units(rows), after);
+    assert_eq!(units(final_usage_rows(Some(&exact), &keys)), after);
+    let (rows, decreases) = reconcile_usage_rows(&mut keys, None, UsageUpdate::Refund);
+    assert!(decreases);
+    assert_eq!(units(rows), [(0, 0, plane::SRC_REPORTED)]);
+    let mut final_rows = units(final_usage_rows(None, &keys));
+    let mut expected = [(0, 0, plane::SRC_FLOOR), (0, 0, plane::SRC_REPORTED)];
+    final_rows.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(final_rows, expected);
+}
+
+#[test]
 fn the_far_ends_head_reads_its_status_fields_and_retry_advice() {
     let mut head = Reply::new();
     head.put_pod(rtag::H_STATUS, &U32Rec { value: 429, _r: 0 })
@@ -178,6 +223,25 @@ fn the_far_ends_head_reads_its_status_fields_and_retry_advice() {
         head_of(no_status.as_bytes()).is_err(),
         "a head with no status is the far end's protocol failure"
     );
+}
+
+#[test]
+fn retry_after_http_dates_apply_the_gregorian_month_bounds() {
+    for (date, expected) in [
+        ("Tue, 29 Feb 2000 00:00:00 GMT", Some(951_782_400)),
+        ("Thu, 29 Feb 2024 00:00:00 GMT", Some(1_709_164_800)),
+        ("Mon, 29 Feb 2100 00:00:00 GMT", None),
+        ("Tue, 30 Feb 2024 00:00:00 GMT", None),
+        ("Fri, 31 Apr 2026 00:00:00 GMT", None),
+    ] {
+        let mut head = Reply::new();
+        head.put_pod(rtag::H_STATUS, &U32Rec { value: 429, _r: 0 })
+            .unwrap();
+        head.put_pair(rtag::PAIR, "Retry-After", date.as_bytes())
+            .unwrap();
+        let read = head_of(head.as_bytes()).unwrap();
+        assert_eq!(read.retry_at_unix, expected, "{date}");
+    }
 }
 
 #[test]
@@ -341,9 +405,74 @@ fn chat_declares_its_capabilities() {
 #[test]
 fn count_tokens_states_no_usage_and_no_fee_on_the_unit_it_opens() {
     assert!(!route_bills(id::COUNT_TOKENS), "a count is never billed");
+    assert!(
+        !route_bills(id::BEDROCK_COUNT_TOKENS),
+        "a Bedrock count is never billed"
+    );
     assert!(route_bills(id::MESSAGES), "a message bills");
     assert!(route_bills(id::NAMED) && route_bills(id::MODERATIONS));
     assert!(!route_bills(id::CATALOG), "a listing opens no unit");
     let undeclared = describe::ROUTES.iter().map(|r| r.id).max().unwrap_or(0) + 1;
     assert!(route_bills(undeclared), "an undeclared route keeps billing");
+}
+
+/// GENERIC-MEMBERS L4: a size refusal (FC_CONTEXT_LENGTH, the walk goes on) raises the need
+/// `context_max=<the refused window + 1>`, so core's capacity rule skips every later member whose window is
+/// not larger. A member with no window raises nothing (core walks on as it did), and no other verdict or
+/// class raises a need: a relayed answer is the caller's, every other failure is not about size.
+#[test]
+fn a_size_refusal_raises_a_larger_window_for_the_later_members() {
+    use busbar_plugin_abi::plane::{
+        ATT_HARD, ATT_OK, ATT_RELAY, ATT_RETRY, FC_CLIENT, FC_CONTEXT_LENGTH, FC_RATE_LIMIT,
+        FC_SERVER,
+    };
+    assert_eq!(
+        size_need(ATT_RETRY, FC_CONTEXT_LENGTH, Some(128_000)).as_deref(),
+        Some("context_max=128001")
+    );
+    assert_eq!(
+        size_need(ATT_HARD, FC_CONTEXT_LENGTH, Some(0)).as_deref(),
+        Some("context_max=1")
+    );
+    assert_eq!(size_need(ATT_RETRY, FC_CONTEXT_LENGTH, None), None);
+    for (verdict, class) in [
+        (ATT_RELAY, FC_CONTEXT_LENGTH),
+        (ATT_OK, FC_CONTEXT_LENGTH),
+        (ATT_RETRY, FC_SERVER),
+        (ATT_RETRY, FC_RATE_LIMIT),
+        (ATT_RELAY, FC_CLIENT),
+    ] {
+        assert_eq!(
+            size_need(verdict, class, Some(1000)),
+            None,
+            "{verdict} {class}"
+        );
+    }
+    // The need's name is the want key the plane declares (D_WANT_KEY), and the text is the
+    // `<want-key>=<decimal u64>` shape core reads.
+    let need = size_need(ATT_RETRY, FC_CONTEXT_LENGTH, Some(1000)).expect("a need");
+    let (name, least) = need.split_once('=').expect("name=value");
+    assert!(describe::WANT_KEYS.contains(&name));
+    assert_eq!(least.parse::<u64>(), Ok(1001));
+    // A window with no larger u64 raises nothing.
+    if usize::BITS >= 64 {
+        assert_eq!(
+            size_need(ATT_RETRY, FC_CONTEXT_LENGTH, Some(usize::MAX)),
+            None
+        );
+    }
+}
+
+/// The far end's context-length answer is still FC_CONTEXT_LENGTH with the walk going on, and that verdict
+/// is exactly the one that raises the need.
+#[test]
+fn the_context_length_verdict_is_the_one_that_raises_the_need() {
+    use busbar_plugin_abi::plane::{ATT_RETRY, FC_CONTEXT_LENGTH};
+    let (verdict, class) = (ATT_RETRY, fc_of(StatusClass::ContextLength));
+    assert_eq!(class, FC_CONTEXT_LENGTH);
+    assert_eq!(
+        class_of_disposition(Disposition::ContextLength),
+        FC_CONTEXT_LENGTH
+    );
+    assert!(size_need(verdict, class, Some(8192)).is_some());
 }

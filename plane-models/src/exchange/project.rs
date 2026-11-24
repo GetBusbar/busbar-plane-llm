@@ -18,6 +18,7 @@
     )
 )]
 
+use crate::codec::registry::{MAX_COMPLETION_TOKENS_SENTINEL, PROTO_BEDROCK, PROTO_OPENAI};
 use crate::sdk::ir::facts::{ContentItem, IrFacts, Shape, Slot};
 use crate::sdk::operation::OpVerb;
 use serde_json::Value;
@@ -28,11 +29,8 @@ use super::{decl, handler_of};
 use crate::codec::translate::TranslateCodec;
 use busbar_contract::spans;
 
-#[path = "project_raw.rs"]
-mod raw;
-
-/// The dialect whose output cap is read under `max_output_tokens`.
-const RESPONSES: &str = "responses";
+use crate::codec::ir::projection as raw;
+pub(crate) use raw::max_tokens_for;
 
 /// What a hook is shown of one arrival.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -43,8 +41,8 @@ pub struct HookView {
     pub turn_count: usize,
     /// The screenable text's characters, system included.
     pub text_chars: usize,
-    /// The request declares tools.
-    pub has_tools: bool,
+    /// Number of declared tools visible to request hooks.
+    pub tool_count: usize,
     /// The caller's output cap, saturated.
     pub max_tokens: Option<u32>,
     /// The caller asked for a stream.
@@ -59,41 +57,6 @@ pub struct HookView {
 
 /// The operation's reader refused the body.
 struct Unreadable;
-
-/// The dialect that spells its cap inside a nested config object, and where.
-const BEDROCK: &str = "bedrock";
-const BEDROCK_CAP: &str = "/inferenceConfig/maxTokens";
-
-/// The output-cap signal: the dialect's cap key (`max_output_tokens` for responses, `max_tokens` for
-/// every other) off the caller's body, saturated.
-#[must_use]
-pub fn max_tokens_for(v: &Value, dialect: &str) -> Option<u32> {
-    let key = if dialect == RESPONSES {
-        "max_output_tokens"
-    } else {
-        "max_tokens"
-    };
-    v.get(key)
-        .or_else(|| {
-            if dialect == "openai" {
-                v.get("max_completion_tokens")
-            } else {
-                None
-            }
-        })
-        .and_then(Value::as_u64)
-        .or_else(|| {
-            if dialect == BEDROCK {
-                v.pointer(BEDROCK_CAP).and_then(Value::as_u64)
-            } else if dialect == "gemini" {
-                v.pointer("/generationConfig/maxOutputTokens")
-                    .and_then(Value::as_u64)
-            } else {
-                None
-            }
-        })
-        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
-}
 
 /// The facts the operation's reader reads off `arrived`; `Ok(None)` when there is no reader or no
 /// body to read.
@@ -112,7 +75,11 @@ fn facts(arrived: &Arrived) -> Result<Option<ProjectionFacts>, Unreadable> {
                     use crate::codec::ir::{IrBlock, IrRole};
                     let complete = request.tools.is_empty()
                         && request.hosted_tools.is_empty()
-                        && request.extra.is_empty()
+                        && request.extra.keys().all(|key| {
+                            arrived.dialect == PROTO_OPENAI
+                                && key == MAX_COMPLETION_TOKENS_SENTINEL
+                                && value.get(key).is_none()
+                        })
                         && request
                             .system
                             .iter()
@@ -146,20 +113,22 @@ fn facts(arrived: &Arrived) -> Result<Option<ProjectionFacts>, Unreadable> {
         .map_err(|_| Unreadable)
 }
 
-/// One bucket's pieces joined with a newline.
-fn join(pieces: Vec<String>) -> Option<String> {
-    match pieces.len() {
-        0 => None,
-        1 => pieces.into_iter().next(),
-        _ => Some(pieces.join("\n")),
+/// Append one borrowed piece to its final prompt string. An empty first piece still counts
+/// as a piece, so a later piece retains the same newline as the wire's block sequence.
+fn append_piece(out: &mut Option<String>, piece: &str) {
+    if let Some(text) = out {
+        text.push('\n');
+        text.push_str(piece);
+    } else {
+        out.get_or_insert_with(String::new).push_str(piece);
     }
 }
 
 /// The prompt view of `ir`: the system slot's text, and one `(role, text)` entry per turn.
-fn prompt(ir: &dyn IrFacts) -> (Option<String>, Vec<(String, String)>, bool) {
-    let mut system: Vec<String> = Vec::new();
-    let mut turns: Vec<(&'static str, Vec<String>)> = Vec::new();
-    let mut complete = !ir.shape().has_tools;
+fn prompt(ir: &dyn IrFacts, has_tools: bool) -> (Option<String>, Vec<(String, String)>, bool) {
+    let mut system = None;
+    let mut turns: Vec<(String, String)> = Vec::new();
+    let mut complete = !has_tools;
     for item in ir.content() {
         complete &= matches!(
             &item,
@@ -169,29 +138,50 @@ fn prompt(ir: &dyn IrFacts) -> (Option<String>, Vec<(String, String)>, bool) {
                 ..
             }
         );
-        let piece = match &item {
-            ContentItem::Text { text, .. } => text.to_string(),
-            other => other.screenable_text().into_owned(),
-        };
+        let piece = item.screenable_text();
         match item.slot() {
-            Slot::System => system.push(piece),
+            Slot::System => append_piece(&mut system, &piece),
             slot => {
                 let i = slot.turn_index().unwrap_or(0);
                 while turns.len() <= i {
-                    turns.push((item.author(), Vec::new()));
+                    turns.push((item.author().to_string(), String::new()));
                 }
-                turns[i].1.push(piece);
+                // Terminate each piece while building the final turn text. Even an empty
+                // piece contributes its separator; unvisited gaps remain empty.
+                let text = &mut turns[i].1;
+                text.push_str(&piece);
+                text.push('\n');
             }
         }
     }
-    (
-        join(system).filter(|s| !s.is_empty()),
-        turns
-            .into_iter()
-            .map(|(role, pieces)| (role.to_string(), join(pieces).unwrap_or_default()))
-            .collect(),
-        complete,
-    )
+    for (_, text) in &mut turns {
+        // Only the final terminator is extra. Earlier ones separate the pieces,
+        // including empty pieces and pieces that already end in a newline.
+        let _ = text.pop();
+    }
+    (system.filter(|s| !s.is_empty()), turns, complete)
+}
+
+fn declared_tool_count(body: &Value, dialect: &str) -> usize {
+    if dialect == PROTO_BEDROCK {
+        return body
+            .get(crate::codec::keys::TOOL_CONFIG)
+            .and_then(|config| config.get(crate::codec::keys::TOOLS))
+            .and_then(Value::as_array)
+            .map_or(0, |entries| {
+                entries
+                    .iter()
+                    .filter(|entry| {
+                        ["toolSpec", "systemTool"]
+                            .iter()
+                            .any(|key| entry.get(*key).is_some_and(Value::is_object))
+                    })
+                    .count()
+            });
+    }
+    body.get(crate::codec::keys::TOOLS)
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len)
 }
 
 /// Project one arrival for the hooks. Never fails.
@@ -204,6 +194,10 @@ pub fn project(arrived: &Arrived) -> HookView {
         .parsed
         .as_ref()
         .and_then(|v| max_tokens_for(v, arrived.dialect));
+    let declared = arrived
+        .parsed
+        .as_ref()
+        .map_or(0, |body| declared_tool_count(body, arrived.dialect));
     let read = match facts(arrived) {
         Ok(read) => read,
 
@@ -219,7 +213,7 @@ pub fn project(arrived: &Arrived) -> HookView {
                 text_complete: false,
                 turn_count: raw.turn_count,
                 text_chars: raw.text_chars,
-                has_tools: raw.has_tools,
+                tool_count: declared,
                 max_tokens,
                 stream,
                 system: raw.system,
@@ -233,20 +227,29 @@ pub fn project(arrived: &Arrived) -> HookView {
         return HookView {
             turn_count: shape.turn_count,
             text_chars: shape.text_chars,
-            has_tools: shape.has_tools,
+            tool_count: declared.max(usize::from(shape.has_tools)),
             max_tokens,
             stream,
             ..HookView::default()
         };
     };
+    let mut view = from_ir(&*ir, normalized_complete, stream);
+    view.text_complete &= declared == 0;
+    view.tool_count = view.tool_count.max(declared);
+    view.max_tokens = max_tokens;
+    view
+}
+
+/// Project a normalized request using the same conversation and shape for every hook.
+pub(crate) fn from_ir(ir: &dyn IrFacts, normalized_complete: bool, stream: bool) -> HookView {
     let shape = ir.shape();
-    let (system, turns, complete) = prompt(&*ir);
+    let (system, turns, complete) = prompt(ir, shape.has_tools);
     HookView {
         text_complete: normalized_complete && complete && turns.len() == shape.turn_count,
         turn_count: shape.turn_count,
         text_chars: shape.text_chars,
-        has_tools: shape.has_tools,
-        max_tokens,
+        tool_count: shape.tool_count.max(usize::from(shape.has_tools)),
+        max_tokens: shape.max_tokens,
         stream,
         system,
         turns,
@@ -263,11 +266,9 @@ struct Rewrite {
 /// A rewrite as it crosses: the hook's `{messages, tools}`.
 fn read_rewrite(rewrite: &[u8]) -> Option<Rewrite> {
     let mut v: Value = serde_json::from_slice(rewrite).ok()?;
-    let mut list = |k: &str| {
-        v.get_mut(k)
-            .and_then(Value::as_array_mut)
-            .map(std::mem::take)
-            .unwrap_or_default()
+    let mut list = |k: &str| match v.get_mut(k).map(Value::take) {
+        Some(Value::Array(items)) => items,
+        _ => Vec::new(),
     };
     Some(Rewrite {
         messages: list("messages"),
@@ -300,19 +301,15 @@ pub fn apply_rewrite_keeping(
         return None;
     }
 
-    let mut set = Vec::new();
+    let mut edits = Vec::new();
     for (key, value) in obj.iter() {
         if before.get(key) != Some(value) {
-            set.push((
+            edits.push(spans::Edit::Set(
                 key.as_str(),
-                crate::codec::json::legacy::to_vec(value).ok()?,
+                crate::codec::json::legacy::to_vec(value).ok()?.into(),
             ));
         }
     }
-    let mut edits: Vec<spans::Edit<'_>> = set
-        .iter()
-        .map(|(key, raw)| spans::Edit::Set(key, raw.as_slice().into()))
-        .collect();
     edits.extend(
         before
             .keys()

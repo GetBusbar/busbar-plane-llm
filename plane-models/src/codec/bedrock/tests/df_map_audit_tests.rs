@@ -40,3 +40,84 @@ fn guardrail_content_filters_read_as_safety_verdicts() {
     assert_eq!(safety[0].category, "VIOLENCE");
     assert!(safety[0].blocked && safety[0].flagged);
 }
+
+#[test]
+fn responses_default_tier_reaches_a_bedrock_answer() {
+    let source = json!({
+      "id": "resp_xd",
+      "object": "response",
+      "created_at": 1700000000,
+      "status": "completed",
+      "error": null,
+      "incomplete_details": null,
+      "instructions": null,
+      "model": "xd-responses",
+      "tools": [],
+      "tool_choice": "auto",
+      "parallel_tool_calls": true,
+      "metadata": {},
+      "temperature": 1,
+      "top_p": 1,
+      "output": [
+        {
+          "type": "message",
+          "id": "msg_xd",
+          "status": "completed",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Teal.",
+              "annotations": [],
+              "logprobs": []
+            }
+          ]
+        }
+      ],
+      "usage": {
+        "input_tokens": 11,
+        "input_tokens_details": {
+          "cache_write_tokens": 0,
+          "cached_tokens": 0
+        },
+        "output_tokens": 7,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 18
+      },
+      "service_tier": "default"
+    });
+    let ir = protocol_for("responses")
+        .unwrap()
+        .reader()
+        .read_response(crate::codec::test_host::HOST, &source)
+        .expect("Responses answer");
+    assert_eq!(ir.usage.detail.service_tier.as_deref(), Some("standard"));
+    let out = protocol_for("bedrock")
+        .unwrap()
+        .writer()
+        .write_response(crate::codec::test_host::HOST, &ir);
+    assert_eq!(out["serviceTier"]["type"], "default");
+}
+
+#[test]
+fn gemini_safety_ratings_preserve_bedrock_verdicts_in_the_target_enum() {
+    let mut source = answer();
+    source["trace"] = json!({"guardrail":{"inputAssessment":{"g":{"contentPolicy":{"filters":[
+        {"type":"HATE","confidence":"HIGH","detected":true,"action":"BLOCKED"},
+        {"type":"MISCONDUCT","confidence":"LOW","detected":true,"action":"NONE"},
+        {"type":"VIOLENCE","confidence":"HIGH","detected":true,"action":"BLOCKED"}
+    ]}}}}});
+    let out = protocol_for("gemini")
+        .unwrap()
+        .writer()
+        .write_response(crate::codec::test_host::HOST, &read(&source));
+    assert_eq!(
+        out["candidates"][0]["safetyRatings"],
+        json!([
+            {"category":"HARM_CATEGORY_HATE_SPEECH","blocked":true,"probability":"HARM_PROBABILITY_UNSPECIFIED"},
+            {"category":"HARM_CATEGORY_UNSPECIFIED","blocked":true,"probability":"HARM_PROBABILITY_UNSPECIFIED"}
+        ])
+    );
+}

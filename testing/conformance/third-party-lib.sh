@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Shared steps of the third-party judge launchers (third-party-anthropic.sh, third-party-cohere.sh,
-# third-party-realtime.sh): they run on the conformance build machine (the conformance-product job),
+# Shared steps of the third-party judge launchers (third-party-anthropic.sh, third-party-cohere.sh, third-party-openai-sdk.sh,
+# third-party-open-responses.sh, third-party-realtime.sh, third-party-llm-comply.sh): they run on the conformance build machine (the conformance-product job),
 # where a third party's suite runs AS ITS AUTHORS PROVIDE IT. Nothing here edits a judge: a launcher
 # stages the pinned source, boots the binary under test, and gives the judge an address and a key.
 #
@@ -22,8 +22,6 @@ tp_die() { echo "third-party: $*" >&2; exit 1; }
 
 tp_setup() { # tp_setup <suite id>
   TP_SUITE=$1
-  # Offline parser/verdict regressions run through the existing conformance CI entry.
-  bash "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/tests/verdict-fixtures.sh"
   : "${CONFORMANCE_OUT:?the evidence directory}" "${BUSBAR_BIN:?the busbar binary under test}"
   [ -x "$BUSBAR_BIN" ] || tp_die "$BUSBAR_BIN is not an executable file"
   mkdir -p "$CONFORMANCE_OUT"; mkdir -p "$TP_HOME/src" 2> /dev/null || true  # absent off the conformance machine: tp_source then reads the staged bundle
@@ -64,9 +62,16 @@ tp_uv() { # tp_uv [<bundle>]: the pinned uv on PATH and its cache in the job's t
   export PATH UV_CACHE_DIR="${UV_CACHE_DIR:-${TMPDIR:-/tmp}/busbar-third-party-uv-cache}"
 }
 
-tp_wait_http() { # tp_wait_http <url> <seconds>: any HTTP status counts as up
-  local i
+tp_wait_http() { # tp_wait_http <url> <seconds> [<container>]: any HTTP status counts as up
+  # With <container>, a container that is no longer running (it exited, or --rm removed it) fails at once: waiting out
+  # the timeout for a listener that cannot come up only burns the job (plane-llm 38522: every suite waited 60 s on an
+  # engine that had refused its config and exited).
+  local i st
   for i in $(seq 1 "$2"); do
+    if [ -n "${3:-}" ]; then
+      st=$(docker inspect -f "{{.State.Running}}" "$3" 2> /dev/null || true)
+      [ "$st" = true ] || { echo "third-party: container $3 is not running (${st:-gone}); not waiting for $1" >&2; return 1; }
+    fi
     [ "$(curl -s -o /dev/null -w '%{http_code}' "$1" || true)" != 000 ] && return 0
     sleep 1
   done
@@ -85,6 +90,11 @@ tp_engine() { # tp_engine <name> <data port> <admin port> <providers.yaml text> 
   ( umask 077; printf '%s' "$TP_ADMIN_TOKEN" > "$w/operator-token" )
   asha=$(printf '%s' "$TP_ADMIN_TOKEN" | sha256sum | cut -c1-64)
   printf '%s\n' "$providers" > "$w/providers.yaml"
+  local cors="" chain="[keys]"
+  if [[ -n ${TP_BROWSER_ORIGIN:-} ]]; then
+    cors="  cors: { module: cors, settings: { allowed_origins: ['$TP_BROWSER_ORIGIN'], allow_methods: [POST], allow_headers: [authorization, content-type], expose_headers: [x-vercel-ai-ui-message-stream] } }"
+    chain="[cors, keys]"
+  fi
   cat > "$w/config.yaml" << EOF
 config_version: 1
 providers_file: "/work/providers.yaml"
@@ -95,9 +105,10 @@ admin_listen_insecure_transport: { accept: [plaintext], reason: "loopback confor
 store: { module: memory }
 public_url: "http://127.0.0.1:$data"
 identity-providers:
+$cors
   admin-tokens: { module: admin-tokens, settings: { sha256: "$asha" } }
 auth:
-  chain: [keys]
+  chain: $chain
   signing_key: { file: "/work/signing.key" }
   admin_auth: [admin-tokens]
 groups:
@@ -111,7 +122,33 @@ EOF
   # no --validate: it does not open the secret instances a provider key needs; a refused config shows at boot
   "${run[@]}" -d --name "$cn" "$TP_ENGINE_IMAGE" /busbar > /dev/null
   TP_CONTAINERS="$TP_CONTAINERS $cn"
-  tp_wait_http "http://127.0.0.1:$data/livez" 60 || { docker logs "$cn" 2>&1 | tail -30 >&2; tp_die "the binary did not come up"; }
+  tp_wait_http "http://127.0.0.1:$data/livez" 60 "$cn" || { docker logs "$cn" 2>&1 | tail -30 >&2; tp_die "the binary did not come up"; }
+}
+
+tp_pools() { # tp_pools <provider> <pool>[=<upstream model>] ...: the 1.6 model plane section in TP_POOLS, its grant in TP_GRANT
+  # The one shape every launcher writes (plane-llm docs/configuration.md; busbar-release drive.rs beranekio_blocks, the
+  # passing llm-openai subject): everything under the root `pools:` (1.6 has no root `models:` or `llm:`), the plane's
+  # acceptance of the plaintext loopback upstream, the lanes under `pools.models`, and one pool row per model the judge
+  # sends, whose one member is the lane `<pool>-lane` at <provider> sending <upstream model> (default: the pool name) on
+  # the wire. TP_GRANT is those pool names as JSON strings, comma-separated, for the caller key's `allowed_pools`. A
+  # launcher appends further keys of the section (`default_models:`) at two spaces of indent.
+  local provider=$1 a pool up lanes="" rows=""; shift
+  TP_GRANT=""
+  for a in "$@"; do
+    pool=${a%%=*}; up=${a#*=}
+    lanes="$lanes
+    $pool-lane:
+      provider: $provider
+      max_concurrent: 50
+      upstream_model: \"$up\""
+    rows="$rows
+  \"$pool\":
+    members: [{ model: $pool-lane }]"
+    TP_GRANT="$TP_GRANT${TP_GRANT:+,}\"$pool\""
+  done
+  TP_POOLS="pools:
+  insecure_transport: { accept: plaintext, reason: \"loopback conformance upstream\" }
+  models:$lanes$rows"
 }
 
 tp_mint() { # tp_mint <admin port> <json body>: the caller key on stdout
@@ -119,17 +156,17 @@ tp_mint() { # tp_mint <admin port> <json body>: the caller key on stdout
     "http://127.0.0.1:$1/api/v1/admin/keys" | sed -n 's/.*"token"[ ]*:[ ]*"\([^"]*\)".*/\1/p'
 }
 
-tp_nginx() { # tp_nginx <name> <conf file>: the harness proxy (the pinned image, host network)
+tp_nginx() { # tp_nginx <name> <conf file>: the harness proxy (the pinned image, host network); its container in TP_NGINX_LAST
   local cn="tp-nginx-$1-$TP_PORT_BASE"
   docker run -d --rm --name "$cn" --network host -v "$2:/etc/nginx/nginx.conf:ro" "$TP_NGINX_IMAGE" > /dev/null
-  TP_CONTAINERS="$TP_CONTAINERS $cn"
+  TP_CONTAINERS="$TP_CONTAINERS $cn"; TP_NGINX_LAST=$cn
 }
 
 tp_nginx_404() { # tp_nginx_404 <port>: the negative-control peer, which answers 404 to every call
   local f="$TP_W/nginx-404-$1.conf"
   printf 'worker_processes 1;\npid /tmp/nginx-404-%s.pid;\nevents { worker_connections 64; }\nhttp { access_log off; server { listen 127.0.0.1:%s; location / { return 404; } } }\n' "$1" "$1" > "$f"
   tp_nginx "404-$1" "$f"
-  tp_wait_http "http://127.0.0.1:$1/" 30 || tp_die "the 404 peer did not come up"
+  tp_wait_http "http://127.0.0.1:$1/" 30 "$TP_NGINX_LAST" || tp_die "the 404 peer did not come up"
 }
 
 tp_verdict() { # tp_verdict <pass|fail|not-run> <armed true|false> <reason, no quotes>
@@ -156,7 +193,13 @@ tp_pytest_count() { # tp_pytest_count <log>: "<passed> <failed+errors> <skipped>
 # unmodified from its own source with its own go.mod (the pinned golang image on the host network is the toolchain).
 TP_BERANEKIO_REF=65fbb9b836e8f3ce417d10bca1b06a8a789eb528
 TP_BERANEKIO_SHA256=5a9c223879739cd9f1383ca9ba9e509d634ccbb661fef0de8c286f899357f09b
-tp_beranekio() { # builds $TP_HOME/beranekio/{tester,mock}
+tp_beranekio() { # builds $TP_HOME/beranekio/{tester,mock} once, one builder at a time: the CI conformance job runs a
+  # repository's suites in parallel (busbar-release ci/conformance.yml) and four of them share this build directory.
+  mkdir -p "$TP_HOME"
+  if command -v flock > /dev/null; then (flock 8 && tp_beranekio_build) 8> "$TP_HOME/beranekio.lock" || exit 1
+  else tp_beranekio_build; fi
+}
+tp_beranekio_build() {
   local d="$TP_HOME/beranekio" a
   if [ -x "$d/tester" ] && [ -x "$d/mock" ] && [ "$(cat "$d/revision" 2> /dev/null)" = "$TP_BERANEKIO_REF" ]; then return 0; fi
   mkdir -p "$d/src"
@@ -175,69 +218,4 @@ tp_beranekio_mock() { # tp_beranekio_mock <port>: the tester's own mockserver, i
   "$TP_HOME/beranekio/mock" -addr "127.0.0.1:$1" > "$CONFORMANCE_OUT/mock-$1.log" 2>&1 &
   TP_PIDS="$TP_PIDS $!"
   tp_wait_http "http://127.0.0.1:$1/v1/models" 30 || tp_die "the tester's mockserver did not come up"
-}
-
-# A negative leg must execute the same nonempty selection, with at least one
-# genuine failure. Existing launcher policy permits skips, but never passes.
-tp_negative_complete() { # expected passed failed skipped total
-  local expected=$1 p=$2 f=$3 s=$4 t=$5 n
-  for n in "$expected" "$p" "$f" "$s" "$t"; do [[ "$n" =~ ^[0-9]+$ ]] || return 1; done
-  [ "$expected" -gt 0 ] && [ "$t" -eq "$expected" ] && [ "$p" -eq 0 ] && [ "$f" -gt 0 ] && [ "$((p + f + s))" -eq "$t" ]
-}
-
-tp_roster_matches() { # newline-separated expected IDs, actual IDs; duplicate/missing IDs fail closed
-  local expected actual
-  [ -n "$1" ] && [ -n "$2" ] || return 1
-  expected=$(printf '%s\n' "$1" | LC_ALL=C sort)
-  actual=$(printf '%s\n' "$2" | LC_ALL=C sort)
-  [ "$expected" = "$actual" ] &&
-    [ "$expected" = "$(printf '%s\n' "$1" | LC_ALL=C sort -u)" ] &&
-    ! printf '%s\n' "$expected" | awk 'length($0) == 0 { found = 1 } END { exit !found }'
-}
-
-tp_failed_rows() { # failure status [TSV file]; unlike grep, empty selection succeeds under pipefail
-  awk -F '\t' -v status="$1" '$1 == status' "${2:--}"
-}
-
-tp_pytest_failed_count() { # stdin: only test failures, not collection/setup errors
-  sed 's/\x1b\[[0-9;]*m//g' | awk '!done && /^=+ .* in [0-9.]+s/ {
-    for (i = 2; i <= NF; i++) if ($i ~ /^failed,?$/) { print $(i-1); found = 1; break }
-    if (!found) print 0; done = 1
-  } END { if (!done) print 0 }'
-}
-
-tp_pytest_roster() { # first selected pytest run only; -rA summary IDs
-  sed 's/\x1b\[[0-9;]*m//g' "$1" | awk '
-    /^=+ .* in [0-9.]+s/ { done = 1 }
-    !done && /^(PASSED|FAILED|ERROR|XFAIL|XPASS) tests\// { print $2 }'
-}
-
-tp_pytest_negative() { # control-log negative-log expected passed failed+errors skipped total
-  local control=$1 negative=$2 expected=$3 p=$4 f=$5 s=$6 t=$7 real
-  tp_negative_complete "$expected" "$p" "$f" "$s" "$t" || return 1
-  real=$(tp_pytest_failed_count < "$negative")
-  [ "$real" -gt 0 ] && [ "$real" -eq "$f" ] || return 1
-  # Pytest's skipped summary reports a source location, not the parametrized
-  # node ID. Preserve the existing skip policy using count equality in that case.
-  if [ "$s" -eq 0 ]; then
-    tp_roster_complete "$expected" "$(tp_pytest_roster "$control")" || return 1
-    tp_roster_complete "$expected" "$(tp_pytest_roster "$negative")" || return 1
-    tp_roster_matches "$(tp_pytest_roster "$control")" "$(tp_pytest_roster "$negative")"
-  fi
-}
-
-tp_roster_complete() { # expected count, newline-separated IDs
-  local count
-  tp_roster_matches "$2" "$2" || return 1
-  count=$(printf '%s\n' "$2" | awk 'END { print NR }')
-  [ "$count" -eq "$1" ]
-}
-
-tp_status_counts() { # passed failed skipped TSV-file; rows must agree with the tool's summary
-  awk -F '\t' -v p="$1" -v f="$2" -v s="$3" '
-    $1 == "pass" || $1 == "passed" { pp++; next }
-    $1 == "fail" || $1 == "failed" { ff++; next }
-    $1 == "skip" || $1 == "skipped" { ss++; next }
-    { invalid = 1 }
-    END { exit (invalid || pp != p || ff != f || ss != s) }' "$4"
 }

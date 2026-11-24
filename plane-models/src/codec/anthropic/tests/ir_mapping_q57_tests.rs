@@ -18,6 +18,7 @@ fn prepared(ingress: &'static str, body: &Value) -> crate::codec::ir::IrRequest 
     super::super::chat_handle::chat_prepare_for_egress(
         &mut req,
         &crate::codec::egress_prep::EgressPrep {
+            ingress_audio_translation: false,
             thought_signature_fill: false,
             ingress_protocol: ingress,
             egress_requires_max_tokens: true,
@@ -74,7 +75,7 @@ fn xresp(egress: &str, ingress: &'static str, body: &Value) -> Value {
         .reader()
         .read_response(crate::codec::test_host::HOST, body)
         .expect("response reads");
-    super::super::chat_handle::chat_prepare_for_ingress(&mut resp, ingress, 1_752_000_000);
+    super::super::chat_handle::chat_prepare_for_ingress(&mut resp, ingress, 1_752_000_000).unwrap();
     ingress_p
         .writer()
         .write_response(crate::codec::test_host::HOST, &resp)
@@ -811,6 +812,75 @@ fn native_structured_output_lane_drops_schema_less_json_and_reports_it() {
     assert!(!w
         .dropped_egress_controls_for_lane(&ir, &native)
         .contains(&"response_format"));
+}
+
+#[test]
+fn native_structured_output_warns_once_when_explicit_additional_properties_are_lost() {
+    use crate::codec::drops::{scope, Direction, Seam};
+    use crate::codec_diagnostics::{diagnostic_texts, warnings};
+
+    let body = json!({
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "hi"}],
+        "response_format": {"type": "json_schema", "json_schema": {"name": "out",
+            "schema": {"type": "object", "properties": {
+                "dictionary": {"type": "object"},
+                "closed": {"type": "object", "additionalProperties": false}
+            }}}
+        }
+    });
+    let seam = Seam {
+        direction: Direction::Request,
+        ingress: "openai",
+        egress: "anthropic",
+    };
+    let schema_path = "/response_format/json_schema/schema";
+    let out_schema_path = "/output_config/format/schema";
+    let (control, drops) = scope(seam, || {
+        xreq_lane("openai", "anthropic", &body, &newest_lane())
+    });
+    assert!(drops.iter().all(|path| path != "response_format"));
+
+    for (root_is_open, nested_is_dictionary) in [(true, false), (false, true), (true, true)] {
+        let mut body = body.clone();
+        let schema = body.pointer_mut(schema_path).expect("response schema");
+        if root_is_open {
+            schema["additionalProperties"] = json!(true);
+        }
+        if nested_is_dictionary {
+            schema["properties"]["dictionary"]["additionalProperties"] = json!({"type": "string"});
+        }
+        let (cap, subscriber) = warnings();
+        let (out, drops) = tracing::dispatcher::with_default(&subscriber, || {
+            scope(seam, || {
+                xreq_lane("openai", "anthropic", &body, &newest_lane())
+            })
+        });
+        assert_eq!(
+            out.pointer(out_schema_path),
+            control.pointer(out_schema_path)
+        );
+        assert_eq!(
+            drops
+                .iter()
+                .filter(|path| path.as_str() == "response_format")
+                .count(),
+            1,
+            "{drops:?}"
+        );
+        let events = diagnostic_texts(&cap);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    event.contains("diag=7085")
+                        && event.contains("replacing explicit additionalProperties")
+                })
+                .count(),
+            1,
+            "{events:?}"
+        );
+    }
 }
 
 /// Every ingress JSON mode reaches the one Anthropic rule: Gemini `responseMimeType` with a

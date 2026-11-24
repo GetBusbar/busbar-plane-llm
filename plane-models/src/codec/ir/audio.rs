@@ -4,8 +4,9 @@
 //! Audio IRs, two opposite operations in one module:
 
 use crate::codec::framework::MediaBlob;
+use crate::codec::ir::StatedTokenTotal;
 use crate::sdk::ir::SourceScopedExtra;
-use busbar_contract::billing::Billing;
+use busbar_contract::billing::{Billing, TokenUsage};
 
 /// A word with start/end offsets (seconds).
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -93,12 +94,37 @@ pub struct TranscriptionResp {
     pub response_format: Option<String>,
     /// `Duration{seconds}` (whisper-1) | `Tokens` (gpt-4o-transcribe) — model-dependent.
     pub usage: Option<Billing>,
+    /// Whether a prompt constituent was refused. None means the producer supplied only billing.
+    pub prompt_counts_refused: Option<bool>,
+    /// The source's stated token total, kept independently of the billed itemized counts.
+    pub stated_token_total: StatedTokenTotal,
     pub extra: SourceScopedExtra,
 }
 
 impl TranscriptionResp {
     pub fn billing(&self) -> Option<Billing> {
         self.usage.clone()
+    }
+
+    pub(crate) fn wire_input_tokens(&self, tokens: &TokenUsage) -> serde_json::Value {
+        if self
+            .prompt_counts_refused
+            .unwrap_or(!tokens.refused_counts.is_empty())
+        {
+            return serde_json::Value::Null;
+        }
+        crate::codec::usage_count::wire_known_token_sum(
+            tokens,
+            &["input", "cache_read", "cache_write"],
+            tokens
+                .input
+                .saturating_add(tokens.cache_read.unwrap_or(0))
+                .saturating_add(tokens.cache_creation.unwrap_or(0)),
+        )
+    }
+
+    pub(crate) fn wire_total_tokens(&self, tokens: &TokenUsage) -> serde_json::Value {
+        self.stated_token_total.wire_total(tokens)
     }
 }
 
@@ -127,7 +153,7 @@ impl SpeechReq {
 
 /// The speech family's walk, this IR's answer to [`crate::sdk::ir::facts::IrFacts`]. Every caller
 /// free-text field is a [`crate::sdk::ir::facts::ContentItem::Text`]: the `input`, the
-/// `instructions` style prompt (forwarded verbatim by both writers), and each multi-speaker name.
+/// `instructions` style prompt (folded into the spoken-input prompt on Gemini), and each multi-speaker name.
 impl crate::sdk::ir::facts::IrFacts for SpeechReq {
     fn end_user(&self) -> Option<&str> {
         None

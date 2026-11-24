@@ -27,4 +27,19 @@ config: |
       xd-gemini: { provider: far-gemini, reasoning: true, prompt_caching: true }
       xd-bedrock: { provider: far-bedrock, reasoning: true, prompt_caching: true }
       xd-cohere: { provider: far-cohere, reasoning: true, prompt_caching: true }
+      gemini-2.5-pro: { provider: far-gemini }
+      gemini-2.5-flash: { provider: far-anthropic }
+      gemini-2.5-flash-lite: { provider: far-openai }
+      gemini-3.5-flash: { provider: far-responses }
+      gemini-3-flash-preview: { provider: far-bedrock }
+      gemini-flash-latest: { provider: far-cohere }
+    interactions:
+      models:
+        gemini-2.5-flash: { account_namespace: matrix, pricing_modes: [standard] }
+        gemini-2.5-flash-lite: { account_namespace: matrix, pricing_modes: [standard] }
+        gemini-3.5-flash: { account_namespace: matrix, pricing_modes: [standard] }
+        gemini-2.5-pro: { account_namespace: matrix, pricing_modes: [standard] }
+        gemini-3-flash-preview: { account_namespace: matrix, pricing_modes: [standard] }
+        gemini-flash-latest: { account_namespace: matrix, pricing_modes: [standard] }
+    webhooks: { openai_responses: true }
     insecure_transport: { accept: plaintext, reason: "loopback scripted far ends of the cross-dialect table" }

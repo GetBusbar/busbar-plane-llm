@@ -22,6 +22,7 @@ fn shaping() -> Shaping {
     Shaping::from_settings(&tree::shared(&json!({
         "providers": {
             "oai": { "protocol": "openai", "base_url": "https://api.example" },
+            "responses": { "protocol": "responses", "base_url": "https://api.example" },
             "ant": { "protocol": "anthropic", "base_url": "https://anthropic.example" },
             "ant-key": { "protocol": "anthropic", "base_url": "https://az.example", "auth": "api-key" },
             "ant-bearer": { "protocol": "anthropic", "base_url": "https://b.example", "auth": "bearer" },
@@ -30,6 +31,7 @@ fn shaping() -> Shaping {
         },
         "models": {
             "gpt": { "provider": "oai" },
+            "resp-model": { "provider": "responses" },
             "gpt-alias": { "provider": "oai", "upstream_model": "gpt-4o" },
             "claude": { "provider": "ant", "default_max_tokens": 321 },
             "claude-key": { "provider": "ant-key", "default_max_tokens": 321 },
@@ -103,16 +105,15 @@ fn the_wire_model_is_written_when_it_differs() {
 }
 
 #[test]
-fn relay_rewrites_an_alias_for_mixed_case_json_media_types() {
-    let h = head(&[("content-type", "Application/JSON; charset=utf-8")]);
-    let a = arrived(
+fn mixed_case_json_content_type_still_rewrites_the_wire_model() {
+    let head = head(&[("content-type", "Application/JSON; charset=utf-8")]);
+    let arrival = arrived(
         "/v1/chat/completions",
-        &h,
+        &head,
         r#"{"model":"gpt-alias","messages":[]}"#,
     );
-    let r = build(HOST, &a, &h, &shaping(), "p", "gpt-alias").expect("built");
-    let v: Value = tree::read(&r.body);
-    assert_eq!(v["model"], "gpt-4o");
+    let request = build(HOST, &arrival, &head, &shaping(), "p", "gpt-alias").expect("built");
+    assert_eq!(request.body, &br#"{"model":"gpt-4o","messages":[]}"#[..]);
 }
 
 #[test]
@@ -133,6 +134,102 @@ fn a_cross_dialect_request_is_written_in_the_far_ends_dialect() {
         "the lane's own default, the far end requires one"
     );
     assert_eq!(v["messages"][0]["role"], "user");
+}
+
+#[test]
+fn chat_assistant_history_reaches_the_responses_lane_as_completed_output() {
+    let settings = Shaping::from_settings(&tree::shared(&json!({
+        "providers": {"upstream": {"protocol":"responses","base_url":"https://api.example"}},
+        "models": {"m": {"provider":"upstream"}}
+    })))
+    .expect("Responses model");
+    let headers = head(&[("content-type", "application/json")]);
+    let incoming = arrived(
+        "/v1/chat/completions",
+        &headers,
+        r#"{"model":"m","messages":[{"role":"user","content":"question"},{"role":"assistant","content":"answer"}]}"#,
+    );
+    let sent = build(HOST, &incoming, &headers, &settings, "p", "m").expect("built");
+    assert_eq!(sent.target, "/v1/responses");
+    let body: serde_json::Value = serde_json::from_slice(&sent.body).unwrap();
+    let item = &body["input"][1];
+    assert!(item["id"].as_str().unwrap().starts_with("msg_"));
+    assert_eq!(item["role"], "assistant");
+    assert_eq!(item["type"], "message");
+    assert_eq!(item["status"], "completed");
+    assert_eq!(
+        item["content"],
+        serde_json::json!([{
+            "type":"output_text", "text":"answer", "annotations":[], "logprobs":[]
+        }])
+    );
+}
+
+#[test]
+fn anthropic_cache_prewarming_requires_an_anthropic_egress() {
+    use crate::exchange::shaping::FarShape;
+    use crate::sdk::operation::OpVerb;
+    use crate::settings::{DEFAULT_MAX_TOKENS, DEFAULT_REASONING_BUDGETS};
+
+    let translate = |egress: &'static str, raw: &'static [u8], body: Option<&serde_json::Value>| {
+        translate_request(
+            HOST,
+            "anthropic",
+            "/v1/messages",
+            OpVerb::CHAT,
+            FarShape {
+                dialect: egress,
+                wire_model: "claude",
+                default_max_tokens: Some(321),
+                prompt_caching: true,
+                caps: Default::default(),
+                path_base: None,
+            },
+            DEFAULT_MAX_TOKENS,
+            DEFAULT_REASONING_BUDGETS,
+            false,
+            body,
+            "application/json",
+            raw,
+        )
+        .outcome
+    };
+    let prewarm =
+        r#"{ "model":"claude", "messages":[{"role":"user","content":"hi"}], "max_tokens":0 }"#;
+    let body = serde_json::from_str(prewarm).unwrap();
+    for parsed_body in [Some(&body), None] {
+        for egress in ["openai", "responses", "gemini", "bedrock", "cohere"] {
+            let refusal = translate(egress, prewarm.as_bytes(), parsed_body)
+                .expect_err("the request opts out of generation");
+            assert_eq!(refusal.status, 400, "{egress}");
+            assert_eq!(refusal.envelope, "anthropic");
+            assert!(refusal.message.contains("max_tokens: 0"), "{refusal:?}");
+            assert!(refusal.message.ends_with(egress), "{refusal:?}");
+            assert_eq!(refusal.audit.as_deref(), Some(refusal.message.as_ref()));
+        }
+        let native = translate("anthropic", prewarm.as_bytes(), parsed_body).expect("native relay");
+        assert!(native.pristine);
+        assert_eq!(native.bytes, prewarm.as_bytes());
+    }
+
+    for (raw, expected) in [
+        (
+            r#"{"model":"claude","messages":[{"role":"user","content":"hi"}],"max_tokens":16}"#,
+            Some(16),
+        ),
+        (
+            r#"{"model":"claude","messages":[{"role":"user","content":"hi"}]}"#,
+            None,
+        ),
+    ] {
+        let body = serde_json::from_str(raw).unwrap();
+        let translated = translate("openai", raw.as_bytes(), Some(&body)).expect("ordinary chat");
+        let body: serde_json::Value = serde_json::from_slice(&translated.bytes).unwrap();
+        assert_eq!(
+            body.get("max_tokens"),
+            expected.map(serde_json::Value::from).as_ref()
+        );
+    }
 }
 
 #[test]
@@ -417,6 +514,18 @@ fn the_callers_query_goes_out_on_a_same_dialect_attempt() {
     assert_eq!(same.target, "/v1/messages?beta=true");
     let crossed = build(HOST, &a, &h, &shaping(), "p", "gpt").expect("built");
     assert_eq!(crossed.target, "/v1/chat/completions");
+
+    let response = arrive(
+        "POST",
+        "/v1/responses?beta=true",
+        &h,
+        br#"{"model":"resp-model","input":"hello"}"#,
+        &(),
+    )
+    .expect("Responses beta arrives");
+    let native =
+        build(HOST, &response, &h, &shaping(), "p", "resp-model").expect("Responses upstream");
+    assert_eq!(native.target, "/v1/responses?beta=true");
 }
 
 /// A signed dialect's attempt carries no caller query until its signer signs the canonical query
@@ -566,11 +675,14 @@ fn no_client_header_leaves_egress_unchanged() {
 #[test]
 fn a_same_dialect_callers_fields_keep_busbars_positions() {
     let h = head(&[
-        ("user-agent", "Anthropic/Python 0.39.0"),
+        ("user-agent", "first"),
         ("accept", "application/json"),
         ("anthropic-version", "2023-06-01"),
         ("content-type", "application/json"),
         ("x-trace", "a"),
+        ("x-span", "other"),
+        ("User-Agent", "second"),
+        ("X-Trace", "a"),
         ("x-trace", "b"),
     ]);
     let body = r#"{"model":"claude","max_tokens":5,"messages":[{"role":"user","content":"hi"}]}"#;
@@ -583,12 +695,22 @@ fn a_same_dialect_callers_fields_keep_busbars_positions() {
             "anthropic-version",
             "content-type",
             "user-agent",
+            "user-agent",
             "accept",
             "x-trace",
-            "x-trace"
+            "x-trace",
+            "x-trace",
+            "x-span"
         ]
     );
-    assert_eq!(field(&r, "x-trace"), [b"a".as_slice(), b"b".as_slice()]);
+    assert_eq!(
+        field(&r, "user-agent"),
+        [b"first".as_slice(), b"second".as_slice()]
+    );
+    assert_eq!(
+        field(&r, "x-trace"),
+        [b"a".as_slice(), b"a".as_slice(), b"b".as_slice()]
+    );
 }
 
 /// THE `accept` FIELD IS BUSBAR'S OWN (1.5.5's bytes: the oracle's same-dialect cells, e.g.
@@ -652,6 +774,48 @@ fn one_lane(
 
 fn far_json(r: &FarRequest) -> Value {
     tree::read(&r.body)
+}
+
+#[test]
+fn gemini_transcription_translates_later_content_and_preserves_leading_intent() {
+    let h = head(&[("content-type", "application/json")]);
+    let s = one_lane("openai", "m", Some("whisper-1"), &[]);
+    let a = arrived(
+        "/v1beta/models/m:generateContent",
+        &h,
+        r#"{
+            "contents": [
+                {"parts":[{"text":"Translate the following audio into English text."},
+                          {"text":"Keep speaker labels."}]},
+                {"parts":[{"inlineD\u0061ta":{"mimeType":"Audio/WAV","data":"UklGRmZpeHR1cmU="}},
+                          {"text":"Keep accents."}]}
+            ]
+        }"#,
+    );
+    let far = build(HOST, &a, &h, &s, "p", "m").expect("translation comes from later content");
+    assert_eq!(far.target, "/v1/audio/translations");
+    let multipart = std::str::from_utf8(&far.body).expect("fixture audio bytes are ASCII");
+    assert!(multipart.contains("name=\"prompt\"\r\n\r\nKeep speaker labels.\nKeep accents.\r\n"));
+    assert!(multipart.contains("Content-Type: Audio/WAV\r\n\r\nRIFFfixture\r\n"));
+}
+
+#[test]
+fn gemini_transcription_declines_two_clips_only_when_translating() {
+    let h = head(&[("content-type", "application/json")]);
+    let openai = one_lane("openai", "m", Some("whisper-1"), &[]);
+    let gemini = one_lane("gemini", "m", Some("gemini-wire"), &[]);
+    let body = r#"{"contents":[
+        {"parts":[{"inlineData":{"mimeType":"Audio/WAV","data":"YQ=="}}]},
+        {"parts":[{"inline_data":{"mime_type":"audio/mpeg","data":"Yg=="}}]}
+    ]}"#;
+    let a = arrived("/v1beta/models/m:generateContent", &h, body);
+    assert_eq!(a.operation, crate::sdk::operation::OpVerb::TRANSCRIPTION);
+    let refused = build(HOST, &a, &h, &openai, "p", "m").expect_err("one-clip adapter");
+    assert_eq!((refused.status, refused.envelope), (400, "gemini"));
+
+    let far = build(HOST, &a, &h, &gemini, "p", "m").expect("native Gemini takes both clips");
+    assert_eq!(far.target, "/v1beta/models/gemini-wire%3AgenerateContent");
+    assert_eq!(far.body.as_ref(), body.as_bytes());
 }
 
 /// Rehomes `crates/busbar-llm/src/engine/tests/client_header_forwarding_tests.rs::same_dialect_anthropic_forwards_every_client_header`.
@@ -866,6 +1030,23 @@ fn every_dialects_chat_target_is_its_released_path_both_stream_intents() {
     }
 }
 
+#[test]
+fn a_native_bedrock_invoke_encodes_the_model_as_one_path_segment() {
+    let s = one_lane(
+        "bedrock",
+        "embedding",
+        Some("arn:aws:bedrock:us-east-1::foundation-model/amazon.titan-embed-text-v2:0"),
+        &[],
+    );
+    let h = head(&[("content-type", "application/json")]);
+    let a = arrived("/model/embedding/invoke", &h, r#"{"inputText":"hi"}"#);
+    let r = build(HOST, &a, &h, &s, "p", "embedding").expect("built");
+    assert_eq!(
+        r.target,
+        "/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A%3Afoundation-model%2Famazon.titan-embed-text-v2%3A0/invoke"
+    );
+}
+
 /// Rehomes `crates/busbar-llm/src/engine/tests/egress_target_tests.rs::egress_targets_honor_azure_path_override_with_query`.
 #[test]
 fn a_provider_path_with_a_query_is_the_target_verbatim() {
@@ -973,6 +1154,7 @@ fn whole_ctx<'a>(a: &'a Arrived, egress: &'a str, model: &'a str) -> WholeCtx<'a
         now_s: 1_752_000_000,
         elapsed_ms: Some(12),
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+        keeps_output: false,
     }
 }
 
@@ -1048,6 +1230,81 @@ fn a_bedrock_same_dialect_relay_carries_no_routing_members() {
     assert!(v.get("stream").is_none(), "{v}");
     assert!(v.get("messages").is_some(), "{v}");
     assert_eq!(String::from_utf8_lossy(&r.body), body);
+}
+
+#[test]
+fn bedrock_translation_omits_audio_only_turns_and_merges_surviving_turns() {
+    let h = head(&[("content-type", "application/json")]);
+    let s = one_lane("bedrock", "foo", None, &[]);
+    let audio = json!({"type":"input_audio","input_audio":{"format":"wav","data":"AAA"}});
+    let body = json!({"model":"foo","messages":[
+        {"role":"user","content":[audio.clone()]},
+        {"role":"user","content":[{"type":"text","text":"first"},audio.clone()]},
+        {"role":"assistant","content":"reply"},
+        {"role":"user","content":[audio]},
+        {"role":"assistant","content":"continue"}
+    ]});
+    let a = arrived("/v1/chat/completions", &h, &body.to_string());
+    let r = build(HOST, &a, &h, &s, "p", "foo").expect("translated");
+
+    assert_eq!(
+        far_json(&r)["messages"],
+        json!([
+            {"role":"user","content":[{"text":"first"}]},
+            {"role":"assistant","content":[{"text":"reply"},{"text":"continue"}]}
+        ])
+    );
+    assert_eq!(r.dropped_controls, ["messages[].content[]"]);
+}
+
+#[test]
+fn bedrock_translation_refuses_when_audio_is_the_only_original_message_content() {
+    let h = head(&[("content-type", "application/json")]);
+    let s = one_lane("bedrock", "foo", None, &[]);
+    let audio_turn = json!({
+        "role":"user",
+        "content":[{"type":"input_audio","input_audio":{"format":"wav","data":"AAA"}}]
+    });
+    for messages in [
+        json!([audio_turn.clone()]),
+        json!([{"role":"user","content":[]}, audio_turn]),
+    ] {
+        let body = json!({"model":"foo","messages":messages});
+        let a = arrived("/v1/chat/completions", &h, &body.to_string());
+        let (cap, subscriber) = warnings();
+        let refused = tracing::dispatcher::with_default(&subscriber, || {
+            build(HOST, &a, &h, &s, "p", "foo").expect_err("there is no representable turn")
+        });
+        assert_eq!(refused.status, 400);
+        assert_eq!(refused.envelope, "openai");
+        assert_eq!(
+            refused.audit.as_deref(),
+            Some("Bedrock Converse cannot represent any of the request's messages.")
+        );
+        let warnings = diagnostic_texts(&cap);
+        assert!(
+            warnings
+                .iter()
+                .any(|message| message.contains("dropping audio attachment on Bedrock egress")),
+            "{warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn bedrock_translation_preserves_the_fallback_for_an_originally_empty_turn() {
+    let h = head(&[("content-type", "application/json")]);
+    let s = one_lane("bedrock", "foo", None, &[]);
+    let a = arrived(
+        "/v1/chat/completions",
+        &h,
+        r#"{"model":"foo","messages":[{"role":"user","content":[]}]}"#,
+    );
+    let r = build(HOST, &a, &h, &s, "p", "foo").expect("translated");
+    assert_eq!(
+        far_json(&r)["messages"],
+        json!([{"role":"user","content":[{"text":""}]}])
+    );
 }
 
 /// Rehomes `crates/busbar-llm/src/engine/tests/ingress_integration_tests.rs::test_gemini_json_array_shim_not_leaked_cross_protocol`.
@@ -1246,6 +1503,119 @@ fn single_input_embeddings_to_gemini_are_written() {
         r#"{"model":"text-embedding-3-small","input":["alpha"]}"#,
     );
     assert!(build(HOST, &a, &h, &s, "p", "text-embedding-004").is_ok());
+}
+
+#[test]
+fn native_gemini_embedding_batch_splices_only_model_values() {
+    let h = head(&[("content-type", "application/json")]);
+    let body = r#"{
+  "requests" : [
+    {"model" : "models/emb", "content": {"parts": [{"text":"models/emb"}]}, "vendor": 1.50},
+    {"mo\u0064el":"models\/emb", "content": {"parts": [{"text":"beta"}]}, "extra":{"model":"models/emb"}}
+  ], "extra" : true
+}"#;
+    let aliased = r#"{
+  "requests" : [
+    {"model" : "models/wire", "content": {"parts": [{"text":"models/emb"}]}, "vendor": 1.50},
+    {"mo\u0064el":"models/wire", "content": {"parts": [{"text":"beta"}]}, "extra":{"model":"models/emb"}}
+  ], "extra" : true
+}"#;
+    let a = arrived("/v1beta/models/emb:batchEmbedContents", &h, body);
+    for (wire, provider, path, expected) in [
+        (
+            None,
+            &[][..],
+            "/v1beta/models/emb%3AbatchEmbedContents",
+            body,
+        ),
+        (
+            Some("wire"),
+            &[("path_base", "/custom/models")][..],
+            "/custom/models/wire%3AbatchEmbedContents",
+            aliased,
+        ),
+        (
+            Some("wire"),
+            &[("path", "/fixed/embeddings")][..],
+            "/fixed/embeddings",
+            aliased,
+        ),
+    ] {
+        let s = one_lane("gemini", "emb", wire, provider);
+        let r = build(HOST, &a, &h, &s, "p", "emb").expect("native batch");
+        assert_eq!(r.target, path);
+        assert_eq!(&r.body[..], expected.as_bytes());
+    }
+}
+
+#[test]
+fn native_gemini_embedding_batch_bounds_the_escaped_rewrite() {
+    let h = head(&[("content-type", "application/json")]);
+    let body = r#"{"requests":[{"model":"models/emb","content":{"parts":[{"text":"alpha"}]}},{"model":"models/emb","content":{"parts":[{"text":"beta"}]}}]}"#;
+    let expected = br#"{"requests":[{"model":"models/wire\"model","content":{"parts":[{"text":"alpha"}]}},{"model":"models/wire\"model","content":{"parts":[{"text":"beta"}]}}]}"#;
+    let a = arrived("/v1beta/models/emb:batchEmbedContents", &h, body);
+    let mut s = one_lane("gemini", "emb", Some(r#"wire"model"#), &[]);
+
+    let cap = expected.len() - 1;
+    assert!(body.len() < cap);
+    s.request_body_max_bytes = Some(cap);
+    let refusal = build(HOST, &a, &h, &s, "p", "emb").expect_err("rewrite exceeds the cap");
+    assert_eq!(refusal.status, 413);
+    assert_eq!(refusal.kind, crate::codec::protocol::KIND_REQUEST_TOO_LARGE);
+    assert_eq!(refusal.envelope, "gemini");
+    assert_eq!(
+        refusal.message,
+        "request body exceeds the maximum allowed size"
+    );
+
+    s.request_body_max_bytes = Some(expected.len());
+    let r = build(HOST, &a, &h, &s, "p", "emb").expect("rewrite fits at the cap");
+    assert_eq!(&r.body[..], expected);
+
+    let mut native = one_lane("gemini", "emb", None, &[]);
+    native.request_body_max_bytes = Some(body.len() - 1);
+    let r = build(HOST, &a, &h, &native, "p", "emb").expect("native passthrough");
+    assert_eq!(&r.body[..], body.as_bytes());
+}
+
+#[test]
+fn native_gemini_embedding_batch_refuses_invalid_model_resources() {
+    let h = head(&[("content-type", "application/json")]);
+    let s = one_lane("gemini", "emb", Some("wire"), &[]);
+    for (body, repeated) in [
+        (r#"{"requests":[{"model":"models/wire"}]}"#, None),
+        (r#"{"requests":[{"model":"emb"}]}"#, None),
+        (r#"{"requests":[{"model":17}]}"#, None),
+        (r#"{"requests":[{}]}"#, None),
+        (
+            r#"{"requests":[{"model":"models/emb","m\u006fdel":"models/emb"}]}"#,
+            Some("requests[].model"),
+        ),
+        (
+            r#"{"requests":[],"requ\u0065sts":[{"model":"models/emb"}]}"#,
+            Some("requests"),
+        ),
+    ] {
+        let a = arrived("/v1beta/models/emb:batchEmbedContents", &h, body);
+        let refusal = build(HOST, &a, &h, &s, "p", "emb").expect_err("invalid batch");
+        assert_eq!(refusal.status, 400);
+        assert_eq!(refusal.envelope, "gemini");
+        match repeated {
+            Some(path) => assert!(refusal.audit.is_some_and(|reason| reason.contains(path))),
+            None => assert!(refusal.message.contains("must be the resource")),
+        }
+    }
+}
+
+#[test]
+fn native_gemini_single_embedding_keeps_its_operation() {
+    let h = head(&[("content-type", "application/json")]);
+    let s = one_lane("gemini", "emb", Some("wire"), &[]);
+    let body = r#"{"content":{"parts":[{"text":"alpha"}]},"requests":[{"model":"models/emb"}]}"#;
+    let a = arrived("/v1beta/models/emb:embedContent", &h, body);
+    let r = build(HOST, &a, &h, &s, "p", "emb").expect("native embedding");
+    assert_eq!(r.target, "/v1beta/models/wire%3AembedContent");
+    assert_eq!(&r.body[..], body.as_bytes());
 }
 
 /// The seven family operations the legacy parity test walked, each with a label for the table.

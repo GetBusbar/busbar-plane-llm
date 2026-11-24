@@ -15,6 +15,7 @@ fn xreq(ingress: &'static str, egress: &str, body: &Value) -> Value {
     crate::codec::chat_handle::chat_prepare_for_egress(
         &mut req,
         &crate::codec::egress_prep::EgressPrep {
+            ingress_audio_translation: false,
             thought_signature_fill: false,
             ingress_protocol: ingress,
             egress_requires_max_tokens: egress_p.decl().is_some_and(|d| d.requires_max_tokens),
@@ -40,7 +41,7 @@ fn xresp(egress: &str, ingress: &'static str, body: &Value) -> Value {
         .reader()
         .read_response(crate::codec::test_host::HOST, body)
         .expect("read_response");
-    crate::codec::chat_handle::chat_prepare_for_ingress(&mut resp, ingress, 1_752_000_000);
+    crate::codec::chat_handle::chat_prepare_for_ingress(&mut resp, ingress, 1_752_000_000).unwrap();
     ingress_p
         .writer()
         .write_response(crate::codec::test_host::HOST, &resp)
@@ -717,4 +718,81 @@ fn gem17_generated_image_reaches_bedrock() {
         .as_array()
         .expect("content");
     assert!(content.iter().any(|b| b.get("image").is_some()), "{out}");
+}
+
+#[test]
+fn raw_gemini_tool_drop_names_the_source_member() {
+    use crate::codec::drops;
+    let body = json!({"contents": [{"role": "user", "parts": [{"text": "find"}]}],
+        "tools": [{"fileSearch": {"fileSearchStoreNames": ["fileSearchStores/example"]}}]});
+    let (out, paths) = drops::scope(
+        drops::Seam {
+            direction: drops::Direction::Request,
+            ingress: "gemini",
+            egress: "cohere",
+        },
+        || xreq("gemini", "cohere", &body),
+    );
+    assert!(out.get("tools").is_none(), "{out}");
+    assert!(
+        paths.iter().any(|path| path == "tools[].fileSearch"),
+        "{paths:?}"
+    );
+    assert!(
+        !paths.iter().any(|path| path == "tools[].type="),
+        "{paths:?}"
+    );
+}
+
+#[test]
+fn gemini_tool_result_audits_unresolvable_bedrock_video_at_its_child_path() {
+    use crate::codec::drops;
+    let body = json!({"messages": [
+        {"role":"user","content":[{"text":"question"}]},
+        {"role":"assistant","content":[{"toolUse":{"toolUseId":"call","name":"clip","input":{}}}]},
+        {"role":"user","content":[{"toolResult":{"toolUseId":"call","content":[
+            {"text":"answer"},{"video":{"format":"mp4","source":{"s3Location":{"uri":"s3://bucket/clip.mp4"}}}}
+        ]}}]}
+    ]});
+    let (out, paths) = drops::scope(
+        drops::Seam {
+            direction: drops::Direction::Request,
+            ingress: "bedrock",
+            egress: "gemini",
+        },
+        || xreq("bedrock", "gemini", &body),
+    );
+    let response = &out["contents"][2]["parts"][0]["functionResponse"];
+    assert_eq!(response["response"]["output"], "answer", "{out}");
+    assert!(response.get("parts").is_none(), "{response}");
+    assert!(
+        paths
+            .iter()
+            .any(|path| path == "messages[].content[].toolResult.content[].video"),
+        "{paths:?}"
+    );
+}
+
+#[test]
+fn duplicate_gemini_audio_rows_match_the_first_attributed_count() {
+    for (first, expected) in [
+        (json!(2), Some(2)),
+        (json!(7.0), Some(7)),
+        (json!("unknown"), None),
+    ] {
+        let rows =
+            json!([{"modality":"AUDIO","tokenCount":first},{"modality":"AUDIO","tokenCount":5}]);
+        let frame = json!({"usageMetadata":{"promptTokensDetails":rows,"candidatesTokensDetails":rows,"cacheTokensDetails":rows}});
+        let whole = super::usage::read_gemini_usage(&frame).unwrap();
+        let mut stream = super::usage::StreamUsage::default();
+        stream.observe(&frame);
+        for usage in [whole, stream.terminal_usage()] {
+            let split = usage.detail.by_modality.unwrap();
+            assert_eq!(usage.detail.input_audio_tokens, expected);
+            assert_eq!(usage.detail.output_audio_tokens, expected);
+            assert_eq!(split.input.audio, expected);
+            assert_eq!(split.output.audio, expected);
+            assert_eq!(split.cache.audio, Some(5));
+        }
+    }
 }

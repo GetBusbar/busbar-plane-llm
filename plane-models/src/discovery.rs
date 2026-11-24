@@ -65,11 +65,12 @@ fn display_name<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String
     String::deserialize(de).map(Some)
 }
 
-fn valid_label(label: &str) -> bool {
-    !label.is_empty()
-        && label.len() <= MAX_LABEL_BYTES
-        && label.trim() == label
-        && !label.chars().any(char::is_control)
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.trim() == name && !name.chars().any(char::is_control)
+}
+
+fn valid_profile_label(label: &str) -> bool {
+    label.len() <= MAX_LABEL_BYTES && valid_name(label)
 }
 
 impl Codex {
@@ -90,11 +91,11 @@ impl Codex {
         }
         let mut lookup = HashMap::default();
         for (index, profile) in self.profiles.iter().enumerate() {
-            if !valid_label(&profile.alias)
+            if !valid_profile_label(&profile.alias)
                 || profile
                     .display_name
                     .as_deref()
-                    .is_some_and(|name| !valid_label(name))
+                    .is_some_and(|name| !valid_profile_label(name))
             {
                 return Err(config_refusal("Codex profile labels require 1–256 UTF-8 bytes, no controls or surrounding whitespace"));
             }
@@ -129,7 +130,7 @@ impl Codex {
         let mut emitted = vec![false; self.profiles.len()];
         let mut models = Vec::new();
         for name in names {
-            if !valid_label(name) {
+            if !valid_name(name) {
                 return Err("the authorized model inventory contains an invalid catalog name");
             }
             if let Some(&index) = self.lookup.get(name) {
@@ -204,7 +205,7 @@ pub(crate) fn selected(
     if !version {
         return Err("Codex catalog requires exactly one client_version");
     }
-    if catalog::dialect(path, fields).is_some_and(|dialect| dialect.name != "openai") {
+    if catalog::dialect(path, fields).is_some_and(|dialect| !dialect.residual_default) {
         return Err("Codex catalog conflicts with the requested native model-list dialect");
     }
     Ok(true)

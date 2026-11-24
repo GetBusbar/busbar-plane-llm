@@ -9,11 +9,15 @@ use crate::codec::protocol::ArrayStreamFramer;
 use busbar_contract::billing::{Billing, TokenUsage};
 use serde_json::Value;
 
+#[path = "gemini_array.rs"]
+mod gemini_array;
+use gemini_array::GeminiArray;
+
 #[path = "root_usage.rs"]
 mod root_usage;
 
 use super::wire;
-use crate::codec::proto_stream::StreamTranslate;
+use crate::codec::ir::proto_stream::StreamTranslate;
 use crate::codec::usage_tail::StopKeyScanner;
 use crate::codec::DECLS;
 use crate::exchange::decl;
@@ -34,13 +38,8 @@ pub enum ContentType {
 /// 2026-10-27: busbar answers in the caller's dialect AND mode, so that caller reads its stream
 /// synthesised from the body, within one dialect too).
 #[must_use]
-pub fn takes_whole(
-    ingress: &str,
-    egress: &str,
-    far_is_stream: bool,
-    wants_event_stream: bool,
-) -> bool {
-    !far_is_stream && (ingress != egress || wants_event_stream)
+pub fn takes_whole(ingress: &str, egress: &str, far_is_stream: bool, wants_stream: bool) -> bool {
+    !far_is_stream && (ingress != egress || wants_stream)
 }
 
 /// The content type a relayed answer wears.
@@ -75,6 +74,8 @@ pub enum Fed<'a> {
 /// How a relayed answer ended cleanly.
 #[derive(Debug, PartialEq)]
 pub struct End {
+    /// Output facts from the complete response IR, only when an output gate requested them.
+    pub output: Option<Vec<u8>>,
     /// The caller's terminator and any deferred frames.
     pub bytes: Vec<u8>,
     /// The far end's stream failed after the caller had bytes (its reader saw a terminal error, or
@@ -106,16 +107,22 @@ pub struct Cut {
     pub reason: &'static str,
     /// The usage the answer had incurred up to the cut.
     pub usage: Option<TokenUsage>,
+    /// A terminal provider error had already made this usage nonpayable.
+    pub refund_usage: bool,
+    /// Independently measured leaf-operation classes on a complete native body.
+    pub open_units: BTreeMap<String, u64>,
 }
 
 /// THE RELAY of one far-end success answer.
 pub struct Relay {
+    keeps_output: bool,
     ingress: &'static str,
     ingress_eventstream: bool,
     far_is_stream: bool,
     handler: &'static dyn OperationHandler,
     chat_usage: bool,
     image_usage: bool,
+    openai_embeddings: bool,
     meter: bool,
     translate_cap: usize,
     translate: Option<StreamTranslate>,
@@ -124,6 +131,8 @@ pub struct Relay {
     nonstream_buf_truncated: bool,
     defer_nonstream: bool,
     root_usage: Option<root_usage::RootUsage>,
+    probe_gemini_array: bool,
+    native_array: Option<Box<GeminiArray>>,
     stop_scan: Option<StopKeyScanner>,
     upstream_bytes: usize,
     upstream_failed: bool,
@@ -183,7 +192,7 @@ pub type Parts = (Option<StreamTranslate>, Option<Box<dyn ArrayStreamFramer>>);
 /// framer for a caller that asked for its stream as an array.
 #[must_use]
 pub fn parts(ctx: &RelayCtx<'_>) -> Parts {
-    let translate = crate::codec::proto_stream::new_stream_translator_on(
+    let translate = crate::codec::ir::proto_stream::new_stream_translator_on(
         ctx.ingress,
         ctx.egress,
         ctx.far_is_stream,
@@ -231,6 +240,8 @@ impl Relay {
         let mut relay = Self::new(ctx);
         relay.chat_usage = operation == crate::sdk::operation::OpVerb::CHAT;
         relay.image_usage = operation == crate::sdk::operation::OpVerb::IMAGE;
+        relay.openai_embeddings =
+            relay.ingress == "openai" && operation == crate::sdk::operation::OpVerb::EMBEDDINGS;
         relay
     }
 
@@ -255,6 +266,7 @@ impl Relay {
             })
             .flatten();
         Relay {
+            keeps_output: false,
             ingress: ingress_decl
                 .map(|d| d.name)
                 .or_else(|| DECLS.iter().find(|d| d.residual_default).map(|d| d.name))
@@ -264,6 +276,7 @@ impl Relay {
             handler,
             chat_usage: false,
             image_usage: false,
+            openai_embeddings: false,
             meter,
             translate_cap,
             translate,
@@ -273,6 +286,8 @@ impl Relay {
             defer_nonstream: false,
             root_usage: (!far_is_stream && handler.taps_usage() && meter)
                 .then(|| root_usage::RootUsage::new(translate_cap)),
+            probe_gemini_array: false,
+            native_array: None,
             stop_scan,
             upstream_bytes: 0,
             upstream_failed: false,
@@ -295,8 +310,33 @@ impl Relay {
         self.defer_nonstream = !self.far_is_stream && self.handler.taps_usage() && self.meter;
     }
 
+    /// The route requested native Gemini JSON-array framing. An over-budget whitespace
+    /// prefix can already have been forwarded before the first non-whitespace byte arrives.
+    pub(super) fn probe_native_gemini_array(&mut self) {
+        self.probe_gemini_array = true;
+    }
+
+    pub(super) fn native_gemini_array(&self) -> bool {
+        self.native_array.is_some()
+    }
+
+    pub(super) fn append_array_refusals(&mut self, refused: &mut Vec<String>) {
+        if let Some(array) = &mut self.native_array {
+            for cause in array.take_observed_refusals() {
+                if !refused.contains(&cause) {
+                    refused.push(cause);
+                }
+            }
+        }
+    }
+
     pub(super) fn defers_head(&self) -> bool {
         self.defer_nonstream
+    }
+
+    /// Retain output facts from the same IR decode used to inspect whole-response usage.
+    pub(super) fn keep_output(&mut self) {
+        self.keeps_output = true;
     }
 
     /// FEED one far-end piece. The second value is `true` on the one piece that first pushed the
@@ -309,6 +349,30 @@ impl Relay {
     ) -> (Fed<'a>, bool) {
         self.first_byte = true;
         self.upstream_bytes = self.upstream_bytes.saturating_add(chunk.len());
+        if self.probe_gemini_array {
+            if let Some(first) = chunk
+                .iter()
+                .find(|b| !matches!(**b, b' ' | b'\t' | b'\r' | b'\n'))
+            {
+                self.probe_gemini_array = false;
+                if *first == b'[' {
+                    self.native_array = Some(Box::new(GeminiArray::new(self.translate_cap)));
+                    self.root_usage = None;
+                    self.stop_scan = None;
+                }
+            }
+        }
+        if let Some(array) = &mut self.native_array {
+            array.feed(chunk);
+            // The whole-body tap can have deferred exactly the whitespace before '['.
+            // Release it once, alongside the first native array bytes.
+            if std::mem::take(&mut self.defer_nonstream) && !self.nonstream_buf.is_empty() {
+                let mut prefix = std::mem::take(&mut self.nonstream_buf);
+                prefix.extend_from_slice(chunk);
+                return (Fed::Bytes(Cow::Owned(prefix)), false);
+            }
+            return (Fed::Bytes(Cow::Borrowed(chunk)), false);
+        }
         if let Some(t) = self.translate.as_mut() {
             let out = t.feed_borrowed(host, chunk);
             if let Some(framer) = self.json_array.as_mut() {
@@ -325,27 +389,22 @@ impl Relay {
             if let Some(scan) = &mut self.root_usage {
                 scan.feed(chunk);
             }
-            if !self.nonstream_buf_truncated {
-                let available = self.translate_cap.saturating_sub(self.nonstream_buf.len());
-                if chunk.len() <= available {
-                    self.nonstream_buf.extend_from_slice(chunk);
-                    if self.defer_nonstream {
-                        return (Fed::Nothing, false);
-                    }
-                } else {
-                    // From here only the independent root scan can supply billing.
-                    self.nonstream_buf_truncated = true;
-                    truncated_now = true;
-                    let mut prefix = std::mem::take(&mut self.nonstream_buf);
-                    if self.defer_nonstream {
-                        self.defer_nonstream = false;
-                        if prefix.is_empty() {
-                            return (Fed::Bytes(Cow::Borrowed(chunk)), true);
-                        }
-                        prefix.extend_from_slice(chunk);
-                        return (Fed::Bytes(Cow::Owned(prefix)), true);
-                    }
+            let cap = self.translate_cap;
+            let available = cap.saturating_sub(self.nonstream_buf.len());
+            self.nonstream_buf
+                .extend_from_slice(&chunk[..chunk.len().min(available)]);
+            if chunk.len() > available && !self.nonstream_buf_truncated {
+                self.nonstream_buf_truncated = true;
+                truncated_now = true;
+            }
+            if self.defer_nonstream {
+                if !self.nonstream_buf_truncated {
+                    return (Fed::Nothing, false);
                 }
+                self.defer_nonstream = false;
+                let mut released = self.nonstream_buf.clone();
+                released.extend_from_slice(&chunk[available..]);
+                return (Fed::Bytes(Cow::Owned(released)), truncated_now);
             }
         }
         if let Some(framer) = self.json_array.as_mut() {
@@ -357,12 +416,29 @@ impl Relay {
 
     /// END the relay cleanly: the far end's body is complete.
     pub fn end(&mut self, host: &dyn crate::codec::cells::CodecHost) -> End {
+        if let Some(array) = &self.native_array {
+            let stream_fault = array.fault(false);
+            return End {
+                output: None,
+                bytes: Vec::new(),
+                stream_fault,
+                generation_failed: array.failed_generation(),
+                failed: stream_fault.is_some(),
+                usage: array.usage().map(crate::codec::ir::IrUsage::to_token_usage),
+                open_units: BTreeMap::new(),
+                dropped: Vec::new(),
+                tap_fault: None,
+            };
+        }
         let mut tail = self
             .translate
             .as_mut()
             .map(|t| t.finish(host))
             .unwrap_or_default();
-        let buf = std::mem::take(&mut self.nonstream_buf);
+        if self.defer_nonstream {
+            tail.extend_from_slice(&self.nonstream_buf);
+            self.defer_nonstream = false;
+        }
         let translate_aborted = self.translate.as_ref().is_some_and(|t| t.aborted());
         let encoding_failed = self
             .translate
@@ -385,6 +461,17 @@ impl Relay {
                 } else {
                     None
                 });
+        let bytes = if let Some(framer) = self.json_array.as_mut() {
+            let mut wrapped = if translate_aborted {
+                Vec::new()
+            } else {
+                framer.feed(&tail)
+            };
+            wrapped.extend_from_slice(&framer.finish_for_translate(translate_aborted));
+            wrapped
+        } else {
+            tail
+        };
         let generation_failed = self
             .stop_scan
             .as_ref()
@@ -398,6 +485,7 @@ impl Relay {
             == Some(crate::codec::ir::IrStopReason::Error);
         let mut open_billing: Option<Billing> = None;
         let mut tap_fault = None;
+        let mut output = None;
         let usage = if !self.meter {
             None
         } else if let Some(t) = self.translate.as_ref() {
@@ -409,58 +497,31 @@ impl Relay {
             } else {
                 t.usage().map(|u| u.to_token_usage())
             }
+        } else if self.ambiguous_gemini_chat_usage() || self.ambiguous_retained_gemini_usage() {
+            tap_fault = Some(UsageTapFault::BadJson);
+            None
         } else if !self.far_is_stream && self.nonstream_buf_truncated {
-            self.root_usage
-                .as_ref()
-                .and_then(root_usage::RootUsage::finish)
-                .and_then(|buf| {
-                    if self.chat_usage {
-                        let (failed, tapped) = crate::codec::chat_handle::inspect_response_usage(
-                            host,
-                            self.ingress,
-                            &buf,
-                        );
-                        return if failed {
-                            None
-                        } else {
-                            tapped
-                                .ok()
-                                .flatten()
-                                .or_else(|| wire::reported_usage(self.ingress, &buf))
-                        };
-                    }
-                    if far_reported_failure(host, self.ingress, &buf) {
-                        return None;
-                    }
-                    let tapped = self.handler.extract_usage(host, self.ingress, &buf);
-                    tapped.ok().flatten().or_else(|| {
-                        match self.handler.recover_response_billing(host, &buf) {
-                            Some(Billing::Tokens(tokens)) => Some(tokens),
-                            billing @ Some(_) => {
-                                open_billing = billing;
-                                None
-                            }
-                            None if self.image_usage => {
-                                self.note_unbilled_usage_metadata();
-                                open_billing = self
-                                    .root_usage
-                                    .as_ref()
-                                    .and_then(|scan| scan.image_count(self.ingress))
-                                    .map(|count| Billing::Images {
-                                        count,
-                                        size: None,
-                                        quality: None,
-                                    });
-                                None
-                            }
-                            None => wire::reported_usage(self.ingress, &buf),
-                        }
-                    })
-                })
-        } else if !self.far_is_stream && !buf.is_empty() {
+            self.nonstream_buf.clear();
+            match self.projected_billing(host) {
+                Some(Billing::Tokens(tokens)) => Some(tokens),
+                other => {
+                    open_billing = other;
+                    None
+                }
+            }
+        } else if !self.far_is_stream && !self.nonstream_buf.is_empty() {
+            let buf = std::mem::take(&mut self.nonstream_buf);
             if self.chat_usage {
-                let (failed, tapped) =
-                    crate::codec::chat_handle::inspect_response_usage(host, self.ingress, &buf);
+                let (failed, tapped) = crate::codec::chat_handle::inspect_response_usage(
+                    host,
+                    self.ingress,
+                    &buf,
+                    |ir| {
+                        if self.keeps_output {
+                            output = super::output::document(ir);
+                        }
+                    },
+                );
                 if failed {
                     None
                 } else {
@@ -500,10 +561,12 @@ impl Relay {
                                 }
                             }
                         }
-                        Err(_) if cut_short(&buf) => wire::reported_usage(self.ingress, &buf),
+                        Err(_) if cut_short(&buf) => self.prefix_usage(&buf),
                         Err(_) => {
                             fault_unreadable(self.ingress, buf.len());
-                            Some(wire::unrecovered_usage(self.ingress, &buf))
+                            Some(self.prefix_usage(&buf).unwrap_or_else(|| {
+                                wire::estimate_usage_from_truncated_tail(buf.len())
+                            }))
                         }
                     })
             }
@@ -517,26 +580,8 @@ impl Relay {
             .is_some()
             || translate_aborted
             || generation_failed;
-        if self.defer_nonstream {
-            self.defer_nonstream = false;
-            if tail.is_empty() {
-                tail = buf;
-            } else {
-                tail.extend_from_slice(&buf);
-            }
-        }
-        let bytes = if let Some(framer) = self.json_array.as_mut() {
-            let mut wrapped = if translate_aborted {
-                Vec::new()
-            } else {
-                framer.feed(&tail)
-            };
-            wrapped.extend_from_slice(&framer.finish_for_translate(translate_aborted));
-            wrapped
-        } else {
-            tail
-        };
         End {
+            output,
             bytes,
             stream_fault,
             generation_failed,
@@ -552,12 +597,46 @@ impl Relay {
         }
     }
 
+    /// An accepted Responses terminal supplies the stream outcome even if the transport cuts.
+    pub(super) fn responses_source_ended(&self) -> bool {
+        self.translate
+            .as_ref()
+            .is_some_and(StreamTranslate::responses_source_ended)
+    }
+
     /// CUT the relay: the far end's transport failed (`transport`), or the stream's ceiling
     /// expired.
     pub fn cut(&mut self, host: &dyn crate::codec::cells::CodecHost, transport: bool) -> Cut {
+        if let Some(array) = &self.native_array {
+            // Already-forwarded bytes can end inside an arbitrary JSON string; appending
+            // an SSE error or an array element there would corrupt the caller's wire bytes.
+            return Cut {
+                bytes: None,
+                reason: array.fault(true).unwrap_or("mid-stream"),
+                usage: array.usage().map(crate::codec::ir::IrUsage::to_token_usage),
+                refund_usage: array.refunds(),
+                open_units: BTreeMap::new(),
+            };
+        }
         let had_first = self.first_byte;
         if had_first && self.far_is_stream {
             let usage = self.streamed_usage(host);
+            if let Some((reason, keep_usage)) = self
+                .translate
+                .as_mut()
+                .and_then(StreamTranslate::terminal_fault_for_cut)
+            {
+                return Cut {
+                    bytes: self
+                        .json_array
+                        .as_mut()
+                        .map(|framer| framer.finish_for_translate(false)),
+                    reason,
+                    usage: if keep_usage { usage } else { None },
+                    refund_usage: !keep_usage,
+                    open_units: BTreeMap::new(),
+                };
+            }
             let bytes = match self.json_array.as_mut() {
                 Some(framer) => framer.finish_with_server_error(wire::MID_STREAM_GENERIC_DETAIL),
                 None => wire::mid_stream_error_bytes(
@@ -572,9 +651,13 @@ impl Relay {
                 bytes: Some(bytes),
                 reason: "mid-stream",
                 usage,
+                refund_usage: false,
+                open_units: BTreeMap::new(),
             };
         }
         self.upstream_failed = had_first && transport;
+        let billing = self.incurred_billing(host);
+        let open_units = wire::open_units_of(&billing);
         Cut {
             bytes: self.defer_nonstream.then(|| self.nonstream_buf.clone()),
             reason: if had_first {
@@ -582,7 +665,12 @@ impl Relay {
             } else {
                 "pre-first-byte-transport"
             },
-            usage: self.incurred_usage(host),
+            refund_usage: false,
+            usage: match billing {
+                Some(Billing::Tokens(tokens)) => Some(tokens),
+                _ => None,
+            },
+            open_units,
         }
     }
 
@@ -590,32 +678,43 @@ impl Relay {
     /// stop token that reads as one (a Gemini `MALFORMED_FUNCTION_CALL`, a Cohere `ERROR`), which its
     /// reader surfaces as an error beside the reported usage, which is billed.
     #[must_use]
-    pub fn failed_generation(&self, far: &str) -> bool {
+    pub(super) fn failed_generation(&self) -> bool {
         self.translate
             .as_ref()
-            .and_then(|t| t.terminal_error())
-            .is_some_and(|signal| {
-                crate::codec::proto_codec::with_reader(far, |r| r.stop_reason_of_token(signal))
-                    .flatten()
-                    == Some(crate::codec::ir::IrStopReason::Error)
-            })
+            .is_some_and(StreamTranslate::provider_failed_generation)
+            || self
+                .native_array
+                .as_ref()
+                .is_some_and(|array| array.failed_generation())
+    }
+
+    pub(super) fn provider_refunds_usage(&self) -> bool {
+        self.translate
+            .as_ref()
+            .is_some_and(StreamTranslate::provider_refunds_usage)
+            || self
+                .native_array
+                .as_ref()
+                .is_some_and(|array| array.refunds())
     }
 
     /// The usage a stream's readers have read so far. A whole answer also exposes
     /// a refused report as soon as its original JSON root completes, before the
     /// final body bytes can escape while transport EOF is still pending.
-    /// An OpenAI or Imagen image answer is judged by its op handler, not the chat dialect's usage
-    /// table, so the verdict never depends on how the body was framed.
+    /// OpenAI embeddings and OpenAI or Imagen images use their own operation's count fields.
     #[must_use]
     fn streamed_usage(&self, host: &dyn crate::codec::cells::CodecHost) -> Option<TokenUsage> {
         if let Some(t) = &self.translate {
             return t.usage().map(|u| u.to_token_usage());
         }
+        if self.ambiguous_gemini_chat_usage() {
+            return None;
+        }
         self.root_usage
             .as_ref()
             .and_then(root_usage::RootUsage::finish)
             .and_then(|body| {
-                if self.image_op_reads_usage() {
+                if self.image_op_reads_usage() || self.openai_embeddings {
                     match self.handler.recover_response_billing(host, &body) {
                         Some(Billing::Tokens(tokens)) => Some(tokens),
                         _ => None,
@@ -633,10 +732,22 @@ impl Relay {
         &mut self,
         host: &dyn crate::codec::cells::CodecHost,
     ) -> Option<TokenUsage> {
-        let Some(t) = &self.translate else {
+        let now = if let Some(t) = &self.translate {
+            // The reply owns withdrawal of previously published classes on this terminal.
+            // Its usage snapshot cannot introduce new charges from the same failed event.
+            if t.responses_source_ended()
+                && t.terminal_error().is_some()
+                && !t.local_encoding_failure()
+                && !t.provider_failed_generation()
+            {
+                return None;
+            }
+            t.usage()
+        } else if let Some(array) = &self.native_array {
+            array.usage()
+        } else {
             return self.streamed_usage(host);
         };
-        let now = t.usage();
         if now == self.reported_usage.as_ref() {
             return None;
         }
@@ -644,54 +755,170 @@ impl Relay {
         now.map(crate::codec::ir::IrUsage::to_token_usage)
     }
 
+    fn ambiguous_gemini_chat_usage(&self) -> bool {
+        self.chat_usage
+            && self.ingress == "gemini"
+            && self
+                .root_usage
+                .as_ref()
+                .is_some_and(root_usage::RootUsage::ambiguous_gemini_usage)
+    }
+
+    /// If a large scalar stopped the bounded projection, the retained complete document can
+    /// still establish uniqueness without materializing unrelated fields.
+    fn ambiguous_retained_gemini_usage(&self) -> bool {
+        if !self.chat_usage
+            || self.ingress != "gemini"
+            || self.nonstream_buf_truncated
+            || !self
+                .root_usage
+                .as_ref()
+                .is_some_and(root_usage::RootUsage::stopped)
+        {
+            return false;
+        }
+        let Ok(doc) = crate::codec::wire::document(&self.nonstream_buf) else {
+            return false;
+        };
+        let mut seen = false;
+        let mut ambiguous = false;
+        let bytes = doc.bytes();
+        let _ = busbar_contract::spans::scan(bytes, 0, |member| {
+            if member.is("usageMetadata") {
+                ambiguous |= seen
+                    || crate::codec::json::validate_unique_json(
+                        &bytes[member.value_start..member.value_end],
+                    )
+                    .is_err();
+                seen = true;
+            }
+        });
+        ambiguous
+    }
+
+    /// Recover billing only from a complete, validated root after the wire body exceeded the cap.
+    fn projected_billing(&self, host: &dyn crate::codec::cells::CodecHost) -> Option<Billing> {
+        let scan = self.root_usage.as_ref()?;
+        self.billing_from_projection(host, scan, &scan.finish()?)
+    }
+
+    fn billing_from_projection(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        scan: &root_usage::RootUsage,
+        buf: &[u8],
+    ) -> Option<Billing> {
+        if self.chat_usage {
+            let (failed, tapped) =
+                crate::codec::chat_handle::inspect_response_usage(host, self.ingress, buf, |_| {});
+            if failed {
+                return None;
+            }
+            return tapped
+                .ok()
+                .flatten()
+                .or_else(|| wire::reported_usage(self.ingress, buf))
+                .map(Billing::Tokens);
+        }
+        if far_reported_failure(host, self.ingress, buf) {
+            return None;
+        }
+        let tapped = self.handler.extract_usage(host, self.ingress, buf);
+        tapped
+            .ok()
+            .flatten()
+            .map(Billing::Tokens)
+            .or_else(|| self.handler.recover_response_billing(host, buf))
+            .or_else(|| {
+                if self.image_usage {
+                    self.note_unbilled_usage_metadata();
+                    scan.image_count(self.ingress).map(|count| Billing::Images {
+                        count,
+                        size: None,
+                        quality: None,
+                    })
+                } else {
+                    wire::reported_usage(self.ingress, buf).map(Billing::Tokens)
+                }
+            })
+    }
+
     /// The usage an answer that ended early had incurred: what a stream's readers accumulated; for a
     /// same-dialect whole body the far end cut, only the usage the bytes in hand report (never a
     /// floor).
     /// An OpenAI or Imagen image body is read by its op handler, never the chat dialect's usage
     /// table: an Imagen `usageMetadata` bills nothing (and is noted).
+    #[cfg(test)]
     #[must_use]
     pub fn incurred_usage(&self, host: &dyn crate::codec::cells::CodecHost) -> Option<TokenUsage> {
-        match self.translate.as_ref() {
-            Some(t) => t.usage().map(|u| u.to_token_usage()),
-            None if self.upstream_failed
-                && !self.far_is_stream
-                && !self.nonstream_buf.is_empty()
-                && !self.nonstream_buf_truncated =>
-            {
-                if self.image_op_reads_usage() {
-                    self.note_unbilled_usage_metadata();
-                    match self
-                        .handler
-                        .recover_response_billing(host, &self.nonstream_buf)
-                    {
-                        Some(Billing::Tokens(tokens)) => Some(tokens),
-                        _ => None,
-                    }
-                } else {
-                    wire::reported_usage(self.ingress, &self.nonstream_buf)
-                }
+        match self.incurred_billing(host) {
+            Some(Billing::Tokens(tokens)) => Some(tokens),
+            _ => None,
+        }
+    }
+
+    fn incurred_billing(&self, host: &dyn crate::codec::cells::CodecHost) -> Option<Billing> {
+        if let Some(array) = &self.native_array {
+            return array.usage().map(|u| Billing::Tokens(u.to_token_usage()));
+        }
+        if let Some(t) = self.translate.as_ref() {
+            return t.usage().map(|u| Billing::Tokens(u.to_token_usage()));
+        }
+        if !self.upstream_failed
+            || self.far_is_stream
+            || self.ambiguous_gemini_chat_usage()
+            || self.ambiguous_retained_gemini_usage()
+        {
+            return None;
+        }
+        if let Some(scan) = self.root_usage.as_ref() {
+            if let Some(buf) = scan.finish() {
+                return self.billing_from_projection(host, scan, &buf);
             }
-            None => None,
+        }
+        if self.nonstream_buf_truncated || self.nonstream_buf.is_empty() {
+            return None;
+        }
+        if self.image_op_reads_usage() {
+            self.note_unbilled_usage_metadata();
+            // For an incomplete root only an explicitly reported token measure is recoverable.
+            return self
+                .handler
+                .recover_response_billing(host, &self.nonstream_buf)
+                .filter(|billing| matches!(billing, Billing::Tokens(_)));
+        }
+        self.prefix_usage(&self.nonstream_buf).map(Billing::Tokens)
+    }
+
+    fn prefix_usage(&self, buf: &[u8]) -> Option<TokenUsage> {
+        if self.openai_embeddings {
+            crate::codec::registry::truncated_embeddings_usage(buf)
+        } else {
+            wire::reported_usage(self.ingress, buf)
         }
     }
 
     /// An image answer whose usage only its op handler reads: OpenAI `usage` (tokens, refusals
     /// included) and Imagen (none). Bedrock image relays keep the dialect's reading.
     fn image_op_reads_usage(&self) -> bool {
-        self.image_usage && matches!(self.ingress, "openai" | "gemini")
+        use crate::codec::ir::provider::ImageArray;
+        self.image_usage
+            && matches!(
+                crate::codec::decl_of(self.ingress).and_then(|d| d.provider.image_array),
+                Some(ImageArray::Data | ImageArray::Predictions)
+            )
     }
 
     /// Note an Imagen answer's ignored `usageMetadata` where no reader runs on its full body (the
     /// over-cap image count, a cut): seen on the root scan, oversized or `null` included.
     fn note_unbilled_usage_metadata(&self) {
         if self.image_usage
-            && self.ingress == "gemini"
             && self
                 .root_usage
                 .as_ref()
                 .is_some_and(root_usage::RootUsage::usage_metadata_seen)
         {
-            crate::codec::gemini::handler::note_unbilled_usage_metadata();
+            crate::codec::registry::note_unbilled_image_metadata(self.ingress);
         }
     }
 }

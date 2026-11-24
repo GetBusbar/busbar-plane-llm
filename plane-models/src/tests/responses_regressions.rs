@@ -315,7 +315,7 @@ fn url_only_responses_citations_are_audited_on_anthropic_with_text_and_usage_kep
         ),
         (
             "response.output_text.delta",
-            json!({"output_index":0, "content_index":0, "delta":"see file"}),
+            json!({"output_index":0, "delta":"see file"}),
         ),
         (
             "response.output_text.annotation.added",

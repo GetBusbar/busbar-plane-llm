@@ -79,6 +79,9 @@
       ]
     }
   },
+  "additionalProperties": {
+    "$ref": "#/$defs/memberSet"
+  },
   "if": {
     "required": [
       "format"
@@ -171,6 +174,9 @@
                     }
                   ]
                 }
+              },
+              "additionalProperties": {
+                "$ref": "#/$defs/memberSet"
               }
             },
             {
@@ -229,7 +235,47 @@
       ],
       "properties": {
         "members": {
-          "type": "array"
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/setMember"
+          }
+        }
+      }
+    },
+    "memberSet": {
+      "description": "A pool of the block (a member set at D_GROUP_PATH `/*`). Its policy words are core's; the plane owns the keys `setMember` states on each member. No value is constrained here: the plane's `check` and `open` judge them.",
+      "properties": {
+        "members": {
+          "items": {
+            "$ref": "#/$defs/setMember"
+          }
+        }
+      }
+    },
+    "setMember": {
+      "description": "One member of a pool, rich form (`{name | model, weight, tier, tags, attempt_timeout_ms, context_max, reasoning}`). `name`, `weight`, `tier`, `tags` and `attempt_timeout_ms` are core's member words, `context_max` is the plane's want key (D_WANT_KEY); the plane owns `reasoning`. The bare form (a model name) carries no key.",
+      "properties": {
+        "reasoning": {
+          "description": "This pool's override of the model's `reasoning` (the member wins): whether a cross-protocol reasoning ask is sent to the model. A boolean, judged by the plane."
+        }
+      }
+    },
+    "member": {
+      "description": "One model of the block (a member at D_UPSTREAM_PATH `/models/*`). `provider`, `protocol`, `resource`, `max_requests`, `max_concurrent` and `attempt_timeout_ms` and an inline model's connection keys are core's; the plane owns the four keys stated here. No value is constrained here: the plane's `check` and `open` judge them exactly as before.",
+      "type": "object",
+      "properties": {
+        "upstream_model": {
+          "description": "The model id sent upstream when it differs from the model's name (a non-empty string). Absent: the name.",
+          "x-busbar-role": "upstream-name"
+        },
+        "default_max_tokens": {
+          "description": "The output-token default a request to this model that names none is written with (a whole number above 0)."
+        },
+        "reasoning": {
+          "description": "The operator states the model takes reasoning parameters (a boolean)."
+        },
+        "prompt_caching": {
+          "description": "The operator states the model takes model-gated prompt-cache markers (a boolean)."
         }
       }
     },
@@ -238,7 +284,7 @@
         {
           "type": "object",
           "additionalProperties": {
-            "type": "object"
+            "$ref": "#/$defs/member"
           }
         },
         {
@@ -262,7 +308,7 @@
               "anyOf": [
                 {
                   "type": "integer",
-                  "minimum": 0,
+                  "minimum": 1,
                   "maximum": 4294967295,
                   "x-busbar-integer-token": "unsigned"
                 },
@@ -501,7 +547,7 @@
       "anyOf": [
         {
           "type": "integer",
-          "minimum": 0,
+          "minimum": 1,
           "maximum": 4294967295,
           "x-busbar-integer-token": "unsigned"
         },

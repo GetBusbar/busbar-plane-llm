@@ -148,18 +148,14 @@ fn encode_wire_frame(is_eventstream: bool, event_type: &str, data: &Value, out: 
 /// `StreamTranslate` itself drives when `proto` is the INGRESS — so the fixture reproduces each
 /// protocol's genuine multi-frame wire quirks instead of the single-frame shape the 1:1
 /// `write_response_event` trait can express on its own:
-///   - `on_combined_stop_delta`: fans a combined terminal `MessageDelta{stop_reason: Some, usage}`
-///     into Bedrock's native two-frame `messageStop`+`metadata` split. Without it, feeding a
-///     Bedrock-egress translator only a lone `messageStop` (no `metadata`) would never satisfy
-///     `BedrockReader`'s deferred-emit-on-metadata contract and the terminal event would never
-///     surface — a self-inflicted false negative, not a real protocol gap.
+///   - `emit_message_delta` and `on_finish`: Bedrock writes `messageStop` at the terminal delta
+///     and `metadata` at EOF. Its reader emits the terminal IR events on receipt of `metadata`.
 ///   - `on_egress_chunk` (with `client_include_usage(true)`, matching busbar's own upstream
 ///     behavior of always forcing `include_usage` to bill): un-folds OpenAI's writer-folded
 ///     terminal usage back into the genuine SEPARATE trailing `{choices:[], usage:{...}}` chunk a
 ///     real OpenAI-compatible upstream sends. Without this the fixture only ever exercises
 ///     `StreamTranslate`'s SINGLE-message_delta terminal path, never the trailing-usage-only
-///     `MessageDelta` merge branch (`on_usage_only_delta` / `folds_terminal_usage`'s
-///     `merge_trailing_usage`) that a real OpenAI-egress stream drives on every request. That gap
+///     `MessageDelta` fold that a real OpenAI-egress stream drives on every request. That gap
 ///     is closed here for OpenAI, the only protocol besides Bedrock whose `new_stream_framing()`
 ///     isn't the inert `PassthroughFraming`.
 ///
@@ -189,25 +185,14 @@ fn encode_ir_events_as_wire(
     let mut framing = proto.writer().new_stream_framing();
     framing.set_client_include_usage(true);
     let mut out = Vec::new();
+    let mut final_usage = None;
     for ev in events {
-        if let crate::codec::ir::IrStreamEvent::MessageDelta {
-            stop_reason: Some(reason),
-            usage,
-            stop_sequence,
-            stop_detail: _,
+        if let IrStreamEvent::MessageDelta {
+            stop_reason, usage, ..
         } = ev
         {
-            if let Some(sub_events) =
-                framing.on_combined_stop_delta(*reason, stop_sequence.clone(), usage)
-            {
-                for sub in &sub_events {
-                    if let Some((et, data)) = proto
-                        .writer()
-                        .write_response_event(crate::codec::test_host::HOST, sub)
-                    {
-                        emit_via_framing(framing.as_mut(), is_es, &et, tree::own(&data), &mut out);
-                    }
-                }
+            final_usage = Some(usage);
+            if !framing.emit_message_delta(stop_reason.is_some()) {
                 continue;
             }
         }
@@ -218,7 +203,7 @@ fn encode_ir_events_as_wire(
             emit_via_framing(framing.as_mut(), is_es, &et, tree::own(&data), &mut out);
         }
     }
-    if let Some(flush) = framing.on_finish() {
+    if let Some(flush) = framing.on_finish(final_usage) {
         if let Some((et, data)) = proto
             .writer()
             .write_response_event(crate::codec::test_host::HOST, &flush)
@@ -1070,6 +1055,63 @@ fn test_gemini_json_array_framer_basic() {
     assert_eq!(arr[1]["candidates"][0]["index"], 1);
 }
 
+#[test]
+fn final_sse_blank_cr_closes_only_at_clean_eof() {
+    for ending in ["\n\r", "\r\r", "\r\n\r"] {
+        let frame = format!("data: {{\"item\":2}}{ending}");
+        for split in 0..=frame.len() {
+            let mut framer = GeminiJsonArrayFramer::new();
+            let mut array = framer.feed(b"data: {\"item\":1}\n\n");
+            assert!(framer.feed(&frame.as_bytes()[..split]).is_empty());
+            assert!(framer.feed(&frame.as_bytes()[split..]).is_empty());
+            array.extend(framer.finish());
+            assert_eq!(array, br#"[{"item":1},{"item":2}]"#);
+            assert!(framer.finish().is_empty());
+        }
+    }
+    // A single line ending is not a blank line, even at clean EOF.
+    for ending in ["", "\n", "\r", "\r\n"] {
+        let mut framer = GeminiJsonArrayFramer::new();
+        assert!(framer
+            .feed(format!("data: {{\"item\":2}}{ending}").as_bytes())
+            .is_empty());
+        let result: Value = tree::read(&framer.finish());
+        assert_eq!(result[0]["error"]["code"], 500);
+        assert_eq!(result.as_array().unwrap().len(), 1);
+    }
+    let mut framer = GeminiJsonArrayFramer::new();
+    framer.feed(b"data: {\"item\":2}\n\r");
+    let cut: Value = tree::read(&framer.finish_with_error(500, "INTERNAL", "cut"));
+    assert_eq!(cut[0]["error"]["message"], "cut");
+    assert_eq!(cut.as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn native_chat_final_blank_cr_preserves_wire_usage_opt_in_and_accounting() {
+    let host = crate::codec::test_host::HOST;
+    let prefix = b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n";
+    for ending in ["\n\r", "\r\r", "\r\n\r"] {
+        let frame = format!(
+            r#"data: {{"choices":[],"usage":{{"prompt_tokens":7,"completion_tokens":3}}}}{ending}"#
+        );
+        for include in [false, true] {
+            for split in 0..=frame.len() {
+                let mut stream = StreamTranslate::new_same_proto("openai").unwrap();
+                stream.set_client_include_usage(include);
+                assert_eq!(stream.feed(host, prefix), prefix);
+                for piece in [&frame.as_bytes()[..split], &frame.as_bytes()[split..]] {
+                    assert_eq!(stream.feed(host, piece), if include { piece } else { &[] });
+                }
+                assert!(stream.usage().is_none());
+                assert!(stream.finish(host).is_empty());
+                let usage = stream.usage().unwrap();
+                assert_eq!((usage.input_tokens, usage.output_tokens), (7, 3));
+                assert!(stream.finish(host).is_empty());
+            }
+        }
+    }
+}
+
 /// An empty stream (no data frame) still finishes as a valid empty JSON array `[]`, and the
 /// `[DONE]`/keepalive SSE sentinels are dropped (the array close is `finish`'s job).
 #[test]
@@ -1230,8 +1272,10 @@ fn test_egress_eventstream_malformed_prelude_aborts_and_surfaces_error() {
 fn same_proto_bedrock_malformed_prelude_emits_only_valid_frames_not_garbage() {
     let mut st = StreamTranslate::new_same_proto("bedrock").expect("same-proto translator");
 
-    let valid =
-        crate::codec::eventstream::encode_frame("contentBlockDelta", br#"{"delta":{"text":"hi"}}"#);
+    let valid = crate::codec::eventstream::encode_frame(
+        "contentBlockDelta",
+        br#"{"contentBlockIndex":0,"delta":{"text":"hi"}}"#,
+    );
     let mut bytes = valid.clone();
     bytes.extend_from_slice(&u32::MAX.to_be_bytes());
     bytes.extend_from_slice(&0u32.to_be_bytes());
@@ -1890,58 +1934,32 @@ fn openai_egress_multi_tool_stream_uses_0_based_tool_call_indices() {
     );
 }
 
-/// BYTE-IDENTITY GUARD: locks the wire shape of the Bedrock messageStop/metadata two-frame
-/// deferral.
 #[test]
-fn bedrock_egress_emits_exactly_one_metadata_frame() {
-    let mut a = StreamTranslate::new("bedrock", "anthropic").expect("translator");
-    let mut raw_a: Vec<u8> = Vec::new();
+fn bedrock_metadata_keeps_latest_midstream_usage_without_terminal_usage() {
+    let host = crate::codec::test_host::HOST;
+    let mut t = StreamTranslate::new("bedrock", "openai").expect("translator");
+    let mut raw = Vec::new();
     for frame in [
-            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\"}}\n\n",
-            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n",
-            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n",
-            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}\n\n",
-            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
-        ] {
-            raw_a.extend(a.feed(crate::codec::test_host::HOST, frame.as_bytes()));
-        }
-    raw_a.extend(a.finish(crate::codec::test_host::HOST));
-    let mut buf_a = raw_a;
-    let frames_a = crate::codec::eventstream::drain_frames(&mut buf_a);
-    assert!(
-        buf_a.is_empty(),
-        "case A frames must decode cleanly; {} left",
-        buf_a.len()
-    );
-    let meta_a = frames_a.iter().filter(|(et, _)| et == "metadata").count();
-    assert_eq!(
-        meta_a, 1,
-        "case A must emit exactly ONE metadata frame; got {meta_a}"
-    );
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1}}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\" again\"}}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    ] {
+        raw.extend(t.feed(host, frame.as_bytes()));
+    }
+    let frames = crate::codec::eventstream::drain_frames(&mut raw);
+    assert!(raw.is_empty());
+    assert_eq!(frames.last().unwrap().0, "messageStop");
+    assert!(frames.iter().all(|(name, _)| name != "metadata"));
 
-    let mut b = StreamTranslate::new("bedrock", "openai").expect("translator");
-    let mut raw_b: Vec<u8> = Vec::new();
-    for frame in [
-            "data: {\"id\":\"chatcmpl-x\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hi\"},\"finish_reason\":null}]}\n\n",
-            "data: {\"id\":\"chatcmpl-x\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-            "data: [DONE]\n\n",
-        ] {
-            raw_b.extend(b.feed(crate::codec::test_host::HOST, frame.as_bytes()));
-        }
-    raw_b.extend(b.finish(crate::codec::test_host::HOST));
-    let mut buf_b = raw_b;
-    let frames_b = crate::codec::eventstream::drain_frames(&mut buf_b);
-    assert!(
-        buf_b.is_empty(),
-        "case B frames must decode cleanly; {} left",
-        buf_b.len()
-    );
-    let meta_b = frames_b.iter().filter(|(et, _)| et == "metadata").count();
-    assert_eq!(
-        meta_b, 1,
-        "case B (deferred) must flush exactly ONE metadata frame via finish(); got {meta_b}"
-    );
+    let mut tail = t.finish(host);
+    let frames = crate::codec::eventstream::drain_frames(&mut tail);
+    assert!(tail.is_empty());
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].0, "metadata");
+    let metadata: Value = tree::read(&frames[0].1);
+    assert_eq!(metadata["usage"]["inputTokens"], 5);
+    assert_eq!(metadata["usage"]["outputTokens"], 2);
 }
 
 /// Bedrock *ingress* streaming: an Anthropic SSE backend stream → a native AWS SDK Bedrock
@@ -1961,10 +1979,7 @@ fn test_translate_anthropic_egress_to_bedrock_ingress_binary_frames() {
             raw.extend(t.feed(crate::codec::test_host::HOST, frame.as_bytes()));
         }
 
-    assert!(
-        t.finish(crate::codec::test_host::HOST).is_empty(),
-        "bedrock ingress emits no terminator frame in finish()"
-    );
+    raw.extend(t.finish(crate::codec::test_host::HOST));
 
     assert!(
         !raw.starts_with(b"event:") && !raw.starts_with(b"data:"),
@@ -1995,7 +2010,7 @@ fn test_translate_anthropic_egress_to_bedrock_ingress_binary_frames() {
 
     assert!(
         types.contains(&"metadata"),
-        "combined delta must fan out a `metadata` usage frame; got {types:?}"
+        "clean EOF must emit a `metadata` usage frame; got {types:?}"
     );
 
     let stop_pos = types.iter().position(|t| *t == "messageStop");
@@ -2165,6 +2180,235 @@ fn test_translate_anthropic_reasoning_to_bedrock_ingress_uses_delta_not_start() 
         block_frames.contains(&"contentBlockStop"),
         "the reasoning block must close with a contentBlockStop; got {block_frames:?}"
     );
+}
+
+#[test]
+fn bedrock_implicit_blocks_allocate_indices_only_when_they_emit_deltas() {
+    let host = crate::codec::test_host::HOST;
+    let mut t = StreamTranslate::new("bedrock", "anthropic").expect("translator");
+    let mut raw = Vec::new();
+    for frame in [
+        json!({"type":"message_start","message":{"role":"assistant"}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":""}}),
+        json!({"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":""}}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"content_block_start","index":2,"content_block":{"type":"text"}}),
+        json!({"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":""}}),
+        json!({"type":"content_block_delta","index":2,"delta":{"type":"citations_delta","citation":{"type":"char_location"}}}),
+        json!({"type":"content_block_stop","index":2}),
+        json!({"type":"content_block_start","index":3,"content_block":{"type":"text"}}),
+        json!({"type":"content_block_start","index":4,"content_block":{"type":"thinking","thinking":""}}),
+        json!({"type":"content_block_delta","index":4,"delta":{"type":"thinking_delta","thinking":"reasoning"}}),
+        json!({"type":"content_block_stop","index":4}),
+        json!({"type":"content_block_delta","index":3,"delta":{"type":"text_delta","text":"answer"}}),
+        json!({"type":"content_block_stop","index":3}),
+        json!({"type":"content_block_start","index":5,"content_block":{"type":"tool_use","id":"toolu_a","name":"lookup"}}),
+        json!({"type":"content_block_stop","index":5}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+        json!({"type":"message_stop"}),
+    ] {
+        let event_type = frame["type"].as_str().unwrap();
+        raw.extend(t.feed(
+            host,
+            format!("event: {event_type}\ndata: {frame}\n\n").as_bytes(),
+        ));
+    }
+    raw.extend(t.finish(host));
+
+    let frames = crate::codec::eventstream::drain_frames(&mut raw);
+    assert!(raw.is_empty());
+    let blocks: Vec<_> = frames
+        .iter()
+        .filter(|(name, _)| name.starts_with("contentBlock"))
+        .map(|(name, body)| {
+            let data: Value = tree::read(body);
+            (
+                name.as_str(),
+                data["contentBlockIndex"].as_u64().expect("block index"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        blocks,
+        [
+            ("contentBlockDelta", 0),
+            ("contentBlockStop", 0),
+            ("contentBlockDelta", 1),
+            ("contentBlockStop", 1),
+            ("contentBlockStart", 2),
+            ("contentBlockStop", 2),
+        ]
+    );
+    let reasoning: Value = tree::read(&frames[1].1);
+    assert_eq!(reasoning["delta"]["reasoningContent"]["text"], "reasoning");
+    let text: Value = tree::read(&frames[3].1);
+    assert_eq!(text["delta"]["text"], "answer");
+}
+
+#[test]
+fn bedrock_late_gemini_citations_precede_their_block_stop_and_the_tool() {
+    let host = crate::codec::test_host::HOST;
+    for text_was_visible in [false, true] {
+        let mut t = StreamTranslate::new("bedrock", "gemini").expect("translator");
+        let parts = if text_was_visible {
+            json!([{"text":"Hi"}])
+        } else {
+            json!([])
+        };
+        let initial = json!({"candidates":[{
+            "content":{"role":"model","parts":parts},
+            "logprobsResult":{"chosenCandidates":[{"token":"Hi","logProbability":-0.031}]}
+        }]});
+        let prefix = t.feed(host, format!("data: {initial}\n\n").as_bytes());
+        let frames = decode_wire_frames(true, &prefix);
+        if text_was_visible {
+            assert_eq!(frames.len(), 2);
+            assert_eq!(frames[1].0, "contentBlockDelta");
+            assert_eq!(frames[1].1["delta"]["text"], "Hi");
+        } else {
+            assert_eq!(frames.len(), 1);
+        }
+        for frame in [
+            json!({"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{}}}]}}]}),
+            json!({"candidates":[{"citationMetadata":{"citationSources":[{"uri":"https://example.test/first"}]},
+                "finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":11}}),
+            json!({"candidates":[{"citationMetadata":{"citationSources":[{"uri":"https://example.test/first"},{"uri":"https://example.test/second"}]}}]}),
+        ] {
+            assert!(t
+                .feed(host, format!("data: {frame}\n\n").as_bytes())
+                .is_empty());
+        }
+        let mut raw = t.finish(host);
+
+        let frames = crate::codec::eventstream::drain_frames(&mut raw);
+        assert!(raw.is_empty());
+        assert_eq!(
+            frames
+                .iter()
+                .map(|(name, body)| {
+                    let data: Value = tree::read(body);
+                    (name.as_str(), data["contentBlockIndex"].as_u64())
+                })
+                .collect::<Vec<_>>(),
+            [
+                ("contentBlockDelta", Some(0)),
+                ("contentBlockDelta", Some(0)),
+                ("contentBlockStop", Some(0)),
+                ("contentBlockStart", Some(1)),
+                ("contentBlockDelta", Some(1)),
+                ("contentBlockStop", Some(1)),
+                ("messageStop", None),
+                ("metadata", None),
+            ]
+        );
+        for (position, url) in ["https://example.test/first", "https://example.test/second"]
+            .into_iter()
+            .enumerate()
+        {
+            let data: Value = tree::read(&frames[position].1);
+            assert_eq!(data["delta"]["citation"]["location"]["web"]["url"], url);
+        }
+        let metadata: Value = tree::read(&frames[7].1);
+        assert_eq!(metadata["usage"]["inputTokens"], 7);
+        assert_eq!(metadata["usage"]["outputTokens"], 11);
+    }
+}
+
+#[test]
+fn bedrock_gemini_citation_after_finish_annotates_the_only_text_block() {
+    let host = crate::codec::test_host::HOST;
+    let mut t = StreamTranslate::new("bedrock", "gemini").expect("translator");
+    let prefix = t.feed(
+        host,
+        b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+    );
+    let prefix = decode_wire_frames(true, &prefix);
+    assert_eq!(prefix.len(), 2);
+    assert_eq!(prefix[1].0, "contentBlockDelta");
+    assert_eq!(prefix[1].1["contentBlockIndex"], 0);
+    assert_eq!(prefix[1].1["delta"]["text"], "Hi");
+
+    assert!(t.feed(
+        host,
+        b"data: {\"candidates\":[{\"citationMetadata\":{\"citationSources\":[{\"uri\":\"https://example.test/source\"}]}}]}\n\n",
+    ).is_empty());
+    let mut tail = t.finish(host);
+    let frames = crate::codec::eventstream::drain_frames(&mut tail);
+    assert!(tail.is_empty());
+    assert_eq!(
+        frames
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "contentBlockDelta",
+            "contentBlockStop",
+            "messageStop",
+            "metadata"
+        ]
+    );
+    let citation: Value = tree::read(&frames[0].1);
+    let stop: Value = tree::read(&frames[1].1);
+    assert_eq!(citation["contentBlockIndex"], 0);
+    assert_eq!(stop["contentBlockIndex"], 0);
+    assert_eq!(
+        citation["delta"]["citation"]["location"]["web"]["url"],
+        "https://example.test/source"
+    );
+}
+
+#[test]
+fn bedrock_gemini_staging_cap_counts_empty_citations_and_keeps_upstream_usage() {
+    let host = crate::codec::test_host::HOST;
+    let mut t = StreamTranslate::new("bedrock", "gemini")
+        .expect("translator")
+        .with_translate_cap(4096);
+    let prefix = t.feed(
+        host,
+        b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}]}}]}\n\n",
+    );
+    assert_eq!(decode_wire_frames(true, &prefix).len(), 2);
+    assert!(t.feed(host, b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"lookup\"}}]}}]}\n\n").is_empty());
+    let sources = vec![json!({}); 64];
+    let frame = json!({
+        "candidates":[{"citationMetadata":{"citationSources":sources},"finishReason":"STOP"}],
+        "usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":11}
+    });
+    let mut out = t.feed(host, format!("data: {frame}\n\n").as_bytes());
+    let frames = crate::codec::eventstream::drain_frames(&mut out);
+    assert!(out.is_empty());
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].0, "internalServerException");
+    assert!(t.local_encoding_failure());
+    let usage = t.usage().expect("usage survives overflow");
+    assert_eq!((usage.input_tokens, usage.output_tokens), (7, 11));
+    assert!(t.finish(host).is_empty());
+}
+
+#[test]
+fn bedrock_gemini_abort_discards_staged_success_frames() {
+    let host = crate::codec::test_host::HOST;
+    let mut t = StreamTranslate::new("bedrock", "gemini").expect("translator");
+    let prefix = t.feed(
+        host,
+        b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}]}}]}\n\n",
+    );
+    assert_eq!(decode_wire_frames(true, &prefix).len(), 2);
+    for frame in [
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"lookup\"}}]}}]}\n\n",
+        "data: {\"candidates\":[{\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":7,\"candidatesTokenCount\":11}}\n\n",
+        "data: malformed\n\n",
+    ] {
+        assert!(t.feed(host, frame.as_bytes()).is_empty());
+    }
+    assert!(t.aborted());
+    let mut out = t.finish(host);
+    let frames = crate::codec::eventstream::drain_frames(&mut out);
+    assert!(out.is_empty());
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].0, "internalServerException");
 }
 
 /// Bedrock *ingress* streaming, TOOL-CALL path: an Anthropic SSE `content_block_start` with a
@@ -2343,57 +2587,42 @@ fn gemini_stream_truncated_before_finish_reason_closes_blocks() {
     );
 }
 
-/// INV-A: same truncation hole in the OpenAI reader — a tool_calls stream that never reaches its
-/// `finish_reason` chunk (the only place the OpenAI reader closes tool blocks) must still be closed
-/// by `finish()`.
 #[test]
-fn openai_stream_truncated_tool_call_is_closed() {
-    let mut t = StreamTranslate::new("anthropic", "openai").expect("anthropic ingress translator");
-    let mut out = String::new();
-    out.push_str(&String::from_utf8_lossy(&t.feed(crate::codec::test_host::HOST,
-        b"data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"\"}}]}}]}\n\n",
-    )));
-    out.push_str(&String::from_utf8_lossy(&t.feed(crate::codec::test_host::HOST,
-        b"data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"city\\\":\\\"SF\\\"}\"}}]}}]}\n\n",
-    )));
-
-    out.push_str(&String::from_utf8_lossy(
-        &t.finish(crate::codec::test_host::HOST),
-    ));
-
-    let payloads = data_payloads(&out);
-    let starts: Vec<u64> = payloads
-        .iter()
-        .filter(|p| p.get("type").and_then(|t| t.as_str()) == Some("content_block_start"))
-        .filter_map(|p| p.get("index").and_then(|i| i.as_u64()))
-        .collect();
-    let stops: Vec<u64> = payloads
-        .iter()
-        .filter(|p| p.get("type").and_then(|t| t.as_str()) == Some("content_block_stop"))
-        .filter_map(|p| p.get("index").and_then(|i| i.as_u64()))
-        .collect();
-
-    assert!(
-        !starts.is_empty(),
-        "expected at least one content_block_start; got\n{out}"
-    );
-    assert_eq!(
-        starts, stops,
-        "every content_block_start must have a matching content_block_stop even with no finish_reason; got\n{out}"
-    );
-}
-
-#[test]
-fn transport_eof_does_not_publish_a_deferred_gemini_call() {
+fn openai_eof_with_an_identified_open_tool_reports_error_without_completing_the_call() {
     let host = crate::codec::test_host::HOST;
-    let mut translator = StreamTranslate::new("gemini", "anthropic").expect("translator");
-    let mut bytes = translator.feed(
-        host,
-        b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tool_1\",\"name\":\"weather\",\"input\":{}}}\n\n",
-    );
-    bytes.extend(translator.finish(host));
-    assert!(translator.terminal_error().is_some());
-    assert!(!String::from_utf8_lossy(&bytes).contains("functionCall"));
+    let call = b"data: {\"id\":\"x\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]}}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\n";
+    for ingress in ["anthropic", "gemini"] {
+        let mut t = StreamTranslate::new(ingress, "openai").unwrap();
+        let mut out = t.feed(host, call);
+        if ingress == "anthropic" {
+            let frames = decode_wire_frames(false, &out);
+            assert!(
+                frames
+                    .iter()
+                    .any(|(event, frame)| event == "content_block_start"
+                        && frame["content_block"]["name"] == "lookup"),
+                "{frames:?}"
+            );
+        }
+        out.extend(t.finish(host));
+        assert!(t.local_encoding_failure(), "{ingress}");
+        let frames = decode_wire_frames(false, &out);
+        assert!(
+            frames.iter().any(|(_, frame)| frame["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("unfinished tool call"))),
+            "{ingress}: {frames:?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .all(|(event, frame)| event != "content_block_stop"
+                    && !frame["candidates"][0]["content"]["parts"][0]["functionCall"].is_object()),
+            "{ingress}: {frames:?}"
+        );
+        let usage = t.usage().unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (7, 3));
+    }
 }
 
 /// INV-A, and the specific guard against the fatal v1 bug: tracking must happen on the IR event
@@ -2467,18 +2696,9 @@ fn all_block_metas() -> Vec<IrBlockMeta> {
 
 /// INV-B, exhaustively: for every registered protocol's writer and every `IrBlockMeta` variant, a
 /// suppressed `BlockStart` (writer returns `None`) must be followed by a suppressed `BlockStop`
-/// (also `None`) — otherwise a client receives a close for a block it never saw opened (7.2's
-/// class) — UNLESS the block opens IMPLICITLY on the wire, in which case the start frame is
-/// legitimately absent but the close is still mandatory. There are three declared exceptions where
-/// a suppressed start pairs with a REQUIRED stop:
-///   1. gemini ToolUse: `gemini/writer.rs`'s `BlockStart` returns `None` for ToolUse DELIBERATELY
-///      (it buffers `(name, args)` and flushes the whole native `functionCall` part on `BlockStop`),
-///      so `Some` on the stop is correct — suppressing it would silently delete the tool call.
-///   2. bedrock Text and 3. bedrock Thinking: the AWS ConverseStream `ContentBlockStart$start`
-///      union models only `toolUse`, so a text/reasoning block has NO `contentBlockStart` — it opens
-///      IMPLICITLY on its first `contentBlockDelta` — but MUST still close with `contentBlockStop`
-///      (a real ConverseStream sends the stop for every block). Suppressing the stop would drop the
-///      block terminator a native AWS SDK keys its per-block reassembly off.
+/// (also `None`) when there was no intervening delta. Gemini ToolUse is the exception:
+/// `BlockStart` buffers the tool, and `BlockStop` flushes the whole native `functionCall`
+/// part. Bedrock text and reasoning blocks open on their first emitted delta.
 ///
 /// A FRESH writer is constructed for EVERY (name, meta) row via `protocol_for(name)` INSIDE the
 /// loop body, not hoisted: cohere/responses/gemini writers carry per-stream `Mutex` state, so
@@ -2526,22 +2746,14 @@ fn every_writer_that_suppresses_a_block_start_suppresses_its_stop() {
                 )
                 .is_some();
 
-            let is_declared_exception = (name == PROTO_GEMINI
-                && matches!(meta, IrBlockMeta::ToolUse { .. }))
-                || (name == PROTO_BEDROCK
-                    && matches!(
-                        meta,
-                        IrBlockMeta::Text
-                            | IrBlockMeta::Thinking { .. }
-                            | IrBlockMeta::RedactedThinking
-                    ));
+            let is_declared_exception =
+                name == PROTO_GEMINI && matches!(meta, IrBlockMeta::ToolUse { .. });
 
             if is_declared_exception {
                 assert!(
                     !start_emitted && stop_emitted,
-                    "{name:?}/{meta:?} is a declared exception: BlockStart must stay None (implicit \
-                     open / buffered) and BlockStop must stay Some (the mandatory close / flush \
-                     point); got start={start_emitted} stop={stop_emitted}"
+                    "{name:?}/{meta:?} buffers at BlockStart and flushes at BlockStop; \
+                     got start={start_emitted} stop={stop_emitted}"
                 );
             } else if !start_emitted {
                 assert!(
@@ -2845,8 +3057,12 @@ fn test_translate_anthropic_egress_to_openai_ingress() {
     let mut out = String::new();
     for frame in [
             "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"role\":\"assistant\"}}\n\n",
-            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n",
-            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"first\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"seed\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"last\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
             "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}\n\n",
             "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
         ] {
@@ -2859,12 +3075,11 @@ fn test_translate_anthropic_egress_to_openai_ingress() {
         "OpenAI output must have no event: lines; got {out}"
     );
     let payloads = data_payloads(&out);
-    assert!(
-        payloads.iter().any(
-            |p| tree::at(&p, "/choices/0/delta/content").and_then(|v| v.as_str()) == Some("hi")
-        ),
-        "translated content 'hi' missing; got {out}"
-    );
+    let content: Vec<_> = payloads
+        .iter()
+        .filter_map(|p| tree::at(p, "/choices/0/delta/content").and_then(|v| v.as_str()))
+        .collect();
+    assert_eq!(content, ["first", "seed", "last"]);
     assert!(
         payloads.iter().any(
             |p| tree::at(&p, "/choices/0/finish_reason").and_then(|v| v.as_str()) == Some("stop")
@@ -2874,6 +3089,52 @@ fn test_translate_anthropic_egress_to_openai_ingress() {
     assert!(
         out.trim_end().ends_with("data: [DONE]"),
         "OpenAI stream must end with data: [DONE]; got {out}"
+    );
+}
+
+#[test]
+fn cohere_text_start_seed_is_translated_once_at_the_reopened_index() {
+    let mut translator = StreamTranslate::new("anthropic", "cohere").expect("translator");
+    let mut upstream = Vec::new();
+    for frame in [
+        json!({"type": "message-start", "id": "run-1"}),
+        json!({"type": "content-start", "index": 0,
+            "delta": {"message": {"content": {"type": "text", "text": ""}}}}),
+        json!({"type": "content-end", "index": 0}),
+        json!({"type": "content-start", "index": 1,
+            "delta": {"message": {"content": {"type": "text", "text": "seed"}}}}),
+        json!({"type": "content-delta", "index": 1,
+            "delta": {"message": {"content": {"text": "tail"}}}}),
+        json!({"type": "content-end", "index": 1}),
+        json!({"type": "message-end", "delta": {"finish_reason": "COMPLETE"}}),
+    ] {
+        write_sse_frame(&mut upstream, "", &tree::shared(&frame));
+    }
+    let host = crate::codec::test_host::HOST;
+    let mut downstream = translator.feed(host, &upstream);
+    downstream.extend(translator.finish(host));
+    let frames = decode_wire_frames(false, &downstream);
+    let blocks: Vec<_> = frames
+        .iter()
+        .filter(|(event, _)| event.starts_with("content_block_"))
+        .map(|(event, data)| {
+            (
+                event.as_str(),
+                data["index"].as_u64().unwrap(),
+                tree::at(data, "/delta/text").and_then(|text| text.as_str()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        blocks,
+        [
+            ("content_block_start", 0, None),
+            ("content_block_stop", 0, None),
+            ("content_block_start", 1, None),
+            ("content_block_delta", 1, Some("seed")),
+            ("content_block_delta", 1, Some("tail")),
+            ("content_block_stop", 1, None),
+        ],
     );
 }
 
@@ -3120,44 +3381,49 @@ fn responses_ingress_terminal_error_continues_the_live_stream_identity() {
 }
 
 #[test]
-fn test_translate_openai_include_usage_egress_to_bedrock_ingress_single_metadata() {
+fn bedrock_metadata_folds_openai_usage_through_clean_eof() {
+    let host = crate::codec::test_host::HOST;
     let mut t = StreamTranslate::new("bedrock", "openai").expect("bedrock ingress translator");
     let mut raw: Vec<u8> = Vec::new();
     for frame in [
         "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
-        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
-        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\" again\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":4}}\n\n",
+    ] {
+        raw.extend(t.feed(host, frame.as_bytes()));
+    }
+    let frames = crate::codec::eventstream::drain_frames(&mut raw);
+    assert!(raw.is_empty());
+    let types: Vec<&str> = frames.iter().map(|(et, _)| et.as_str()).collect();
+    assert_eq!(
+        types,
+        [
+            "messageStart",
+            "contentBlockDelta",
+            "contentBlockDelta",
+            "contentBlockStop",
+            "messageStop",
+        ]
+    );
+
+    for frame in [
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":8}}\n\n",
         "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":11}}\n\n",
         "data: [DONE]\n\n",
     ] {
-        raw.extend_from_slice(&t.feed(crate::codec::test_host::HOST, frame.as_bytes()));
+        assert!(t.feed(host, frame.as_bytes()).is_empty());
     }
-    raw.extend_from_slice(&t.finish(crate::codec::test_host::HOST));
-
-    let mut buf = raw.clone();
-    let frames = crate::codec::eventstream::drain_frames(&mut buf);
-    assert!(buf.is_empty(), "all frames must decode cleanly");
-
-    let metadata: Vec<&(String, Vec<u8>)> =
-        frames.iter().filter(|(et, _)| et == "metadata").collect();
-    assert_eq!(
-        metadata.len(),
-        1,
-        "a native ConverseStream emits exactly ONE metadata frame; got {}",
-        metadata.len()
-    );
-    let md: Value = tree::read(&metadata[0].1);
-    assert_eq!(
-        md["usage"]["inputTokens"], 7,
-        "metadata must carry the REAL input tokens, not a zero frame; got {md}"
-    );
-    assert_eq!(
-        md["usage"]["outputTokens"], 11,
-        "metadata must carry the REAL output tokens; got {md}"
-    );
-
-    let stops = frames.iter().filter(|(et, _)| et == "messageStop").count();
-    assert_eq!(stops, 1, "exactly one messageStop frame");
+    let mut tail = t.finish(host);
+    let frames = crate::codec::eventstream::drain_frames(&mut tail);
+    assert!(tail.is_empty());
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].0, "metadata");
+    let metadata: Value = tree::read(&frames[0].1);
+    assert_eq!(metadata["usage"]["inputTokens"], 7);
+    assert_eq!(metadata["usage"]["outputTokens"], 11);
+    assert_eq!(metadata["usage"]["totalTokens"], 18);
+    assert!(t.finish(host).is_empty());
 }
 
 #[test]
@@ -3503,18 +3769,28 @@ fn test_feed_aborts_on_unbounded_buffer() {
 /// stream must NOT end with a bare TCP close.
 #[test]
 fn test_bedrock_ingress_overflow_abort_emits_exception_frame() {
+    let host = crate::codec::test_host::HOST;
     let mut t = StreamTranslate::new("bedrock", "openai").expect("translator");
     assert!(t.ingress_eventstream, "bedrock ingress must be eventstream");
+    let mut bytes = t.feed(
+        host,
+        b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\n",
+    );
+    let frames = crate::codec::eventstream::drain_frames(&mut bytes);
+    assert!(bytes.is_empty());
+    let names: Vec<_> = frames.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["messageStart", "messageStop"]);
+
     let chunk = vec![b'x'; 1024 * 1024];
     for _ in 0..18 {
-        let _ = t.feed(crate::codec::test_host::HOST, &chunk);
+        let _ = t.feed(host, &chunk);
         if t.aborted {
             break;
         }
     }
     assert!(t.aborted, "stream must abort after exceeding MAX_BUF");
 
-    let mut tail = t.finish(crate::codec::test_host::HOST);
+    let mut tail = t.finish(host);
     assert!(
         !tail.is_empty(),
         "aborted bedrock-ingress finish must emit a terminal exception frame, not a bare close"
@@ -3966,7 +4242,9 @@ fn test_tool_id_remap_response_round_trip_through_seam() {
             })),
         )
         .expect("OpenAI read");
-    ToolIdRemap::default().remap_response("anthropic", &mut ir);
+    ToolIdRemap::default()
+        .remap_response("anthropic", &mut ir)
+        .unwrap();
     let client_id = match &ir.content[0] {
         crate::codec::ir::IrBlock::ToolUse { id, .. } => id.clone(),
         other => panic!("expected ToolUse, got {other:?}"),
@@ -4007,7 +4285,9 @@ fn test_tool_id_remap_event_reshapes_block_start() {
         },
         refusal: false,
     };
-    ToolIdRemap::default().remap_event("anthropic", &mut ev);
+    ToolIdRemap::default()
+        .remap_event("anthropic", &mut ev)
+        .unwrap();
     match ev {
         IrStreamEvent::BlockStart {
             block: IrBlockMeta::ToolUse { id, .. },
@@ -4367,6 +4647,65 @@ fn same_proto_openai_opted_out_strips_trailing_usage_chunk() {
     assert_eq!(u.input_tokens, 11, "billing input tokens from A-tap");
 }
 
+#[test]
+fn same_proto_openai_strips_escaped_usage_without_reencoding_the_frame() {
+    let frame = concat!(
+        "id: original\r\ndata:  ",
+        r#"{"id" : "r", "us\u0061ge":{"prompt_tokens":7,"completion_tokens":3}, "choices" : [{"delta":{"content":"Hi"}}], "extensions":{"\u0075sage":42}}"#,
+        "\r\n\r\n",
+    );
+    let stripped = concat!(
+        "id: original\r\ndata:  ",
+        r#"{"id" : "r", "choices" : [{"delta":{"content":"Hi"}}], "extensions":{"\u0075sage":42}}"#,
+        "\r\n\r\n",
+    );
+
+    let mut stream = StreamTranslate::new_same_proto("openai").expect("same-proto translator");
+    stream.set_client_include_usage(false);
+    let host = crate::codec::test_host::HOST;
+    assert_eq!(stream.feed(host, frame.as_bytes()), stripped.as_bytes());
+
+    stream.set_client_include_usage(true);
+    assert_eq!(stream.feed(host, frame.as_bytes()), frame.as_bytes());
+}
+
+#[test]
+fn same_proto_openai_strips_usage_across_data_lines_and_keeps_sse_fields() {
+    let frame = concat!(
+        "event: provider.chunk\r\n",
+        "id: original\r\n",
+        "data: {\"id\" : \"r\",\r\n",
+        ": original comment\r\n",
+        "data:  USAGE_KEY : {\r\n",
+        "data:\t\"prompt_tokens\": 7\r\n",
+        "retry: 100\r\n",
+        "data: } , \"choices\" : [{\"delta\":{\"content\":\"Hi\"}}], \"extension\":1e0}\r\n\r\n",
+    );
+    let expected = concat!(
+        "event: provider.chunk\r\n",
+        "id: original\r\n",
+        "data: {\"id\" : \"r\"\r\n",
+        ": original comment\r\n",
+        "data: \r\n",
+        "data:\r\n",
+        "retry: 100\r\n",
+        "data:  , \"choices\" : [{\"delta\":{\"content\":\"Hi\"}}], \"extension\":1e0}\r\n\r\n",
+    );
+    for key in [r#""usage""#, r#""us\u0061ge""#] {
+        let frame = frame.replace("USAGE_KEY", key);
+        let mut stream = StreamTranslate::new_same_proto("openai").expect("same-proto translator");
+        stream.set_client_include_usage(false);
+        let host = crate::codec::test_host::HOST;
+        let out = stream.feed(host, frame.as_bytes());
+        assert_eq!(out, expected.as_bytes());
+
+        let (_, data) = crate::codec::dialect::parse_sse_frame(&out).unwrap();
+        let chunk: Value = tree::read(data.as_bytes());
+        assert_eq!(chunk["choices"][0]["delta"]["content"], "Hi");
+        assert!(chunk.get("usage").is_none());
+    }
+}
+
 /// SAME-PROTOCOL verbatim, OPTED-IN client: when the client DID send
 /// `stream_options.include_usage:true`, the native trailing usage-only chunk is exactly what it asked
 /// for, so it must reach the client verbatim - AND billing still holds the usage.
@@ -4630,7 +4969,7 @@ fn same_proto_reads_only_usage_and_failure_frames() {
                 "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"a\"}]}}],\"usageMetadata\":{\"promptTokenCount\":7,\"candidatesTokenCount\":1}}\n\n",
                 "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"b\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":7,\"candidatesTokenCount\":3,\"totalTokenCount\":10}}\n\n",
             ),
-            1,
+            2,
         ),
         (
             "cohere",
@@ -4645,7 +4984,7 @@ fn same_proto_reads_only_usage_and_failure_frames() {
             "responses",
             concat!(
                 "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}\n\n",
-                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"a\"}\n\n",
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"a\"}\n\n",
                 "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"usage\":{\"input_tokens\":7,\"output_tokens\":3,\"total_tokens\":10}}}\n\n",
             ),
             1,
@@ -4734,7 +5073,8 @@ fn test_buffered_as_stream_remaps_tool_ids_exactly_once() {
         ..Default::default()
     };
 
-    crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir, "anthropic", 1_700_000_001);
+    crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir, "anthropic", 1_700_000_001)
+        .unwrap();
     let prepared_id = match &ir.content[0] {
         crate::codec::ir::IrBlock::ToolUse { id, .. } => id.clone(),
         other => panic!("expected a tool_use block, got {other:?}"),
@@ -4878,7 +5218,8 @@ fn an_anthropic_tool_call_id_reaches_an_openai_client_remapped_and_unleaked() {
         )
         .expect("anthropic read");
     let mut ir_resp = ir_resp;
-    crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir_resp, "openai", 1_752_000_000);
+    crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir_resp, "openai", 1_752_000_000)
+        .unwrap();
     let body = crate::codec::proto_codec::protocol_for("openai")
         .expect("openai")
         .writer()
@@ -4941,4 +5282,672 @@ fn a_top_level_responses_error_is_terminal_on_native_and_translated_streams() {
         "{}",
         String::from_utf8_lossy(&output)
     );
+}
+
+const GEMINI_TEXT_FRAME: &[u8] =
+    b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello\"}]}}]}\n\n";
+const GEMINI_STOP_FRAME: &[u8] = b"data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n";
+const GEMINI_USAGE_FRAME: &[u8] = b"data: {\"usageMetadata\":{\"promptTokenCount\":7,\"candidatesTokenCount\":3,\"totalTokenCount\":10}}\n\n";
+
+#[test]
+fn standalone_gemini_usage_reaches_responses_cohere_and_bedrock_at_the_terminal() {
+    let host = crate::codec::test_host::HOST;
+    for dialect in ["responses", "cohere", "bedrock"] {
+        let mut t = StreamTranslate::new(dialect, "gemini").expect("translator");
+        assert!(t.feed(host, GEMINI_USAGE_FRAME).is_empty(), "{dialect}");
+        assert!(!t.feed(host, GEMINI_TEXT_FRAME).is_empty(), "{dialect}");
+        let after_stop = t.feed(host, GEMINI_STOP_FRAME);
+        let interim = decode_wire_frames(dialect == "bedrock", &after_stop);
+        assert!(
+            interim.iter().all(|(event, data)| {
+                !matches!(
+                    event.as_str(),
+                    "response.completed" | "messageStop" | "metadata"
+                ) && data["type"].as_str() != Some("message-end")
+            }),
+            "{dialect}: {interim:?}"
+        );
+        let usage_after_stop = b"data: {\"candidates\":[],\"usageMetadata\":{\"candidatesTokenCount\":5,\"totalTokenCount\":12}}\n\n";
+        assert!(t.feed(host, usage_after_stop).is_empty(), "{dialect}");
+
+        let frames = decode_wire_frames(dialect == "bedrock", &t.finish(host));
+        let usage = match dialect {
+            "responses" => {
+                assert_eq!(frames.len(), 1, "{frames:?}");
+                assert_eq!(frames[0].0, "response.completed");
+                &frames[0].1["response"]["usage"]
+            }
+            "cohere" => {
+                assert_eq!(frames.len(), 1, "{frames:?}");
+                assert_eq!(frames[0].1["type"], "message-end");
+                assert_eq!(frames[0].1["delta"]["finish_reason"], "COMPLETE");
+                &frames[0].1["delta"]["usage"]["tokens"]
+            }
+            "bedrock" => {
+                assert_eq!(
+                    frames
+                        .iter()
+                        .filter(|(event, _)| event == "metadata")
+                        .count(),
+                    1
+                );
+                assert_eq!(frames[frames.len() - 2].0, "messageStop");
+                assert_eq!(frames.last().unwrap().0, "metadata");
+                &frames.last().unwrap().1["usage"]
+            }
+            _ => unreachable!(),
+        };
+        let (input, output) = if dialect == "bedrock" {
+            ("inputTokens", "outputTokens")
+        } else {
+            ("input_tokens", "output_tokens")
+        };
+        assert_eq!(usage[input], 7, "{dialect}: {frames:?}");
+        assert_eq!(usage[output], 5, "{dialect}: {frames:?}");
+    }
+}
+
+#[test]
+fn standalone_gemini_usage_reconciles_and_replaces_refusals_on_the_native_billing_side_channel() {
+    use crate::codec::ir::open_class::UNITEMIZED_TOKENS_CLASS;
+
+    let host = crate::codec::test_host::HOST;
+    let mut t = StreamTranslate::new_same_proto("gemini").expect("native translator");
+    let observe = |t: &mut StreamTranslate, frame: &[u8]| {
+        assert!(
+            matches!(t.feed_borrowed(host, frame), std::borrow::Cow::Borrowed(bytes) if bytes == frame)
+        );
+    };
+    observe(
+        &mut t,
+        b"data: {\"usageMetadata\":{\"totalTokenCount\":10}}\n\n",
+    );
+    assert_eq!(
+        t.usage().unwrap().to_token_usage().open_units[UNITEMIZED_TOKENS_CLASS],
+        10
+    );
+
+    let prompt = b"data: {\"usageMetadata\":{\"promptTokenCount\":7}}\n\n".as_slice();
+    for (frame, residual) in [
+        (prompt, 3),
+        (prompt, 3),
+        (
+            b"data: {\"usageMetadata\":{\"candidatesTokenCount\":2}}\n\n".as_slice(),
+            1,
+        ),
+    ] {
+        observe(&mut t, frame);
+        let usage = t.usage().unwrap().to_token_usage();
+        assert_eq!(usage.open_units[UNITEMIZED_TOKENS_CLASS], residual);
+        assert_eq!(
+            usage.exact_counts.unwrap()[UNITEMIZED_TOKENS_CLASS],
+            residual
+        );
+    }
+
+    observe(&mut t, GEMINI_USAGE_FRAME);
+    observe(
+        &mut t,
+        b"data: {\"usageMetadata\":{\"unknown\":2,\"candidatesTokenCount\":null}}\n\n",
+    );
+    observe(&mut t, GEMINI_TEXT_FRAME);
+    let usage = t.usage().unwrap().to_token_usage();
+    assert_eq!((usage.input, usage.output), (7, 3));
+    assert!(!usage.open_units.contains_key(UNITEMIZED_TOKENS_CLASS));
+    assert!(!usage
+        .exact_counts
+        .unwrap()
+        .contains_key(UNITEMIZED_TOKENS_CLASS));
+
+    observe(&mut t, GEMINI_STOP_FRAME);
+    observe(
+        &mut t,
+        b"data: {\"usageMetadata\":{\"candidatesTokenCount\":\"invalid\"}}\n\n",
+    );
+    let usage = t.usage().unwrap().to_token_usage();
+    assert_eq!((usage.input, usage.output), (7, 0));
+    assert!(!usage.exact_counts.unwrap().contains_key("output"));
+    assert!(!usage.open_units.contains_key(UNITEMIZED_TOKENS_CLASS));
+    assert_eq!(usage.refused_counts.len(), 1);
+    assert!(usage.refused_counts[0].contains("candidatesTokenCount"));
+
+    observe(
+        &mut t,
+        b"data: {\"usageMetadata\":{\"candidatesTokenCount\":0,\"totalTokenCount\":7}}\n\n",
+    );
+    assert!(t.finish(host).is_empty());
+    let usage = t.usage().unwrap().to_token_usage();
+    assert_eq!((usage.input, usage.output), (7, 0));
+    assert_eq!(usage.exact_counts.unwrap()["output"], 0_u64);
+    assert!(usage.refused_counts.is_empty());
+}
+
+#[test]
+fn standalone_gemini_usage_empty_modality_list_clears_only_that_side() {
+    let host = crate::codec::test_host::HOST;
+    let mut t = StreamTranslate::new("openai", "gemini").expect("translator");
+    t.set_client_include_usage(true);
+    let metadata = json!({"usageMetadata":{
+        "promptTokenCount":7, "candidatesTokenCount":3, "totalTokenCount":10,
+        "promptTokensDetails":[{"modality":"AUDIO","tokenCount":2}],
+        "candidatesTokensDetails":[{"modality":"AUDIO","tokenCount":1},{"modality":"TEXT","tokenCount":2}]
+    }});
+    let mut out = t.feed(host, format!("data: {metadata}\n\n").as_bytes());
+    assert_eq!(t.usage().unwrap().detail.output_audio_tokens, Some(1));
+
+    out.extend(t.feed(host, GEMINI_TEXT_FRAME));
+    out.extend(t.feed(host, GEMINI_STOP_FRAME));
+    out.extend(t.feed(
+        host,
+        b"data: {\"usageMetadata\":{\"candidatesTokensDetails\":[]}}\n\n",
+    ));
+    let usage = t.usage().unwrap();
+    assert_eq!(usage.detail.input_audio_tokens, Some(2));
+    assert_eq!(usage.detail.output_audio_tokens, None);
+    assert_eq!(usage.detail.by_modality.as_ref().unwrap().output.text, None);
+
+    out.extend(t.finish(host));
+    let frames = decode_wire_frames(false, &out);
+    let usage = &frames.last().unwrap().1["usage"];
+    assert_eq!(usage["total_tokens"], 10);
+}
+
+#[test]
+fn standalone_gemini_usage_cannot_create_a_success_terminal() {
+    let host = crate::codec::test_host::HOST;
+    for dialect in ["responses", "cohere", "bedrock"] {
+        for ending in [
+            b"".as_slice(),
+            b"data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\ndata: {\"error\":{\"code\":500,\"message\":\"upstream failed\"}}\n\n",
+            b"data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\ndata: {\"usageMetadata\":",
+            b"data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n",
+        ] {
+            let mut t = StreamTranslate::new(dialect, "gemini").expect("translator");
+            let mut out = t.feed(host, GEMINI_TEXT_FRAME);
+            out.extend(t.feed(host, GEMINI_USAGE_FRAME));
+            out.extend(t.feed(host, ending));
+            out.extend(t.finish(host));
+
+            let frames = decode_wire_frames(dialect == "bedrock", &out);
+            let blocked = ending
+                .windows(b"SAFETY".len())
+                .any(|bytes| bytes == b"SAFETY");
+            assert!(
+                frames.iter().all(|(event, value)| {
+                    event != "response.completed"
+                        && value["delta"]["finish_reason"].as_str() != Some("COMPLETE")
+                        && (blocked || !matches!(event.as_str(), "messageStop" | "metadata"))
+                }),
+                "{dialect}: {ending:?}: {frames:?}"
+            );
+            if blocked {
+                assert!(frames.iter().any(|(event, value)| match dialect {
+                    "responses" => event == "response.incomplete"
+                        && value["response"]["incomplete_details"]["reason"] == "content_filter",
+                    "cohere" => value["type"] == "message-end"
+                        && value["delta"]["finish_reason"] == "ERROR",
+                    "bedrock" => event == "messageStop" && value["stopReason"] == "content_filtered",
+                    _ => unreachable!(),
+                }), "{dialect}: {frames:?}");
+            }
+            assert_eq!(t.usage().unwrap().output_tokens, 3, "{dialect}");
+        }
+    }
+}
+
+#[test]
+fn chat_tool_fragments_keep_interleaved_arguments_and_the_original_ids() {
+    let host = crate::codec::test_host::HOST;
+    let mut translate = StreamTranslate::new("anthropic", "openai").unwrap();
+    let early = translate.feed(host, concat!(
+        "data: {\"id\":\"chatcmpl-fragments\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":127,\"id\":\"call_first\"},{\"index\":0,\"function\":{\"arguments\":\"{\\\"n\\\":\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":127,\"function\":{\"arguments\":\"{\\\"x\\\":\"}},{\"index\":0,\"function\":{\"name\":\"second\",\"arguments\":\"2}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_second\"}]}}]}\n\n",
+    ).as_bytes());
+    assert!(decode_wire_frames(false, &early)
+        .iter()
+        .all(|(_, frame)| frame["content_block"]["type"] != "tool_use"));
+
+    let first = translate.feed(host,
+        b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":127,\"function\":{\"name\":\"first\",\"arguments\":\"1}\"}}]}}]}\n\n");
+    assert!(decode_wire_frames(false, &first)
+        .iter()
+        .any(|(_, frame)| frame["content_block"]["name"] == "first"));
+
+    let mut rest = translate.feed(host, concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_second\",\"function\":{\"name\":\"second\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+    ).as_bytes());
+    rest.extend(translate.finish(host));
+    let frames = decode_wire_frames(false, &[first, rest].concat());
+    let calls: Vec<_> = frames
+        .iter()
+        .filter_map(|(event, frame)| {
+            let block = &frame["content_block"];
+            (event == "content_block_start" && block["type"] == "tool_use").then(|| {
+                (
+                    frame["index"].as_u64().unwrap(),
+                    block["name"].as_str().unwrap(),
+                    crate::codec::proto_codec::decode_native_tool_id(
+                        "anthropic",
+                        block["id"].as_str().unwrap(),
+                    )
+                    .unwrap(),
+                )
+            })
+        })
+        .collect();
+    assert_eq!(calls.len(), 2, "{frames:?}");
+    for ((index, name, id), (expected_name, expected_id, expected_args)) in calls.iter().zip([
+        ("first", "call_first", r#"{"x":1}"#),
+        ("second", "call_second", r#"{"n":2}"#),
+    ]) {
+        assert_eq!((*name, id.as_str()), (expected_name, expected_id));
+        let args: String = frames
+            .iter()
+            .filter_map(|(_, frame)| {
+                (frame["index"].as_u64() == Some(*index))
+                    .then(|| frame["delta"]["partial_json"].as_str())
+                    .flatten()
+            })
+            .collect();
+        assert_eq!(args, expected_args);
+    }
+}
+
+#[test]
+fn chat_tool_ids_are_synthesized_once_on_normal_finish_or_bare_done() {
+    let host = crate::codec::test_host::HOST;
+    let calls = b"data: {\"id\":\"chatcmpl-fallback\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":5,\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}},{\"index\":2,\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]}}]}\n\n";
+    for ending in [
+        b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n".as_slice(),
+        b"data: [DONE]\n\n".as_slice(),
+    ] {
+        let mut translate = StreamTranslate::new("anthropic", "openai").unwrap();
+        let early = translate.feed(host, calls);
+        assert!(decode_wire_frames(false, &early)
+            .iter().all(|(_, frame)| frame["content_block"]["type"] != "tool_use"));
+        let mut out = translate.feed(host, ending);
+        out.extend(translate.finish(host));
+        let frames = decode_wire_frames(false, &out);
+        let originals: Vec<_> = frames.iter().filter_map(|(_, frame)| {
+            let id = frame["content_block"]["id"].as_str()?;
+            crate::codec::proto_codec::decode_native_tool_id("anthropic", id)
+        }).collect();
+        assert_eq!(originals.len(), 2, "{frames:?}");
+        assert!(originals.iter().all(|id| id.starts_with("call_")));
+        assert_ne!(originals[0], originals[1]);
+        assert_eq!(frames.iter().filter(|(event, _)| event == "message_stop").count(), 1);
+    }
+}
+
+#[test]
+fn chat_gemini_tool_publication_at_finish_uses_first_seen_order() {
+    let host = crate::codec::test_host::HOST;
+    for ending in [
+        b"data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n\n".as_slice(),
+        b"data: [DONE]\n\n".as_slice(),
+    ] {
+        let mut t = StreamTranslate::new("gemini", "openai").unwrap();
+        let first = t.feed(host, b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":91,\"function\":{\"name\":\"seen_first\",\"arguments\":\"{}\"}},{\"index\":2,\"id\":\"call_second\",\"function\":{\"name\":\"seen_second\",\"arguments\":\"{}\"}}]}}]}\n\n");
+        assert!(decode_wire_frames(false, &first)
+            .iter()
+            .all(
+                |(_, frame)| !frame["candidates"][0]["content"]["parts"][0]["functionCall"]
+                    .is_object()
+            ));
+        let out = t.feed(host, ending);
+        let frames = decode_wire_frames(false, &out);
+        let names: Vec<_> = frames
+            .iter()
+            .filter_map(|(_, frame)| {
+                frame["candidates"][0]["content"]["parts"][0]["functionCall"]["name"].as_str()
+            })
+            .collect();
+        assert_eq!(names, ["seen_first", "seen_second"], "{frames:?}");
+    }
+}
+
+#[test]
+fn raw_chat_done_seals_translated_content_and_usage() {
+    let host = crate::codec::test_host::HOST;
+    let mut t = StreamTranslate::new("anthropic", "openai").unwrap();
+    let mut out = t.feed(host, concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"before\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\n",
+        "data: [DONE]\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"after\"}}],\"usage\":{\"prompt_tokens\":99,\"completion_tokens\":99}}\n\n",
+        "data: {incomplete after done",
+    ).as_bytes());
+    assert!(t
+        .feed(host, b"\ndata: {\"usage\":{\"prompt_tokens\":88}}\n\n")
+        .is_empty());
+    out.extend(t.finish(host));
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("before"), "{text}");
+    assert!(
+        !text.contains("after") && !text.contains("event: error"),
+        "{text}"
+    );
+    let usage = t.usage().unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (7, 3));
+    assert_eq!(text.matches("event: message_stop\n").count(), 1);
+}
+
+#[test]
+fn chat_usage_reaches_gemini_during_the_active_stream() {
+    let host = crate::codec::test_host::HOST;
+    let mut t = StreamTranslate::new("gemini", "openai").unwrap();
+    let active = t.feed(host, b"data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":5,\"completion_tokens_details\":{\"reasoning_tokens\":2}}}\n\n");
+    let frames = decode_wire_frames(false, &active);
+    let usage_frame = frames
+        .iter()
+        .find_map(|(_, frame)| frame.get("usageMetadata").map(|_| frame))
+        .expect("Gemini receives the usage frame while the stream is active");
+
+    assert!(usage_frame.get("candidates").is_none(), "{usage_frame}");
+    let usage = &usage_frame["usageMetadata"];
+    assert_eq!(usage["promptTokenCount"], 7);
+    assert_eq!(usage["candidatesTokenCount"], 3);
+    assert_eq!(usage["thoughtsTokenCount"], 2);
+    let billed = t.usage().unwrap().to_token_usage();
+    assert_eq!((billed.input, billed.output), (7, 5));
+}
+
+#[test]
+fn chat_pending_tools_fail_once_on_missing_name_conflicts_or_byte_exhaustion() {
+    let host = crate::codec::test_host::HOST;
+    for (first, last, cap, expected) in [
+        (
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_id"}]}}]}"#,
+            "[DONE]",
+            512,
+            "unnamed tool call",
+        ),
+        (
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_id"}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_conflict","function":{"name":"lookup"}}]}}]}"#,
+            512,
+            "conflicting identity",
+        ),
+        (
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"lookup"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"different"}}]}}]}"#,
+            512,
+            "conflicting identity",
+        ),
+        (
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_duplicate"}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_duplicate","function":{"name":"lookup"}}]}}]}"#,
+            512,
+            "conflicting identity",
+        ),
+        (
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}]}}]}"#,
+            200,
+            "staging limit",
+        ),
+    ] {
+        let mut translate = StreamTranslate::new("anthropic", "openai")
+            .unwrap()
+            .with_translate_cap(cap);
+        let first = translate.feed(host, format!("data: {first}\n\n").as_bytes());
+        assert!(!translate.local_encoding_failure(), "{expected}");
+        let mut out = translate.feed(host, format!("data: {last}\n\ndata: [DONE]\n\n").as_bytes());
+        out.extend(translate.finish(host));
+        assert!(translate.local_encoding_failure(), "{expected}");
+        let frames = decode_wire_frames(false, &[first, out].concat());
+        assert_eq!(
+            frames.iter().filter(|(event, _)| event == "error").count(),
+            1,
+            "{frames:?}"
+        );
+        assert!(
+            frames.iter().any(|(_, frame)| frame["error"]["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains(expected))),
+            "{frames:?}"
+        );
+        assert!(
+            frames.iter().all(|(event, frame)| event != "message_stop"
+                && frame["content_block"]["type"] != "tool_use"),
+            "{frames:?}"
+        );
+    }
+}
+
+#[test]
+fn responses_writer_ignores_usage_without_draining_finalized_items() {
+    use crate::codec::ir::IrStopReason;
+
+    let host = crate::codec::test_host::HOST;
+    let protocol = Protocol::responses();
+    let writer = protocol.writer();
+    let events = canonical_text_events("retained text");
+    let mut sequence = None;
+    for event in &events[..4] {
+        for (_, frame) in writer.try_write_response_events(host, event).unwrap() {
+            sequence = frame["sequence_number"].as_u64();
+        }
+    }
+
+    let delta = |stop_reason| IrStreamEvent::MessageDelta {
+        stop_reason,
+        stop_sequence: None,
+        stop_detail: None,
+        usage: crate::codec::ir::IrUsage {
+            input_tokens: 7,
+            output_tokens: 3,
+            ..Default::default()
+        },
+    };
+    assert!(writer
+        .try_write_response_events(host, &delta(None))
+        .unwrap()
+        .is_empty());
+
+    let frames = writer
+        .try_write_response_events(host, &delta(Some(IrStopReason::EndTurn)))
+        .unwrap();
+    assert_eq!(frames.len(), 1);
+    let (event, frame) = &frames[0];
+    assert_eq!(event, "response.completed");
+    assert_eq!(frame["sequence_number"].as_u64(), sequence.map(|n| n + 1));
+    assert_eq!(
+        frame["response"]["output"][0]["content"][0]["text"],
+        "retained text"
+    );
+}
+
+#[test]
+fn responses_finishes_chat_only_after_the_real_stop_and_retains_trailing_usage() {
+    let host = crate::codec::test_host::HOST;
+    let mut t = StreamTranslate::new("responses", "openai").unwrap();
+    let first = t.feed(host, b"data: {\"choices\":[{\"delta\":{\"content\":\"early \"}}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\n");
+    let events = decode_wire_frames(false, &first);
+    assert!(events
+        .iter()
+        .any(|(event, _)| event == "response.output_text.delta"));
+    assert!(!events
+        .iter()
+        .any(|(event, _)| event == "response.completed"));
+    assert_eq!(t.usage().unwrap().output_tokens, 3);
+    let tail = t.feed(
+        host,
+        concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"late\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":5}}\n\n",
+        "data: [DONE]\n\n",
+    )
+        .as_bytes(),
+    );
+    assert!(!decode_wire_frames(false, &tail)
+        .iter()
+        .any(|(event, _)| event == "response.completed"));
+
+    let frames = decode_wire_frames(false, &t.finish(host));
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0].0, "response.completed");
+    let response = &frames[0].1["response"];
+    assert_eq!(response["output"][0]["content"][0]["text"], "early late");
+    assert_eq!(response["usage"]["input_tokens"], 11);
+    assert_eq!(response["usage"]["output_tokens"], 5);
+    let usage = t.usage().unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (11, 5));
+}
+
+#[test]
+fn responses_resolves_one_root_type_only_when_the_sse_event_field_is_absent() {
+    const PREFIX: &[u8] = concat!(
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_test\",\"model\":\"served\"}}\n\n",
+        "event:\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":99}}}\n\n",
+        "event\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":98}}}\n\n",
+        "event: keepalive\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":97}}}\n\n",
+        "data: {\"type\":\"response.completed\",\"t\\u0079pe\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":96}}}\n\n",
+        "data: {\"type\":5,\"nested\":{\"type\":\"response.completed\"},\"response\":{\"usage\":{\"input_tokens\":95}}}\n\n",
+        "data: {\"type\":\"response.output_text.delt\\u0061\",\"output_index\":0,\"content_index\":0,\"delta\":\"alpha \"}\n\n",
+        "event: response.output_text.delta\ndata: {\"type\":\"response.completed\",\"output_index\":0,\"content_index\":0,\"delta\":\"beta\"}\n\n",
+        "event: response.output_text.annotation.added\ndata: {\"type\":\"response.completed\",\"output_index\":0,\"content_index\":0,\"annotation_index\":4}\n\n",
+        "data: {\"type\":\"response.image_generation_call.completed\",\"output_index\":1,\"item_id\":\"ig_one\"}\n\n",
+    ).as_bytes();
+    const FINISH: &[u8] = b"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":7,\"output_tokens\":3,\"total_tokens\":10}}}\n\n";
+    let host = crate::codec::test_host::HOST;
+    let mut native = StreamTranslate::new_same_proto("responses").unwrap();
+    let mut cross = StreamTranslate::new("anthropic", "responses").unwrap();
+
+    assert!(
+        matches!(native.feed_borrowed(host, PREFIX), std::borrow::Cow::Borrowed(bytes) if bytes == PREFIX)
+    );
+    let mut out = cross.feed(host, PREFIX);
+    // Only the data-only image completion reaches native content/usage decoding.
+    assert_eq!(native.decode_calls.get(), 1);
+    assert!(cross
+        .dropped()
+        .iter()
+        .any(|path| path == "type=response.output_text.annotation.added.annotation_index"));
+    for usage in [native.usage().unwrap(), cross.usage().unwrap()] {
+        assert_eq!((usage.input_tokens, usage.output_tokens), (0, 0));
+        assert_eq!(
+            usage.detail.open_units["image_generation_completed_calls"],
+            1
+        );
+    }
+
+    assert_eq!(native.feed(host, FINISH), FINISH);
+    out.extend(cross.feed(host, FINISH));
+    out.extend(cross.finish(host));
+    assert!(native.finish(host).is_empty());
+    assert_eq!(native.decode_calls.get(), 2);
+    for usage in [native.usage().unwrap(), cross.usage().unwrap()] {
+        assert_eq!((usage.input_tokens, usage.output_tokens), (7, 3));
+        assert_eq!(
+            usage.detail.open_units["image_generation_completed_calls"],
+            1
+        );
+    }
+
+    let frames = decode_wire_frames(false, &out);
+    let text: String = frames
+        .iter()
+        .filter_map(|(_, frame)| frame["delta"]["text"].as_str())
+        .collect();
+    assert_eq!(text, "alpha beta");
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|(event, _)| event == "message_stop")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn responses_closes_source_accounting_after_the_first_accepted_terminal() {
+    const FIRST: &[u8] = concat!(
+        // A terminal name alone, with a non-object payload, does not close the reader.
+        "event: response.completed\ndata: null\n\n",
+        "event: response.created\ndata: {\"response\":{\"id\":\"resp_test\",\"model\":\"served\"}}\n\n",
+        "event: response.completed\ndata: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":7,\"output_tokens\":3},\"output\":[{\"type\":\"image_generation_call\",\"id\":\"ig_one\",\"status\":\"completed\"}]}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":77,\"output_tokens\":33},\"output\":[{\"type\":\"image_generation_call\",\"id\":\"ig_one\",\"status\":\"completed\"},{\"type\":\"image_generation_call\",\"id\":\"ig_replay\",\"status\":\"completed\"}]}}\n\n",
+        "event: error\ndata: {\"code\":\"discarded_late_error\"}\n\n",
+    ).as_bytes();
+    const LATE: &[u8] = b"data: {malformed late event\n\n";
+    let host = crate::codec::test_host::HOST;
+    let mut native = StreamTranslate::new_same_proto("responses").unwrap();
+    let mut cross = StreamTranslate::new("anthropic", "responses").unwrap();
+
+    assert!(
+        matches!(native.feed_borrowed(host, FIRST), std::borrow::Cow::Borrowed(bytes) if bytes == FIRST)
+    );
+    assert_eq!(native.feed(host, LATE), LATE);
+    let first = cross.feed(host, FIRST);
+    assert!(!decode_wire_frames(false, &first)
+        .iter()
+        .any(|(event, _)| event == "message_stop"));
+    assert!(cross.feed(host, LATE).is_empty());
+    assert_eq!(
+        native.decode_calls.get(),
+        2,
+        "non-object and accepted terminal"
+    );
+    assert_eq!(cross.decode_calls.get(), 3, "plus response.created");
+    assert!(!cross.aborted());
+    assert!(cross.terminal_error().is_none());
+
+    for usage in [native.usage().unwrap(), cross.usage().unwrap()] {
+        assert_eq!((usage.input_tokens, usage.output_tokens), (7, 3));
+        assert_eq!(
+            usage.detail.open_units["image_generation_completed_calls"],
+            1
+        );
+    }
+    let out = cross.finish(host);
+    let frames = decode_wire_frames(false, &out);
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|(event, _)| event == "message_stop")
+            .count(),
+        1
+    );
+    let (_, delta) = frames
+        .iter()
+        .find(|(event, _)| event == "message_delta")
+        .unwrap();
+    assert_eq!(delta["usage"]["input_tokens"], 7);
+    assert_eq!(delta["usage"]["output_tokens"], 3);
+}
+
+#[test]
+fn responses_only_applies_snapshots_from_accepted_terminals() {
+    let host = crate::codec::test_host::HOST;
+    let completed = b"data: {\"type\":\"response.image_generation_call.completed\",\"output_index\":0,\"item_id\":\"ig_one\"}\n\n";
+    let rejected = b"event: response.completed\ndata: null\n\n";
+    let malformed_snapshot = b"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":7,\"output_tokens\":3},\"output\":[{\"type\":\"image_generation_call\",\"id\":\"ig_one\",\"status\":\"invalid\"}]}}\n\n";
+    let call_unit = "image_generation_completed_calls";
+
+    for mut translate in [
+        StreamTranslate::new_same_proto("responses").unwrap(),
+        StreamTranslate::new("anthropic", "responses").unwrap(),
+    ] {
+        translate.feed(host, completed);
+        assert_eq!(translate.usage().unwrap().detail.open_units[call_unit], 1);
+        translate.feed(host, rejected);
+        assert!(!translate.responses_source_ended());
+        let usage = translate.usage().unwrap();
+        assert_eq!(usage.detail.open_units[call_unit], 1);
+        assert!(usage.detail.refused_counts.is_empty());
+
+        translate.feed(host, malformed_snapshot);
+        assert!(translate.responses_source_ended());
+        let usage = translate.usage().unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (7, 3));
+        assert!(!usage.detail.open_units.contains_key(call_unit));
+        assert!(usage
+            .detail
+            .refused_counts
+            .iter()
+            .any(|reason| reason == "Responses hosted-tool quantity is malformed or inconsistent"));
+    }
 }

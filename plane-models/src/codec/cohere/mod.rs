@@ -3,7 +3,7 @@
 
 //! Cohere v2 protocol reader/writer implementation.
 
-use crate::codec::ir::IrStreamEvent;
+use crate::codec::ir::{IrCohereCitation, IrStreamEvent};
 use crate::codec::json::{legacy, Map, Value};
 use crate::codec::keys;
 use crate::codec::protocol::*;
@@ -19,6 +19,8 @@ use super::proto_codec::*;
 use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter};
 
 pub mod handler;
+mod provider;
+pub(super) mod routes;
 #[rustfmt::skip]
 #[path = "map.gen.rs"]
 mod map;
@@ -57,6 +59,8 @@ fn residual_claims(path: &str) -> Option<crate::codec::protocol::ClaimStrength> 
 
 /// Cohere's declaration.
 pub const DECL: ProtocolDecl = ProtocolDecl {
+    provider: &provider::PROVIDER,
+    projection: crate::codec::ir::projection::MESSAGES,
     name: VENDOR_NAME,
     codec: dialect_codec!(VENDOR_NAME),
     handler: Some(&handler::CohereRequestHandler),
@@ -98,6 +102,7 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     egress_stream_accept: crate::codec::protocol::TEXT_EVENT_STREAM,
 
     models_list_envelope: None,
+    model_object: None,
     claims: Some(claims),
     residual_claims: Some(residual_claims),
     residual_default: false,
@@ -122,214 +127,185 @@ pub(crate) const ENTRY: super::proto_codec::DialectEntry = super::proto_codec::D
 /// Upstream URL path for the Cohere v2 chat endpoint (mirrors `PATH_UPSTREAM` in openai_chat.rs and anthropic.rs).
 const PATH_UPSTREAM: &str = "/v2/chat";
 
-/// Read a Cohere v2 `message.citations[]` array into neutral IR citations. Cohere spells one
-/// `{"start", "end", "text", "type": "TEXT_CONTENT", "sources": [{"type": "document", "id",
-/// "document"}]}`.
-pub fn read_cohere_citations(citations: &Value) -> Vec<crate::codec::ir::IrCitation> {
-    let mut out = Vec::new();
-    let Some(arr) = citations.as_array() else {
-        return out;
+const CITATION_CONTENT_INDEX: &str = "content_index";
+
+fn read_cohere_citation(entry: &Value) -> Option<crate::codec::ir::IrCitation> {
+    let start_index = entry.get(keys::START).and_then(|v| v.as_i64());
+    let end_index = entry.get(keys::END).and_then(|v| v.as_i64());
+    let cited_text = entry
+        .get(keys::TEXT)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    if start_index.is_none()
+        && end_index.is_none()
+        && cited_text.is_none()
+        && entry.get(SOURCES).is_none()
+    {
+        return None;
+    }
+
+    let mut citation = crate::codec::ir::IrCitation {
+        kind: Some("web_search_result_location".to_string()),
+        cited_text,
+        start_index,
+        end_index,
+        cohere: Some(IrCohereCitation {
+            group: Some(legacy::from_contract(entry)?),
+            answer_start: 0,
+        }),
+        ..Default::default()
     };
-    for entry in arr {
-        let start = entry.get(keys::START).and_then(|v| v.as_i64());
-        let end = entry.get(keys::END).and_then(|v| v.as_i64());
-        let cited_text = entry
-            .get(keys::TEXT)
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-        if start.is_none() && end.is_none() && cited_text.is_none() {
-            continue;
-        }
-
-        let first_source = entry
-            .get(SOURCES)
-            .and_then(|s| s.as_array())
-            .and_then(|a| a.first());
-        let doc = first_source.and_then(|s| s.get(keys::DOCUMENT));
-        out.push(crate::codec::ir::IrCitation {
-            domain: None,
-
-            kind: Some("web_search_result_location".to_string()),
-            cited_text,
-            title: doc
-                .and_then(|d| d.get(keys::TITLE))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(String::from),
-            url: doc
-                .and_then(|d| d.get(keys::URL))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(String::from),
-            document_index: None,
-            start_index: start,
-            end_index: end,
-            encrypted_index: None,
-            raw: legacy::from_contract(entry),
-            ..Default::default()
-        });
+    let source = cohere_document_sources(&citation)
+        .next()
+        .map(|(url, title)| (url.map(str::to_owned), title.map(str::to_owned)));
+    if let Some((url, title)) = source {
+        citation.url = url;
+        citation.title = title;
     }
-    out
+    Some(citation)
 }
 
-const MAX_COHERE_CITATIONS: usize = 65_536;
-
-/// Stream anchors retain coordinates only, at most MAX_STREAM_BLOCKS pairs.
-/// No text or per-character index is retained on ordinary no-citation traffic.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct CohereStreamCitations {
-    ranges: Vec<(usize, i64)>,
-    budget: CohereCitationBudget,
+fn read_cohere_citations(citations: &Value) -> Vec<crate::codec::ir::IrCitation> {
+    citations
+        .as_array()
+        .into_iter()
+        .flat_map(|entries| entries.iter())
+        .filter_map(read_cohere_citation)
+        .collect()
 }
 
-impl CohereStreamCitations {
-    fn record(&mut self, events: &[IrStreamEvent]) -> Result<(), IrError> {
-        use crate::codec::ir::{IrBlockMeta, IrDelta};
-        for event in events {
-            match event {
-                IrStreamEvent::BlockStart {
-                    index,
-                    block: IrBlockMeta::Text,
-                    ..
-                } => {
-                    // Cohere assigns a fresh IR index when a closed text slot reopens.
-                    // Repeated starts can only refer to the current, last slot.
-                    if self.ranges.last().is_none_or(|range| range.0 != *index) {
-                        if self.ranges.len() >= crate::codec::ir::MAX_STREAM_BLOCKS {
-                            return Err(crate::codec::dialect::ir_parse_error());
-                        }
-                        let end = self.ranges.last().map_or(0, |range| range.1);
-                        self.ranges.push((*index, end));
-                    }
-                }
-                IrStreamEvent::BlockDelta {
-                    index,
-                    delta: IrDelta::TextDelta(text),
-                } => {
-                    if let Some(range) = self.ranges.last_mut().filter(|range| range.0 == *index) {
-                        let count = i64::try_from(text.chars().count())
-                            .map_err(|_| crate::codec::dialect::ir_parse_error())?;
-                        range.1 = range
-                            .1
-                            .checked_add(count)
-                            .ok_or_else(crate::codec::dialect::ir_parse_error)?;
-                    }
-                }
-                _ => {}
+fn cohere_document_sources(
+    citation: &crate::codec::ir::IrCitation,
+) -> impl Iterator<Item = (Option<&str>, Option<&str>)> {
+    citation
+        .cohere_group()
+        .and_then(|raw| raw.get(SOURCES))
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|source| {
+            match source.get(keys::TYPE) {
+                Some(kind) if kind.as_str() == Some(keys::DOCUMENT) => {}
+                None if source.get("tool_output").is_none() => {}
+                _ => return None,
             }
-        }
-        Ok(())
-    }
+            let doc = source.get(keys::DOCUMENT)?.as_object()?;
+            let url = doc
+                .get(keys::URL)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            let title = doc
+                .get(keys::TITLE)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            (url.is_some() || title.is_some()).then_some((url, title))
+        })
+}
 
-    fn attach(
-        &mut self,
-        citations: Vec<crate::codec::ir::IrCitation>,
-        out: &mut Vec<IrStreamEvent>,
-    ) -> Result<(), IrError> {
-        use crate::codec::ir::IrDelta;
-        let Some(&(first, _)) = self.ranges.first() else {
-            return Ok(());
-        };
-        for citation in citations {
-            let span = citation
-                .start_index
-                .zip(citation.end_index)
-                .filter(|(start, end)| *start >= 0 && end >= start);
-            let overlaps = if let Some((start, end)) = span {
-                let first = self.ranges.partition_point(|range| range.1 <= start);
-                // A block's base is the preceding exclusive end (zero for the first).
-                let last = self
-                    .ranges
-                    .partition_point(|range| range.1 < end)
-                    .saturating_add(1)
-                    .min(self.ranges.len());
-                first..last.max(first)
-            } else {
-                0..0
-            };
-            // Binary bounds enclose candidates, including zero-width blocks
-            // between covered text blocks. Only positive intersections own a copy.
-            let ranges = &self.ranges;
-            let overlaps = overlaps.filter(|&position| {
-                let base = position
-                    .checked_sub(1)
-                    .map_or(0, |previous| ranges[previous].1);
-                span.is_some_and(|(start, stop)| start.max(base) < stop.min(ranges[position].1))
-            });
-            let covered = overlaps.clone().count();
-            let copies = covered.max(1);
-            self.budget.charge(
-                cohere_citation_cost(&citation)?.saturating_mul(copies),
-                copies,
-            )?;
-            if covered == 0 {
-                out.push(IrStreamEvent::BlockDelta {
-                    index: first,
-                    delta: IrDelta::CitationsDelta(vec![citation]),
-                });
-                continue;
-            }
-            let (start, end) = span.unwrap();
-            let mut template = citation;
-            let original_quote = template.cited_text.take();
-            // A quoted span can be clipped without retaining answer text only if
-            // its Unicode length agrees with its provider coordinates.
-            let quote = original_quote
-                .as_deref()
-                .filter(|quote| i64::try_from(quote.chars().count()).ok() == Some(end - start));
-            let mut boundaries = quote
-                .unwrap_or("")
-                .char_indices()
-                .map(|(byte, _)| byte)
-                .skip(1)
-                .chain(std::iter::once(quote.map_or(0, str::len)));
-            let (mut quote_char, mut quote_byte) = (0i64, 0usize);
-            for position in overlaps {
-                let (index, stop) = self.ranges[position];
-                let base = position
-                    .checked_sub(1)
-                    .map_or(0, |previous| self.ranges[previous].1);
-                let left = start.max(base);
-                let right = end.min(stop);
-                let clipped = start < base || end > stop;
-                let replacement = if clipped {
-                    if let Some(quote) = quote {
-                        while quote_char < left - start {
-                            quote_byte = boundaries.next().unwrap_or(quote.len());
-                            quote_char += 1;
-                        }
-                        let byte_start = quote_byte;
-                        while quote_char < right - start {
-                            quote_byte = boundaries.next().unwrap_or(quote.len());
-                            quote_char += 1;
-                        }
-                        self.budget.charge(quote_byte - byte_start, 0)?;
-                        Some(quote[byte_start..quote_byte].to_string())
-                    } else {
-                        None
-                    }
+fn cohere_text_citation(citation: &crate::codec::ir::IrCitation) -> bool {
+    citation
+        .cohere_group()
+        .and_then(|raw| raw.get(keys::TYPE))
+        .is_none_or(|kind| kind.as_str() == Some("TEXT_CONTENT"))
+}
+
+fn cohere_citation_index(citation: &crate::codec::ir::IrCitation) -> Option<Option<usize>> {
+    citation
+        .cohere_group()?
+        .get(CITATION_CONTENT_INDEX)
+        .map(|index| index.as_u64().and_then(|index| usize::try_from(index).ok()))
+}
+
+fn note_citation_drop(path: &'static str, message: &'static str) {
+    crate::codec::drops::note(crate::codec::drops::Dropped::new(
+        path,
+        &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+        message,
+    ));
+}
+
+fn note_cohere_citation_projection(
+    citation: &crate::codec::ir::IrCitation,
+    source_path: &'static str,
+    has_text: bool,
+) {
+    use crate::codec::drops::Direction;
+    if citation.cohere.is_none() {
+        return;
+    }
+    let loss = crate::codec::drops::with_target(|direction, target| {
+        match (direction, target) {
+            (Direction::Request, PROTO_OPENAI | PROTO_GEMINI) =>
+                Some("dropping Cohere citation history because the target request has no citation carrier"),
+            (_, PROTO_ANTHROPIC) =>
+                Some("dropping Cohere citations because Anthropic requires a native citation source locator"),
+            (_, PROTO_BEDROCK) if !has_text =>
+                Some("dropping Cohere citations because Bedrock requires associated visible text"),
+            (_, PROTO_OPENAI | PROTO_RESPONSES) => {
+                let has_span = citation.start_index.zip(citation.end_index).is_some()
+                    || citation.cited_text.is_some();
+                if !has_text || !has_span {
+                    Some("dropping a Cohere citation without a visible text span required by OpenAI URL annotations")
+                } else if cohere_document_sources(citation).any(|(url, _)| url.is_none())
+                    || !cohere_document_sources(citation).any(|(url, _)| url.is_some())
+                {
+                    Some("dropping a Cohere citation source without a URL required by OpenAI URL annotations")
                 } else {
                     None
-                };
-                // Clone metadata without making and immediately discarding another
-                // copy of the full quoted text for each clipped fragment.
-                let mut local = template.clone();
-                local.start_index = Some(left - base);
-                local.end_index = Some(right - base);
-                local.cited_text = if clipped {
-                    replacement
-                } else {
-                    original_quote.clone()
-                };
-                out.push(IrStreamEvent::BlockDelta {
-                    index,
-                    delta: IrDelta::CitationsDelta(vec![local]),
-                });
+                }
             }
+            _ => None,
         }
-        Ok(())
+    }).flatten();
+    if let Some(message) = loss {
+        note_citation_drop(source_path, message);
     }
+}
+
+fn set_cohere_answer_start(citation: &mut crate::codec::ir::IrCitation, start: i64) {
+    if let Some(source) = citation.cohere.as_mut() {
+        source.answer_start = start as usize;
+    }
+}
+
+fn clear_cohere_citation_span(citation: &mut crate::codec::ir::IrCitation) {
+    citation.start_index = None;
+    citation.end_index = None;
+    citation.cited_text = None;
+}
+
+fn retain_cohere_citation_only(citation: &mut crate::codec::ir::IrCitation) {
+    clear_cohere_citation_span(citation);
+    citation.url = None;
+    citation.title = None;
+}
+
+/// The first source shares the native group. Additional sources are neutral citations with no
+/// raw payload. Native Cohere writers skip them because that payload already carries every source.
+fn push_cohere_citation(
+    out: &mut Vec<crate::codec::ir::IrCitation>,
+    citation: crate::codec::ir::IrCitation,
+) {
+    let first = out.len();
+    if citation.url.is_some() || citation.title.is_some() {
+        for (url, title) in cohere_document_sources(&citation).skip(1) {
+            out.push(crate::codec::ir::IrCitation {
+                kind: citation.kind.clone(),
+                cited_text: citation.cited_text.clone(),
+                title: title.map(str::to_owned),
+                url: url.map(str::to_owned),
+                start_index: citation.start_index,
+                end_index: citation.end_index,
+                cohere: citation.cohere.as_ref().map(|source| IrCohereCitation {
+                    group: None,
+                    answer_start: source.answer_start,
+                }),
+                ..Default::default()
+            });
+        }
+    }
+    out.insert(first, citation);
 }
 
 /// Precomputed Unicode boundaries make both block selection and clipped text extraction
@@ -381,12 +357,19 @@ struct CohereCitationBudget {
     items: usize,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CohereStreamCitations {
+    content_index: Option<usize>,
+    block_start: i64,
+    answer_chars: i64,
+    budget: CohereCitationBudget,
+}
+
 impl CohereCitationBudget {
     fn charge(&mut self, bytes: usize, items: usize) -> Result<(), IrError> {
         self.bytes = self.bytes.saturating_add(bytes);
         self.items = self.items.saturating_add(items);
-        if self.bytes > crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT
-            || self.items > MAX_COHERE_CITATIONS
+        if self.bytes > crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT || self.items > 65536
         {
             return Err(crate::codec::dialect::ir_parse_error());
         }
@@ -444,37 +427,98 @@ fn cohere_citation_cost(citation: &crate::codec::ir::IrCitation) -> Result<usize
             budget.charge(text.len(), 0)?;
         }
     }
-    if let Some(raw) = &citation.raw {
+    for raw in citation.raw.iter().chain(citation.cohere_group()) {
         value_cost(raw, &mut budget, 0)?;
     }
     Ok(budget.bytes)
 }
 
-/// Distribute message-global character spans across text blocks. Returns whether a
-/// citation-only text block was added (so the caller can supply its origin).
+/// Weigh every source and every retained span before expanding the group.
+fn charge_cohere_citation(
+    budget: &mut CohereCitationBudget,
+    citation: &crate::codec::ir::IrCitation,
+    copies: usize,
+) -> Result<usize, IrError> {
+    let mut bytes = cohere_citation_cost(citation)?;
+    let mut items = 1usize;
+    if citation.url.is_some() || citation.title.is_some() {
+        let overhead = std::mem::size_of::<crate::codec::ir::IrCitation>()
+            .saturating_add(citation.kind.as_ref().map_or(0, String::len))
+            .saturating_add(citation.cited_text.as_ref().map_or(0, String::len));
+        for (url, title) in cohere_document_sources(citation).skip(1) {
+            bytes = bytes
+                .saturating_add(overhead)
+                .saturating_add(url.map_or(0, str::len))
+                .saturating_add(title.map_or(0, str::len));
+            items = items.saturating_add(1);
+        }
+    }
+    budget.charge(bytes.saturating_mul(copies), items.saturating_mul(copies))?;
+    Ok(items)
+}
+
+/// Distribute unindexed message-global spans across text blocks. Indexed spans address the
+/// original Cohere part, even when a preceding part was filtered or a tool plan was folded.
 fn attach_cohere_citations(
     blocks: &mut Vec<crate::codec::ir::IrBlock>,
     citations: Vec<crate::codec::ir::IrCitation>,
     budget: &mut CohereCitationBudget,
+    text_parts: &[Option<usize>],
+    source_path: &'static str,
 ) -> Result<bool, IrError> {
     use crate::codec::ir::IrBlock;
     if citations.is_empty() {
         return Ok(false);
     }
     let ranges = cohere_citation_ranges(blocks);
-    let Some(first) = ranges.first() else {
-        for citation in &citations {
-            budget.charge(cohere_citation_cost(citation)?, 1)?;
+    let mut carrier = Vec::new();
+    for mut citation in citations {
+        let location = cohere_citation_index(&citation);
+        let addressed = location
+            .flatten()
+            .and_then(|index| text_parts.get(index).copied().flatten());
+        if !cohere_text_citation(&citation) || (location.is_some() && addressed.is_none()) {
+            note_citation_drop(
+                source_path,
+                "dropping a Cohere citation outside visible text on cross-protocol translation",
+            );
+            retain_cohere_citation_only(&mut citation);
+            charge_cohere_citation(budget, &citation, 1)?;
+            if let Some(range) = ranges.first() {
+                let IrBlock::Text { citations, .. } = &mut blocks[range.block] else {
+                    unreachable!();
+                };
+                citations.push(citation);
+            } else {
+                carrier.push(citation);
+            }
+            continue;
         }
-        blocks.push(IrBlock::Text {
-            text: String::new(),
-            cache_control: None,
-            citations,
-            refusal: false,
-        });
-        return Ok(true);
-    };
-    for citation in citations {
+        if let Some(block) = addressed {
+            let range = &ranges[ranges
+                .binary_search_by_key(&block, |range| range.block)
+                .expect("indexed text part has citation coordinates")];
+            let IrBlock::Text { citations, .. } = &mut blocks[block] else {
+                unreachable!();
+            };
+            let text_len = range.end - range.base;
+            if text_len == 0 {
+                clear_cohere_citation_span(&mut citation);
+            } else if citation
+                .start_index
+                .zip(citation.end_index)
+                .is_some_and(|(start, end)| start < 0 || end < start || end > text_len)
+            {
+                citation.start_index = None;
+                citation.end_index = None;
+            }
+            set_cohere_answer_start(&mut citation, range.base);
+            note_cohere_citation_projection(&citation, source_path, text_len > 0);
+            charge_cohere_citation(budget, &citation, 1)?;
+            push_cohere_citation(citations, citation);
+            continue;
+        }
+
         let span = citation
             .start_index
             .zip(citation.end_index)
@@ -482,38 +526,39 @@ fn attach_cohere_citations(
         let overlaps = span
             .map(|(start, stop)| cohere_citation_overlap(&ranges, start, stop))
             .unwrap_or(&[]);
-        let overlaps = overlaps.iter().filter(|range| {
-            span.is_some_and(|(start, stop)| start.max(range.base) < stop.min(range.end))
-        });
-        let copies = overlaps.clone().count().max(1);
-        budget.charge(
-            cohere_citation_cost(&citation)?.saturating_mul(copies),
-            copies,
-        )?;
-        // Account for replacement quoted text before cloning any citation metadata.
-        if let Some((start, stop)) = span {
-            for range in overlaps.clone() {
+        if overlaps.is_empty() && citation.cohere.is_some() {
+            citation.start_index = None;
+            citation.end_index = None;
+        }
+        note_cohere_citation_projection(
+            &citation,
+            source_path,
+            ranges.last().is_some_and(|range| range.end > 0),
+        );
+        let items = charge_cohere_citation(budget, &citation, overlaps.len().max(1))?;
+        if let Some((start, stop)) = span.filter(|_| !overlaps.is_empty()) {
+            // Account for replacement quoted text before cloning any citation metadata.
+            for range in overlaps {
                 if start < range.base || stop > range.end {
                     let left = (start.max(range.base) - range.base) as usize;
                     let right = (stop.min(range.end) - range.base) as usize;
-                    budget.charge(range.byte_offsets[right] - range.byte_offsets[left], 0)?;
+                    let bytes = range.byte_offsets[right] - range.byte_offsets[left];
+                    budget.charge(bytes.saturating_mul(items), 0)?;
                 }
             }
-        }
-        let mut attached = false;
-        if let Some((start, stop)) = span {
             for range in overlaps {
                 let IrBlock::Text {
                     text, citations, ..
                 } = &mut blocks[range.block]
                 else {
-                    unreachable!()
+                    unreachable!();
                 };
                 let local_start = start.max(range.base) - range.base;
                 let local_end = stop.min(range.end) - range.base;
                 let mut local = citation.clone();
                 local.start_index = Some(local_start);
                 local.end_index = Some(local_end);
+                set_cohere_answer_start(&mut local, range.base);
                 if start < range.base || stop > range.end {
                     local.cited_text = Some(
                         text[range.byte_offsets[local_start as usize]
@@ -521,17 +566,26 @@ fn attach_cohere_citations(
                             .to_string(),
                     );
                 }
-                citations.push(local);
-                attached = true;
+                push_cohere_citation(citations, local);
             }
-        }
-        if !attached {
+        } else if let Some(first) = ranges.first() {
             if let IrBlock::Text { citations, .. } = &mut blocks[first.block] {
-                citations.push(citation);
+                push_cohere_citation(citations, citation);
             }
+        } else {
+            push_cohere_citation(&mut carrier, citation);
         }
     }
-    Ok(false)
+    let added_carrier = !carrier.is_empty();
+    if added_carrier {
+        blocks.push(IrBlock::Text {
+            text: String::new(),
+            cache_control: None,
+            citations: carrier,
+            refusal: false,
+        });
+    }
+    Ok(added_carrier)
 }
 
 /// Project a neutral [`crate::codec::ir::IrCitation`] into Cohere v2's citation object, the inverse
@@ -540,18 +594,20 @@ fn write_cohere_citation(
     c: &crate::codec::ir::IrCitation,
     span: Option<(i64, i64)>,
 ) -> Option<Value> {
-    if let Some(raw) = &c.raw {
-        if raw.get(keys::START).is_some() || raw.get(SOURCES).is_some() {
-            let mut raw = legacy::to_contract(raw)?;
-            if let (Some(object), Some((start, end))) = (raw.as_object_mut(), span) {
-                object.insert(keys::START, json!(start));
-                object.insert(keys::END, json!(end));
-                if let Some(text) = &c.cited_text {
-                    object.insert(keys::TEXT, json!(text));
-                }
+    if c.is_cohere_source_projection() {
+        return None;
+    }
+    if let Some(raw) = c.cohere_group() {
+        let mut raw = legacy::to_contract(raw)?;
+        let span = span.filter(|_| raw.get(CITATION_CONTENT_INDEX).is_none());
+        if let (Some(object), Some((start, end))) = (raw.as_object_mut(), span) {
+            object.insert(keys::START, json!(start));
+            object.insert(keys::END, json!(end));
+            if let Some(text) = &c.cited_text {
+                object.insert(keys::TEXT, json!(text));
             }
-            return Some(raw);
         }
+        return Some(raw);
     }
     let mut obj = Map::new();
     if let Some((start, end)) = span {
@@ -618,10 +674,7 @@ fn write_cohere_citations(blocks: &[crate::codec::ir::IrBlock]) -> Vec<Value> {
 /// A projected citation must carry some meaning in the target wire; never substitute `{}` for
 /// a foreign citation whose fields this writer cannot represent.
 fn citation_representable(citation: &crate::codec::ir::IrCitation) -> bool {
-    citation
-        .raw
-        .as_ref()
-        .is_some_and(|raw| raw.get(keys::START).is_some() || raw.get(SOURCES).is_some())
+    citation.cohere.is_some()
         || (matches!(
             citation.kind.as_deref(),
             None | Some("web_search_result_location")
@@ -752,6 +805,8 @@ const SOURCE_STREAM_TOOL_PLAN: crate::codec::ir::IrBlockSource = crate::codec::i
     dialect: VENDOR_NAME,
     path: "tool-plan-delta",
 };
+const SOURCE_STREAM_CITATIONS: &str = "type=citation-start.delta.message.citations";
+
 const SOURCE_STREAM_TOOL_CALL: crate::codec::ir::IrBlockSource = crate::codec::ir::IrBlockSource {
     dialect: VENDOR_NAME,
     path: "tool-call-start",
@@ -764,14 +819,6 @@ const REQUEST_BLOCKS: &[crate::codec::drops::Blocks] = &[crate::codec::drops::Bl
     modelled: &[keys::TEXT, keys::IMAGE_URL, keys::DOCUMENT, keys::THINKING],
     companions: &[],
 }];
-
-/// How this dialect spells each IR content-block kind (a dropped block's warn names it so).
-const IR_BLOCK_KINDS: &[(&str, &str)] = &[
-    (crate::codec::drops::kind::TEXT, "type=text"),
-    (crate::codec::drops::kind::IMAGE, "type=image_url"),
-    (crate::codec::drops::kind::DOCUMENT, "type=document"),
-    (crate::codec::drops::kind::THINKING, "type=thinking"),
-];
 
 /// IR request members the reader carries by code from a path no map-file row names.
 const REQUEST_CODE_NAMES: &[(&str, &str)] = &[
@@ -794,14 +841,9 @@ const RESPONSE_CODE: &[&str] = &["usage.cached_tokens", "model"];
 const STREAM_CODE: &[&str] = &[];
 
 /// Answer paths inside a carried subtree that its code does not carry (where a coarse map row covers them).
-const RESPONSE_DROPS: &[&str] = &[
-    "message.citations[].content_index",
-    "message.citations[].sources[].type=tool.tool_output",
-];
-const STREAM_DROPS: &[&str] = &[
-    "type=citation-start.delta.message.citations.content_index",
-    "type=citation-start.delta.message.citations.sources[].type=tool.tool_output",
-];
+const RESPONSE_DROPS: &[&str] = &["message.citations[].sources[].type=tool.tool_output"];
+const STREAM_DROPS: &[&str] =
+    &["type=citation-start.delta.message.citations.sources[].type=tool.tool_output"];
 
 const TEXTS: &str = "texts";
 
@@ -1061,7 +1103,7 @@ fn read_cohere_tool_result_document(doc: &Value) -> crate::codec::ir::IrBlock {
     }
 }
 
-/// The document object Cohere's top-level `documents` carries for an IR document Media (COH-18):
+/// The document object shared by top-level `documents` and tool-result document parts.
 fn write_cohere_document(
     source: &crate::codec::ir::IrImageSource,
     name: Option<&str>,
@@ -1568,10 +1610,7 @@ impl CohereWriter {
         citation: &crate::codec::ir::IrCitation,
     ) -> bool {
         citation_representable(citation)
-            && (citation
-                .raw
-                .as_ref()
-                .is_some_and(|raw| raw.get(keys::START).is_some() || raw.get(SOURCES).is_some())
+            && (citation.cohere.is_some()
                 || [&citation.cited_text, &citation.url, &citation.title]
                     .iter()
                     .any(|value| value.as_ref().is_some_and(|value| !value.is_empty()))
@@ -1669,3 +1708,11 @@ mod embedding_bytes_tests;
 #[cfg(test)]
 #[path = "tests/bridge_number_tests.rs"]
 mod bridge_number_tests;
+
+#[cfg(test)]
+#[path = "tests/request_media_tests.rs"]
+mod request_media_tests;
+
+#[cfg(test)]
+#[path = "tests/citation_group_tests.rs"]
+mod citation_group_tests;

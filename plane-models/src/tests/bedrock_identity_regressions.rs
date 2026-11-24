@@ -269,6 +269,7 @@ fn translate(
         now_s: 1,
         elapsed_ms: None,
         translate_cap: 65536,
+        keeps_output: false,
     };
     let (cap, cap_subscriber) = warnings();
     let result = tracing::dispatcher::with_default(&cap_subscriber, || {
@@ -278,9 +279,20 @@ fn translate(
     (result, cap)
 }
 #[test]
+fn titan_embeddings_keep_the_model_specific_response_shape() {
+    let body = br#"{"data":[{"index":0,"embedding":[1.0,0.5]}],"usage":{"prompt_tokens":7,"total_tokens":7}}"#;
+    let (whole, _) = translate("bedrock", "openai", OpVerb::EMBEDDINGS, body);
+    let value: Value = tree::read(&whole.answer.body);
+    assert_eq!(
+        value,
+        json!({"embedding":[1.0,0.5],"inputTextTokenCount":7})
+    );
+}
+
+#[test]
 fn lost_url_images_warn_once_audit_and_preserve_paid_work() {
     let secret = "https://private.invalid/SECRET-IMAGE?token=DO-NOT-LOG";
-    for (data, mut want, count, drop) in [
+    for (data, want, count, drop) in [
         (json!([{"url":secret}]), json!({"images":[]}), 1, true),
         (
             json!([{"url":secret},{"url":secret}]),
@@ -310,7 +322,6 @@ fn lost_url_images_warn_once_audit_and_preserve_paid_work() {
     ] {
         let body = tree::bytes(&json!({"data":data}));
         let (whole, cap) = translate("bedrock", "openai", OpVerb::IMAGE, &body);
-        want["metrics"] = json!({"latencyMs":0});
         assert_eq!(whole.answer.body, tree::bytes(&want));
         assert!(matches!(whole.usage,Some(Billing::Images {count:n,..}) if n==count));
         assert_eq!(
@@ -464,10 +475,7 @@ fn dropped_image_urls_keep_recorded_token_usage_and_no_image_charge() {
         &json!({"data":[{"url":"https://private.invalid/SECRET"}],"usage":{"input_tokens":17,"output_tokens":19}}),
     );
     let (whole, cap) = translate("bedrock", "openai", OpVerb::IMAGE, &body);
-    assert_eq!(
-        whole.answer.body,
-        br#"{"images":[],"metrics":{"latencyMs":0}}"#
-    );
+    assert_eq!(whole.answer.body, br#"{"images":[]}"#);
     let Some(Billing::Tokens(usage)) = whole.usage else {
         panic!("reported gpt-image-1 tokens must bill")
     };

@@ -1,5 +1,5 @@
 {
-  "_doc": "THE BEDROCK DIALECT'S DECLARED REFUSALS beyond the Converse/ConverseStream error list: the runtime answers each listed busbar refusal kind with exactly this exception and HTTP status (error_kind_to_bedrock_type reads this table), and the llm conformance rig reads the same table, so the plane emits only what it declares. Each row cites the owner's ruling.",
+  "_doc": "THE BEDROCK DIALECT'S DECLARED REFUSALS beyond the Converse/ConverseStream error list: the runtime reads the exception name here. The local refusal policy sets the HTTP status. The conformance rig checks both against the values declared here. Each row cites the owner's ruling.",
   "refusals": [
     {
       "kinds": ["insufficient_quota", "quota_exceeded", "service_quota_exceeded"],

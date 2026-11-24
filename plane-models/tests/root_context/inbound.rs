@@ -25,6 +25,10 @@ fn captured_plane(
     .expect("the production decoder reads the actual LLM declaration")
 }
 
+/// The LLM plane's four token classes (its own `codec::ir::open_class::TOKEN_CLASSES`):
+/// priced through the card's token fields, every other declared class through `units`.
+const LLM_TOKEN_CLASSES: [&str; 4] = ["input", "output", "cache_read", "cache_write"];
+
 fn captured_rates(
     plane: &busbar_plugin_loader::adapters::plane::PlaneDescribe,
 ) -> std::collections::BTreeMap<String, busbar_kernel::config::RateEntryCfg> {
@@ -38,7 +42,7 @@ fn captured_rates(
         "the admitted LLM declares usage"
     );
     for class in &plane.usage_classes {
-        if !busbar_contract::records::RESERVED_UNITS.contains(&class.class.as_ref()) {
+        if !LLM_TOKEN_CLASSES.contains(&class.class.as_ref()) {
             entry.units.insert(class.class.to_string(), free);
         }
     }

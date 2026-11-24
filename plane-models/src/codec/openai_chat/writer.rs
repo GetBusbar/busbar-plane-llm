@@ -24,39 +24,6 @@ fn host_now(host: &dyn crate::codec::cells::CodecHost) -> u64 {
     host.wall_clock_now().unwrap_or(0)
 }
 
-/// Cache writes are included in the prompt total, so retain their disjoint attribution.
-fn insert_cache_write_details(
-    details: &mut serde_json::Map<String, serde_json::Value>,
-    usage: &crate::codec::ir::IrUsage,
-) {
-    use crate::codec::ir::open_class::{CACHE_WRITE_12H_CLASS, CACHE_WRITE_30M_CLASS};
-    let exact = usage.detail.exact_counts.as_ref();
-    let partition = exact.is_some_and(|counts| {
-        counts.contains_key(CACHE_WRITE_30M_CLASS) && counts.contains_key(CACHE_WRITE_12H_CLASS)
-    });
-    if usage.cache_creation_input_tokens.is_some()
-        || exact.is_some_and(|counts| counts.contains_key("cache_write"))
-        || partition
-    {
-        details.insert(
-            keys::CACHE_WRITE_TOKENS.to_string(),
-            usage.wire_count(
-                "cache_write",
-                usage.cache_creation_input_tokens.unwrap_or(0),
-            ),
-        );
-    }
-    if partition {
-        details.insert(
-            "cache_write_tokens_details".to_string(),
-            serde_json::json!({
-                "ttl_30m_tokens": usage.wire_count(CACHE_WRITE_30M_CLASS, 0),
-                "ttl_12h_tokens": usage.wire_count(CACHE_WRITE_12H_CLASS, 0),
-            }),
-        );
-    }
-}
-
 /// One function tool as a Chat `tools[]` entry, `{"function":{"description"?, "name",
 /// "parameters", "strict"?}, "type":"function"}`; a tool with no schema takes `{}`.
 fn write_function_tool(tools: &mut crate::codec::wire::Arr<'_>, tool: &crate::codec::ir::IrTool) {
@@ -121,12 +88,14 @@ impl ProtocolWriter for OpenAiWriter {
         })
     }
 
-    fn observe_framed_text_delta(&self, index: usize, text: &str) {
-        self.record_text_delta(index, text);
-    }
-
     fn upstream_path(&self) -> &str {
         PATH_UPSTREAM
+    }
+
+    /// The candidate count is top-level `n`. `Some(k)` only for `k > 1`; absent, 1 or unparseable
+    /// is `None`.
+    fn requested_candidate_count(&self, body: &serde_json::Value) -> Option<u64> {
+        body.get(W_N).and_then(|v| v.as_u64()).filter(|&k| k > 1)
     }
 
     /// A hosted tool Chat has no built-in for (code execution, web fetch) is dropped by the writer;
@@ -706,7 +675,6 @@ impl ProtocolWriter for OpenAiWriter {
             },
             IrStreamEvent::BlockDelta { index, delta } => match delta {
                 crate::codec::ir::IrDelta::TextDelta(text) => {
-                    self.record_text_delta(*index, text);
                     let delta_obj = if self.is_refusal_block(*index) {
                         serde_json::json!({ (keys::REFUSAL): text })
                     } else {
@@ -737,42 +705,8 @@ impl ProtocolWriter for OpenAiWriter {
                     None
                 }
                 crate::codec::ir::IrDelta::CitationsDelta(cits) => {
-                    let anchor = self.text_anchor(*index);
-                    let mut annotations = super::super::url_citation_wire::chat_url_annotations(
-                        "",
-                        anchor.map_or(0, |anchor| anchor.start),
-                        cits,
-                    );
-                    for (annotation, citation) in annotations.iter_mut().zip(
-                        cits.iter()
-                            .filter(|c| c.url.as_deref().is_some_and(|url| !url.is_empty())),
-                    ) {
-                        let anchored = anchor.is_some_and(|anchor| {
-                            matches!((citation.start_index, citation.end_index),
-                                (Some(start), Some(end)) if start >= 0 && end >= start
-                                    && end as u64 <= (anchor.end - anchor.start) as u64)
-                        });
-                        if !anchored {
-                            if let Some(body) = annotation
-                                .get_mut("url_citation")
-                                .and_then(serde_json::Value::as_object_mut)
-                            {
-                                body.remove("start_index");
-                                body.remove("end_index");
-                            }
-                            if citation.start_index.is_some()
-                                || citation.end_index.is_some()
-                                || citation.cited_text.is_some()
-                            {
-                                crate::codec::drops::writer_drop!(
-                                    crate::codec::drops::member("citations"),
-                                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                                    [],
-                                    "dropping unanchored citation coordinates on OpenAI Chat stream egress"
-                                );
-                            }
-                        }
-                    }
+                    let annotations =
+                        super::super::url_citation_wire::chat_stream_url_annotations(cits);
                     if annotations.is_empty() {
                         return Ok(Vec::new());
                     }
@@ -823,7 +757,6 @@ impl ProtocolWriter for OpenAiWriter {
                 if prompt_tokens != 0
                     || completion_tokens != 0
                     || usage.detail.exact_counts.is_some()
-                    || usage.cache_creation_input_tokens.is_some()
                 {
                     if let Some(obj) = chunk_obj.as_object_mut() {
                         let mut usage_obj = serde_json::json!({
@@ -831,7 +764,6 @@ impl ProtocolWriter for OpenAiWriter {
                             (COMPLETION_TOKENS): usage.wire_count("output", completion_tokens),
                             (keys::TOTAL_TOKENS): usage.wire_total(&["input", "output", "cache_read", "cache_write"], prompt_tokens.saturating_add(completion_tokens)),
                         });
-                        let mut prompt_details = serde_json::Map::new();
                         if usage.cache_read_input_tokens.is_some()
                             || usage
                                 .detail
@@ -839,17 +771,10 @@ impl ProtocolWriter for OpenAiWriter {
                                 .as_ref()
                                 .is_some_and(|e| e.contains_key("cache_read"))
                         {
-                            prompt_details.insert(
-                                keys::CACHED_TOKENS.to_string(),
-                                usage.wire_count("cache_read", cache_read),
-                            );
-                        }
-                        insert_cache_write_details(&mut prompt_details, usage);
-                        if !prompt_details.is_empty() {
                             if let Some(uo) = usage_obj.as_object_mut() {
                                 uo.insert(
                                     PROMPT_TOKENS_DETAILS.to_string(),
-                                    serde_json::Value::Object(prompt_details),
+                                    serde_json::json!({ (keys::CACHED_TOKENS): usage.wire_count("cache_read", cache_read) }),
                                 );
                             }
                         }
@@ -1210,7 +1135,6 @@ impl ProtocolWriter for OpenAiWriter {
                     resp.usage.wire_count("cache_read", cache_read),
                 );
             }
-            insert_cache_write_details(&mut ptd, &resp.usage);
             let modality = resp.usage.detail.by_modality.as_ref();
             if let Some(a) = resp
                 .usage

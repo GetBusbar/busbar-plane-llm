@@ -17,14 +17,6 @@ use crate::codec::wire_shim::TRUNCATED_TAIL_BYTES_PER_TOKEN;
 use crate::codec::DECLS;
 use crate::exchange::decl;
 
-/// The delta-seconds Retry-After spelling supported by the plane's timing path.
-/// HTTP dates and unreadable values do not supply a delay.
-pub(crate) fn retry_after_seconds(value: &[u8]) -> Option<u64> {
-    std::str::from_utf8(value)
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-}
-
 /// The message a far-end error with no readable message of its own is answered with.
 pub const GENERIC_REJECTED_DETAIL: &str = "The request could not be processed.";
 
@@ -154,7 +146,7 @@ pub fn cross_protocol_error_kind(status: u16) -> &'static str {
         403 => KIND_PERMISSION,
         429 => KIND_RATE_LIMIT,
         503 => KIND_OVERLOADED,
-        504 => KIND_TIMEOUT,
+        408 | 504 => KIND_TIMEOUT,
         500..=599 => KIND_API_ERROR,
         _ => KIND_INVALID_REQUEST,
     }
@@ -329,4 +321,10 @@ pub fn generation_failed(
     crate::codec::proto_codec::with_reader(egress, |r| r.read_response(host, rv))
         .and_then(Result::ok)
         .is_some_and(|ir| ir.stop_reason == Some(crate::codec::ir::IrStopReason::Error))
+}
+
+pub(super) fn stream_headers(name: &str) -> impl Iterator<Item = (String, Vec<u8>)> {
+    crate::codec::registry::stream_headers(name)
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), v.as_bytes().to_vec()))
 }

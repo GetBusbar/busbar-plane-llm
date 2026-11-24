@@ -81,7 +81,7 @@ pub(super) fn read_hosted_tool(tool_val: &Value) -> Option<crate::codec::ir::IrH
                 allowed_domains: domains(keys::ALLOWED_DOMAINS),
                 blocked_domains: domains(super::BLOCKED_DOMAINS),
                 user_location,
-                search_context_size: None,
+                ..Default::default()
             },
         ))
     } else if ty.starts_with(HOSTED_TYPE_PREFIX_WEB_FETCH) {

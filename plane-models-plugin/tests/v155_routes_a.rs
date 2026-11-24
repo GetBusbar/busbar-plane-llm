@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use busbar_plugin_abi::fail::refused;
-use busbar_plugin_abi::plane::{self as p, AUTH_PRINCIPAL};
+use busbar_plugin_abi::plane::{self as p, CALLER_HOLDER};
 use busbar_plugin_abi::records::Reply;
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::fake_needs::FakeNeeds;
@@ -32,6 +32,7 @@ use serde_json::Value;
 const EMBEDDINGS: u32 = 17;
 const MODERATIONS: u32 = 18;
 const IMAGES: u32 = 19;
+const GEMINI_BETA: u32 = 5;
 
 const EMBEDDINGS_PATH: &str = "/v1/embeddings";
 const MODERATIONS_PATH: &str = "/v1/moderations";
@@ -136,6 +137,7 @@ struct Flight {
     port: Arc<dyn PlanePort>,
     session: Option<PlaneSession>,
     told: Told,
+    attempt: u32,
 }
 
 impl Flight {
@@ -144,7 +146,7 @@ impl Flight {
         let req = PlaneIn {
             route,
             flags: 0,
-            auth: AUTH_PRINCIPAL,
+            auth: CALLER_HOLDER,
             method,
             path,
             query: "",
@@ -163,6 +165,7 @@ impl Flight {
             port: Arc::clone(port),
             session: Some(session),
             told,
+            attempt: 0,
         }
     }
 
@@ -173,10 +176,10 @@ impl Flight {
     /// Core's walk reached a member speaking `dialect`, sent `model`.
     fn upstream(&mut self, dialect: &str, model: &str) -> Told {
         let target = TargetIn {
-            attempt: 0,
+            attempt: self.attempt,
             flags: 0,
-            dialect,
-            model,
+            protocol: dialect,
+            member: model,
             base_path: "",
             upstream: "member",
             provider: "{}",
@@ -502,6 +505,129 @@ fn v155_routes_a_images_bill_per_image_without_a_usage_object() {
     );
     assert_eq!(answer.usage_of("per_request"), Some(1), "the request fee");
     assert_reported(&answer);
+}
+
+fn gemini_image_flight(port: &Arc<dyn PlanePort>) -> Flight {
+    let flight = Flight::open(
+        port,
+        GEMINI_BETA,
+        "POST",
+        "/v1beta/models/image-alias:predict",
+        r#"{"instances":[{"prompt":"a lighthouse"}]}"#,
+    );
+    assert_forwarded_for(&flight, "image-alias");
+    flight
+}
+
+#[test]
+fn gemini_predict_requests_bytes_only_on_models_that_accept_the_format() {
+    let port = port();
+    for (model, format) in [
+        ("dall-e-2", Some("b64_json")),
+        ("dall-e-3", Some("b64_json")),
+        ("gpt-image-1", None),
+        ("dall-e-3-compatible", None),
+    ] {
+        let mut flight = gemini_image_flight(&port);
+        let attempt = flight.upstream("openai", model);
+        assert_sent_to(&attempt, IMAGES_PATH);
+        let sent = attempt.sent();
+        assert_eq!(sent["model"], model);
+        assert_eq!(sent["response_format"].as_str(), format, "{sent}");
+        let _ = flight.end();
+    }
+}
+
+#[test]
+fn gemini_predict_labels_openai_images_with_the_reported_format() {
+    let port = port();
+    for (format, mime, data) in [
+        ("jpeg", "image/jpeg", "/9j/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAALCAABAAEBAREA/8QAJgABAAAAAAAAAAAAAAAAAAAAABABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAAPwA//9k="),
+        ("webp", "image/webp", "UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA=="),
+    ] {
+        let mut flight = gemini_image_flight(&port);
+        assert_sent_to(&flight.upstream("openai", "gpt-image-1"), IMAGES_PATH);
+        let response = serde_json::json!({"created": 1,"data":[{"b64_json":data}],"output_format":format});
+        let answer = answered(flight, 200, &response.to_string());
+        assert_eq!(answer.status, Some(200));
+        assert_eq!(answer.json()["predictions"],serde_json::json!([{"bytesBase64Encoded":data,"mimeType":mime}]));
+    }
+}
+
+#[test]
+fn gemini_predict_preserves_representable_images_and_empty_arrays() {
+    let port = port();
+    for (upstream, predictions) in [
+        (
+            r#"[{"b64_json":"QQ==","url":"https://images.example/1"},
+                 {"url":"gs://images.example.com/path/image.png"},
+                 {"b64_json":"Qg==","url":"gs://image-bucket/second.png"},
+                 {"b64_json":"Qw==","url":"gs://192.168.5.4/x"},
+                 {"url":"gs://google-cloud-aiplatform/東京 images/café.png"},
+                 {"url":"gs://bucket_name..example.com/.well-known/acme-challenge/caf%C3%A9.png"},
+                 {"url":"gs://image-bucket/\u2002"},
+                 {"url":"gs://image-bucket/folder/../image\u0085.png"}]"#,
+            serde_json::json!([
+                {"bytesBase64Encoded":"QQ==","mimeType":"image/png"},
+                {"gcsUri":"gs://images.example.com/path/image.png","mimeType":"image/png"},
+                {"bytesBase64Encoded":"Qg==","gcsUri":"gs://image-bucket/second.png","mimeType":"image/png"},
+                {"bytesBase64Encoded":"Qw==","mimeType":"image/png"},
+                {"gcsUri":"gs://google-cloud-aiplatform/東京 images/café.png","mimeType":"image/png"},
+                {"gcsUri":"gs://bucket_name..example.com/.well-known/acme-challenge/caf%C3%A9.png","mimeType":"image/png"},
+                {"gcsUri":"gs://image-bucket/\u{2002}","mimeType":"image/png"},
+                {"gcsUri":"gs://image-bucket/folder/../image\u{0085}.png","mimeType":"image/png"}
+            ]),
+        ),
+        ("[]", serde_json::json!([])),
+    ] {
+        let mut flight = gemini_image_flight(&port);
+        assert_sent_to(&flight.upstream("openai", "dall-e-3"), IMAGES_PATH);
+        let answer = answered(flight, 200, &format!(r#"{{"data":{upstream}}}"#));
+        assert_eq!(answer.status, Some(200), "{}", answer.text());
+        assert_eq!(answer.json()["predictions"], predictions);
+        assert_eq!(answer.usage_of("per_request"), Some(1));
+        if upstream != "[]" {
+            assert_eq!(answer.usage_of("images"), Some(8));
+        }
+    }
+}
+
+#[test]
+fn gemini_predict_retries_unrepresentable_image_results_and_bills_the_fallback() {
+    let port = port();
+    for data in [
+        r#"[{"url":"https://images.example/1"}]"#,
+        r#"[{"b64_json":"QQ=="},{"url":"https://images.example/1"}]"#,
+        r#"[{"url":"gs://image-bucket/"}]"#,
+        r#"[{"url":"gs://a/x"}]"#,
+        r#"[{"url":"gs://192.168.5.4/x"}]"#,
+        r#"[{"url":"gs://.bucket.example.com/x"}]"#,
+        r#"[{"url":"gs://bucket+name/x"}]"#,
+        r#"[{"url":"gs://010.023.5.004/x"}]"#,
+        r#"[{"url":"gs://image-bucket/line\nfeed"}]"#,
+        r#"[{"url":"gs://image-bucket/carriage\rreturn"}]"#,
+        r#"[{"url":"gs://image-bucket/."}]"#,
+        r#"[{"url":"gs://image-bucket/.."}]"#,
+        r#"[{"b64_json":"***"}]"#,
+    ] {
+        let mut flight = gemini_image_flight(&port);
+        assert_sent_to(&flight.upstream("openai", "dall-e-3"), IMAGES_PATH);
+        let rejected = flight.feed(200, &format!(r#"{{"data":{data}}}"#));
+        assert_eq!(rejected.attempts, [(p::ATT_RETRY, p::FC_PROTOCOL)]);
+        assert!(rejected.status.is_none() && rejected.body.is_empty());
+        assert!(rejected.usage.is_empty(), "{:?}", rejected.usage);
+
+        flight.attempt = 1;
+        assert_sent_to(&flight.upstream("openai", "gpt-image-1"), IMAGES_PATH);
+        let fallback = answered(flight, 200, r#"{"data":[{"b64_json":"Qg=="}]}"#);
+        assert_eq!(fallback.status, Some(200), "{}", fallback.text());
+        assert_eq!(
+            fallback.json()["predictions"][0]["bytesBase64Encoded"],
+            "Qg=="
+        );
+        assert_eq!(fallback.usage_of("images"), Some(1));
+        assert_eq!(fallback.usage_of("per_request"), Some(1));
+    }
 }
 
 /// v1.5.5 `ImageResp::billing`: a gpt-image-1 answer that reports token usage bills those tokens, and the

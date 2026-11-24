@@ -19,7 +19,7 @@ fn invoke_rerank_not_misclassified_by_inputtext_substring() {
     assert_eq!(
         h.resolve_operation(
             "/model/amazon.titan-embed-text-v2:0/invoke",
-            br#"{"inputText":"hello"}"#,
+            br#"{"inputText":"textToImageParams"}"#,
         ),
         Some(OpVerb::EMBEDDINGS),
     );
@@ -27,7 +27,7 @@ fn invoke_rerank_not_misclassified_by_inputtext_substring() {
     assert_eq!(
         h.resolve_operation(
             "/model/amazon.titan-image-generator-v1/invoke",
-            br#"{"textToImageParams":{"text":"a cat"}}"#,
+            br#"{"textToImage\u0050arams":{"text":"a cat"}}"#,
         ),
         Some(OpVerb::IMAGE),
     );
@@ -36,6 +36,15 @@ fn invoke_rerank_not_misclassified_by_inputtext_substring() {
         h.resolve_operation("/model/anthropic.claude/converse", b"{}"),
         Some(OpVerb::CHAT),
     );
+}
+
+#[test]
+fn invoke_resolver_requires_a_model_path() {
+    let h = BedrockRequestHandler;
+    let body = br#"{"inputText":"hello"}"#;
+    for path in ["/guardrail-checks/invoke", "/model//invoke"] {
+        assert_eq!(h.resolve_operation(path, body), None, "{path}");
+    }
 }
 
 #[test]

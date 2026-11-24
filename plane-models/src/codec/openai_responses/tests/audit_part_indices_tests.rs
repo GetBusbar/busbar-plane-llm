@@ -166,7 +166,13 @@ fn mapping_cap_plus_one_fails_even_after_prior_parts_close() {
             .any(|event| matches!(event, IrStreamEvent::Error(_))));
         frame(&mut state, EVT_CONTENT_PART_DONE, data);
     }
-    for kind in [EVT_OUTPUT_TEXT_DELTA, EVT_REFUSAL_DELTA, EVT_REFUSAL_DONE] {
+    for kind in [
+        EVT_OUTPUT_TEXT_DELTA,
+        EVT_REFUSAL_DELTA,
+        EVT_REFUSAL_DONE,
+        EVT_OUTPUT_TEXT_ANNOTATION_ADDED,
+        EVT_CONTENT_PART_DONE,
+    ] {
         assert_index_error(&frame(
             &mut state,
             kind,
@@ -189,11 +195,15 @@ fn mapping_cap_plus_one_fails_even_after_prior_parts_close() {
 }
 
 #[test]
-fn absent_indices_are_rejected() {
-    assert_index_error(&frame(
+fn absent_indices_still_default_to_first_text_part() {
+    let events = frame(
         &mut StreamDecodeState::default(),
         EVT_OUTPUT_TEXT_DELTA,
         serde_json::json!({"delta":"hello"}),
+    );
+    assert!(matches!(
+        events[0],
+        IrStreamEvent::BlockStart { index: 0, .. }
     ));
 }
 
@@ -218,13 +228,10 @@ fn part_done_does_not_close_reasoning_and_item_done_carries_signature() {
     );
     assert!(matches!(
         delta.as_slice(),
-        [
-            IrStreamEvent::BlockStart { index: 2, .. },
-            IrStreamEvent::BlockDelta {
-                index: 2,
-                delta: IrDelta::ThinkingDelta(_)
-            }
-        ]
+        [IrStreamEvent::BlockDelta {
+            index: 2,
+            delta: IrDelta::ThinkingDelta(_)
+        }]
     ));
     let done = frame(
         &mut state,

@@ -31,12 +31,11 @@ pub struct IrRequest {
     /// Top-k cutoff (`top_k`). OpenAI has no top_k, so its writer omits it and its reader never
     /// sets it.
     pub top_k: Option<u32>,
-    /// `frequency_penalty`. Written only by protocols that model it (OpenAI/Responses/Cohere).
+    /// `frequency_penalty`. Carried by OpenAI Chat, Gemini and Cohere.
     pub frequency_penalty: Option<f64>,
-    /// `presence_penalty`. Written only by protocols that model it (OpenAI/Responses/Cohere).
+    /// `presence_penalty`. Carried by OpenAI Chat, Gemini and Cohere.
     pub presence_penalty: Option<f64>,
-    /// `seed`. Written only by protocols that model it (OpenAI/Responses, Gemini). `i64` keeps the
-    /// full JSON integer range.
+    /// Signed generation seed carried by OpenAI Chat, Gemini and Cohere.
     pub seed: Option<i64>,
     /// Candidate count (OpenAI `n`, Gemini `candidateCount`). Cohere v2 has no `n` parameter, so the
     /// Cohere reader and writer omit it, like Anthropic/Bedrock/Responses.
@@ -646,8 +645,8 @@ pub enum IrBlock {
 pub struct IrSearchResultParts<'a> {
     pub source: &'a str,
     pub title: &'a str,
-    /// The passage text: the block's text parts joined with `\n`, the header line stripped.
-    pub body: &'a str,
+    /// The original text parts in citation index order, borrowed from the flattened IR text.
+    pub parts: Vec<&'a str>,
     /// The block's `citations` switch (`{"enabled": bool}`) verbatim, when the caller sent one.
     pub citations_config: Option<&'a Value>,
 }
@@ -682,38 +681,45 @@ impl IrBlock {
     /// then the passage), carrying one provenance citation of kind `search_result_location` with no
     /// location indices (which tells it apart from an answer's search-result citation, which always has
     /// them).
-    pub fn search_result(
+    pub fn search_result<T: AsRef<str>>(
         source: &str,
         title: &str,
-        body: String,
+        parts: impl IntoIterator<Item = T>,
         citations_config: Option<Value>,
         cache_control: Option<CacheControl>,
     ) -> IrBlock {
         let header = search_result_header(source, title);
-        let header_len: usize = header.iter().map(|piece| piece.len()).sum();
-        // The header line goes in front of the passage inside the passage's own allocation.
-        let mut text = body;
-        if header_len > 0 {
-            let had_body = !text.is_empty();
-            text.reserve(header_len + usize::from(had_body));
-            if had_body {
-                text.insert(0, '\n');
-            }
-            for piece in header.iter().rev() {
-                text.insert_str(0, piece);
-            }
+        let mut text = String::new();
+        for piece in header {
+            text.push_str(piece);
         }
-        let citations = if source.is_empty() && title.is_empty() {
-            Vec::new()
-        } else {
-            vec![IrCitation {
-                kind: Some(crate::codec::keys::SEARCH_RESULT_LOCATION.to_string()),
-                title: (!title.is_empty()).then(|| title.to_string()),
-                url: (!source.is_empty()).then(|| source.to_string()),
-                raw: citations_config,
-                ..Default::default()
-            }]
-        };
+        if !text.is_empty() {
+            text.push('\n');
+        }
+
+        let body_start = text.len();
+        let mut part_lengths = Vec::new();
+        for (i, part) in parts.into_iter().enumerate() {
+            let part = part.as_ref();
+            if i > 0 {
+                text.push('\n');
+            }
+            text.push_str(part);
+            part_lengths.push(part.len());
+        }
+        // Keep the flattened text unchanged for dialects without a search-result block.
+        if text.len() == body_start && body_start > 0 {
+            text.pop();
+        }
+
+        let citations = vec![IrCitation {
+            kind: Some(crate::codec::keys::SEARCH_RESULT_LOCATION.to_string()),
+            title: (!title.is_empty()).then(|| title.to_string()),
+            url: (!source.is_empty()).then(|| source.to_string()),
+            raw: citations_config,
+            search_result_part_lengths: Some(part_lengths),
+            ..Default::default()
+        }];
         IrBlock::Text {
             text,
             cache_control,
@@ -750,16 +756,41 @@ impl IrBlock {
         let after_header = header
             .iter()
             .try_fold(text.as_str(), |rest, piece| rest.strip_prefix(piece));
-        let body = match after_header {
-            Some("") => "",
-            _ => after_header
-                .and_then(|t| t.strip_prefix('\n'))
-                .unwrap_or(text),
+        let parts = if let Some(lengths) = c.search_result_part_lengths.as_deref() {
+            let mut rest = after_header?;
+            if header.iter().any(|piece| !piece.is_empty()) && !rest.is_empty() {
+                rest = rest.strip_prefix('\n').filter(|body| !body.is_empty())?;
+            }
+            let mut parts = Vec::with_capacity(lengths.len());
+            for (i, &len) in lengths.iter().enumerate() {
+                // A boundary can be stale if a caller rewrites the IR text. Verify the byte
+                // offset, UTF-8 alignment and separator before reconstructing native parts.
+                let (part, tail) = rest.split_at_checked(len)?;
+                parts.push(part);
+                rest = if i + 1 == lengths.len() {
+                    tail
+                } else {
+                    tail.strip_prefix('\n')?
+                };
+            }
+            if !rest.is_empty() {
+                return None;
+            }
+            parts
+        } else {
+            // Older search-result citations represent the entire body as one part.
+            let body = match after_header {
+                Some("") => "",
+                _ => after_header
+                    .and_then(|t| t.strip_prefix('\n'))
+                    .unwrap_or(text),
+            };
+            vec![body]
         };
         Some(IrSearchResultParts {
             source,
             title,
-            body,
+            parts,
             citations_config: c.raw.as_ref(),
         })
     }
@@ -829,9 +860,18 @@ impl IrMediaKind {
     }
 }
 
+/// The type and subtype for destinations that accept a closed format enum.
+pub(crate) fn media_type_essence(media_type: &str) -> &str {
+    media_type
+        .split_once(';')
+        .map_or(media_type, |(essence, _)| essence)
+        .trim()
+}
+
 /// Image media types every protocol accepts: `image/{jpeg,png,gif,webp}`. Emitting anything else
 /// verbatim (e.g. a Gemini `audio/mp3` `inlineData` read as an image) 400s the backend.
 pub fn image_subtype_if_supported(media_type: &str) -> Option<&'static str> {
+    let media_type = media_type_essence(media_type);
     let subtype = media_type.strip_prefix("image/").or_else(|| {
         media_type
             .get(..6)
@@ -941,11 +981,36 @@ impl IrResponseFormat {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CacheControl {
     pub kind: CacheKind,
+    /// Omit the lifetime when the caller chose the provider's default.
+    pub ttl: Option<CacheTtl>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheKind {
     Ephemeral,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheTtl {
+    FiveMinutes,
+    OneHour,
+}
+
+impl CacheTtl {
+    pub(crate) fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "5m" => Some(Self::FiveMinutes),
+            "1h" => Some(Self::OneHour),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::FiveMinutes => "5m",
+            Self::OneHour => "1h",
+        }
+    }
 }
 
 /// Protocol-neutral citation on a `Text` block, the union of the native shapes.
@@ -977,10 +1042,48 @@ pub struct IrCitation {
     /// Verbatim source citation object for byte-exact same-protocol re-emission (Anthropic, and the
     /// Gemini `citationSources[]` entry). `None` for a citation synthesized from neutral fields.
     pub raw: Option<Value>,
+    /// Character offset of the Gemini text block in the answer, used by flat streaming writers.
+    pub gemini_answer_start: usize,
+    /// Reassembly of one native, candidate-wide citation split across multiple IR text blocks.
+    pub gemini_source: Option<IrGeminiCitationSource>,
+    /// Native Cohere group or a neutral projection of one of its additional sources.
+    pub cohere: Option<IrCohereCitation>,
+    /// Byte lengths of the supplied search-result text parts, excluding inserted newlines.
+    /// Only synthetic search-result provenance carries these. An empty list means zero parts.
+    pub search_result_part_lengths: Option<Vec<usize>>,
     /// BED-14: the web source's domain (Converse `web` location `domain`). Bedrock only.
     pub domain: Option<String>,
     /// A citation of an uploaded file (Responses `file_citation` / `container_file_citation` / `file_path`).
     pub file: Option<IrFileLocation>,
+}
+
+/// Candidate-wide Gemini citation sources are written once even when their local spans cover several blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IrGeminiCitationSource {
+    Original,
+    Continuation,
+}
+
+/// The original Cohere group is kept outside the generic native payload so a foreign writer
+/// cannot mistake provider extension fields for its own citation object.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrCohereCitation {
+    /// The first projection owns the wire group. Its additional sources have no native payload.
+    pub(crate) group: Option<Value>,
+    /// Visible character count before this text block, used by the flat Chat streaming schema.
+    pub(crate) answer_start: usize,
+}
+
+impl IrCitation {
+    pub(crate) fn cohere_group(&self) -> Option<&Value> {
+        self.cohere.as_ref()?.group.as_ref()
+    }
+
+    pub(crate) fn is_cohere_source_projection(&self) -> bool {
+        self.cohere
+            .as_ref()
+            .is_some_and(|source| source.group.is_none())
+    }
 }
 
 /// Where in an uploaded file a citation points.
@@ -1028,6 +1131,148 @@ pub struct IrUsage {
     pub detail: IrUsageDetail,
 }
 
+/// The Responses total includes separately measured tokens outside the four itemized classes.
+pub(crate) const RESPONSES_TOTAL_TOKEN_CLASSES: &[&str] = &[
+    "input",
+    "output",
+    "cache_read",
+    "cache_write",
+    crate::codec::ir::open_class::UNITEMIZED_TOKENS_CLASS,
+];
+
+/// Refusals are independent so consecutive usage reports can resolve one count at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TokenCountRefusals {
+    pub input: bool,
+    pub cache_read: bool,
+    pub cache_write: bool,
+    pub tool_use: bool,
+    /// Tracked alongside the prompt constituents for reconstructing the overall usage total.
+    pub output: bool,
+}
+
+impl TokenCountRefusals {
+    pub fn any_prompt(self) -> bool {
+        self.input || self.cache_read || self.cache_write || self.tool_use
+    }
+
+    pub fn with_fallback(self, report: &IrUsage, earlier: Self) -> Self {
+        let inherit_prompt = !report.detail.openai_prompt.replaces_prompt();
+        Self {
+            input: self.input
+                || (inherit_prompt
+                    && earlier.input
+                    && report.input_tokens == 0
+                    && !report.has_exact_count("input")),
+            cache_read: self.cache_read
+                || (inherit_prompt
+                    && earlier.cache_read
+                    && report.cache_read_input_tokens.is_none()
+                    && !report.has_exact_count("cache_read")),
+            cache_write: self.cache_write
+                || (inherit_prompt
+                    && earlier.cache_write
+                    && report.cache_creation_input_tokens.is_none()
+                    && !report.has_exact_count("cache_write")),
+            tool_use: self.tool_use
+                || (earlier.tool_use
+                    && report.detail.exact_tool_use_prompt_tokens.is_none()
+                    && report.detail.tool_use_prompt_tokens.is_none()),
+            output: self.output
+                || (earlier.output
+                    && report.output_tokens == 0
+                    && !report.has_exact_count("output")),
+        }
+    }
+}
+
+/// Provenance of a provider's stated total, separate from the itemized counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StatedTokenTotal {
+    #[default]
+    Absent,
+    Known {
+        count: busbar_contract::Count,
+        identity: &'static str,
+        reconcile: bool,
+    },
+    Refused,
+}
+
+impl StatedTokenTotal {
+    pub(crate) fn wire_total(
+        self,
+        tokens: &busbar_contract::billing::TokenUsage,
+    ) -> serde_json::Value {
+        match self {
+            Self::Known { count, .. } => serde_json::json!(count),
+            Self::Refused => serde_json::Value::Null,
+            Self::Absent => crate::codec::usage_count::wire_token_total(tokens),
+        }
+    }
+
+    pub fn with_fallback(self, earlier: Self) -> Self {
+        if self == Self::Absent {
+            earlier
+        } else {
+            self
+        }
+    }
+}
+
+/// Whether a Chat or Responses report contains a new inclusive prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OpenAiPromptReport {
+    #[default]
+    Unrelated,
+    Sparse,
+    Inclusive(Option<busbar_contract::Count>),
+}
+
+impl OpenAiPromptReport {
+    pub fn replaces_prompt(self) -> bool {
+        matches!(self, Self::Inclusive(_))
+    }
+}
+
+/// A cache read fact before validating it against the inclusive prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum OpenAiCacheRead {
+    #[default]
+    Omitted,
+    Known(busbar_contract::Count),
+    Refused,
+}
+
+/// A write fact before validating the prompt. A coherent split has all three exact counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum OpenAiCacheWrites {
+    #[default]
+    Omitted,
+    Aggregate(busbar_contract::Count),
+    Ttl {
+        aggregate: busbar_contract::Count,
+        ttl_30m: busbar_contract::Count,
+        ttl_12h: busbar_contract::Count,
+    },
+    RefusedAggregate,
+    RefusedPartition,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct OpenAiCacheEvidence {
+    pub read: OpenAiCacheRead,
+    pub writes: OpenAiCacheWrites,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpenAiPromptRefusalScope {
+    Inclusive,
+    Read,
+    Write,
+    Projection,
+}
+
 /// Sub-bucket attribution for [`IrUsage`]. Most fields are a slice of a total, never an addition,
 /// and [`IrUsage::billable_tokens`] ignores the detail fields to avoid counting them twice.
 /// Responses 30m/12h writes replace their reporting aggregate in `exact_counts` for pricing.
@@ -1039,6 +1284,18 @@ pub struct IrUsage {
 pub struct IrUsageDetail {
     /// Reported usage values refused at exact count ingress; never replace these with a floor.
     pub refused_counts: Vec<String>,
+    /// Outstanding refusals of normalized token counts in the current report.
+    pub token_count_refusals: TokenCountRefusals,
+    /// The provider's latest explicit total and whether it was readable.
+    pub stated_token_total: StatedTokenTotal,
+    /// Presence and exact value of an OpenAI inclusive prompt, before removing cache slices.
+    pub openai_prompt: OpenAiPromptReport,
+    /// Latest raw facts, independent of the payable prompt projection.
+    pub(crate) openai_cache_evidence: OpenAiCacheEvidence,
+    /// Active refusal reasons owned by the OpenAI prompt group, also in `refused_counts`.
+    pub(crate) openai_prompt_refusals: Vec<(OpenAiPromptRefusalScope, String)>,
+    /// Active reason for a separately malformed OpenAI stated total.
+    pub(crate) openai_total_refusal: Option<String>,
     /// Exact additive tool prompt term, retained to reverse normalization on Gemini egress.
     pub exact_tool_use_prompt_tokens: Option<busbar_contract::Count>,
     /// Authoritative exact billed counts. None is a legacy whole-count producer.
@@ -1068,8 +1325,7 @@ pub struct IrUsageDetail {
     pub web_fetch_requests: Option<u64>,
     /// Anthropic server execution requests. Absent is unknown; not duration or invoice units.
     pub code_execution_requests: Option<u64>,
-    /// Anthropic `usage.service_tier` (`standard` / `priority` / `batch`): the tier that served and
-    /// billed the request. Only the Anthropic reader and writer touch it.
+    /// Normalized serving tier reported by the provider and projected into supporting response dialects.
     pub service_tier: Option<String>,
 
     /// OpenAI `usage.prompt_tokens_details.audio_tokens`: the audio slice of the input tokens.
@@ -1170,6 +1426,14 @@ fn num_value(n: crate::codec::wire::NumOut) -> serde_json::Value {
 }
 
 impl IrUsage {
+    pub fn has_exact_count(&self, class: &str) -> bool {
+        self.detail
+            .exact_counts
+            .as_ref()
+            .and_then(|exact| crate::codec::usage_count::exact_class(exact, class))
+            .is_some()
+    }
+
     /// Exact JSON rendering of one normalized billed class; compatibility values are used only
     /// for a legacy producer. Unknown/refused exact counts remain null, never invented zero.
     pub fn wire_count(&self, class: &str, whole: u64) -> serde_json::Value {
@@ -1201,10 +1465,33 @@ impl IrUsage {
 
     /// [`IrUsage::wire_total`] as the number a writer writes (no tree).
     pub fn wire_total_out(&self, classes: &[&str], whole: u64) -> crate::codec::wire::NumOut {
-        use crate::codec::wire::NumOut;
-        if !self.detail.refused_counts.is_empty() {
-            return NumOut::Null;
+        let refused = self.detail.token_count_refusals;
+        let itemized_total = classes == ["input", "output", "cache_read", "cache_write"];
+        if itemized_total && self.detail.stated_token_total == StatedTokenTotal::Refused {
+            return crate::codec::wire::NumOut::Null;
         }
+        if classes.iter().any(|class| match *class {
+            "input" => refused.input || refused.tool_use,
+            "output" => refused.output,
+            "cache_read" => refused.cache_read,
+            "cache_write" => refused.cache_write,
+            crate::codec::ir::open_class::UNITEMIZED_TOKENS_CLASS => {
+                self.detail.stated_token_total == StatedTokenTotal::Refused
+            }
+            _ => !self.detail.refused_counts.is_empty(),
+        }) {
+            return crate::codec::wire::NumOut::Null;
+        }
+        self.wire_known_total_out(classes, whole)
+    }
+
+    /// Exact total of classes known to have no outstanding refusal.
+    pub fn wire_known_total(&self, classes: &[&str], whole: u64) -> serde_json::Value {
+        num_value(self.wire_known_total_out(classes, whole))
+    }
+
+    fn wire_known_total_out(&self, classes: &[&str], whole: u64) -> crate::codec::wire::NumOut {
+        use crate::codec::wire::NumOut;
         match &self.detail.exact_counts {
             Some(exact) => {
                 let total = busbar_contract::Count::total(
@@ -1213,6 +1500,12 @@ impl IrUsage {
                         .filter_map(|c| crate::codec::usage_count::exact_class(exact, c)),
                 );
                 total.map_or(NumOut::Null, NumOut::Count)
+            }
+            None if classes.contains(&crate::codec::ir::open_class::UNITEMIZED_TOKENS_CLASS) => {
+                let gap = self.detail.usage_identity_note.as_ref().map_or(0, |note| {
+                    note.reported_total.saturating_sub(note.summed_total)
+                });
+                whole.checked_add(gap).map_or(NumOut::Null, NumOut::U64)
             }
             None => NumOut::U64(whole),
         }
@@ -1327,8 +1620,8 @@ pub enum IrDelta {
     RedactedReasoningDelta(String),
     /// Streaming citations, carried as [`crate::codec::ir::IrCitation`]. The Anthropic reader maps
     /// `citations_delta` here (one per delta); the Gemini reader maps a late chunk's
-    /// `citationMetadata` (possibly several). Anthropic and Gemini writers re-emit it; others do
-    /// not emit it. Attached to the active text block's index.
+    /// `citationMetadata` (possibly several). The event index identifies the cited text block.
+    /// Writers project supported citation fields into their native annotations or citation events.
     CitationsDelta(Vec<IrCitation>),
     /// Streaming per-token logprobs on the active text block (OpenAI `choices[].logprobs.content[]`,
     /// Gemini `logprobsResult`). OpenAI and Gemini writers re-emit it.
@@ -1345,30 +1638,19 @@ pub enum IrDelta {
 /// OpenAI's flat stream uses it to synthesize block boundaries from chunks.
 #[derive(Debug, Clone, Default)]
 pub struct StreamDecodeState {
+    /// Include a tool's opaque signature in the IR stream for clients that can replay it.
+    pub carries_tool_signatures: bool,
     /// The drop walk's path buffer, kept for the stream's life so walking each frame allocates no
     /// path (its content is scratch, rewritten by every walk).
     pub(crate) walk_path: String,
     /// Provider-observed Responses tool-call identities, independent of content block lifetime.
-    pub(crate) responses_tool_calls: crate::codec::openai_responses::tool_usage::StreamCalls,
-    /// Tool blocks the provider stopped before their arguments were complete.
-    pub(crate) responses_incomplete_tools: std::collections::BTreeSet<usize>,
+    pub(crate) responses_tool_calls: super::stream_state::StreamCalls,
+    /// Partial modern OpenAI Chat tool calls, tracked only during cross-protocol translation.
+    pub(crate) chat_stream_tools: crate::codec::registry::StreamTools,
     /// Responses message parts retain distinct IR identities for the stream lifetime.
     pub responses_parts: std::collections::BTreeMap<(usize, usize), usize>,
     /// Responses blocks already stopped; late frames must not reopen their identities.
     pub responses_closed: std::collections::BTreeSet<usize>,
-    pub(crate) responses_closed_parts: std::collections::BTreeSet<(usize, usize)>,
-    pub(crate) responses_closed_items: std::collections::BTreeSet<usize>,
-    pub(crate) responses_kinds: std::collections::BTreeMap<usize, IrBlockMeta>,
-    pub(crate) responses_text: std::collections::BTreeMap<usize, (usize, u64)>,
-    pub(crate) responses_logprobs: std::collections::BTreeMap<usize, usize>,
-    pub(crate) responses_citations: std::collections::BTreeMap<usize, usize>,
-    /// At most full and summary blocks per bounded output item.
-    pub(crate) responses_reasoning: std::collections::BTreeMap<(usize, bool), usize>,
-    pub(crate) responses_reasoning_headers: std::collections::BTreeSet<usize>,
-    /// Bounded reasoning-part prefix fingerprints, never retained payloads.
-    pub(crate) responses_reasoning_parts:
-        std::collections::BTreeMap<(usize, bool, usize), (usize, u64)>,
-
     /// Native origins recorded at the reader's block creation sites, keyed by that exact IR
     /// stream index. Retained through late citations until this decoder is dropped.
     pub block_origins: std::collections::BTreeMap<usize, IrBlockOrigin>,
@@ -1426,13 +1708,14 @@ pub struct StreamDecodeState {
     /// the OpenAI Chat terminal `mem::take` of `open_tools`/`tool_ir_index` clears who is open, not
     /// which slots are spent, so a chunk after finish cannot re-claim an index. OpenAI Chat only.
     pub next_ir_index: usize,
-    /// How many candidate-level citation sources this stream already carried in a `CitationsDelta`.
-    /// Gemini restates the full cumulative `citationSources[]` list on every chunk, so this watermark
-    /// makes each chunk emit only the tail it added. Gemini only.
-    pub citations_emitted: usize,
+    /// Cohere's current visible content identity and bounded citation expansion.
+    pub(crate) cohere_citations: crate::codec::registry::CohereStreamCitations,
     /// Gemini's response-wide grounding chunk indices and Part-relative text anchors.
-    pub(crate) gemini_citations: crate::codec::gemini::GeminiCitationState,
-    pub(crate) cohere_citations: crate::codec::cohere::CohereStreamCitations,
+    pub(crate) gemini_citations: super::stream_state::CitationState,
+    /// Gemini's cumulative usage stream, independent of candidate and block lifetimes.
+    pub(crate) gemini_usage: crate::codec::registry::StreamUsage,
+    /// Serving model observed before Gemini sends its first content or terminal frame.
+    pub(crate) gemini_pending_model: Option<String>,
     /// Answer text streamed so far (GEM-16). Gemini states streamed citation offsets as UTF-8 byte
     /// offsets into the whole response while [`IrCitation::start_index`] is a character offset, so
     /// converting needs this text. Gemini reader only.
@@ -1746,6 +2029,8 @@ impl IrHostedTool {
 /// a warn and keeps the tool.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct IrWebSearch {
+    /// A dated Responses web-search type, retained when projecting back to its source dialect.
+    pub responses_version: Option<&'static str>,
     /// Anthropic `max_uses`.
     pub max_uses: Option<u32>,
     /// Anthropic `allowed_domains`, Responses `filters.allowed_domains`.

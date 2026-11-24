@@ -81,7 +81,7 @@ fn bedrock_image_answer() -> crate::codec::ir::IrResponse {
 #[test]
 fn item17_generated_image_streams_to_a_gemini_client() {
     let mut ir = bedrock_image_answer();
-    crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir, "gemini", 0);
+    crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir, "gemini", 0).unwrap();
     let out = String::from_utf8(
         crate::codec::proto_stream::StreamTranslate::synthesize_from_response(
             crate::codec::test_host::HOST,
@@ -104,7 +104,7 @@ fn item17_generated_image_streams_to_a_gemini_client() {
     );
 
     let mut ir = bedrock_image_answer();
-    crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir, "anthropic", 0);
+    crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir, "anthropic", 0).unwrap();
     let out = String::from_utf8(
         crate::codec::proto_stream::StreamTranslate::synthesize_from_response(
             crate::codec::test_host::HOST,

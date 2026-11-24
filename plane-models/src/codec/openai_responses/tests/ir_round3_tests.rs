@@ -113,7 +113,7 @@ fn item16_synthesized_stream_keeps_a_summary_in_summary() {
         .reader()
         .read_response(crate::codec::test_host::HOST, &gemini)
         .expect("read");
-    crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir, "responses", 0);
+    crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir, "responses", 0).unwrap();
     let out = String::from_utf8(
         crate::codec::proto_stream::StreamTranslate::synthesize_from_response(
             crate::codec::test_host::HOST,

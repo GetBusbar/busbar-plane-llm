@@ -8,10 +8,10 @@
 use super::*;
 use crate::codec::egress_prep::MaxOutputKey;
 
-fn target<'a>(dialect: &'a str, model: &'a str, provider: &'a str) -> TargetView<'a> {
+fn target<'a>(protocol: &'a str, member: &'a str, provider: &'a str) -> TargetView<'a> {
     TargetView {
-        dialect,
-        model,
+        protocol,
+        member,
         base_path: "",
         upstream: "member-a",
         provider,
@@ -164,7 +164,7 @@ fn the_invoke_envelope_carries_anthropic_with_no_static_heads() {
     )
     .expect("served");
     assert!(lane.invoke);
-    assert_eq!(lane.dialect, crate::exchange::invoke::CARRIED);
+    assert_eq!(lane.dialect, crate::codec::registry::INVOKE_BODY);
     assert!(lane.statics.is_empty());
 }
 

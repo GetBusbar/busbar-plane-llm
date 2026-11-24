@@ -17,6 +17,7 @@ fn xreq(ingress: &'static str, egress: &str, body: &Value) -> Value {
     crate::codec::chat_handle::chat_prepare_for_egress(
         &mut req,
         &crate::codec::egress_prep::EgressPrep {
+            ingress_audio_translation: false,
             thought_signature_fill: false,
             ingress_protocol: ingress,
             egress_requires_max_tokens: egress_p.decl().is_some_and(|d| d.requires_max_tokens),
@@ -42,7 +43,7 @@ fn xresp(egress: &str, ingress: &'static str, body: &Value) -> Value {
         .reader()
         .read_response(crate::codec::test_host::HOST, body)
         .expect("backend body reads");
-    crate::codec::chat_handle::chat_prepare_for_ingress(&mut resp, ingress, 1_752_000_000);
+    crate::codec::chat_handle::chat_prepare_for_ingress(&mut resp, ingress, 1_752_000_000).unwrap();
     ingress_p
         .writer()
         .write_response(crate::codec::test_host::HOST, &resp)
@@ -625,6 +626,26 @@ fn legacy_request() -> Value {
                        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}],
         "function_call": {"name": "get_weather"}
     })
+}
+
+#[test]
+fn empty_modern_tool_calls_preserve_a_legacy_call_and_result_pair() {
+    use crate::codec::proto_codec::ProtocolReader;
+
+    for empty in [json!(null), json!([])] {
+        let mut request = legacy_request();
+        request["messages"][1]["tool_calls"] = empty;
+        let ir = super::OpenAiReader.read_request(&request).unwrap();
+        let crate::codec::ir::IrBlock::ToolUse { id: call_id, .. } = &ir.messages[1].content[0]
+        else {
+            panic!("expected legacy function call");
+        };
+        let crate::codec::ir::IrBlock::ToolResult { tool_use_id, .. } = &ir.messages[2].content[0]
+        else {
+            panic!("expected matching tool result");
+        };
+        assert_eq!(call_id, tool_use_id);
+    }
 }
 
 /// OAI-07. Legacy `functions` / `function_call` / `role:"function"` map onto the modern IR (tools,

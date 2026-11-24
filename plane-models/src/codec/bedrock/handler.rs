@@ -10,6 +10,7 @@ use crate::codec::ir::embeddings::{
 };
 use crate::codec::keys;
 use crate::codec::leaf_codec::LeafCodec;
+use crate::codec::wire::{Json, Kind, Raw};
 use crate::sdk::operation::OpVerb;
 use busbar_contract::SlabBytes;
 use bytes::Bytes;
@@ -33,6 +34,26 @@ static CELLS: &[crate::codec::cells::Cell] = &[
     (OpVerb::RERANK, &RERANK),
 ];
 
+pub(crate) const INVOKE_MEMBERS: [&str; 4] = [
+    keys::QUERY,
+    keys::DOCUMENTS,
+    super::TEXT_TO_IMAGE_PARAMS,
+    super::INPUT_TEXT,
+];
+
+/// Classify by root member presence. The selected leaf reader validates the member values.
+pub(crate) fn invoke_operation([query, documents, image, input]: [bool; 4]) -> Option<OpVerb> {
+    if query && documents {
+        Some(OpVerb::RERANK)
+    } else if image {
+        Some(OpVerb::IMAGE)
+    } else if input {
+        Some(OpVerb::EMBEDDINGS)
+    } else {
+        None
+    }
+}
+
 impl RequestHandler for BedrockRequestHandler {
     dialect_identity!(super::VENDOR_NAME);
     fn upstream_path(&self, ctx: &EgressCtx) -> String {
@@ -51,26 +72,88 @@ impl RequestHandler for BedrockRequestHandler {
         if path.ends_with("/converse") || path.ends_with("/converse-stream") {
             return Some(OpVerb::CHAT);
         }
-        if path.ends_with("/invoke") {
-            let has = |n: &[u8]| body.windows(n.len()).any(|w| w == n);
-
-            if has(b"\"query\"") && has(b"\"documents\"") {
-                return Some(OpVerb::RERANK);
-            }
-            if has(b"\"textToImageParams\"") {
-                return Some(OpVerb::IMAGE);
-            }
-            if has(b"\"inputText\"") {
-                return Some(OpVerb::EMBEDDINGS);
-            }
+        if path.ends_with("/invoke") && self.path_model(path).is_some() {
+            let document = crate::codec::wire::document(body).ok()?;
+            return invoke_operation(document.pick(INVOKE_MEMBERS).map(|value| value.is_some()));
         }
         None
     }
-    fn path_model(&self, path: &str) -> Option<String> {
+    /// The model where it lies, so arrival percent-decodes directly into its owned model.
+    fn path_model<'p>(&self, path: &'p str) -> Option<&'p str> {
         let rest = path.strip_prefix("/model/")?;
         let (model, _verb) = rest.rsplit_once('/')?;
-        (!model.is_empty()).then(|| model.to_string())
+        (!model.is_empty()).then_some(model)
     }
+}
+
+/// Validate with the original serde reader (including its error text and recursion refusal),
+/// without retaining a tree. Raw then reads only the members the operation owns.
+struct InvokeValue;
+
+impl<'de> serde::Deserialize<'de> for InvokeValue {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = InvokeValue;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("any valid JSON value")
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<InvokeValue, E> {
+                Ok(InvokeValue)
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<InvokeValue, E> {
+                Ok(InvokeValue)
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<InvokeValue, E> {
+                Ok(InvokeValue)
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<InvokeValue, E> {
+                Ok(InvokeValue)
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<InvokeValue, E> {
+                Ok(InvokeValue)
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<InvokeValue, E> {
+                Ok(InvokeValue)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<InvokeValue, A::Error> {
+                while seq.next_element::<InvokeValue>()?.is_some() {}
+                Ok(InvokeValue)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<InvokeValue, A::Error> {
+                while map.next_key::<InvokeValue>()?.is_some() {
+                    map.next_value::<InvokeValue>()?;
+                }
+                Ok(InvokeValue)
+            }
+        }
+        de.deserialize_any(Visitor)
+    }
+}
+
+fn invoke_document(body: &[u8]) -> Result<Raw<'_>, serde_json::Error> {
+    serde_json::from_slice::<InvokeValue>(body)?;
+    Ok(Raw::new(body.trim_ascii()))
+}
+
+/// Billing previously used the bounded legacy parser, which lifts serde's recursion limit inside
+/// the plane's depth bound. Keep that acceptance and its empty-input refusal past the bound.
+fn billing_document(body: &[u8]) -> Result<Raw<'_>, serde_json::Error> {
+    if busbar_contract::json::exceeds_max_depth(body, crate::codec::json::MAX_JSON_DEPTH) {
+        return invoke_document(b"");
+    }
+    let mut de = serde_json::Deserializer::from_slice(body);
+    de.disable_recursion_limit();
+    <InvokeValue as serde::Deserialize>::deserialize(&mut de)?;
+    de.end()?;
+    Ok(Raw::new(body.trim_ascii()))
 }
 
 /// Amazon Titan Image Generator via `/model/{id}/invoke`: prompt in, `images[]` (b64) out. The model
@@ -270,17 +353,17 @@ leaf_op! {
         _ingress: &str,
         body: &[u8],
     ) -> Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault> {
-        let value: Value = crate::codec::json::legacy::parse(body)
+        let value = billing_document(body)
             .map_err(|_| crate::codec::cells::UsageTapFault::Decode)?;
-        Ok(read_embeddings_usage(&value))
+        Ok(read_embeddings_usage(value))
     }
     fn recover_response_billing(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Option<busbar_contract::billing::Billing> {
-        let value: Value = crate::codec::json::legacy::parse(body).ok()?;
-        read_embeddings_usage(&value).map(busbar_contract::billing::Billing::Tokens)
+        let value = billing_document(body).ok()?;
+        read_embeddings_usage(value).map(busbar_contract::billing::Billing::Tokens)
     }
 
 }
@@ -349,19 +432,26 @@ leaf_op! {
         body: &[u8],
     ) -> Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault>
     {
-        crate::codec::rerank_wire::extract_usage(body, super::VENDOR_NAME)
+        let value = billing_document(body).map_err(|_| crate::codec::cells::UsageTapFault::Decode)?;
+        Ok(crate::codec::rerank_wire::read_usage(value, super::VENDOR_NAME))
     }
     fn recover_response_billing(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Option<busbar_contract::billing::Billing> {
-        let value: Value = crate::codec::json::legacy::parse(body).ok()?;
-        crate::codec::ir::rerank::RerankResp {
-            search_units: crate::codec::rerank_wire::read_search_units(&value, super::VENDOR_NAME),
-            exact_usage: crate::codec::rerank_wire::exact_usage(&value, super::VENDOR_NAME),
-            ..Default::default()
-        }.billing()
+        let value = billing_document(body).ok()?;
+        let search_units = crate::codec::rerank_wire::read_search_units(value, super::VENDOR_NAME);
+        if let Some(usage) = crate::codec::rerank_wire::exact_usage(value, super::VENDOR_NAME) {
+            return Some(busbar_contract::billing::Billing::Tokens(usage));
+        }
+        Some(match search_units {
+            Some(count) => busbar_contract::billing::Billing::Counted {
+                class: crate::codec::ir::rerank::SEARCH_UNITS_CLASS.to_owned(),
+                count,
+            },
+            None => busbar_contract::billing::Billing::Flat,
+        })
     }
 
 }
@@ -410,27 +500,31 @@ pub fn read_image_request(
     _content_type: &str,
 ) -> Result<crate::codec::ir::image::ImageReq, IngressReject> {
     // TODO(cold): a malformed body owns its parser message on the refusal.
-    let wire: Value =
-        serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
-    // Members read in place under each section; an absent or non-object section reads as empty.
-    let param = |k: &str| wire.get(super::TEXT_TO_IMAGE_PARAMS).and_then(|p| p.get(k));
-    let cfg = |k: &str| {
-        wire.get(super::IMAGE_GENERATION_CONFIG)
-            .and_then(|c| c.get(k))
-    };
+    let wire = invoke_document(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
+    let [params, config] = wire.pick([super::TEXT_TO_IMAGE_PARAMS, super::IMAGE_GENERATION_CONFIG]);
+    let [prompt, negative_prompt] =
+        params.map_or([None; 2], |p| p.pick([keys::TEXT, super::NEGATIVE_TEXT]));
+    let [n, seed, guidance_scale, width, height, quality] = config.map_or([None; 6], |c| {
+        c.pick([
+            super::NUMBER_OF_IMAGES,
+            keys::SEED,
+            super::CFG_SCALE,
+            super::WIDTH,
+            super::HEIGHT,
+            keys::QUALITY,
+        ])
+    });
     Ok(crate::codec::ir::image::ImageReq {
-        prompt: param(keys::TEXT)
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        negative_prompt: param(super::NEGATIVE_TEXT)
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        n: cfg(super::NUMBER_OF_IMAGES)
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok()),
-        seed: cfg(keys::SEED).and_then(Value::as_u64),
-        guidance_scale: cfg(super::CFG_SCALE)
-            .and_then(Value::as_f64)
+        prompt: prompt
+            .and_then(Json::text)
+            .map(std::borrow::Cow::into_owned),
+        negative_prompt: negative_prompt
+            .and_then(Json::text)
+            .map(std::borrow::Cow::into_owned),
+        n: n.and_then(Raw::as_u64).and_then(|n| u32::try_from(n).ok()),
+        seed: seed.and_then(Raw::as_u64),
+        guidance_scale: guidance_scale
+            .and_then(Raw::as_f64)
             .map(|f| {
                 let value = f as f32;
                 value.is_finite().then_some(value).ok_or_else(|| {
@@ -439,10 +533,7 @@ pub fn read_image_request(
             })
             .transpose()?,
 
-        size: match (
-            cfg(super::WIDTH).and_then(Value::as_u64),
-            cfg(super::HEIGHT).and_then(Value::as_u64),
-        ) {
+        size: match (width.and_then(Raw::as_u64), height.and_then(Raw::as_u64)) {
             (Some(w), Some(h)) => match (u32::try_from(w).ok(), u32::try_from(h).ok()) {
                 (Some(width), Some(height)) => {
                     Some(crate::codec::ir::image::ImageSize::Wh { width, height })
@@ -451,9 +542,9 @@ pub fn read_image_request(
             },
             _ => None,
         },
-        quality: cfg(keys::QUALITY)
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        quality: quality
+            .and_then(Json::text)
+            .map(std::borrow::Cow::into_owned),
         ..Default::default()
     })
 }
@@ -461,19 +552,18 @@ pub fn read_image_request(
 /// Wire to concrete `ImageResp`, shared by the leaf-op handle and the `leaf_codec` read dispatch.
 pub fn read_image_response(wire: &[u8]) -> Result<crate::codec::ir::image::ImageResp, CodecError> {
     // TODO(cold): a malformed body owns its parser message on the refusal.
-    let v: Value =
-        serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
+    let v = invoke_document(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
     let images = v
-        .get(super::IMAGES)
-        .and_then(Value::as_array)
+        .member(super::IMAGES)
+        .filter(|v| v.kind() == Kind::Array)
         .ok_or_else(|| CodecError::Malformed("image response requires an images array".into()))?
-        .iter()
+        .elems()
         .map(|value| {
-            let b64 = value.as_str().ok_or_else(|| {
+            let b64 = value.text().ok_or_else(|| {
                 CodecError::Malformed("image response contains a non-string image".into())
             })?;
             Ok(crate::codec::framework::ImageOutput {
-                b64: Some(b64.to_string()),
+                b64: Some(b64.into_owned()),
                 ..Default::default()
             })
         })
@@ -496,20 +586,20 @@ pub fn read_embeddings_request(
     _content_type: &str,
 ) -> Result<crate::codec::ir::embeddings::EmbeddingsReq, IngressReject> {
     // TODO(cold): a malformed body owns its parser message on the refusal.
-    let wire: Value =
-        serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
-    let Some(text) = wire.get(super::INPUT_TEXT).and_then(Value::as_str) else {
+    let wire = invoke_document(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
+    let [text, dimensions, normalize] =
+        wire.pick([super::INPUT_TEXT, keys::DIMENSIONS, super::NORMALIZE]);
+    let Some(text) = text.and_then(Json::text) else {
         return Err(IngressReject::BadRequest(
             "invoke embeddings requires `inputText`".into(),
         ));
     };
     Ok(crate::codec::ir::embeddings::EmbeddingsReq {
-        input: EmbInput::Text(vec![text.to_string()]),
-        dimensions: wire
-            .get(keys::DIMENSIONS)
-            .and_then(Value::as_u64)
+        input: EmbInput::Text(vec![text.into_owned()]),
+        dimensions: dimensions
+            .and_then(Raw::as_u64)
             .and_then(|d| u32::try_from(d).ok()),
-        normalize: wire.get(super::NORMALIZE).and_then(Value::as_bool),
+        normalize: normalize.and_then(Raw::as_bool),
         encoding_formats: vec![EncFmt::Float],
         ..Default::default()
     })
@@ -520,18 +610,17 @@ pub fn read_embeddings_response(
     wire: &[u8],
 ) -> Result<crate::codec::ir::embeddings::EmbeddingsResp, CodecError> {
     // TODO(cold): a malformed body owns its parser message on the refusal.
-    let v: Value =
-        serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
+    let v = invoke_document(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
     let mut item = EmbeddingItem::default();
     {
         let f = v
-            .get(keys::EMBEDDING)
-            .and_then(Value::as_array)
+            .member(keys::EMBEDDING)
+            .filter(|v| v.kind() == Kind::Array)
             .ok_or_else(|| {
                 CodecError::Malformed("embedding response requires an embedding array".into())
             })?;
         let values = f
-            .iter()
+            .elems()
             .map(|value| {
                 let number = value.as_f64().ok_or_else(|| {
                     CodecError::Malformed("embedding contains a nonnumeric component".into())
@@ -549,7 +638,7 @@ pub fn read_embeddings_response(
             .insert(EncFmt::Float, VectorData::Float(values));
     }
 
-    let usage = read_embeddings_usage(&v);
+    let usage = read_embeddings_usage(v);
     Ok(EmbeddingsResp {
         embeddings: vec![item],
         usage,
@@ -557,13 +646,13 @@ pub fn read_embeddings_response(
     })
 }
 
-fn read_embeddings_usage(v: &Value) -> Option<busbar_contract::billing::TokenUsage> {
+fn read_embeddings_usage(v: Raw<'_>) -> Option<busbar_contract::billing::TokenUsage> {
     crate::codec::usage_count::token_usage(
         super::VENDOR_NAME,
         Some(v),
         &[(
             super::INPUT_TEXT_TOKEN_COUNT,
-            busbar_contract::records::UNIT_INPUT,
+            crate::codec::ir::open_class::INPUT_CLASS,
         )],
     )
 }
@@ -574,14 +663,15 @@ pub fn read_rerank_request(
     _content_type: &str,
 ) -> Result<crate::codec::ir::rerank::RerankReq, IngressReject> {
     // TODO(cold): a malformed body owns its parser message on the refusal.
-    let wire: Value =
-        serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
-    let query = wire
-        .get(keys::QUERY)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let documents = crate::codec::rerank_wire::read_documents(wire.get(keys::DOCUMENTS))
+    let wire = invoke_document(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
+    let [query, documents, top_n, return_documents] = wire.pick([
+        keys::QUERY,
+        keys::DOCUMENTS,
+        keys::TOP_N,
+        keys::RETURN_DOCUMENTS,
+    ]);
+    let query = query.and_then(Json::text).unwrap_or_default().into_owned();
+    let documents = crate::codec::rerank_wire::read_documents(documents)
         .map_err(|message| IngressReject::BadRequest(message.into()))?;
     if query.is_empty() || documents.is_empty() {
         return Err(IngressReject::BadRequest(
@@ -592,12 +682,11 @@ pub fn read_rerank_request(
         model: String::new(),
         query,
         documents,
-        top_n: wire
-            .get(keys::TOP_N)
-            .and_then(Value::as_u64)
+        top_n: top_n
+            .and_then(Raw::as_u64)
             .and_then(|n| u32::try_from(n).ok()),
 
-        return_documents: wire.get(keys::RETURN_DOCUMENTS).and_then(Value::as_bool),
+        return_documents: return_documents.and_then(Raw::as_bool),
         ..Default::default()
     })
 }
@@ -607,15 +696,15 @@ pub fn read_rerank_response(
     wire: &[u8],
 ) -> Result<crate::codec::ir::rerank::RerankResp, CodecError> {
     // TODO(cold): a malformed body owns its parser message on the refusal.
-    let v: Value =
-        serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
+    let v = invoke_document(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
+    let [id, results] = v.pick([keys::ID, keys::RESULTS]);
     Ok(crate::codec::ir::rerank::RerankResp {
-        id: v.get(keys::ID).and_then(Value::as_str).map(str::to_string),
-        results: crate::codec::rerank_wire::read_results(v.get(keys::RESULTS))
+        id: id.and_then(Json::text).map(std::borrow::Cow::into_owned),
+        results: crate::codec::rerank_wire::read_results(results)
             .map_err(|message| CodecError::Malformed(message.into()))?,
 
-        search_units: crate::codec::rerank_wire::read_search_units(&v, super::VENDOR_NAME),
-        exact_usage: crate::codec::rerank_wire::exact_usage(&v, super::VENDOR_NAME),
+        search_units: crate::codec::rerank_wire::read_search_units(v, super::VENDOR_NAME),
+        exact_usage: crate::codec::rerank_wire::exact_usage(v, super::VENDOR_NAME),
         ..Default::default()
     })
 }

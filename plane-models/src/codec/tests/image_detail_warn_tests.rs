@@ -8,8 +8,8 @@ use crate::codec::ir::{IrBlock, IrImageDetail, IrImageSource, IrMessage, IrReque
 use crate::codec_diagnostics::{diagnostic_texts, warnings};
 use crate::sdk::ir::handle::IrHandle;
 
-const LINE: &str = "dropping image_url.detail: no cross-protocol carrier exists for this \
-                    cost/latency hint (not even on a same-protocol OpenAI round-trip)";
+const LINE: &str =
+    "dropping image_url.detail because the selected target cannot express this image fidelity hint";
 
 fn image(detail: Option<IrImageDetail>) -> IrBlock {
     IrBlock::Image {

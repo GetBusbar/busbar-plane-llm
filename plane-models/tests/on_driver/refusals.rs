@@ -13,7 +13,7 @@
 
 use crate::host_seat::{encode_refusal, PlaneIn, PlaneOut, PlanePort};
 use busbar_plugin_abi::fail::refused;
-use busbar_plugin_abi::plane::{self as p, AUTH_PRINCIPAL};
+use busbar_plugin_abi::plane::{self as p, CALLER_HOLDER};
 use busbar_plugin_abi::records::Reply;
 
 use super::native::{port, CANONICAL};
@@ -28,7 +28,7 @@ fn rendered(
     let req = PlaneIn {
         route,
         flags: 0,
-        auth: AUTH_PRINCIPAL,
+        auth: CALLER_HOLDER,
         method: "POST",
         path,
         query: "",

@@ -4955,8 +4955,11 @@ fn test_write_request_strips_rejected_schema_keywords() {
         let __w = GeminiWriter;
         __w.write_request(crate::codec::test_host::HOST, &req)
     };
-    let params = wire
+    assert!(wire
         .pointer("/tools/0/functionDeclarations/0/parameters")
+        .is_none());
+    let params = wire
+        .pointer("/tools/0/functionDeclarations/0/parametersJsonSchema")
         .expect("parameters");
     assert!(
         params.get("$schema").is_none(),
@@ -4969,11 +4972,11 @@ fn test_write_request_strips_rejected_schema_keywords() {
         "boolean additionalProperties is accepted by Gemini and must survive: {wire}"
     );
 
-    assert_eq!(params.get("type"), Some(&serde_json::json!("OBJECT")));
+    assert_eq!(params.get("type"), Some(&serde_json::json!("object")));
     assert_eq!(params.get("required"), Some(&serde_json::json!(["loc"])));
     assert_eq!(
         params.pointer("/properties/loc/type"),
-        Some(&serde_json::json!("STRING"))
+        Some(&serde_json::json!("string"))
     );
 
     assert_eq!(
@@ -4983,7 +4986,7 @@ fn test_write_request_strips_rejected_schema_keywords() {
     );
     assert_eq!(
         params.pointer("/properties/nested/type"),
-        Some(&serde_json::json!("OBJECT"))
+        Some(&serde_json::json!("object"))
     );
 }
 
@@ -5901,6 +5904,7 @@ fn test_outage_cross_protocol_tool_use_gets_sentinel_thought_signature() {
     super::super::chat_handle::chat_prepare_for_egress(
         &mut ir_req,
         &crate::codec::egress_prep::EgressPrep {
+            ingress_audio_translation: false,
             thought_signature_fill: true,
             ingress_protocol: "openai",
             egress_requires_max_tokens: false,
@@ -5956,6 +5960,7 @@ fn test_prepare_for_egress_does_not_overwrite_real_thought_signature() {
     super::super::chat_handle::chat_prepare_for_egress(
         &mut ir_req,
         &crate::codec::egress_prep::EgressPrep {
+            ingress_audio_translation: false,
             thought_signature_fill: true,
             ingress_protocol: "gemini",
             egress_requires_max_tokens: false,
@@ -6001,6 +6006,7 @@ fn test_vertex_lane_gets_no_sentinel_thought_signature() {
     super::super::chat_handle::chat_prepare_for_egress(
         &mut ir_req,
         &crate::codec::egress_prep::EgressPrep {
+            ingress_audio_translation: false,
             thought_signature_fill: false,
             ingress_protocol: "openai",
             egress_requires_max_tokens: false,
@@ -6053,6 +6059,7 @@ fn test_prepare_for_egress_fills_only_missing_signatures_in_parallel_calls() {
     super::super::chat_handle::chat_prepare_for_egress(
         &mut ir_req,
         &crate::codec::egress_prep::EgressPrep {
+            ingress_audio_translation: false,
             thought_signature_fill: true,
             ingress_protocol: "gemini",
             egress_requires_max_tokens: false,

@@ -58,6 +58,8 @@ fn indexed_attachment_preserves_overlap_clipping_zero_spans_and_fallback() {
             &mut blocks,
             vec![original.clone()],
             &mut CohereCitationBudget::default(),
+            &[],
+            SOURCE_RESPONSE_CITATIONS.path,
         )
         .unwrap();
         let mut expected: Vec<Vec<IrCitation>> = vec![vec![]; texts.len()];
@@ -104,13 +106,17 @@ fn missing_span_and_no_text_keep_citation_fallback() {
     assert!(attach_cohere_citations(
         &mut blocks,
         vec![citation.clone()],
-        &mut CohereCitationBudget::default()
+        &mut CohereCitationBudget::default(),
+        &[],
+        SOURCE_RESPONSE_CITATIONS.path,
     )
     .unwrap());
     assert!(!attach_cohere_citations(
         &mut blocks,
         vec![citation.clone()],
-        &mut CohereCitationBudget::default()
+        &mut CohereCitationBudget::default(),
+        &[],
+        SOURCE_RESPONSE_CITATIONS.path,
     )
     .unwrap());
     let IrBlock::Text { citations, .. } = &blocks[0] else {
@@ -128,7 +134,9 @@ fn oversized_metadata_expansion_fails_before_any_overlap_clone() {
     assert!(attach_cohere_citations(
         &mut blocks,
         vec![large],
-        &mut CohereCitationBudget::default()
+        &mut CohereCitationBudget::default(),
+        &[],
+        SOURCE_RESPONSE_CITATIONS.path,
     )
     .is_err());
     assert!(blocks

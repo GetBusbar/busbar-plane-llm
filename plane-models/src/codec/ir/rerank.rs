@@ -15,7 +15,7 @@ pub struct RerankReq {
     pub documents: Vec<String>,
     pub top_n: Option<u32>,
     pub max_tokens_per_doc: Option<u32>,
-    /// Cohere/Bedrock `return_documents`: echo each ranked document's text back in the response.
+    /// Cohere `return_documents` asks for the text of each ranked document. Bedrock omits the echo.
     pub return_documents: Option<bool>,
     pub extra: SourceScopedExtra,
 }

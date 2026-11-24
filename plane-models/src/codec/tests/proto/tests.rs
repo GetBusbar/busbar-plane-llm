@@ -549,15 +549,17 @@ fn cache_breakpoints_gated_by_lane_capability_on_bedrock() {
 
     let body = json!({
         "model": "claude", "max_tokens": 64,
-        "system": [{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}],
+        "system": [{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
         "messages": [{"role": "user", "content": [
-            {"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}
+            {"type": "text", "text": "hi", "cache_control": {"type": "ephemeral", "ttl": "5m"}},
+            {"type": "text", "text": "default", "cache_control": {"type": "ephemeral"}}
         ]}],
         "tools": [{"name": "t", "input_schema": {"type": "object"},
-                   "cache_control": {"type": "ephemeral"}}]
+                   "cache_control": {"type": "ephemeral", "ttl": "1h"}}]
     });
 
     let prep = |allowed: bool| crate::codec::egress_prep::EgressPrep {
+        ingress_audio_translation: false,
         thought_signature_fill: false,
         ingress_protocol: "anthropic",
         egress_requires_max_tokens: false,
@@ -596,9 +598,85 @@ fn cache_breakpoints_gated_by_lane_capability_on_bedrock() {
     let wire = bedrock
         .writer()
         .write_request(crate::codec::test_host::HOST, &ir);
-    assert!(
-        contains_cache_point(&tree::own(&wire)),
-        "an asserted lane keeps its cache markers: {wire}"
+    let wire = tree::own(&wire);
+    assert_eq!(
+        wire["system"][1]["cachePoint"],
+        json!({"type": "default", "ttl": "1h"})
+    );
+    assert_eq!(
+        wire["messages"][0]["content"][1]["cachePoint"],
+        json!({"type": "default", "ttl": "5m"})
+    );
+    assert_eq!(
+        wire["messages"][0]["content"][3]["cachePoint"],
+        json!({"type": "default"})
+    );
+    assert_eq!(
+        wire["toolConfig"]["tools"][1]["cachePoint"],
+        json!({"type": "default", "ttl": "1h"})
+    );
+}
+
+#[test]
+fn bedrock_breakpoint_lifetimes_reach_anthropic_after_the_native_stash_is_cleared() {
+    let bedrock = crate::codec::proto_codec::protocol_for("bedrock").unwrap();
+    let anthropic = crate::codec::proto_codec::protocol_for("anthropic").unwrap();
+    let body = json!({
+        "system": [{"text": "sys"}, {"cachePoint": {"type": "default", "ttl": "5m"}}],
+        "messages": [{"role": "user", "content": [
+            {"text": "hi"}, {"cachePoint": {"type": "default"}},
+            {"text": "extended"}, {"cachePoint": {"type": "default", "ttl": "1h"}}
+        ]}],
+        "toolConfig": {"tools": [
+            {"toolSpec": {"name": "t", "inputSchema": {"json": {"type": "object"}}}},
+            {"cachePoint": {"type": "default", "ttl": "1h"}}
+        ]}
+    });
+    let mut req = bedrock.reader().read_request(&tree::shared(&body)).unwrap();
+
+    let native = bedrock
+        .writer()
+        .write_request(crate::codec::test_host::HOST, &req);
+    let native = tree::own(&native);
+    assert_eq!(native["system"], body["system"]);
+    assert_eq!(native["messages"], body["messages"]);
+    assert_eq!(native["toolConfig"], body["toolConfig"]);
+
+    crate::codec::chat_handle::chat_prepare_for_egress(
+        &mut req,
+        &crate::codec::egress_prep::EgressPrep {
+            thought_signature_fill: false,
+            ingress_protocol: "bedrock",
+            egress_requires_max_tokens: true,
+            lane_default_max_tokens: None,
+            global_default_max_tokens: 4096,
+            reasoning_allowed: false,
+            reasoning_budgets: [1024, 4096, 8192, 16384],
+            prompt_caching_allowed: true,
+            cache_control_cap: Some(4),
+            lane_caps: Default::default(),
+        },
+    );
+    assert!(req.extra.is_empty());
+    let wire = anthropic
+        .writer()
+        .write_request(crate::codec::test_host::HOST, &req);
+    let wire = tree::own(&wire);
+    assert_eq!(
+        wire["system"][0]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "5m"})
+    );
+    assert_eq!(
+        wire["messages"][0]["content"][0]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+    assert_eq!(
+        wire["messages"][0]["content"][1]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "1h"})
+    );
+    assert_eq!(
+        wire["tools"][0]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "1h"})
     );
 }
 

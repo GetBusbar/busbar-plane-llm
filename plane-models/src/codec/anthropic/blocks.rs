@@ -504,40 +504,19 @@ pub(super) fn read_block_with_origin(
             let source = obj.get(keys::SOURCE).and_then(|v| v.as_str()).unwrap_or("");
             let title = obj.get(keys::TITLE).and_then(|v| v.as_str()).unwrap_or("");
 
-            let body: String = obj
+            let parts = obj
                 .get(keys::CONTENT)
                 .and_then(|v| v.as_array())
-                .map(|arr| {
-                    // The text parts joined by `\n`, sized in a first pass and written once: no
-                    // intermediate `Vec<&str>`.
-                    let texts = || {
-                        arr.iter()
-                            .filter(|b| {
-                                b.get(keys::TYPE).and_then(|t| t.as_str()) == Some(keys::TEXT)
-                            })
-                            .filter_map(|b| b.get(keys::TEXT).and_then(|t| t.as_str()))
-                    };
-                    let (parts, len) = texts().fold((0usize, 0usize), |(parts, len), t| {
-                        (parts + 1, len + t.len())
-                    });
-                    texts().enumerate().fold(
-                        String::with_capacity(len + parts.saturating_sub(1)),
-                        |mut body, (i, t)| {
-                            if i > 0 {
-                                body.push('\n');
-                            }
-                            body.push_str(t);
-                            body
-                        },
-                    )
-                })
-                .unwrap_or_default();
+                .into_iter()
+                .flat_map(|arr| arr.iter())
+                .filter(|b| b.get(keys::TYPE).and_then(|t| t.as_str()) == Some(keys::TEXT))
+                .filter_map(|b| b.get(keys::TEXT).and_then(|t| t.as_str()));
 
             let cache_control = read_cache_control(obj.get(super::CACHE_CONTROL))?;
             Ok(crate::codec::ir::IrBlock::search_result(
                 source,
                 title,
-                body,
+                parts,
                 obj.get(keys::CITATIONS).and_then(legacy::from_contract),
                 cache_control,
             ))
@@ -644,6 +623,9 @@ fn read_web_search_tool_result(obj: &Value) -> crate::codec::ir::IrBlock {
         })
         .unwrap_or_default();
     let status = content
+        .filter(|c| {
+            c.get(keys::TYPE).and_then(|t| t.as_str()) == Some(WEB_SEARCH_TOOL_RESULT_ERROR)
+        })
         .and_then(|c| c.get(ERROR_CODE))
         .and_then(|e| e.as_str())
         .map(String::from);
@@ -660,6 +642,7 @@ fn read_web_search_tool_result(obj: &Value) -> crate::codec::ir::IrBlock {
 
 /// The error member of a `web_search_tool_result_error` content.
 const ERROR_CODE: &str = "error_code";
+const WEB_SEARCH_TOOL_RESULT_ERROR: &str = "web_search_tool_result_error";
 
 #[cfg(test)]
 #[path = "tests/blocks_origin_tests.rs"]

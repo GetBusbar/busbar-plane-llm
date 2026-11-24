@@ -57,6 +57,12 @@ fn trailing_detail_merge_is_exhaustive_over_every_bucket() {
     let full = crate::codec::ir::IrUsageDetail {
         exact_counts: None,
         refused_counts: Vec::new(),
+        token_count_refusals: Default::default(),
+        stated_token_total: Default::default(),
+        openai_prompt: Default::default(),
+        openai_cache_evidence: Default::default(),
+        openai_prompt_refusals: Vec::new(),
+        openai_total_refusal: None,
         exact_tool_use_prompt_tokens: None,
         reasoning_tokens: Some(1),
         cache_creation_5m_input_tokens: Some(2),
@@ -190,6 +196,47 @@ fn split_cache_writes_replace_reporting_aggregate_during_terminal_fold() {
         .contains_key("cache_write"));
     assert_eq!(acc.wire_count("cache_write", 0), 5);
     assert_eq!(acc.detail.cache_creation_12h_input_tokens, Some(3));
-    super::backfill_from_start_usage(&mut acc, &usage(100, 0, Some(0), Some(0)));
+    super::backfill_from_start_usage(&mut acc, &usage(100, 0, Some(0), Some(0)), None);
     assert_eq!(acc.wire_count("cache_write", 0), 5);
+}
+
+#[test]
+fn refused_cache_write_clears_the_aggregate_and_ttl_projections() {
+    use crate::codec::ir::open_class::{CACHE_WRITE_12H_CLASS, CACHE_WRITE_30M_CLASS};
+    use busbar_contract::Count;
+
+    let mut start = usage(0, 0, Some(5), None);
+    start.detail.cache_creation_30m_input_tokens = Some(2);
+    start.detail.cache_creation_12h_input_tokens = Some(3);
+    start.detail.exact_counts = Some(std::collections::BTreeMap::from([
+        (CACHE_WRITE_30M_CLASS.into(), Count::from(2_u64)),
+        (CACHE_WRITE_12H_CLASS.into(), Count::from(3_u64)),
+    ]));
+    let mut refusal = usage(0, 0, None, None);
+    refusal.detail.token_count_refusals.cache_write = true;
+    refusal.detail.exact_counts = Some(Default::default());
+
+    let mut backfilled = refusal.clone();
+    super::backfill_from_start_usage(&mut backfilled, &start, Some(&start));
+    let mut merged = start;
+    merge_trailing_usage(&mut merged, &refusal);
+    for cleared in [&backfilled, &merged] {
+        assert_eq!(cleared.cache_creation_input_tokens, None);
+        assert_eq!(cleared.detail.cache_creation_30m_input_tokens, None);
+        assert_eq!(cleared.detail.cache_creation_12h_input_tokens, None);
+        assert!(cleared.to_token_usage().exact_counts.unwrap().is_empty());
+    }
+
+    let mut zero = usage(0, 0, Some(0), None);
+    zero.detail.exact_counts = Some(std::collections::BTreeMap::from([(
+        "cache_write".into(),
+        Count::ZERO,
+    )]));
+    merge_trailing_usage(&mut merged, &zero);
+    assert!(!merged.detail.token_count_refusals.cache_write);
+    assert_eq!(merged.cache_creation_input_tokens, Some(0));
+    assert_eq!(
+        merged.to_token_usage().exact_counts.unwrap(),
+        zero.detail.exact_counts.unwrap()
+    );
 }

@@ -129,7 +129,6 @@ pub(crate) const STREAM_PATHS: &[&str] = &[
     "type=response.output_text.done",
     "type=response.function_call_arguments.delta",
     "type=response.reasoning_summary_text.delta",
-    "type=response.reasoning_text.delta",
     "type=response.completed",
     "type=response.failed",
     "type=response.incomplete",

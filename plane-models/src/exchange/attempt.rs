@@ -2,14 +2,18 @@
 //! an ATTEMPT piece with.
 
 use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::fmt::Write as _;
 
-use crate::codec::anthropic::handler as count;
 use crate::codec::cells::{EgressCtx, EgressWire, IngressReject, OperationHandler};
 use crate::codec::egress_prep::EgressPrep;
 use crate::codec::protocol::{
     HeadFields, ProtocolDecl, APPLICATION_JSON, KIND_API_ERROR, KIND_INVALID_REQUEST,
-    KIND_NOT_FOUND,
+    KIND_NOT_FOUND, KIND_REQUEST_TOO_LARGE,
+};
+use crate::codec::registry::{
+    BATCH_EMBED_CONTENTS_ACTION, EMBED_CONTENT_ACTION, PROTO_BEDROCK, PROTO_GEMINI, PROTO_OPENAI,
+    TRANSCRIPT_PATH, TRANSLATION_PATH,
 };
 use crate::sdk::operation::OpVerb;
 use serde_json::Value;
@@ -21,7 +25,7 @@ use super::shaping::{FarShape, Lane, Shaping};
 use crate::codec::translate::{TranslateCodec as _, TranslateReqInput, TranslateReqReject};
 use crate::codec::DECLS;
 use crate::dialect::DIALECTS;
-use crate::options::{Place, Precedence};
+use crate::options::{Place, Precedence, SetOption};
 use busbar_contract::spans::{self, Edit};
 
 /// A refusal the attempt answers the caller with instead of reaching the far end.
@@ -155,7 +159,7 @@ pub(crate) fn translate_reject(envelope: &'static str, reject: TranslateReqRejec
 /// none.
 fn relays_json(ingress: &str, content_type: &str) -> bool {
     decl(ingress).is_some_and(|d| d.has_model_in_url)
-        || super::arrive::json_media_type(content_type.split(';').next().unwrap_or_default().trim())
+        || super::arrive::json_or_unspecified(crate::codec::ir::media_type_essence(content_type))
 }
 
 /// The members a far end at a `path_base` needs reshaped, read off its own writer: each member the
@@ -334,6 +338,125 @@ fn shadowed_decision(envelope: &'static str, path: &'static str) -> Answer {
     }
 }
 
+fn relays_gemini_batch(arrived: &Arrived, lane: &Lane) -> bool {
+    arrived.dialect == PROTO_GEMINI
+        && lane.dialect == PROTO_GEMINI
+        && arrived.operation == OpVerb::EMBEDDINGS
+        && arrived
+            .path
+            .rsplit_once(':')
+            .is_some_and(|(_, action)| action == BATCH_EMBED_CONTENTS_ACTION)
+}
+
+/// The JSON value of one governed member of a native Gemini batch. Reject repeated names under
+/// the same rule as other members the relay decides on, including equivalent escaped names.
+fn batch_member<'a>(
+    bytes: &'a [u8],
+    key: &str,
+    path: &'static str,
+) -> Result<Option<&'a [u8]>, Answer> {
+    let mut value = None;
+    let mut shadowed = false;
+    let object = spans::scan(bytes, 0, |m| {
+        if m.is(key) {
+            shadowed |= value.replace(&bytes[m.value_start..m.value_end]).is_some();
+        }
+    });
+    if shadowed {
+        return Err(shadowed_decision(PROTO_GEMINI, path));
+    }
+    Ok(object.and(value))
+}
+
+fn gemini_batch_over_cap() -> Answer {
+    Answer {
+        audit: Some(Cow::Borrowed(
+            "Gemini batch model rewrite exceeds the request body limit",
+        )),
+        ..answer(
+            PROTO_GEMINI,
+            413,
+            KIND_REQUEST_TOO_LARGE,
+            "request body exceeds the maximum allowed size",
+        )
+    }
+}
+
+/// `BatchEmbedContentsRequest.requests[]` names the URL model as a resource in every item.
+/// Check the caller's resource before substituting the lane's, and splice only those value spans.
+fn relay_gemini_batch_models(
+    translated: &mut Translated<'_>,
+    public_model: &str,
+    wire_model: &str,
+    cap: usize,
+) -> Result<(), Answer> {
+    use crate::codec::{keys, wire::Raw};
+
+    let bytes = translated.bytes.as_ref();
+    let requests = batch_member(bytes, keys::REQUESTS, keys::REQUESTS)?
+        .map(Raw::new)
+        .filter(|requests| requests.is_array())
+        .ok_or_else(|| {
+            answer(
+                PROTO_GEMINI,
+                400,
+                KIND_INVALID_REQUEST,
+                "batchEmbedContents requires a `requests` array",
+            )
+        })?;
+    let resource = format!("models/{public_model}");
+    let alias = public_model != wire_model;
+    let mut cuts = Vec::new();
+    let mut removed = 0usize;
+    for request in requests.elems() {
+        let model = batch_member(request.bytes(), keys::MODEL, "requests[].model")?;
+        let model = model
+            .filter(|model| Raw::new(model).str().is_some_and(|s| s.is(&resource)))
+            .ok_or_else(|| {
+                answer(
+                    PROTO_GEMINI,
+                    400,
+                    KIND_INVALID_REQUEST,
+                    "Each `requests[].model` must be the resource named by the batch URL.",
+                )
+            })?;
+        if alias {
+            // `model` is a span borrowed from `bytes` by the two member scans and array walk.
+            let start = model.as_ptr() as usize - bytes.as_ptr() as usize;
+            cuts.push(start..start + model.len());
+            removed = removed
+                .checked_add(model.len())
+                .ok_or_else(gemini_batch_over_cap)?;
+        }
+    }
+    if cuts.is_empty() {
+        return Ok(());
+    }
+    let replacement =
+        serde_json::to_vec(&format!("models/{wire_model}")).map_err(|_| internal(PROTO_GEMINI))?;
+    // All bytes outside the cuts, including the trailing bytes, stay on the wire.
+    let size = bytes
+        .len()
+        .checked_sub(removed)
+        .zip(replacement.len().checked_mul(cuts.len()))
+        .and_then(|(kept, inserted)| kept.checked_add(inserted))
+        .filter(|size| *size <= cap)
+        .ok_or_else(gemini_batch_over_cap)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(size)
+        .map_err(|_| internal(PROTO_GEMINI))?;
+    let mut at = 0;
+    for cut in cuts {
+        out.extend_from_slice(&bytes[at..cut.start]);
+        out.extend_from_slice(&replacement);
+        at = cut.end;
+    }
+    out.extend_from_slice(&bytes[at..]);
+    translated.bytes = Cow::Owned(out);
+    translated.pristine = false;
+    Ok(())
+}
+
 /// The relay of one same-dialect body: the caller's bytes with the governed splices only, each a
 /// byte-level member edit (`busbar_contract::spans`), never a re-serialization (dialect fidelity).
 /// A JSON body that names a member busbar decides on twice ([`DECIDED`]) is refused, whichever
@@ -354,7 +477,7 @@ pub fn relay_request<'a>(
         return Ok(unchanged);
     };
     if !relays_json(lane.dialect, content_type) {
-        if lane.dialect == "openai"
+        if crate::codec::registry::multipart_transcription(lane.dialect)
             && content_type
                 .split(';')
                 .next()
@@ -516,6 +639,8 @@ pub struct Translation<'a> {
     pub crossed: bool,
     /// What did not cross to the far end's dialect (see [`FarRequest::dropped_controls`]).
     pub dropped_controls: Vec<String>,
+    /// The operation asks for audio translation into English, which selects a distinct OpenAI path.
+    pub audio_translation: bool,
 }
 
 fn static_name(name: &str) -> &'static str {
@@ -528,6 +653,7 @@ fn static_name(name: &str) -> &'static str {
 pub fn translate_request<'a>(
     host: &dyn crate::codec::cells::CodecHost,
     ingress: &str,
+    ingress_path: &str,
     operation: OpVerb,
     lane: FarShape<'_>,
     default_max_tokens: u32,
@@ -538,10 +664,14 @@ pub fn translate_request<'a>(
     hop_bytes: &'a [u8],
 ) -> Translation<'a> {
     let envelope = static_name(ingress);
+    let audio_translation = ingress == PROTO_OPENAI
+        && operation == OpVerb::TRANSCRIPTION
+        && ingress_path.ends_with(TRANSLATION_PATH);
     let mut t = Translation {
         outcome: Err(internal(envelope)),
         crossed: false,
         dropped_controls: Vec::new(),
+        audio_translation,
     };
     t.outcome = translate_into(
         host,
@@ -579,8 +709,9 @@ fn translate_into<'a>(
     if ingress == egress {
         if operation == OpVerb::CHAT {
             super::cache::validate_request_bytes(ingress, egress, lane.caps, body, hop_bytes)
-                .map_err(|message| {
-                    translate_reject(envelope, TranslateReqReject::Unrepresentable(message))
+                .map_err(|message| Answer {
+                    audit: Some(Cow::Borrowed(message)),
+                    ..answer(envelope, 400, KIND_INVALID_REQUEST, message)
                 })?;
         }
         let relayed = relay_request(lane, content_type, hop_bytes)?;
@@ -597,6 +728,7 @@ fn translate_into<'a>(
     let far = decl(egress);
     let prep = EgressPrep {
         ingress_protocol: envelope,
+        ingress_audio_translation: t.audio_translation,
         egress_requires_max_tokens: far.is_some_and(|d| d.requires_max_tokens),
         lane_default_max_tokens: lane.default_max_tokens,
         global_default_max_tokens: default_max_tokens,
@@ -635,6 +767,7 @@ fn translate_into<'a>(
                 lane.wire_model,
             )
             .map_err(|e| translate_reject(envelope, e))?;
+        t.audio_translation = translated.audio_translation;
         let bytes = match translated.wire {
             EgressWire::Bytes(b) => Cow::Owned(b.as_slice().to_vec()),
             EgressWire::Json(v) => {
@@ -653,14 +786,15 @@ fn translate_into<'a>(
         });
     };
     t.crossed = true;
-    if decl(ingress).and_then(|d| d.dialect()).is_none() {
+    let Some(ingress_protocol) = decl(ingress).and_then(|d| d.dialect()) else {
         return Err(answer(
             envelope,
             400,
             KIND_INVALID_REQUEST,
             DETAIL_INTERNAL_ERROR,
         ));
-    }
+    };
+    let _ = ingress_protocol.requested_candidate_count(body);
     let Some(ingress_handler) = handler_of(ingress) else {
         return Err(answer(
             envelope,
@@ -678,6 +812,7 @@ fn translate_into<'a>(
             lane.wire_model,
         )
         .map_err(|e| translate_reject(envelope, e))?;
+    t.audio_translation = translated.audio_translation;
     t.dropped_controls = translated.dropped_controls;
     let mut body = match translated.wire {
         EgressWire::Json(written) => {
@@ -713,36 +848,65 @@ fn translate_into<'a>(
     })
 }
 
-/// The far end's path for `operation` on `lane`: the provider's fixed path, else the far end's
-/// dialect's own path for the wire model and the stream intent.
+/// The far end's path before encoding: the entry's fixed `path`, else the far end's dialect's own
+/// path for the wire model and the stream intent under the entry's `path_base`.
 #[must_use]
 pub fn upstream_path(lane: &Lane, operation: OpVerb, stream: bool) -> Option<String> {
+    upstream_path_for(lane, operation, stream, lane.wire_model())
+}
+
+fn upstream_path_for(lane: &Lane, operation: OpVerb, stream: bool, model: &str) -> Option<String> {
     let rh = decl(lane.dialect).and_then(|d| d.handler)?;
     Some(match &lane.path {
         Some(p) => p.clone(),
-        None if lane.invoke => super::invoke::path(lane.wire_model(), stream),
+        None if lane.invoke => super::invoke::path(model, stream),
         None => rh.upstream_path(&EgressCtx {
             operation,
-            model: lane.wire_model(),
+            model,
             stream,
             path_base: lane.path_base.as_deref(),
         }),
     })
 }
 
-/// The far end's path for a same-dialect relay of an operation its dialect serves on two paths: the
-/// caller's own. OpenAI's `/v1/audio/translations` reads as TRANSCRIPTION, whose egress path is
-/// `/v1/audio/transcriptions`; v1.5.5 kept the caller's path to an OpenAI far end ("the path is
-/// preserved to the upstream"), so the member translates rather than transcribes. A provider's fixed
-/// path, and every other relay, keep `path`.
-pub(crate) fn caller_operation_path(arrived: &Arrived, lane: &Lane, path: String) -> String {
-    use crate::codec::openai_chat::handler::{PATH_AUDIO_TRANSCRIPTIONS, PATH_AUDIO_TRANSLATIONS};
-    let keeps = arrived.operation == OpVerb::TRANSCRIPTION
-        && arrived.dialect == lane.dialect
-        && lane.path.is_none()
-        && arrived.path.ends_with(PATH_AUDIO_TRANSLATIONS);
-    match path.strip_suffix(PATH_AUDIO_TRANSCRIPTIONS) {
-        Some(base) if keeps => format!("{base}{PATH_AUDIO_TRANSLATIONS}"),
+/// A generated Bedrock path ready to send. Its `modelId` is one URI segment, even for ARNs.
+pub(super) fn bedrock_wire_path(lane: &Lane, operation: OpVerb, stream: bool) -> Option<String> {
+    if lane.path.is_some() || !(lane.invoke || lane.dialect == PROTO_BEDROCK) {
+        return None;
+    }
+    upstream_path_for(
+        lane,
+        operation,
+        stream,
+        &encode_uri_component(lane.wire_model()),
+    )
+}
+
+/// Select the generated endpoint for Gemini batch embeddings or OpenAI English audio translation.
+/// A fixed provider path takes precedence over either operation variant.
+pub(crate) fn caller_operation_path(
+    arrived: &Arrived,
+    lane: &Lane,
+    path: String,
+    audio_translation: bool,
+) -> String {
+    if lane.path.is_some() {
+        return path;
+    }
+    if relays_gemini_batch(arrived, lane) {
+        return match path.rsplit_once(':') {
+            Some((base, EMBED_CONTENT_ACTION)) => {
+                format!("{base}:{BATCH_EMBED_CONTENTS_ACTION}")
+            }
+            _ => path,
+        };
+    }
+    let translates = audio_translation
+        && arrived.operation == OpVerb::TRANSCRIPTION
+        && lane.dialect == PROTO_OPENAI
+        && !lane.invoke;
+    match path.strip_suffix(TRANSCRIPT_PATH) {
+        Some(base) if translates => format!("{base}{TRANSLATION_PATH}"),
         _ => path,
     }
 }
@@ -803,7 +967,11 @@ const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
 /// Whether `b` is a path byte RFC 3986 leaves unencoded (`/` kept).
 fn path_byte_unreserved(b: u8) -> bool {
-    matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/')
+    b == b'/' || uri_byte_unreserved(b)
+}
+
+fn uri_byte_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')
 }
 
 /// The path and query as they go on the wire ([`wire_and_canonical_path`]'s wire half), encoded in
@@ -860,11 +1028,7 @@ pub fn governed_query(dialect: &str, name: &str) -> bool {
 }
 
 /// Decode query names for policy comparisons; the forwarded pair retains its original bytes.
-fn query_name(pair: &str) -> Cow<'_, str> {
-    let name = pair.split_once('=').map_or(pair, |(key, _)| key);
-    if !name.bytes().any(|byte| matches!(byte, b'%' | b'+')) {
-        return Cow::Borrowed(name);
-    }
+fn decode_query_name(name: &str) -> String {
     let mut bytes = name.bytes();
     let mut decoded = Vec::with_capacity(name.len());
     while let Some(byte) = bytes.next() {
@@ -881,10 +1045,7 @@ fn query_name(pair: &str) -> Cow<'_, str> {
         }
         decoded.push(if byte == b'+' { b' ' } else { byte });
     }
-    Cow::Owned(
-        String::from_utf8(decoded)
-            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()),
-    )
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 /// The far end's target with the caller's own query on a same-dialect attempt (busbar is invisible to
@@ -895,26 +1056,27 @@ pub fn with_caller_query(dialect: &str, target: &str, caller_query: &str) -> Opt
     if crate::dialect::dialect(dialect).is_some_and(|d| d.fixed_target) {
         return None;
     }
-    let own: Vec<Cow<'_, str>> = target
+    let key = |pair: &str| {
+        let name = pair.split_once('=').map_or(pair, |(k, _)| k);
+        decode_query_name(name)
+    };
+    let own: Vec<String> = target
         .split_once('?')
-        .map(|(_, q)| q.split('&').map(query_name).collect())
+        .map(|(_, q)| q.split('&').map(key).collect())
         .unwrap_or_default();
-    let mut added = caller_query
+    let added: Vec<&str> = caller_query
         .split('&')
         .filter(|p| !p.is_empty())
         .filter(|p| {
-            let k = query_name(p);
+            let k = key(p);
             !governed_query(dialect, &k) && !own.contains(&k)
-        });
-    let first = added.next()?;
-    let mut out = target.to_owned();
-    out.push(if target.contains('?') { '&' } else { '?' });
-    out.push_str(first);
-    for pair in added {
-        out.push('&');
-        out.push_str(pair);
+        })
+        .collect();
+    if added.is_empty() {
+        return None;
     }
-    Some(out)
+    let sep = if target.contains('?') { '&' } else { '?' };
+    Some(format!("{target}{sep}{}", added.join("&")))
 }
 
 /// The provider's static head-field options for `lane` ([`crate::options`]) as `(name, value)`, split
@@ -922,22 +1084,23 @@ pub fn with_caller_query(dialect: &str, target: &str, caller_query: &str) -> Opt
 /// them) and the forced ones (sent whatever the caller sent; the dialect governs them).
 #[must_use]
 pub(crate) fn option_fields(lane: &Lane) -> (Vec<HeadField>, Vec<HeadField>) {
-    let mut defaults = Vec::new();
-    let mut forced = Vec::new();
-    for option in lane.options.iter().filter(|o| o.place == Place::Header) {
-        let fields = match option.precedence {
-            Precedence::CallerWins => &mut defaults,
-            Precedence::Forced => &mut forced,
-        };
-        fields.push((option.wire.clone(), option.value.as_bytes().to_vec()));
-    }
-    (defaults, forced)
+    let (forced, defaults): (Vec<_>, Vec<_>) = lane
+        .options
+        .iter()
+        .filter(|o| o.place == Place::Header)
+        .partition(|o| o.precedence == Precedence::Forced);
+    let pairs = |v: Vec<&SetOption>| -> Vec<HeadField> {
+        v.into_iter()
+            .map(|o| (o.wire.clone(), o.value.as_bytes().to_vec()))
+            .collect()
+    };
+    (pairs(defaults), pairs(forced))
 }
 
 /// Native static fields and option defaults, followed by the separately returned forced options.
 pub(crate) fn default_head_fields(
     lane: &Lane,
-    standard: [HeadField; 3],
+    standard: [(&str, &[u8]); 3],
 ) -> (Vec<HeadField>, Vec<HeadField>) {
     let (defaults, forced) = option_fields(lane);
     let mut fields: Vec<HeadField> = lane
@@ -951,7 +1114,12 @@ pub(crate) fn default_head_fields(
             ((*n).to_string(), value)
         })
         .collect();
-    fields.extend(standard);
+    // The far request owns its head: each standard field is copied once, here, from the caller's borrow.
+    fields.extend(
+        standard
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value.to_vec())),
+    );
     fields.extend(
         defaults
             .into_iter()
@@ -976,18 +1144,23 @@ pub fn with_option_query(lane: &Lane, target: String) -> String {
         return target;
     }
     let (path, query) = target.split_once('?').unwrap_or((&target, ""));
-    let mut pairs: Vec<Cow<'_, str>> = query
+    let key = |pair: &str| {
+        let name = pair.split_once('=').map_or(pair, |(k, _)| k);
+        decode_query_name(name)
+    };
+    let mut pairs: Vec<String> = query
         .split('&')
         .filter(|p| !p.is_empty())
-        .map(Cow::Borrowed)
+        .map(str::to_string)
         .collect();
     for o in opts {
+        let present = pairs.iter().any(|p| key(p) == o.wire);
         match o.precedence {
-            Precedence::CallerWins if pairs.iter().any(|p| query_name(p) == o.wire) => continue,
+            Precedence::CallerWins if present => continue,
             Precedence::CallerWins => {}
-            Precedence::Forced => pairs.retain(|p| query_name(p) != o.wire),
+            Precedence::Forced => pairs.retain(|p| key(p) != o.wire),
         }
-        pairs.push(Cow::Owned(format!("{}={}", o.wire, query_encode(&o.value))));
+        pairs.push(format!("{}={}", o.wire, encode_uri_component(&o.value)));
     }
     if pairs.is_empty() {
         path.to_string()
@@ -996,17 +1169,20 @@ pub fn with_option_query(lane: &Lane, target: String) -> String {
     }
 }
 
-/// RFC 3986 percent-encoding of a query value: every byte outside the unreserved set is `%XX`.
-fn query_encode(value: &str) -> String {
+/// RFC 3986 percent-encoding of a path segment or query value.
+fn encode_uri_component(value: &str) -> Cow<'_, str> {
+    if value.bytes().all(uri_byte_unreserved) {
+        return Cow::Borrowed(value);
+    }
     let mut out = String::with_capacity(value.len());
     for b in value.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+        if uri_byte_unreserved(b) {
             out.push(b as char);
         } else {
             let _ = write!(out, "%{b:02X}");
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// A value a head field can carry as text: visible ASCII and the tab.
@@ -1032,15 +1208,16 @@ fn head_fields(
 ) -> Result<Vec<(String, Vec<u8>)>, Answer> {
     let egress = lane.dialect;
     let far = decl(egress);
-    let content_type: String = if body_is_json {
-        APPLICATION_JSON.to_string()
-    } else if arrived.dialect == egress {
-        arrived.content_type.clone()
+    let content_type: &str = if arrived.dialect == egress {
+        if body_is_json {
+            APPLICATION_JSON
+        } else {
+            &arrived.content_type
+        }
     } else {
         far.and_then(|d| d.handler)
             .and_then(|rh| rh.operation_handler(arrived.operation))
             .map_or(APPLICATION_JSON, |h| h.egress_request_content_type())
-            .to_string()
     };
     if !legal_field_value(content_type.as_bytes()) {
         return Err(internal(arrived.dialect));
@@ -1051,18 +1228,16 @@ fn head_fields(
     let stream_accept = far.map_or(crate::codec::protocol::TEXT_EVENT_STREAM, |d| {
         d.egress_stream_accept
     });
-    let accept = (
-        ACCEPT.to_string(),
-        handler
-            .egress_accept(stream_accept, wants_stream)
-            .as_bytes()
-            .to_vec(),
+    let accept = handler.egress_accept(stream_accept, wants_stream);
+
+    let (mut fields, forced) = default_head_fields(
+        lane,
+        [
+            ("content-type", content_type.as_bytes()),
+            ("user-agent", user_agent.as_bytes()),
+            (ACCEPT, accept.as_bytes()),
+        ],
     );
-    let content_type = ("content-type".to_string(), content_type.into_bytes());
-
-    let user_agent = ("user-agent".to_string(), user_agent.as_bytes().to_vec());
-
-    let (mut fields, forced) = default_head_fields(lane, [content_type, user_agent, accept]);
     if arrived.dialect != egress {
         fields.extend(forced);
         return Ok(fields);
@@ -1084,34 +1259,40 @@ fn head_fields(
 /// position per name, where first inserted): a name busbar already writes keeps its position and takes
 /// the caller's values; a new name is appended in the caller's order; all values of a repeated name
 /// stay together at its position.
-fn forward_over(
-    own: Vec<(String, Vec<u8>)>,
-    forwarded: Vec<(String, Vec<u8>)>,
-) -> Vec<(String, Vec<u8>)> {
-    let mut named: Vec<(String, Vec<Vec<u8>>)> = Vec::new();
-    let put = |named: &mut Vec<(String, Vec<Vec<u8>>)>, name: String, value: Vec<u8>| match named
-        .iter_mut()
-        .find(|(n, _)| *n == name)
-    {
-        Some((_, values)) => values.push(value),
-        None => named.push((name, vec![value])),
-    };
-    for (name, value) in own {
-        put(&mut named, name, value);
-    }
-    let mut replaced: Vec<String> = Vec::new();
-    for (name, value) in forwarded {
-        if !replaced.contains(&name) {
-            if let Some((_, values)) = named.iter_mut().find(|(n, _)| *n == name) {
-                values.clear();
+fn forward_over(mut own: Vec<HeadField>, mut forwarded: Vec<HeadField>) -> Vec<HeadField> {
+    let mut positions: foldhash::HashMap<&str, (usize, bool)> = foldhash::HashMap::default();
+    // A group keeps its first value inline, so single-valued names need no separate allocation.
+    let mut named = Vec::new();
+    for (from_caller, fields) in [(false, &mut own), (true, &mut forwarded)] {
+        for (name, value) in fields {
+            let name = name.as_str();
+            let value = std::mem::take(value);
+            match positions.entry(name) {
+                Entry::Vacant(entry) => {
+                    entry.insert((named.len(), from_caller));
+                    named.push((name, value, Vec::new()));
+                }
+                Entry::Occupied(mut entry) => {
+                    let (position, has_forwarded) = entry.get_mut();
+                    let (_, first, rest) = &mut named[*position];
+                    if from_caller && !*has_forwarded {
+                        *first = value;
+                        rest.clear();
+                        *has_forwarded = true;
+                    } else {
+                        rest.push(value);
+                    }
+                }
             }
-            replaced.push(name.clone());
         }
-        put(&mut named, name, value);
     }
     named
         .into_iter()
-        .flat_map(|(name, values)| values.into_iter().map(move |v| (name.clone(), v)))
+        .flat_map(|(name, first, rest)| {
+            std::iter::once(first)
+                .chain(rest)
+                .map(move |value| (name.to_owned(), value))
+        })
         .collect()
 }
 
@@ -1154,16 +1335,15 @@ pub fn build(
 ) -> Result<FarRequest, Answer> {
     let ingress = arrived.dialect;
     let lane = shaping.lane(member).ok_or_else(|| internal(ingress))?;
-    if arrived.operation == count::COUNT_TOKENS && !count::counts_tokens(lane) {
+    if let Some((message, audit)) = crate::codec::registry::native_operation_refusal(
+        arrived.operation,
+        lane.dialect,
+        lane.invoke || lane.path.is_some() || lane.path_base.is_some(),
+    ) {
         // A count goes only where the far end counts it; no member's dialect stands in for it.
         return Err(Answer {
-            audit: Some("token count needs an anthropic member at its own messages path".into()),
-            ..answer(
-                ingress,
-                400,
-                KIND_INVALID_REQUEST,
-                count::NO_COUNTING_MEMBER,
-            )
+            audit: Some(audit.into()),
+            ..answer(ingress, 400, KIND_INVALID_REQUEST, message)
         });
     }
     let handler = decl(ingress)
@@ -1178,6 +1358,7 @@ pub fn build(
     let t = translate_request(
         host,
         ingress,
+        &arrived.path,
         arrived.operation,
         lane.shape(),
         shaping.default_max_tokens,
@@ -1187,7 +1368,15 @@ pub fn build(
         &arrived.content_type,
         &arrived.body,
     );
-    let (translated, dropped_controls) = (t.outcome?, t.dropped_controls);
+    let (mut translated, dropped_controls) = (t.outcome?, t.dropped_controls);
+    if relays_gemini_batch(arrived, lane) {
+        relay_gemini_batch_models(
+            &mut translated,
+            &arrived.model,
+            lane.wire_model(),
+            shaping.translate_cap(),
+        )?;
+    }
     let pristine = translated.pristine;
     let body = match translated.bytes {
         // The relay borrows only the arrival's own body: share it rather than copy it.
@@ -1195,10 +1384,19 @@ pub fn build(
         Cow::Owned(bytes) => bytes.into(),
     };
     let body = inject_stream_usage(ingress, lane, &intent, body_is_json, body)?;
-    let path = upstream_path(lane, arrived.operation, intent.wants_stream)
-        .ok_or_else(|| internal(ingress))?;
-    let path = caller_operation_path(arrived, lane, path);
-    let mut target = wire_path(path);
+    let mut target =
+        if let Some(path) = bedrock_wire_path(lane, arrived.operation, intent.wants_stream) {
+            path
+        } else {
+            let path = upstream_path(lane, arrived.operation, intent.wants_stream)
+                .ok_or_else(|| internal(ingress))?;
+            wire_path(caller_operation_path(
+                arrived,
+                lane,
+                path,
+                t.audio_translation,
+            ))
+        };
     if ingress == lane.dialect {
         if let Some(t) = arrived
             .query
@@ -1219,8 +1417,9 @@ pub fn build(
     )?;
 
     let (fields, body, pristine) = if lane.invoke {
-        let (fields, beta) = super::invoke::fields(fields, intent.wants_stream);
-        let body = super::invoke::body(&body, &beta).ok_or_else(|| internal(ingress))?;
+        let body =
+            super::invoke::body_from_fields(&body, &fields).ok_or_else(|| internal(ingress))?;
+        let fields = super::invoke::fields(fields, intent.wants_stream);
         (fields, body.into(), false)
     } else {
         (fields, body, pristine)

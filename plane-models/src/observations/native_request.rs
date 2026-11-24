@@ -3,8 +3,8 @@
 
 //! Pure preparation for the bounded Gemini Interactions text tariff profiles.
 //!
-//! This module does not dispatch requests or establish ownership. Before calling
-//! it, the runtime must perform principal-scoped durable lookup for stored IDs and
+//! This module does not dispatch requests or establish ownership. Before preparing a
+//! dispatch, the runtime must perform principal-scoped durable lookup for stored IDs and
 //! continuations, obtain host custody for each new paid run, and pin the selected
 //! destination. A continuation gets a new scope; its predecessor grants no scope
 //! authority. Host admission must prove required classes have approved rates;
@@ -16,10 +16,8 @@
 //! agents, multimodal input/output controls and arbitrary query/path overrides
 //! remain outside these text profiles.
 
-use super::interactions::{
-    self, Binding, Create, Operation, MAX_BODY_BYTES, MAX_MODEL, MAX_PARTITION,
-};
-use super::json_view::Node;
+use super::interactions::{self, Binding, Create, Operation};
+pub(crate) use crate::codec::registry::native_observations::final_text_profile;
 use crate::exchange::attempt::{self, FarRequest};
 use crate::exchange::shaping::Lane;
 use crate::options::Place;
@@ -56,7 +54,7 @@ impl NativeConfig {
     /// on every attempt, against the `Target` core chose.
     pub fn validate_shape(&self) -> Result<(), &'static str> {
         for (model, opt_in) in &self.models {
-            if model.is_empty() || model.len() > MAX_MODEL {
+            if model.is_empty() || model.len() > super::interactions::MAX_MODEL {
                 return Err("invalid native model entry");
             }
             validate_opt_in(opt_in)?;
@@ -79,7 +77,7 @@ pub struct Continuation<'a> {
 ///
 /// The already parsed envelope must still agree with these exact body bytes. Answers whether the
 /// body goes out as the caller sent it (its model is the selected lane's wire model).
-pub fn check_create(
+fn check_create(
     lane: &Lane,
     opt_in: &NativeModel,
     create: &Create,
@@ -87,13 +85,7 @@ pub fn check_create(
     continuation: Option<Continuation<'_>>,
 ) -> Result<bool, &'static str> {
     validate_lane(lane, opt_in)?;
-    if interactions::create(body)? != *create {
-        return Err("create envelope differs from original request body");
-    }
-    if !opt_in.pricing_modes.contains(create.pricing_mode) {
-        return Err("native service tier is not enabled");
-    }
-    validate_plain_text(body)?;
+    check_create_profile(opt_in, create, body)?;
     match (create.previous_interaction_id.as_deref(), continuation) {
         (None, None) => {}
         (Some(id), Some(previous)) if id == previous.id && interactions::valid_id(id) => {
@@ -103,6 +95,22 @@ pub fn check_create(
         _ => return Err("continuation requires matching owned predecessor lookup"),
     }
     Ok(create.model == lane.wire_model())
+}
+
+/// The create checks that need only the opted-in tariff and original caller bytes.
+pub(crate) fn check_create_profile(
+    opt_in: &NativeModel,
+    create: &Create,
+    body: &[u8],
+) -> Result<(), &'static str> {
+    let read = interactions::arrive(body)?.map_err(|unserved| unserved.why)?;
+    if read.create != *create {
+        return Err("create envelope differs from original request body");
+    }
+    if !opt_in.pricing_modes.contains(create.pricing_mode) {
+        return Err("native service tier is not enabled");
+    }
+    read.prompt().map(|_| ())
 }
 
 /// Prepare one new paid create after route selection and predecessor ownership lookup.
@@ -116,23 +124,34 @@ pub fn prepare_create(
     lane: &Lane,
     opt_in: &NativeModel,
     create: &Create,
-    body: Vec<u8>,
+    body: impl Into<bytes::Bytes>,
     continuation: Option<Continuation<'_>>,
 ) -> Result<FarRequest, &'static str> {
+    let body: bytes::Bytes = body.into();
     let pristine = check_create(lane, opt_in, create, &body, continuation)?;
     let body = if pristine {
         body
     } else {
-        let model = crate::codec::json::legacy::to_vec(&lane.wire_model())
-            .map_err(|_| "cannot encode selected native model")?;
-        spans::apply_top(&body, &[Edit::Set("model", Cow::Borrowed(&model))])
-            .ok_or("cannot splice selected native model")?
+        spans::apply_top(
+            &body,
+            &[Edit::Set(
+                "model",
+                Cow::Owned(
+                    crate::codec::json::legacy::to_vec(&lane.wire_model())
+                        .map_err(|_| "cannot encode selected native model")?,
+                ),
+            )],
+        )
+        .ok_or("cannot splice selected native model")?
+        .into()
     };
+    let mut target = String::with_capacity(CREATE_TARGET.len());
+    target.push_str(CREATE_TARGET);
     Ok(FarRequest {
         verb: "POST",
-        target: CREATE_TARGET.into(),
+        target,
         fields: default_fields(lane, create.stream)?,
-        body: body.into(),
+        body,
         pristine,
         dropped_controls: Vec::new(),
     })
@@ -147,7 +166,7 @@ const CREATE_TARGET: &str = "/v1beta/interactions";
 /// The runtime must verify the operation's ID owns `binding` before calling. This
 /// helper checks route/account/model/tier consistency but does not perform lookup.
 /// A changed configuration is refused; it never silently chooses a failover lane.
-pub fn check_stored(
+fn check_stored(
     lane: &Lane,
     opt_in: &NativeModel,
     binding: &Binding,
@@ -249,139 +268,15 @@ pub fn prepare_stored(
     Ok(request)
 }
 
-/// Check a complete buffered final snapshot for the supported text-only economics.
-///
-/// Call on original provider bytes before redaction and alongside `interactions::normalize`.
-/// Success alone proves neither usage totals, ownership, rates nor complete lifecycle.
-/// The complete documented `steps` collection is required; legacy/unknown `outputs`,
-/// hidden tool charges, non-text content, citations and unknown fields stay unresolved.
-/// The caller must persist this validation outcome with the protected evidence before
-/// submitting its final manifest, rather than reconstructing success from redacted text.
-pub fn final_text_profile(body: &[u8]) -> Result<(), &'static str> {
-    if body.len() > MAX_BODY_BYTES {
-        return Err("oversized native final snapshot");
-    }
-    // Apply the shared depth bound before the recursive typed parser. Typed structs
-    // also reject duplicate keys instead of allowing last-wins accounting evidence.
-    crate::codec::json::legacy::parse::<serde::de::IgnoredAny>(body)
-        .map_err(|_| "malformed native final snapshot")?;
-    let snapshot: TextSnapshot =
-        serde_json::from_slice(body).map_err(|_| "unsupported native final snapshot shape")?;
-    if !matches!(
-        snapshot.status.as_str(),
-        "completed" | "failed" | "cancelled" | "incomplete" | "budget_exceeded"
-    ) {
-        return Err("native snapshot is not terminal");
-    }
-    if snapshot.usage.total_tool_use_tokens != busbar_contract::Count::ZERO
-        || snapshot
-            .usage
-            .grounding_tool_count
-            .is_some_and(|rows| !rows.is_empty())
-    {
-        return Err("native final snapshot contains unsupported tool economics");
-    }
-    for step in snapshot.steps {
-        let content = match step {
-            TextStep::ModelOutput { content } | TextStep::UserInput { content } => content,
-            TextStep::Thought { summary, .. } => summary.unwrap_or_default(),
-        };
-        for block in content {
-            if block.kind != "text" || block.annotations.is_some_and(|rows| !rows.is_empty()) {
-                return Err("native final snapshot contains unsupported content economics");
-            }
-        }
-    }
-    Ok(())
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TextSnapshot {
-    #[serde(rename = "id")]
-    _id: String,
-    #[serde(rename = "model")]
-    _model: Option<String>,
-    #[serde(rename = "object")]
-    _object: Option<String>,
-    #[serde(rename = "created")]
-    _created: Option<String>,
-    #[serde(rename = "updated")]
-    _updated: Option<String>,
-    #[serde(rename = "previous_interaction_id")]
-    _previous_interaction_id: Option<String>,
-    #[serde(rename = "service_tier")]
-    _service_tier: Option<String>,
-    #[serde(rename = "output_text")]
-    _output_text: Option<String>,
-    #[serde(rename = "error")]
-    _error: Option<serde::de::IgnoredAny>,
-    status: String,
-    steps: Vec<TextStep>,
-    usage: TextUsage,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TextUsage {
-    #[serde(rename = "total_input_tokens")]
-    _total_input_tokens: busbar_contract::Count,
-    #[serde(rename = "total_cached_tokens")]
-    _total_cached_tokens: busbar_contract::Count,
-    #[serde(rename = "total_output_tokens")]
-    _total_output_tokens: busbar_contract::Count,
-    #[serde(rename = "total_thought_tokens")]
-    _total_thought_tokens: busbar_contract::Count,
-    total_tool_use_tokens: busbar_contract::Count,
-    #[serde(rename = "total_tokens")]
-    _total_tokens: Option<busbar_contract::Count>,
-    #[serde(rename = "initial_input_tokens")]
-    _initial_input_tokens: Option<busbar_contract::Count>,
-    // The authoritative usage adapter validates these partitions and rejects any
-    // nonzero non-text component. This shape check does not replace normalization.
-    #[serde(rename = "input_tokens_by_modality")]
-    _input_tokens_by_modality: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "cached_tokens_by_modality")]
-    _cached_tokens_by_modality: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "output_tokens_by_modality")]
-    _output_tokens_by_modality: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "tool_use_tokens_by_modality")]
-    _tool_use_tokens_by_modality: Option<serde::de::IgnoredAny>,
-    grounding_tool_count: Option<Vec<serde::de::IgnoredAny>>,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum TextStep {
-    ModelOutput {
-        content: Vec<TextContent>,
-    },
-    UserInput {
-        content: Vec<TextContent>,
-    },
-    Thought {
-        summary: Option<Vec<TextContent>>,
-        #[serde(rename = "signature")]
-        _signature: Option<String>,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TextContent {
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(rename = "text")]
-    _text: String,
-    annotations: Option<Vec<serde::de::IgnoredAny>>,
-}
-
 fn validate_lane(lane: &Lane, opt_in: &NativeModel) -> Result<(), &'static str> {
-    if lane.dialect != "gemini" || lane.invoke || lane.path.is_some() || lane.path_base.is_some() {
-        return Err("native interactions require an unmodified Gemini lane");
-    }
-    if lane.model.is_empty() || lane.wire_model().is_empty() || lane.wire_model().len() > MAX_MODEL
+    if lane.dialect != crate::codec::registry::INTERACTIONS_DIALECT
+        || lane.invoke
+        || lane.path.is_some()
+        || lane.path_base.is_some()
     {
+        return Err(crate::codec::registry::native_observations::INVALID_LANE);
+    }
+    if lane.model.is_empty() || lane.wire_model().is_empty() || lane.wire_model().len() > 256 {
         return Err("invalid selected native model");
     }
     validate_opt_in(opt_in)?;
@@ -400,7 +295,7 @@ fn validate_lane(lane: &Lane, opt_in: &NativeModel) -> Result<(), &'static str> 
 /// An opt-in's own fields: a bounded, trimmed account namespace and at least one known pricing mode.
 fn validate_opt_in(opt_in: &NativeModel) -> Result<(), &'static str> {
     if opt_in.account_namespace.is_empty()
-        || opt_in.account_namespace.len() > MAX_PARTITION
+        || opt_in.account_namespace.len() > 128
         || opt_in.account_namespace.trim() != opt_in.account_namespace
         || opt_in.account_namespace.chars().any(char::is_control)
     {
@@ -422,10 +317,21 @@ fn validate_binding_route(
     opt_in: &NativeModel,
     binding: &Binding,
 ) -> Result<(), &'static str> {
+    check_binding_profile(opt_in, binding)?;
+    if *binding.route_entry != *lane.model || binding.model != lane.wire_model() {
+        return Err("original interaction binding does not match selected native lane");
+    }
+    Ok(())
+}
+
+/// Check the authenticated predecessor's account, scope and tariff before reserving a new run.
+/// Its selected wire model and member must still be checked when core chooses the target.
+pub(crate) fn check_binding_profile(
+    opt_in: &NativeModel,
+    binding: &Binding,
+) -> Result<(), &'static str> {
     let classes = super::profiles::text_classes(&binding.pricing_mode)?;
     if binding.scope == [0; 32]
-        || *binding.route_entry != *lane.model
-        || binding.model != lane.wire_model()
         || *binding.account_namespace != *opt_in.account_namespace
         || !opt_in.pricing_modes.contains(binding.pricing_mode.as_ref())
         || binding.input_class != classes.input
@@ -450,14 +356,14 @@ fn default_fields(lane: &Lane, stream: bool) -> Result<Vec<(String, Vec<u8>)>, &
     let (mut fields, forced) = attempt::default_head_fields(
         lane,
         [
-            ("content-type".into(), b"application/json".to_vec()),
-            ("user-agent".into(), user_agent.as_bytes().to_vec()),
+            ("content-type", "application/json".as_bytes()),
+            ("user-agent", user_agent.as_bytes()),
             (
-                "accept".into(),
+                "accept",
                 if stream {
-                    b"text/event-stream".to_vec()
+                    "text/event-stream".as_bytes()
                 } else {
-                    b"application/json".to_vec()
+                    "application/json".as_bytes()
                 },
             ),
         ],
@@ -477,78 +383,6 @@ fn default_fields(lane: &Lane, stream: bool) -> Result<Vec<(String, Vec<u8>)>, &
         return Err("invalid native head field");
     }
     Ok(fields)
-}
-
-fn validate_plain_text(body: &[u8]) -> Result<(), &'static str> {
-    let root = Node::parse(body).ok_or("malformed native request")?;
-    if !root.is_object() {
-        return Err("native request is not an object");
-    }
-    let top = unique_object(body, 0)?;
-    let known = root.keys_within(&[
-        "model",
-        "input",
-        "system_instruction",
-        "generation_config",
-        "service_tier",
-        "store",
-        "background",
-        "stream",
-        "previous_interaction_id",
-    ]);
-    if known != Some(true) {
-        return Err("unsupported native tool, modality or request field");
-    }
-    if !root.get("input").is_some_and(Node::is_string)
-        || root
-            .get("system_instruction")
-            .is_some_and(|value| !value.is_string())
-    {
-        return Err("native profile requires plain text input");
-    }
-    if let Some(generation) = root.get("generation_config") {
-        if !generation.is_object() {
-            return Err("invalid native generation config");
-        }
-        let member = top
-            .last("generation_config")
-            .ok_or("missing generation config span")?;
-        unique_object(body, member.value_start)?;
-        let mut valid = true;
-        generation.each_key(|key, value| {
-            valid &= match key {
-                "seed" => value.as_i64().is_some(),
-                "max_output_tokens" => value.as_u64().is_some_and(|n| n > 0),
-                "stop_sequences" => value
-                    .elements()
-                    .is_some_and(|mut items| items.all(Node::is_string)),
-                "thinking_level" => value
-                    .as_str()
-                    .is_some_and(|v| matches!(&*v, "minimal" | "low" | "medium" | "high")),
-                "thinking_summaries" => value
-                    .as_str()
-                    .is_some_and(|v| matches!(&*v, "auto" | "none")),
-                _ => false,
-            };
-        });
-        if !valid {
-            return Err("unsupported native generation config");
-        }
-    }
-    Ok(())
-}
-
-fn unique_object(body: &[u8], start: usize) -> Result<spans::Object, &'static str> {
-    let object = spans::members(body, start).ok_or("invalid native object span")?;
-    let mut keys = BTreeSet::new();
-    if object
-        .members
-        .iter()
-        .any(|member| !keys.insert(member.key.as_str()))
-    {
-        return Err("duplicate native request field");
-    }
-    Ok(object)
 }
 
 #[cfg(test)]
@@ -943,6 +777,26 @@ mod tests {
             ),
             snapshot.replace("\"steps\":[", "\"steps\":[],\"steps\":["),
         ] {
+            assert!(final_text_profile(altered.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn text_profile_rejects_duplicate_modality_row_members() {
+        let mut snapshot = final_snapshot();
+        snapshot["usage"]["input_tokens_by_modality"] =
+            serde_json::json!([{"modality":"text", "tokens":20}]);
+        let valid = serde_json::to_string(&snapshot).unwrap();
+        assert!(final_text_profile(valid.as_bytes()).is_ok());
+        for (key, duplicate) in [
+            (
+                r#""modality":"text""#,
+                r#""modality":"image","modali\u0074y":"text""#,
+            ),
+            (r#""tokens":20"#, r#""tokens":1,"tokens":20"#),
+        ] {
+            let altered = valid.replace(key, duplicate);
+            assert_ne!(altered, valid);
             assert!(final_text_profile(altered.as_bytes()).is_err());
         }
     }

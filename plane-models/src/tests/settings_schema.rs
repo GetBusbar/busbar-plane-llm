@@ -34,8 +34,23 @@ fn the_schema_and_open_agree_on_every_shape() {
             true,
         ),
         (r#"{"format":5,"models":null,"limits":null}"#, true),
+        // GENERIC-MEMBERS: the member keys the schema owns, on a model and on a pool member.
+        (
+            r#"{"format":5,"models":{"m":{"provider":"p","upstream_model":"m-1","default_max_tokens":64,"reasoning":true,"prompt_caching":false}},"fast":{"members":[{"name":"m","reasoning":false,"context_max":1000}]}}"#,
+            true,
+        ),
         (r#"{"format":5,"models":[]}"#, false),
         (r#"{"format":5,"limits":{"max_inflight":3}}"#, false),
+        (r#"{"format":5,"limits":{"default_max_tokens":0}}"#, false),
+        (r#"{"format":5,"limits":{"default_max_tokens":1}}"#, true),
+        (
+            r#"{"format":5,"limits":{"reasoning_effort_budgets":{"minimal":0}}}"#,
+            false,
+        ),
+        (
+            r#"{"format":5,"limits":{"reasoning_effort_budgets":{"minimal":1}}}"#,
+            true,
+        ),
         (r#"{"format":5,"limits":{"default_max_tokens":-1}}"#, false),
         (
             r#"{"format":5,"limits":{"reasoning_effort_budgets":{"extreme":1}}}"#,
@@ -81,6 +96,10 @@ fn the_schema_and_open_agree_on_every_shape() {
             true,
         ),
         (r#"{"models":null,"limits":null}"#, true),
+        (
+            r#"{"models":{"m":{"provider":"p","upstream_model":"m-1","default_max_tokens":64,"reasoning":true,"prompt_caching":true}},"p":{"members":[{"model":"m","reasoning":false}]}}"#,
+            true,
+        ),
         (
             r#"{"limits":{"reasoning_effort_budgets":{"minimal":1,"extreme":2}}}"#,
             true,
@@ -292,4 +311,67 @@ fn the_canonical_bag_names_only_the_planes_own_members() {
         keys,
         ["discovery", "format", "interactions", "limits", "webhooks"]
     );
+}
+
+/// GENERIC-MEMBERS (pm/GENERIC-MEMBERS.md 3.1, 3.3): the plane's member schema owns the member keys core
+/// stops typing. A model (`$defs/member`, every entry of `models`) owns `upstream_model`, marked as the
+/// far-end name (`"x-busbar-role": "upstream-name"`), `default_max_tokens`, `reasoning` and
+/// `prompt_caching`; a pool member (`$defs/setMember`, every item of a pool's `members`) owns `reasoning`.
+/// None constrains a value, so no bag the schema admitted before is refused now: the plane's own read
+/// judges the values exactly as before.
+#[test]
+fn the_member_schema_owns_the_plane_s_member_keys() {
+    let schema = schema();
+    let member = &schema["$defs"]["member"]["properties"];
+    let mut owned: Vec<&str> = member
+        .as_object()
+        .expect("the member keys")
+        .iter()
+        .map(|(key, _)| key)
+        .collect();
+    owned.sort();
+    assert_eq!(
+        owned,
+        [
+            "default_max_tokens",
+            "prompt_caching",
+            "reasoning",
+            "upstream_model"
+        ]
+    );
+    let roles: Vec<&str> = member
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, property)| property.get("x-busbar-role").is_some())
+        .map(|(key, _)| key)
+        .collect();
+    assert_eq!(roles, ["upstream_model"]);
+    assert_eq!(member["upstream_model"]["x-busbar-role"], "upstream-name");
+    let set_member = schema["$defs"]["setMember"]["properties"]
+        .as_object()
+        .expect("the set member keys");
+    let set_owned: Vec<&str> = set_member.iter().map(|(key, _)| key).collect();
+    assert_eq!(set_owned, ["reasoning"]);
+    // Every model of the block and every pool member is read under those definitions.
+    assert_eq!(
+        schema["$defs"]["models"]["anyOf"][0]["additionalProperties"]["$ref"],
+        "#/$defs/member"
+    );
+    assert_eq!(schema["additionalProperties"]["$ref"], "#/$defs/memberSet");
+    assert_eq!(
+        schema["$defs"]["memberSet"]["properties"]["members"]["items"]["$ref"],
+        "#/$defs/setMember"
+    );
+    // Owning is not judging: a value the plane's read refuses still passes the schema, as before.
+    let validator =
+        settings_profile::validator(&tree::shared(&schema)).expect("the schema compiles");
+    for source in [
+        r#"{"models":{"m":{"provider":"p","upstream_model":7,"reasoning":"yes"}}}"#,
+        r#"{"p":{"members":[{"model":"m","reasoning":3}]}}"#,
+        r#"{"p":{"members":["m"]}}"#,
+    ] {
+        let value: Value = tree::read_str(source);
+        assert!(validator.is_valid(&tree::shared(&value)), "{source}");
+    }
 }

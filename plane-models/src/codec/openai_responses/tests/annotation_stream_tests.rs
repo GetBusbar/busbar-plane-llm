@@ -244,7 +244,7 @@ fn native_stream_file_annotation_frames_reach_all_finalized_responses_surfaces()
         ),
         (
             "response.output_text.delta",
-            serde_json::json!({"output_index":0, "content_index": 0, "delta":TEXT}),
+            serde_json::json!({"output_index":0, "delta":TEXT}),
         ),
     ];
     for (index, annotation) in annotations.as_array().unwrap().iter().enumerate() {
@@ -255,7 +255,7 @@ fn native_stream_file_annotation_frames_reach_all_finalized_responses_surfaces()
     native.extend([
         (
             "response.content_part.done",
-            serde_json::json!({"output_index":0, "content_index": 0, "part":completed["output"][0]["content"][0]}),
+            serde_json::json!({"output_index":0, "part":completed["output"][0]["content"][0]}),
         ),
         (
             "response.output_item.done",

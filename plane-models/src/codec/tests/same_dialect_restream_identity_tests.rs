@@ -39,6 +39,7 @@ fn restream(ingress: &str, egress: &str, body: &Value) -> Vec<Value> {
         now_s: 1_700_000_000,
         elapsed_ms: None,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+        keeps_output: false,
     };
     let bytes = tree::bytes(body);
     let w = translate(crate::codec::test_host::HOST, &ctx, 200, &bytes);

@@ -196,7 +196,7 @@ fn translate_response(egress: &str, ingress: &'static str, body: &Value) -> Valu
         .reader()
         .read_response(crate::codec::test_host::HOST, body)
         .expect("read_response");
-    crate::codec::chat_handle::chat_prepare_for_ingress(&mut resp, ingress, 1_752_000_000);
+    crate::codec::chat_handle::chat_prepare_for_ingress(&mut resp, ingress, 1_752_000_000).unwrap();
     ingress_p
         .writer()
         .write_response(crate::codec::test_host::HOST, &resp)
@@ -360,6 +360,7 @@ fn translate_request(ingress: &'static str, egress: &str, body: &Value) -> Value
     crate::codec::chat_handle::chat_prepare_for_egress(
         &mut req,
         &crate::codec::egress_prep::EgressPrep {
+            ingress_audio_translation: false,
             thought_signature_fill: false,
             ingress_protocol: ingress,
             egress_requires_max_tokens: egress_p.decl().is_some_and(|d| d.requires_max_tokens),
@@ -431,8 +432,10 @@ fn coh07_history_thinking_without_tool_calls_is_a_thinking_part() {
         "messages": [
             {"role": "user", "content": "hi"},
             {"role": "assistant", "content": [
+                {"type": "text", "text": "First"},
                 {"type": "thinking", "thinking": "hmm", "signature": "sig"},
-                {"type": "text", "text": "ok"}]},
+                {"type": "text", "text": "Next"},
+                {"type": "thinking", "thinking": "think again", "signature": "sig2"}]},
             {"role": "user", "content": "more"}
         ]
     });
@@ -441,7 +444,12 @@ fn coh07_history_thinking_without_tool_calls_is_a_thinking_part() {
     assert!(turn.get("tool_plan").is_none(), "COH-07: {out}");
     assert_eq!(
         turn["content"],
-        json!([{"type": "thinking", "thinking": "hmm"}, {"type": "text", "text": "ok"}]),
+        json!([
+            {"type": "text", "text": "First"},
+            {"type": "thinking", "thinking": "hmm"},
+            {"type": "text", "text": "Next"},
+            {"type": "thinking", "thinking": "think again"}
+        ]),
         "COH-07: {out}"
     );
 
@@ -1172,6 +1180,51 @@ fn ir10_allowed_tools_send_only_the_listed_tools() {
         .collect();
     assert_eq!(names, vec!["b", "c"], "IR-10: {out}");
     assert_eq!(out["tool_choice"], json!("REQUIRED"), "IR-10: {out}");
+}
+
+#[test]
+fn excluded_tool_strictness_is_absent_from_the_drop_audit() {
+    use crate::codec::drops::{self, Direction, Seam};
+
+    let mut hidden = function_tool("hidden");
+    hidden.strict = Some(true);
+    let mut request = crate::codec::ir::IrRequest {
+        tools: vec![hidden, function_tool("shown")],
+        allowed_tools: Some(vec!["shown".into()]),
+        ..Default::default()
+    };
+    for choice in [None, Some(crate::codec::ir::IrToolChoice::Required)] {
+        request.tool_choice = choice;
+        for target in ["cohere", "gemini"] {
+            let seam = Seam {
+                direction: Direction::Request,
+                ingress: "openai",
+                egress: target,
+            };
+            let protocol = crate::codec::proto_codec::protocol_for(target).unwrap();
+            let write = |request: &crate::codec::ir::IrRequest| {
+                drops::scope(seam, || {
+                    protocol
+                        .writer()
+                        .write_request(crate::codec::test_host::HOST, request)
+                })
+            };
+            let (_, paths) = write(&request);
+            assert!(
+                !paths.iter().any(|path| path == "strict"),
+                "{target}: {paths:?}"
+            );
+            if target == "gemini" {
+                request.tools[1].strict = Some(true);
+                let (_, paths) = write(&request);
+                assert!(
+                    paths.iter().any(|path| path == "strict"),
+                    "{target}: {paths:?}"
+                );
+                request.tools[1].strict = None;
+            }
+        }
+    }
 }
 
 /// The request slots Cohere has no form for (metadata, service_tier, store, safety_identifier,

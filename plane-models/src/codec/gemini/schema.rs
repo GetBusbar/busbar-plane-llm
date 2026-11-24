@@ -36,9 +36,10 @@ pub(super) fn write_gemini_response_format(
     }
     gen_config.insert(FIELD_RESPONSE_MIME_TYPE, Member::Str(MIME_APPLICATION_JSON));
     if let Some(schema) = &rf.schema {
-        let schema = sanitize_gemini_schema(&resolve_gemini_schema_refs(schema));
+        let (field, schema) =
+            project_gemini_schema(schema, FIELD_RESPONSE_SCHEMA, FIELD_RESPONSE_JSON_SCHEMA);
         gen_config.insert(
-            FIELD_RESPONSE_SCHEMA,
+            field,
             Member::Raw(crate::codec::json::legacy::raw(&schema, scratch)),
         );
     }
@@ -60,8 +61,7 @@ pub(super) const GEMINI_SCHEMA_REJECTED_KEYS: &[&str] = &[
 ];
 
 /// JSON-Schema keywords whose value is a map from a caller-chosen name to a subschema. The keys are
-/// field names, not keywords, so [`GEMINI_SCHEMA_REJECTED_KEYS`] must not apply to them (see
-/// [`sanitize_gemini_schema`]). (`$defs`, `definitions` and `patternProperties` are stripped whole,
+/// field names, so [`GEMINI_SCHEMA_REJECTED_KEYS`] applies only to their schemas. (`$defs`, `definitions` and `patternProperties` are stripped whole,
 /// so never reach the descent.)
 pub(super) const GEMINI_SCHEMA_NAME_KEYED_MAPS: &[&str] = &[keys::PROPERTIES, "dependentSchemas"];
 
@@ -123,10 +123,27 @@ fn map_schema_child(
     }
 }
 
-/// Recursively strip the keywords Gemini rejects (`GEMINI_SCHEMA_REJECTED_KEYS`) from a schema so a
-/// cross-protocol tool / `responseSchema` does not 400.
+/// Closed objects use Gemini's JSON Schema member. Its type names and nullable unions retain
+/// their JSON Schema spelling. The typed Schema member takes Gemini's Type enum instead.
+pub(super) fn project_gemini_schema(
+    schema: &serde_json::Value,
+    typed_field: &'static str,
+    json_field: &'static str,
+) -> (&'static str, serde_json::Value) {
+    let mut needs_json = false;
+    let mut cleaned =
+        sanitize_gemini_schema_keywords(&resolve_gemini_schema_refs(schema), &mut needs_json);
+    if needs_json {
+        (json_field, cleaned)
+    } else {
+        write_gemini_nullable_types(&mut cleaned);
+        (typed_field, cleaned)
+    }
+}
+
+#[cfg(test)]
 pub(super) fn sanitize_gemini_schema(schema: &serde_json::Value) -> serde_json::Value {
-    let mut cleaned = sanitize_gemini_schema_keywords(schema);
+    let mut cleaned = sanitize_gemini_schema_keywords(schema, &mut false);
     write_gemini_nullable_types(&mut cleaned);
     cleaned
 }
@@ -198,13 +215,17 @@ fn write_gemini_nullable_types(schema: &mut serde_json::Value) {
     }
 }
 
-fn sanitize_gemini_schema_keywords(schema: &serde_json::Value) -> serde_json::Value {
+fn sanitize_gemini_schema_keywords(
+    schema: &serde_json::Value,
+    needs_json: &mut bool,
+) -> serde_json::Value {
     match schema {
         serde_json::Value::Object(map) => {
             let mut cleaned = serde_json::Map::new();
             for (k, v) in map {
                 if k == keys::ADDITIONAL_PROPERTIES {
                     if matches!(v, serde_json::Value::Bool(_)) {
+                        *needs_json = true;
                         cleaned.insert(k.clone(), v.clone());
                     }
                     continue;
@@ -213,9 +234,11 @@ fn sanitize_gemini_schema_keywords(schema: &serde_json::Value) -> serde_json::Va
                     continue;
                 }
                 let sanitized = if GEMINI_SCHEMA_NAME_KEYED_MAPS.contains(&k.as_str()) {
-                    sanitize_gemini_schema_names(v)
+                    sanitize_gemini_schema_names(v, needs_json)
                 } else {
-                    map_schema_child(k, v, sanitize_gemini_schema_keywords)
+                    map_schema_child(k, v, |child| {
+                        sanitize_gemini_schema_keywords(child, needs_json)
+                    })
                 };
                 cleaned.insert(k.clone(), sanitized);
             }
@@ -225,16 +248,19 @@ fn sanitize_gemini_schema_keywords(schema: &serde_json::Value) -> serde_json::Va
     }
 }
 
-/// The name-keyed half of [`sanitize_gemini_schema`]: keys are kept verbatim (caller field names)
+/// The name-keyed half of schema sanitization: keys are kept verbatim (caller field names)
 /// and every value is sanitized as a schema.
-pub(super) fn sanitize_gemini_schema_names(value: &serde_json::Value) -> serde_json::Value {
+fn sanitize_gemini_schema_names(
+    value: &serde_json::Value,
+    needs_json: &mut bool,
+) -> serde_json::Value {
     match value {
         serde_json::Value::Object(map) => serde_json::Value::Object(
             map.iter()
-                .map(|(k, v)| (k.clone(), sanitize_gemini_schema_keywords(v)))
+                .map(|(k, v)| (k.clone(), sanitize_gemini_schema_keywords(v, needs_json)))
                 .collect(),
         ),
-        other => sanitize_gemini_schema_keywords(other),
+        other => sanitize_gemini_schema_keywords(other, needs_json),
     }
 }
 

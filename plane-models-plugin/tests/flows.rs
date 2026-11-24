@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use busbar_plugin_abi::fail::refused;
-use busbar_plugin_abi::plane::{self as p, AUTH_PRINCIPAL};
+use busbar_plugin_abi::plane::{self as p, CALLER_HOLDER};
 use busbar_plugin_abi::records::Reply;
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::fake_needs::FakeNeeds;
@@ -61,6 +61,8 @@ struct Told {
     up_body: Option<Vec<u8>>,
     attempts: Vec<(u32, u32, u64, String)>,
     usage: Vec<(String, u64, u32, u32)>,
+    usage_after_end: bool,
+    usage_after_body: bool,
     audits: Vec<(u32, String, String)>,
     probe_ok: Option<u64>,
 }
@@ -77,8 +79,8 @@ impl Told {
                 self.model = Some(model.to_owned());
             }
             PlaneOut::Want(code, FactRef::U(n)) if code == p::W_STREAM => self.stream = n == 1,
-            PlaneOut::Want(code, FactRef::U(n)) if code == p::W_MAX_TOKENS => {
-                self.max_tokens = Some(n);
+            PlaneOut::ProjectField("max_tokens", cap) => {
+                self.max_tokens = Some(cap.parse().expect("a decimal cap"));
             }
             PlaneOut::Fact(code, FactRef::U(n)) if code == p::F_PROBE_OK => self.probe_ok = Some(n),
             PlaneOut::UpMethod(method) => self.up_method = Some(method.to_owned()),
@@ -100,7 +102,11 @@ impl Told {
                 amount,
                 scale,
                 source,
-            } => self.usage.push((class.to_owned(), amount, scale, source)),
+            } => {
+                self.usage_after_end |= self.ended;
+                self.usage_after_body |= !self.body.is_empty();
+                self.usage.push((class.to_owned(), amount, scale, source));
+            }
             PlaneOut::Audit {
                 verdict,
                 action,
@@ -180,10 +186,10 @@ impl Flight {
         head: &[(&'static str, &'static str)],
         body: &[u8],
     ) -> Flight {
-        Flight::open_as(port, route, AUTH_PRINCIPAL, method, path, head, body)
+        Flight::open_as(port, route, CALLER_HOLDER, method, path, head, body)
     }
 
-    /// One arrival core admitted under the AUTH_* class `auth`.
+    /// One arrival core admitted under the caller class `auth` (`PlaneReq.auth`).
     fn open_as(
         port: &Arc<dyn PlanePort>,
         route: u32,
@@ -208,10 +214,14 @@ impl Flight {
             work: "",
             ticket_record: &[],
         };
+        Self::request(port, &req, body)
+    }
+
+    fn request(port: &Arc<dyn PlanePort>, req: &PlaneIn<'_>, body: &[u8]) -> Flight {
         let mut told = Told::default();
         let session = port
-            .request(&req, body, &mut |out| told.take(out))
-            .unwrap_or_else(|error| panic!("flows: request {path}: {}", why(&error)));
+            .request(req, body, &mut |out| told.take(out))
+            .unwrap_or_else(|error| panic!("flows: request {}: {}", req.path, why(&error)));
         Flight {
             port: Arc::clone(port),
             session: Some(session),
@@ -236,8 +246,8 @@ impl Flight {
         let target = TargetIn {
             attempt,
             flags: 0,
-            dialect,
-            model,
+            protocol: dialect,
+            member: model,
             base_path: "",
             upstream,
             provider,
@@ -294,6 +304,24 @@ impl Flight {
         told
     }
 
+    /// Core ended the request on its own refusal (`status`, `code`, `text`) before any member: P_EXHAUSTED.
+    fn refused_by_core(&mut self, status: u16, code: u32, text: &str) -> Told {
+        let mut refusal = Reply::new();
+        encode_refusal(&mut refusal, status, code, text).expect("a refusal fits");
+        let port = Arc::clone(&self.port);
+        let mut told = Told::default();
+        port.piece(
+            self.session(),
+            p::FROM_CORE,
+            0,
+            p::P_EXHAUSTED,
+            refusal.as_bytes(),
+            &mut |out| told.take(out),
+        )
+        .unwrap_or_else(|error| panic!("flows: piece(P_EXHAUSTED): {}", why(&error)));
+        told
+    }
+
     fn end(mut self) -> Told {
         let session = self.session.take().expect("the session is open");
         let mut told = Told::default();
@@ -305,6 +333,35 @@ impl Flight {
 }
 
 // ---- the relay ----
+
+#[test]
+fn null_legacy_chat_cap_preserves_the_route_fact_and_anthropic_limit() {
+    let port = port(CANONICAL);
+    let heads = pairs(JSON);
+    let req = PlaneIn {
+        route: route::CHAT,
+        flags: p::RQ_PROJECT,
+        auth: CALLER_HOLDER,
+        method: "POST",
+        path: "/v1/chat/completions",
+        query: "",
+        headers: &heads,
+        identity: &[],
+        request_id: 1,
+        carrier: 0,
+        work: "",
+        ticket_record: &[],
+    };
+    let mut flight = Flight::request(
+        &port, &req,
+        br#"{"model":"claude","max_tokens":null,"max_completion_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+    );
+    assert_eq!(flight.told.max_tokens, Some(16));
+    let attempt = flight.upstream(0, "anthropic", "claude-wire", "an", "{}");
+    let sent: Value =
+        serde_json::from_slice(attempt.up_body.as_deref().expect("a body")).expect("JSON");
+    assert_eq!(sent["max_tokens"], 16);
+}
 
 /// An OpenAI caller served by an Anthropic member: FORWARD names the model, the attempt is the member's
 /// own Messages request for its wire model, and the answer reaches the caller as a chat completion with
@@ -323,7 +380,9 @@ fn a_cross_dialect_request_is_forwarded_written_for_the_member_and_answered_in_t
     );
     assert!(flight.told.forward, "the arrival is forwarded");
     assert_eq!(flight.told.model.as_deref(), Some("claude"));
-    assert_eq!(flight.told.max_tokens, Some(64));
+    // The cap is no routing want: it is stated only in the hook projection, which this arrival
+    // did not ask for.
+    assert_eq!(flight.told.max_tokens, None);
     assert!(!flight.told.stream);
     assert!(flight.told.status.is_none(), "nothing answered yet");
 
@@ -404,6 +463,116 @@ fn a_throttled_member_is_retried_by_core_and_written_when_the_walk_ends_on_it() 
         None,
         "no fee for a failed request"
     );
+}
+
+fn flight_after_buffered_failed_generation(port: &Arc<dyn PlanePort>) -> Flight {
+    let mut flight = Flight::open(
+        port,
+        route::CHAT,
+        "POST",
+        "/v1/chat/completions",
+        JSON,
+        br#"{"model":"gpt","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}"#,
+    );
+    assert!(flight.told.forward);
+    let attempt = flight.upstream(0, "responses", "gpt-wire", "rs", "{}");
+    assert!(attempt.attempts.is_empty(), "{:?}", attempt.attempts);
+    assert!(attempt.up_body.is_some());
+    let failed = flight.feed(
+        200,
+        JSON,
+        br#"{"id":"resp_failed","status":"failed","output":[],
+            "error":{"code":"server_error","message":"failed turn"},
+            "usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7}}"#,
+    );
+    assert!(failed.status.is_none() && !failed.ended);
+    assert!(failed.usage.is_empty());
+    assert_eq!(failed.attempts.len(), 1, "{:?}", failed.attempts);
+    let (verdict, class, _, reason) = &failed.attempts[0];
+    assert_eq!((*verdict, *class), (p::ATT_RETRY, p::FC_SERVER));
+    assert!(reason.contains("upstream-generation-failed"), "{reason}");
+    flight
+}
+
+#[test]
+fn exhaustion_on_a_buffered_failed_generation_reports_its_usage_without_a_fee() {
+    let port = port(CANONICAL);
+    let mut flight = flight_after_buffered_failed_generation(&port);
+    let last = flight.exhausted();
+    assert_eq!(last.status, Some(502));
+    assert!(last.ended && !last.usage_after_end);
+    assert!(last.json()["error"].is_object(), "{}", last.text());
+    assert_eq!(last.usage_of("input"), Some(5));
+    assert_eq!(last.usage_of("output"), Some(2));
+    assert_eq!(last.usage_of("per_request"), None);
+    assert!(last
+        .usage
+        .iter()
+        .all(|(_, _, _, source)| *source == p::SRC_REPORTED));
+    assert_eq!(flight.end().usage, last.usage);
+}
+
+#[test]
+fn a_successful_retry_reports_only_its_own_usage_and_fee() {
+    let port = port(CANONICAL);
+    let mut flight = flight_after_buffered_failed_generation(&port);
+    let attempt = flight.upstream(1, "anthropic", "claude-wire", "an", "{}");
+    assert!(attempt.attempts.is_empty(), "{:?}", attempt.attempts);
+    assert!(attempt.up_body.is_some());
+    let answer = flight.feed(
+        200,
+        JSON,
+        br#"{"id":"msg_1","type":"message","role":"assistant","model":"claude-wire",
+            "content":[{"type":"text","text":"hi there"}],"stop_reason":"end_turn",
+            "stop_sequence":null,"usage":{"input_tokens":7,"output_tokens":3}}"#,
+    );
+    assert_eq!(answer.status, Some(200));
+    assert!(answer.ended);
+    assert_eq!(answer.usage_of("input"), Some(7));
+    assert_eq!(answer.usage_of("output"), Some(3));
+    assert_eq!(answer.usage_of("per_request"), Some(1));
+    assert_eq!(flight.end().usage, answer.usage);
+}
+
+#[test]
+fn a_later_retryable_failure_replaces_the_saved_response_and_its_usage() {
+    let port = port(CANONICAL);
+    for (upstream_status, body, caller_status, input, output) in [
+        (
+            200,
+            br#"{"id":"resp_later","status":"failed","output":[],
+                "error":{"code":"server_error","message":"failed turn"},
+                "usage":{"input_tokens":11,"output_tokens":4,"total_tokens":15}}"#
+                .as_slice(),
+            502,
+            Some(11),
+            Some(4),
+        ),
+        (
+            429,
+            br#"{"error":{"code":"rate_limit_exceeded","message":"slow down"}}"#.as_slice(),
+            429,
+            None,
+            None,
+        ),
+    ] {
+        let mut flight = flight_after_buffered_failed_generation(&port);
+        let attempt = flight.upstream(1, "responses", "gpt-wire", "rs-later", "{}");
+        assert!(attempt.attempts.is_empty(), "{:?}", attempt.attempts);
+        assert!(attempt.up_body.is_some());
+        let failed = flight.feed(upstream_status, JSON, body);
+        assert!(failed.status.is_none() && !failed.ended);
+        assert!(failed.usage.is_empty());
+        assert_eq!(failed.attempts.len(), 1, "{:?}", failed.attempts);
+        assert_eq!(failed.attempts[0].0, p::ATT_RETRY);
+        let last = flight.exhausted();
+        assert_eq!(last.status, Some(caller_status));
+        assert!(last.ended && !last.usage_after_end);
+        assert_eq!(last.usage_of("input"), input);
+        assert_eq!(last.usage_of("output"), output);
+        assert_eq!(last.usage_of("per_request"), None);
+        assert_eq!(flight.end().usage, last.usage);
+    }
 }
 
 /// `POST /v1/messages/count_tokens` (Anthropic conformance): forwarded on the body's model, sent to the
@@ -1118,6 +1287,30 @@ fn a_request_no_member_can_carry_is_refused_unspent_and_audited_with_its_reason(
     }
 }
 
+#[test]
+fn a_small_chat_output_cap_declines_responses_and_reaches_a_capable_member() {
+    let port = port(CANONICAL);
+    let mut flight = Flight::open(
+        &port,
+        route::CHAT,
+        "POST",
+        "/v1/chat/completions",
+        JSON,
+        br#"{"model":"p","messages":[{"role":"user","content":"hi"}],"max_completion_tokens":5}"#,
+    );
+    let declined = flight.upstream(0, "responses", "gpt-wire", "rs", "{}");
+    assert_eq!(declined.attempts.len(), 1);
+    assert_eq!(declined.attempts[0].0, p::ATT_DECLINE);
+    assert!(declined.up_body.is_none());
+    assert!(declined.usage.is_empty());
+    let served = flight.upstream(1, "openai", "gpt-wire", "oa", "{}");
+    assert!(served.attempts.is_empty());
+    let sent: serde_json::Value =
+        serde_json::from_slice(served.up_body.as_deref().expect("fallback sends")).unwrap();
+    assert_eq!(sent["max_completion_tokens"], 5);
+    let _ = flight.end();
+}
+
 /// MIN-3: a declined member is not one the plane will send to, so core's walk goes on to the next; the
 /// native member carries the schema (1.5.5 ended the walk on the first; NO-BACKPORT).
 #[test]
@@ -1171,25 +1364,190 @@ fn an_arrival_the_plane_cannot_read_is_answered_locally_in_the_callers_dialect()
     let _ = flight.end();
 }
 
+/// One native model opted in (`gemini-pinned`).
+const NATIVE: &[u8] = br#"{"format": 2, "interactions": {"models": {"gemini-pinned": {"account_namespace": "acct", "pricing_modes": ["standard"]}}}}"#;
+
 #[test]
-fn native_interactions_are_refused_until_a_model_is_opted_in() {
-    let port = port(CANONICAL);
-    let flight = Flight::open(
-        &port,
-        route::INTERACTIONS,
-        "POST",
-        "/v1beta/interactions",
-        JSON,
-        br#"{"model":"gemini-2.5-pro","input":"hi"}"#,
-    );
-    assert!(!flight.told.forward);
-    assert_eq!(flight.told.status, Some(400));
-    assert!(
-        flight.told.text().contains("not enabled"),
-        "{}",
-        flight.told.text()
-    );
-    let _ = flight.end();
+fn interactions_create_projects_the_native_prompt_only_when_requested() {
+    use busbar_plugin_abi::fail::fact;
+    let port = port(NATIVE);
+    let heads = pairs(JSON);
+    let body = br#"{"model":"gemini-pinned","input":"h\u00e9","system_instruction":"go","stream":true,"generation_config":{"max_output_tokens":17}}"#;
+    let continuation = br#"{"model":"gemini-pinned","input":"h\u00e9","system_instruction":"go","stream":true,"previous_interaction_id":"prior","generation_config":{"max_output_tokens":17}}"#;
+    for (flags, body, complete) in [
+        (p::RQ_PROJECT, body.as_slice(), 1),
+        (p::RQ_PROJECT, continuation.as_slice(), 0),
+        (0, body.as_slice(), 1),
+    ] {
+        let req = PlaneIn {
+            route: route::INTERACTIONS,
+            flags,
+            auth: CALLER_HOLDER,
+            method: "POST",
+            path: "/v1beta/interactions",
+            query: "",
+            headers: &heads,
+            identity: &[],
+            request_id: 1,
+            carrier: 0,
+            work: "",
+            ticket_record: &[],
+        };
+        let mut facts = std::collections::BTreeMap::new();
+        let mut model = None;
+        let mut fields = std::collections::BTreeMap::new();
+        let mut conversation = None;
+        let session = port
+            .request(&req, body, &mut |out| match out {
+                PlaneOut::Fact(key, FactRef::U(n)) => {
+                    facts.insert(key, n);
+                }
+                PlaneOut::Fact(fact::PJ_MEMBER, FactRef::Text(s)) => model = Some(s.to_owned()),
+                PlaneOut::ProjectField(name, value) => {
+                    fields.insert(name.to_owned(), value.to_owned());
+                }
+                PlaneOut::Conversation(bytes) => {
+                    conversation = Some(serde_json::from_slice::<Value>(bytes).unwrap())
+                }
+                _ => {}
+            })
+            .unwrap();
+        port.end(session, &mut |_| {}).unwrap();
+        if flags == 0 {
+            assert!(
+                facts.is_empty() && fields.is_empty() && model.is_none() && conversation.is_none()
+            );
+        } else {
+            assert_eq!(model.as_deref(), Some("gemini-pinned"));
+            assert_eq!(facts[&fact::PJ_TOTAL_CHARS], 4);
+            assert_eq!(facts[&fact::PJ_SYSTEM_CHARS], 2);
+            assert_eq!(facts[&fact::PJ_MESSAGE_COUNT], 1);
+            assert_eq!(fields["tool_count"], "0");
+            assert_eq!(facts[&fact::PJ_STREAM], 1);
+            assert_eq!(fields["max_tokens"], "17");
+            assert_eq!(facts[&fact::PJ_TEXT_COMPLETE], complete);
+            assert_eq!(
+                conversation.unwrap(),
+                serde_json::json!({
+                    "system": "go", "messages": [{"role":"user","content":"hé"}]
+                })
+            );
+        }
+    }
+}
+
+/// A native Interactions create names its model to core before the plane judges anything else in the
+/// body: FORWARD with W_MEMBER is all the request turn states. A model core does not grant ends on
+/// core's refusal and the plane states nothing more; a member core admits is declined unsent and the
+/// caller then reads the plane's own 400. A body whose model cannot be read is the one refusal that
+/// comes first. Native Interactions stay refused until a model is opted in (the first case).
+#[test]
+fn interactions_names_the_model_before_judging_the_body() {
+    let cases: [(&[u8], &[u8], &str); 5] = [
+        (
+            CANONICAL,
+            br#"{"model":"gemini-2.5-pro","input":"hi"}"#,
+            "native interactions are not enabled",
+        ),
+        (
+            NATIVE,
+            br#"{"model":"gemini-2.5-pro","input":"hi"}"#,
+            "native model is not enabled",
+        ),
+        (
+            NATIVE,
+            br#"{"model":"gemini-pinned","input":"hi","store":false}"#,
+            "observation accounting requires stored execution",
+        ),
+        (
+            NATIVE,
+            br#"{"model":"gemini-pinned","input":"hi","agent":"deep-research"}"#,
+            "unsupported agent or continuation-token variant",
+        ),
+        (
+            NATIVE,
+            br#"{"model":"gemini-pinned","input":"hi","tools":[]}"#,
+            "unsupported native tool, modality or request field",
+        ),
+    ];
+    for (config, body, why) in cases {
+        let port = port(config);
+        let model = serde_json::from_slice::<Value>(body).expect("the case is JSON")["model"]
+            .as_str()
+            .expect("the case names a model")
+            .to_owned();
+        let open = || {
+            Flight::open(
+                &port,
+                route::INTERACTIONS,
+                "POST",
+                "/v1beta/interactions",
+                JSON,
+                body,
+            )
+        };
+
+        // Core does not grant the model: its refusal is the caller's answer, nothing more is stated.
+        let mut flight = open();
+        assert!(
+            flight.told.forward,
+            "{why}: the model is named before the body is judged: {:?} {}",
+            flight.told.status,
+            flight.told.text()
+        );
+        assert_eq!(flight.told.model.as_deref(), Some(model.as_str()), "{why}");
+        assert!(
+            flight.told.status.is_none()
+                && flight.told.body.is_empty()
+                && !flight.told.ended
+                && flight.told.attempts.is_empty()
+                && flight.told.audits.is_empty(),
+            "{why}: nothing is answered before core judged the model: {}",
+            flight.told.text()
+        );
+        let denied = flight.refused_by_core(403, refused::R_DENIED, "the key is not granted");
+        assert_eq!(denied.status, Some(403), "{why}: {}", denied.text());
+        assert!(!denied.text().contains(why), "{why}: {}", denied.text());
+        assert!(
+            !denied.forward
+                && denied.model.is_none()
+                && denied.attempts.is_empty()
+                && denied.up_body.is_none()
+                && denied.usage.is_empty()
+                && denied.audits.is_empty(),
+            "{why}: the plane stated more after core refused"
+        );
+        let _ = flight.end();
+
+        // Core admits the model: the member is declined unsent and the caller reads the plane's 400.
+        let mut flight = open();
+        let attempt = flight.upstream(0, "gemini", "", "gemini-member", "{}");
+        assert!(attempt.up_body.is_none(), "{why}: sent");
+        assert_eq!(attempt.attempts.len(), 1, "{why}");
+        assert_eq!(attempt.attempts[0].0, p::ATT_DECLINE, "{why}");
+        assert_eq!(attempt.attempts[0].1, p::FC_CLIENT, "{why}");
+        let last = flight.exhausted();
+        assert_eq!(last.status, Some(400), "{why}: {}", last.text());
+        assert!(last.text().contains(why), "{why}: {}", last.text());
+        let _ = flight.end();
+    }
+
+    // A body whose model cannot be read is refused before core is told anything.
+    for body in [&b"{not json"[..], br#"{"input":"hi"}"#] {
+        let port = port(NATIVE);
+        let flight = Flight::open(
+            &port,
+            route::INTERACTIONS,
+            "POST",
+            "/v1beta/interactions",
+            JSON,
+            body,
+        );
+        assert!(!flight.told.forward, "{}", flight.told.text());
+        assert!(flight.told.model.is_none());
+        assert_eq!(flight.told.status, Some(400), "{}", flight.told.text());
+        let _ = flight.end();
+    }
 }
 
 #[test]
@@ -1198,7 +1556,7 @@ fn the_openai_webhook_receiver_serves_nothing_until_switched_on_and_refuses_what
     let flight = Flight::open_as(
         &off,
         route::WEBHOOK,
-        p::AUTH_SIGNED_INGRESS,
+        p::CALLER_SIGNED,
         "POST",
         "/v1/llm/webhooks/openai",
         JSON,
@@ -1210,7 +1568,7 @@ fn the_openai_webhook_receiver_serves_nothing_until_switched_on_and_refuses_what
     let flight = Flight::open_as(
         &on,
         route::WEBHOOK,
-        p::AUTH_SIGNED_INGRESS,
+        p::CALLER_SIGNED,
         "POST",
         "/v1/llm/webhooks/openai",
         JSON,
@@ -1223,32 +1581,35 @@ fn the_openai_webhook_receiver_serves_nothing_until_switched_on_and_refuses_what
 /// SIGNED INGRESS (COMPLIANCE L3): OpenAI signs each delivery per Standard Webhooks (webhook-id,
 /// webhook-timestamp, webhook-signature over id.timestamp.body); core verifies that signature over the
 /// exact body and claims the webhook-id against replay before the plane sees a byte. The plane serves
-/// a delivery only when core says it applied AUTH_SIGNED_INGRESS to this request.
+/// a delivery only when core says it admitted this request as a signed sender (CALLER_SIGNED).
 const DELIVERY: &[u8] =
     br#"{"id":"evt_1","type":"response.completed","created_at":1719000000,"data":{"id":"resp_abc"}}"#;
 
 #[test]
 fn an_openai_webhook_delivery_core_verified_as_signed_is_acknowledged() {
     let on = port(br#"{"format": 2, "webhooks": {"openai_responses": true}}"#);
-    let flight = Flight::open_as(
-        &on,
-        route::WEBHOOK,
-        p::AUTH_SIGNED_INGRESS,
-        "POST",
-        "/v1/llm/webhooks/openai",
-        JSON,
-        DELIVERY,
-    );
-    assert_eq!(flight.told.status, Some(200), "{}", flight.told.text());
-    assert!(
-        !flight.told.forward,
-        "a delivery is answered here, never forwarded"
-    );
-    assert_eq!(
-        flight.told.text(),
-        r#"{"received":true,"response_id":"resp_abc","type":"response.completed"}"#
-    );
-    let _ = flight.end();
+    let incomplete: &[u8] = br#"{"id":"evt_2","object":"event","type":"response.incomplete","created_at":1719000001,"data":{"id":"resp_abc"}}"#;
+    for (delivery, kind) in [
+        (DELIVERY, "response.completed"),
+        (incomplete, "response.incomplete"),
+    ] {
+        let flight = Flight::open_as(
+            &on,
+            route::WEBHOOK,
+            p::CALLER_SIGNED,
+            "POST",
+            "/v1/llm/webhooks/openai",
+            JSON,
+            delivery,
+        );
+        assert_eq!(flight.told.status, Some(200), "{}", flight.told.text());
+        assert!(!flight.told.forward, "a delivery is answered here");
+        assert_eq!(
+            flight.told.text(),
+            format!(r#"{{"received":true,"response_id":"resp_abc","type":"{kind}"}}"#)
+        );
+        let _ = flight.end();
+    }
 }
 
 #[test]
@@ -1257,12 +1618,15 @@ fn an_openai_webhook_delivery_core_did_not_verify_as_signed_is_refused_401_and_n
     let on = port(br#"{"format": 2, "webhooks": {"openai_responses": true}}"#);
     for auth in [
         0,
-        AUTH_PRINCIPAL,
-        p::AUTH_OPTIONAL,
-        p::AUTH_PUBLIC,
-        p::AUTH_TICKET,
-        p::AUTH_OPERATOR,
-        AUTH_PRINCIPAL | p::AUTH_SIGNED_INGRESS,
+        CALLER_HOLDER,
+        p::CALLER_ANYONE,
+        // Never a signed sender: the old mask bits (4, 8, 16, 32) and anything but CALLER_SIGNED
+        // exactly; 16 was the retired signed-ingress bit and must not pass for a signature now.
+        4,
+        8,
+        16,
+        32,
+        CALLER_HOLDER | p::CALLER_SIGNED | 16,
     ] {
         let flight = Flight::open_as(
             &on,
@@ -1294,7 +1658,7 @@ fn render(port: &Arc<dyn PlanePort>, path: &str, what: u32, arg: &[u8]) -> Told 
     let req = PlaneIn {
         route: route::CATALOG,
         flags: 0,
-        auth: AUTH_PRINCIPAL,
+        auth: CALLER_HOLDER,
         method: "GET",
         path,
         query: "",
@@ -1363,12 +1727,16 @@ fn core_refusals_and_the_catalog_render_in_the_callers_dialect() {
 #[test]
 fn a_probe_states_whether_the_member_answered() {
     let port = port(CANONICAL);
-    for (status, ok) in [(200, 1), (500, 0)] {
+    for (dialect, path, status, ok) in [
+        ("openai", "/v1/chat/completions", 200, 1),
+        ("openai", "/v1/chat/completions", 500, 0),
+        ("responses", "/v1/responses", 200, 1),
+    ] {
         let target = TargetIn {
             attempt: 0,
             flags: 0,
-            dialect: "openai",
-            model: "gpt-4o",
+            protocol: dialect,
+            member: "gpt-4o",
             base_path: "",
             upstream: "oa",
             provider: "{}",
@@ -1380,7 +1748,13 @@ fn a_probe_states_whether_the_member_answered() {
             .probe(&target, &mut |out| told.take(out))
             .unwrap_or_else(|error| panic!("flows: probe: {}", why(&error)));
         assert_eq!(told.up_method.as_deref(), Some("POST"));
-        assert!(told.up_path.is_some());
+        assert_eq!(told.up_path.as_deref(), Some(path));
+        if dialect == "responses" {
+            let body: serde_json::Value =
+                serde_json::from_slice(told.up_body.as_deref().expect("probe body")).unwrap();
+            assert_eq!(body["max_output_tokens"], 16);
+            assert_eq!(body["model"], "gpt-4o");
+        }
         let mut head = Reply::new();
         encode_upstream_head(&mut head, status, &pairs(JSON), None, None).expect("a head fits");
         port.piece(
@@ -1415,6 +1789,428 @@ fn piece(flight: &mut Flight, flags: u32, bytes: &[u8]) -> Told {
     told
 }
 
+const HOSTED_RESPONSES_REQUEST: &[u8] = br#"{"model":"gpt","input":"hi"}"#;
+const HOSTED_RESPONSES_STREAM: &[u8] = br#"{"model":"gpt","stream":true,"input":"hi"}"#;
+const HOSTED_ANTHROPIC_STREAM: &[u8] =
+    br#"{"model":"gpt","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+
+fn hosted_responses_flight(port: &Arc<dyn PlanePort>, caller: Lane, request: &[u8]) -> Flight {
+    let mut flight = Flight::open(
+        port,
+        caller.route,
+        "POST",
+        caller.target,
+        caller.head,
+        request,
+    );
+    let attempt = flight.upstream(0, "responses", "gpt-wire", "rs", "{}");
+    assert!(attempt.attempts.is_empty() && attempt.up_body.is_some());
+    flight
+}
+
+// Required members of the pinned Response, ResponseUsage, OutputMessage and OutputTextContent.
+fn hosted_response(status: &str, output: Value) -> Value {
+    let mut response = serde_json::json!({
+        "id":"resp_fixture","object":"response","created_at":1,"model":"gpt-wire","status":status,
+        "error":null,"incomplete_details":null,"instructions":null,"tools":[],"output":output,
+        "parallel_tool_calls":true,"metadata":{},"tool_choice":"auto","temperature":1,"top_p":1
+    });
+    if status == "completed" {
+        response["completed_at"] = Value::from(2);
+        response["usage"] = serde_json::json!({
+            "input_tokens":11,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},
+            "output_tokens":2,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":13
+        });
+    }
+    response
+}
+
+fn hosted_message(id: &str) -> Value {
+    serde_json::json!({"id":id,"type":"message","role":"assistant","status":"completed",
+        "content":[{"type":"output_text","text":"done","annotations":[],"logprobs":[]}]})
+}
+
+#[test]
+fn responses_image_partitions_and_hosted_shell_counts_reach_buffered_and_synthesized_replies() {
+    use serde_json::json;
+
+    let port = port(CANONICAL);
+    let action = json!({"commands":["pwd"],"timeout_ms":null,"max_output_length":null});
+    let output = json!([
+        hosted_message("msg"),
+        {"type":"shell_call","id":"sh1","call_id":"call1","action":action,"status":"completed",
+         "environment":{"type":"container_reference","container_id":"c1"}},
+        {"type":"shell_call","id":"sh2","call_id":"call2","action":action,"status":"incomplete",
+         "environment":null}
+    ]);
+    for (image, input_rows, output_tokens) in [
+        (
+            json!({"input_tokens":"bad","output_tokens":7}),
+            vec![],
+            Some(7),
+        ),
+        (
+            json!({"input_tokens":10,"input_tokens_details":{"text_tokens":8,"image_tokens":2},
+                "cached_tokens":6,"cached_tokens_details":{"cached_text_tokens":1},"output_tokens":7}),
+            vec![],
+            Some(7),
+        ),
+        (
+            json!({"input_tokens":10,"input_tokens_details":{"text_tokens":8,"image_tokens":2},
+                "cached_tokens":6,"cached_tokens_details":{"cached_image_tokens":2},"output_tokens":"bad"}),
+            vec![
+                ("image_tool_uncached_input_tokens", 4),
+                ("image_tool_cached_input_tokens", 6),
+            ],
+            None,
+        ),
+        (
+            json!({"input_tokens_details":{"text_tokens":8},"cached_tokens":6,
+                   "cached_tokens_details":{"cached_text_tokens":1},"output_tokens":7,"total_tokens":17}),
+            vec![],
+            Some(7),
+        ),
+        (
+            json!({"input_tokens":"bad","output_tokens":7,"total_tokens":5}),
+            vec![],
+            None,
+        ),
+        (
+            json!({"input_tokens":10,"output_tokens":7,"total_tokens":"bad"}),
+            vec![("image_tool_input_cache_unknown_tokens", 10)],
+            Some(7),
+        ),
+        (
+            json!({"input_tokens":10,"output_tokens":7,"total_tokens":13}),
+            vec![],
+            None,
+        ),
+    ] {
+        let mut response = hosted_response("completed", output.clone());
+        response["tool_usage"] = json!({"image_gen":image});
+        let wire = serde_json::to_vec(&response).unwrap();
+        for (caller, request) in [
+            (RESPONSES, HOSTED_RESPONSES_REQUEST),
+            (ANTHROPIC, HOSTED_ANTHROPIC_STREAM),
+        ] {
+            let mut flight = hosted_responses_flight(&port, caller, request);
+            let delivered = flight.feed(200, JSON, &wire);
+            assert_eq!(delivered.status, Some(200));
+            if caller.route == RESPONSES.route {
+                assert_eq!(delivered.body, wire);
+            } else {
+                assert!(delivered.text().contains("event: message_stop"));
+            }
+            for settlement in [delivered, flight.end()] {
+                assert_eq!(settlement.usage_of("input"), Some(11));
+                assert_eq!(settlement.usage_of("output"), Some(2));
+                assert_eq!(settlement.usage_of("hosted_shell_completed_calls"), Some(1));
+                assert_eq!(
+                    settlement.usage_of("image_tool_output_tokens"),
+                    output_tokens
+                );
+                let mut expected = input_rows.clone();
+                if let Some(n) = output_tokens {
+                    expected.push(("image_tool_output_tokens", n));
+                }
+                let mut actual: Vec<_> = settlement
+                    .usage
+                    .iter()
+                    .filter(|(class, _, _, _)| class.starts_with("image_tool_"))
+                    .map(|(class, n, scale, source)| {
+                        assert_eq!((*scale, *source), (0, p::SRC_REPORTED));
+                        (class.as_str(), *n)
+                    })
+                    .collect();
+                expected.sort_unstable();
+                actual.sort_unstable();
+                assert_eq!(actual, expected, "{image}");
+            }
+        }
+    }
+}
+
+#[test]
+fn responses_buffered_repeated_item_id_at_different_positions_refuses_call_counts() {
+    let port = port(CANONICAL);
+    let image = serde_json::json!({"type":"image_generation_call","id":"ig1",
+        "status":"completed","result":"Zg=="});
+    let response = hosted_response("completed", serde_json::json!([image, image]));
+    let wire = serde_json::to_vec(&response).unwrap();
+    let mut flight = hosted_responses_flight(&port, RESPONSES, HOSTED_RESPONSES_REQUEST);
+    let delivered = flight.feed(200, JSON, &wire);
+    assert_eq!(delivered.body, wire);
+    for report in [delivered, flight.end()] {
+        assert_eq!(report.usage_of("image_generation_completed_calls"), None);
+        assert_eq!(report.usage_of("input"), Some(11));
+        assert_eq!(report.usage_of("output"), Some(2));
+    }
+}
+
+fn hosted_responses_stream(port: &Arc<dyn PlanePort>, caller: Lane, request: &[u8]) -> Flight {
+    let mut flight = hosted_responses_flight(port, caller, request);
+    let mut head = Reply::new();
+    encode_upstream_head(
+        &mut head,
+        200,
+        &pairs(&[("content-type", "text/event-stream")]),
+        None,
+        None,
+    )
+    .unwrap();
+    let _ = piece(&mut flight, p::P_HEAD, head.as_bytes());
+    let opened = serde_json::json!({"type":"response.created","sequence_number":0,
+        "response":hosted_response("in_progress",serde_json::json!([]))});
+    let _ = piece(
+        &mut flight,
+        p::P_BODY,
+        format!("data: {opened}\n\n").as_bytes(),
+    );
+    flight
+}
+
+#[test]
+fn responses_completed_item_replay_keeps_its_original_output_index_on_a_cut() {
+    const CLASS: &str = "image_generation_completed_calls";
+    let port = port(CANONICAL);
+    let mut refusal = Reply::new();
+    encode_refusal(
+        &mut refusal,
+        503,
+        refused::R_NO_ROUTE,
+        "upstream transfer cut",
+    )
+    .unwrap();
+    let event = |index, sequence| {
+        let data = serde_json::json!({"type":"response.image_generation_call.completed",
+            "output_index":index,"item_id":"ig1","sequence_number":sequence});
+        format!("data: {data}\n\n")
+    };
+    for (caller, request) in [
+        (RESPONSES, HOSTED_RESPONSES_STREAM),
+        (ANTHROPIC, HOSTED_ANTHROPIC_STREAM),
+    ] {
+        for (replay_index, expected) in [(0, 1), (1, 0)] {
+            let mut flight = hosted_responses_stream(&port, caller, request);
+            let first = piece(&mut flight, p::P_BODY, event(0, 1).as_bytes());
+            assert_eq!(first.usage_of(CLASS), Some(1));
+            let replay = piece(&mut flight, p::P_BODY, event(replay_index, 2).as_bytes());
+            if replay_index != 0 {
+                assert_eq!(replay.usage_of(CLASS), Some(0));
+                if caller.route == RESPONSES.route {
+                    assert!(!replay.body.is_empty() && !replay.usage_after_body);
+                }
+            }
+            assert!(piece(&mut flight, p::P_ERROR, refusal.as_bytes()).ended);
+            let settled = flight.end();
+            assert_eq!(settled.usage_of(CLASS), Some(expected));
+            assert_eq!(settled.usage_of("per_request"), Some(1));
+        }
+    }
+}
+
+#[test]
+fn responses_terminal_output_withdraws_conflicting_call_counts_in_one_snapshot() {
+    use serde_json::json;
+    const CLASS: &str = "image_generation_completed_calls";
+    let frame = |data: &Value| format!("data: {data}\n\n");
+    let call = frame(&json!({"type":"response.image_generation_call.completed",
+        "sequence_number":1,"output_index":0,"item_id":"ig1"}));
+    let prior_message = frame(
+        &json!({"type":"response.output_item.done","sequence_number":2,
+        "output_index":1,"item":hosted_message("msg")}),
+    );
+    let image = |id: &str| json!({"type":"image_generation_call","id":id,"status":"completed","result":"Zg=="});
+    let response = |output: Value| {
+        let mut data = hosted_response("completed", output);
+        data["tool_usage"] = json!({"image_gen":{"output_tokens":7}});
+        data
+    };
+    let mut absent_output = response(Value::Null);
+    absent_output.as_object_mut().unwrap().remove("output");
+    let port = port(CANONICAL);
+    for (caller, request) in [
+        (RESPONSES, HOSTED_RESPONSES_STREAM),
+        (ANTHROPIC, HOSTED_ANTHROPIC_STREAM),
+    ] {
+        for (include_message, snapshot, expected) in [
+            (false, None, 1),
+            (false, Some(Value::Null), 0),
+            (false, Some(json!(false)), 0),
+            (false, Some(json!([])), 0),
+            (false, Some(absent_output.clone()), 1),
+            (false, Some(response(json!([image("ig1")]))), 1),
+            (
+                false,
+                Some(response(json!([image("ig1"), image("ig1")]))),
+                0,
+            ),
+            (
+                false,
+                Some(response(json!([hosted_message("different")]))),
+                0,
+            ),
+            (false, Some(response(json!([hosted_message("ig1")]))), 0),
+            (false, Some(response(json!([]))), 0),
+            (false, Some(response(json!([{}]))), 0),
+            (false, Some(response(Value::Null)), 0),
+            (false, Some(response(json!(false))), 0),
+            (false, Some(response(json!("duplicate-test"))), 0),
+            (
+                true,
+                Some(response(json!([image("ig1"), hosted_message("msg")]))),
+                1,
+            ),
+            (
+                true,
+                Some(response(json!([image("ig1"), image("different")]))),
+                0,
+            ),
+            (true, Some(response(json!([image("ig1"), image("msg")]))), 0),
+        ] {
+            let reports_usage = snapshot.as_ref().is_some_and(|r| r.get("usage").is_some());
+            let mut terminal = json!({"type":"response.completed","sequence_number":3});
+            if let Some(snapshot) = snapshot {
+                terminal["response"] = snapshot;
+            }
+            // Exercise the raw duplicate-key mask, which precedes the parsed metering view.
+            let terminal = frame(&terminal).replace(
+                r#""output":"duplicate-test""#,
+                &format!(r#""output":[],"output":[{}]"#, image("ig1")),
+            );
+            let mut flight = hosted_responses_stream(&port, caller, request);
+            let initial = piece(&mut flight, p::P_BODY, call.as_bytes());
+            assert_eq!(initial.usage_of(CLASS), Some(1));
+            if include_message {
+                let _ = piece(&mut flight, p::P_BODY, prior_message.as_bytes());
+            }
+            // Translated streams release their terminal bytes at EOF. Core sees a genuine
+            // BODY in this callback for both dialects.
+            let corrected = piece(&mut flight, p::P_BODY | p::P_END, terminal.as_bytes());
+            assert!(corrected.ended && !corrected.body.is_empty(), "{terminal}");
+            if expected == 0 {
+                assert_eq!(corrected.usage_of(CLASS), Some(0), "{terminal}");
+                assert!(!corrected.usage_after_body, "{terminal}");
+            }
+            let settled = flight.end();
+            assert_eq!(settled.usage_of(CLASS), Some(expected), "{terminal}");
+            assert_eq!(settled.usage_of("per_request"), Some(1));
+            if reports_usage {
+                for settlement in [corrected, settled] {
+                    assert_eq!(settlement.usage_of("image_tool_output_tokens"), Some(7));
+                    assert_eq!(settlement.usage_of("input"), Some(11));
+                    assert_eq!(settlement.usage_of("output"), Some(2));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_responses_stream_refunds_only_published_usage_after_a_provider_failure() {
+    const OPEN: &[u8] = b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_failed\",\"model\":\"gpt-wire\"}}\n\n";
+    const CALLS: &[u8] = concat!(
+        r#"data: {"type":"response.image_generation_call.completed","output_index":0,"item_id":"ig_one"}"#, "\n\n",
+        r#"data: {"type":"response.output_item.done","output_index":1,"item":{"type":"code_interpreter_call","id":"ci_one","status":"completed","container_id":"cntr_one"}}"#, "\n\n",
+    ).as_bytes();
+    const FAILED: &[u8] = b"data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_failed\",\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"provider failure\"},\"usage\":{\"input_tokens\":7,\"output_tokens\":3},\"output\":[{\"type\":\"image_generation_call\",\"id\":\"ig_one\",\"status\":\"completed\"},{\"type\":\"code_interpreter_call\",\"id\":\"ci_one\",\"status\":\"completed\",\"container_id\":\"cntr_one\"},{\"type\":\"image_generation_call\",\"id\":\"ig_final\",\"status\":\"completed\"}]}}\n\n";
+    const TOOL_CLASSES: [&str; 2] = [
+        "image_generation_completed_calls",
+        "code_interpreter_completed_calls",
+    ];
+
+    let port = port(CANONICAL);
+    let mut head = Reply::new();
+    encode_upstream_head(
+        &mut head,
+        200,
+        &pairs(&[("content-type", "text/event-stream")]),
+        None,
+        None,
+    )
+    .expect("a head fits");
+    let mut refusal = Reply::new();
+    encode_refusal(
+        &mut refusal,
+        503,
+        refused::R_NO_ROUTE,
+        "upstream transfer cut",
+    )
+    .expect("a refusal fits");
+
+    for (caller, request) in [
+        (RESPONSES, br#"{"model":"gpt","stream":true,"input":"hi"}"#.as_slice()),
+        (ANTHROPIC, br#"{"model":"gpt","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#.as_slice()),
+    ] {
+        for (terminal, payload) in [(p::P_END, &[][..]), (p::P_ERROR, refusal.as_bytes())] {
+            let mut flight = Flight::open(
+                &port, caller.route, "POST", caller.target, caller.head, request,
+            );
+            assert!(flight.told.stream && flight.told.forward);
+            let attempt = flight.upstream(0, "responses", "gpt-wire", "rs", "{}");
+            assert!(attempt.attempts.is_empty() && attempt.up_body.is_some());
+
+            let upstream_head = piece(&mut flight, p::P_HEAD, head.as_bytes());
+            let open = piece(&mut flight, p::P_BODY, OPEN);
+            assert_eq!(open.status, Some(200));
+            let evidence = piece(&mut flight, p::P_BODY, CALLS);
+            for class in TOOL_CLASSES {
+                assert_eq!(evidence.usage_of(class), Some(1), "{:?}", evidence.usage);
+            }
+            let failed = piece(&mut flight, p::P_BODY, FAILED);
+            assert!(!failed.usage_after_body && !failed.body.is_empty());
+            let sealed = piece(&mut flight, terminal, payload);
+            assert!(sealed.ended && !sealed.usage_after_end);
+            assert!(!open.ended && !evidence.ended && !failed.ended);
+
+            let end = flight.end();
+            for (callback, withdraw_tools) in [(&failed, true), (&sealed, false), (&end, true)] {
+                let mut expected = vec![("per_request", 1, 0, p::SRC_REPORTED)];
+                if withdraw_tools {
+                    expected.extend(TOOL_CLASSES.map(|class| (class, 0, 0, p::SRC_REPORTED)));
+                }
+                let mut rows: Vec<_> = callback.usage.iter()
+                    .map(|(class, amount, scale, source)| (class.as_str(), *amount, *scale, *source))
+                    .collect();
+                rows.sort_unstable();
+                expected.sort_unstable();
+                assert_eq!(rows, expected);
+            }
+            let callbacks = [
+                (&upstream_head, 0),
+                (&open, 0),
+                (&evidence, 1),
+                (&failed, 0),
+                (&sealed, 0),
+                (&end, 0),
+            ];
+            for (callback, expected_amount) in callbacks {
+                assert!(callback.attempts.is_empty(), "{:?}", callback.attempts);
+                for (class, amount, scale, source) in &callback.usage {
+                    if class != "per_request" {
+                        assert!(TOOL_CLASSES.contains(&class.as_str()), "{:?}", callback.usage);
+                        assert_eq!((*scale, *source), (0, p::SRC_REPORTED));
+                        assert_eq!(*amount, expected_amount, "{:?}", callback.usage);
+                    }
+                }
+            }
+
+            let body: Vec<u8> = callbacks
+                .iter()
+                .flat_map(|(callback, _)| callback.body.iter().copied())
+                .collect();
+            if caller.dialect == "responses" {
+                assert_eq!(body, [OPEN, CALLS, FAILED].concat());
+            } else {
+                let text = String::from_utf8_lossy(&body);
+                assert_eq!(text.matches("event: error\n").count(), 1, "{text}");
+                assert!(text.contains("server_error"), "{text}");
+                assert!(sealed.body.is_empty(), "{}", sealed.text());
+            }
+        }
+    }
+}
+
 /// USAGE is cumulative and core keeps the last value per class, so a translated stream states its usage when
 /// the far end first reports it and again when it moves: never the same totals again on every chunk between.
 #[test]
@@ -1441,7 +2237,7 @@ fn a_translated_stream_states_its_usage_when_it_moves_not_on_every_chunk() {
         None,
     )
     .expect("a head fits");
-    let chunks: [&[u8]; 5] = [
+    let [message_start, content @ .., terminal]: [&[u8]; 5] = [
         b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-wire\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
         b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}\n\n",
         b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"lo\"}}\n\n",
@@ -1453,11 +2249,20 @@ fn a_translated_stream_states_its_usage_when_it_moves_not_on_every_chunk() {
     let mut text = String::new();
     let first = piece(&mut flight, p::P_HEAD, head.as_bytes());
     writes.push(first.usage);
-    for chunk in chunks {
+    let start = piece(&mut flight, p::P_BODY, message_start);
+    assert_eq!(start.usage_of("input"), Some(10), "message_start");
+    assert_eq!(start.usage_of("output"), Some(1), "message_start");
+    text.push_str(&start.text());
+    writes.push(start.usage);
+    for chunk in content {
         let told = piece(&mut flight, p::P_BODY, chunk);
         text.push_str(&told.text());
         writes.push(told.usage);
     }
+    let finish = piece(&mut flight, p::P_BODY, terminal);
+    assert_eq!(finish.usage_of("output"), Some(5), "message_delta");
+    text.push_str(&finish.text());
+    writes.push(finish.usage);
     let last = piece(&mut flight, p::P_END, &[]);
     text.push_str(&last.text());
     writes.push(last.usage);
@@ -1498,4 +2303,404 @@ fn a_translated_stream_states_its_usage_when_it_moves_not_on_every_chunk() {
     assert_eq!(all.usage_of("input"), Some(10));
     assert_eq!(all.usage_of("output"), Some(5));
     assert_eq!(all.usage_of("per_request"), Some(1), "the request fee");
+}
+
+#[test]
+fn a_translated_openai_prompt_snapshot_withdraws_previously_billed_cache_classes() {
+    let port = port(CANONICAL);
+    let shapes = [
+        (
+            serde_json::json!({"cached_tokens": 2}),
+            3,
+            &[("cache_read", 2)][..],
+        ),
+        (
+            serde_json::json!({"cached_tokens": 2, "cache_write_tokens": 1}),
+            2,
+            &[("cache_read", 2), ("cache_write", 1)][..],
+        ),
+        (
+            serde_json::json!({
+                "cached_tokens": 2,
+                "cache_write_tokens": 2,
+                "cache_write_tokens_details": {"ttl_30m_tokens": 1, "ttl_12h_tokens": 1}
+            }),
+            1,
+            &[
+                ("cache_read", 2),
+                ("cache_write_30m", 1),
+                ("cache_write_12h", 1),
+            ][..],
+        ),
+    ];
+
+    for (details, initial_input, withdrawn) in shapes {
+        let mut flight = Flight::open(
+            &port,
+            route::RESPONSES,
+            "POST",
+            "/v1/responses",
+            JSON,
+            br#"{"model":"p","input":"hi","stream":true}"#,
+        );
+        assert!(flight.told.forward && flight.told.stream);
+        let arrival = std::mem::take(&mut flight.told);
+        let attempt = flight.upstream(0, "openai", "gpt-5.6", "oa", "{}");
+        assert!(attempt.attempts.is_empty(), "{:?}", attempt.attempts);
+        assert_eq!(attempt.up_path.as_deref(), Some("/v1/chat/completions"));
+
+        let mut head = Reply::new();
+        encode_upstream_head(
+            &mut head,
+            200,
+            &pairs(&[("content-type", "text/event-stream")]),
+            None,
+            None,
+        )
+        .expect("a head fits");
+        let head = piece(&mut flight, p::P_HEAD, head.as_bytes());
+        let opened = piece(
+            &mut flight,
+            p::P_BODY,
+            b"data: {\"id\":\"chatcmpl-cache\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-5.6\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":null}],\"usage\":null}\n\n",
+        );
+        let first = serde_json::json!({
+            "id": "chatcmpl-cache", "object": "chat.completion.chunk", "created": 1,
+            "model": "gpt-5.6",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6,
+                "prompt_tokens_details": details
+            }
+        });
+        let first = piece(
+            &mut flight,
+            p::P_BODY,
+            format!("data: {first}\n\n").as_bytes(),
+        );
+        assert_eq!(first.usage_of("input"), Some(initial_input));
+        assert_eq!(first.usage_of("output"), Some(1));
+        for &(class, amount) in withdrawn {
+            assert!(
+                first
+                    .usage
+                    .contains(&(class.to_owned(), amount, 0, p::SRC_REPORTED)),
+                "{class}: {:?}",
+                first.usage
+            );
+        }
+
+        let corrected = piece(
+            &mut flight,
+            p::P_BODY,
+            b"data: {\"id\":\"chatcmpl-cache\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-5.6\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\ndata: [DONE]\n\n",
+        );
+        let finished = piece(&mut flight, p::P_END, &[]);
+        assert!(finished.ended, "the caller received END");
+        assert!(!finished.usage_after_end);
+        let end = flight.end();
+
+        assert_eq!(corrected.usage_of("input"), Some(5));
+        assert_eq!(corrected.usage_of("output"), Some(2));
+        for &(class, _) in withdrawn {
+            assert!(
+                corrected
+                    .usage
+                    .contains(&(class.to_owned(), 0, 0, p::SRC_REPORTED)),
+                "the correction must replace the previously published {class}: {:?}",
+                corrected.usage
+            );
+        }
+
+        let mut latest = std::collections::BTreeMap::new();
+        let mut answer = Vec::new();
+        for callback in [
+            arrival, attempt, head, opened, first, corrected, finished, end,
+        ] {
+            answer.extend(callback.body);
+            for (class, amount, scale, source) in callback.usage {
+                latest.insert((class, source), (amount, scale));
+            }
+        }
+        let reported = |class: &str| latest.get(&(class.to_owned(), p::SRC_REPORTED)).copied();
+        assert_eq!(reported("input"), Some((5, 0)));
+        assert_eq!(reported("output"), Some((2, 0)));
+        assert_eq!(reported("per_request"), Some((1, 0)));
+        for &(class, _) in withdrawn {
+            assert_eq!(reported(class), Some((0, 0)), "{class}: {latest:?}");
+        }
+
+        let terminal = std::str::from_utf8(&answer)
+            .expect("Responses SSE")
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|frame| frame["type"] == "response.completed")
+            .expect("translated Responses completion");
+        let usage = &terminal["response"]["usage"];
+        assert_eq!(usage["input_tokens"], 5);
+        assert_eq!(usage["output_tokens"], 2);
+        assert_eq!(usage["total_tokens"], 7);
+        assert_eq!(usage["input_tokens_details"]["cached_tokens"], 0);
+        assert_eq!(usage["input_tokens_details"]["cache_write_tokens"], 0);
+        assert!(usage["input_tokens_details"]
+            .get("cache_write_tokens_details")
+            .is_none());
+    }
+}
+
+fn native_gemini_array_flight(port: &Arc<dyn PlanePort>) -> Flight {
+    let mut flight = Flight::open(
+        port,
+        route::GEMINI_BETA,
+        "POST",
+        "/v1beta/models/ge-m:streamGenerateContent",
+        JSON,
+        br#"{"contents":[{"parts":[{"text":"hi"}]}]}"#,
+    );
+    let attempted = flight.upstream(0, "gemini", "ge-m", "ge-m", "{}");
+    assert!(attempted.attempts.is_empty());
+    let mut head = Reply::new();
+    encode_upstream_head(&mut head, 200, &pairs(JSON), None, None).unwrap();
+    piece(&mut flight, p::P_HEAD, head.as_bytes());
+    flight
+}
+
+#[test]
+fn cumulative_decreases_precede_body_across_usage_scales() {
+    let port = port(CANONICAL);
+    let mut flight = native_gemini_array_flight(&port);
+    for (bytes, amount, scale, after_body) in [
+        (
+            br#"[{"usageMetadata":{"promptTokenCount":4}}"#.as_slice(),
+            4,
+            0,
+            true,
+        ),
+        (
+            br#",{"usageMetadata":{"promptTokenCount":3.5}}"#,
+            3_500_000,
+            6,
+            false,
+        ),
+        (br#",{"usageMetadata":{"promptTokenCount":5}}"#, 5, 0, true),
+        (
+            br#",{"usageMetadata":{"promptTokenCount":0}}]"#,
+            0,
+            0,
+            false,
+        ),
+    ] {
+        let sent = piece(&mut flight, p::P_BODY, bytes);
+        assert_eq!(sent.body, bytes);
+        assert_eq!(sent.usage_after_body, after_body);
+        assert!(sent.usage.iter().any(|(class, n, s, src)| class == "input"
+            && (*n, *s, *src) == (amount, scale, p::SRC_REPORTED)));
+    }
+    assert!(piece(&mut flight, p::P_END, &[]).ended);
+    assert_eq!(flight.end().usage_of("input"), Some(0));
+}
+
+#[test]
+fn native_gemini_json_array_streams_bytes_and_reconciles_exact_frame_reports() {
+    let port = port(CANONICAL);
+    for terminal in [p::P_END, p::P_ERROR] {
+        let mut flight = native_gemini_array_flight(&port);
+        let space = piece(&mut flight, p::P_BODY, b" \n");
+        let first = br#"[{"usageMetadata":{"promptTokenCount":9.25,"cachedContentTokenCount":2,"candidatesTokenCount":4}}"#;
+        let sent = piece(&mut flight, p::P_BODY, first);
+        let mut received = space.body;
+        received.extend_from_slice(&sent.body);
+        assert_eq!(received, [b" \n".as_slice(), first].concat());
+        assert!(sent
+            .usage
+            .iter()
+            .any(|(class, n, scale, source)| class == "input"
+                && (*n, *scale, *source) == (7_250_000, 6, p::SRC_REPORTED)));
+        assert_eq!(sent.usage_of("cache_read"), Some(2));
+        let invalid = br#",{"usageMetadata":{"candidatesTokenCount":"bad"}}"#;
+        let refused = piece(&mut flight, p::P_BODY, invalid);
+        assert_eq!(refused.body.as_slice(), invalid);
+        assert!(refused
+            .audits
+            .iter()
+            .any(|(_, action, _)| action == "usage.count_refused"));
+        let corrected = br#",{"usageMetadata":{"candidatesTokenCount":2}}"#;
+        let updated = piece(&mut flight, p::P_BODY, corrected);
+        assert_eq!(updated.body.as_slice(), corrected);
+        assert_eq!(updated.usage_of("output"), Some(2));
+        if terminal == p::P_END {
+            assert_eq!(piece(&mut flight, p::P_BODY, b"]").body.as_slice(), b"]");
+        } else {
+            let partial = br#",{"usageMetadata":{"promptTokenCount":999}"#;
+            assert_eq!(
+                piece(&mut flight, p::P_BODY, partial).body.as_slice(),
+                partial
+            );
+        }
+        let ended = piece(&mut flight, terminal, &[]);
+        assert!(ended.ended);
+        assert!(ended.body.is_empty());
+        let final_usage = flight.end();
+        assert_eq!(final_usage.usage_of("output"), Some(2));
+        assert_eq!(final_usage.usage_of("cache_read"), Some(2));
+        assert!(final_usage
+            .usage
+            .iter()
+            .all(|(_, _, _, source)| *source == p::SRC_REPORTED));
+    }
+}
+
+#[test]
+fn native_gemini_array_refunds_provider_errors_and_keeps_failed_generation_work() {
+    let port = port(CANONICAL);
+    for (terminal_frame, refunds) in [
+        (
+            br#",{"error":{"code":500,"message":"failed"}}]"#.as_slice(),
+            true,
+        ),
+        (
+            br#",{"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL"}]}]"#,
+            false,
+        ),
+    ] {
+        for end in [p::P_END, p::P_ERROR] {
+            let mut flight = native_gemini_array_flight(&port);
+            let initial = piece(
+                &mut flight,
+                p::P_BODY,
+                br#"[{"usageMetadata":{"promptTokenCount":11}}"#,
+            );
+            assert_eq!(initial.usage_of("input"), Some(11));
+            let signal = piece(&mut flight, p::P_BODY, terminal_frame);
+            assert_eq!(signal.body, terminal_frame);
+            if refunds {
+                assert_eq!(signal.usage_of("input"), Some(0));
+            }
+            let ended = piece(&mut flight, end, &[]);
+            assert!(ended.ended);
+            assert!(ended.body.is_empty());
+            assert_eq!(
+                flight.end().usage_of("input"),
+                Some(if refunds { 0 } else { 11 })
+            );
+        }
+    }
+}
+
+#[test]
+fn native_gemini_array_without_usage_has_no_byte_based_token_charge() {
+    let port = port(CANONICAL);
+    let mut flight = native_gemini_array_flight(&port);
+    let native =
+        br#"[{"candidates":[{"content":{"parts":[{"text":"answer"}]},"finishReason":"STOP"}]}]"#;
+    let answer = piece(&mut flight, p::P_BODY | p::P_END, native);
+    assert_eq!(answer.status, Some(200));
+    assert_eq!(answer.body.as_slice(), native);
+    assert!(answer.ended);
+    let final_usage = flight.end();
+    assert_eq!(final_usage.usage_of("per_request"), Some(1));
+    assert!(final_usage
+        .usage
+        .iter()
+        .all(|(_, _, _, source)| *source == p::SRC_REPORTED));
+    assert!(!final_usage
+        .usage
+        .iter()
+        .any(|(class, amount, _, _)| class != "per_request" && *amount != 0));
+}
+
+#[test]
+fn native_gemini_faults_commit_and_settle_identically_on_split_and_coalesced_eof() {
+    let port = port(CANONICAL);
+    let report = br#"[{"usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":3}}"#;
+    for (tail, refunds) in [
+        (
+            br#",{"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL"}]}]"#.as_slice(),
+            false,
+        ),
+        (br#",{"usageMetadata":{"promptTokenCount":900}"#, false),
+        (br#",,{"usageMetadata":{"promptTokenCount":900}}]"#, false),
+        (br#",{"error":{"code":500}}]"#, true),
+    ] {
+        let raw = [report.as_slice(), tail].concat();
+        for split in [false, true] {
+            let mut flight = native_gemini_array_flight(&port);
+            let mut observed = Vec::new();
+            if split {
+                observed.push(piece(&mut flight, p::P_BODY, report));
+                observed.push(piece(&mut flight, p::P_BODY, tail));
+                observed.push(piece(&mut flight, p::P_END, &[]));
+            } else {
+                observed.push(piece(&mut flight, p::P_BODY | p::P_END, &raw));
+            }
+            assert_eq!(
+                observed
+                    .iter()
+                    .filter_map(|told| told.status)
+                    .collect::<Vec<_>>(),
+                [200]
+            );
+            assert_eq!(observed.iter().filter(|told| told.ended).count(), 1);
+            assert!(observed.iter().all(|told| told.attempts.is_empty()));
+            let body: Vec<u8> = observed
+                .iter()
+                .flat_map(|told| told.body.iter().copied())
+                .collect();
+            assert_eq!(body, raw);
+            let settled = flight.end();
+            assert_eq!(settled.usage_of("per_request"), Some(1));
+            // A refund can withdraw previously published rows or have no rows to withdraw.
+            assert_eq!(
+                settled.usage_of("input").unwrap_or(0),
+                if refunds { 0 } else { 11 }
+            );
+            assert_eq!(
+                settled.usage_of("output").unwrap_or(0),
+                if refunds { 0 } else { 3 }
+            );
+            assert!(settled
+                .usage
+                .iter()
+                .all(|(_, _, _, source)| *source == p::SRC_REPORTED));
+        }
+    }
+}
+
+#[test]
+fn native_gemini_array_audits_a_long_refused_count_and_accepts_the_next_correction() {
+    let port = port(CANONICAL);
+    let digits = "9".repeat(180);
+    let correction =
+        format!(r#",{{"ignored":-1.5e+{digits},"usageMetadata":{{"promptTokenCount":{digits}}}}}"#);
+    let valid = br#",{"usageMetadata":{"promptTokenCount":7}}]"#;
+    for separate in [false, true] {
+        let mut flight = native_gemini_array_flight(&port);
+        let first = piece(
+            &mut flight,
+            p::P_BODY,
+            br#"[{"usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":3}}"#,
+        );
+        assert_eq!(first.usage_of("input"), Some(11));
+        let mut audits = Vec::new();
+        let last = if separate {
+            let refused = piece(&mut flight, p::P_BODY, correction.as_bytes());
+            assert_eq!(refused.usage_of("input"), Some(0));
+            assert_eq!(refused.usage_of("output"), Some(3));
+            audits.extend(refused.audits);
+            piece(&mut flight, p::P_BODY | p::P_END, valid)
+        } else {
+            let joined = [correction.as_bytes(), valid.as_slice()].concat();
+            piece(&mut flight, p::P_BODY | p::P_END, &joined)
+        };
+        audits.extend(last.audits);
+        assert!(audits
+            .iter()
+            .any(|(_, action, detail)| action == "usage.count_refused"
+                && detail.contains("promptTokenCount")));
+        assert!(last.ended);
+        let settled = flight.end();
+        assert_eq!(settled.usage_of("input"), Some(7));
+        assert_eq!(settled.usage_of("output"), Some(3));
+    }
 }

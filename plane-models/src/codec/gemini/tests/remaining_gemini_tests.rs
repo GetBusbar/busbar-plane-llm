@@ -217,11 +217,28 @@ fn two_parts() -> Value {
 
 #[test]
 fn buffered_grounding_offsets_are_utf8_bytes_inside_the_named_part() {
+    let mut candidate = two_parts();
+    candidate["groundingMetadata"]["groundingSupports"][0]["confidenceScores"] = json!([0.9]);
+    let body = json!({"candidates":[candidate]});
+    let dropped = GeminiReader
+        .grammar()
+        .response_carried
+        .expect("Gemini response map")
+        .unmapped("", &body);
+    assert!(
+        !dropped
+            .iter()
+            .any(|path| path.ends_with(".segment.partIndex")),
+        "{dropped:?}"
+    );
+    assert!(
+        dropped
+            .iter()
+            .any(|path| path.ends_with(".confidenceScores")),
+        "{dropped:?}"
+    );
     let response = GeminiReader
-        .read_response(
-            crate::codec::test_host::HOST,
-            &json!({"candidates":[two_parts()]}),
-        )
+        .read_response(crate::codec::test_host::HOST, &body)
         .expect("buffered answer");
     let texts: Vec<_> = response
         .content
@@ -339,6 +356,43 @@ fn oversized_grounding_does_not_discard_terminal_usage_from_the_actual_translato
 }
 
 #[test]
+fn grounding_overflow_never_moves_a_later_corpus_span_to_the_current_block() {
+    let mut stream = crate::codec::proto_stream::StreamTranslate::new("openai", "gemini").unwrap();
+    let frames = [
+        json!({"candidates":[{"content":{"parts":[{"text":"abc"}]},"groundingMetadata":{"groundingChunks":[{"web":{"uri":"https://source","title":"x".repeat(8*1024*1024)}}]}}]}),
+        json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup","args":{}}}]}}]}),
+        json!({"candidates":[{"content":{"parts":[{"text":"def"}]},"citationMetadata":{"citationSources":[
+            {"uri":"https://kept","startIndex":0,"endIndex":2},{"uri":"https://crosses","startIndex":1,"endIndex":5}]},
+            "finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":9,"totalTokenCount":16}}),
+    ];
+    let mut wire = Vec::new();
+    for frame in frames {
+        wire.extend(stream.feed(
+            crate::codec::test_host::HOST,
+            format!("data: {frame}\n\n").as_bytes(),
+        ));
+    }
+    wire.extend(stream.finish(crate::codec::test_host::HOST));
+    let frames = citation_frames(&wire);
+    let annotations: Vec<_> = frames
+        .iter()
+        .filter_map(|f| f.pointer("/choices/0/delta/annotations"))
+        .flat_map(|a| a.as_array().unwrap())
+        .map(|a| &a["url_citation"])
+        .collect();
+    assert_eq!(annotations.len(), 1, "{annotations:?}");
+    assert_eq!(annotations[0]["url"], "https://kept");
+    assert_eq!(annotations[0]["start_index"], 0);
+    assert_eq!(annotations[0]["end_index"], 2);
+    assert!(stream
+        .dropped()
+        .iter()
+        .any(|p| p == "candidates[].citationMetadata.citationSources"));
+    let usage = stream.usage().unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (7, 9));
+}
+
+#[test]
 fn actual_tool_overflow_fails_encoding_without_discarding_reported_usage() {
     let mut translator = crate::codec::proto_stream::StreamTranslate::new("gemini", "openai")
         .expect("cross-protocol translator")
@@ -387,18 +441,32 @@ fn schema_request(schema: Value) -> crate::codec::ir::IrRequest {
 }
 
 fn assert_schema_egress(schema: Value, expected: Value) {
+    assert_schema_slots(schema, expected, false);
+}
+
+fn assert_schema_slots(schema: Value, expected: Value, json_schema: bool) {
     let mut request = schema_request(schema.clone());
     request.extra.clear();
     let writer = GeminiWriter;
     let wire = writer.write_request(crate::codec::test_host::HOST, &request);
-    assert_eq!(
-        wire.pointer("/generationConfig/responseSchema"),
-        Some(&expected)
-    );
-    assert_eq!(
-        wire.pointer("/tools/0/functionDeclarations/0/parameters"),
-        Some(&expected)
-    );
+    for (typed, json) in [
+        (
+            "/generationConfig/responseSchema",
+            "/generationConfig/responseJsonSchema",
+        ),
+        (
+            "/tools/0/functionDeclarations/0/parameters",
+            "/tools/0/functionDeclarations/0/parametersJsonSchema",
+        ),
+    ] {
+        let (sent, omitted) = if json_schema {
+            (json, typed)
+        } else {
+            (typed, json)
+        };
+        assert_eq!(wire.pointer(sent), Some(&expected));
+        assert!(wire.pointer(omitted).is_none());
+    }
     assert_eq!(
         request.response_format.as_ref().unwrap().schema.as_ref(),
         Some(&schema)
@@ -438,18 +506,19 @@ fn nullable_schema_conversion_follows_nested_schemas_and_resolved_references() {
                 }}}
         }
     });
-    assert_schema_egress(
+    assert_schema_slots(
         schema,
         json!({
-            "type": "OBJECT", "required": ["type", "records"], "additionalProperties": false,
+            "type": "object", "required": ["type", "records"], "additionalProperties": false,
             "properties": {
-            "type": {"type": "STRING", "nullable": true, "description": "keep sibling"},
-                "records": {"type": "ARRAY", "nullable": true, "minItems": 1, "maxItems": 3,
-                    "items": {"type": "OBJECT", "nullable": true, "properties": {
-                        "value": {"anyOf": [{"type": "INTEGER", "nullable": true, "minimum": 0, "maximum": 8}, {"type": "STRING"}]}
+            "type": {"type": ["string","null"], "description": "keep sibling"},
+                "records": {"type": ["array","null"], "minItems": 1, "maxItems": 3,
+                    "items": {"type": ["object","null"], "properties": {
+                        "value": {"anyOf": [{"type": ["integer","null"], "minimum": 0, "maximum": 8}, {"type": "string"}]}
                     }}}
             }
         }),
+        true,
     );
 }
 
@@ -502,6 +571,37 @@ fn malformed_or_unsupported_schema_unions_are_not_narrowed() {
         json!({"type": "object", "properties": [{"type": ["string", "null"]}]}),
         json!({"type": "OBJECT", "properties": [{"type": ["string", "null"]}]}),
     );
+}
+
+#[test]
+fn regenerating_native_generation_config_keeps_only_the_projected_schema_field() {
+    for (original, schema, wanted, other) in [
+        (
+            "responseJsonSchema",
+            json!({"type":"object"}),
+            "responseSchema",
+            "responseJsonSchema",
+        ),
+        (
+            "responseSchema",
+            json!({"type":"OBJECT","additionalProperties":false}),
+            "responseJsonSchema",
+            "responseSchema",
+        ),
+    ] {
+        let mut config = json!({"responseMimeType":"application/json", "unmodelledConfig":"carry"});
+        config[original] = schema;
+        let request = GeminiReader
+            .read_request(&json!({
+                "contents":[{"role":"user","parts":[{"text":"hello"}]}], "generationConfig":config,
+            }))
+            .unwrap();
+        let wire = GeminiWriter.write_request(crate::codec::test_host::HOST, &request);
+        let written = &wire["generationConfig"];
+        assert!(written.get(wanted).is_some());
+        assert!(written.get(other).is_none());
+        assert_eq!(written["unmodelledConfig"], "carry");
+    }
 }
 
 #[test]
@@ -645,7 +745,8 @@ fn document_coordinates_are_replaced_only_by_an_unambiguous_answer_quote() {
 
             for ingress in ["cohere", "gemini"] {
                 let mut prepared = response.clone();
-                crate::codec::chat_handle::chat_prepare_for_ingress(&mut prepared, ingress, 1);
+                crate::codec::chat_handle::chat_prepare_for_ingress(&mut prepared, ingress, 1)
+                    .unwrap();
                 let stream = crate::codec::proto_stream::StreamTranslate::synthesize_from_response(
                     crate::codec::test_host::HOST,
                     ingress,
@@ -946,24 +1047,24 @@ fn actual_interleaved_responses_blocks_drop_unresolvable_coordinates_without_cha
         ),
         (
             "response.output_text.delta",
-            json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"foo"}),
+            json!({"type":"response.output_text.delta","output_index":0,"delta":"foo"}),
         ),
         (
             "response.output_text.delta",
-            json!({"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"bar"}),
+            json!({"type":"response.output_text.delta","output_index":1,"delta":"bar"}),
         ),
         (
             "response.output_text.delta",
-            json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"baz"}),
+            json!({"type":"response.output_text.delta","output_index":0,"delta":"baz"}),
         ),
         (
             "response.output_text.annotation.added",
-            json!({"type":"response.output_text.annotation.added","output_index":0,"content_index":0,
+            json!({"type":"response.output_text.annotation.added","output_index":0,
             "annotation":{"type":"url_citation","url":"https://interleaved","title":"Source","start_index":3,"end_index":6}}),
         ),
         (
             "response.output_text.annotation.added",
-            json!({"type":"response.output_text.annotation.added","output_index":1,"content_index":0,
+            json!({"type":"response.output_text.annotation.added","output_index":1,
             "annotation":{"type":"url_citation","url":"https://contiguous","title":"Source","start_index":0,"end_index":3}}),
         ),
     ];
@@ -1039,79 +1140,541 @@ fn empty_gemini_writer_text_deltas_do_not_allocate_citation_anchors() {
 }
 
 #[test]
-fn citation_ownership_skips_empty_ranges_and_preserves_end_fallback() {
-    // Each source begins exactly at a text-part boundary. Empty parts share those boundaries.
-    let mut content = Vec::new();
-    let mut sources = Vec::new();
-    for index in 0..64 {
-        content.push(IrBlock::text(String::new()));
-        content.push(IrBlock::text("éx".to_string()));
-        sources.push(json!({"uri":format!("https://source/{index}"),
-            "startIndex":index * 3,"endIndex":index * 3 + 2}));
-    }
-    content.push(IrBlock::text(String::new()));
-    sources.push(json!({"uri":"https://source/interior","startIndex":2,"endIndex":3}));
-    sources.push(json!({"uri":"https://source/end","startIndex":192,"endIndex":192}));
-    sources.push(json!({"uri":"https://source/beyond","startIndex":10000,"endIndex":10001}));
-    super::super::citations::attach_gemini_citations_to_text_blocks(
-        &json!({"citationMetadata":{"citationSources":sources}}),
-        &mut content,
-    );
-    for index in 0..64 {
-        let IrBlock::Text {
-            citations: empty, ..
-        } = &content[index * 2]
-        else {
-            panic!("text")
-        };
-        assert!(empty.is_empty());
-        let IrBlock::Text { citations, .. } = &content[index * 2 + 1] else {
-            panic!("text")
-        };
-        assert_eq!(
-            citations[0].url.as_deref(),
-            Some(format!("https://source/{index}").as_str())
+fn citation_list_revisions_keep_distinct_native_sources_and_occurrences() {
+    let mut state = StreamDecodeState::default();
+    let a = json!({"uri":"https://a","startIndex":0,"endIndex":1,"license":"one"});
+    let b = json!({"uri":"https://a","startIndex":0,"endIndex":1,"license":"two"});
+    let c = json!({"uri":"https://a","startIndex":1,"endIndex":3,"license":"one"});
+    let _ = read_chunk(&mut state, json!({"content":{"parts":[{"text":"aé"}]}}));
+    for (list, expected) in [
+        (json!([a, b]), json!([a, b])),
+        (json!([b, c]), json!([c])),
+        (json!([c]), json!([])),
+        (json!([b, a, c]), json!([])),
+        (json!([a, a]), json!([a])),
+        (json!([a, c, a, b]), json!([])),
+    ] {
+        let events = read_chunk(
+            &mut state,
+            json!({"citationMetadata":{"citationSources":list}}),
         );
-        assert_eq!(
-            (citations[0].start_index, citations[0].end_index),
-            (Some(0), Some(1))
-        );
-        assert_eq!(citations.len(), if index == 0 { 2 } else { 1 });
+        let sources: Vec<_> = citations(&events)
+            .into_iter()
+            .map(|c| c.raw.unwrap())
+            .collect();
+        assert_eq!(json!(sources), expected);
     }
-    let IrBlock::Text { citations, .. } = &content[1] else {
-        panic!("text")
-    };
-    assert_eq!(
-        (citations[1].start_index, citations[1].end_index),
-        (Some(1), Some(2))
-    );
-    let IrBlock::Text { citations, .. } = content.last().unwrap() else {
-        panic!("text")
-    };
-    assert_eq!(
-        citations.len(),
-        2,
-        "end and beyond-end sources fall back to the last text block, even when empty"
-    );
-    for citation in citations {
-        assert_eq!(
-            (citation.start_index, citation.end_index),
-            (Some(0), Some(0))
-        );
-    }
+}
 
-    let mut empty = vec![IrBlock::text(String::new()), IrBlock::text(String::new())];
-    super::super::citations::attach_gemini_citations_to_text_blocks(
-        &json!({"citationMetadata":{"citationSources":[{"uri":"https://source/empty"}]}}),
-        &mut empty,
+#[test]
+fn partial_and_unrepeated_grounding_supports_resolve_as_each_chunk_arrives() {
+    let mut state = StreamDecodeState::default();
+    let segment = json!({"startIndex":1,"endIndex":6,"text":"é中"});
+    let support = json!({"segment":segment,"groundingChunkIndices":[0,1,1]});
+    let events = read_chunk(
+        &mut state,
+        json!({"content":{"parts":[{"text":"xé中"}]},
+        "groundingMetadata":{"groundingSupports":[support]}}),
     );
-    let IrBlock::Text { citations, .. } = &empty[0] else {
-        panic!("text")
+    assert!(citations(&events).is_empty());
+    let first = read_chunk(
+        &mut state,
+        json!({"groundingMetadata":{"groundingChunks":[{"web":{"uri":"https://a"}}],
+        "groundingSupports":[{"segment":segment,"groundingChunkIndices":[1,0]}]}}),
+    );
+    let second = read_chunk(
+        &mut state,
+        json!({"groundingMetadata":{"groundingChunks":[
+        {"web":{"uri":"https://b"}}]}}),
+    );
+    for (events, url) in [(first, "https://a"), (second, "https://b")] {
+        let found = citations(&events);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            (
+                found[0].url.as_deref(),
+                found[0].start_index,
+                found[0].end_index,
+                found[0].cited_text.as_deref()
+            ),
+            (Some(url), Some(1), Some(3), Some("é中"))
+        );
+    }
+    let restated = read_chunk(
+        &mut state,
+        json!({"groundingMetadata":{"groundingSupports":[support]}}),
+    );
+    assert!(citations(&restated).is_empty());
+    let new_span = read_chunk(
+        &mut state,
+        json!({"groundingMetadata":{"groundingSupports":[
+        {"segment":{"startIndex":0,"endIndex":1,"text":"x"},"groundingChunkIndices":[0]}]}}),
+    );
+    let found = citations(&new_span);
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        (
+            found[0].url.as_deref(),
+            found[0].start_index,
+            found[0].end_index
+        ),
+        (Some("https://a"), Some(0), Some(1))
+    );
+}
+
+fn crossing_candidate() -> Value {
+    // Visible UTF-8 byte boundaries: 0 a 1 é 3 中 6 z 7 😀 11 q 12.
+    json!({"content":{"role":"model","parts":[
+        {"text":"aé"},{"functionCall":{"name":"first","args":{}}},
+        {"text":"中z"},{"functionCall":{"name":"second","args":{}}},{"text":"😀q"}]},
+        "citationMetadata":{"citationSources":[{"uri":"https://cross","license":"lic",
+        "startIndex":1,"endIndex":11}]},"finishReason":"STOP"})
+}
+
+fn assert_crossing_parts(output: &Value) {
+    let parts: Vec<_> = output["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item.pointer("/content/0"))
+        .collect();
+    assert_eq!(parts.len(), 3, "{output}");
+    for (part, (text, start, end)) in
+        parts
+            .into_iter()
+            .zip([("aé", 1, 2), ("中z", 0, 2), ("😀q", 0, 1)])
+    {
+        assert_eq!(part["text"], json!(text));
+        let annotations = part["annotations"].as_array().unwrap();
+        assert_eq!(annotations.len(), 1, "{part}");
+        assert_eq!(annotations[0]["url"], json!("https://cross"));
+        assert_eq!(annotations[0]["start_index"], json!(start));
+        assert_eq!(annotations[0]["end_index"], json!(end));
+    }
+}
+
+fn citation_frames(wire: &[u8]) -> Vec<Value> {
+    std::str::from_utf8(wire)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect()
+}
+
+#[test]
+fn crossing_span_is_local_to_each_responses_part_and_round_trips_to_one_native_source() {
+    let candidate = crossing_candidate();
+    let bytes = serde_json::to_vec(&json!({"candidates":[candidate]})).unwrap();
+    let ir = GeminiReader
+        .read_response_body(crate::codec::test_host::HOST, &bytes)
+        .unwrap();
+    let native = GeminiWriter.write_response(crate::codec::test_host::HOST, &ir);
+    assert_eq!(
+        native.pointer("/candidates/0/citationMetadata/citationSources"),
+        candidate.pointer("/citationMetadata/citationSources")
+    );
+    let writer = protocol_for("responses").unwrap();
+    let output = writer
+        .writer()
+        .write_response(crate::codec::test_host::HOST, &ir);
+    assert_crossing_parts(&output);
+    let synthesized = crate::codec::proto_stream::StreamTranslate::synthesize_from_response(
+        crate::codec::test_host::HOST,
+        "responses",
+        &ir,
+        crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+    )
+    .unwrap();
+    let frames = citation_frames(&synthesized);
+    let final_frame = frames
+        .iter()
+        .find(|f| f["type"] == "response.completed")
+        .unwrap();
+    assert_crossing_parts(&final_frame["response"]);
+}
+
+#[test]
+fn late_crossing_citation_reaches_all_done_parts_and_flat_chat_offsets() {
+    let mut candidate = crossing_candidate();
+    let metadata = candidate
+        .as_object_mut()
+        .unwrap()
+        .remove("citationMetadata")
+        .unwrap();
+    let content = format!("data: {}\n\n", json!({"candidates":[candidate]}));
+    let late = format!(
+        "data: {}\n\n",
+        json!({"candidates":[{"citationMetadata":metadata}],
+        "usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":3,"totalTokenCount":5}})
+    );
+    for client in ["responses", "openai"] {
+        let mut stream =
+            crate::codec::proto_stream::StreamTranslate::new(client, "gemini").unwrap();
+        let mut wire = stream.feed(crate::codec::test_host::HOST, content.as_bytes());
+        wire.extend(stream.feed(crate::codec::test_host::HOST, late.as_bytes()));
+        wire.extend(stream.finish(crate::codec::test_host::HOST));
+        assert!(stream.terminal_error().is_none());
+        let usage = stream.usage().unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (2, 3));
+        let frames = citation_frames(&wire);
+        if client == "responses" {
+            let completed = frames
+                .iter()
+                .find(|f| f["type"] == "response.completed")
+                .unwrap();
+            assert_crossing_parts(&completed["response"]);
+            let done: Vec<_> = frames
+                .iter()
+                .filter(|f| f["type"] == "response.output_item.done")
+                .map(|f| &f["item"])
+                .collect();
+            assert_crossing_parts(&json!({"output":done}));
+            assert_eq!(done.len(), 5);
+        } else {
+            let spans: Vec<_> = frames
+                .iter()
+                .filter_map(|f| f.pointer("/choices/0/delta/annotations"))
+                .flat_map(|a| a.as_array().unwrap())
+                .map(|a| {
+                    (
+                        a["url_citation"]["start_index"].as_i64(),
+                        a["url_citation"]["end_index"].as_i64(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                spans,
+                [(Some(1), Some(2)), (Some(2), Some(4)), (Some(4), Some(5))]
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unresolved_grounding_link_is_reported_once_at_clean_eof() {
+    let mut stream = crate::codec::proto_stream::StreamTranslate::new("openai", "gemini").unwrap();
+    let wire = format!(
+        "data: {}\n\n",
+        json!({"candidates":[{
+        "content":{"parts":[{"text":"x"}]},"finishReason":"STOP",
+        "groundingMetadata":{"groundingSupports":[{"segment":{"startIndex":0,"endIndex":1},
+        "groundingChunkIndices":[3,3]}]}}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1}})
+    );
+    let _ = stream.feed(crate::codec::test_host::HOST, wire.as_bytes());
+    let path = "candidates[].groundingMetadata.groundingSupports";
+    assert!(!stream.dropped().iter().any(|d| d == path));
+    let _ = stream.finish(crate::codec::test_host::HOST);
+    assert_eq!(
+        stream
+            .dropped()
+            .iter()
+            .filter(|d| d.as_str() == path)
+            .count(),
+        1
+    );
+    assert!(stream.terminal_error().is_none());
+}
+
+#[test]
+fn retired_gemini_text_stays_citable_beyond_the_active_responses_item_limit() {
+    let blocks = crate::codec::dialect::MAX_OPEN_TOOL_CALLS + 1;
+    let mut stream =
+        crate::codec::proto_stream::StreamTranslate::new("responses", "gemini").unwrap();
+    let mut wire = Vec::new();
+    for _ in 0..blocks {
+        let frame = json!({"candidates":[{"content":{"parts":[{"text":"x"},
+            {"inlineData":{"mimeType":"image/png","data":"eA=="}}]}}]});
+        wire.extend(stream.feed(
+            crate::codec::test_host::HOST,
+            format!("data: {frame}\n\n").as_bytes(),
+        ));
+    }
+    let last = json!({"candidates":[{"finishReason":"STOP","citationMetadata":{
+        "citationSources":[{"uri":"https://first","startIndex":0,"endIndex":1}]}}]});
+    wire.extend(stream.feed(
+        crate::codec::test_host::HOST,
+        format!("data: {last}\n\n").as_bytes(),
+    ));
+    wire.extend(stream.finish(crate::codec::test_host::HOST));
+    let frames = citation_frames(&wire);
+    assert!(stream.terminal_error().is_none());
+    let completed = frames
+        .iter()
+        .find(|f| f["type"] == "response.completed")
+        .unwrap();
+    let items = completed["response"]["output"].as_array().unwrap();
+    assert_eq!(items.len(), blocks);
+    assert_eq!(
+        items[0].pointer("/content/0/annotations/0/url"),
+        Some(&json!("https://first"))
+    );
+}
+
+#[test]
+fn interleaved_part_support_waits_for_its_own_bytes_and_never_cites_another_part() {
+    let support = json!({"segment":{"partIndex":0,"startIndex":0,"endIndex":5,"text":"é中"},
+        "groundingChunkIndices":[0]});
+    let metadata = json!({"groundingChunks":[{"web":{"uri":"https://part-zero"}}],
+        "groundingSupports":[support]});
+    for replay in [false, true] {
+        let mut state = StreamDecodeState::default();
+        let early = read_chunk(&mut state, json!({"groundingMetadata":metadata}));
+        assert!(citations(&early).is_empty());
+        // The visible answer already exceeds the required five bytes, but Part 0 only has two.
+        let partial = read_chunk(
+            &mut state,
+            json!({"content":{"parts":[{"text":"é"},{"text":"😀"}]}}),
+        );
+        assert!(citations(&partial).is_empty());
+        if replay {
+            let restated = read_chunk(
+                &mut state,
+                json!({"groundingMetadata":{"groundingSupports":[support]}}),
+            );
+            assert!(citations(&restated).is_empty());
+        }
+        let complete = read_chunk(&mut state, json!({"content":{"parts":[{"text":"中"}]}}));
+        let found = citations(&complete);
+        let pieces: Vec<_> = found
+            .iter()
+            .map(|c| (c.start_index, c.end_index, c.cited_text.as_deref()))
+            .collect();
+        assert_eq!(
+            pieces,
+            [
+                (Some(0), Some(1), Some("é")),
+                (Some(2), Some(3), Some("中"))
+            ]
+        );
+        assert!(citations(&read_chunk(
+            &mut state,
+            json!({"groundingMetadata":{"groundingSupports":[support]}})
+        ))
+        .is_empty());
+    }
+    for client in ["openai", "responses"] {
+        let mut stream =
+            crate::codec::proto_stream::StreamTranslate::new(client, "gemini").unwrap();
+        let mut wire = Vec::new();
+        for candidate in [
+            json!({"groundingMetadata":metadata}),
+            json!({"content":{"parts":[{"text":"é"},{"text":"😀"}]}}),
+            json!({"content":{"parts":[{"text":"中"}]},"finishReason":"STOP"}),
+        ] {
+            let frame = format!("data: {}\n\n", json!({"candidates":[candidate]}));
+            wire.extend(stream.feed(crate::codec::test_host::HOST, frame.as_bytes()));
+        }
+        wire.extend(stream.finish(crate::codec::test_host::HOST));
+        let frames = citation_frames(&wire);
+        let annotations: Vec<&Value> = if client == "openai" {
+            frames
+                .iter()
+                .filter_map(|f| f.pointer("/choices/0/delta/annotations"))
+                .flat_map(|a| a.as_array().unwrap())
+                .map(|a| &a["url_citation"])
+                .collect()
+        } else {
+            let completed = frames
+                .iter()
+                .find(|f| f["type"] == "response.completed")
+                .unwrap();
+            let text = &completed["response"]["output"][0]["content"][0];
+            assert_eq!(text["text"], json!("é😀中"));
+            text["annotations"].as_array().unwrap().iter().collect()
+        };
+        let spans: Vec<_> = annotations
+            .iter()
+            .map(|a| {
+                (
+                    a["start_index"].as_i64(),
+                    a["end_index"].as_i64(),
+                    a["url"].as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                (Some(0), Some(1), Some("https://part-zero")),
+                (Some(2), Some(3), Some("https://part-zero"))
+            ]
+        );
+        assert!(stream.terminal_error().is_none());
+    }
+}
+
+#[test]
+fn known_chunk_with_a_missing_text_endpoint_is_audited_at_eof_without_a_partial_span() {
+    let mut stream = crate::codec::proto_stream::StreamTranslate::new("openai", "gemini").unwrap();
+    let frame = json!({"candidates":[{"content":{"parts":[{"text":"x"}]},"finishReason":"STOP",
+        "groundingMetadata":{"groundingChunks":[{"web":{"uri":"https://absent-text"}}],
+        "groundingSupports":[{"segment":{"startIndex":0,"endIndex":4},"groundingChunkIndices":[0]}]}}],
+        "usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}});
+    let mut wire = stream.feed(
+        crate::codec::test_host::HOST,
+        format!("data: {frame}\n\n").as_bytes(),
+    );
+    let path = "candidates[].groundingMetadata.groundingSupports";
+    assert!(!stream.dropped().iter().any(|d| d == path));
+    wire.extend(stream.finish(crate::codec::test_host::HOST));
+    assert_eq!(
+        stream
+            .dropped()
+            .iter()
+            .filter(|d| d.as_str() == path)
+            .count(),
+        1
+    );
+    assert!(citation_frames(&wire)
+        .iter()
+        .all(|frame| frame.pointer("/choices/0/delta/annotations").is_none()));
+    assert_eq!(stream.usage().unwrap().output_tokens, 1);
+    assert!(stream.terminal_error().is_none());
+}
+
+#[test]
+fn equal_grounding_registry_declarations_assign_distinct_response_wide_indices() {
+    let a = json!({"web":{"uri":"https://a"}});
+    let b = json!({"web":{"uri":"https://b"}});
+    let support = |start, end, indices: Value| {
+        json!({"segment":{"partIndex":0,"startIndex":start,
+        "endIndex":end},"groundingChunkIndices":indices})
     };
-    assert!(citations.is_empty());
-    let IrBlock::Text { citations, .. } = &empty[1] else {
-        panic!("text")
+    let repeated = json!({"groundingMetadata":{"groundingChunks":[a],
+        "groundingSupports":[support(0,1,json!([1]))]}});
+    let mut stream = crate::codec::proto_stream::StreamTranslate::new("openai", "gemini").unwrap();
+    let mut wire = Vec::new();
+    for candidate in [
+        json!({"content":{"parts":[{"text":"abcd"}]}}),
+        repeated.clone(),
+        repeated,
+        json!({"groundingMetadata":{"groundingChunks":[b,b],"groundingSupports":[
+            support(1,2,json!([0])),support(2,3,json!([2])),support(3,4,json!([3]))]},
+            "finishReason":"STOP"}),
+    ] {
+        let frame = format!("data: {}\n\n", json!({"candidates":[candidate]}));
+        wire.extend(stream.feed(crate::codec::test_host::HOST, frame.as_bytes()));
+    }
+    wire.extend(stream.finish(crate::codec::test_host::HOST));
+    let frames = citation_frames(&wire);
+    let annotations: Vec<_> = frames
+        .iter()
+        .filter_map(|f| f.pointer("/choices/0/delta/annotations"))
+        .flat_map(|a| a.as_array().unwrap())
+        .map(|a| &a["url_citation"])
+        .collect();
+    let links: Vec<_> = annotations
+        .iter()
+        .map(|a| {
+            (
+                a["url"].as_str(),
+                a["start_index"].as_i64(),
+                a["end_index"].as_i64(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        links,
+        [
+            (Some("https://a"), Some(0), Some(1)),
+            (Some("https://a"), Some(1), Some(2)),
+            (Some("https://b"), Some(2), Some(3)),
+            (Some("https://b"), Some(3), Some(4))
+        ]
+    );
+    assert!(!stream
+        .dropped()
+        .iter()
+        .any(|p| p == "candidates[].groundingMetadata.groundingSupports"));
+}
+
+#[test]
+fn a_shorter_fragment_after_a_retention_hole_cannot_rebind_a_grounding_support() {
+    let mut stream = crate::codec::proto_stream::StreamTranslate::new("openai", "gemini").unwrap();
+    let retained = crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT - 1;
+    let chunk = "a".repeat(64 * 1024);
+    let mut left = retained;
+    let feed = |stream: &mut crate::codec::proto_stream::StreamTranslate, body: Value| {
+        stream.feed(
+            crate::codec::test_host::HOST,
+            format!("data: {body}\n\n").as_bytes(),
+        )
     };
-    assert_eq!(citations.len(), 1);
-    assert_eq!(citations[0].start_index, None);
+    while left != 0 {
+        let take = left.min(chunk.len());
+        let _ = feed(
+            &mut stream,
+            json!({"candidates":[{"content":{"parts":[{"text":&chunk[..take]}]}}]}),
+        );
+        left -= take;
+    }
+    let _ = feed(
+        &mut stream,
+        json!({"candidates":[{"groundingMetadata":{
+        "groundingChunks":[{"web":{"uri":"https://missing"}}],
+        "groundingSupports":[{"segment":{"partIndex":1,"startIndex":0,"endIndex":1,
+        "text":"Z"},"groundingChunkIndices":[0]}]}}]}),
+    );
+    let mut tail = feed(
+        &mut stream,
+        json!({"candidates":[{"content":{"parts":[{"text":"XY"}]}}]}),
+    );
+    tail.extend(feed(&mut stream,json!({"candidates":[{"content":{"parts":[{},{"text":"Z"}]},
+        "citationMetadata":{"citationSources":[
+            {"uri":"https://old-corpus","startIndex":0,"endIndex":1},
+            {"uri":"https://missing-corpus","startIndex":retained+2,"endIndex":retained+3}]},
+        "groundingMetadata":{"groundingChunks":[{"web":{"uri":"https://old-grounding"}}],
+          "groundingSupports":[{"segment":{"partIndex":0,"startIndex":1,"endIndex":2},"groundingChunkIndices":[1]}]},
+        "finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":9,"totalTokenCount":16}})));
+    tail.extend(stream.finish(crate::codec::test_host::HOST));
+    let frames = citation_frames(&tail);
+    let text: String = frames
+        .iter()
+        .filter_map(|f| {
+            f.pointer("/choices/0/delta/content")
+                .and_then(Value::as_str)
+        })
+        .collect();
+    assert_eq!(text, "XYZ");
+    let annotations: Vec<_> = frames
+        .iter()
+        .filter_map(|f| f.pointer("/choices/0/delta/annotations"))
+        .flat_map(|a| a.as_array().unwrap())
+        .map(|a| &a["url_citation"])
+        .collect();
+    let spans: Vec<_> = annotations
+        .iter()
+        .map(|a| {
+            (
+                a["url"].as_str(),
+                a["start_index"].as_i64(),
+                a["end_index"].as_i64(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            (Some("https://old-corpus"), Some(0), Some(1)),
+            (Some("https://old-grounding"), Some(1), Some(2))
+        ]
+    );
+    for path in [
+        "candidates[].groundingMetadata.groundingSupports",
+        "candidates[].citationMetadata.citationSources",
+    ] {
+        assert_eq!(
+            stream
+                .dropped()
+                .iter()
+                .filter(|p| p.as_str() == path)
+                .count(),
+            1
+        );
+    }
+    let usage = stream.usage().unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (7, 9));
+    assert!(stream.terminal_error().is_none());
 }

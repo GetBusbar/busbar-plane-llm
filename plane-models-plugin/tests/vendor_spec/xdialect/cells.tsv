@@ -110,6 +110,8 @@ cohere	responses	embeddings	whole	embeddings_text	refused	404 - This model does 
 cohere	gemini	embeddings	whole	embeddings_text	served	-	-
 cohere	bedrock	embeddings	whole	embeddings_text	served	-	-
 cohere	cohere	embeddings	whole	embeddings_text	served	-	-
+openai	cohere	embeddings	whole	embeddings_base64	served	-	-
+cohere	openai	embeddings	whole	embeddings_base64	served	-	-
 openai	anthropic	image	whole	image_generate	refused	404 not_found_error This model does not support that operation.	egress.unrepresentable
 openai	openai	image	whole	image_generate	served	-	-
 openai	responses	image	whole	image_generate	refused	404 not_found_error This model does not support that operation.	egress.unrepresentable
@@ -524,3 +526,40 @@ cohere	responses	chat	whole	chat_upstream_503	served	-	-
 cohere	gemini	chat	whole	chat_upstream_503	served	-	-
 cohere	bedrock	chat	whole	chat_upstream_503	served	-	-
 cohere	cohere	chat	whole	chat_upstream_503	served	-	-
+# Native surfaces. Only the owning dialect serves these operations. Foreign create rows present
+# the caller's chat envelope at the Interactions route; native callers also exercise each foreign
+# member. Stored operations look up the caller-owned ID; another principal's lookup misses.
+# The webhook's destination is the local Responses receiver. Only a verified signed delivery
+# is admitted; the other callers present the same delivery with ordinary principal admission.
+gemini	gemini	interactions	whole	interaction_create	served	-	-
+anthropic	gemini	interactions	whole	interaction_create	refused	400 INVALID_ARGUMENT unsupported native tool, modality or request field	-
+gemini	anthropic	interactions	whole	interaction_create_on_anthropic	refused	400 INVALID_ARGUMENT native interactions require an unmodified Gemini lane	-
+openai	gemini	interactions	whole	interaction_create	refused	400 INVALID_ARGUMENT unsupported native tool, modality or request field	-
+gemini	openai	interactions	whole	interaction_create_on_openai	refused	400 INVALID_ARGUMENT native interactions require an unmodified Gemini lane	-
+responses	gemini	interactions	whole	interaction_create	refused	400 INVALID_ARGUMENT unsupported native tool, modality or request field	-
+gemini	responses	interactions	whole	interaction_create_on_responses	refused	400 INVALID_ARGUMENT native interactions require an unmodified Gemini lane	-
+bedrock	gemini	interactions	whole	interaction_create	refused	400 INVALID_ARGUMENT create requires a model	-
+gemini	bedrock	interactions	whole	interaction_create_on_bedrock	refused	400 INVALID_ARGUMENT native interactions require an unmodified Gemini lane	-
+cohere	gemini	interactions	whole	interaction_create	refused	400 INVALID_ARGUMENT unsupported native tool, modality or request field	-
+gemini	cohere	interactions	whole	interaction_create_on_cohere	refused	400 INVALID_ARGUMENT native interactions require an unmodified Gemini lane	-
+gemini	gemini	interactions	stream	interaction_create_stream	served	-	-
+gemini	gemini	interaction	whole	interaction_get	served	-	-
+anthropic	gemini	interaction	whole	interaction_get	refused	404 NOT_FOUND interaction is not attributable to this caller	-
+gemini	anthropic	interaction	whole	interaction_get	refused	400 INVALID_ARGUMENT native interactions require an unmodified Gemini lane	-
+openai	gemini	interaction	whole	interaction_get	refused	404 NOT_FOUND interaction is not attributable to this caller	-
+gemini	openai	interaction	whole	interaction_get	refused	400 INVALID_ARGUMENT native interactions require an unmodified Gemini lane	-
+responses	gemini	interaction	whole	interaction_get	refused	404 NOT_FOUND interaction is not attributable to this caller	-
+gemini	responses	interaction	whole	interaction_get	refused	400 INVALID_ARGUMENT native interactions require an unmodified Gemini lane	-
+bedrock	gemini	interaction	whole	interaction_get	refused	404 NOT_FOUND interaction is not attributable to this caller	-
+gemini	bedrock	interaction	whole	interaction_get	refused	400 INVALID_ARGUMENT native interactions require an unmodified Gemini lane	-
+cohere	gemini	interaction	whole	interaction_get	refused	404 NOT_FOUND interaction is not attributable to this caller	-
+gemini	cohere	interaction	whole	interaction_get	refused	400 INVALID_ARGUMENT native interactions require an unmodified Gemini lane	-
+gemini	gemini	interaction	stream	interaction_get_stream	served	-	-
+gemini	gemini	interaction	whole	interaction_cancel	served	-	-
+gemini	gemini	interaction	whole	interaction_delete	served	-	-
+anthropic	responses	webhook	whole	webhook_delivery	refused	401 authentication_error the OpenAI webhook receiver accepts only a delivery whose signature was verified	-
+openai	responses	webhook	whole	webhook_delivery	refused	401 authentication_error the OpenAI webhook receiver accepts only a delivery whose signature was verified	-
+responses	responses	webhook	whole	webhook_delivery	served	-	-
+gemini	responses	webhook	whole	webhook_delivery	refused	401 authentication_error the OpenAI webhook receiver accepts only a delivery whose signature was verified	-
+bedrock	responses	webhook	whole	webhook_delivery	refused	401 authentication_error the OpenAI webhook receiver accepts only a delivery whose signature was verified	-
+cohere	responses	webhook	whole	webhook_delivery	refused	401 authentication_error the OpenAI webhook receiver accepts only a delivery whose signature was verified	-

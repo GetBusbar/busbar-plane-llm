@@ -1,0 +1,1 @@
+{"discovery":{"codex":{"profiles":[],"version":1}},"fast":{"members":["haiku"]},"format":5,"interactions":{"models":{}},"limits":{"default_max_tokens":100,"reasoning_effort_budgets":{"high":16384,"low":4096,"medium":8192,"minimal":1024}},"models":{"haiku":{"provider":"anthropic"}},"webhooks":{"openai_responses":true}}

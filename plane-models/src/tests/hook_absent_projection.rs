@@ -50,6 +50,19 @@ fn complete_projection_requires_all_normalized_prompt_content_to_be_text() {
     use crate::common::tree::json;
     let plain = json!({"model":"m0","messages":[{"role":"system","content":"system"},{"role":"user","content":"hello"}]});
     assert!(chat_view("openai", plain.clone()).text_complete);
+    let mut capped = plain.clone();
+    capped["max_completion_tokens"] = json!(32);
+    let capped = chat_view("openai", capped);
+    assert!(capped.text_complete);
+    assert_eq!(capped.max_tokens, Some(32));
+    for supply_cap in [false, true] {
+        let mut opaque = plain.clone();
+        opaque["__busbar_max_completion_tokens"] = json!("unmodeled caller data");
+        if supply_cap {
+            opaque["max_completion_tokens"] = json!(32);
+        }
+        assert!(!chat_view("openai", opaque).text_complete);
+    }
     for content in [
         json!([{"type":"text","text":"hello"},{"type":"image_url","image_url":{"url":"https://example.test/image.png"}}]),
         json!([{"type":"text","text":"hello"},{"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}}]),
@@ -79,4 +92,20 @@ fn complete_projection_never_uses_raw_fallback_or_remote_history() {
         )
         .text_complete
     );
+}
+
+#[test]
+fn bedrock_tool_counts_follow_converse_declarations_in_typed_and_raw_views() {
+    for role in ["user", "unrecognized"] {
+        let request = json!({"messages":[{"role":role,"content":[{"text":"hello"}]}],
+        "toolConfig":{"tools":[
+            {"toolSpec":{"name":"first","inputSchema":{"json":{"type":"object"}}}},
+            {"cachePoint":{"type":"default"}},
+            {"toolSpec":{"name":"second","inputSchema":{"json":{"type":"object"}}}},
+            {"systemTool":{"name":"tool_search"}}
+        ]}});
+        let view = chat_view("bedrock", request);
+        assert_eq!(view.tool_count, 3);
+        assert!(!view.text_complete);
+    }
 }

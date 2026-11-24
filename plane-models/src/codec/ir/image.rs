@@ -27,6 +27,8 @@ pub enum ImageSize {
 pub struct ImageReq {
     pub op: ImageOp,
     pub model: String,
+    /// The caller expects an Imagen prediction with image bytes or a Cloud Storage object.
+    pub(crate) from_gemini_predict: bool,
     pub prompt: Option<String>,
     pub negative_prompt: Option<String>,
     pub n: Option<u32>,
@@ -126,8 +128,7 @@ impl crate::sdk::ir::facts::IrFacts for ImageReq {
     }
 }
 
-/// For per-image providers that return no usage object: what the gateway billed, from request params
-/// (priced by 1.3). Complements `usage` (token-metered models).
+/// A response reader that selects per-image billing records the number of delivered images here.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CostBasis {
     pub count: u32,

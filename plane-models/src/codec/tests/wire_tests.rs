@@ -6,10 +6,10 @@
 //! in the plane's own spelling already, so re-spelling it must give it back byte for byte.
 
 use crate::codec::json::{self, Extra, RawJson};
+use crate::codec::wire::read::Refused;
 use crate::codec::wire::{
     self, doc, document, put_bool, put_embedded, put_f64, put_i64, put_lexeme, put_null, put_num,
-    put_str, put_text, put_u64, read::Refused, respell, Arr, Canon, Clash, Json, Kind, NumOut, Obj,
-    Raw, Scratch,
+    put_str, put_text, put_u64, respell, Arr, Canon, Clash, Json, Kind, NumOut, Obj, Raw, Scratch,
 };
 use busbar_contract::spans::scan;
 
@@ -609,7 +609,7 @@ fn doc_panics_on_a_refused_document() {
 
 #[test]
 fn the_module_names_no_other_json_library() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/codec/wire");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/codec/ir/wire");
     let needle = ["serde", "_json::"].concat();
     for file in ["mod.rs", "read.rs", "write.rs", "canon.rs"] {
         let text = std::fs::read_to_string(dir.join(file)).expect("a source file");

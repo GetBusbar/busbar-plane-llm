@@ -2253,46 +2253,44 @@ fn write_response_maps_finish_reason_enum_values() {
 }
 
 #[test]
-fn stream_tool_call_index_u64_max_does_not_panic_or_wrap() {
-    let reader = OpenAiReader;
-    let mut st = crate::codec::ir::StreamDecodeState::default();
-    let evs = reader.read_response_events(
-        crate::codec::test_host::HOST,
-        "",
-        &serde_json::json!({
-            "id": "chatcmpl-ov",
-            "created": 1_700_000_000u64,
-            "model": "gpt-4o",
-            "choices": [{
-                "index": 0,
-                "delta": { "tool_calls": [{
-                    "index": u64::MAX,
-                    "id": "call_x",
-                    "function": { "name": "f", "arguments": "{}" }
-                }]},
-                "finish_reason": null
-            }]
-        }),
-        &mut st,
-    );
+fn stream_tool_call_rejects_missing_and_invalid_indices_without_aliasing_127() {
+    for invalid in [
+        None,
+        Some(serde_json::json!(-1)),
+        Some(serde_json::json!(0.5)),
+        Some(serde_json::json!(128)),
+        Some(serde_json::json!(u64::MAX)),
+        Some(serde_json::json!("127")),
+        Some(serde_json::Value::Null),
+    ] {
+        let reader = OpenAiReader;
+        let host = crate::codec::test_host::HOST;
+        let mut state = crate::codec::ir::StreamDecodeState::default();
+        let accepted = reader.read_response_events(
+            host,
+            "",
+            &serde_json::json!({"choices":[{"delta":{"tool_calls":[{
+                "index":127,"id":"call_127","function":{"name":"f","arguments":"{"}
+            }]}}]}),
+            &mut state,
+        );
+        assert!(accepted
+            .iter()
+            .any(|event| matches!(event, IrStreamEvent::BlockStart { .. })));
 
-    let start_idx = evs
-        .iter()
-        .find_map(|e| match e {
-            IrStreamEvent::BlockStart { index, .. } => Some(*index),
-            _ => None,
-        })
-        .expect("clamped tool-call still opens a block");
-    assert_eq!(start_idx, 0);
-
-    let delta_idx = evs.iter().find_map(|e| match e {
-        IrStreamEvent::BlockDelta {
-            index,
-            delta: IrDelta::InputJsonDelta(_),
-        } => Some(*index),
-        _ => None,
-    });
-    assert_eq!(delta_idx, Some(start_idx));
+        let mut next = serde_json::json!({"function":{"arguments":"wrong"}});
+        if let Some(index) = invalid {
+            next["index"] = index;
+        }
+        let events = reader.read_response_events(
+            host,
+            "",
+            &serde_json::json!({"choices":[{"delta":{"tool_calls":[next]}}]}),
+            &mut state,
+        );
+        assert!(matches!(events.as_slice(), [IrStreamEvent::Error(error)]
+            if error.provider_signal.as_deref().is_some_and(|signal| signal.contains("0 through 127"))));
+    }
 }
 
 #[test]
@@ -2309,7 +2307,7 @@ fn stream_tool_call_index_close_does_not_overflow_on_finish() {
             "choices": [{
                 "index": 0,
                 "delta": { "tool_calls": [{
-                    "index": u64::MAX,
+                    "index": MAX_TOOL_INDEX,
                     "id": "call_y",
                     "function": { "name": "g", "arguments": "{}" }
                 }]},
@@ -2722,41 +2720,29 @@ fn stream_tool_then_text_no_index_collision_and_stops_pair() {
 }
 
 #[test]
-fn stream_open_tools_is_capped() {
+fn stream_tool_budget_counts_legacy_open_and_modern_pending_together() {
     let reader = OpenAiReader;
-    let mut st = crate::codec::ir::StreamDecodeState::default();
-    let mut block_starts = 0usize;
-    for i in 0..(MAX_OPEN_TOOLS as u64 + 50) {
-        let evs = reader.read_response_events(
-            crate::codec::test_host::HOST,
-            "",
-            &serde_json::json!({
-                "id": "chatcmpl-cap",
-                "created": 1_700_000_000u64,
-                "model": "gpt-4o",
-                "choices": [{
-                    "index": 0,
-                    "delta": { "tool_calls": [{
-                        // Distinct indices, all within the clamp ceiling so the cap (not the
-                        // clamp) is what limits growth here.
-                        "index": i.min(MAX_TOOL_INDEX),
-                        "id": format!("call_{i}"),
-                        "function": { "name": "f", "arguments": "{}" }
-                    }]},
-                    "finish_reason": null
-                }]
-            }),
-            &mut st,
-        );
-        block_starts += evs
-            .iter()
-            .filter(|e| matches!(e, IrStreamEvent::BlockStart { .. }))
-            .count();
+    let host = crate::codec::test_host::HOST;
+    let mut state = crate::codec::ir::StreamDecodeState::default();
+    let legacy = serde_json::json!({"choices":[{"delta":{"function_call":{"name":"legacy"}}}]});
+    let events = reader.read_response_events(host, "", &legacy, &mut state);
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, IrStreamEvent::BlockStart { .. })));
+    for index in 0..MAX_TOOL_INDEX {
+        let pending = serde_json::json!({"choices":[{"delta":{"tool_calls":[{
+            "index":index, "function":{"name":"pending"}
+        }]}}]});
+        assert!(reader
+            .read_response_events(host, "", &pending, &mut state)
+            .is_empty());
     }
-
-    assert!(st.open_tools.len() <= MAX_OPEN_TOOLS);
-
-    assert!(block_starts <= MAX_OPEN_TOOLS);
+    let excess = serde_json::json!({"choices":[{"delta":{"tool_calls":[{
+        "index":MAX_TOOL_INDEX, "id":"call_excess","function":{"name":"excess"}
+    }]}}]});
+    let events = reader.read_response_events(host, "", &excess, &mut state);
+    assert!(matches!(events.as_slice(), [IrStreamEvent::Error(error)]
+        if error.provider_signal.as_deref().is_some_and(|signal| signal.contains("staging limit"))));
 }
 
 #[test]
@@ -3891,6 +3877,7 @@ fn test_n_gt_1_clamped_to_one_on_cross_protocol_egress() {
 
     fn prep() -> EgressPrep {
         EgressPrep {
+            ingress_audio_translation: false,
             thought_signature_fill: false,
             ingress_protocol: "openai",
             egress_requires_max_tokens: false,
@@ -4538,6 +4525,62 @@ fn write_request_stop_sequences_array_and_empty_omitted() {
 
 /// A structured-outputs / safety refusal arrives as `content: null` + `refusal: "..."` with
 /// `finish_reason: "stop"`.
+#[test]
+fn an_unknown_response_format_does_not_request_json_object() {
+    let body = serde_json::json!({"messages":[{"role":"user","content":"hi"}],
+        "response_format":{"type":"unrecognized"}});
+    let request = OpenAiReader.read_request(&body).unwrap();
+    assert!(request.response_format.is_none());
+}
+
+#[test]
+fn malformed_chat_messages_do_not_turn_into_empty_answers() {
+    for message in [
+        serde_json::json!(null),
+        serde_json::json!("scalar"),
+        serde_json::json!([]),
+    ] {
+        let body = serde_json::json!({"choices":[{"message":message,"finish_reason":"stop"}]});
+        assert!(OpenAiReader
+            .read_response(crate::codec::test_host::HOST, &body)
+            .is_err());
+    }
+}
+
+#[test]
+fn a_chat_refusal_content_part_promotes_only_an_ordinary_stop() {
+    for (finish, expected) in [
+        ("stop", crate::codec::ir::IrStopReason::Refusal),
+        ("length", crate::codec::ir::IrStopReason::MaxTokens),
+    ] {
+        let body = serde_json::json!({"choices":[{"message":{"role":"assistant","content":[
+            {"type":"refusal","refusal":"Declined"}
+        ]},"finish_reason":finish}]});
+        let response = OpenAiReader
+            .read_response(crate::codec::test_host::HOST, &body)
+            .unwrap();
+        assert_eq!(response.stop_reason, Some(expected));
+    }
+}
+
+#[test]
+fn a_chat_stream_reads_alternate_reasoning_after_an_empty_primary_field() {
+    let chunk = serde_json::json!({"choices":[{"index":0,"delta":{
+        "reasoning_content":"","reasoning":"alternate"
+    }}]});
+    let events = OpenAiReader.read_response_events(
+        crate::codec::test_host::HOST,
+        "",
+        &chunk,
+        &mut crate::codec::ir::StreamDecodeState::default(),
+    );
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, IrStreamEvent::BlockDelta {
+        delta:crate::codec::ir::IrDelta::ThinkingDelta(text), ..
+    } if text == "alternate")));
+}
+
 #[test]
 fn read_response_surfaces_a_refusal_as_text_and_promotes_the_stop_reason() {
     let body = serde_json::json!({
@@ -5461,13 +5504,21 @@ fn test_stream_inline_error_chunk_surfaces_ir_error() {
 /// bucket (the lane recovers via cooldown rather than being permanently penalized).
 #[test]
 fn test_stream_inline_error_class_derivation() {
-    let cases: [(serde_json::Value, StatusClass); 6] = [
+    let cases = [
         (
-            serde_json::json!({"error":{"type":"insufficient_quota"}}),
-            StatusClass::Billing,
+            serde_json::json!({"error":{"code":"invalid_api_key","type":"invalid_request_error"}}),
+            StatusClass::Auth,
         ),
         (
-            serde_json::json!({"error":{"type":"rate_limit_error","code":"insufficient_quota"}}),
+            serde_json::json!({"error":{"code":"invalid_api_key"}}),
+            StatusClass::Auth,
+        ),
+        (
+            serde_json::json!({"error":{"type":"invalid_request_error","code":"invalid_value"}}),
+            StatusClass::ClientError,
+        ),
+        (
+            serde_json::json!({"error":{"type":"insufficient_quota","code":"insufficient_quota"}}),
             StatusClass::Billing,
         ),
         (
@@ -5501,7 +5552,10 @@ fn test_stream_inline_error_class_derivation() {
         );
         match evs.as_slice() {
             [IrStreamEvent::Error(err)] => {
-                assert_eq!(err.class, expect, "wrong class for {chunk}: {evs:?}")
+                assert_eq!(err.class, expect, "wrong class for {chunk}: {evs:?}");
+                if let Some(code) = chunk["error"]["code"].as_str() {
+                    assert_eq!(err.provider_signal.as_deref(), Some(code));
+                }
             }
             other => panic!("expected one Error for {chunk}, got {other:?}"),
         }

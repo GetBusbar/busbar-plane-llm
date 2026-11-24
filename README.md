@@ -20,13 +20,13 @@ Configured under the `llm` module name.
 ## Build
 
 ```bash
-cargo build --release -p busbar-plane-models-plugin
+cargo build --release -p busbar-plane-models-plugin --features dropped-in
 ```
 
 ## Tests
 
 ```bash
-cargo build --locked -p busbar-plane-models-plugin
+cargo build --locked -p busbar-plane-models-plugin --features dropped-in
 case "$(uname -s)" in
   Darwin) plugin_image=libbusbar_plane_models_plugin.dylib ;;
   Linux) plugin_image=libbusbar_plane_models_plugin.so ;;

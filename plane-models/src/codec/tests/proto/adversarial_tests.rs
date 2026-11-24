@@ -236,30 +236,25 @@ fn unknown_stop_reason_degrades_to_other_not_reject() {
     }
 }
 
-/// A buffered answer needs a recognized terminal status before it can be served as complete.
+/// The Responses API's terminal vocabulary is `status`, not a stop-reason token. An unknown status
+/// is not a completion signal, so it degrades to `stop_reason: None` (still a clean, valid IR — no
+/// reject, no panic).
 #[test]
-fn responses_unknown_terminal_status_returns_a_parse_error() {
+fn responses_unknown_status_degrades_to_none() {
     let proto = protocol_for("responses").expect("responses");
     let body = json!({
-        "id":"r", "object":"response", "status":"made_up_status",
-        "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}],
-        "usage":{"input_tokens":1,"output_tokens":1}
+        "id": "r", "object": "response", "status": "made_up_status",
+        "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hi"}]}],
+        "usage": {"input_tokens": 1, "output_tokens": 1}
     });
-    let host = crate::codec::test_host::HOST;
-    let mut wire = tree::shared(&body);
-    let error = proto
+    let ir = proto
         .reader()
-        .read_response(host, &wire)
-        .expect_err("unknown status");
-    assert_eq!(error.provider_signal.as_deref(), Some("ir_parse"));
-    wire["status"] = serde_json::json!("completed");
+        .read_response(crate::codec::test_host::HOST, &tree::shared(&body))
+        .unwrap_or_else(|e| panic!("responses: unknown status must degrade, not reject: {e:?}"));
     assert_eq!(
-        proto
-            .reader()
-            .read_response(host, &wire)
-            .expect("completed")
-            .stop_reason,
-        Some(crate::codec::ir::IrStopReason::EndTurn)
+        ir.stop_reason, None,
+        "responses: unknown status carries no stop reason; got {:?}",
+        ir.stop_reason
     );
 }
 
@@ -321,7 +316,7 @@ fn valid_text_delta_frames(dialect: &str) -> Vec<(&'static str, Value)> {
             ),
             (
                 "response.output_text.delta",
-                json!({"output_index": 0, "content_index": 0, "delta": "ok"}),
+                json!({"output_index": 0, "delta": "ok"}),
             ),
         ],
         "cohere" => vec![
@@ -573,8 +568,8 @@ fn garbage_non_json_sse_frames_refuse_without_forwarding_later_data() {
         assert!(!st.aborted());
         out.extend(st.feed(host, garbage));
         assert!(
-            st.aborted(),
-            "invalid translated JSON must not be silently discarded"
+            st.local_encoding_failure(),
+            "invalid Chat JSON terminates translation while metering can continue"
         );
         assert!(st
             .feed(

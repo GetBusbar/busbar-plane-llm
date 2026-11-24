@@ -794,7 +794,47 @@ fn size_signal_and_projection_agree_on_tool_role_content() {
     assert_eq!(c.total_chars, 19);
 }
 
-// Kernel content-cap and grant delivery assertions require a real kernel session.
+/// LEGACY `crates/busbar-llm/src/engine/tests/hook_opt_in_projection_tests.rs::hook_content_uncapped_by_default_and_omits_whole_when_opted_in`,
+/// its plane half. The projection is UNLIMITED: a 200,000-character turn reaches the hook in full,
+/// byte for byte, and the size signal reports the same real total. The opt-in half (an operator cap
+/// that omitted over-cap content whole) has no 1.6.0 surface: core refuses `limits.hook_content_max_bytes`
+/// as an unknown key, so no deployment can narrow the projection, and any cut here is a fail-open
+/// regression of the grant.
+#[test]
+fn hook_content_is_uncapped_and_its_size_signal_is_the_real_total() {
+    let big = "x".repeat(200_000);
+    for dialect in ["openai", "anthropic"] {
+        let c = seen(
+            dialect,
+            json!({"messages": [{"role": "user", "content": big}]}),
+        );
+        let (system, messages) = prompt(&c);
+        assert_eq!(system, None, "{dialect}: no system was sent");
+        assert_eq!(
+            messages.len(),
+            1,
+            "{dialect}: the body is projected in FULL, never omitted"
+        );
+        assert_eq!(messages[0].0, "user");
+        assert_eq!(
+            messages[0].1.chars().count(),
+            200_000,
+            "{dialect}: content sent uncapped"
+        );
+        assert!(
+            messages[0].1 == big,
+            "{dialect}: the projected content is the caller's exact text"
+        );
+        assert_eq!(
+            c.total_chars, 200_000,
+            "{dialect}: the size signal reports the real total"
+        );
+        assert_eq!(c.message_count, 1, "{dialect}: one wire turn");
+    }
+}
+
+// Kernel grant delivery and access-amendment assertions require a real kernel session: core runs
+// the hooks (busbar-kernel plane_driver/port_hooks), so they are proven there, not on this port.
 
 /// LEGACY `crates/busbar-llm/src/engine/tests/lazy_body_tests.rs::ensure_ir_reads_the_body_through_the_ingress_reader`
 #[test]

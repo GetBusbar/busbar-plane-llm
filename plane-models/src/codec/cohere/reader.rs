@@ -24,7 +24,6 @@ static GRAMMAR: crate::codec::drops::Grammar = crate::codec::drops::Grammar {
         reroot: None,
     }),
     stream_keyed_by_event: false,
-    block_kinds: super::IR_BLOCK_KINDS,
     request_code_names: super::REQUEST_CODE_NAMES,
 };
 
@@ -204,10 +203,12 @@ impl ProtocolReader for CohereReader {
 
                 let mut msg_content = Vec::new();
                 let mut msg_origins = Vec::new();
+                let mut text_parts = Vec::new();
 
                 if role != crate::codec::ir::IrRole::Tool {
                     if let Some(content_val) = msg_val.get(keys::CONTENT) {
                         if content_val.is_str() {
+                            text_parts.push(Some(msg_content.len()));
                             {
                                 msg_origins.push(crate::codec::ir::IrBlockOrigin::at(
                                     &SOURCE_MESSAGE_CONTENT,
@@ -217,7 +218,8 @@ impl ProtocolReader for CohereReader {
                                 ))
                             };
                         } else if let Some(arr) = content_val.as_array() {
-                            for block_val in arr {
+                            text_parts.resize(arr.len(), None);
+                            for (part_index, block_val) in arr.iter().enumerate() {
                                 if let Some(block_obj) = block_val.is_object().then_some(block_val)
                                 {
                                     match block_obj.get(keys::TYPE).and_then(|t| t.as_str()) {
@@ -226,6 +228,8 @@ impl ProtocolReader for CohereReader {
                                                 block_obj.get(keys::TEXT).and_then(|t| t.as_str())
                                             {
                                                 {
+                                                    text_parts[part_index] =
+                                                        Some(msg_content.len());
                                                     msg_origins.push(
                                                         crate::codec::ir::IrBlockOrigin::at(
                                                             &SOURCE_MESSAGE_TEXT,
@@ -318,6 +322,9 @@ impl ProtocolReader for CohereReader {
                 if role == crate::codec::ir::IrRole::Assistant {
                     if let Some(plan) = msg_val.get(TOOL_PLAN).and_then(|p| p.as_str()) {
                         if !plan.is_empty() {
+                            for index in text_parts.iter_mut().flatten() {
+                                *index += 1;
+                            }
                             {
                                 msg_origins.insert(
                                     0,
@@ -346,6 +353,8 @@ impl ProtocolReader for CohereReader {
                             &mut msg_content,
                             cits,
                             &mut citation_budget,
+                            &text_parts,
+                            SOURCE_MESSAGE_CITATIONS.path,
                         )? {
                             msg_origins.push(crate::codec::ir::IrBlockOrigin::at(
                                 &SOURCE_MESSAGE_CITATIONS,
@@ -762,6 +771,11 @@ impl ProtocolReader for CohereReader {
 
                 if !state.text_block_open {
                     state.text_block_open = true;
+                    state.cohere_citations.content_index = data
+                        .get(keys::INDEX)
+                        .and_then(|index| index.as_i64())
+                        .and_then(|index| usize::try_from(index).ok());
+                    state.cohere_citations.block_start = state.cohere_citations.answer_chars;
                     let ti = cohere_text_ir_index(state);
                     state.block_origins.insert(
                         ti,
@@ -772,25 +786,25 @@ impl ProtocolReader for CohereReader {
                         block: crate::codec::ir::IrBlockMeta::Text,
                         refusal: false,
                     });
-                }
-                if let Some(text) = data
-                    .get(keys::DELTA)
-                    .and_then(|delta| delta.get(keys::MESSAGE))
-                    .and_then(|message| message.get(keys::CONTENT))
-                    .filter(|content| {
-                        content
-                            .get(keys::TYPE)
-                            .and_then(|kind| kind.as_str())
-                            .is_none_or(|kind| kind == keys::TEXT)
-                    })
-                    .and_then(|content| content.get(keys::TEXT))
-                    .and_then(|text| text.as_str())
-                    .filter(|text| !text.is_empty())
-                {
-                    out.push(IrStreamEvent::BlockDelta {
-                        index: cohere_text_ir_index(state),
-                        delta: crate::codec::ir::IrDelta::TextDelta(text.to_string()),
-                    });
+                    if let Some(text) = data
+                        .get(keys::DELTA)
+                        .and_then(|delta| delta.get(keys::MESSAGE))
+                        .and_then(|message| message.get(keys::CONTENT))
+                        .filter(|content| {
+                            content
+                                .get(keys::TYPE)
+                                .and_then(|kind| kind.as_str())
+                                .is_none_or(|kind| kind == keys::TEXT)
+                        })
+                        .and_then(|content| content.get(keys::TEXT))
+                        .and_then(|text| text.as_str())
+                        .filter(|text| !text.is_empty())
+                    {
+                        out.push(IrStreamEvent::BlockDelta {
+                            index: ti,
+                            delta: crate::codec::ir::IrDelta::TextDelta(text.to_owned()),
+                        });
+                    }
                 }
             }
             ET_CONTENT_DELTA if !state.text_block_closed => {
@@ -799,6 +813,11 @@ impl ProtocolReader for CohereReader {
                 let text_idx = cohere_text_ir_index(state);
                 if !state.text_block_open {
                     state.text_block_open = true;
+                    state.cohere_citations.content_index = data
+                        .get(keys::INDEX)
+                        .and_then(|index| index.as_i64())
+                        .and_then(|index| usize::try_from(index).ok());
+                    state.cohere_citations.block_start = state.cohere_citations.answer_chars;
                     state.block_origins.insert(
                         text_idx,
                         crate::codec::ir::IrBlockOrigin::at(&SOURCE_STREAM_TEXT_DELTA),
@@ -1042,19 +1061,69 @@ impl ProtocolReader for CohereReader {
                     .and_then(|d| d.get(keys::MESSAGE))
                     .and_then(|m| m.get(keys::CITATIONS))
                 {
-                    if raw
+                    let entries = raw
                         .as_array()
-                        .is_some_and(|citations| citations.len() > MAX_COHERE_CITATIONS)
-                    {
-                        return vec![IrStreamEvent::Error(ir_parse_error())];
+                        .into_iter()
+                        .flat_map(|array| array.iter())
+                        .chain(raw.is_object().then_some(raw));
+                    let mut citations = Vec::new();
+                    for entry in entries {
+                        let kind = entry.get(keys::TYPE);
+                        let content_index = entry.get(CITATION_CONTENT_INDEX).map(|index| {
+                            index.as_i64().and_then(|index| usize::try_from(index).ok())
+                        });
+                        if kind.is_some_and(|kind| kind.as_str() != Some("TEXT_CONTENT"))
+                            || !state.text_block_open
+                            || state.thinking_block_open
+                            || content_index.is_some_and(|index| {
+                                index.is_none() || index != state.cohere_citations.content_index
+                            })
+                        {
+                            note_citation_drop(SOURCE_STREAM_CITATIONS,
+                                "dropping a Cohere streamed citation without a matching open visible text block");
+                            continue;
+                        }
+                        let Some(mut citation) = read_cohere_citation(entry) else {
+                            continue;
+                        };
+                        let text_len = state.cohere_citations.answer_chars
+                            - state.cohere_citations.block_start;
+                        if content_index.is_some() && text_len == 0 {
+                            clear_cohere_citation_span(&mut citation);
+                        } else if let Some((start, end)) =
+                            citation.start_index.zip(citation.end_index)
+                        {
+                            let base = if content_index.is_some() {
+                                0
+                            } else {
+                                state.cohere_citations.block_start
+                            };
+                            if start < base || end < start || end > base.saturating_add(text_len) {
+                                note_citation_drop(SOURCE_STREAM_CITATIONS,
+                                    "dropping a Cohere streamed citation whose span is outside the open visible text block");
+                                continue;
+                            }
+                            citation.start_index = Some(start - base);
+                            citation.end_index = Some(end - base);
+                        }
+                        set_cohere_answer_start(&mut citation, state.cohere_citations.block_start);
+                        note_cohere_citation_projection(
+                            &citation,
+                            SOURCE_STREAM_CITATIONS,
+                            text_len > 0,
+                        );
+                        if let Err(error) =
+                            charge_cohere_citation(&mut state.cohere_citations.budget, &citation, 1)
+                        {
+                            return vec![IrStreamEvent::Error(error)];
+                        }
+                        push_cohere_citation(&mut citations, citation);
                     }
-                    let citations = if raw.is_array() {
-                        super::read_cohere_citations(raw)
-                    } else {
-                        super::read_cohere_citations(&Value::from(vec![raw.clone()]))
-                    };
-                    if let Err(error) = state.cohere_citations.attach(citations, &mut out) {
-                        return vec![IrStreamEvent::Error(error)];
+                    if !citations.is_empty() {
+                        out.push(IrStreamEvent::BlockDelta {
+                            index: state.text_index.unwrap_or(0),
+                            delta: crate::codec::ir::IrDelta::CitationsDelta(citations),
+                        });
                     }
                 }
             }
@@ -1063,8 +1132,17 @@ impl ProtocolReader for CohereReader {
 
             _ => {}
         }
-        if let Err(error) = state.cohere_citations.record(&out) {
-            return vec![IrStreamEvent::Error(error)];
+        for event in &out {
+            if let IrStreamEvent::BlockDelta {
+                delta: crate::codec::ir::IrDelta::TextDelta(text),
+                ..
+            } = event
+            {
+                state.cohere_citations.answer_chars = state
+                    .cohere_citations
+                    .answer_chars
+                    .saturating_add(text.chars().count() as i64);
+            }
         }
         out
     }
@@ -1131,13 +1209,16 @@ impl ProtocolReader for CohereReader {
             .map(super::read_cohere_citations)
             .unwrap_or_default();
 
+        let mut text_parts = Vec::new();
         if let Some(content_arr) = message_val.get(keys::CONTENT).and_then(|c| c.as_array()) {
-            for block_val in content_arr {
+            text_parts.resize(content_arr.len(), None);
+            for (part_index, block_val) in content_arr.iter().enumerate() {
                 if let Some(block_obj) = block_val.is_object().then_some(block_val) {
                     match block_obj.get(keys::TYPE).and_then(|t| t.as_str()) {
                         Some(keys::TEXT) => {
                             if let Some(text) = block_obj.get(keys::TEXT).and_then(|t| t.as_str()) {
                                 {
+                                    text_parts[part_index] = Some(content.len());
                                     block_origins.response.push(
                                         crate::codec::ir::IrBlockOrigin::at(&SOURCE_RESPONSE_TEXT),
                                     );
@@ -1180,7 +1261,13 @@ impl ProtocolReader for CohereReader {
             }
         }
 
-        if super::attach_cohere_citations(&mut content, response_citations, &mut citation_budget)? {
+        if super::attach_cohere_citations(
+            &mut content,
+            response_citations,
+            &mut citation_budget,
+            &text_parts,
+            SOURCE_RESPONSE_CITATIONS.path,
+        )? {
             block_origins
                 .response
                 .push(crate::codec::ir::IrBlockOrigin::at(

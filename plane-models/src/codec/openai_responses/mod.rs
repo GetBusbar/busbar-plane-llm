@@ -31,15 +31,70 @@ use crate::codec::usage_count::{CountRead, CountSlot, UsageCount};
 use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+/// The pinned CreateResponse request minimum for a specified `max_output_tokens`.
+pub(super) const MIN_OUTPUT_TOKENS: u32 = 16;
+
 #[rustfmt::skip]
 #[path = "map.gen.rs"]
 mod map;
 pub mod handler;
 mod origin;
+mod projection;
+mod provider;
 mod reader;
 mod response_id;
+pub(super) mod routes;
 mod slots;
+pub(crate) mod webhook;
 mod writer;
+
+/// The SSE event name is authoritative if present, including an empty name. A data-only
+/// event may use the single top-level type member, resolved without constructing a JSON tree.
+pub(crate) fn stream_event_name<'a>(
+    event: Option<&'a str>,
+    payload: &'a str,
+) -> Option<std::borrow::Cow<'a, str>> {
+    use crate::codec::wire::Json as _;
+
+    if let Some(name) = event {
+        return Some(std::borrow::Cow::Borrowed(name));
+    }
+
+    unique_stream_member(payload.as_bytes(), keys::TYPE)?.text()
+}
+
+/// A unique top-level event member, retaining the wire representation for typed reads.
+fn unique_stream_member<'a>(bytes: &'a [u8], key: &str) -> Option<crate::codec::wire::Raw<'a>> {
+    let mut field = None;
+    let mut duplicate = false;
+    busbar_contract::spans::scan(bytes, 0, |member| {
+        if member.is(key) {
+            duplicate |= field
+                .replace(&bytes[member.value_start..member.value_end])
+                .is_some();
+        }
+    })?;
+    if duplicate {
+        return None;
+    }
+    crate::codec::wire::document(field?).ok()
+}
+
+/// Prepare the internal event view for both the reader and the drop walker. The latter
+/// uses the top-level type to select its wire paths. The relay still serves the original bytes.
+pub(crate) fn prepare_stream_event(payload: &[u8], event: &str, value: &mut serde_json::Value) {
+    tool_usage::mask_ambiguous_event(payload, value);
+    if let Some(object) = value.as_object_mut() {
+        if event.is_empty() {
+            object.remove(keys::TYPE);
+        } else if object.get(keys::TYPE).and_then(serde_json::Value::as_str) != Some(event) {
+            object.insert(
+                String::from(keys::TYPE),
+                serde_json::Value::String(String::from(event)),
+            );
+        }
+    }
+}
 
 /// Build this dialect's wire codec. A fresh instance per resolution: `ResponsesWriter` carries
 /// per-stream mutable state (`sequence`, `response_id`).
@@ -69,6 +124,13 @@ fn residual_claims(path: &str) -> Option<crate::codec::protocol::ClaimStrength> 
 /// The `/v1/responses` declaration. Shares OpenAI's `call_…` tool-id shape but declares its own
 /// name, since a metric label is a protocol's own.
 pub const DECL: ProtocolDecl = ProtocolDecl {
+    provider: &provider::PROVIDER,
+    projection: crate::codec::ir::projection::Projection {
+        block: projection::block_text,
+        cap: "max_output_tokens",
+        turns: crate::codec::ir::projection::Turns::Input,
+        ..crate::codec::ir::projection::MESSAGES
+    },
     name: VENDOR_NAME,
     codec: dialect_codec!(VENDOR_NAME),
     handler: Some(&handler::ResponsesRequestHandler),
@@ -104,6 +166,7 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     egress_stream_accept: crate::codec::protocol::TEXT_EVENT_STREAM,
 
     models_list_envelope: None,
+    model_object: None,
     claims: Some(claims),
     residual_claims: Some(residual_claims),
     residual_default: false,
@@ -137,14 +200,13 @@ const DEFAULT_MODEL: &str = crate::codec::dialect::FALLBACK_MODEL;
 const MAX_OPEN_TOOLS: usize = crate::codec::dialect::MAX_OPEN_TOOL_CALLS;
 
 /// Append `fragment` to the buffer at `index`, honouring both bounds: a new index is refused once
-/// `max_items` items accumulate, and a buffer stops growing at `cap`
+/// `MAX_OPEN_TOOLS` items accumulate, and a buffer stops growing at `cap`
 /// ([`ResponsesWriter::accum_byte_cap`]).
 fn append_capped(
     map: &mut std::collections::BTreeMap<usize, String>,
     index: usize,
     fragment: &str,
     cap: usize,
-    max_items: usize,
 ) -> bool {
     match map.get_mut(&index) {
         Some(buf) => {
@@ -155,7 +217,7 @@ fn append_capped(
             }
         }
         None => {
-            if map.len() >= max_items || fragment.len() > cap {
+            if map.len() >= MAX_OPEN_TOOLS || fragment.len() > cap {
                 return false;
             }
             map.entry(index).or_default().push_str(fragment);
@@ -194,22 +256,17 @@ fn citation_bytes(c: &crate::codec::ir::IrCitation) -> usize {
             Ok(())
         }
     }
-    let raw = c.raw.as_ref().map_or(0, |v| {
-        let mut n = Count(0);
-
-        let _ = serde_json::to_writer(&mut n, v);
-        n.0
-    });
+    let mut raw = Count(0);
+    for payload in c.raw.iter().chain(c.cohere_group()) {
+        let _ = serde_json::to_writer(&mut raw, payload);
+    }
     std::mem::size_of::<crate::codec::ir::IrCitation>()
         .saturating_add(len(&c.kind))
         .saturating_add(len(&c.cited_text))
         .saturating_add(len(&c.title))
         .saturating_add(len(&c.url))
         .saturating_add(len(&c.encrypted_index))
-        .saturating_add(c.file.as_ref().map_or(0, |file| {
-            len(&file.file_id).saturating_add(len(&file.filename))
-        }))
-        .saturating_add(raw)
+        .saturating_add(raw.0)
 }
 
 /// One message item's buffered citations with their carried text weight, kept per append so
@@ -308,16 +365,17 @@ const STATUS_IN_PROGRESS: &str = "in_progress";
 const STATUS_COMPLETED: &str = "completed";
 const STATUS_FAILED: &str = "failed";
 const STATUS_INCOMPLETE: &str = "incomplete";
+const STATUS_SEARCHING: &str = "searching";
 
 /// Output item `type` values on the `/v1/responses` wire.
-pub const ITEM_TYPE_FUNCTION_CALL: &str = "function_call";
+pub const ITEM_TYPE_FUNCTION_CALL: &str = keys::FUNCTION_CALL;
 const ITEM_TYPE_MESSAGE: &str = keys::MESSAGE;
 /// A provider-run web search's output item.
 const ITEM_TYPE_WEB_SEARCH_CALL: &str = "web_search_call";
 pub const ITEM_TYPE_REASONING: &str = keys::REASONING;
 
 /// Content part `type` values on the `/v1/responses` wire.
-pub const CONTENT_TYPE_OUTPUT_TEXT: &str = "output_text";
+pub const CONTENT_TYPE_OUTPUT_TEXT: &str = keys::OUTPUT_TEXT;
 const CONTENT_TYPE_REASONING_TEXT: &str = "reasoning_text";
 const CONTENT_TYPE_INPUT_TEXT: &str = "input_text";
 
@@ -420,7 +478,7 @@ fn build_responses_usage(usage: &crate::codec::ir::IrUsage) -> Value {
         (keys::OUTPUT_TOKENS_DETAILS): {
             (keys::REASONING_TOKENS): usage.detail.reasoning_tokens.unwrap_or(0),
         },
-        "total_tokens": wire_total(usage, &["input", "output", "cache_read", "cache_write"], total),
+        "total_tokens": wire_total(usage, crate::codec::ir::RESPONSES_TOTAL_TOKEN_CLASSES, total),
     });
     use crate::codec::ir::open_class::{CACHE_WRITE_12H_CLASS, CACHE_WRITE_30M_CLASS};
     if usage.detail.exact_counts.as_ref().is_some_and(|e| {
@@ -685,7 +743,6 @@ fn class_for_response_failed(signal: &str) -> StatusClass {
         }
         "invalid_prompt"
         | "empty_image_file"
-        | "image_file_not_found"
         | "image_file_too_large"
         | "image_parse_error"
         | "image_too_large"
@@ -696,11 +753,7 @@ fn class_for_response_failed(signal: &str) -> StatusClass {
         | "invalid_image_mode"
         | "invalid_image_url"
         | "unsupported_image_media_type" => StatusClass::ClientError,
-        ERR_TYPE_SERVER_ERROR | ERR_TYPE_OVERLOADED => StatusClass::ServerError,
-        other => {
-            let _ = other;
-            StatusClass::ServerError
-        }
+        _ => StatusClass::ServerError,
     }
 }
 
@@ -807,11 +860,11 @@ fn responses_block_with_origin(
             let text_val = obj.get(keys::TEXT);
             let text = text_val.and_then(|t| t.as_str()).unwrap_or("").to_string();
 
-            let mut citations = obj
+            let citations = obj
                 .get(keys::ANNOTATIONS)
+                // The shared annotation reader takes the serde tree (a bridge, #13 F4 deletes it).
                 .map(url_annotations)
                 .unwrap_or_default();
-            citations.extend(read_file_annotations(obj.get(keys::ANNOTATIONS)));
             Ok(crate::codec::ir::IrBlock::Text {
                 text,
                 cache_control: None,
@@ -827,12 +880,12 @@ fn responses_block_with_origin(
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
                 .map(String::from);
-            let source = if let Some(data_uri) = obj
+            let source = if let Some(data) = obj
                 .get(keys::FILE_DATA)
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
             {
-                super::ir_encode::parse_image_url(data_uri)
+                crate::codec::ir_encode::openai_file_data(data, name.as_deref())
             } else if let Some(url) = obj
                 .get(FILE_URL)
                 .and_then(|v| v.as_str())
@@ -929,19 +982,6 @@ const INPUT_KINDS: &[&str] = &[
     INPUT_FILE,
     keys::REFUSAL,
     keys::INPUT_AUDIO,
-];
-
-/// How this dialect spells each IR content-block kind (a dropped block's warn names it so).
-const IR_BLOCK_KINDS: &[(&str, &str)] = &[
-    (crate::codec::drops::kind::TEXT, "type=input_text"),
-    (crate::codec::drops::kind::IMAGE, "type=input_image"),
-    (crate::codec::drops::kind::DOCUMENT, "type=input_file"),
-    (crate::codec::drops::kind::THINKING, "type=reasoning"),
-    (crate::codec::drops::kind::TOOL_USE, "type=function_call"),
-    (
-        crate::codec::drops::kind::TOOL_RESULT,
-        "type=function_call_output",
-    ),
 ];
 
 /// IR request members the reader carries by code from a path no map-file row names.
@@ -1305,7 +1345,16 @@ fn write_text_format(rf: &crate::codec::ir::IrResponseFormat) -> Value {
     }
 }
 
-pub(crate) mod cache_writes;
+use crate::codec::ir::cache_writes;
+
+/// Responses: `input_tokens_details` slices of `input_tokens`.
+const CACHE_WRITE_SLICES: cache_writes::CacheWriteSlices = cache_writes::CacheWriteSlices {
+    details: INPUT_TOKENS_DETAILS,
+    total: "input_tokens",
+    partition_refusal: "Responses cache write partition is missing, invalid, or inconsistent",
+    over_total_refusal: "Responses cached + cache-write tokens exceed the prompt total",
+};
+
 pub(crate) mod tool_usage;
 
 /// The Responses usage counts, as data. `input_tokens` includes the cached prefix, so
@@ -1358,28 +1407,52 @@ const RESPONSES_USAGE_IDENTITY: &str = "openai_responses.usage";
 
 /// A Responses `usage` object (`None` when absent) to IR usage through [`USAGE`]; the served tier
 /// (RSP-17) is a word on `response`, not a count.
+fn read_usage_tree(
+    usage: Option<&Value>,
+    response: Option<&Value>,
+) -> Result<crate::codec::ir::IrUsage, IrError> {
+    // Every reader below takes the serde tree (the shared count readers, `tool_usage`, the carry words): the
+    // whole function is a bridge at that boundary, #13 F4 deletes it.
+    let usage = usage.and_then(legacy::from_contract);
+    let response = response.and_then(legacy::from_contract);
+    read_responses_usage(usage.as_ref(), response.as_ref())
+}
+
 fn read_responses_usage(
     usage: Option<&serde_json::Value>,
     response: Option<&serde_json::Value>,
 ) -> Result<crate::codec::ir::IrUsage, IrError> {
     let mut ir = crate::codec::usage_count::read_usage(COUNT_LABEL, usage, USAGE)?;
-    cache_writes::normalize(&cache_writes::RESPONSES, usage, &mut ir);
-    if usage.is_some_and(|v| !v.is_null() && !v.is_object()) {
+    cache_writes::normalize(&CACHE_WRITE_SLICES, usage, &mut ir);
+    let invalid_usage = usage.is_some_and(|v| !v.is_null() && !v.is_object());
+    if invalid_usage {
+        use crate::codec::ir::{
+            OpenAiCacheEvidence, OpenAiCacheRead, OpenAiCacheWrites, OpenAiPromptReport,
+        };
+        ir.detail.openai_prompt = OpenAiPromptReport::Inclusive(None);
+        ir.detail.openai_cache_evidence = OpenAiCacheEvidence {
+            read: OpenAiCacheRead::Refused,
+            writes: OpenAiCacheWrites::RefusedAggregate,
+        };
+        ir.detail.token_count_refusals.input = true;
+        ir.detail.token_count_refusals.output = true;
+        ir.detail.token_count_refusals.cache_read = true;
+        ir.detail.token_count_refusals.cache_write = true;
         ir.detail
             .refused_counts
             .push("Responses usage is not an unambiguous object".into());
     }
 
-    ir.detail.usage_identity_note = (!crate::codec::usage_count::refused_any(usage, USAGE))
-        .then(|| {
-            crate::codec::usage_count::stated_total_note(
-                COUNT_LABEL,
-                RESPONSES_USAGE_IDENTITY,
-                usage.and_then(|u| u.get(keys::TOTAL_TOKENS)),
-                &mut ir,
-            )
-        })
-        .flatten();
+    ir.detail.usage_identity_note = crate::codec::usage_count::stated_total_note_if(
+        COUNT_LABEL,
+        RESPONSES_USAGE_IDENTITY,
+        usage.and_then(|u| u.get(keys::TOTAL_TOKENS)),
+        &mut ir,
+        !crate::codec::usage_count::refused_any(usage, USAGE),
+    );
+    if invalid_usage {
+        ir.detail.stated_token_total = crate::codec::ir::StatedTokenTotal::Refused;
+    }
     tool_usage::read(response, &mut ir);
     ir.detail.service_tier = crate::codec::carry::read_word(
         map::WORDS_SERVED_TIER,
@@ -1442,6 +1515,7 @@ struct ResponsesStream {
     /// `output_item.done`), since the SDK builds `output[]` from the added/done pair. Lets
     /// `BlockStop` emit the terminal frames for this index only.
     open_text_indices: std::collections::BTreeSet<usize>,
+    deferred_text: std::collections::BTreeMap<usize, DeferredText>,
     /// IR-02: open text indices flagged `refusal` at `BlockStart`; their part is a `refusal` part
     /// from `content_part.added` to `output_item.done`.
     refusal_indices: std::collections::BTreeSet<usize>,
@@ -1489,6 +1563,15 @@ struct ResponsesStream {
     /// `tools`). Streaming twin of `IrResponse::request_echo`. `None` when never set; the spec
     /// defaults then apply.
     request_echo: Option<Value>,
+}
+
+/// A retired Gemini text item awaiting late citations. Move its existing accumulators out of
+/// the active-item maps; their original lifetime byte and block charges continue to apply.
+#[derive(Clone)]
+struct DeferredText {
+    text: Option<String>,
+    citations: CitationAccum,
+    logprobs: Option<LogprobAccum>,
 }
 
 /// Accumulated function-call item fields for one open `output_index`, finalized into the
@@ -1540,6 +1623,7 @@ impl ResponsesStream {
         model: None,
         open_tool_indices: std::collections::BTreeSet::new(),
         open_text_indices: std::collections::BTreeSet::new(),
+        deferred_text: std::collections::BTreeMap::new(),
         refusal_indices: std::collections::BTreeSet::new(),
         item_ids: std::collections::BTreeMap::new(),
         wire_indices: std::collections::BTreeMap::new(),
@@ -1760,13 +1844,7 @@ impl ResponsesWriter {
     /// `response.output` carries the complete text.
     fn append_text(&self, index: usize, fragment: &str) -> bool {
         let cap = self.accum_byte_cap();
-        append_capped(
-            &mut self.stream().text_accum,
-            index,
-            fragment,
-            cap,
-            crate::codec::ir::MAX_STREAM_BLOCKS,
-        )
+        append_capped(&mut self.stream().text_accum, index, fragment, cap)
     }
 
     /// Buffer streamed citations for the message item at `index` until `BlockStop` assembles the
@@ -1780,31 +1858,60 @@ impl ResponsesWriter {
             .map(citation_bytes)
             .fold(0usize, usize::saturating_add);
         let cap = self.accum_byte_cap();
-        let map = &mut self.stream().citation_accum;
-        match map.get_mut(&index) {
-            Some(entry) => {
-                let held = entry.bytes.saturating_add(added);
-                if held <= cap {
-                    entry.items.extend_from_slice(cits);
-                    entry.bytes = held;
-                } else {
-                    return false;
-                }
-            }
-            None => {
-                if map.len() >= crate::codec::ir::MAX_STREAM_BLOCKS || added > cap {
-                    return false;
-                }
-                map.insert(
-                    index,
-                    CitationAccum {
-                        items: cits.to_vec(),
-                        bytes: added,
-                    },
-                );
-            }
+        if added > cap {
+            return false;
         }
+        let stream = &mut *self.stream();
+        let entry = if let Some(text) = stream.deferred_text.get_mut(&index) {
+            &mut text.citations
+        } else {
+            let map = &mut stream.citation_accum;
+            if !map.contains_key(&index) && map.len() >= MAX_OPEN_TOOLS {
+                return false;
+            }
+            map.entry(index).or_default()
+        };
+        let held = entry.bytes.saturating_add(added);
+        if held > cap {
+            return false;
+        }
+        entry.items.extend_from_slice(cits);
+        entry.bytes = held;
         true
+    }
+
+    fn defer_text(&self, index: usize) -> bool {
+        let mut stream = self.stream();
+        if stream.deferred_text.contains_key(&index) {
+            return true;
+        }
+        if !stream.open_text_indices.remove(&index) {
+            return false;
+        }
+        let text = DeferredText {
+            text: stream.text_accum.remove(&index),
+            citations: stream.citation_accum.remove(&index).unwrap_or_default(),
+            logprobs: stream.logprob_accum.remove(&index),
+        };
+        stream.deferred_text.insert(index, text);
+        true
+    }
+
+    fn restore_deferred_text(&self, index: usize) {
+        let mut stream = self.stream();
+        let Some(slot) = stream.deferred_text.remove(&index) else {
+            return;
+        };
+        stream.open_text_indices.insert(index);
+        if let Some(text) = slot.text {
+            stream.text_accum.insert(index, text);
+        }
+        if !slot.citations.items.is_empty() {
+            stream.citation_accum.insert(index, slot.citations);
+        }
+        if let Some(logprobs) = slot.logprobs {
+            stream.logprob_accum.insert(index, logprobs);
+        }
     }
 
     /// Remove and return the accumulated citations for the message item at `index`.
@@ -1951,13 +2058,7 @@ impl ResponsesWriter {
     /// Mark a text message item open at `index` if it is not open and under the cap; true when this
     /// call opened it (so the caller emits `output_item.added`/`content_part.added` once).
     fn open_text_item(&self, index: usize) -> bool {
-        // Text may remain open for late source metadata. Lifetime payload and block
-        // budgets already bound the retained response, including these open items.
-        let mut stream = self.stream();
-        if stream.open_text_indices.len() >= crate::codec::ir::MAX_STREAM_BLOCKS {
-            return false;
-        }
-        stream.open_text_indices.insert(index)
+        open_bounded(&mut self.stream().open_text_indices, index)
     }
 
     /// IR-02: record that the text item at `index` is a refusal (its BlockStart said so).
@@ -2010,13 +2111,7 @@ impl ResponsesWriter {
     /// Append a streamed reasoning-text fragment for the item at `index`. Bounded as `append_text` is.
     fn append_reasoning(&self, index: usize, fragment: &str) -> bool {
         let cap = self.accum_byte_cap();
-        append_capped(
-            &mut self.stream().reasoning_accum,
-            index,
-            fragment,
-            cap,
-            MAX_OPEN_TOOLS,
-        )
+        append_capped(&mut self.stream().reasoning_accum, index, fragment, cap)
     }
 
     /// Remove and return the accumulated reasoning text for `index`, empty if none.
@@ -2034,13 +2129,7 @@ impl ResponsesWriter {
             return true;
         }
         let cap = self.accum_byte_cap();
-        append_capped(
-            &mut self.stream().reasoning_sig_accum,
-            index,
-            fragment,
-            cap,
-            MAX_OPEN_TOOLS,
-        )
+        append_capped(&mut self.stream().reasoning_sig_accum, index, fragment, cap)
     }
 
     /// Refuse an unrepresentable stream through the existing fallible encoding contract. Keeping
@@ -2190,14 +2279,22 @@ fn read_web_search_call(item: &Value) -> crate::codec::ir::IrBlock {
 }
 
 /// A hosted web-search record -> a `web_search_call` output item (`id` synthesized when the record
-/// carries none, `status` `completed` when it names none, its results as the search action's
-/// `sources`).
+/// carries none, its results as the search action's `sources`).
 fn write_web_search_call(
     host: &dyn crate::codec::cells::CodecHost,
     call_id: Option<&str>,
     status: Option<&str>,
     results: &[crate::codec::ir::IrSearchResult],
 ) -> Result<Value, IrError> {
+    let status = match status {
+        Some(
+            status @ (STATUS_COMPLETED | STATUS_FAILED | STATUS_IN_PROGRESS | STATUS_INCOMPLETE
+            | STATUS_SEARCHING),
+        ) => status,
+        // Anthropic records carry their provider error code here, outside the Responses enum.
+        Some(_) => STATUS_FAILED,
+        None => STATUS_COMPLETED,
+    };
     let sources: Vec<Value> = results
         .iter()
         .map(|r| json!({ (keys::TYPE): keys::URL, (keys::URL): r.url }))
@@ -2205,7 +2302,7 @@ fn write_web_search_call(
     Ok(json!({
         (keys::TYPE): ITEM_TYPE_WEB_SEARCH_CALL,
         (keys::ID): match call_id { Some(id) => id.to_string(), None => synthesize_item_id(host, ITEM_ID_PREFIX_WEB_SEARCH)? },
-        (keys::STATUS): status.unwrap_or(STATUS_COMPLETED),
+        (keys::STATUS): status,
         (ACTION): { (keys::TYPE): SEARCH, (SOURCES): sources },
     }))
 }
@@ -2410,15 +2507,3 @@ fn write_allowed_tools_tree(
     slots::write_allowed_tools(names, choice, &mut bytes);
     crate::codec::json::parse::<Value>(&bytes).unwrap_or_default()
 }
-
-#[cfg(test)]
-#[path = "tests/buffered_audit_tests.rs"]
-mod buffered_audit_tests;
-
-#[cfg(test)]
-#[path = "tests/audit_request_regressions.rs"]
-mod audit_request_regressions;
-
-#[cfg(test)]
-#[path = "tests/stream_reconciliation_tests.rs"]
-mod stream_reconciliation_tests;

@@ -126,7 +126,7 @@ fn representable_citation(c: &crate::codec::ir::IrCitation, response: bool) -> O
     let mut obj = Map::new();
     let kind = c.kind.as_deref().unwrap_or(CITATION_TYPE_WEB_SEARCH);
     obj.insert(keys::TYPE, json!(kind));
-    obj.insert(super::CITED_TEXT, json!(c.cited_text.as_ref()?));
+    let cited_text = c.cited_text.as_ref()?;
     match kind {
         CITATION_TYPE_PAGE => document_location(
             c,
@@ -154,6 +154,7 @@ fn representable_citation(c: &crate::codec::ir::IrCitation, response: bool) -> O
             obj.insert(super::END_BLOCK_INDEX, json!(end));
         }
         CITATION_TYPE_WEB_SEARCH => {
+            let encrypted_index = c.encrypted_index.as_ref()?;
             if c.title
                 .as_ref()
                 .is_some_and(|title| title.chars().count() > 512 || (!response && title.is_empty()))
@@ -166,7 +167,7 @@ fn representable_citation(c: &crate::codec::ir::IrCitation, response: bool) -> O
             }
             obj.insert(keys::URL, json!(url));
             obj.insert(keys::TITLE, json!(c.title));
-            obj.insert(super::ENCRYPTED_INDEX, json!(c.encrypted_index.as_ref()?));
+            obj.insert(super::ENCRYPTED_INDEX, json!(encrypted_index));
         }
         CITATION_TYPE_CHAR => document_location(
             c,
@@ -177,6 +178,7 @@ fn representable_citation(c: &crate::codec::ir::IrCitation, response: bool) -> O
         )?,
         _ => return None,
     }
+    obj.insert(super::CITED_TEXT, json!(cited_text));
     Some(Value::from(obj))
 }
 

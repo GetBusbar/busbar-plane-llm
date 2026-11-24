@@ -14,6 +14,11 @@ fn hop<'a>(ingress: &str, egress: &'static str, body: &Value, raw: &'a [u8]) -> 
     translate_request(
         &SevensHost,
         ingress,
+        if ingress == "anthropic" {
+            "/v1/messages"
+        } else {
+            "/v1/chat/completions"
+        },
         OpVerb::CHAT,
         FarShape {
             dialect: egress,

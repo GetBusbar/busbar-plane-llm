@@ -910,17 +910,12 @@ fn test_write_response_event_text_block_start_emits_no_frame() {
          its first contentBlockDelta"
     );
 
-    let stop = writer
+    assert!(writer
         .write_response_event(
             crate::codec::test_host::HOST,
             &IrStreamEvent::BlockStop { index: 0 },
         )
-        .expect("a text BlockStop must still emit a contentBlockStop");
-    assert_eq!(stop.0, "contentBlockStop");
-    assert_eq!(
-        stop.1.get("contentBlockIndex").and_then(|i| i.as_u64()),
-        Some(0)
-    );
+        .is_none());
 }
 
 /// A mid-stream Bedrock exception event (`internalServerException` etc.)
@@ -3913,14 +3908,6 @@ fn test_stream_reasoning_content_round_trips() {
          contentBlockDelta.reasoningContent"
     );
 
-    let think_stop = writer
-        .write_response_event(
-            crate::codec::test_host::HOST,
-            &IrStreamEvent::BlockStop { index: 0 },
-        )
-        .expect("a Thinking BlockStop must still emit a contentBlockStop");
-    assert_eq!(think_stop.0, "contentBlockStop");
-
     let text_delta = writer
         .write_response_event(
             crate::codec::test_host::HOST,
@@ -3969,6 +3956,14 @@ fn test_stream_reasoning_content_round_trips() {
         "a real signature must not re-emit as redactedContent; got {}",
         sig_delta.1
     );
+
+    let think_stop = writer
+        .write_response_event(
+            crate::codec::test_host::HOST,
+            &IrStreamEvent::BlockStop { index: 0 },
+        )
+        .expect("a Thinking block that emitted deltas owes a contentBlockStop");
+    assert_eq!(think_stop.0, "contentBlockStop");
 }
 
 /// The STREAMING redacted-reasoning case. A `reasoningContent`
@@ -4479,6 +4474,7 @@ fn cache_ctrl_req(
 fn ephemeral() -> Option<crate::codec::ir::CacheControl> {
     Some(crate::codec::ir::CacheControl {
         kind: crate::codec::ir::CacheKind::Ephemeral,
+        ttl: None,
     })
 }
 
@@ -4820,81 +4816,26 @@ fn test_write_request_response_format_projects_output_config() {
 }
 
 #[test]
-fn bedrock_stream_framing_emits_one_metadata_delta_then_guards_duplicate() {
-    use super::StreamFraming;
-    let usage = crate::codec::ir::IrUsage {
-        input_tokens: 5,
-        output_tokens: 2,
-        ..Default::default()
-    };
-    let mut framing = BedrockStreamFraming::default();
-
-    fn metadata_delta_count(events: &[crate::codec::ir::IrStreamEvent]) -> usize {
-        events
-            .iter()
-            .filter(|e| {
-                matches!(
-                    e,
-                    crate::codec::ir::IrStreamEvent::MessageDelta {
-                        stop_reason: None,
-                        ..
-                    }
-                )
-            })
-            .count()
-    }
-
-    let first = framing
-        .on_combined_stop_delta(crate::codec::ir::IrStopReason::EndTurn, None, &usage)
-        .expect("first stop-delta returns events");
-    assert_eq!(
-        metadata_delta_count(&first),
-        1,
-        "first call must emit exactly ONE usage-only metadata delta; got {first:?}"
-    );
-
-    let second = framing
-        .on_combined_stop_delta(crate::codec::ir::IrStopReason::EndTurn, None, &usage)
-        .expect("second stop-delta returns events");
-    assert_eq!(
-            metadata_delta_count(&second),
-            0,
-            "second call must emit ZERO metadata deltas (the !emitted guard suppresses the duplicate); got {second:?}"
-        );
-}
-
-/// A CACHE-ONLY stop-delta (`input_tokens == 0 && output_tokens == 0`
-#[test]
-fn cache_only_usage_emits_metadata_inline() {
-    fn metadata_delta_count(events: &[crate::codec::ir::IrStreamEvent]) -> usize {
-        events
-            .iter()
-            .filter(|e| {
-                matches!(
-                    e,
-                    crate::codec::ir::IrStreamEvent::MessageDelta {
-                        stop_reason: None,
-                        ..
-                    }
-                )
-            })
-            .count()
-    }
-    let usage = crate::codec::ir::IrUsage {
+fn bedrock_framing_emits_cache_only_metadata_once_at_finish() {
+    let usage = IrUsage {
         cache_read_input_tokens: Some(4096),
-
-        detail: crate::codec::ir::IrUsageDetail::default(),
         ..Default::default()
     };
     let mut framing = BedrockStreamFraming::default();
-    let evs = framing
-        .on_combined_stop_delta(crate::codec::ir::IrStopReason::EndTurn, None, &usage)
-        .expect("stop-delta returns events");
-    assert_eq!(
-            metadata_delta_count(&evs),
-            1,
-            "a cache-only stop-delta must emit ONE metadata frame inline with the real cache tokens, not defer a zero-usage frame; got {evs:?}"
-        );
+    assert!(!framing.emit_message_delta(false));
+    assert!(framing.on_finish(Some(&usage)).is_none());
+    assert!(framing.emit_message_delta(true));
+    assert!(!framing.emit_message_delta(true));
+    assert!(!framing.emit_message_delta(false));
+
+    let metadata = framing.on_finish(Some(&usage)).expect("final usage delta");
+    let writer = BedrockWriter;
+    let (name, payload) = writer
+        .write_response_event(crate::codec::test_host::HOST, &metadata)
+        .expect("metadata frame");
+    assert_eq!(name, "metadata");
+    assert_eq!(payload["usage"]["cacheReadInputTokens"], 4096);
+    assert!(framing.on_finish(Some(&usage)).is_none());
 }
 
 /// F4 coalescing (headline Bedrock behavior): Converse requires STRICTLY ALTERNATING
@@ -5068,25 +5009,25 @@ fn bedrock_input_tier_excludes_cache_at_billing_boundary() {
     let tier = crate::codec::usage_census::tier_usage(&tu);
     let u = |k: &str| tier.usage_units.get(k).copied().unwrap_or(0);
     assert_eq!(
-        u(busbar_contract::records::UNIT_INPUT),
+        u(crate::codec::ir::open_class::INPUT_CLASS),
         10,
         "the INPUT tier must be Bedrock's raw uncached inputTokens (10), NOT input+cache — cache \
          folded into input would over-bill the input rate on cache tokens"
     );
     assert_eq!(
-        u(busbar_contract::records::UNIT_CACHE_READ),
+        u(crate::codec::ir::open_class::CACHE_READ_CLASS),
         1000,
         "cache-read tokens must bill under the cache_read tier, not input"
     );
     assert_eq!(
-        u(busbar_contract::records::UNIT_CACHE_WRITE),
+        u(crate::codec::ir::open_class::CACHE_WRITE_CLASS),
         200,
         "cache-write tokens must bill under the cache_write tier, not input"
     );
-    assert_eq!(u(busbar_contract::records::UNIT_OUTPUT), 5);
+    assert_eq!(u(crate::codec::ir::open_class::OUTPUT_CLASS), 5);
 
     assert_ne!(
-        u(busbar_contract::records::UNIT_INPUT),
+        u(crate::codec::ir::open_class::INPUT_CLASS),
         10 + 1000 + 200,
         "inputTokens must never be treated as cache-INCLUSIVE for Bedrock (additive convention)"
     );
@@ -5503,6 +5444,7 @@ fn rehome_xreq(
     crate::codec::chat_handle::chat_prepare_for_egress(
         &mut req,
         &crate::codec::egress_prep::EgressPrep {
+            ingress_audio_translation: false,
             thought_signature_fill: false,
             ingress_protocol: ingress,
             egress_requires_max_tokens: egress_p.decl().is_some_and(|d| d.requires_max_tokens),

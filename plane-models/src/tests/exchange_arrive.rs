@@ -266,6 +266,7 @@ fn gemini_from_openai<'a>(a: &'a Arrived, model: &'a str, json_array: bool) -> W
         now_s: 1_752_000_000,
         elapsed_ms: Some(12),
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+        keeps_output: false,
     }
 }
 
@@ -469,6 +470,96 @@ fn an_empty_gemini_model_is_a_404() {
     );
     assert_eq!((d.why, d.status), (Decline::PathNotFound, 404));
     assert_eq!(declined(HOST, &d).status, 404);
+}
+
+#[test]
+fn gemini_arrival_requires_an_exact_supported_action() {
+    let body = br#"{"contents":[{"parts":[{"text":"hi"}]}]}"#;
+    for action in [
+        "generateContents",
+        "streamGenerateContentMore",
+        "embedContentPreview",
+        "batchEmbedContentsExtra",
+        "predictLongRunning",
+        "generateContent:unknown",
+    ] {
+        let target = format!("/v1beta/models/m:{action}?alt=sse");
+        let d = no(&target, &json(), body);
+        assert_eq!(
+            (d.why, d.status, d.envelope),
+            (Decline::PathNotFound, 404, "gemini"),
+            "{target}"
+        );
+    }
+    for (action, expected) in [
+        ("generateContent", OpVerb::CHAT),
+        ("streamGenerateContent", OpVerb::CHAT),
+        ("embedContent", OpVerb::EMBEDDINGS),
+        ("batchEmbedContents", OpVerb::EMBEDDINGS),
+        ("predict", OpVerb::IMAGE),
+    ] {
+        let target = format!("/v1beta/models/m:{action}?alt=sse");
+        let arrived = ok(&target, &json(), body);
+        assert_eq!(arrived.operation, expected, "{target}");
+        let facts = arrived.path_model.expect("path model");
+        assert_eq!(facts.stream, action == "streamGenerateContent");
+        assert!(!facts.json_array);
+    }
+}
+
+#[test]
+fn gemini_arrival_preserves_nested_model_resources() {
+    let model = "group:predict/models/topic:preview";
+    let body = br#"{"contents":[{"parts":[{"text":"hi"}]}]}"#;
+    for version in ["v1", "v1beta"] {
+        let target = format!(
+            "/{version}/models/group:predict/models/topic%3Apreview:streamGenerateContent?alt=sse"
+        );
+        let arrived = ok(&target, &json(), body);
+        assert_eq!(
+            (arrived.dialect, arrived.operation),
+            ("gemini", OpVerb::CHAT)
+        );
+        assert_eq!(arrived.model, model);
+        let facts = arrived.path_model.expect("path model");
+        assert!(facts.stream);
+        assert!(!facts.json_array);
+        assert_eq!(facts.model_not_found_version, Some(version));
+
+        let target = format!("/{version}/models/{model}:countTokens");
+        let d = no(&target, &json(), body);
+        assert_eq!(
+            (d.why, d.status, d.envelope),
+            (Decline::PathNotFound, 404, "gemini")
+        );
+        assert!(d.message.contains(&format!("models/{model}")));
+        assert!(d.message.contains(&format!("API version {version},")));
+        assert!(d.message.ends_with("countTokens."));
+    }
+}
+
+#[test]
+fn gemini_arrival_reads_escaped_audio_controls() {
+    let target = "/v1beta/models/m:generateContent";
+    let speech = br#"{"generationConfig":{"responseModaliti\u0065s":["AUD\u0049O"]}}"#;
+    assert_eq!(ok(target, &json(), speech).operation, OpVerb::SPEECH);
+
+    let transcription = br#"{
+        "contents":[
+            {"parts":[{"text":"instruction"}]},
+            {"parts":[{"inlineD\u0061ta":{"mimeT\u0079pe":"\u0041udio\/WAV","data":"YQ=="}}]}
+        ]
+    }"#;
+    assert_eq!(
+        ok(target, &json(), transcription).operation,
+        OpVerb::TRANSCRIPTION
+    );
+
+    let both = br#"{
+        "contents":[{"parts":[{"inlineData":{"mimeType":"Audio/WAV","data":"YQ=="}}]}],
+        "generationConfig":{"responseModaliti\u0065s":["AUDIO"]}
+    }"#;
+    assert_eq!(ok(target, &json(), both).operation, OpVerb::SPEECH);
 }
 
 /// Rehomes `crates/busbar-llm/src/engine/tests/ingress_integration_tests.rs::test_gemini_v1_surface_error_echoes_v1_not_v1beta`.
@@ -782,6 +873,9 @@ fn only_a_genuine_alt_sse_pair_selects_event_framing() {
         ("alt=sse", true),
         ("key=abc&alt=sse", true),
         ("alt=sse&key=abc", true),
+        ("%61lt=%73s%65", true),
+        ("alt=sse%26key=abc", false),
+        ("alt%3Dsse=ignored", false),
         ("alt=json", false),
         ("", false),
         ("foo=alt=sse", false),
@@ -886,6 +980,73 @@ fn the_bedrock_url_space_reads_every_fact() {
     for target in ["/model/p/invoke-with-response-stream", "/model/p/nope"] {
         let d = no(target, &json(), converse);
         assert_eq!((d.why, d.status), (Decline::NoResource, 404), "{target}");
+    }
+}
+
+#[test]
+fn bedrock_invoke_selects_operation_from_decoded_root_members() {
+    for (body, operation) in [
+        (
+            br#"{"inputText":"textToImageParams"}"#.as_slice(),
+            OpVerb::EMBEDDINGS,
+        ),
+        (
+            br#"{"inputText":"hello","metadata":{"textToImageParams":{}}}"#,
+            OpVerb::EMBEDDINGS,
+        ),
+        (
+            br#"{"inputText":"hello","query":"documents"}"#,
+            OpVerb::EMBEDDINGS,
+        ),
+        (
+            br#"{"inputText":"hello","textToImage\u0050arams":{"text":"a cat"}}"#,
+            OpVerb::IMAGE,
+        ),
+        (
+            br#"{"inputText":"hello","textToImageParams":{"text":"a cat"},"qu\u0065ry":"cat","documents":["a cat"]}"#,
+            OpVerb::RERANK,
+        ),
+    ] {
+        let a = ok("/model/a%2Fb/invoke?foo=bar", &json(), body);
+        assert_eq!(a.operation, operation);
+        assert_eq!(a.model, "a/b");
+        assert_eq!(a.query.as_deref(), Some("foo=bar"));
+        assert_eq!(a.body.as_ref(), body);
+        assert!(a.parsed.is_some());
+    }
+}
+
+#[test]
+fn bedrock_invoke_distinguishes_malformed_json_from_an_unsupported_shape() {
+    let path = "/model/p/invoke";
+    for body in [br#"{"inputText":"hello""#.as_slice(), b"{"] {
+        let d = no(path, &json(), body);
+        assert_eq!(
+            (d.why, d.status, d.envelope),
+            (Decline::BodyParse, 400, "bedrock")
+        );
+    }
+    for body in [br#"[{"inputText":"hello"}]"#.as_slice(), b"{}"] {
+        let d = no(path, &json(), body);
+        assert_eq!(
+            (d.why, d.status, d.envelope),
+            (Decline::InvokeBody, 400, "bedrock")
+        );
+    }
+}
+
+#[test]
+fn bedrock_invoke_requires_a_model_path_before_reading_the_body() {
+    let fields = head(&[
+        ("authorization", "AWS4-HMAC-SHA256 Credential=x"),
+        ("content-type", "application/json"),
+    ]);
+    for path in ["/guardrail-checks/invoke", "/model//invoke"] {
+        let d = no(path, &fields, b"{");
+        assert_eq!(
+            (d.why, d.status, d.envelope),
+            (Decline::InvokeBody, 400, "bedrock")
+        );
     }
 }
 
@@ -1469,4 +1630,26 @@ fn a_chat_takes_a_rewrite_that_fits_and_refuses_one_that_does_not() {
         &body[..],
         "the refused rewrite leaves the body"
     );
+}
+
+#[test]
+fn browser_stream_routes_select_the_path_pool_even_with_a_vendor_header() {
+    let headers = head(&[("x-api-key", "example")]);
+    for (word, body) in [
+        ("ag-ui", &br#"{"threadId":"t","runId":"r","messages":[{"id":"u","role":"user","content":"hello"}],"model":"other","stream":false}"#[..]),
+        ("ui-message-stream", &br#"{"id":"chat","messages":[{"id":"u","role":"user","parts":[{"type":"text","text":"hello"}]}],"model":"other","stream":false}"#[..]),
+    ] {
+        let path = format!("/v1/{word}/sales");
+        let arrived = ok(&path, &headers, body);
+        assert_eq!(arrived.dialect, word);
+        assert_eq!(arrived.model, "sales");
+        assert!(arrived.path_model.as_ref().unwrap().stream);
+        assert_eq!(arrived.parsed.as_ref().unwrap()["stream"], true);
+        assert!(crate::dialect::dialect(word).is_none());
+        let protocol = crate::codec::proto_codec::protocol_for(word).unwrap();
+        let request = protocol.reader().read_request(arrived.parsed.as_ref().unwrap()).unwrap();
+        assert!(request.stream);
+        assert_eq!(request.messages.len(), 1);
+        assert_eq!(arrive("GET", &path, &headers, body, &()).unwrap_err().status, 405);
+    }
 }

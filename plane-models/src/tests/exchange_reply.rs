@@ -372,6 +372,7 @@ fn ctx<'a>(
         now_s: 1_752_000_000,
         elapsed_ms: Some(12),
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+        keeps_output: false,
     }
 }
 
@@ -451,6 +452,7 @@ fn a_json_array_caller_reads_a_one_element_array() {
         .expect("an openai answer");
     let w = whole::translate(HOST, &ctx("gemini", "openai", true, true), 200, &body);
     assert_eq!(w.end, WholeEnd::Delivered);
+    assert!(w.synthesized);
     let v: Value = tree::read(&w.answer.body);
     assert_eq!(v.as_array().map(|items| items.len()), Some(1), "{v}");
     assert_eq!(w.answer.fields.len(), 1, "{:?}", w.answer.fields);
@@ -777,23 +779,23 @@ fn a_reply_relays_a_stream_piece_by_piece() {
     );
 }
 
-/// A whole answer: nothing for the caller until the last piece, then the head, the translated
-/// body, the usage and `Ok`; over the cap, the caller's 500 at once.
+/// A whole answer exactly at the translation cap yields nothing until the last piece, then the
+/// head, the translated body, the usage and `Ok`.
 #[test]
 fn a_reply_takes_a_whole_answer_whole() {
     let arrived = arrival("openai", false);
     let lane = lane("cohere");
+    let (_, far) = native_answers("cohere")
+        .into_iter()
+        .next()
+        .expect("an answer");
     let ctx = ReplyCtx {
         arrived: &arrived,
         lane: &lane,
         intent: stream_intent(chat_handler("openai"), arrived.parsed.as_ref()),
         caller_owned: false,
-        translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+        translate_cap: far.len(),
     };
-    let (_, far) = native_answers("cohere")
-        .into_iter()
-        .next()
-        .expect("an answer");
     let head: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
     let mut reply = Reply::new(HOST, &ctx, 200, head);
     let (a, b) = far.split_at(far.len() / 2);
@@ -1137,6 +1139,333 @@ fn unknown_bedrock_events_keep_bounded_drops_without_parsing_payloads() {
     assert!(end.dropped.is_empty());
 }
 
+fn bedrock_redacted(index: usize, fragment: &str) -> Vec<u8> {
+    let payload = serde_json::json!({
+        "contentBlockIndex": index,
+        "delta": {"reasoningContent": {"redactedContent": fragment}}
+    });
+    crate::codec::eventstream::encode_frame("contentBlockDelta", payload.to_string().as_bytes())
+}
+
+fn bedrock_stop(index: usize) -> Vec<u8> {
+    let payload = serde_json::json!({"contentBlockIndex": index});
+    crate::codec::eventstream::encode_frame("contentBlockStop", payload.to_string().as_bytes())
+}
+
+fn bedrock_reply_start(cap: usize) -> Relay {
+    let mut ctx = relay_ctx("anthropic", "bedrock", true);
+    ctx.translate_cap = cap;
+    let mut relay = Relay::new(ctx);
+    let start = crate::codec::eventstream::encode_frame("messageStart", br#"{"role":"assistant"}"#);
+    assert!(matches!(relay.feed(HOST, &start).0, Fed::Bytes(_)));
+    relay
+}
+
+fn reply_payloads(bytes: &[u8]) -> Vec<serde_json::Value> {
+    std::str::from_utf8(bytes)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect()
+}
+
+#[test]
+fn bedrock_redacted_blobs_are_joined_by_source_index_at_the_wire_stop() {
+    let cap = crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT;
+    let mut relay = bedrock_reply_start(cap);
+    for (index, fragment) in [(3, "YQ=="), (9, "opaque-fixture"), (3, "YmM=")] {
+        for chunk in bedrock_redacted(index, fragment).chunks(11) {
+            assert_eq!(relay.feed(HOST, chunk).0, Fed::Nothing);
+        }
+    }
+
+    let stop = bedrock_stop(3);
+    let Fed::Bytes(wire) = relay.feed(HOST, &stop).0 else {
+        panic!("the source stop must release the assembled block");
+    };
+    let payloads = reply_payloads(&wire);
+    assert_eq!(payloads.len(), 2);
+    assert_eq!(payloads[0]["type"], "content_block_start");
+    assert_eq!(payloads[0]["index"], 0);
+    assert_eq!(payloads[0]["content_block"]["type"], "redacted_thinking");
+    assert_eq!(payloads[0]["content_block"]["data"], "YWJj");
+    assert_eq!(payloads[1]["type"], "content_block_stop");
+    assert_eq!(payloads[1]["index"], 0);
+    assert_eq!(relay.feed(HOST, &stop).0, Fed::Nothing);
+
+    let mut rest = bedrock_stop(9);
+    rest.extend(crate::codec::eventstream::encode_frame(
+        "contentBlockDelta",
+        br#"{"contentBlockIndex":10,"delta":{"text":"Done."}}"#,
+    ));
+    rest.extend(bedrock_stop(10));
+    rest.extend(crate::codec::eventstream::encode_frame(
+        "messageStop",
+        br#"{"stopReason":"end_turn"}"#,
+    ));
+    rest.extend(crate::codec::eventstream::encode_frame(
+        "metadata",
+        br#"{"usage":{"inputTokens":5,"outputTokens":2}}"#,
+    ));
+    let Fed::Bytes(wire) = relay.feed(HOST, &rest).0 else {
+        panic!("the second redacted block and ordinary text must be visible");
+    };
+    let payloads = reply_payloads(&wire);
+    assert_eq!(payloads.len(), 5);
+    assert_eq!(payloads[0]["content_block"]["data"], "opaque-fixture");
+    assert_eq!(payloads[0]["index"], 1);
+    assert_eq!(payloads[1]["type"], "content_block_stop");
+    assert_eq!(payloads[2]["content_block"]["type"], "text");
+    assert_eq!(payloads[3]["delta"]["text"], "Done.");
+    assert_eq!(payloads[4]["type"], "content_block_stop");
+    let end = relay.end(HOST);
+    assert!(!end.failed);
+    assert!(end.dropped.is_empty());
+    assert_eq!(reply_payloads(&end.bytes)[1]["type"], "message_stop");
+}
+
+#[test]
+fn bedrock_invalid_second_redacted_blob_ends_the_relay_without_exposing_fragments() {
+    let cap = crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT;
+    let mut relay = bedrock_reply_start(cap);
+    assert_eq!(
+        relay.feed(HOST, &bedrock_redacted(3, "YQ==")).0,
+        Fed::Nothing
+    );
+    let second = bedrock_redacted(3, "INVALID-SECOND");
+    let Fed::Bytes(wire) = relay.feed(HOST, &second).0 else {
+        panic!("an ambiguous blob must produce a terminal frame");
+    };
+    let payloads = reply_payloads(&wire);
+    assert_eq!(payloads.len(), 1);
+    assert_eq!(payloads[0]["type"], "error");
+    assert_eq!(
+        payloads[0]["error"]["message"],
+        "ambiguous Bedrock redacted reasoning fragments"
+    );
+    assert_eq!(relay.feed(HOST, &bedrock_stop(3)).0, Fed::Nothing);
+    let end = relay.end(HOST);
+    assert!(end.failed);
+    assert!(end.bytes.is_empty());
+}
+
+#[test]
+fn bedrock_redacted_interleaves_cannot_emit_a_later_content_block_first() {
+    let cap = crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT;
+    for later_is_redacted in [false, true] {
+        let mut relay = bedrock_reply_start(cap);
+        assert_eq!(
+            relay.feed(HOST, &bedrock_redacted(3, "YQ==")).0,
+            Fed::Nothing
+        );
+
+        let mut later = if later_is_redacted {
+            assert_eq!(
+                relay.feed(HOST, &bedrock_redacted(9, "YmM=")).0,
+                Fed::Nothing
+            );
+            bedrock_stop(9)
+        } else {
+            let mut text = crate::codec::eventstream::encode_frame(
+                "contentBlockDelta",
+                br#"{"contentBlockIndex":9,"delta":{"text":"Later text."}}"#,
+            );
+            text.extend(bedrock_stop(9));
+            text
+        };
+        later.extend(bedrock_stop(3));
+        let Fed::Bytes(wire) = relay.feed(HOST, &later).0 else {
+            panic!("out-of-order content must produce a terminal frame");
+        };
+        let payloads = reply_payloads(&wire);
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["type"], "error");
+        assert_eq!(
+            payloads[0]["error"]["message"],
+            "Bedrock redacted reasoning blocks interleaved before contentBlockStop"
+        );
+        if later_is_redacted {
+            let cut = relay.cut(HOST, true);
+            assert!(cut.bytes.is_none());
+            assert_eq!(cut.reason, "stream-terminal-error");
+        } else {
+            let end = relay.end(HOST);
+            assert!(end.failed);
+            assert!(end.bytes.is_empty());
+        }
+    }
+}
+
+#[test]
+fn bedrock_redacted_block_can_wait_for_an_earlier_text_block_to_close() {
+    let cap = crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT;
+    for reverse_stops in [false, true] {
+        let mut relay = bedrock_reply_start(cap);
+        let text = crate::codec::eventstream::encode_frame(
+            "contentBlockDelta",
+            br#"{"contentBlockIndex":0,"delta":{"text":"First"}}"#,
+        );
+        let Fed::Bytes(wire) = relay.feed(HOST, &text).0 else {
+            panic!("ordinary text begins streaming immediately");
+        };
+        let payloads = reply_payloads(&wire);
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[0]["type"], "content_block_start");
+        assert_eq!(payloads[1]["delta"]["text"], "First");
+        assert_eq!(
+            relay.feed(HOST, &bedrock_redacted(1, "YQ==")).0,
+            Fed::Nothing
+        );
+
+        let tail = crate::codec::eventstream::encode_frame(
+            "contentBlockDelta",
+            br#"{"contentBlockIndex":0,"delta":{"text":" continues."}}"#,
+        );
+        let Fed::Bytes(wire) = relay.feed(HOST, &tail).0 else {
+            panic!("the earlier text block must continue streaming");
+        };
+        let payloads = reply_payloads(&wire);
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["delta"]["text"], " continues.");
+        assert_eq!(
+            relay.feed(HOST, &bedrock_redacted(1, "YmM=")).0,
+            Fed::Nothing
+        );
+
+        let indices = if reverse_stops { [1, 0] } else { [0, 1] };
+        let mut stops = bedrock_stop(indices[0]);
+        stops.extend(bedrock_stop(indices[1]));
+        let Fed::Bytes(wire) = relay.feed(HOST, &stops).0 else {
+            panic!("the stops must emit a complete block or a terminal error");
+        };
+        let payloads = reply_payloads(&wire);
+        assert_eq!(payloads[0]["type"], "content_block_stop");
+        assert_eq!(payloads[0]["index"], 0);
+        if reverse_stops {
+            assert_eq!(payloads.len(), 2);
+            assert_eq!(payloads[1]["type"], "error");
+            assert_eq!(
+                payloads[1]["error"]["message"],
+                "Bedrock redacted reasoning blocks interleaved before contentBlockStop"
+            );
+            assert!(relay.end(HOST).failed);
+        } else {
+            assert_eq!(payloads.len(), 3);
+            assert_eq!(payloads[1]["type"], "content_block_start");
+            assert_eq!(payloads[1]["index"], 1);
+            assert_eq!(payloads[1]["content_block"]["type"], "redacted_thinking");
+            assert_eq!(payloads[1]["content_block"]["data"], "YWJj");
+            assert_eq!(payloads[2]["type"], "content_block_stop");
+            assert_eq!(payloads[2]["index"], 1);
+            assert!(!relay.end(HOST).failed);
+        }
+    }
+}
+
+#[test]
+fn bedrock_unstopped_redacted_blobs_are_discarded_on_eof_or_transport_cut() {
+    let cap = crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT;
+    for cutoff in [false, true] {
+        let mut relay = bedrock_reply_start(cap);
+        assert_eq!(
+            relay.feed(HOST, &bedrock_redacted(3, "YQ==")).0,
+            Fed::Nothing
+        );
+        assert_eq!(
+            relay.feed(HOST, &bedrock_redacted(3, "YmM=")).0,
+            Fed::Nothing
+        );
+        assert_eq!(relay.feed(HOST, &bedrock_stop(9)).0, Fed::Nothing);
+        let bytes = if cutoff {
+            relay.cut(HOST, true).bytes.expect("native transport error")
+        } else {
+            let end = relay.end(HOST);
+            assert!(end.failed);
+            end.bytes
+        };
+        let payloads = reply_payloads(&bytes);
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["type"], "error");
+        if !cutoff {
+            assert_eq!(
+                payloads[0]["error"]["message"],
+                "Bedrock redacted reasoning block ended before contentBlockStop"
+            );
+        }
+    }
+}
+
+#[test]
+fn bedrock_redacted_staging_caps_bytes_and_items_across_source_blocks() {
+    for (fragment, count) in [("YQ==".repeat(40), 2), (String::new(), 20)] {
+        let mut relay = bedrock_reply_start(256);
+        let mut failure = None;
+        for index in 0..count {
+            let frame = bedrock_redacted(index, &fragment);
+            if let Fed::Bytes(wire) = relay.feed(HOST, &frame).0 {
+                assert!(index > 0);
+                failure = Some(reply_payloads(&wire));
+                break;
+            }
+        }
+        let payloads = failure.expect("redacted blocks share the staging budget");
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["type"], "error");
+        assert_eq!(
+            payloads[0]["error"]["message"],
+            "Bedrock redacted reasoning staging limit exceeded"
+        );
+        assert_eq!(relay.feed(HOST, &bedrock_stop(0)).0, Fed::Nothing);
+        let end = relay.end(HOST);
+        assert!(end.failed);
+        assert_eq!(end.stream_fault, Some("stream-translate-abort"));
+        assert!(end.bytes.is_empty());
+    }
+}
+
+#[test]
+fn bedrock_redacted_cap_retains_its_terminal_disposition_and_late_usage() {
+    for cutoff in [false, true] {
+        let mut relay = bedrock_reply_start(256);
+        let oversized = bedrock_redacted(0, &"YQ==".repeat(80));
+        let Fed::Bytes(wire) = relay.feed(HOST, &oversized).0 else {
+            panic!("the cap must produce a terminal frame");
+        };
+        let payloads = reply_payloads(&wire);
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(
+            payloads[0]["error"]["message"],
+            "Bedrock redacted reasoning staging limit exceeded"
+        );
+
+        let exception = crate::codec::eventstream::encode_exception_frame(
+            "InternalServerException",
+            "late upstream failure",
+        );
+        assert_eq!(relay.feed(HOST, &exception).0, Fed::Nothing);
+        let usage = crate::codec::eventstream::encode_frame(
+            "metadata",
+            br#"{"usage":{"inputTokens":5,"outputTokens":2}}"#,
+        );
+        assert_eq!(relay.feed(HOST, &usage).0, Fed::Nothing);
+        let usage = if cutoff {
+            let cut = relay.cut(HOST, true);
+            assert!(cut.bytes.is_none());
+            assert_eq!(cut.reason, "stream-translate-abort");
+            cut.usage
+        } else {
+            let end = relay.end(HOST);
+            assert!(end.failed);
+            assert!(end.bytes.is_empty());
+            assert_eq!(end.stream_fault, Some("stream-translate-abort"));
+            end.usage
+        };
+        let usage = usage.expect("valid late Bedrock metadata is still read");
+        assert_eq!((usage.input, usage.output), (5, 2));
+    }
+}
+
 /// Responses refusal events are mapped content: the actual relay carries each text delta into
 /// Chat's refusal field, without treating it as plain content or an unmapped wire-path loss.
 #[test]
@@ -1326,6 +1655,7 @@ mod rehomed_answers {
             head: piece.head,
             bytes: Cow::Owned(piece.bytes.into_owned()),
             units: piece.units,
+            usage_update: piece.usage_update,
             verdict: piece.verdict,
             fault: piece.fault,
             tap_fault: piece.tap_fault,
@@ -1630,50 +1960,6 @@ mod rehomed_answers {
         assert_eq!(read.body, body, "the far end's bytes");
     }
 
-    #[test]
-    fn translated_errors_keep_delta_seconds_retry_after() {
-        for status in [429, 503] {
-            for (header, expected) in [
-                (" 7 ", Some("7")),
-                ("invalid", None),
-                ("Wed, 21 Oct 2015 07:28:00 GMT", None),
-                ("18446744073709551616", None),
-                ("0", None),
-                ("4294967296", Some("4294967295")),
-            ] {
-                let (arrived, lane) = ask("anthropic", "responses", false);
-                let ctx = reply_ctx(&arrived, &lane, false);
-                let head = [(b"ReTrY-AfTeR".as_slice(), header.as_bytes())];
-                let body = br#"{"error":{"message":"busy","type":"server_error"}}"#;
-                let read = answer(&ctx, status, &head, &[body], false);
-                assert_eq!(read.status, status);
-                assert_eq!(
-                    read.value("retry-after").as_deref(),
-                    expected,
-                    "status={status}, header={header}"
-                );
-                assert_eq!(read.end().verdict, Verdict::Retry);
-            }
-        }
-    }
-
-    #[test]
-    fn same_protocol_error_keeps_retry_after_verbatim() {
-        let (arrived, lane) = ask("responses", "responses", false);
-        let ctx = reply_ctx(&arrived, &lane, false);
-        let head = [(
-            b"retry-after".as_slice(),
-            b"Wed, 21 Oct 2015 07:28:00 GMT".as_slice(),
-        )];
-        let body = br#"{"error":{"message":"busy","type":"server_error"}}"#;
-        let read = answer(&ctx, 503, &head, &[body], false);
-        assert_eq!(
-            read.value("retry-after").as_deref(),
-            Some("Wed, 21 Oct 2015 07:28:00 GMT")
-        );
-        assert_eq!(read.body, body);
-    }
-
     /// REHOMES `crates/busbar-llm/src/engine/tests/client_header_forwarding_tests.rs::a_translated_answer_relays_no_upstream_head`
     #[test]
     fn a_translated_answer_relays_no_upstream_head() {
@@ -1721,6 +2007,194 @@ mod rehomed_answers {
             (read.end().units.tokens_in, read.end().units.tokens_out),
             (7, 3)
         );
+    }
+
+    #[test]
+    fn native_gemini_whole_array_bills_valid_answers_and_preserves_failure_classification() {
+        let request = br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
+        let arrived = crate::exchange::arrive::arrive(
+            "POST",
+            "/v1beta/models/m:streamGenerateContent",
+            JSON_HEAD,
+            request,
+            &(),
+        )
+        .expect("Gemini array-stream arrival");
+        assert!(arrived
+            .path_model
+            .as_ref()
+            .is_some_and(|path| path.json_array));
+        let lane = lane("gemini");
+        let mut ctx = reply_ctx(&arrived, &lane, false);
+        ctx.intent.wants_stream = true;
+        let whole = br#"{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}}"#;
+        let valid = answer(&ctx, 200, JSON_HEAD, &[&whole[..25], &whole[25..]], false);
+        assert_eq!(valid.status, 200);
+        assert!(valid.end().synthesized);
+        assert_eq!(
+            (valid.end().units.tokens_in, valid.end().units.tokens_out),
+            (5, 2)
+        );
+        assert_eq!(&valid.body[1..valid.body.len() - 1], whole);
+
+        let failed =
+            String::from_utf8_lossy(whole).replace("\"STOP\"", "\"MALFORMED_FUNCTION_CALL\"");
+        let failed = answer(&ctx, 200, JSON_HEAD, &[failed.as_bytes()], false);
+        assert_eq!(failed.status, 502);
+        assert_eq!(
+            failed.end().fault,
+            Some(Fault::Transient(crate::exchange::reply::FAILED_GENERATION))
+        );
+        assert_eq!(
+            (failed.end().units.tokens_in, failed.end().units.tokens_out),
+            (5, 2)
+        );
+        assert!(!failed.end().synthesized);
+
+        let malformed = answer(&ctx, 200, JSON_HEAD, &[&whole[..whole.len() - 1]], false);
+        assert_eq!(malformed.status, 500);
+        assert_eq!(malformed.end().units, Units::default());
+        assert!(!malformed.end().synthesized);
+
+        let cut = answer(&ctx, 200, JSON_HEAD, &[&whole[..whole.len() - 1]], true);
+        assert_eq!(cut.status, 502);
+        assert_eq!(cut.end().fault, Some(Fault::Transient("transport")));
+        assert_eq!(cut.end().units, Units::default());
+        assert!(!cut.end().synthesized);
+
+        ctx.translate_cap = whole.len() - 1;
+        let capped = answer(&ctx, 200, JSON_HEAD, &[whole], false);
+        assert_eq!(capped.status, 500);
+        assert_eq!(capped.end().units, Units::default());
+        assert!(!capped.end().synthesized);
+        for read in [valid, failed, malformed, cut, capped] {
+            assert_eq!(read.count("content-length"), 1);
+            assert_eq!(
+                read.value("content-length"),
+                Some(read.body.len().to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn native_gemini_arrays_relay_original_bytes_and_meter_each_report_at_and_above_the_whole_cap()
+    {
+        let request = br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
+        let arrived = crate::exchange::arrive::arrive(
+            "POST",
+            "/v1beta/models/m:streamGenerateContent",
+            JSON_HEAD,
+            request,
+            &(),
+        )
+        .expect("array-stream arrival");
+        let lane = lane("gemini");
+        let mut stream = reply_ctx(&arrived, &lane, false);
+        stream.intent.wants_stream = true;
+        let array = b" \r\n\t[ {\"candidates\":[{\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":2},\"extension\":1.00e+0} ] \n";
+        let pieces: &[&[u8]] = &[&array[..2], &array[2..4], &array[4..60], &array[60..]];
+        let length = array.len().to_string();
+        let head: &[(&[u8], &[u8])] = &[
+            (b"content-type", b"application/json"),
+            (b"Content-Length", length.as_bytes()),
+        ];
+        for cap in [array.len(), 24] {
+            stream.translate_cap = cap;
+            for cut in [false, true] {
+                let native = answer(&stream, 200, head, pieces, cut);
+                assert_eq!(native.body, array);
+                assert_eq!(native.status, 200);
+                assert_eq!(
+                    native.value("content-type").as_deref(),
+                    Some("application/json")
+                );
+                assert_eq!(
+                    native.value("content-length").as_deref(),
+                    Some(length.as_str())
+                );
+                let end = native.end();
+                assert!(end.done);
+                assert_eq!((end.units.tokens_in, end.units.tokens_out), (5, 2));
+                assert!(!end.units.floor);
+                assert!(end.units.refused_counts.is_empty());
+                assert_eq!(end.fault, cut.then_some(Fault::Transient("mid-stream")));
+                assert_eq!(end.verdict, if cut { Verdict::Hard } else { Verdict::Ok });
+                assert!(!native.end().synthesized);
+                if cap < array.len() {
+                    assert!(native.pieces[2].head.is_some());
+                    assert_eq!(&native.pieces[2].bytes[..], &array[..60]);
+                }
+            }
+        }
+
+        stream.translate_cap = 4;
+        let padded = b"   \t   []";
+        for pieces in [
+            &[&padded[..]][..],
+            &[&padded[..3], &padded[3..7], &padded[7..]][..],
+        ] {
+            let native = answer(&stream, 200, JSON_HEAD, pieces, false);
+            assert_eq!(native.status, 200);
+            assert_eq!(native.body, padded);
+            assert_eq!(native.end().verdict, Verdict::Ok);
+            assert!(native.end().fault.is_none());
+            assert_eq!(native.end().units, Units::default());
+            assert!(!native.end().synthesized);
+        }
+        let malformed = answer(&stream, 200, JSON_HEAD, &[b"\x0b[]"], false);
+        assert_eq!(malformed.status, 500);
+        assert!(!malformed.end().synthesized);
+    }
+
+    #[test]
+    fn the_clipped_error_length_is_written_after_preserving_the_native_request_id() {
+        let (arrived, lane) = ask("anthropic", "anthropic", false);
+        let mut ctx = reply_ctx(&arrived, &lane, false);
+        ctx.translate_cap = 32;
+        let body = br#"{"type":"error","error":{"type":"invalid_request_error","message":"More information about the field."}}"#;
+        let length = body.len().to_string();
+        let head: &[(&[u8], &[u8])] = &[
+            (b"content-type", b"application/json"),
+            (b"Content-Length", length.as_bytes()),
+            (b"CONTENT-LENGTH", length.as_bytes()),
+            (b"Request-ID", b"clipped-error-id"),
+        ];
+        let read = answer(&ctx, 400, head, &[&body[..18], &body[18..]], false);
+        assert_eq!(read.status, 400);
+        assert_eq!(read.body, body[..ctx.translate_cap]);
+        assert_eq!(read.count("content-length"), 1);
+        assert_eq!(read.value("content-length").as_deref(), Some("32"));
+        assert_eq!(
+            read.value("request-id").as_deref(),
+            Some("clipped-error-id")
+        );
+    }
+
+    #[test]
+    fn unchanged_whole_relays_keep_length_and_stream_cuts_leave_it_unset() {
+        let (arrived, lane) = ask("openai", "openai", false);
+        let ctx = reply_ctx(&arrived, &lane, false);
+        let whole = chat_completion("hi");
+        let length = whole.len().to_string();
+        let head: &[(&[u8], &[u8])] = &[
+            (b"content-type", b"application/json"),
+            (b"Content-Length", length.as_bytes()),
+        ];
+        let read = answer(&ctx, 200, head, &[&whole], false);
+        assert_eq!(read.body, whole);
+        assert_eq!(read.count("content-length"), 1);
+        assert_eq!(read.value("content-length"), Some(length));
+
+        let (arrived, lane) = ask("anthropic", "anthropic", true);
+        let ctx = reply_ctx(&arrived, &lane, false);
+        let head: &[(&[u8], &[u8])] = &[
+            (b"content-type", b"text/event-stream"),
+            (b"content-length", b"192"),
+        ];
+        let first = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"read-1\",\"role\":\"assistant\",\"content\":[]}}\n\n";
+        let cut = answer(&ctx, 200, head, &[first], true);
+        assert_eq!(cut.count("content-length"), 0, "{:?}", cut.fields);
+        assert!(cut.text().contains("event: error\n"), "{}", cut.text());
     }
 
     #[test]
@@ -1865,6 +2339,7 @@ mod rehomed_answers {
             (502, "api_error"),
             (503, "overloaded"),
             (504, "timeout"),
+            (408, "timeout"),
             (400, "invalid_request_error"),
             (404, "invalid_request_error"),
         ] {
@@ -1876,7 +2351,11 @@ mod rehomed_answers {
     #[test]
     fn test_shape_cross_protocol_error_auth_kinds() {
         let body = br#"{"error":{"message":"nope"}}"#;
-        for (status, kind) in [(401, "authentication_error"), (403, "permission_error")] {
+        for (status, kind) in [
+            (401, "authentication_error"),
+            (403, "permission_error"),
+            (408, "timeout_error"),
+        ] {
             let far = FarError {
                 status,
                 head: JSON_HEAD,
@@ -2419,6 +2898,40 @@ mod rehomed_answers {
                 .any(|element| element["error"].get("status").is_some()),
             "{text}"
         );
+    }
+
+    #[test]
+    fn gemini_json_array_reports_invalid_utf8_as_a_terminal_error() {
+        let arrived = arrived("gemini", chat_request("gemini", true), true);
+        let lane = lane("gemini");
+        let ctx = reply_ctx(&arrived, &lane, false);
+        let first =
+            b": heartbeat\n\nid: 1\nevent: message\nretry: 1000\n\ndata: {\"text\":\"first\"}\n\n";
+        let valid = answer(&ctx, 200, SSE_HEAD, &[first], false);
+        assert_eq!(valid.json(), json!([{"text":"first"}]));
+
+        let corrupt = answer(
+            &ctx,
+            200,
+            SSE_HEAD,
+            &[
+                first,
+                b"data: {\"text\":\"",
+                b"\xff\"}\n\ndata: {\"text\":\"later\"}\n\n",
+            ],
+            false,
+        );
+        assert_eq!(corrupt.status, 200);
+        assert_eq!(
+            corrupt.value("content-type").as_deref(),
+            Some("application/json")
+        );
+        let array = corrupt.json();
+        let items = array.as_array().expect("an array");
+        assert_eq!(items.len(), 2, "{array}");
+        assert_eq!(items[0]["text"], "first");
+        assert_eq!(items[1]["error"]["code"], 500);
+        assert_eq!(items[1]["error"]["status"], "INTERNAL");
     }
 
     /// REHOMES `crates/busbar-llm/src/engine/tests/ingress_integration_tests.rs::test_anthropic_cross_protocol_message_start_full_skeleton`
@@ -3087,13 +3600,15 @@ mod rehomed_answers {
     fn a_far_end_errors_relay_is_the_engines() {
         let body = br#"{"error":{"message":"slow down"}}"#;
         let mut checked = 0;
-        for (status, kind) in [
+        let statuses = [
             (429u16, "rate_limit_error"),
             (500, "api_error"),
             (503, "overloaded"),
             (504, "timeout"),
+            (408, "timeout"),
             (529, "api_error"),
-        ] {
+        ];
+        for (status, kind) in statuses {
             for far in SIX {
                 for caller in SIX {
                     let far_error = FarError {
@@ -3128,7 +3643,7 @@ mod rehomed_answers {
                 }
             }
         }
-        assert_eq!(checked, 5 * 36);
+        assert_eq!(checked, statuses.len() * SIX.len() * SIX.len());
     }
 }
 
@@ -3463,6 +3978,7 @@ mod rehomed_metering {
             head: piece.head,
             bytes: Cow::Owned(piece.bytes.into_owned()),
             units: piece.units,
+            usage_update: piece.usage_update,
             verdict: piece.verdict,
             fault: piece.fault,
             tap_fault: piece.tap_fault,
@@ -3558,6 +4074,242 @@ mod rehomed_metering {
             .map(|event| format!("data: {event}\n\n"))
             .collect::<String>()
             .into_bytes()
+    }
+
+    #[test]
+    fn responses_terminal_settles_through_a_later_transport_cut() {
+        let opening = data_frames(&[
+            r#"{"type":"response.created","response":{"id":"resp_far","model":"served"}}"#,
+            r#"{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"retained text"}"#,
+        ]);
+        let completed = data_frames(&[
+            r#"{"type":"response.completed","response":{"id":"resp_far","status":"completed","usage":{"input_tokens":7,"output_tokens":3}}}"#,
+        ]);
+        let failed = data_frames(&[
+            r#"{"type":"response.failed","response":{"id":"resp_far","status":"failed","error":{"code":"server_error","message":"provider failure"},"usage":{"input_tokens":7,"output_tokens":3}}}"#,
+        ]);
+
+        for caller in ["responses", "anthropic"] {
+            let (arrived, lane) = ask(caller, "responses", true);
+            let ctx = reply_ctx(&arrived, &lane);
+            let success = answer(&ctx, 200, SSE_HEAD, &[&opening, &completed], true);
+            assert_eq!(success.settlements(), 1);
+            assert_eq!(success.end().verdict, Verdict::Ok);
+            assert_eq!(success.end().fault, None);
+            assert_eq!(success.tokens(), (7, 3));
+
+            let failure = answer(&ctx, 200, SSE_HEAD, &[&opening, &failed], true);
+            assert_eq!(failure.settlements(), 1);
+            assert_eq!(failure.end().verdict, Verdict::Hard);
+            assert_eq!(
+                failure.end().fault,
+                Some(Fault::Transient("stream-terminal-error"))
+            );
+            assert_eq!(failure.tokens(), (0, 0));
+            assert!(crate::plane::units_empty(&failure.end().units));
+
+            if caller == "responses" {
+                assert_eq!(
+                    success.body,
+                    [opening.as_slice(), completed.as_slice()].concat()
+                );
+                assert_eq!(
+                    failure.body,
+                    [opening.as_slice(), failed.as_slice()].concat()
+                );
+                assert!(success.end().bytes.is_empty());
+                assert!(failure.end().bytes.is_empty());
+            } else {
+                let text = success.text();
+                assert!(text.contains("retained text"), "{text}");
+                assert_eq!(text.matches("event: message_stop\n").count(), 1, "{text}");
+                assert!(!text.contains("event: error\n"), "{text}");
+                assert_eq!(
+                    String::from_utf8_lossy(&success.end().bytes)
+                        .matches("event: message_stop\n")
+                        .count(),
+                    1,
+                    "the cut flushes the deferred terminal"
+                );
+                let text = failure.text();
+                assert_eq!(text.matches("event: error\n").count(), 1, "{text}");
+                assert!(text.contains("server_error"), "{text}");
+            }
+
+            let preterminal = answer(&ctx, 200, SSE_HEAD, &[&opening], true);
+            assert_eq!(preterminal.settlements(), 1);
+            assert_eq!(preterminal.end().verdict, Verdict::Hard);
+            assert_eq!(
+                preterminal.end().fault,
+                Some(Fault::Transient("mid-stream"))
+            );
+            assert!(!preterminal.end().bytes.is_empty());
+        }
+    }
+
+    #[test]
+    fn chat_tool_translation_failure_preserves_same_frame_and_later_settlement() {
+        let (arrived, lane) = ask("anthropic", "openai", true);
+        let ctx = reply_ctx(&arrived, &lane);
+        let pending = data_frames(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"lookup","arguments":"{}"}}]}}]}"#,
+        ]);
+        let invalid = data_frames(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":128,"function":{"arguments":"bad"}}]}}],"usage":{"prompt_tokens":7,"completion_tokens":3}}"#,
+        ]);
+        let done = data_frames(&["[DONE]"]);
+        let later =
+            data_frames(&[r#"{"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":4}}"#]);
+        for (pieces, expected) in [
+            (
+                vec![pending.as_slice(), invalid.as_slice(), done.as_slice()],
+                (7, 3),
+            ),
+            (
+                vec![
+                    pending.as_slice(),
+                    invalid.as_slice(),
+                    later.as_slice(),
+                    done.as_slice(),
+                ],
+                (9, 4),
+            ),
+        ] {
+            let read = answer(&ctx, 200, SSE_HEAD, &pieces, false);
+            assert_eq!(read.end().verdict, Verdict::Hard);
+            assert_eq!(
+                read.end().fault,
+                Some(Fault::Transient("stream-translate-abort"))
+            );
+            assert_eq!(read.tokens(), expected);
+            assert_eq!(read.settlements(), 1);
+            let text = read.text();
+            assert_eq!(text.matches("event: error\n").count(), 1, "{text}");
+            assert!(
+                !text.contains("tool_use") && !text.contains("message_stop"),
+                "{text}"
+            );
+        }
+
+        for malformed in [
+            b"data: {malformed JSON\n\n".as_slice(),
+            b"data: {\"fragment\":\"\xff\"}\n\n".as_slice(),
+            b"data: \"[DONE]\"\n\n".as_slice(),
+        ] {
+            let read = answer(
+                &ctx,
+                200,
+                SSE_HEAD,
+                &[&pending, malformed, &later, &done],
+                false,
+            );
+            assert_eq!(
+                read.end().fault,
+                Some(Fault::Transient("stream-translate-abort"))
+            );
+            assert_eq!(read.tokens(), (9, 4));
+            let text = read.text();
+            assert_eq!(text.matches("event: error\n").count(), 1, "{text}");
+            assert!(
+                !text.contains("tool_use") && !text.contains("message_stop"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn unfinished_chat_tools_are_discarded_on_eof_upstream_error_and_cut() {
+        let (arrived, lane) = ask("anthropic", "openai", true);
+        let ctx = reply_ctx(&arrived, &lane);
+        let pending = data_frames(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"lookup","arguments":"{}"}}]}}],"usage":{"prompt_tokens":7,"completion_tokens":3}}"#,
+        ]);
+        let eof = answer(&ctx, 200, SSE_HEAD, &[&pending], false);
+        assert_eq!(
+            eof.end().fault,
+            Some(Fault::Transient("stream-translate-abort"))
+        );
+        assert_eq!(eof.tokens(), (7, 3));
+        assert!(!eof.text().contains("tool_use"));
+        let cut = answer(&ctx, 200, SSE_HEAD, &[&pending], true);
+        assert_eq!(cut.end().fault, Some(Fault::Transient("mid-stream")));
+        assert_eq!(cut.tokens(), (7, 3));
+        assert!(!cut.text().contains("tool_use"));
+        let error = data_frames(&[
+            r#"{"error":{"type":"server_error","message":"upstream failed"}}"#,
+            "[DONE]",
+        ]);
+        let failed = answer(&ctx, 200, SSE_HEAD, &[&pending, &error], false);
+        assert_eq!(
+            failed.end().fault,
+            Some(Fault::Transient("stream-terminal-error"))
+        );
+        assert_eq!(failed.tokens(), (0, 0));
+        assert!(!failed.text().contains("tool_use"));
+    }
+
+    #[test]
+    fn chat_provider_error_keeps_a_single_terminal_and_refunds_on_transport_cut() {
+        let (arrived, lane) = ask("anthropic", "openai", true);
+        let ctx = reply_ctx(&arrived, &lane);
+        let counted = data_frames(&[
+            r#"{"choices":[{"delta":{"content":"hello"}}],"usage":{"prompt_tokens":7,"completion_tokens":3}}"#,
+        ]);
+        let local = data_frames(&[r#"{"choices":[{"delta":{"tool_calls":[{"index":128}]}}]}"#]);
+        let provider =
+            data_frames(&[r#"{"error":{"type":"server_error","message":"failure at provider"}}"#]);
+        for (pieces, first_error) in [
+            (
+                vec![counted.as_slice(), provider.as_slice()],
+                "server_error",
+            ),
+            (
+                vec![counted.as_slice(), local.as_slice(), provider.as_slice()],
+                "0 through 127",
+            ),
+        ] {
+            let read = answer(&ctx, 200, SSE_HEAD, &pieces, true);
+            assert_eq!(
+                read.end().fault,
+                Some(Fault::Transient("stream-terminal-error"))
+            );
+            assert_eq!(read.tokens(), (0, 0));
+            let text = read.text();
+            assert!(text.contains(first_error), "{text}");
+            assert_eq!(text.matches("event: error\n").count(), 1, "{text}");
+            assert!(read.end().bytes.is_empty());
+        }
+    }
+
+    #[test]
+    fn native_chat_relay_preserves_tool_fragments_without_translation_validation() {
+        let (arrived, lane) = ask("openai", "openai", true);
+        let mut ctx = reply_ctx(&arrived, &lane);
+        ctx.intent.client_include_usage = true;
+        let mut far = data_frames(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":128,"function":{"arguments":"{}"}}]}}],"usage":{"prompt_tokens":7,"completion_tokens":3}}"#,
+        ]);
+        far.extend_from_slice(b"data: {\"fragment\":\"\xff\"}\n\n");
+        far.extend(data_frames(&[
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ]));
+        let late =
+            data_frames(&[r#"{"choices":[],"usage":{"prompt_tokens":99,"completion_tokens":99}}"#]);
+        let read = answer(&ctx, 200, SSE_HEAD, &[&far, &late], false);
+        assert_eq!(read.body, [far.as_slice(), late.as_slice()].concat());
+        assert_eq!(read.end().verdict, Verdict::Ok);
+        assert_eq!(read.tokens(), (7, 3));
+
+        ctx.intent.client_include_usage = false;
+        let read = answer(&ctx, 200, SSE_HEAD, &[&far, &late], false);
+        let text = read.text();
+        assert!(!text.contains("\"usage\""), "{text}");
+        assert!(
+            read.body.contains(&0xff),
+            "native relay preserves malformed UTF-8"
+        );
+        assert_eq!(read.tokens(), (7, 3));
     }
 
     /// A cohere whole chat body with `finish_reason`, reporting 10 in / 5 out.
@@ -3662,7 +4414,7 @@ mod rehomed_metering {
         let read = answer(&ctx, 200, SSE_HEAD, &[&far], false);
         assert_eq!(read.status, 200);
         assert!(read.text().contains("\"error\""), "{}", read.text());
-        assert_eq!(read.end().verdict, Verdict::Hard);
+        assert_eq!(read.end().verdict, Verdict::Committed);
         assert_eq!(breaker_fault(read.end().fault.as_ref()), FAULT_TRANSIENT);
         assert_eq!(read.tokens(), (10, 5));
         assert_eq!(read.tokens().0 + read.tokens().1, 15);
@@ -3681,6 +4433,137 @@ mod rehomed_metering {
         assert_eq!(read.end().fault, None);
         assert_eq!(read.tokens(), (10, 5));
         assert_eq!(read.tokens().0 + read.tokens().1, 15);
+    }
+
+    #[test]
+    fn final_gemini_cr_settles_translation_usage_and_generation_status_on_clean_eof() {
+        let (arrived, lane) = ask("openai", "gemini", true);
+        let ctx = reply_ctx(&arrived, &lane);
+        for reason in ["STOP", "MALFORMED_FUNCTION_CALL"] {
+            let ordinary = gemini_stream(reason);
+            let body = ordinary.strip_suffix(b"\n\n").unwrap();
+            let expected = answer(&ctx, 200, SSE_HEAD, &[body, b"\n\n"], false);
+            for ending in [b"\n\r".as_slice(), b"\r\r", b"\r\n\r"] {
+                for split in 0..=ending.len() {
+                    let pieces = [body, &ending[..split], &ending[split..]];
+                    let complete = answer(&ctx, 200, SSE_HEAD, &pieces, false);
+                    assert_eq!(complete.end().fault, expected.end().fault);
+                    assert_eq!(complete.end().verdict, expected.end().verdict);
+                    assert_eq!(complete.tokens(), (10, 5));
+                    assert_eq!(complete.text().contains("\"error\""), reason != "STOP");
+                }
+            }
+            let cut = answer(&ctx, 200, SSE_HEAD, &[body, b"\n\r"], true);
+            assert_eq!(cut.end().fault, Some(Fault::Transient("mid-stream")));
+            assert_eq!(cut.tokens(), (0, 0));
+            let incomplete = answer(&ctx, 200, SSE_HEAD, &[body, b"\r"], false);
+            assert_eq!(
+                incomplete.end().fault,
+                Some(Fault::Transient("stream-translate-abort"))
+            );
+            assert_eq!(incomplete.tokens(), (0, 0));
+        }
+    }
+
+    #[test]
+    fn native_gemini_usage_ignores_translation_block_limits_but_observes_upstream_finish() {
+        let (arrived, lane) = ask("gemini", "gemini", true);
+        let ctx = reply_ctx(&arrived, &lane);
+        let part =
+            json!({"fileData":{"mimeType":"image/png","fileUri":"gs://example.test/output.png"}});
+        let parts = vec![part; crate::codec::ir::MAX_STREAM_BLOCKS + 1];
+        let mut candidate = json!({
+            "candidates":[{"content":{"role":"model","parts":parts}}],
+            "usageMetadata":{"promptTokenCount":7}
+        });
+        for (reason, verdict, fault) in [
+            ("STOP", Verdict::Ok, None),
+            (
+                "MALFORMED_FUNCTION_CALL",
+                Verdict::Committed,
+                Some(Fault::Transient("stream-terminal-error")),
+            ),
+        ] {
+            candidate["candidates"][0]["finishReason"] = json!(reason);
+            let far = data_frames(&[
+                &candidate.to_string(),
+                r#"{"usageMetadata":{"candidatesTokenCount":5,"totalTokenCount":12}}"#,
+            ]);
+            let read = answer(&ctx, 200, SSE_HEAD, &[&far], false);
+            assert_eq!(read.status, 200);
+            assert_eq!(read.body, far);
+            assert_eq!(read.end().verdict, verdict);
+            assert_eq!(read.end().fault, fault);
+            assert_eq!(read.tokens(), (7, 5));
+        }
+
+        let far = data_frames(&[
+            r#"{"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":5}}"#,
+            r#"{"error":{"code":500,"message":"upstream error"}}"#,
+        ]);
+        let read = answer(&ctx, 200, SSE_HEAD, &[&far], false);
+        assert_eq!(read.body, far);
+        assert_eq!(read.end().verdict, Verdict::Hard);
+        assert_eq!(
+            read.end().fault,
+            Some(Fault::Transient("stream-terminal-error"))
+        );
+        assert_eq!(read.tokens(), (0, 0));
+    }
+
+    #[test]
+    fn gemini_late_usage_is_metered_and_chat_emits_one_opted_in_usage_chunk() {
+        let far = data_frames(&[
+            r#"{"modelVersion":"gemini-serving-version","usageMetadata":{"promptTokenCount":7,"totalTokenCount":7}}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":"hello"}]}}],"model":"content-fallback"}"#,
+            r#"{"candidates":[{"finishReason":"STOP"}]}"#,
+            r#"{"usageMetadata":{"candidatesTokenCount":5,"totalTokenCount":12}}"#,
+        ]);
+        let lane = lane("gemini");
+        for include_usage in [true, false] {
+            let mut request = chat_request("openai", true);
+            request["stream_options"] = json!({"include_usage": include_usage});
+            let arrived = arrived_for("openai", OpVerb::CHAT, Some(request), false);
+            let mut ctx = reply_ctx(&arrived, &lane);
+            ctx.intent = stream_intent(chat_handler("openai"), arrived.parsed.as_ref());
+
+            let read = answer(&ctx, 200, SSE_HEAD, &[&far], false);
+            assert_eq!(read.tokens(), (7, 5));
+            let text = read.text();
+            let chunks: Vec<Value> = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter(|data| *data != "[DONE]")
+                .map(tree::read_str)
+                .collect();
+            assert!(
+                chunks
+                    .iter()
+                    .all(|chunk| chunk["model"] == "gemini-serving-version"),
+                "{text}"
+            );
+            let counted: Vec<_> = chunks
+                .iter()
+                .filter(|chunk| chunk["usage"].is_object())
+                .collect();
+            assert_eq!(counted.len(), usize::from(include_usage), "{text}");
+            if let Some(chunk) = counted.first() {
+                assert_eq!(
+                    chunk["choices"].as_array().map(|choices| choices.len()),
+                    Some(0)
+                );
+                assert_eq!(chunk["usage"]["prompt_tokens"], 7);
+                assert_eq!(chunk["usage"]["completion_tokens"], 5);
+                assert_eq!(chunk["usage"]["total_tokens"], 12);
+                assert!(std::ptr::eq(*chunk, chunks.last().unwrap()), "{text}");
+            }
+            assert!(
+                chunks
+                    .iter()
+                    .any(|chunk| chunk["choices"][0]["finish_reason"] == "stop"),
+                "{text}"
+            );
+        }
     }
 
     /// REHOMES `crates/busbar-llm/src/engine/engine_tests/crossproto_delivery_billing_tests.rs::delivered_cross_protocol_response_bills_once`
@@ -4789,7 +5672,7 @@ mod rehomed_metering {
         let (arrived, lane) = ask("openai", "gemini", true);
         let ctx = reply_ctx(&arrived, &lane);
         let end = ended(&ctx, SSE_HEAD, &gemini_stream("MALFORMED_FUNCTION_CALL"));
-        assert_eq!(end.verdict, Verdict::Hard);
+        assert_eq!(end.verdict, Verdict::Committed);
         assert_eq!((end.units.tokens_in, end.units.tokens_out), (10, 5));
         assert!(
             !crate::plane::units_empty(&end.units),
@@ -5150,7 +6033,7 @@ fn an_error_map_class_that_names_no_class_is_reported_once() {
     ]);
 
     let code = "error_map maps an error to an unrecognized status class; the mapping is IGNORED and \
-                classification falls through to HTTP status. Valid classes: rate_limit, overloaded, \
+                classification continues with the remaining provider and HTTP rules. Valid classes: rate_limit, overloaded, \
                 server_error, timeout, network, auth, billing, client_error, context_length"
         .to_string();
     let seen = banners_of(|| {
@@ -5589,6 +6472,27 @@ mod stream_identity {
     #[test]
     fn a_responses_cut_continues_the_streams_identity() {
         assert_continues_the_far_stream(true);
+    }
+
+    #[test]
+    fn responses_disconnect_numbers_follow_the_top_level_sequence() {
+        for event_line in ["event: response.output_text.delta\n", ""] {
+            for (member, next) in [
+                (r#""sequence_number" : 7"#, 8),
+                (r#""sequence_\u006eumber" : 12"#, 13),
+                (r#""sequence_number":7.0"#, 8),
+                (r#""sequence_number":1.2e1"#, 13),
+                (r#""sequence_number":7.5"#, 0),
+            ] {
+                let json = format!(
+                    r#"{{"type":"response.output_text.delta","item_id":"msg_123","output_index":0,"content_index":0,"logprobs":[],"nested":{{"sequence_number":61}},{member},"delta":"hi"}}"#
+                );
+                let far = format!("{event_line}data: {json}\n\n").into_bytes();
+                let (_, relayed, cut) = cut_after(HOST, "responses", "responses", SSE, &far);
+                assert_eq!(relayed, far);
+                assert_eq!(failed_frame(&cut)["sequence_number"], next);
+            }
+        }
     }
 
     /// T2b: the same with event-less frames (a Responses payload always names its `type`).

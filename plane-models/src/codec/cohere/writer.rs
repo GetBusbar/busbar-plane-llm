@@ -175,8 +175,17 @@ impl CohereWriter {
                 crate::codec::ir::IrRole::Tool => keys::TOOL,
             };
 
+            let assistant = msg.role == crate::codec::ir::IrRole::Assistant;
+            let has_tool_calls = assistant
+                && msg
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, crate::codec::ir::IrBlock::ToolUse { .. }));
+            let mut tool_plan = String::new();
             let mut parts: Vec<Value> = Vec::new();
             let mut has_image = false;
+            let mut has_thinking = false;
+            let documents_before = documents.len();
             for (block_index, b) in msg.content.iter().enumerate() {
                 let _block_origin =
                     crate::codec::drops::block_scope(_message_origins.get(block_index));
@@ -184,6 +193,32 @@ impl CohereWriter {
                 match b {
                     crate::codec::ir::IrBlock::Text { text, .. } => {
                         parts.push(json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): text }));
+                    }
+
+                    crate::codec::ir::IrBlock::Thinking {
+                        text,
+                        redacted: false,
+                        ..
+                    } if assistant && !text.is_empty() => {
+                        if has_tool_calls {
+                            tool_plan.push_str(text);
+                        } else {
+                            has_thinking = true;
+                            parts.push(
+                                json!({ (keys::TYPE): keys::THINKING, (keys::THINKING): text }),
+                            );
+                        }
+                    }
+
+                    crate::codec::ir::IrBlock::Image { .. }
+                        if msg.role != crate::codec::ir::IrRole::User =>
+                    {
+                        crate::codec::drops::writer_drop!(
+                            crate::codec::drops::IMAGE,
+                            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                            [],
+                            "dropping image on Cohere egress: Cohere v2 image content is allowed only in user messages"
+                        );
                     }
 
                     crate::codec::ir::IrBlock::Image { source, detail, .. } => {
@@ -243,11 +278,16 @@ impl CohereWriter {
                 .collect();
 
             let content_val: Option<Value> = match text_blocks.as_slice() {
-                _ if has_image => Some(Value::from(parts)),
+                _ if has_image || has_thinking => Some(Value::from(parts)),
                 [] => None,
                 [single] => Some(Value::from(single.as_str())),
                 _ => Some(Value::from(parts)),
             };
+            // A user message still requires content when its document moved to `documents`.
+            let content_val = content_val.or_else(|| {
+                (msg.role == crate::codec::ir::IrRole::User && documents.len() > documents_before)
+                    .then(|| json!([]))
+            });
 
             let has_tool_result = msg
                 .content
@@ -271,32 +311,64 @@ impl CohereWriter {
                         tool_result_obj.insert(keys::ROLE, json!(keys::TOOL));
                         tool_result_obj
                             .insert(keys::TOOL_CALL_ID, Value::from(tool_use_id.as_str()));
-                        let mut text_parts: Vec<String> =
-                            if fold_text_into_tool && !emitted_tool_result {
-                                text_blocks.iter().map(|text| (*text).clone()).collect()
-                            } else {
-                                Vec::new()
-                            };
-                        text_parts.extend(content.iter().filter_map(|b| {
-                            match b {
-                                crate::codec::ir::IrBlock::Text { text, .. } => Some(text.clone()),
-
-                                crate::codec::ir::IrBlock::Json(v) => legacy::to_contract(v)
-                                    .and_then(|v| crate::codec::json::to_string(&v).ok()),
-                                _ => None,
+                        let mut text_run = String::new();
+                        if fold_text_into_tool && !emitted_tool_result {
+                            for text in &text_blocks {
+                                text_run.push_str(text);
                             }
-                        }));
-
-                        let mut doc_parts: Vec<Value> = Vec::new();
+                        }
+                        let mut parts: Vec<Value> = Vec::new();
                         for (block_index, b) in content.iter().enumerate() {
                             let _block_origin = crate::codec::drops::child_scope(block_index);
 
-                            let (kind, source) = match b {
-                                crate::codec::ir::IrBlock::Media { kind, source, .. } => {
-                                    (kind.as_str(), source)
+                            match b {
+                                crate::codec::ir::IrBlock::Text { text, .. } => {
+                                    text_run.push_str(text);
                                 }
-                                crate::codec::ir::IrBlock::Text { .. }
-                                | crate::codec::ir::IrBlock::Json(_) => continue,
+                                crate::codec::ir::IrBlock::Json(v) => {
+                                    if let Some(text) = legacy::to_contract(v)
+                                        .and_then(|v| crate::codec::json::to_string(&v).ok())
+                                    {
+                                        text_run.push_str(&text);
+                                    }
+                                }
+                                crate::codec::ir::IrBlock::Media {
+                                    kind, source, name, ..
+                                } => {
+                                    let document = match source {
+                                        crate::codec::ir::IrImageSource::Vendor {
+                                            vendor,
+                                            value,
+                                        } if *vendor == VENDOR_NAME => {
+                                            Some(legacy::to_contract(value).unwrap_or_default())
+                                        }
+                                        _ if *kind == crate::codec::ir::IrMediaKind::Document => {
+                                            write_cohere_document(source, name.as_deref())
+                                        }
+                                        _ => None,
+                                    };
+                                    if let Some(document) = document {
+                                        if !text_run.is_empty() {
+                                            parts.push(json!({
+                                                (keys::TYPE): keys::TEXT,
+                                                (keys::TEXT): std::mem::take(&mut text_run)
+                                            }));
+                                        }
+                                        parts.push(json!({
+                                            (keys::TYPE): keys::DOCUMENT,
+                                            (keys::DOCUMENT): document
+                                        }));
+                                    } else {
+                                        let kind = kind.as_str();
+                                        crate::codec::drops::writer_drop!(
+                                            crate::codec::drops::block(kind),
+                                            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                                            [media_kind = kind,],
+                                            "dropping attachment inside a tool result on Cohere egress: \
+                                             this source has no Cohere v2 document form"
+                                        );
+                                    }
+                                }
                                 _ => {
                                     crate::codec::drops::writer_drop!(
                                         crate::codec::drops::block(b.kind_name()),
@@ -304,38 +376,18 @@ impl CohereWriter {
                                         [],
                                         "dropping non-text block inside a tool result on Cohere egress: tool content carries text and native document parts only"
                                     );
-                                    continue;
                                 }
-                            };
-                            match source {
-                                crate::codec::ir::IrImageSource::Vendor { vendor, value }
-                                    if *vendor == VENDOR_NAME =>
-                                {
-                                    doc_parts.push(json!({
-                                        (keys::TYPE): keys::DOCUMENT,
-                                        (keys::DOCUMENT): legacy::to_contract(value).unwrap_or_default()
-                                    }));
-                                }
-                                _ => crate::codec::drops::writer_drop!(
-                                    crate::codec::drops::block(kind),
-                                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                                    [media_kind = kind,],
-                                    "dropping attachment inside a tool result on Cohere egress: \
-                                     Cohere v2 tool content carries text and native `document` \
-                                     parts only, and this source has no Cohere document form"
-                                ),
                             }
                         }
 
-                        let joined = text_parts.join("");
-                        let content_value = if doc_parts.is_empty() {
-                            Value::from(joined.as_str())
+                        let content_value = if parts.is_empty() {
+                            Value::from(text_run.as_str())
                         } else {
-                            let mut parts: Vec<Value> = Vec::new();
-                            if !joined.is_empty() {
-                                parts.push(json!({(keys::TYPE): keys::TEXT, (keys::TEXT): joined}));
+                            if !text_run.is_empty() {
+                                parts.push(
+                                    json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): text_run }),
+                                );
                             }
-                            parts.extend(doc_parts);
                             Value::from(parts)
                         };
                         tool_result_obj.insert(keys::CONTENT, content_value);
@@ -375,47 +427,8 @@ impl CohereWriter {
                 msg_obj.insert(keys::CONTENT, content_val);
             }
 
-            if msg.role == crate::codec::ir::IrRole::Assistant {
-                let thinking: Vec<&str> = msg
-                    .content
-                    .iter()
-                    .filter_map(|b| match b {
-                        crate::codec::ir::IrBlock::Thinking {
-                            text,
-                            redacted: false,
-                            ..
-                        } if !text.is_empty() => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                let has_tool_calls = msg
-                    .content
-                    .iter()
-                    .any(|b| matches!(b, crate::codec::ir::IrBlock::ToolUse { .. }));
-                if has_tool_calls {
-                    let plan: String = thinking.concat();
-                    if !plan.is_empty() {
-                        msg_obj.insert(TOOL_PLAN, json!(plan));
-                    }
-                } else if !thinking.is_empty() {
-                    let mut parts: Vec<Value> = thinking
-                        .iter()
-                        .map(|t| json!({ (keys::TYPE): keys::THINKING, (keys::THINKING): t }))
-                        .collect();
-                    match msg_obj.remove(&keys::CONTENT) {
-                        Some(content) if content.is_str() => {
-                            let text = content.as_str().unwrap_or_default();
-                            parts.push(json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): text }));
-                        }
-                        Some(content) => {
-                            if let Some(rest) = content.as_array() {
-                                parts.extend(rest.iter().cloned());
-                            }
-                        }
-                        None => {}
-                    }
-                    msg_obj.insert(keys::CONTENT, Value::from(parts));
-                }
+            if !tool_plan.is_empty() {
+                msg_obj.insert(TOOL_PLAN, json!(tool_plan));
             }
 
             let msg_citations = write_cohere_citations(&msg.content);
@@ -459,7 +472,10 @@ impl CohereWriter {
             Some(Some(first)) if strict.iter().all(|s| *s == Some(*first)) => {
                 out.insert(STRICT_TOOLS, json!(first));
             }
-            _ => super::super::ir_encode::warn_dropped_tool_strict(&req.tools, VENDOR_NAME),
+            _ => super::super::ir_encode::warn_dropped_tool_strict(
+                tools.iter().copied(),
+                VENDOR_NAME,
+            ),
         }
         if !tools.is_empty() {
             let mut tools_arr: Vec<Value> = Vec::new();
@@ -745,7 +761,7 @@ impl CohereWriter {
                     }
 
                     crate::codec::ir::IrDelta::CitationsDelta(cits) if !cits.is_empty() => {
-                        let c = cits.first()?;
+                        let c = cits.iter().find(|c| !c.is_cohere_source_projection())?;
                         let span = self.citation_span(ir_index, c);
                         let Some(citation) = write_cohere_citation(c, span) else {
                             return self.event_tree(
@@ -910,7 +926,7 @@ impl CohereWriter {
             }
             let mut frames = Vec::with_capacity(cits.len() * 2);
 
-            for c in cits {
+            for c in cits.iter().filter(|c| !c.is_cohere_source_projection()) {
                 let one = IrStreamEvent::BlockDelta {
                     index: *index,
                     delta: crate::codec::ir::IrDelta::CitationsDelta(vec![c.clone()]),

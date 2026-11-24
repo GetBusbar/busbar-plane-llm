@@ -10,11 +10,12 @@ use super::{
 use crate::codec::cells::{CodecError, IngressReject, RequestHandler};
 use crate::codec::cells::{EgressCtx, WireBody};
 use crate::codec::ir::embeddings::{
-    EmbInput, EmbeddingItem, EmbeddingsReq, EmbeddingsResp, EncFmt, VectorData,
+    EmbInput, EmbeddingItem, EmbeddingsOrigin, EmbeddingsReq, EmbeddingsResp, EncFmt, VectorData,
 };
 use crate::codec::json::Value;
 use crate::codec::keys;
 use crate::codec::leaf_codec::LeafCodec;
+use crate::codec::protocol::IrError;
 use crate::sdk::operation::OpVerb;
 use busbar_contract::json::json;
 use busbar_contract::SlabBytes;
@@ -94,19 +95,14 @@ const ALL_ENCODINGS: [EncFmt; 6] = [
 
 /// Inverse of [`cohere_embedding_type`]: the full 1:1 map (not only base64), so an `int8`/`uint8`/
 /// `binary`/`ubinary` ask is not collapsed to float on read.
-fn cohere_encoding_format(s: &str) -> EncFmt {
-    match s {
-        keys::BASE64 => EncFmt::Base64,
-        INT8 => EncFmt::Int8,
-        UINT8 => EncFmt::Uint8,
-        BINARY => EncFmt::Binary,
-        UBINARY => EncFmt::Ubinary,
-        _ => EncFmt::Float,
-    }
+fn cohere_encoding_format(s: &str) -> Option<EncFmt> {
+    ALL_ENCODINGS
+        .into_iter()
+        .find(|format| cohere_embedding_type(format) == s)
 }
 
-/// Cohere v2 embeddings (`/v2/embed`). `input_type` is required (default: a document role). As
-/// ingress: `texts[]` + required `input_type`.
+/// Cohere v2 embeddings (`/v2/embed`). Models v3 and newer require `input_type`. The writer uses
+/// a document role when none was provided.
 struct CohereEmbeddings;
 
 leaf_op! {
@@ -144,7 +140,7 @@ leaf_op! {
 pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
     let EmbInput::Text(texts) = &r.input;
     let texts = texts.clone();
-    let input_type = r.input_type.as_deref().unwrap_or("search_document");
+    let input_type = r.cohere_input_type().unwrap_or("search_document");
 
     let embedding_types: Vec<&str> = if r.encoding_formats.is_empty() {
         vec![FLOAT]
@@ -170,26 +166,27 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
     Bytes::from(crate::codec::json::to_vec(&body).unwrap_or_default())
 }
 
-/// Mint only the missing Cohere identity, without copying the embedding payload.
-/// Entropy failure preserves the existing fallback: write the original response without an id.
-pub(crate) fn embeddings_response_id(
+/// A Cohere caller's embed answer always names its `id` (`EmbedByTypeResponse` requires it): where
+/// the far end named none (another dialect's answer), one is minted as Cohere's own ids are, a
+/// UUIDv4 from the host's entropy. Returns `Ok(None)` when the far end supplied an id and an
+/// error when the host cannot supply entropy for a required id.
+pub(crate) fn embeddings_response_with_id(
     host: &dyn crate::codec::cells::CodecHost,
     r: &EmbeddingsResp,
-) -> Option<String> {
+) -> Result<Option<EmbeddingsResp>, IrError> {
     if r.id.is_some() {
-        return None;
+        return Ok(None);
     }
-    super::synthesize_cohere_id(host).ok()
+    let id = super::synthesize_cohere_id(host)?;
+    let mut filled = r.clone();
+    filled.id = Some(id);
+    Ok(Some(filled))
 }
 
 /// IR to Cohere v2 embed response wire ([`CohereEmbeddings::write_response`]).
 // Kept on serde_json: the plane's tree writes an f32 as the f64 it widens to (0.1 as 0.10000000149011612),
 // and `embedding_bytes_tests` pins the f32 text. It needs a no-tree writer (STATUS-o4.md, Lane seams).
 pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
-    write_embeddings_response_with_id(r, None)
-}
-
-pub(crate) fn write_embeddings_response_with_id(r: &EmbeddingsResp, id: Option<&str>) -> WireBody {
     let mut by_enc: std::collections::BTreeMap<EncFmt, Vec<(usize, serde_json::Value)>> =
         std::collections::BTreeMap::new();
     for item in &r.embeddings {
@@ -207,7 +204,7 @@ pub(crate) fn write_embeddings_response_with_id(r: &EmbeddingsResp, id: Option<&
     }
     let mut emb = serde_json::Map::new();
     let count = by_enc.values().next().map_or(0, Vec::len);
-    for (enc, mut vals) in by_enc {
+    for (enc, vals) in &mut by_enc {
         vals.sort_by_key(|(index, _)| *index);
         if vals.len() != count
             || vals
@@ -217,36 +214,31 @@ pub(crate) fn write_embeddings_response_with_id(r: &EmbeddingsResp, id: Option<&
         {
             return WireBody::json(SlabBytes::default());
         }
-        let vectors = vals.into_iter().map(|(_, vector)| vector).collect();
+        let vectors: Vec<&serde_json::Value> = vals.iter().map(|(_, vector)| vector).collect();
         emb.insert(
-            cohere_embedding_type(&enc).to_string(),
-            serde_json::Value::Array(vectors),
+            cohere_embedding_type(enc).to_string(),
+            serde_json::json!(vectors),
         );
     }
 
     if emb.is_empty() {
         emb.insert(FLOAT.to_string(), serde_json::json!(Vec::<Vec<f32>>::new()));
     }
-    let mut body = serde_json::Map::new();
-    body.insert(
-        "response_type".to_string(),
-        serde_json::Value::String("embeddings_by_type".to_string()),
-    );
-    body.insert(EMBEDDINGS.to_string(), serde_json::Value::Object(emb));
-    if let Some(id) = r.id.as_deref().or(id) {
-        body.insert(
-            keys::ID.to_string(),
-            serde_json::Value::String(id.to_string()),
-        );
+    let mut body = serde_json::json!({
+        "response_type": "embeddings_by_type",
+        (EMBEDDINGS): emb,
+    });
+    if let Some(id) = &r.id {
+        body[keys::ID] = serde_json::json!(id);
     }
     if let Some(texts) = &r.input_echo {
-        body.insert(TEXTS.to_string(), serde_json::json!(texts));
+        body[TEXTS] = serde_json::json!(texts);
     }
     if let Some(u) = &r.usage {
-        body.insert(keys::META.to_string(), serde_json::json!({ (keys::BILLED_UNITS): { (keys::INPUT_TOKENS): crate::codec::usage_count::wire_token_count(u, "input", u.input) } }));
+        body[keys::META] = serde_json::json!({ (keys::BILLED_UNITS): { (keys::INPUT_TOKENS): crate::codec::usage_count::wire_token_count(u, "input", u.input) } });
     }
     WireBody::json(SlabBytes::from(
-        crate::codec::json::legacy::to_vec(&serde_json::Value::Object(body)).unwrap_or_default(),
+        crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
     ))
 }
 
@@ -368,13 +360,25 @@ pub fn read_embeddings_request(
             "embed request requires `texts`".into(),
         ));
     }
-    let encoding_formats = wire
-        .get(EMBEDDING_TYPES)
+    let types = wire.get(EMBEDDING_TYPES);
+    // Retain the existing reader defaults and remember invalid explicit encodings for the egress
+    // representability check.
+    let mut invalid_encoding = types.is_some_and(|value| !value.is_array());
+    let encoding_formats = types
         .and_then(serde_json::Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str())
-                .map(cohere_encoding_format)
+        .map(|types| {
+            types
+                .iter()
+                .filter_map(|value| {
+                    let Some(name) = value.as_str() else {
+                        invalid_encoding = true;
+                        return None;
+                    };
+                    Some(cohere_encoding_format(name).unwrap_or_else(|| {
+                        invalid_encoding = true;
+                        EncFmt::Float
+                    }))
+                })
                 .collect()
         })
         .unwrap_or_else(|| vec![EncFmt::Float]);
@@ -398,6 +402,7 @@ pub fn read_embeddings_request(
             .and_then(serde_json::Value::as_str)
             .map(str::to_string),
         encoding_formats,
+        origin: EmbeddingsOrigin::Cohere { invalid_encoding },
         ..Default::default()
     })
 }
@@ -410,7 +415,10 @@ fn read_embeddings_usage(
         value
             .get(keys::META)
             .and_then(|m| m.get(keys::BILLED_UNITS)),
-        &[(keys::INPUT_TOKENS, busbar_contract::records::UNIT_INPUT)],
+        &[(
+            keys::INPUT_TOKENS,
+            crate::codec::ir::open_class::INPUT_CLASS,
+        )],
     )
 }
 

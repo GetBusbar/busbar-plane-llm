@@ -49,6 +49,7 @@ drop_warn = "dropping a request control on Bedrock egress: Converse has no form 
 [words.service_tier]
 "priority" = { wire = "priority" }
 "default" = { wire = "default" }
+"standard" = { wire = "default", dir = "write" }
 "flex" = { wire = "flex" }
 
 # The request members inside the message, tool and config structure that the dialect's own code

@@ -59,9 +59,9 @@
     "number": 5001,
     "plugin": "busbar-plane-models",
     "slug": "usage-tap-reassembly-cap-exceeded",
-    "title": "Same-protocol non-stream body exceeded the usage-tap reassembly cap (tail retained)",
-    "summary": "A same-protocol non-streaming JSON response body grew past the usage-tap reassembly cap, so busbar dropped the oldest bytes and retained only the TAIL (where every dialect's `usage` object sits) to still bill the request. The client receives the body verbatim regardless; only the internal billing copy is truncated.",
-    "action": "None — self-heals; the trailing usage object still bills correctly for a recognized dialect. If BILLING_TRUNCATED_TOTAL climbs steadily, some upstream is returning unusually large bodies whose usage may undercount for an unrecognized dialect.",
+    "title": "Same-protocol non-streaming body exceeded the usage tap's buffer cap (legacy code)",
+    "summary": "The usage tap buffers a bounded prefix and scans the original JSON root as bytes arrive. For bodies above the cap, it meters from a bounded projection of recognized billing fields, wherever they occur at the top level. The client still receives the response body verbatim.",
+    "action": "If usage is missing for a large response, check that the upstream returns complete JSON and that its supported billing fields are unambiguous and fit within the cap.",
     "since": "1.6.0",
     "retired": false
   },
@@ -225,8 +225,8 @@
     "plugin": "busbar-plane-models",
     "slug": "usage-tap-bad-json",
     "title": "Usage tap: failed to parse a same-protocol 2xx body as JSON",
-    "summary": "The usage tap could not parse a same-protocol 2xx body as JSON, so it bills 0 tokens for the request. Warned once per (protocol, reason); the raw body is never logged (it may carry secrets). BILLING_TAP_DECODE_FAIL_TOTAL carries the volume.",
-    "action": "None — self-heals per request. Sustained occurrence for one upstream means it is returning non-JSON 2xx bodies busbar cannot meter; investigate that upstream.",
+    "summary": "The usage tap could not parse a same-protocol 2xx body as JSON. Busbar uses provider-reported usage when the dialect can recover it. If recovery fails, Busbar may bill a byte-based output-token floor for an unreadable delivered body. A body that ends mid-value is billed only for usage that can be recovered. The diagnostic omits the response body.",
+    "action": "If this recurs for one upstream, investigate why its successful responses contain malformed or incomplete JSON.",
     "since": "1.6.0",
     "retired": false
   },
@@ -324,7 +324,7 @@
     "plugin": "busbar-plane-models",
     "slug": "ir-drop-cached-content",
     "title": "Cross-protocol transcode dropped a provider cachedContent reference",
-    "summary": "A provider `cachedContent` reference was dropped on the cross-protocol seam because the referenced context cache lives server-side at the origin provider and cannot be projected into `contents`: the backend answers on the visible history only and the caller is billed full uncached input. Warned on every translated request it affects (one drop path, `codec::drops`), and recorded in the audit log as `egress.control_unrepresentable` naming the wire path.",
+    "summary": "A provider `cachedContent` reference was dropped on the cross-protocol seam because the referenced context cache lives server-side at the origin provider and cannot be projected into `contents`: the backend receives only the visible history. Prompt-cache charges follow that backend's reported usage. Warned on every translated request it affects (one drop path, `codec::drops`), and recorded in the audit log as `egress.control_unrepresentable` naming the wire path.",
     "action": "None — self-heals. Route cachedContent requests to a same-protocol lane to use the cache.",
     "since": "1.6.0",
     "retired": false
@@ -359,6 +359,17 @@
     "title": "Cross-protocol transcode dropped response-side provider metadata",
     "summary": "Response-side provider metadata (a vendor guardrail `trace`, a vendor `safetyRatings`) was dropped on the cross-protocol seam because it is a vendor-scoped artifact the caller's protocol has no shape to receive. Warned on every translated response it affects (one drop path, `codec::drops`), naming the wire path.",
     "action": "None — self-heals. If this metadata is compliance evidence, route the request to a same-protocol lane where the upstream body reaches the client verbatim.",
+    "since": "1.6.0",
+    "retired": false
+  },
+  {
+    "code": "BUSBAR-busbar-plane-models-7180",
+    "number": 7180,
+    "plugin": "busbar-plane-models",
+    "slug": "unsupported-protocol-version",
+    "title": "Unsupported caller protocol version",
+    "summary": "The requested AG-UI protocol major version cannot be translated to a model run. The caller receives HTTP 400.",
+    "action": "Send an AG-UI 1.x run or omit protocolVersion for the default version.",
     "since": "1.6.0",
     "retired": false
   },

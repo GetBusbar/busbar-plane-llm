@@ -40,8 +40,8 @@
 //!
 //! The cases run through the safe test host exactly as the kernel's session task drives the plane
 //! (request, `upstream` for the member core chose, FROM_UPSTREAM pieces, FROM_CORE answers, `end`,
-//! `render`), and each stream is driven one far-end event per piece (CF-CELLSTREAM's per-cell event
-//! driving). They hold:
+//! `render`). Most stream cases send one far-end event per piece. The native recovery cases also
+//! coalesce events in one callback. They hold:
 //! (a) every answer and stream event the plane writes in its ingress dialect;
 //! (b) every request the plane writes to a Gemini, Bedrock or Cohere far end;
 //! (c) every error body to the document's shape for its status.
@@ -50,14 +50,15 @@
 use std::sync::Arc;
 
 use busbar_plugin_abi::fail::refused;
-use busbar_plugin_abi::plane::{self as p, AUTH_PRINCIPAL};
-use busbar_plugin_abi::records::Reply;
+use busbar_plugin_abi::plane::{self as p, CALLER_HOLDER};
+use busbar_plugin_abi::records::{commit, tag as rec_tag, RecPredRec, RecPutRec, Records, Reply};
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::fake_needs::FakeNeeds;
 use busbar_plugin_test::spec;
 use busbar_plugin_test::suites::harness::Harness;
 use busbar_ports::codec::plane::{
-    encode_catalog, encode_observed, encode_refusal, encode_upstream_head, encode_work_answers,
+    encode_catalog, encode_committed, encode_lookup_hits, encode_observed, encode_refusal,
+    encode_upstream_head, encode_work_answers,
 };
 use busbar_ports::plane::{
     ObservedAnswer, PlaneIn, PlaneOut, PlanePort, PlaneSession, TargetIn, WorkAnswer,
@@ -268,26 +269,9 @@ fn cohere_answer(path: &str) -> Shape {
     ))
 }
 
-/// `const: v` said as the one-value `enum: [v]` it means, everywhere in `value`. The Interactions
-/// document declares OpenAPI 3.0.3, whose schema object (draft 4) has no `const`, yet it marks every
-/// stream event's `event_type` with one (95 times); read under draft 4 as written, the keyword would
-/// assert nothing and every `oneOf` of the event union would match more than one branch.
-fn const_as_enum(value: &mut Value) {
-    match value {
-        Value::Object(members) => {
-            if let Some(constant) = members.remove("const") {
-                members.insert("enum".into(), json!([constant]));
-            }
-            members.values_mut().for_each(const_as_enum);
-        }
-        Value::Array(items) => items.iter_mut().for_each(const_as_enum),
-        _ => {}
-    }
-}
-
 fn interactions(pointer: &str) -> Shape {
     let mut doc = document(INTERACTIONS);
-    const_as_enum(&mut doc);
+    readers::const_as_enum(&mut doc);
     Shape::of(
         INTERACTIONS_NAME,
         &serde_json::to_vec(&doc).expect("JSON"),
@@ -583,11 +567,14 @@ fn converse_stream(bytes: &[u8]) -> Result<Vec<String>, String> {
 
 /// `describe::id`: the routes `PlaneReq.route` carries.
 mod route {
+    pub const MESSAGES: u32 = 1;
     pub const CHAT: u32 = 2;
     pub const COHERE: u32 = 4;
     pub const GEMINI_BETA: u32 = 5;
     pub const CATALOG_BETA: u32 = 9;
     pub const INTERACTIONS: u32 = 12;
+    pub const INTERACTION: u32 = 13;
+    pub const RECOVERY: u32 = 14;
     pub const EMBEDDINGS: u32 = 17;
     pub const COHERE_EMBED: u32 = 23;
     pub const COHERE_RERANK: u32 = 24;
@@ -600,6 +587,19 @@ const CANONICAL: &[u8] = br#"{"format": 2}"#;
 const NATIVE: &[u8] = br#"{"format": 2, "interactions": {"models": {"gemini-pinned": {"account_namespace": "acct", "pricing_modes": ["standard"]}}}}"#;
 const JSON_HEAD: &[(&str, &str)] = &[("content-type", "application/json")];
 const SSE_HEAD: &[(&str, &str)] = &[("content-type", "text/event-stream")];
+const ANTHROPIC_HEAD: &[(&str, &str)] = &[
+    ("content-type", "application/json"),
+    ("anthropic-version", "2023-06-01"),
+];
+const INVOKE_HEAD: &[(&str, &str)] = &[("content-type", "application/vnd.amazon.eventstream")];
+
+#[derive(Debug)]
+struct ReportedComponent {
+    component: String,
+    scope: [u8; 32],
+    state: u32,
+    counts: Vec<(String, u64, u32, u32)>,
+}
 
 /// What the plane told core.
 #[derive(Default, Debug)]
@@ -614,6 +614,15 @@ struct Told {
     up_body: Option<Vec<u8>>,
     attempts: Vec<(u32, u32, String)>,
     observes: Vec<u32>,
+    observed_components: Vec<ReportedComponent>,
+    scope_ops: Vec<(u32, Option<[u8; 32]>)>,
+    work_ops: Vec<(u32, Option<String>)>,
+    stores: Vec<(Vec<u8>, Vec<u8>)>,
+    audits: Vec<String>,
+    usage: Vec<(String, u64, u32, u32)>,
+    usage_after_body: bool,
+    lookups: Vec<Vec<u8>>,
+    commit: Option<(u32, Vec<u8>)>,
 }
 
 impl Told {
@@ -636,7 +645,52 @@ impl Told {
                 reason,
                 ..
             } => self.attempts.push((verdict, class, reason.to_owned())),
-            PlaneOut::Observe { check, .. } => self.observes.push(check),
+            PlaneOut::Observe {
+                check,
+                component,
+                scope,
+                state,
+                counts,
+                ..
+            } => {
+                self.observes.push(check);
+                let counts = counts
+                    .map(|record| {
+                        let record = record.expect("valid observation count");
+                        assert_eq!(record.tag, p::tag::OBS_COUNT);
+                        let (value, class) = record.pod_tail::<p::UsageRec>().expect("typed count");
+                        (
+                            text(class).to_owned(),
+                            value.amount,
+                            value.scale,
+                            value.source,
+                        )
+                    })
+                    .collect();
+                self.observed_components.push(ReportedComponent {
+                    component: text(component).to_owned(),
+                    scope,
+                    state,
+                    counts,
+                });
+            }
+            PlaneOut::ObsScope { op, scope, .. } => self.scope_ops.push((op, scope)),
+            PlaneOut::Work { op, reference, .. } => {
+                self.work_ops.push((op, reference.map(str::to_owned)));
+            }
+            PlaneOut::Lookup { key, .. } => self.lookups.push(key.to_vec()),
+            PlaneOut::Commit { check, ops } => self.commit = Some((check, ops.rest().to_vec())),
+            PlaneOut::Store { key, value, .. } => self.stores.push((key.to_vec(), value.to_vec())),
+            PlaneOut::Audit { action, .. } => self.audits.push(action.to_owned()),
+            PlaneOut::Usage {
+                class,
+                amount,
+                scale,
+                source,
+            } => {
+                self.usage_after_body |= !self.body.is_empty();
+                self.usage.push((class.to_owned(), amount, scale, source));
+            }
             _ => {}
         }
     }
@@ -648,7 +702,14 @@ impl Told {
         self.body.extend(later.body);
         self.ended |= later.ended;
         self.observes.extend(later.observes);
+        self.observed_components.extend(later.observed_components);
+        self.scope_ops.extend(later.scope_ops);
+        self.work_ops.extend(later.work_ops);
+        self.stores.extend(later.stores);
         self.attempts.extend(later.attempts);
+        self.audits.extend(later.audits);
+        self.usage.extend(later.usage);
+        self.usage_after_body |= later.usage_after_body;
         self
     }
 
@@ -719,15 +780,25 @@ struct Flight {
     port: Arc<dyn PlanePort>,
     session: Option<PlaneSession>,
     told: Told,
+    native_records: Option<std::collections::BTreeMap<Vec<u8>, Vec<u8>>>,
+    native_conflicts: u8,
 }
 
 impl Flight {
     fn open(port: &Arc<dyn PlanePort>, call: &Call) -> Flight {
-        let heads = pairs(JSON_HEAD);
+        Self::open_with_work(port, call, "")
+    }
+
+    fn open_with_work(port: &Arc<dyn PlanePort>, call: &Call, work: &str) -> Flight {
+        let heads = pairs(if call.route == route::MESSAGES {
+            ANTHROPIC_HEAD
+        } else {
+            JSON_HEAD
+        });
         let req = PlaneIn {
             route: call.route,
-            flags: 0,
-            auth: AUTH_PRINCIPAL,
+            flags: if work.is_empty() { 0 } else { p::RQ_RECOVERY },
+            auth: CALLER_HOLDER,
             method: call.method,
             path: call.path,
             query: call.query,
@@ -735,7 +806,7 @@ impl Flight {
             identity: &[],
             request_id: 1,
             carrier: 0,
-            work: "",
+            work,
             ticket_record: &[],
         };
         let mut told = Told::default();
@@ -745,6 +816,8 @@ impl Flight {
         Flight {
             port: Arc::clone(port),
             session: Some(session),
+            native_records: None,
+            native_conflicts: 0,
             told,
         }
     }
@@ -779,11 +852,15 @@ impl Flight {
 
     /// Core's walk reached a member speaking `dialect`: what the plane told core, declined or not.
     fn attempt(&mut self, dialect: &str, model: &str) -> Told {
+        self.attempt_at(0, dialect, model)
+    }
+
+    fn attempt_at(&mut self, attempt: u32, dialect: &str, model: &str) -> Told {
         let target = TargetIn {
-            attempt: 0,
+            attempt,
             flags: 0,
-            dialect,
-            model,
+            protocol: dialect,
+            member: model,
             base_path: "",
             upstream: "far-end",
             provider: "{}",
@@ -797,7 +874,92 @@ impl Flight {
         told
     }
 
+    /// Exercise the plugin callback contract with caller-scoped conditional records.
+    /// This fixture supplies the lifecycle receipts directly.
     fn piece(&mut self, from: u32, flags: u32, bytes: &[u8]) -> Told {
+        let mut told = self.raw_piece(from, flags, bytes);
+        let Some(mut records) = self.native_records.take() else {
+            return told;
+        };
+        let mut applied = Vec::new();
+        let mut forward = false;
+        for _ in 0..16 {
+            // A caller-scoped record COMMIT can accompany a deferred FORWARD. Its
+            // receipt runs before the walk, and core retains the original FORWARD.
+            forward |= told.forward;
+            if !told.lookups.is_empty() {
+                assert!(
+                    told.status.is_none()
+                        && told.body.is_empty()
+                        && !told.ended
+                        && told.observes.is_empty()
+                        && told.scope_ops.is_empty()
+                        && told.work_ops.is_empty()
+                );
+                let mut answer = Reply::new();
+                for (i, key) in told.lookups.iter().enumerate() {
+                    if let Some(value) = records.get(key) {
+                        encode_lookup_hits(&mut answer, &[(i as u32, key, value)])
+                            .expect("lookup fits");
+                    }
+                }
+                told = self.raw_piece(p::FROM_CORE, p::P_LOOKUP, answer.as_bytes());
+                continue;
+            }
+            let Some((check, ops)) = told.commit.take() else {
+                told.forward |= forward;
+                told.stores.extend(applied);
+                self.native_records = Some(records);
+                return told;
+            };
+            assert!(
+                told.status.is_none()
+                    && told.body.is_empty()
+                    && !told.ended
+                    && told.observes.is_empty()
+                    && told.scope_ops.is_empty()
+                    && told.work_ops.is_empty()
+            );
+            let mut writes = Vec::new();
+            for rec in Records::new(&ops) {
+                let rec = rec.unwrap();
+                match rec.tag {
+                    rec_tag::REC_PRED => {
+                        let (pred, rest) = rec.pod_tail::<RecPredRec>().unwrap();
+                        let (key, expected) = rest.split_at(pred.key_len as usize);
+                        assert_ne!(pred.flags & commit::REC_CALLER, 0);
+                        let want = match pred.flags & commit::PRED_MASK {
+                            commit::PRED_ABSENT => None,
+                            commit::PRED_EQUALS => Some(expected),
+                            other => panic!("unexpected predicate {other}"),
+                        };
+                        assert_eq!(records.get(key).map(Vec::as_slice), want);
+                    }
+                    rec_tag::REC_PUT => {
+                        let (put, rest) = rec.pod_tail::<RecPutRec>().unwrap();
+                        assert_ne!(put.flags & commit::REC_CALLER, 0);
+                        let (key, value) = rest.split_at(put.key_len as usize);
+                        writes.push((key.to_vec(), value.to_vec()));
+                    }
+                    other => panic!("unexpected op {other}"),
+                }
+            }
+            let outcome = if self.native_conflicts == 0 {
+                records.extend(writes.iter().cloned());
+                applied.extend(writes);
+                commit::APPLIED
+            } else {
+                self.native_conflicts -= 1;
+                commit::CONFLICT
+            };
+            let mut answer = Reply::new();
+            encode_committed(&mut answer, &[(check, outcome, 0, 0)]).expect("commit fits");
+            told = self.raw_piece(p::FROM_CORE, p::P_COMMITTED, answer.as_bytes());
+        }
+        panic!("record callbacks did not finish")
+    }
+
+    fn raw_piece(&mut self, from: u32, flags: u32, bytes: &[u8]) -> Told {
         let port = Arc::clone(&self.port);
         let mut told = Told::default();
         port.piece(self.session(), from, 0, flags, bytes, &mut |out| {
@@ -896,7 +1058,7 @@ fn render(route: u32, path: &str, what: u32, arg: &[u8]) -> Told {
     let req = PlaneIn {
         route,
         flags: 0,
-        auth: AUTH_PRINCIPAL,
+        auth: CALLER_HOLDER,
         method: if what == p::RENDER_CATALOG {
             "GET"
         } else {
@@ -1374,6 +1536,583 @@ fn gemini_json_array_stream_elements_are_generate_content_responses() {
     }
 }
 
+#[test]
+fn gemini_array_streams_wrap_whole_native_and_translated_answers() {
+    let call = post(
+        route::GEMINI_BETA,
+        "/v1beta/models/m:streamGenerateContent",
+        &gemini_request(),
+    );
+    let native = br#" {"providerExtension":{"amount":1.00e+0},"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}} "#;
+    let openai = br#"{"id":"chatcmpl-1","object":"chat.completion","model":"m","created":1,"choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}"#;
+    let head = &[
+        ("content-type", "application/json"),
+        ("Content-Length", "123"),
+        ("CONTENT-LENGTH", "456"),
+        ("Request-ID", "native-request-1"),
+    ];
+    for (dialect, whole) in [("gemini", &native[..]), ("openai", &openai[..])] {
+        let (_, answer) = exchange(CANONICAL, &call, dialect, 200, head, &[whole]);
+        assert_eq!(answer.status, Some(200), "{}", answer.text());
+        assert_eq!(
+            header(&answer.headers, "content-type"),
+            Some(&b"application/json"[..])
+        );
+        let lengths: Vec<_> = answer
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .map(|(_, value)| value.as_slice())
+            .collect();
+        assert_eq!(
+            lengths,
+            [answer.body.len().to_string().as_bytes()],
+            "{answer:?}"
+        );
+        let array: Value = serde_json::from_slice(&answer.body).expect("JSON response");
+        assert_eq!(array.as_array().map(Vec::len), Some(1), "{array}");
+        assert_eq!(
+            array[0]["candidates"][0]["content"]["parts"][0]["text"],
+            "hi"
+        );
+        assert_eq!(
+            answer
+                .audits
+                .iter()
+                .filter(|action| *action == "egress.stream_synthesized")
+                .count(),
+            1
+        );
+        if dialect == "gemini" {
+            assert_eq!(&answer.body[1..answer.body.len() - 1], native);
+            assert_eq!(
+                header(&answer.headers, "request-id"),
+                Some(&b"native-request-1"[..])
+            );
+        }
+    }
+    let port = port(CANONICAL);
+    let mut flight = Flight::forwarded(&port, &call);
+    flight.upstream("gemini", "wire-model");
+    let failed = std::str::from_utf8(native)
+        .unwrap()
+        .replace("\"STOP\"", "\"MALFORMED_FUNCTION_CALL\"");
+    let tried = flight.feed(200, head, &[failed.as_bytes()]);
+    assert_eq!(tried.attempts.len(), 1, "{tried:?}");
+    assert_eq!(tried.attempts[0].0, p::ATT_RETRY);
+    let answer = tried.and(flight.exhausted()).and(flight.end());
+    assert_eq!(answer.status, Some(502), "{answer:?}");
+    assert!(answer
+        .usage
+        .iter()
+        .any(|(class, count, _, _)| class == "input" && *count == 5));
+    assert!(answer
+        .usage
+        .iter()
+        .any(|(class, count, _, _)| class == "output" && *count == 2));
+    assert!(!answer
+        .audits
+        .iter()
+        .any(|action| action == "egress.stream_synthesized"));
+}
+
+#[test]
+fn native_gemini_array_streams_are_relayed_without_synthesis() {
+    let stream = post(
+        route::GEMINI_BETA,
+        "/v1beta/models/m:streamGenerateContent",
+        &gemini_request(),
+    );
+    let body = b" \r\n\t[ {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}], \"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":2}, \"extension\":1.00e+0} ] \n";
+    let pieces: &[&[u8]] = &[&body[..2], &body[2..4], &body[4..30], &body[30..]];
+    let (_, answer) = exchange(CANONICAL, &stream, "gemini", 200, JSON_HEAD, pieces);
+    assert_eq!(answer.status, Some(200), "{answer:?}");
+    assert!(answer.ended && answer.attempts.is_empty(), "{answer:?}");
+    assert_eq!(answer.body, body);
+    let final_rows: std::collections::BTreeMap<_, _> = answer
+        .usage
+        .iter()
+        .map(|(class, count, scale, source)| (class.as_str(), (*count, *scale, *source)))
+        .collect();
+    assert_eq!(
+        final_rows,
+        std::collections::BTreeMap::from([
+            ("input", (5, 0, p::SRC_REPORTED)),
+            ("output", (2, 0, p::SRC_REPORTED)),
+            ("per_request", (1, 0, p::SRC_REPORTED)),
+        ])
+    );
+    assert!(!answer
+        .audits
+        .iter()
+        .any(|a| a == "egress.stream_synthesized"));
+}
+
+fn anthropic_stream_call() -> Call {
+    post(
+        route::MESSAGES,
+        "/v1/messages",
+        &json!({
+            "model": "m", "max_tokens": 64, "stream": true,
+            "messages": [{"role": "user", "content": "hello"}]
+        }),
+    )
+}
+
+fn invoke_chunk(encoded: &str) -> Vec<u8> {
+    let chunk = json!({"bytes": encoded});
+    event_stream_message(
+        &[
+            (":message-type", "event"),
+            (":event-type", "chunk"),
+            (":content-type", "application/json"),
+        ],
+        &serde_json::to_vec(&chunk).expect("chunk"),
+    )
+}
+
+fn open_stream(flight: &mut Flight, headers: &[(&'static str, &'static str)]) {
+    let mut head = Reply::new();
+    encode_upstream_head(&mut head, 200, &pairs(headers), None, None).expect("head");
+    let opened = flight.piece(p::FROM_UPSTREAM, p::P_HEAD, head.as_bytes());
+    assert!(opened.status.is_none(), "{opened:?}");
+}
+
+fn stated(told: &Told, class: &str) -> Option<u64> {
+    told.usage
+        .iter()
+        .rev()
+        .find_map(|(name, amount, _, _)| (name == class).then_some(*amount))
+}
+
+#[test]
+fn final_cr_failed_generation_reaches_core_with_its_usage_in_one_or_two_callbacks() {
+    let port = port(CANONICAL);
+    let chat = post(route::CHAT, "/v1/chat/completions", &openai_chat(true));
+    let mut gemini = post(
+        route::GEMINI_BETA,
+        "/v1beta/models/m:streamGenerateContent",
+        &gemini_request(),
+    );
+    gemini.query = "alt=sse";
+    let event = concat!(
+        "data: {\"responseId\":\"r1\",\"modelVersion\":\"wire-model\",",
+        "\"candidates\":[{\"finishReason\":\"MALFORMED_FUNCTION_CALL\"}],",
+        "\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5}}\n\r"
+    )
+    .as_bytes();
+    for call in [chat, gemini] {
+        for split in [false, true] {
+            let mut flight = Flight::forwarded(&port, &call);
+            flight.upstream("gemini", "wire-model");
+            open_stream(&mut flight, SSE_HEAD);
+            let answer = if split {
+                let opened = flight.piece(p::FROM_UPSTREAM, p::P_BODY, event);
+                assert_eq!(opened.status, Some(200));
+                assert!(opened.body.is_empty() && !opened.ended);
+                opened.and(flight.piece(p::FROM_UPSTREAM, p::P_END, &[]))
+            } else {
+                flight.piece(p::FROM_UPSTREAM, p::P_BODY | p::P_END, event)
+            };
+            assert_eq!(answer.status, Some(200));
+            assert!(answer.ended && answer.attempts.is_empty(), "{answer:?}");
+            if call.route == route::CHAT {
+                assert_eq!(answer.text().matches("\"role\":\"assistant\"").count(), 1);
+                assert_eq!(answer.text().matches("\"error\":").count(), 1);
+                assert_eq!(answer.text().matches("data: [DONE]").count(), 1);
+            } else {
+                assert_eq!(answer.body, event);
+            }
+            let exhausted = flight.exhausted();
+            assert!(exhausted.status.is_none() && exhausted.body.is_empty() && !exhausted.ended);
+            assert!(exhausted.usage.is_empty());
+            for settlement in [answer, flight.end()] {
+                assert_eq!(stated(&settlement, "input"), Some(10));
+                assert_eq!(stated(&settlement, "output"), Some(5));
+                assert_eq!(stated(&settlement, "per_request"), Some(1));
+                assert!(settlement
+                    .usage
+                    .iter()
+                    .all(|(_, _, scale, source)| (*scale, *source) == (0, p::SRC_REPORTED)));
+            }
+        }
+    }
+}
+
+#[test]
+fn gemini_root_error_named_like_a_failed_generation_exhausts_without_usage_or_fee() {
+    let port = port(CANONICAL);
+    let chat = post(route::CHAT, "/v1/chat/completions", &openai_chat(true));
+    let mut gemini = post(
+        route::GEMINI_BETA,
+        "/v1beta/models/m:streamGenerateContent",
+        &gemini_request(),
+    );
+    gemini.query = "alt=sse";
+    let reason = "MALFORMED_FUNCTION_CALL";
+    let usage = json!({"promptTokenCount":10,"candidatesTokenCount":5});
+    let root =
+        json!({"error":{"code":500,"status":"INTERNAL","message":reason},"usageMetadata":usage});
+    let candidate = json!({"candidates":[{"finishReason":reason}],"usageMetadata":usage});
+    let mut both = root.clone();
+    both["candidates"] = candidate["candidates"].clone();
+    for call in [chat, gemini] {
+        for wire in [
+            format!("data: {root}\n\r"),
+            format!("data: {both}\n\r"),
+            format!("data: {candidate}\n\ndata: {root}\n\r"),
+            format!("data: {root}\n\ndata: {candidate}\n\r"),
+        ] {
+            let mut flight = Flight::forwarded(&port, &call);
+            flight.upstream("gemini", "wire-model");
+            open_stream(&mut flight, SSE_HEAD);
+            let tried = flight.piece(p::FROM_UPSTREAM, p::P_BODY | p::P_END, wire.as_bytes());
+            assert_eq!(tried.attempts.len(), 1, "{tried:?}");
+            assert_eq!(tried.attempts[0].0, p::ATT_RETRY);
+            assert!(tried.status.is_none() && tried.body.is_empty() && tried.usage.is_empty());
+            let delivered = flight.exhausted();
+            assert!(delivered.ended && delivered.usage.is_empty());
+            assert_eq!(delivered.text().matches("\"error\":").count(), 1);
+            if call.route == route::GEMINI_BETA {
+                assert_eq!(delivered.body, wire.as_bytes());
+            }
+            let closed = flight.end();
+            assert!(closed.body.is_empty() && closed.usage.is_empty());
+        }
+    }
+}
+
+#[test]
+fn invoke_truncated_first_frame_retries_and_exhausts_as_502() {
+    let port = port(CANONICAL);
+    let call = anthropic_stream_call();
+    let frame = invoke_chunk("eyJ0eXBlIjoicGluZyJ9"); // {"type":"ping"}
+    let first = &frame[..9];
+    let mut mixed = frame.clone();
+    mixed.extend_from_slice(first);
+    for (prefix, flags, terminal) in [
+        (&[][..], p::P_BODY | p::P_END, first),
+        (first, p::P_END, &[][..]),
+        (first, p::P_ERROR, &[][..]),
+        (&[][..], p::P_BODY | p::P_END, mixed.as_slice()),
+    ] {
+        let mut flight = Flight::forwarded(&port, &call);
+        flight.upstream("bedrock-invoke", "wire-model");
+        open_stream(&mut flight, INVOKE_HEAD);
+        if !prefix.is_empty() {
+            let pending = flight.piece(p::FROM_UPSTREAM, p::P_BODY, prefix);
+            assert!(
+                pending.status.is_none() && pending.body.is_empty(),
+                "{pending:?}"
+            );
+            assert!(pending.usage.is_empty(), "{pending:?}");
+        }
+        let failed = flight.piece(p::FROM_UPSTREAM, flags, terminal);
+        assert!(
+            failed.status.is_none() && failed.body.is_empty(),
+            "{failed:?}"
+        );
+        assert_eq!(failed.attempts.len(), 1, "{failed:?}");
+        assert_eq!(failed.attempts[0].0, p::ATT_RETRY);
+        let exhausted = flight.exhausted();
+        assert_eq!(exhausted.status, Some(502), "{exhausted:?}");
+        assert!(
+            exhausted.ended && exhausted.usage.is_empty(),
+            "{exhausted:?}"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&exhausted.body).expect("Anthropic error")["error"]
+                ["type"],
+            "api_error"
+        );
+        assert!(flight.end().usage.is_empty());
+    }
+}
+
+#[test]
+fn invoke_eof_refunds_the_usage_rows_previously_written_to_core() {
+    let port = port(CANONICAL);
+    let call = anthropic_stream_call();
+    // message_start reports 11 input, 1 output and 2 hosted searches.
+    let start = invoke_chunk("eyJ0eXBlIjoibWVzc2FnZV9zdGFydCIsIm1lc3NhZ2UiOnsiaWQiOiJtc2dfMSIsInR5cGUiOiJtZXNzYWdlIiwicm9sZSI6ImFzc2lzdGFudCIsIm1vZGVsIjoiY2xhdWRlIiwiY29udGVudCI6W10sInN0b3BfcmVhc29uIjpudWxsLCJ1c2FnZSI6eyJpbnB1dF90b2tlbnMiOjExLCJvdXRwdXRfdG9rZW5zIjoxLCJzZXJ2ZXJfdG9vbF91c2UiOnsid2ViX3NlYXJjaF9yZXF1ZXN0cyI6Mn19fX0=");
+    // message_delta raises the cumulative output to 7.
+    let delta = invoke_chunk("eyJ0eXBlIjoibWVzc2FnZV9kZWx0YSIsImRlbHRhIjp7InN0b3BfcmVhc29uIjoiZW5kX3R1cm4ifSwidXNhZ2UiOnsib3V0cHV0X3Rva2VucyI6N319");
+    let stop = invoke_chunk("eyJ0eXBlIjoibWVzc2FnZV9zdG9wIn0=");
+
+    for empty_eof in [false, true] {
+        let mut flight = Flight::forwarded(&port, &call);
+        flight.upstream("bedrock-invoke", "wire-model");
+        open_stream(&mut flight, INVOKE_HEAD);
+        let opened = flight.piece(p::FROM_UPSTREAM, p::P_BODY, &start);
+        assert_eq!(opened.status, Some(200), "{opened:?}");
+        assert_eq!(stated(&opened, "input"), Some(11), "{opened:?}");
+        assert_eq!(stated(&opened, "output"), Some(1), "{opened:?}");
+        assert_eq!(stated(&opened, "search_units"), Some(2), "{opened:?}");
+        let report = flight.piece(p::FROM_UPSTREAM, p::P_BODY, &delta);
+        assert_eq!(stated(&report, "output"), Some(7), "{report:?}");
+        let partial = &stop[..stop.len() - 1];
+        let terminal = if empty_eof {
+            let waiting = flight.piece(p::FROM_UPSTREAM, p::P_BODY, partial);
+            assert!(
+                waiting.body.is_empty() && waiting.usage.is_empty(),
+                "{waiting:?}"
+            );
+            flight.piece(p::FROM_UPSTREAM, p::P_END, &[])
+        } else {
+            flight.piece(p::FROM_UPSTREAM, p::P_BODY | p::P_END, partial)
+        };
+        assert!(
+            terminal.ended && terminal.attempts.is_empty(),
+            "{terminal:?}"
+        );
+        assert_eq!(
+            terminal.text().matches("event: error\n").count(),
+            1,
+            "{terminal:?}"
+        );
+        for settlement in [terminal, flight.end()] {
+            for class in ["input", "output", "search_units"] {
+                assert_eq!(stated(&settlement, class), Some(0), "{settlement:?}");
+                assert!(!settlement
+                    .usage
+                    .iter()
+                    .any(|(name, n, _, _)| name == class && *n != 0));
+            }
+            assert_eq!(
+                stated(&settlement, "per_request"),
+                Some(1),
+                "{settlement:?}"
+            );
+        }
+    }
+    let mut cut = Flight::forwarded(&port, &call);
+    cut.upstream("bedrock-invoke", "wire-model");
+    open_stream(&mut cut, INVOKE_HEAD);
+    cut.piece(p::FROM_UPSTREAM, p::P_BODY, &start);
+    cut.piece(p::FROM_UPSTREAM, p::P_ERROR, &[]);
+    let billed = cut.end();
+    assert_eq!(stated(&billed, "input"), Some(11), "{billed:?}");
+    assert_eq!(stated(&billed, "output"), Some(1), "{billed:?}");
+    assert_eq!(stated(&billed, "search_units"), Some(2), "{billed:?}");
+}
+
+#[test]
+fn refundable_provider_markers_withdraw_usage_before_the_client_reads_the_error() {
+    let port = port(CANONICAL);
+    let chat = post(route::CHAT, "/v1/chat/completions", &openai_chat(true));
+    let mut gemini = post(
+        route::GEMINI_BETA,
+        "/v1beta/models/m:streamGenerateContent",
+        &gemini_request(),
+    );
+    gemini.query = "alt=sse";
+    let start = br#"event: message_start
+data: {"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"m","content":[],"stop_reason":null,"usage":{"input_tokens":11.5,"output_tokens":1,"server_tool_use":{"web_search_requests":2}}}}
+
+"#;
+    let failure = br#"event: error
+data: {"type":"error","error":{"type":"api_error","message":"provider failed"}}
+
+"#;
+    let late = br#"event: message_delta
+data: {"type":"message_delta","delta":{},"usage":{"output_tokens":99,"server_tool_use":{"web_search_requests":42}}}
+
+"#;
+    for call in [anthropic_stream_call(), chat, gemini] {
+        for terminal in [None, Some(p::P_END), Some(p::P_ERROR)] {
+            let mut flight = Flight::forwarded(&port, &call);
+            flight.upstream("anthropic", "wire-model");
+            open_stream(&mut flight, SSE_HEAD);
+            let opened = flight.piece(p::FROM_UPSTREAM, p::P_BODY, start);
+            assert_eq!(opened.status, Some(200), "{opened:?}");
+            assert!(
+                opened.usage.iter().any(|(class, amount, scale, source)| {
+                    class == "input"
+                        && (*amount, *scale, *source) == (11_500_000, 6, p::SRC_REPORTED)
+                }),
+                "{opened:?}"
+            );
+            assert_eq!(stated(&opened, "output"), Some(1), "{opened:?}");
+            assert_eq!(stated(&opened, "search_units"), Some(2), "{opened:?}");
+
+            let marker = flight.piece(p::FROM_UPSTREAM, p::P_BODY, failure);
+            assert!(!marker.ended && marker.attempts.is_empty(), "{marker:?}");
+            assert_eq!(marker.text().matches("\"error\":").count(), 1, "{marker:?}");
+            assert!(!marker.usage_after_body, "{marker:?}");
+            if let Some(terminal) = terminal {
+                let late = flight.piece(p::FROM_UPSTREAM, p::P_BODY, late);
+                assert!(late.usage.is_empty(), "{late:?}");
+                let end = flight.piece(p::FROM_UPSTREAM, terminal, &[]);
+                assert!(end.ended && end.attempts.is_empty(), "{end:?}");
+                assert!(!end.text().contains("\"error\":"), "{end:?}");
+                assert!(end
+                    .usage
+                    .iter()
+                    .all(|(class, _, _, _)| class == "per_request"));
+            }
+            for settlement in [marker, flight.end()] {
+                for class in ["input", "output", "search_units"] {
+                    let amounts: Vec<_> = settlement
+                        .usage
+                        .iter()
+                        .filter_map(|(name, amount, scale, source)| {
+                            (class == name).then_some((*amount, *scale, *source))
+                        })
+                        .collect();
+                    assert_eq!(
+                        amounts,
+                        [(0, 0, p::SRC_REPORTED)],
+                        "{class}: {settlement:?}"
+                    );
+                }
+                assert_eq!(
+                    stated(&settlement, "per_request"),
+                    Some(1),
+                    "{settlement:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cumulative_usage_snapshots_replace_refused_classes_and_allow_recovery() {
+    let port = port(CANONICAL);
+    for restore in [false, true] {
+        let mut flight = Flight::forwarded(&port, &anthropic_stream_call());
+        flight.upstream("anthropic", "wire-model");
+        open_stream(&mut flight, SSE_HEAD);
+        let start = flight.piece(p::FROM_UPSTREAM, p::P_BODY, concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"m\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":1,\"cache_read_input_tokens\":3}}}\n\n"
+    ).as_bytes());
+        assert_eq!(stated(&start, "cache_read"), Some(3), "{start:?}");
+        let ping = b"event: ping\ndata: {\"type\":\"ping\"}\n\n";
+        assert!(flight
+            .piece(p::FROM_UPSTREAM, p::P_BODY, ping)
+            .usage
+            .is_empty());
+        let unreadable = flight.piece(p::FROM_UPSTREAM, p::P_BODY, concat!(
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":2,\"cache_read_input_tokens\":\"unavailable\"}}\n\n"
+    ).as_bytes());
+        assert_eq!(stated(&unreadable, "cache_read"), Some(0), "{unreadable:?}");
+        assert_eq!(stated(&unreadable, "input"), Some(5), "{unreadable:?}");
+        assert_eq!(stated(&unreadable, "output"), Some(2), "{unreadable:?}");
+        assert!(flight
+            .piece(p::FROM_UPSTREAM, p::P_BODY, ping)
+            .usage
+            .is_empty());
+        if restore {
+            let restored = flight.piece(p::FROM_UPSTREAM, p::P_BODY, concat!(
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3,\"cache_read_input_tokens\":4}}\n\n"
+    ).as_bytes());
+            assert_eq!(stated(&restored, "cache_read"), Some(4), "{restored:?}");
+        }
+        let terminal = flight.piece(
+            p::FROM_UPSTREAM,
+            p::P_BODY | p::P_END,
+            b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        );
+        assert!(terminal.ended, "{terminal:?}");
+        let final_usage = flight.end();
+        let cached: Vec<_> = final_usage
+            .usage
+            .iter()
+            .filter_map(|(class, n, _, _)| (class == "cache_read").then_some(*n))
+            .collect();
+        assert_eq!(cached, [if restore { 4 } else { 0 }], "{final_usage:?}");
+    }
+}
+
+#[test]
+fn a_payable_translation_abort_reconciles_exact_usage_from_its_final_callback() {
+    let port = port(CANONICAL);
+    let mut flight = Flight::forwarded(&port, &anthropic_stream_call());
+    flight.upstream("openai", "wire-model");
+    open_stream(&mut flight, SSE_HEAD);
+    let start = br#"data: {"choices":[{"delta":{"role":"assistant","content":"hello"}}],"usage":{"prompt_tokens":5,"prompt_tokens_details":{"cached_tokens":2},"completion_tokens":1,"total_tokens":6}}
+
+"#;
+    let opened = flight.piece(p::FROM_UPSTREAM, p::P_BODY, start);
+    assert_eq!(opened.status, Some(200), "{opened:?}");
+    assert_eq!(stated(&opened, "input"), Some(3), "{opened:?}");
+    assert_eq!(stated(&opened, "cache_read"), Some(2), "{opened:?}");
+    assert_eq!(stated(&opened, "output"), Some(1), "{opened:?}");
+    // The final frame carries both a local tool translation failure and a new usage report.
+    // The contradictory prompt partition is refused, while the new output remains payable.
+    let correction = br#"data: {"choices":[{"delta":{"tool_calls":[{"index":128,"function":{"arguments":"bad"}}]}}],"usage":{"prompt_tokens":5,"prompt_tokens_details":{"cached_tokens":9},"completion_tokens":2,"total_tokens":7}}
+
+"#;
+    let end = flight.piece(p::FROM_UPSTREAM, p::P_BODY | p::P_END, correction);
+    assert!(end.ended && end.attempts.is_empty(), "{end:?}");
+    assert_eq!(end.text().matches("event: error\n").count(), 1, "{end:?}");
+    for settlement in [end, flight.end()] {
+        assert_eq!(stated(&settlement, "input"), Some(0), "{settlement:?}");
+        assert_eq!(stated(&settlement, "cache_read"), Some(0), "{settlement:?}");
+        assert_eq!(stated(&settlement, "output"), Some(2), "{settlement:?}");
+        assert_eq!(
+            stated(&settlement, "per_request"),
+            Some(1),
+            "{settlement:?}"
+        );
+    }
+}
+
+#[test]
+fn same_dialect_streams_drop_the_old_length_when_reframed() {
+    let gemini = post(
+        route::GEMINI_BETA,
+        "/v1beta/models/m:streamGenerateContent",
+        &gemini_request(),
+    );
+    let head = &[
+        ("content-type", "text/event-stream"),
+        ("Content-Length", "200"),
+        ("content-length", "300"),
+        ("Request-ID", "stream-request-1"),
+    ];
+    let native = b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+    let (_, answer) = exchange(CANONICAL, &gemini, "gemini", 200, head, &[native]);
+    assert_eq!(answer.status, Some(200), "{}", answer.text());
+    assert!(
+        header(&answer.headers, "content-length").is_none(),
+        "{answer:?}"
+    );
+    assert_eq!(
+        header(&answer.headers, "request-id"),
+        Some(&b"stream-request-1"[..])
+    );
+    let array: Value = serde_json::from_slice(&answer.body).expect("JSON array");
+    assert_eq!(
+        array[0]["candidates"][0]["content"]["parts"][0]["text"],
+        "hi"
+    );
+    assert!(!answer
+        .audits
+        .iter()
+        .any(|action| action == "egress.stream_synthesized"));
+
+    let chat = post(route::CHAT, "/v1/chat/completions", &openai_chat(true));
+    let (_, answer) = exchange(CANONICAL, &chat, "openai", 200, head, &[
+        b"data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n",
+        b"data: {\"id\":\"chatcmpl-1\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\n",
+        b"data: [DONE]\n\n",
+    ]);
+    assert_eq!(answer.status, Some(200), "{}", answer.text());
+    assert!(
+        header(&answer.headers, "content-length").is_none(),
+        "{answer:?}"
+    );
+    assert!(answer.text().contains("hi") && answer.text().contains("[DONE]"));
+    assert!(
+        !answer.text().contains("prompt_tokens"),
+        "{}",
+        answer.text()
+    );
+}
+
 /// `models.embedContent` and `models.batchEmbedContents`: a Gemini caller served by an OpenAI member
 /// reads an `EmbedContentResponse` and a `BatchEmbedContentsResponse`.
 #[test]
@@ -1393,6 +2132,15 @@ fn gemini_embeddings_are_the_documents_embed_responses() {
     assert_eq!(answer.status, Some(200), "{}", answer.text());
     gemini("EmbedContentResponse").holds("embedContent", &answer.body);
 
+    let upstream = br#"{
+        "object": "list",
+        "data": [
+            {"object": "embedding", "index": 1, "embedding": [0.75, 0.5]},
+            {"object": "embedding", "index": 0, "embedding": [0.25, 0.125]}
+        ],
+        "model": "wire-model",
+        "usage": {"prompt_tokens": 4, "total_tokens": 4}
+    }"#;
     let (_, answer) = exchange(
         CANONICAL,
         &post(
@@ -1406,16 +2154,74 @@ fn gemini_embeddings_are_the_documents_embed_responses() {
         "openai",
         200,
         JSON_HEAD,
-        &[&openai_embeddings(2)],
+        &[upstream],
     );
     assert_eq!(answer.status, Some(200), "{}", answer.text());
     gemini("BatchEmbedContentsResponse").holds("batchEmbedContents", &answer.body);
     let body: Value = serde_json::from_slice(&answer.body).expect("JSON");
     assert_eq!(
-        body["embeddings"].as_array().map(Vec::len),
-        Some(2),
+        body["embeddings"],
+        json!([{"values": [0.25, 0.125]}, {"values": [0.75, 0.5]}]),
         "one embedding per request, in order: {body}"
     );
+}
+
+#[test]
+fn a_native_gemini_embedding_batch_keeps_its_shape_on_fallback() {
+    let port = port(br#"{"format":2,"limits":{"request_body_max_bytes":512}}"#);
+    let mut flight = Flight::forwarded(
+        &port,
+        &post(
+            route::GEMINI_BETA,
+            "/v1beta/models/emb:batchEmbedContents",
+            &json!({"requests": [
+                {"model": "models/emb", "content": {"parts": [{"text": "alpha"}]},
+                 "embedContentConfig": {"taskType": "RETRIEVAL_QUERY"}},
+                {"model": "models/emb", "content": {"parts": [{"text": "beta"}]},
+                 "embedContentConfig": {"taskType": "RETRIEVAL_DOCUMENT", "title": "Beta"}}
+            ]}),
+        ),
+    );
+    let oversized = flight.attempt_at(0, "gemini", &"long-embedding-model".repeat(16));
+    assert!(oversized.up_path.is_none() && oversized.up_body.is_none());
+    assert_eq!(oversized.attempts.len(), 1);
+    assert_eq!(oversized.attempts[0].0, p::ATT_DECLINE);
+    assert!(oversized.attempts[0].2.contains("request body limit"));
+
+    let shape = gemini("BatchEmbedContentsRequest");
+    for (attempt, model) in [(1, "primary-embed"), (2, "fallback-embed")] {
+        let sent = flight.attempt_at(attempt, "gemini", model);
+        assert!(sent.attempts.is_empty(), "{:?}", sent.attempts);
+        assert_eq!(
+            decoded(sent.up_path.as_deref().expect("Gemini batch URL")),
+            format!("/v1beta/models/{model}:batchEmbedContents")
+        );
+        shape.holds("BatchEmbedContentsRequest", sent.sent());
+        let body = document(sent.sent());
+        let requests = body["requests"].as_array().expect("batch requests");
+        assert_eq!(requests.len(), 2);
+        for request in requests {
+            assert_eq!(request["model"], json!(format!("models/{model}")));
+        }
+        assert_eq!(requests[0]["content"]["parts"][0]["text"], "alpha");
+        assert_eq!(requests[1]["content"]["parts"][0]["text"], "beta");
+        assert_eq!(requests[1]["embedContentConfig"]["title"], "Beta");
+        if attempt == 1 {
+            let failed = flight.feed(
+                429,
+                JSON_HEAD,
+                &[br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"rate limit"}}"#],
+            );
+            assert_eq!(failed.status, None);
+            assert_eq!(failed.attempts.len(), 1, "{:?}", failed.attempts);
+            assert_eq!(failed.attempts[0].0, p::ATT_RETRY);
+        }
+    }
+    let upstream = br#"{"embeddings":[{"values":[0.125]},{"values":[0.625]}]}"#;
+    let answer = flight.feed(200, JSON_HEAD, &[upstream]).and(flight.end());
+    assert_eq!(answer.status, Some(200));
+    gemini("BatchEmbedContentsResponse").holds("BatchEmbedContentsResponse", &answer.body);
+    assert_eq!(answer.body.as_slice(), upstream);
 }
 
 /// `models.countTokens`: the plane serves no Gemini token count (v1.5.5 served none); what it writes
@@ -1573,6 +2379,25 @@ fn native_create(
     head: &[(&'static str, &'static str)],
     events: &[&[u8]],
 ) -> (Told, Told) {
+    native_create_with_conflicts(stream, head, events, 0)
+}
+
+fn native_create_with_conflicts(
+    stream: bool,
+    head: &[(&'static str, &'static str)],
+    events: &[&[u8]],
+    conflicts: u8,
+) -> (Told, Told) {
+    native_create_before_receipts(stream, head, events, conflicts, |_| {})
+}
+
+fn native_create_before_receipts(
+    stream: bool,
+    head: &[(&'static str, &'static str)],
+    events: &[&[u8]],
+    conflicts: u8,
+    inspect: impl FnOnce(&Told),
+) -> (Told, Told) {
     let port = port(NATIVE);
     let call = post(
         route::INTERACTIONS,
@@ -1613,8 +2438,11 @@ fn native_create(
         opened.status,
         opened.text()
     );
+    flight.native_records = Some(opened.stores.into_iter().collect());
+    flight.native_conflicts = conflicts;
     let sent = flight.upstream("gemini", "gemini-2.5-pro");
     let mut answer = flight.feed(200, head, events);
+    inspect(&answer);
     if answer.status.is_none() || (stream && !answer.ended) {
         let receipts: Vec<ObservedAnswer<'_>> = answer
             .observes
@@ -1627,9 +2455,505 @@ fn native_create(
             .collect();
         let mut bytes = Reply::new();
         encode_observed(&mut bytes, &receipts).expect("receipts fit");
-        answer = answer.and(flight.piece(p::FROM_CORE, 0, bytes.as_bytes()));
+        answer = answer.and(flight.piece(p::FROM_CORE, p::P_OBSERVED, bytes.as_bytes()));
     }
     (sent, answer.and(flight.end()))
+}
+
+#[test]
+fn an_unsendable_native_create_never_opens_work_or_custody() {
+    let port = port(NATIVE);
+    for body in [
+        br#"{"model":"gemini-pinned","input":"hi","tools":[{"type":"google_search"}]}"#.as_slice(),
+        br#"{"model":"gemini-pinned","input":[{"type":"image","data":"x"}]}"#,
+        br#"{"model":"gemini-pinned","input":"hi","service_tier":"priority"}"#,
+        br#"{"model":"gemini-pinned","input":"hi","generation_config":{"seed":1,"seed":2}}"#,
+        br#"{"model":"gemini-pinned","input":"hi","generation_config":{"max_output_tokens":0}}"#,
+    ] {
+        let mut flight = Flight::open(
+            &port,
+            &Call {
+                route: route::INTERACTIONS,
+                method: "POST",
+                path: "/v1beta/interactions",
+                query: "",
+                body: body.to_vec(),
+            },
+        );
+        assert!(flight.told.forward && flight.told.status.is_none());
+        assert!(flight.told.work_ops.is_empty() && flight.told.scope_ops.is_empty());
+        assert!(flight.told.lookups.is_empty() && flight.told.stores.is_empty());
+        let attempt = flight.attempt("gemini", "gemini-2.5-pro");
+        assert_eq!(attempt.attempts[0].0, p::ATT_DECLINE);
+        assert!(attempt.up_method.is_none() && attempt.up_body.is_none());
+        let refused = flight.exhausted();
+        assert_eq!(refused.status, Some(400));
+        assert!(refused.work_ops.is_empty() && refused.scope_ops.is_empty());
+        let _ = flight.end();
+    }
+}
+
+#[test]
+fn native_continuation_preflight_uses_the_authenticated_predecessor() {
+    let (_, made) = native_create(
+        false,
+        JSON_HEAD,
+        &[br#"{"id":"run-1","status":"in_progress","model":"gemini-2.5-pro"}"#],
+    );
+    let (_, public) = made
+        .stores
+        .iter()
+        .find(|(key, _)| key.as_slice() == b"ix/run-1")
+        .unwrap();
+    let original: Value = serde_json::from_slice(public).unwrap();
+    let port = port(NATIVE);
+    let call = post(
+        route::INTERACTIONS,
+        "/v1beta/interactions",
+        &json!({"model":"gemini-pinned","input":"more","previous_interaction_id":"run-1"}),
+    );
+    for (field, value) in [
+        ("account_namespace", json!("different-account")),
+        ("pricing_mode", json!("priority")),
+        ("scope", json!("00".repeat(32))),
+        ("account_namespace", original["account_namespace"].clone()),
+    ] {
+        let mut flight = Flight::open(&port, &call);
+        assert_eq!(flight.told.lookups, [b"ix/run-1".to_vec()]);
+        assert!(flight.told.scope_ops.is_empty() && flight.told.work_ops.is_empty());
+        let mut row = original.clone();
+        row[field] = value;
+        let mut answer = Reply::new();
+        encode_lookup_hits(
+            &mut answer,
+            &[(0, b"ix/run-1", &serde_json::to_vec(&row).unwrap())],
+        )
+        .unwrap();
+        let projected = flight.piece(p::FROM_CORE, p::P_LOOKUP, answer.as_bytes());
+        if row == original {
+            assert_eq!(projected.scope_ops, [(p::OBS_CREATE, None)]);
+            assert!(projected.work_ops.iter().any(|(op, _)| *op == p::WORK_OPEN));
+        } else {
+            assert!(
+                projected.forward
+                    && projected.work_ops.is_empty()
+                    && projected.scope_ops.is_empty()
+            );
+            assert_eq!(
+                flight.attempt("gemini", "gemini-2.5-pro").attempts[0].0,
+                p::ATT_DECLINE
+            );
+            assert_eq!(flight.exhausted().status, Some(400));
+        }
+        let _ = flight.end();
+    }
+}
+
+#[test]
+fn confirmed_delete_stops_native_recovery_without_closing_custody_or_settling_work() {
+    let (_, made) = native_create(
+        false,
+        JSON_HEAD,
+        &[br#"{"id":"run-1","status":"in_progress","model":"gemini-2.5-pro"}"#],
+    );
+    let records: std::collections::BTreeMap<_, _> = made.stores.into_iter().collect();
+    let key = b"ix/run-1".to_vec();
+    let live = records.get(&key).expect("bound public run");
+    let record: Value = serde_json::from_slice(live).unwrap();
+    let intent = record["intent"].as_str().unwrap();
+    let private = format!("in/{intent}").into_bytes();
+    let port = port(NATIVE);
+    let mut delete = Flight::open(
+        &port,
+        &Call {
+            route: route::INTERACTION,
+            method: "DELETE",
+            path: "/v1beta/interactions/run-1",
+            query: "",
+            body: Vec::new(),
+        },
+    );
+    delete.native_records = Some(records.clone());
+    let mut answer = Reply::new();
+    encode_lookup_hits(&mut answer, &[(0, &key, live)]).unwrap();
+    assert_eq!(
+        delete
+            .piece(p::FROM_CORE, p::P_LOOKUP, answer.as_bytes())
+            .scope_ops,
+        [(p::OBS_ATTACH, Some([7u8; 32]))]
+    );
+    let mut scope = Reply::new();
+    encode_observed(
+        &mut scope,
+        &[ObservedAnswer::Scope {
+            check: 2,
+            status: p::OBS_READY,
+            scope: Some([7; 32]),
+        }],
+    )
+    .unwrap();
+    assert!(
+        delete
+            .piece(p::FROM_CORE, p::P_OBSERVED, scope.as_bytes())
+            .forward
+    );
+    assert_eq!(
+        delete
+            .upstream("gemini", "gemini-2.5-pro")
+            .up_method
+            .as_deref(),
+        Some("DELETE")
+    );
+    let pending = delete.native_records.as_ref().unwrap().clone();
+    let reserved: Value = serde_json::from_slice(&pending[&private]).unwrap();
+    assert!(reserved["delete_intent"]["generation"].is_string());
+    assert_eq!(reserved["state"], "live");
+    assert_eq!(reserved["content"], "bound");
+    // A second attempt in this session cannot replay the DELETE.
+    let retry = delete.attempt_at(1, "gemini", "gemini-2.5-pro");
+    assert!(retry.up_method.is_none());
+    assert_eq!(retry.attempts[0].0, p::ATT_DECLINE);
+
+    // Another session finds the reservation even if the DELETE's response was lost.
+    for method in ["DELETE", "GET"] {
+        let mut contender = Flight::open(
+            &port,
+            &Call {
+                route: route::INTERACTION,
+                method,
+                path: "/v1beta/interactions/run-1",
+                query: "",
+                body: Vec::new(),
+            },
+        );
+        let mut answer = Reply::new();
+        encode_lookup_hits(&mut answer, &[(0, &key, &pending[&key])]).unwrap();
+        let blocked = contender.piece(p::FROM_CORE, p::P_LOOKUP, answer.as_bytes());
+        assert_eq!(blocked.status, Some(503));
+        assert!(!blocked.forward && blocked.scope_ops.is_empty() && blocked.commit.is_none());
+        let _ = contender.end();
+    }
+    let deleted = delete.feed(204, JSON_HEAD, &[]);
+    assert_eq!(deleted.status, Some(204));
+    assert!(
+        deleted.work_ops.is_empty() && deleted.scope_ops.is_empty() && deleted.observes.is_empty()
+    );
+    let after = delete.native_records.take().unwrap();
+    let saved: Value = serde_json::from_slice(&after[&private]).unwrap();
+    assert_eq!(saved["state"], "live");
+    assert_eq!(saved["content"], "deleted_with_pending_usage");
+    assert_eq!(saved["scope"], record["scope"]);
+
+    let mut old = after.clone();
+    let mut legacy = record.clone();
+    legacy.as_object_mut().unwrap().remove("content");
+    legacy.as_object_mut().unwrap().remove("intent");
+    let mut old_public: Value = serde_json::from_slice(&old[&key]).unwrap();
+    old_public.as_object_mut().unwrap().remove("intent");
+    old_public.as_object_mut().unwrap().remove("content");
+    old.insert(key.clone(), serde_json::to_vec(&old_public).unwrap());
+    old.insert(private.clone(), serde_json::to_vec(&legacy).unwrap());
+    for (durable, expected) in [(pending, &reserved), (after, &saved), (old, &saved)] {
+        let mut recovery = Flight::open_with_work(
+            &port,
+            &Call {
+                route: route::RECOVERY,
+                method: "GET",
+                path: "/_busbar/llm/interactions/recover",
+                query: "",
+                body: Vec::new(),
+            },
+            "work-1",
+        );
+        assert_eq!(
+            recovery.told.work_ops,
+            [(p::WORK_FIND, Some("work-1".into()))]
+        );
+        recovery.native_records = Some(durable);
+        let mut answer = Reply::new();
+        let target = format!("/_busbar/llm/interactions/{intent}");
+        encode_work_answers(
+            &mut answer,
+            &[WorkAnswer {
+                check: 1,
+                status: 0,
+                state: p::WORK_LIVE,
+                reference: "work-1",
+                target: &target,
+            }],
+        )
+        .unwrap();
+        let held = recovery.piece(p::FROM_CORE, p::P_WORK, answer.as_bytes());
+        assert_eq!(held.status, Some(503));
+        assert!(held.ended && !held.forward && held.up_method.is_none());
+        assert!(held.scope_ops.is_empty() && held.work_ops.is_empty() && held.observes.is_empty());
+        assert!(held.text().contains("requires reconciliation"));
+        let retained: Value =
+            serde_json::from_slice(&recovery.native_records.as_ref().unwrap()[&private]).unwrap();
+        assert_eq!(&retained, expected);
+        let _ = recovery.end();
+    }
+}
+
+/// Exercise the pre-dispatch contract on an already-settled run. No custody attachment
+/// is needed. The caller and target still go through the regular public lookup.
+#[test]
+fn native_delete_dispatch_requires_its_own_applied_commit_and_proof_to_undo() {
+    use busbar_plugin_abi::fail::{fact::FACT_UNSENT, unsent::UN_NO_ROUTE};
+    use busbar_plugin_abi::records::Writer;
+
+    let (_, created) = native_create(
+        false,
+        JSON_HEAD,
+        &[br#"{"id":"run-1","status":"in_progress","model":"gemini-2.5-pro"}"#],
+    );
+    let records: std::collections::BTreeMap<_, _> = created
+        .stores
+        .into_iter()
+        .map(|(key, value)| {
+            let mut row: Value = serde_json::from_slice(&value).unwrap();
+            row["state"] = json!("final");
+            (key, serde_json::to_vec(&row).unwrap())
+        })
+        .collect();
+    let port = port(NATIVE);
+    let key = b"ix/run-1".to_vec();
+    let mut lookup = Reply::new();
+    encode_lookup_hits(&mut lookup, &[(0, &key, &records[&key])]).unwrap();
+    let open = || {
+        Flight::open(
+            &port,
+            &Call {
+                route: route::INTERACTION,
+                method: "DELETE",
+                path: "/v1beta/interactions/run-1",
+                query: "",
+                body: Vec::new(),
+            },
+        )
+    };
+    let mut conflict = open();
+    let lookups = conflict
+        .raw_piece(p::FROM_CORE, p::P_LOOKUP, lookup.as_bytes())
+        .lookups;
+    assert_eq!(lookups.len(), 2);
+    let mut snapshots = Reply::new();
+    for (i, key) in lookups.iter().enumerate() {
+        encode_lookup_hits(&mut snapshots, &[(i as u32, key, &records[key])]).unwrap();
+    }
+    let reservation = conflict.raw_piece(p::FROM_CORE, p::P_LOOKUP, snapshots.as_bytes());
+    assert!(reservation.forward && reservation.status.is_none());
+    let (check, _) = reservation.commit.unwrap();
+    assert_eq!(
+        conflict.attempt("gemini", "gemini-2.5-pro").attempts[0].0,
+        p::ATT_DECLINE
+    );
+    let mut result = Reply::new();
+    encode_committed(&mut result, &[(check, commit::CONFLICT, 0, 0)]).unwrap();
+    let lost = conflict.raw_piece(p::FROM_CORE, p::P_COMMITTED, result.as_bytes());
+    assert!(lost.commit.is_none() && lost.status.is_none() && !lost.forward);
+    let declined = conflict.attempt("gemini", "gemini-2.5-pro");
+    assert_eq!(declined.attempts[0].0, p::ATT_DECLINE);
+    assert!(declined.up_method.is_none());
+    assert_eq!(conflict.exhausted().status, Some(503));
+    let _ = conflict.end();
+
+    // Only a proven unsent walk can undo an issued head. Before the head is supplied,
+    // the plane can independently prove that this session sent nothing.
+    for (issue_head, core_unsent) in [(false, false), (true, true), (true, false)] {
+        let mut delete = open();
+        delete.native_records = Some(records.clone());
+        let armed = delete.piece(p::FROM_CORE, p::P_LOOKUP, lookup.as_bytes());
+        assert!(armed.forward && armed.status.is_none());
+        if issue_head {
+            assert_eq!(
+                delete
+                    .upstream("gemini", "gemini-2.5-pro")
+                    .up_method
+                    .as_deref(),
+                Some("DELETE")
+            );
+        }
+        let mut refused = Reply::new();
+        encode_refusal(&mut refused, 503, refused::R_NO_ROUTE, "no service").unwrap();
+        if core_unsent {
+            refused
+                .put_fact(FACT_UNSENT, u64::from(UN_NO_ROUTE))
+                .unwrap();
+        }
+        let result = delete.piece(p::FROM_CORE, p::P_EXHAUSTED, refused.as_bytes());
+        assert_eq!(result.status, Some(503));
+        assert!(result.work_ops.is_empty() && result.scope_ops.is_empty());
+        for value in delete.native_records.as_ref().unwrap().values() {
+            let row: Value = serde_json::from_slice(value).unwrap();
+            assert_eq!(row["state"], "final");
+            assert_eq!(row["delete_intent"].is_object(), issue_head && !core_unsent);
+        }
+        let _ = delete.end();
+    }
+    for provider_status in [None, Some(202), Some(404), Some(503)] {
+        let mut delete = open();
+        delete.native_records = Some(records.clone());
+        assert!(
+            delete
+                .piece(p::FROM_CORE, p::P_LOOKUP, lookup.as_bytes())
+                .forward
+        );
+        assert!(delete
+            .upstream("gemini", "gemini-2.5-pro")
+            .up_method
+            .is_some());
+        let pending = delete.native_records.clone();
+        let result = match provider_status {
+            None => delete.piece(p::FROM_UPSTREAM, p::P_ERROR, &[]),
+            Some(status) => delete.feed(status, JSON_HEAD, &[b"original response"]),
+        };
+        assert_eq!(result.status, Some(provider_status.unwrap_or(503)));
+        if provider_status.is_some() {
+            assert_eq!(result.body.as_slice(), b"original response");
+        }
+        assert_eq!(delete.native_records, pending);
+        assert!(result.work_ops.is_empty() && result.scope_ops.is_empty());
+        let _ = delete.end();
+    }
+}
+
+#[test]
+fn native_create_releases_its_id_only_after_a_successful_conditional_commit() {
+    let response = br#"{"id":"run-1","status":"in_progress","model":"gemini-2.5-pro"}"#;
+    let (_, retried) = native_create_with_conflicts(false, JSON_HEAD, &[response], 1);
+    assert_eq!(retried.status, Some(200));
+    assert_eq!(retried.body, response);
+    let (_, refused) = native_create_with_conflicts(false, JSON_HEAD, &[response], u8::MAX);
+    assert_eq!(refused.status, Some(503));
+    assert!(!refused.text().contains("run-1"));
+    assert!(refused.observes.is_empty() && refused.stores.is_empty());
+}
+
+#[test]
+fn native_live_frames_can_share_a_callback_larger_than_one_retained_frame() {
+    let created = b"data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"run-1\",\"status\":\"in_progress\"}}\n\n".as_slice();
+    let steps = json!([{"type":"model_output","content":[{"type":"text","text":"answer"}]}]);
+    let completed = format!(
+        "data: {}\n\n",
+        json!({
+            "event_type":"interaction.completed", "interaction":interaction("completed", steps)
+        })
+    )
+    .into_bytes();
+    let comment = |byte| {
+        let mut wire = vec![byte; 600 * 1024];
+        wire[0] = b':';
+        wire.extend_from_slice(b"\n\n");
+        wire
+    };
+    let first = comment(b'a');
+    let second = comment(b'b');
+    let split = 400 * 1024;
+    let joined = [&first[split..], &second].concat();
+    let created_and_second = [created, &second].concat();
+    // All pieces and all frames are below 1 MiB. The two complete comments from the
+    // coalesced piece, or the saved prelude plus newly bound output, are above 1 MiB.
+    for (mut pieces, expected) in [
+        (
+            vec![created, &first, &second],
+            [created, &first, &second].concat(),
+        ),
+        (
+            vec![created, &first[..split], &joined],
+            [created, &first, &second].concat(),
+        ),
+        (
+            vec![&first[..], &created_and_second],
+            [&first[..], created, &second].concat(),
+        ),
+    ] {
+        pieces.push(&completed);
+        let (_, answer) = native_create_before_receipts(true, SSE_HEAD, &pieces, 0, |pending| {
+            assert_eq!(pending.status, Some(200));
+            assert!(!pending.ended && pending.body == expected);
+            assert_eq!(pending.observed_components.len(), 4);
+            assert!(pending.work_ops.is_empty() && pending.scope_ops.is_empty());
+        });
+        assert!(answer.ended && answer.body == [&expected[..], &completed].concat());
+        assert!(answer
+            .stores
+            .iter()
+            .any(|(key, _)| key.as_slice() == b"ix/run-1"));
+        assert_eq!(answer.work_ops, [(p::WORK_SETTLE, Some("work-1".into()))]);
+    }
+
+    let (_, refused) =
+        native_create_with_conflicts(true, SSE_HEAD, &[&first, &created_and_second], u8::MAX);
+    assert_eq!(refused.status, Some(503));
+    assert!(!refused.body.starts_with(&first) && refused.observes.is_empty());
+
+    // The same amounts of data are still bounded when they actually need retention.
+    let unfinished = &first[..first.len() - 2];
+    for pieces in [
+        vec![created, unfinished, &second],         // one oversized frame
+        vec![created, &completed, &first, &second], // held terminal bytes
+        vec![&first[..], &second],                  // prelude before any ID
+    ] {
+        let (_, failed) = native_create(true, SSE_HEAD, &pieces);
+        assert!(failed.ended && failed.observes.is_empty() && failed.work_ops.is_empty());
+        assert!(failed.body.len() < first.len());
+    }
+}
+
+#[test]
+fn native_stream_preserves_a_validated_creation_before_a_later_frame_fails() {
+    let created = b"data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"run-1\",\"model\":\"gemini-2.5-pro\",\"status\":\"in_progress\"}}\n\n";
+    let bad = b"data: {\n\n";
+    let combined = [created.as_slice(), bad.as_slice()].concat();
+    // Exceed the parser's per-callback frame limit after the validated creation.
+    let saturated = [created.as_slice(), b":x\n\n".repeat(4096).as_slice()].concat();
+    for pieces in [
+        vec![combined.as_slice()],
+        vec![saturated.as_slice()],
+        vec![created.as_slice(), bad.as_slice()],
+    ] {
+        let (_, answer) = native_create(true, SSE_HEAD, &pieces);
+        assert!(answer.ended && answer.observes.is_empty());
+        let bindings: Vec<_> = answer
+            .stores
+            .iter()
+            .filter_map(|(key, value)| {
+                let record: Value = serde_json::from_slice(value).ok()?;
+                (record["id"] == "run-1").then_some(key.as_slice())
+            })
+            .collect();
+        assert!(bindings.contains(&b"ix/run-1".as_slice()));
+        assert!(bindings.iter().any(|key| key.starts_with(b"in/")));
+    }
+    let malformed_create = b"data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"run-1\",\"status\":\"invalid\"}}\n\n";
+    let (_, rejected) = native_create(true, SSE_HEAD, &[malformed_create]);
+    assert!(rejected
+        .stores
+        .iter()
+        .all(|(key, _)| key.as_slice() != b"ix/run-1"));
+    assert!(rejected.observes.is_empty());
+}
+
+#[test]
+fn native_stream_reports_a_fatal_frame_after_an_unsupported_event_and_omits_cut_lines() {
+    let created = b"data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"run-1\",\"status\":\"in_progress\"}}\n\n";
+    let unsupported = b"data: {\"event_type\":\"future_event\"}\n\n";
+    for tail in [
+        b"data: {broken\n\n".as_slice(),
+        b"data: {unfinished".as_slice(),
+    ] {
+        let (_, answer) = native_create(true, SSE_HEAD, &[created, unsupported, tail]);
+        assert!(answer.ended && answer.observes.is_empty());
+        let body = answer.text();
+        assert!(!body.contains("{broken") && !body.contains("{unfinished"));
+        let error = body
+            .split("\n\n")
+            .find(|event| event.starts_with("event: error\n"))
+            .expect("standalone terminal error");
+        let payload: Value = serde_json::from_str(error.split_once("data: ").unwrap().1).unwrap();
+        assert_eq!(payload["event_type"], "error");
+    }
 }
 
 /// Native Interactions: the create the plane sends is a `CreateModelInteractionParams`, the
@@ -1644,7 +2968,32 @@ fn native_interactions_are_the_documents_resource_and_stream_events() {
     let resource = interactions("#/components/schemas/Interaction");
     let whole = serde_json::to_vec(&interaction("completed", steps.clone())).expect("JSON");
     resource.holds("the far end's resource (the fixture)", &whole);
-    let (sent, answer) = native_create(false, JSON_HEAD, &[&whole]);
+    let (sent, answer) = native_create_before_receipts(false, JSON_HEAD, &[&whole], 0, |pending| {
+        assert!(pending.status.is_none() && pending.body.is_empty() && !pending.ended);
+        assert!(pending.scope_ops.is_empty() && pending.work_ops.is_empty());
+        assert_eq!(pending.observed_components.len(), 4);
+        for (name, class, amount) in [
+            ("prompt", "input", 18),
+            ("cache_read", "cache_read", 2),
+            ("output", "output", 5),
+            ("thoughts", "output", 3),
+        ] {
+            let observed = pending
+                .observed_components
+                .iter()
+                .find(|row| row.component == name)
+                .expect("all four priced components must reach the host");
+            assert_eq!(observed.scope, [7u8; 32]);
+            assert_eq!(observed.state, p::OBS_FINAL);
+            assert_eq!(
+                observed.counts,
+                [(class.to_owned(), amount, 0, p::SRC_REPORTED)]
+            );
+        }
+    });
+    assert!(answer.ended);
+    assert_eq!(answer.scope_ops, [(p::OBS_CLOSE, Some([7u8; 32]))]);
+    assert_eq!(answer.work_ops, [(p::WORK_SETTLE, Some("work-1".into()))]);
     interactions("#/components/schemas/CreateModelInteractionParams")
         .holds("the create sent", sent.sent());
     assert_eq!(answer.status, Some(200), "{}", answer.text());
@@ -1668,11 +3017,15 @@ fn native_interactions_are_the_documents_resource_and_stream_events() {
         ),
         event(
             json!({"event_type": "step.delta", "event_id": "e3", "index": 0,
-            "delta": {"type": "text", "text": "answer"}}),
+            "delta": {"type": "text", "text": "ans"}}),
         ),
-        event(json!({"event_type": "step.stop", "event_id": "e4", "index": 0})),
         event(
-            json!({"event_type": "interaction.completed", "event_id": "e5",
+            json!({"event_type": "step.delta", "event_id": "e4", "index": 0,
+            "delta": {"type": "text", "text": "wer"}}),
+        ),
+        event(json!({"event_type": "step.stop", "event_id": "e5", "index": 0})),
+        event(
+            json!({"event_type": "interaction.completed", "event_id": "e6",
             "interaction": interaction("completed", steps)}),
         ),
     ];
@@ -1682,8 +3035,13 @@ fn native_interactions_are_the_documents_resource_and_stream_events() {
     }
     let (_, answer) = native_create(true, SSE_HEAD, &refs(&events));
     assert_eq!(answer.status, Some(200), "{}", answer.text());
+    assert!(answer.ended);
+    assert_eq!(
+        answer.body,
+        events.concat(),
+        "caller must receive every native SSE frame in order"
+    );
     let data = sse_data(&answer.body);
-    assert!(!data.is_empty(), "{}", answer.text());
     for (i, event) in data.iter().enumerate() {
         shape.holds(&format!("Interactions stream event {i}"), event);
     }
@@ -1745,6 +3103,250 @@ fn gemini_egress_embeddings_are_embed_content_requests() {
     );
     gemini("EmbedContentRequest").holds("EmbedContentRequest", sent.sent());
     let _ = flight.end();
+}
+
+fn forwarded_embedding(port: &Arc<dyn PlanePort>, call: &Call, dialect: &str) -> Value {
+    let mut flight = Flight::forwarded(port, call);
+    let sent = flight.upstream(dialect, "embed-wire");
+    let body = serde_json::from_slice(sent.sent()).expect("embedding request JSON");
+    let _ = flight.end();
+    body
+}
+
+fn assert_embedding_declined(port: &Arc<dyn PlanePort>, call: &Call, dialect: &str, reason: &str) {
+    let mut flight = Flight::forwarded(port, call);
+    let declined = flight.attempt(dialect, "embed-wire");
+    assert!(
+        declined.up_method.is_none() && declined.up_body.is_none(),
+        "{declined:?}"
+    );
+    assert_eq!(declined.attempts.len(), 1, "{declined:?}");
+    assert_eq!(declined.attempts[0].0, p::ATT_DECLINE, "{declined:?}");
+    assert!(declined.attempts[0].2.contains(reason), "{declined:?}");
+    assert_eq!(flight.exhausted().status, Some(400));
+    let _ = flight.end();
+}
+
+#[test]
+fn gemini_and_cohere_translate_equivalent_embedding_roles() {
+    let port = port(CANONICAL);
+    for (gemini, cohere) in [
+        ("RETRIEVAL_QUERY", "search_query"),
+        ("RETRIEVAL_DOCUMENT", "search_document"),
+        ("CLASSIFICATION", "classification"),
+        ("CLUSTERING", "clustering"),
+    ] {
+        for options in [
+            json!({"taskType": gemini}),
+            json!({"taskType": "FACT_VERIFICATION", "embedContentConfig": {"taskType": gemini}}),
+        ] {
+            let mut body = options;
+            body["content"] = json!({"parts": [{"text": "alpha"}]});
+            let call = post(route::GEMINI_BETA, "/v1beta/models/emb:embedContent", &body);
+            assert_eq!(
+                forwarded_embedding(&port, &call, "cohere")["input_type"],
+                cohere
+            );
+        }
+        let call = post(
+            route::COHERE_EMBED,
+            "/v2/embed",
+            &json!({"model": "emb", "texts": ["alpha"], "input_type": cohere}),
+        );
+        assert_eq!(
+            forwarded_embedding(&port, &call, "gemini")["taskType"],
+            gemini
+        );
+    }
+}
+
+#[test]
+fn embedding_roles_keep_existing_defaults_when_unset() {
+    let port = port(CANONICAL);
+    for mut body in [
+        json!({}),
+        json!({"taskType": "TASK_TYPE_UNSPECIFIED"}),
+        json!({"embedContentConfig": {"taskType": "TASK_TYPE_UNSPECIFIED"}}),
+    ] {
+        body["content"] = json!({"parts": [{"text": "alpha"}]});
+        let call = post(route::GEMINI_BETA, "/v1beta/models/emb:embedContent", &body);
+        assert_eq!(
+            forwarded_embedding(&port, &call, "cohere")["input_type"],
+            "search_document"
+        );
+    }
+    let call = post(
+        route::COHERE_EMBED,
+        "/v2/embed",
+        &json!({"model": "emb", "texts": ["alpha"]}),
+    );
+    assert!(forwarded_embedding(&port, &call, "gemini")
+        .get("taskType")
+        .is_none());
+}
+
+#[test]
+fn embedding_lanes_decline_explicit_roles_without_an_equivalent() {
+    let port = port(CANONICAL);
+    let gemini = post(
+        route::GEMINI_BETA,
+        "/v1beta/models/emb:embedContent",
+        &json!({"content": {"parts": [{"text": "alpha"}]}, "taskType": "SEMANTIC_SIMILARITY"}),
+    );
+    assert_embedding_declined(&port, &gemini, "cohere", "Gemini taskType");
+    assert_eq!(
+        forwarded_embedding(&port, &gemini, "gemini")["taskType"],
+        "SEMANTIC_SIMILARITY"
+    );
+    let cohere = post(
+        route::COHERE_EMBED,
+        "/v2/embed",
+        &json!({"model": "emb", "texts": ["alpha"], "input_type": "image"}),
+    );
+    assert_embedding_declined(&port, &cohere, "gemini", "Cohere input_type");
+}
+
+#[test]
+fn gemini_batches_need_one_role_to_translate_to_cohere() {
+    let port = port(CANONICAL);
+    for second_role in [
+        "RETRIEVAL_QUERY",
+        "RETRIEVAL_DOCUMENT",
+        "TASK_TYPE_UNSPECIFIED",
+    ] {
+        let call = post(
+            route::GEMINI_BETA,
+            "/v1beta/models/emb:batchEmbedContents",
+            &json!({"requests": [
+                {"model": "models/emb", "content": {"parts": [{"text": "alpha"}]},
+                 "taskType": "RETRIEVAL_QUERY"},
+                {"model": "models/emb", "content": {"parts": [{"text": "beta"}]},
+                 "embedContentConfig": {"taskType": second_role}}
+            ]}),
+        );
+        if second_role == "RETRIEVAL_QUERY" {
+            let sent = forwarded_embedding(&port, &call, "cohere");
+            assert_eq!(sent["texts"], json!(["alpha", "beta"]));
+            assert_eq!(sent["input_type"], "search_query");
+        } else {
+            assert_embedding_declined(&port, &call, "cohere", "entire Gemini embeddings batch");
+            assert_eq!(
+                forwarded_embedding(&port, &call, "openai")["input"],
+                json!(["alpha", "beta"])
+            );
+        }
+    }
+}
+
+#[test]
+fn cohere_embeddings_use_openai_only_when_all_requested_encodings_fit() {
+    let port = port(CANONICAL);
+    let mut body = json!({"model": "emb", "texts": ["alpha"]});
+    let default = post(route::COHERE_EMBED, "/v2/embed", &body);
+    assert!(forwarded_embedding(&port, &default, "openai")
+        .get("encoding_format")
+        .is_none());
+    for (formats, expected) in [
+        (json!([]), None),
+        (json!(["float", "float"]), None),
+        (json!(["base64", "base64"]), Some("base64")),
+    ] {
+        body["embedding_types"] = formats;
+        let call = post(route::COHERE_EMBED, "/v2/embed", &body);
+        let translated = forwarded_embedding(&port, &call, "openai");
+        assert_eq!(
+            translated.get("encoding_format").and_then(Value::as_str),
+            expected
+        );
+    }
+    for formats in [
+        json!(["float", "base64"]),
+        json!(["int8"]),
+        json!(["uint8"]),
+        json!(["binary"]),
+        json!(["ubinary"]),
+        json!(["base64", "int8"]),
+        json!(["unsupported"]),
+    ] {
+        body["embedding_types"] = formats;
+        let call = post(route::COHERE_EMBED, "/v2/embed", &body);
+        assert_embedding_declined(&port, &call, "openai", "single embeddings encoding format");
+        assert_eq!(
+            forwarded_embedding(&port, &call, "cohere")["embedding_types"],
+            body["embedding_types"]
+        );
+    }
+}
+
+#[test]
+fn openai_embeddings_require_float_on_gemini_and_bedrock() {
+    let port = port(CANONICAL);
+    let call = |body: Value| post(route::EMBEDDINGS, "/v1/embeddings", &body);
+    let default = call(json!({"model": "emb", "input": "alpha"}));
+    let float = call(json!({"model": "emb", "input": "alpha", "encoding_format": "float"}));
+    let base64 = call(json!({"model": "emb", "input": "alpha", "encoding_format": "base64"}));
+
+    for (dialect, input_path) in [
+        ("gemini", "/content/parts/0/text"),
+        ("bedrock", "/inputText"),
+    ] {
+        for request in [&default, &float] {
+            let sent = forwarded_embedding(&port, request, dialect);
+            assert_eq!(
+                sent.pointer(input_path).and_then(Value::as_str),
+                Some("alpha")
+            );
+        }
+        assert_embedding_declined(&port, &base64, dialect, "supports only float encoding");
+    }
+    assert_eq!(
+        forwarded_embedding(&port, &base64, "openai")["encoding_format"],
+        "base64"
+    );
+}
+
+#[test]
+fn cohere_embeddings_require_float_on_gemini_and_bedrock() {
+    let port = port(CANONICAL);
+    for (dialect, input_path) in [
+        ("gemini", "/content/parts/0/text"),
+        ("bedrock", "/inputText"),
+    ] {
+        for formats in [
+            None,
+            Some(json!([])),
+            Some(json!(["float"])),
+            Some(json!(["float", "float"])),
+        ] {
+            let mut body = json!({"model": "emb", "texts": ["alpha"]});
+            if let Some(formats) = formats {
+                body["embedding_types"] = formats;
+            }
+            let call = post(route::COHERE_EMBED, "/v2/embed", &body);
+            let sent = forwarded_embedding(&port, &call, dialect);
+            assert_eq!(
+                sent.pointer(input_path).and_then(Value::as_str),
+                Some("alpha")
+            );
+        }
+        for formats in [
+            json!(["base64"]),
+            json!(["int8"]),
+            json!(["uint8"]),
+            json!(["binary"]),
+            json!(["ubinary"]),
+            json!(["float", "base64"]),
+            json!(["float", "binary"]),
+            json!(["unsupported"]),
+        ] {
+            let call = post(
+                route::COHERE_EMBED,
+                "/v2/embed",
+                &json!({"model": "emb", "texts": ["alpha"], "embedding_types": formats}),
+            );
+            assert_embedding_declined(&port, &call, dialect, "supports only float encoding");
+        }
+    }
 }
 
 /// `Converse` and `ConverseStream`: an OpenAI chat request reaches a Bedrock member as the body of a
@@ -1909,7 +3511,9 @@ fn gemini_failures_are_the_aip_193_error_for_their_status() {
             panic!("far end {status}: {why}");
         }
     }
-    let flight = Flight::open(
+    // Native Interactions not enabled: the model is named to core first, the member core admits is
+    // declined, and the caller reads the refusal when the walk ends.
+    let mut flight = Flight::forwarded(
         &port,
         &post(
             route::INTERACTIONS,
@@ -1917,14 +3521,14 @@ fn gemini_failures_are_the_aip_193_error_for_their_status() {
             &json!({"model": "gemini-2.5-pro", "input": "hi"}),
         ),
     );
-    let status = flight
-        .told
+    let declined = flight.attempt("gemini", "gemini-2.5-pro");
+    let last = declined.and(flight.exhausted()).and(flight.end());
+    let status = last
         .status
-        .expect("not enabled is answered at the door");
-    if let Err(why) = gemini_error(status, &flight.told.body) {
+        .expect("not enabled is answered once core admitted the model");
+    if let Err(why) = gemini_error(status, &last.body) {
         panic!("interactions not enabled: {why}");
     }
-    let _ = flight.end();
 }
 
 /// Every core refusal a Bedrock caller reads names, in `x-amzn-errortype`, a Converse exception sent
@@ -2004,5 +3608,161 @@ fn bedrock_failures_are_converse_exceptions_with_their_defined_status() {
         if let Err(why) = bedrock_error(sent, &last.headers, &last.body) {
             panic!("far end {status}: {why}");
         }
+    }
+}
+
+/// The typed plugin may receive padding by itself or in the same callback as the reply.
+fn gemini_padded_flight(port: &Arc<dyn PlanePort>) -> Flight {
+    let call = post(
+        route::GEMINI_BETA,
+        "/v1beta/models/m:streamGenerateContent",
+        &gemini_request(),
+    );
+    let mut flight = Flight::forwarded(port, &call);
+    let attempted = flight.upstream("gemini", "wire-model");
+    assert!(attempted.attempts.is_empty());
+    let mut bytes = Reply::new();
+    let headers = pairs(&[
+        ("content-type", "application/json"),
+        ("Content-Length", "1024"),
+        ("CONTENT-LENGTH", "2048"),
+        ("request-id", "upstream-gemini"),
+    ]);
+    encode_upstream_head(&mut bytes, 200, &headers, None, None).expect("upstream head");
+    let first = flight.piece(p::FROM_UPSTREAM, p::P_HEAD, bytes.as_bytes());
+    assert!(first.status.is_none() && first.body.is_empty());
+    flight
+}
+
+#[test]
+fn gemini_padding_past_the_cap_keeps_array_and_object_framing_independent_of_callbacks() {
+    const CAP: usize = 512;
+    let port = port(br#"{"format":2,"limits":{"request_body_max_bytes":512}}"#);
+    let mut pad = b" \r\n\t".repeat(129);
+    pad.push(b'\n');
+    let object = br#"{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}}"#;
+    let native = [b"[ ".as_slice(), object, b" ]"].concat();
+    let mut at_cap = object.to_vec();
+    at_cap.resize(CAP, b' ');
+    let over_cap = [at_cap.as_slice(), b" "].concat();
+    let failed = std::str::from_utf8(object)
+        .unwrap()
+        .replace("STOP", "MALFORMED_FUNCTION_CALL");
+    for (tail, synthesized, error, counts) in [
+        (native.as_slice(), false, None, Some((5, 2))),
+        (object.as_slice(), true, None, Some((5, 2))),
+        (at_cap.as_slice(), true, None, Some((5, 2))),
+        (over_cap.as_slice(), false, Some(500), None),
+        (failed.as_bytes(), false, Some(502), Some((5, 2))),
+        (b"{", false, Some(500), None),
+        (b"! invalid [", false, Some(500), None),
+        (b"", false, Some(500), None),
+    ] {
+        let wire = [pad.as_slice(), tail].concat();
+        for split in [false, true] {
+            let mut flight = gemini_padded_flight(&port);
+            let answer = if split {
+                let held = flight.piece(p::FROM_UPSTREAM, p::P_BODY, &pad[..CAP]);
+                assert!(held.status.is_none() && held.body.is_empty());
+                let opened = flight.piece(p::FROM_UPSTREAM, p::P_BODY, &pad[CAP..]);
+                assert_eq!(opened.status, Some(200));
+                assert_eq!(opened.body, pad);
+                let mid = tail.len() / 2;
+                opened
+                    .and(flight.piece(p::FROM_UPSTREAM, p::P_BODY, &tail[..mid]))
+                    .and(flight.piece(p::FROM_UPSTREAM, p::P_BODY | p::P_END, &tail[mid..]))
+            } else {
+                flight.piece(p::FROM_UPSTREAM, p::P_BODY | p::P_END, &wire)
+            }
+            .and(flight.end());
+            assert_eq!(answer.status, Some(200));
+            assert!(answer.ended && answer.attempts.is_empty());
+            assert_eq!(
+                header(&answer.headers, "content-type"),
+                Some(b"application/json".as_slice())
+            );
+            assert!(header(&answer.headers, "content-length").is_none());
+            assert_eq!(
+                header(&answer.headers, "request-id"),
+                Some(b"upstream-gemini".as_slice())
+            );
+            assert!(answer.body.starts_with(&pad));
+            let body: Value = serde_json::from_slice(&answer.body).expect("valid Gemini array");
+            assert_eq!(body.as_array().map(Vec::len), Some(1));
+            if let Some(code) = error {
+                assert_eq!(body[0]["error"]["code"].as_u64(), Some(code));
+            } else if synthesized {
+                assert_eq!(
+                    &answer.body[pad.len()..],
+                    [b"[".as_slice(), tail, b"]"].concat().as_slice()
+                );
+            } else {
+                assert_eq!(answer.body, wire);
+            }
+            assert_eq!(
+                answer
+                    .audits
+                    .iter()
+                    .filter(|a| a.as_str() == "egress.stream_synthesized")
+                    .count(),
+                usize::from(synthesized)
+            );
+            let last = |class| {
+                answer
+                    .usage
+                    .iter()
+                    .rev()
+                    .find(|row| row.0 == class)
+                    .map(|row| row.1)
+            };
+            assert_eq!(last("input"), counts.map(|(i, _)| i));
+            assert_eq!(last("output"), counts.map(|(_, o)| o));
+            assert_eq!(last("per_request"), Some(1));
+            assert!(answer.usage.iter().all(|r| r.3 == p::SRC_REPORTED));
+        }
+    }
+}
+
+#[test]
+fn gemini_cut_after_padding_uses_the_object_error_or_preserves_the_active_native_stream() {
+    let port = port(br#"{"format":2,"limits":{"request_body_max_bytes":512}}"#);
+    let pad = vec![b' '; 513];
+    for (tail, native) in [
+        (b"".as_slice(), false),
+        (b"{\"candidates\":", false),
+        (
+            br#"[{"usageMetadata":{"promptTokenCount":7}},{"content":"#,
+            true,
+        ),
+    ] {
+        let mut flight = gemini_padded_flight(&port);
+        let answer = flight
+            .piece(p::FROM_UPSTREAM, p::P_BODY, &pad)
+            .and(flight.piece(p::FROM_UPSTREAM, p::P_BODY, tail))
+            .and(flight.piece(p::FROM_UPSTREAM, p::P_ERROR, &[]))
+            .and(flight.end());
+        assert_eq!(answer.status, Some(200));
+        assert!(answer.ended && answer.attempts.is_empty());
+        assert!(header(&answer.headers, "content-length").is_none());
+        assert!(answer
+            .audits
+            .iter()
+            .all(|a| a != "egress.stream_synthesized"));
+        if native {
+            assert_eq!(answer.body, [pad.as_slice(), tail].concat());
+            assert!(answer
+                .usage
+                .iter()
+                .any(|r| r.0 == "input" && r.1 == 7 && r.3 == p::SRC_REPORTED));
+        } else {
+            let array: Value =
+                serde_json::from_slice(&answer.body).expect("complete in-band error");
+            assert_eq!(array[0]["error"]["code"].as_u64(), Some(502));
+            assert!(answer.usage.iter().all(|r| r.0 == "per_request"));
+        }
+        assert!(answer
+            .usage
+            .iter()
+            .any(|r| r.0 == "per_request" && r.1 == 1));
     }
 }

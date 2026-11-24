@@ -3,9 +3,10 @@
 
 //! The list-models catalog, rendered: `GET /v1/models` and `GET /v1beta/models` answer the names the
 //! kernel lists for the caller in the envelope of the dialect the request names (answered with no
-//! unit; the plane renders, the kernel lists). OpenAI model retrieval selects one
-//! name from that same caller-visible list.
+//! unit; the plane renders, the kernel lists). Model retrieval selects one
+//! name from that same caller-visible list and uses the requested dialect's model object.
 
+use super::refuse::{self, Rendered};
 use crate::codec::protocol::ProtocolDecl;
 
 use crate::codec::DECLS;
@@ -19,19 +20,8 @@ const SNIFF_PATH: &str = "/v1/models";
 pub const BETA_PATH: &str = "/v1beta/models";
 /// The listing route every dialect shares.
 pub const PATH: &str = "/v1/models";
-/// OpenAI's single-model lookup, using only the caller-visible catalog names.
+/// Single-model lookup, using only the caller-visible catalog names.
 pub const MODEL_PATH_PREFIX: &str = "/v1/models/";
-
-/// What the caller reads: the status, the head fields and the body.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ModelsCatalogAnswer {
-    /// The status.
-    pub status: u16,
-    /// The head fields, in order.
-    pub fields: Vec<(String, Vec<u8>)>,
-    /// The body.
-    pub body: Vec<u8>,
-}
 
 /// The dialect a listing at `path` answers in, read off the request's head `fields` (lower-case
 /// names, every value in arrival order): the fingerprint headers the dialects declare, each with
@@ -71,35 +61,53 @@ pub fn dialect(path: &str, fields: &[(&[u8], &[u8])]) -> Option<&'static Protoco
 /// the dialect's list envelope, `content-type: application/json`.
 #[must_use]
 pub fn render_listing(
+    host: &dyn crate::codec::cells::CodecHost,
     path: &str,
     fields: &[(&[u8], &[u8])],
     names: &[String],
-) -> ModelsCatalogAnswer {
+) -> Rendered {
+    const MISSING: &str = "The model does not exist or is not available.";
+    let dialect = dialect(path, fields);
     if let Some(encoded) = path.strip_prefix(MODEL_PATH_PREFIX) {
         let requested = super::arrive::percent_decode(encoded);
         let found = names
             .iter()
             .find(|name| !requested.is_empty() && **name == requested);
+        if found.is_none() && dialect.is_some_and(|d| d.name == "anthropic") {
+            return refuse::render(
+                host,
+                "anthropic",
+                404,
+                crate::codec::protocol::KIND_NOT_FOUND,
+                MISSING,
+                0,
+            );
+        }
         let value = found.map_or_else(
             || {
                 serde_json::json!({"error": {
-                    "message": "The model does not exist or is not available.",
+                    "message": MISSING,
                     "type": "invalid_request_error", "param": null, "code": "model_not_found"
                 }})
             },
-            |name| crate::codec::openai_chat::model_object(name),
+            |name| {
+                let build = dialect
+                    .and_then(|d| d.model_object)
+                    .unwrap_or(crate::codec::registry::default_model_object);
+                build(name)
+            },
         );
-        return ModelsCatalogAnswer {
+        return Rendered {
             status: if found.is_some() { 200 } else { 404 },
             fields: vec![("content-type".to_string(), b"application/json".to_vec())],
             body: serde_json::to_vec(&value).unwrap_or_default(),
         };
     }
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let value = dialect(path, fields)
+    let value = dialect
         .and_then(|d| d.models_list_envelope)
         .map_or_else(|| serde_json::json!({}), |build| build(&names));
-    ModelsCatalogAnswer {
+    Rendered {
         status: 200,
         fields: vec![(
             "content-type".to_string(),

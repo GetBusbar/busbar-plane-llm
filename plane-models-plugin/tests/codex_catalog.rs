@@ -60,7 +60,7 @@ fn render(
     let request = PlaneIn {
         route: 8,
         flags: 0,
-        auth: p::AUTH_PRINCIPAL,
+        auth: p::CALLER_HOLDER,
         method: "GET",
         path,
         query,
@@ -148,6 +148,33 @@ fn codex_catalog_only_projects_visible_profiled_names_in_core_order() {
         render(&*plane, "/v1/models", QUERY, &[], &[]).json(),
         json!({"models":[]})
     );
+}
+
+#[test]
+fn long_unprofiled_names_remain_visible_in_native_catalogs_and_are_omitted_from_codex() {
+    let plane = port(PROFILES);
+    let long_name = "é".repeat(129);
+    let names = [long_name.as_str(), "gemini"];
+
+    let native = render(&*plane, "/v1/models", "", &[], &names);
+    assert_eq!(native.status, Some(200));
+    let body = native.json();
+    let models = body["data"].as_array().expect("native models");
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0]["id"], long_name.as_str());
+    assert_eq!(models[1]["id"], "gemini");
+
+    let codex = render(&*plane, "/v1/models", QUERY, &[], &names);
+    assert_eq!(codex.status, Some(200));
+    let body = codex.json();
+    let models = body["models"].as_array().expect("Codex models");
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["slug"], "gemini");
+    assert_eq!(models[0]["priority"], 0);
+
+    let codex = render(&*plane, "/v1/models", QUERY, &[], &names[..1]);
+    assert_eq!(codex.status, Some(200));
+    assert_eq!(codex.json(), json!({"models":[]}));
 }
 
 #[test]
@@ -319,7 +346,7 @@ fn codex_profiles_enforce_utf8_bytes_and_whole_catalog_serialized_size() {
         .open_plane("models", &config(json!(profiles)))
         .is_err());
     // A small admitted set remains fully serializable; malformed inventory is never guessed.
-    for name in ["", " m", "m\n"] {
+    for name in ["", " m", "m ", "m\n", "m\u{007f}x"] {
         let answer = render(&*plane, "/v1/models", QUERY, &[], &[name]);
         assert_eq!(answer.status, Some(500));
         assert!(answer.json().get("models").is_none());
@@ -330,6 +357,10 @@ fn codex_profiles_enforce_utf8_bytes_and_whole_catalog_serialized_size() {
 fn codex_profile_keys_are_exact_and_generations_do_not_share_metadata() {
     let first = port(PROFILES);
     let second = port(br#"{"format":3}"#);
+    assert_eq!(
+        render(&*first, "/v1/models", QUERY, &[], &["GEMINI"]).json(),
+        json!({"models":[]})
+    );
     let names = ["GEMINI", "gemini", "claude-bedrock", "hidden"];
     assert_eq!(
         render(&*first, "/v1/models", QUERY, &[], &names).json()["models"]
@@ -344,7 +375,10 @@ fn codex_profile_keys_are_exact_and_generations_do_not_share_metadata() {
     );
     // A different caller's visible inventory does not reuse the first caller's projection.
     let restricted = render(&*first, "/v1/models", QUERY, &[], &["gemini"]);
-    assert_eq!(restricted.json()["models"].as_array().unwrap().len(), 1);
+    let body = restricted.json();
+    let models = body["models"].as_array().unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["slug"], "gemini");
     assert!(!String::from_utf8(restricted.body)
         .unwrap()
         .contains("Bedrock"));

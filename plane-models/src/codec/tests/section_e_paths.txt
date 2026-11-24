@@ -245,7 +245,6 @@ gemini response candidates[].groundingMetadata.groundingChunks[].retrievedContex
 gemini response candidates[].groundingMetadata.groundingChunks[].retrievedContext.pageNumber
 gemini response candidates[].groundingMetadata.groundingSupports[].confidenceScores
 gemini response candidates[].groundingMetadata.groundingSupports[].renderedParts
-gemini response candidates[].groundingMetadata.groundingSupports[].segment.partIndex
 gemini response candidates[].groundingMetadata.imageSearchQueries
 gemini response candidates[].groundingMetadata.retrievalMetadata
 gemini response candidates[].groundingMetadata.retrievalMetadata.googleSearchDynamicRetrievalScore

@@ -9,20 +9,6 @@ fn event(name: &'static str, mut data: Value) -> (String, Value) {
     (name.to_string(), data)
 }
 
-/// The `sequence_number` a relayed Responses frame carries, read without parsing the frame: the
-/// first `"sequence_number":` member (inside a JSON string its quotes would be escaped, so a match
-/// is a real member; Responses events carry it only at the top level), then its ASCII digits. An
-/// absent, non-numeric or overflowing value is `None`.
-fn relayed_sequence_number(data: &str) -> Option<u64> {
-    const KEY: &str = "\"sequence_number\":";
-    let at = data.find(KEY)? + KEY.len();
-    let rest = data[at..].trim_start_matches(|c: char| c.is_ascii_whitespace());
-    let digits = rest
-        .find(|c: char| !c.is_ascii_digit())
-        .map_or(rest, |end| &rest[..end]);
-    digits.parse().ok()
-}
-
 /// A `response.*` event's data, `{"response": <resp>}`, with the response object moved in
 /// (`json!` would re-serialize, i.e. deep-copy, the whole response with its output items).
 fn response_data(resp: Map) -> Value {
@@ -34,6 +20,12 @@ fn response_data(resp: Map) -> Value {
 impl ProtocolWriter for ResponsesWriter {
     fn upstream_path(&self) -> &str {
         "/v1/responses"
+    }
+
+    fn probe_request(&self, host: &dyn crate::codec::cells::CodecHost) -> serde_json::Value {
+        let mut probe = crate::codec::ir_encode::ping_request();
+        probe.max_tokens = Some(MIN_OUTPUT_TOKENS);
+        self.write_request(host, &probe)
     }
 
     /// Latch the original ingress request body so `write_response_events` can answer the spec's
@@ -51,31 +43,30 @@ impl ProtocolWriter for ResponsesWriter {
         self.seed_model(model);
     }
 
-    /// A same-dialect frame relayed past this writer: carry its `sequence_number` (so a frame this
-    /// writer writes later numbers last+1), and on the first data frame only, latch the stream's
-    /// `response.id`, `model` and `created_at` from a lifecycle frame. Keyed on the payload's
-    /// `type`, not the optional SSE `event:` line.
-    fn observe_relayed_frame(&self, _event_type: &str, data: &str) {
-        if let Some(n) = relayed_sequence_number(data) {
+    /// Preserve the relayed sequence number and latch identity if the first frame opens
+    /// the response. The relay resolves the event name before passing it to this writer.
+    fn observe_relayed_frame(&self, event_type: &str, data: &str) {
+        if let Some(n) =
+            super::unique_stream_member(data.as_bytes(), "sequence_number").and_then(|raw| {
+                raw.as_u64()
+                    .or_else(|| crate::codec::usage_count::read_count_u64(raw))
+            })
+        {
             self.sequence
                 .fetch_max(n.saturating_add(1), Ordering::Relaxed);
         }
-        if self.started.swap(true, Ordering::Relaxed) {
+        if self.started.swap(true, Ordering::Relaxed)
+            || !matches!(
+                event_type,
+                EVT_RESPONSE_CREATED | "response.in_progress" | "response.queued"
+            )
+        {
             return;
         }
         let Ok(value) = crate::codec::json::parse_str::<Value>(data) else {
             return;
         };
-        let lifecycle = value
-            .get(keys::TYPE)
-            .and_then(|v| v.as_str())
-            .is_some_and(|t| {
-                matches!(
-                    t,
-                    EVT_RESPONSE_CREATED | "response.in_progress" | "response.queued"
-                )
-            });
-        let Some(response) = value.get(keys::RESPONSE).filter(|_| lifecycle) else {
+        let Some(response) = value.get(keys::RESPONSE) else {
             return;
         };
         let text = |key: &str| {
@@ -93,6 +84,10 @@ impl ProtocolWriter for ResponsesWriter {
         if let Some(created_at) = response.get(keys::CREATED_AT).and_then(|v| v.as_u64()) {
             self.set_created_at(created_at);
         }
+    }
+
+    fn defer_text_stop_for_citations(&self, index: usize) -> bool {
+        self.defer_text(index)
     }
 
     /// Latch the stream's translation cap from the plane's settings.
@@ -124,9 +119,10 @@ impl ProtocolWriter for ResponsesWriter {
         &self,
         obj: &mut serde_json::Map<String, serde_json::Value>,
         messages: &[serde_json::Value],
-        _tools: &[serde_json::Value],
+        tools: &[serde_json::Value],
     ) -> bool {
-        if obj.get(keys::INPUT).is_none() {
+        // Hook tool records need conversion into Responses' flat function definitions.
+        if !tools.is_empty() || obj.get(keys::INPUT).is_none() {
             return false;
         }
         let Some(pairs) = crate::codec::dialect::rewrite_text_pairs(messages) else {
@@ -316,7 +312,7 @@ impl ResponsesWriter {
         }
 
         for (message_index, msg) in req.messages.iter().enumerate() {
-            let _message_origins = req
+            let message_origins = req
                 .block_origins
                 .messages
                 .get(message_index)
@@ -333,83 +329,104 @@ impl ResponsesWriter {
 
                     let mut content_arr: Vec<Value> = Vec::new();
 
-                    let flush_content = |content: &mut Vec<Value>, input: &mut Vec<Value>| {
+                    let mut assistant_output = false;
+                    let flush_content = |content: &mut Vec<Value>,
+                                         input: &mut Vec<Value>,
+                                         output|
+                     -> Result<(), IrError> {
                         if !content.is_empty() {
-                            input.push(json!({
-                                (keys::ROLE): role_str,
-                                (keys::CONTENT): std::mem::take(content),
-                            }));
+                            let parts = std::mem::take(content);
+                            let item = if output {
+                                json!({
+                                    (keys::TYPE): ITEM_TYPE_MESSAGE,
+                                    (keys::ID): synthesize_item_id(host, ITEM_ID_PREFIX_MSG)?,
+                                    (keys::ROLE): keys::ASSISTANT,
+                                    (keys::STATUS): STATUS_COMPLETED,
+                                    (keys::CONTENT): parts,
+                                })
+                            } else {
+                                json!({(keys::ROLE): role_str, (keys::CONTENT): parts})
+                            };
+                            input.push(item);
                         }
+                        Ok(())
                     };
                     for (block_index, block) in msg.content.iter().enumerate() {
-                        let _block_origin =
-                            crate::codec::drops::block_scope(_message_origins.get(block_index));
+                        let origin = message_origins.get(block_index);
+                        let _block_scope = crate::codec::drops::block_scope(origin);
 
-                        match block {
+                        let (is_output, part) = match block {
                             crate::codec::ir::IrBlock::Text {
                                 text,
                                 refusal: true,
                                 ..
-                            } if msg.role == crate::codec::ir::IrRole::Assistant => {
-                                content_arr.push(json!({
-                                    (keys::TYPE): keys::REFUSAL,
-                                    (keys::REFUSAL): text
-                                }));
-                            }
+                            } if role_str == keys::ASSISTANT => (
+                                true,
+                                json!({
+                                    (keys::TYPE): keys::REFUSAL, (keys::REFUSAL): text
+                                }),
+                            ),
                             crate::codec::ir::IrBlock::Text {
                                 text, citations, ..
-                            } => {
-                                let type_str = if msg.role == crate::codec::ir::IrRole::User {
-                                    CONTENT_TYPE_INPUT_TEXT
-                                } else {
-                                    CONTENT_TYPE_OUTPUT_TEXT
-                                };
-                                let mut part = Map::new();
-                                part.insert(keys::TYPE, json!(type_str));
-                                part.insert(keys::TEXT, json!(text));
-
-                                if msg.role == crate::codec::ir::IrRole::Assistant
-                                    && !citations.is_empty()
-                                {
-                                    let mut annotations =
-                                        super::wire_url_annotations(text, 0, citations);
-                                    annotations.extend(super::file_annotations(citations));
-                                    if !annotations.is_empty() {
-                                        part.insert(keys::ANNOTATIONS, Value::from(annotations));
-                                    }
-                                }
-                                content_arr.push(Value::from(part));
+                            } if role_str == keys::ASSISTANT => {
+                                let mut annotations =
+                                    super::wire_url_annotations(text, 0, citations);
+                                annotations.extend(super::file_annotations(citations));
+                                (
+                                    true,
+                                    json!({
+                                        (keys::TYPE): CONTENT_TYPE_OUTPUT_TEXT,
+                                        (keys::TEXT): text,
+                                        (keys::ANNOTATIONS): annotations,
+                                        (keys::LOGPROBS): [],
+                                    }),
+                                )
                             }
+                            crate::codec::ir::IrBlock::Text { text, .. } => (
+                                false,
+                                json!({
+                                    (keys::TYPE): CONTENT_TYPE_INPUT_TEXT, (keys::TEXT): text
+                                }),
+                            ),
                             crate::codec::ir::IrBlock::Image { source, detail, .. } => {
-                                content_arr.extend(input_image_part(source, *detail));
+                                let Some(part) = input_image_part(source, *detail) else {
+                                    continue;
+                                };
+                                (false, part)
                             }
-
                             crate::codec::ir::IrBlock::Media {
                                 kind, source, name, ..
                             } => {
-                                content_arr.extend(input_file_part(*kind, source, name.as_deref()));
+                                let Some(part) =
+                                    input_file_part(*kind, source, name.as_deref(), origin)
+                                else {
+                                    continue;
+                                };
+                                (false, part)
                             }
                             crate::codec::ir::IrBlock::Json(_)
-                            | crate::codec::ir::IrBlock::HostedToolRecord { .. } => {}
+                            | crate::codec::ir::IrBlock::HostedToolRecord { .. } => continue,
                             crate::codec::ir::IrBlock::ToolUse {
                                 id, name, input, ..
                             } => {
-                                flush_content(&mut content_arr, &mut input_arr);
+                                flush_content(&mut content_arr, &mut input_arr, assistant_output)?;
                                 input_arr.push(function_call_item(None, id, name, input));
+                                continue;
                             }
                             crate::codec::ir::IrBlock::ToolResult {
                                 tool_use_id,
                                 content,
+                                is_error,
                                 ..
                             } => {
-                                let output_value = function_call_output_value(content);
-
-                                flush_content(&mut content_arr, &mut input_arr);
-                                input_arr.push(json!({
-                                    (keys::TYPE): FUNCTION_CALL_OUTPUT,
-                                    (CALL_ID): tool_use_id,
-                                    (keys::OUTPUT): output_value
-                                }));
+                                flush_content(&mut content_arr, &mut input_arr, assistant_output)?;
+                                input_arr.push(function_call_output_item(
+                                    tool_use_id,
+                                    content,
+                                    *is_error,
+                                    origin,
+                                ));
+                                continue;
                             }
 
                             crate::codec::ir::IrBlock::Thinking {
@@ -444,9 +461,14 @@ impl ResponsesWriter {
                                     if let Some(sig) = emit_sig {
                                         item.insert(ENCRYPTED_CONTENT, json!(sig));
                                     }
-                                    flush_content(&mut content_arr, &mut input_arr);
+                                    flush_content(
+                                        &mut content_arr,
+                                        &mut input_arr,
+                                        assistant_output,
+                                    )?;
                                     input_arr.push(Value::from(item));
                                 }
+                                continue;
                             }
 
                             crate::codec::ir::IrBlock::Thinking { redacted, .. } if !*redacted => {
@@ -458,33 +480,39 @@ impl ResponsesWriter {
                                      `reasoning` input item asserts it is the model's own prior \
                                      reasoning, which only an Assistant-role message can carry"
                                 );
+                                continue;
                             }
 
-                            crate::codec::ir::IrBlock::Thinking { .. } => {}
+                            crate::codec::ir::IrBlock::Thinking { .. } => continue,
+                        };
+                        if assistant_output != is_output {
+                            flush_content(&mut content_arr, &mut input_arr, assistant_output)?;
+                            assistant_output = is_output;
                         }
+                        content_arr.push(part);
                     }
 
-                    flush_content(&mut content_arr, &mut input_arr);
+                    flush_content(&mut content_arr, &mut input_arr, assistant_output)?;
                 }
 
                 crate::codec::ir::IrRole::Tool => {
                     for (block_index, block) in msg.content.iter().enumerate() {
-                        let _block_origin =
-                            crate::codec::drops::block_scope(_message_origins.get(block_index));
+                        let origin = message_origins.get(block_index);
+                        let _block_scope = crate::codec::drops::block_scope(origin);
 
                         if let crate::codec::ir::IrBlock::ToolResult {
                             tool_use_id,
                             content,
+                            is_error,
                             ..
                         } = block
                         {
-                            let output_value = function_call_output_value(content);
-
-                            input_arr.push(json!({
-                                (keys::TYPE): FUNCTION_CALL_OUTPUT,
-                                (CALL_ID): tool_use_id,
-                                (keys::OUTPUT): output_value
-                            }));
+                            input_arr.push(function_call_output_item(
+                                tool_use_id,
+                                content,
+                                *is_error,
+                                origin,
+                            ));
                         }
                     }
                 }
@@ -705,6 +733,16 @@ impl ResponsesWriter {
         host: &dyn crate::codec::cells::CodecHost,
         ev: &IrStreamEvent,
     ) -> Result<Vec<(String, Value)>, IrError> {
+        if matches!(
+            ev,
+            IrStreamEvent::MessageDelta {
+                stop_reason: None,
+                ..
+            }
+        ) {
+            return Ok(Vec::new());
+        }
+
         let opening = matches!(ev, IrStreamEvent::MessageStart { .. })
             && !self.started.swap(true, Ordering::Relaxed);
         if opening {
@@ -978,6 +1016,7 @@ impl ResponsesWriter {
             },
 
             IrStreamEvent::BlockStop { index } => {
+                self.restore_deferred_text(*index);
                 if self.take_reasoning_open(*index) {
                     let item_id = self.item_id_for(host, ITEM_ID_PREFIX_RS, *index)?;
                     let text = self.take_reasoning_accum(*index);
@@ -1189,7 +1228,7 @@ impl ResponsesWriter {
             }
 
             IrStreamEvent::MessageDelta {
-                stop_reason,
+                stop_reason: Some(stop_reason),
                 usage,
                 stop_sequence: _,
                 stop_detail: _,
@@ -1198,14 +1237,8 @@ impl ResponsesWriter {
                     return Ok(Vec::new());
                 }
 
-                let generation_failed = *stop_reason == Some(crate::codec::ir::IrStopReason::Error);
-                let status = if generation_failed {
-                    STATUS_FAILED
-                } else {
-                    stop_reason
-                        .map(write_responses_status)
-                        .unwrap_or(STATUS_COMPLETED)
-                };
+                let generation_failed = *stop_reason == crate::codec::ir::IrStopReason::Error;
+                let status = write_responses_status(*stop_reason);
 
                 let mut resp_obj = Map::new();
 
@@ -1219,9 +1252,7 @@ impl ResponsesWriter {
                 resp_obj.insert(keys::MODEL, Value::from(self.carried_model().as_str()));
 
                 if status == STATUS_INCOMPLETE {
-                    let reason = stop_reason
-                        .map(write_responses_incomplete_reason)
-                        .unwrap_or(INCOMPLETE_REASON_OTHER);
+                    let reason = write_responses_incomplete_reason(*stop_reason);
                     let mut incomplete_details = Map::new();
                     incomplete_details.insert(keys::REASON, json!(reason));
                     resp_obj.insert(INCOMPLETE_DETAILS, Value::from(incomplete_details));
@@ -1261,7 +1292,10 @@ impl ResponsesWriter {
                 vec![event(event_name, response_data(resp_obj))]
             }
 
-            IrStreamEvent::MessageStop => Vec::new(),
+            IrStreamEvent::MessageDelta {
+                stop_reason: None, ..
+            }
+            | IrStreamEvent::MessageStop => Vec::new(),
 
             IrStreamEvent::Error(err) => {
                 let message = err.provider_signal.as_deref().unwrap_or(keys::ERROR_WORD);
@@ -1587,8 +1621,9 @@ fn input_file_part(
     kind: crate::codec::ir::IrMediaKind,
     source: &crate::codec::ir::IrImageSource,
     name: Option<&str>,
+    origin: Option<&crate::codec::ir::IrBlockOrigin>,
 ) -> Option<Value> {
-    if kind != crate::codec::ir::IrMediaKind::Document {
+    if kind != crate::codec::ir::IrMediaKind::Document && !origin::is_input_file(origin) {
         crate::codec::drops::writer_drop!(
             crate::codec::drops::block(kind.as_str()),
             &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
@@ -1639,9 +1674,46 @@ fn input_file_part(
     Some(Value::from(part))
 }
 
+fn function_call_output_item(
+    tool_use_id: &str,
+    content: &[crate::codec::ir::IrBlock],
+    is_error: bool,
+    origin: Option<&crate::codec::ir::IrBlockOrigin>,
+) -> Value {
+    // Gemini derives the IR flag from the error object, which still rides in the output text.
+    let dialect = origin
+        .and_then(|origin| origin.source)
+        .map(|source| source.dialect);
+    let dropped_member = match (dialect, is_error) {
+        (Some("anthropic"), true) => Some("is_error"),
+        (Some("bedrock"), true) => Some(keys::STATUS),
+        _ => None,
+    };
+    if let Some(member) = dropped_member {
+        crate::codec::drops::writer_drop!(
+            crate::codec::drops::member(member),
+            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+            [],
+            "dropping a tool result error flag on Responses egress. \
+             function_call_output has no tool error field"
+        );
+    }
+    let children = origin
+        .map(|origin| origin.children.as_slice())
+        .unwrap_or_default();
+    json!({
+        (keys::TYPE): FUNCTION_CALL_OUTPUT,
+        (CALL_ID): tool_use_id,
+        (keys::OUTPUT): function_call_output_value(content, children)
+    })
+}
+
 /// A `ToolResult`'s content as the `function_call_output.output` value (RSP-10): a string, or an
 /// array of `input_text` / `input_image` / `input_file` parts.
-fn function_call_output_value(content: &[crate::codec::ir::IrBlock]) -> Value {
+fn function_call_output_value(
+    content: &[crate::codec::ir::IrBlock],
+    origins: &[crate::codec::ir::IrBlockOrigin],
+) -> Value {
     let text_of = |b: &crate::codec::ir::IrBlock| -> Option<String> {
         match b {
             crate::codec::ir::IrBlock::Text { text, .. } => Some(text.clone()),
@@ -1668,7 +1740,12 @@ fn function_call_output_value(content: &[crate::codec::ir::IrBlock]) -> Value {
             }
             crate::codec::ir::IrBlock::Media {
                 kind, source, name, ..
-            } => parts.extend(input_file_part(*kind, source, name.as_deref())),
+            } => parts.extend(input_file_part(
+                *kind,
+                source,
+                name.as_deref(),
+                origins.get(block_index),
+            )),
             other => {
                 if let Some(text) = text_of(other) {
                     parts

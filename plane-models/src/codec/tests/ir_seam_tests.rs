@@ -10,6 +10,73 @@ use crate::common::tree::{
 };
 
 #[test]
+fn chat_file_character_encoding_survives_a_responses_request() {
+    use crate::codec::{proto_codec::protocol_for, test_host::HOST};
+    let uri = "data:text/plain;charset=iso-8859-1;base64,6Q==";
+    let body = json!({"model":"m","messages":[{"role":"user","content":[
+        {"type":"file","file":{"filename":"message.txt","file_data":uri}}
+    ]}]});
+    let request = protocol_for("openai")
+        .unwrap()
+        .reader()
+        .read_request(&tree::shared(&body))
+        .unwrap();
+    let output = protocol_for("responses")
+        .unwrap()
+        .writer()
+        .write_request(HOST, &request);
+    assert_eq!(
+        output
+            .pointer("/input/0/content/0/file_data")
+            .and_then(serde_json::Value::as_str),
+        Some(uri)
+    );
+}
+
+#[test]
+fn parameterized_file_sources_use_the_destination_format() {
+    use crate::codec::{proto_codec::protocol_for, test_host::HOST};
+    for (data, target, pointer, expected) in [
+        (
+            "data:text/plain;charset=utf-8;base64,YQ==",
+            "bedrock",
+            "/messages/0/content/0/document/format",
+            "txt",
+        ),
+        (
+            "data:application/pdf;version=1.4;base64,JVBERg==",
+            "anthropic",
+            "/messages/0/content/0/source/media_type",
+            "application/pdf",
+        ),
+        (
+            "data:;charset=iso-8859-1;base64,6Q==",
+            "gemini",
+            "/contents/0/parts/0/inlineData/mimeType",
+            "text/plain;charset=iso-8859-1",
+        ),
+    ] {
+        let body = json!({"model":"m","messages":[{"role":"user","content":[
+            {"type":"file","file":{"filename":"file","file_data":data}}
+        ]}]});
+        let request = protocol_for("openai")
+            .unwrap()
+            .reader()
+            .read_request(&tree::shared(&body))
+            .unwrap();
+        let output = protocol_for(target)
+            .unwrap()
+            .writer()
+            .write_request(HOST, &request);
+        assert_eq!(
+            output.pointer(pointer).and_then(serde_json::Value::as_str),
+            Some(expected),
+            "{target}: {output}"
+        );
+    }
+}
+
+#[test]
 fn cohere_folded_documents_keep_their_distinct_drop_origins() {
     use crate::codec::{drops, proto_codec::protocol_for, test_host::HOST};
     let cohere = protocol_for("cohere").unwrap();
@@ -295,6 +362,11 @@ fn bedrock_exception_ends_stream_index_lifetime() {
         block: IrBlockMeta::Text,
         refusal: false,
     });
+    let frames = emit(&IrStreamEvent::BlockDelta {
+        index: 5,
+        delta: IrDelta::TextDelta("old stream".into()),
+    });
+    assert_eq!(mapped_stream_index(&frames[0]), Some(0));
     let error = crate::codec::protocol::IrError {
         class: busbar_contract::upstream::StatusClass::ServerError,
         provider_signal: Some("upstream failed".into()),
@@ -326,7 +398,7 @@ fn xresp(egress: &str, ingress: &'static str, body: &Value) -> Value {
         .reader()
         .read_response(crate::codec::test_host::HOST, &tree::shared(body))
         .expect("egress reader accepts the body");
-    crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir, ingress, 1_752_000_000);
+    crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir, ingress, 1_752_000_000).unwrap();
     tree::own(
         &ingress_p
             .writer()
@@ -454,7 +526,8 @@ fn seam_matched_stop_sequence_survives_the_buffered_seam() {
         },
         ..Default::default()
     };
-    crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir, "anthropic", 1_752_000_000);
+    crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir, "anthropic", 1_752_000_000)
+        .unwrap();
     let out = crate::codec::proto_codec::protocol_for("anthropic")
         .expect("anthropic")
         .writer()
@@ -1675,11 +1748,18 @@ fn stream_block_mapping_survives_reverse_closes_late_citations_and_clone() {
                 },
             ),
         ] {
+            let is_text = matches!(block, IrBlockMeta::Text);
             emit(&IrStreamEvent::BlockStart {
                 index,
                 block,
                 refusal: false,
             });
+            if is_text {
+                emit(&IrStreamEvent::BlockDelta {
+                    index,
+                    delta: IrDelta::TextDelta("text".into()),
+                });
+            }
         }
         let args = emit(&IrStreamEvent::BlockDelta {
             index: 4,
@@ -1724,6 +1804,7 @@ fn stream_block_mapping_survives_reverse_closes_late_citations_and_clone() {
                     .all(|frame| mapped_stream_index(frame) == Some(1)),
                 "{name} {frames:?}"
             );
+            assert!(emit(&IrStreamEvent::BlockStop { index: 2 }).is_empty());
         }
         let frames: Vec<(String, Value)> = cloned
             .writer()

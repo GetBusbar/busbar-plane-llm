@@ -1,6 +1,6 @@
 # Codex catalog projection
 
-The LLM plane supports an explicit Codex representation at
+The models plane supports an explicit Codex representation at
 `GET /v1/models?catalog=codex&client_version=0.169.0`. This is a projection of
 core's authorized inventory, using operator-declared profiles. It does not create
 models, grant access, change routing, or establish Responses/tool compatibility.
@@ -11,7 +11,7 @@ The normal OpenAI/Anthropic/Gemini model lists remain unchanged. A generic
 
 ```json
 {
-  "format": 3,
+  "format": 5,
   "discovery": {
     "codex": {
       "version": 1,
@@ -43,10 +43,11 @@ reached before the count bound. Unknown fields and unsupported versions refuse.
 Failed reloads retain the previous admitted instance through core's existing
 lifecycle. These settings introduce no core, SDK or ABI changes.
 
-Format 2 is validated in its original shape and migrated once to format 3 with
-empty discovery, preserving limits, webhooks and interactions. Format 2 cannot
-contain discovery. The existing unversioned migration also produces format 3.
-Canonical settings include the empty discovery object when no profiles exist.
+The plane migrates unversioned settings and formats 2, 3 and 4 to format 5.
+Format 2 predates discovery and gains an empty Codex catalog on migration while
+preserving limits, webhooks and interactions. Formats 3 and 4 preserve configured
+discovery. Format 4 also moves the members of `pools` to the top level.
+Canonical settings include an empty Codex profile list when no profiles exist.
 Raw duplicate JSON object members may already have been collapsed by the settings
 boundary; duplicate alias *records* are explicitly rejected.
 
@@ -69,11 +70,14 @@ wire_api = "responses"
 ```
 
 Use the gateway's intended credential. Codex appends its client version; do not
-repeat either selector in provider `query_params`. Native Anthropic/Gemini catalog
-fingerprints conflict with explicit Codex selection and receive 400. Credential
-headers alone do not choose a format. Selected queries require strict percent/UTF-8
-decoding, one `catalog=codex`, and one three-component unsigned client version of
-at least 0.159.0. Unmarked queries and other model-list paths keep existing behavior.
+repeat either selector in provider `query_params`. On `/v1/models`, the native
+catalog uses `anthropic-version`, `anthropic-beta` or `x-api-key` to recognize
+Anthropic and `x-goog-api-key` to recognize Gemini. A native Anthropic or Gemini
+match combined with explicit Codex selection returns HTTP 400. Codex selection
+comes from the query, independently of any bearer credentials. Selected queries
+require strict percent/UTF-8 decoding, one `catalog=codex`, and one three-component
+unsigned client version of at least 0.159.0. Unmarked queries and other model-list
+paths keep existing behavior.
 
 One compiled descriptor is returned for all accepted versions. It claims no
 reasoning controls, verbosity, images, service tiers or hosted search. The required

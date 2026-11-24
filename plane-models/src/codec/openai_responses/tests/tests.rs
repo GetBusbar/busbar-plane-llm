@@ -624,7 +624,7 @@ fn refusal_deltas_arrive_immediately_and_terminal_snapshots_do_not_repeat_them()
     let mut state = StreamDecodeState::default();
     let normal = reader_read_response_events(
         EVT_OUTPUT_TEXT_DELTA,
-        &serde_json::json!({"output_index": 0, "content_index": 0, "delta": "é "}),
+        &serde_json::json!({"output_index": 0, "delta": "é "}),
         &mut state,
     );
     assert!(normal.iter().any(|event| matches!(
@@ -637,7 +637,7 @@ fn refusal_deltas_arrive_immediately_and_terminal_snapshots_do_not_repeat_them()
     )));
     let annotation = reader_read_response_events(
         EVT_OUTPUT_TEXT_ANNOTATION_ADDED,
-        &serde_json::json!({"output_index": 0, "content_index": 0, "annotation": {
+        &serde_json::json!({"output_index": 0, "annotation": {
             "type": "url_citation", "url": "https://example.com", "title": "source",
             "start_index": 0, "end_index": 1
         }}),
@@ -648,7 +648,7 @@ fn refusal_deltas_arrive_immediately_and_terminal_snapshots_do_not_repeat_them()
             if citations[0].start_index == Some(0) && citations[0].end_index == Some(1))));
     reader_read_response_events(
         EVT_CONTENT_PART_DONE,
-        &serde_json::json!({"output_index": 0, "content_index": 0}),
+        &serde_json::json!({"output_index": 0}),
         &mut state,
     );
     let mut emitted = Vec::new();
@@ -672,7 +672,7 @@ fn refusal_deltas_arrive_immediately_and_terminal_snapshots_do_not_repeat_them()
     for event_type in [EVT_CONTENT_PART_DONE, EVT_OUTPUT_ITEM_DONE] {
         assert!(reader_read_response_events(
             event_type,
-            &serde_json::json!({"output_index": 1, "content_index": 0}),
+            &serde_json::json!({"output_index": 1}),
             &mut state
         )
         .is_empty());
@@ -759,7 +759,7 @@ fn refusal_deltas_survive_failed_and_incomplete_terminals_with_usage() {
         let mut state = StreamDecodeState::default();
         let events = reader_read_response_events(
             EVT_REFUSAL_DELTA,
-            &serde_json::json!({"output_index": 0, "content_index": 0, "delta": "No."}),
+            &serde_json::json!({"output_index": 0, "delta": "No."}),
             &mut state,
         );
         assert!(events.iter().any(|event| matches!(event,
@@ -793,7 +793,7 @@ fn refusal_events_respect_existing_block_limit_and_tool_collision() {
         for event_type in [EVT_REFUSAL_DELTA, EVT_REFUSAL_DONE] {
             let events = reader_read_response_events(
                 event_type,
-                &serde_json::json!({"output_index": MAX_OUTPUT_INDEX, "content_index": 0, "delta": "No.", "refusal": "No."}),
+                &serde_json::json!({"output_index": MAX_OUTPUT_INDEX, "delta": "No.", "refusal": "No."}),
                 state,
             );
             assert!(
@@ -1721,8 +1721,7 @@ fn test_stream_fanout() {
         crate::codec::ir::IrStreamEvent::BlockStart { .. }
     ));
 
-    let delta_json =
-        |d: &str| serde_json::json!({"output_index": 0, "content_index": 0, "delta": d});
+    let delta_json = |d: &str| serde_json::json!({"output_index": 0, "delta": d});
     let events3a = reader_read_response_events(EVT_OUTPUT_TEXT_DELTA, &delta_json("H"), &mut state);
     assert_eq!(events3a.len(), 2);
     assert!(matches!(
@@ -1905,7 +1904,7 @@ fn test_text_delta_index_pairing_nonzero() {
     let mut state = crate::codec::ir::StreamDecodeState::default();
     let events = reader_read_response_events(
         EVT_OUTPUT_TEXT_DELTA,
-        &serde_json::json!({"output_index": 2, "content_index": 0, "delta": "hello"}),
+        &serde_json::json!({"output_index": 2, "delta": "hello"}),
         &mut state,
     );
     assert_eq!(events.len(), 2, "expected lazy BlockStart + BlockDelta");
@@ -1930,7 +1929,7 @@ fn test_empty_delta_keepalive_emits_nothing() {
 
     let opened = reader_read_response_events(
         EVT_OUTPUT_TEXT_DELTA,
-        &serde_json::json!({"output_index": 0, "content_index": 0, "delta": "x"}),
+        &serde_json::json!({"output_index": 0, "delta": "x"}),
         &mut state,
     );
     assert_eq!(opened.len(), 2);
@@ -1938,7 +1937,7 @@ fn test_empty_delta_keepalive_emits_nothing() {
 
     let keepalive = reader_read_response_events(
         EVT_OUTPUT_TEXT_DELTA,
-        &serde_json::json!({"output_index": 0, "content_index": 0, "delta": ""}),
+        &serde_json::json!({"output_index": 0, "delta": ""}),
         &mut state,
     );
     assert!(
@@ -1949,7 +1948,7 @@ fn test_empty_delta_keepalive_emits_nothing() {
     let mut fresh = crate::codec::ir::StreamDecodeState::default();
     let pre = reader_read_response_events(
         EVT_OUTPUT_TEXT_DELTA,
-        &serde_json::json!({"output_index": 0, "content_index": 0, "delta": ""}),
+        &serde_json::json!({"output_index": 0, "delta": ""}),
         &mut fresh,
     );
     assert!(pre.is_empty());
@@ -1963,7 +1962,7 @@ fn test_done_clears_text_block_open() {
     let mut state = crate::codec::ir::StreamDecodeState::default();
     let _ = reader_read_response_events(
         EVT_OUTPUT_TEXT_DELTA,
-        &serde_json::json!({"output_index": 0, "content_index": 0, "delta": "a"}),
+        &serde_json::json!({"output_index": 0, "delta": "a"}),
         &mut state,
     );
     assert!(state.open_tools.contains(&TEXT_INDEX_KEY_OFFSET));
@@ -1984,7 +1983,7 @@ fn test_done_clears_text_block_open() {
 
     let reopen = reader_read_response_events(
         EVT_OUTPUT_TEXT_DELTA,
-        &serde_json::json!({"output_index": 1, "content_index": 0, "delta": "b"}),
+        &serde_json::json!({"output_index": 1, "delta": "b"}),
         &mut state,
     );
     assert_eq!(reopen.len(), 2);
@@ -2106,7 +2105,7 @@ fn test_terminal_closes_open_blocks_balanced() {
 
         all.extend(reader_read_response_events(
             EVT_OUTPUT_TEXT_DELTA,
-            &serde_json::json!({"output_index": 0, "content_index": 0, "delta": "partial"}),
+            &serde_json::json!({"output_index": 0, "delta": "partial"}),
             &mut state,
         ));
 
@@ -2209,12 +2208,12 @@ fn test_content_part_done_closes_block() {
     let mut state = crate::codec::ir::StreamDecodeState::default();
     let _ = reader_read_response_events(
         EVT_OUTPUT_TEXT_DELTA,
-        &serde_json::json!({"output_index": 0, "content_index": 0, "delta": "a"}),
+        &serde_json::json!({"output_index": 0, "delta": "a"}),
         &mut state,
     );
     let done = reader_read_response_events(
         "response.content_part.done",
-        &serde_json::json!({"output_index": 0, "content_index": 0}),
+        &serde_json::json!({"output_index": 0}),
         &mut state,
     );
     assert_eq!(done.len(), 1);
@@ -3292,6 +3291,33 @@ fn test_read_request_array_input_no_unwrap() {
     assert_eq!(ir.messages[1].role, crate::codec::ir::IrRole::Assistant);
 }
 
+#[test]
+fn malformed_client_images_are_client_errors_in_whole_and_streamed_responses() {
+    for code in [
+        "invalid_base64_image",
+        "invalid_image_format",
+        "unsupported_image_media_type",
+    ] {
+        let body = serde_json::json!({
+            "status":"failed","error":{"code":code,"message":"Invalid image"}
+        });
+        let err = ResponsesReader
+            .read_response(crate::codec::test_host::HOST, &body)
+            .expect_err("failed response");
+        assert_eq!(err.class, StatusClass::ClientError);
+        assert_eq!(err.provider_signal.as_deref(), Some(code));
+        let event = serde_json::json!({"type":"response.failed","response":body});
+        let events = ResponsesReader.read_response_events(
+            crate::codec::test_host::HOST,
+            EVT_RESPONSE_FAILED,
+            &event,
+            &mut crate::codec::ir::StreamDecodeState::default(),
+        );
+        assert!(events.iter().any(|event| matches!(event, IrStreamEvent::Error(error)
+            if error.class == StatusClass::ClientError && error.provider_signal.as_deref() == Some(code))));
+    }
+}
+
 /// A `response.failed` terminal event with NO nested `response`
 #[test]
 fn test_failed_event_without_body_surfaces_error() {
@@ -4225,14 +4251,14 @@ fn test_paired_content_and_item_done_emits_single_block_stop() {
 
     let _ = reader_read_response_events(
         EVT_OUTPUT_TEXT_DELTA,
-        &serde_json::json!({"output_index": 0, "content_index": 0, "delta": "a"}),
+        &serde_json::json!({"output_index": 0, "delta": "a"}),
         &mut state,
     );
     assert!(state.open_tools.contains(&TEXT_INDEX_KEY_OFFSET));
 
     let first = reader_read_response_events(
         "response.content_part.done",
-        &serde_json::json!({"output_index": 0, "content_index": 0}),
+        &serde_json::json!({"output_index": 0}),
         &mut state,
     );
     assert_eq!(
@@ -4544,7 +4570,7 @@ fn test_writer_open_text_indices_capped() {
         },
     );
     let mut opened = 0usize;
-    for i in 0..(crate::codec::ir::MAX_STREAM_BLOCKS + 200) {
+    for i in 0..(MAX_OPEN_TOOLS + 200) {
         if writer
             .write_response_event(
                 crate::codec::test_host::HOST,
@@ -4560,8 +4586,8 @@ fn test_writer_open_text_indices_capped() {
         }
     }
     assert!(
-        opened <= crate::codec::ir::MAX_STREAM_BLOCKS,
-        "writer must open at most crate::codec::ir::MAX_STREAM_BLOCKS text items, opened {opened}"
+        opened <= MAX_OPEN_TOOLS,
+        "writer must open at most MAX_OPEN_TOOLS text items, opened {opened}"
     );
 }
 
@@ -5365,7 +5391,7 @@ fn test_reader_multiple_text_items_distinct_indices() {
 
     let a = reader_read_response_events(
         EVT_OUTPUT_TEXT_DELTA,
-        &serde_json::json!({"output_index": 0, "content_index": 0, "delta": "alpha"}),
+        &serde_json::json!({"output_index": 0, "delta": "alpha"}),
         &mut state,
     );
     assert_eq!(a.len(), 2, "first delta opens its block then writes");
@@ -5376,7 +5402,7 @@ fn test_reader_multiple_text_items_distinct_indices() {
 
     let b = reader_read_response_events(
         EVT_OUTPUT_TEXT_DELTA,
-        &serde_json::json!({"output_index": 1, "content_index": 0, "delta": "beta"}),
+        &serde_json::json!({"output_index": 1, "delta": "beta"}),
         &mut state,
     );
     assert_eq!(b.len(), 2, "a new index must lazily open its own block");
@@ -5438,7 +5464,7 @@ fn test_reader_text_and_tool_indices_coexist() {
 
     let t = reader_read_response_events(
         EVT_OUTPUT_TEXT_DELTA,
-        &serde_json::json!({"output_index": 1, "content_index": 0, "delta": "hi"}),
+        &serde_json::json!({"output_index": 1, "delta": "hi"}),
         &mut state,
     );
     assert!(matches!(
@@ -5792,9 +5818,10 @@ fn test_read_request_system_and_developer_turns_feed_system() {
     );
 }
 
-/// An explicit output limit must fit the canonical positive token count.
+/// `max_output_tokens` was read via
+/// `.as_i64()...map(|v| v as u32)`, silently truncating a value larger than `u32::MAX`.
 #[test]
-fn test_read_request_rejects_out_of_range_max_output_tokens() {
+fn test_read_request_max_output_tokens_out_of_range_drops_to_none() {
     let reader = ResponsesReader;
 
     let big = u64::from(u32::MAX) + 1;
@@ -5803,8 +5830,11 @@ fn test_read_request_rejects_out_of_range_max_output_tokens() {
         "input": "hi",
         "max_output_tokens": big
     });
-    let err = reader.read_request(&body_big).expect_err("oversized limit");
-    assert_eq!(err.provider_signal.as_deref(), Some("ir_parse"));
+    let req_big = reader.read_request(&body_big).expect("request must parse");
+    assert_eq!(
+        req_big.max_tokens, None,
+        "an out-of-range max_output_tokens must drop to None, not truncate"
+    );
 
     let body_ok = serde_json::json!({
         "model": "gpt-4o",
@@ -6091,7 +6121,7 @@ fn test_same_output_index_tool_and_text_single_open_single_close() {
 
     let text = reader_read_response_events(
         EVT_OUTPUT_TEXT_DELTA,
-        &serde_json::json!({"output_index": 0, "content_index": 0, "delta": "hi"}),
+        &serde_json::json!({"output_index": 0, "delta": "hi"}),
         &mut state,
     );
     assert!(
@@ -6161,7 +6191,7 @@ fn test_tool_open_suppressed_when_text_block_open_at_index() {
 
     let text = reader_read_response_events(
         EVT_OUTPUT_TEXT_DELTA,
-        &serde_json::json!({"output_index": 0, "content_index": 0, "delta": "a"}),
+        &serde_json::json!({"output_index": 0, "delta": "a"}),
         &mut state,
     );
     assert!(state.open_tools.contains(&TEXT_INDEX_KEY_OFFSET));
@@ -6692,7 +6722,17 @@ fn test_streaming_reasoning_round_trip() {
         }),
         &mut state,
     );
-    assert!(added.is_empty(), "reasoning start waits for its kind");
+    assert!(
+        added.iter().any(|e| matches!(
+            e,
+            crate::codec::ir::IrStreamEvent::BlockStart {
+                index: 0,
+                block: crate::codec::ir::IrBlockMeta::Thinking { kind: None },
+                refusal: _,
+            }
+        )),
+        "reasoning item.added opens a Thinking block at index 0: {added:?}"
+    );
 
     let delta = reader.read_response_events(
         crate::codec::test_host::HOST,
@@ -7123,6 +7163,7 @@ fn test_hosted_tools_dropped_cross_protocol() {
     super::super::chat_handle::chat_prepare_for_egress(
         &mut req,
         &crate::codec::egress_prep::EgressPrep {
+            ingress_audio_translation: false,
             thought_signature_fill: false,
             ingress_protocol: "openai-responses",
             egress_requires_max_tokens: false,
@@ -8156,7 +8197,7 @@ fn writer_accumulators_are_bounded_in_entry_count() {
         raw: None,
         ..Default::default()
     };
-    for index in 0..(crate::codec::ir::MAX_STREAM_BLOCKS + 50) {
+    for index in 0..(MAX_OPEN_TOOLS + 50) {
         writer.append_tool_arguments(index, "{}");
         writer.append_text(index, "hi");
         writer.append_citations(index, std::slice::from_ref(&citation));
@@ -8169,12 +8210,12 @@ fn writer_accumulators_are_bounded_in_entry_count() {
         writer.stream().tool_calls.len()
     );
     assert!(
-        writer.stream().text_accum.len() <= crate::codec::ir::MAX_STREAM_BLOCKS,
+        writer.stream().text_accum.len() <= MAX_OPEN_TOOLS,
         "text_accum grew past the cap: {}",
         writer.stream().text_accum.len()
     );
     assert!(
-        writer.stream().citation_accum.len() <= crate::codec::ir::MAX_STREAM_BLOCKS,
+        writer.stream().citation_accum.len() <= MAX_OPEN_TOOLS,
         "citation_accum grew past the cap: {}",
         writer.stream().citation_accum.len()
     );
@@ -8186,8 +8227,8 @@ fn writer_accumulators_are_bounded_in_entry_count() {
 
     assert_eq!(
         writer.stream().text_accum.len(),
-        crate::codec::ir::MAX_STREAM_BLOCKS,
-        "the cap admits exactly MAX_STREAM_BLOCKS text items"
+        MAX_OPEN_TOOLS,
+        "the cap admits exactly MAX_OPEN_TOOLS distinct items"
     );
 }
 

@@ -2,150 +2,24 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! ONE ATTEMPT'S FAR END, read off the `Target` core chose (IF §8.6, provider keys): the member's dialect
-//! (`Target.dialect`, the model's `protocol` else its provider's), the model name it is sent
-//! (`Target.model`), its base path (`Target.base_path`), the plane-owned keys of its `providers:` entry
-//! (`Target.provider`, validated by core against [`crate::describe::provider_schema`]) and the route's
-//! configured parameters (`Target.params`). Nothing here reads a pool, a provider host or a credential:
+//! (`Target.protocol`, its entry's `protocol`: a model naming `provider:` states none), the model name it
+//! is sent (`Target.member`), the plane-owned keys of its `providers:` entry (`Target.provider`, validated
+//! by core against [`crate::describe::provider_schema`]; its `path` and `path_base` compose the request
+//! path here, core composes none) and the route's configured parameters (`Target.params`). Nothing here reads a pool, a provider host or a credential:
 //! those are core's.
 
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::Map;
 
-use crate::codec::egress_prep::{LaneCaps, MaxOutputKey};
+use crate::codec::ir::provider_settings::ProviderKeys;
+#[cfg(test)]
+use crate::codec::{egress_prep::LaneCaps, ir::provider_settings::glob_match};
 use crate::exchange::shaping::{Lane, Shaping};
 use crate::options::{self, Place, SetOption};
 use crate::settings::Settings;
 
-/// `max_output_key`'s two spellings.
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum MaxOutputKeyCfg {
-    MaxTokens,
-    MaxCompletionTokens,
-}
-
-impl MaxOutputKeyCfg {
-    fn key(self) -> MaxOutputKey {
-        match self {
-            MaxOutputKeyCfg::MaxTokens => MaxOutputKey::MaxTokens,
-            MaxOutputKeyCfg::MaxCompletionTokens => MaxOutputKey::MaxCompletionTokens,
-        }
-    }
-}
-
-/// One `model_capabilities` row: the wire models it applies to (a `*` glob each) and the switches it sets.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ModelCapabilities {
-    #[serde(default)]
-    pub models: Vec<String>,
-    #[serde(default)]
-    pub max_output_key: Option<MaxOutputKeyCfg>,
-    #[serde(default)]
-    pub anthropic_adaptive_thinking: Option<bool>,
-    #[serde(default)]
-    pub native_structured_output: Option<bool>,
-    #[serde(default)]
-    pub reasoning_none: Option<bool>,
-    #[serde(default)]
-    pub thinking_always_on: Option<bool>,
-    #[serde(default)]
-    pub responses_cache_ttl: Option<bool>,
-}
-
-/// The plane-owned keys of one provider entry (`Target.provider`): the error map, the capability switches,
-/// and every other key, each a static option of some dialect ([`crate::options`]).
-#[derive(Clone, Debug, Default, Deserialize)]
-pub(crate) struct ProviderKeys {
-    #[serde(default)]
-    pub error_map: foldhash::HashMap<String, String>,
-    #[serde(default)]
-    pub max_output_key: Option<MaxOutputKeyCfg>,
-    #[serde(default)]
-    pub anthropic_adaptive_thinking: Option<bool>,
-    #[serde(default)]
-    pub native_structured_output: Option<bool>,
-    #[serde(default)]
-    pub model_capabilities: Vec<ModelCapabilities>,
-    /// Every other key: the provider's static options.
-    #[serde(flatten)]
-    pub rest: Map<String, Value>,
-}
-
-/// A `*` glob over a model name: the only wildcard `model_capabilities` takes.
-#[must_use]
-pub fn glob_match(pattern: &str, text: &str) -> bool {
-    let parts: Vec<&str> = pattern.split('*').collect();
-    if parts.len() == 1 {
-        return pattern == text;
-    }
-    let (first, last) = (parts[0], parts[parts.len() - 1]);
-    if !text.starts_with(first) || text.len() < first.len() + last.len() || !text.ends_with(last) {
-        return false;
-    }
-    let mut rest = &text[first.len()..text.len() - last.len()];
-    for mid in &parts[1..parts.len() - 1] {
-        match rest.find(mid) {
-            Some(i) => rest = &rest[i + mid.len()..],
-            None => return false,
-        }
-    }
-    true
-}
-
 impl ProviderKeys {
-    /// Read `Target.provider` (`{}` or empty when the entry has none).
-    pub fn read(provider: &str) -> Result<ProviderKeys, String> {
-        if provider.trim().is_empty() {
-            return Ok(ProviderKeys::default());
-        }
-        serde_json::from_str::<ProviderKeys>(provider)
-            .map_err(|_| "the provider's plane keys do not read".to_owned())
-    }
-
-    /// The capabilities a far end accepts for `wire_model`: the provider's switches, then the first
-    /// `model_capabilities` row whose glob matches the wire model.
-    #[must_use]
-    pub fn caps(&self, wire_model: &str) -> LaneCaps {
-        let mut caps = LaneCaps::default();
-        if let Some(k) = self.max_output_key {
-            caps.max_output_key = k.key();
-        }
-        if let Some(b) = self.anthropic_adaptive_thinking {
-            caps.anthropic_adaptive_thinking = b;
-        }
-        if let Some(b) = self.native_structured_output {
-            caps.native_structured_output = b;
-        }
-        if let Some(rule) = self
-            .model_capabilities
-            .iter()
-            .find(|r| r.models.iter().any(|g| glob_match(g, wire_model)))
-        {
-            if let Some(k) = rule.max_output_key {
-                caps.max_output_key = k.key();
-            }
-            if let Some(b) = rule.anthropic_adaptive_thinking {
-                caps.anthropic_adaptive_thinking = b;
-            }
-            if let Some(b) = rule.native_structured_output {
-                caps.native_structured_output = b;
-            }
-            if let Some(b) = rule.reasoning_none {
-                caps.reasoning_none = b;
-            }
-            if let Some(b) = rule.thinking_always_on {
-                caps.thinking_always_on = b;
-            }
-            if let Some(b) = rule.responses_cache_ttl {
-                caps.responses_cache_ttl = b;
-            }
-        }
-        caps
-    }
-
     /// The static options a lane of `dialect` takes (`invoke`: served over the InvokeModel envelope): each
     /// key the dialect's list names, judged for it. A key the dialect does not name is another dialect's
     /// option (the provider may serve several), not sent here; an invalid value of a named one refuses the
@@ -156,7 +30,12 @@ impl ProviderKeys {
         dialect: &str,
         invoke: bool,
     ) -> Result<Vec<SetOption>, String> {
-        let list = options::catalogue(if invoke { "bedrock" } else { dialect });
+        let options_dialect = if invoke {
+            crate::codec::registry::INVOKE_SIGNER
+        } else {
+            dialect
+        };
+        let list = options::catalogue(options_dialect);
         let mut named = Map::new();
         for (key, value) in &self.rest {
             let known = list.iter().any(|o| match o.place {
@@ -167,7 +46,7 @@ impl ProviderKeys {
                 named.insert(key.clone(), value.clone());
             }
         }
-        let set = options::read(member, if invoke { "bedrock" } else { dialect }, &named)?;
+        let set = options::read(member, options_dialect, &named)?;
         Ok(set
             .into_iter()
             .filter(|o| invoke || !o.invoke_only)
@@ -221,10 +100,10 @@ impl<'a> Params<'a> {
 
 /// The far end of one attempt, as core states it.
 pub struct TargetView<'a> {
-    /// `Target.dialect` (empty = the caller's own dialect).
-    pub dialect: &'a str,
-    /// `Target.model` (empty = the model the caller named).
-    pub model: &'a str,
+    /// `Target.protocol` (empty = the caller's own dialect).
+    pub protocol: &'a str,
+    /// `Target.member` (empty = the model the caller named).
+    pub member: &'a str,
     /// `Target.base_path`.
     pub base_path: &'a str,
     /// `Target.upstream`: the configured member name.
@@ -246,13 +125,13 @@ pub fn of_target(
     ingress: &'static str,
     asked: &str,
 ) -> Result<Lane, Unservable> {
-    let invoke = target.dialect == crate::exchange::invoke::PROTOCOL;
+    let invoke = target.protocol == crate::exchange::invoke::PROTOCOL;
     let word = if invoke {
-        crate::exchange::invoke::CARRIED
-    } else if target.dialect.is_empty() {
+        crate::codec::registry::INVOKE_BODY
+    } else if target.protocol.is_empty() {
         ingress
     } else {
-        target.dialect
+        target.protocol
     };
     let decl = crate::codec::DECLS
         .iter()
@@ -260,31 +139,51 @@ pub fn of_target(
         .ok_or_else(|| {
             Unservable(format!(
                 "the member speaks `{}`, a dialect this plane does not encode",
-                target.dialect
+                target.protocol
             ))
         })?;
     let keys = ProviderKeys::read(target.provider).map_err(Unservable)?;
-    let wire = if target.model.is_empty() {
+    let wire = if target.member.is_empty() {
         asked
     } else {
-        target.model
+        target.member
     };
     let caps = keys.caps(wire);
-    if caps.responses_cache_ttl && decl.name != "responses" {
+    if caps.requires_cache_partitions() && !decl.provider.cache_lifetimes {
         return Err(Unservable(
-            "the member declares responses_cache_ttl but does not speak the responses dialect"
-                .into(),
+            crate::codec::ir::prompt_cache::UNSUPPORTED_LIFETIMES.into(),
         ));
     }
     let options = keys
         .options(target.upstream, decl.name, invoke)
         .map_err(Unservable)?;
-    let base = target.base_path.trim_end_matches('/');
+    // The request path is this plane's to compose (DESIGN-REFINE PROVIDERS flag 8): the entry's `path` and
+    // `path_base`, read off its projection. A core that still states them itself (the route's `path`
+    // parameter, `Target.base_path`) states the same entry's values, read only where the projection has
+    // none. Each is appended to the destination verbatim, so one not beginning with `/` is never dialled.
+    let path = keys
+        .path
+        .as_deref()
+        .or(target.params.path)
+        .map(str::to_owned);
+    let base = keys
+        .path_base
+        .as_deref()
+        .unwrap_or(target.base_path)
+        .trim_end_matches('/');
+    for (key, value) in [("path", path.as_deref()), ("path_base", Some(base))] {
+        if value.is_some_and(|v| !v.is_empty() && !v.starts_with('/')) {
+            return Err(Unservable(format!(
+                "the member's `{key}` does not begin with `/`; it is appended to the destination \
+                 verbatim, so it is never dialled"
+            )));
+        }
+    }
     Ok(Lane {
         model: asked.to_owned(),
         provider: target.upstream.to_owned(),
         dialect: decl.name,
-        path: target.params.path.map(str::to_owned),
+        path,
         path_base: (!base.is_empty()).then(|| base.to_owned()),
         options,
         upstream_model: (wire != asked).then(|| wire.to_owned()),

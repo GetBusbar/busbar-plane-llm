@@ -28,6 +28,7 @@ fn read_then_seam_from(ingress: &'static str, body: &Value) -> IrRequest {
     crate::codec::chat_handle::chat_prepare_for_egress(
         &mut ir,
         &crate::codec::egress_prep::EgressPrep {
+            ingress_audio_translation: false,
             thought_signature_fill: false,
             ingress_protocol: ingress,
             egress_requires_max_tokens: false,
@@ -383,6 +384,7 @@ fn ir09_gemini_zero_budget_disables_reasoning_across_dialects() {
 
     let handler = crate::codec::chat_handle::ChatOperation("gemini");
     let prep = EgressPrep {
+        ingress_audio_translation: false,
         ingress_protocol: "gemini",
         egress_requires_max_tokens: true,
         lane_default_max_tokens: None,

@@ -10,6 +10,8 @@
 //! diagnostic numbers.
 
 use busbar_plugin_abi::fail::refused;
+use busbar_plugin_abi::plane::{tag, MemberSetAns, MemberSetRec};
+use busbar_plugin_abi::records::{Records, Reply, Writer};
 use serde_json::{json, Value};
 
 use crate::migrate::settle;
@@ -32,7 +34,7 @@ fn block() -> Value {
                 "max_concurrent": 10,
                 "reasoning": true
             },
-            "gpt": {"provider": "openai", "protocol": "openai"}
+            "gpt": {"provider": "openai", "upstream_model": "gpt-4o"}
         },
         "limits": {
             "default_max_tokens": 2048,
@@ -350,7 +352,7 @@ fn the_plane_refuses_what_core_refused() {
 }
 
 /// THE ONE MEMBER SHAPE (LLM-MEMBER-NAME): core's upgrade writes every 1.5.5 `{model: x, ..}` member as
-/// `{name: x, ..}` (busbar-migrate `member_shape`, `POOL_MEMBER_NAME_KEY`), so the plane reads a
+/// `{name: x, ..}` (busbar-migrate `member_shape`, `MEMBER_NAME_KEY`), so the plane reads a
 /// member's entry from `name` first and from the 1.5.5 `model` beside it. A `{name: x}` member reads
 /// and is judged exactly as `{model: x}` was: its model must be defined, its `context_max` stated once.
 #[test]
@@ -402,4 +404,97 @@ fn a_member_written_in_the_one_member_shape_reads_as_its_model() {
             refused.text()
         );
     }
+}
+
+/// THE POOLS VIEW SAYS HOW EACH POOL IS DOING (PLANE-LLM-POOL-HEALTH): `GET /pools` states one
+/// MEMBER_SET_HEALTH per pool of the block, `check` = the pool's position in the view, and renders core's
+/// MEMBER_SET_HEALTH_ANS (P_SET, in intent order) beside the members: `usable`, `inflight` and `trip_count`
+/// for a pool core answered, none of them for a pool core refused.
+#[test]
+fn the_pools_view_states_pool_health_and_renders_what_core_answered() {
+    let mut two = block();
+    two["fast"] = json!({"members": ["gpt"]});
+    let settled = settle(&bag(&current(two))).expect("a block with two pools reads");
+    let pools = &settled.settings.pools;
+
+    let mut stated = Reply::new();
+    assert_eq!(
+        pools
+            .state_pool_health(&mut stated)
+            .expect("two intents fit"),
+        2,
+        "one MEMBER_SET_HEALTH per pool"
+    );
+    let asked: Vec<(u32, String)> = Records::new(stated.as_bytes())
+        .map(|rec| {
+            let rec = rec.expect("a well-framed record");
+            assert_eq!(
+                rec.tag,
+                tag::MEMBER_SET_HEALTH,
+                "only MEMBER_SET_HEALTH is stated"
+            );
+            let (head, name) = rec
+                .pod_tail::<MemberSetRec>()
+                .expect("a MemberSetRec and the pool name");
+            assert_eq!(head._r, 0);
+            (
+                head.check,
+                std::str::from_utf8(name)
+                    .expect("a UTF-8 pool name")
+                    .to_owned(),
+            )
+        })
+        .collect();
+    let order: Vec<(u32, String)> = (0u32..)
+        .zip(
+            pools.pools_view()["pools"]
+                .as_object()
+                .expect("the pools by name")
+                .keys()
+                .cloned(),
+        )
+        .collect();
+    assert_eq!(asked, order, "every pool is asked, in view order");
+
+    let smart = asked
+        .iter()
+        .find(|(_, name)| name == "smart")
+        .expect("smart is asked")
+        .0;
+    let mut answers = Reply::new();
+    for (check, _) in &asked {
+        let answer = if *check == smart {
+            MemberSetAns {
+                check: smart,
+                status: 0,
+                usable: 1,
+                _r: 0,
+                inflight: 3,
+                trip_count: 2,
+            }
+        } else {
+            MemberSetAns {
+                check: *check,
+                status: refused::R_NOT_FOUND,
+                usable: 0,
+                _r: 0,
+                inflight: 0,
+                trip_count: 0,
+            }
+        };
+        answers
+            .put_pod(tag::MEMBER_SET_HEALTH_ANS, &answer)
+            .expect("an answer fits");
+    }
+    let view = pools.pools_view_answered(answers.as_bytes());
+    assert_eq!(
+        view["pools"]["smart"],
+        json!({"members": ["claude", "gpt"], "usable": true, "inflight": 3, "trip_count": 2}),
+        "an answered pool shows its health beside its members"
+    );
+    assert_eq!(
+        view["pools"]["fast"],
+        json!({"members": ["gpt"]}),
+        "a refused pool shows no health"
+    );
 }

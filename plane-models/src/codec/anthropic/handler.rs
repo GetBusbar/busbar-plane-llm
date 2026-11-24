@@ -8,7 +8,6 @@ use crate::codec::cells::{
     CodecError, CodecHost, EgressCtx, IngressReject, OperationHandler, RequestHandler,
     UsageTapFault,
 };
-use crate::exchange::shaping::Lane;
 use crate::sdk::ir::handle::IrHandle;
 use crate::sdk::operation::OpVerb;
 use busbar_contract::billing::TokenUsage;
@@ -32,8 +31,8 @@ pub(crate) const NO_COUNTING_MEMBER: &str = "This model's pool has no member tha
 pub struct AnthropicRequestHandler;
 /// This protocol's OWN chat instance — delete this line (and the registry arm) and this
 /// protocol's chat 404s via the standard no-handler path; everything else keeps working.
-static CHAT: super::super::chat_handle::ChatOperation =
-    super::super::chat_handle::ChatOperation(super::VENDOR_NAME);
+static CHAT: crate::codec::ir::chat_handle::ChatOperation =
+    crate::codec::ir::chat_handle::ChatOperation(super::VENDOR_NAME);
 static COUNT: CountTokens = CountTokens;
 
 /// Anthropic's row of the support matrix: two verbs. Every other verb is the standard no-handler 404.
@@ -71,13 +70,16 @@ impl OperationHandler for CountTokens {
     }
 }
 
-/// Whether `lane` counts tokens: an Anthropic far end at its own Messages path. The invoke envelope,
-/// a path base (Vertex) and an operator's fixed path name no count endpoint, so none is guessed.
-pub(crate) fn counts_tokens(lane: &Lane) -> bool {
-    lane.dialect == super::VENDOR_NAME
-        && !lane.invoke
-        && lane.path.is_none()
-        && lane.path_base.is_none()
+/// A count is available only at this dialect's unmodified native endpoint.
+pub(crate) fn count_refusal(
+    op: OpVerb,
+    target: &str,
+    modified: bool,
+) -> Option<(&'static str, &'static str)> {
+    (op == COUNT_TOKENS && (target != super::VENDOR_NAME || modified)).then_some((
+        NO_COUNTING_MEMBER,
+        "token count needs an anthropic member at its own messages path",
+    ))
 }
 
 impl RequestHandler for AnthropicRequestHandler {

@@ -36,9 +36,14 @@ use busbar_contract::upstream::StatusClass;
 
 use super::proto_codec::*;
 
+mod arrival;
+pub(super) use arrival::model_source;
 mod citations;
 mod framer;
 pub mod handler;
+pub(crate) mod native;
+mod provider;
+pub(super) mod routes;
 #[rustfmt::skip]
 #[path = "map.gen.rs"]
 mod map;
@@ -48,12 +53,14 @@ mod slots;
 mod usage;
 mod writer;
 
-pub(crate) use citations::GeminiCitationState;
 use citations::*;
 pub use framer::GeminiJsonArrayFramer;
+pub(crate) use reader::observe_native_stream_usage;
 use schema::*;
+pub(crate) use slots::prepare_validated_tool_choice;
 use slots::*;
 use usage::*;
+pub(crate) use usage::{stream_field, StreamFailure, StreamField, StreamUsage};
 
 /// The query pair a Gemini request carries to ask for event-framed chunks, written on the far-end
 /// stream path and read at arrival.
@@ -140,6 +147,12 @@ fn residual_claims(path: &str) -> Option<crate::codec::protocol::ClaimStrength> 
 /// Gemini's declaration. The only protocol declaring an array-stream shim key, a declaration rather
 /// than a literal so `proxy` removes every declared shim key without naming one.
 pub const DECL: ProtocolDecl = ProtocolDecl {
+    provider: &provider::PROVIDER,
+    projection: crate::codec::ir::projection::Projection {
+        turns: crate::codec::ir::projection::Turns::Contents,
+        nested_cap: Some("/generationConfig/maxOutputTokens"),
+        ..crate::codec::ir::projection::MESSAGES
+    },
     name: COUNT_LABEL,
     codec: dialect_codec!(COUNT_LABEL),
     handler: Some(&handler::GeminiRequestHandler),
@@ -182,6 +195,7 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     has_native_path_not_found: true,
     egress_stream_accept: crate::codec::protocol::TEXT_EVENT_STREAM,
     models_list_envelope: Some(models_list_envelope),
+    model_object: None,
     claims: Some(claims),
     residual_claims: Some(residual_claims),
     residual_default: false,
@@ -246,21 +260,6 @@ const REQUEST_BLOCKS: &[crate::codec::drops::Blocks] = &[
         modelled: &[keys::TEXT],
         companions: PART_COMPANIONS,
     },
-];
-
-/// How this dialect spells each IR content-block kind (a dropped block's warn names it so).
-const IR_BLOCK_KINDS: &[(&str, &str)] = &[
-    (crate::codec::drops::kind::TEXT, keys::TEXT),
-    (crate::codec::drops::kind::IMAGE, FIELD_INLINE_DATA),
-    (crate::codec::drops::kind::DOCUMENT, FIELD_INLINE_DATA),
-    (crate::codec::drops::kind::AUDIO, FIELD_INLINE_DATA),
-    (crate::codec::drops::kind::VIDEO, FIELD_INLINE_DATA),
-    (crate::codec::drops::kind::THINKING, FIELD_THOUGHT),
-    (crate::codec::drops::kind::TOOL_USE, FIELD_FUNCTION_CALL),
-    (
-        crate::codec::drops::kind::TOOL_RESULT,
-        FIELD_FUNCTION_RESPONSE,
-    ),
 ];
 
 /// IR request members the reader carries by code from a path no map-file row names.
@@ -357,7 +356,6 @@ const RESPONSE_DROPS: &[&str] = &[
     "candidates[].groundingMetadata.groundingChunks[].retrievedContext.pageNumber",
     "candidates[].groundingMetadata.groundingSupports[].confidenceScores",
     "candidates[].groundingMetadata.groundingSupports[].renderedParts",
-    "candidates[].groundingMetadata.groundingSupports[].segment.partIndex",
     "candidates[].groundingMetadata.imageSearchQueries",
     "candidates[].groundingMetadata.retrievalMetadata",
     "candidates[].groundingMetadata.searchEntryPoint",
@@ -540,13 +538,14 @@ const FIELD_TOP_CANDIDATES: &str = "topCandidates";
 const FIELD_URI: &str = "uri";
 const FIELD_VALUES: &str = "values";
 /// `BatchEmbedContentsRequest.requests` and `BatchEmbedContentsResponse.embeddings` (discovery v1beta).
-pub(crate) const FIELD_REQUESTS: &str = "requests";
+pub(crate) use crate::codec::keys::REQUESTS as FIELD_REQUESTS;
 const FIELD_EMBEDDINGS: &str = "embeddings";
 const FIELD_X_GOOG_API_KEY: &str = "x-goog-api-key";
 const GEMINI_ABORTED: &str = "ABORTED";
 const GEMINI_ANY: &str = "ANY";
 const GEMINI_AUDIO: &str = "AUDIO";
 const GEMINI_AUTO: &str = "AUTO";
+const GEMINI_VALIDATED: &str = "VALIDATED";
 const GEMINI_BLOCKLIST: &str = "BLOCKLIST";
 const GEMINI_CANCELLED: &str = "CANCELLED";
 const GEMINI_IMAGE_SAFETY: &str = "IMAGE_SAFETY";
@@ -642,9 +641,11 @@ fn synth_tool_call_id(call_index: usize, function_name: &str, turn_salt: &str) -
 
 /// The native call id on a `functionCall` / `functionResponse` object (IR audit GEM-08). Both `id`s
 /// are optional; when populated, the response is paired with its call by it.
-fn gemini_call_id(obj: &serde_json::Value) -> Option<&str> {
-    obj.get(keys::ID)
-        .and_then(|v| v.as_str())
+fn gemini_call_id<'a, J: crate::codec::wire::Json<'a>>(
+    obj: J,
+) -> Option<std::borrow::Cow<'a, str>> {
+    obj.member(keys::ID)
+        .and_then(J::text)
         .filter(|s| !s.is_empty())
 }
 
@@ -721,18 +722,18 @@ impl GeminiCallLedger {
 
 /// Read one Gemini attachment part (`inlineData{mimeType,data}` or `fileData{fileUri,mimeType}`)
 /// into its IR block.
-fn read_gemini_media_part(part: &serde_json::Value) -> Option<crate::codec::ir::IrBlock> {
-    if let Some(inline_data) = part.get(FIELD_INLINE_DATA) {
-        let mime_type = inline_data
-            .get(FIELD_MIME_TYPE)
-            .and_then(|m| m.as_str())
-            .unwrap_or("")
-            .to_string();
-        let data = inline_data
-            .get(keys::DATA)
-            .and_then(|d| d.as_str())
-            .unwrap_or("")
-            .to_string();
+fn read_gemini_media_part<'a, J: crate::codec::wire::Json<'a>>(
+    part: J,
+) -> Option<crate::codec::ir::IrBlock> {
+    let owned_text = |value: Option<J>| {
+        value
+            .and_then(J::text)
+            .map(std::borrow::Cow::into_owned)
+            .unwrap_or_default()
+    };
+    if let Some(inline_data) = part.member(FIELD_INLINE_DATA) {
+        let mime_type = owned_text(inline_data.member(FIELD_MIME_TYPE));
+        let data = owned_text(inline_data.member(keys::DATA));
         return Some(if starts_with_ascii_ci(&mime_type, keys::IMAGE_) {
             crate::codec::ir::IrBlock::Image {
                 source: crate::codec::ir::IrImageSource::Base64 {
@@ -756,16 +757,10 @@ fn read_gemini_media_part(part: &serde_json::Value) -> Option<crate::codec::ir::
             }
         });
     }
-    if let Some(file_data) = part.get(FIELD_FILE_DATA) {
-        let uri = file_data
-            .get(FIELD_FILE_URI)
-            .and_then(|u| u.as_str())
-            .unwrap_or("")
-            .to_string();
-        let mime = file_data
-            .get(FIELD_MIME_TYPE)
-            .and_then(|m| m.as_str())
-            .unwrap_or("");
+    if let Some(file_data) = part.member(FIELD_FILE_DATA) {
+        let uri = owned_text(file_data.member(FIELD_FILE_URI));
+        let mime = file_data.member(FIELD_MIME_TYPE).and_then(J::text);
+        let mime = mime.as_deref().unwrap_or("");
         let source = if mime.is_empty() {
             crate::codec::ir::IrImageSource::Url(uri)
         } else {
@@ -837,16 +832,15 @@ fn gemini_media_source(
     }
 }
 
-/// [`write_gemini_media_part`] written into `parts` by the W0 writer, members in key order; `false`
-/// (nothing written) for a block that is not an attachment or whose source is a vendor-scoped
-/// handle Gemini cannot resolve.
+/// Write an attachment into a Gemini request, reporting an unresolvable vendor-scoped handle.
+/// Tool results also contain non-media children; their payload is written separately.
 fn put_gemini_media_part(
     parts: &mut crate::codec::wire::Arr<'_>,
     block: &crate::codec::ir::IrBlock,
-) -> bool {
+) {
     use crate::codec::ir::IrImageSource;
     let Some((source, url_mime)) = gemini_media_source(block) else {
-        return false;
+        return;
     };
     let (field, members): (&str, [(&str, &str); 2]) = match source {
         IrImageSource::UrlWithMime { url, media_type } => (
@@ -867,7 +861,21 @@ fn put_gemini_media_part(
                 (FIELD_MIME_TYPE, media_type.as_str()),
             ],
         ),
-        IrImageSource::Vendor { .. } => return false,
+        IrImageSource::Vendor { .. } => {
+            let (member, kind) = match block {
+                crate::codec::ir::IrBlock::Media { kind, .. } => {
+                    (crate::codec::drops::block(kind.as_str()), kind.as_str())
+                }
+                _ => (crate::codec::drops::IMAGE, "image"),
+            };
+            crate::codec::drops::writer_drop!(
+                member,
+                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                [media_kind = kind,],
+                "dropping a vendor-scoped attachment handle that Gemini cannot resolve"
+            );
+            return;
+        }
     };
     let mut part = parts.obj();
     if let Some(mut inner) = part.obj(field) {
@@ -877,7 +885,6 @@ fn put_gemini_media_part(
         inner.close();
     }
     part.close();
-    true
 }
 
 /// A representative `mimeType` for a media kind whose source is a bare URL with no mime of its own.
@@ -1052,12 +1059,8 @@ fn gemini_rfc3339_to_epoch(s: &str) -> Option<u64> {
     }
     let (year, month, day) = (num(0..4)?, num(5..7)?, num(8..10)?);
     let (hour, minute, second) = (num(11..13)?, num(14..16)?, num(17..19)?);
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 60
-    {
+    let days = crate::codec::ir::calendar::epoch_days(year, month, day)?;
+    if hour > 23 || minute > 59 || second > 60 {
         return None;
     }
     let mut i = 19;
@@ -1088,13 +1091,6 @@ fn gemini_rfc3339_to_epoch(s: &str) -> Option<u64> {
         _ => return None,
     };
 
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (month + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
     let epoch = days * 86_400 + hour * 3600 + minute * 60 + second - offset_secs;
     u64::try_from(epoch).ok()
 }
@@ -1339,7 +1335,7 @@ fn map_gemini_finish_reason(finish_reason: &str) -> crate::codec::ir::IrStopReas
 
 /// Map a `promptFeedback.blockReason` to a canonical IR stop reason. A prompt block refuses the
 /// input on content policy, so the well-known reasons surface as `safety` (as candidate-level
-/// `SAFETY` does); any other reason is lowercased so a novel one is surfaced, not dropped.
+/// `SAFETY` does). Other reasons use the generic `Other` stop.
 fn prompt_block_stop_reason(block_reason: &str) -> crate::codec::ir::IrStopReason {
     use crate::codec::ir::IrStopReason as S;
     match block_reason {
@@ -1630,19 +1626,49 @@ fn read_safety_ratings(
         .collect()
 }
 
-/// The IR safety verdicts as a candidate's `safetyRatings[]` (`{category, blocked}`, no
-/// probability).
+/// The IR safety verdicts as a candidate's `safetyRatings[]` (one per category, with probability left unspecified).
 fn write_safety_ratings(safety: &[crate::codec::ir::IrSafetyVerdict]) -> Option<serde_json::Value> {
-    (!safety.is_empty()).then(|| {
-        serde_json::Value::Array(
-            safety
-                .iter()
-                .map(|v| serde_json::json!({ (FIELD_CATEGORY): v.category, (FIELD_BLOCKED): v.blocked }))
-                .collect(),
-        )
-    })
+    if safety.is_empty() {
+        return None;
+    }
+    // A Gemini candidate can report one rating per category. Keep the first-seen order
+    // and preserve a block when multiple foreign categories share a Gemini bucket.
+    let mut ratings: Vec<(&str, bool)> = Vec::new();
+    for verdict in safety {
+        let category = match verdict.category.as_str() {
+            "HATE" => "HARM_CATEGORY_HATE_SPEECH",
+            category @ ("HARM_CATEGORY_DEROGATORY"
+            | "HARM_CATEGORY_TOXICITY"
+            | "HARM_CATEGORY_VIOLENCE"
+            | "HARM_CATEGORY_SEXUAL"
+            | "HARM_CATEGORY_MEDICAL"
+            | "HARM_CATEGORY_DANGEROUS"
+            | "HARM_CATEGORY_HARASSMENT"
+            | "HARM_CATEGORY_HATE_SPEECH"
+            | "HARM_CATEGORY_SEXUALLY_EXPLICIT"
+            | "HARM_CATEGORY_DANGEROUS_CONTENT"
+            | "HARM_CATEGORY_CIVIC_INTEGRITY"
+            | "HARM_CATEGORY_JAILBREAK") => category,
+            _ => "HARM_CATEGORY_UNSPECIFIED",
+        };
+        if let Some((_, blocked)) = ratings.iter_mut().find(|(known, _)| *known == category) {
+            *blocked |= verdict.blocked;
+        } else {
+            ratings.push((category, verdict.blocked));
+        }
+    }
+    Some(serde_json::Value::Array(
+        ratings
+            .into_iter()
+            .map(|(category, blocked)| {
+                serde_json::json!({ (FIELD_CATEGORY): category, (FIELD_BLOCKED): blocked,
+            (FIELD_PROBABILITY): "HARM_PROBABILITY_UNSPECIFIED" })
+            })
+            .collect(),
+    ))
 }
 
+const FIELD_PROBABILITY: &str = "probability";
 const FIELD_SAFETY_RATINGS: &str = "safetyRatings";
 const FIELD_PROMPT_FEEDBACK: &str = "promptFeedback";
 const FIELD_CATEGORY: &str = "category";

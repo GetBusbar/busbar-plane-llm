@@ -13,11 +13,11 @@ use super::{
     FIELD_SAMPLE_IMAGE_SIZE, FIELD_STREAM_GENERATE_CONTENT, FIELD_TOTAL_TOKEN_COUNT,
     FIELD_USAGE_METADATA, FIELD_VALUES, GEMINI_AUDIO, GEMINI_FINISH_STOP,
 };
-use super::{FIELD_EMBEDDINGS, FIELD_REQUESTS};
+use super::{FIELD_EMBEDDINGS, FIELD_REQUESTS, FIELD_THOUGHT};
 use crate::codec::cells::{CodecError, IngressReject, RequestHandler};
 use crate::codec::ir::audio::{SpeechResp, TranscriptionResp};
 use crate::codec::ir::embeddings::{
-    EmbInput, EmbeddingItem, EmbeddingsReq, EmbeddingsResp, EncFmt, VectorData,
+    EmbInput, EmbeddingItem, EmbeddingsOrigin, EmbeddingsReq, EmbeddingsResp, EncFmt, VectorData,
 };
 use crate::codec::keys;
 use crate::codec::leaf_codec::LeafCodec;
@@ -25,8 +25,8 @@ use crate::codec::leaf_codec::LeafCodec;
 #[cfg(test)]
 use crate::codec::cells::OperationHandler;
 use crate::codec::cells::{EgressCtx, WireBody};
-use crate::codec::framework::MediaBlob;
-use crate::codec::framework::MediaPayload;
+use crate::codec::framework::{MediaBlob, MediaPayload, PcmParams};
+use crate::codec::wire::{self, Raw, Str};
 use crate::sdk::operation::OpVerb;
 use busbar_contract::media::base64_encode;
 use busbar_contract::SlabBytes;
@@ -53,11 +53,14 @@ static CELLS: &[crate::codec::cells::Cell] = &[
     (OpVerb::SPEECH, &SPEECH),
 ];
 
+pub(crate) const EMBED_CONTENT_ACTION: &str = "embedContent";
+pub(crate) const BATCH_EMBED_CONTENTS_ACTION: &str = "batchEmbedContents";
+
 /// The `:verb` suffix of each verb's egress URL, keyed by this protocol's verb constants. The three
 /// that ride `generateContent` are absent (that is the fallback below, which also decides the two
 /// stream-aware ones).
 static ACTIONS: &[(OpVerb, &str)] = &[
-    (OpVerb::EMBEDDINGS, "embedContent"),
+    (OpVerb::EMBEDDINGS, EMBED_CONTENT_ACTION),
     (OpVerb::IMAGE, "predict"),
 ];
 
@@ -83,65 +86,71 @@ impl RequestHandler for GeminiRequestHandler {
         format!("{base}/{m}:{FIELD_GENERATE_CONTENT}")
     }
     fn resolve_operation(&self, path: &str, body: &[u8]) -> Option<OpVerb> {
-        if path.contains(":embedContent") || path.contains(":batchEmbedContents") {
-            return Some(OpVerb::EMBEDDINGS);
-        }
-        if path.contains(":predict") {
-            return Some(OpVerb::IMAGE);
-        }
-        if !(path.contains(":generateContent") || path.contains(":streamGenerateContent")) {
-            return None;
+        let (_, action) = model_and_action(path).ok()?;
+        match action {
+            "embedContent" | "batchEmbedContents" => return Some(OpVerb::EMBEDDINGS),
+            "predict" => return Some(OpVerb::IMAGE),
+            FIELD_GENERATE_CONTENT | FIELD_STREAM_GENERATE_CONTENT => {}
+            _ => return None,
         }
 
-        let hit = (0..body.len()).any(|i| {
-            let rest = &body[i..];
-            rest.starts_with(FIELD_RESPONSE_MODALITIES.as_bytes())
-                || rest.starts_with(FIELD_INLINE_DATA_SNAKE.as_bytes())
-                || rest.starts_with(FIELD_INLINE_DATA.as_bytes())
-        });
-        if hit {
-            // The body read where it lies, checked once: no tree.
-            if let Ok(v) = crate::codec::wire::document(body) {
-                let audio_out = v
-                    .at(&[FIELD_GENERATION_CONFIG, FIELD_RESPONSE_MODALITIES])
-                    .is_some_and(|m| {
-                        m.elems()
-                            .any(|x| x.str().is_some_and(|x| x.is(GEMINI_AUDIO)))
-                    });
-                if audio_out {
-                    return Some(OpVerb::SPEECH);
-                }
-                let audio_in = v
-                    .member(FIELD_CONTENTS)
-                    .and_then(|contents| contents.elems().next())
-                    .and_then(|first| first.member(FIELD_PARTS))
-                    .is_some_and(|parts| {
-                        parts.elems().any(|p| {
-                            let [snake, camel] =
-                                p.pick([FIELD_INLINE_DATA_SNAKE, FIELD_INLINE_DATA]);
-                            snake
-                                .or(camel)
-                                .and_then(|d| {
-                                    let [snake, camel] =
-                                        d.pick([FIELD_MIME_TYPE_SNAKE, FIELD_MIME_TYPE]);
-                                    snake.or(camel)
-                                })
-                                .and_then(crate::codec::wire::Raw::str)
-                                .is_some_and(|m| m.starts_with("audio/"))
-                        })
-                    });
-                if audio_in {
-                    return Some(OpVerb::TRANSCRIPTION);
-                }
+        if let Ok(request) = wire::document(body) {
+            let audio_out = request
+                .at(&[FIELD_GENERATION_CONFIG, FIELD_RESPONSE_MODALITIES])
+                .is_some_and(|modalities| {
+                    modalities
+                        .elems()
+                        .any(|value| value.str().is_some_and(|mode| mode.is(GEMINI_AUDIO)))
+                });
+            if audio_out {
+                return Some(OpVerb::SPEECH);
+            }
+            if content_parts(request)
+                .filter_map(inline_data)
+                .any(|data| audio_mime(data).is_some())
+            {
+                return Some(OpVerb::TRANSCRIPTION);
             }
         }
         Some(OpVerb::CHAT)
     }
-    fn path_model(&self, path: &str) -> Option<String> {
-        let rest = path.split("/models/").nth(1)?;
-        let (model, _action) = rest.rsplit_once(':')?;
-        (!model.is_empty()).then(|| model.to_string())
+    fn path_model<'p>(&self, path: &'p str) -> Option<&'p str> {
+        model_and_action(path).ok().map(|(model, _)| model)
     }
+}
+
+/// Borrow the URL model and action, or return the malformed resource for the Gemini error.
+pub(crate) fn model_and_action(path: &str) -> Result<(&str, &str), &str> {
+    let (_, resource) = path.split_once("/models/").ok_or("")?;
+    resource
+        .rsplit_once(':')
+        .filter(|(model, action)| !model.is_empty() && !action.is_empty())
+        .ok_or(resource)
+}
+
+fn content_parts(request: Raw<'_>) -> impl Iterator<Item = Raw<'_>> {
+    request
+        .member(FIELD_CONTENTS)
+        .into_iter()
+        .flat_map(Raw::elems)
+        .filter_map(|content| content.member(FIELD_PARTS))
+        .flat_map(Raw::elems)
+}
+
+fn inline_data(part: Raw<'_>) -> Option<Raw<'_>> {
+    let [snake, camel] = part.pick([FIELD_INLINE_DATA_SNAKE, FIELD_INLINE_DATA]);
+    snake.or(camel)
+}
+
+fn audio_mime(data: Raw<'_>) -> Option<Str<'_>> {
+    let [snake, camel] = data.pick([FIELD_MIME_TYPE_SNAKE, FIELD_MIME_TYPE]);
+    let mime = snake.or(camel)?.str()?;
+    let prefix = b"audio/";
+    mime.decoded()
+        .take(prefix.len())
+        .map(|byte| byte.to_ascii_lowercase())
+        .eq(prefix.iter().copied())
+        .then_some(mime)
 }
 
 /// Gemini transcription: audio understood via `models/{id}:generateContent` with inline audio.
@@ -153,7 +162,7 @@ leaf_op! {
     TranscriptionRespHandle = read_transcription_response;
     // Metered in its own dialect as across one: a same-dialect transcription's body is buffered so
     // the relay bills the `usageMetadata` it reports through the same table the translated path
-    // uses ([`transcription_billing`]); without the tap the relay ended with no usage at all.
+    // uses ([`transcription_usage`]); without the tap the relay ended with no usage at all.
     fn taps_usage(&self) -> bool {
         true
     }
@@ -163,15 +172,18 @@ leaf_op! {
         body: &[u8],
     ) -> Option<busbar_contract::billing::Billing> {
         let value: Value = crate::codec::json::legacy::parse(body).ok()?;
-        transcription_billing(&value).ok().flatten()
+        transcription_usage(&value)
+            .ok()
+            .flatten()
+            .map(|u| busbar_contract::billing::Billing::Tokens(u.to_token_usage()))
     }
 }
 
-/// The two synthetic directive texts the transcription writer prepends, named so the reader can
-/// skip them when recovering the caller's own `prompt` (`read_transcription_request`); otherwise a
-/// round trip would mistake the directive for the prompt.
+/// Synthetic leading directives. The reader recognizes the previous translation spelling for
+/// requests emitted by older versions.
 const TRANSCRIBE_INSTRUCTION: &str = "Transcribe the following audio verbatim.";
-const TRANSLATE_INSTRUCTION: &str = "Translate the following audio to text.";
+const TRANSLATE_INSTRUCTION: &str = "Translate the following audio into English text.";
+const LEGACY_TRANSLATE_INSTRUCTION: &str = "Translate the following audio to text.";
 
 /// A media payload as the base64 text the wire carries: borrowed when it already is base64, encoded
 /// once otherwise.
@@ -189,10 +201,10 @@ pub fn write_transcription_request(r: &crate::codec::ir::audio::TranscriptionReq
         None => ("", std::borrow::Cow::Borrowed("")),
     };
 
-    let instruction = if r.target_language.is_some() {
-        TRANSLATE_INSTRUCTION
-    } else {
-        TRANSCRIBE_INSTRUCTION
+    let instruction: std::borrow::Cow<'_, str> = match r.target_language.as_deref() {
+        None => TRANSCRIBE_INSTRUCTION.into(),
+        Some("en") => TRANSLATE_INSTRUCTION.into(),
+        Some(language) => format!("Translate the following audio into {language} text.").into(),
     };
     let mut parts = vec![json!({ (keys::TEXT): instruction })];
 
@@ -230,15 +242,9 @@ pub fn write_transcription_response(r: &crate::codec::ir::audio::TranscriptionRe
         // nonzero `toolUsePromptTokenCount` echoes inside the prompt (transcription requests carry
         // no tools; the chat writer subtracts `exact_tool_use_prompt_tokens` for this).
         body[FIELD_USAGE_METADATA] = json!({
-            (FIELD_PROMPT_TOKEN_COUNT): crate::codec::usage_count::wire_token_sum(
-                t,
-                &["input", "cache_read", "cache_write"],
-                t.input
-                    .saturating_add(t.cache_read.unwrap_or(0))
-                    .saturating_add(t.cache_creation.unwrap_or(0)),
-            ),
+            (FIELD_PROMPT_TOKEN_COUNT): r.wire_input_tokens(t),
             (FIELD_CANDIDATES_TOKEN_COUNT): crate::codec::usage_count::wire_token_count(t, "output", t.output),
-            (FIELD_TOTAL_TOKEN_COUNT): crate::codec::usage_count::wire_token_total(t),
+            (FIELD_TOTAL_TOKEN_COUNT): r.wire_total_tokens(t),
         });
         if let Some(cached) = t.cache_read {
             body[FIELD_USAGE_METADATA][FIELD_CACHED_CONTENT_TOKEN_COUNT] =
@@ -251,7 +257,7 @@ pub fn write_transcription_response(r: &crate::codec::ir::audio::TranscriptionRe
 }
 
 /// Gemini speech (TTS): `models/{id}:generateContent` with `responseModalities: [AUDIO]`. It returns
-/// inline base64 PCM; a raw-binary body (mock/other) is wrapped verbatim.
+/// inline base64 audio in its JSON response.
 struct GeminiSpeech;
 
 leaf_op! {
@@ -402,23 +408,79 @@ pub fn write_image_request(r: &crate::codec::ir::image::ImageReq) -> Bytes {
 
 /// IR to Imagen `:predict` response wire ([`GeminiImage::write_response`]).
 pub fn write_image_response(r: &crate::codec::ir::image::ImageResp) -> WireBody {
-    let predictions: Vec<Value> = r
+    let predictions: Option<Vec<Value>> = r
         .images
         .iter()
         .map(|img| {
+            let b64 = img.b64.as_deref().filter(|b64| valid_prediction_bytes(b64));
+            let gcs_uri = img.url.as_deref().filter(|url| is_gcs_object_uri(url));
+            if b64.is_none() && gcs_uri.is_none() {
+                return None;
+            }
             let mut p = json!({});
-            if let Some(b64) = &img.b64 {
+            if let Some(b64) = b64 {
                 p[FIELD_BYTES_BASE64_ENCODED] = json!(b64);
             }
+            if let Some(gcs_uri) = gcs_uri {
+                p["gcsUri"] = json!(gcs_uri);
+            }
             p[FIELD_MIME_TYPE] = json!(img.mime_type.as_deref().unwrap_or("image/png"));
-            p
+            Some(p)
         })
         .collect();
 
+    let Some(predictions) = predictions else {
+        return WireBody::json(SlabBytes::default());
+    };
     let body = json!({ (FIELD_PREDICTIONS): predictions });
     WireBody::json(SlabBytes::from(
         crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
     ))
+}
+
+/// Validate the bytes carrier without allocating a decoded copy of the image.
+fn valid_prediction_bytes(b64: &str) -> bool {
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+    let engine = if b64.ends_with('=') {
+        &STANDARD
+    } else {
+        &STANDARD_NO_PAD
+    };
+    !b64.is_empty()
+        && std::io::copy(
+            &mut base64::read::DecoderReader::new(b64.as_bytes(), engine),
+            &mut std::io::sink(),
+        )
+        .is_ok()
+}
+
+fn is_gcs_object_uri(url: &str) -> bool {
+    url.strip_prefix("gs://")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(bucket, object)| {
+            is_gcs_bucket_reference(bucket)
+                && (1..=1024).contains(&object.len())
+                && !matches!(object, "." | "..")
+                && !object.contains(['\r', '\n'])
+        })
+}
+
+/// Validate a read reference using the Cloud Storage SDK's bucket rules. Google-owned
+/// names and dotted components with underscores can appear in existing object locators.
+fn is_gcs_bucket_reference(bucket: &str) -> bool {
+    let components = bucket.split('.');
+    let alphanumeric = |ch: char| ch.is_ascii_lowercase() || ch.is_ascii_digit();
+    (3..=222).contains(&bucket.len())
+        && bucket.starts_with(alphanumeric)
+        && bucket.ends_with(alphanumeric)
+        && bucket
+            .chars()
+            .all(|ch| alphanumeric(ch) || matches!(ch, '-' | '_' | '.'))
+        && components.clone().all(|component| component.len() <= 63)
+        && !(components.count() == 4
+            && bucket
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'.'))
 }
 
 /// Gemini embeddings (`models/{id}:embedContent`). Single content in, `embedding.values` out.
@@ -471,7 +533,7 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
     if let Some(d) = r.dimensions {
         body[FIELD_OUTPUT_DIMENSIONALITY] = json!(d);
     }
-    if let Some(t) = &r.task_type {
+    if let Some(t) = r.gemini_task_type() {
         body[keys::TASK_TYPE] = json!(t);
     }
     if let Some(t) = &r.title {
@@ -480,27 +542,43 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
     Bytes::from(crate::codec::json::legacy::to_vec(&body).unwrap_or_default())
 }
 
-/// One embedding's float vector (empty when it has none).
-fn float_values(item: &EmbeddingItem) -> &[f32] {
+fn float_values(item: &EmbeddingItem) -> Option<&[f32]> {
     match item.vectors.get(&EncFmt::Float) {
-        Some(VectorData::Float(v)) => v.as_slice(),
-        _ => &[],
+        Some(VectorData::Float(v)) => Some(v.as_slice()),
+        _ => None,
     }
+}
+
+fn batch_embeddings(items: &[EmbeddingItem], expected: usize) -> Option<Vec<Value>> {
+    if items.len() != expected {
+        return None;
+    }
+    let mut slots = vec![None; expected];
+    for item in items {
+        let slot = slots.get_mut(item.index)?;
+        if slot.replace(float_values(item)?).is_some() {
+            return None;
+        }
+    }
+    slots
+        .into_iter()
+        .map(|slot| slot.map(|values| json!({ (FIELD_VALUES): values })))
+        .collect()
 }
 
 /// IR to Gemini embeddings response wire (the embeddings `OperationHandler::write_response`): an
 /// `EmbedContentResponse` (`embedding.values`), or, for a caller's `:batchEmbedContents`, a
 /// `BatchEmbedContentsResponse` (`embeddings[].values`, one per request, in request order).
 pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
-    let body = if r.batched {
-        let embeddings: Vec<Value> = r
-            .embeddings
-            .iter()
-            .map(|item| json!({ (FIELD_VALUES): float_values(item) }))
-            .collect();
+    let body = if let Some(expected) = r.gemini_batch_count {
+        let Some(embeddings) = batch_embeddings(&r.embeddings, expected) else {
+            return WireBody::json(SlabBytes::default());
+        };
         json!({ (FIELD_EMBEDDINGS): embeddings })
     } else {
-        let values = r.embeddings.first().map(float_values).unwrap_or_default();
+        let Some(values) = r.embeddings.first().and_then(float_values) else {
+            return WireBody::json(SlabBytes::default());
+        };
         json!({ (keys::EMBEDDING): { (FIELD_VALUES): values } })
     };
     WireBody::json(SlabBytes::from(
@@ -517,57 +595,52 @@ pub fn read_transcription_request(
     body: &[u8],
     _content_type: &str,
 ) -> Result<crate::codec::ir::audio::TranscriptionReq, IngressReject> {
-    let wire: Value =
-        serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
+    let request = wire::document(body).map_err(|e| {
+        IngressReject::BadRequest(format!("invalid Gemini transcription body: {e:?}"))
+    })?;
     let mut audio = None;
     let mut prompt: Option<String> = None;
     let mut target_language = None;
-    if let Some(parts) = wire.pointer("/contents/0/parts").and_then(Value::as_array) {
-        for p in parts {
-            let inline = p
-                .get(FIELD_INLINE_DATA_SNAKE)
-                .or_else(|| p.get(FIELD_INLINE_DATA));
-            if let Some(d) = inline {
-                let mime = d
-                    .get(FIELD_MIME_TYPE_SNAKE)
-                    .or_else(|| d.get(FIELD_MIME_TYPE))
-                    .and_then(Value::as_str)
-                    .unwrap_or("application/octet-stream");
-                if !super::starts_with_ascii_ci(mime, "audio/") {
+    for (index, part) in content_parts(request).enumerate() {
+        if let Some(inline) = inline_data(part) {
+            let Some(mime) = audio_mime(inline) else {
+                continue;
+            };
+            if audio.is_some() {
+                return Err(IngressReject::BadRequest(
+                    "Gemini transcription translation supports only one inline audio part".into(),
+                ));
+            }
+            let data = inline
+                .member(keys::DATA)
+                .and_then(Raw::str)
+                .map(Str::decode)
+                .unwrap_or_default();
+            if busbar_contract::media::base64_decode(&data).is_none() {
+                return Err(IngressReject::BadRequest(
+                    "inline_data.data is not valid base64".into(),
+                ));
+            }
+            audio = Some(MediaBlob {
+                payload: MediaPayload::B64(data),
+                mime_type: mime.decode(),
+                pcm: None,
+            });
+        } else if let Some(text) = part.member(keys::TEXT).and_then(Raw::str) {
+            if index == 0 {
+                if text.is(TRANSLATE_INSTRUCTION) || text.is(LEGACY_TRANSLATE_INSTRUCTION) {
+                    target_language = Some("en".into());
                     continue;
                 }
-
-                let data = d
-                    .get(keys::DATA)
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                if busbar_contract::media::base64_decode(&data).is_none() {
-                    return Err(IngressReject::BadRequest(
-                        "inline_data.data is not valid base64".into(),
-                    ));
+                if text.is(TRANSCRIBE_INSTRUCTION) {
+                    continue;
                 }
-                audio = Some(MediaBlob {
-                    payload: MediaPayload::B64(data),
-                    mime_type: d
-                        .get(FIELD_MIME_TYPE_SNAKE)
-                        .or_else(|| d.get(FIELD_MIME_TYPE))
-                        .and_then(Value::as_str)
-                        .unwrap_or("application/octet-stream")
-                        .to_string(),
-                    pcm: None,
-                });
-            } else if let Some(t) = p.get(keys::TEXT).and_then(Value::as_str) {
-                if t == TRANSLATE_INSTRUCTION {
-                    target_language = Some("en".to_string());
-                } else if t != TRANSCRIBE_INSTRUCTION {
-                    if let Some(prompt) = prompt.as_mut() {
-                        prompt.push('\n');
-                        prompt.push_str(t);
-                    } else {
-                        prompt = Some(t.to_string());
-                    }
-                }
+            }
+            if let Some(prompt) = prompt.as_mut() {
+                prompt.push('\n');
+                text.decode_into(prompt);
+            } else {
+                prompt = Some(text.decode());
             }
         }
     }
@@ -576,10 +649,20 @@ pub fn read_transcription_request(
             "transcription requires an inline_data audio part".into(),
         ));
     };
-    let temperature = wire
-        .pointer("/generationConfig/temperature")
-        .and_then(Value::as_f64)
-        .map(|t| t as f32);
+    let temperature = request
+        .at(&[FIELD_GENERATION_CONFIG, "temperature"])
+        .map(|value| {
+            value
+                .as_f64()
+                .map(|temperature| temperature as f32)
+                .filter(|temperature| temperature.is_finite())
+                .ok_or_else(|| {
+                    IngressReject::BadRequest(
+                        "transcription temperature must be a finite f32 number".into(),
+                    )
+                })
+        })
+        .transpose()?;
     Ok(crate::codec::ir::audio::TranscriptionReq {
         audio: Some(audio),
         prompt,
@@ -596,14 +679,9 @@ pub fn read_transcription_request(
 /// count is refused per slot (warned, recorded in `refused_counts`) and the transcript is still
 /// served (LLM3#6). No `usageMetadata` is no usage. Shared by the cross-dialect reader and the
 /// same-dialect relay tap, so both seams bill the same.
-fn transcription_billing(
-    v: &Value,
-) -> Result<Option<busbar_contract::billing::Billing>, CodecError> {
+fn transcription_usage(v: &Value) -> Result<Option<crate::codec::ir::IrUsage>, CodecError> {
     v.get(FIELD_USAGE_METADATA)
-        .map(|_| {
-            super::usage::read_gemini_usage(v)
-                .map(|u| busbar_contract::billing::Billing::Tokens(u.to_token_usage()))
-        })
+        .map(|_| super::usage::read_gemini_usage(v))
         .transpose()
         .map_err(|e| CodecError::Malformed(format!("{e:?}")))
 }
@@ -614,19 +692,33 @@ pub fn read_transcription_response(
 ) -> Result<crate::codec::ir::audio::TranscriptionResp, CodecError> {
     let v: Value =
         serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
-    if super::candidates_absent(&v) {
-        if let Some(reason) = super::prompt_block_reason(&v) {
-            return Err(CodecError::Malformed(format!(
-                "Gemini transcription prompt blocked: {reason}"
-            )));
-        }
+    let mut visible = v
+        .pointer("/candidates/0/content/parts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|part| part.get(FIELD_THOUGHT).and_then(Value::as_bool) != Some(true))
+        .filter_map(|part| part.get(keys::TEXT).and_then(Value::as_str));
+    let mut text = visible
+        .next()
+        .ok_or_else(|| {
+            CodecError::Malformed("gemini transcription response has no visible text part".into())
+        })?
+        .to_owned();
+    for part in visible {
+        text.push_str(part);
     }
-    let text = joined_text(&v, "/candidates/0/content/parts");
-    let usage = transcription_billing(&v)?;
+    let usage = transcription_usage(&v)?;
 
     Ok(TranscriptionResp {
         text,
-        usage,
+        prompt_counts_refused: usage
+            .as_ref()
+            .map(|u| u.detail.token_count_refusals.any_prompt()),
+        stated_token_total: usage
+            .as_ref()
+            .map_or(Default::default(), |u| u.detail.stated_token_total),
+        usage: usage.map(|u| busbar_contract::billing::Billing::Tokens(u.to_token_usage())),
         ..Default::default()
     })
 }
@@ -674,42 +766,138 @@ pub fn read_speech_request(
     })
 }
 
+const DEFAULT_SPEECH_MIME: &str = "audio/L16;codec=pcm;rate=24000";
+
+/// Resolve known Gemini headerless PCM parameters. Keep the two media subtypes distinct
+/// because the wire does not establish that they use the same sample encoding.
+fn speech_pcm_format(mime: &str) -> Option<(&'static str, PcmParams)> {
+    if mime.contains(['\r', '\n']) {
+        return None;
+    }
+    let mut params = mime.split(';');
+    let essence = params.next()?.trim_ascii();
+    let subtype = if essence.eq_ignore_ascii_case("audio/l16") {
+        "audio/l16"
+    } else if essence.eq_ignore_ascii_case("audio/pcm") {
+        "audio/pcm"
+    } else {
+        return None;
+    };
+    let mut codec = None;
+    let mut rate = None;
+    let mut channels = None;
+    let mut bit_depth = None;
+    for param in params {
+        let (key, value) = param.split_once('=')?;
+        let value = value.trim_ascii();
+        let value = value
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+            .unwrap_or(value);
+        if key.trim_ascii().eq_ignore_ascii_case("codec") {
+            if !value.eq_ignore_ascii_case("pcm") || codec.replace(value).is_some() {
+                return None;
+            }
+            continue;
+        }
+        let number: u32 = value.parse().ok().filter(|&number| number > 0)?;
+        let previous = match key.trim_ascii().to_ascii_lowercase().as_str() {
+            "rate" => rate.replace(number),
+            "channels" => channels.replace(number),
+            "bits" | "bit-depth" | "bit_depth" => bit_depth.replace(number),
+            _ => return None,
+        };
+        if previous.is_some() {
+            return None;
+        }
+    }
+
+    let bit_depth = u8::try_from(bit_depth.unwrap_or(16)).ok()?;
+    if subtype == "audio/l16" && bit_depth != 16 {
+        return None;
+    }
+    Some((
+        subtype,
+        PcmParams {
+            sample_rate: rate.unwrap_or(24000),
+            channels: u8::try_from(channels.unwrap_or(1)).ok()?,
+            bit_depth,
+        },
+    ))
+}
+
 /// Wire to concrete `SpeechResp`, shared by the leaf-op handle and the `leaf_codec` read dispatch.
 pub fn read_speech_response(
     wire: &[u8],
 ) -> Result<crate::codec::ir::audio::SpeechResp, CodecError> {
     let v: Value =
         serde_json::from_slice(wire).map_err(|error| CodecError::Malformed(error.to_string()))?;
-    let Some(data) = v
-        .pointer("/candidates/0/content/parts/0/inlineData/data")
-        .and_then(Value::as_str)
-    else {
-        return Err(CodecError::Malformed(
-            "gemini speech response carries no candidates[0].content.parts[0].inlineData".into(),
-        ));
-    };
-    let mime = v
-        .pointer("/candidates/0/content/parts/0/inlineData/mimeType")
-        .and_then(Value::as_str)
-        .unwrap_or("audio/L16;codec=pcm;rate=24000")
-        .to_string();
-    let pcm = mime
-        .contains("pcm")
-        .then_some(crate::codec::framework::PcmParams {
-            sample_rate: 24000,
-            channels: 1,
-            bit_depth: 16,
+    let mut audio_parts = v
+        .pointer("/candidates/0/content/parts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|part| part.get(FIELD_THOUGHT).and_then(Value::as_bool) != Some(true))
+        .filter_map(|part| {
+            part.get(FIELD_INLINE_DATA)
+                .or_else(|| part.get(FIELD_INLINE_DATA_SNAKE))
+        })
+        .filter_map(|inline| {
+            let mime = inline
+                .get(FIELD_MIME_TYPE)
+                .or_else(|| inline.get(FIELD_MIME_TYPE_SNAKE))
+                .map_or(Some(DEFAULT_SPEECH_MIME), Value::as_str);
+            let data = inline
+                .get(keys::DATA)
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            match mime {
+                Some(mime) if super::starts_with_ascii_ci(mime, "audio/") => Some(Ok((mime, data))),
+                Some(_) => None,
+                None => Some(Err(CodecError::Malformed(
+                    "gemini speech part has an invalid MIME type".into(),
+                ))),
+            }
         });
-
-    if busbar_contract::media::base64_decode(data).is_none() {
-        return Err(CodecError::Malformed(
-            "gemini speech inlineData.data is not valid base64".into(),
-        ));
-    }
+    let (mime, data) = audio_parts.next().transpose()?.ok_or_else(|| {
+        CodecError::Malformed("gemini speech response carries no visible inline audio".into())
+    })?;
+    let read_audio = |data: &str| {
+        busbar_contract::media::base64_decode(data)
+            .filter(|bytes| !bytes.is_empty())
+            .ok_or_else(|| {
+                CodecError::Malformed("gemini speech part has no valid audio bytes".into())
+            })
+    };
+    let first = read_audio(data)?;
+    let format = speech_pcm_format(mime);
+    let payload = if let Some(second) = audio_parts.next().transpose()? {
+        // Only compatible headerless PCM can be joined without decoding multiple clips.
+        let Some(format) = format else {
+            return Err(CodecError::Malformed(
+                "gemini speech response carries multiple clips without a known raw PCM format"
+                    .into(),
+            ));
+        };
+        let mut bytes = first.to_vec();
+        for part in std::iter::once(Ok(second)).chain(audio_parts) {
+            let (next_mime, next_data) = part?;
+            if speech_pcm_format(next_mime) != Some(format) {
+                return Err(CodecError::Malformed(
+                    "gemini speech parts use different or unknown audio formats".into(),
+                ));
+            }
+            bytes.extend_from_slice(&read_audio(next_data)?);
+        }
+        MediaPayload::Bytes(SlabBytes::from(bytes))
+    } else {
+        MediaPayload::B64(data.to_owned())
+    };
+    let pcm = format.map(|(_, params)| params);
     Ok(SpeechResp {
         audio: Some(MediaBlob {
-            payload: MediaPayload::B64(data.to_string()),
-            mime_type: mime,
+            payload,
+            mime_type: mime.to_owned(),
             pcm,
         }),
 
@@ -728,6 +916,7 @@ pub fn read_image_request(
     let params = wire.get(keys::PARAMETERS);
     let param = |key: &str| params.and_then(|p| p.get(key));
     Ok(crate::codec::ir::image::ImageReq {
+        from_gemini_predict: true,
         prompt: wire
             .pointer("/instances/0/prompt")
             .and_then(Value::as_str)
@@ -827,6 +1016,16 @@ pub fn read_image_response(wire: &[u8]) -> Result<crate::codec::ir::image::Image
     })
 }
 
+fn embedding_task_type(request: &Value) -> Option<&str> {
+    // Gemini's current configuration field takes precedence over the deprecated top-level field.
+    request
+        .get("embedContentConfig")
+        .and_then(|config| config.get(keys::TASK_TYPE))
+        .and_then(Value::as_str)
+        .or_else(|| request.get(keys::TASK_TYPE).and_then(Value::as_str))
+        .filter(|role| *role != "TASK_TYPE_UNSPECIFIED")
+}
+
 /// Wire to concrete `EmbeddingsReq`, shared by the leaf-op handle and the `leaf_codec` read dispatch.
 pub fn read_embeddings_request(
     body: &[u8],
@@ -835,36 +1034,41 @@ pub fn read_embeddings_request(
     let wire: Value =
         serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
     // `:batchEmbedContents` carries `requests[]`, each an `EmbedContentRequest`; `:embedContent` is
-    // one. The batch's per-request options are read from its first request.
-    let (texts, options) = match wire.get(FIELD_REQUESTS).and_then(Value::as_array) {
-        Some(requests) => {
-            let texts: Vec<String> = requests
-                .iter()
-                .map(|request| joined_text(request, "/content/parts"))
-                .collect();
-            if texts.is_empty() || texts.iter().any(String::is_empty) {
-                return Err(IngressReject::BadRequest(
-                    "batchEmbedContents requires `requests[].content.parts[].text`".into(),
-                ));
+    // one. Read the first request's options and check whether one task type can cover the batch.
+    let (texts, options, mixed_task_types) =
+        match wire.get(FIELD_REQUESTS).and_then(Value::as_array) {
+            Some(requests) => {
+                let texts: Vec<String> = requests
+                    .iter()
+                    .map(|request| joined_text(request, "/content/parts"))
+                    .collect();
+                if texts.is_empty() || texts.iter().any(String::is_empty) {
+                    return Err(IngressReject::BadRequest(
+                        "batchEmbedContents requires `requests[].content.parts[].text`".into(),
+                    ));
+                }
+                let first = requests.first().unwrap_or(&wire);
+                let first_task_type = embedding_task_type(first);
+                let mixed = requests
+                    .iter()
+                    .skip(1)
+                    .any(|request| embedding_task_type(request) != first_task_type);
+                (texts, first, mixed)
             }
-            (texts, requests.first().unwrap_or(&wire))
-        }
-        None => {
-            let text = joined_text(&wire, "/content/parts");
-            if text.is_empty() {
-                return Err(IngressReject::BadRequest(
-                    "embedContent requires `content.parts[].text`".into(),
-                ));
+            None => {
+                let text = joined_text(&wire, "/content/parts");
+                if text.is_empty() {
+                    return Err(IngressReject::BadRequest(
+                        "embedContent requires `content.parts[].text`".into(),
+                    ));
+                }
+                (vec![text], &wire, false)
             }
-            (vec![text], &wire)
-        }
-    };
+        };
     Ok(crate::codec::ir::embeddings::EmbeddingsReq {
         input: EmbInput::Text(texts),
-        task_type: options
-            .get(keys::TASK_TYPE)
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        task_type: embedding_task_type(options).map(str::to_string),
+        origin: EmbeddingsOrigin::Gemini { mixed_task_types },
         title: options
             .get(keys::TITLE)
             .and_then(Value::as_str)
@@ -918,7 +1122,7 @@ fn read_embeddings_usage(v: &Value) -> Option<busbar_contract::billing::TokenUsa
         v.get(FIELD_USAGE_METADATA),
         &[(
             FIELD_PROMPT_TOKEN_COUNT,
-            busbar_contract::records::UNIT_INPUT,
+            crate::codec::ir::open_class::INPUT_CLASS,
         )],
     )
 }

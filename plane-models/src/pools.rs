@@ -27,8 +27,11 @@
 
 use std::collections::BTreeMap;
 
-use busbar_contract::section::{POOL_MEMBER_MODEL_KEY, POOL_MEMBER_NAME_KEY};
+use busbar_contract::member_set::MEMBER_NAME_KEY;
+use busbar_contract::section::POOL_MEMBER_MODEL_KEY;
 use busbar_plugin_abi::fail::{refused, Fail};
+use busbar_plugin_abi::plane::{tag, MemberSetAns, MemberSetRec};
+use busbar_plugin_abi::records::{Full, Records, Writer};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -65,7 +68,7 @@ pub const MEMBERS: &str = "members";
 
 /// The words core reserves at the top of every plane section (core `docs/configuration.md`, "Reserved at
 /// the top of every plane section" and the section-wide `rate_card`/`fees`): core's, skipped here.
-pub const CORE_RESERVED: &[&str] = &[
+const CORE_RESERVED: &[&str] = &[
     "hooks",
     "upstream_credentials",
     "usage_observations",
@@ -75,32 +78,36 @@ pub const CORE_RESERVED: &[&str] = &[
 ];
 
 /// Diagnostic numbers (D_ERRORS), the numbers core gave these refusals before the plane owned them.
-pub mod error {
+mod error {
     /// A model entry does not read or holds a value out of range.
-    pub const MODEL_INVALID: u16 = 3102;
+    pub(super) const MODEL_INVALID: u16 = 3102;
     /// A model or pool name collides with a route prefix core serves.
-    pub const NAME_RESERVED_ROUTE: u16 = 3103;
+    pub(super) const NAME_RESERVED_ROUTE: u16 = 3103;
     /// A pool and a model share one name.
-    pub const NAME_CONFLICT: u16 = 3104;
+    pub(super) const NAME_CONFLICT: u16 = 3104;
     /// A pool's members do not name models of the block.
-    pub const POOL_MEMBERS_INVALID: u16 = 3105;
+    pub(super) const POOL_MEMBERS_INVALID: u16 = 3105;
     /// A `limits` value is out of range.
-    pub const SETTING_OUT_OF_RANGE: u16 = 3117;
+    pub(super) const SETTING_OUT_OF_RANGE: u16 = 3117;
 }
 
 /// The largest `max_concurrent` core's lane limiter holds: tokio's `Semaphore::MAX_PERMITS`
 /// (`usize::MAX >> 3`), the bound core applied to this key.
-const MAX_CONCURRENT: u64 = (usize::MAX >> 3) as u64;
+pub(crate) const MAX_CONCURRENT: u64 = (usize::MAX >> 3) as u64;
 /// The longest duration core's clock arithmetic holds (30 years, the async runtime's own "never"
 /// horizon), in milliseconds: the bound core applied to `attempt_timeout_ms`.
 const MAX_DURATION_MS: u64 = 30 * 365 * 86_400 * 1_000;
 /// The first path segments core serves itself: its admin mount (`/api`) and the legacy `/admin` prefix. A
 /// model or pool of that name would be reachable by no caller through `/<name>/v1/messages`.
 const RESERVED_ROUTE_SEGMENTS: &[&str] = &["admin", "api"];
+/// The longest pool name a MEMBER_SET_HEALTH carries: the plane ABI's `MemberSetRec` tail bound (1..=128 bytes of
+/// UTF-8, the bound of the IF's other key texts). A longer name is not asked; its view has no health.
+const POOL_HEALTH_NAME_MAX: usize = 128;
 
-/// One model of the block (the 1.5.5 `models.<name>` entry, unchanged).
+/// One model of the block: the 1.5.5 `models.<name>` entry, unchanged, which names its connection-library
+/// entry (`provider:`), or a model that writes its connection inline (an unnamed entry, DESIGN-REFINE
+/// PROVIDERS question 1).
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct Model {
     /// Opaque configured selected-rate identity.
     #[serde(default)]
@@ -108,9 +115,13 @@ pub(crate) struct Model {
     /// Lifetime request cap; `-1` (the default) is unlimited.
     #[serde(default = "unlimited")]
     pub max_requests: i64,
-    /// The connection-library entry this model is served through.
-    pub provider: String,
-    /// The model's dialect when it differs from its provider's.
+    /// The connection-library entry this model is served through; `None` = the model writes its
+    /// connection inline.
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// The dialect of an inline model's connection (the unnamed entry's `protocol`). A model naming
+    /// `provider:` states none: the dialect is the entry's ([`judge_model`]; [`crate::migrate`] drops a
+    /// restated one).
     #[serde(default, alias = "dialect")]
     pub protocol: Option<String>,
     /// In-flight cap; absent = unbounded.
@@ -131,6 +142,30 @@ pub(crate) struct Model {
     /// The operator states the model takes model-gated prompt-cache markers.
     #[serde(default)]
     pub prompt_caching: Option<bool>,
+    /// Every other key. An inline model's connection keys are core's (destination, credential and its
+    /// style's settings, TLS, consent) and its plane keys are the unnamed entry's, judged by core against
+    /// [`crate::describe::provider_schema`]; neither is read here. A model naming `provider:` takes none
+    /// (the 1.5.5 entry denied unknown fields).
+    #[serde(flatten)]
+    pub connection: Map<String, Value>,
+}
+
+/// The key a model names its connection-library entry by.
+pub(crate) const PROVIDER: &str = "provider";
+/// The key naming the dialect of an inline model's connection, and its alias.
+pub(crate) const PROTOCOL: &[&str] = &["protocol", "dialect"];
+
+/// The dialect words this plane speaks, for a refusal: "`a`, `b`, ...".
+fn plane_words() -> String {
+    crate::describe::dialect_words()
+        .map(|word| format!("`{word}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Whether `word` is one of this plane's dialect words (D_PROVIDER_PROTOCOL).
+pub(crate) fn speaks(word: &str) -> bool {
+    crate::describe::dialect_words().any(|own| own == word)
 }
 
 fn unlimited() -> i64 {
@@ -169,10 +204,10 @@ impl Refusals {
     }
 }
 
-fn reserved_route_name(name: &str) -> bool {
+fn reserved_route_prefix(name: &str) -> Option<&str> {
     name.split('/')
         .next()
-        .is_some_and(|first| RESERVED_ROUTE_SEGMENTS.contains(&first))
+        .filter(|first| RESERVED_ROUTE_SEGMENTS.contains(first))
 }
 
 /// The refusal of a block that is no map.
@@ -209,11 +244,54 @@ impl Block {
         raw
     }
 
+    /// The pools of the block, in view order.
+    fn pools(&self) -> impl Iterator<Item = (&String, &Value)> {
+        self.raw.iter().filter(|(name, _)| is_pool_key(name))
+    }
+
+    /// One MEMBER_SET_HEALTH per pool of the block (ROUTE_ADMIN `GET /pools`), `check` = the pool's position in
+    /// view order, so core's MEMBER_SET_HEALTH_ANS (P_SET, in intent order) reads back in step with the view. A
+    /// name the record cannot carry is not asked. Returns how many were stated.
+    pub(crate) fn state_pool_health(&self, out: &mut impl Writer) -> Result<usize, Full> {
+        let mut stated = 0;
+        for (at, (name, _)) in self.pools().enumerate() {
+            let Ok(check) = u32::try_from(at) else {
+                break;
+            };
+            if name.is_empty() || name.len() > POOL_HEALTH_NAME_MAX {
+                continue;
+            }
+            out.put_pod_tail(
+                tag::MEMBER_SET_HEALTH,
+                &MemberSetRec { check, _r: 0 },
+                name.as_bytes(),
+            )?;
+            stated += 1;
+        }
+        Ok(stated)
+    }
+
     /// The `pools` admin view (ROUTE_ADMIN `GET /pools`): every pool and the models its members name, in
     /// member order. Core's group settings of a pool are core's and are read through core's own views.
     pub(crate) fn pools_view(&self) -> Value {
+        self.pools_view_answered(&[])
+    }
+
+    /// The `pools` admin view with core's answers to [`Block::state_pool_health`] (`answers`: the P_SET
+    /// piece's MEMBER_SET_HEALTH_ANS records, in intent order). A pool core answered (status 0) also shows
+    /// `usable` (any member can take a call now), `inflight` (calls running on its members) and
+    /// `trip_count` (its members' breaker trips); a pool core refused or was not asked about shows none.
+    pub(crate) fn pools_view_answered(&self, answers: &[u8]) -> Value {
+        let mut answers = Records::new(answers)
+            .map_while(Result::ok)
+            .filter(|rec| rec.tag == tag::MEMBER_SET_HEALTH_ANS)
+            .filter_map(|rec| rec.pod::<MemberSetAns>().ok())
+            .peekable();
         let mut pools = Map::new();
-        for (name, entry) in self.raw.iter().filter(|(name, _)| is_pool_key(name)) {
+        for (at, (name, entry)) in self.pools().enumerate() {
+            let at = u32::try_from(at).ok();
+            while answers.next_if(|answer| Some(answer.check) < at).is_some() {}
+            let answer = answers.next_if(|answer| Some(answer.check) == at);
             let members: Vec<Value> = entry
                 .get("members")
                 .and_then(Value::as_array)
@@ -227,6 +305,11 @@ impl Block {
                 .unwrap_or_default();
             let mut view = Map::new();
             view.insert("members".into(), Value::Array(members));
+            if let Some(answer) = answer.filter(|answer| answer.status == 0) {
+                view.insert("usable".into(), Value::Bool(answer.usable != 0));
+                view.insert("inflight".into(), Value::from(answer.inflight));
+                view.insert("trip_count".into(), Value::from(answer.trip_count));
+            }
             pools.insert(name.clone(), Value::Object(view));
         }
         let mut view = Map::new();
@@ -237,20 +320,42 @@ impl Block {
     /// The `models` admin view (ROUTE_ADMIN `GET /models`): every model as configured (its provider
     /// entry's name, never the entry: the connection library and its credentials are core's).
     pub(crate) fn models_view(&self) -> Value {
+        // Project the public model fields from the configured object, preserving explicit nulls
+        // and omissions. All other inline properties belong to the connection library.
+        const VIEW_FIELDS: &[&str] = &[
+            PROVIDER,
+            "protocol",
+            "upstream_model",
+            "default_max_tokens",
+            "max_concurrent",
+            "max_requests",
+            "attempt_timeout_ms",
+            "reasoning",
+            "prompt_caching",
+            "resource",
+        ];
+        let mut models = Map::new();
+        if let Some(configured) = self.raw.get(MODELS).and_then(Value::as_object) {
+            for (name, model) in configured {
+                let mut fields = Map::new();
+                for &key in VIEW_FIELDS {
+                    if let Some(value) = model.get(key) {
+                        fields.insert(key.into(), value.clone());
+                    }
+                }
+                if let Some(protocol) = model.get("dialect") {
+                    fields.insert("protocol".into(), protocol.clone());
+                }
+                models.insert(name.clone(), Value::Object(fields));
+            }
+        }
         let mut view = Map::new();
-        view.insert(
-            MODELS.into(),
-            self.raw
-                .get(MODELS)
-                .filter(|models| models.is_object())
-                .cloned()
-                .unwrap_or_else(|| Value::Object(Map::new())),
-        );
+        view.insert(MODELS.into(), Value::Object(models));
         Value::Object(view)
     }
 }
 
-fn is_pool_key(name: &str) -> bool {
+pub(crate) fn is_pool_key(name: &str) -> bool {
     name != MODELS && name != LIMITS && !SETTINGS.contains(&name) && !CORE_RESERVED.contains(&name)
 }
 
@@ -284,13 +389,52 @@ fn read_models(value: Option<&Value>, refusals: &mut Refusals) -> BTreeMap<Strin
 
 fn judge_model(name: &str, model: &Model, refusals: &mut Refusals) {
     let invalid = |refusals: &mut Refusals, text: String| refusals.push(error::MODEL_INVALID, text);
-    if model.provider.trim().is_empty() {
-        invalid(
+    match (model.provider.as_deref(), model.protocol.as_deref()) {
+        (Some(provider), _) if provider.trim().is_empty() => invalid(
             refusals,
             format!(
                 "model '{name}' names no provider; set `provider:` to a connection-library entry"
             ),
-        );
+        ),
+        // A restated word of this plane was dropped by the migration (core judged it against the entry);
+        // any other word can never be the entry's: only an entry this plane owns is referenced here.
+        (Some(provider), Some(word)) => invalid(
+            refusals,
+            format!(
+                "model '{name}' names `providers.{provider}` and states protocol `{word}`, which this \
+                 plane does not speak: a model naming `provider:` states no `protocol`, the dialect is \
+                 the entry's. To serve it in another dialect, add a second `providers:` entry with that \
+                 `protocol` (the same destination and credential) and name it here"
+            ),
+        ),
+        (Some(_), None) => {
+            if let Some(key) = model.connection.keys().next() {
+                invalid(
+                    refusals,
+                    format!(
+                        "model '{name}' does not read: unknown field `{key}`; a model naming \
+                         `provider:` takes its connection from that entry"
+                    ),
+                );
+            }
+        }
+        (None, None) => invalid(
+            refusals,
+            format!(
+                "model '{name}' names no provider and states no `protocol`; set `provider:` to a \
+                 connection-library entry, or write the connection inline with `protocol:` one of {}",
+                plane_words()
+            ),
+        ),
+        (None, Some(word)) if !speaks(word) => invalid(
+            refusals,
+            format!(
+                "model '{name}' writes its connection inline with protocol `{word}`, which this plane \
+                 does not speak; state one of {}",
+                plane_words()
+            ),
+        ),
+        (None, Some(_)) => {}
     }
     if model.default_max_tokens == Some(0) {
         invalid(
@@ -359,12 +503,14 @@ fn judge_model(name: &str, model: &Model, refusals: &mut Refusals) {
             ),
         );
     }
-    if reserved_route_name(name) {
+    if let Some(prefix) = reserved_route_prefix(name) {
         refusals.push(
             error::NAME_RESERVED_ROUTE,
             format!(
-                "model name '{name}' is reserved: its first segment is a path core serves itself, so a \
-                 model reachable via /{name}/v1/messages is unreachable to clients; rename it"
+                "model name '{name}' is reserved: '{prefix}' is a built-in management prefix (the auth \
+                 middleware routes /{prefix} and /{prefix}/* to the operator admin surface), so a model \
+                 reachable via /{name}/v1/messages is unreachable to clients and bypasses per-model \
+                 governance; rename it"
             ),
         );
     }
@@ -428,13 +574,13 @@ pub(crate) fn resolve_budgets(budgets: Budgets) -> [u32; 4] {
 }
 
 /// The model a member names: a bare name, or an object's `name` (the one member shape core's upgrade
-/// writes, [`POOL_MEMBER_NAME_KEY`]) and else its 1.5.5 `model` ([`POOL_MEMBER_MODEL_KEY`]), read in
+/// writes, [`MEMBER_NAME_KEY`]) and else its 1.5.5 `model` ([`POOL_MEMBER_MODEL_KEY`]), read in
 /// the order core's own group readers read them.
 pub(crate) fn member_model(member: &Value) -> Option<&str> {
     match member {
         Value::String(name) => Some(name),
         Value::Object(fields) => fields
-            .get(POOL_MEMBER_NAME_KEY)
+            .get(MEMBER_NAME_KEY)
             .or_else(|| fields.get(POOL_MEMBER_MODEL_KEY))
             .and_then(Value::as_str),
         _ => None,
@@ -458,12 +604,14 @@ fn judge_pools(
                 ),
             );
         }
-        if reserved_route_name(pool) {
+        if let Some(prefix) = reserved_route_prefix(pool) {
             refusals.push(
                 error::NAME_RESERVED_ROUTE,
                 format!(
-                    "pool name '{pool}' is reserved: its first segment is a path core serves itself, so \
-                     a pool reachable via that path is unreachable to clients; rename it"
+                    "pool name '{pool}' is reserved: '{prefix}' is a built-in management prefix (the auth \
+                     middleware routes /{prefix} and /{prefix}/* to the operator admin surface), so a pool \
+                     reachable via that path is unreachable to clients and bypasses per-pool governance; \
+                     rename it"
                 ),
             );
         }

@@ -23,6 +23,7 @@ fn egress(
     super::super::chat_handle::chat_prepare_for_egress(
         &mut req,
         &crate::codec::egress_prep::EgressPrep {
+            ingress_audio_translation: false,
             thought_signature_fill: false,
             ingress_protocol: "openai",
             egress_requires_max_tokens: true,
@@ -53,7 +54,7 @@ fn with(mut body: Value, key: &str, v: Value) -> Value {
 
 /// Buffered backend response → ingress seam → Anthropic client writer.
 fn resp_to_anthropic(resp: &mut crate::codec::ir::IrResponse) -> Value {
-    super::super::chat_handle::chat_prepare_for_ingress(resp, "anthropic", 1_752_000_000);
+    super::super::chat_handle::chat_prepare_for_ingress(resp, "anthropic", 1_752_000_000).unwrap();
     protocol_for("anthropic")
         .unwrap()
         .writer()
@@ -260,6 +261,7 @@ fn ant13_server_tools_read_into_hosted_slot() {
                     ..Default::default()
                 }),
                 search_context_size: None,
+                ..Default::default()
             }),
             H::WebFetch(crate::codec::ir::IrWebFetch {
                 max_uses: None,
@@ -296,6 +298,7 @@ fn hosted_tools_that_crossed_the_seam_are_dropped_on_anthropic_egress() {
                 ..Default::default()
             }),
             search_context_size: Some(crate::codec::ir::IrVerbosity::High),
+            ..Default::default()
         }),
         crate::codec::ir::IrHostedTool::WebFetch(Default::default()),
         crate::codec::ir::IrHostedTool::CodeExecution,

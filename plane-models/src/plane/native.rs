@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! NATIVE GEMINI INTERACTIONS on the MIN-3 intents (IF §8.6 mapping rows, §12.4, §12.24; round 18
+//! Native Interactions on the MIN-3 intents (IF §8.6 mapping rows, §12.4, §12.24; round 18
 //! deferred FORWARD). Provider semantics stay here; ownership, custody, recovery and prices are core's:
 //!
 //! - **Create** (`POST /v1beta/interactions`): the model must be opted in (`interactions.models`). The
@@ -9,6 +9,9 @@
 //!   and usage-observation custody (OBS_SCOPE(OBS_CREATE), requiring the tier's priced classes) before any
 //!   paid send; either refused = 503, no dispatch (fail closed, as 1.5.5 refused without core recovery).
 //!   Then the deferred FORWARD names the model (and, for a continuation, pins the original member).
+//!   A create the plane will not serve names its model to core first (FORWARD, W_MEMBER, nothing else):
+//!   only a body whose model cannot be read is refused before core judged the model; any other refusal
+//!   is held, every member core admits is declined unsent, and the caller reads it when the walk ends.
 //! - **Stored operations** (GET, DELETE, `:cancel` by interaction id) and **continuations**
 //!   (`previous_interaction_id`): LOOKUP(LK_CALLER) of the stored record; a miss (another caller's
 //!   interaction misses by scope) = 404. A live run's custody is reattached (OBS_SCOPE(OBS_ATTACH)) and the
@@ -21,7 +24,7 @@
 //!   settles the work. Unresolved evidence is audited degraded, never billed as zero.
 //!
 //! Records (the plane's namespace, scoped to the caller by core): `ix/<interaction id>` and
-//! `in/<intent>`, each one JSON [`Record`].
+//! `in/<intent>` hold the frozen [`Record`]. An ambiguous public index counts unresolved public claims.
 
 use busbar_plugin_abi::fail::{failed, refused, Fail};
 use busbar_plugin_abi::host::{Hash, Host, HostExt};
@@ -38,21 +41,25 @@ use crate::exchange::refuse::{self, Rendered};
 use crate::host::PlaneHost;
 use crate::observations::inline::Inline;
 use crate::observations::interactions::{
-    self, Binding, Create, Evidence, Normalized, Observation, Operation, ScopeId, MAX_ID,
+    self, Binding, Create, Evidence, Normalized, Observation, Operation, ScopeId, Unserved, MAX_ID,
 };
 use crate::observations::native_request::{self, Continuation, NativeModel};
 use crate::observations::native_stream::{NativeStream, StreamFrame, StreamIssue, StreamMode};
 use crate::observations::profiles;
 use crate::settings::Settings;
 
+mod index;
+use self::index::{Change, Publication};
+
 use super::lane;
 use super::{put_audit, put_rendered, put_respond};
 
-/// The dialect native Interactions answer in.
-const GEMINI: &str = "gemini";
+use crate::codec::registry::INTERACTIONS_DIALECT;
 /// The largest buffered provider answer.
 const MAX_RESPONSE: usize = 1024 * 1024;
-/// The recovery poll target prefix ([`describe::RECOVERY_PATH`]).
+/// The refusal of every native operation while no model is opted in.
+const NOT_ENABLED: &str = "native interactions are not enabled";
+/// The recovery poll target prefix ([`crate::codec::ir::surface::RECOVERY_PATH`]).
 const RECOVERY_PREFIX: &str = "/_busbar/llm/interactions/";
 /// The record key prefixes.
 const KEY_INTERACTION: &str = "ix/";
@@ -61,6 +68,10 @@ const KEY_INTENT: &str = "in/";
 const SETTLED_TTL_S: u64 = 30 * 24 * 3_600;
 /// The audit action of an answer whose usage could not be settled (outcome `degraded`).
 const USAGE_UNRESOLVED: &str = "interaction.usage_unresolved";
+const DELETE_PENDING: &str = "provider deletion outcome requires reconciliation";
+const DELETE_UNAVAILABLE: &str = "could not reserve the original interaction for deletion";
+const DELETED_RECOVERY: &str =
+    "provider interaction was deleted; original accounting requires reconciliation";
 /// Intent ids (`check`) this module states.
 const CHECK_WORK: u32 = 1;
 const CHECK_SCOPE: u32 = 2;
@@ -70,28 +81,35 @@ const NOT_TERMINAL: &str = "run has no authoritative terminal snapshot";
 /// An OBS_EVIDENCE is at most this many bytes.
 const EVIDENCE_MAX: usize = 256;
 
-/// Keep serde's Unicode, private map-key and recursion semantics on their compatibility path.
-/// Ordinary JSON escapes and dollar signs in generated text do not require a payload tree.
-fn response_id_needs_tree(body: &[u8]) -> bool {
-    body.iter().enumerate().any(|(at, byte)| {
-        (*byte == b'\\' && body.get(at + 1) == Some(&b'u'))
-            || (*byte == b'$' && body[at..].starts_with(b"$serde_json::private::"))
-    }) || busbar_contract::json::exceeds_max_depth(body, 64)
+/// Provider content and economic settlement have independent lifetimes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Content {
+    /// Legacy records did not retain a private content tombstone.
+    #[default]
+    Untracked,
+    Bound,
+    Deleted,
+    /// Deletion was confirmed while the original usage was outstanding. A later final
+    /// observation alone is insufficient to release this record's retention.
+    DeletedWithPendingUsage,
 }
 
-/// Read only the last root id of ordinary provider responses, without retaining their payload.
-fn response_id(body: &[u8]) -> Option<String> {
-    if response_id_needs_tree(body) {
-        return serde_json::from_slice::<serde_json::Value>(body)
-            .ok()?
-            .get("id")?
-            .as_str()
-            .filter(|id| interactions::valid_id(id))
-            .map(str::to_owned);
+impl Content {
+    fn deleted(self) -> bool {
+        matches!(self, Self::Deleted | Self::DeletedWithPendingUsage)
     }
-    let root = crate::codec::wire::document(body).ok()?;
-    let id = root.member("id")?.str()?.decode();
-    interactions::valid_id(&id).then_some(id)
+
+    fn untracked(&self) -> bool {
+        *self == Self::Untracked
+    }
+}
+
+/// A deletion may have left the process. Keep its original retention until its outcome is known.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DeleteIntent {
+    generation: String,
+    unsettled: bool,
 }
 
 /// One stored record (`ix/<id>`, `in/<intent>`): the binding a run was created under, which member served
@@ -119,6 +137,15 @@ pub(crate) struct Record {
     /// The durable-work intent the run was created under.
     #[serde(default)]
     pub intent: String,
+    /// Generation of the public ambiguity marker counting this private intent's live claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_generation: Option<String>,
+    /// The operation allowed to issue a single provider DELETE for this binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_intent: Option<DeleteIntent>,
+    /// A confirmed deletion prevents further provider retrieval through this intent.
+    #[serde(default, skip_serializing_if = "Content::untracked")]
+    pub content: Content,
     /// `live`, `final` (its usage settled) or `deleted`.
     pub state: String,
 }
@@ -162,9 +189,20 @@ enum Stage {
     /// A recovery poll waits for its work (P_WORK).
     FindWork,
     /// A recovery poll waits for its intent's record (P_LOOKUP).
-    FindIntent,
+    FindIntent(Inline<64>),
+    /// A legacy private row did not record deletion. Check its original public singleton.
+    FindLegacyContent,
     /// A live run's custody is being reattached (P_OBSERVED).
     Attaching,
+    /// Reads the public and private snapshots for the deletion reservation.
+    ReadDelete,
+    /// The first FORWARD accompanied the reservation. No head is allowed before APPLIED.
+    ArmingDelete,
+    /// This session owns the reservation and has not supplied a DELETE head.
+    DeleteReady,
+    /// A create the plane refuses named its model: core judges it first, and every member it admits is
+    /// declined unsent, so the caller reads the plane's refusal only once core admitted the model.
+    Refusing,
     /// Forwarded: the far end's answer is read.
     Forwarded,
     /// The answer waits for its final observation receipts (P_OBSERVED).
@@ -177,7 +215,7 @@ enum Stage {
 pub struct Native {
     op: Operation,
     create: Option<Create>,
-    body: Vec<u8>,
+    body: bytes::Bytes,
     recovery: bool,
     stage: Stage,
     caller: Vec<(String, Vec<u8>)>,
@@ -185,6 +223,8 @@ pub struct Native {
     found: Option<Record>,
     /// This run's record (a create's, once its custody is open; a stored run's, as found).
     record: Option<Record>,
+    publication: Option<Box<Publication>>,
+    change: Option<Change>,
     work_ref: Option<String>,
     /// The custody scope this session holds (a create's new one, or a stored run's reattached one).
     scope: Option<ScopeId>,
@@ -199,6 +239,8 @@ pub struct Native {
     settles: bool,
     /// A refusal the plane kept for the caller should core's walk end without a member it can send to.
     refused: Option<Rendered>,
+    /// A create's refusal (status, why), held until core admitted the model it names ([`Stage::Refusing`]).
+    judged: Option<(u16, &'static str)>,
 }
 
 /// What a session holds back until its final observation is receipted.
@@ -235,7 +277,7 @@ fn refusal(host: &PlaneHost<'_>, status: u16, message: &str) -> Rendered {
         400 => crate::codec::protocol::KIND_INVALID_REQUEST,
         _ => crate::codec::protocol::KIND_OVERLOADED,
     };
-    refuse::render(host, GEMINI, status, kind, message, 0)
+    refuse::render(host, INTERACTIONS_DIALECT, status, kind, message, 0)
 }
 
 /// 1.5.5's fail-closed answer: 503 in Gemini's `UNAVAILABLE` shape.
@@ -264,6 +306,24 @@ fn class_name(index: u32) -> Option<&'static str> {
     profiles::CLASSES
         .get(index.checked_sub(profiles::FIRST_CLASS)?)
         .copied()
+}
+
+/// Core writes this fact only if no attempt of the exhausted walk sent a request.
+fn walk_unsent(bytes: &[u8]) -> Result<bool, Fail> {
+    use busbar_plugin_abi::fail::{fact::FACT_UNSENT, unsent};
+    for item in Records::new(bytes) {
+        let item = item?;
+        if item.tag == rtag::FACT {
+            let fact = item.pod::<busbar_plugin_abi::records::FactRec>()?;
+            if fact.key == FACT_UNSENT {
+                return Ok(
+                    (u64::from(unsent::UN_NO_ATTEMPT)..=u64::from(unsent::UN_OPEN_REFUSED))
+                        .contains(&fact.value),
+                );
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// One record key: `prefix` then `name`.
@@ -327,13 +387,13 @@ fn put_scope(
     out: &mut impl Writer,
     op: u32,
     scope: Option<&ScopeId>,
-    require: &[u32],
+    require: impl IntoIterator<Item = u32>,
 ) -> Result<(), Fail> {
     let mut tail = Reply::new();
     if let Some(scope) = scope {
         tail.put(tag::OBS_SCOPE_ID, scope)?;
     }
-    for class in require.iter().filter_map(|c| class_name(*c)) {
+    for class in require.into_iter().filter_map(class_name) {
         tail.put_text(tag::OBS_REQUIRE, class)?;
     }
     out.put_pod_tail(
@@ -349,7 +409,7 @@ fn put_scope(
 
 /// One OBSERVE(OBS_FINAL) per economic component. The event identity is the SHA-256 of the run's
 /// economic key, the same for every component and every replay of one run.
-fn put_observations(h: &Host, out: &mut Out<'_>, rows: &[Observation]) -> Result<(), Fail> {
+fn put_observations(h: &Host, out: &mut impl Writer, rows: &[Observation]) -> Result<(), Fail> {
     for (check, row) in (10_u32..).zip(rows) {
         let event = h.digest(Hash::Sha256, &row.event_key)?;
         let mut tail = Reply::new();
@@ -467,12 +527,14 @@ pub fn request(
     let mut native = Native {
         op: Operation::Create,
         create: None,
-        body: Vec::new(),
+        body: bytes::Bytes::new(),
         recovery: false,
         stage: Stage::Done,
         caller,
         found: None,
         record: None,
+        publication: None,
+        change: None,
         work_ref: None,
         scope: None,
         status: 0,
@@ -482,15 +544,14 @@ pub fn request(
         held: None,
         settles: false,
         refused: None,
+        judged: None,
     };
-    if settings.native.models.is_empty() {
-        put_rendered(
-            out,
-            &refusal(&host, 400, "native interactions are not enabled"),
-        )?;
-        return Ok(native);
-    }
+    let enabled = !settings.native.models.is_empty();
     if req.route == id::RECOVERY {
+        if !enabled {
+            put_rendered(out, &refusal(&host, 400, NOT_ENABLED))?;
+            return Ok(native);
+        }
         let work = req.work.get();
         if req.flags & plane::RQ_RECOVERY == 0 || work.is_empty() || work.len() > 128 {
             put_rendered(out, &refusal(&host, 400, "invalid native recovery poll"))?;
@@ -511,6 +572,7 @@ pub fn request(
     let op = match interactions::operation(req.method.get(), &target) {
         Ok(op) => op,
         Err(message) => {
+            let message = if enabled { message } else { NOT_ENABLED };
             put_rendered(out, &refusal(&host, 400, message))?;
             return Ok(native);
         }
@@ -518,19 +580,55 @@ pub fn request(
     native.op = op.clone();
     match &op {
         Operation::Create => {
-            let create = match interactions::create(body) {
-                Ok(create) => create,
+            // The model is read and named to core before anything else in the body is judged: a body
+            // whose model cannot be read is the one refusal answered first.
+            let arrival = match interactions::arrive(body) {
+                Ok(arrival) => arrival,
                 Err(message) => {
                     put_rendered(out, &refusal(&host, 400, message))?;
                     return Ok(native);
                 }
             };
-            let Some(opt_in) = settings.native.models.get(create.model.as_str()) else {
-                put_rendered(out, &refusal(&host, 400, "native model is not enabled"))?;
-                return Ok(native);
+            let served = match arrival {
+                Err(Unserved { model, .. })
+                | Ok(interactions::CreateRequest {
+                    create: Create { model, .. },
+                    ..
+                }) if !enabled => Err(Unserved {
+                    model,
+                    why: NOT_ENABLED,
+                }),
+                Err(unserved) => Err(unserved),
+                Ok(read) => match settings.native.models.get(read.create.model.as_str()) {
+                    Some(opt_in) => {
+                        let model = read.create.model;
+                        read.prompt()
+                            .map(|prompt| (read.create, prompt, opt_in))
+                            .map_err(|why| Unserved { model, why })
+                    }
+                    None => Err(Unserved {
+                        model: read.create.model,
+                        why: "native model is not enabled",
+                    }),
+                },
             };
-            native.body.reserve_exact(body.len());
-            native.body.extend_from_slice(body);
+            let (create, prompt, opt_in) = match served {
+                Ok(served) => served,
+                Err(unserved) => {
+                    native.refuse_admitted(unserved.model.as_str(), 400, unserved.why, out)?;
+                    return Ok(native);
+                }
+            };
+            if req.flags & plane::RQ_PROJECT != 0 {
+                // The stored predecessor of a continuation is outside the text supplied on this request.
+                let view = super::project::from_ir(
+                    &prompt,
+                    create.previous_interaction_id.is_none(),
+                    create.stream,
+                );
+                super::put_projection(out, create.model.as_str(), &view)?;
+            }
+            native.body = bytes::Bytes::copy_from_slice(body);
             let opt_in = opt_in.clone();
             let previous = create.previous_interaction_id;
             native.create = Some(create);
@@ -543,6 +641,10 @@ pub fn request(
             }
         }
         Operation::Get { id, .. } | Operation::Cancel { id } | Operation::Delete { id } => {
+            if !enabled {
+                put_rendered(out, &refusal(&host, 400, NOT_ENABLED))?;
+                return Ok(native);
+            }
             if !body.is_empty() {
                 put_rendered(
                     out,
@@ -567,6 +669,23 @@ impl Native {
         let Some(create) = &self.create else {
             return Err(Fail::failed(failed::F_INTERNAL));
         };
+        let profile =
+            native_request::check_create_profile(opt_in, create, &self.body).and_then(|()| {
+                match &self.found {
+                    Some(previous) => {
+                        native_request::check_binding_profile(opt_in, &previous.binding()?)
+                    }
+                    None => Ok(()),
+                }
+            });
+        if let Err(why) = profile {
+            // Keep the requested model, streaming want and original continuation member
+            // for core's admission. Every admitted candidate is declined without a head.
+            self.forward(out)?;
+            self.judged = Some((400, why));
+            self.stage = Stage::Refusing;
+            return Ok(());
+        }
         let intent = hex::encode(h.random::<32>()?);
         let mut poll = String::with_capacity(RECOVERY_PREFIX.len() + intent.len());
         poll.push_str(RECOVERY_PREFIX);
@@ -574,7 +693,7 @@ impl Native {
         let classes = profiles::priced_classes(create.pricing_mode)
             .map_err(|why| Fail::refused_because(refused::R_INVALID, why))?;
         put_work(out, plane::WORK_OPEN, &[(tag::WK_TARGET, &poll)])?;
-        put_scope(out, plane::OBS_CREATE, None, classes)?;
+        put_scope(out, plane::OBS_CREATE, None, classes.iter().copied())?;
         self.record = Some(Record {
             v: 1,
             model: create.model.as_str().to_owned(),
@@ -585,9 +704,29 @@ impl Native {
             scope: String::new(),
             id: String::new(),
             intent,
+            claim_generation: None,
+            delete_intent: None,
+            content: Content::Untracked,
             state: "live".to_owned(),
         });
         self.stage = Stage::Opening;
+        Ok(())
+    }
+
+    /// A create the plane will not serve: name its model to core (FORWARD, W_MEMBER) and hold the refusal.
+    /// Core judges the model first; a member it admits is declined unsent ([`Native::upstream`]) and the
+    /// caller reads this refusal when the walk ends. A model core does not admit is core's answer alone.
+    fn refuse_admitted(
+        &mut self,
+        model: &str,
+        status: u16,
+        why: &'static str,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        out.put_pod(tag::FORWARD, &Forward { flags: 0, _r: 0 })?;
+        out.put_fact_text(plane::W_MEMBER, model)?;
+        self.judged = Some((status, why));
+        self.stage = Stage::Refusing;
         Ok(())
     }
 
@@ -605,6 +744,7 @@ impl Native {
             .as_ref()
             .map(|r| r.model.as_str())
             .or_else(|| self.record.as_ref().map(|r| r.model.as_str()))
+            .or_else(|| self.create.as_ref().map(|create| create.model.as_str()))
             .unwrap_or_default();
         if !model.is_empty() {
             out.put_fact_text(plane::W_MEMBER, model)?;
@@ -621,8 +761,30 @@ impl Native {
         Ok(())
     }
 
+    fn forward_stored(&mut self, h: &Host, out: &mut Out<'_>) -> Result<(), Fail> {
+        if !matches!(self.op, Operation::Delete { .. }) {
+            return self.forward(out);
+        }
+        let row = self
+            .record
+            .as_mut()
+            .ok_or_else(|| Fail::failed(failed::F_INTERNAL))?;
+        if row.intent.is_empty() {
+            return self.answer(out, &unavailable(DELETE_UNAVAILABLE));
+        }
+        row.delete_intent = Some(DeleteIntent {
+            generation: hex::encode(h.random::<32>()?),
+            unsettled: !row.settled(),
+        });
+        let publication = Publication::new(Change::ArmDelete, row.clone(), Reply::new(), false);
+        publication.lookup(out)?;
+        self.publication = Some(Box::new(publication));
+        self.stage = Stage::ReadDelete;
+        Ok(())
+    }
+
     /// Answer the client now and end the session's work.
-    fn answer(&mut self, out: &mut Out<'_>, rendered: &Rendered) -> Result<(), Fail> {
+    fn answer(&mut self, out: &mut impl Writer, rendered: &Rendered) -> Result<(), Fail> {
         put_rendered(out, rendered)?;
         self.stage = Stage::Done;
         Ok(())
@@ -644,6 +806,42 @@ impl Native {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let host = PlaneHost::new(h);
+        if let Some(mut publication) = self.publication.take() {
+            let result = publication.advance(from, flags, bytes, out);
+            if self.stage == Stage::ReadDelete {
+                return match result {
+                    Ok(false) => {
+                        self.forward(out)?;
+                        self.stage = Stage::ArmingDelete;
+                        self.publication = Some(publication);
+                        Ok(())
+                    }
+                    _ => self.answer(out, &unavailable(DELETE_UNAVAILABLE)),
+                };
+            }
+            if self.stage == Stage::ArmingDelete {
+                if matches!(result, Ok(true)) {
+                    self.stage = Stage::DeleteReady;
+                } else {
+                    // The deferred walk is already authorized. Decline it at upstream().
+                    self.stage = Stage::Refusing;
+                    self.judged = Some((503, DELETE_UNAVAILABLE));
+                }
+                return Ok(());
+            }
+            return match result {
+                Ok(true) => index::send(&publication.held, out),
+                Ok(false) => {
+                    self.publication = Some(publication);
+                    Ok(())
+                }
+                Err(_) => self.failed(
+                    out,
+                    "native interaction record publication failed",
+                    publication.head_sent,
+                ),
+            };
+        }
         if self.stage == Stage::Done {
             return Ok(());
         }
@@ -652,29 +850,64 @@ impl Native {
                 Some(rendered) => rendered,
                 None => {
                     let core = super::refusal_of(bytes)?;
-                    refuse::core_refusal(&host, GEMINI, core.code, core.status, core.text, 0)
+                    refuse::core_refusal(
+                        &host,
+                        INTERACTIONS_DIALECT,
+                        core.code,
+                        core.status,
+                        core.text,
+                        0,
+                    )
                 }
             };
+            if matches!(self.op, Operation::Delete { .. })
+                && (self.stage == Stage::DeleteReady
+                    || (self.stage == Stage::Forwarded && walk_unsent(bytes)?))
+            {
+                self.change = Some(Change::UndoDelete);
+                let mut held = Reply::new();
+                self.answer(&mut held, &rendered)?;
+                return self.publish_or_send(held, false, out);
+            }
             return self.answer(out, &rendered);
         }
         match (from, self.stage) {
             (plane::FROM_CORE, Stage::Opening) => self.opened(bytes, out),
             (plane::FROM_CORE, Stage::Lookup) => self.looked_up(h, &host, settings, bytes, out),
             (plane::FROM_CORE, Stage::FindWork) => self.found_work(bytes, out),
-            (plane::FROM_CORE, Stage::FindIntent) => self.found_intent(bytes, out),
+            (plane::FROM_CORE, Stage::FindIntent(intent)) if flags & plane::P_LOOKUP != 0 => {
+                self.found_intent(intent.as_str(), bytes, out)
+            }
+            (plane::FROM_CORE, Stage::FindLegacyContent) if flags & plane::P_LOOKUP != 0 => {
+                self.found_legacy_content(bytes, out)
+            }
             (plane::FROM_CORE, Stage::Attaching) => {
                 let answers = read_core(bytes)?;
                 match answers.scope {
                     Some((plane::OBS_READY, Some(scope))) => {
                         self.scope = Some(scope);
-                        self.forward(out)
+                        self.forward_stored(h, out)
                     }
                     _ => self.answer(out, &unavailable("usage observation custody unavailable")),
                 }
             }
-            (plane::FROM_CORE, Stage::Observing) => self.receipted(bytes, out),
+            (plane::FROM_CORE, Stage::Observing) => {
+                let head_sent = self.stream.as_ref().is_some_and(|stream| stream.head_sent);
+                let mut held = Reply::new();
+                self.receipted(h, bytes, &mut held)?;
+                self.publish_or_send(held, head_sent, out)
+            }
             (plane::FROM_UPSTREAM, Stage::Forwarded) if exchange == 0 => {
-                self.far_end(h, flags, bytes, out)
+                let may_publish = self.record.as_ref().is_some_and(|r| r.id.is_empty())
+                    || matches!(self.op, Operation::Delete { .. });
+                if may_publish {
+                    let head_sent = self.stream.as_ref().is_some_and(|stream| stream.head_sent);
+                    let mut held = Reply::new();
+                    self.far_end(h, flags, bytes, &mut held)?;
+                    self.publish_or_send(held, head_sent, out)
+                } else {
+                    self.far_end(h, flags, bytes, out)
+                }
             }
             _ => Ok(()),
         }
@@ -695,7 +928,7 @@ impl Native {
                 put_work(out, plane::WORK_SETTLE, &[(tag::WK_REF, &reference)])?;
             }
             if let Some(scope) = self.scope.take() {
-                put_scope(out, plane::OBS_CLOSE, Some(&scope), &[])?;
+                put_scope(out, plane::OBS_CLOSE, Some(&scope), [])?;
             }
             return self.answer(
                 out,
@@ -711,6 +944,20 @@ impl Native {
         self.forward(out)
     }
 
+    /// Refuse a stored operation now; a continuation's refusal waits for core to admit the model it names.
+    fn refuse(
+        &mut self,
+        host: &PlaneHost<'_>,
+        status: u16,
+        why: &'static str,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        match self.create.as_ref().map(|create| create.model) {
+            Some(model) => self.refuse_admitted(model.as_str(), status, why, out),
+            None => self.answer(out, &refusal(host, status, why)),
+        }
+    }
+
     /// A stored operation's or continuation's record answered.
     fn looked_up(
         &mut self,
@@ -720,32 +967,56 @@ impl Native {
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        let answers = read_core(bytes)?;
-        let Some(record) = answers
-            .hit
-            .as_deref()
-            .and_then(|v| serde_json::from_slice::<Record>(v).ok())
-        else {
-            return self.answer(
-                out,
-                &refusal(host, 404, "interaction is not attributable to this caller"),
-            );
+        let id = match &self.op {
+            Operation::Create => self
+                .create
+                .as_ref()
+                .and_then(|create| create.previous_interaction_id.as_ref())
+                .map(|previous| previous.as_str()),
+            Operation::Get { id, .. } | Operation::Cancel { id } | Operation::Delete { id } => {
+                Some(id.as_str())
+            }
+        }
+        .ok_or_else(|| Fail::failed(failed::F_INTERNAL))?;
+        let record = match index::read_public(id, bytes) {
+            Ok(index::Public::Run(record)) => record,
+            Err(_) => {
+                return self.refuse(
+                    host,
+                    503,
+                    "original interaction binding is unavailable",
+                    out,
+                )
+            }
+            Ok(index::Public::Missing) => {
+                return self.refuse(
+                    host,
+                    404,
+                    "interaction is not attributable to this caller",
+                    out,
+                )
+            }
+            Ok(index::Public::Ambiguous) => {
+                return self.refuse(
+                    host,
+                    409,
+                    "interaction ID is ambiguous for this caller",
+                    out,
+                )
+            }
         };
         if !settings.native.models.contains_key(&record.model) {
-            return self.answer(
-                out,
-                &refusal(host, 400, "original native model is not enabled"),
-            );
+            return self.refuse(host, 400, "original native model is not enabled", out);
+        }
+        if record.delete_intent.is_some() {
+            return self.refuse(host, 503, DELETE_PENDING, out);
         }
         if record.state == "deleted" && !matches!(self.op, Operation::Delete { .. }) {
-            return self.answer(out, &refusal(host, 404, "interaction was deleted"));
+            return self.refuse(host, 404, "interaction was deleted", out);
         }
         if let Some(create) = &self.create {
             if create.model.as_str() != record.model {
-                return self.answer(
-                    out,
-                    &refusal(host, 400, "continuation must use original route"),
-                );
+                return self.refuse(host, 400, "continuation must use original route", out);
             }
             let opt_in = settings
                 .native
@@ -761,17 +1032,18 @@ impl Native {
         let scope = record.binding().ok().map(|b| b.scope);
         let require = record
             .binding()
-            .map(|b| b.required_classes())
-            .unwrap_or_default();
+            .ok()
+            .into_iter()
+            .flat_map(|b| b.required_classes());
         self.record = Some(record.clone());
         self.found = Some(record);
         match (live, scope) {
             (true, Some(scope)) => {
-                put_scope(out, plane::OBS_ATTACH, Some(&scope), &require)?;
+                put_scope(out, plane::OBS_ATTACH, Some(&scope), require)?;
                 self.stage = Stage::Attaching;
                 Ok(())
             }
-            _ => self.forward(out),
+            _ => self.forward_stored(h, out),
         }
     }
 
@@ -804,23 +1076,76 @@ impl Native {
             );
         }
         put_lookup(out, &key(KEY_INTENT, intent))?;
-        self.stage = Stage::FindIntent;
+        self.stage =
+            Stage::FindIntent(Inline::new(intent).ok_or_else(|| Fail::failed(failed::F_INTERNAL))?);
         Ok(())
     }
 
     /// A recovery poll's intent record answered.
-    fn found_intent(&mut self, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
-        let answers = read_core(bytes)?;
-        let Some(record) = answers
-            .hit
-            .as_deref()
-            .and_then(|v| serde_json::from_slice::<Record>(v).ok())
-        else {
+    fn found_intent(&mut self, intent: &str, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
+        let Ok(Some(record)) = index::read_private(intent, bytes) else {
             return self.answer(
                 out,
                 &unavailable("recovery intent is not attributable to this caller"),
             );
         };
+        if record.delete_intent.is_some() {
+            return self.answer(out, &unavailable(DELETE_PENDING));
+        }
+        if record.content.deleted() || record.state == "deleted" {
+            return self.answer(out, &unavailable(DELETED_RECOVERY));
+        }
+        if record.id.is_empty() || !interactions::valid_id(&record.id) {
+            return self.answer(
+                out,
+                &unavailable("lost create has no provider ID; automatic resubmission forbidden"),
+            );
+        }
+        if record.content == Content::Untracked {
+            put_lookup(out, &key(KEY_INTERACTION, &record.id))?;
+            self.record = Some(record);
+            self.stage = Stage::FindLegacyContent;
+            return Ok(());
+        }
+        self.resume_recovery(record, out)
+    }
+
+    fn found_legacy_content(&mut self, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
+        let record = self
+            .record
+            .take()
+            .ok_or_else(|| Fail::failed(failed::F_INTERNAL))?;
+        match index::read_public(&record.id, bytes) {
+            Ok(index::Public::Run(public))
+                if index::same_public_run(&public, &record) && public.delete_intent.is_some() =>
+            {
+                self.answer(out, &unavailable(DELETE_PENDING))
+            }
+            Ok(index::Public::Run(public))
+                if public.state == "deleted" && index::same_public_run(&public, &record) =>
+            {
+                // The authenticated old tombstone positively identifies this run. Repair only its
+                // private intent; all index updates recheck both caller-scoped rows under CAS.
+                self.record = Some(record);
+                self.change = Some(Change::Delete);
+                let mut held = Reply::new();
+                self.answer(&mut held, &unavailable(DELETED_RECOVERY))?;
+                self.publish_or_send(held, false, out)
+            }
+            // Ambiguous or reassigned public IDs never grant another account's run. The private
+            // intent still pins its own scope and destination for recovery.
+            Ok(index::Public::Run(_) | index::Public::Ambiguous) => {
+                self.resume_recovery(record, out)
+            }
+            // A failed read looks like a miss. Neither proves whether the old content was deleted.
+            _ => self.answer(
+                out,
+                &unavailable("legacy interaction content disposition is unavailable"),
+            ),
+        }
+    }
+
+    fn resume_recovery(&mut self, record: Record, out: &mut Out<'_>) -> Result<(), Fail> {
         if record.settled() {
             // The run's usage already settled: the work is done, nothing is retrieved again.
             if let Some(reference) = self.work_ref.take() {
@@ -833,12 +1158,6 @@ impl Native {
                     fields: Vec::new(),
                     body: Vec::new(),
                 },
-            );
-        }
-        if record.id.is_empty() || !interactions::valid_id(&record.id) {
-            return self.answer(
-                out,
-                &unavailable("lost create has no provider ID; automatic resubmission forbidden"),
             );
         }
         self.op = Operation::Get {
@@ -855,7 +1174,7 @@ impl Native {
             out,
             plane::OBS_ATTACH,
             Some(&binding.scope),
-            &binding.required_classes(),
+            binding.required_classes(),
         )?;
         self.stage = Stage::Attaching;
         Ok(())
@@ -870,7 +1189,16 @@ impl Native {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let host = PlaneHost::new(h);
-        match self.prepare(settings, target) {
+        let prepared = match self.judged {
+            Some((status, why)) => Err((status, why)),
+            None if matches!(self.op, Operation::Delete { .. })
+                && self.stage != Stage::DeleteReady =>
+            {
+                Err((503, DELETE_UNAVAILABLE))
+            }
+            None => self.prepare(settings, target).map_err(|why| (400, why)),
+        };
+        match prepared {
             Ok(request) => {
                 out.put_text(rtag::H_METHOD, request.verb)?;
                 out.put_text(rtag::H_PATH, &request.target)?;
@@ -880,10 +1208,13 @@ impl Native {
                 if !request.body.is_empty() {
                     out.put(tag::UP_BODY, &request.body)?;
                 }
+                if matches!(self.op, Operation::Delete { .. }) {
+                    self.stage = Stage::Forwarded;
+                }
                 Ok(())
             }
-            Err(why) => {
-                self.refused = Some(refusal(&host, 400, why));
+            Err((status, why)) => {
+                self.refused = Some(refusal(&host, status, why));
                 out.put_pod_tail(
                     tag::ATTEMPT,
                     &plane::AttemptRec {
@@ -914,8 +1245,8 @@ impl Native {
             .get(&entry)
             .ok_or("selected native model not enabled")?;
         let view = super::target_view(target);
-        let lane =
-            lane::of_target(&view, GEMINI, &entry).map_err(|_| "selected native model missing")?;
+        let lane = lane::of_target(&view, INTERACTIONS_DIALECT, &entry)
+            .map_err(|_| "selected native model missing")?;
         let mut request = if let Some(create) = &self.create {
             // The new run's record names the member that serves it and the model it was sent.
             if let Some(record) = self.record.as_mut() {
@@ -986,38 +1317,31 @@ impl Native {
         }
     }
 
-    /// Accept the provider head before reading (or losing) any of its error body.
-    fn accept_head(&mut self, bytes: &[u8], out: &mut impl Writer) -> Result<(), Fail> {
-        let head = super::head_of(bytes)?;
-        self.status = head.status;
-        self.fields = head
-            .fields
-            .iter()
-            .filter(|(n, _)| {
-                !n.eq_ignore_ascii_case("content-length")
-                    && !n.eq_ignore_ascii_case("transfer-encoding")
-                    && !n.eq_ignore_ascii_case("connection")
-            })
-            .map(|(n, v)| ((*n).to_owned(), v.to_vec()))
-            .collect();
-        if self.status >= 300 {
-            // A provider error is the provider's own answer, read whole.
-            self.stream = None;
-            self.release_rejected_create(out)?;
-        }
-        Ok(())
-    }
-
     /// The far end's answer, piece by piece.
     fn far_end(
         &mut self,
         h: &Host,
         flags: u32,
         bytes: &[u8],
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
     ) -> Result<(), Fail> {
         if flags & plane::P_HEAD != 0 {
-            self.accept_head(bytes, out)?;
+            let head = super::head_of(bytes)?;
+            self.status = head.status;
+            self.fields = head
+                .fields
+                .iter()
+                .filter(|(n, _)| {
+                    !n.eq_ignore_ascii_case("content-length")
+                        && !n.eq_ignore_ascii_case("transfer-encoding")
+                        && !n.eq_ignore_ascii_case("connection")
+                })
+                .map(|(n, v)| ((*n).to_owned(), v.to_vec()))
+                .collect();
+            if !(200..300).contains(&self.status) {
+                // A provider error is the provider's own answer, read whole.
+                self.stream = None;
+            }
         }
         if flags & plane::P_ERROR != 0 {
             return self.interrupted(
@@ -1048,7 +1372,7 @@ impl Native {
     }
 
     /// A buffered answer, complete.
-    fn whole(&mut self, h: &Host, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn whole(&mut self, h: &Host, out: &mut impl Writer) -> Result<(), Fail> {
         let body = std::mem::take(&mut self.response);
         let rendered = Rendered {
             status: self.status,
@@ -1057,18 +1381,28 @@ impl Native {
         };
         if !(200..300).contains(&self.status) {
             // The run was not created (or the stored operation failed): nothing paid to recover.
-            self.release_rejected_create(out)?;
+            if self.create.is_some() && self.found.is_none() {
+                self.release(out)?;
+            }
             return self.answer(out, &rendered);
         }
         if matches!(self.op, Operation::Delete { .. }) {
-            if let Some(mut record) = self.record.clone() {
-                "deleted".clone_into(&mut record.state);
-                put_store(out, &key(KEY_INTERACTION, &record.id), &record)?;
+            // A completed 200 or empty-success 204 confirms deletion. An acceptance
+            // or another unspecified 2xx still relays raw and leaves disposition pending.
+            if matches!(self.status, 200 | 204) {
+                self.change = Some(Change::Delete);
             }
             return self.answer(out, &rendered);
         }
         if self.create.is_some() {
-            let id = response_id(&rendered.body);
+            let id = serde_json::from_slice::<serde_json::Value>(&rendered.body)
+                .ok()
+                .and_then(|v| {
+                    v.get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .filter(|id| interactions::valid_id(id));
             let Some(id) = id else {
                 put_audit(
                     out,
@@ -1078,7 +1412,7 @@ impl Native {
                 )?;
                 return self.answer(out, &rendered);
             };
-            self.bind(&id, out)?;
+            self.bind(&id);
         }
         let profile = native_request::final_text_profile(&rendered.body).is_ok();
         match self.settle_usage(h, out, rendered.status, &rendered.body, profile)? {
@@ -1090,17 +1424,32 @@ impl Native {
         }
     }
 
-    /// The created run's provider id is learned: both records name it.
-    fn bind(&mut self, id: &str, out: &mut Out<'_>) -> Result<(), Fail> {
+    /// The provider ID is local until the public claim and private intent commit atomically.
+    fn bind(&mut self, id: &str) {
         if let Some(record) = self.record.as_mut() {
-            if record.id == id {
-                return Ok(());
+            if record.id != id {
+                id.clone_into(&mut record.id);
+                self.change = Some(Change::Bind);
             }
-            id.clone_into(&mut record.id);
-            let record = record.clone();
-            put_store(out, &key(KEY_INTERACTION, id), &record)?;
-            put_store(out, &key(KEY_INTENT, &record.intent), &record)?;
         }
+    }
+
+    fn publish_or_send(
+        &mut self,
+        held: Reply,
+        head_sent: bool,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        let Some(change) = self.change.take() else {
+            return index::send(&held, out);
+        };
+        let record = self
+            .record
+            .clone()
+            .ok_or(Fail::failed(failed::F_INTERNAL))?;
+        let publication = Publication::new(change, record, held, head_sent);
+        publication.lookup(out)?;
+        self.publication = Some(Box::new(publication));
         Ok(())
     }
 
@@ -1110,7 +1459,7 @@ impl Native {
     fn settle_usage(
         &mut self,
         h: &Host,
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
         status: u16,
         body: &[u8],
         profile: bool,
@@ -1158,19 +1507,13 @@ impl Native {
     }
 
     /// The final observation's receipts: write the held answer; an accepted final settles the run.
-    fn receipted(&mut self, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
+    fn receipted(&mut self, h: &Host, bytes: &[u8], out: &mut impl Writer) -> Result<(), Fail> {
+        let _ = h;
         let answers = read_core(bytes)?;
         let accepted = !answers.receipts.is_empty()
             && answers.receipts.iter().all(|s| *s == plane::OBS_ACCEPTED);
         if accepted && self.settles {
-            if let Some(mut record) = self.record.clone() {
-                "final".clone_into(&mut record.state);
-                put_store(out, &key(KEY_INTERACTION, &record.id), &record)?;
-                if !record.intent.is_empty() {
-                    put_store(out, &key(KEY_INTENT, &record.intent), &record)?;
-                }
-                self.record = Some(record);
-            }
+            self.change = Some(Change::Final);
         } else {
             put_audit(
                 out,
@@ -1191,7 +1534,7 @@ impl Native {
         }
         if accepted && self.settles {
             if let Some(scope) = self.scope.take() {
-                put_scope(out, plane::OBS_CLOSE, Some(&scope), &[])?;
+                put_scope(out, plane::OBS_CLOSE, Some(&scope), [])?;
             }
             if let Some(reference) = self.work_ref.take() {
                 put_work(out, plane::WORK_SETTLE, &[(tag::WK_REF, &reference)])?;
@@ -1201,13 +1544,10 @@ impl Native {
         Ok(())
     }
 
-    /// A definite rejection releases this create's work, even when it has a predecessor.
-    fn release_rejected_create(&mut self, out: &mut impl Writer) -> Result<(), Fail> {
-        if self.status < 300 || self.create.is_none() {
-            return Ok(());
-        }
+    /// Release what a create opened when no paid run exists.
+    fn release(&mut self, out: &mut impl Writer) -> Result<(), Fail> {
         if let Some(scope) = self.scope.take() {
-            put_scope(out, plane::OBS_CLOSE, Some(&scope), &[])?;
+            put_scope(out, plane::OBS_CLOSE, Some(&scope), [])?;
         }
         if let Some(reference) = self.work_ref.take() {
             put_work(out, plane::WORK_SETTLE, &[(tag::WK_REF, &reference)])?;
@@ -1217,13 +1557,18 @@ impl Native {
 
     /// The far end failed mid-answer: accounting stays unresolved (custody and work are kept for core's
     /// reconciliation); the client reads the failure in its stream, or a 503.
-    fn interrupted(&mut self, out: &mut Out<'_>, message: &str) -> Result<(), Fail> {
+    fn interrupted(&mut self, out: &mut impl Writer, message: &str) -> Result<(), Fail> {
         let head_sent = self.stream.as_ref().is_some_and(|s| s.head_sent);
         self.failed(out, message, head_sent)
     }
 
     /// [`Self::interrupted`], knowing whether the client's head was already written.
-    fn failed(&mut self, out: &mut Out<'_>, message: &str, head_sent: bool) -> Result<(), Fail> {
+    fn failed(
+        &mut self,
+        out: &mut impl Writer,
+        message: &str,
+        head_sent: bool,
+    ) -> Result<(), Fail> {
         put_audit(out, plane::AUDIT_DEGRADED, USAGE_UNRESOLVED, &[message])?;
         self.stream = None;
         if head_sent {
@@ -1238,6 +1583,49 @@ impl Native {
         }
     }
 
+    /// Bind validated creation before processing later frames in the same callback.
+    fn add_frames(
+        &mut self,
+        state: &mut StreamState,
+        output: &mut Vec<Vec<u8>>,
+        frames: impl Iterator<Item = StreamFrame>,
+    ) -> Result<(), &'static str> {
+        for frame in frames {
+            if matches!(
+                frame.issue,
+                Some(
+                    StreamIssue::IdentityMismatch
+                        | StreamIssue::ModelMismatch
+                        | StreamIssue::InvalidUtf8
+                        | StreamIssue::MalformedEvent
+                        | StreamIssue::SizeLimit
+                        | StreamIssue::StateLimit
+                )
+            ) {
+                return Err("native stream contains invalid identity or event evidence");
+            }
+            if let Some(id) = frame.created_id {
+                if state.created.is_some_and(|old| old != id) {
+                    return Err("native stream changed identity");
+                }
+                if self.create.is_some() {
+                    self.bind(id.as_str());
+                }
+                state.created = Some(id);
+            }
+            if frame.terminal {
+                append(&mut state.terminal, &frame.wire)?;
+            } else if self.record.as_ref().is_some_and(|r| !r.id.is_empty()) {
+                // Live frames belong to this answer. They may include a previous piece's
+                // incomplete frame as well as every complete frame in the new input.
+                output.push(frame.wire);
+            } else {
+                append(&mut state.prelude, &frame.wire)?;
+            }
+        }
+        Ok(())
+    }
+
     /// One streamed piece: forward frames once the run's provider id is bound; hold the terminal frames
     /// until the final observation is receipted.
     fn stream_piece(
@@ -1245,7 +1633,7 @@ impl Native {
         h: &Host,
         body: &[u8],
         last: bool,
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
     ) -> Result<(), Fail> {
         let Some(mut state) = self.stream.take() else {
             return Ok(());
@@ -1267,7 +1655,7 @@ impl Native {
         state: &mut StreamState,
         body: &[u8],
         last: bool,
-        out: &mut Out<'_>,
+        out: &mut impl Writer,
     ) -> Result<(), &'static str> {
         if !state.head_sent && state.prelude.is_empty() && !body.is_empty() {
             let event_stream = self.fields.iter().any(|(name, value)| {
@@ -1287,51 +1675,50 @@ impl Native {
         let mut output = Vec::new();
         let mut frames = std::mem::take(&mut state.frames);
         if !body.is_empty() {
-            state
+            let parsed = state
                 .parser
                 .as_mut()
                 .ok_or("native stream already ended")?
-                .push_into(body, &mut frames)
-                .map_err(|_| "native stream exceeds bounded framing")?;
-            add_frames(state, &mut output, frames.drain(..))?;
+                .push_into(body, &mut frames);
+            self.add_frames(state, &mut output, frames.drain(..))?;
+            parsed.map_err(|_| "native stream exceeds bounded framing")?;
         }
         let mut completion = None;
         if last {
-            let done = state
-                .parser
-                .take()
-                .ok_or("native stream already ended")?
-                .finish_into(&mut frames);
-            add_frames(state, &mut output, frames.drain(..))?;
-            append(&mut state.terminal, &done.tail)?;
+            let parser = state.parser.take().ok_or("native stream already ended")?;
+            let binding = self
+                .record
+                .as_ref()
+                .map(|record| (record.wire_model.as_str(), record.pricing_mode.as_str()));
+            let done = parser.finish_into(&mut frames, binding);
+            self.add_frames(state, &mut output, frames.drain(..))?;
+            // A partial line cannot precede the locally generated terminal error as a complete SSE event.
+            if done.terminal.is_some() {
+                append(&mut state.terminal, &done.tail)?;
+            }
             completion = Some(done);
         }
         state.frames = frames;
-        if let Some(id) = state.created {
-            if self.create.is_some() {
-                self.bind(id.as_str(), out)
-                    .map_err(|_| "cannot bind the created run")?;
-            }
-        }
         let bound = self.record.as_ref().is_some_and(|r| !r.id.is_empty());
         if !bound && !last {
-            append(&mut state.prelude, &output)?;
             return Ok(());
         }
         if !bound {
             return Err("native stream ended without attributable provider identity");
         }
-        if !state.prelude.is_empty() {
-            let mut joined = std::mem::take(&mut state.prelude);
-            append(&mut joined, &output)?;
-            output = joined;
-        }
-        if !state.head_sent && (!output.is_empty() || last) {
+        let prelude = std::mem::take(&mut state.prelude);
+        let has_output = !prelude.is_empty() || !output.is_empty();
+        if !state.head_sent && (has_output || last) {
             put_respond(out, self.status, &self.fields).map_err(|_| "answer does not fit")?;
             state.head_sent = true;
         }
-        if !output.is_empty() {
-            out.put(tag::BODY, &output)
+        if has_output {
+            // The writer reserves the whole BODY before copying any frame. First-ID
+            // publication can then hold this answer until its conditional write succeeds.
+            let parts: Vec<_> = std::iter::once(prelude.as_slice())
+                .chain(output.iter().map(Vec::as_slice))
+                .collect();
+            out.put_parts(tag::BODY, &parts)
                 .map_err(|_| "answer does not fit")?;
         }
         let Some(completion) = completion else {
@@ -1382,42 +1769,6 @@ impl Native {
     pub fn end(self, _h: &Host, _out: &mut Out<'_>) -> Result<(), Fail> {
         Ok(())
     }
-}
-
-/// Add one chunk's frames: terminal frames are held, the rest forwarded; a frame with invalid identity or
-/// event evidence fails the stream.
-fn add_frames(
-    state: &mut StreamState,
-    output: &mut Vec<u8>,
-    frames: impl Iterator<Item = StreamFrame>,
-) -> Result<(), &'static str> {
-    for frame in frames {
-        if matches!(
-            frame.issue,
-            Some(
-                StreamIssue::IdentityMismatch
-                    | StreamIssue::ModelMismatch
-                    | StreamIssue::InvalidUtf8
-                    | StreamIssue::MalformedEvent
-                    | StreamIssue::SizeLimit
-                    | StreamIssue::StateLimit
-            )
-        ) {
-            return Err("native stream contains invalid identity or event evidence");
-        }
-        if let Some(id) = frame.created_id {
-            if state.created.is_some_and(|old| old != id) {
-                return Err("native stream changed identity");
-            }
-            state.created = Some(id);
-        }
-        if frame.terminal {
-            append(&mut state.terminal, &frame.wire)?;
-        } else {
-            append(output, &frame.wire)?;
-        }
-    }
-    Ok(())
 }
 
 fn append(target: &mut Vec<u8>, bytes: &[u8]) -> Result<(), &'static str> {

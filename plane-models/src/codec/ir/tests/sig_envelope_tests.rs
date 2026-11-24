@@ -12,6 +12,7 @@ const CLAUDE_SIG: &str = "EqQBCkYIBxgCKkBv+9Zk/3mQ==";
 
 fn prep(ingress: &'static str) -> crate::codec::egress_prep::EgressPrep {
     crate::codec::egress_prep::EgressPrep {
+        ingress_audio_translation: false,
         thought_signature_fill: false,
         ingress_protocol: ingress,
         egress_requires_max_tokens: true,
@@ -144,7 +145,7 @@ fn ir18_claude_signature_survives_a_responses_client_round_trip_buffered() {
         .reader()
         .read_response(crate::codec::test_host::HOST, &anthropic_signed_answer())
         .expect("read_response");
-    crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir, "responses", 0);
+    crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir, "responses", 0).unwrap();
     let to_client = protocol_for("responses")
         .unwrap()
         .writer()
@@ -236,7 +237,7 @@ fn ir18_openai_blob_survives_an_anthropic_client_round_trip() {
         .reader()
         .read_response(crate::codec::test_host::HOST, &responses_answer)
         .expect("read_response");
-    crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir, "anthropic", 0);
+    crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir, "anthropic", 0).unwrap();
     let to_client = protocol_for("anthropic")
         .unwrap()
         .writer()
@@ -309,7 +310,7 @@ fn ir19_claude_signature_survives_a_gemini_client_round_trip_buffered() {
         .reader()
         .read_response(crate::codec::test_host::HOST, &anthropic_signed_answer())
         .expect("read_response");
-    crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir, "gemini", 0);
+    crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir, "gemini", 0).unwrap();
     let to_client = protocol_for("gemini")
         .unwrap()
         .writer()

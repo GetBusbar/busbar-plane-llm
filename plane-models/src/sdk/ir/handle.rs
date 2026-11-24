@@ -33,6 +33,11 @@ pub mod handle_impl {
             Vec::new()
         }
 
+        /// Whether this request asks for audio translation into English.
+        fn translates_audio_to_english(&self) -> bool {
+            false
+        }
+
         /// JSON egress path: value-first (a JSON body the router post-shapes) else `set_model` + final
         fn write_egress_request(
             &mut self,
@@ -72,8 +77,14 @@ pub mod handle_impl {
         /// Hand this response the TRANSLATION CAP its plane enforces (the one the kernel handed the
         fn apply_translate_cap(&mut self, _cap: usize) {}
 
-        /// CROSS-PROTOCOL ingress preparation — reshape this response for delivery in the caller's
-        fn prepare_for_ingress(&mut self, _ingress_protocol: &str, _now_epoch: u64) {}
+        /// Reshape the response for the caller's dialect, or refuse an unrepresentable response.
+        fn prepare_for_ingress(
+            &mut self,
+            _ingress_protocol: &str,
+            _now_epoch: u64,
+        ) -> Result<(), &'static str> {
+            Ok(())
+        }
 
         /// Capture the ORIGINAL ingress request body — called once (when the caller has a
         fn apply_request_echo(&mut self, _ingress_request_body: &busbar_contract::json::Value) {}

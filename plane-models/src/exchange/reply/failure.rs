@@ -47,23 +47,14 @@ pub(crate) fn raw_error_with_head(
     head: HeadFields<'_>,
     body: &[u8],
 ) -> RawUpstreamError {
-    let mut raw = decl(far)
+    decl(far)
         .filter(|d| d.verbs.contains(&operation))
         .and_then(|d| d.handler)
         .and_then(|rh| rh.operation_handler(operation))
         .map_or_else(
             || RawUpstreamError::from_status(status),
             |_handler| crate::codec::proto_codec::protocol_error_with_head(far, status, head, body),
-        );
-    if raw.retry_after_secs.is_none() {
-        // The timing path uses the last occurrence, including an invalid final value.
-        raw.retry_after_secs = head
-            .iter()
-            .rev()
-            .find(|(name, _)| name.eq_ignore_ascii_case(b"retry-after"))
-            .and_then(|(_, value)| wire::retry_after_seconds(value));
-    }
-    raw
+        )
 }
 
 /// The non-standard overload status a provider sends as its overloaded signal.

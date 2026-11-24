@@ -10,7 +10,7 @@ pub struct GeminiJsonArrayFramer {
     started: bool,
     /// Set once `finish` has emitted the closing `]`, so a second `finish` is a no-op.
     finished: bool,
-    /// Abandon the stream if the reassembly buffer grows past the cap with no complete frame.
+    /// Abandon the stream on a malformed data frame or when reassembly grows past the cap.
     aborted: bool,
 }
 
@@ -41,24 +41,7 @@ impl GeminiJsonArrayFramer {
         self.frames.push(chunk);
         let mut out: Vec<u8> = Vec::new();
         while let Some(frame) = self.frames.next_frame() {
-            let Some((_event_type, data_str)) = parse_sse_frame(frame) else {
-                continue;
-            };
-            if data_str.is_empty() || data_str == crate::codec::dialect::SSE_DONE_SENTINEL {
-                continue;
-            }
-            let Ok(data) = crate::codec::json::legacy::parse_str::<serde_json::Value>(&data_str)
-            else {
-                self.aborted = true;
-                break;
-            };
-            if self.started {
-                out.push(b',');
-            } else {
-                out.push(b'[');
-                self.started = true;
-            }
-            if serde_json::to_writer(&mut out, &data).is_err() {
+            if write_array_frame(frame, &mut self.started, &mut out).is_err() {
                 self.aborted = true;
                 break;
             }
@@ -79,15 +62,22 @@ impl GeminiJsonArrayFramer {
         }
         let buffer = self.frames.buffer();
         let pending = &buffer[buffer.len() - self.frames.pending()..];
-        if self.aborted || pending.iter().any(|byte| !byte.is_ascii_whitespace()) {
-            return self.finish_with_error(500, GRPC_INTERNAL, "Internal error encountered.");
+        let mut out = Vec::new();
+        if !self.aborted && crate::codec::dialect::sse_ends_in_final_blank_cr(pending) {
+            self.aborted = write_array_frame(pending, &mut self.started, &mut out).is_err();
+        } else if pending.iter().any(|byte| !byte.is_ascii_whitespace()) {
+            self.aborted = true;
         }
-        self.finished = true;
-        if self.started {
-            b"]".to_vec()
+        if self.aborted {
+            out.extend(self.finish_with_error(500, GRPC_INTERNAL, "Internal error encountered."));
         } else {
-            b"[]".to_vec()
+            self.finished = true;
+            if !self.started {
+                out.push(b'[');
+            }
+            out.push(b']');
         }
+        out
     }
 
     /// Close the array when this framer sits downstream of a cross-protocol [`StreamTranslate`]
@@ -131,6 +121,23 @@ impl GeminiJsonArrayFramer {
         out.push(b']');
         out
     }
+}
+
+/// Write one complete SSE event as an array member, ignoring keepalives and the done marker.
+fn write_array_frame(frame: &[u8], started: &mut bool, out: &mut Vec<u8>) -> Result<(), ()> {
+    let Some((_event_type, data_str)) =
+        crate::codec::dialect::parse_sse_frame_checked(frame).map_err(|_| ())?
+    else {
+        return Ok(());
+    };
+    if data_str.is_empty() || data_str == crate::codec::dialect::SSE_DONE_SENTINEL {
+        return Ok(());
+    }
+    let data =
+        crate::codec::json::legacy::parse_str::<serde_json::Value>(&data_str).map_err(|_| ())?;
+    out.push(if *started { b',' } else { b'[' });
+    *started = true;
+    serde_json::to_writer(out, &data).map_err(|_| ())
 }
 
 /// The in-band `{"error":{"code","message","status"}}` element (`google.rpc.Status`), written

@@ -28,8 +28,7 @@ pub enum VectorData {
     Base64(String),
 }
 
-/// The input to embed: text only. Readers refuse token-array and image input, so the IR carries
-/// no such variant; anything exotic (Cohere v2 `inputs` mixed content) rides `extra`.
+/// The neutral embeddings input carries text. Cohere mixed-content `inputs` have no IR representation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EmbInput {
     Text(Vec<String>),
@@ -41,6 +40,26 @@ impl Default for EmbInput {
     }
 }
 
+/// Ingress information needed to check whether an embeddings request can cross a dialect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EmbeddingsOrigin {
+    #[default]
+    Other,
+    Gemini {
+        mixed_task_types: bool,
+    },
+    Cohere {
+        invalid_encoding: bool,
+    },
+}
+
+const GEMINI_COHERE_ROLES: &[(&str, &str)] = &[
+    ("RETRIEVAL_QUERY", "search_query"),
+    ("RETRIEVAL_DOCUMENT", "search_document"),
+    ("CLASSIFICATION", "classification"),
+    ("CLUSTERING", "clustering"),
+];
+
 /// Embeddings request IR — the superset over all four providers.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct EmbeddingsReq {
@@ -48,6 +67,7 @@ pub struct EmbeddingsReq {
     pub input: EmbInput,
     pub input_type: Option<String>,
     pub task_type: Option<String>,
+    pub origin: EmbeddingsOrigin,
     pub title: Option<String>,
     pub dimensions: Option<u32>,
     pub encoding_formats: Vec<EncFmt>,
@@ -57,6 +77,32 @@ pub struct EmbeddingsReq {
     pub user: Option<String>,
     pub priority: Option<i32>,
     pub extra: SourceScopedExtra,
+}
+
+impl EmbeddingsReq {
+    pub(crate) fn cohere_input_type(&self) -> Option<&str> {
+        self.input_type.as_deref().or_else(|| {
+            if !matches!(self.origin, EmbeddingsOrigin::Gemini { .. }) {
+                return None;
+            }
+            let role = self.task_type.as_deref()?;
+            GEMINI_COHERE_ROLES
+                .iter()
+                .find_map(|&(gemini, cohere)| (gemini == role).then_some(cohere))
+        })
+    }
+
+    pub(crate) fn gemini_task_type(&self) -> Option<&str> {
+        self.task_type.as_deref().or_else(|| {
+            if !matches!(self.origin, EmbeddingsOrigin::Cohere { .. }) {
+                return None;
+            }
+            let role = self.input_type.as_deref()?;
+            GEMINI_COHERE_ROLES
+                .iter()
+                .find_map(|&(gemini, cohere)| (cohere == role).then_some(gemini))
+        })
+    }
 }
 
 /// The embeddings family's walk, this IR's answer to [`crate::sdk::ir::facts::IrFacts`], the
@@ -111,10 +157,14 @@ pub struct EmbeddingsResp {
     pub object_kind: Option<String>,
     pub embeddings: Vec<EmbeddingItem>,
     pub input_echo: Option<Vec<String>>,
-    /// The caller asked for one embedding per request of a batch (Gemini `:batchEmbedContents`,
-    /// whose body is `requests[]`): its dialect answers them as one list, in request order.
-    pub batched: bool,
+    /// Original Gemini `:batchEmbedContents` request count. The response must contain one
+    /// embedding per request, in request order.
+    pub gemini_batch_count: Option<usize>,
     pub usage: Option<TokenUsage>,
+    /// The source's stated token total, independent of its itemized prompt.
+    pub stated_token_total: crate::codec::ir::StatedTokenTotal,
+    /// Whether the reported prompt count was unreadable. None means only billing was supplied.
+    pub prompt_count_refused: Option<bool>,
     pub extra: SourceScopedExtra,
 }
 

@@ -965,7 +965,7 @@ fn write_block_image_url_sentinel_emits_native_url_source() {
         cache_control: None,
         detail: None,
     };
-    let out = ser(&write_block(&block));
+    let out = wrote(|list| put_block(list.item(), &block));
     assert_eq!(out.get("type").and_then(|t| t.as_str()), Some("image"));
     let source = out.get("source").expect("source present");
     assert_eq!(
@@ -1000,7 +1000,7 @@ fn write_block_real_base64_image_unchanged() {
         cache_control: None,
         detail: None,
     };
-    let out = ser(&write_block(&block));
+    let out = wrote(|list| put_block(list.item(), &block));
     let source = out.get("source").expect("source present");
     assert_eq!(source.get("type").and_then(|t| t.as_str()), Some("base64"));
     assert_eq!(
@@ -1029,7 +1029,7 @@ fn cache_control_on_image_and_thinking_blocks_round_trips() {
         ),
         other => panic!("expected Image, got {other:?}"),
     }
-    let img_out = ser(&write_block(&ir_img));
+    let img_out = wrote(|list| put_block(list.item(), &ir_img));
     assert_eq!(
         img_out.get("cache_control"),
         Some(&serde_json::json!({"type": "ephemeral"})), // golden wire-contract literal (kept bare on purpose)
@@ -1050,7 +1050,7 @@ fn cache_control_on_image_and_thinking_blocks_round_trips() {
         ),
         other => panic!("expected Thinking, got {other:?}"),
     }
-    let think_out = ser(&write_block(&ir_think));
+    let think_out = wrote(|list| put_block(list.item(), &ir_think));
     assert_eq!(
         think_out.get("cache_control"),
         Some(&serde_json::json!({"type": "ephemeral"})), // golden wire-contract literal (kept bare on purpose)
@@ -1082,7 +1082,7 @@ fn read_block_url_image_source_round_trips_via_sentinel() {
         other => panic!("expected IrBlock::Image(Url), got {other:?}"),
     }
 
-    let out = ser(&write_block(&ir));
+    let out = wrote(|list| put_block(list.item(), &ir));
     let source = out.get("source").expect("source present");
     assert_eq!(source.get("type").and_then(|t| t.as_str()), Some("url"));
     assert_eq!(
@@ -1463,7 +1463,7 @@ fn write_message_drops_unsigned_thinking_block() {
             },
         ],
     };
-    let out = ser(&write_message(&msg, None, &[]));
+    let out = wrote(|list| put_message(list.item(), &msg, None, &[]));
     let content = out
         .get("content")
         .and_then(|c| c.as_array())
@@ -1519,7 +1519,7 @@ fn write_message_emits_empty_array_when_all_blocks_dropped() {
             },
         ],
     };
-    let out = ser(&write_message(&msg, None, &[]));
+    let out = wrote(|list| put_message(list.item(), &msg, None, &[]));
     let content = out.get("content").expect("content key present");
     assert!(
         !content.is_string(),
@@ -1548,7 +1548,7 @@ fn write_message_emits_array_for_surviving_block() {
             refusal: false,
         }],
     };
-    let out = ser(&write_message(&msg, None, &[]));
+    let out = wrote(|list| put_message(list.item(), &msg, None, &[]));
     let arr = out
         .get("content")
         .and_then(|c| c.as_array())
@@ -2308,7 +2308,7 @@ fn write_message_system_role_does_not_emit_system() {
             refusal: false,
         }],
     };
-    let out = ser(&write_message(&msg, None, &[]));
+    let out = wrote(|list| put_message(list.item(), &msg, None, &[]));
     assert_ne!(
         out.get("role").and_then(|r| r.as_str()),
         Some("system"),
@@ -2522,17 +2522,14 @@ fn test_clamp_temperature_for_anthropic_passes_through_non_finite() {
 }
 
 #[test]
-fn test_anthropic_reader_max_tokens_zero_yields_none() {
+fn anthropic_reader_preserves_explicit_zero_max_tokens() {
     let wire = serde_json::json!({
         "model": "claude-3-5-sonnet",
         "max_tokens": 0,
         "messages": [{"role": "user", "content": "hi"}]
     });
     let ir = AnthropicReader.read_request(&wire).expect("read_request");
-    assert_eq!(
-        ir.max_tokens, None,
-        "max_tokens: 0 must be treated as absent (None), matching the sibling readers"
-    );
+    assert_eq!(ir.max_tokens, Some(0));
 
     let wire_ok = serde_json::json!({
         "model": "claude-3-5-sonnet",
@@ -2968,7 +2965,7 @@ fn thinking_block_roundtrips_with_signature() {
         other => panic!("expected IrBlock::Thinking, got {other:?}"),
     }
 
-    let out = ser(&write_block(&block));
+    let out = wrote(|list| put_block(list.item(), &block));
     assert_eq!(out.get("type").and_then(|t| t.as_str()), Some("thinking"));
     assert_eq!(
         out.get("thinking").and_then(|t| t.as_str()),
@@ -3249,7 +3246,7 @@ fn anthropic_citations_roundtrip_byte_exact_all_variants() {
     );
 
     assert!(citations.iter().all(|c| c.raw.is_some()));
-    let wire = ser(&write_block(&ir));
+    let wire = wrote(|list| put_block(list.item(), &ir));
     assert_eq!(
         wire, block,
         "Anthropic citations must round-trip byte-exact via raw"
@@ -3278,7 +3275,7 @@ fn anthropic_writes_web_search_citation_from_neutral_fields() {
         }],
         refusal: false,
     };
-    let wire = ser(&write_block(&block));
+    let wire = wrote(|list| put_block(list.item(), &block));
     let c = wire
         .pointer("/citations/0")
         .expect("citation must be emitted");
@@ -3313,7 +3310,7 @@ fn anthropic_empty_citations_text_block_unaffected() {
         citations: Vec::new(),
         refusal: false,
     };
-    let wire = ser(&write_block(&block));
+    let wire = wrote(|list| put_block(list.item(), &block));
     assert!(
         wire.get("citations").is_none(),
         "no citations key for an empty-citations block; got {wire}"
@@ -3415,7 +3412,7 @@ fn cache_control_on_tool_use_block_round_trips() {
         other => panic!("expected ToolUse, got {other:?}"),
     }
 
-    let out = ser(&write_block(&ir));
+    let out = wrote(|list| put_block(list.item(), &ir));
     assert_eq!(
         out.pointer("/cache_control/type").and_then(|t| t.as_str()),
         Some("ephemeral"), // golden wire-contract literal (kept bare on purpose)
@@ -3452,7 +3449,7 @@ fn cache_control_on_tool_result_block_round_trips() {
         }
         other => panic!("expected ToolResult, got {other:?}"),
     }
-    let out = ser(&write_block(&ir));
+    let out = wrote(|list| put_block(list.item(), &ir));
     assert_eq!(
         out.pointer("/cache_control/type").and_then(|t| t.as_str()),
         Some("ephemeral"), // golden wire-contract literal (kept bare on purpose)
@@ -3477,7 +3474,7 @@ fn cache_control_on_tool_definition_round_trips() {
         ir.cache_control.is_some(),
         "cache_control on a tool definition must be captured in IrTool"
     );
-    let out = ser(&write_tool(&ir).expect("a function tool always projects"));
+    let out = wrote(|list| put_tool(list, &ir));
     assert_eq!(
         out.pointer("/cache_control/type").and_then(|t| t.as_str()),
         Some("ephemeral"), // golden wire-contract literal (kept bare on purpose)
@@ -3592,7 +3589,7 @@ fn write_message_keeps_redacted_thinking_block() {
             },
         ],
     };
-    let out = ser(&write_message(&msg, None, &[]));
+    let out = wrote(|list| put_message(list.item(), &msg, None, &[]));
     let content = out
         .get("content")
         .and_then(|c| c.as_array())

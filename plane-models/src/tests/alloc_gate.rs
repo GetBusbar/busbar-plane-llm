@@ -195,17 +195,17 @@ fn resolving_every_dialect_by_name_adds_no_allocation_overhead() {
             .and_then(crate::codec::protocol::ProtocolDecl::dialect)
             .unwrap_or_else(|| panic!("{name} declares a codec"));
 
-        let mut body = tree::shared(body);
-        let _ = codec.rewrite_model_if_needed(&mut body, "m");
-        let _ = writer.rewrite_model_if_needed(&mut body, "m");
+        let body = tree::shared(body);
+        let _ = codec.requested_candidate_count(&body);
+        let _ = writer.requested_candidate_count(&body);
         let direct = count_forward_allocations(|| {
-            let _ = writer.rewrite_model_if_needed(&mut body, "m");
+            let _ = writer.requested_candidate_count(&body);
         });
         let resolved = count_forward_allocations(|| {
             let codec = decl_of(name)
                 .and_then(crate::codec::protocol::ProtocolDecl::dialect)
                 .expect("declared");
-            let _ = codec.rewrite_model_if_needed(&mut body, "m");
+            let _ = codec.requested_candidate_count(&body);
         });
         assert_eq!(
             resolved, direct,

@@ -8,6 +8,9 @@
 
 use crate::codec::dialect::ir_parse_error;
 use crate::codec::ir::{IrStreamEvent, IrUsage};
+use crate::codec::ir_encode::{
+    ascii_lower, openai_file_data, ASCII_LOWER_MAX, AUDIO_WAV, FORMAT_MP3,
+};
 use crate::codec::keys;
 use busbar_contract::http::StatusCode;
 
@@ -29,9 +32,15 @@ use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter, StreamFraming
 #[path = "map.gen.rs"]
 mod map;
 pub mod handler;
+mod provider;
 mod reader;
+pub(super) mod routes;
 pub(crate) mod slots;
+mod stream_tools;
 mod writer;
+
+pub(crate) use reader::{read_native_stream_error, read_native_stream_usage, read_stream_done};
+pub(crate) use stream_tools::StreamTools;
 
 /// Build this dialect's wire codec (a fresh instance per resolution).
 pub fn protocol() -> Protocol {
@@ -87,6 +96,11 @@ fn residual_claims(path: &str) -> Option<crate::codec::protocol::ClaimStrength> 
 
 /// OpenAI's protocol declaration.
 pub const DECL: ProtocolDecl = ProtocolDecl {
+    provider: &provider::PROVIDER,
+    projection: crate::codec::ir::projection::Projection {
+        alternate_cap: Some("max_completion_tokens"),
+        ..crate::codec::ir::projection::MESSAGES
+    },
     name: VENDOR_NAME,
     codec: dialect_codec!(VENDOR_NAME),
     handler: Some(&handler::OpenAiRequestHandler),
@@ -129,6 +143,7 @@ pub const DECL: ProtocolDecl = ProtocolDecl {
     has_native_path_not_found: false,
     egress_stream_accept: crate::codec::protocol::TEXT_EVENT_STREAM,
     models_list_envelope: Some(models_list_envelope),
+    model_object: Some(model_object),
     claims: Some(claims),
     residual_claims: Some(residual_claims),
 
@@ -165,7 +180,7 @@ const MAX_OPEN_TOOLS: usize = crate::codec::dialect::MAX_OPEN_TOOL_CALLS;
 /// the IR's additive cache read and cache write, as on Responses (owner LEDGER-100: every count a
 /// provider reports is ledgered under its own class; OpenAI bills a write at its own rate). A TTL
 /// partition of the write meters by TTL through the shared Responses rule
-/// ([`crate::codec::openai_responses::cache_writes`]).
+/// ([`crate::codec::ir::cache_writes`]).
 const USAGE: &[UsageCount] = &[
     (
         CountSlot::CacheWrite30m,
@@ -224,8 +239,8 @@ const USAGE: &[UsageCount] = &[
 ];
 
 /// Chat's cache slices: `prompt_tokens_details` slices of `prompt_tokens`.
-const CACHE_WRITE_SLICES: crate::codec::openai_responses::cache_writes::CacheWriteSlices =
-    crate::codec::openai_responses::cache_writes::CacheWriteSlices {
+const CACHE_WRITE_SLICES: crate::codec::ir::cache_writes::CacheWriteSlices =
+    crate::codec::ir::cache_writes::CacheWriteSlices {
         details: PROMPT_TOKENS_DETAILS,
         total: PROMPT_TOKENS,
         partition_refusal: "OpenAI Chat cache write partition is missing, invalid, or inconsistent",
@@ -243,18 +258,15 @@ fn read_openai_usage(
     tier: Option<&serde_json::Value>,
 ) -> Result<crate::codec::ir::IrUsage, IrError> {
     let mut ir = crate::codec::usage_count::read_usage(VENDOR_NAME, usage, USAGE)?;
-    crate::codec::openai_responses::cache_writes::normalize(&CACHE_WRITE_SLICES, usage, &mut ir);
+    crate::codec::ir::cache_writes::normalize(&CACHE_WRITE_SLICES, usage, &mut ir);
 
-    ir.detail.usage_identity_note = (!crate::codec::usage_count::refused_any(usage, USAGE))
-        .then(|| {
-            crate::codec::usage_count::stated_total_note(
-                VENDOR_NAME,
-                OPENAI_USAGE_IDENTITY,
-                usage.and_then(|u| u.get(keys::TOTAL_TOKENS)),
-                &mut ir,
-            )
-        })
-        .flatten();
+    ir.detail.usage_identity_note = crate::codec::usage_count::stated_total_note_if(
+        VENDOR_NAME,
+        OPENAI_USAGE_IDENTITY,
+        usage.and_then(|u| u.get(keys::TOTAL_TOKENS)),
+        &mut ir,
+        !crate::codec::usage_count::refused_any(usage, USAGE),
+    );
     ir.detail.service_tier = crate::codec::carry::read_word(map::WORDS_SERVED_TIER, tier);
     ir.detail.by_modality = usage.and_then(read_by_modality);
     Ok(ir)
@@ -296,7 +308,7 @@ const DEFAULT_MODEL: &str = crate::codec::dialect::FALLBACK_MODEL;
 /// `max_completion_tokens` into the one IR `max_tokens`, but o1/o3 reasoning models reject
 /// `max_tokens`, so the source spelling is recorded in `extra` for the writer to re-emit on a
 /// same-protocol passthrough.
-const MAX_COMPLETION_TOKENS_SENTINEL: &str = "__busbar_max_completion_tokens";
+pub(crate) const MAX_COMPLETION_TOKENS_SENTINEL: &str = "__busbar_max_completion_tokens";
 
 /// Sentinel key parking per-message provider-specific fields no typed IR models (an assistant
 /// turn's `audio` reference, legacy `function_call`, future keys), as an object keyed by IR-message
@@ -365,7 +377,6 @@ const CATEGORIES: &str = "categories";
 const CATEGORY_SCORES: &str = "category_scores";
 const CATEGORY_APPLIED_INPUT_TYPES: &str = "category_applied_input_types";
 const FILE: &str = "file";
-const AUDIO_WAV: &str = "audio/wav";
 const PROMPT_TOKENS_DETAILS: &str = "prompt_tokens_details";
 const COMPLETION_TOKENS: &str = "completion_tokens";
 const COMPLETION_TOKENS_DETAILS: &str = "completion_tokens_details";
@@ -373,13 +384,25 @@ const AUDIO_TOKENS: &str = "audio_tokens";
 const ACCEPTED_PREDICTION_TOKENS: &str = "accepted_prediction_tokens";
 const REJECTED_PREDICTION_TOKENS: &str = "rejected_prediction_tokens";
 const AUDIO: &str = "audio";
-const FORMAT_MP3: &str = "mp3";
 const CHOICES: &str = "choices";
 const MAX_COMPLETION_TOKENS: &str = "max_completion_tokens";
 const FUNCTIONS: &str = "functions";
 const REASONING_EFFORT: &str = "reasoning_effort";
 const REASONING_CONTENT: &str = "reasoning_content";
 const SYSTEM_FINGERPRINT: &str = "system_fingerprint";
+
+/// The first supplied Chat output cap in the dialect's legacy-first order.
+pub(crate) fn output_cap(
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> Option<(&'static str, u64)> {
+    [keys::MAX_TOKENS, MAX_COMPLETION_TOKENS]
+        .into_iter()
+        .find_map(|key| {
+            let value = object.get(key).filter(|value| !value.is_null())?;
+            Some((key, value))
+        })
+        .and_then(|(key, value)| value.as_u64().map(|limit| (key, limit)))
+}
 
 /// The `model` to emit: the upstream value, else [`DEFAULT_MODEL`], so the required `model` field
 /// is never omitted.
@@ -426,7 +449,16 @@ fn read_openai_response_format(
             crate::codec::ir::IrResponseFormat::from_json_schema_members(o.get(keys::JSON_SCHEMA)),
         ),
 
-        Some(_) => Some(crate::codec::ir::IrResponseFormat::bare(true, None)),
+        Some(RESP_FORMAT_JSON_OBJECT) => Some(crate::codec::ir::IrResponseFormat::bare(true, None)),
+        Some(_) => {
+            crate::codec::drops::writer_drop!(
+                crate::codec::drops::wire(keys::RESPONSE_FORMAT),
+                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                [],
+                "dropping unrecognized OpenAI response_format type during translation"
+            );
+            None
+        }
         None => None,
     }
 }
@@ -471,18 +503,23 @@ const STREAM_ERR_CODE_RATE_LIMIT: &str = "rate_limit_exceeded";
 
 /// Breaker class for an inline mid-stream `{"error":{...}}` chunk, from `error.code` / `error.type`.
 fn stream_inline_error_class(error_type: Option<&str>, code: Option<&str>) -> StatusClass {
-    let signal = code.filter(|c| !c.is_empty()).or(error_type);
-    match signal {
-        Some(crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH) => StatusClass::ContextLength,
-        Some(STREAM_ERR_CODE_RATE_LIMIT) | Some(ERR_TYPE_RATE_LIMIT) => StatusClass::RateLimit,
-        Some(ERR_TYPE_INSUFFICIENT_QUOTA) => StatusClass::Billing,
-        Some(ERR_TYPE_AUTHENTICATION) | Some(ERR_TYPE_PERMISSION) => StatusClass::Auth,
-        Some(ERR_TYPE_OVERLOADED) => StatusClass::Overloaded,
-        Some(ERR_TYPE_INVALID_REQUEST) | Some(ERR_TYPE_NOT_FOUND) => StatusClass::ClientError,
-        Some(ERR_TYPE_SERVER_ERROR) => StatusClass::ServerError,
-        Some(_unrecognized) => StatusClass::ServerError,
-        None => StatusClass::ServerError,
-    }
+    let recognized = |signal: &str| {
+        Some(match signal {
+            crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH => StatusClass::ContextLength,
+            STREAM_ERR_CODE_RATE_LIMIT | ERR_TYPE_RATE_LIMIT => StatusClass::RateLimit,
+            ERR_TYPE_INSUFFICIENT_QUOTA => StatusClass::Billing,
+            crate::codec::dialect::CODE_INVALID_API_KEY
+            | ERR_TYPE_AUTHENTICATION
+            | ERR_TYPE_PERMISSION => StatusClass::Auth,
+            ERR_TYPE_OVERLOADED => StatusClass::Overloaded,
+            ERR_TYPE_INVALID_REQUEST | ERR_TYPE_NOT_FOUND => StatusClass::ClientError,
+            ERR_TYPE_SERVER_ERROR => StatusClass::ServerError,
+            _ => return None,
+        })
+    };
+    code.and_then(recognized)
+        .or_else(|| error_type.and_then(recognized))
+        .unwrap_or(StatusClass::ServerError)
 }
 
 /// OpenAI reader implementation.
@@ -555,25 +592,14 @@ fn media_part_from_ir(
 /// `{wav, mp3}` enum.
 fn openai_audio_input_format(media_type: &str) -> Option<&'static str> {
     let mut buf = [0u8; ASCII_LOWER_MAX];
-    match ascii_lower(media_type, &mut buf)? {
+    let essence = crate::codec::ir::media_type_essence(media_type);
+    match ascii_lower(essence, &mut buf)? {
         keys::AUDIO_MPEG | "audio/mp3" | "audio/mpeg3" | "audio/x-mpeg-3" => Some(FORMAT_MP3),
         AUDIO_WAV | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" | "audio/x-pn-wav" => {
             Some(keys::WAV)
         }
         _ => None,
     }
-}
-
-/// The longest word [`ascii_lower`] folds; every mime and extension this dialect matches is shorter.
-const ASCII_LOWER_MAX: usize = 32;
-
-/// `word` ASCII-lowercased into `buf` (the bytes `str::to_ascii_lowercase` yields, without a heap
-/// copy), or `None` when it is longer than the buffer and so matches no listed word.
-fn ascii_lower<'b>(word: &str, buf: &'b mut [u8; ASCII_LOWER_MAX]) -> Option<&'b str> {
-    let out = buf.get_mut(..word.len())?;
-    out.copy_from_slice(word.as_bytes());
-    out.make_ascii_lowercase();
-    std::str::from_utf8(out).ok()
 }
 
 /// The Chat content-part kinds this reader models.
@@ -593,16 +619,6 @@ const REQUEST_BLOCKS: &[crate::codec::drops::Blocks] = &[crate::codec::drops::Bl
     modelled: PART_KINDS,
     companions: &[],
 }];
-
-/// How this dialect spells each IR content-block kind (a dropped block's warn names it so).
-const IR_BLOCK_KINDS: &[(&str, &str)] = &[
-    (crate::codec::drops::kind::TEXT, "type=text"),
-    (crate::codec::drops::kind::IMAGE, "type=image_url"),
-    (crate::codec::drops::kind::DOCUMENT, "type=file"),
-    (crate::codec::drops::kind::AUDIO, "type=input_audio"),
-    (crate::codec::drops::kind::TOOL_USE, "tool_calls[]"),
-    (crate::codec::drops::kind::TOOL_RESULT, "role=tool"),
-];
 
 /// The IR request members the reader carries by code from a path no map-file row names (how a drop
 /// of one is named by the caller's wire path).
@@ -757,18 +773,7 @@ fn read_openai_block(block_val: &serde_json::Value) -> Result<crate::codec::ir::
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
             {
-                Some(data_uri)
-                    if data_uri.starts_with("data:")
-                        || data_uri.starts_with("https://")
-                        || data_uri.starts_with("http://") =>
-                {
-                    super::ir_encode::parse_image_url(data_uri)
-                }
-
-                Some(bare_base64) => crate::codec::ir::IrImageSource::Base64 {
-                    media_type: file_media_type_from_name(name.as_deref()).to_string(),
-                    data: bare_base64.to_string(),
-                },
+                Some(data) => openai_file_data(data, name.as_deref()),
                 None => {
                     let file_id = file_obj
                         .get(keys::FILE_ID)
@@ -814,37 +819,6 @@ fn read_openai_block(block_val: &serde_json::Value) -> Result<crate::codec::ir::
 
         _ => Err(ir_parse_error()),
     }
-}
-
-/// The media type of a bare-base64 `file.file_data` payload, from its `filename` extension;
-/// `application/octet-stream` when there is none or it is unlisted (no type is invented).
-fn file_media_type_from_name(name: Option<&str>) -> &'static str {
-    let mut buf = [0u8; ASCII_LOWER_MAX];
-    let ext = match name.and_then(|n| n.rsplit_once('.')) {
-        Some((_, e)) => match ascii_lower(e, &mut buf) {
-            Some(e) => e,
-            None => return keys::APPLICATION_OCTET_STREAM,
-        },
-        None => "",
-    };
-    const CHAT_MEDIA_TYPES: &[(&str, &str)] = &[
-        ("htm", "text/html"),
-        ("json", "application/json"),
-        ("xml", "application/xml"),
-        ("jpg", keys::IMAGE_JPEG),
-        ("jpeg", keys::IMAGE_JPEG),
-        (keys::WAV, AUDIO_WAV),
-        (FORMAT_MP3, keys::AUDIO_MPEG),
-    ];
-    crate::codec::dialect::media_type(
-        &[
-            crate::codec::dialect::DOCUMENT_MEDIA_TYPES,
-            crate::codec::dialect::IMAGE_MEDIA_TYPES,
-            CHAT_MEDIA_TYPES,
-        ],
-        ext,
-    )
-    .unwrap_or(keys::APPLICATION_OCTET_STREAM)
 }
 
 /// Read an OpenAI-format tool from JSON.
@@ -1061,6 +1035,12 @@ impl StreamFraming for OpenAiStreamFraming {
             None => SameProtoEdit::Keep,
         }
     }
+
+    /// A caller that asked for its usage reads every frame as sent; one that did not has the usage
+    /// busbar asked for on its behalf stripped, frame by frame.
+    fn same_proto_edits(&self) -> bool {
+        !self.client_include_usage
+    }
 }
 
 impl OpenAiStreamFraming {
@@ -1209,19 +1189,6 @@ struct OpenAiStream {
     /// true}`). Their deltas are written as `delta.refusal`, not `delta.content`; the wire has no
     /// block frame to carry the flag, so the writer remembers it.
     refusal_blocks: std::collections::BTreeSet<usize>,
-    /// Character coordinates only, retained after close for late citations. The usual single
-    /// text block lives inline; additional anchors share the MAX_STREAM_BLOCKS lifetime bound.
-    text_chars: usize,
-    text_overflowed: bool,
-    first_text: Option<(usize, ChatTextAnchor)>,
-    other_text: std::collections::BTreeMap<usize, ChatTextAnchor>,
-}
-
-#[derive(Clone, Copy)]
-struct ChatTextAnchor {
-    start: usize,
-    end: usize,
-    contiguous: bool,
 }
 
 /// Test-only value-namespace constructor for [`OpenAiWriter`]: a `const` and a struct may
@@ -1239,10 +1206,6 @@ impl OpenAiWriter {
             stream: StreamCell::new(OpenAiStream {
                 chunk_id: None,
                 refusal_blocks: std::collections::BTreeSet::new(),
-                text_chars: 0,
-                text_overflowed: false,
-                first_text: None,
-                other_text: std::collections::BTreeMap::new(),
             }),
         }
     }
@@ -1271,65 +1234,6 @@ impl OpenAiWriter {
         let id = mint()?;
         stream.chunk_id = Some(id.clone());
         Ok(id)
-    }
-
-    fn record_text_delta(&self, index: usize, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        let mut stream = self.stream.lock();
-        if stream.refusal_blocks.contains(&index) || stream.text_overflowed {
-            return;
-        }
-        let start = stream.text_chars;
-        let Some(end) = start
-            .checked_add(text.chars().count())
-            .filter(|&n| n <= i64::MAX as usize)
-        else {
-            stream.text_overflowed = true;
-            return;
-        };
-        stream.text_chars = end;
-        let new = ChatTextAnchor {
-            start,
-            end,
-            contiguous: true,
-        };
-        if stream.first_text.is_none() {
-            stream.first_text = Some((index, new));
-            return;
-        }
-        let anchor = if stream
-            .first_text
-            .as_ref()
-            .is_some_and(|(first, _)| *first == index)
-        {
-            stream.first_text.as_mut().map(|(_, anchor)| anchor)
-        } else if stream.other_text.contains_key(&index) {
-            stream.other_text.get_mut(&index)
-        } else if stream.other_text.len() < crate::codec::ir::MAX_STREAM_BLOCKS - 1 {
-            stream.other_text.insert(index, new);
-            return;
-        } else {
-            return;
-        };
-        if let Some(anchor) = anchor {
-            anchor.contiguous &= anchor.end == start;
-            anchor.end = end;
-        }
-    }
-
-    fn text_anchor(&self, index: usize) -> Option<ChatTextAnchor> {
-        let stream = self.stream.lock();
-        if stream.text_overflowed || stream.refusal_blocks.contains(&index) {
-            return None;
-        }
-        stream
-            .first_text
-            .filter(|(first, _)| *first == index)
-            .map(|(_, anchor)| anchor)
-            .or_else(|| stream.other_text.get(&index).copied())
-            .filter(|anchor| anchor.contiguous)
     }
 
     /// Remember that the text block at `index` is a refusal (IR-02).

@@ -23,6 +23,7 @@ const SEAM: Seam<'static> = Seam {
 
 pub(super) fn prep(ingress: &str) -> EgressPrep {
     EgressPrep {
+        ingress_audio_translation: false,
         ingress_protocol: crate::codec::decl_of(ingress)
             .expect("known fixture dialect")
             .name,
@@ -431,18 +432,23 @@ fn gemini_request_drops_name_the_wire_path() {
 
 #[test]
 fn bedrock_request_drops_name_the_wire_path() {
+    let search_result = json!({"searchResult": {
+        "source": "https://example.com/policy",
+        "title": "Policy",
+        "content": [{"text": "Keep the receipt."}]
+    }});
     request_drops(
         "bedrock",
         "openai",
         json!({"messages": [{"role": "user", "content": [
-                {"text": "hi"}, {"guardContent": {"text": {"text": "g"}}}
+                {"text": "hi"}, {"guardContent": {"text": {"text": "g"}}}, search_result.clone()
             ]}],
             "guardrailConfig": {"guardrailIdentifier": "g", "guardrailVersion": "1"},
             "inferenceConfig": {"maxTokens": 5, "temperature": 0.2}}),
-        json!({"messages": [{"role": "user", "content": [{"text": "hi"}]}],
+        json!({"messages": [{"role": "user", "content": [{"text": "hi"}, search_result]}],
             "inferenceConfig": {"maxTokens": 5, "temperature": 0.2}}),
         &["guardrailConfig", "messages[].content[].guardContent"],
-        &["inferenceConfig"],
+        &["inferenceConfig", "messages[].content[].searchResult"],
     );
 }
 
@@ -499,6 +505,7 @@ fn answer(egress: &str, ingress: &str, body: &Value) -> (String, Vec<String>, Di
         now_s: 1,
         elapsed_ms: None,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+        keeps_output: false,
     };
     let bytes = tree::bytes(body);
     let (cap, cap_subscriber) = warnings();

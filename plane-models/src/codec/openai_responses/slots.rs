@@ -231,11 +231,17 @@ pub(super) fn read_hosted_tool(
         return None;
     }
     let kind = tool.member(keys::TYPE)?.str()?;
-    if kind.is(keys::WEB_SEARCH) || kind.is("web_search_preview") {
+    let responses_version = ["web_search_2025_08_26", "web_search_preview_2025_03_11"]
+        .into_iter()
+        .find(|version| kind.is(version));
+    if kind.is(keys::WEB_SEARCH) || kind.is("web_search_preview") || responses_version.is_some() {
         members_within(tool, &WEB_SEARCH_KEYS, sc)?;
         let [filters, location, size] =
             tool.pick([FILTERS, keys::USER_LOCATION, keys::SEARCH_CONTEXT_SIZE]);
-        let mut search = crate::codec::ir::IrWebSearch::default();
+        let mut search = crate::codec::ir::IrWebSearch {
+            responses_version,
+            ..Default::default()
+        };
         if let Some(filters) = filters.filter(|f| !f.is_null()) {
             if !filters.is_object() {
                 return None;
@@ -338,7 +344,10 @@ pub(super) fn write_hosted_tool(tool: &crate::codec::ir::IrHostedTool, arr: &mut
             if let Some(size) = search.search_context_size {
                 obj.str(keys::SEARCH_CONTEXT_SIZE, size.as_str());
             }
-            obj.str(keys::TYPE, keys::WEB_SEARCH);
+            obj.str(
+                keys::TYPE,
+                search.responses_version.unwrap_or(keys::WEB_SEARCH),
+            );
             if let Some(location) = &search.user_location {
                 if let Some(mut loc) = obj.obj(keys::USER_LOCATION) {
                     let words = [

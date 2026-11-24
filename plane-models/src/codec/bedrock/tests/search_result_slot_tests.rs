@@ -32,6 +32,7 @@ fn prepare(req: &mut crate::codec::ir::IrRequest, ingress: &'static str, max_tok
     crate::codec::chat_handle::chat_prepare_for_egress(
         req,
         &crate::codec::egress_prep::EgressPrep {
+            ingress_audio_translation: false,
             thought_signature_fill: false,
             ingress_protocol: ingress,
             egress_requires_max_tokens: max_tokens,
@@ -62,26 +63,38 @@ fn bedrock_body() -> Value {
         "messages": [
             {"role": "user", "content": [
                 {"text": "what is the refund window?"},
-                converse_search_result(&["Refunds within 30 days.", "Receipts required."], true)
+                converse_search_result(&["Refunds within 30 days.\nRead the policy.", "Étude 🧾"], true)
             ]},
             {"role": "assistant", "content": [
+                {"citationsContent": {
+                    "content": [{"text": "The second part has a citation."}],
+                    "citations": [{
+                        "title": "Refund policy", "source": "https://kb.example/doc-7",
+                        "sourceContent": [{"text": "Étude 🧾"}],
+                        "location": {"searchResultLocation": {"searchResultIndex": 0, "start": 1, "end": 2}}
+                    }]
+                }},
                 {"toolUse": {"toolUseId": "t1", "name": "kb", "input": {"q": "refund"}}}
             ]},
             {"role": "user", "content": [
                 {"toolResult": {"toolUseId": "t1", "content": [
-                    converse_search_result(&["Refunds within 30 days."], false)
+                    converse_search_result(&["", "Receipts required.", ""], false)
                 ], "status": "success"}}
             ]}
         ]
     })
 }
 
-fn anthropic_search_result(text: &str, enabled: bool) -> Value {
+fn anthropic_search_result(parts: &[&str], enabled: bool) -> Value {
+    let content: Vec<Value> = parts
+        .iter()
+        .map(|text| json!({ "type": "text", "text": text }))
+        .collect();
     json!({
         "type": "search_result",
         "source": "https://kb.example/doc-7",
         "title": "Refund policy",
-        "content": [{ "type": "text", "text": text }],
+        "content": content,
         "citations": { "enabled": enabled }
     })
 }
@@ -105,7 +118,10 @@ fn a_bedrock_search_result_reads_into_the_search_result_slot() {
         .expect("the searchResult block is the search-result slot, not dropped");
     assert_eq!(sr.source, "https://kb.example/doc-7");
     assert_eq!(sr.title, "Refund policy");
-    assert_eq!(sr.body, "Refunds within 30 days.\nReceipts required.");
+    assert_eq!(
+        sr.parts,
+        ["Refunds within 30 days.\nRead the policy.", "Étude 🧾"]
+    );
     assert_eq!(sr.citations_config, Some(&json!({ "enabled": true })));
     let crate::codec::ir::IrBlock::ToolResult { content, .. } = &ir.messages[2].content[0] else {
         panic!("tool result: {:?}", ir.messages[2].content);
@@ -113,21 +129,31 @@ fn a_bedrock_search_result_reads_into_the_search_result_slot() {
     let inner = content[0]
         .as_search_result()
         .expect("toolResult searchResult");
-    assert_eq!(inner.body, "Refunds within 30 days.");
+    assert_eq!(inner.parts, ["", "Receipts required.", ""]);
     assert_eq!(inner.citations_config, Some(&json!({ "enabled": false })));
 }
 
 #[test]
 fn bedrock_to_anthropic_carries_source_title_content_and_the_citations_switch() {
     let out = xreq("bedrock", "anthropic", &bedrock_body());
+    let citation = &out["messages"][1]["content"][0]["citations"][0];
+    assert_eq!(citation["start_block_index"], 1, "{out}");
+    assert_eq!(citation["end_block_index"], 2, "{out}");
+    assert_eq!(
+        out["messages"][0]["content"][1]["content"][1]["text"],
+        citation["cited_text"]
+    );
     assert_eq!(
         out["messages"][0]["content"][1],
-        anthropic_search_result("Refunds within 30 days.\nReceipts required.", true),
+        anthropic_search_result(
+            &["Refunds within 30 days.\nRead the policy.", "Étude 🧾"],
+            true
+        ),
         "{out}"
     );
     assert_eq!(
         out["messages"][2]["content"][0]["content"][0],
-        anthropic_search_result("Refunds within 30 days.", false),
+        anthropic_search_result(&["", "Receipts required.", ""], false),
         "{out}"
     );
 }
@@ -140,27 +166,45 @@ fn anthropic_to_bedrock_carries_source_title_content_and_the_citations_switch() 
         "messages": [
             {"role": "user", "content": [
                 {"type": "text", "text": "what is the refund window?"},
-                anthropic_search_result("Refunds within 30 days.", true)
+                anthropic_search_result(&["Refunds within 30 days.\nRead the policy.", "Étude 🧾"], true)
             ]},
             {"role": "assistant", "content": [
+                {"type": "text", "text": "The second part has a citation.", "citations": [{
+                    "type": "search_result_location", "title": "Refund policy",
+                    "source": "https://kb.example/doc-7", "cited_text": "Étude 🧾",
+                    "search_result_index": 0, "start_block_index": 1, "end_block_index": 2
+                }]},
                 {"type": "tool_use", "id": "t1", "name": "kb", "input": {"q": "refund"}}
             ]},
             {"role": "user", "content": [
                 {"type": "tool_result", "tool_use_id": "t1", "content": [
-                    anthropic_search_result("Receipts required.", false)
+                    anthropic_search_result(&["", "Receipts required.", ""], false)
                 ]}
             ]}
         ]
     });
     let out = xreq("anthropic", "bedrock", &body);
+    let citation = &out["messages"][1]["content"][0]["citationsContent"]["citations"][0];
+    assert_eq!(
+        citation["location"]["searchResultLocation"],
+        json!({"searchResultIndex": 0, "start": 1, "end": 2}),
+        "{out}"
+    );
+    assert_eq!(
+        out["messages"][0]["content"][1]["searchResult"]["content"][1]["text"],
+        citation["sourceContent"][0]["text"]
+    );
     assert_eq!(
         out["messages"][0]["content"][1],
-        converse_search_result(&["Refunds within 30 days."], true),
+        converse_search_result(
+            &["Refunds within 30 days.\nRead the policy.", "Étude 🧾"],
+            true
+        ),
         "{out}"
     );
     assert_eq!(
         out["messages"][2]["content"][0]["toolResult"]["content"][0],
-        converse_search_result(&["Receipts required."], false),
+        converse_search_result(&["", "Receipts required.", ""], false),
         "{out}"
     );
 }
@@ -215,5 +259,56 @@ fn dropping_the_citation_loses_the_search_result_block() {
             .get("searchResult")
             .is_none(),
         "{bedrock}"
+    );
+}
+
+#[test]
+fn empty_search_result_content_and_one_empty_part_remain_distinct() {
+    for parts in [&[][..], &[""][..]] {
+        let native_bedrock = converse_search_result(parts, true);
+        let native_anthropic = anthropic_search_result(parts, true);
+        let bedrock = json!({"messages": [{"role": "user", "content": [native_bedrock.clone()]}]});
+        let anthropic = json!({
+            "model": "claude-x",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": [native_anthropic.clone()]}]
+        });
+        assert_eq!(
+            xreq("bedrock", "anthropic", &bedrock)["messages"][0]["content"][0],
+            native_anthropic
+        );
+        assert_eq!(
+            xreq("anthropic", "bedrock", &anthropic)["messages"][0]["content"][0],
+            native_bedrock
+        );
+    }
+}
+
+#[test]
+fn search_result_part_offsets_are_validated_and_legacy_metadata_is_one_part() {
+    use crate::codec::ir::IrBlock;
+
+    let mut block = IrBlock::search_result("source", "title", ["é", "β"], None, None);
+    for lengths in [
+        vec![],              // uncovered text with zero parts
+        vec![1, 2],          // split inside the UTF-8 encoding of the first glyph
+        vec![0, 2],          // part boundary where there is no separator
+        vec![2, 0],          // uncovered trailing text
+        vec![2, usize::MAX], // part extends beyond the remaining text
+    ] {
+        let IrBlock::Text { citations, .. } = &mut block else {
+            panic!("expected search result text");
+        };
+        citations[0].search_result_part_lengths = Some(lengths);
+        assert!(block.as_search_result().is_none());
+    }
+
+    let IrBlock::Text { citations, .. } = &mut block else {
+        panic!("expected search result text");
+    };
+    citations[0].search_result_part_lengths = None;
+    assert_eq!(
+        block.as_search_result().expect("legacy metadata").parts,
+        ["é\nβ"]
     );
 }

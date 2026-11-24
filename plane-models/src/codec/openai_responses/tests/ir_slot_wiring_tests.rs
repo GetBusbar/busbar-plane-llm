@@ -13,6 +13,7 @@ fn seam(egress: &str, body: &serde_json::Value) -> serde_json::Value {
     crate::codec::chat_handle::chat_prepare_for_egress(
         &mut req,
         &crate::codec::egress_prep::EgressPrep {
+            ingress_audio_translation: false,
             thought_signature_fill: false,
             ingress_protocol: "responses",
             egress_requires_max_tokens: false,
@@ -239,6 +240,86 @@ fn ir11_hosted_tools_cross_the_seam() {
     assert!(ir.tools[0].hosted.is_some());
 }
 
+#[test]
+fn dated_web_search_tools_translate_across_the_responses_seam() {
+    for (kind, native_kind) in [
+        ("web_search_2025_08_26", "web_search_2025_08_26"),
+        (
+            "web_search_preview_2025_03_11",
+            "web_search_preview_2025_03_11",
+        ),
+        ("web_search_preview", "web_search"),
+        ("web_search", "web_search"),
+    ] {
+        let body = serde_json::json!({"model":"gpt","input":"hi","tools":[{"type":kind}]});
+        assert_eq!(
+            seam("gemini", &body)["tools"],
+            serde_json::json!([{"googleSearch":{}}])
+        );
+        let ir = ResponsesReader.read_request(&body).expect("read");
+        let native = ResponsesWriter.write_request(crate::codec::test_host::HOST, &ir);
+        assert_eq!(native["tools"], serde_json::json!([{"type":native_kind}]));
+    }
+    for tool in [
+        serde_json::json!({"type":"web_search_future"}),
+        serde_json::json!({"type":"web_search_2025_08_26","future_option":true}),
+    ] {
+        let ir = ResponsesReader
+            .read_request(&serde_json::json!({"model":"gpt","input":"hi","tools":[tool]}))
+            .expect("read");
+        assert!(ir.hosted_tools.is_empty());
+        assert!(ir.tools[0].hosted.is_some());
+    }
+}
+
+#[test]
+fn responses_input_file_carriers_survive_messages_and_tool_outputs() {
+    let file = |name: &str, data: &str| {
+        serde_json::json!({
+            "type":"input_file", "filename":name, "file_data":data
+        })
+    };
+    let bare = file("clip.WAV", "UklGRg==");
+    let explicit = file("clip.bin", "data:audio/mpeg;base64,AQID");
+    let url = serde_json::json!({"type":"input_file","file_url":"https://example.org/doc.pdf"});
+    let handle = serde_json::json!({"type":"input_file","file_id":"file-1"});
+    let inputs = serde_json::json!([bare, explicit, url, handle]);
+    let body = serde_json::json!({"model":"gpt","input":[
+        {"role":"user","content":inputs},
+        {"type":"function_call","call_id":"c","name":"files","arguments":"{}"},
+        {"type":"function_call_output","call_id":"c","output":inputs}
+    ]});
+    let ir = ResponsesReader
+        .read_request(&body)
+        .expect("read native files");
+    let out = ResponsesWriter.write_request(crate::codec::test_host::HOST, &ir);
+    let expected = serde_json::json!([
+        file("clip.WAV", "data:audio/wav;base64,UklGRg=="),
+        explicit,
+        url,
+        handle
+    ]);
+    assert_eq!(out["input"][0]["content"], expected);
+    assert_eq!(out["input"][2]["output"], expected);
+}
+
+#[test]
+fn foreign_audio_keeps_the_responses_writer_drop_policy() {
+    let gemini = crate::codec::proto_codec::protocol_for("gemini").expect("Gemini codec");
+    let body = serde_json::json!({"contents":[{"role":"user","parts":[
+        {"text":"context"}, {"inlineData":{"mimeType":"audio/wav","data":"UklGRg=="}}
+    ]}]});
+    let req = gemini
+        .reader()
+        .read_request(&body)
+        .expect("read Gemini audio");
+    let out = ResponsesWriter.write_request(crate::codec::test_host::HOST, &req);
+    assert_eq!(
+        out["input"][0]["content"],
+        serde_json::json!([{"type":"input_text","text":"context"}])
+    );
+}
+
 /// IR-02: an assistant-history refusal part goes back as a refusal part.
 #[test]
 fn ir02_request_history_refusal_stays_a_refusal() {
@@ -252,6 +333,59 @@ fn ir02_request_history_refusal_stays_a_refusal() {
         out["input"][1]["content"][0],
         serde_json::json!({"type": "refusal", "refusal": "I can't help with that."}),
         "{out}"
+    );
+}
+
+#[test]
+fn assistant_history_keeps_output_and_input_parts_in_wire_order() {
+    use crate::codec::ir::{IrBlock, IrImageSource, IrMessage, IrRole};
+
+    let request = request_with(vec![IrMessage {
+        role: IrRole::Assistant,
+        content: vec![
+            IrBlock::text("one"),
+            IrBlock::Text {
+                text: "declined".into(),
+                refusal: true,
+                citations: Vec::new(),
+                cache_control: None,
+            },
+            IrBlock::Image {
+                source: IrImageSource::Base64 {
+                    media_type: "image/png".into(),
+                    data: "QUJD".into(),
+                },
+                detail: None,
+                cache_control: None,
+            },
+            IrBlock::text("two"),
+        ],
+    }]);
+    let out = ResponsesWriter.write_request(crate::codec::test_host::HOST, &request);
+    let items = out["input"].as_array().expect("history items");
+    assert_eq!(items.len(), 3, "{out}");
+    for index in [0, 2] {
+        assert_eq!(items[index]["role"], "assistant");
+        assert_eq!(items[index]["type"], "message");
+        assert_eq!(items[index]["status"], "completed");
+        assert!(items[index]["id"].as_str().unwrap().starts_with("msg_"));
+        assert_eq!(
+            items[index]["content"][0],
+            serde_json::json!({
+                "type":"output_text", "text":if index == 0 {"one"} else {"two"},
+                "annotations":[], "logprobs":[]
+            })
+        );
+    }
+    assert_eq!(
+        items[0]["content"][1],
+        serde_json::json!({"type":"refusal", "refusal":"declined"})
+    );
+    assert_eq!(
+        items[1],
+        serde_json::json!({"role":"assistant", "content":[{
+            "type":"input_image", "image_url":"data:image/png;base64,QUJD", "detail":"auto"
+        }]})
     );
 }
 

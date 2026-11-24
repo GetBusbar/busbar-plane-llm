@@ -11,6 +11,7 @@ use crate::codec::cells::{CodecError, IngressReject, RequestHandler};
 use crate::codec::ir::moderation::{
     ModerationInput, ModerationReq, ModerationResp, ModerationResult,
 };
+use crate::codec::ir::StatedTokenTotal;
 use crate::codec::keys;
 use crate::codec::leaf_codec::LeafCodec;
 
@@ -34,9 +35,8 @@ const PATH_EMBEDDINGS: &str = "/v1/embeddings";
 const PATH_MODERATIONS: &str = "/v1/moderations";
 const PATH_IMAGES_GENERATIONS: &str = "/v1/images/generations";
 pub(crate) const PATH_AUDIO_TRANSCRIPTIONS: &str = "/v1/audio/transcriptions";
-/// Translation into English: the transcription form on its own path. It reads as TRANSCRIPTION, so
-/// the egress table names only the transcription path; a same-dialect relay keeps this one
-/// (`exchange::attempt::caller_operation_path`), as v1.5.5 did, so the member translates.
+/// Translation into English: the transcription form on its own path. Request preparation
+/// preserves this intent for cross-dialect calls, and the OpenAI path uses it on generated paths.
 pub(crate) const PATH_AUDIO_TRANSLATIONS: &str = "/v1/audio/translations";
 const PATH_AUDIO_SPEECH: &str = "/v1/audio/speech";
 /// Egress-only (OpenAI ships no rerank surface; the arm is unreachable in practice).
@@ -112,8 +112,31 @@ use crate::codec::ir::audio::{SpeechReq, SpeechResp, TranscriptionReq, Transcrip
 use busbar_contract::billing::Billing;
 use busbar_contract::media::base64_decode;
 
-/// One decoded part of a `multipart/form-data` body (its value borrowed from the request bytes).
-type MultipartField<'a> = crate::exchange::multipart::TranscriptionField<'a>;
+/// An owned capture of a visited field for the multipart parser's regression assertions.
+#[cfg(test)]
+struct MultipartField<'a> {
+    name: String,
+    value: &'a [u8],
+}
+
+#[cfg(test)]
+fn parse_multipart<'a>(body: &'a [u8], content_type: &str) -> Vec<MultipartField<'a>> {
+    let mut fields = Vec::new();
+    let complete = crate::codec::multipart::visit_transcription_fields(
+        content_type,
+        body,
+        |name, _, value| {
+            fields.push(MultipartField {
+                name: name.to_string(),
+                value,
+            });
+        },
+    );
+    if !complete {
+        fields.clear();
+    }
+    fields
+}
 
 /// Sanitize a client-supplied MIME type before it enters the IR: a MIME type is `type/subtype`
 ///
@@ -147,12 +170,6 @@ fn decode_ir_b64(s: &str) -> Option<SlabBytes> {
     decoded
 }
 
-/// Minimal byte-level `multipart/form-data` parser: enough for the OpenAI audio form (a `model` text
-/// part + a binary `file` part).
-fn parse_multipart<'a>(body: &'a [u8], content_type: &str) -> Vec<MultipartField<'a>> {
-    crate::exchange::multipart::transcription_fields(content_type, body)
-}
-
 /// Transcription (STT): multipart audio IN → `{text}` OUT.
 struct OpenAiTranscription;
 
@@ -173,7 +190,10 @@ leaf_op! {
         body: &[u8],
     ) -> Option<Billing> {
         let value: Value = crate::codec::json::legacy::parse(body).ok()?;
-        parse_transcription_usage(body, value.get(keys::USAGE)?).ok().flatten()
+        parse_transcription_usage(body, value.get(keys::USAGE)?)
+            .ok()
+            .flatten()
+            .map(|usage| usage.billing)
     }
     fn egress_request_content_type(&self) -> &'static str {
         // write_request rebuilds the multipart form around `TRANSCRIPTION_BOUNDARY`.
@@ -337,29 +357,23 @@ struct DurationUsageWire<'a> {
 
 /// A transcription answer's `usage`, borrowed from its billing: only the duration and token
 /// shapes have a wire form (the writer omits `usage` for any other).
-struct TranscriptionUsageWire<'a>(&'a Billing);
+struct TranscriptionUsageWire<'a> {
+    billing: &'a Billing,
+    response: &'a TranscriptionResp,
+}
 
 impl Serialize for TranscriptionUsageWire<'_> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        match self.0 {
+        match self.billing {
             Billing::Duration { seconds } => DurationUsageWire {
                 seconds,
                 kind: super::W_DURATION,
             }
             .serialize(s),
-            // OpenAI's `input_tokens` includes cached tokens (as the chat writer's `prompt_tokens`),
-            // so the uncached input and the cache classes are summed back into it and
-            // `input_tokens + output_tokens == total_tokens`.
             Billing::Tokens(t) => TokenUsageWire {
-                input_tokens: crate::codec::usage_count::wire_token_sum(
-                    t,
-                    &["input", "cache_read", "cache_write"],
-                    t.input
-                        .saturating_add(t.cache_read.unwrap_or(0))
-                        .saturating_add(t.cache_creation.unwrap_or(0)),
-                ),
+                input_tokens: self.response.wire_input_tokens(t),
                 output_tokens: crate::codec::usage_count::wire_token_count(t, "output", t.output),
-                total_tokens: crate::codec::usage_count::wire_token_total(t),
+                total_tokens: self.response.wire_total_tokens(t),
                 kind: "tokens",
             }
             .serialize(s),
@@ -449,7 +463,10 @@ pub fn write_transcription_response(r: &TranscriptionResp) -> WireBody {
             .usage
             .as_ref()
             .filter(|u| matches!(u, Billing::Duration { .. } | Billing::Tokens(_)))
-            .map(TranscriptionUsageWire),
+            .map(|billing| TranscriptionUsageWire {
+                billing,
+                response: r,
+            }),
         words: SeqWire(&r.words, word_wire),
     };
     WireBody::json(SlabBytes::from(
@@ -457,8 +474,17 @@ pub fn write_transcription_response(r: &TranscriptionResp) -> WireBody {
     ))
 }
 
-/// OpenAI transcription `usage` → `Billing`: `{type:"duration",seconds}` (whisper) or a token shape.
-fn parse_transcription_usage(wire: &[u8], u: &Value) -> Result<Option<Billing>, CodecError> {
+struct ParsedTranscriptionUsage {
+    billing: Billing,
+    prompt_counts_refused: Option<bool>,
+    stated_token_total: StatedTokenTotal,
+}
+
+/// OpenAI transcription duration or token usage, shared by the response codec and billing tap.
+fn parse_transcription_usage(
+    wire: &[u8],
+    u: &Value,
+) -> Result<Option<ParsedTranscriptionUsage>, CodecError> {
     match u.get(keys::TYPE).and_then(Value::as_str) {
         Some(super::W_DURATION) => {
             if u.get(super::SECONDS).is_none() {
@@ -470,18 +496,35 @@ fn parse_transcription_usage(wire: &[u8], u: &Value) -> Result<Option<Billing>, 
                 .ok_or_else(|| {
                     CodecError::Malformed("usage.seconds: located then lost".to_string())
                 })?;
-            Ok(Some(Billing::Duration { seconds }))
+            Ok(Some(ParsedTranscriptionUsage {
+                billing: Billing::Duration { seconds },
+                prompt_counts_refused: None,
+                stated_token_total: StatedTokenTotal::Absent,
+            }))
         }
 
-        _ => Ok(crate::codec::usage_count::token_usage(
-            super::VENDOR_NAME,
-            Some(u),
-            &[
-                (keys::INPUT_TOKENS, busbar_contract::records::UNIT_INPUT),
-                (keys::OUTPUT_TOKENS, busbar_contract::records::UNIT_OUTPUT),
-            ],
-        )
-        .map(Billing::Tokens)),
+        _ => {
+            use crate::codec::usage_count::{
+                read_usage, stated_total_note, CountRead, CountSlot, UsageCount,
+            };
+            const TOKEN_COUNTS: &[UsageCount] = &[
+                (CountSlot::Input, CountRead::Zero(&[keys::INPUT_TOKENS])),
+                (CountSlot::Output, CountRead::Zero(&[keys::OUTPUT_TOKENS])),
+            ];
+            let mut measured = read_usage(super::VENDOR_NAME, Some(u), TOKEN_COUNTS)
+                .map_err(|error| CodecError::Malformed(format!("{error:?}")))?;
+            measured.detail.usage_identity_note = stated_total_note(
+                super::VENDOR_NAME,
+                "openai.transcription.usage",
+                u.get(keys::TOTAL_TOKENS),
+                &mut measured,
+            );
+            Ok(Some(ParsedTranscriptionUsage {
+                billing: Billing::Tokens(measured.to_token_usage()),
+                prompt_counts_refused: Some(measured.detail.token_count_refusals.input),
+                stated_token_total: measured.detail.stated_token_total,
+            }))
+        }
     }
 }
 
@@ -565,7 +608,7 @@ leaf_op! {
     ) -> Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault> {
         let value: Value = crate::codec::json::legacy::parse(body)
             .map_err(|_| crate::codec::cells::UsageTapFault::Decode)?;
-        Ok(read_embeddings_usage(&value))
+        Ok(read_embeddings_usage(value.get(keys::USAGE)).map(|usage| usage.to_token_usage()))
     }
     fn recover_response_billing(
         &self,
@@ -573,7 +616,7 @@ leaf_op! {
         body: &[u8],
     ) -> Option<busbar_contract::billing::Billing> {
         let value: Value = crate::codec::json::legacy::parse(body).ok()?;
-        read_embeddings_usage(&value).map(busbar_contract::billing::Billing::Tokens)
+        read_embeddings_usage(value.get(keys::USAGE)).map(|usage| Billing::Tokens(usage.to_token_usage()))
     }
 
 }
@@ -680,8 +723,14 @@ pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
         model: r.model.as_deref(),
         object: super::LIST,
         usage: r.usage.as_ref().map(|u| EmbeddingsUsageWire {
-            prompt_tokens: crate::codec::usage_count::wire_token_count(u, "input", u.input),
-            total_tokens: crate::codec::usage_count::wire_token_total(u),
+            prompt_tokens: match r.prompt_count_refused {
+                Some(true) => Value::Null,
+                Some(false) => {
+                    crate::codec::usage_count::wire_known_token_sum(u, &["input"], u.input)
+                }
+                None => crate::codec::usage_count::wire_token_count(u, "input", u.input),
+            },
+            total_tokens: r.stated_token_total.wire_total(u),
         }),
     };
     WireBody::json(SlabBytes::from(
@@ -759,6 +808,10 @@ struct ImageRequestWire<'a> {
 /// IR → openai image request wire (the body of [`OpenAiImage::write_request`], moved behind the
 /// `(image, openai)` key).
 pub fn write_image_request(r: &ImageReq) -> Bytes {
+    let response_format = r.response_format.as_deref().or_else(|| {
+        (r.from_gemini_predict && matches!(r.model.as_str(), "dall-e-2" | "dall-e-3"))
+            .then_some(super::B64_JSON)
+    });
     let body = ImageRequestWire {
         background: r.background.as_deref(),
         model: &r.model,
@@ -768,7 +821,7 @@ pub fn write_image_request(r: &ImageReq) -> Bytes {
         output_format: r.output_format.as_deref(),
         prompt: r.prompt.as_deref(),
         quality: r.quality.as_deref(),
-        response_format: r.response_format.as_deref(),
+        response_format,
         size: r.size.map(ImageSizeWire),
         style: r.style.as_deref(),
         user: r.user.as_deref(),
@@ -823,12 +876,12 @@ pub fn write_image_response(r: &ImageResp) -> WireBody {
         usage: r.usage.as_ref().map(|u| ImageUsageWire {
             input_tokens: crate::codec::usage_count::wire_token_count(
                 u,
-                busbar_contract::records::UNIT_INPUT,
+                crate::codec::ir::open_class::INPUT_CLASS,
                 u.input,
             ),
             output_tokens: crate::codec::usage_count::wire_token_count(
                 u,
-                busbar_contract::records::UNIT_OUTPUT,
+                crate::codec::ir::open_class::OUTPUT_CLASS,
                 u.output,
             ),
             total_tokens: crate::codec::usage_count::wire_token_total(u),
@@ -1015,27 +1068,26 @@ pub fn read_transcription_request(
     body: &[u8],
     content_type: &str,
 ) -> Result<crate::codec::ir::audio::TranscriptionReq, IngressReject> {
-    let fields = parse_multipart(body, content_type);
     let mut req = TranscriptionReq::default();
-    for f in &fields {
-        match f.name.as_str() {
-            keys::MODEL => req.model = String::from_utf8_lossy(f.value).trim().to_string(),
+    let complete = crate::codec::multipart::visit_transcription_fields(
+        content_type,
+        body,
+        |name, content_type, value| match name {
+            keys::MODEL => req.model = String::from_utf8_lossy(value).trim().to_string(),
             super::LANGUAGE => {
-                req.source_language = Some(String::from_utf8_lossy(f.value).trim().to_string())
+                req.source_language = Some(String::from_utf8_lossy(value).trim().to_string())
             }
-            keys::PROMPT => req.prompt = Some(String::from_utf8_lossy(f.value).into_owned()),
+            keys::PROMPT => req.prompt = Some(String::from_utf8_lossy(value).into_owned()),
             keys::RESPONSE_FORMAT => {
-                req.response_format = Some(String::from_utf8_lossy(f.value).trim().to_string())
+                req.response_format = Some(String::from_utf8_lossy(value).trim().to_string())
             }
             keys::TEMPERATURE => {
-                req.temperature = String::from_utf8_lossy(f.value).trim().parse().ok()
+                req.temperature = String::from_utf8_lossy(value).trim().parse().ok()
             }
             super::FILE => {
                 req.audio = Some(MediaBlob {
-                    payload: MediaPayload::Bytes(SlabBytes::from(f.value)),
-                    mime_type: f
-                        .content_type
-                        .as_deref()
+                    payload: MediaPayload::Bytes(SlabBytes::from(value)),
+                    mime_type: content_type
                         .map_or(
                             Cow::Borrowed(keys::APPLICATION_OCTET_STREAM),
                             sanitize_mime_type,
@@ -1045,9 +1097,9 @@ pub fn read_transcription_request(
                 })
             }
             _ => {}
-        }
-    }
-    if req.audio.is_none() {
+        },
+    );
+    if !complete || req.audio.is_none() {
         return Err(IngressReject::BadRequest(
             "transcription requires a file part".into(),
         ));
@@ -1117,6 +1169,11 @@ pub fn read_transcription_response(
                 .collect()
         })
         .unwrap_or_default();
+    let measured = v
+        .get(keys::USAGE)
+        .map(|u| parse_transcription_usage(wire, u))
+        .transpose()?
+        .flatten();
     Ok(TranscriptionResp {
         text,
         detected_language: v
@@ -1126,10 +1183,11 @@ pub fn read_transcription_response(
         duration_seconds: v.get(super::W_DURATION).and_then(Value::as_f64),
         segments,
         words,
-        usage: match v.get(keys::USAGE) {
-            Some(u) => parse_transcription_usage(wire, u)?,
-            None => None,
-        },
+        prompt_counts_refused: measured.as_ref().and_then(|u| u.prompt_counts_refused),
+        stated_token_total: measured
+            .as_ref()
+            .map_or(StatedTokenTotal::Absent, |u| u.stated_token_total),
+        usage: measured.map(|u| u.billing),
         ..Default::default()
     })
 }
@@ -1306,7 +1364,7 @@ pub fn read_embeddings_response(
         })
         .collect::<Result<Vec<_>, CodecError>>()?;
 
-    let usage = read_embeddings_usage(&v);
+    let usage = read_embeddings_usage(v.get(keys::USAGE));
     Ok(EmbeddingsResp {
         model: v
             .get(keys::MODEL)
@@ -1314,17 +1372,37 @@ pub fn read_embeddings_response(
             .map(str::to_string),
         object_kind: Some(super::LIST.into()),
         embeddings,
-        usage,
+        usage: usage
+            .as_ref()
+            .map(crate::codec::ir::IrUsage::to_token_usage),
+        prompt_count_refused: usage.as_ref().map(|u| u.detail.token_count_refusals.input),
+        stated_token_total: usage.map_or(StatedTokenTotal::Absent, |u| u.detail.stated_token_total),
         ..Default::default()
     })
 }
 
-fn read_embeddings_usage(v: &Value) -> Option<busbar_contract::billing::TokenUsage> {
-    crate::codec::usage_count::token_usage(
+/// A complete root usage member can survive a cut before the containing embedding answer ends.
+pub(crate) fn truncated_embeddings_usage(
+    prefix: &[u8],
+) -> Option<busbar_contract::billing::TokenUsage> {
+    let usage = crate::codec::usage_tail::isolate_tail_usage_object(prefix, b"\"usage\"")?;
+    read_embeddings_usage(Some(&usage)).map(|u| u.to_token_usage())
+}
+
+fn read_embeddings_usage(usage: Option<&Value>) -> Option<crate::codec::ir::IrUsage> {
+    use crate::codec::usage_count::{
+        read_usage, stated_total_note, CountRead, CountSlot, UsageCount,
+    };
+    const COUNTS: &[UsageCount] = &[(CountSlot::Input, CountRead::Zero(&[super::PROMPT_TOKENS]))];
+    let usage = usage?;
+    let mut measured = read_usage(super::VENDOR_NAME, Some(usage), COUNTS).ok()?;
+    measured.detail.usage_identity_note = stated_total_note(
         super::VENDOR_NAME,
-        v.get(keys::USAGE),
-        &[(super::PROMPT_TOKENS, busbar_contract::records::UNIT_INPUT)],
-    )
+        "openai.embeddings.usage",
+        usage.get(keys::TOTAL_TOKENS),
+        &mut measured,
+    );
+    Some(measured)
 }
 
 /// Wire -> concrete `ImageReq` parse, extracted from the `OperationHandler::read_request`
@@ -1428,8 +1506,14 @@ fn read_image_usage(v: &Value) -> Option<busbar_contract::billing::TokenUsage> {
         super::VENDOR_NAME,
         Some(usage),
         &[
-            (keys::INPUT_TOKENS, busbar_contract::records::UNIT_INPUT),
-            (keys::OUTPUT_TOKENS, busbar_contract::records::UNIT_OUTPUT),
+            (
+                keys::INPUT_TOKENS,
+                crate::codec::ir::open_class::INPUT_CLASS,
+            ),
+            (
+                keys::OUTPUT_TOKENS,
+                crate::codec::ir::open_class::OUTPUT_CLASS,
+            ),
         ],
     )?;
     let counted = read.exact_counts.as_ref().is_some_and(|e| !e.is_empty());
@@ -1441,6 +1525,12 @@ pub fn read_image_response(wire: &[u8]) -> Result<crate::codec::ir::image::Image
     // TODO(cold): the parse refusal carries the decoder's message.
     let v: Value =
         serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
+    let mime_type = match v.get(keys::OUTPUT_FORMAT).and_then(Value::as_str) {
+        Some("jpeg") => Some(keys::IMAGE_JPEG),
+        Some("webp") => Some("image/webp"),
+        Some("png") => Some("image/png"),
+        _ => None,
+    };
     let images: Vec<ImageOutput> = v
         .get(keys::DATA)
         .and_then(Value::as_array)
@@ -1455,6 +1545,7 @@ pub fn read_image_response(wire: &[u8]) -> Result<crate::codec::ir::image::Image
                 ));
             }
             Ok(ImageOutput {
+                mime_type: mime_type.map(str::to_owned),
                 b64: b64.map(str::to_string),
                 url: url.map(str::to_string),
                 revised_prompt: d

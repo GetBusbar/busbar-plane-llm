@@ -471,7 +471,7 @@ fn invoke_header_only_errors_keep_the_native_error_message() {
         b"",
     );
     let mut transcoder = crate::exchange::invoke::Transcoder::new();
-    let decoded = frames(&transcoder.feed(&far));
+    let decoded = frames(&transcoder.feed(&far, true));
     assert_eq!(decoded.len(), 1);
     assert_eq!(decoded[0]["error"]["type"], "rate_limit_error");
     assert_eq!(decoded[0]["error"]["message"], "slow down");
@@ -564,6 +564,117 @@ fn top_level_native_audio_loss_is_named_on_foreign_target_replies() {
                 "{ingress}/{stream}: {:?}",
                 piece.dropped
             );
+        }
+    }
+}
+
+#[test]
+fn bedrock_mixed_tool_ids_across_whole_synthesized_and_live_replies() {
+    use crate::codec::eventstream::{drain_frames_checked, DrainStatus};
+    use crate::codec::proto_codec::decode_native_tool_id;
+    use crate::exchange::reply::Fault;
+
+    let short = "call_short";
+    let typical = "call_01234567890123456789012";
+    let unsupported = "x".repeat(56);
+    for last in [typical, unsupported.as_str()] {
+        let calls: Vec<_> = [short, last]
+            .into_iter()
+            .map(|id| {
+                serde_json::json!({
+                    "id":id, "type":"function", "function":{"name":"lookup","arguments":"{}"}
+                })
+            })
+            .collect();
+        let whole = serde_json::to_vec(&serde_json::json!({
+            "id":"chatcmpl-tools","model":"model","choices":[{"index":0,
+                "message":{"role":"assistant","tool_calls":calls},"finish_reason":"tool_calls"}],
+            "usage":{"prompt_tokens":9,"completion_tokens":3,"total_tokens":12}
+        }))
+        .unwrap();
+        let mut chunks = String::new();
+        for (index, mut call) in calls.into_iter().enumerate() {
+            call["index"] = index.into();
+            let chunk = serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[call]}}]});
+            chunks.push_str(&format!("data: {chunk}\n\n"));
+        }
+        chunks.push_str(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        );
+        chunks.push_str("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":3,\"total_tokens\":12}}\n\ndata: [DONE]\n\n");
+        for (wants_stream, is_live) in [(false, false), (true, false), (true, true)] {
+            let (mime, far): (&[u8], &[u8]) = if is_live {
+                (b"text/event-stream", chunks.as_bytes())
+            } else {
+                (b"application/json", &whole)
+            };
+            let piece = reply(
+                "bedrock",
+                json!({"stream":wants_stream}),
+                &[(b"content-type", mime)],
+                far,
+            );
+            if last == unsupported && !is_live {
+                assert_eq!(piece.head.unwrap().status, 500);
+                assert_eq!(piece.fault, Some(Fault::Transient("untranslatable-2xx")));
+                assert!(!piece.synthesized);
+                assert_eq!((piece.units.tokens_in, piece.units.tokens_out), (0, 0));
+                continue;
+            }
+            assert_eq!((piece.units.tokens_in, piece.units.tokens_out), (9, 3));
+            let mut wire_ids = Vec::new();
+            if wants_stream {
+                let mut bytes = piece.bytes.to_vec();
+                let (frames, status, _) = drain_frames_checked(&mut bytes, None);
+                assert_eq!(status, DrainStatus::Ok);
+                assert!(bytes.is_empty());
+                for (event, payload) in &frames {
+                    if event == "contentBlockStart" {
+                        let data: serde_json::Value = serde_json::from_slice(payload).unwrap();
+                        wire_ids.push(
+                            data["start"]["toolUse"]["toolUseId"]
+                                .as_str()
+                                .unwrap()
+                                .to_owned(),
+                        );
+                    }
+                }
+                if last == unsupported {
+                    assert_eq!(
+                        piece.fault,
+                        Some(Fault::Transient("stream-translate-abort"))
+                    );
+                    assert_eq!(frames.last().unwrap().0, "internalServerException");
+                    assert_eq!(
+                        frames
+                            .iter()
+                            .filter(|(event, _)| event == "internalServerException")
+                            .count(),
+                        1
+                    );
+                    assert!(frames
+                        .iter()
+                        .all(|(event, _)| event != "messageStop" && event != "metadata"));
+                }
+            } else {
+                let body: serde_json::Value = serde_json::from_slice(&piece.bytes).unwrap();
+                for block in body["output"]["message"]["content"].as_array().unwrap() {
+                    wire_ids.push(block["toolUse"]["toolUseId"].as_str().unwrap().to_owned());
+                }
+            }
+            let originals: Vec<_> = wire_ids
+                .iter()
+                .map(|id| {
+                    assert!(id.len() <= 64);
+                    decode_native_tool_id("bedrock", id).unwrap()
+                })
+                .collect();
+            if last == unsupported {
+                assert_eq!(originals, [short]);
+            } else {
+                assert_eq!(piece.fault, None);
+                assert_eq!(originals, [short, typical]);
+            }
         }
     }
 }

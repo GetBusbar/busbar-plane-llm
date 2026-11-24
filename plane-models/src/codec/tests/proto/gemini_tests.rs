@@ -718,6 +718,7 @@ fn gemini_cached_content_warns_naming_truncation_and_billing() {
     );
 
     let prep = crate::codec::egress_prep::EgressPrep {
+        ingress_audio_translation: false,
         thought_signature_fill: false,
         ingress_protocol: "gemini",
         egress_requires_max_tokens: false,
@@ -752,11 +753,11 @@ fn gemini_cached_content_warns_naming_truncation_and_billing() {
     assert!(
         diagnostic_texts(&cap)
             .iter()
-            .any(|event| event.contains("VISIBLE history"))
+            .any(|event| event.contains("visible history"))
             && diagnostic_texts(&cap)
                 .iter()
-                .any(|event| event.contains("UNCACHED")),
-        "the diagnostic must name BOTH consequences (truncated history AND full billing): {:?}",
+                .any(|event| event.contains("backend's reported usage")),
+        "the diagnostic must explain omitted context and how the target usage is charged: {:?}",
         diagnostic_texts(&cap)
     );
 

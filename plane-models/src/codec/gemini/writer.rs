@@ -39,10 +39,6 @@ fn model_part_frame(part: serde_json::Value) -> (String, serde_json::Value) {
 }
 
 impl ProtocolWriter for GeminiWriter {
-    fn discard_deferred_tool(&self, index: usize) {
-        self.stream.lock().open_tools.remove(&index);
-    }
-
     /// Latch the stream's translation cap, the one its plane's settings carry.
     fn set_translate_cap(&self, cap: usize) {
         self.stream.lock().translate_cap = cap;
@@ -63,6 +59,15 @@ impl ProtocolWriter for GeminiWriter {
 
     fn upstream_path(&self) -> &str {
         GEMINI_PATH_BASE
+    }
+
+    /// Gemini expresses the candidate count as `generationConfig.candidateCount` (the snake_case
+    /// `candidate_count` is also tolerated).
+    fn requested_candidate_count(&self, body: &serde_json::Value) -> Option<u64> {
+        body.pointer("/generationConfig/candidateCount")
+            .or_else(|| body.pointer("/generationConfig/candidate_count"))
+            .and_then(|v| v.as_u64())
+            .filter(|&k| k > 1)
     }
 
     /// Gemini's URL embeds the model AND the stream mode. Streaming requests go to
@@ -87,11 +92,13 @@ impl ProtocolWriter for GeminiWriter {
         &self,
         obj: &mut serde_json::Map<String, serde_json::Value>,
         messages: &[serde_json::Value],
-        _tools: &[serde_json::Value],
+        tools: &[serde_json::Value],
     ) -> bool {
-        if !obj
-            .get(FIELD_CONTENTS)
-            .is_some_and(serde_json::Value::is_array)
+        // Hook tool records need conversion and grouping into Gemini's native tool objects.
+        if !tools.is_empty()
+            || !obj
+                .get(FIELD_CONTENTS)
+                .is_some_and(serde_json::Value::is_array)
         {
             return false;
         }
@@ -245,8 +252,6 @@ impl ProtocolWriter for GeminiWriter {
         });
         let contents = any_content.then_some(contents);
 
-        super::super::ir_encode::warn_dropped_tool_strict(&req.tools, COUNT_LABEL);
-
         let omit_to_subset = match (&req.allowed_tools, &req.tool_choice) {
             (Some(names), None | Some(crate::codec::ir::IrToolChoice::Auto)) => Some(names),
             _ => None,
@@ -254,6 +259,14 @@ impl ProtocolWriter for GeminiWriter {
         let offered = |tool: &crate::codec::ir::IrTool| {
             omit_to_subset.is_none_or(|names| names.contains(&tool.name))
         };
+        super::super::ir_encode::warn_dropped_tool_strict(
+            req.tools.iter().filter(|tool| {
+                req.allowed_tools
+                    .as_ref()
+                    .is_none_or(|names| names.contains(&tool.name))
+            }),
+            COUNT_LABEL,
+        );
         let has_func_tools = req.tools.iter().any(offered);
         let hosted_entries = write_gemini_hosted_tools(&req.hosted_tools);
         // tools: the offered function declarations in one entry, then one `{key: {}}` per hosted tool.
@@ -269,12 +282,12 @@ impl ProtocolWriter for GeminiWriter {
                                 decl.str(keys::DESCRIPTION, desc);
                             }
                             decl.str(keys::NAME, &tool.name);
-                            legacy::put(
-                                decl.key(keys::PARAMETERS),
-                                &sanitize_gemini_schema(&resolve_gemini_schema_refs(
-                                    &tool.input_schema,
-                                )),
+                            let (field, schema) = project_gemini_schema(
+                                &tool.input_schema,
+                                keys::PARAMETERS,
+                                "parametersJsonSchema",
                             );
+                            legacy::put(decl.key(field), &schema);
                             decl.close();
                         }
                         decls.close();
@@ -360,20 +373,18 @@ impl ProtocolWriter for GeminiWriter {
             gen_config.insert(FIELD_RESPONSE_LOGPROBS, Member::Bool(logprobs));
         }
         if let Some(top_logprobs) = req.top_logprobs {
-            const GEMINI_MAX_TOP_LOGPROBS: u32 = 5;
+            const GEMINI_MAX_TOP_LOGPROBS: u32 = 20;
             let clamped = top_logprobs.min(GEMINI_MAX_TOP_LOGPROBS);
             if clamped != top_logprobs {
                 crate::codec::drops::writer_drop!(
                     crate::codec::drops::TOP_LOGPROBS,
                     &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
                     [requested = top_logprobs, clamped,],
-                    "clamping top_logprobs to Gemini's max (5)"
+                    "clamping top_logprobs to Gemini's documented maximum"
                 );
             }
 
-            if clamped >= 1 {
-                gen_config.insert(keys::LOGPROBS, Member::Num(NumOut::U64(u64::from(clamped))));
-            }
+            gen_config.insert(keys::LOGPROBS, Member::Num(NumOut::U64(u64::from(clamped))));
         }
 
         if let Some(ask) = req.reasoning {
@@ -460,9 +471,19 @@ impl ProtocolWriter for GeminiWriter {
         if !gen_config.is_empty() || caller_filled(FIELD_GENERATION_CONFIG) {
             let over = caller_object(FIELD_GENERATION_CONFIG)
                 .map_or_else(RawJson::empty_object, |gc| legacy::raw(gc, &mut scratch));
-            if let Some(mut config) =
-                obj.obj_over(FIELD_GENERATION_CONFIG, over.canon(), &[], Clash::FixedWins)
-            {
+            let skip: &[&str] = if gen_config.contains_key(FIELD_RESPONSE_JSON_SCHEMA) {
+                &[FIELD_RESPONSE_SCHEMA]
+            } else if gen_config.contains_key(FIELD_RESPONSE_SCHEMA) {
+                &[FIELD_RESPONSE_JSON_SCHEMA]
+            } else {
+                &[]
+            };
+            if let Some(mut config) = obj.obj_over(
+                FIELD_GENERATION_CONFIG,
+                over.canon(),
+                skip,
+                Clash::FixedWins,
+            ) {
                 for (key, member) in &gen_config {
                     member.write_to(&mut config, key);
                 }
@@ -849,153 +870,19 @@ impl ProtocolWriter for GeminiWriter {
         host: &dyn crate::codec::cells::CodecHost,
         resp: &crate::codec::ir::IrResponse,
     ) -> serde_json::Value {
-        let mut parts_arr: Vec<serde_json::Value> = Vec::new();
+        let mut out = Vec::new();
+        write_response_json(host, resp, &mut out);
+        crate::codec::json::legacy::parse(&out).unwrap_or_default()
+    }
 
-        let mut citation_sources: Vec<serde_json::Value> = Vec::new();
-        let mut byte_prefix: i64 = 0;
-
-        for (block_index, block) in resp.content.iter().enumerate() {
-            let _block_origin =
-                crate::codec::drops::block_scope(resp.block_origins.response.get(block_index));
-
-            match block {
-                crate::codec::ir::IrBlock::Text {
-                    text, citations, ..
-                } => {
-                    if !citations.is_empty() {
-                        if text.is_empty() {
-                            for c in citations {
-                                citation_sources.extend(write_gemini_citation(c, None));
-                            }
-                        } else {
-                            let idx = std::cell::OnceCell::new();
-                            let convert = |v: i64| {
-                                idx.get_or_init(|| GeminiCharIndex::build(text))
-                                    .byte_offset(v)
-                                    + byte_prefix
-                            };
-                            for c in citations {
-                                let span = if native_citation_source(c).is_some() {
-                                    None
-                                } else {
-                                    crate::codec::url_citation_wire::citation_span(text, 0, c)
-                                        .map(|(start, end)| (convert(start), convert(end)))
-                                };
-                                citation_sources.extend(write_gemini_citation(c, span));
-                            }
-                        }
-                    }
-                    byte_prefix += text.len() as i64;
-                    if !text.is_empty() {
-                        parts_arr.push(serde_json::json!({(keys::TEXT): text}));
-                    }
-                }
-
-                crate::codec::ir::IrBlock::ToolUse {
-                    id,
-                    name,
-                    input,
-                    thought_signature,
-                    ..
-                } => {
-                    parts_arr.push(function_call_part(
-                        id,
-                        name,
-                        coerce_tool_args(input),
-                        thought_signature.as_deref(),
-                    ));
-                }
-
-                crate::codec::ir::IrBlock::Thinking { redacted: true, .. } => {}
-                crate::codec::ir::IrBlock::Thinking {
-                    text, signature, ..
-                } => {
-                    let mut part = serde_json::Map::new();
-                    part.insert(keys::TEXT.to_string(), serde_json::json!(text));
-                    part.insert(FIELD_THOUGHT.to_string(), serde_json::json!(true));
-                    if let Some(sig) = signature {
-                        part.insert(FIELD_THOUGHT_SIGNATURE.to_string(), serde_json::json!(sig));
-                    }
-                    parts_arr.push(serde_json::Value::Object(part));
-                }
-
-                crate::codec::ir::IrBlock::Image { .. }
-                | crate::codec::ir::IrBlock::Media { .. } => {
-                    if let Some(part) = super::write_gemini_media_part(block) {
-                        parts_arr.push(part);
-                    }
-                }
-                crate::codec::ir::IrBlock::ToolResult { .. }
-                | crate::codec::ir::IrBlock::Json(_)
-                | crate::codec::ir::IrBlock::HostedToolRecord { .. } => {}
-            }
-        }
-
-        let finish_reason = resp
-            .stop_reason
-            .map(write_gemini_stop_reason)
-            .unwrap_or(GEMINI_FINISH_STOP);
-
-        let (mut usage_metadata, total) = gemini_usage_metadata(&resp.usage, false);
-        if let Some(m) = &resp.usage.detail.by_modality {
-            super::usage::write_by_modality(m, &mut usage_metadata);
-        }
-        if resp.created.is_some() || resp.model.is_some() {
-            usage_metadata.insert(
-                FIELD_TOTAL_TOKEN_COUNT.to_string(),
-                resp.usage
-                    .wire_total(&["input", "output", "cache_read", "cache_write"], total),
-            );
-        }
-        let mut candidate = serde_json::json!({
-            (keys::CONTENT): {
-                (keys::ROLE): keys::MODEL,
-                (FIELD_PARTS): null
-            }
-        });
-        candidate[keys::CONTENT][FIELD_PARTS] = serde_json::Value::Array(parts_arr);
-        candidate[FIELD_FINISH_REASON] = serde_json::json!(finish_reason);
-
-        if !citation_sources.is_empty() {
-            candidate[FIELD_CITATION_METADATA] = keyed(
-                FIELD_CITATION_SOURCES,
-                serde_json::Value::Array(citation_sources),
-            );
-        }
-
-        if !resp.logprobs.is_empty() {
-            candidate[FIELD_LOGPROBS_RESULT] = write_gemini_logprobs_result(&resp.logprobs);
-        }
-
-        if let Some(gm) = super::citations::write_grounding_chunks(&resp.content) {
-            candidate[super::citations::FIELD_GROUNDING_METADATA] = gm;
-        }
-        if let Some(ratings) = super::write_safety_ratings(&resp.safety) {
-            candidate[super::FIELD_SAFETY_RATINGS] = ratings;
-        }
-        let mut out = keyed(FIELD_CANDIDATES, serde_json::Value::Array(vec![candidate]));
-        out[FIELD_USAGE_METADATA] = serde_json::Value::Object(usage_metadata);
-
-        if let Some(ref model) = resp.model {
-            out[FIELD_MODEL_VERSION] = serde_json::json!(model);
-        }
-
-        if let Some(ref create_time) = resp.usage.detail.create_time {
-            out[FIELD_CREATE_TIME] = serde_json::json!(create_time);
-        }
-
-        match (&resp.id, resp.created) {
-            (Some(id), _) => {
-                out[FIELD_RESPONSE_ID] = serde_json::json!(id);
-            }
-            (None, Some(_)) => {
-                if let Some(id) = synth_response_id(host) {
-                    out[FIELD_RESPONSE_ID] = serde_json::json!(id);
-                }
-            }
-            (None, None) => {}
-        }
-        out
+    fn try_write_response_contract(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        resp: &crate::codec::ir::IrResponse,
+    ) -> Result<Option<busbar_contract::json::Value>, crate::codec::protocol::IrError> {
+        let mut out = Vec::new();
+        write_response_json(host, resp, &mut out);
+        Ok(crate::codec::json::parse(&out).ok())
     }
 
     fn make_array_stream_framer(
@@ -1018,6 +905,164 @@ impl ProtocolWriter for GeminiWriter {
     fn clone_box(&self) -> Box<dyn ProtocolWriter> {
         Box::new(self.clone())
     }
+}
+
+/// Write the response envelope once in canonical key order. Grounding borrows the final IR
+/// results directly; the remaining legacy part/citation/usage producers keep their existing
+/// representations until their own conversions. The contract caller parses this final buffer
+/// instead of serializing an intermediate response tree through `legacy::to_contract`.
+fn write_response_json(
+    host: &dyn crate::codec::cells::CodecHost,
+    resp: &crate::codec::ir::IrResponse,
+    out: &mut Vec<u8>,
+) {
+    use crate::codec::json::legacy;
+    use crate::codec::wire::Obj;
+
+    let mut parts_arr: Vec<serde_json::Value> = Vec::new();
+
+    let mut citation_sources: Vec<serde_json::Value> = Vec::new();
+    let mut byte_prefix: i64 = 0;
+
+    for (block_index, block) in resp.content.iter().enumerate() {
+        let _block_origin =
+            crate::codec::drops::block_scope(resp.block_origins.response.get(block_index));
+
+        match block {
+            crate::codec::ir::IrBlock::Text {
+                text, citations, ..
+            } => {
+                if !citations.is_empty() {
+                    if text.is_empty() {
+                        for c in citations {
+                            citation_sources.extend(write_gemini_citation(c, None));
+                        }
+                    } else {
+                        let idx = std::cell::OnceCell::new();
+                        let convert = |v: i64| {
+                            idx.get_or_init(|| GeminiCharIndex::build(text))
+                                .byte_offset(v)
+                                + byte_prefix
+                        };
+                        for c in citations {
+                            let span = if native_citation_source(c).is_some() {
+                                None
+                            } else {
+                                crate::codec::url_citation_wire::citation_span(text, 0, c)
+                                    .map(|(start, end)| (convert(start), convert(end)))
+                            };
+                            citation_sources.extend(write_gemini_citation(c, span));
+                        }
+                    }
+                }
+                byte_prefix += text.len() as i64;
+                if !text.is_empty() {
+                    parts_arr.push(serde_json::json!({(keys::TEXT): text}));
+                }
+            }
+
+            crate::codec::ir::IrBlock::ToolUse {
+                id,
+                name,
+                input,
+                thought_signature,
+                ..
+            } => {
+                parts_arr.push(function_call_part(
+                    id,
+                    name,
+                    coerce_tool_args(input),
+                    thought_signature.as_deref(),
+                ));
+            }
+
+            crate::codec::ir::IrBlock::Thinking { redacted: true, .. } => {}
+            crate::codec::ir::IrBlock::Thinking {
+                text, signature, ..
+            } => {
+                let mut part = serde_json::Map::new();
+                part.insert(keys::TEXT.to_string(), serde_json::json!(text));
+                part.insert(FIELD_THOUGHT.to_string(), serde_json::json!(true));
+                if let Some(sig) = signature {
+                    part.insert(FIELD_THOUGHT_SIGNATURE.to_string(), serde_json::json!(sig));
+                }
+                parts_arr.push(serde_json::Value::Object(part));
+            }
+
+            crate::codec::ir::IrBlock::Image { .. } | crate::codec::ir::IrBlock::Media { .. } => {
+                if let Some(part) = super::write_gemini_media_part(block) {
+                    parts_arr.push(part);
+                }
+            }
+            crate::codec::ir::IrBlock::ToolResult { .. }
+            | crate::codec::ir::IrBlock::Json(_)
+            | crate::codec::ir::IrBlock::HostedToolRecord { .. } => {}
+        }
+    }
+
+    let finish_reason = resp
+        .stop_reason
+        .map(write_gemini_stop_reason)
+        .unwrap_or(GEMINI_FINISH_STOP);
+
+    let (mut usage_metadata, total) = gemini_usage_metadata(&resp.usage, false);
+    if resp.created.is_some() || resp.model.is_some() {
+        usage_metadata.insert(
+            FIELD_TOTAL_TOKEN_COUNT.to_string(),
+            gemini_total_tokens(&resp.usage, total),
+        );
+    }
+    let mut root = Obj::open(out);
+    if let Some(mut candidates) = root.arr(FIELD_CANDIDATES) {
+        let mut candidate = candidates.obj();
+        if !citation_sources.is_empty() {
+            if let Some(mut metadata) = candidate.obj(FIELD_CITATION_METADATA) {
+                if let Some(out) = metadata.key(FIELD_CITATION_SOURCES) {
+                    legacy::write_into(out, &citation_sources);
+                }
+                metadata.close();
+            }
+        }
+        if let Some(mut content) = candidate.obj(keys::CONTENT) {
+            if let Some(out) = content.key(FIELD_PARTS) {
+                legacy::write_into(out, &parts_arr);
+            }
+            content.str(keys::ROLE, keys::MODEL);
+            content.close();
+        }
+        candidate.str(FIELD_FINISH_REASON, finish_reason);
+        super::citations::write_grounding_chunks(&mut candidate, &resp.content);
+        if !resp.logprobs.is_empty() {
+            legacy::put(
+                candidate.key(FIELD_LOGPROBS_RESULT),
+                &write_gemini_logprobs_result(&resp.logprobs),
+            );
+        }
+        if let Some(ratings) = super::write_safety_ratings(&resp.safety) {
+            legacy::put(candidate.key(super::FIELD_SAFETY_RATINGS), &ratings);
+        }
+        candidate.close();
+        candidates.close();
+    }
+    if let Some(create_time) = &resp.usage.detail.create_time {
+        root.str(FIELD_CREATE_TIME, create_time);
+    }
+    if let Some(model) = &resp.model {
+        root.str(FIELD_MODEL_VERSION, model);
+    }
+    match (&resp.id, resp.created) {
+        (Some(id), _) => root.str(FIELD_RESPONSE_ID, id),
+        (None, Some(_)) => {
+            if let Some(id) = synth_response_id(host) {
+                root.str(FIELD_RESPONSE_ID, &id);
+            }
+        }
+        (None, None) => {}
+    }
+    if let Some(out) = root.key(FIELD_USAGE_METADATA) {
+        legacy::write_into(out, &usage_metadata);
+    }
+    root.close();
 }
 
 /// One native `functionCall` part: `{functionCall: {id?, name, args}, thoughtSignature?}`. The id
@@ -1171,28 +1216,8 @@ fn write_content_part(
             }
             part.close();
         }
-        crate::codec::ir::IrBlock::Image { .. } => {
-            if !super::put_gemini_media_part(parts, block) {
-                crate::codec::drops::writer_drop!(
-                    crate::codec::drops::IMAGE,
-                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                    [],
-                    "dropping unresolvable vendor-scoped image reference on Gemini \
-                     egress: a file_id / s3Location has no cross-vendor analog"
-                );
-            }
-        }
-        crate::codec::ir::IrBlock::Media { kind, .. } => {
-            if !super::put_gemini_media_part(parts, block) {
-                crate::codec::drops::writer_drop!(
-                    crate::codec::drops::block(kind.as_str()),
-                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                    [media_kind = kind.as_str(),],
-                    "dropping attachment on Gemini egress: the source is a vendor-scoped \
-                     file handle (an OpenAI/Anthropic file_id, a Bedrock s3Location) that \
-                     Gemini's backend cannot resolve; the block is NOT emitted"
-                );
-            }
+        crate::codec::ir::IrBlock::Image { .. } | crate::codec::ir::IrBlock::Media { .. } => {
+            super::put_gemini_media_part(parts, block);
         }
         crate::codec::ir::IrBlock::Json(_) | crate::codec::ir::IrBlock::HostedToolRecord { .. } => {
         }
@@ -1245,26 +1270,40 @@ fn gemini_usage_metadata(
     let total = prompt_total
         .saturating_add(usage.output_tokens)
         .saturating_add(tool_use);
-    let exact_prompt = usage.detail.exact_counts.as_ref().and_then(|exact| {
-        let sum = busbar_contract::Count::total(
-            ["input", "cache_read", "cache_write"]
-                .iter()
-                .filter_map(|class| exact.get(*class).copied()),
-        )
-        .ok()?;
-        sum.checked_sub(
-            usage
+    let prompt = match (
+        &usage.detail.exact_counts,
+        usage.detail.token_count_refusals.any_prompt(),
+    ) {
+        (_, true) => serde_json::Value::Null,
+        (Some(exact), false) => {
+            use crate::codec::usage_count::exact_class;
+            use busbar_contract::Count;
+
+            let input = exact_class(exact, "input").unwrap_or(Count::ZERO);
+            let tool = usage
                 .detail
                 .exact_tool_use_prompt_tokens
-                .unwrap_or(busbar_contract::Count::ZERO),
-        )
-        .ok()
-    });
+                .unwrap_or_else(|| Count::from(tool_use));
+            input
+                .checked_sub(tool)
+                .ok()
+                .filter(|prompt| *prompt >= Count::ZERO)
+                .and_then(|prompt| {
+                    Count::total(
+                        std::iter::once(prompt).chain(
+                            ["cache_read", "cache_write"]
+                                .into_iter()
+                                .filter_map(|class| exact_class(exact, class)),
+                        ),
+                    )
+                    .ok()
+                })
+                .map_or(serde_json::Value::Null, |n| serde_json::json!(n))
+        }
+        (None, false) => serde_json::json!(prompt_total),
+    };
     let mut usage_metadata = serde_json::Map::new();
-    usage_metadata.insert(
-        FIELD_PROMPT_TOKEN_COUNT.to_string(),
-        exact_prompt.map_or_else(|| serde_json::json!(prompt_total), |n| serde_json::json!(n)),
-    );
+    usage_metadata.insert(FIELD_PROMPT_TOKEN_COUNT.to_string(), prompt);
     let (candidates, thoughts) = gemini_output_split(usage);
     usage_metadata.insert(FIELD_CANDIDATES_TOKEN_COUNT.to_string(), candidates);
     if let Some(thoughts) = thoughts {
@@ -1276,10 +1315,15 @@ fn gemini_usage_metadata(
     if emit_total {
         usage_metadata.insert(
             FIELD_TOTAL_TOKEN_COUNT.to_string(),
-            usage.wire_total(&["input", "output", "cache_read", "cache_write"], total),
+            gemini_total_tokens(usage, total),
         );
     }
-    if usage.cache_read_input_tokens.is_some()
+    if usage.detail.token_count_refusals.cache_read {
+        usage_metadata.insert(
+            FIELD_CACHED_CONTENT_TOKEN_COUNT.to_owned(),
+            serde_json::Value::Null,
+        );
+    } else if usage.cache_read_input_tokens.is_some()
         || usage
             .detail
             .exact_counts
@@ -1309,7 +1353,32 @@ fn gemini_usage_metadata(
             serde_json::json!(traffic_type),
         );
     }
+    if let Some(tier) = usage
+        .detail
+        .service_tier
+        .as_deref()
+        .and_then(|tier| crate::codec::carry::word_out(super::usage::WORDS_SERVED_TIER, tier))
+    {
+        usage_metadata.insert(
+            super::usage::FIELD_SERVICE_TIER.to_owned(),
+            serde_json::json!(tier),
+        );
+    }
+    if let Some(modalities) = &usage.detail.by_modality {
+        super::usage::write_by_modality(modalities, &mut usage_metadata);
+    }
     (usage_metadata, total)
+}
+
+fn gemini_total_tokens(usage: &crate::codec::ir::IrUsage, whole: u64) -> serde_json::Value {
+    let refused = usage.detail.token_count_refusals;
+    if refused.any_prompt()
+        || refused.output
+        || usage.detail.stated_token_total == crate::codec::ir::StatedTokenTotal::Refused
+    {
+        return serde_json::Value::Null;
+    }
+    usage.wire_known_total(&["input", "output", "cache_read", "cache_write"], whole)
 }
 
 /// Google's `candidatesTokenCount` and `thoughtsTokenCount` for IR usage, whose `output_tokens`
@@ -1320,7 +1389,11 @@ fn gemini_usage_metadata(
 /// keeps the full output and thoughts are omitted, so the block stays additive and a Gemini reader
 /// reads back exactly the output held.
 fn gemini_output_split(usage: &crate::codec::ir::IrUsage) -> (serde_json::Value, Option<u64>) {
-    let full = usage.wire_count("output", usage.output_tokens);
+    let full = if usage.detail.token_count_refusals.output {
+        serde_json::Value::Null
+    } else {
+        usage.wire_known_total(&["output"], usage.output_tokens)
+    };
     let Some(reasoning) = usage.detail.reasoning_tokens.filter(|r| *r > 0) else {
         return (full, None);
     };
@@ -1330,7 +1403,7 @@ fn gemini_output_split(usage: &crate::codec::ir::IrUsage) -> (serde_json::Value,
             .checked_sub(reasoning)
             .map(|answer| serde_json::json!(answer)),
         Some(exact) => match crate::codec::usage_count::exact_class(exact, "output") {
-            None if !usage.detail.refused_counts.is_empty() => Some(full.clone()),
+            None if full.is_null() => Some(full.clone()),
             None => None,
             Some(output) => {
                 let reasoning = busbar_contract::Count::from(reasoning);
