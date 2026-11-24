@@ -69,6 +69,8 @@ const KEY_INTENT: &str = "in/";
 const SETTLED_TTL_S: u64 = 30 * 24 * 3_600;
 /// The audit action of an answer whose usage could not be settled (outcome `degraded`).
 const USAGE_UNRESOLVED: &str = "interaction.usage_unresolved";
+const DELETED_RECOVERY: &str =
+    "provider interaction was deleted; original accounting requires reconciliation";
 /// Intent ids (`check`) this module states.
 const CHECK_WORK: u32 = 1;
 const CHECK_SCOPE: u32 = 2;
@@ -77,6 +79,30 @@ const CHECK_SCOPE: u32 = 2;
 const NOT_TERMINAL: &str = "run has no authoritative terminal snapshot";
 /// An OBS_EVIDENCE is at most this many bytes.
 const EVIDENCE_MAX: usize = 256;
+
+/// Provider content and economic settlement have independent lifetimes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Content {
+    /// Legacy records did not retain a private content tombstone.
+    #[default]
+    Untracked,
+    Bound,
+    Deleted,
+    /// Deletion was confirmed while the original usage was outstanding. A later final
+    /// observation alone is insufficient to release this record's retention.
+    DeletedWithPendingUsage,
+}
+
+impl Content {
+    fn deleted(self) -> bool {
+        matches!(self, Self::Deleted | Self::DeletedWithPendingUsage)
+    }
+
+    fn untracked(&self) -> bool {
+        *self == Self::Untracked
+    }
+}
 
 /// One stored record (`ix/<id>`, `in/<intent>`): the binding a run was created under, which member served
 /// it, and where it stands.
@@ -106,6 +132,9 @@ pub(crate) struct Record {
     /// Generation of the public ambiguity marker counting this private intent's live claim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim_generation: Option<String>,
+    /// A confirmed deletion prevents further provider retrieval through this intent.
+    #[serde(default, skip_serializing_if = "Content::untracked")]
+    pub content: Content,
     /// `live`, `final` (its usage settled) or `deleted`.
     pub state: String,
 }
@@ -149,7 +178,9 @@ enum Stage {
     /// A recovery poll waits for its work (P_WORK).
     FindWork,
     /// A recovery poll waits for its intent's record (P_LOOKUP).
-    FindIntent,
+    FindIntent(Inline<64>),
+    /// A legacy private row did not record deletion. Check its original public singleton.
+    FindLegacyContent,
     /// A live run's custody is being reattached (P_OBSERVED).
     Attaching,
     /// A create the plane refuses named its model: core judges it first, and every member it admits is
@@ -606,6 +637,7 @@ impl Native {
             id: String::new(),
             intent,
             claim_generation: None,
+            content: Content::Untracked,
             state: "live".to_owned(),
         });
         self.stage = Stage::Opening;
@@ -714,7 +746,12 @@ impl Native {
             (plane::FROM_CORE, Stage::Opening) => self.opened(bytes, out),
             (plane::FROM_CORE, Stage::Lookup) => self.looked_up(h, &host, settings, bytes, out),
             (plane::FROM_CORE, Stage::FindWork) => self.found_work(bytes, out),
-            (plane::FROM_CORE, Stage::FindIntent) => self.found_intent(bytes, out),
+            (plane::FROM_CORE, Stage::FindIntent(intent)) if flags & plane::P_LOOKUP != 0 => {
+                self.found_intent(intent.as_str(), bytes, out)
+            }
+            (plane::FROM_CORE, Stage::FindLegacyContent) if flags & plane::P_LOOKUP != 0 => {
+                self.found_legacy_content(bytes, out)
+            }
             (plane::FROM_CORE, Stage::Attaching) => {
                 let answers = read_core(bytes)?;
                 match answers.scope {
@@ -907,23 +944,66 @@ impl Native {
             );
         }
         put_lookup(out, &key(KEY_INTENT, intent))?;
-        self.stage = Stage::FindIntent;
+        self.stage =
+            Stage::FindIntent(Inline::new(intent).ok_or_else(|| Fail::failed(failed::F_INTERNAL))?);
         Ok(())
     }
 
     /// A recovery poll's intent record answered.
-    fn found_intent(&mut self, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
-        let answers = read_core(bytes)?;
-        let Some(record) = answers
-            .hit
-            .as_deref()
-            .and_then(|v| serde_json::from_slice::<Record>(v).ok())
-        else {
+    fn found_intent(&mut self, intent: &str, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
+        let Ok(Some(record)) = index::read_private(intent, bytes) else {
             return self.answer(
                 out,
                 &unavailable("recovery intent is not attributable to this caller"),
             );
         };
+        if record.content.deleted() || record.state == "deleted" {
+            return self.answer(out, &unavailable(DELETED_RECOVERY));
+        }
+        if record.id.is_empty() || !interactions::valid_id(&record.id) {
+            return self.answer(
+                out,
+                &unavailable("lost create has no provider ID; automatic resubmission forbidden"),
+            );
+        }
+        if record.content == Content::Untracked {
+            put_lookup(out, &key(KEY_INTERACTION, &record.id))?;
+            self.record = Some(record);
+            self.stage = Stage::FindLegacyContent;
+            return Ok(());
+        }
+        self.resume_recovery(record, out)
+    }
+
+    fn found_legacy_content(&mut self, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
+        let record = self
+            .record
+            .take()
+            .ok_or_else(|| Fail::failed(failed::F_INTERNAL))?;
+        match index::read_public(&record.id, bytes) {
+            Ok(index::Public::Run(public)) if index::deleted_run(&public, &record) => {
+                // The authenticated old tombstone positively identifies this run. Repair only its
+                // private intent; all index updates recheck both caller-scoped rows under CAS.
+                self.record = Some(record);
+                self.change = Some(Change::Delete);
+                let mut held = Reply::new();
+                self.answer(&mut held, &unavailable(DELETED_RECOVERY))?;
+                self.publish_or_send(held, false, out)
+            }
+            // Ambiguous or reassigned public IDs never grant another account's run. The private
+            // intent still pins its own scope and destination for recovery.
+            Ok(index::Public::Run(_) | index::Public::Ambiguous) => {
+                self.resume_recovery(record, out)
+            }
+            // A failed read looks like a miss. Neither proves whether the old content was deleted.
+            _ => self.answer(
+                out,
+                &unavailable("legacy interaction content disposition is unavailable"),
+            ),
+        }
+    }
+
+    fn resume_recovery(&mut self, record: Record, out: &mut Out<'_>) -> Result<(), Fail> {
         if record.settled() {
             // The run's usage already settled: the work is done, nothing is retrieved again.
             if let Some(reference) = self.work_ref.take() {
@@ -936,12 +1016,6 @@ impl Native {
                     fields: Vec::new(),
                     body: Vec::new(),
                 },
-            );
-        }
-        if record.id.is_empty() || !interactions::valid_id(&record.id) {
-            return self.answer(
-                out,
-                &unavailable("lost create has no provider ID; automatic resubmission forbidden"),
             );
         }
         self.op = Operation::Get {

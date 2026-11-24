@@ -71,6 +71,40 @@ pub(super) fn read_public(id: &str, input: &[u8]) -> Result<Public, Fail> {
     }
 }
 
+pub(super) fn read_private(intent: &str, input: &[u8]) -> Result<Option<Record>, Fail> {
+    let keys = [key(KEY_INTENT, intent)];
+    let hits = snapshots(&keys, input)?;
+    hits[0]
+        .map(|bytes| private_record(intent, bytes))
+        .transpose()
+}
+
+fn private_record(intent: &str, bytes: &[u8]) -> Result<Record, Fail> {
+    let mut row = record(bytes)?;
+    if row.intent.is_empty() {
+        // Old private rows can omit the redundant intent. The host-returned exact key supplied it.
+        intent.clone_into(&mut row.intent);
+    }
+    if row.intent != intent {
+        return Err(invalid());
+    }
+    Ok(row)
+}
+
+/// A legacy public row may omit the intent. The provider ID and original host-issued scope,
+/// account, route, member, model and tier must still match the authenticated private binding.
+pub(super) fn deleted_run(public: &Record, private: &Record) -> bool {
+    if public.state != "deleted" {
+        return false;
+    }
+    if public.intent.is_empty() {
+        let mut public = public.clone();
+        private.intent.clone_into(&mut public.intent);
+        return same_bound(&public, private);
+    }
+    same_bound(public, private)
+}
+
 fn public_record(bytes: &[u8], id: &str) -> Result<Record, Fail> {
     let mut row = record(bytes)?;
     // A legacy public singleton may omit the redundant ID stored in its exact lookup key.
@@ -281,7 +315,9 @@ fn writes(
     public: Option<&[u8]>,
     private: Option<&[u8]>,
 ) -> Result<[Write; 2], Fail> {
-    let private = private.map(record).transpose()?;
+    let private = private
+        .map(|bytes| private_record(&run.intent, bytes))
+        .transpose()?;
     let first_bind = change == Change::Bind && private.as_ref().is_some_and(|p| p.id.is_empty());
     let mut next_private = match (&private, change) {
         (None, _) if run.intent.is_empty() && change != Change::Bind => None,
@@ -291,7 +327,9 @@ fn writes(
                 && p.state == "live"
                 && p.claim_generation.is_none() =>
         {
-            Some(run.clone())
+            let mut bound = run.clone();
+            bound.content = Content::Bound;
+            Some(bound)
         }
         (Some(p), Change::Final) if same_bound(p, run) && p.state == "live" => {
             let mut final_row = p.clone();
@@ -299,11 +337,19 @@ fn writes(
             final_row.claim_generation = None;
             Some(final_row)
         }
-        (Some(p), Change::Delete) if same_bound(p, run) && p.claim_generation.is_some() => {
-            // Content retirement leaves economic recovery live.
-            let mut cleared = p.clone();
-            cleared.claim_generation = None;
-            Some(cleared)
+        (Some(p), Change::Delete)
+            if same_bound(p, run) && (!p.content.deleted() || p.claim_generation.is_some()) =>
+        {
+            let mut tombstone = p.clone();
+            if !tombstone.content.deleted() {
+                tombstone.content = if p.state == "final" {
+                    Content::Deleted
+                } else {
+                    Content::DeletedWithPendingUsage
+                };
+            }
+            tombstone.claim_generation = None;
+            Some(tombstone)
         }
         (Some(p), _) if same_bound(p, run) => None,
         (None, Change::Delete) => None,
@@ -358,7 +404,10 @@ fn writes(
         },
     };
     let intent = match &next_private {
-        Some(row) => encode(row, !row.settled())?,
+        Some(row) => encode(
+            row,
+            !row.settled() || row.content == Content::DeletedWithPendingUsage,
+        )?,
         None => None,
     };
     Ok([index, intent])
@@ -380,6 +429,7 @@ mod tests {
             id: "provider-id".into(),
             intent: format!("{scope:064x}"),
             claim_generation: None,
+            content: Content::Untracked,
             state: "live".into(),
         }
     }
@@ -517,16 +567,41 @@ mod tests {
         let run = make_run("account", 1);
         let live = bytes(&run);
         let [deleted, private] = writes(Change::Delete, &run, Some(&live), Some(&live)).unwrap();
-        assert!(private.is_none());
+        let deleted = deleted.unwrap().0;
+        let (tombstone, ttl) = private.unwrap();
+        let saved = record(&tombstone).unwrap();
+        assert!(same_bound(&run, &saved));
+        assert_eq!(
+            (saved.content, saved.state.as_str(), ttl),
+            (Content::DeletedWithPendingUsage, "live", 0)
+        );
+        assert!(
+            writes(Change::Delete, &run, Some(&deleted), Some(&tombstone))
+                .unwrap()
+                .iter()
+                .all(Option::is_none)
+        );
         let [public, final_row] =
-            writes(Change::Final, &run, Some(&deleted.unwrap().0), Some(&live)).unwrap();
+            writes(Change::Final, &run, Some(&deleted), Some(&tombstone)).unwrap();
         assert!(public.is_none());
-        let final_row = final_row.unwrap().0;
-        assert_eq!(record(&final_row).unwrap().state, "final");
-        let [deleted, private] =
-            writes(Change::Delete, &run, Some(&final_row), Some(&final_row)).unwrap();
+        let (final_row, ttl) = final_row.unwrap();
+        assert_eq!(ttl, 0);
+        let saved = record(&final_row).unwrap();
+        assert_eq!(saved.state, "final");
+        assert_eq!(saved.content, Content::DeletedWithPendingUsage);
+        let [final_ix, final_intent] =
+            writes(Change::Final, &run, Some(&live), Some(&live)).unwrap();
+        let [deleted, private] = writes(
+            Change::Delete,
+            &run,
+            Some(&final_ix.unwrap().0),
+            Some(&final_intent.unwrap().0),
+        )
+        .unwrap();
         assert_eq!(record(&deleted.unwrap().0).unwrap().state, "deleted");
-        assert!(private.is_none());
+        let (private, ttl) = private.unwrap();
+        assert_eq!(record(&private).unwrap().content, Content::Deleted);
+        assert_eq!(ttl, SETTLED_TTL_S);
         let other = make_run("other", 2);
         for public in [None, Some(bytes(&other))] {
             let [public, _] = writes(Change::Final, &run, public.as_deref(), Some(&live)).unwrap();
