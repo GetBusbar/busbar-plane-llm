@@ -280,8 +280,7 @@ impl ProtocolReader for ResponsesReader {
     }
 
     /// Aggregate usage and failures ride terminal events; completed-call facts also ride item
-    /// and tool completion events. The reader reads the
-    /// event name, never the payload's `type`.
+    /// and tool completion events. The relay resolves the event name before calling this hook.
     fn same_proto_reads(&self, event_type: &str, _payload: &[u8]) -> bool {
         matches!(
             event_type,

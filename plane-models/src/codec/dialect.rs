@@ -330,20 +330,26 @@ pub(crate) fn sse_data_start(line: &[u8]) -> Option<usize> {
 /// Parse one SSE frame into `(event_type, data_payload)`, both borrowed: the payload is owned only
 /// when the frame has several `data:` lines, joined with `\n` per the SSE spec.
 pub fn parse_sse_frame(frame: &[u8]) -> Option<(&str, std::borrow::Cow<'_, str>)> {
-    parse_sse_frame_checked(frame).ok().flatten()
+    parse_sse_frame_checked(frame)
+        .ok()
+        .flatten()
+        .map(|(event_type, data)| (event_type.unwrap_or_default(), data))
 }
 
-/// Like the SSE parser, with invalid UTF-8 distinct from frames carrying no data.
+/// Distinguish invalid UTF-8 from frames carrying no data, and absent event fields from
+/// explicitly empty ones.
 pub(crate) fn parse_sse_frame_checked(
     frame: &[u8],
-) -> Result<Option<(&str, std::borrow::Cow<'_, str>)>, std::str::Utf8Error> {
+) -> Result<Option<(Option<&str>, std::borrow::Cow<'_, str>)>, std::str::Utf8Error> {
     let text = std::str::from_utf8(frame)?;
-    let mut event_type = "";
+    let mut event_type = None;
     let mut data: Option<std::borrow::Cow<'_, str>> = None;
     for (start, end) in line_spans(frame) {
         let line = &text[start..end];
         if let Some(rest) = line.strip_prefix("event:") {
-            event_type = rest.trim();
+            event_type = Some(rest.trim());
+        } else if line == "event" {
+            event_type = Some("");
         } else if let Some(start) = sse_data_start(line.as_bytes()) {
             let rest = &line[start..];
             data = Some(match data {

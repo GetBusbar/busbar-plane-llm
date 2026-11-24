@@ -694,6 +694,12 @@ impl Reply {
             self.state = State::Done;
             return incomplete_invoke(host, ctx, "pre-first-byte-transport");
         }
+        if matches!(&self.state, State::Relay { relay, .. } if relay.responses_source_ended()) {
+            // An accepted Responses terminal is enough to finalize the relay and settle usage.
+            // Only whole replies consume At.
+            return self.feed(host, ctx, &[], true, At::default());
+        }
+
         let mut piece = match std::mem::replace(&mut self.state, State::Done) {
             State::Done => pending(),
             state @ State::Error { .. } => {

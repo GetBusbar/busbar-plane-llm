@@ -41,6 +41,50 @@ mod response_id;
 mod slots;
 mod writer;
 
+/// The SSE event name is authoritative if present, including an empty name. A data-only
+/// event may use the single top-level type member, resolved without constructing a JSON tree.
+pub(crate) fn stream_event_name<'a>(
+    event: Option<&'a str>,
+    payload: &'a str,
+) -> Option<std::borrow::Cow<'a, str>> {
+    use crate::codec::wire::Json as _;
+
+    if let Some(name) = event {
+        return Some(std::borrow::Cow::Borrowed(name));
+    }
+
+    let bytes = payload.as_bytes();
+    let mut field = None;
+    let mut duplicate = false;
+    busbar_contract::spans::scan(bytes, 0, |member| {
+        if member.is(keys::TYPE) {
+            duplicate |= field
+                .replace(&bytes[member.value_start..member.value_end])
+                .is_some();
+        }
+    })?;
+    if duplicate {
+        return None;
+    }
+    crate::codec::wire::document(field?).ok()?.text()
+}
+
+/// Prepare the internal event view for both the reader and the drop walker. The latter
+/// uses the top-level type to select its wire paths. The relay still serves the original bytes.
+pub(crate) fn prepare_stream_event(payload: &[u8], event: &str, value: &mut serde_json::Value) {
+    tool_usage::mask_ambiguous_event(payload, value);
+    if let Some(object) = value.as_object_mut() {
+        if event.is_empty() {
+            object.remove(keys::TYPE);
+        } else if object.get(keys::TYPE).and_then(serde_json::Value::as_str) != Some(event) {
+            object.insert(
+                String::from(keys::TYPE),
+                serde_json::Value::String(String::from(event)),
+            );
+        }
+    }
+}
+
 /// Build this dialect's wire codec. A fresh instance per resolution: `ResponsesWriter` carries
 /// per-stream mutable state (`sequence`, `response_id`).
 pub fn protocol() -> Protocol {
