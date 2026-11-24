@@ -33,7 +33,7 @@ fn item10_unknown_served_tier_never_reaches_an_anthropic_client_buffered() {
             .reader()
             .read_response(crate::codec::test_host::HOST, &chat)
             .expect("read");
-        crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir, "anthropic", 0);
+        crate::codec::chat_handle::chat_prepare_for_ingress(&mut ir, "anthropic", 0).unwrap();
         let out = protocol_for("anthropic")
             .unwrap()
             .writer()

@@ -318,6 +318,17 @@ impl StreamTranslate {
             return;
         }
         self.decode.chat_stream_tools.fail(detail);
+        self.fail_local_stream(host, detail, out);
+    }
+
+    /// Emit the caller's terminal failure once while keeping the upstream open for usage.
+    fn fail_local_stream(
+        &mut self,
+        host: &dyn crate::codec::cells::CodecHost,
+        detail: &'static str,
+        out: &mut Vec<u8>,
+    ) {
+        self.bedrock_gemini = None;
         self.close_failed_blocks(host, out);
         self.pending_terminal = None;
         self.pending_stop = false;
@@ -388,8 +399,12 @@ impl StreamTranslate {
         mut ev: crate::codec::ir::IrStreamEvent,
         out: &mut Vec<u8>,
     ) {
-        if !self.ir_already_prepared {
-            self.tool_id_remap.remap_event(ingress_name, &mut ev);
+        if !self.ir_already_prepared && !self.encoding_failed && !self.upstream_error {
+            if let Err(detail) = self.tool_id_remap.remap_event(ingress_name, &mut ev) {
+                self.decode.chat_stream_tools.discard();
+                self.fail_local_stream(host, detail, out);
+                return;
+            }
 
             if let crate::codec::ir::IrStreamEvent::BlockDelta {
                 delta: crate::codec::ir::IrDelta::SignatureDelta(sig),
@@ -1340,9 +1355,7 @@ impl StreamTranslate {
         if self.upstream_error {
             return Some(("stream-terminal-error", self.provider_failed_generation()));
         }
-        if self.egress.name_static() == super::proto_codec::PROTO_OPENAI
-            && self.decode.chat_stream_tools.failure.is_some()
-        {
+        if self.local_encoding_failure() {
             return Some(("stream-translate-abort", true));
         }
         None

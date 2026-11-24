@@ -43,7 +43,7 @@ fn xresp(upstream: &str, client: &'static str, body: &Value) -> Value {
         .reader()
         .read_response(crate::codec::test_host::HOST, body)
         .expect("read_response");
-    crate::codec::chat_handle::chat_prepare_for_ingress(&mut resp, client, 1_752_000_000);
+    crate::codec::chat_handle::chat_prepare_for_ingress(&mut resp, client, 1_752_000_000).unwrap();
     cl.writer()
         .write_response(crate::codec::test_host::HOST, &resp)
 }

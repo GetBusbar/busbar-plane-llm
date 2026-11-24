@@ -196,7 +196,7 @@ fn translate_response(egress: &str, ingress: &'static str, body: &Value) -> Valu
         .reader()
         .read_response(crate::codec::test_host::HOST, body)
         .expect("read_response");
-    crate::codec::chat_handle::chat_prepare_for_ingress(&mut resp, ingress, 1_752_000_000);
+    crate::codec::chat_handle::chat_prepare_for_ingress(&mut resp, ingress, 1_752_000_000).unwrap();
     ingress_p
         .writer()
         .write_response(crate::codec::test_host::HOST, &resp)

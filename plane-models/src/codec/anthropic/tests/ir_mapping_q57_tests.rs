@@ -75,7 +75,7 @@ fn xresp(egress: &str, ingress: &'static str, body: &Value) -> Value {
         .reader()
         .read_response(crate::codec::test_host::HOST, body)
         .expect("response reads");
-    super::super::chat_handle::chat_prepare_for_ingress(&mut resp, ingress, 1_752_000_000);
+    super::super::chat_handle::chat_prepare_for_ingress(&mut resp, ingress, 1_752_000_000).unwrap();
     ingress_p
         .writer()
         .write_response(crate::codec::test_host::HOST, &resp)

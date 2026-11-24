@@ -5,6 +5,7 @@
 //! `StreamFraming` / `PassthroughFraming`, the `Protocol` bundle and `protocol_for`, the
 //! neutral-seam forwarder `DialectRef`, and the cross-protocol tool-id remap.
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use busbar_contract::http::StatusCode;
 
 /// A lane's request-shape capabilities, handed to [`ProtocolWriter::write_request_for_lane`].
@@ -1061,16 +1062,34 @@ pub fn native_tool_id_prefix(protocol_name: &str) -> Option<&'static str> {
 /// a client-authored one and recover the original egress id with no cross-request state.
 pub const TOOL_ID_REMAP_MARKER: &str = "bb1";
 
+// Vendored botocore ToolUseId: 1..=64 characters matching [a-zA-Z0-9_.:-]+.
+const BEDROCK_TOOL_ID_MAX: usize = 64;
+const BEDROCK_LITERAL: char = '.';
+const BEDROCK_BASE64: char = ':';
+const BEDROCK_ESCAPE: char = '_';
+const BEDROCK_TOOL_ID_REFUSAL: &str = "tool call ID cannot be represented in a Bedrock toolUseId";
+
+fn bedrock_id_literal(id: &str) -> bool {
+    id.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+}
+
+fn bedrock_hex_limit(prefix: &str) -> usize {
+    (BEDROCK_TOOL_ID_MAX - prefix.len() - TOOL_ID_REMAP_MARKER.len()) / 2
+}
+
 /// Per-request / per-stream tool-id remap, applied only at the cross-protocol seam (ingress !=
 /// egress); same-protocol passthrough never constructs one.
 ///
-/// Forward (response): each foreign egress tool id becomes `<prefix><MARKER><hex(egress_id)>`, so
+/// Forward (response): a foreign egress tool id usually becomes `<prefix><MARKER><hex(egress_id)>`, so
 /// an OpenAI `call_…` reaches an Anthropic client as a native `toolu_…` (a foreign one is a proxy
 /// tell). The encoding is a pure function of the id, so the remap keeps no state: each id is
-/// rewritten in place in its own buffer.
+/// rewritten in place in its own buffer. Once hex exceeds Bedrock's wire limit, valid native
+/// IDs can pass through. Nonhex tags inside the existing bb1 namespace distinguish literals,
+/// unpadded base64url, and escaped native IDs. Unrepresentable IDs refuse translation.
 ///
 /// Reverse (next request): the client echoes the native id in a `tool_result`;
-/// [`decode_native_tool_id`] strips the marker and hex-decodes it to the original egress id. An id
+/// [`decode_native_tool_id`] decodes the marked payload to the original egress id. An id
 /// without the marker is client-authored (or same-protocol) and passes through.
 #[derive(Default)]
 pub struct ToolIdRemap {}
@@ -1104,15 +1123,61 @@ impl ToolIdRemap {
     #[cfg(test)]
     pub fn native_for(&mut self, ingress_protocol: &str, egress_id: &str) -> String {
         let mut id = String::from(egress_id);
-        self.remap_id(ingress_protocol, &mut id);
+        self.remap_id(ingress_protocol, &mut id)
+            .expect("representable test tool ID");
         id
     }
 
     /// Reshape one egress tool id, in place, into the ingress protocol's native form.
-    pub fn remap_id(&mut self, ingress_protocol: &str, id: &mut String) {
-        if let Some(prefix) = native_tool_id_prefix(ingress_protocol) {
-            encode_native_in_place(prefix, id);
+    pub fn remap_id(
+        &mut self,
+        ingress_protocol: &str,
+        id: &mut String,
+    ) -> Result<(), &'static str> {
+        let Some(prefix) = native_tool_id_prefix(ingress_protocol) else {
+            return Ok(());
+        };
+        if ingress_protocol == PROTO_BEDROCK && id.is_empty() {
+            return Err(BEDROCK_TOOL_ID_REFUSAL);
         }
+        if ingress_protocol != PROTO_BEDROCK || id.len() <= bedrock_hex_limit(prefix) {
+            encode_native_in_place(prefix, id);
+            return Ok(());
+        }
+
+        if id.len() > BEDROCK_TOOL_ID_MAX {
+            return Err(BEDROCK_TOOL_ID_REFUSAL);
+        }
+        let literal = bedrock_id_literal(id);
+        let head = prefix.len() + TOOL_ID_REMAP_MARKER.len();
+        if literal && id.starts_with(prefix) {
+            if decode_native_tool_id(ingress_protocol, id).is_some() {
+                // A genuine provider ID that looks minted must survive the one decode on
+                // the next request. Insert one escape, including for an already escaped ID.
+                if id.len() == BEDROCK_TOOL_ID_MAX {
+                    return Err(BEDROCK_TOOL_ID_REFUSAL);
+                }
+                id.insert(head, BEDROCK_ESCAPE);
+            }
+            return Ok(());
+        }
+
+        let capacity = BEDROCK_TOOL_ID_MAX - head - 1;
+        if id.len() > capacity {
+            return Err(BEDROCK_TOOL_ID_REFUSAL);
+        }
+        let marker = if literal {
+            BEDROCK_LITERAL
+        } else if id.len() <= capacity * 3 / 4 {
+            *id = URL_SAFE_NO_PAD.encode(id.as_bytes());
+            BEDROCK_BASE64
+        } else {
+            return Err(BEDROCK_TOOL_ID_REFUSAL);
+        };
+        id.insert(0, marker);
+        id.insert_str(0, TOOL_ID_REMAP_MARKER);
+        id.insert_str(0, prefix);
+        Ok(())
     }
 
     /// Rewrite every tool id in a non-stream `IrResponse` to the ingress-native form (in place).
@@ -1120,10 +1185,11 @@ impl ToolIdRemap {
         &mut self,
         ingress_protocol: &str,
         ir: &mut crate::codec::ir::IrResponse,
-    ) {
+    ) -> Result<(), &'static str> {
         for block in &mut ir.content {
-            self.remap_block(ingress_protocol, block);
+            self.remap_block(ingress_protocol, block)?;
         }
+        Ok(())
     }
 
     /// Rewrite every tool id in a streaming `IrStreamEvent` to the ingress-native form (in place).
@@ -1131,33 +1197,34 @@ impl ToolIdRemap {
         &mut self,
         ingress_protocol: &str,
         event: &mut crate::codec::ir::IrStreamEvent,
-    ) {
+    ) -> Result<(), &'static str> {
         if let crate::codec::ir::IrStreamEvent::BlockStart {
             block: crate::codec::ir::IrBlockMeta::ToolUse { id, .. },
             ..
         } = event
         {
-            self.remap_id(ingress_protocol, id);
+            self.remap_id(ingress_protocol, id)?;
         }
+        Ok(())
     }
 
-    pub(crate) fn remap_block(
+    fn remap_block(
         &mut self,
         ingress_protocol: &str,
         block: &mut crate::codec::ir::IrBlock,
-    ) {
+    ) -> Result<(), &'static str> {
         match block {
             crate::codec::ir::IrBlock::ToolUse { id, .. } => {
-                self.remap_id(ingress_protocol, id);
+                self.remap_id(ingress_protocol, id)?;
             }
             crate::codec::ir::IrBlock::ToolResult {
                 tool_use_id,
                 content,
                 ..
             } => {
-                self.remap_id(ingress_protocol, tool_use_id);
+                self.remap_id(ingress_protocol, tool_use_id)?;
                 for inner in content {
-                    self.remap_block(ingress_protocol, inner);
+                    self.remap_block(ingress_protocol, inner)?;
                 }
             }
             crate::codec::ir::IrBlock::Text { .. }
@@ -1167,18 +1234,53 @@ impl ToolIdRemap {
             | crate::codec::ir::IrBlock::Json(_)
             | crate::codec::ir::IrBlock::HostedToolRecord { .. } => {}
         }
+        Ok(())
     }
 }
 
 /// Recover the original egress tool id from a busbar-reshaped native id (the exact reverse of
 /// [`ToolIdRemap::remap_id`]): `Some(original)` when `id` carries the marker after the ingress
-/// protocol's own native prefix and the hex tail decodes to valid UTF-8, else `None` (client-
-/// authored, pass through).
+/// protocol's own native prefix and the payload is a valid encoding, else `None` (pass through).
 pub fn decode_native_tool_id(ingress_protocol: &str, id: &str) -> Option<String> {
     let prefix = native_tool_id_prefix(ingress_protocol)?;
-    let rest = id.strip_prefix(prefix)?;
-    let hexpart = rest.strip_prefix(TOOL_ID_REMAP_MARKER)?;
+    let payload = id
+        .strip_prefix(prefix)?
+        .strip_prefix(TOOL_ID_REMAP_MARKER)?;
+    if ingress_protocol != PROTO_BEDROCK || id.len() > BEDROCK_TOOL_ID_MAX {
+        // Previously emitted oversized bb1 hex IDs in conversation history still reverse.
+        return decode_tool_id_hex(payload);
+    }
 
+    // Every escape wraps a previously decodable native ID that overflowed legacy hex.
+    // Validate the innermost spelling once; on this request unwrap only the outer escape.
+    let inner = payload.trim_start_matches(BEDROCK_ESCAPE);
+    if let Some(escaped) = payload.strip_prefix(BEDROCK_ESCAPE) {
+        let inner_len = prefix.len() + TOOL_ID_REMAP_MARKER.len() + inner.len();
+        if inner_len <= bedrock_hex_limit(prefix) {
+            return None;
+        }
+        decode_bedrock_tool_id_payload(prefix, inner)?;
+        return Some(format!("{prefix}{TOOL_ID_REMAP_MARKER}{escaped}"));
+    }
+    decode_bedrock_tool_id_payload(prefix, payload)
+}
+
+fn decode_bedrock_tool_id_payload(prefix: &str, payload: &str) -> Option<String> {
+    if let Some(literal) = payload.strip_prefix(BEDROCK_LITERAL) {
+        return (literal.len() > bedrock_hex_limit(prefix)
+            && !literal.starts_with(prefix)
+            && bedrock_id_literal(literal))
+        .then(|| literal.to_owned());
+    }
+    if let Some(encoded) = payload.strip_prefix(BEDROCK_BASE64) {
+        let original = String::from_utf8(URL_SAFE_NO_PAD.decode(encoded).ok()?).ok()?;
+        return (original.len() > bedrock_hex_limit(prefix) && !bedrock_id_literal(&original))
+            .then_some(original);
+    }
+    decode_tool_id_hex(payload)
+}
+
+fn decode_tool_id_hex(hexpart: &str) -> Option<String> {
     if hexpart.is_empty() {
         return None;
     }

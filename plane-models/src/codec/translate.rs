@@ -244,8 +244,8 @@ pub trait TranslateCodec: OperationHandler {
                 {
                     ir.apply_request_echo(&body);
                 }
-                if !same_protocol {
-                    ir.prepare_for_ingress(ingress_protocol, now);
+                if !same_protocol && ir.prepare_for_ingress(ingress_protocol, now).is_err() {
+                    return Ok((usage, TranslatedResponse::Untranslatable));
                 }
 
                 Ok((
@@ -297,8 +297,8 @@ pub(crate) fn write_response_ir(
         ir.apply_request_echo(&body);
     }
     ir.apply_translate_cap(translate_cap);
-    if !same_protocol {
-        ir.prepare_for_ingress(ingress_protocol, now);
+    if !same_protocol && ir.prepare_for_ingress(ingress_protocol, now).is_err() {
+        return (usage, TranslatedResponse::Untranslatable);
     }
     if wants_stream {
         if let Some(frames) = ir.wrap_buffered_as_stream(host, ingress_protocol, elapsed_ms) {

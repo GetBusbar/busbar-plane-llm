@@ -285,14 +285,19 @@ pub fn drop_untranslatable_response(egress_protocol: &str, body: &Value) {
 }
 
 /// Chat cross-protocol ingress preparation. Clears, as normalizations not drops:
-pub fn chat_prepare_for_ingress(ir: &mut IrResponse, ingress_protocol: &str, now_epoch: u64) {
+pub fn chat_prepare_for_ingress(
+    ir: &mut IrResponse,
+    ingress_protocol: &str,
+    now_epoch: u64,
+) -> Result<(), &'static str> {
     ir.id = None;
     ir.system_fingerprint = None;
     if ir.created.is_none() {
         ir.created = Some(now_epoch);
     }
-    super::proto_codec::ToolIdRemap::default().remap_response(ingress_protocol, ir);
+    super::proto_codec::ToolIdRemap::default().remap_response(ingress_protocol, ir)?;
     envelope_foreign_signatures(ir, ingress_protocol);
+    Ok(())
 }
 
 /// IR-18: a reasoning signature another family minted is wrapped in the busbar provenance envelope
@@ -404,9 +409,14 @@ impl IrHandle for ChatRespHandle {
         chat_usage(&self.0)
     }
 
-    fn prepare_for_ingress(&mut self, ingress_protocol: &str, now_epoch: u64) {
+    fn prepare_for_ingress(
+        &mut self,
+        ingress_protocol: &str,
+        now_epoch: u64,
+    ) -> Result<(), &'static str> {
+        chat_prepare_for_ingress(&mut self.0, ingress_protocol, now_epoch)?;
         self.2 = true;
-        chat_prepare_for_ingress(&mut self.0, ingress_protocol, now_epoch);
+        Ok(())
     }
 
     fn apply_request_echo(&mut self, ingress_request_body: &busbar_contract::json::Value) {
