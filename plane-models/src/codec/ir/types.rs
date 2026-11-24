@@ -2011,6 +2011,8 @@ impl IrHostedTool {
 /// a warn and keeps the tool.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct IrWebSearch {
+    /// A dated Responses web-search type, retained when projecting back to its source dialect.
+    pub responses_version: Option<&'static str>,
     /// Anthropic `max_uses`.
     pub max_uses: Option<u32>,
     /// Anthropic `allowed_domains`, Responses `filters.allowed_domains`.

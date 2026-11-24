@@ -862,12 +862,12 @@ fn responses_block_with_origin(
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
                 .map(String::from);
-            let source = if let Some(data_uri) = obj
+            let source = if let Some(data) = obj
                 .get(keys::FILE_DATA)
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
             {
-                super::ir_encode::parse_image_url(data_uri)
+                super::openai_chat::openai_file_data(data, name.as_deref())
             } else if let Some(url) = obj
                 .get(FILE_URL)
                 .and_then(|v| v.as_str())

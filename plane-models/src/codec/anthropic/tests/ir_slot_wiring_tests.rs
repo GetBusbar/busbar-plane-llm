@@ -261,6 +261,7 @@ fn ant13_server_tools_read_into_hosted_slot() {
                     ..Default::default()
                 }),
                 search_context_size: None,
+                ..Default::default()
             }),
             H::WebFetch(crate::codec::ir::IrWebFetch {
                 max_uses: None,
@@ -297,6 +298,7 @@ fn hosted_tools_that_crossed_the_seam_are_dropped_on_anthropic_egress() {
                 ..Default::default()
             }),
             search_context_size: Some(crate::codec::ir::IrVerbosity::High),
+            ..Default::default()
         }),
         crate::codec::ir::IrHostedTool::WebFetch(Default::default()),
         crate::codec::ir::IrHostedTool::CodeExecution,

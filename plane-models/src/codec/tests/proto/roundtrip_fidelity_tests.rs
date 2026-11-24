@@ -642,6 +642,36 @@ fn responses_input_file_survives_the_ir() {
     );
 }
 
+#[test]
+fn responses_file_data_reaches_gemini_as_inline_bytes() {
+    let responses = crate::codec::proto_codec::protocol_for("responses").expect("responses");
+    let gemini = crate::codec::proto_codec::protocol_for("gemini").expect("gemini");
+    for (filename, data, mime) in [
+        ("scan.PDF", "JVBERi0=", "application/pdf"),
+        ("blob", "JVBERi0=", "application/octet-stream"),
+        (
+            "scan.unknown",
+            "data:application/pdf;base64,JVBERi0=",
+            "application/pdf",
+        ),
+    ] {
+        let ir = responses
+            .reader
+            .read_request(&tree::shared(&json!({
+                "model": "gpt", "input": [{"role": "user", "content": [
+                    {"type": "input_file", "file_data": data, "filename": filename}
+                ]}]
+            })))
+            .expect("read");
+        let out = gemini
+            .writer
+            .write_request(crate::codec::test_host::HOST, &ir);
+        let inline = &out["contents"][0]["parts"][0]["inlineData"];
+        assert_eq!(inline["mimeType"], mime);
+        assert_eq!(inline["data"], "JVBERi0=");
+    }
+}
+
 /// Responses `output_tokens_details.reasoning_tokens` no longer arrives as a hard `0`.
 #[test]
 fn responses_reasoning_tokens_are_not_zeroed() {
