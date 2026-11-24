@@ -1996,3 +1996,224 @@ fn a_translated_openai_prompt_snapshot_withdraws_previously_billed_cache_classes
             .is_none());
     }
 }
+
+fn native_gemini_array_flight(port: &Arc<dyn PlanePort>) -> Flight {
+    let mut flight = Flight::open(
+        port,
+        route::GEMINI_BETA,
+        "POST",
+        "/v1beta/models/ge-m:streamGenerateContent",
+        JSON,
+        br#"{"contents":[{"parts":[{"text":"hi"}]}]}"#,
+    );
+    let attempted = flight.upstream(0, "gemini", "ge-m", "ge-m", "{}");
+    assert!(attempted.attempts.is_empty());
+    let mut head = Reply::new();
+    encode_upstream_head(&mut head, 200, &pairs(JSON), None, None).unwrap();
+    piece(&mut flight, p::P_HEAD, head.as_bytes());
+    flight
+}
+
+#[test]
+fn native_gemini_json_array_streams_bytes_and_reconciles_exact_frame_reports() {
+    let port = port(CANONICAL);
+    for terminal in [p::P_END, p::P_ERROR] {
+        let mut flight = native_gemini_array_flight(&port);
+        let space = piece(&mut flight, p::P_BODY, b" \n");
+        let first = br#"[{"usageMetadata":{"promptTokenCount":9.25,"cachedContentTokenCount":2,"candidatesTokenCount":4}}"#;
+        let sent = piece(&mut flight, p::P_BODY, first);
+        let mut received = space.body;
+        received.extend_from_slice(&sent.body);
+        assert_eq!(received, [b" \n".as_slice(), first].concat());
+        assert!(sent
+            .usage
+            .iter()
+            .any(|(class, n, scale, source)| class == "input"
+                && (*n, *scale, *source) == (7_250_000, 6, p::SRC_REPORTED)));
+        assert_eq!(sent.usage_of("cache_read"), Some(2));
+        let invalid = br#",{"usageMetadata":{"candidatesTokenCount":"bad"}}"#;
+        let refused = piece(&mut flight, p::P_BODY, invalid);
+        assert_eq!(refused.body.as_slice(), invalid);
+        assert!(refused
+            .audits
+            .iter()
+            .any(|(_, action, _)| action == "usage.count_refused"));
+        let corrected = br#",{"usageMetadata":{"candidatesTokenCount":2}}"#;
+        let updated = piece(&mut flight, p::P_BODY, corrected);
+        assert_eq!(updated.body.as_slice(), corrected);
+        assert_eq!(updated.usage_of("output"), Some(2));
+        if terminal == p::P_END {
+            assert_eq!(piece(&mut flight, p::P_BODY, b"]").body.as_slice(), b"]");
+        } else {
+            let partial = br#",{"usageMetadata":{"promptTokenCount":999}"#;
+            assert_eq!(
+                piece(&mut flight, p::P_BODY, partial).body.as_slice(),
+                partial
+            );
+        }
+        let ended = piece(&mut flight, terminal, &[]);
+        assert!(ended.ended);
+        assert!(ended.body.is_empty());
+        let final_usage = flight.end();
+        assert_eq!(final_usage.usage_of("output"), Some(2));
+        assert_eq!(final_usage.usage_of("cache_read"), Some(2));
+        assert!(final_usage
+            .usage
+            .iter()
+            .all(|(_, _, _, source)| *source == p::SRC_REPORTED));
+    }
+}
+
+#[test]
+fn native_gemini_array_refunds_provider_errors_and_keeps_failed_generation_work() {
+    let port = port(CANONICAL);
+    for (terminal_frame, refunds) in [
+        (
+            br#",{"error":{"code":500,"message":"failed"}}]"#.as_slice(),
+            true,
+        ),
+        (
+            br#",{"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL"}]}]"#,
+            false,
+        ),
+    ] {
+        for end in [p::P_END, p::P_ERROR] {
+            let mut flight = native_gemini_array_flight(&port);
+            let initial = piece(
+                &mut flight,
+                p::P_BODY,
+                br#"[{"usageMetadata":{"promptTokenCount":11}}"#,
+            );
+            assert_eq!(initial.usage_of("input"), Some(11));
+            let signal = piece(&mut flight, p::P_BODY, terminal_frame);
+            assert_eq!(signal.body, terminal_frame);
+            if refunds {
+                assert_eq!(signal.usage_of("input"), Some(0));
+            }
+            let ended = piece(&mut flight, end, &[]);
+            assert!(ended.ended);
+            assert!(ended.body.is_empty());
+            assert_eq!(
+                flight.end().usage_of("input"),
+                Some(if refunds { 0 } else { 11 })
+            );
+        }
+    }
+}
+
+#[test]
+fn native_gemini_array_without_usage_has_no_byte_based_token_charge() {
+    let port = port(CANONICAL);
+    let mut flight = native_gemini_array_flight(&port);
+    let native =
+        br#"[{"candidates":[{"content":{"parts":[{"text":"answer"}]},"finishReason":"STOP"}]}]"#;
+    let answer = piece(&mut flight, p::P_BODY | p::P_END, native);
+    assert_eq!(answer.status, Some(200));
+    assert_eq!(answer.body.as_slice(), native);
+    assert!(answer.ended);
+    let final_usage = flight.end();
+    assert_eq!(final_usage.usage_of("per_request"), Some(1));
+    assert!(final_usage
+        .usage
+        .iter()
+        .all(|(_, _, _, source)| *source == p::SRC_REPORTED));
+    assert!(!final_usage
+        .usage
+        .iter()
+        .any(|(class, amount, _, _)| class != "per_request" && *amount != 0));
+}
+
+#[test]
+fn native_gemini_faults_commit_and_settle_identically_on_split_and_coalesced_eof() {
+    let port = port(CANONICAL);
+    let report = br#"[{"usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":3}}"#;
+    for (tail, refunds) in [
+        (
+            br#",{"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL"}]}]"#.as_slice(),
+            false,
+        ),
+        (br#",{"usageMetadata":{"promptTokenCount":900}"#, false),
+        (br#",,{"usageMetadata":{"promptTokenCount":900}}]"#, false),
+        (br#",{"error":{"code":500}}]"#, true),
+    ] {
+        let raw = [report.as_slice(), tail].concat();
+        for split in [false, true] {
+            let mut flight = native_gemini_array_flight(&port);
+            let mut observed = Vec::new();
+            if split {
+                observed.push(piece(&mut flight, p::P_BODY, report));
+                observed.push(piece(&mut flight, p::P_BODY, tail));
+                observed.push(piece(&mut flight, p::P_END, &[]));
+            } else {
+                observed.push(piece(&mut flight, p::P_BODY | p::P_END, &raw));
+            }
+            assert_eq!(
+                observed
+                    .iter()
+                    .filter_map(|told| told.status)
+                    .collect::<Vec<_>>(),
+                [200]
+            );
+            assert_eq!(observed.iter().filter(|told| told.ended).count(), 1);
+            assert!(observed.iter().all(|told| told.attempts.is_empty()));
+            let body: Vec<u8> = observed
+                .iter()
+                .flat_map(|told| told.body.iter().copied())
+                .collect();
+            assert_eq!(body, raw);
+            let settled = flight.end();
+            assert_eq!(settled.usage_of("per_request"), Some(1));
+            // A refund can withdraw previously published rows or have no rows to withdraw.
+            assert_eq!(
+                settled.usage_of("input").unwrap_or(0),
+                if refunds { 0 } else { 11 }
+            );
+            assert_eq!(
+                settled.usage_of("output").unwrap_or(0),
+                if refunds { 0 } else { 3 }
+            );
+            assert!(settled
+                .usage
+                .iter()
+                .all(|(_, _, _, source)| *source == p::SRC_REPORTED));
+        }
+    }
+}
+
+#[test]
+fn native_gemini_array_audits_a_long_refused_count_and_accepts_the_next_correction() {
+    let port = port(CANONICAL);
+    let digits = "9".repeat(180);
+    let correction =
+        format!(r#",{{"ignored":-1.5e+{digits},"usageMetadata":{{"promptTokenCount":{digits}}}}}"#);
+    let valid = br#",{"usageMetadata":{"promptTokenCount":7}}]"#;
+    for separate in [false, true] {
+        let mut flight = native_gemini_array_flight(&port);
+        let first = piece(
+            &mut flight,
+            p::P_BODY,
+            br#"[{"usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":3}}"#,
+        );
+        assert_eq!(first.usage_of("input"), Some(11));
+        let mut audits = Vec::new();
+        let last = if separate {
+            let refused = piece(&mut flight, p::P_BODY, correction.as_bytes());
+            assert_eq!(refused.usage_of("input"), Some(0));
+            assert_eq!(refused.usage_of("output"), Some(3));
+            audits.extend(refused.audits);
+            piece(&mut flight, p::P_BODY | p::P_END, valid)
+        } else {
+            let joined = [correction.as_bytes(), valid.as_slice()].concat();
+            piece(&mut flight, p::P_BODY | p::P_END, &joined)
+        };
+        audits.extend(last.audits);
+        assert!(audits
+            .iter()
+            .any(|(_, action, detail)| action == "usage.count_refused"
+                && detail.contains("promptTokenCount")));
+        assert!(last.ended);
+        let settled = flight.end();
+        assert_eq!(settled.usage_of("input"), Some(7));
+        assert_eq!(settled.usage_of("output"), Some(3));
+    }
+}

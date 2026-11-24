@@ -6,7 +6,13 @@
 //! Every byte is walked from the opening root object, including discarded payloads. A fixed
 //! nesting limit and bounded scalar/capture buffers make memory independent of response size.
 
+use crate::codec::gemini::{stream_field, StreamField};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+
+// The longest recognized ASCII names (including cachedContentTokenCount, toolUsePromptTokenCount
+// and candidatesTokensDetails) occupy 23 UTF-16 units, each possibly written as a six-byte escape.
+const MAX_QUOTED_KEY_BYTES: usize = 2 + 6 * "cachedContentTokenCount".len();
 
 #[derive(Clone, Copy, PartialEq)]
 enum Frame {
@@ -18,10 +24,92 @@ enum Frame {
     ArrayEnd,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Projection {
+    General,
+    ToolItem,
+    GeminiFrame,
+    GeminiCandidate,
+    GeminiMetadata,
+}
+
+impl Projection {
+    fn keeps(self, name: &str) -> bool {
+        match self {
+            Self::General => matches!(
+                name,
+                "usage"
+                    | "usageMetadata"
+                    | "meta"
+                    | "trace"
+                    | "status"
+                    | "error"
+                    | "metrics"
+                    | "inputTextTokenCount"
+                    | "tool_usage"
+            ),
+            Self::ToolItem => matches!(
+                name,
+                "id" | "type" | "status" | "container_id" | "environment"
+            ),
+            Self::GeminiFrame => matches!(
+                name,
+                "usageMetadata" | "createTime" | "error" | "promptFeedback"
+            ),
+            Self::GeminiCandidate => name == "finishReason",
+            Self::GeminiMetadata => stream_field(name).is_some(),
+        }
+    }
+
+    fn gemini(self) -> bool {
+        matches!(
+            self,
+            Self::GeminiFrame | Self::GeminiCandidate | Self::GeminiMetadata
+        )
+    }
+}
+
+/// JSON number grammar for the projected stream. Skipped values can contain any
+/// number of digits, including an exponent; validating them takes constant space.
+#[derive(Clone, Copy)]
+enum Number {
+    Minus,
+    Zero,
+    Integer,
+    Point,
+    Fraction,
+    Exponent,
+    Sign,
+    Power,
+}
+
+impl Number {
+    fn next(self, b: u8) -> Option<Self> {
+        use Number::*;
+        Some(match (self, b) {
+            (Minus, b'0') => Zero,
+            (Minus, b'1'..=b'9') | (Integer, b'0'..=b'9') => Integer,
+            (Zero | Integer, b'.') => Point,
+            (Point | Fraction, b'0'..=b'9') => Fraction,
+            (Zero | Integer | Fraction, b'e' | b'E') => Exponent,
+            (Exponent, b'+' | b'-') => Sign,
+            (Exponent | Sign | Power, b'0'..=b'9') => Power,
+            _ => return None,
+        })
+    }
+
+    fn complete(self) -> bool {
+        matches!(
+            self,
+            Self::Zero | Self::Integer | Self::Fraction | Self::Power
+        )
+    }
+}
+
 /// Incremental root-member custody with bounded usage fields and slim tool-call metadata.
 pub(super) struct RootUsage {
     cap: usize,
-    tool_item: bool,
+    projection: Projection,
     seen: std::collections::BTreeSet<String>,
     ambiguous: std::collections::BTreeSet<String>,
     output_active: bool,
@@ -37,6 +125,9 @@ pub(super) struct RootUsage {
     key: bool,
     key_bytes: Vec<u8>,
     scalar: Vec<u8>,
+    number: Option<Number>,
+    // Projection limits and ambiguity are independent of the original JSON grammar.
+    refusals: BTreeMap<String, &'static str>,
     character: Vec<u8>,
     name: Option<String>,
     capture: Vec<u8>,
@@ -62,7 +153,7 @@ impl RootUsage {
     pub(super) fn new(cap: usize) -> Self {
         Self {
             cap,
-            tool_item: false,
+            projection: Projection::General,
             seen: Default::default(),
             ambiguous: Default::default(),
             output_active: false,
@@ -78,6 +169,8 @@ impl RootUsage {
             key: false,
             key_bytes: Vec::new(),
             scalar: Vec::new(),
+            number: None,
+            refusals: BTreeMap::new(),
             character: Vec::new(),
             name: None,
             capture: Vec::new(),
@@ -95,6 +188,32 @@ impl RootUsage {
         }
     }
 
+    pub(super) fn gemini_frame(cap: usize) -> Self {
+        Self {
+            projection: Projection::GeminiFrame,
+            ..Self::new(cap)
+        }
+    }
+
+    /// Consume exactly one array element across feeds, leaving its delimiter to the array reader.
+    pub(super) fn feed_element(&mut self, bytes: &[u8]) -> usize {
+        for (i, &byte) in bytes.iter().enumerate() {
+            self.byte(byte);
+            if self.done || self.bad {
+                return i + 1;
+            }
+        }
+        bytes.len()
+    }
+
+    pub(super) fn take_refusals(&mut self) -> BTreeMap<String, &'static str> {
+        std::mem::take(&mut self.refusals)
+    }
+
+    pub(super) fn take_element(&mut self) -> Option<Value> {
+        (self.done && !self.bad).then(|| Value::Object(std::mem::take(&mut self.values)))
+    }
+
     pub(super) fn feed(&mut self, bytes: &[u8]) {
         for &byte in bytes {
             if self.bad {
@@ -109,7 +228,14 @@ impl RootUsage {
             item.feed(&[byte]);
         }
         if self.capturing && !self.oversized {
-            if self.capture.len() == self.cap {
+            // finishReason is a bounded enum, including JSON escapes. Reading this
+            // discriminator never requires retaining candidate content.
+            let cap = if self.projection == Projection::GeminiCandidate {
+                256
+            } else {
+                self.cap
+            };
+            if self.capture.len() == cap {
                 self.oversized = true;
                 if self
                     .name
@@ -130,6 +256,23 @@ impl RootUsage {
             self.record(byte);
             self.string_byte(byte);
             return;
+        }
+        if let Some(number) = self.number {
+            if matches!(byte, b',' | b'}' | b']' | b' ' | b'\n' | b'\r' | b'\t') {
+                if !number.complete() {
+                    self.bad = true;
+                    return;
+                }
+                self.number = None;
+                self.finished_value();
+            } else {
+                self.number = number.next(byte);
+                if self.number.is_none() {
+                    self.bad = true;
+                }
+                self.record(byte);
+                return;
+            }
         }
         if !self.scalar.is_empty() {
             if matches!(byte, b',' | b'}' | b']' | b' ' | b'\n' | b'\r' | b'\t') {
@@ -217,17 +360,45 @@ impl RootUsage {
                     if self.output_active {
                         self.output_bad |= byte != b'[';
                     }
-                    self.capturing = self.name.is_some();
+                    // A Gemini stream's error object is sufficient to signal a provider refund.
+                    // Do not retain its diagnostic text.
+                    if self.projection == Projection::GeminiFrame
+                        && self.name.as_deref() == Some("error")
+                    {
+                        if byte == b'{' {
+                            self.values
+                                .insert("error".into(), Value::Object(Map::new()));
+                        }
+                        self.name = None;
+                    }
+                    // Project the metadata object member by member: unrelated extensions and
+                    // the sum of several small counts do not consume a single shared field cap.
+                    if self.projection == Projection::GeminiFrame
+                        && self.name.as_deref() == Some("usageMetadata")
+                        && byte == b'{'
+                    {
+                        let mut report = Self::new(self.cap);
+                        report.projection = Projection::GeminiMetadata;
+                        self.output_item = Some(Box::new(report));
+                    }
+                    self.capturing = self.name.is_some() && self.output_item.is_none();
                     self.oversized = false;
                     self.capture.clear();
                     if let Some(index) = self.array_key {
                         self.arrays[index] = (byte == b'[').then_some((0, true));
                     }
                 } else if self.stack.len() == 2 && matches!(frame, Frame::ArrayValue(_)) {
-                    if self.output_active {
+                    if self.output_active
+                        && (self.projection != Projection::GeminiFrame
+                            || self.output_items.is_empty())
+                    {
                         if byte == b'{' && !self.output_bad {
                             let mut child = Self::new(self.cap);
-                            child.tool_item = true;
+                            child.projection = if self.projection == Projection::GeminiFrame {
+                                Projection::GeminiCandidate
+                            } else {
+                                Projection::ToolItem
+                            };
                             self.output_item = Some(Box::new(child));
                         } else {
                             self.output_bad = true;
@@ -259,6 +430,13 @@ impl RootUsage {
                         self.string = true;
                         self.key = false;
                     }
+                    b'-' | b'0'..=b'9' if self.projection.gemini() => {
+                        self.number = Some(match byte {
+                            b'-' => Number::Minus,
+                            b'0' => Number::Zero,
+                            _ => Number::Integer,
+                        });
+                    }
                     b'-' | b'0'..=b'9' | b't' | b'f' | b'n' => self.scalar.push(byte),
                     _ => self.bad = true,
                 }
@@ -271,7 +449,7 @@ impl RootUsage {
     fn string_byte(&mut self, byte: u8) {
         if self.key
             && (self.stack.len() == 1 || (self.stack.len() == 3 && self.array_key.is_some()))
-            && self.key_bytes.len() <= 128
+            && self.key_bytes.len() < MAX_QUOTED_KEY_BYTES
         {
             self.key_bytes.push(byte);
         }
@@ -298,38 +476,19 @@ impl RootUsage {
                                 Some("usageMetadata") => self.usage_metadata_seen = true,
                                 _ => {}
                             }
-                            self.output_active =
-                                !self.tool_item && name.as_deref() == Some("output");
+                            self.output_active = matches!(
+                                (self.projection, name.as_deref()),
+                                (Projection::General, Some("output"))
+                                    | (Projection::GeminiFrame, Some("candidates"))
+                            );
                             if self.output_active {
                                 self.output_items.clear();
                                 self.output_bytes = 0;
-                                self.output_bad = !self.seen.insert("output".into());
+                                self.output_bad =
+                                    !self.seen.insert(name.as_deref().unwrap_or_default().into());
                             }
                             self.name = name
-                                .filter(|s| {
-                                    if self.tool_item {
-                                        matches!(
-                                            &**s,
-                                            "id" | "type"
-                                                | "status"
-                                                | "container_id"
-                                                | "environment"
-                                        )
-                                    } else {
-                                        matches!(
-                                            &**s,
-                                            "usage"
-                                                | "usageMetadata"
-                                                | "meta"
-                                                | "trace"
-                                                | "status"
-                                                | "error"
-                                                | "metrics"
-                                                | "inputTextTokenCount"
-                                                | "tool_usage"
-                                        )
-                                    }
-                                })
+                                .filter(|name| self.projection.keeps(name))
                                 .map(std::borrow::Cow::into_owned);
                             if let Some(name) = &self.name {
                                 if !self.seen.insert(name.clone()) {
@@ -412,8 +571,14 @@ impl RootUsage {
     fn finished_value(&mut self) {
         if self.stack.len() == 2 {
             if self.output_active {
-                if let Some(child) = self.output_item.take() {
-                    if let Some(bytes) = child.finish() {
+                if let Some(mut child) = self.output_item.take() {
+                    if child.projection == Projection::GeminiCandidate {
+                        if let Some(candidate) = child.take_element() {
+                            self.output_items.push(candidate);
+                        } else {
+                            self.output_bad = true;
+                        }
+                    } else if let Some(bytes) = child.finish() {
                         self.output_bytes = self.output_bytes.saturating_add(bytes.len());
                         if self.output_bytes <= self.cap && self.output_items.len() < 4096 {
                             match crate::codec::json::legacy::parse::<Value>(&bytes) {
@@ -446,18 +611,44 @@ impl RootUsage {
         }
         if self.stack.len() == 1 {
             self.array_key = None;
+            if self.projection == Projection::GeminiFrame
+                && self.name.as_deref() == Some("usageMetadata")
+            {
+                if let Some(mut child) = self.output_item.take() {
+                    if self.ambiguous.contains("usageMetadata") {
+                        self.refusals.clear();
+                        self.refusals.insert(
+                            "usageMetadata".into(),
+                            "duplicate member; cumulative report unresolved",
+                        );
+                        self.values.remove("usageMetadata");
+                    } else if let Some(report) = child.take_element() {
+                        self.refusals.append(&mut child.refusals);
+                        self.values.insert("usageMetadata".into(), report);
+                    }
+                    self.name = None;
+                }
+            }
             if self.output_active {
                 let value = if self.output_bad {
                     Value::Bool(false)
                 } else {
                     Value::Array(std::mem::take(&mut self.output_items))
                 };
-                self.values.insert("output".into(), value);
+                let key = if self.projection == Projection::GeminiFrame {
+                    "candidates"
+                } else {
+                    "output"
+                };
+
+                self.values.insert(key.into(), value);
                 self.output_active = false;
             }
         }
         if self.stack.len() == 1 && self.capturing {
-            if !self.oversized {
+            if self.projection.gemini() {
+                self.finish_gemini_member();
+            } else if !self.oversized {
                 let unique = crate::codec::json::validate_unique_json(&self.capture).is_ok();
                 if self.name.as_deref() == Some("usageMetadata") && !unique {
                     self.ambiguous.insert("usageMetadata".into());
@@ -466,7 +657,8 @@ impl RootUsage {
                     self.bad = true;
                     return;
                 }
-                let ambiguous = (self.tool_item || self.name.as_deref() == Some("tool_usage"))
+                let ambiguous = (self.projection == Projection::ToolItem
+                    || self.name.as_deref() == Some("tool_usage"))
                     && (self
                         .name
                         .as_ref()
@@ -481,7 +673,9 @@ impl RootUsage {
                     }
                     Err(_) => self.bad = true,
                 }
-            } else if self.tool_item || self.name.as_deref() == Some("tool_usage") {
+            } else if self.projection == Projection::ToolItem
+                || self.name.as_deref() == Some("tool_usage")
+            {
                 if let Some(name) = self.name.take() {
                     self.values.insert(name, Value::Bool(false));
                 }
@@ -497,6 +691,46 @@ impl RootUsage {
                     return;
                 }
             };
+        }
+    }
+
+    fn finish_gemini_member(&mut self) {
+        let name = self
+            .name
+            .take()
+            .expect("capturing a selected Gemini member");
+        let cause = if self.ambiguous.contains(&name) {
+            "duplicate Gemini report member"
+        } else if self.oversized {
+            "Gemini report member exceeds the retained byte limit"
+        } else if matches!(self.capture.first(), Some(b'{' | b'['))
+            && crate::codec::json::validate_unique_json(&self.capture).is_err()
+        {
+            "ambiguous Gemini report member"
+        } else {
+            match crate::codec::json::legacy::parse::<Value>(&self.capture) {
+                Ok(value) => {
+                    self.values.insert(name, value);
+                    return;
+                }
+                Err(_) => "unreadable Gemini report member",
+            }
+        };
+        if self.projection == Projection::GeminiMetadata {
+            match stream_field(&name) {
+                Some(StreamField::Count) => {
+                    // This raw dependency remains explicitly unreadable until the actual
+                    // Gemini cumulative reader observes a correction to this counter.
+                    self.values.insert(name, Value::String(cause.into()));
+                }
+                Some(StreamField::Modality) => {
+                    self.refusals.insert(name, cause);
+                }
+                _ => {}
+            }
+        } else if name == "usageMetadata" {
+            self.refusals.clear();
+            self.refusals.insert(name, cause);
         }
     }
 
@@ -550,7 +784,7 @@ impl RootUsage {
     }
 }
 
-/// A quoted member name as read (`"…"`, at most the scanner's bounded prefix): borrowed when it
+/// A quoted member name as read (`"…"`, bounded by MAX_QUOTED_KEY_BYTES): borrowed when it
 /// holds no escape, decoded otherwise; `None` where serde_json would not read it as a string.
 fn key_name(quoted: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
     if quoted.contains(&b'\\') {

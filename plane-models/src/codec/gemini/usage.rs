@@ -102,6 +102,34 @@ fn read_gemini_usage_metadata(
     Ok(usage)
 }
 
+const STREAM_COUNTS: [&str; 6] = [
+    FIELD_PROMPT_TOKEN_COUNT,
+    FIELD_CANDIDATES_TOKEN_COUNT,
+    FIELD_THOUGHTS_TOKEN_COUNT,
+    FIELD_CACHED_CONTENT_TOKEN_COUNT,
+    FIELD_TOOL_USE_PROMPT_TOKEN_COUNT,
+    FIELD_TOTAL_TOKEN_COUNT,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamField {
+    Count,
+    Modality,
+    Info,
+}
+
+pub(crate) fn stream_field(name: &str) -> Option<StreamField> {
+    if STREAM_COUNTS.contains(&name) {
+        Some(StreamField::Count)
+    } else if MODALITY_LISTS.contains(&name) {
+        Some(StreamField::Modality)
+    } else if matches!(name, FIELD_TRAFFIC_TYPE | FIELD_SERVICE_TIER) {
+        Some(StreamField::Info)
+    } else {
+        None
+    }
+}
+
 /// Gemini's cumulative report can arrive with content or on either side of the finish reason.
 /// Keep the latest report of each raw counter so corrections replace prior values and Gemini's
 /// input/output arithmetic, count refusals and stated-total residual are recomputed together.
@@ -125,6 +153,25 @@ impl StreamUsage {
         self.latest.as_ref()
     }
 
+    pub(crate) fn retains_array_field(&self, field: &str) -> bool {
+        self.metadata.get(field).is_some()
+    }
+
+    /// Discard untrustworthy previous state when a native array's bounded projection
+    /// cannot identify a unique metadata object or read an entire modality list.
+    pub(crate) fn discard_array_field(&mut self, field: &str) {
+        if field == FIELD_USAGE_METADATA {
+            *self = Self::default();
+        } else if let Some(metadata) = self.metadata.as_object_mut() {
+            metadata.remove(field);
+            let timestamp = self
+                .latest
+                .as_ref()
+                .and_then(|u| u.detail.create_time.clone());
+            self.latest = read_gemini_usage_metadata(Some(&self.metadata), timestamp).ok();
+        }
+    }
+
     pub(super) fn terminal_usage(&self) -> IrUsage {
         self.latest.clone().unwrap_or_else(|| {
             read_gemini_usage_metadata(None, None).expect("an absent usage report is readable")
@@ -146,14 +193,7 @@ impl StreamUsage {
                 .expect("usage snapshot is an object");
             // Omitted fields retain the previous cumulative report. Reconcile the latest
             // itemized counts against the last total Gemini actually supplied.
-            for field in [
-                FIELD_PROMPT_TOKEN_COUNT,
-                FIELD_CANDIDATES_TOKEN_COUNT,
-                FIELD_THOUGHTS_TOKEN_COUNT,
-                FIELD_CACHED_CONTENT_TOKEN_COUNT,
-                FIELD_TOOL_USE_PROMPT_TOKEN_COUNT,
-                FIELD_TOTAL_TOKEN_COUNT,
-            ] {
+            for field in STREAM_COUNTS {
                 if let Some(value) = report.get(field).filter(|value| !value.is_null()) {
                     metadata.insert(String::from(field), snapshot_count(field, value));
                     changed = true;

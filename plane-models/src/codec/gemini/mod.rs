@@ -55,8 +55,8 @@ pub(crate) use reader::observe_native_stream_usage;
 use schema::*;
 pub(crate) use slots::prepare_validated_tool_choice;
 use slots::*;
-pub(crate) use usage::StreamUsage;
 use usage::*;
+pub(crate) use usage::{stream_field, StreamField, StreamUsage};
 
 /// The query pair a Gemini request carries to ask for event-framed chunks, written on the far-end
 /// stream path and read at arrival.

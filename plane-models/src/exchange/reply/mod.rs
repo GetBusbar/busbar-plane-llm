@@ -69,6 +69,9 @@ pub enum Verdict {
     /// A failure another member may not share: the walk may go on, and if it ends here the caller
     /// reads this piece's answer.
     Retry,
+    /// The first bytes of the native stream and its terminal fault share one callback.
+    /// Commit the stream exactly as if the bytes arrived before the terminal callback.
+    Committed,
     /// A failure no other member would change, or one after the caller's head: the caller reads
     /// this piece's answer.
     Hard,
@@ -535,6 +538,17 @@ impl Reply {
                         ..*ctx
                     };
                     let mut native = Self::new(host, &passthrough, status, &far_head);
+                    if let State::Relay { relay, .. } = &mut native.state {
+                        if wire::head_value(&far_head, "content-type")
+                            .and_then(wire::head_text)
+                            .is_some_and(|ct| {
+                                crate::codec::ir::media_type_essence(ct)
+                                    .eq_ignore_ascii_case(crate::codec::protocol::APPLICATION_JSON)
+                            })
+                        {
+                            relay.probe_native_gemini_array();
+                        }
+                    }
                     if !leading.is_empty() {
                         let piece = native.read(host, &passthrough, &leading, false, at);
                         // The native chat usage tap defers every byte of this bounded prefix.
@@ -599,6 +613,8 @@ impl Reply {
                             }
                         }
                     }
+                    let mut reported = units.clone();
+                    relay.append_array_refusals(&mut reported.refused_counts);
                     return Piece {
                         verdict: if head.is_some() {
                             Verdict::Ok
@@ -607,7 +623,7 @@ impl Reply {
                         },
                         head,
                         bytes: out,
-                        units: units.clone(),
+                        units: reported,
                         usage_update,
                         fault: None,
                         done: false,
@@ -626,10 +642,15 @@ impl Reply {
                         .then_some(Fault::Transient(FAILED_GENERATION))
                 });
 
-                let translate_aborted = end.stream_fault == Some("stream-translate-abort");
-                let bills = !*refunded
-                    && (end.stream_fault.is_none() || failed_generation || translate_aborted);
-                let units = if bills {
+                // A local translation abort or an interrupted native array can still have
+                // complete, independently measured work.
+                let interrupted = matches!(
+                    end.stream_fault,
+                    Some("stream-translate-abort" | "mid-stream")
+                );
+                let bills =
+                    !*refunded && (end.stream_fault.is_none() || failed_generation || interrupted);
+                let mut units = if bills {
                     Units {
                         stated: units.floor,
                         ..Units::of_owned(end.usage, end.open_units)
@@ -646,13 +667,18 @@ impl Reply {
                 } else {
                     UsageUpdate::Retain
                 };
+                relay.append_array_refusals(&mut units.refused_counts);
+                let commit_native =
+                    relay.native_gemini_array() && head.is_some() && !out.is_empty();
                 self.state = State::Done;
                 Piece {
                     head,
                     bytes: out,
                     units,
                     usage_update,
-                    verdict: if fault.is_some() {
+                    verdict: if fault.is_some() && commit_native {
+                        Verdict::Committed
+                    } else if fault.is_some() {
                         Verdict::Hard
                     } else {
                         Verdict::Ok

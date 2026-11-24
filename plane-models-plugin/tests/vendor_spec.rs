@@ -1494,19 +1494,25 @@ fn native_gemini_array_streams_are_relayed_without_synthesis() {
         "/v1beta/models/m:streamGenerateContent",
         &gemini_request(),
     );
-    let plain = post(
-        route::GEMINI_BETA,
-        "/v1beta/models/m:generateContent",
-        &gemini_request(),
-    );
     let body = b" \r\n\t[ {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}], \"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":2}, \"extension\":1.00e+0} ] \n";
     let pieces: &[&[u8]] = &[&body[..2], &body[2..4], &body[4..30], &body[30..]];
-    let (_, legacy) = exchange(CANONICAL, &plain, "gemini", 200, JSON_HEAD, pieces);
     let (_, answer) = exchange(CANONICAL, &stream, "gemini", 200, JSON_HEAD, pieces);
     assert_eq!(answer.status, Some(200), "{answer:?}");
     assert!(answer.ended && answer.attempts.is_empty(), "{answer:?}");
     assert_eq!(answer.body, body);
-    assert_eq!(answer.usage, legacy.usage);
+    let final_rows: std::collections::BTreeMap<_, _> = answer
+        .usage
+        .iter()
+        .map(|(class, count, scale, source)| (class.as_str(), (*count, *scale, *source)))
+        .collect();
+    assert_eq!(
+        final_rows,
+        std::collections::BTreeMap::from([
+            ("input", (5, 0, p::SRC_REPORTED)),
+            ("output", (2, 0, p::SRC_REPORTED)),
+            ("per_request", (1, 0, p::SRC_REPORTED)),
+        ])
+    );
     assert!(!answer
         .audits
         .iter()

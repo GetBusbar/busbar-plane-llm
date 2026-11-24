@@ -2076,7 +2076,8 @@ mod rehomed_answers {
     }
 
     #[test]
-    fn native_gemini_arrays_use_the_legacy_relay_at_and_above_the_whole_cap() {
+    fn native_gemini_arrays_relay_original_bytes_and_meter_each_report_at_and_above_the_whole_cap()
+    {
         let request = br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
         let arrived = crate::exchange::arrive::arrive(
             "POST",
@@ -2088,9 +2089,7 @@ mod rehomed_answers {
         .expect("array-stream arrival");
         let lane = lane("gemini");
         let mut stream = reply_ctx(&arrived, &lane, false);
-        let mut legacy = stream;
         stream.intent.wants_stream = true;
-        legacy.intent.wants_stream = false;
         let array = b" \r\n\t[ {\"candidates\":[{\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":2},\"extension\":1.00e+0} ] \n";
         let pieces: &[&[u8]] = &[&array[..2], &array[2..4], &array[4..60], &array[60..]];
         let length = array.len().to_string();
@@ -2100,19 +2099,25 @@ mod rehomed_answers {
         ];
         for cap in [array.len(), 24] {
             stream.translate_cap = cap;
-            legacy.translate_cap = cap;
             for cut in [false, true] {
                 let native = answer(&stream, 200, head, pieces, cut);
-                let prior = answer(&legacy, 200, head, pieces, cut);
-                assert_eq!(native.body, prior.body);
                 assert_eq!(native.body, array);
-                assert_eq!(native.status, prior.status);
-                assert_eq!(native.fields, prior.fields);
+                assert_eq!(native.status, 200);
+                assert_eq!(
+                    native.value("content-type").as_deref(),
+                    Some("application/json")
+                );
                 assert_eq!(
                     native.value("content-length").as_deref(),
                     Some(length.as_str())
                 );
-                assert_eq!(native.end(), prior.end());
+                let end = native.end();
+                assert!(end.done);
+                assert_eq!((end.units.tokens_in, end.units.tokens_out), (5, 2));
+                assert!(!end.units.floor);
+                assert!(end.units.refused_counts.is_empty());
+                assert_eq!(end.fault, cut.then_some(Fault::Transient("mid-stream")));
+                assert_eq!(end.verdict, if cut { Verdict::Hard } else { Verdict::Ok });
                 assert!(!native.end().synthesized);
                 if cap < array.len() {
                     assert!(native.pieces[2].head.is_some());
@@ -2122,17 +2127,17 @@ mod rehomed_answers {
         }
 
         stream.translate_cap = 4;
-        legacy.translate_cap = 4;
         let padded = b"   \t   []";
         for pieces in [
             &[&padded[..]][..],
             &[&padded[..3], &padded[3..7], &padded[7..]][..],
         ] {
             let native = answer(&stream, 200, JSON_HEAD, pieces, false);
-            let prior = answer(&legacy, 200, JSON_HEAD, pieces, false);
             assert_eq!(native.status, 200);
             assert_eq!(native.body, padded);
-            assert_eq!(native.end(), prior.end());
+            assert_eq!(native.end().verdict, Verdict::Ok);
+            assert!(native.end().fault.is_none());
+            assert_eq!(native.end().units, Units::default());
             assert!(!native.end().synthesized);
         }
         let malformed = answer(&stream, 200, JSON_HEAD, &[b"\x0b[]"], false);
