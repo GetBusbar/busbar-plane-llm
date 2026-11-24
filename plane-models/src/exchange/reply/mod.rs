@@ -392,8 +392,20 @@ impl Reply {
             wire::relay_far_head(ingress, &mut fields, head);
         }
         if buffered_array {
-            // The first non-whitespace byte can arrive after the head is released.
-            fields.retain(|(name, _)| !name.eq_ignore_ascii_case("content-length"));
+            // The head may be released before the first body byte reveals whether
+            // wrapping will change the upstream representation.
+            fields.retain(|(name, _)| {
+                ![
+                    "content-length",
+                    "etag",
+                    "content-digest",
+                    "repr-digest",
+                    "digest",
+                    "content-md5",
+                ]
+                .iter()
+                .any(|header| name.eq_ignore_ascii_case(header))
+            });
         }
         let mut relay = relay::Relay::new_for_operation(
             relay::RelayCtx {
