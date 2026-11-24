@@ -28,8 +28,7 @@ pub enum VectorData {
     Base64(String),
 }
 
-/// The input to embed: text only. Readers refuse token-array and image input, so the IR carries
-/// no such variant; anything exotic (Cohere v2 `inputs` mixed content) rides `extra`.
+/// The neutral embeddings input carries text. Cohere mixed-content `inputs` have no IR representation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EmbInput {
     Text(Vec<String>),

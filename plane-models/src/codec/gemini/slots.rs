@@ -47,8 +47,7 @@ pub(super) fn read_gemini_hosted_tools(
                         crate::codec::drops::wire(path),
                         &crate::codec::diagnostics::IR_DROP_HOSTED_TOOLS,
                         [hosted_tool = %k,],
-                        "gemini hosted tool config has no neutral IR member; the tool crosses the \
-                         seam without it"
+                        "dropping Gemini hosted tool options with no neutral IR representation"
                     );
                 }
                 typed.push(hosted);

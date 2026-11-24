@@ -93,7 +93,13 @@ fn read_gemini_usage_metadata(
     };
     usage.detail.traffic_type = read_string(FIELD_TRAFFIC_TYPE);
     usage.detail.create_time = create_time;
-    usage.detail.by_modality = u.and_then(read_by_modality);
+    usage.detail.by_modality = u.and_then(|metadata| {
+        read_by_modality(
+            metadata,
+            usage.detail.input_audio_tokens,
+            usage.detail.output_audio_tokens,
+        )
+    });
 
     usage.detail.service_tier = crate::codec::carry::read_word(
         WORDS_SERVED_TIER,
@@ -230,7 +236,10 @@ impl StreamUsage {
                 }
             }
             for list in MODALITY_LISTS {
-                if let Some(entries) = report.get(list).and_then(snapshot_modality_list) {
+                if let Some(entries) = report
+                    .get(list)
+                    .and_then(|entries| snapshot_modality_list(entries, list != MODALITY_LISTS[2]))
+                {
                     metadata.insert(String::from(list), entries);
                     changed = true;
                 }
@@ -269,9 +278,9 @@ fn metadata_string(value: &Value) -> Option<&str> {
 }
 
 /// Keep only the recognized modality counts. The first audio entry supplies audio attribution
-/// and the last entry for each modality supplies the displayed split, per the usage reader.
+/// for input and output. Other presentation-only counts use the last matching entry.
 /// A present empty list clears the previous report for this side.
-fn snapshot_modality_list(value: &Value) -> Option<Value> {
+fn snapshot_modality_list(value: &Value, first_audio: bool) -> Option<Value> {
     let entries = value.as_array()?;
     if entries.is_empty() {
         return Some(Value::Array(Vec::new()));
@@ -299,11 +308,12 @@ fn snapshot_modality_list(value: &Value) -> Option<Value> {
         let Some(first) = matching.next() else {
             continue;
         };
-        let last = matching.next_back().unwrap_or(first);
-        if modality == GEMINI_AUDIO && !std::ptr::eq(first, last) {
-            kept.push(project(first, modality));
-        }
-        kept.push(project(last, modality));
+        let entry = if modality == GEMINI_AUDIO && first_audio {
+            first
+        } else {
+            matching.next_back().unwrap_or(first)
+        };
+        kept.push(project(entry, modality));
     }
     (!kept.is_empty()).then_some(Value::Array(kept))
 }
@@ -334,7 +344,11 @@ const MODALITY_VIDEO: &str = "VIDEO";
 
 /// `usageMetadata.{prompt,candidates,cache}TokensDetails[]{modality,tokenCount}` -> the IR's
 /// by-modality split (presentation only, never billed).
-fn read_by_modality(u: &serde_json::Value) -> Option<crate::codec::ir::IrUsageByModality> {
+fn read_by_modality(
+    u: &serde_json::Value,
+    input_audio: Option<u64>,
+    output_audio: Option<u64>,
+) -> Option<crate::codec::ir::IrUsageByModality> {
     if !MODALITY_LISTS.iter().any(|l| u.get(*l).is_some()) {
         return None;
     }
@@ -352,7 +366,10 @@ fn read_by_modality(u: &serde_json::Value) -> Option<crate::codec::ir::IrUsageBy
         }
         c
     };
-    let [input, output, cache] = MODALITY_LISTS.map(side);
+    let [mut input, mut output, cache] = MODALITY_LISTS.map(side);
+    // Use the same first matching AUDIO row as token attribution, including its exact refusal.
+    input.audio = input_audio;
+    output.audio = output_audio;
     Some(crate::codec::ir::IrUsageByModality {
         input,
         output,

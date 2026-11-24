@@ -1216,28 +1216,8 @@ fn write_content_part(
             }
             part.close();
         }
-        crate::codec::ir::IrBlock::Image { .. } => {
-            if !super::put_gemini_media_part(parts, block) {
-                crate::codec::drops::writer_drop!(
-                    crate::codec::drops::IMAGE,
-                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                    [],
-                    "dropping unresolvable vendor-scoped image reference on Gemini \
-                     egress: a file_id / s3Location has no cross-vendor analog"
-                );
-            }
-        }
-        crate::codec::ir::IrBlock::Media { kind, .. } => {
-            if !super::put_gemini_media_part(parts, block) {
-                crate::codec::drops::writer_drop!(
-                    crate::codec::drops::block(kind.as_str()),
-                    &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                    [media_kind = kind.as_str(),],
-                    "dropping attachment on Gemini egress: the source is a vendor-scoped \
-                     file handle (an OpenAI/Anthropic file_id, a Bedrock s3Location) that \
-                     Gemini's backend cannot resolve; the block is NOT emitted"
-                );
-            }
+        crate::codec::ir::IrBlock::Image { .. } | crate::codec::ir::IrBlock::Media { .. } => {
+            super::put_gemini_media_part(parts, block);
         }
         crate::codec::ir::IrBlock::Json(_) | crate::codec::ir::IrBlock::HostedToolRecord { .. } => {
         }

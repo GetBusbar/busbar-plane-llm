@@ -182,17 +182,24 @@ pub fn chat_prepare_for_egress(ir: &mut IrRequest, prep: &EgressPrep) {
     }
 
     for hosted in ir.tools.iter().filter_map(|t| t.hosted.as_ref()) {
-        let kind = hosted
-            .get(crate::codec::keys::TYPE)
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let path = if prep.ingress_protocol == super::proto_codec::PROTO_GEMINI {
+            hosted
+                .as_object()
+                .and_then(|tool| tool.keys().next())
+                .map(|key| format!("tools[].{key}"))
+        } else {
+            hosted
+                .get(crate::codec::keys::TYPE)
+                .and_then(Value::as_str)
+                .map(|kind| format!("tools[].type={kind}"))
+        };
         drops::note(Dropped::new(
-            format!("tools[].type={kind}"),
+            path.unwrap_or_else(|| String::from("tools[]")),
             &crate::codec::diagnostics::IR_DROP_HOSTED_TOOLS,
-            "dropping cross-protocol hosted (built-in) tool(s): a Responses hosted tool \
-             has no function-tool equivalent for a non-Responses backend; forwarding it \
-             would emit a malformed empty-name function tool the upstream rejects (400). \
-             Route hosted-tool requests to a Responses lane to use them",
+            format!(
+                "dropping {} hosted tool with no neutral equivalent on a cross-protocol request",
+                prep.ingress_protocol
+            ),
         ));
     }
     ir.tools.retain(|t| t.hosted.is_none());
