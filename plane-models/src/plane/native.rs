@@ -69,6 +69,8 @@ const KEY_INTENT: &str = "in/";
 const SETTLED_TTL_S: u64 = 30 * 24 * 3_600;
 /// The audit action of an answer whose usage could not be settled (outcome `degraded`).
 const USAGE_UNRESOLVED: &str = "interaction.usage_unresolved";
+const DELETE_PENDING: &str = "provider deletion outcome requires reconciliation";
+const DELETE_UNAVAILABLE: &str = "could not reserve the original interaction for deletion";
 const DELETED_RECOVERY: &str =
     "provider interaction was deleted; original accounting requires reconciliation";
 /// Intent ids (`check`) this module states.
@@ -104,6 +106,13 @@ impl Content {
     }
 }
 
+/// A deletion may have left the process. Keep its original retention until its outcome is known.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DeleteIntent {
+    generation: String,
+    unsettled: bool,
+}
+
 /// One stored record (`ix/<id>`, `in/<intent>`): the binding a run was created under, which member served
 /// it, and where it stands.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +141,9 @@ pub(crate) struct Record {
     /// Generation of the public ambiguity marker counting this private intent's live claim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim_generation: Option<String>,
+    /// The operation allowed to issue a single provider DELETE for this binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_intent: Option<DeleteIntent>,
     /// A confirmed deletion prevents further provider retrieval through this intent.
     #[serde(default, skip_serializing_if = "Content::untracked")]
     pub content: Content,
@@ -183,6 +195,12 @@ enum Stage {
     FindLegacyContent,
     /// A live run's custody is being reattached (P_OBSERVED).
     Attaching,
+    /// Reads the public and private snapshots for the deletion reservation.
+    ReadDelete,
+    /// The first FORWARD accompanied the reservation. No head is allowed before APPLIED.
+    ArmingDelete,
+    /// This session owns the reservation and has not supplied a DELETE head.
+    DeleteReady,
     /// A create the plane refuses named its model: core judges it first, and every member it admits is
     /// declined unsent, so the caller reads the plane's refusal only once core admitted the model.
     Refusing,
@@ -289,6 +307,24 @@ fn class_name(index: u32) -> Option<&'static str> {
     profiles::CLASSES
         .get(index.checked_sub(profiles::FIRST_CLASS)?)
         .copied()
+}
+
+/// Core writes this fact only if no attempt of the exhausted walk sent a request.
+fn walk_unsent(bytes: &[u8]) -> Result<bool, Fail> {
+    use busbar_plugin_abi::fail::{fact::FACT_UNSENT, unsent};
+    for item in Records::new(bytes) {
+        let item = item?;
+        if item.tag == rtag::FACT {
+            let fact = item.pod::<busbar_plugin_abi::records::FactRec>()?;
+            if fact.key == FACT_UNSENT {
+                return Ok(
+                    (u64::from(unsent::UN_NO_ATTEMPT)..=u64::from(unsent::UN_OPEN_REFUSED))
+                        .contains(&fact.value),
+                );
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// One record key: `prefix` then `name`.
@@ -637,6 +673,7 @@ impl Native {
             id: String::new(),
             intent,
             claim_generation: None,
+            delete_intent: None,
             content: Content::Untracked,
             state: "live".to_owned(),
         });
@@ -691,6 +728,28 @@ impl Native {
         Ok(())
     }
 
+    fn forward_stored(&mut self, h: &Host, out: &mut Out<'_>) -> Result<(), Fail> {
+        if !matches!(self.op, Operation::Delete { .. }) {
+            return self.forward(out);
+        }
+        let row = self
+            .record
+            .as_mut()
+            .ok_or_else(|| Fail::failed(failed::F_INTERNAL))?;
+        if row.intent.is_empty() {
+            return self.answer(out, &unavailable(DELETE_UNAVAILABLE));
+        }
+        row.delete_intent = Some(DeleteIntent {
+            generation: hex::encode(h.random::<32>()?),
+            unsettled: !row.settled(),
+        });
+        let publication = Publication::new(Change::ArmDelete, row.clone(), Reply::new(), false);
+        publication.lookup(out)?;
+        self.publication = Some(Box::new(publication));
+        self.stage = Stage::ReadDelete;
+        Ok(())
+    }
+
     /// Answer the client now and end the session's work.
     fn answer(&mut self, out: &mut impl Writer, rendered: &Rendered) -> Result<(), Fail> {
         put_rendered(out, rendered)?;
@@ -716,6 +775,27 @@ impl Native {
         let host = PlaneHost::new(h);
         if let Some(mut publication) = self.publication.take() {
             let result = publication.advance(from, flags, bytes, out);
+            if self.stage == Stage::ReadDelete {
+                return match result {
+                    Ok(false) => {
+                        self.forward(out)?;
+                        self.stage = Stage::ArmingDelete;
+                        self.publication = Some(publication);
+                        Ok(())
+                    }
+                    _ => self.answer(out, &unavailable(DELETE_UNAVAILABLE)),
+                };
+            }
+            if self.stage == Stage::ArmingDelete {
+                if matches!(result, Ok(true)) {
+                    self.stage = Stage::DeleteReady;
+                } else {
+                    // The deferred walk is already authorized. Decline it at upstream().
+                    self.stage = Stage::Refusing;
+                    self.judged = Some((503, DELETE_UNAVAILABLE));
+                }
+                return Ok(());
+            }
             return match result {
                 Ok(true) => index::send(&publication.held, out),
                 Ok(false) => {
@@ -740,6 +820,15 @@ impl Native {
                     refuse::core_refusal(&host, GEMINI, core.code, core.status, core.text, 0)
                 }
             };
+            if matches!(self.op, Operation::Delete { .. })
+                && (self.stage == Stage::DeleteReady
+                    || (self.stage == Stage::Forwarded && walk_unsent(bytes)?))
+            {
+                self.change = Some(Change::UndoDelete);
+                let mut held = Reply::new();
+                self.answer(&mut held, &rendered)?;
+                return self.publish_or_send(held, false, out);
+            }
             return self.answer(out, &rendered);
         }
         match (from, self.stage) {
@@ -757,7 +846,7 @@ impl Native {
                 match answers.scope {
                     Some((plane::OBS_READY, Some(scope))) => {
                         self.scope = Some(scope);
-                        self.forward(out)
+                        self.forward_stored(h, out)
                     }
                     _ => self.answer(out, &unavailable("usage observation custody unavailable")),
                 }
@@ -879,6 +968,9 @@ impl Native {
         if !settings.native.models.contains_key(&record.model) {
             return self.refuse(host, 400, "original native model is not enabled", out);
         }
+        if record.delete_intent.is_some() {
+            return self.refuse(host, 503, DELETE_PENDING, out);
+        }
         if record.state == "deleted" && !matches!(self.op, Operation::Delete { .. }) {
             return self.refuse(host, 404, "interaction was deleted", out);
         }
@@ -911,7 +1003,7 @@ impl Native {
                 self.stage = Stage::Attaching;
                 Ok(())
             }
-            _ => self.forward(out),
+            _ => self.forward_stored(h, out),
         }
     }
 
@@ -957,6 +1049,9 @@ impl Native {
                 &unavailable("recovery intent is not attributable to this caller"),
             );
         };
+        if record.delete_intent.is_some() {
+            return self.answer(out, &unavailable(DELETE_PENDING));
+        }
         if record.content.deleted() || record.state == "deleted" {
             return self.answer(out, &unavailable(DELETED_RECOVERY));
         }
@@ -981,7 +1076,14 @@ impl Native {
             .take()
             .ok_or_else(|| Fail::failed(failed::F_INTERNAL))?;
         match index::read_public(&record.id, bytes) {
-            Ok(index::Public::Run(public)) if index::deleted_run(&public, &record) => {
+            Ok(index::Public::Run(public))
+                if index::same_public_run(&public, &record) && public.delete_intent.is_some() =>
+            {
+                self.answer(out, &unavailable(DELETE_PENDING))
+            }
+            Ok(index::Public::Run(public))
+                if public.state == "deleted" && index::same_public_run(&public, &record) =>
+            {
                 // The authenticated old tombstone positively identifies this run. Repair only its
                 // private intent; all index updates recheck both caller-scoped rows under CAS.
                 self.record = Some(record);
@@ -1049,6 +1151,11 @@ impl Native {
         let host = PlaneHost::new(h);
         let prepared = match self.judged {
             Some((status, why)) => Err((status, why)),
+            None if matches!(self.op, Operation::Delete { .. })
+                && self.stage != Stage::DeleteReady =>
+            {
+                Err((503, DELETE_UNAVAILABLE))
+            }
             None => self.prepare(settings, target).map_err(|why| (400, why)),
         };
         match prepared {
@@ -1060,6 +1167,9 @@ impl Native {
                 }
                 if !request.body.is_empty() {
                     out.put(tag::UP_BODY, &request.body)?;
+                }
+                if matches!(self.op, Operation::Delete { .. }) {
+                    self.stage = Stage::Forwarded;
                 }
                 Ok(())
             }
@@ -1237,7 +1347,11 @@ impl Native {
             return self.answer(out, &rendered);
         }
         if matches!(self.op, Operation::Delete { .. }) {
-            self.change = Some(Change::Delete);
+            // A completed 200 or empty-success 204 confirms deletion. An acceptance
+            // or another unspecified 2xx still relays raw and leaves disposition pending.
+            if matches!(self.status, 200 | 204) {
+                self.change = Some(Change::Delete);
+            }
             return self.answer(out, &rendered);
         }
         if self.create.is_some() {
