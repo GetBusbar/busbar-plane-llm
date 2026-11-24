@@ -435,14 +435,29 @@ impl StreamTranslate {
             }
 
             self.fold_reported_usage(usage);
-            let stated = &mut usage.detail.stated_token_total;
+            if usage.detail.openai_prompt == crate::codec::ir::OpenAiPromptReport::Sparse {
+                if let Some(settled) = &self.last_usage {
+                    crate::codec::openai_responses::cache_writes::copy_prompt_counts(
+                        usage, settled,
+                    );
+                }
+            }
             use crate::codec::ir::StatedTokenTotal;
-            if *stated == StatedTokenTotal::Absent
-                && self.usage().is_some_and(|prior| {
-                    prior.detail.stated_token_total == StatedTokenTotal::Refused
-                })
-            {
-                *stated = StatedTokenTotal::Refused;
+            if usage.detail.stated_token_total == StatedTokenTotal::Absent {
+                if let Some(prior) = self
+                    .usage()
+                    .filter(|prior| prior.detail.stated_token_total == StatedTokenTotal::Refused)
+                {
+                    usage.detail.stated_token_total = StatedTokenTotal::Refused;
+                    if let Some(reason) = &prior.detail.openai_total_refusal {
+                        if usage.detail.refused_counts.len() < 64
+                            && !usage.detail.refused_counts.contains(reason)
+                        {
+                            usage.detail.refused_counts.push(reason.clone());
+                        }
+                        usage.detail.openai_total_refusal = Some(reason.clone());
+                    }
+                }
             }
         }
 
@@ -1753,6 +1768,7 @@ fn backfill_from_start_usage(
 
     let latest = latest.unwrap_or(start);
     let prompt = &latest.detail;
+    let inherit_prompt = !usage.detail.openai_prompt.replaces_prompt();
     let has_input = usage.input_tokens != 0 || usage.has_exact_count("input");
     let has_output = usage.output_tokens != 0 || usage.has_exact_count("output");
     let has_cache_read =
@@ -1780,10 +1796,10 @@ fn backfill_from_start_usage(
         )
     };
     let missing = |class: &str| match class {
-        "input" => !has_input && !refused.input,
+        "input" => inherit_prompt && !has_input && !refused.input,
         "output" => !has_output && !refused.output,
-        "cache_read" => !has_cache_read && !refused.cache_read,
-        class if cache_write(class) => !has_cache_write && !refused.cache_write,
+        "cache_read" => inherit_prompt && !has_cache_read && !refused.cache_read,
+        class if cache_write(class) => inherit_prompt && !has_cache_write && !refused.cache_write,
         _ => false,
     };
     let token_class =
@@ -1812,6 +1828,15 @@ fn backfill_from_start_usage(
         }
     }
     for rc in &start.detail.refused_counts {
+        if start
+            .detail
+            .openai_prompt_refusals
+            .iter()
+            .any(|(_, reason)| reason == rc)
+            || start.detail.openai_total_refusal.as_ref() == Some(rc)
+        {
+            continue;
+        }
         if usage.detail.refused_counts.len() >= 64 {
             break;
         }
@@ -1851,6 +1876,14 @@ fn merge_trailing_usage(acc: &mut crate::codec::ir::IrUsage, trailing: &crate::c
     use crate::codec::ir::{open_class::UNITEMIZED_TOKENS_CLASS, StatedTokenTotal};
 
     let stated = trailing.detail.stated_token_total;
+    if stated != StatedTokenTotal::Absent {
+        if let Some(prior) = acc.detail.openai_total_refusal.take() {
+            acc.detail.refused_counts.retain(|reason| *reason != prior);
+        }
+        acc.detail
+            .openai_total_refusal
+            .clone_from(&trailing.detail.openai_total_refusal);
+    }
     acc.detail.stated_token_total = stated.with_fallback(acc.detail.stated_token_total);
     acc.detail.token_count_refusals = trailing
         .detail
@@ -1875,8 +1908,10 @@ fn merge_trailing_usage(acc: &mut crate::codec::ir::IrUsage, trailing: &crate::c
     merge_trailing_usage_detail(&mut acc.detail, &trailing.detail);
     clear_refused_token_counts(acc);
 
+    let prompt_updated = crate::codec::openai_responses::cache_writes::merge_prompt(acc, trailing);
     let refused = trailing.detail.token_count_refusals;
     let updated = stated != StatedTokenTotal::Absent
+        || prompt_updated
         || refused.any_prompt()
         || refused.output
         || trailing.input_tokens > 0
@@ -1895,8 +1930,11 @@ fn merge_trailing_usage(acc: &mut crate::codec::ir::IrUsage, trailing: &crate::c
             StatedTokenTotal::Known {
                 count,
                 identity,
-                reconcile: true,
-            } if !refused.any_prompt() && !refused.output => {
+                reconcile,
+            } if (reconcile || prompt_updated && acc.detail.refused_counts.is_empty())
+                && !refused.any_prompt()
+                && !refused.output =>
+            {
                 crate::codec::usage_count::reconcile_stated_total(None, identity, count, acc)
             }
             StatedTokenTotal::Absent if !refused.any_prompt() && !refused.output => {
@@ -1982,6 +2020,10 @@ fn merge_trailing_usage_detail(
         refused_counts,
         token_count_refusals: _,
         stated_token_total: _,
+        openai_prompt: _,
+        openai_cache_evidence: _,
+        openai_prompt_refusals,
+        openai_total_refusal: _,
         exact_tool_use_prompt_tokens,
     } = trailing;
 
@@ -2011,7 +2053,12 @@ fn merge_trailing_usage_detail(
         if acc.refused_counts.len() >= 64 {
             break;
         }
-        if !acc.refused_counts.contains(rc) {
+        // The OpenAI prompt projection merges its own scoped reasons with the raw facts.
+        if !openai_prompt_refusals
+            .iter()
+            .any(|(_, reason)| reason == rc)
+            && !acc.refused_counts.contains(rc)
+        {
             acc.refused_counts.push(rc.clone());
         }
     }

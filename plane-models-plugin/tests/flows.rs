@@ -1745,3 +1745,147 @@ fn a_translated_stream_states_its_usage_when_it_moves_not_on_every_chunk() {
     assert_eq!(all.usage_of("output"), Some(5));
     assert_eq!(all.usage_of("per_request"), Some(1), "the request fee");
 }
+
+#[test]
+fn a_translated_openai_prompt_snapshot_withdraws_previously_billed_cache_classes() {
+    let port = port(CANONICAL);
+    let shapes = [
+        (
+            serde_json::json!({"cached_tokens": 2}),
+            3,
+            &[("cache_read", 2)][..],
+        ),
+        (
+            serde_json::json!({"cached_tokens": 2, "cache_write_tokens": 1}),
+            2,
+            &[("cache_read", 2), ("cache_write", 1)][..],
+        ),
+        (
+            serde_json::json!({
+                "cached_tokens": 2,
+                "cache_write_tokens": 2,
+                "cache_write_tokens_details": {"ttl_30m_tokens": 1, "ttl_12h_tokens": 1}
+            }),
+            1,
+            &[
+                ("cache_read", 2),
+                ("cache_write_30m", 1),
+                ("cache_write_12h", 1),
+            ][..],
+        ),
+    ];
+
+    for (details, initial_input, withdrawn) in shapes {
+        let mut flight = Flight::open(
+            &port,
+            route::RESPONSES,
+            "POST",
+            "/v1/responses",
+            JSON,
+            br#"{"model":"p","input":"hi","stream":true}"#,
+        );
+        assert!(flight.told.forward && flight.told.stream);
+        let arrival = std::mem::take(&mut flight.told);
+        let attempt = flight.upstream(0, "openai", "gpt-5.6", "oa", "{}");
+        assert!(attempt.attempts.is_empty(), "{:?}", attempt.attempts);
+        assert_eq!(attempt.up_path.as_deref(), Some("/v1/chat/completions"));
+
+        let mut head = Reply::new();
+        encode_upstream_head(
+            &mut head,
+            200,
+            &pairs(&[("content-type", "text/event-stream")]),
+            None,
+            None,
+        )
+        .expect("a head fits");
+        let head = piece(&mut flight, p::P_HEAD, head.as_bytes());
+        let opened = piece(
+            &mut flight,
+            p::P_BODY,
+            b"data: {\"id\":\"chatcmpl-cache\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-5.6\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":null}],\"usage\":null}\n\n",
+        );
+        let first = serde_json::json!({
+            "id": "chatcmpl-cache", "object": "chat.completion.chunk", "created": 1,
+            "model": "gpt-5.6",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6,
+                "prompt_tokens_details": details
+            }
+        });
+        let first = piece(
+            &mut flight,
+            p::P_BODY,
+            format!("data: {first}\n\n").as_bytes(),
+        );
+        assert_eq!(first.usage_of("input"), Some(initial_input));
+        assert_eq!(first.usage_of("output"), Some(1));
+        for &(class, amount) in withdrawn {
+            assert!(
+                first
+                    .usage
+                    .contains(&(class.to_owned(), amount, 0, p::SRC_REPORTED)),
+                "{class}: {:?}",
+                first.usage
+            );
+        }
+
+        let corrected = piece(
+            &mut flight,
+            p::P_BODY,
+            b"data: {\"id\":\"chatcmpl-cache\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-5.6\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\ndata: [DONE]\n\n",
+        );
+        let finished = piece(&mut flight, p::P_END, &[]);
+        assert!(finished.ended, "the caller received END");
+        assert!(!finished.usage_after_end);
+        let end = flight.end();
+
+        assert_eq!(corrected.usage_of("input"), Some(5));
+        assert_eq!(corrected.usage_of("output"), Some(2));
+        for &(class, _) in withdrawn {
+            assert!(
+                corrected
+                    .usage
+                    .contains(&(class.to_owned(), 0, 0, p::SRC_REPORTED)),
+                "the correction must replace the previously published {class}: {:?}",
+                corrected.usage
+            );
+        }
+
+        let mut latest = std::collections::BTreeMap::new();
+        let mut answer = Vec::new();
+        for callback in [
+            arrival, attempt, head, opened, first, corrected, finished, end,
+        ] {
+            answer.extend(callback.body);
+            for (class, amount, scale, source) in callback.usage {
+                latest.insert((class, source), (amount, scale));
+            }
+        }
+        let reported = |class: &str| latest.get(&(class.to_owned(), p::SRC_REPORTED)).copied();
+        assert_eq!(reported("input"), Some((5, 0)));
+        assert_eq!(reported("output"), Some((2, 0)));
+        assert_eq!(reported("per_request"), Some((1, 0)));
+        for &(class, _) in withdrawn {
+            assert_eq!(reported(class), Some((0, 0)), "{class}: {latest:?}");
+        }
+
+        let terminal = std::str::from_utf8(&answer)
+            .expect("Responses SSE")
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|frame| frame["type"] == "response.completed")
+            .expect("translated Responses completion");
+        let usage = &terminal["response"]["usage"];
+        assert_eq!(usage["input_tokens"], 5);
+        assert_eq!(usage["output_tokens"], 2);
+        assert_eq!(usage["total_tokens"], 7);
+        assert_eq!(usage["input_tokens_details"]["cached_tokens"], 0);
+        assert_eq!(usage["input_tokens_details"]["cache_write_tokens"], 0);
+        assert!(usage["input_tokens_details"]
+            .get("cache_write_tokens_details")
+            .is_none());
+    }
+}
