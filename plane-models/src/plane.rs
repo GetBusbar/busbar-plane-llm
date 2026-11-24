@@ -491,7 +491,7 @@ impl Plane for Llm {
     fn probe(&self, h: &Host, target: &Target<'_>, out: &mut Out<'_>) -> Result<Session, Fail> {
         tracing::dispatcher::with_default(&self.logs, || {
             let view = target_view(target);
-            let lane = lane::of_target(&view, "", view.model)
+            let lane = lane::of_target(&view, "", view.member)
                 .map_err(|why| Fail::refused_because(refused::R_UNSUPPORTED, why.0))?;
             let request = probe::request(&PlaneHost::new(h), &lane).ok_or_else(|| {
                 Fail::refused_because(
