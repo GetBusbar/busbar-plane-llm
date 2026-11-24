@@ -608,6 +608,14 @@ const ANTHROPIC_HEAD: &[(&str, &str)] = &[
 ];
 const INVOKE_HEAD: &[(&str, &str)] = &[("content-type", "application/vnd.amazon.eventstream")];
 
+#[derive(Debug)]
+struct ReportedComponent {
+    component: String,
+    scope: [u8; 32],
+    state: u32,
+    counts: Vec<(String, u64, u32, u32)>,
+}
+
 /// What the plane told core.
 #[derive(Default, Debug)]
 struct Told {
@@ -621,6 +629,9 @@ struct Told {
     up_body: Option<Vec<u8>>,
     attempts: Vec<(u32, u32, String)>,
     observes: Vec<u32>,
+    observed_components: Vec<ReportedComponent>,
+    closed_scopes: Vec<[u8; 32]>,
+    settled_work: Vec<String>,
     stores: Vec<(Vec<u8>, Vec<u8>)>,
     audits: Vec<String>,
     usage: Vec<(String, u64, u32, u32)>,
@@ -649,7 +660,49 @@ impl Told {
                 reason,
                 ..
             } => self.attempts.push((verdict, class, reason.to_owned())),
-            PlaneOut::Observe { check, .. } => self.observes.push(check),
+            PlaneOut::Observe {
+                check,
+                component,
+                scope,
+                state,
+                counts,
+                ..
+            } => {
+                self.observes.push(check);
+                let counts = counts
+                    .map(|record| {
+                        let record = record.expect("valid observation count");
+                        assert_eq!(record.tag, p::tag::OBS_COUNT);
+                        let (value, class) = record.pod_tail::<p::UsageRec>().expect("typed count");
+                        (
+                            text(class).to_owned(),
+                            value.amount,
+                            value.scale,
+                            value.source,
+                        )
+                    })
+                    .collect();
+                self.observed_components.push(ReportedComponent {
+                    component: text(component).to_owned(),
+                    scope,
+                    state,
+                    counts,
+                });
+            }
+            PlaneOut::ObsScope {
+                op: p::OBS_CLOSE,
+                scope: Some(scope),
+                ..
+            } => {
+                self.closed_scopes.push(scope);
+            }
+            PlaneOut::Work {
+                op: p::WORK_SETTLE,
+                reference: Some(reference),
+                ..
+            } => {
+                self.settled_work.push(reference.to_owned());
+            }
             PlaneOut::Lookup { key, .. } => self.lookups.push(key.to_vec()),
             PlaneOut::Commit { check, ops } => self.commit = Some((check, ops.rest().to_vec())),
             PlaneOut::Store { key, value, .. } => self.stores.push((key.to_vec(), value.to_vec())),
@@ -674,6 +727,9 @@ impl Told {
         self.body.extend(later.body);
         self.ended |= later.ended;
         self.observes.extend(later.observes);
+        self.observed_components.extend(later.observed_components);
+        self.closed_scopes.extend(later.closed_scopes);
+        self.settled_work.extend(later.settled_work);
         self.stores.extend(later.stores);
         self.attempts.extend(later.attempts);
         self.audits.extend(later.audits);
@@ -854,6 +910,8 @@ impl Flight {
                         && told.body.is_empty()
                         && !told.ended
                         && told.observes.is_empty()
+                        && told.closed_scopes.is_empty()
+                        && told.settled_work.is_empty()
                 );
                 let mut answer = Reply::new();
                 for (i, key) in told.lookups.iter().enumerate() {
@@ -875,6 +933,8 @@ impl Flight {
                     && told.body.is_empty()
                     && !told.ended
                     && told.observes.is_empty()
+                    && told.closed_scopes.is_empty()
+                    && told.settled_work.is_empty()
             );
             let mut writes = Vec::new();
             for rec in Records::new(&ops) {
@@ -2247,6 +2307,16 @@ fn native_create_with_conflicts(
     events: &[&[u8]],
     conflicts: u8,
 ) -> (Told, Told) {
+    native_create_before_receipts(stream, head, events, conflicts, |_| {})
+}
+
+fn native_create_before_receipts(
+    stream: bool,
+    head: &[(&'static str, &'static str)],
+    events: &[&[u8]],
+    conflicts: u8,
+    inspect: impl FnOnce(&Told),
+) -> (Told, Told) {
     let port = port(NATIVE);
     let call = post(
         route::INTERACTIONS,
@@ -2291,6 +2361,7 @@ fn native_create_with_conflicts(
     flight.native_conflicts = conflicts;
     let sent = flight.upstream("gemini", "gemini-2.5-pro");
     let mut answer = flight.feed(200, head, events);
+    inspect(&answer);
     if answer.status.is_none() || (stream && !answer.ended) {
         let receipts: Vec<ObservedAnswer<'_>> = answer
             .observes
@@ -2303,7 +2374,7 @@ fn native_create_with_conflicts(
             .collect();
         let mut bytes = Reply::new();
         encode_observed(&mut bytes, &receipts).expect("receipts fit");
-        answer = answer.and(flight.piece(p::FROM_CORE, 0, bytes.as_bytes()));
+        answer = answer.and(flight.piece(p::FROM_CORE, p::P_OBSERVED, bytes.as_bytes()));
     }
     (sent, answer.and(flight.end()))
 }
@@ -2387,7 +2458,32 @@ fn native_interactions_are_the_documents_resource_and_stream_events() {
     let resource = interactions("#/components/schemas/Interaction");
     let whole = serde_json::to_vec(&interaction("completed", steps.clone())).expect("JSON");
     resource.holds("the far end's resource (the fixture)", &whole);
-    let (sent, answer) = native_create(false, JSON_HEAD, &[&whole]);
+    let (sent, answer) = native_create_before_receipts(false, JSON_HEAD, &[&whole], 0, |pending| {
+        assert!(pending.status.is_none() && pending.body.is_empty() && !pending.ended);
+        assert!(pending.closed_scopes.is_empty() && pending.settled_work.is_empty());
+        assert_eq!(pending.observed_components.len(), 4);
+        for (name, class, amount) in [
+            ("prompt", "input", 18),
+            ("cache_read", "cache_read", 2),
+            ("output", "output", 5),
+            ("thoughts", "output", 3),
+        ] {
+            let observed = pending
+                .observed_components
+                .iter()
+                .find(|row| row.component == name)
+                .expect("all four priced components must reach the host");
+            assert_eq!(observed.scope, [7u8; 32]);
+            assert_eq!(observed.state, p::OBS_FINAL);
+            assert_eq!(
+                observed.counts,
+                [(class.to_owned(), amount, 0, p::SRC_REPORTED)]
+            );
+        }
+    });
+    assert!(answer.ended);
+    assert_eq!(answer.closed_scopes, [[7u8; 32]]);
+    assert_eq!(answer.settled_work, ["work-1"]);
     interactions("#/components/schemas/CreateModelInteractionParams")
         .holds("the create sent", sent.sent());
     assert_eq!(answer.status, Some(200), "{}", answer.text());
@@ -2411,11 +2507,15 @@ fn native_interactions_are_the_documents_resource_and_stream_events() {
         ),
         event(
             json!({"event_type": "step.delta", "event_id": "e3", "index": 0,
-            "delta": {"type": "text", "text": "answer"}}),
+            "delta": {"type": "text", "text": "ans"}}),
         ),
-        event(json!({"event_type": "step.stop", "event_id": "e4", "index": 0})),
         event(
-            json!({"event_type": "interaction.completed", "event_id": "e5",
+            json!({"event_type": "step.delta", "event_id": "e4", "index": 0,
+            "delta": {"type": "text", "text": "wer"}}),
+        ),
+        event(json!({"event_type": "step.stop", "event_id": "e5", "index": 0})),
+        event(
+            json!({"event_type": "interaction.completed", "event_id": "e6",
             "interaction": interaction("completed", steps)}),
         ),
     ];
@@ -2425,8 +2525,13 @@ fn native_interactions_are_the_documents_resource_and_stream_events() {
     }
     let (_, answer) = native_create(true, SSE_HEAD, &refs(&events));
     assert_eq!(answer.status, Some(200), "{}", answer.text());
+    assert!(answer.ended);
+    assert_eq!(
+        answer.body,
+        events.concat(),
+        "caller must receive every native SSE frame in order"
+    );
     let data = sse_data(&answer.body);
-    assert!(!data.is_empty(), "{}", answer.text());
     for (i, event) in data.iter().enumerate() {
         shape.holds(&format!("Interactions stream event {i}"), event);
     }
