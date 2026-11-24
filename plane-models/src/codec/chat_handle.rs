@@ -35,8 +35,7 @@ pub(crate) fn warn_dropped_image_details(ir: &IrRequest) {
                     let detail = d.as_str();
                     ::tracing::warn!(
                         detail,
-                        "dropping image_url.detail: no cross-protocol carrier exists for this \
-                         cost/latency hint (not even on a same-protocol OpenAI round-trip)"
+                        "dropping image_url.detail because the selected target cannot express this image fidelity hint"
                     );
                 }
                 crate::codec::ir::IrBlock::ToolResult { content, .. } => walk(content),
@@ -238,12 +237,8 @@ pub(crate) fn drop_request_extra(ir: &mut IrRequest, ingress_protocol: &str) {
         drops::note(Dropped::new(
             CACHED_CONTENT,
             &crate::codec::diagnostics::IR_DROP_CACHED_CONTENT,
-            "dropping Gemini `cachedContent` on the cross-protocol seam: the referenced \
-             context cache lives server-side at Google and cannot be projected into \
-             `contents`, so (1) the backend answers on the VISIBLE history only — the \
-             cached turns are absent, not summarized — and (2) the caller is billed FULL \
-             UNCACHED input for this request. Route cachedContent requests to a Gemini \
-             lane.",
+            "dropping Gemini `cachedContent`: the selected backend receives only the visible \
+             history. Any prompt-cache charges follow that backend's reported usage.",
         ));
     }
 

@@ -156,7 +156,7 @@ pub const fn wire(path: &'static str) -> Member {
 }
 
 /// The IR's content-block kinds ([`crate::codec::ir::IrBlock::kind_name`]), spelled once: the
-/// dialects' `IR_BLOCK_KINDS` tables and their writers' block drops name them from here.
+/// writers use these names when a dropped block has no recorded reader origin.
 pub mod kind {
     pub const TEXT: &str = "text";
     pub const IMAGE: &str = "image";
@@ -164,8 +164,6 @@ pub mod kind {
     pub const AUDIO: &str = "audio";
     pub const VIDEO: &str = "video";
     pub const THINKING: &str = "thinking";
-    pub const TOOL_USE: &str = "tool_use";
-    pub const TOOL_RESULT: &str = "tool_result";
     pub const HOSTED_TOOL: &str = "hosted_tool";
 }
 
@@ -865,8 +863,7 @@ pub struct Reroot {
 /// What a translate attempt walks for one dialect, as data: its request field table (map file), the
 /// members its reader parks in `extra`, its request and answer content-block grammars, what its
 /// buffered answers and stream frames carry (`None` walks nothing), whether stream frames are keyed
-/// by event name (the event roots their paths: Bedrock's `contentBlockDelta.delta...`), how it
-/// spells each IR block kind for a dropped block's warn, and the request members its reader carries
+/// by event name (the event roots their paths: Bedrock's `contentBlockDelta.delta...`), and the request members its reader carries
 /// by code from a path no map row names (`("response_format", "output_config.format")`).
 #[derive(Clone, Copy)]
 pub struct Grammar {
@@ -877,7 +874,6 @@ pub struct Grammar {
     pub response_carried: Option<Carried>,
     pub stream_carried: Option<Carried>,
     pub stream_keyed_by_event: bool,
-    pub block_kinds: &'static [(&'static str, &'static str)],
     pub request_code_names: &'static [(&'static str, &'static str)],
 }
 
@@ -891,7 +887,6 @@ impl Grammar {
         response_carried: None,
         stream_carried: None,
         stream_keyed_by_event: false,
-        block_kinds: &[],
         request_code_names: &[],
     };
 }

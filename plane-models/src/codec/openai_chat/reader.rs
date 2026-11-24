@@ -113,7 +113,6 @@ static GRAMMAR: crate::codec::drops::Grammar = crate::codec::drops::Grammar {
         reroot: None,
     }),
     stream_keyed_by_event: false,
-    block_kinds: super::IR_BLOCK_KINDS,
     request_code_names: super::REQUEST_CODE_NAMES,
 };
 

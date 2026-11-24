@@ -499,17 +499,6 @@ const REQUEST_BLOCKS: &[crate::codec::drops::Blocks] = &[
     },
 ];
 
-/// How this dialect spells each IR content-block kind (a dropped block's warn names it so).
-const IR_BLOCK_KINDS: &[(&str, &str)] = &[
-    (crate::codec::drops::kind::TEXT, keys::TEXT),
-    (crate::codec::drops::kind::IMAGE, keys::IMAGE),
-    (crate::codec::drops::kind::DOCUMENT, keys::DOCUMENT),
-    (crate::codec::drops::kind::VIDEO, VIDEO),
-    (crate::codec::drops::kind::THINKING, REASONING_CONTENT),
-    (crate::codec::drops::kind::TOOL_USE, TOOL_USE_CAMEL),
-    (crate::codec::drops::kind::TOOL_RESULT, TOOL_RESULT),
-];
-
 /// IR request members the reader carries by code from a path no map-file row names.
 const REQUEST_CODE_NAMES: &[(&str, &str)] = &[
     (

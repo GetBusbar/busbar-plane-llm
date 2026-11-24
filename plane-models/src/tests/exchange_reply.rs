@@ -6002,7 +6002,7 @@ fn an_error_map_class_that_names_no_class_is_reported_once() {
     ]);
 
     let code = "error_map maps an error to an unrecognized status class; the mapping is IGNORED and \
-                classification falls through to HTTP status. Valid classes: rate_limit, overloaded, \
+                classification continues with the remaining provider and HTTP rules. Valid classes: rate_limit, overloaded, \
                 server_error, timeout, network, auth, billing, client_error, context_length"
         .to_string();
     let seen = banners_of(|| {

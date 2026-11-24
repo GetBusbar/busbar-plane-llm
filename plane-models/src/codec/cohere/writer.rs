@@ -472,7 +472,10 @@ impl CohereWriter {
             Some(Some(first)) if strict.iter().all(|s| *s == Some(*first)) => {
                 out.insert(STRICT_TOOLS, json!(first));
             }
-            _ => super::super::ir_encode::warn_dropped_tool_strict(&req.tools, VENDOR_NAME),
+            _ => super::super::ir_encode::warn_dropped_tool_strict(
+                tools.iter().copied(),
+                VENDOR_NAME,
+            ),
         }
         if !tools.is_empty() {
             let mut tools_arr: Vec<Value> = Vec::new();

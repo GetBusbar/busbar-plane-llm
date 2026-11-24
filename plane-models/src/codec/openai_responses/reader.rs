@@ -148,7 +148,6 @@ static GRAMMAR: crate::codec::drops::Grammar = crate::codec::drops::Grammar {
         reroot: Some(super::STREAM_REROOT),
     }),
     stream_keyed_by_event: false,
-    block_kinds: super::IR_BLOCK_KINDS,
     request_code_names: super::REQUEST_CODE_NAMES,
 };
 

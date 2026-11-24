@@ -47,8 +47,13 @@ pub fn parse_image_url(url: &str) -> crate::codec::ir::IrImageSource {
 
 /// Signal that this egress dialect cannot express [`crate::codec::ir::IrTool::strict`], naming the
 /// tools whose strict-schema guarantee is dropped.
-pub fn warn_dropped_tool_strict(tools: &[crate::codec::ir::IrTool], egress: &'static str) {
-    if !tools.iter().any(|t| t.strict.is_some()) {
+pub fn warn_dropped_tool_strict<'a, I>(tools: I, egress: &'static str)
+where
+    I: IntoIterator<Item = &'a crate::codec::ir::IrTool>,
+    I::IntoIter: Clone,
+{
+    let tools = tools.into_iter();
+    if !tools.clone().any(|t| t.strict.is_some()) {
         return;
     }
     let named = StrictToolNames(tools);
@@ -63,12 +68,15 @@ pub fn warn_dropped_tool_strict(tools: &[crate::codec::ir::IrTool], egress: &'st
 }
 
 /// The names of the tools carrying `strict`, comma-joined straight into the warn line.
-struct StrictToolNames<'a>(&'a [crate::codec::ir::IrTool]);
+struct StrictToolNames<I>(I);
 
-impl std::fmt::Display for StrictToolNames<'_> {
+impl<'a, I> std::fmt::Display for StrictToolNames<I>
+where
+    I: Iterator<Item = &'a crate::codec::ir::IrTool> + Clone,
+{
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut separator = "";
-        for tool in self.0 {
+        for tool in self.0.clone() {
             if tool.strict.is_some() {
                 f.write_str(separator)?;
                 f.write_str(&tool.name)?;
