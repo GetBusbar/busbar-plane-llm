@@ -153,5 +153,6 @@ pub(crate) const WORDS_EFFORT: &[Word] = &[
 pub(crate) const WORDS_SERVICE_TIER: &[Word] = &[
     ("priority", "priority", Dir::Both),
     ("default", "default", Dir::Both),
+    ("default", "standard", Dir::Write),
     ("flex", "flex", Dir::Both),
 ];

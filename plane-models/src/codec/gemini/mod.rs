@@ -1620,19 +1620,49 @@ fn read_safety_ratings(
         .collect()
 }
 
-/// The IR safety verdicts as a candidate's `safetyRatings[]` (`{category, blocked}`, no
-/// probability).
+/// The IR safety verdicts as a candidate's `safetyRatings[]` (one per category, with probability left unspecified).
 fn write_safety_ratings(safety: &[crate::codec::ir::IrSafetyVerdict]) -> Option<serde_json::Value> {
-    (!safety.is_empty()).then(|| {
-        serde_json::Value::Array(
-            safety
-                .iter()
-                .map(|v| serde_json::json!({ (FIELD_CATEGORY): v.category, (FIELD_BLOCKED): v.blocked }))
-                .collect(),
-        )
-    })
+    if safety.is_empty() {
+        return None;
+    }
+    // A Gemini candidate can report one rating per category. Keep the first-seen order
+    // and preserve a block when multiple foreign categories share a Gemini bucket.
+    let mut ratings: Vec<(&str, bool)> = Vec::new();
+    for verdict in safety {
+        let category = match verdict.category.as_str() {
+            "HATE" => "HARM_CATEGORY_HATE_SPEECH",
+            category @ ("HARM_CATEGORY_DEROGATORY"
+            | "HARM_CATEGORY_TOXICITY"
+            | "HARM_CATEGORY_VIOLENCE"
+            | "HARM_CATEGORY_SEXUAL"
+            | "HARM_CATEGORY_MEDICAL"
+            | "HARM_CATEGORY_DANGEROUS"
+            | "HARM_CATEGORY_HARASSMENT"
+            | "HARM_CATEGORY_HATE_SPEECH"
+            | "HARM_CATEGORY_SEXUALLY_EXPLICIT"
+            | "HARM_CATEGORY_DANGEROUS_CONTENT"
+            | "HARM_CATEGORY_CIVIC_INTEGRITY"
+            | "HARM_CATEGORY_JAILBREAK") => category,
+            _ => "HARM_CATEGORY_UNSPECIFIED",
+        };
+        if let Some((_, blocked)) = ratings.iter_mut().find(|(known, _)| *known == category) {
+            *blocked |= verdict.blocked;
+        } else {
+            ratings.push((category, verdict.blocked));
+        }
+    }
+    Some(serde_json::Value::Array(
+        ratings
+            .into_iter()
+            .map(|(category, blocked)| {
+                serde_json::json!({ (FIELD_CATEGORY): category, (FIELD_BLOCKED): blocked,
+            (FIELD_PROBABILITY): "HARM_PROBABILITY_UNSPECIFIED" })
+            })
+            .collect(),
+    ))
 }
 
+const FIELD_PROBABILITY: &str = "probability";
 const FIELD_SAFETY_RATINGS: &str = "safetyRatings";
 const FIELD_PROMPT_FEEDBACK: &str = "promptFeedback";
 const FIELD_CATEGORY: &str = "category";
