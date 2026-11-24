@@ -598,8 +598,39 @@ fn native_gemini_buffered_array_mode_wraps_only_objects_without_rewriting_bytes(
                     let head: &[(&[u8], &[u8])] = &[
                         (b"content-type", b"application/json"),
                         (b"content-length", length.as_bytes()),
+                        (b"etag", b"original"),
+                        (b"content-digest", b"upstream"),
+                        (b"repr-digest", b"upstream"),
+                        (b"digest", b"upstream"),
+                        (b"content-md5", b"upstream"),
                         (b"x-request-id", b"native-id"),
                     ];
+                    let check_head = |head: &crate::exchange::reply::Head| {
+                        assert_eq!(head.status, 201);
+                        for key in [
+                            "etag",
+                            "content-digest",
+                            "repr-digest",
+                            "digest",
+                            "content-md5",
+                        ] {
+                            assert_eq!(
+                                head.fields.iter().any(|(n, _)| n.eq_ignore_ascii_case(key)),
+                                !array_mode,
+                                "{key}"
+                            );
+                        }
+                        assert!(head
+                            .fields
+                            .iter()
+                            .any(|(n, _)| n.eq_ignore_ascii_case("x-request-id")));
+                        if array_mode {
+                            assert!(!head
+                                .fields
+                                .iter()
+                                .any(|(n, _)| n.eq_ignore_ascii_case("content-length")));
+                        }
+                    };
                     let mut reply = Reply::new(&SevensHost, &ctx, 201, head);
                     let mut out = Vec::new();
                     let mut heads = 0;
@@ -607,20 +638,14 @@ fn native_gemini_buffered_array_mode_wraps_only_objects_without_rewriting_bytes(
                         let piece = reply.feed(&SevensHost, &ctx, bytes, false, At::default());
                         if let Some(head) = piece.head {
                             heads += 1;
-                            assert_eq!(head.status, 201);
-                            if array_mode {
-                                assert!(!head.fields.iter().any(|(n, _)| n == "content-length"));
-                            }
+                            check_head(&head);
                         }
                         out.extend_from_slice(&piece.bytes);
                     }
                     let end = reply.feed(&SevensHost, &ctx, &[], true, At::default());
                     if let Some(head) = &end.head {
                         heads += 1;
-                        assert_eq!(head.status, 201);
-                        if array_mode {
-                            assert!(!head.fields.iter().any(|(n, _)| n == "content-length"));
-                        }
+                        check_head(head);
                     }
                     assert!(end.done);
                     out.extend_from_slice(&end.bytes);
