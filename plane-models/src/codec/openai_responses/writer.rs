@@ -22,6 +22,12 @@ impl ProtocolWriter for ResponsesWriter {
         "/v1/responses"
     }
 
+    fn probe_request(&self, host: &dyn crate::codec::cells::CodecHost) -> serde_json::Value {
+        let mut probe = crate::codec::ir_encode::ping_request();
+        probe.max_tokens = Some(MIN_OUTPUT_TOKENS);
+        self.write_request(host, &probe)
+    }
+
     /// Latch the original ingress request body so `write_response_events` can answer the spec's
     /// request-echo members with the client's values (see `ResponsesWriter::store_request_echo`).
     fn set_request_echo(&self, ingress_request_body: &serde_json::Value) {

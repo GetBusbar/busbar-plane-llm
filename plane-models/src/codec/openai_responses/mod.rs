@@ -31,6 +31,9 @@ use crate::codec::usage_count::{CountRead, CountSlot, UsageCount};
 use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+/// The pinned CreateResponse request minimum for a specified `max_output_tokens`.
+pub(super) const MIN_OUTPUT_TOKENS: u32 = 16;
+
 #[rustfmt::skip]
 #[path = "map.gen.rs"]
 mod map;

@@ -601,8 +601,7 @@ pub trait ProtocolWriter: Send + Sync {
         self.write_request(host, &crate::codec::ir_encode::ping_request())
     }
 
-    /// A minimal protocol-correct request body for an active health probe of `model`: the one-token
-    /// ping serialized through [`Self::probe_request`], so no per-protocol probe code is needed.
+    /// Serialize the dialect’s minimum probe request for the selected model.
     fn probe_body(&self, host: &dyn crate::codec::cells::CodecHost, model: &str) -> Vec<u8> {
         let mut body = self.probe_request(host);
         let _ = self.rewrite_model_if_needed(&mut body, model);
