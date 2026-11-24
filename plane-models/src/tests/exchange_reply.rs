@@ -451,6 +451,7 @@ fn a_json_array_caller_reads_a_one_element_array() {
         .expect("an openai answer");
     let w = whole::translate(HOST, &ctx("gemini", "openai", true, true), 200, &body);
     assert_eq!(w.end, WholeEnd::Delivered);
+    assert!(w.synthesized);
     let v: Value = tree::read(&w.answer.body);
     assert_eq!(v.as_array().map(|items| items.len()), Some(1), "{v}");
     assert_eq!(w.answer.fields.len(), 1, "{:?}", w.answer.fields);
@@ -1653,6 +1654,7 @@ mod rehomed_answers {
             head: piece.head,
             bytes: Cow::Owned(piece.bytes.into_owned()),
             units: piece.units,
+            usage_update: piece.usage_update,
             verdict: piece.verdict,
             fault: piece.fault,
             tap_fault: piece.tap_fault,
@@ -2004,6 +2006,189 @@ mod rehomed_answers {
             (read.end().units.tokens_in, read.end().units.tokens_out),
             (7, 3)
         );
+    }
+
+    #[test]
+    fn native_gemini_whole_array_bills_valid_answers_and_preserves_failure_classification() {
+        let request = br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
+        let arrived = crate::exchange::arrive::arrive(
+            "POST",
+            "/v1beta/models/m:streamGenerateContent",
+            JSON_HEAD,
+            request,
+            &(),
+        )
+        .expect("Gemini array-stream arrival");
+        assert!(arrived
+            .path_model
+            .as_ref()
+            .is_some_and(|path| path.json_array));
+        let lane = lane("gemini");
+        let mut ctx = reply_ctx(&arrived, &lane, false);
+        ctx.intent.wants_stream = true;
+        let whole = br#"{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}}"#;
+        let valid = answer(&ctx, 200, JSON_HEAD, &[&whole[..25], &whole[25..]], false);
+        assert_eq!(valid.status, 200);
+        assert!(valid.end().synthesized);
+        assert_eq!(
+            (valid.end().units.tokens_in, valid.end().units.tokens_out),
+            (5, 2)
+        );
+        assert_eq!(&valid.body[1..valid.body.len() - 1], whole);
+
+        let failed =
+            String::from_utf8_lossy(whole).replace("\"STOP\"", "\"MALFORMED_FUNCTION_CALL\"");
+        let failed = answer(&ctx, 200, JSON_HEAD, &[failed.as_bytes()], false);
+        assert_eq!(failed.status, 502);
+        assert_eq!(
+            failed.end().fault,
+            Some(Fault::Transient(crate::exchange::reply::FAILED_GENERATION))
+        );
+        assert_eq!(
+            (failed.end().units.tokens_in, failed.end().units.tokens_out),
+            (5, 2)
+        );
+        assert!(!failed.end().synthesized);
+
+        let malformed = answer(&ctx, 200, JSON_HEAD, &[&whole[..whole.len() - 1]], false);
+        assert_eq!(malformed.status, 500);
+        assert_eq!(malformed.end().units, Units::default());
+        assert!(!malformed.end().synthesized);
+
+        let cut = answer(&ctx, 200, JSON_HEAD, &[&whole[..whole.len() - 1]], true);
+        assert_eq!(cut.status, 502);
+        assert_eq!(cut.end().fault, Some(Fault::Transient("transport")));
+        assert_eq!(cut.end().units, Units::default());
+        assert!(!cut.end().synthesized);
+
+        ctx.translate_cap = whole.len() - 1;
+        let capped = answer(&ctx, 200, JSON_HEAD, &[whole], false);
+        assert_eq!(capped.status, 500);
+        assert_eq!(capped.end().units, Units::default());
+        assert!(!capped.end().synthesized);
+        for read in [valid, failed, malformed, cut, capped] {
+            assert_eq!(read.count("content-length"), 1);
+            assert_eq!(
+                read.value("content-length"),
+                Some(read.body.len().to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn native_gemini_arrays_use_the_legacy_relay_at_and_above_the_whole_cap() {
+        let request = br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
+        let arrived = crate::exchange::arrive::arrive(
+            "POST",
+            "/v1beta/models/m:streamGenerateContent",
+            JSON_HEAD,
+            request,
+            &(),
+        )
+        .expect("array-stream arrival");
+        let lane = lane("gemini");
+        let mut stream = reply_ctx(&arrived, &lane, false);
+        let mut legacy = stream;
+        stream.intent.wants_stream = true;
+        legacy.intent.wants_stream = false;
+        let array = b" \r\n\t[ {\"candidates\":[{\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":2},\"extension\":1.00e+0} ] \n";
+        let pieces: &[&[u8]] = &[&array[..2], &array[2..4], &array[4..60], &array[60..]];
+        let length = array.len().to_string();
+        let head: &[(&[u8], &[u8])] = &[
+            (b"content-type", b"application/json"),
+            (b"Content-Length", length.as_bytes()),
+        ];
+        for cap in [array.len(), 24] {
+            stream.translate_cap = cap;
+            legacy.translate_cap = cap;
+            for cut in [false, true] {
+                let native = answer(&stream, 200, head, pieces, cut);
+                let prior = answer(&legacy, 200, head, pieces, cut);
+                assert_eq!(native.body, prior.body);
+                assert_eq!(native.body, array);
+                assert_eq!(native.status, prior.status);
+                assert_eq!(native.fields, prior.fields);
+                assert_eq!(
+                    native.value("content-length").as_deref(),
+                    Some(length.as_str())
+                );
+                assert_eq!(native.end(), prior.end());
+                assert!(!native.end().synthesized);
+                if cap < array.len() {
+                    assert!(native.pieces[2].head.is_some());
+                    assert_eq!(&native.pieces[2].bytes[..], &array[..60]);
+                }
+            }
+        }
+
+        stream.translate_cap = 4;
+        legacy.translate_cap = 4;
+        let padded = b"   \t   []";
+        for pieces in [
+            &[&padded[..]][..],
+            &[&padded[..3], &padded[3..7], &padded[7..]][..],
+        ] {
+            let native = answer(&stream, 200, JSON_HEAD, pieces, false);
+            let prior = answer(&legacy, 200, JSON_HEAD, pieces, false);
+            assert_eq!(native.status, 200);
+            assert_eq!(native.body, padded);
+            assert_eq!(native.end(), prior.end());
+            assert!(!native.end().synthesized);
+        }
+        let malformed = answer(&stream, 200, JSON_HEAD, &[b"\x0b[]"], false);
+        assert_eq!(malformed.status, 500);
+        assert!(!malformed.end().synthesized);
+    }
+
+    #[test]
+    fn the_clipped_error_length_is_written_after_preserving_the_native_request_id() {
+        let (arrived, lane) = ask("anthropic", "anthropic", false);
+        let mut ctx = reply_ctx(&arrived, &lane, false);
+        ctx.translate_cap = 32;
+        let body = br#"{"type":"error","error":{"type":"invalid_request_error","message":"More information about the field."}}"#;
+        let length = body.len().to_string();
+        let head: &[(&[u8], &[u8])] = &[
+            (b"content-type", b"application/json"),
+            (b"Content-Length", length.as_bytes()),
+            (b"CONTENT-LENGTH", length.as_bytes()),
+            (b"Request-ID", b"clipped-error-id"),
+        ];
+        let read = answer(&ctx, 400, head, &[&body[..18], &body[18..]], false);
+        assert_eq!(read.status, 400);
+        assert_eq!(read.body, body[..ctx.translate_cap]);
+        assert_eq!(read.count("content-length"), 1);
+        assert_eq!(read.value("content-length").as_deref(), Some("32"));
+        assert_eq!(
+            read.value("request-id").as_deref(),
+            Some("clipped-error-id")
+        );
+    }
+
+    #[test]
+    fn unchanged_whole_relays_keep_length_and_stream_cuts_leave_it_unset() {
+        let (arrived, lane) = ask("openai", "openai", false);
+        let ctx = reply_ctx(&arrived, &lane, false);
+        let whole = chat_completion("hi");
+        let length = whole.len().to_string();
+        let head: &[(&[u8], &[u8])] = &[
+            (b"content-type", b"application/json"),
+            (b"Content-Length", length.as_bytes()),
+        ];
+        let read = answer(&ctx, 200, head, &[&whole], false);
+        assert_eq!(read.body, whole);
+        assert_eq!(read.count("content-length"), 1);
+        assert_eq!(read.value("content-length"), Some(length));
+
+        let (arrived, lane) = ask("anthropic", "anthropic", true);
+        let ctx = reply_ctx(&arrived, &lane, false);
+        let head: &[(&[u8], &[u8])] = &[
+            (b"content-type", b"text/event-stream"),
+            (b"content-length", b"192"),
+        ];
+        let first = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"read-1\",\"role\":\"assistant\",\"content\":[]}}\n\n";
+        let cut = answer(&ctx, 200, head, &[first], true);
+        assert_eq!(cut.count("content-length"), 0, "{:?}", cut.fields);
+        assert!(cut.text().contains("event: error\n"), "{}", cut.text());
     }
 
     #[test]
@@ -3787,6 +3972,7 @@ mod rehomed_metering {
             head: piece.head,
             bytes: Cow::Owned(piece.bytes.into_owned()),
             units: piece.units,
+            usage_update: piece.usage_update,
             verdict: piece.verdict,
             fault: piece.fault,
             tap_fault: piece.tap_fault,

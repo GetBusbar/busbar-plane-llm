@@ -471,7 +471,7 @@ fn invoke_header_only_errors_keep_the_native_error_message() {
         b"",
     );
     let mut transcoder = crate::exchange::invoke::Transcoder::new();
-    let decoded = frames(&transcoder.feed(&far));
+    let decoded = frames(&transcoder.feed(&far, true));
     assert_eq!(decoded.len(), 1);
     assert_eq!(decoded[0]["error"]["type"], "rate_limit_error");
     assert_eq!(decoded[0]["error"]["message"], "slow down");

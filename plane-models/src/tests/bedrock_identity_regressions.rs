@@ -474,10 +474,7 @@ fn dropped_image_urls_keep_recorded_token_usage_and_no_image_charge() {
         &json!({"data":[{"url":"https://private.invalid/SECRET"}],"usage":{"input_tokens":17,"output_tokens":19}}),
     );
     let (whole, cap) = translate("bedrock", "openai", OpVerb::IMAGE, &body);
-    assert_eq!(
-        whole.answer.body,
-        br#"{"images":[]}"#
-    );
+    assert_eq!(whole.answer.body, br#"{"images":[]}"#);
     let Some(Billing::Tokens(usage)) = whole.usage else {
         panic!("reported gpt-image-1 tokens must bill")
     };

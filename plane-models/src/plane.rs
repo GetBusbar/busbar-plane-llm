@@ -22,6 +22,7 @@ pub mod lane;
 pub mod native;
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use busbar_contract::upstream::{Disposition, StatusClass};
 use busbar_plugin_abi::fail::{fact, refused, Fail};
@@ -40,7 +41,7 @@ use crate::exchange::arrive::{self, envelope_for, Arrived, Catalogue};
 use crate::exchange::attempt::{self, stream_intent, StreamIntent};
 use crate::exchange::refuse::{self, Rendered};
 use crate::exchange::reply::{
-    At, Fault, Piece, Reply, ReplyCtx, Units, Verdict, FAILED_GENERATION,
+    At, Fault, Piece, Reply, ReplyCtx, Units, UsageUpdate, Verdict, FAILED_GENERATION,
 };
 use crate::exchange::shaping::Shaping;
 use crate::exchange::{catalog, handler_of, probe, project, webhook};
@@ -192,6 +193,8 @@ struct Relay {
     fee: bool,
     /// The far end's last cumulative units.
     units: Option<Units>,
+    /// Core keys USAGE by class and source. A true entry records a local zero replacement.
+    reported_classes: BTreeMap<(&'static str, u32), bool>,
     /// The last failure the plane classified: written if core's walk ends on it.
     failure: Option<SavedFailure>,
     /// An attempt this plane declined because the member's dialect cannot carry the request: written
@@ -322,7 +325,8 @@ impl Plane for Llm {
     fn end(&self, h: &Host, s: Session, out: &mut Out<'_>) -> Result<(), Fail> {
         tracing::dispatcher::with_default(&self.logs, || match s.kind {
             Kind::Relay(relay) => {
-                put_usage(out, relay.units.as_ref(), relay.fee)?;
+                let rows = final_usage_rows(relay.units.as_ref(), &relay.reported_classes);
+                put_usage_rows(out, &rows, relay.fee)?;
                 Ok(())
             }
             Kind::Native(native) => native.end(h, out),
@@ -597,6 +601,7 @@ impl Llm {
                 bills: route_bills(req.route),
                 fee: false,
                 units: None,
+                reported_classes: BTreeMap::new(),
                 failure: None,
                 refused: None,
             })),
@@ -990,9 +995,16 @@ fn write_piece(
                 relay.responded = true;
                 relay.ended = true;
             } else {
+                let gemini_array = relay.intent.wants_stream
+                    && dialect == crate::codec::proto_codec::PROTO_GEMINI
+                    && relay
+                        .arrived
+                        .path_model
+                        .as_ref()
+                        .is_some_and(|path| path.json_array);
                 let units = (relay.bills
                     && whole_end
-                    && dialect != relay.arrived.dialect
+                    && (dialect != relay.arrived.dialect || gemini_array)
                     && piece.fault == Some(Fault::Transient(FAILED_GENERATION))
                     && !units_empty(&piece.units))
                 .then_some(piece.units);
@@ -1028,20 +1040,32 @@ fn write_piece(
             relay.fee |= relay.bills && (200..=299).contains(&head.status);
         }
     }
+    let refund = relay.bills && piece.usage_update == UsageUpdate::Refund;
+    if refund {
+        // Publish the withdrawal before the error bytes. The client may cancel as soon as it
+        // sees the error and there need not be another upstream callback.
+        let rows = reconcile_usage_rows(&mut relay.reported_classes, None, piece.usage_update);
+        relay.units = None;
+        put_usage_rows(out, &rows, relay.fee)?;
+    }
     if !piece.bytes.is_empty() && relay.responded {
         out.put(tag::BODY, &piece.bytes)?;
     }
     // A route that bills nothing states no usage: no unit is open to carry it, or (the token count)
     // its unit is counted but never priced.
-    if relay.bills && !units_empty(&piece.units) {
-        // USAGE is cumulative and core keeps the last value per class: a piece that states the totals already
-        // written (every chunk after a stream's first usage report does) writes nothing again. The head's
-        // piece always writes, because the fee row begins with it.
+    if !refund && relay.bills && !units_empty(&piece.units) {
+        // The head also writes the fee row. Otherwise, an identical cumulative report is already
+        // on file in core.
         if piece.head.is_some() || relay.units.as_ref() != Some(&piece.units) {
+            let rows = reconcile_usage_rows(
+                &mut relay.reported_classes,
+                Some(&piece.units),
+                piece.usage_update,
+            );
+            put_usage_rows(out, &rows, relay.fee)?;
             relay.units = Some(piece.units);
-            put_usage(out, relay.units.as_ref(), relay.fee)?;
         }
-    } else if relay.fee && piece.head.is_some() {
+    } else if !refund && relay.fee && piece.head.is_some() {
         put_usage(out, relay.units.as_ref(), relay.fee)?;
     }
     if piece.done && relay.responded && !relay.ended {
@@ -1264,10 +1288,64 @@ pub(crate) fn usage_rows(units: &Units) -> Vec<UsageRow> {
     rows
 }
 
+/// Core keeps the last count per class and source. Only an authoritative snapshot or a refund
+/// can replace omissions. A later explicit report restores its key, even if it reports zero.
+fn reconcile_usage_rows(
+    reported_classes: &mut BTreeMap<(&'static str, u32), bool>,
+    units: Option<&Units>,
+    update: UsageUpdate,
+) -> Vec<UsageRow> {
+    let mut rows = units.map(usage_rows).unwrap_or_default();
+    for row in &rows {
+        reported_classes.insert((row.class, row.source), false);
+    }
+    if update != UsageUpdate::Retain {
+        let reported = rows.len();
+        for (&key, zeroed) in reported_classes {
+            if !*zeroed
+                && !rows[..reported]
+                    .iter()
+                    .any(|row| (row.class, row.source) == key)
+            {
+                rows.push(zero_usage_row(key));
+                *zeroed = true;
+            }
+        }
+    }
+    rows
+}
+
+fn final_usage_rows(
+    units: Option<&Units>,
+    reported_classes: &BTreeMap<(&'static str, u32), bool>,
+) -> Vec<UsageRow> {
+    let mut rows = units.map(usage_rows).unwrap_or_default();
+    rows.extend(
+        reported_classes
+            .iter()
+            .filter(|(_, zeroed)| **zeroed)
+            .map(|(&key, _)| zero_usage_row(key)),
+    );
+    rows
+}
+
+fn zero_usage_row((class, source): (&'static str, u32)) -> UsageRow {
+    UsageRow {
+        class,
+        amount: 0,
+        scale: 0,
+        source,
+    }
+}
+
 /// The far end's cumulative units as USAGE (IF §8.6, round 11: each USAGE states the running total of
 /// its class and replaces the last; [`usage_rows`]), and the request fee once it is incurred.
 pub(crate) fn put_usage(out: &mut Out<'_>, units: Option<&Units>, fee: bool) -> Result<(), Full> {
-    for row in units.map(usage_rows).unwrap_or_default() {
+    put_usage_rows(out, &units.map(usage_rows).unwrap_or_default(), fee)
+}
+
+fn put_usage_rows(out: &mut Out<'_>, rows: &[UsageRow], fee: bool) -> Result<(), Full> {
+    for row in rows {
         put_one_usage(out, row.class, row.amount, row.scale, row.source)?;
     }
     if fee {

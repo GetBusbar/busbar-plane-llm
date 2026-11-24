@@ -1278,27 +1278,42 @@ impl StreamTranslate {
         self.encoding_failed && !self.upstream_error
     }
 
+    /// Whether the provider's own generation-failure signal keeps reported work payable.
+    pub(crate) fn provider_failed_generation(&self) -> bool {
+        self.terminal_error()
+            .and_then(|signal| self.egress.reader().stop_reason_of_token(signal))
+            == Some(crate::codec::ir::IrStopReason::Error)
+    }
+
+    /// A nonpayable provider error is already known while the stream is open.
+    pub(crate) fn provider_refunds_usage(&self) -> bool {
+        self.upstream_error
+            && self.bedrock_redacted_terminal.is_none()
+            && !self.provider_failed_generation()
+    }
+
     /// Drop pending calls on a transport cut. If a terminal error was already sent, keep its
     /// disposition and avoid sending a duplicate terminal frame. The second value controls
     /// whether the reported usage is settled.
     pub(crate) fn terminal_fault_for_cut(&mut self) -> Option<(&'static str, bool)> {
         self.decode.chat_stream_tools.discard();
-        if self.egress.name_static() == super::proto_codec::PROTO_OPENAI {
-            if self.upstream_error {
-                return Some(("stream-terminal-error", false));
-            }
-            if self.decode.chat_stream_tools.failure.is_some() {
-                return Some(("stream-translate-abort", true));
-            }
-        }
-        self.bedrock_redacted_terminal.as_ref().map(|error| {
+        if let Some(error) = &self.bedrock_redacted_terminal {
             let reason = if matches!(error, RedactedStreamError::Limit) {
                 "stream-translate-abort"
             } else {
                 "stream-terminal-error"
             };
-            (reason, true)
-        })
+            return Some((reason, true));
+        }
+        if self.upstream_error {
+            return Some(("stream-terminal-error", self.provider_failed_generation()));
+        }
+        if self.egress.name_static() == super::proto_codec::PROTO_OPENAI
+            && self.decode.chat_stream_tools.failure.is_some()
+        {
+            return Some(("stream-translate-abort", true));
+        }
+        None
     }
 
     /// Frame a terminal mid-stream error through the live ingress writer this translator has driven

@@ -252,6 +252,7 @@ pub struct Transcoder {
     /// The server-sent events of the piece being re-framed, cleared per piece.
     framed: Vec<u8>,
     ended: bool,
+    truncated_at_eof: bool,
 }
 
 impl Transcoder {
@@ -261,13 +262,32 @@ impl Transcoder {
         Self::default()
     }
 
-    /// The server-sent events the frames completed by `bytes` re-frame to. The events are written
-    /// into the re-framing's own output buffer and handed over whole; give the buffer back with
-    /// [`Transcoder::reuse`] once read, so the next piece is written into the same storage.
-    pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+    /// The server-sent events from the frames completed by `bytes`. At explicit EOF, an
+    /// incomplete frame ends the stream with an error. Give the output buffer back with
+    /// [`Transcoder::reuse`] after reading it so the next piece can use the same storage.
+    pub fn feed(&mut self, bytes: &[u8], last: bool) -> Vec<u8> {
         self.framed.clear();
+        self.truncated_at_eof = false;
         self.reframe(bytes);
+        if last {
+            if !self.ended && !self.pending.is_empty() {
+                self.truncated_at_eof = true;
+                self.malformed_frame();
+            }
+            self.pending.clear();
+            self.ended = true;
+        }
         std::mem::take(&mut self.framed)
+    }
+
+    /// Whether the uncommitted wire prefix contains an incomplete frame.
+    pub(super) fn has_pending_frame(&self) -> bool {
+        !self.ended && !self.pending.is_empty()
+    }
+
+    /// Whether explicit EOF interrupted a frame.
+    pub(super) fn truncated_at_eof(&self) -> bool {
+        self.truncated_at_eof
     }
 
     /// Take back the storage `feed` handed over, to be written into by the next piece.
@@ -332,13 +352,17 @@ impl Transcoder {
             }
         }
         if status == DrainStatus::MalformedPrelude {
-            sse_error(
-                &mut self.framed,
-                "api_error",
-                "malformed InvokeModel stream frame",
-            );
-            self.ended = true;
+            self.malformed_frame();
         }
+    }
+
+    fn malformed_frame(&mut self) {
+        sse_error(
+            &mut self.framed,
+            "api_error",
+            "malformed InvokeModel stream frame",
+        );
+        self.ended = true;
     }
 }
 
