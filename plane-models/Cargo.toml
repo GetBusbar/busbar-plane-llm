@@ -13,6 +13,10 @@ description = "The LLM plane for busbar on the MIN-3 plugin interface: eight cal
 # composition root as `DEP_BUSBAR_DOOR_CELLS_BUSBAR_PLANE_MODELS_DRIVER`. Links no native library.
 links = "busbar-door-cells-busbar-plane-models"
 
+# Enabled only by `fuzz/`: exposes the one `fuzzing::read_arrival` door (hidden from docs), nothing else.
+[features]
+fuzzing = []
+
 [package.metadata.busbar.test-contexts]
 inbound = [{ path = "tests/root_context/inbound.rs" }]
 

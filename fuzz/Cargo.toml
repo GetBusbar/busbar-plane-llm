@@ -18,16 +18,15 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 
-# The LLM plane's folded-in `codec` module (no `busbar-*-codec` crate, `BUSBAR-1.6.0.md` THE DESIGN, §9/#39) exposes
-# the concrete per-dialect readers. The harness calls each dialect's production
-# `read_embeddings_request` through its registration row, so it fuzzes the real JSON/wire decode of
-# an untrusted request body.
-busbar-plane-models = { path = "../plane-models" }
+# The plane crate with its `fuzzing` feature: the one hidden door (`fuzzing::read_arrival`) that runs the
+# production arrival path (`exchange::arrive`, then the request projection) on untrusted bytes. The codecs
+# stay crate-private.
+busbar-plane-models = { path = "../plane-models", features = ["fuzzing"] }
 
 # Fuzz harnesses are not doctested/benchmarked and must not be picked up as workspace tests.
 [[bin]]
-name = "codec_embeddings_read_request"
-path = "fuzz_targets/codec_embeddings_read_request.rs"
+name = "request_arrival"
+path = "fuzz_targets/request_arrival.rs"
 test = false
 doc = false
 bench = false

@@ -28,6 +28,9 @@ mod describe;
 mod dialect;
 mod discovery;
 mod exchange;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing;
 mod host;
 mod migrate;
 mod narrate;
