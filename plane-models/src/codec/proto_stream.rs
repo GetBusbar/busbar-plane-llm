@@ -1149,7 +1149,7 @@ impl StreamTranslate {
     pub fn finish(&mut self, host: &dyn crate::codec::cells::CodecHost) -> Vec<u8> {
         let mut out: Vec<u8> = Vec::new();
 
-        if self.egress.name_static() == "responses"
+        if (self.egress.name_static() == "responses" || self.ingress.name_static() == "gemini")
             && !self.same_proto
             && !self.aborted
             && !self.upstream_error

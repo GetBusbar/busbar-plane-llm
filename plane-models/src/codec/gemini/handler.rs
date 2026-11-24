@@ -614,6 +614,13 @@ pub fn read_transcription_response(
 ) -> Result<crate::codec::ir::audio::TranscriptionResp, CodecError> {
     let v: Value =
         serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
+    if super::candidates_absent(&v) {
+        if let Some(reason) = super::prompt_block_reason(&v) {
+            return Err(CodecError::Malformed(format!(
+                "Gemini transcription prompt blocked: {reason}"
+            )));
+        }
+    }
     let text = joined_text(&v, "/candidates/0/content/parts");
     let usage = transcription_billing(&v)?;
 

@@ -773,6 +773,25 @@ impl ProtocolReader for CohereReader {
                         refusal: false,
                     });
                 }
+                if let Some(text) = data
+                    .get(keys::DELTA)
+                    .and_then(|delta| delta.get(keys::MESSAGE))
+                    .and_then(|message| message.get(keys::CONTENT))
+                    .filter(|content| {
+                        content
+                            .get(keys::TYPE)
+                            .and_then(|kind| kind.as_str())
+                            .is_none_or(|kind| kind == keys::TEXT)
+                    })
+                    .and_then(|content| content.get(keys::TEXT))
+                    .and_then(|text| text.as_str())
+                    .filter(|text| !text.is_empty())
+                {
+                    out.push(IrStreamEvent::BlockDelta {
+                        index: cohere_text_ir_index(state),
+                        delta: crate::codec::ir::IrDelta::TextDelta(text.to_string()),
+                    });
+                }
             }
             ET_CONTENT_DELTA if !state.text_block_closed => {
                 cohere_close_thinking_block(state, &mut out);

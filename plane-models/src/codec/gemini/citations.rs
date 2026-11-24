@@ -664,9 +664,12 @@ pub(super) fn attach_gemini_citations_to_text_blocks(
 
     for citation in citations {
         let start = citation.start_index.unwrap_or(0);
+        // Ends are sorted, including repeated ends for empty blocks. Skip every range
+        // ending at/before the citation, then check the first possible containing range.
+        let owner_index = block_char_ranges.partition_point(|&(_, _, end)| end <= start);
         let owner = block_char_ranges
-            .iter()
-            .find(|&&(_, s, e)| start >= s && start < e)
+            .get(owner_index)
+            .filter(|&&(_, block_start, _)| start >= block_start)
             .or_else(|| block_char_ranges.last());
         let Some(&(content_idx, block_start, _)) = owner else {
             continue;
