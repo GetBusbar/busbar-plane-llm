@@ -387,18 +387,32 @@ fn schema_request(schema: Value) -> crate::codec::ir::IrRequest {
 }
 
 fn assert_schema_egress(schema: Value, expected: Value) {
+    assert_schema_slots(schema, expected, false);
+}
+
+fn assert_schema_slots(schema: Value, expected: Value, json_schema: bool) {
     let mut request = schema_request(schema.clone());
     request.extra.clear();
     let writer = GeminiWriter;
     let wire = writer.write_request(crate::codec::test_host::HOST, &request);
-    assert_eq!(
-        wire.pointer("/generationConfig/responseSchema"),
-        Some(&expected)
-    );
-    assert_eq!(
-        wire.pointer("/tools/0/functionDeclarations/0/parameters"),
-        Some(&expected)
-    );
+    for (typed, json) in [
+        (
+            "/generationConfig/responseSchema",
+            "/generationConfig/responseJsonSchema",
+        ),
+        (
+            "/tools/0/functionDeclarations/0/parameters",
+            "/tools/0/functionDeclarations/0/parametersJsonSchema",
+        ),
+    ] {
+        let (sent, omitted) = if json_schema {
+            (json, typed)
+        } else {
+            (typed, json)
+        };
+        assert_eq!(wire.pointer(sent), Some(&expected));
+        assert!(wire.pointer(omitted).is_none());
+    }
     assert_eq!(
         request.response_format.as_ref().unwrap().schema.as_ref(),
         Some(&schema)
@@ -438,18 +452,19 @@ fn nullable_schema_conversion_follows_nested_schemas_and_resolved_references() {
                 }}}
         }
     });
-    assert_schema_egress(
+    assert_schema_slots(
         schema,
         json!({
-            "type": "OBJECT", "required": ["type", "records"], "additionalProperties": false,
+            "type": "object", "required": ["type", "records"], "additionalProperties": false,
             "properties": {
-            "type": {"type": "STRING", "nullable": true, "description": "keep sibling"},
-                "records": {"type": "ARRAY", "nullable": true, "minItems": 1, "maxItems": 3,
-                    "items": {"type": "OBJECT", "nullable": true, "properties": {
-                        "value": {"anyOf": [{"type": "INTEGER", "nullable": true, "minimum": 0, "maximum": 8}, {"type": "STRING"}]}
+            "type": {"type": ["string","null"], "description": "keep sibling"},
+                "records": {"type": ["array","null"], "minItems": 1, "maxItems": 3,
+                    "items": {"type": ["object","null"], "properties": {
+                        "value": {"anyOf": [{"type": ["integer","null"], "minimum": 0, "maximum": 8}, {"type": "string"}]}
                     }}}
             }
         }),
+        true,
     );
 }
 
@@ -502,6 +517,37 @@ fn malformed_or_unsupported_schema_unions_are_not_narrowed() {
         json!({"type": "object", "properties": [{"type": ["string", "null"]}]}),
         json!({"type": "OBJECT", "properties": [{"type": ["string", "null"]}]}),
     );
+}
+
+#[test]
+fn regenerating_native_generation_config_keeps_only_the_projected_schema_field() {
+    for (original, schema, wanted, other) in [
+        (
+            "responseJsonSchema",
+            json!({"type":"object"}),
+            "responseSchema",
+            "responseJsonSchema",
+        ),
+        (
+            "responseSchema",
+            json!({"type":"OBJECT","additionalProperties":false}),
+            "responseJsonSchema",
+            "responseSchema",
+        ),
+    ] {
+        let mut config = json!({"responseMimeType":"application/json", "unmodelledConfig":"carry"});
+        config[original] = schema;
+        let request = GeminiReader
+            .read_request(&json!({
+                "contents":[{"role":"user","parts":[{"text":"hello"}]}], "generationConfig":config,
+            }))
+            .unwrap();
+        let wire = GeminiWriter.write_request(crate::codec::test_host::HOST, &request);
+        let written = &wire["generationConfig"];
+        assert!(written.get(wanted).is_some());
+        assert!(written.get(other).is_none());
+        assert_eq!(written["unmodelledConfig"], "carry");
+    }
 }
 
 #[test]
