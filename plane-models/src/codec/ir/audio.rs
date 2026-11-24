@@ -153,7 +153,7 @@ impl SpeechReq {
 
 /// The speech family's walk, this IR's answer to [`crate::sdk::ir::facts::IrFacts`]. Every caller
 /// free-text field is a [`crate::sdk::ir::facts::ContentItem::Text`]: the `input`, the
-/// `instructions` style prompt (forwarded verbatim by both writers), and each multi-speaker name.
+/// `instructions` style prompt (folded into the spoken-input prompt on Gemini), and each multi-speaker name.
 impl crate::sdk::ir::facts::IrFacts for SpeechReq {
     fn end_user(&self) -> Option<&str> {
         None

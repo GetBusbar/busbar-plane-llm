@@ -822,16 +822,15 @@ fn gemini_media_source(
     }
 }
 
-/// [`write_gemini_media_part`] written into `parts` by the W0 writer, members in key order; `false`
-/// (nothing written) for a block that is not an attachment or whose source is a vendor-scoped
-/// handle Gemini cannot resolve.
+/// Write an attachment into a Gemini request, reporting an unresolvable vendor-scoped handle.
+/// Tool results also contain non-media children; their payload is written separately.
 fn put_gemini_media_part(
     parts: &mut crate::codec::wire::Arr<'_>,
     block: &crate::codec::ir::IrBlock,
-) -> bool {
+) {
     use crate::codec::ir::IrImageSource;
     let Some((source, url_mime)) = gemini_media_source(block) else {
-        return false;
+        return;
     };
     let (field, members): (&str, [(&str, &str); 2]) = match source {
         IrImageSource::UrlWithMime { url, media_type } => (
@@ -852,7 +851,21 @@ fn put_gemini_media_part(
                 (FIELD_MIME_TYPE, media_type.as_str()),
             ],
         ),
-        IrImageSource::Vendor { .. } => return false,
+        IrImageSource::Vendor { .. } => {
+            let (member, kind) = match block {
+                crate::codec::ir::IrBlock::Media { kind, .. } => {
+                    (crate::codec::drops::block(kind.as_str()), kind.as_str())
+                }
+                _ => (crate::codec::drops::IMAGE, "image"),
+            };
+            crate::codec::drops::writer_drop!(
+                member,
+                &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                [media_kind = kind,],
+                "dropping a vendor-scoped attachment handle that Gemini cannot resolve"
+            );
+            return;
+        }
     };
     let mut part = parts.obj();
     if let Some(mut inner) = part.obj(field) {
@@ -862,7 +875,6 @@ fn put_gemini_media_part(
         inner.close();
     }
     part.close();
-    true
 }
 
 /// A representative `mimeType` for a media kind whose source is a bare URL with no mime of its own.
