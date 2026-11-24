@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use super::{parse_sse_frame, rewrite_frame_strip_usage};
+use super::rewrite_frame_strip_usage;
+use crate::codec::dialect::parse_sse_frame;
 
 fn stripped(frame: &[u8]) -> Vec<u8> {
     let (_, payload) = parse_sse_frame(frame).unwrap();

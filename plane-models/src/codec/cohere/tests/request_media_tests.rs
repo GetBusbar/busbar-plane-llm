@@ -3,7 +3,7 @@
 
 use crate::codec::{drops, proto_codec::protocol_for, test_host::HOST};
 use crate::codec_diagnostics::{diagnostic_texts, warnings};
-use crate::common::tree::{self, json};
+use crate::common::tree::{self, json, JsonValueTrait};
 
 #[test]
 fn gemini_document_only_user_turn_has_required_cohere_content() {

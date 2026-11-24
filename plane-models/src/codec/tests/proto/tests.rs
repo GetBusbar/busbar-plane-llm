@@ -647,6 +647,7 @@ fn bedrock_breakpoint_lifetimes_reach_anthropic_after_the_native_stash_is_cleare
         &crate::codec::egress_prep::EgressPrep {
             thought_signature_fill: false,
             ingress_protocol: "bedrock",
+            ingress_audio_translation: false,
             egress_requires_max_tokens: true,
             lane_default_max_tokens: None,
             global_default_max_tokens: 4096,

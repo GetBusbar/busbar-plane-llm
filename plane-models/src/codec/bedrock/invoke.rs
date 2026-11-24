@@ -283,12 +283,12 @@ impl Transcoder {
     }
 
     /// Whether the uncommitted wire prefix contains an incomplete frame.
-    pub(super) fn has_pending_frame(&self) -> bool {
+    pub(crate) fn has_pending_frame(&self) -> bool {
         !self.ended && !self.pending.is_empty()
     }
 
     /// Whether explicit EOF interrupted a frame.
-    pub(super) fn truncated_at_eof(&self) -> bool {
+    pub(crate) fn truncated_at_eof(&self) -> bool {
         self.truncated_at_eof
     }
 
