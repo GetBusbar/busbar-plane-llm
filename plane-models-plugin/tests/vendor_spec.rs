@@ -590,6 +590,8 @@ mod route {
     pub const GEMINI_BETA: u32 = 5;
     pub const CATALOG_BETA: u32 = 9;
     pub const INTERACTIONS: u32 = 12;
+    pub const INTERACTION: u32 = 13;
+    pub const RECOVERY: u32 = 14;
     pub const EMBEDDINGS: u32 = 17;
     pub const COHERE_EMBED: u32 = 23;
     pub const COHERE_RERANK: u32 = 24;
@@ -630,8 +632,8 @@ struct Told {
     attempts: Vec<(u32, u32, String)>,
     observes: Vec<u32>,
     observed_components: Vec<ReportedComponent>,
-    closed_scopes: Vec<[u8; 32]>,
-    settled_work: Vec<String>,
+    scope_ops: Vec<(u32, Option<[u8; 32]>)>,
+    work_ops: Vec<(u32, Option<String>)>,
     stores: Vec<(Vec<u8>, Vec<u8>)>,
     audits: Vec<String>,
     usage: Vec<(String, u64, u32, u32)>,
@@ -689,19 +691,9 @@ impl Told {
                     counts,
                 });
             }
-            PlaneOut::ObsScope {
-                op: p::OBS_CLOSE,
-                scope: Some(scope),
-                ..
-            } => {
-                self.closed_scopes.push(scope);
-            }
-            PlaneOut::Work {
-                op: p::WORK_SETTLE,
-                reference: Some(reference),
-                ..
-            } => {
-                self.settled_work.push(reference.to_owned());
+            PlaneOut::ObsScope { op, scope, .. } => self.scope_ops.push((op, scope)),
+            PlaneOut::Work { op, reference, .. } => {
+                self.work_ops.push((op, reference.map(str::to_owned)));
             }
             PlaneOut::Lookup { key, .. } => self.lookups.push(key.to_vec()),
             PlaneOut::Commit { check, ops } => self.commit = Some((check, ops.rest().to_vec())),
@@ -728,8 +720,8 @@ impl Told {
         self.ended |= later.ended;
         self.observes.extend(later.observes);
         self.observed_components.extend(later.observed_components);
-        self.closed_scopes.extend(later.closed_scopes);
-        self.settled_work.extend(later.settled_work);
+        self.scope_ops.extend(later.scope_ops);
+        self.work_ops.extend(later.work_ops);
         self.stores.extend(later.stores);
         self.attempts.extend(later.attempts);
         self.audits.extend(later.audits);
@@ -811,6 +803,10 @@ struct Flight {
 
 impl Flight {
     fn open(port: &Arc<dyn PlanePort>, call: &Call) -> Flight {
+        Self::open_with_work(port, call, "")
+    }
+
+    fn open_with_work(port: &Arc<dyn PlanePort>, call: &Call, work: &str) -> Flight {
         let heads = pairs(if call.route == route::MESSAGES {
             ANTHROPIC_HEAD
         } else {
@@ -818,7 +814,7 @@ impl Flight {
         });
         let req = PlaneIn {
             route: call.route,
-            flags: 0,
+            flags: if work.is_empty() { 0 } else { p::RQ_RECOVERY },
             auth: AUTH_PRINCIPAL,
             method: call.method,
             path: call.path,
@@ -827,7 +823,7 @@ impl Flight {
             identity: &[],
             request_id: 1,
             carrier: 0,
-            work: "",
+            work,
             ticket_record: &[],
         };
         let mut told = Told::default();
@@ -910,8 +906,8 @@ impl Flight {
                         && told.body.is_empty()
                         && !told.ended
                         && told.observes.is_empty()
-                        && told.closed_scopes.is_empty()
-                        && told.settled_work.is_empty()
+                        && told.scope_ops.is_empty()
+                        && told.work_ops.is_empty()
                 );
                 let mut answer = Reply::new();
                 for (i, key) in told.lookups.iter().enumerate() {
@@ -933,8 +929,8 @@ impl Flight {
                     && told.body.is_empty()
                     && !told.ended
                     && told.observes.is_empty()
-                    && told.closed_scopes.is_empty()
-                    && told.settled_work.is_empty()
+                    && told.scope_ops.is_empty()
+                    && told.work_ops.is_empty()
             );
             let mut writes = Vec::new();
             for rec in Records::new(&ops) {
@@ -2380,6 +2376,123 @@ fn native_create_before_receipts(
 }
 
 #[test]
+fn confirmed_delete_stops_native_recovery_without_closing_custody_or_settling_work() {
+    let (_, made) = native_create(
+        false,
+        JSON_HEAD,
+        &[br#"{"id":"run-1","status":"in_progress","model":"gemini-2.5-pro"}"#],
+    );
+    let records: std::collections::BTreeMap<_, _> = made.stores.into_iter().collect();
+    let key = b"ix/run-1".to_vec();
+    let live = records.get(&key).expect("bound public run");
+    let record: Value = serde_json::from_slice(live).unwrap();
+    let intent = record["intent"].as_str().unwrap();
+    let private = format!("in/{intent}").into_bytes();
+    let port = port(NATIVE);
+    let mut delete = Flight::open(
+        &port,
+        &Call {
+            route: route::INTERACTION,
+            method: "DELETE",
+            path: "/v1beta/interactions/run-1",
+            query: "",
+            body: Vec::new(),
+        },
+    );
+    delete.native_records = Some(records.clone());
+    let mut answer = Reply::new();
+    encode_lookup_hits(&mut answer, &[(0, &key, live)]).unwrap();
+    assert_eq!(
+        delete
+            .piece(p::FROM_CORE, p::P_LOOKUP, answer.as_bytes())
+            .scope_ops,
+        [(p::OBS_ATTACH, Some([7u8; 32]))]
+    );
+    let mut scope = Reply::new();
+    encode_observed(
+        &mut scope,
+        &[ObservedAnswer::Scope {
+            check: 2,
+            status: p::OBS_READY,
+            scope: Some([7; 32]),
+        }],
+    )
+    .unwrap();
+    assert!(
+        delete
+            .piece(p::FROM_CORE, p::P_OBSERVED, scope.as_bytes())
+            .forward
+    );
+    assert_eq!(
+        delete
+            .upstream("gemini", "gemini-2.5-pro")
+            .up_method
+            .as_deref(),
+        Some("DELETE")
+    );
+    let deleted = delete.feed(204, JSON_HEAD, &[]);
+    assert_eq!(deleted.status, Some(204));
+    assert!(
+        deleted.work_ops.is_empty() && deleted.scope_ops.is_empty() && deleted.observes.is_empty()
+    );
+    let after = delete.native_records.take().unwrap();
+    let saved: Value = serde_json::from_slice(&after[&private]).unwrap();
+    assert_eq!(saved["state"], "live");
+    assert_eq!(saved["content"], "deleted_with_pending_usage");
+    assert_eq!(saved["scope"], record["scope"]);
+
+    let mut old = after.clone();
+    let mut legacy = record.clone();
+    legacy.as_object_mut().unwrap().remove("content");
+    legacy.as_object_mut().unwrap().remove("intent");
+    let mut old_public: Value = serde_json::from_slice(&old[&key]).unwrap();
+    old_public.as_object_mut().unwrap().remove("intent");
+    old_public.as_object_mut().unwrap().remove("content");
+    old.insert(key.clone(), serde_json::to_vec(&old_public).unwrap());
+    old.insert(private.clone(), serde_json::to_vec(&legacy).unwrap());
+    for durable in [after, old] {
+        let mut recovery = Flight::open_with_work(
+            &port,
+            &Call {
+                route: route::RECOVERY,
+                method: "GET",
+                path: "/_busbar/llm/interactions/recover",
+                query: "",
+                body: Vec::new(),
+            },
+            "work-1",
+        );
+        assert_eq!(
+            recovery.told.work_ops,
+            [(p::WORK_FIND, Some("work-1".into()))]
+        );
+        recovery.native_records = Some(durable);
+        let mut answer = Reply::new();
+        let target = format!("/_busbar/llm/interactions/{intent}");
+        encode_work_answers(
+            &mut answer,
+            &[WorkAnswer {
+                check: 1,
+                status: 0,
+                state: p::WORK_LIVE,
+                reference: "work-1",
+                target: &target,
+            }],
+        )
+        .unwrap();
+        let held = recovery.piece(p::FROM_CORE, p::P_WORK, answer.as_bytes());
+        assert_eq!(held.status, Some(503));
+        assert!(held.ended && !held.forward && held.up_method.is_none());
+        assert!(held.scope_ops.is_empty() && held.work_ops.is_empty() && held.observes.is_empty());
+        assert!(held.text().contains("requires reconciliation"));
+        let retained: Value =
+            serde_json::from_slice(&recovery.native_records.as_ref().unwrap()[&private]).unwrap();
+        assert_eq!(retained, saved);
+        let _ = recovery.end();
+    }
+}
+
+#[test]
 fn native_create_releases_its_id_only_after_a_successful_conditional_commit() {
     let response = br#"{"id":"run-1","status":"in_progress","model":"gemini-2.5-pro"}"#;
     let (_, retried) = native_create_with_conflicts(false, JSON_HEAD, &[response], 1);
@@ -2460,7 +2573,7 @@ fn native_interactions_are_the_documents_resource_and_stream_events() {
     resource.holds("the far end's resource (the fixture)", &whole);
     let (sent, answer) = native_create_before_receipts(false, JSON_HEAD, &[&whole], 0, |pending| {
         assert!(pending.status.is_none() && pending.body.is_empty() && !pending.ended);
-        assert!(pending.closed_scopes.is_empty() && pending.settled_work.is_empty());
+        assert!(pending.scope_ops.is_empty() && pending.work_ops.is_empty());
         assert_eq!(pending.observed_components.len(), 4);
         for (name, class, amount) in [
             ("prompt", "input", 18),
@@ -2482,8 +2595,8 @@ fn native_interactions_are_the_documents_resource_and_stream_events() {
         }
     });
     assert!(answer.ended);
-    assert_eq!(answer.closed_scopes, [[7u8; 32]]);
-    assert_eq!(answer.settled_work, ["work-1"]);
+    assert_eq!(answer.scope_ops, [(p::OBS_CLOSE, Some([7u8; 32]))]);
+    assert_eq!(answer.work_ops, [(p::WORK_SETTLE, Some("work-1".into()))]);
     interactions("#/components/schemas/CreateModelInteractionParams")
         .holds("the create sent", sent.sent());
     assert_eq!(answer.status, Some(200), "{}", answer.text());
