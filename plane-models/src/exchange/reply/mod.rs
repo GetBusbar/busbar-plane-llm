@@ -69,7 +69,7 @@ pub enum Verdict {
     /// A failure another member may not share: the walk may go on, and if it ends here the caller
     /// reads this piece's answer.
     Retry,
-    /// The first bytes of the native stream and its terminal fault share one callback.
+    /// The first deliverable bytes of the stream and its terminal fault share one callback.
     /// Commit the stream exactly as if the bytes arrived before the terminal callback.
     Committed,
     /// A failure no other member would change, or one after the caller's head: the caller reads
@@ -627,8 +627,8 @@ impl Reply {
                         tap_fault: None,
                     };
                 }
-                let failed_generation = relay.failed_generation();
                 let end = relay.end(host);
+                let failed_generation = relay.failed_generation();
                 if !end.bytes.is_empty() {
                     out.to_mut().extend_from_slice(&end.bytes);
                 }
@@ -663,15 +663,18 @@ impl Reply {
                     UsageUpdate::Retain
                 };
                 relay.append_array_refusals(&mut units.refused_counts);
-                let commit_native =
-                    relay.native_gemini_array() && head.is_some() && !out.is_empty();
+                // A provider failed generation is delivered in-band and keeps its measured work.
+                // Core must see that stream even when the first body callback also ends it.
+                let commit_stream = head.is_some()
+                    && !out.is_empty()
+                    && (relay.native_gemini_array() || (failed_generation && bills));
                 self.state = State::Done;
                 Piece {
                     head,
                     bytes: out,
                     units,
                     usage_update,
-                    verdict: if fault.is_some() && commit_native {
+                    verdict: if fault.is_some() && commit_stream {
                         Verdict::Committed
                     } else if fault.is_some() {
                         Verdict::Hard

@@ -1016,10 +1016,10 @@ impl StreamTranslate {
         let mut buf = std::mem::take(&mut self.buf);
         let fresh = buf.is_empty();
         let (consumed, edited) = if fresh {
-            self.drain_sse(host, chunk)
+            self.drain_sse(host, chunk, false)
         } else {
             buf.extend_from_slice(chunk);
-            self.drain_sse(host, &buf)
+            self.drain_sse(host, &buf, false)
         };
         let out = match edited {
             Some(out) => Cow::Owned(out),
@@ -1152,6 +1152,7 @@ impl StreamTranslate {
         &mut self,
         host: &dyn crate::codec::cells::CodecHost,
         src: &[u8],
+        eof: bool,
     ) -> (usize, Option<Vec<u8>>) {
         let is_chat = self.egress.name_static() == super::proto_codec::PROTO_OPENAI;
         let is_responses = self.egress.name_static() == super::proto_codec::PROTO_RESPONSES;
@@ -1166,10 +1167,15 @@ impl StreamTranslate {
                 break;
             }
             let search_from = self.scanned.saturating_sub(3).max(consumed).min(src.len());
-            let Some((rel, term_len)) = find_frame_terminator(&src[search_from..]) else {
-                break;
+            let end = match find_frame_terminator(&src[search_from..]) {
+                Some((rel, len)) => search_from + rel + len,
+                None if eof
+                    && crate::codec::dialect::sse_ends_in_final_blank_cr(&src[consumed..]) =>
+                {
+                    src.len()
+                }
+                None => break,
             };
-            let end = search_from + rel + term_len;
             let frame_start = consumed;
             if !self.same_proto && out.capacity() == 0 {
                 // One allocation for the piece's translated frames, sized for an event's usual
@@ -1327,6 +1333,10 @@ impl StreamTranslate {
 
     /// Whether the provider's own generation-failure signal keeps reported work payable.
     pub(crate) fn provider_failed_generation(&self) -> bool {
+        if self.egress.name_static() == super::proto_codec::PROTO_GEMINI {
+            return self.decode.gemini_usage.failure()
+                == Some(super::gemini::StreamFailure::Generation);
+        }
         self.terminal_error()
             .and_then(|signal| self.egress.reader().stop_reason_of_token(signal))
             == Some(crate::codec::ir::IrStopReason::Error)
@@ -1386,7 +1396,19 @@ impl StreamTranslate {
 
     /// Call once at end-of-stream to flush the ingress protocol's remaining frames.
     pub fn finish(&mut self, host: &dyn crate::codec::cells::CodecHost) -> Vec<u8> {
-        let mut out: Vec<u8> = Vec::new();
+        let mut out = Vec::new();
+        if !self.aborted
+            && !self.egress_eventstream
+            && crate::codec::dialect::sse_ends_in_final_blank_cr(&self.buf)
+        {
+            // Only the pending suffix is still owed, even for native relay. Its original
+            // terminator is part of the bytes a native caller sees.
+            let pending = std::mem::take(&mut self.buf);
+            let (consumed, edited) = self.drain_sse(host, &pending, true);
+            debug_assert_eq!(consumed, pending.len());
+            out = edited.unwrap_or(pending);
+            self.scanned = 0;
+        }
 
         if !self.same_proto && self.egress.name_static() == super::proto_codec::PROTO_OPENAI {
             if self.decode.chat_stream_tools.has_pending() || !self.decode.open_tools.is_empty() {

@@ -130,6 +130,13 @@ pub(crate) fn stream_field(name: &str) -> Option<StreamField> {
     }
 }
 
+/// A root error refunds the stream even if a candidate also reported a failed generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StreamFailure {
+    Generation,
+    Provider,
+}
+
 /// Gemini's cumulative report can arrive with content or on either side of the finish reason.
 /// Keep the latest report of each raw counter so corrections replace prior values and Gemini's
 /// input/output arithmetic, count refusals and stated-total residual are recomputed together.
@@ -137,6 +144,7 @@ pub(crate) fn stream_field(name: &str) -> Option<StreamField> {
 pub(crate) struct StreamUsage {
     metadata: Value,
     latest: Option<IrUsage>,
+    failure: Option<StreamFailure>,
 }
 
 impl Default for StreamUsage {
@@ -144,11 +152,22 @@ impl Default for StreamUsage {
         Self {
             metadata: Value::Object(Map::new()),
             latest: None,
+            failure: None,
         }
     }
 }
 
 impl StreamUsage {
+    pub(crate) fn failure(&self) -> Option<StreamFailure> {
+        self.failure
+    }
+
+    pub(super) fn note_failure(&mut self, failure: StreamFailure) {
+        if self.failure != Some(StreamFailure::Provider) {
+            self.failure = Some(failure);
+        }
+    }
+
     pub(crate) fn latest(&self) -> Option<&IrUsage> {
         self.latest.as_ref()
     }
@@ -161,7 +180,8 @@ impl StreamUsage {
     /// cannot identify a unique metadata object or read an entire modality list.
     pub(crate) fn discard_array_field(&mut self, field: &str) {
         if field == FIELD_USAGE_METADATA {
-            *self = Self::default();
+            self.metadata = Value::Object(Map::new());
+            self.latest = None;
         } else if let Some(metadata) = self.metadata.as_object_mut() {
             metadata.remove(field);
             let timestamp = self

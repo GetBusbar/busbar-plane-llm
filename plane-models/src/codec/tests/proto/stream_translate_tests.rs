@@ -1055,6 +1055,62 @@ fn test_gemini_json_array_framer_basic() {
     assert_eq!(arr[1]["candidates"][0]["index"], 1);
 }
 
+#[test]
+fn final_sse_blank_cr_closes_only_at_clean_eof() {
+    for ending in ["\n\r", "\r\r", "\r\n\r"] {
+        let frame = format!("data: {{\"item\":2}}{ending}");
+        for split in 0..=frame.len() {
+            let mut framer = GeminiJsonArrayFramer::new();
+            let mut array = framer.feed(b"data: {\"item\":1}\n\n");
+            assert!(framer.feed(&frame.as_bytes()[..split]).is_empty());
+            assert!(framer.feed(&frame.as_bytes()[split..]).is_empty());
+            array.extend(framer.finish());
+            assert_eq!(array, br#"[{"item":1},{"item":2}]"#);
+            assert!(framer.finish().is_empty());
+        }
+    }
+    // A single line ending is not a blank line, even at clean EOF.
+    for ending in ["", "\n", "\r", "\r\n"] {
+        let mut framer = GeminiJsonArrayFramer::new();
+        assert!(framer
+            .feed(format!("data: {{\"item\":2}}{ending}").as_bytes())
+            .is_empty());
+        let result: Value = tree::read(&framer.finish());
+        assert_eq!(result[0]["error"]["code"], 500);
+        assert_eq!(result.as_array().unwrap().len(), 1);
+    }
+    let mut framer = GeminiJsonArrayFramer::new();
+    framer.feed(b"data: {\"item\":2}\n\r");
+    let cut: Value = tree::read(&framer.finish_with_error(500, "INTERNAL", "cut"));
+    assert_eq!(cut[0]["error"]["message"], "cut");
+    assert_eq!(cut.as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn native_chat_final_blank_cr_preserves_wire_usage_opt_in_and_accounting() {
+    let host = crate::codec::test_host::HOST;
+    let prefix = b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n";
+    for ending in ["\n\r", "\r\r", "\r\n\r"] {
+        let frame = format!(
+            r#"data: {{"choices":[],"usage":{{"prompt_tokens":7,"completion_tokens":3}}}}{ending}"#
+        );
+        for include in [false, true] {
+            for split in 0..=frame.len() {
+                let mut stream = StreamTranslate::new_same_proto("openai").unwrap();
+                stream.set_client_include_usage(include);
+                assert_eq!(stream.feed(host, prefix), prefix);
+                assert!(stream.feed(host, &frame.as_bytes()[..split]).is_empty());
+                assert!(stream.feed(host, &frame.as_bytes()[split..]).is_empty());
+                let tail = stream.finish(host);
+                assert_eq!(tail, if include { frame.as_bytes() } else { &[][..] });
+                let usage = stream.usage().unwrap();
+                assert_eq!((usage.input_tokens, usage.output_tokens), (7, 3));
+                assert!(stream.finish(host).is_empty());
+            }
+        }
+    }
+}
+
 /// An empty stream (no data frame) still finishes as a valid empty JSON array `[]`, and the
 /// `[DONE]`/keepalive SSE sentinels are dropped (the array close is `finish`'s job).
 #[test]

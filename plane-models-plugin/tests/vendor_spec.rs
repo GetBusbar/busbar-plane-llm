@@ -1698,6 +1698,103 @@ fn stated(told: &Told, class: &str) -> Option<u64> {
 }
 
 #[test]
+fn final_cr_failed_generation_reaches_core_with_its_usage_in_one_or_two_callbacks() {
+    let port = port(CANONICAL);
+    let chat = post(route::CHAT, "/v1/chat/completions", &openai_chat(true));
+    let mut gemini = post(
+        route::GEMINI_BETA,
+        "/v1beta/models/m:streamGenerateContent",
+        &gemini_request(),
+    );
+    gemini.query = "alt=sse";
+    let event = concat!(
+        "data: {\"responseId\":\"r1\",\"modelVersion\":\"wire-model\",",
+        "\"candidates\":[{\"finishReason\":\"MALFORMED_FUNCTION_CALL\"}],",
+        "\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5}}\n\r"
+    )
+    .as_bytes();
+    for call in [chat, gemini] {
+        for split in [false, true] {
+            let mut flight = Flight::forwarded(&port, &call);
+            flight.upstream("gemini", "wire-model");
+            open_stream(&mut flight, SSE_HEAD);
+            let answer = if split {
+                let opened = flight.piece(p::FROM_UPSTREAM, p::P_BODY, event);
+                assert_eq!(opened.status, Some(200));
+                assert!(opened.body.is_empty() && !opened.ended);
+                opened.and(flight.piece(p::FROM_UPSTREAM, p::P_END, &[]))
+            } else {
+                flight.piece(p::FROM_UPSTREAM, p::P_BODY | p::P_END, event)
+            };
+            assert_eq!(answer.status, Some(200));
+            assert!(answer.ended && answer.attempts.is_empty(), "{answer:?}");
+            if call.route == route::CHAT {
+                assert_eq!(answer.text().matches("\"role\":\"assistant\"").count(), 1);
+                assert_eq!(answer.text().matches("\"error\":").count(), 1);
+                assert_eq!(answer.text().matches("data: [DONE]").count(), 1);
+            } else {
+                assert_eq!(answer.body, event);
+            }
+            let exhausted = flight.exhausted();
+            assert!(exhausted.status.is_none() && exhausted.body.is_empty() && !exhausted.ended);
+            assert!(exhausted.usage.is_empty());
+            for settlement in [answer, flight.end()] {
+                assert_eq!(stated(&settlement, "input"), Some(10));
+                assert_eq!(stated(&settlement, "output"), Some(5));
+                assert_eq!(stated(&settlement, "per_request"), Some(1));
+                assert!(settlement
+                    .usage
+                    .iter()
+                    .all(|(_, _, scale, source)| (*scale, *source) == (0, p::SRC_REPORTED)));
+            }
+        }
+    }
+}
+
+#[test]
+fn gemini_root_error_named_like_a_failed_generation_exhausts_without_usage_or_fee() {
+    let port = port(CANONICAL);
+    let chat = post(route::CHAT, "/v1/chat/completions", &openai_chat(true));
+    let mut gemini = post(
+        route::GEMINI_BETA,
+        "/v1beta/models/m:streamGenerateContent",
+        &gemini_request(),
+    );
+    gemini.query = "alt=sse";
+    let reason = "MALFORMED_FUNCTION_CALL";
+    let usage = json!({"promptTokenCount":10,"candidatesTokenCount":5});
+    let root =
+        json!({"error":{"code":500,"status":"INTERNAL","message":reason},"usageMetadata":usage});
+    let candidate = json!({"candidates":[{"finishReason":reason}],"usageMetadata":usage});
+    let mut both = root.clone();
+    both["candidates"] = candidate["candidates"].clone();
+    for call in [chat, gemini] {
+        for wire in [
+            format!("data: {root}\n\r"),
+            format!("data: {both}\n\r"),
+            format!("data: {candidate}\n\ndata: {root}\n\r"),
+            format!("data: {root}\n\ndata: {candidate}\n\r"),
+        ] {
+            let mut flight = Flight::forwarded(&port, &call);
+            flight.upstream("gemini", "wire-model");
+            open_stream(&mut flight, SSE_HEAD);
+            let tried = flight.piece(p::FROM_UPSTREAM, p::P_BODY | p::P_END, wire.as_bytes());
+            assert_eq!(tried.attempts.len(), 1, "{tried:?}");
+            assert_eq!(tried.attempts[0].0, p::ATT_RETRY);
+            assert!(tried.status.is_none() && tried.body.is_empty() && tried.usage.is_empty());
+            let delivered = flight.exhausted();
+            assert!(delivered.ended && delivered.usage.is_empty());
+            assert_eq!(delivered.text().matches("\"error\":").count(), 1);
+            if call.route == route::GEMINI_BETA {
+                assert_eq!(delivered.body, wire.as_bytes());
+            }
+            let closed = flight.end();
+            assert!(closed.body.is_empty() && closed.usage.is_empty());
+        }
+    }
+}
+
+#[test]
 fn invoke_truncated_first_frame_retries_and_exhausts_as_502() {
     let port = port(CANONICAL);
     let call = anthropic_stream_call();

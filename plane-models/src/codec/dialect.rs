@@ -23,6 +23,12 @@ include!("tests/dialect_provider_signal_context_length_helper.rs");
 /// participant name disambiguating several speakers in one role).
 pub const MESSAGE_NAMES_SENTINEL: &str = "__busbar_message_names";
 
+/// At clean EOF a final CR is a complete line terminator. It closes an SSE event only
+/// when the preceding line already ended (LF, CRLF, or CR).
+pub(crate) fn sse_ends_in_final_blank_cr(pending: &[u8]) -> bool {
+    pending.ends_with(b"\n\r") || pending.ends_with(b"\r\r")
+}
+
 /// The wire path [`MESSAGE_NAMES_SENTINEL`] holds, as a translate attempt's drop names it.
 pub const MESSAGE_NAMES_PATH: &str = "messages[].name";
 
@@ -329,6 +335,7 @@ pub(crate) fn sse_data_start(line: &[u8]) -> Option<usize> {
 
 /// Parse one SSE frame into `(event_type, data_payload)`, both borrowed: the payload is owned only
 /// when the frame has several `data:` lines, joined with `\n` per the SSE spec.
+#[cfg(test)]
 pub fn parse_sse_frame(frame: &[u8]) -> Option<(&str, std::borrow::Cow<'_, str>)> {
     parse_sse_frame_checked(frame)
         .ok()

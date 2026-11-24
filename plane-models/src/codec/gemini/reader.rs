@@ -240,7 +240,7 @@ impl ProtocolReader for GeminiReader {
 
         state.gemini_usage.observe(data);
 
-        if let Some(error) = stream_error(data) {
+        if let Some(error) = stream_error(data, &mut state.gemini_usage) {
             out.push(IrStreamEvent::Error(error));
             return out;
         }
@@ -677,6 +677,7 @@ impl ProtocolReader for GeminiReader {
                 if stop_reason == crate::codec::ir::IrStopReason::Error {
                     out.push(IrStreamEvent::Error(stream_generation_error(
                         finish_reason_val,
+                        &mut state.gemini_usage,
                     )));
                 }
 
@@ -753,7 +754,7 @@ pub(crate) fn observe_native_stream_usage(
     usage: &mut StreamUsage,
 ) -> Option<IrError> {
     usage.observe(data);
-    if let Some(error) = stream_error(data) {
+    if let Some(error) = stream_error(data, usage) {
         return Some(error);
     }
     if let Some(reason) = data
@@ -765,7 +766,7 @@ pub(crate) fn observe_native_stream_usage(
     {
         usage.note_terminal();
         if map_gemini_finish_reason(reason) == crate::codec::ir::IrStopReason::Error {
-            return Some(stream_generation_error(reason));
+            return Some(stream_generation_error(reason, usage));
         }
     } else if candidates_absent(data) && prompt_block_reason(data).is_some() {
         usage.note_terminal();
@@ -779,8 +780,9 @@ fn streamed_model_version(data: &serde_json::Value) -> Option<&str> {
         .filter(|model| !model.is_empty())
 }
 
-fn stream_error(data: &serde_json::Value) -> Option<IrError> {
+fn stream_error(data: &serde_json::Value, usage: &mut StreamUsage) -> Option<IrError> {
     let error = data.get(keys::ERROR_WORD)?.as_object()?;
+    usage.note_failure(StreamFailure::Provider);
     let status = error.get(keys::STATUS).and_then(serde_json::Value::as_str);
     let code = error.get(keys::CODE).and_then(serde_json::Value::as_u64);
     let message = error
@@ -794,7 +796,8 @@ fn stream_error(data: &serde_json::Value) -> Option<IrError> {
     })
 }
 
-fn stream_generation_error(reason: &str) -> IrError {
+fn stream_generation_error(reason: &str, usage: &mut StreamUsage) -> IrError {
+    usage.note_failure(StreamFailure::Generation);
     IrError {
         class: StatusClass::ServerError,
         provider_signal: Some(String::from(reason)),

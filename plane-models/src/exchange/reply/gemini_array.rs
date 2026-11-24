@@ -3,7 +3,7 @@
 
 //! Read native streamGenerateContent JSON-array elements alongside the bytes sent to the caller.
 use super::root_usage::RootUsage;
-use crate::codec::gemini::{observe_native_stream_usage, StreamUsage};
+use crate::codec::gemini::{observe_native_stream_usage, StreamFailure, StreamUsage};
 use crate::codec::ir::IrUsage;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -18,17 +18,10 @@ enum Position {
     Invalid,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Terminal {
-    GenerationFailed,
-    ProviderError,
-}
-
 pub(super) struct GeminiArray {
     cap: usize,
     position: Position,
     usage: StreamUsage,
-    terminal: Option<Terminal>,
     // Only the whole metadata object or one of Gemini's three modality lists can occur.
     refusals: BTreeMap<String, &'static str>,
     unresolved: Option<IrUsage>,
@@ -43,7 +36,6 @@ impl GeminiArray {
             cap,
             position: Position::Open,
             usage: StreamUsage::default(),
-            terminal: None,
             refusals: BTreeMap::new(),
             unresolved: None,
             observed_refusals: Vec::new(),
@@ -100,13 +92,7 @@ impl GeminiArray {
             self.usage.discard_array_field(&field);
             self.refusals.insert(field, reason);
         }
-        if observe_native_stream_usage(frame, &mut self.usage).is_some() && !self.refunds() {
-            self.terminal = Some(if frame.get("error").is_some() {
-                Terminal::ProviderError
-            } else {
-                Terminal::GenerationFailed
-            });
-        }
+        let _ = observe_native_stream_usage(frame, &mut self.usage);
         if let Some(report) = frame.get("usageMetadata").and_then(Value::as_object) {
             for field in report.keys().filter(|f| self.usage.retains_array_field(f)) {
                 self.refusals.remove("usageMetadata");
@@ -142,17 +128,17 @@ impl GeminiArray {
     }
 
     pub(super) fn failed_generation(&self) -> bool {
-        self.terminal == Some(Terminal::GenerationFailed)
+        self.usage.failure() == Some(StreamFailure::Generation)
     }
 
     pub(super) fn refunds(&self) -> bool {
-        self.terminal == Some(Terminal::ProviderError)
+        self.usage.failure() == Some(StreamFailure::Provider)
     }
 
     /// A cut or missing array close retains the last complete frame's work. A native
     /// terminal signal keeps its disposition even when the connection ends before ']'.
     pub(super) fn fault(&self, cut: bool) -> Option<&'static str> {
-        if self.terminal.is_some() {
+        if self.usage.failure().is_some() {
             Some("stream-terminal-error")
         } else if cut || !matches!(self.position, Position::Closed) {
             Some("mid-stream")
