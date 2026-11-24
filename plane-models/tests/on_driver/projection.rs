@@ -651,7 +651,7 @@ fn every_known_protocol_has_a_declared_reasoning_wire_shape() {
         ("bedrock-invoke", None, None),
     ];
     let dialects: Vec<String> = port(CANONICAL)
-        .dialects()
+        .protocols()
         .iter()
         .map(ToString::to_string)
         .collect();
