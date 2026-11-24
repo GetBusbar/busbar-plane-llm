@@ -368,6 +368,14 @@ impl IrHandle for ChatReqHandle {
                 "Anthropic max_tokens: 0 requests cache prewarming without generation, which cannot be represented by {egress_proto}"
             ));
         }
+        if egress_proto == super::proto_codec::PROTO_RESPONSES
+            && self
+                .0
+                .max_tokens
+                .is_some_and(|cap| cap < super::openai_responses::MIN_OUTPUT_TOKENS)
+        {
+            return Err(String::from("Responses max_output_tokens requires at least 16; raising the requested output cap could generate extra tokens"));
+        }
         Ok(())
     }
     fn egress_dropped_controls(&self, egress_proto: &str) -> Vec<&'static str> {

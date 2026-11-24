@@ -1266,6 +1266,30 @@ fn a_request_no_member_can_carry_is_refused_unspent_and_audited_with_its_reason(
     }
 }
 
+#[test]
+fn a_small_chat_output_cap_declines_responses_and_reaches_a_capable_member() {
+    let port = port(CANONICAL);
+    let mut flight = Flight::open(
+        &port,
+        route::CHAT,
+        "POST",
+        "/v1/chat/completions",
+        JSON,
+        br#"{"model":"p","messages":[{"role":"user","content":"hi"}],"max_completion_tokens":5}"#,
+    );
+    let declined = flight.upstream(0, "responses", "gpt-wire", "rs", "{}");
+    assert_eq!(declined.attempts.len(), 1);
+    assert_eq!(declined.attempts[0].0, p::ATT_DECLINE);
+    assert!(declined.up_body.is_none());
+    assert!(declined.usage.is_empty());
+    let served = flight.upstream(1, "openai", "gpt-wire", "oa", "{}");
+    assert!(served.attempts.is_empty());
+    let sent: serde_json::Value =
+        serde_json::from_slice(served.up_body.as_deref().expect("fallback sends")).unwrap();
+    assert_eq!(sent["max_completion_tokens"], 5);
+    let _ = flight.end();
+}
+
 /// MIN-3: a declined member is not one the plane will send to, so core's walk goes on to the next; the
 /// native member carries the schema (1.5.5 ended the walk on the first; NO-BACKPORT).
 #[test]
@@ -1610,11 +1634,15 @@ fn core_refusals_and_the_catalog_render_in_the_callers_dialect() {
 #[test]
 fn a_probe_states_whether_the_member_answered() {
     let port = port(CANONICAL);
-    for (status, ok) in [(200, 1), (500, 0)] {
+    for (dialect, path, status, ok) in [
+        ("openai", "/v1/chat/completions", 200, 1),
+        ("openai", "/v1/chat/completions", 500, 0),
+        ("responses", "/v1/responses", 200, 1),
+    ] {
         let target = TargetIn {
             attempt: 0,
             flags: 0,
-            dialect: "openai",
+            dialect,
             model: "gpt-4o",
             base_path: "",
             upstream: "oa",
@@ -1627,7 +1655,13 @@ fn a_probe_states_whether_the_member_answered() {
             .probe(&target, &mut |out| told.take(out))
             .unwrap_or_else(|error| panic!("flows: probe: {}", why(&error)));
         assert_eq!(told.up_method.as_deref(), Some("POST"));
-        assert!(told.up_path.is_some());
+        assert_eq!(told.up_path.as_deref(), Some(path));
+        if dialect == "responses" {
+            let body: serde_json::Value =
+                serde_json::from_slice(told.up_body.as_deref().expect("probe body")).unwrap();
+            assert_eq!(body["max_output_tokens"], 16);
+            assert_eq!(body["model"], "gpt-4o");
+        }
         let mut head = Reply::new();
         encode_upstream_head(&mut head, status, &pairs(JSON), None, None).expect("a head fits");
         port.piece(
