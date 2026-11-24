@@ -921,7 +921,7 @@ impl Told {
         match out {
             PlaneOut::Respond { status } => self.status = Some(status),
             PlaneOut::Fact(key, _)
-                if (busbar_plugin_abi::fail::fact::PJ_MODEL
+                if (busbar_plugin_abi::fail::fact::PJ_MEMBER
                     ..=busbar_plugin_abi::fail::fact::PJ_TEXT_COMPLETE)
                     .contains(&key) =>
             {
@@ -1735,8 +1735,8 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
     let target_in = TargetIn {
         attempt: 0,
         flags: 0,
-        dialect: &cell.upstream,
-        model: &model,
+        protocol: &cell.upstream,
+        member: &model,
         base_path: "",
         upstream: &member,
         provider: "{}",

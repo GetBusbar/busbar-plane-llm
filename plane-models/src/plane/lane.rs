@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! ONE ATTEMPT'S FAR END, read off the `Target` core chose (IF §8.6, provider keys): the member's dialect
-//! (`Target.dialect`, its entry's `protocol`: a model naming `provider:` states none), the model name it
-//! is sent (`Target.model`), the plane-owned keys of its `providers:` entry (`Target.provider`, validated
+//! (`Target.protocol`, its entry's `protocol`: a model naming `provider:` states none), the model name it
+//! is sent (`Target.member`), the plane-owned keys of its `providers:` entry (`Target.provider`, validated
 //! by core against [`crate::describe::provider_schema`]; its `path` and `path_base` compose the request
 //! path here, core composes none) and the route's configured parameters (`Target.params`). Nothing here reads a pool, a provider host or a credential:
 //! those are core's.
@@ -100,9 +100,9 @@ impl<'a> Params<'a> {
 
 /// The far end of one attempt, as core states it.
 pub struct TargetView<'a> {
-    /// `Target.dialect` (empty = the caller's own dialect).
+    /// `Target.protocol` (empty = the caller's own dialect).
     pub dialect: &'a str,
-    /// `Target.model` (empty = the model the caller named).
+    /// `Target.member` (empty = the model the caller named).
     pub model: &'a str,
     /// `Target.base_path`.
     pub base_path: &'a str,
@@ -125,13 +125,13 @@ pub fn of_target(
     ingress: &'static str,
     asked: &str,
 ) -> Result<Lane, Unservable> {
-    let invoke = target.dialect == crate::exchange::invoke::PROTOCOL;
+    let invoke = target.protocol == crate::exchange::invoke::PROTOCOL;
     let word = if invoke {
         crate::codec::registry::INVOKE_BODY
-    } else if target.dialect.is_empty() {
+    } else if target.protocol.is_empty() {
         ingress
     } else {
-        target.dialect
+        target.protocol
     };
     let decl = crate::codec::DECLS
         .iter()
@@ -139,14 +139,14 @@ pub fn of_target(
         .ok_or_else(|| {
             Unservable(format!(
                 "the member speaks `{}`, a dialect this plane does not encode",
-                target.dialect
+                target.protocol
             ))
         })?;
     let keys = ProviderKeys::read(target.provider).map_err(Unservable)?;
-    let wire = if target.model.is_empty() {
+    let wire = if target.member.is_empty() {
         asked
     } else {
-        target.model
+        target.member
     };
     let caps = keys.caps(wire);
     if caps.requires_cache_partitions() && !decl.provider.cache_lifetimes {

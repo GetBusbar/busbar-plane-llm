@@ -296,7 +296,7 @@ fn the_image_declares_max_tokens_as_its_projection_key() {
         .filter(|(tag, _)| *tag == t::D_PROJECT_KEY)
         .map(|(_, bytes)| bytes.as_slice())
         .collect();
-    assert_eq!(keys, [b"max_tokens".as_slice()]);
+    assert_eq!(keys, [b"max_tokens".as_slice(), b"tool_count".as_slice()]);
 }
 
 /// MONEY-DECLARED-UNITS (DESIGN-REFINE point 8): the image states its money units per route
@@ -424,6 +424,63 @@ fn the_image_states_its_scope_kind_and_its_want_key_once() {
     };
     assert_eq!(bodies(t::D_CHECKED_KIND), [b"pool".as_slice()]);
     assert_eq!(bodies(t::D_WANT_KEY), [b"context_max".as_slice()]);
+}
+
+/// ZERO-WAVE ZW-128 / ZW-136 / ZW-147: core reads the scope kind of a group limit or grant, the set path
+/// and the words an operator reads for a member set and a member off this plane's declaration alone, so
+/// the admitted image states, each once: D_CHECKED_KIND `pool` (a 1.5.5 `pool:` limit key loads), its
+/// set path D_GROUP_PATH `/*`, and the noun slots (D_METRIC_LABEL) `noun.member_set` = `pool`,
+/// `noun.member_sets` = `pools`, `noun.member` = `model`, `noun.members` = `models`.
+#[test]
+fn the_image_states_its_scope_kind_set_path_and_nouns() {
+    use busbar_plugin_abi::plane::tag as t;
+    use busbar_plugin_abi::records::Records;
+    let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
+        &busbar_plane_models::PLUGIN,
+        FakeNeeds::new(),
+    )
+    .expect("admitted");
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("describe");
+    let bodies = |want: u16| -> Vec<&[u8]> {
+        described
+            .items
+            .iter()
+            .filter(|(tag, _)| *tag == want)
+            .map(|(_, body)| body.as_slice())
+            .collect()
+    };
+    assert_eq!(bodies(t::D_CHECKED_KIND), [b"pool".as_slice()]);
+    assert_eq!(bodies(t::D_GROUP_PATH), [b"/*".as_slice()]);
+    let mut nouns: Vec<(String, String)> = Vec::new();
+    for body in bodies(t::D_METRIC_LABEL) {
+        let (mut slot, mut word) = (None, None);
+        for record in Records::new(body) {
+            let record = record.expect("a nested record");
+            let text = record.text().expect("text").to_owned();
+            match record.tag {
+                t::ML_SLOT => slot = Some(text),
+                t::ML_WORD => word = Some(text),
+                _ => {}
+            }
+        }
+        let (slot, word) = (slot.expect("ML_SLOT"), word.expect("ML_WORD"));
+        if slot.starts_with("noun.") {
+            nouns.push((slot, word));
+        }
+    }
+    let want = [
+        ("noun.member_set", "pool"),
+        ("noun.member_sets", "pools"),
+        ("noun.member", "model"),
+        ("noun.members", "models"),
+    ];
+    assert_eq!(
+        nouns,
+        want.map(|(slot, word)| (slot.to_owned(), word.to_owned()))
+    );
 }
 
 /// OUTPUT-GATE (pm/OUTPUT-GATE-DESIGN.md section 2.4): the plane states, once, the name of the output

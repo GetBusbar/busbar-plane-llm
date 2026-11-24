@@ -27,9 +27,10 @@
 
 use std::collections::BTreeMap;
 
-use busbar_contract::section::{POOL_MEMBER_MODEL_KEY, POOL_MEMBER_NAME_KEY};
+use busbar_contract::member_set::MEMBER_NAME_KEY;
+use busbar_contract::section::POOL_MEMBER_MODEL_KEY;
 use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::plane::{tag, PoolAns, PoolRec};
+use busbar_plugin_abi::plane::{tag, MemberSetAns, MemberSetRec};
 use busbar_plugin_abi::records::{Full, Records, Writer};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -99,7 +100,7 @@ const MAX_DURATION_MS: u64 = 30 * 365 * 86_400 * 1_000;
 /// The first path segments core serves itself: its admin mount (`/api`) and the legacy `/admin` prefix. A
 /// model or pool of that name would be reachable by no caller through `/<name>/v1/messages`.
 const RESERVED_ROUTE_SEGMENTS: &[&str] = &["admin", "api"];
-/// The longest pool name a POOL_HEALTH carries: the plane ABI's `PoolRec` tail bound (1..=128 bytes of
+/// The longest pool name a MEMBER_SET_HEALTH carries: the plane ABI's `MemberSetRec` tail bound (1..=128 bytes of
 /// UTF-8, the bound of the IF's other key texts). A longer name is not asked; its view has no health.
 const POOL_HEALTH_NAME_MAX: usize = 128;
 
@@ -248,8 +249,8 @@ impl Block {
         self.raw.iter().filter(|(name, _)| is_pool_key(name))
     }
 
-    /// One POOL_HEALTH per pool of the block (ROUTE_ADMIN `GET /pools`), `check` = the pool's position in
-    /// view order, so core's POOL_HEALTH_ANS (P_POOL, in intent order) reads back in step with the view. A
+    /// One MEMBER_SET_HEALTH per pool of the block (ROUTE_ADMIN `GET /pools`), `check` = the pool's position in
+    /// view order, so core's MEMBER_SET_HEALTH_ANS (P_SET, in intent order) reads back in step with the view. A
     /// name the record cannot carry is not asked. Returns how many were stated.
     pub(crate) fn state_pool_health(&self, out: &mut impl Writer) -> Result<usize, Full> {
         let mut stated = 0;
@@ -260,7 +261,11 @@ impl Block {
             if name.is_empty() || name.len() > POOL_HEALTH_NAME_MAX {
                 continue;
             }
-            out.put_pod_tail(tag::POOL_HEALTH, &PoolRec { check, _r: 0 }, name.as_bytes())?;
+            out.put_pod_tail(
+                tag::MEMBER_SET_HEALTH,
+                &MemberSetRec { check, _r: 0 },
+                name.as_bytes(),
+            )?;
             stated += 1;
         }
         Ok(stated)
@@ -272,15 +277,15 @@ impl Block {
         self.pools_view_answered(&[])
     }
 
-    /// The `pools` admin view with core's answers to [`Block::state_pool_health`] (`answers`: the P_POOL
-    /// piece's POOL_HEALTH_ANS records, in intent order). A pool core answered (status 0) also shows
+    /// The `pools` admin view with core's answers to [`Block::state_pool_health`] (`answers`: the P_SET
+    /// piece's MEMBER_SET_HEALTH_ANS records, in intent order). A pool core answered (status 0) also shows
     /// `usable` (any member can take a call now), `inflight` (calls running on its members) and
     /// `trip_count` (its members' breaker trips); a pool core refused or was not asked about shows none.
     pub(crate) fn pools_view_answered(&self, answers: &[u8]) -> Value {
         let mut answers = Records::new(answers)
             .map_while(Result::ok)
-            .filter(|rec| rec.tag == tag::POOL_HEALTH_ANS)
-            .filter_map(|rec| rec.pod::<PoolAns>().ok())
+            .filter(|rec| rec.tag == tag::MEMBER_SET_HEALTH_ANS)
+            .filter_map(|rec| rec.pod::<MemberSetAns>().ok())
             .peekable();
         let mut pools = Map::new();
         for (at, (name, entry)) in self.pools().enumerate() {
@@ -547,13 +552,13 @@ pub(crate) fn resolve_budgets(budgets: Budgets) -> [u32; 4] {
 }
 
 /// The model a member names: a bare name, or an object's `name` (the one member shape core's upgrade
-/// writes, [`POOL_MEMBER_NAME_KEY`]) and else its 1.5.5 `model` ([`POOL_MEMBER_MODEL_KEY`]), read in
+/// writes, [`MEMBER_NAME_KEY`]) and else its 1.5.5 `model` ([`POOL_MEMBER_MODEL_KEY`]), read in
 /// the order core's own group readers read them.
 pub(crate) fn member_model(member: &Value) -> Option<&str> {
     match member {
         Value::String(name) => Some(name),
         Value::Object(fields) => fields
-            .get(POOL_MEMBER_NAME_KEY)
+            .get(MEMBER_NAME_KEY)
             .or_else(|| fields.get(POOL_MEMBER_MODEL_KEY))
             .and_then(Value::as_str),
         _ => None,

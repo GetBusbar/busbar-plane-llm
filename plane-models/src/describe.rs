@@ -63,8 +63,10 @@ pub(crate) const LABEL_FACTS: &[(u32, &str)] = &[(FACT_INGRESS, "ingress"), (FAC
 /// The request field the client's output cap is stated under (PROJECT_FIELD, decimal text), the name a
 /// hook reads it by.
 pub(crate) const FIELD_MAX_TOKENS: &str = "max_tokens";
+/// The request field the count of the client's declared tools is stated under (PROJECT_FIELD, decimal text).
+pub(crate) const FIELD_TOOL_COUNT: &str = "tool_count";
 /// The projection keys this plane declares (D_PROJECT_KEY) and may state on RQ_PROJECT as PROJECT_FIELD.
-pub(crate) const PROJECT_KEYS: &[&str] = &[FIELD_MAX_TOKENS];
+pub(crate) const PROJECT_KEYS: &[&str] = &[FIELD_MAX_TOKENS, FIELD_TOOL_COUNT];
 /// The fact key of `ingress`.
 pub(crate) const FACT_INGRESS: u32 = plane::FACT_KEY_FIRST;
 /// The fact key of `op`.
@@ -274,16 +276,16 @@ pub(crate) fn provider_schema() -> String {
     schema.to_string()
 }
 
-/// The slot of the noun core says for one member set (`D_METRIC_LABEL`, GENERIC-MEMBERS 3.1). Spelled here
-/// until `busbar_contract::plane::metric_labels` names it.
-pub(crate) const NOUN_MEMBER_SET: &str = "noun.member_set";
+/// The slot of the noun core says for one member set (`D_METRIC_LABEL`, GENERIC-MEMBERS 3.1), as
+/// `busbar_contract::plane::metric_labels` names it.
+pub(crate) const NOUN_MEMBER_SET: &str = metric_labels::NOUN_MEMBER_SET;
 /// The slot of the noun core says for several member sets.
-pub(crate) const NOUN_MEMBER_SETS: &str = "noun.member_sets";
+pub(crate) const NOUN_MEMBER_SETS: &str = metric_labels::NOUN_MEMBER_SETS;
 /// The slot of the noun core says for one member; a set member may name its member under this word
 /// (`{model: x}`) as under `name`.
-pub(crate) const NOUN_MEMBER: &str = "noun.member";
+pub(crate) const NOUN_MEMBER: &str = metric_labels::NOUN_MEMBER;
 /// The slot of the noun core says for several members.
-pub(crate) const NOUN_MEMBERS: &str = "noun.members";
+pub(crate) const NOUN_MEMBERS: &str = metric_labels::NOUN_MEMBERS;
 /// The four noun slots, in the order they are stated.
 #[cfg(test)]
 pub(crate) const NOUN_SLOTS: [&str; 4] =

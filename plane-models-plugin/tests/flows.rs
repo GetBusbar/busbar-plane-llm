@@ -236,8 +236,8 @@ impl Flight {
         let target = TargetIn {
             attempt,
             flags: 0,
-            dialect,
-            model,
+            protocol: dialect,
+            member: model,
             base_path: "",
             upstream,
             provider,
@@ -1229,7 +1229,7 @@ fn interactions_create_projects_the_native_prompt_only_when_requested() {
                 PlaneOut::Fact(key, FactRef::U(n)) => {
                     facts.insert(key, n);
                 }
-                PlaneOut::Fact(fact::PJ_MODEL, FactRef::Text(s)) => model = Some(s.to_owned()),
+                PlaneOut::Fact(fact::PJ_MEMBER, FactRef::Text(s)) => model = Some(s.to_owned()),
                 PlaneOut::ProjectField(name, value) => {
                     fields.insert(name.to_owned(), value.to_owned());
                 }
@@ -1249,7 +1249,7 @@ fn interactions_create_projects_the_native_prompt_only_when_requested() {
             assert_eq!(facts[&fact::PJ_TOTAL_CHARS], 4);
             assert_eq!(facts[&fact::PJ_SYSTEM_CHARS], 2);
             assert_eq!(facts[&fact::PJ_MESSAGE_COUNT], 1);
-            assert_eq!(facts[&fact::PJ_TOOL_COUNT], 0);
+            assert_eq!(fields["tool_count"], "0");
             assert_eq!(facts[&fact::PJ_STREAM], 1);
             assert_eq!(fields["max_tokens"], "17");
             assert_eq!(facts[&fact::PJ_TEXT_COMPLETE], complete);
@@ -1550,8 +1550,8 @@ fn a_probe_states_whether_the_member_answered() {
         let target = TargetIn {
             attempt: 0,
             flags: 0,
-            dialect: "openai",
-            model: "gpt-4o",
+            protocol: "openai",
+            member: "gpt-4o",
             base_path: "",
             upstream: "oa",
             provider: "{}",

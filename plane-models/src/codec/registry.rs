@@ -222,7 +222,7 @@ pub(crate) const HEAD_SPANS: &[super::ir::surface::HeadRule] = &[
 /// (403 to an unverified caller), never the residual default's. The path ladder alone names only the
 /// Converse and `invoke` operations (`bedrock::claims`), and an unverified caller presents no SigV4
 /// head, so InvokeModelWithResponseStream and CountTokens rest on this. `None` for every other route.
-pub(crate) fn refusal_dialect(route: u32) -> Option<&'static str> {
+pub(crate) fn refusal_protocol(route: u32) -> Option<&'static str> {
     use super::ir::surface::id;
     matches!(
         route,

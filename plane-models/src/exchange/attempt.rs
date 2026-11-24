@@ -654,7 +654,7 @@ fn translate_into<'a>(
         });
     };
     t.crossed = true;
-    let Some(ingress_dialect) = decl(ingress).and_then(|d| d.dialect()) else {
+    let Some(ingress_protocol) = decl(ingress).and_then(|d| d.dialect()) else {
         return Err(answer(
             envelope,
             400,
@@ -662,7 +662,7 @@ fn translate_into<'a>(
             DETAIL_INTERNAL_ERROR,
         ));
     };
-    let _ = ingress_dialect.requested_candidate_count(body);
+    let _ = ingress_protocol.requested_candidate_count(body);
     let Some(ingress_handler) = handler_of(ingress) else {
         return Err(answer(
             envelope,

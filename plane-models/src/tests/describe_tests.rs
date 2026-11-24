@@ -405,8 +405,9 @@ fn the_tokens_sum_is_the_four_token_classes() {
 fn the_projection_keys_are_max_tokens_alone() {
     assert_eq!(tag::D_PROJECT_KEY, 0x01A6);
     assert_eq!(tag::PROJECT_FIELD, 0x015B);
-    assert_eq!(PROJECT_KEYS, ["max_tokens"]);
+    assert_eq!(PROJECT_KEYS, ["max_tokens", "tool_count"]);
     assert_eq!(FIELD_MAX_TOKENS, "max_tokens");
+    assert_eq!(FIELD_TOOL_COUNT, "tool_count");
     let unique: BTreeSet<&str> = PROJECT_KEYS.iter().copied().collect();
     assert_eq!(unique.len(), PROJECT_KEYS.len());
     for key in PROJECT_KEYS {
@@ -994,6 +995,25 @@ fn the_plane_states_the_metric_words_of_core_s_series() {
     assert_eq!(word("noun.member_sets"), Some("pools"));
     assert_eq!(word("noun.member"), Some("model"));
     assert_eq!(word("noun.members"), Some("models"));
+    // The noun slots are the engine's own (ZW-128/136/147 read them by these names).
+    assert_eq!(
+        NOUN_SLOTS,
+        [
+            metric_labels::NOUN_MEMBER_SET,
+            metric_labels::NOUN_MEMBER_SETS,
+            metric_labels::NOUN_MEMBER,
+            metric_labels::NOUN_MEMBERS
+        ]
+    );
+    assert_eq!(
+        NOUN_SLOTS,
+        [
+            "noun.member_set",
+            "noun.member_sets",
+            "noun.member",
+            "noun.members"
+        ]
+    );
     let families: Vec<&str> = METRIC_LABELS
         .iter()
         .filter_map(|(slot, _)| metric_labels::help_family(slot))
@@ -1037,15 +1057,15 @@ fn the_plane_states_the_metric_words_of_core_s_series() {
 /// D-ENGINE-OWNER-Q-2) instead of the residual default's 401. No other route names one.
 #[test]
 fn every_refusal_envelope_route_names_its_refusal_dialect() {
-    use crate::codec::registry::refusal_dialect;
+    use crate::codec::registry::refusal_protocol;
     for r in ROUTES {
         assert_eq!(
-            refusal_dialect(r.id).is_some(),
+            refusal_protocol(r.id).is_some(),
             r.refusal_envelope,
             "{}",
             r.path
         );
-        if let Some(dialect) = refusal_dialect(r.id) {
+        if let Some(dialect) = refusal_protocol(r.id) {
             assert_eq!(
                 crate::refusal::status_for(
                     dialect,

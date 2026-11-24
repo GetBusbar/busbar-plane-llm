@@ -10,7 +10,7 @@
 //! diagnostic numbers.
 
 use busbar_plugin_abi::fail::refused;
-use busbar_plugin_abi::plane::{tag, PoolAns, PoolRec};
+use busbar_plugin_abi::plane::{tag, MemberSetAns, MemberSetRec};
 use busbar_plugin_abi::records::{Records, Reply, Writer};
 use serde_json::{json, Value};
 
@@ -352,7 +352,7 @@ fn the_plane_refuses_what_core_refused() {
 }
 
 /// THE ONE MEMBER SHAPE (LLM-MEMBER-NAME): core's upgrade writes every 1.5.5 `{model: x, ..}` member as
-/// `{name: x, ..}` (busbar-migrate `member_shape`, `POOL_MEMBER_NAME_KEY`), so the plane reads a
+/// `{name: x, ..}` (busbar-migrate `member_shape`, `MEMBER_NAME_KEY`), so the plane reads a
 /// member's entry from `name` first and from the 1.5.5 `model` beside it. A `{name: x}` member reads
 /// and is judged exactly as `{model: x}` was: its model must be defined, its `context_max` stated once.
 #[test]
@@ -407,8 +407,8 @@ fn a_member_written_in_the_one_member_shape_reads_as_its_model() {
 }
 
 /// THE POOLS VIEW SAYS HOW EACH POOL IS DOING (PLANE-LLM-POOL-HEALTH): `GET /pools` states one
-/// POOL_HEALTH per pool of the block, `check` = the pool's position in the view, and renders core's
-/// POOL_HEALTH_ANS (P_POOL, in intent order) beside the members: `usable`, `inflight` and `trip_count`
+/// MEMBER_SET_HEALTH per pool of the block, `check` = the pool's position in the view, and renders core's
+/// MEMBER_SET_HEALTH_ANS (P_SET, in intent order) beside the members: `usable`, `inflight` and `trip_count`
 /// for a pool core answered, none of them for a pool core refused.
 #[test]
 fn the_pools_view_states_pool_health_and_renders_what_core_answered() {
@@ -423,15 +423,19 @@ fn the_pools_view_states_pool_health_and_renders_what_core_answered() {
             .state_pool_health(&mut stated)
             .expect("two intents fit"),
         2,
-        "one POOL_HEALTH per pool"
+        "one MEMBER_SET_HEALTH per pool"
     );
     let asked: Vec<(u32, String)> = Records::new(stated.as_bytes())
         .map(|rec| {
             let rec = rec.expect("a well-framed record");
-            assert_eq!(rec.tag, tag::POOL_HEALTH, "only POOL_HEALTH is stated");
+            assert_eq!(
+                rec.tag,
+                tag::MEMBER_SET_HEALTH,
+                "only MEMBER_SET_HEALTH is stated"
+            );
             let (head, name) = rec
-                .pod_tail::<PoolRec>()
-                .expect("a PoolRec and the pool name");
+                .pod_tail::<MemberSetRec>()
+                .expect("a MemberSetRec and the pool name");
             assert_eq!(head._r, 0);
             (
                 head.check,
@@ -460,7 +464,7 @@ fn the_pools_view_states_pool_health_and_renders_what_core_answered() {
     let mut answers = Reply::new();
     for (check, _) in &asked {
         let answer = if *check == smart {
-            PoolAns {
+            MemberSetAns {
                 check: smart,
                 status: 0,
                 usable: 1,
@@ -469,7 +473,7 @@ fn the_pools_view_states_pool_health_and_renders_what_core_answered() {
                 trip_count: 2,
             }
         } else {
-            PoolAns {
+            MemberSetAns {
                 check: *check,
                 status: refused::R_NOT_FOUND,
                 usable: 0,
@@ -479,7 +483,7 @@ fn the_pools_view_states_pool_health_and_renders_what_core_answered() {
             }
         };
         answers
-            .put_pod(tag::POOL_HEALTH_ANS, &answer)
+            .put_pod(tag::MEMBER_SET_HEALTH_ANS, &answer)
             .expect("an answer fits");
     }
     let view = pools.pools_view_answered(answers.as_bytes());
