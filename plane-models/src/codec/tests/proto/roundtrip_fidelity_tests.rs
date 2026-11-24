@@ -714,6 +714,13 @@ fn streamed_citations_reach_openai_and_cohere_clients() {
     };
 
     let openai = crate::codec::proto_codec::protocol_for("openai").expect("openai");
+    openai.writer.write_response_event(
+        crate::codec::test_host::HOST,
+        &crate::codec::ir::IrStreamEvent::BlockDelta {
+            index: 0,
+            delta: crate::codec::ir::IrDelta::TextDelta("quoted".to_string()),
+        },
+    );
     let (_, chunk) = openai
         .writer
         .write_response_event(crate::codec::test_host::HOST, &ev)

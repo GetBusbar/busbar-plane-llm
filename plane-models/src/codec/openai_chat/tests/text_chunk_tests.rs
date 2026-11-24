@@ -110,3 +110,160 @@ fn a_hand_framed_text_delta_matches_the_written_chunk() {
         }
     }
 }
+
+fn test_url_citation() -> crate::codec::ir::IrCitation {
+    crate::codec::ir::IrCitation {
+        url: Some("https://example.test/source".into()),
+        start_index: Some(0),
+        end_index: Some(3),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn late_stream_citations_match_buffered_character_offsets() {
+    let writer = OpenAiWriter;
+    for (index, text, refusal) in [
+        (0, "é🙂漢ab", false),
+        (1, "refused", true),
+        (2, "xyz", false),
+    ] {
+        writer.write_response_event(
+            &Host,
+            &IrStreamEvent::BlockStart {
+                index,
+                block: IrBlockMeta::Text,
+                refusal,
+            },
+        );
+        writer.write_response_event(
+            &Host,
+            &IrStreamEvent::BlockDelta {
+                index,
+                delta: IrDelta::TextDelta(text.into()),
+            },
+        );
+        writer.write_response_event(&Host, &IrStreamEvent::BlockStop { index });
+    }
+    // Metadata can arrive after the annotated block and another block have closed.
+    writer.write_response_event(
+        &Host,
+        &IrStreamEvent::BlockDelta {
+            index: 3,
+            delta: IrDelta::TextDelta("tail".into()),
+        },
+    );
+    let (_, chunk) = writer
+        .write_response_event(
+            &Host,
+            &IrStreamEvent::BlockDelta {
+                index: 2,
+                delta: IrDelta::CitationsDelta(vec![test_url_citation()]),
+            },
+        )
+        .unwrap();
+    let annotation = &chunk["choices"][0]["delta"]["annotations"][0];
+    assert_eq!(annotation["url_citation"]["start_index"], 5);
+    assert_eq!(annotation["url_citation"]["end_index"], 8);
+    let buffered = openai_writer().write_response(
+        &Host,
+        &crate::codec::ir::IrResponse {
+            content: vec![
+                crate::codec::ir::IrBlock::text("é🙂漢ab"),
+                crate::codec::ir::IrBlock::Text {
+                    text: "xyz".into(),
+                    citations: vec![test_url_citation()],
+                    cache_control: None,
+                    refusal: false,
+                },
+                crate::codec::ir::IrBlock::text("tail"),
+            ],
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        annotation,
+        &buffered["choices"][0]["message"]["annotations"][0]
+    );
+}
+
+#[test]
+fn translated_fast_text_tracks_contiguous_and_interleaved_citation_offsets() {
+    for interleaved in [false, true] {
+        let mut translator =
+            crate::codec::proto_stream::StreamTranslate::new("openai", "responses").unwrap();
+        let mut frames = vec![
+            (
+                "response.created",
+                serde_json::json!({"response":{"id":"r","model":"m","created_at":17}}),
+            ),
+            (
+                "response.output_text.delta",
+                serde_json::json!({"output_index":0,"content_index":0,"delta":"é🙂漢ab"}),
+            ),
+            (
+                "response.output_text.delta",
+                serde_json::json!({"output_index":1,"content_index":0,"delta":"xyz"}),
+            ),
+        ];
+        if interleaved {
+            frames.push((
+                "response.output_text.delta",
+                serde_json::json!({"output_index":0,"content_index":0,"delta":"more"}),
+            ));
+        }
+        for index in [0, 1] {
+            frames.push(("response.output_text.annotation.added", serde_json::json!({
+                "output_index":index,"content_index":0,"annotation_index":0,
+                "annotation":{"type":"url_citation","url":"https://example.test/source","start_index":0,"end_index":3}
+            })));
+        }
+        let mut bytes = Vec::new();
+        for (event, data) in frames {
+            bytes.extend(translator.feed(
+                &Host,
+                format!("event: {event}\ndata: {data}\n\n").as_bytes(),
+            ));
+        }
+        bytes.extend(translator.finish(&Host));
+        let wire = String::from_utf8(bytes).unwrap();
+        let chunks: Vec<serde_json::Value> = wire
+            .split("\n\n")
+            .filter_map(|frame| {
+                let (_, data) = crate::codec::dialect::parse_sse_frame(frame.as_bytes())?;
+                serde_json::from_str(&data).ok()
+            })
+            .collect();
+        let content: String = chunks
+            .iter()
+            .filter_map(|chunk| chunk["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert_eq!(
+            content,
+            if interleaved {
+                "é🙂漢abxyzmore"
+            } else {
+                "é🙂漢abxyz"
+            }
+        );
+        let annotations: Vec<_> = chunks
+            .iter()
+            .filter_map(|chunk| chunk["choices"][0]["delta"]["annotations"].as_array())
+            .flatten()
+            .collect();
+        assert_eq!(annotations.len(), 2, "{wire}");
+        let first = &annotations[0]["url_citation"];
+        if interleaved {
+            assert!(first.get("start_index").is_none());
+            assert!(first.get("end_index").is_none());
+            assert!(!translator.dropped().is_empty());
+        } else {
+            assert_eq!(first["start_index"], 0);
+            assert_eq!(first["end_index"], 3);
+        }
+        assert_eq!(first["url"], "https://example.test/source");
+        assert_eq!(annotations[1]["url_citation"]["start_index"], 5);
+        assert_eq!(annotations[1]["url_citation"]["end_index"], 8);
+        assert!(translator.terminal_error().is_none(), "{wire}");
+    }
+}

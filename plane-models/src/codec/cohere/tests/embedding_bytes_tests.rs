@@ -85,3 +85,74 @@ fn a_rerank_response_writes_its_results_in_key_order() {
         r#"{"id":"r1","meta":{"billed_units":{"search_units":1}},"results":[{"document":{"text":"d2"},"index":1,"relevance_score":0.5}]}"#
     );
 }
+
+#[test]
+fn embedding_leaf_mints_only_a_missing_cohere_id_and_preserves_entropy_fallback() {
+    use crate::codec::cells::{CodecHost, TranslatedResponse};
+    use crate::codec::leaf_handles::EmbeddingsRespHandle;
+    use crate::sdk::ir::handle::IrHandle;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Host {
+        available: bool,
+        draws: AtomicUsize,
+    }
+    impl CodecHost for Host {
+        fn fill_entropy(&self, out: &mut [u8]) -> bool {
+            self.draws.fetch_add(1, Ordering::Relaxed);
+            out.fill(42);
+            self.available
+        }
+        fn wall_clock_now(&self) -> Option<u64> {
+            None
+        }
+    }
+    let mut item = EmbeddingItem {
+        index: 0,
+        ..Default::default()
+    };
+    item.vectors
+        .insert(EncFmt::Float, VectorData::Float(vec![0.1, 0.25]));
+    let handle = EmbeddingsRespHandle(EmbeddingsResp {
+        embeddings: vec![item],
+        ..Default::default()
+    });
+    for available in [false, true] {
+        let host = Host {
+            available,
+            draws: AtomicUsize::new(0),
+        };
+        let TranslatedResponse::Typed(wire) =
+            handle.write_ingress_response_bytes(&host, "cohere", true)
+        else {
+            panic!("typed embedding response")
+        };
+        assert_eq!(host.draws.load(Ordering::Relaxed), 1);
+        let body: serde_json::Value = serde_json::from_slice(&wire.bytes).unwrap();
+        assert_eq!(body.get("id").is_some(), available);
+        assert!(std::str::from_utf8(&wire.bytes)
+            .unwrap()
+            .contains("[0.1,0.25]"));
+        if !available {
+            assert_eq!(wire.bytes, write_embeddings_response(&handle.0).bytes);
+        }
+        assert!(handle.0.id.is_none());
+    }
+    let host = Host {
+        available: true,
+        draws: AtomicUsize::new(0),
+    };
+    handle.write_ingress_response_bytes(&host, "openai", true);
+    assert_eq!(
+        host.draws.load(Ordering::Relaxed),
+        0,
+        "other protocols keep their normal dispatch"
+    );
+    let mut handle = handle;
+    handle.0.id = Some("native".into());
+    handle.write_ingress_response_bytes(&host, "cohere", true);
+    assert_eq!(
+        host.draws.load(Ordering::Relaxed),
+        0,
+        "native identity must not draw entropy"
+    );
+}
