@@ -1129,15 +1129,21 @@ impl TokenCountRefusals {
     }
 
     pub fn with_fallback(self, report: &IrUsage, earlier: Self) -> Self {
+        let inherit_prompt = !report.detail.openai_prompt.replaces_prompt();
         Self {
             input: self.input
-                || (earlier.input && report.input_tokens == 0 && !report.has_exact_count("input")),
+                || (inherit_prompt
+                    && earlier.input
+                    && report.input_tokens == 0
+                    && !report.has_exact_count("input")),
             cache_read: self.cache_read
-                || (earlier.cache_read
+                || (inherit_prompt
+                    && earlier.cache_read
                     && report.cache_read_input_tokens.is_none()
                     && !report.has_exact_count("cache_read")),
             cache_write: self.cache_write
-                || (earlier.cache_write
+                || (inherit_prompt
+                    && earlier.cache_write
                     && report.cache_creation_input_tokens.is_none()
                     && !report.has_exact_count("cache_write")),
             tool_use: self.tool_use
@@ -1175,6 +1181,59 @@ impl StatedTokenTotal {
     }
 }
 
+/// Whether a Chat or Responses report contains a new inclusive prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OpenAiPromptReport {
+    #[default]
+    Unrelated,
+    Sparse,
+    Inclusive(Option<busbar_contract::Count>),
+}
+
+impl OpenAiPromptReport {
+    pub fn replaces_prompt(self) -> bool {
+        matches!(self, Self::Inclusive(_))
+    }
+}
+
+/// A cache read fact before validating it against the inclusive prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum OpenAiCacheRead {
+    #[default]
+    Omitted,
+    Known(busbar_contract::Count),
+    Refused,
+}
+
+/// A write fact before validating the prompt. A coherent split has all three exact counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum OpenAiCacheWrites {
+    #[default]
+    Omitted,
+    Aggregate(busbar_contract::Count),
+    Ttl {
+        aggregate: busbar_contract::Count,
+        ttl_30m: busbar_contract::Count,
+        ttl_12h: busbar_contract::Count,
+    },
+    RefusedAggregate,
+    RefusedPartition,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct OpenAiCacheEvidence {
+    pub read: OpenAiCacheRead,
+    pub writes: OpenAiCacheWrites,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpenAiPromptRefusalScope {
+    Inclusive,
+    Read,
+    Write,
+    Projection,
+}
+
 /// Sub-bucket attribution for [`IrUsage`]. Most fields are a slice of a total, never an addition,
 /// and [`IrUsage::billable_tokens`] ignores the detail fields to avoid counting them twice.
 /// Responses 30m/12h writes replace their reporting aggregate in `exact_counts` for pricing.
@@ -1190,6 +1249,14 @@ pub struct IrUsageDetail {
     pub token_count_refusals: TokenCountRefusals,
     /// The provider's latest explicit total and whether it was readable.
     pub stated_token_total: StatedTokenTotal,
+    /// Presence and exact value of an OpenAI inclusive prompt, before removing cache slices.
+    pub openai_prompt: OpenAiPromptReport,
+    /// Latest raw facts, independent of the payable prompt projection.
+    pub(crate) openai_cache_evidence: OpenAiCacheEvidence,
+    /// Active refusal reasons owned by the OpenAI prompt group, also in `refused_counts`.
+    pub(crate) openai_prompt_refusals: Vec<(OpenAiPromptRefusalScope, String)>,
+    /// Active reason for a separately malformed OpenAI stated total.
+    pub(crate) openai_total_refusal: Option<String>,
     /// Exact additive tool prompt term, retained to reverse normalization on Gemini egress.
     pub exact_tool_use_prompt_tokens: Option<busbar_contract::Count>,
     /// Authoritative exact billed counts. None is a legacy whole-count producer.

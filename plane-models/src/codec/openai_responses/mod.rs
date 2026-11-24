@@ -1368,6 +1368,14 @@ fn read_responses_usage(
     cache_writes::normalize(&cache_writes::RESPONSES, usage, &mut ir);
     let invalid_usage = usage.is_some_and(|v| !v.is_null() && !v.is_object());
     if invalid_usage {
+        use crate::codec::ir::{
+            OpenAiCacheEvidence, OpenAiCacheRead, OpenAiCacheWrites, OpenAiPromptReport,
+        };
+        ir.detail.openai_prompt = OpenAiPromptReport::Inclusive(None);
+        ir.detail.openai_cache_evidence = OpenAiCacheEvidence {
+            read: OpenAiCacheRead::Refused,
+            writes: OpenAiCacheWrites::RefusedAggregate,
+        };
         ir.detail.token_count_refusals.input = true;
         ir.detail.token_count_refusals.output = true;
         ir.detail.token_count_refusals.cache_read = true;

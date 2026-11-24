@@ -777,7 +777,7 @@ pub fn stated_total_note_if<'a, J: Json<'a>>(
     ledgered: &mut crate::codec::ir::IrUsage,
     reconcile: bool,
 ) -> Option<crate::codec::ir::UsageIdentityNote> {
-    use crate::codec::ir::StatedTokenTotal;
+    use crate::codec::ir::{OpenAiPromptReport, StatedTokenTotal};
 
     let total = total.filter(|value| value.kind() != Kind::Null);
     let parsed = total.and_then(read_count);
@@ -791,14 +791,15 @@ pub fn stated_total_note_if<'a, J: Json<'a>>(
         (true, _) => StatedTokenTotal::Refused,
         (false, _) => StatedTokenTotal::Absent,
     };
-    if !reconcile {
-        return None;
-    }
     match ledgered.detail.stated_token_total {
-        StatedTokenTotal::Known { count, .. } => {
+        StatedTokenTotal::Known { count, .. } if reconcile => {
             reconcile_stated_total(Some(protocol), identity, count, ledgered)
         }
-        StatedTokenTotal::Refused => {
+        // OpenAI prompt refusals can be superseded by a later inclusive prompt. Keep an
+        // independently malformed total active across that correction.
+        StatedTokenTotal::Refused
+            if reconcile || ledgered.detail.openai_prompt != OpenAiPromptReport::Unrelated =>
+        {
             // TODO(cold): a refused usage count is recorded with its reason.
             let reason = if parsed.is_some() {
                 "exceeds the store range"
@@ -806,10 +807,13 @@ pub fn stated_total_note_if<'a, J: Json<'a>>(
                 "is not an exact count"
             };
             let refusal = format!("{identity} stated total {reason}");
+            if ledgered.detail.openai_prompt != OpenAiPromptReport::Unrelated {
+                ledgered.detail.openai_total_refusal = Some(refusal.clone());
+            }
             ledgered.detail.refused_counts.push(refusal);
             None
         }
-        StatedTokenTotal::Absent => None,
+        _ => None,
     }
 }
 
