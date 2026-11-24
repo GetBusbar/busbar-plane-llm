@@ -4413,7 +4413,7 @@ mod rehomed_metering {
         let read = answer(&ctx, 200, SSE_HEAD, &[&far], false);
         assert_eq!(read.status, 200);
         assert!(read.text().contains("\"error\""), "{}", read.text());
-        assert_eq!(read.end().verdict, Verdict::Hard);
+        assert_eq!(read.end().verdict, Verdict::Committed);
         assert_eq!(breaker_fault(read.end().fault.as_ref()), FAULT_TRANSIENT);
         assert_eq!(read.tokens(), (10, 5));
         assert_eq!(read.tokens().0 + read.tokens().1, 15);
@@ -4435,6 +4435,36 @@ mod rehomed_metering {
     }
 
     #[test]
+    fn final_gemini_cr_settles_translation_usage_and_generation_status_on_clean_eof() {
+        let (arrived, lane) = ask("openai", "gemini", true);
+        let ctx = reply_ctx(&arrived, &lane);
+        for reason in ["STOP", "MALFORMED_FUNCTION_CALL"] {
+            let ordinary = gemini_stream(reason);
+            let body = ordinary.strip_suffix(b"\n\n").unwrap();
+            let expected = answer(&ctx, 200, SSE_HEAD, &[body, b"\n\n"], false);
+            for ending in [b"\n\r".as_slice(), b"\r\r", b"\r\n\r"] {
+                for split in 0..=ending.len() {
+                    let pieces = [body, &ending[..split], &ending[split..]];
+                    let complete = answer(&ctx, 200, SSE_HEAD, &pieces, false);
+                    assert_eq!(complete.end().fault, expected.end().fault);
+                    assert_eq!(complete.end().verdict, expected.end().verdict);
+                    assert_eq!(complete.tokens(), (10, 5));
+                    assert_eq!(complete.text().contains("\"error\""), reason != "STOP");
+                }
+            }
+            let cut = answer(&ctx, 200, SSE_HEAD, &[body, b"\n\r"], true);
+            assert_eq!(cut.end().fault, Some(Fault::Transient("mid-stream")));
+            assert_eq!(cut.tokens(), (0, 0));
+            let incomplete = answer(&ctx, 200, SSE_HEAD, &[body, b"\r"], false);
+            assert_eq!(
+                incomplete.end().fault,
+                Some(Fault::Transient("stream-translate-abort"))
+            );
+            assert_eq!(incomplete.tokens(), (0, 0));
+        }
+    }
+
+    #[test]
     fn native_gemini_usage_ignores_translation_block_limits_but_observes_upstream_finish() {
         let (arrived, lane) = ask("gemini", "gemini", true);
         let ctx = reply_ctx(&arrived, &lane);
@@ -4449,7 +4479,7 @@ mod rehomed_metering {
             ("STOP", Verdict::Ok, None),
             (
                 "MALFORMED_FUNCTION_CALL",
-                Verdict::Hard,
+                Verdict::Committed,
                 Some(Fault::Transient("stream-terminal-error")),
             ),
         ] {
@@ -5641,7 +5671,7 @@ mod rehomed_metering {
         let (arrived, lane) = ask("openai", "gemini", true);
         let ctx = reply_ctx(&arrived, &lane);
         let end = ended(&ctx, SSE_HEAD, &gemini_stream("MALFORMED_FUNCTION_CALL"));
-        assert_eq!(end.verdict, Verdict::Hard);
+        assert_eq!(end.verdict, Verdict::Committed);
         assert_eq!((end.units.tokens_in, end.units.tokens_out), (10, 5));
         assert!(
             !crate::plane::units_empty(&end.units),
