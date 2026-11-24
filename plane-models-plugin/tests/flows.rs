@@ -1329,7 +1329,7 @@ const NATIVE: &[u8] = br#"{"format": 2, "interactions": {"models": {"gemini-pinn
 /// comes first. Native Interactions stay refused until a model is opted in (the first case).
 #[test]
 fn interactions_names_the_model_before_judging_the_body() {
-    let cases: [(&[u8], &[u8], &str); 4] = [
+    let cases: [(&[u8], &[u8], &str); 5] = [
         (
             CANONICAL,
             br#"{"model":"gemini-2.5-pro","input":"hi"}"#,
@@ -1349,6 +1349,11 @@ fn interactions_names_the_model_before_judging_the_body() {
             NATIVE,
             br#"{"model":"gemini-pinned","input":"hi","agent":"deep-research"}"#,
             "unsupported agent or continuation-token variant",
+        ),
+        (
+            NATIVE,
+            br#"{"model":"gemini-pinned","input":"hi","tools":[]}"#,
+            "unsupported native tool, modality or request field",
         ),
     ];
     for (config, body, why) in cases {

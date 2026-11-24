@@ -3,8 +3,8 @@
 
 //! Pure preparation for the bounded Gemini Interactions text tariff profiles.
 //!
-//! This module does not dispatch requests or establish ownership. Before calling
-//! it, the runtime must perform principal-scoped durable lookup for stored IDs and
+//! This module does not dispatch requests or establish ownership. Before preparing a
+//! dispatch, the runtime must perform principal-scoped durable lookup for stored IDs and
 //! continuations, obtain host custody for each new paid run, and pin the selected
 //! destination. A continuation gets a new scope; its predecessor grants no scope
 //! authority. Host admission must prove required classes have approved rates;
@@ -88,10 +88,7 @@ fn check_create(
     if interactions::create(body)? != *create {
         return Err("create envelope differs from original request body");
     }
-    if !opt_in.pricing_modes.contains(create.pricing_mode) {
-        return Err("native service tier is not enabled");
-    }
-    validate_plain_text(body)?;
+    check_create_profile(opt_in, create, body)?;
     match (create.previous_interaction_id.as_deref(), continuation) {
         (None, None) => {}
         (Some(id), Some(previous)) if id == previous.id && interactions::valid_id(id) => {
@@ -101,6 +98,18 @@ fn check_create(
         _ => return Err("continuation requires matching owned predecessor lookup"),
     }
     Ok(create.model == lane.wire_model())
+}
+
+/// The create checks that need only the opted-in tariff and original caller bytes.
+pub(crate) fn check_create_profile(
+    opt_in: &NativeModel,
+    create: &Create,
+    body: &[u8],
+) -> Result<(), &'static str> {
+    if !opt_in.pricing_modes.contains(create.pricing_mode) {
+        return Err("native service tier is not enabled");
+    }
+    validate_plain_text(body)
 }
 
 /// Prepare one new paid create after route selection and predecessor ownership lookup.
@@ -432,10 +441,21 @@ fn validate_binding_route(
     opt_in: &NativeModel,
     binding: &Binding,
 ) -> Result<(), &'static str> {
+    check_binding_profile(opt_in, binding)?;
+    if *binding.route_entry != *lane.model || binding.model != lane.wire_model() {
+        return Err("original interaction binding does not match selected native lane");
+    }
+    Ok(())
+}
+
+/// Check the authenticated predecessor's account, scope and tariff before reserving a new run.
+/// Its selected wire model and member must still be checked when core chooses the target.
+pub(crate) fn check_binding_profile(
+    opt_in: &NativeModel,
+    binding: &Binding,
+) -> Result<(), &'static str> {
     let classes = super::profiles::text_classes(&binding.pricing_mode)?;
     if binding.scope == [0; 32]
-        || *binding.route_entry != *lane.model
-        || binding.model != lane.wire_model()
         || *binding.account_namespace != *opt_in.account_namespace
         || !opt_in.pricing_modes.contains(binding.pricing_mode.as_ref())
         || binding.input_class != classes.input
