@@ -4,6 +4,7 @@
   "caller": {
     "anthropic": {
       "error": {
+        "document": "core",
         "kind": "/error/type",
         "words": "/error/message"
       },
@@ -21,6 +22,7 @@
     },
     "openai": {
       "error": {
+        "document": "core",
         "kind": "/error/type",
         "words": "/error/message"
       },
@@ -43,6 +45,11 @@
       },
       "whole": {
         "path": "/v1/llm/webhooks/openai",
+        "headers": {
+          "webhook-id": "{webhook_id}",
+          "webhook-timestamp": "{webhook_timestamp}",
+          "webhook-signature": "{webhook_signature}"
+        },
         "body": {
           "id": "evt_1",
           "type": "response.completed",
@@ -60,6 +67,7 @@
     },
     "gemini": {
       "error": {
+        "document": "core",
         "kind": "/error/type",
         "words": "/error/message"
       },
@@ -77,6 +85,7 @@
     },
     "bedrock": {
       "error": {
+        "document": "core",
         "kind": "/error/type",
         "words": "/error/message"
       },
@@ -94,6 +103,7 @@
     },
     "cohere": {
       "error": {
+        "document": "core",
         "kind": "/error/type",
         "words": "/error/message"
       },

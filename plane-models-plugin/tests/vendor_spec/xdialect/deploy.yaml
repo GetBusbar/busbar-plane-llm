@@ -11,6 +11,13 @@ far_ends:
   gemini: { transport: http }
   bedrock: { transport: http }
   cohere: { transport: http }
+# The webhook route (`/v1/llm/webhooks/openai`, route 11) is a signed route: core serves it only once the
+# config binds it to its verifier (`routes."11".auth_instances`), and verifies each delivery before the plane
+# sees it. `openai_webhooks` names the staged auth image whose Standard Webhooks variant the runner configures
+# as the instance `openai-webhooks`; a caller header `{webhook_signature}` signs with the same secret.
+stage: [webhook-signature]
+openai_webhooks:
+  auth_token_from: webhook-signature
 providers:
   far-anthropic: { protocol: anthropic, far_end: anthropic }
   far-openai: { protocol: openai, far_end: openai }
@@ -42,4 +49,6 @@ config: |
         gemini-3-flash-preview: { account_namespace: matrix, pricing_modes: [standard] }
         gemini-flash-latest: { account_namespace: matrix, pricing_modes: [standard] }
     webhooks: { openai_responses: true }
+    routes:
+      "11": { auth_instances: [openai-webhooks] }
     insecure_transport: { accept: plaintext, reason: "loopback scripted far ends of the cross-dialect table" }
