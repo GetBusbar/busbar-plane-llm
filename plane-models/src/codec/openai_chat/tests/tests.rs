@@ -3207,11 +3207,20 @@ fn singular_read_response_event_delegates_to_fanout() {
 }
 
 #[test]
-fn singular_read_response_event_empty_chunk_yields_none() {
+fn singular_read_response_event_quoted_done_is_refused() {
+    // The raw `data: [DONE]` sentinel ends the stream at the SSE layer and never reaches the
+    // reader; a JSON string frame is not a chunk object and is refused (0de204de).
     let done = serde_json::Value::String(crate::codec::dialect::SSE_DONE_SENTINEL.to_string());
-    assert!(OpenAiReader
-        .read_response_event(crate::codec::test_host::HOST, "", &done)
-        .is_none());
+    let ev = OpenAiReader.read_response_event(crate::codec::test_host::HOST, "", &done);
+    assert!(
+        matches!(
+            &ev,
+            Some(IrStreamEvent::Error(error))
+                if error.provider_signal.as_deref()
+                    == Some("OpenAI stream frame must be an object")
+        ),
+        "{ev:?}"
+    );
 }
 
 #[test]
