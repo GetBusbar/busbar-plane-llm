@@ -2872,7 +2872,6 @@ fn an_unreadable_usage_under_the_cap_states_the_fee_and_usage_unread_once() {
             CHAT_UNIT,
             b"not json, but a complete same-dialect answer".as_slice(),
         ),
-        (CHAT_UNIT, CUT_SHORT_CHAT),
         (EMBEDDINGS_UNIT, b"not json".as_slice()),
     ] {
         for chunk in [1, 7, body.len()] {
@@ -2931,5 +2930,128 @@ fn a_readable_or_failed_answer_states_no_usage_unread() {
         let unit = same_dialect_unit(&port, CHAT_UNIT, 500, body, body.len());
         assert!(unit.unread.is_empty(), "500 {ctx}: {:?}", unit.unread);
         assert_eq!(unit.usage_of("per_request"), None, "500 {ctx}: no fee");
+    }
+}
+
+/// MONEY, INTERFACE-MOVE rows 11 + 20: a same-dialect body the far end cut before its value ended (the
+/// transfer stopped short of the usage block) is the answer cut before its usage arrived: the fee, no
+/// usage class, and one USAGE_UNREAD record with UR_TRUNCATED, in every piece size.
+#[test]
+fn a_body_cut_short_states_the_fee_and_usage_unread_truncated() {
+    let port = port(CANONICAL);
+    for chunk in [1, 7, CUT_SHORT_CHAT.len()] {
+        let ctx = format!("a cut-short chat body in {chunk}-byte pieces");
+        let unit = same_dialect_unit(&port, CHAT_UNIT, 200, CUT_SHORT_CHAT, chunk);
+        assert_eq!(unit.status, Some(200), "{ctx}: delivered");
+        assert_fee_only(&unit, &ctx);
+        assert_eq!(unit.unread, [p::UR_TRUNCATED], "{ctx}: one USAGE_UNREAD");
+    }
+}
+
+/// ONE STREAMED UNIT, one dialect: an OpenAI chat caller asking a stream, served by an OpenAI member
+/// that sends `frames` as its SSE body, then `terminal` (P_END, or P_ERROR: the transfer was cut).
+/// Answers everything the plane told core, from the arrival to the unit's end.
+fn same_dialect_stream(port: &Arc<dyn PlanePort>, frames: &[&[u8]], terminal: u32) -> Told {
+    let mut flight = Flight::open(
+        port,
+        route::CHAT,
+        "POST",
+        "/v1/chat/completions",
+        JSON,
+        br#"{"model":"gpt","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+    );
+    assert!(flight.told.forward, "the arrival is forwarded");
+    let mut all = std::mem::take(&mut flight.told);
+    absorb(
+        &mut all,
+        flight.upstream(0, "openai", "gpt-wire", "oa", "{}"),
+    );
+    let mut head = Reply::new();
+    encode_upstream_head(
+        &mut head,
+        200,
+        &pairs(&[("content-type", "text/event-stream")]),
+        None,
+        None,
+    )
+    .expect("a head fits");
+    absorb(&mut all, piece(&mut flight, p::P_HEAD, head.as_bytes()));
+    for frame in frames {
+        absorb(&mut all, piece(&mut flight, p::P_BODY, frame));
+    }
+    let mut payload = Reply::new();
+    if terminal == p::P_ERROR {
+        encode_refusal(
+            &mut payload,
+            503,
+            refused::R_NO_ROUTE,
+            "upstream transfer cut",
+        )
+        .expect("a refusal fits");
+    }
+    absorb(&mut all, piece(&mut flight, terminal, payload.as_bytes()));
+    absorb(&mut all, flight.end());
+    all
+}
+
+const STREAM_TEXT: &[u8] = b"data: {\"id\":\"chatcmpl-s\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"gpt-wire\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\n";
+const STREAM_STOP: &[u8] = b"data: {\"id\":\"chatcmpl-s\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"gpt-wire\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+const STREAM_USAGE: &[u8] = b"data: {\"id\":\"chatcmpl-s\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"gpt-wire\",\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\n";
+const STREAM_DONE: &[u8] = b"data: [DONE]\n\n";
+
+/// MONEY, INTERFACE-MOVE rows 11 + 20: a stream the far end's transfer cut (P_ERROR) before any usage
+/// arrived states the fee, no usage class (never a guess over the bytes relayed), and one USAGE_UNREAD
+/// record with UR_TRUNCATED.
+#[test]
+fn a_stream_cut_before_its_usage_states_usage_unread_truncated() {
+    let port = port(CANONICAL);
+    let unit = same_dialect_stream(&port, &[STREAM_TEXT], p::P_ERROR);
+    assert_eq!(unit.status, Some(200), "delivered");
+    assert_fee_only(&unit, "a cut stream");
+    assert_eq!(unit.unread, [p::UR_TRUNCATED], "one USAGE_UNREAD");
+}
+
+/// MONEY, INTERFACE-MOVE rows 11 + 20: a stream that ended cleanly and never carried a usage block
+/// states the fee, no usage class, and one USAGE_UNREAD record with UR_UNREADABLE.
+#[test]
+fn a_stream_without_usage_states_usage_unread_unreadable() {
+    let port = port(CANONICAL);
+    let unit = same_dialect_stream(&port, &[STREAM_TEXT, STREAM_STOP, STREAM_DONE], p::P_END);
+    assert_eq!(unit.status, Some(200), "delivered");
+    assert_fee_only(&unit, "a stream without usage");
+    assert_eq!(unit.unread, [p::UR_UNREADABLE], "one USAGE_UNREAD");
+}
+
+/// A stream whose far end reported its usage states exactly the reported figures (SRC_REPORTED) and no
+/// USAGE_UNREAD, whether it ended cleanly or was cut after the usage arrived.
+#[test]
+fn a_stream_with_reported_usage_states_it_unchanged_and_no_usage_unread() {
+    let port = port(CANONICAL);
+    for terminal in [p::P_END, p::P_ERROR] {
+        let unit = same_dialect_stream(
+            &port,
+            &[STREAM_TEXT, STREAM_STOP, STREAM_USAGE, STREAM_DONE],
+            terminal,
+        );
+        assert_eq!(
+            unit.usage_of("input"),
+            Some(3),
+            "{terminal}: {:?}",
+            unit.usage
+        );
+        assert_eq!(
+            unit.usage_of("output"),
+            Some(2),
+            "{terminal}: {:?}",
+            unit.usage
+        );
+        assert!(
+            unit.usage
+                .iter()
+                .all(|(.., source)| *source == p::SRC_REPORTED),
+            "{terminal}: {:?}",
+            unit.usage
+        );
+        assert!(unit.unread.is_empty(), "{terminal}: {:?}", unit.unread);
     }
 }
