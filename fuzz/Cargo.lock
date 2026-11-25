@@ -117,7 +117,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 [[package]]
 name = "busbar-artifact-metadata"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=3d4b4dd02df0ad4718d1424840c8b46e18f0ebe5#3d4b4dd02df0ad4718d1424840c8b46e18f0ebe5"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=8c7cba68ccbe80637a5610ec796198a1126de4e2#8c7cba68ccbe80637a5610ec796198a1126de4e2"
 dependencies = [
  "busbar-json",
  "busbar-plugin-abi",
@@ -128,7 +128,7 @@ dependencies = [
 [[package]]
 name = "busbar-contract"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=3d4b4dd02df0ad4718d1424840c8b46e18f0ebe5#3d4b4dd02df0ad4718d1424840c8b46e18f0ebe5"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=8c7cba68ccbe80637a5610ec796198a1126de4e2#8c7cba68ccbe80637a5610ec796198a1126de4e2"
 dependencies = [
  "base64",
  "busbar-artifact-metadata",
@@ -164,7 +164,7 @@ dependencies = [
 [[package]]
 name = "busbar-count"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=3d4b4dd02df0ad4718d1424840c8b46e18f0ebe5#3d4b4dd02df0ad4718d1424840c8b46e18f0ebe5"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=8c7cba68ccbe80637a5610ec796198a1126de4e2#8c7cba68ccbe80637a5610ec796198a1126de4e2"
 dependencies = [
  "serde",
  "sonic-rs",
@@ -173,7 +173,7 @@ dependencies = [
 [[package]]
 name = "busbar-crypto"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=3d4b4dd02df0ad4718d1424840c8b46e18f0ebe5#3d4b4dd02df0ad4718d1424840c8b46e18f0ebe5"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=8c7cba68ccbe80637a5610ec796198a1126de4e2#8c7cba68ccbe80637a5610ec796198a1126de4e2"
 dependencies = [
  "busbar-crypto-backend",
  "zeroize",
@@ -182,7 +182,7 @@ dependencies = [
 [[package]]
 name = "busbar-crypto-backend"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=3d4b4dd02df0ad4718d1424840c8b46e18f0ebe5#3d4b4dd02df0ad4718d1424840c8b46e18f0ebe5"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=8c7cba68ccbe80637a5610ec796198a1126de4e2#8c7cba68ccbe80637a5610ec796198a1126de4e2"
 dependencies = [
  "aws-lc-rs",
  "curve25519-dalek",
@@ -193,7 +193,7 @@ dependencies = [
 [[package]]
 name = "busbar-ffi"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=3d4b4dd02df0ad4718d1424840c8b46e18f0ebe5#3d4b4dd02df0ad4718d1424840c8b46e18f0ebe5"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=8c7cba68ccbe80637a5610ec796198a1126de4e2#8c7cba68ccbe80637a5610ec796198a1126de4e2"
 dependencies = [
  "loom",
  "zerocopy",
@@ -210,7 +210,7 @@ dependencies = [
 [[package]]
 name = "busbar-json"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=3d4b4dd02df0ad4718d1424840c8b46e18f0ebe5#3d4b4dd02df0ad4718d1424840c8b46e18f0ebe5"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=8c7cba68ccbe80637a5610ec796198a1126de4e2#8c7cba68ccbe80637a5610ec796198a1126de4e2"
 dependencies = [
  "busbar-count",
  "memchr",
@@ -242,7 +242,7 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-abi"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=3d4b4dd02df0ad4718d1424840c8b46e18f0ebe5#3d4b4dd02df0ad4718d1424840c8b46e18f0ebe5"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=8c7cba68ccbe80637a5610ec796198a1126de4e2#8c7cba68ccbe80637a5610ec796198a1126de4e2"
 dependencies = [
  "busbar-ffi",
  "busbar-secure",
@@ -253,12 +253,12 @@ dependencies = [
 [[package]]
 name = "busbar-seal"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=3d4b4dd02df0ad4718d1424840c8b46e18f0ebe5#3d4b4dd02df0ad4718d1424840c8b46e18f0ebe5"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=8c7cba68ccbe80637a5610ec796198a1126de4e2#8c7cba68ccbe80637a5610ec796198a1126de4e2"
 
 [[package]]
 name = "busbar-secure"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=3d4b4dd02df0ad4718d1424840c8b46e18f0ebe5#3d4b4dd02df0ad4718d1424840c8b46e18f0ebe5"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=8c7cba68ccbe80637a5610ec796198a1126de4e2#8c7cba68ccbe80637a5610ec796198a1126de4e2"
 dependencies = [
  "zeroize",
 ]
