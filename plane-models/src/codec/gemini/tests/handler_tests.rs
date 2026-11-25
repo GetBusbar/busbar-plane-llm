@@ -916,3 +916,23 @@ fn embeddings_refuse_every_malformed_coordinate_and_recover_usage_independently(
         Some(&VectorData::Float(vec![]))
     );
 }
+
+/// Gemini's `Part` is `inlineData` ({mimeType, data}); a plain transcription request is the audio
+/// part alone, with no directive text the caller never wrote.
+#[test]
+fn transcription_request_is_the_audio_part_alone() {
+    let req = crate::codec::ir::audio::TranscriptionReq {
+        audio: Some(MediaBlob {
+            payload: MediaPayload::B64(base64_encode(b"audio-bytes")),
+            mime_type: "audio/wav".to_owned(),
+            pcm: None,
+        }),
+        ..Default::default()
+    };
+    let v: Value = serde_json::from_slice(&write_transcription_request(&req)).unwrap();
+    assert_eq!(
+        v.pointer("/contents/0/parts").unwrap(),
+        &json!([{"inlineData": {"mimeType": "audio/wav", "data": base64_encode(b"audio-bytes")}}]),
+        "{v}"
+    );
+}

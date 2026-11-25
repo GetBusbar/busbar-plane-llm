@@ -141,3 +141,38 @@ fn format_echo_uses_the_same_bounded_named_fields_as_transcription_decoding() {
         assert_eq!(piece.bytes.as_ref(), expected_body.as_bytes());
     }
 }
+
+/// A Gemini caller's JSON transcription crossing to an OpenAI far end is written as OpenAI's
+/// documented `multipart/form-data` request (`POST /audio/transcriptions`: `file` is a binary part,
+/// `model` a text part), and the head says so: the body is not the caller's JSON, so the caller's
+/// JSON content type must not be written for it.
+#[test]
+fn a_gemini_transcription_reaches_an_openai_far_end_as_multipart_form_data() {
+    let shaping = shaping("openai");
+    let caller: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
+    let body = tree::bytes(&json!({"contents":[{"role":"user","parts":[
+        {"inlineData":{"mimeType":"audio/wav","data":"UklGRg=="}}]}]}));
+    let arrived = arrive(
+        "POST",
+        "/v1beta/models/model:generateContent",
+        caller,
+        &body,
+        &shaping,
+    )
+    .unwrap();
+    let far = build(&Host, &arrived, caller, &shaping, "", "model").unwrap();
+    let content_type = far
+        .fields
+        .iter()
+        .find(|(name, _)| name == "content-type")
+        .map(|(_, value)| String::from_utf8_lossy(value).into_owned())
+        .expect("the far request states a content type");
+    assert!(
+        content_type.starts_with("multipart/form-data; boundary="),
+        "content type {content_type}"
+    );
+    let text = String::from_utf8_lossy(&far.body).into_owned();
+    assert!(text.contains("name=\"file\""), "body {text}");
+    assert!(text.contains("Content-Type: audio/wav"), "body {text}");
+    assert!(text.contains("name=\"model\""), "body {text}");
+}
