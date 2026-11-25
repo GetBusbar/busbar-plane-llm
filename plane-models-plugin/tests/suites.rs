@@ -301,10 +301,11 @@ fn the_image_states_the_tokens_sum_over_its_token_classes() {
 }
 
 /// UNITS-COUNT-DRIFT C1 (A-33a): the admitted image declares the Gemini tool-use prompt count as its
-/// own class `tool_use_prompt_tokens`, and it is the ONE price-optional class (UC_PRICE_OPTIONAL:
-/// metered, unpriced by default); every other declared class stays price-required (fail closed).
+/// own class `tool_use_prompt_tokens`, and it is one of exactly TWO price-optional classes
+/// (UC_PRICE_OPTIONAL: metered, unpriced by default), with Cohere chat `classifications` (PM ruling
+/// C3-COHERE-CLASSIFICATIONS); every other declared class stays price-required (fail closed).
 #[test]
-fn the_image_declares_tool_use_prompt_tokens_as_its_one_price_optional_class() {
+fn the_image_declares_tool_use_prompt_tokens_and_classifications_as_its_price_optional_classes() {
     use busbar_plugin_abi::plane::{tag as t, UsageClassRec, UC_PRICE_OPTIONAL};
     let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
         &busbar_plane_models::PLUGIN,
@@ -334,12 +335,17 @@ fn the_image_declares_tool_use_prompt_tokens_as_its_one_price_optional_class() {
             .any(|(class, _)| class == "tool_use_prompt_tokens"),
         "the tool-use prompt count is a declared class: {classes:?}"
     );
-    let optional: Vec<&str> = classes
+    let mut optional: Vec<&str> = classes
         .iter()
         .filter(|(_, flags)| flags & UC_PRICE_OPTIONAL != 0)
         .map(|(class, _)| class.as_str())
         .collect();
-    assert_eq!(optional, ["tool_use_prompt_tokens"], "{classes:?}");
+    optional.sort_unstable();
+    assert_eq!(
+        optional,
+        ["classifications", "tool_use_prompt_tokens"],
+        "{classes:?}"
+    );
     assert!(
         classes
             .iter()
