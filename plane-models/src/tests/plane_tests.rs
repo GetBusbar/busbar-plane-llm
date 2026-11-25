@@ -470,3 +470,46 @@ fn the_context_length_verdict_is_the_one_that_raises_the_need() {
     );
     assert!(size_need(verdict, class, Some(8192)).is_some());
 }
+
+/// 2A-sec c1 (PLT-LLM row 17): the webhook receiver serves exactly a `PlaneReq.auth` of
+/// `CALLER_SIGNED`. The retired signed-ingress bit (16), the other old mask bits (4, 8, 32), a mix
+/// holding the signed class's bits and every other caller class are refused (the one 401).
+#[test]
+fn the_webhook_receiver_serves_exactly_caller_signed() {
+    use busbar_plugin_abi::types::{Bytes as AbiBytes, Slice, Str};
+    let request = |auth: u32| PlaneReq {
+        route: 0,
+        flags: 0,
+        auth,
+        _r: 0,
+        method: Str::new("POST"),
+        path: Str::new("/v1/llm/webhooks/openai"),
+        query: Str::new(""),
+        headers: Slice::new(&[]),
+        identity: AbiBytes::new(&[]),
+        request_id: 0,
+        carrier: 0,
+        work: Str::new(""),
+        ticket_record: AbiBytes::new(&[]),
+    };
+    assert!(webhook_sender_admitted(&request(plane::CALLER_SIGNED)));
+    for auth in [
+        0,
+        4,
+        8,
+        16,
+        32,
+        plane::CALLER_HOLDER,
+        plane::CALLER_ANYONE,
+        plane::CALLER_PUBLIC,
+        // HOLDER | SIGNED alone is 3, CALLER_SIGNED itself; with the retired bit it is no signature.
+        plane::CALLER_HOLDER | plane::CALLER_SIGNED | 16,
+        plane::CALLER_SIGNED | 4,
+        u32::MAX,
+    ] {
+        assert!(
+            !webhook_sender_admitted(&request(auth)),
+            "auth {auth} is no signed sender and is refused 401"
+        );
+    }
+}
