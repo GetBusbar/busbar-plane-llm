@@ -448,6 +448,7 @@
     ]
   },
   "units": {
+    "per_request": 1,
     "input": 11,
     "output": 7
   },

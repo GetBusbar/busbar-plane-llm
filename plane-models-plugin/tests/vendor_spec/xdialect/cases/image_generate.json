@@ -183,6 +183,7 @@
     }
   ],
   "units": {
+    "per_request": 1,
     "images": 2
   }
 }

@@ -141,6 +141,7 @@
     }
   ],
   "units": {
+    "per_request": 1,
     "input": 18,
     "cache_read": 2,
     "output": 8

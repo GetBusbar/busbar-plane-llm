@@ -375,6 +375,7 @@
     ]
   },
   "units": {
+    "per_request": 1,
     "input": 11,
     "output": 7,
     "cache_write": 5,

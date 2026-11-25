@@ -162,6 +162,7 @@
     }
   ],
   "units": {
+    "per_request": 1,
     "characters": 5
   },
   "set": {

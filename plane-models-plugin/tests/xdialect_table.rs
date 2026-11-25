@@ -177,7 +177,9 @@ const STREAMING_GUIDE_DOC: (&str, &str) = (
 
 /// The audit action a dropped control or member writes (`plane.rs` DROPPED_CONTROL).
 const DROPPED: &str = "egress.control_unrepresentable";
-/// The fee class every opened unit states (`describe.rs` FEE_CLASS): no case's units.
+/// The fee class every billed opened unit states (`describe.rs` FEE_CLASS). A case whose unit carries
+/// the fee states it (`per_request: 1`), judged by the engine against core's `usage.fee_count`, which
+/// charges or refunds it; the plane's run reads it out of both its rows and the case's.
 const FEE_CLASS: &str = "per_request";
 
 // ---------------------------------------------------------------------------------------------------
@@ -2715,7 +2717,14 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
         .filter(|(class, amount)| **amount > 0 && class.as_str() != FEE_CLASS)
         .map(|(k, v)| (k.clone(), *v))
         .collect();
-    let want: BTreeMap<String, u64> = case.read.units_for(u);
+    // The fee a case states is core's to charge or refund (the engine's check 6 judges it against
+    // `usage.fee_count`): out of both sides here, as out of the plane's rows above.
+    let want: BTreeMap<String, u64> = case
+        .read
+        .units_for(u)
+        .into_iter()
+        .filter(|(class, _)| class.as_str() != FEE_CLASS)
+        .collect();
     if usage != want {
         faults.push(fault(
             6,
@@ -2782,7 +2791,7 @@ fn every_cell_holds_in_the_plane() {
     let mut unexpected = Vec::new();
     let mut still_red: BTreeSet<usize> = BTreeSet::new();
     let mut whole: BTreeMap<(String, String, String), String> = BTreeMap::new();
-    let mut bills: BTreeMap<String, Vec<(String, BTreeMap<String, u64>)>> = BTreeMap::new();
+    let mut bills: BTreeMap<String, Vec<(String, String, BTreeMap<String, u64>)>> = BTreeMap::new();
     let mut results: Vec<(&Cell, Vec<Fault>)> = Vec::new();
     for cell in &table.cells {
         let (mut faults, served) = run_cell(&table, cell);
@@ -2810,28 +2819,59 @@ fn every_cell_holds_in_the_plane() {
                     }
                 }
             }
-            bills
-                .entry(twin)
-                .or_default()
-                .push((cell.label(), served.usage));
+            bills.entry(twin).or_default().push((
+                cell.label(),
+                cell.upstream.clone(),
+                served.usage,
+            ));
         }
         results.push((cell, faults));
     }
-    // Billing identity: every pair of one case (whole and stream) bills the same units.
+    // Billing identity: every pair of one case (whole and stream) bills the same units; a class the
+    // case counts per upstream (`units_by_upstream`) only among the pairs with the same upstream.
     for (case, billed) in &bills {
-        if let Some((first_label, first)) = billed.first() {
-            for (label, usage) in billed {
-                if usage != first {
-                    if let Some((_, faults)) = results
-                        .iter_mut()
-                        .find(|(c, _)| c.label() == *label && c.case.starts_with(case.as_str()))
-                    {
-                        faults.push(fault(
-                            6,
-                            format!("billed {usage:?} where {first_label} billed {first:?}"),
-                        ));
-                    }
+        let per_upstream = table
+            .cases
+            .get(case)
+            .map(|c| c.read.byte_classes())
+            .unwrap_or_default();
+        let split = |usage: &BTreeMap<String, u64>| {
+            let (own, rest): (BTreeMap<String, u64>, BTreeMap<String, u64>) = usage
+                .iter()
+                .map(|(class, n)| (class.clone(), *n))
+                .partition(|(class, _)| per_upstream.contains(class));
+            (own, rest)
+        };
+        let Some((first_label, _, first)) = billed.first() else {
+            continue;
+        };
+        let (_, first_rest) = split(first);
+        let mut by_upstream: BTreeMap<&str, (&str, BTreeMap<String, u64>)> = BTreeMap::new();
+        for (label, upstream, usage) in billed {
+            let (own, rest) = split(usage);
+            let mut why = Vec::new();
+            if rest != first_rest {
+                why.push(format!(
+                    "billed {rest:?} where {first_label} billed {first_rest:?}"
+                ));
+            }
+            match by_upstream.get(upstream.as_str()) {
+                None => {
+                    by_upstream.insert(upstream, (label, own));
                 }
+                Some((other, held)) if *held != own => why.push(format!(
+                    "billed {own:?} where {other} billed {held:?} on the same upstream"
+                )),
+                Some(_) => {}
+            }
+            if why.is_empty() {
+                continue;
+            }
+            if let Some((_, faults)) = results
+                .iter_mut()
+                .find(|(c, _)| c.label() == *label && c.case.starts_with(case.as_str()))
+            {
+                faults.extend(why.into_iter().map(|w| fault(6, w)));
             }
         }
     }

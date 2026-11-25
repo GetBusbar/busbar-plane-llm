@@ -157,6 +157,15 @@
     }
   ],
   "units": {
-    "audio_ms": 1000
+    "per_request": 1
+  },
+  "units_by_upstream": {
+    "openai": {
+      "audio_ms": 1000
+    },
+    "gemini": {
+      "input": 11,
+      "output": 7
+    }
   }
 }

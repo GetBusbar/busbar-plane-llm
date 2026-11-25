@@ -151,6 +151,7 @@
     }
   ],
   "units": {
+    "per_request": 1,
     "search_units": 1
   }
 }
