@@ -509,6 +509,12 @@ fn normalize_inner(
         Some(_) => return Err("event is not authoritative final usage"),
         None => root,
     };
+    // Status first: a run still in flight is not final yet, whatever else its snapshot says; only a
+    // terminal snapshot is judged (and, failing a judgement, stated unreadable).
+    match object.get("status").and_then(Node::as_str).as_deref() {
+        Some("completed" | "failed" | "cancelled" | "incomplete" | "budget_exceeded") => {}
+        _ => return Err("run has no authoritative terminal snapshot"),
+    }
     let id = object
         .get("id")
         .and_then(Node::as_str)
@@ -531,10 +537,6 @@ fn normalize_inner(
     }
     if binding.pricing_mode != "standard" && object.get("service_tier").is_none() {
         return Err("nonstandard provider pricing mode is not confirmed");
-    }
-    match object.get("status").and_then(Node::as_str).as_deref() {
-        Some("completed" | "failed" | "cancelled" | "incomplete" | "budget_exceeded") => {}
-        _ => return Err("run has no authoritative terminal snapshot"),
     }
     let usage = object
         .get("usage")
