@@ -3055,3 +3055,99 @@ fn a_stream_with_reported_usage_states_it_unchanged_and_no_usage_unread() {
         assert!(unit.unread.is_empty(), "{terminal}: {:?}", unit.unread);
     }
 }
+
+/// ONE TRANSLATED STREAMED UNIT: an OpenAI chat caller asking a stream, served by an Anthropic member that
+/// sends `frames` as its SSE body, then `terminal` (P_END, or P_ERROR: the transfer was cut). Answers
+/// everything the plane told core, from the arrival to the unit's end.
+fn anthropic_stream_unit(port: &Arc<dyn PlanePort>, frames: &[&[u8]], terminal: u32) -> Told {
+    let mut flight = Flight::open(
+        port,
+        route::CHAT,
+        "POST",
+        "/v1/chat/completions",
+        JSON,
+        br#"{"model":"claude","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+    );
+    assert!(flight.told.forward, "the arrival is forwarded");
+    let mut all = std::mem::take(&mut flight.told);
+    absorb(
+        &mut all,
+        flight.upstream(0, "anthropic", "claude-wire", "an", "{}"),
+    );
+    let mut head = Reply::new();
+    encode_upstream_head(
+        &mut head,
+        200,
+        &pairs(&[("content-type", "text/event-stream")]),
+        None,
+        None,
+    )
+    .expect("a head fits");
+    absorb(&mut all, piece(&mut flight, p::P_HEAD, head.as_bytes()));
+    for frame in frames {
+        absorb(&mut all, piece(&mut flight, p::P_BODY, frame));
+    }
+    let mut payload = Reply::new();
+    if terminal == p::P_ERROR {
+        encode_refusal(
+            &mut payload,
+            503,
+            refused::R_NO_ROUTE,
+            "upstream transfer cut",
+        )
+        .expect("a refusal fits");
+    }
+    absorb(&mut all, piece(&mut flight, terminal, payload.as_bytes()));
+    absorb(&mut all, flight.end());
+    all
+}
+
+/// Anthropic's `message_start`: the input count and the output so far (the final output count rides the
+/// later `message_delta`).
+const ANTHROPIC_START: &[u8] = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-wire\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n";
+const ANTHROPIC_TEXT: &[u8] = b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}\n\n";
+/// A frame naming one key twice: the Anthropic reader refuses it and the translation ends there (the stream
+/// ends interrupted, `stream-translate-abort`); nothing after it is read.
+const ANTHROPIC_DUPLICATE_KEY: &[u8] = b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"lo\"}}\n\n";
+
+/// MONEY, INTERFACE-MOVE row 11 (designer 1A, l2): a CUT metered success states ONE USAGE_UNREAD UR_TRUNCATED
+/// also when part of its usage was read: the rows read stand as stated (input 10, output 1 from
+/// `message_start`), and the mark says the final report (`message_delta`) never came. Partial and unmarked
+/// would be a silent undercharge.
+#[test]
+fn a_stream_cut_after_part_of_its_usage_states_the_rows_read_and_usage_unread_truncated() {
+    let port = port(CANONICAL);
+    let unit = anthropic_stream_unit(&port, &[ANTHROPIC_START, ANTHROPIC_TEXT], p::P_ERROR);
+    assert_eq!(unit.status, Some(200), "delivered");
+    assert_eq!(unit.usage_of("input"), Some(10), "{:?}", unit.usage);
+    assert_eq!(unit.usage_of("output"), Some(1), "{:?}", unit.usage);
+    assert_eq!(unit.usage_of("per_request"), Some(1), "the fee");
+    assert!(
+        unit.usage
+            .iter()
+            .all(|(.., source)| *source == p::SRC_REPORTED),
+        "{:?}",
+        unit.usage
+    );
+    assert_eq!(
+        unit.unread,
+        [p::UR_TRUNCATED],
+        "one USAGE_UNREAD, beside the rows read"
+    );
+}
+
+/// MONEY, INTERFACE-MOVE row 11 (designer 1A, l2): a stream that ended interrupted (its translation stopped
+/// at a frame it could not read: `stream-translate-abort`) before any usage arrived was cut before its usage:
+/// the fee, no usage class, and ONE USAGE_UNREAD UR_TRUNCATED, not UR_UNREADABLE.
+#[test]
+fn a_stream_that_ended_interrupted_before_its_usage_states_usage_unread_truncated() {
+    let port = port(CANONICAL);
+    let unit = anthropic_stream_unit(&port, &[ANTHROPIC_DUPLICATE_KEY], p::P_END);
+    assert_eq!(unit.status, Some(200), "delivered");
+    assert_fee_only(&unit, "an interrupted stream");
+    assert_eq!(
+        unit.unread,
+        [p::UR_TRUNCATED],
+        "one USAGE_UNREAD, truncated, not unreadable"
+    );
+}
