@@ -8,8 +8,9 @@
 //!   plane opens durable work for the run (WORK(WORK_OPEN): its poll target on the ROUTE_RECOVERY route
 //!   and the run's lifetime, [`RUN_LIFETIME_S`]) before any paid send; refused = 503, no dispatch (fail
 //!   closed). The work reference core answers is the RUN ID: core binds the payer to it, the plane never
-//!   sees or states a payer. Then the deferred FORWARD names the model (and, for a continuation, pins the
-//!   original member).
+//!   sees or states a payer. The deferred FORWARD naming the model (and, for a continuation, pinning the
+//!   original member) rides beside the WORK_OPEN: core holds the work until it admits the unit, once, on
+//!   the walk stated before it; the paid send waits for the run id (a member reached first is declined).
 //!   A create the plane will not serve names its model to core first (FORWARD, W_MEMBER, nothing else):
 //!   only a body whose model cannot be read is refused before core judged the model; any other refusal
 //!   is held, every member core admits is declined unsent, and the caller reads it when the walk ends.
@@ -75,6 +76,8 @@ const KEY_INTENT: &str = "in/";
 const SETTLED_TTL_S: u64 = 30 * 24 * 3_600;
 /// The audit action of an answer whose usage could not be settled (outcome `degraded`).
 const USAGE_UNRESOLVED: &str = "interaction.usage_unresolved";
+/// A create whose run core did not record (no WORK reference): no paid send.
+const NO_RUN: &str = "host durable run recovery is required";
 const DELETE_PENDING: &str = "provider deletion outcome requires reconciliation";
 const DELETE_UNAVAILABLE: &str = "could not reserve the original interaction for deletion";
 const DELETED_RECOVERY: &str =
@@ -700,6 +703,9 @@ impl Native {
             content: Content::Untracked,
             state: "live".to_owned(),
         });
+        // The walk rides beside the work: core holds the WORK_OPEN until it admits the unit, and admits it
+        // once, on the walk stated before it. The paid send waits for the run id ([`Native::upstream`]).
+        self.forward(out)?;
         self.stage = Stage::Opening;
         Ok(())
     }
@@ -907,8 +913,14 @@ impl Native {
             {
                 reference
             }
-            // Fail closed: no paid send without a recorded run (core opened nothing to release).
-            _ => return self.answer(out, &unavailable("host durable run recovery is required")),
+            // Fail closed: no paid send without a recorded run (core opened nothing to release). The walk
+            // is already stated (beside the WORK_OPEN), so the refusal is held: every member core admits is
+            // declined unsent and the caller reads it when the walk ends.
+            _ => {
+                self.judged = Some((503, NO_RUN));
+                self.stage = Stage::Refusing;
+                return Ok(());
+            }
         };
         if let Some(record) = self.record.as_mut() {
             reference.clone_into(&mut record.work);
@@ -917,7 +929,8 @@ impl Native {
             put_store(out, &key, &record)?;
         }
         self.work_ref = Some(reference);
-        self.forward(out)
+        self.stage = Stage::Forwarded;
+        Ok(())
     }
 
     /// Refuse a stored operation now; a continuation's refusal waits for core to admit the model it names.
@@ -1147,6 +1160,11 @@ impl Native {
                 && self.stage != Stage::DeleteReady =>
             {
                 Err((503, DELETE_UNAVAILABLE))
+            }
+            // A create's walk is stated beside its WORK_OPEN: until core answered the work with a run id
+            // (`opened`), nothing is sent.
+            None if matches!(self.op, Operation::Create) && self.stage != Stage::Forwarded => {
+                Err((503, NO_RUN))
             }
             None => self.prepare(settings, target).map_err(|why| (400, why)),
         };
