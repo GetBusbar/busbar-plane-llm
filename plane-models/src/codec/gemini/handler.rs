@@ -179,12 +179,8 @@ leaf_op! {
     }
 }
 
-/// The directive texts the transcription writer prepends: the operation (transcribe or translate)
-/// as Gemini's wire states it, which has no other place for it. Named so the reader can skip them
-/// when recovering the caller's own `prompt` (`read_transcription_request`); otherwise a round trip
-/// would mistake the directive for the prompt. A translation to another language than English
-/// names it in the same words; [`LEGACY_TRANSLATE_INSTRUCTION`] is what earlier versions wrote,
-/// still skipped on read.
+/// Synthetic leading directives. The reader recognizes the previous translation spelling for
+/// requests emitted by older versions.
 const TRANSCRIBE_INSTRUCTION: &str = "Transcribe the following audio verbatim.";
 const TRANSLATE_INSTRUCTION: &str = "Translate the following audio into English text.";
 const LEGACY_TRANSLATE_INSTRUCTION: &str = "Translate the following audio to text.";
@@ -214,6 +210,7 @@ pub fn write_transcription_request(r: &crate::codec::ir::audio::TranscriptionReq
         Some(language) => format!("Translate the following audio into {language} text.").into(),
     };
     let mut parts = vec![json!({ (keys::TEXT): instruction })];
+
     if let Some(prompt) = &r.prompt {
         if !prompt.is_empty() {
             parts.push(json!({ (keys::TEXT): prompt }));
