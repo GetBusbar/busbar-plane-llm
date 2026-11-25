@@ -1173,10 +1173,12 @@ fn embeddings_refuse_every_malformed_coordinate_and_recover_usage_independently(
     );
 }
 
-/// Gemini's `Part` is `inlineData` ({mimeType, data}); a plain transcription request is the audio
-/// part alone, with no directive text the caller never wrote.
+/// Gemini's `Part` is `inlineData` ({mimeType, data}). A transcription states its operation on
+/// Gemini's wire as the transcribe directive ahead of the audio, exactly as a translation states
+/// its own (RULED 2A-sec 19:53: the caller said transcribe by its operation; the directive is that
+/// operation on Gemini's wire, the answer 1.5.5 shipped).
 #[test]
-fn transcription_request_is_the_audio_part_alone() {
+fn transcription_request_states_the_transcribe_directive_then_the_inline_data_audio() {
     let req = crate::codec::ir::audio::TranscriptionReq {
         audio: Some(MediaBlob {
             payload: MediaPayload::B64(base64_encode(b"audio-bytes")),
@@ -1188,7 +1190,10 @@ fn transcription_request_is_the_audio_part_alone() {
     let v: Value = serde_json::from_slice(&write_transcription_request(&req)).unwrap();
     assert_eq!(
         v.pointer("/contents/0/parts").unwrap(),
-        &json!([{"inlineData": {"mimeType": "audio/wav", "data": base64_encode(b"audio-bytes")}}]),
+        &json!([
+            {"text": "Transcribe the following audio verbatim."},
+            {"inlineData": {"mimeType": "audio/wav", "data": base64_encode(b"audio-bytes")}}
+        ]),
         "{v}"
     );
 }
