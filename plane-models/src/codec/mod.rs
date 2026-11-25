@@ -205,6 +205,9 @@ pub use ir::wire_shim;
 #[path = "tests/codec_host_tests.rs"]
 mod codec_host_tests;
 #[cfg(test)]
+#[path = "tests/count_drift_tests.rs"]
+mod count_drift_tests;
+#[cfg(test)]
 #[path = "tests/dialect_classify.rs"]
 pub(crate) mod dialect_classify;
 /// This crate's test host (the host and the classifier are dev-only): the codec host a shipped

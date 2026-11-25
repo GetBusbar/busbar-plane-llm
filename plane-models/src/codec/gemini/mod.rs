@@ -1575,6 +1575,10 @@ mod field_carry_tests;
 mod usage_identity_tests;
 
 #[cfg(test)]
+#[path = "tests/tool_use_class_tests.rs"]
+mod tool_use_class_tests;
+
+#[cfg(test)]
 #[path = "tests/float_usage_tests.rs"]
 mod float_usage_tests;
 
