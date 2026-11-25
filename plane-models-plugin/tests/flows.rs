@@ -2583,6 +2583,107 @@ fn a_gemini_sse_stream_failing_after_the_answer_began_is_cut_with_no_end() {
         );
     }
 }
+
+/// XD-PART10: the failing run of e2e_xdialect_llm_part_10 (loop 40817) for a Gemini JSON-array caller
+/// (`:streamGenerateContent` without `alt=sse`; chat_text_array.json states `framing: "json-array"`,
+/// `end: {"close": true}`, `failed: {"cut": true}`). Every far end cut mid-stream, the caller read a
+/// complete chunked body holding a whole array `[..,{"error":{..}}]` ("the caller's stream ends as a
+/// whole stream ends", gemini->{anthropic,bedrock,cohere,gemini,openai,responses}). A streamed far end
+/// is re-framed into the caller's array, and its cut closes that array with the in-band
+/// `google.rpc.Status` element and `]`; the Gemini document names no element a failed stream ends on,
+/// so after those bytes the caller must read no END (core then ends its transfer cut), for a translated
+/// far end (anthropic) and a same-dialect one (gemini) alike.
+#[test]
+fn a_gemini_json_array_stream_failing_after_the_answer_began_is_cut_with_no_end() {
+    let port = port(CANONICAL);
+    let mut head = Reply::new();
+    encode_upstream_head(
+        &mut head,
+        200,
+        &pairs(&[("content-type", "text/event-stream")]),
+        None,
+        None,
+    )
+    .expect("a head fits");
+    let mut refusal = Reply::new();
+    encode_refusal(
+        &mut refusal,
+        502,
+        refused::R_NO_ROUTE,
+        "the upstream failed before its reply ended",
+    )
+    .expect("a refusal fits");
+    let anthropic_opened: &[u8] = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-wire\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}\n\n";
+    let gemini_opened: &[u8] = b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Te\"}]},\"index\":0}],\"modelVersion\":\"ge-m\"}\n\n";
+    for (far, path, member, upstream, opened) in [
+        (
+            "anthropic",
+            "/v1beta/models/claude:streamGenerateContent",
+            "claude-wire",
+            "an",
+            anthropic_opened,
+        ),
+        (
+            "gemini",
+            "/v1beta/models/ge-m:streamGenerateContent",
+            "ge-m",
+            "ge-m",
+            gemini_opened,
+        ),
+    ] {
+        let ctx = format!("gemini json-array caller -> {far}");
+        let mut flight = Flight::open(
+            &port,
+            route::GEMINI_BETA,
+            "POST",
+            path,
+            JSON,
+            br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":64}}"#,
+        );
+        assert!(flight.told.stream && flight.told.forward, "{ctx}");
+        let attempt = flight.upstream(0, far, member, upstream, "{}");
+        assert!(attempt.attempts.is_empty(), "{ctx}: {:?}", attempt.attempts);
+        let mut began = piece(&mut flight, p::P_HEAD, head.as_bytes());
+        let body = piece(&mut flight, p::P_BODY, opened);
+        began.status = began.status.or(body.status);
+        began.headers.extend(body.headers.iter().cloned());
+        assert_eq!(began.status, Some(200), "{ctx}: the caller's answer began");
+        assert!(
+            began
+                .headers
+                .iter()
+                .any(|(name, value)| name.eq_ignore_ascii_case("content-type")
+                    && value.starts_with(b"application/json")),
+            "{ctx}: a caller without `alt=sse` reads a JSON array: {:?}",
+            began.headers
+        );
+        assert!(
+            [began.body.as_slice(), body.body.as_slice()]
+                .concat()
+                .starts_with(b"["),
+            "{ctx}: the array opened ({})",
+            body.text()
+        );
+        assert!(!body.ended, "{ctx}");
+        let failed = piece(&mut flight, p::P_ERROR, refusal.as_bytes());
+        assert!(failed.attempts.is_empty(), "{ctx}: {:?}", failed.attempts);
+        assert!(
+            failed.text().contains("\"error\""),
+            "{ctx}: the caller reads its dialect's in-band failure element ({})",
+            failed.text()
+        );
+        assert!(
+            !failed.ended,
+            "{ctx}: a Gemini array caller's document names no failed ending (its close is its whole ending): no END after the failure ({})",
+            failed.text()
+        );
+        let end = flight.end();
+        assert!(
+            !end.ended,
+            "{ctx}: nothing ends the stream after the failure"
+        );
+    }
+}
 #[test]
 fn a_translated_openai_prompt_snapshot_withdraws_previously_billed_cache_classes() {
     let port = port(CANONICAL);
