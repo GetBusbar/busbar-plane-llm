@@ -1385,10 +1385,44 @@ fn port(settings: &[u8]) -> Arc<dyn PlanePort> {
 struct Flight {
     port: Arc<dyn PlanePort>,
     session: Option<PlaneSession>,
+    /// A native cell's caller-scoped records, as core holds them: core answers the plane's record
+    /// LOOKUPs and conditional COMMITs from it before the plane's next piece (None: not a native cell).
+    records: Option<native::Store>,
 }
 
 impl Flight {
+    /// One piece, then core's answers to every record LOOKUP and COMMIT the plane stated in it, as
+    /// core runs them before it hands the plane anything else.
     fn piece(&mut self, from: u32, flags: u32, bytes: &[u8]) -> Result<Told, String> {
+        let mut told = self.raw_piece(from, flags, bytes)?;
+        let Some(mut store) = self.records.take() else {
+            return Ok(told);
+        };
+        let answered = self.answer_callbacks(&mut store, &mut told);
+        self.records = Some(store);
+        answered.map(|()| told)
+    }
+
+    /// Core answers the plane's record callbacks until it states none; what each answer told core is
+    /// read into `told`.
+    fn answer_callbacks(
+        &mut self,
+        store: &mut native::Store,
+        told: &mut Told,
+    ) -> Result<(), String> {
+        let mut open = std::mem::take(&mut told.native.callbacks);
+        for _ in 0..16 {
+            let Some((flags, reply)) = store.answer(&mut open)? else {
+                return Ok(());
+            };
+            let mut next = self.raw_piece(p::FROM_CORE, flags, reply.as_bytes())?;
+            open = std::mem::take(&mut next.native.callbacks);
+            *told = std::mem::take(told).and(next);
+        }
+        Err("the plane's record callbacks did not finish".to_owned())
+    }
+
+    fn raw_piece(&mut self, from: u32, flags: u32, bytes: &[u8]) -> Result<Told, String> {
         let port = Arc::clone(&self.port);
         let mut told = Told::default();
         let session = self.session.as_mut().expect("the session is open");
@@ -2105,9 +2139,15 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
             )
         }
     };
+    // As the engine's runner reads `owns_record` (`e2e_support/xdialect.rs` `creator_of`): only a
+    // served row's caller created the record it reads; a refused row runs no creating case, so
+    // its key owns nothing and the stored lookup misses (404 not attributable, never the lane).
+    let owns_record =
+        matches!(cell.expect, Expect::Served) && side["owns_record"].as_bool().unwrap_or(false);
     let mut flight = Flight {
         port: Arc::clone(&port),
         session: Some(session),
+        records: native.then(|| native::Store::seeded(owns_record)),
     };
     if native {
         if cell.op == "webhook"
@@ -2121,14 +2161,7 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
                 None,
             );
         }
-        // As the engine's runner reads `owns_record` (`e2e_support/xdialect.rs` `creator_of`): only a
-        // served row's caller created the record it reads; a refused row runs no creating case, so
-        // its key owns nothing and the stored lookup misses (404 not attributable, never the lane).
-        if let Err(why) = native::admit(
-            &mut flight,
-            &mut door,
-            matches!(cell.expect, Expect::Served) && side["owns_record"].as_bool().unwrap_or(false),
-        ) {
+        if let Err(why) = native::admit(&mut flight, &mut door) {
             return (vec![fault(3, why)], None);
         }
         if door.status.is_some() {
