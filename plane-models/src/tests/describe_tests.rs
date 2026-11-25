@@ -607,7 +607,7 @@ fn only_the_input_and_output_token_classes_carry_an_expected_amount() {
 /// core never mounts it.
 #[test]
 fn the_eight_one_shot_endpoints_are_declared() {
-    use crate::route_record::{Admission, Money, Scope};
+    use crate::route_record::{Admission, Callers, Money, Scope};
     let wanted = [
         "/v1/embeddings",
         "/v1/moderations",
@@ -631,6 +631,7 @@ fn the_eight_one_shot_endpoints_are_declared() {
             Admission {
                 scope: Scope::Walk("pool"),
                 money: Money::Unit,
+                callers: Callers::Shared,
             },
             "{path}"
         );
@@ -686,7 +687,7 @@ fn only_the_interactions_routes_keep_state_per_caller() {
 /// no usage and no request fee for a count (`plane_tests`).
 #[test]
 fn the_count_tokens_route_is_declared_beside_messages_and_admitted_as_one() {
-    use crate::route_record::{Admission, Money, Scope};
+    use crate::route_record::{Admission, Callers, Money, Scope};
     let find = |path: &str| {
         ROUTES
             .iter()
@@ -705,6 +706,7 @@ fn the_count_tokens_route_is_declared_beside_messages_and_admitted_as_one() {
         Admission {
             scope: Scope::Walk("pool"),
             money: Money::Unit,
+            callers: Callers::Shared,
         }
     );
     assert_eq!(count.admission, messages.admission);

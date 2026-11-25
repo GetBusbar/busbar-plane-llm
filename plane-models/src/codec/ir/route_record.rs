@@ -16,8 +16,18 @@ const SCOPE_NONE: u32 = 1;
 const SCOPE_WALK: u32 = 2;
 const MONEY_NONE: u32 = 1;
 const MONEY_UNIT: u32 = 2;
-/// No route of this plane keeps state per caller: the callers word is always "shared".
 const CALLERS_SHARED: u32 = 1;
+const CALLERS_DISTINCT: u32 = 2;
+
+/// Whether the route keeps state per caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Callers {
+    /// No state of its own per caller.
+    Shared,
+    /// The caller's own state: core drives a run's durable work and usage custody (WORK,
+    /// OBS_SCOPE, OBSERVE) on the route's DATA unit, for a verified caller only.
+    Distinct,
+}
 
 /// What the key is judged against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +51,7 @@ pub(crate) enum Money {
 pub(crate) struct Admission {
     pub scope: Scope,
     pub money: Money,
+    pub callers: Callers,
 }
 
 impl Admission {
@@ -49,6 +60,7 @@ impl Admission {
         Self {
             scope: Scope::Walk(kind),
             money: Money::Unit,
+            callers: Callers::Shared,
         }
     }
 
@@ -57,6 +69,7 @@ impl Admission {
         Self {
             scope: Scope::Walk(kind),
             money: Money::None,
+            callers: Callers::Shared,
         }
     }
 
@@ -65,6 +78,15 @@ impl Admission {
         Self {
             scope: Scope::None,
             money: Money::None,
+            callers: Callers::Shared,
+        }
+    }
+
+    /// This admission on a route that keeps state per caller.
+    pub(crate) const fn per_caller(self) -> Self {
+        Self {
+            callers: Callers::Distinct,
+            ..self
         }
     }
 
@@ -78,8 +100,12 @@ impl Admission {
             Money::None => MONEY_NONE,
             Money::Unit => MONEY_UNIT,
         };
+        let callers = match self.callers {
+            Callers::Shared => CALLERS_SHARED,
+            Callers::Distinct => CALLERS_DISTINCT,
+        };
         let mut body = Vec::with_capacity(16 + kind.len());
-        for word in [route, scope, money, CALLERS_SHARED] {
+        for word in [route, scope, money, callers] {
             body.extend_from_slice(&word.to_le_bytes());
         }
         body.extend_from_slice(kind.as_bytes());
