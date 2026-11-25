@@ -46,7 +46,8 @@ const COUNT_EXCEPTIONS: &[(&str, &str, &str)] = &[
     (
         "cohere",
         "classifications",
-        "chat billed_units.classifications: 1.5.5 read none (C3)",
+        "chat billed_units.classifications: 1.5.5 read none; its own price-optional class (C3), \
+         unpriced it bills nothing",
     ),
 ];
 

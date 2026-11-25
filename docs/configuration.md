@@ -19,10 +19,11 @@ its tokens the models plane ledgers `search_units` (rerank search units, Anthrop
 duration, in whole milliseconds), one class per Bedrock guardrail policy-unit count
 (`guardrail_*`) and `tool_use_prompt_tokens` (Gemini `usageMetadata.toolUsePromptTokenCount`, the
 server-side tool-use prompt tokens Google reports beside the prompt). None of these counts toward a
-`tokens:` cap. `tool_use_prompt_tokens` is the plane's one PRICE-OPTIONAL class: it is always
-recorded and can be limited and budgeted by count, but a present rate card may leave it unpriced,
-and then it costs nothing; write `units: { tool_use_prompt_tokens: <rate> }` on a lane to charge it.
-Every other class is price-required;
+`tokens:` cap. `tool_use_prompt_tokens` and `classifications` are the plane's two PRICE-OPTIONAL
+classes: each is always recorded and can be limited and budgeted by count, but a present rate card
+may leave it unpriced, and then it costs nothing; write `units: { tool_use_prompt_tokens: <rate> }`
+or `units: { classifications: <rate> }` on a lane to charge it. Every other class is
+price-required;
 every spend figure is DERIVED at read time from exact class counts and the applicable dated rates,
 including fee units. A new card prices subsequent arrivals without repricing earlier usage.
 An attributed backdated amendment corrects only its declared window; `as_of` selects a reproducible
@@ -100,9 +101,12 @@ A rate conversion cannot make these equal: the plane counts the same traffic dif
   metered tokens can differ from 1.5.5 by the gap between Cohere's raw and billed counts. UNPROVEN:
   the size and sign of that gap. The docs do not state which count is larger on which traffic. A
   recorded response that carries both objects would settle it.
-- **Cohere chat `search_units` and `classifications`.** 1.5.5 read `billed_units.search_units` on
-  embed and rerank only, and never read `classifications`. 1.6.0 ledgers both on chat when Cohere
-  reports them. The upgrade writes both units at 0, so the bill is unchanged until you price them.
+- **Cohere chat `search_units`.** 1.5.5 read `billed_units.search_units` on embed and rerank only.
+  1.6.0 also ledgers it on chat when Cohere reports it. The upgrade writes the unit at 0, so the
+  bill is unchanged until you price it.
+- **Cohere chat `classifications`.** 1.5.5 never read `billed_units.classifications`. 1.6.0 counts
+  it on chat as its own price-optional unit `classifications`. It costs nothing until you price it,
+  and a rate card needs no line for it.
 
 ---
 

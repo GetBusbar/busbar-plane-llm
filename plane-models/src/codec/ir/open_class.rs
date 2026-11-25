@@ -27,7 +27,9 @@ pub const TOKEN_CLASSES: [&str; 4] = [
 ];
 
 /// Cohere chat `usage.billed_units.classifications`: the classification units Cohere bills, a
-/// count that is not a token.
+/// count that is not a token. 1.5.5 never read it, so it is declared price-optional
+/// ([`PRICE_OPTIONAL_CLASSES`], PM ruling C3-COHERE-CLASSIFICATIONS): counted and recorded, unpriced
+/// (costs nothing) until an operator rates it.
 pub const CLASSIFICATIONS_CLASS: &str = "classifications";
 
 /// Anthropic `usage.server_tool_use.web_fetch_requests`: the server-side URL fetches a turn made.
@@ -108,8 +110,9 @@ pub(crate) const GUARDRAIL_WORD_POLICY_UNITS_CLASS: &str = "guardrail_word_polic
 pub const TOOL_USE_PROMPT_TOKENS_CLASS: &str = "tool_use_prompt_tokens";
 
 /// The declared classes a present rate card may leave unpriced (UC_PRICE_OPTIONAL): each then costs
-/// nothing. Every other class is price-required.
-pub const PRICE_OPTIONAL_CLASSES: [&str; 1] = [TOOL_USE_PROMPT_TOKENS_CLASS];
+/// nothing. Every other class is price-required. Both are counts 1.5.5 never billed
+/// (UNITS-COUNT-DRIFT C1 and C3).
+pub const PRICE_OPTIONAL_CLASSES: [&str; 2] = [CLASSIFICATIONS_CLASS, TOOL_USE_PROMPT_TOKENS_CLASS];
 
 /// Disjoint Responses cache writes, priced by their own operator-supplied rates.
 pub const CACHE_WRITE_30M_CLASS: &str = "cache_write_30m";
