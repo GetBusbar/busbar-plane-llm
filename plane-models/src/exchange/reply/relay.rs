@@ -521,8 +521,11 @@ impl Relay {
                 // dialect): the answer was interrupted and its final report never came. TRUNCATED, also
                 // beside the rows it read (they stand as stated), never UNREADABLE.
                 unread = Some(super::Unread::Truncated);
-            } else if usage.is_none() {
+            } else if usage.as_ref().is_none_or(reads_nothing) {
                 // It ended and carried no usage: stated, never estimated. No mark after its terminal else.
+                // A Chat finish frame naming no usage is read as an empty report (the far end stated
+                // nothing): it reads nothing, so it is the same unread answer, never a silent zero. A
+                // usage block the far end did send reads its zero counts and is not marked (l3).
                 unread = Some(super::Unread::Absent);
             }
             usage
