@@ -459,6 +459,17 @@ fn put_run_usage(
     Ok(())
 }
 
+/// RED stub (test-only until the fix): the hand-off of a staged statement, one `put` per record, as
+/// every statement path writes today.
+#[cfg(test)]
+fn put_statement(out: &mut impl Writer, staged: &Reply) -> Result<(), Fail> {
+    for record in Records::new(staged.as_bytes()) {
+        let record = record?;
+        out.put(record.tag, record.body)?;
+    }
+    Ok(())
+}
+
 /// The one form of "this usage could not be read" (USAGE_UNREAD, reason UR_UNREADABLE: a terminal
 /// snapshot the plane read whose usage it cannot state): never an estimate, never a zero stated as if
 /// read. UR_TRUNCATED is not this plane's to state for a run: a cut answer leaves the run readable later.

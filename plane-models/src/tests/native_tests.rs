@@ -248,3 +248,75 @@ fn a_format_1_record_with_a_custody_scope_and_no_run_is_not_trusted() {
     value["v"] = json!(1);
     assert!(busbar_contract::json::from_value::<Record>(&value).is_err());
 }
+
+/// A final usage that fails while being stated states NO USAGE row: rows without their RUN_USAGE
+/// would bill the answering request, and the open run would be billed again by its next read. Two
+/// failures after a first class is ready: a later class no plane declares, and a digest the host
+/// cannot take (no crypto service).
+#[test]
+fn a_final_that_fails_while_being_stated_states_no_usage_row() {
+    use busbar_plugin_abi::host::HostFns;
+    static HOST: Host = Host::new(
+        0,
+        HostFns {
+            now: None,
+            mono: None,
+            random: None,
+            crypto: None,
+            log: None,
+            log_level: None,
+            grow: None,
+            deployment: None,
+            service: None,
+        },
+    );
+    let row = |class: u32| Observation {
+        event_key: b"[\"acct\",\"run-1\"]".to_vec(),
+        component: b"prompt".to_vec(),
+        counts: std::collections::BTreeMap::from([(class, busbar_contract::Count::from(1_u64))]),
+        revision: None,
+        evidence: b"protected/ref".to_vec(),
+    };
+    for rows in [vec![row(0), row(u32::MAX)], vec![row(0), row(1)]] {
+        let mut out = Reply::new();
+        assert!(put_run_usage(&HOST, &mut out, "work-1", &rows, b"snapshot").is_err());
+        assert!(
+            out.as_bytes().is_empty(),
+            "nothing may leave before the whole statement is ready ({} bytes left)",
+            out.as_bytes().len()
+        );
+    }
+}
+
+/// A run's statement is one unit: a writer with room for its first record only (or a few bytes more)
+/// gets nothing, never a USAGE row without its RUN_USAGE (that would bill the answering request, and
+/// the run again by its next read); with room for all, every record arrives.
+#[test]
+fn a_statement_that_does_not_fit_leaves_the_answer_byte_identical() {
+    use busbar_plugin_abi::records::{record_size, Fixed};
+    let mut staged = Reply::new();
+    staged
+        .put_pod_tail(
+            tag::USAGE,
+            &UsageRec {
+                amount: 7,
+                scale: 0,
+                source: plane::SRC_REPORTED,
+            },
+            b"input",
+        )
+        .unwrap();
+    staged.put(tag::RUN_USAGE, b"statement").unwrap();
+    let first = record_size(std::mem::size_of::<UsageRec>() + 5).unwrap();
+    for room in [first, first + 8] {
+        let mut backing = vec![0u8; room];
+        let mut out = Fixed::new(&mut backing);
+        assert!(put_statement(&mut out, &staged).is_err(), "{room}");
+        assert_eq!(out.len(), 0, "{room}: nothing left");
+        drop(out);
+        assert!(backing.iter().all(|b| *b == 0), "{room}: byte-identical");
+    }
+    let mut whole = Reply::new();
+    put_statement(&mut whole, &staged).unwrap();
+    assert_eq!(whole.as_bytes(), staged.as_bytes());
+}
