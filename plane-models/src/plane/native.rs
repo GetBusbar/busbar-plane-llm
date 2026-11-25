@@ -89,8 +89,8 @@ pub(crate) const RUN_LIFETIME_S: u32 = 7 * 24 * 3_600;
 const _: () = assert!(RUN_LIFETIME_S >= 1 && RUN_LIFETIME_S <= plane::RUN_LIFETIME_MAX_S);
 /// The record format this plane writes (2: the run id `work`, no custody scope).
 const RECORD_V: u32 = 2;
-/// A WK_REF is at most this many bytes (§12.24).
-const MAX_WORK_REF: usize = 128;
+/// A WK_REF is at most this many bytes (§12.24): core's one bound, `plane::WK_REF_MAX`.
+const MAX_WORK_REF: usize = plane::WK_REF_MAX;
 /// The `Normalized::Pending` reason of a run that has not reached a terminal snapshot: not unresolved,
 /// just not final yet.
 const NOT_TERMINAL: &str = "run has no authoritative terminal snapshot";
