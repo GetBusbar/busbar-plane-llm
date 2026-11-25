@@ -400,6 +400,10 @@ fn after_array_head(mut piece: Piece<'_>, committed: bool) -> Piece<'_> {
 /// The transient reason a far end's reported generation failure is recorded under.
 pub(crate) const FAILED_GENERATION: &str = "upstream-generation-failed";
 
+/// The transient reason a stream the far end cut after its first byte is recorded under, when it
+/// ends on the generic in-band failure bytes (no terminal error was relayed before the cut).
+pub(crate) const MID_STREAM: &str = "mid-stream";
+
 fn pending<'a>() -> Piece<'a> {
     Piece::default()
 }

@@ -754,7 +754,7 @@ impl Relay {
             };
             return Cut {
                 bytes: Some(bytes),
-                reason: "mid-stream",
+                reason: super::MID_STREAM,
                 unread: self.cut_unread(),
                 usage,
                 refund_usage: false,
