@@ -534,24 +534,25 @@ impl Relay {
             // The tap kept only what fit under its cap: what the complete root it projected reports,
             // and nothing else. No usage readable in it is the `truncated` mark, never a floor.
             match self.projected_billing(host) {
-                Some(Billing::Tokens(tokens)) => {
+                (Some(Billing::Tokens(tokens)), recovered) => {
                     let projected = || {
                         self.root_usage
                             .as_ref()
                             .and_then(root_usage::RootUsage::finish)
                             .is_some_and(|root| self.reports_usage(&root))
                     };
-                    // No tap read the capped body (only its projected root was kept): nothing faulted.
-                    if usage_unread(Some(&tokens), None, projected) {
+                    // Usage the tap did not read from the projected root (its reader refused it, or its
+                    // tap faulted) takes no block-present excuse (designer 1A, l8).
+                    if usage_unread(Some(&tokens), recovered, projected) {
                         unread = Some(super::Unread::Truncated);
                     }
                     Some(tokens)
                 }
-                None => {
+                (None, _) => {
                     unread = Some(super::Unread::Truncated);
                     None
                 }
-                other => {
+                (other, _) => {
                     open_billing = other;
                     None
                 }
@@ -559,7 +560,7 @@ impl Relay {
         } else if !self.far_is_stream && !self.nonstream_buf.is_empty() {
             let buf = std::mem::take(&mut self.nonstream_buf);
             if self.chat_usage {
-                let (failed, tapped) = crate::codec::chat_handle::inspect_response_usage(
+                let (failed, tapped, refused) = crate::codec::chat_handle::inspect_response_usage(
                     host,
                     self.ingress,
                     &buf,
@@ -579,11 +580,15 @@ impl Relay {
                         .ok()
                         .flatten()
                         .or_else(|| wire::reported_usage(self.ingress, &buf));
-                    // A faulted tap never takes the block-present excuse (designer 1A, l7).
-                    if usage_unread(usage.as_ref(), tap_fault, || self.reports_usage(&buf)) {
+                    // A faulted tap (designer 1A, l7) or a body its reader refused (l8) never takes the
+                    // block-present excuse: what it gives was recovered, never read.
+                    let recovered = refused || tap_fault.is_some();
+                    if usage_unread(usage.as_ref(), recovered, || self.reports_usage(&buf)) {
                         // A body that ends before its value does was cut before its usage arrived.
                         unread = Some(if cut_short(&buf) {
                             super::Unread::Truncated
+                        } else if refused {
+                            tap_fault.map_or(super::Unread::Decode, super::Unread::from)
                         } else {
                             tap_fault.map_or(super::Unread::Absent, super::Unread::from)
                         });
@@ -595,6 +600,8 @@ impl Relay {
             } else {
                 let tapped = self.handler.extract_usage(host, self.ingress, &buf);
                 tap_fault = tapped.as_ref().err().copied();
+                // Whether the tap READ the answer's usage: any usage given below otherwise was recovered.
+                let read_by_tap = matches!(tapped, Ok(Some(_)));
                 let mut refused_body = false;
                 let usage = tapped.ok().flatten().or_else(|| {
                     match self.handler.read_response(host, &buf) {
@@ -625,7 +632,16 @@ impl Relay {
                 });
                 // A complete answer the operation read that carries no usage and no open billing is unread
                 // too (designer 1A, l4: an embeddings or audio answer without usage): never a silent zero.
-                if usage.is_none() && open_billing.is_none() {
+                // So is one whose usage the tap did not read (a faulted tap, a refused body) and whose
+                // recovered usage reads nothing (designer 1A, l8).
+                let recovered_nothing = |usage: &TokenUsage| !read_by_tap && reads_nothing(usage);
+                let bills_nothing = match (&usage, &open_billing) {
+                    (Some(usage), _) => recovered_nothing(usage),
+                    (None, None) => true,
+                    (None, Some(Billing::Tokens(usage))) => recovered_nothing(usage),
+                    (None, Some(_)) => false,
+                };
+                if bills_nothing {
                     unread = Some(if refused_body && cut_short(&buf) {
                         super::Unread::Truncated
                     } else if refused_body || tap_fault.is_some() {
@@ -905,35 +921,50 @@ impl Relay {
         ambiguous
     }
 
-    /// Recover billing only from a complete, validated root after the wire body exceeded the cap.
-    fn projected_billing(&self, host: &dyn crate::codec::cells::CodecHost) -> Option<Billing> {
-        let scan = self.root_usage.as_ref()?;
-        self.billing_from_projection(host, scan, &scan.finish()?)
+    /// Recover billing only from a complete, validated root after the wire body exceeded the cap. The
+    /// second value says the billing was RECOVERED (see [`Self::billing_from_projection`]).
+    fn projected_billing(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+    ) -> (Option<Billing>, bool) {
+        let Some(scan) = self.root_usage.as_ref() else {
+            return (None, false);
+        };
+        let Some(root) = scan.finish() else {
+            return (None, false);
+        };
+        self.billing_from_projection(host, scan, &root)
     }
 
+    /// The billing a projected root states, and whether it was RECOVERED: the tap did not read it (the
+    /// tap faulted, or the dialect's reader refused the root), so a usage block that reads nothing in it
+    /// takes no block-present excuse (designer 1A, l8).
     fn billing_from_projection(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         scan: &root_usage::RootUsage,
         buf: &[u8],
-    ) -> Option<Billing> {
+    ) -> (Option<Billing>, bool) {
         if self.chat_usage {
-            let (failed, tapped) =
+            let (failed, tapped, refused) =
                 crate::codec::chat_handle::inspect_response_usage(host, self.ingress, buf, |_| {});
             if failed {
-                return None;
+                return (None, false);
             }
-            return tapped
+            let recovered = refused || !matches!(tapped, Ok(Some(_)));
+            let billing = tapped
                 .ok()
                 .flatten()
                 .or_else(|| wire::reported_usage(self.ingress, buf))
                 .map(Billing::Tokens);
+            return (billing, recovered);
         }
         if far_reported_failure(host, self.ingress, buf) {
-            return None;
+            return (None, false);
         }
         let tapped = self.handler.extract_usage(host, self.ingress, buf);
-        tapped
+        let recovered = !matches!(tapped, Ok(Some(_)));
+        let billing = tapped
             .ok()
             .flatten()
             .map(Billing::Tokens)
@@ -949,7 +980,8 @@ impl Relay {
                 } else {
                     wire::reported_usage(self.ingress, buf).map(Billing::Tokens)
                 }
-            })
+            });
+        (billing, recovered)
     }
 
     /// The usage an answer that ended early had incurred: what a stream's readers accumulated; for a
@@ -982,7 +1014,8 @@ impl Relay {
         }
         if let Some(scan) = self.root_usage.as_ref() {
             if let Some(buf) = scan.finish() {
-                return self.billing_from_projection(host, scan, &buf);
+                // A cut answer is marked by its cut (`cut_unread`), whatever it recovered.
+                return self.billing_from_projection(host, scan, &buf).0;
             }
         }
         if self.nonstream_buf_truncated || self.nonstream_buf.is_empty() {
@@ -1084,14 +1117,14 @@ fn cow_or_nothing(out: Cow<'_, [u8]>) -> Fed<'_> {
 /// Whether the answer's usage is unread (designer 1A, l3): none was read, or what was read holds nothing
 /// ([`reads_nothing`]) AND the answer carried no usage block (`block_present`, asked only then). A far end
 /// that REPORTS zero is read: its block's zero rows stand and nothing is marked. That excuse is for a block
-/// the tap READ: a faulted tap (`tap_fault`) never takes it (designer 1A, l7), so usage that reads nothing
-/// beside a tap fault is unread whatever the root scan finds.
+/// the tap READ: usage that was `recovered` (a faulted tap, designer 1A, l7; a body its reader refused, l8)
+/// never takes it, so recovered usage that reads nothing is unread whatever the root scan finds.
 fn usage_unread(
     usage: Option<&TokenUsage>,
-    tap_fault: Option<UsageTapFault>,
+    recovered: bool,
     block_present: impl FnOnce() -> bool,
 ) -> bool {
-    usage.is_none_or(|usage| reads_nothing(usage) && (tap_fault.is_some() || !block_present()))
+    usage.is_none_or(|usage| reads_nothing(usage) && (recovered || !block_present()))
 }
 
 /// Whether `usage` holds nothing the far end stated: no count read (exact or whole), none refused.

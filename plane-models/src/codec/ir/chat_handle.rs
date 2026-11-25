@@ -551,6 +551,8 @@ fn parser_text_or(body: &[u8], refusal: &dyn std::fmt::Debug) -> String {
 
 /// Validate a chat response once, retaining its provider-failure classification and usage tap.
 /// A caller needing output facts observes the same decoded IR before it is released.
+/// The third value is `true` when the dialect's reader REFUSED the body: any usage then given was
+/// recovered from a body the tap did not read (designer 1A, l8), never a block the tap read.
 pub(crate) fn inspect_response_usage(
     host: &dyn crate::codec::cells::CodecHost,
     ingress_protocol: &str,
@@ -559,8 +561,10 @@ pub(crate) fn inspect_response_usage(
 ) -> (
     bool,
     Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault>,
+    bool,
 ) {
     let mut reported_failure = false;
+    let mut refused = false;
     let tapped = (|| {
         use crate::codec::cells::UsageTapFault;
         let Some(p) = super::proto_codec::protocol_for(ingress_protocol) else {
@@ -595,6 +599,7 @@ pub(crate) fn inspect_response_usage(
                 Ok(Some(ir.usage.to_token_usage()))
             }
             Err(e) => {
+                refused = true;
                 reported_failure =
                     e.provider_signal.as_deref() != Some(crate::codec::framework::SIGNAL_IR_PARSE);
                 if let Some(usage) = p.reader().recover_response_usage(&v) {
@@ -610,7 +615,7 @@ pub(crate) fn inspect_response_usage(
             }
         }
     })();
-    (reported_failure, tapped)
+    (reported_failure, tapped, refused)
 }
 
 impl OperationHandler for ChatOperation {
