@@ -742,23 +742,9 @@ impl Llm {
             Ok(lane) => lane,
             Err(why) => return decline(out, plane::FC_PROTOCOL, &why.0),
         };
-        // An ad-hoc route names its provider: a member that is not that provider does not serve this URL.
-        if relay
-            .arrived
-            .adhoc_provider
-            .as_deref()
-            .is_some_and(|named| named != lane.provider)
-        {
-            let model = relay.arrived.model.clone();
-            let refusal = attempt::Answer {
-                status: 400,
-                envelope: relay.arrived.dialect,
-                kind: crate::codec::protocol::KIND_INVALID_REQUEST,
-                message: refuse::model_not_found(&model, None).into(),
-                audit: Some(model.into()),
-            };
-            return self.declined_attempt(&host, relay, &refusal, out);
-        }
+        // An ad-hoc route's provider word is not judged here: `lane.provider` is core's
+        // `Target.upstream`, the walked member's name (the model's own member), never its provider
+        // entry, so no comparison with the path's word can be made by this plane.
         relay.member.clear();
         relay.member.push_str(&lane.provider);
         relay.reply = None;

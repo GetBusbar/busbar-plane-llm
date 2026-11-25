@@ -227,7 +227,6 @@ impl Context {
                 parsed: Some(tree::shared(&request)),
                 path: "/v1/chat/completions".into(),
                 query: None,
-                adhoc_provider: None,
                 path_model: None,
             },
             lane: Lane {

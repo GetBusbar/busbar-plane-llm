@@ -61,9 +61,6 @@ pub struct Declined {
 /// An arrival the plane will serve.
 #[derive(Clone, Debug)]
 pub struct Arrived {
-    /// The provider an ad-hoc route (`/{provider}/{model}/v1/messages`) names; the attempt refuses a
-    /// member that is not this provider. `None` for every other arrival.
-    pub adhoc_provider: Option<String>,
     /// The dialect it speaks.
     pub dialect: &'static str,
     /// The operation it asks for.
@@ -185,7 +182,8 @@ fn content_type(fields: HeadFields<'_>) -> String {
 /// `/{name}/{model}/v1/messages` (an ad-hoc route).
 enum Convenience {
     Named(String),
-    Adhoc(String, String),
+    /// The ad-hoc form's model; its provider word is core's to judge, never this plane's.
+    Adhoc(String),
 }
 
 fn convenience(path: &str) -> Option<Convenience> {
@@ -193,10 +191,9 @@ fn convenience(path: &str) -> Option<Convenience> {
     let segs: Vec<&str> = rest.split('/').collect();
     match segs.as_slice() {
         [name] if !name.is_empty() => Some(Convenience::Named(percent_decode(name))),
-        [provider, model] if !provider.is_empty() && !model.is_empty() => Some(Convenience::Adhoc(
-            percent_decode(provider),
-            percent_decode(model),
-        )),
+        [provider, model] if !provider.is_empty() && !model.is_empty() => {
+            Some(Convenience::Adhoc(percent_decode(model)))
+        }
         _ => None,
     }
 }
@@ -220,20 +217,12 @@ pub fn arrive(
             return Err(method_not_allowed(path));
         }
         let proto = residual("/v1/messages").unwrap_or("");
-        let mut adhoc_provider = None;
+        // The ad-hoc form's provider word is not this plane's to judge: core walks the model's member
+        // and names it, never its provider entry, in `Target.upstream`.
         let hint = match c {
-            Convenience::Named(name) => name,
-            Convenience::Adhoc(provider, model) => {
-                adhoc_provider = Some(provider);
-                model
-            }
+            Convenience::Named(name) | Convenience::Adhoc(name) => name,
         };
-        return body_arrival(proto, path, query, fields, body, BodyModel::Hint(hint)).map(
-            |mut a| {
-                a.adhoc_provider = adhoc_provider;
-                a
-            },
-        );
+        return body_arrival(proto, path, query, fields, body, BodyModel::Hint(hint));
     }
     let Some(proto) = detect(path, fields) else {
         return Err(no_resource(path));
@@ -406,7 +395,6 @@ fn body_arrival(
         parsed,
         path: path.to_string(),
         query: query.map(str::to_string),
-        adhoc_provider: None,
         path_model: None,
     })
 }
@@ -529,7 +517,6 @@ fn path_model_arrival(
         parsed: Some(v),
         path: path.to_string(),
         query: query.map(str::to_string),
-        adhoc_provider: None,
         path_model: Some(facts),
     })
 }

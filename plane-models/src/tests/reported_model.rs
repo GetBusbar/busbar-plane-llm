@@ -47,7 +47,6 @@ fn arrived(dialect: &'static str, asked: &str, stream: bool, json_array: bool) -
         parsed: Some(tree::shared(&request)),
         path: String::new(),
         query: None,
-        adhoc_provider: None,
         path_model: matches!(dialect, "gemini" | "bedrock").then_some(PathModel {
             stream,
             json_array,

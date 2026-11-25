@@ -24,7 +24,6 @@ fn answer<'a>(ingress: &'static str, egress: &'static str, body: &'a [u8]) -> Pi
         parsed: Some(tree::shared(&request)),
         path: "/v2/embed".into(),
         query: None,
-        adhoc_provider: None,
         path_model: None,
     };
     let lane = Lane {

@@ -38,7 +38,6 @@ fn answer<'a>(
         parsed: Some(tree::shared(&request)),
         path: "/v1/chat/completions".into(),
         query: None,
-        adhoc_provider: None,
         path_model: None,
     };
     let lane = Lane {

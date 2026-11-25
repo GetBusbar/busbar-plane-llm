@@ -102,20 +102,17 @@ fn the_named_surface_takes_its_model_from_the_path() {
 }
 
 #[test]
-fn the_adhoc_surface_states_the_provider_its_path_names() {
-    // The door takes the route as asked; the attempt compares the provider (`plane.rs` `upstream_in`).
-    let a = arrive("POST", "/wrong/m/v1/messages", &json(), b"{}", &()).expect("taken as asked");
-    assert_eq!(
-        (a.model.as_str(), a.adhoc_provider.as_deref()),
-        ("m", Some("wrong"))
-    );
-    let a = arrive("POST", "/right/m/v1/messages", &json(), b"{}", &()).expect("taken");
-    assert_eq!(a.adhoc_provider.as_deref(), Some("right"));
-    let a = arrive("POST", "/m/v1/messages", &json(), b"{}", &()).expect("taken");
-    assert_eq!(
-        a.adhoc_provider, None,
-        "the one-segment form names no provider"
-    );
+fn the_adhoc_surface_takes_its_model_from_the_path_whatever_its_provider_word() {
+    // The door takes the route as asked: the provider word is core's to judge, never this plane's
+    // (core's `Target.upstream` names the walked member, not its provider entry).
+    for path in [
+        "/wrong/m/v1/messages",
+        "/right/m/v1/messages",
+        "/m/v1/messages",
+    ] {
+        let a = arrive("POST", path, &json(), b"{}", &()).expect("taken as asked");
+        assert_eq!(a.model, "m", "{path}");
+    }
 }
 
 #[test]
@@ -370,8 +367,8 @@ fn the_adhoc_route_reaches_configured_models_only() {
     );
     assert_eq!(r.status, 404);
 
-    // A wrong provider on a configured model is refused at the attempt, not the door: the plugin flow
-    // test `adhoc_provider_that_does_not_serve_the_model_is_refused_at_the_attempt`.
+    // A provider word on a configured model is taken as asked: the plane cannot judge it (core's
+    // `Target.upstream` names the member, not its provider entry).
     let a = arrive(
         "POST",
         "/wrong-provider/test-model/v1/messages",
@@ -380,7 +377,7 @@ fn the_adhoc_route_reaches_configured_models_only() {
         &catalogue,
     )
     .expect("the door takes the route as asked");
-    assert_eq!(a.adhoc_provider.as_deref(), Some("wrong-provider"));
+    assert_eq!(a.model, "test-model");
 }
 
 /// Rehomes `crates/busbar-llm/src/engine/tests/ingress_integration_tests.rs::test_gemini_path_resolves_model_and_stream`.
