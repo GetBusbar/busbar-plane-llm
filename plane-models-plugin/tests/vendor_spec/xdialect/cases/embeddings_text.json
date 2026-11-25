@@ -248,6 +248,10 @@
       {
         "at": "/body/model",
         "why": "the Gemini writer names the routed model in the body as well as the path"
+      },
+      {
+        "at": "/body/taskType",
+        "why": "the Gemini writer states a Cohere caller's input_type as Gemini's taskType (search_document is RETRIEVAL_DOCUMENT, codec/ir/embeddings.rs GEMINI_COHERE_ROLES)"
       }
     ]
   }
