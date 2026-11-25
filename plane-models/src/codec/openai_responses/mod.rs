@@ -1034,6 +1034,9 @@ pub(super) const ANSWER_DEFAULTS: &[(&str, &str)] = &[
     (keys::TOOLS, "[]"),
     (keys::TOOL_CHOICE, "\"auto\""),
     (keys::PARALLEL_TOOL_CALLS, "true"),
+    // ModelResponseProperties: `temperature` and `top_p` are echoed, both `default: 1`.
+    (keys::TEMPERATURE, "1"),
+    (TOP_P, "1"),
 ];
 
 const RESPONSE_DROPS: &[&str] = &[

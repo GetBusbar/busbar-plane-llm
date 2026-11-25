@@ -865,7 +865,10 @@ fn the_answer_walk_names_only_true_drops_over_the_golden_corpus() {
                         && crate::codec::openai_responses::ANSWER_DEFAULTS
                             .iter()
                             .any(|(k, d)| {
-                                *k == *p && tree::try_read((d).as_bytes()).is_some_and(|d| d == *v)
+                                *k == *p
+                                    && tree::try_read((d).as_bytes()).is_some_and(|d| {
+                                        d == *v || (d.is_number() && d.as_f64() == v.as_f64())
+                                    })
                             })
                 };
                 tree::at(&body, &pointer).is_some_and(|v| !v.is_null() && !echoed(v))

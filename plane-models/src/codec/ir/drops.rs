@@ -984,10 +984,13 @@ impl Carried {
         }
     }
 
-    /// `value`, under `key`, is the default the dialect declares the far end echoes for it.
+    /// `value`, under `key`, is the default the dialect declares the far end echoes for it. A number
+    /// is the default whatever its spelling (`1` and `1.0` are one value).
     fn echoes_default(&self, key: &str, value: &Value) -> bool {
         self.defaults.iter().any(|(k, default)| {
-            *k == key && serde_json::from_str::<Value>(default).is_ok_and(|d| d == *value)
+            *k == key
+                && serde_json::from_str::<Value>(default)
+                    .is_ok_and(|d| d == *value || (d.is_number() && d.as_f64() == value.as_f64()))
         })
     }
 
