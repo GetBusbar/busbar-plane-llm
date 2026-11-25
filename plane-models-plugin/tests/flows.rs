@@ -3323,15 +3323,18 @@ fn a_faulted_non_chat_tap_whose_recovered_usage_reads_nothing_is_unread() {
 }
 
 /// MONEY, INTERFACE-MOVE rows 11 + 20 (designer 1A, l8): a body past the usage tap's cap bills only its
-/// projected root, which the chat reader refuses (it holds no `choices`): its usage is recovered by the
-/// dialect's root scan. When that recovered usage reads nothing (a block naming only its zero total) the
-/// answer is unread: the fee, no usage class and ONE USAGE_UNREAD UR_TRUNCATED, never a silent zero.
+/// projected root, which the chat reader refuses (it holds no `choices`). When the usage member was not
+/// kept whole (here past the projection's cap, so nothing of it is read) the answer is unread: the fee,
+/// no usage class and ONE USAGE_UNREAD UR_TRUNCATED, never a silent zero. A member kept and read whole is
+/// read, not recovered (designer 1A, c1:
+/// [`an_over_cap_chat_answer_whose_kept_usage_member_reads_whole_is_read_not_recovered`]).
 #[test]
 fn a_refused_body_over_the_cap_whose_recovered_usage_reads_nothing_is_unread() {
     let port = port(br#"{"format": 2, "limits": {"request_body_max_bytes": 256}}"#);
     let body = format!(
-        r#"{{"id":"chatcmpl-big","object":"chat.completion","created":0,"model":"gpt-wire","choices":[{{"index":0,"message":{{"role":"assistant","content":"{}"}},"finish_reason":"stop"}}],"usage":{{"total_tokens":0}}}}"#,
-        "x".repeat(2048)
+        r#"{{"id":"chatcmpl-big","object":"chat.completion","created":0,"model":"gpt-wire","choices":[{{"index":0,"message":{{"role":"assistant","content":"{}"}},"finish_reason":"stop"}}],"usage":{{"total_tokens":0,"note":"{}"}}}}"#,
+        "x".repeat(2048),
+        "y".repeat(512)
     );
     let body = body.as_bytes();
     for chunk in [64, 512, body.len()] {
