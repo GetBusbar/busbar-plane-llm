@@ -3269,6 +3269,31 @@ fn a_far_end_that_reports_zero_is_read_its_zero_rows_stand_and_no_usage_unread()
     assert_eq!(unit.usage_of("output"), Some(0), "{:?}", unit.usage);
 }
 
+/// [`ZERO_TOTAL_CHAT`] with one stray closing brace after its root: the usage tap cannot read the body (a
+/// faulted tap, bad JSON), while the dialect's own root scan still finds the usage block naming its zero total.
+const FAULTED_ZERO_TOTAL_CHAT: &[u8] = br#"{"id":"chatcmpl-zero","object":"chat.completion","created":0,"model":"gpt-wire","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}],"usage":{"total_tokens":0}}}"#;
+
+/// MONEY, INTERFACE-MOVE row 11 (designer 1A, l7): a faulted tap never takes l3's block-present excuse. A body
+/// the usage tap could not read states the fee, no usage class and ONE USAGE_UNREAD UR_UNREADABLE, even when
+/// the root scan finds a usage block that reads nothing: only a tap that read the block is excused (l3).
+#[test]
+fn a_faulted_tap_never_takes_the_block_present_excuse() {
+    let port = port(CANONICAL);
+    let body = FAULTED_ZERO_TOTAL_CHAT;
+    for chunk in [1, 7, body.len()] {
+        let ctx = format!("a faulted tap over a zero-total block in {chunk}-byte pieces");
+        let unit = same_dialect_unit(&port, CHAT_UNIT, 200, body, chunk);
+        assert_eq!(unit.status, Some(200), "{ctx}: delivered");
+        assert!(unit.ended, "{ctx}: the caller's answer ended");
+        assert_fee_only(&unit, &ctx);
+        assert_eq!(
+            unit.unread,
+            [p::UR_UNREADABLE],
+            "{ctx}: one USAGE_UNREAD, the faulted tap takes no excuse"
+        );
+    }
+}
+
 /// A complete same-dialect embeddings answer that carries no usage at all.
 const EMBEDDINGS_NO_USAGE: &[u8] = br#"{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.5]}],"model":"gpt-wire"}"#;
 
