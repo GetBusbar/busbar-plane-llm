@@ -3152,6 +3152,76 @@ fn a_stream_that_ended_interrupted_before_its_usage_states_usage_unread_truncate
     );
 }
 
+/// Anthropic's final report and its own terminal: the text block's close, `message_delta` (the final
+/// output count) and `message_stop`.
+const ANTHROPIC_FINAL: &[u8] = b"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":5}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+/// MONEY, INTERFACE-MOVE row 11 (designer 1A, l6 + (b)): source_ended is one fact for every dialect served. An
+/// answer that read rows but whose far end never reached its own terminal (the transfer ended without it) was
+/// interrupted: the rows read stand as stated and ONE USAGE_UNREAD UR_TRUNCATED says the final report never
+/// came. An Anthropic stream that read only `message_start` (input 10, output 1); an OpenAI chat stream that read
+/// its usage chunk but never its `[DONE]`.
+#[test]
+fn an_answer_that_read_rows_but_not_its_far_ends_terminal_states_usage_unread_truncated() {
+    let port = port(CANONICAL);
+    for (ctx, unit, input, output) in [
+        (
+            "anthropic, message_start only",
+            anthropic_stream_unit(&port, &[ANTHROPIC_START, ANTHROPIC_TEXT], p::P_END),
+            10,
+            1,
+        ),
+        (
+            "openai chat, usage read, no [DONE]",
+            same_dialect_stream(&port, &[STREAM_TEXT, STREAM_STOP, STREAM_USAGE], p::P_END),
+            3,
+            2,
+        ),
+    ] {
+        assert_eq!(unit.status, Some(200), "{ctx}: delivered");
+        assert_eq!(
+            unit.usage_of("input"),
+            Some(input),
+            "{ctx}: {:?}",
+            unit.usage
+        );
+        assert_eq!(
+            unit.usage_of("output"),
+            Some(output),
+            "{ctx}: {:?}",
+            unit.usage
+        );
+        assert_eq!(unit.usage_of("per_request"), Some(1), "{ctx}: the fee");
+        assert_eq!(
+            unit.unread,
+            [p::UR_TRUNCATED],
+            "{ctx}: one USAGE_UNREAD, beside the rows read"
+        );
+    }
+}
+
+/// MONEY, INTERFACE-MOVE row 11 (designer 1A, l6 + (a)): no mark after the far end's own terminal, in every
+/// dialect. An Anthropic stream whose `message_stop` was read and whose transfer was cut after it states its
+/// final report (input 10, output 5) and no USAGE_UNREAD, as an OpenAI chat stream cut after its `[DONE]` does.
+#[test]
+fn a_stream_cut_after_its_far_ends_own_terminal_states_no_usage_unread() {
+    let port = port(CANONICAL);
+    let unit = anthropic_stream_unit(
+        &port,
+        &[ANTHROPIC_START, ANTHROPIC_TEXT, ANTHROPIC_FINAL],
+        p::P_ERROR,
+    );
+    assert_eq!(unit.status, Some(200), "delivered");
+    assert_eq!(unit.usage_of("input"), Some(10), "{:?}", unit.usage);
+    assert_eq!(unit.usage_of("output"), Some(5), "{:?}", unit.usage);
+    assert_eq!(unit.usage_of("per_request"), Some(1), "the fee");
+    assert!(
+        unit.unread.is_empty(),
+        "no mark after message_stop: {:?}",
+        unit.unread
+    );
+}
+
 /// A same-dialect chat answer whose far end REPORTS zero in every count it states.
 const ZERO_USAGE_CHAT: &[u8] = br#"{"id":"chatcmpl-zero","object":"chat.completion","created":0,"model":"gpt-wire","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}"#;
 /// A same-dialect chat answer whose far end reports a usage block holding only its zero total (a far end

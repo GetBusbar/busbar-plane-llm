@@ -5006,6 +5006,66 @@ fn same_proto_reads_only_usage_and_failure_frames() {
     }
 }
 
+/// MONEY, INTERFACE-MOVE row 11 (designer 1A, l6): `source_ended` is one fact for every dialect served, same
+/// dialect or translated: false while the far end's stream has not reached its own terminal (an OpenAI Chat
+/// `[DONE]`, a Responses terminal, Anthropic `message_stop`, a Gemini `finishReason`, Cohere `message-end`, the
+/// Bedrock `metadata` that follows `messageStop`), true once it has. An OpenAI Chat stream that carried its
+/// finish and usage chunks but no `[DONE]` has not ended.
+#[test]
+fn every_dialect_reports_source_ended_the_same_single_way() {
+    let events = canonical_text_events("hi");
+    for egress in [
+        "openai",
+        "responses",
+        "anthropic",
+        "gemini",
+        "cohere",
+        "bedrock",
+    ] {
+        let proto = protocol_for(egress).expect("known protocol");
+        let open = encode_ir_events_as_wire(&proto, &events[..4]);
+        let mut whole = encode_ir_events_as_wire(&proto, &events);
+        let ended = if egress == "openai" {
+            let mut ended = whole.clone();
+            ended.extend_from_slice(b"data: [DONE]\n\n");
+            ended
+        } else {
+            std::mem::take(&mut whole)
+        };
+        let ingress = if egress == "openai" {
+            "anthropic"
+        } else {
+            "openai"
+        };
+        let translator = |same: bool| {
+            if same {
+                StreamTranslate::new_same_proto(egress).expect("same-dialect translator")
+            } else {
+                StreamTranslate::new(ingress, egress).expect("translator")
+            }
+        };
+        for same in [true, false] {
+            let ctx = format!("{egress} (same dialect: {same})");
+            for (wire, what) in [
+                (&open, "an open stream"),
+                (&whole, "finish and usage but no [DONE]"),
+            ] {
+                if wire.is_empty() {
+                    continue;
+                }
+                let mut t = translator(same);
+                let _ = t.feed(crate::codec::test_host::HOST, wire);
+                assert!(!t.aborted(), "{ctx}: {what} reads");
+                assert!(!t.source_ended(), "{ctx}: {what} has not ended");
+            }
+            let mut t = translator(same);
+            let _ = t.feed(crate::codec::test_host::HOST, &ended);
+            assert!(!t.aborted(), "{ctx}: the whole stream reads");
+            assert!(t.source_ended(), "{ctx}: ended at its own terminal");
+        }
+    }
+}
+
 /// THE TERMINAL-USAGE FOLD CARRIES THE SUB-BUCKETS, end to end through the translator. The
 /// reader/writer-in-isolation test (`streamed_usage_sub_buckets_are_not_zeroed`) proved both ends
 /// speak `IrUsageDetail`, but the FOLD SEAM between them (`pending_terminal` +
