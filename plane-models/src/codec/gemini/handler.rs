@@ -591,6 +591,11 @@ pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
 #[path = "tests/handler_tests.rs"]
 mod tests;
 
+/// The most containers serde_json reads by default (its recursion limit refuses the 128th): the
+/// depth past which a request reader answers with serde_json's own text. Distinct from the plane's
+/// own bound, [`crate::codec::json::MAX_JSON_DEPTH`] (128), which a document read accepts.
+const SERDE_JSON_DEPTH_LIMIT: usize = 127;
+
 /// Wire to concrete `TranscriptionReq`, shared by the leaf-op handle and the `leaf_codec` read dispatch.
 pub fn read_transcription_request(
     body: &[u8],
@@ -600,7 +605,9 @@ pub fn read_transcription_request(
     // limit, is refused with the parser's own text, as every other request reader answers it (and as
     // this reader did before it read in place, e4e291a3). The tree is built only to name that text.
     let request = match wire::document(body) {
-        Ok(request) if !busbar_contract::json::exceeds_max_depth(body, 127) => request,
+        Ok(request) if !busbar_contract::json::exceeds_max_depth(body, SERDE_JSON_DEPTH_LIMIT) => {
+            request
+        }
         _ => {
             return Err(IngressReject::BadRequest(
                 serde_json::from_slice::<Value>(body).err().map_or_else(
