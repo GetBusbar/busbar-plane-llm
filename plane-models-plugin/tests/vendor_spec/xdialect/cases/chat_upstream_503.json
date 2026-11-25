@@ -339,6 +339,14 @@
         "gemini": "/body/error/message",
         "bedrock": "/body/message",
         "cohere": "/body/message"
+      },
+      "value": {
+        "anthropic": "no upstream is available for this request",
+        "openai": "no upstream is available for this request",
+        "responses": "no upstream is available for this request",
+        "gemini": "no upstream is available for this request",
+        "bedrock": "no upstream is available for this request",
+        "cohere": "no upstream is available for this request"
       }
     }
   ],
