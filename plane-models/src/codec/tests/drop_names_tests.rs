@@ -193,7 +193,7 @@ fn anthropic_control_drop_is_named_by_its_wire_path() {
     control_named(
         "anthropic",
         "responses",
-        json!({"model": "m", "max_tokens": 10, "stop_sequences": ["END"],
+        json!({"model": "m", "max_tokens": 16, "stop_sequences": ["END"],
             "messages": [{"role": "user", "content": "hi"}]}),
         "stop_sequences",
         "stop",

@@ -224,7 +224,7 @@ fn responses_writer_drop_is_on_the_drop_path() {
     let (audited, cap) = translate(
         "anthropic",
         "responses",
-        &json!({"model": "m", "max_tokens": 10, "tool_choice": {"type": "auto"},
+        &json!({"model": "m", "max_tokens": 16, "tool_choice": {"type": "auto"},
             "messages": [{"role": "user", "content": "hi"}]}),
     );
     on_the_drop_path(
