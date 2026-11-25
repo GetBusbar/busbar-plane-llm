@@ -615,18 +615,24 @@ impl Relay {
                         }
                     }
                 });
-                if usage.is_none()
-                    && open_billing.is_none()
-                    && (refused_body || tap_fault.is_some())
-                {
+                // A complete answer the operation read that carries no usage and no open billing is unread
+                // too (designer 1A, l4: an embeddings or audio answer without usage): never a silent zero.
+                if usage.is_none() && open_billing.is_none() {
                     unread = Some(if refused_body && cut_short(&buf) {
                         super::Unread::Truncated
-                    } else {
+                    } else if refused_body || tap_fault.is_some() {
                         tap_fault.map_or(super::Unread::Decode, super::Unread::from)
+                    } else {
+                        super::Unread::Absent
                     });
                 }
                 usage
             }
+        } else if !self.far_is_stream && self.handler.taps_usage() {
+            // An empty 2xx body of an operation whose answer carries its usage: no usage arrived (designer
+            // 1A, l4). Never a silent zero.
+            unread = Some(super::Unread::Absent);
+            None
         } else {
             None
         };
