@@ -4151,6 +4151,8 @@ mod rehomed_metering {
         }
     }
 
+    // `"tool_use"` (quoted) is a tool_use block or stop reason; the bare word also matches the
+    // `server_tool_use` usage member every Anthropic message_start carries.
     #[test]
     fn chat_tool_translation_failure_preserves_same_frame_and_later_settlement() {
         let (arrived, lane) = ask("anthropic", "openai", true);
@@ -4190,7 +4192,7 @@ mod rehomed_metering {
             let text = read.text();
             assert_eq!(text.matches("event: error\n").count(), 1, "{text}");
             assert!(
-                !text.contains("tool_use") && !text.contains("message_stop"),
+                !text.contains("\"tool_use\"") && !text.contains("message_stop"),
                 "{text}"
             );
         }
@@ -4215,12 +4217,13 @@ mod rehomed_metering {
             let text = read.text();
             assert_eq!(text.matches("event: error\n").count(), 1, "{text}");
             assert!(
-                !text.contains("tool_use") && !text.contains("message_stop"),
+                !text.contains("\"tool_use\"") && !text.contains("message_stop"),
                 "{text}"
             );
         }
     }
 
+    // Quoted `"tool_use"`, as above: never the `server_tool_use` usage member.
     #[test]
     fn unfinished_chat_tools_are_discarded_on_eof_upstream_error_and_cut() {
         let (arrived, lane) = ask("anthropic", "openai", true);
@@ -4234,11 +4237,11 @@ mod rehomed_metering {
             Some(Fault::Transient("stream-translate-abort"))
         );
         assert_eq!(eof.tokens(), (7, 3));
-        assert!(!eof.text().contains("tool_use"));
+        assert!(!eof.text().contains("\"tool_use\""));
         let cut = answer(&ctx, 200, SSE_HEAD, &[&pending], true);
         assert_eq!(cut.end().fault, Some(Fault::Transient("mid-stream")));
         assert_eq!(cut.tokens(), (7, 3));
-        assert!(!cut.text().contains("tool_use"));
+        assert!(!cut.text().contains("\"tool_use\""));
         let error = data_frames(&[
             r#"{"error":{"type":"server_error","message":"upstream failed"}}"#,
             "[DONE]",
@@ -4249,7 +4252,7 @@ mod rehomed_metering {
             Some(Fault::Transient("stream-terminal-error"))
         );
         assert_eq!(failed.tokens(), (0, 0));
-        assert!(!failed.text().contains("tool_use"));
+        assert!(!failed.text().contains("\"tool_use\""));
     }
 
     #[test]
