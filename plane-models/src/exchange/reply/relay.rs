@@ -529,7 +529,13 @@ impl Relay {
             // and nothing else. No usage readable in it is the `truncated` mark, never a floor.
             match self.projected_billing(host) {
                 Some(Billing::Tokens(tokens)) => {
-                    if reads_nothing(&tokens) {
+                    let projected = || {
+                        self.root_usage
+                            .as_ref()
+                            .and_then(root_usage::RootUsage::finish)
+                            .is_some_and(|root| self.reports_usage(&root))
+                    };
+                    if usage_unread(Some(&tokens), projected) {
                         unread = Some(super::Unread::Truncated);
                     }
                     Some(tokens)
@@ -566,7 +572,7 @@ impl Relay {
                         .ok()
                         .flatten()
                         .or_else(|| wire::reported_usage(self.ingress, &buf));
-                    if usage.as_ref().is_none_or(reads_nothing) {
+                    if usage_unread(usage.as_ref(), || self.reports_usage(&buf)) {
                         // A body that ends before its value does was cut before its usage arrived.
                         unread = Some(if cut_short(&buf) {
                             super::Unread::Truncated
@@ -979,6 +985,12 @@ impl Relay {
         }
     }
 
+    /// Whether the far end's answer `body` carries its dialect's usage block at its root, read whole, whatever
+    /// counts it names (designer 1A, l3): a far end that REPORTS zero reported its usage.
+    fn reports_usage(&self, body: &[u8]) -> bool {
+        wire::reported_usage(self.ingress, body).is_some()
+    }
+
     /// An image answer whose usage only its op handler reads: OpenAI `usage` (tokens, refusals
     /// included) and Imagen (none). Bedrock image relays keep the dialect's reading.
     fn image_op_reads_usage(&self) -> bool {
@@ -1047,8 +1059,16 @@ fn cow_or_nothing(out: Cow<'_, [u8]>) -> Fed<'_> {
     }
 }
 
+/// Whether the answer's usage is unread (designer 1A, l3): none was read, or what was read holds nothing
+/// ([`reads_nothing`]) AND the answer carried no usage block (`block_present`, asked only then). A far end
+/// that REPORTS zero is read: its block's zero rows stand and nothing is marked.
+fn usage_unread(usage: Option<&TokenUsage>, block_present: impl FnOnce() -> bool) -> bool {
+    usage.is_none_or(|usage| reads_nothing(usage) && !block_present())
+}
+
 /// Whether `usage` holds nothing the far end stated: no count read (exact or whole), none refused.
-/// A reader that found no usage block in an answer that carries one answers this shape.
+/// A reader that found no usage block in an answer answers this shape, and so does a block that names no
+/// count (a far end that leaves its zero counts out): [`usage_unread`] tells them apart.
 fn reads_nothing(usage: &TokenUsage) -> bool {
     usage.refused_counts.is_empty()
         && usage.exact_counts.as_ref().is_none_or(BTreeMap::is_empty)
