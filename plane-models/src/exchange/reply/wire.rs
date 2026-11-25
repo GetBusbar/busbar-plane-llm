@@ -268,7 +268,10 @@ pub fn token_usage_of(usage: &Option<Billing>) -> Option<TokenUsage> {
     }
 }
 
-/// Return the non-token usage counts by open class.
+/// Return the non-token usage counts by open class. A `Billing::Tokens` holds no open class here: its
+/// figures are the unit's usage through [`token_usage_of`] (or the relay's own `usage`), which every
+/// answer-side caller states beside this (designer 1A, l9: an operation reader's Tokens billing is never
+/// dropped silently). `Flat` and `None` count no unit.
 #[must_use]
 pub fn open_units_of(usage: &Option<Billing>) -> BTreeMap<String, u64> {
     use crate::codec::ir::open_class::{add, AUDIO_MS_CLASS, CHARACTERS_CLASS, IMAGES_CLASS};

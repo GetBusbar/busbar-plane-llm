@@ -605,10 +605,16 @@ impl Relay {
                 let mut refused_body = false;
                 let usage = tapped.ok().flatten().or_else(|| {
                     match self.handler.read_response(host, &buf) {
-                        Ok(read) => {
-                            open_billing = read.billing();
-                            None
-                        }
+                        // Designer 1A, l9: the operation reader's Tokens billing is the unit's usage
+                        // under the same rule (rows read stand; reading nothing is marked below), never
+                        // parked where `open_units_of` drops it.
+                        Ok(read) => match read.billing() {
+                            Some(Billing::Tokens(tokens)) => Some(tokens),
+                            billing => {
+                                open_billing = billing;
+                                None
+                            }
+                        },
 
                         Err(_) if self.image_usage => {
                             // The op reader refused the body: the tap's decode fault, whether
