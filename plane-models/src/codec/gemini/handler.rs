@@ -167,10 +167,10 @@ leaf_op! {
     }
 }
 
-/// The synthetic directive texts the reader skips when recovering the caller's own `prompt`
-/// (`read_transcription_request`); otherwise a round trip would mistake the directive for the prompt.
-/// The writer states only [`TRANSLATE_INSTRUCTION`]; [`TRANSCRIBE_INSTRUCTION`] is what earlier
-/// busbar versions wrote, still skipped on read.
+/// The two directive texts the transcription writer prepends: the operation (transcribe or
+/// translate) as Gemini's wire states it, which has no other place for it. Named so the reader can
+/// skip them when recovering the caller's own `prompt` (`read_transcription_request`); otherwise a
+/// round trip would mistake the directive for the prompt.
 const TRANSCRIBE_INSTRUCTION: &str = "Transcribe the following audio verbatim.";
 const TRANSLATE_INSTRUCTION: &str = "Translate the following audio to text.";
 
@@ -184,20 +184,21 @@ fn b64_payload(payload: &MediaPayload) -> std::borrow::Cow<'_, str> {
 }
 
 /// IR to Gemini transcription request wire ([`GeminiTranscription::write_request`]): Gemini's
-/// `GenerateContentRequest` with one user `Content` whose `Part`s are the audio as `inlineData`
-/// (`{mimeType, data}`, the discovery document's spelling) and nothing the caller did not say. A
-/// translation is the one request that states a directive (it has no other place on Gemini's wire);
-/// the caller's own `prompt` is a text part ahead of the audio.
+/// `GenerateContentRequest` with one user `Content` whose `Part`s are the operation's directive
+/// (transcribe or translate), the caller's own `prompt` as a text part, then the audio as
+/// `inlineData` (`{mimeType, data}`, the discovery document's spelling).
 pub fn write_transcription_request(r: &crate::codec::ir::audio::TranscriptionReq) -> Bytes {
     let (mime, data) = match &r.audio {
         Some(blob) => (blob.mime_type.as_str(), b64_payload(&blob.payload)),
         None => ("", std::borrow::Cow::Borrowed("")),
     };
 
-    let mut parts = Vec::new();
-    if r.target_language.is_some() {
-        parts.push(json!({ (keys::TEXT): TRANSLATE_INSTRUCTION }));
-    }
+    let instruction = if r.target_language.is_some() {
+        TRANSLATE_INSTRUCTION
+    } else {
+        TRANSCRIBE_INSTRUCTION
+    };
+    let mut parts = vec![json!({ (keys::TEXT): instruction })];
     if let Some(prompt) = &r.prompt {
         if !prompt.is_empty() {
             parts.push(json!({ (keys::TEXT): prompt }));

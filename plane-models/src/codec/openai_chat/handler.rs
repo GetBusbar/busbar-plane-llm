@@ -222,6 +222,26 @@ fn part_carries_delimiter(part: &[u8], boundary: &str) -> bool {
             .any(|(i, &b)| b == b'\n' && delimiter_at(&part[i + 1..]))
 }
 
+/// The extension OpenAI reads a transcription upload's format from, by the part's stated audio
+/// type (`/audio/transcriptions` `file`: flac, mp3, mp4, mpeg, mpga, m4a, ogg, wav, webm); `None` for
+/// a type with no listed extension, which keeps the bare name.
+fn transcription_file_extension(mime: &str) -> Option<&'static str> {
+    let essence = mime.split(';').next().unwrap_or_default().trim();
+    let mut buf = [0u8; super::ASCII_LOWER_MAX];
+    match super::ascii_lower(essence, &mut buf)? {
+        "audio/flac" | "audio/x-flac" => Some("flac"),
+        keys::AUDIO_MPEG | "audio/mp3" | "audio/mpeg3" | "audio/x-mpeg-3" | "audio/mpga" => {
+            Some("mp3")
+        }
+        "audio/mp4" => Some("mp4"),
+        "audio/m4a" | "audio/x-m4a" => Some("m4a"),
+        "audio/ogg" | "audio/opus" => Some("ogg"),
+        super::AUDIO_WAV | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => Some(keys::WAV),
+        "audio/webm" => Some("webm"),
+        _ => None,
+    }
+}
+
 /// Append a part's opening lines up to its closing name quote:
 /// `--{boundary}\r\nContent-Disposition: form-data; name="{name}"`.
 fn push_part_head(out: &mut Vec<u8>, boundary: &str, name: &str) {
@@ -299,7 +319,15 @@ pub fn write_transcription_request(r: &TranscriptionReq) -> Bytes {
             return Bytes::new();
         }
         push_part_head(&mut out, boundary, "file");
-        out.extend_from_slice(b"; filename=\"audio\"\r\nContent-Type: ");
+        // RULED 2A-sec 19:53 (4): a written form has no caller filename (a caller's own one is
+        // relayed unchanged on the same-dialect path), so the part is named `audio` with the
+        // stated type's extension, from which OpenAI reads the upload's format.
+        out.extend_from_slice(b"; filename=\"audio");
+        if let Some(extension) = transcription_file_extension(&safe_mime) {
+            out.push(b'.');
+            out.extend_from_slice(extension.as_bytes());
+        }
+        out.extend_from_slice(b"\"\r\nContent-Type: ");
         out.extend_from_slice(safe_mime.as_bytes());
         out.extend_from_slice(b"\r\n\r\n");
         out.extend_from_slice(&bytes);
