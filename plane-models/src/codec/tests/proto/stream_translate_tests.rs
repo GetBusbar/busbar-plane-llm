@@ -988,9 +988,10 @@ fn a2_cross_protocol_cache_creation_included_in_prompt_total() {
     assert_eq!(ir.usage.billable_tokens(), 76);
 }
 
-/// (f) UNDERFLOW edge case: a hostile/odd upstream where cached > prompt must NOT underflow.
+/// (f) UNDERFLOW edge case: a hostile/odd upstream where cached > prompt must NOT underflow, and an
+/// OpenAI Chat answer stating more cached reads than its prompt has its input side refused.
 #[test]
-fn a2_cached_exceeds_prompt_saturates_to_zero() {
+fn a2_cached_exceeds_prompt_never_underflows_and_refuses_the_chat_input_side() {
     use crate::common::tree::json;
 
     let p = protocol_for("openai").unwrap();
