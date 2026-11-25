@@ -195,10 +195,9 @@ fn b64_payload(payload: &MediaPayload) -> std::borrow::Cow<'_, str> {
 }
 
 /// IR to Gemini transcription request wire ([`GeminiTranscription::write_request`]): Gemini's
-/// `GenerateContentRequest` with one user `Content` whose `Part`s are the audio as `inlineData`
-/// (`{mimeType, data}`, the discovery document's spelling) and nothing the caller did not say. A
-/// translation is the one request that states a directive (it has no other place on Gemini's wire);
-/// the caller's own `prompt` is a text part ahead of the audio.
+/// `GenerateContentRequest` with one user `Content` whose `Part`s are the operation's directive
+/// (transcribe or translate), the caller's own `prompt` as a text part, then the audio as
+/// `inlineData` (`{mimeType, data}`, the discovery document's spelling).
 pub fn write_transcription_request(r: &crate::codec::ir::audio::TranscriptionReq) -> Bytes {
     let (mime, data) = match &r.audio {
         Some(blob) => (blob.mime_type.as_str(), b64_payload(&blob.payload)),
