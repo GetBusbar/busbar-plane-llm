@@ -3198,3 +3198,37 @@ fn a_far_end_that_reports_zero_is_read_its_zero_rows_stand_and_no_usage_unread()
     assert_eq!(unit.usage_of("input"), Some(0), "{:?}", unit.usage);
     assert_eq!(unit.usage_of("output"), Some(0), "{:?}", unit.usage);
 }
+
+/// A complete same-dialect embeddings answer that carries no usage at all.
+const EMBEDDINGS_NO_USAGE: &[u8] = br#"{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.5]}],"model":"gpt-wire"}"#;
+
+/// MONEY, INTERFACE-MOVE row 11 (designer 1A, l4): a complete metered success whose operation answer carries
+/// no usage and no open billing (an embeddings answer without `usage`, as Bedrock's and some audio answers
+/// are; an empty 2xx body) states the fee, no usage class and ONE USAGE_UNREAD UR_UNREADABLE: never a silent
+/// zero.
+#[test]
+fn a_complete_answer_that_carries_no_usage_states_usage_unread_unreadable() {
+    let port = port(CANONICAL);
+    for (unit_route, body) in [
+        (EMBEDDINGS_UNIT, EMBEDDINGS_NO_USAGE),
+        (EMBEDDINGS_UNIT, b"".as_slice()),
+        (CHAT_UNIT, b"".as_slice()),
+    ] {
+        for chunk in [1, 7, body.len()] {
+            let ctx = format!(
+                "{} {} in {chunk}-byte pieces",
+                unit_route.1,
+                String::from_utf8_lossy(body)
+            );
+            let unit = same_dialect_unit(&port, unit_route, 200, body, chunk);
+            assert_eq!(unit.status, Some(200), "{ctx}: delivered");
+            assert!(unit.ended, "{ctx}: the caller's answer ended");
+            assert_fee_only(&unit, &ctx);
+            assert_eq!(
+                unit.unread,
+                [p::UR_UNREADABLE],
+                "{ctx}: one USAGE_UNREAD, never a silent zero"
+            );
+        }
+    }
+}
