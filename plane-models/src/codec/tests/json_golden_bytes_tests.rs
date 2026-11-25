@@ -147,17 +147,22 @@ fn the_contract_hand_off_keeps_the_bytes_both_ways() {
     }
 }
 
-/// REVIEW-A B1: the duplicate-name check refuses the 128th container, as serde_json's recursion
-/// limit does today; the flip keeps it with the plane's own bound.
+/// REVIEW-A B1, as changed on purpose by 5135bd89 (the duplicate-name check honours the documented
+/// nesting bound): it accepts the plane's own bound, [`MAX_JSON_DEPTH`] (128) containers, the same
+/// as a value read above, and refuses the 129th and beyond.
 #[test]
-fn the_duplicate_name_check_accepts_depth_127_and_refuses_128_and_beyond() {
+fn the_duplicate_name_check_accepts_depth_128_and_refuses_129_and_beyond() {
+    assert_eq!(MAX_JSON_DEPTH, 128);
     assert!(validate_unique_json(nested(127).as_bytes()).is_ok());
-    assert!(validate_unique_json(nested(128).as_bytes()).is_err());
+    assert!(validate_unique_json(nested(128).as_bytes()).is_ok());
     assert!(validate_unique_json(nested(129).as_bytes()).is_err());
-    let objects = format!("{}{{\"a\":1}}{}", "[".repeat(126), "]".repeat(126));
-    assert!(validate_unique_json(objects.as_bytes()).is_ok());
+    assert!(validate_unique_json(nested(10_000).as_bytes()).is_err());
     let objects = format!("{}{{\"a\":1}}{}", "[".repeat(127), "]".repeat(127));
+    assert!(validate_unique_json(objects.as_bytes()).is_ok());
+    let objects = format!("{}{{\"a\":1}}{}", "[".repeat(128), "]".repeat(128));
     assert!(validate_unique_json(objects.as_bytes()).is_err());
+    let repeated = format!("{}{{\"a\":1,\"a\":2}}{}", "[".repeat(127), "]".repeat(127));
+    assert!(validate_unique_json(repeated.as_bytes()).is_err());
 }
 
 /// REVIEW-B B2: a stream aborts on a frame the duplicate-name check refuses as data (a repeated
@@ -168,7 +173,7 @@ fn the_duplicate_name_check_tells_a_repeated_name_from_a_malformed_frame() {
     assert!(refused(br#"{"type":"a","type":"b"}"#).is_data());
     assert!(refused(br#"{"x":{"k":1,"k":2}}"#).is_data());
     assert!(!refused(b"{\"type\":\"\xff\"}").is_data());
-    assert!(!refused(nested(128).as_bytes()).is_data());
+    assert!(!refused(nested(129).as_bytes()).is_data());
     assert!(!refused(br#"{"type":}"#).is_data());
     assert!(!refused(br#"{"type":"a"} x"#).is_data());
     assert!(!refused(br#"{"type":"#).is_data());
