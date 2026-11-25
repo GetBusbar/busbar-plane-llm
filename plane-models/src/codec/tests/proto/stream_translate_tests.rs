@@ -1006,7 +1006,21 @@ fn a2_cached_exceeds_prompt_saturates_to_zero() {
         ir.usage.input_tokens, 0,
         "saturating_sub clamps to 0, no underflow"
     );
-    assert_eq!(ir.usage.cache_read_input_tokens, Some(50));
+    // Cached reads above the stated prompt are a provider accounting error: the input side is
+    // refused, never ledgered as more cache reads than the prompt (4fbce153,
+    // openai_cache_reads_plus_writes_over_total_refuse).
+    assert_eq!(ir.usage.cache_read_input_tokens, None);
+    assert!(ir.usage.detail.token_count_refusals.input);
+    assert!(ir.usage.detail.token_count_refusals.cache_read);
+    assert!(
+        ir.usage
+            .detail
+            .refused_counts
+            .iter()
+            .any(|r| r.contains("cached + cache-write tokens exceed the prompt total")),
+        "{:?}",
+        ir.usage.detail.refused_counts
+    );
 
     let pg = protocol_for("gemini").unwrap();
     let gnative = native_response_with_usage(
