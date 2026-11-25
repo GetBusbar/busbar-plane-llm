@@ -596,9 +596,20 @@ pub fn read_transcription_request(
     body: &[u8],
     _content_type: &str,
 ) -> Result<crate::codec::ir::audio::TranscriptionReq, IngressReject> {
-    let request = wire::document(body).map_err(|e| {
-        IngressReject::BadRequest(format!("invalid Gemini transcription body: {e:?}"))
-    })?;
+    // A body that is not one readable document, or that nests past serde_json's default recursion
+    // limit, is refused with the parser's own text, as every other request reader answers it (and as
+    // this reader did before it read in place, e4e291a3). The tree is built only to name that text.
+    let request = match wire::document(body) {
+        Ok(request) if !busbar_contract::json::exceeds_max_depth(body, 127) => request,
+        _ => {
+            return Err(IngressReject::BadRequest(
+                serde_json::from_slice::<Value>(body).err().map_or_else(
+                    || "invalid Gemini transcription body".to_owned(),
+                    |e| e.to_string(),
+                ),
+            ))
+        }
+    };
     let mut audio = None;
     let mut prompt: Option<String> = None;
     let mut target_language = None;
