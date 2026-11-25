@@ -28,6 +28,7 @@ fn arrived(dialect: &'static str) -> Arrived {
         parsed: Some(tree::shared(&request)),
         path: String::new(),
         query: None,
+        adhoc_provider: None,
         path_model: None,
     }
 }

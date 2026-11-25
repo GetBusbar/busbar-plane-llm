@@ -603,8 +603,8 @@ impl Llm {
         // The ad-hoc route's provider word, stated as the walk's provider constraint (W_PROVIDER, plane revision
         // 3; 2A-sec RULING S-LLM-PROVIDER-MISMATCH): core walks only the members that provider serves and refuses
         // a provider none of them is served by before any dial. This plane judges no word.
-        if let Some(provider) = arrive::adhoc_provider(&arrived.path) {
-            out.put_fact_text(plane::W_PROVIDER, &provider)?;
+        if let Some(provider) = &arrived.adhoc_provider {
+            out.put_fact_text(plane::W_PROVIDER, provider)?;
         }
         out.put_fact_text(crate::describe::FACT_INGRESS, arrived.dialect)?;
         out.put_fact_text(crate::describe::FACT_OP, arrived.operation.name())?;

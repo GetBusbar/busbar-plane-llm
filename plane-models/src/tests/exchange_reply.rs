@@ -723,6 +723,7 @@ fn arrival(dialect: &'static str, stream: bool) -> Arrived {
         parsed: Some(tree::shared(&body)),
         path: "/v1/chat/completions".to_string(),
         query: None,
+        adhoc_provider: None,
         path_model: None,
     }
 }
@@ -1615,6 +1616,7 @@ mod rehomed_answers {
             parsed: Some(tree::shared(&request)),
             path: String::new(),
             query: None,
+            adhoc_provider: None,
             path_model: matches!(dialect, "gemini" | "bedrock").then_some(PathModel {
                 stream,
                 json_array,
@@ -3920,6 +3922,7 @@ mod rehomed_metering {
             parsed: request.as_ref().map(tree::shared),
             path: String::new(),
             query: None,
+            adhoc_provider: None,
             path_model: matches!(dialect, "gemini" | "bedrock").then_some(PathModel {
                 stream,
                 json_array,

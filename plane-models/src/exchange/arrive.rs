@@ -61,6 +61,10 @@ pub struct Declined {
 /// An arrival the plane will serve.
 #[derive(Clone, Debug)]
 pub struct Arrived {
+    /// The provider word an ad-hoc route (`/{provider}/{model}/v1/messages`) names, read where its path is
+    /// first parsed: the FORWARD states it to core as the walk's provider constraint (W_PROVIDER, plane
+    /// revision 3), and core walks only that provider's members. `None` for every other arrival.
+    pub adhoc_provider: Option<String>,
     /// The dialect it speaks.
     pub dialect: &'static str,
     /// The operation it asks for.
@@ -183,7 +187,7 @@ fn content_type(fields: HeadFields<'_>) -> String {
 enum Convenience {
     Named(String),
     /// The ad-hoc form's model and the provider word its path names. The plane judges no word: it states
-    /// it to core as the walk's provider constraint ([`adhoc_provider`], W_PROVIDER), and core walks only
+    /// it to core as the walk's provider constraint ([`Arrived::adhoc_provider`], W_PROVIDER), and core walks only
     /// the members that provider serves.
     Adhoc {
         provider: String,
@@ -206,16 +210,6 @@ fn convenience(path: &str) -> Option<Convenience> {
     }
 }
 
-/// The provider word an ad-hoc route's path (`/{provider}/{model}/v1/messages`) names, percent-decoded:
-/// what the FORWARD states as W_PROVIDER (plane revision 3, 2A-sec RULING S-LLM-PROVIDER-MISMATCH). `None`
-/// for every other path.
-pub fn adhoc_provider(path: &str) -> Option<String> {
-    match convenience(path)? {
-        Convenience::Adhoc { provider, .. } => Some(provider),
-        Convenience::Named(_) => None,
-    }
-}
-
 /// Read one arrival. `method` is the request method, `target` the request target (path and query),
 /// `fields` its head fields, `body` the whole body.
 pub fn arrive(
@@ -235,12 +229,18 @@ pub fn arrive(
             return Err(method_not_allowed(path));
         }
         let proto = residual("/v1/messages").unwrap_or("");
-        // The ad-hoc form's provider word is not this plane's to judge: the FORWARD states it to core
-        // (W_PROVIDER, [`adhoc_provider`]), whose walk takes only that provider's members.
-        let hint = match c {
-            Convenience::Named(name) | Convenience::Adhoc { model: name, .. } => name,
+        // The ad-hoc form's provider word is not this plane's to judge: it is kept on the arrival, and the
+        // FORWARD states it to core (W_PROVIDER), whose walk takes only that provider's members.
+        let (hint, adhoc_provider) = match c {
+            Convenience::Named(name) => (name, None),
+            Convenience::Adhoc { provider, model } => (model, Some(provider)),
         };
-        return body_arrival(proto, path, query, fields, body, BodyModel::Hint(hint));
+        return body_arrival(proto, path, query, fields, body, BodyModel::Hint(hint)).map(
+            |mut arrived| {
+                arrived.adhoc_provider = adhoc_provider;
+                arrived
+            },
+        );
     }
     let Some(proto) = detect(path, fields) else {
         return Err(no_resource(path));
@@ -413,6 +413,7 @@ fn body_arrival(
         parsed,
         path: path.to_string(),
         query: query.map(str::to_string),
+        adhoc_provider: None,
         path_model: None,
     })
 }
@@ -535,6 +536,7 @@ fn path_model_arrival(
         parsed: Some(v),
         path: path.to_string(),
         query: query.map(str::to_string),
+        adhoc_provider: None,
         path_model: Some(facts),
     })
 }

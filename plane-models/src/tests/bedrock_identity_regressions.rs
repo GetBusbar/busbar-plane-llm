@@ -419,6 +419,7 @@ fn native_images_and_citation_responses_retain_literal_bytes() {
             parsed: Some(tree::shared(&json!({}))),
             path: "/model/model/converse".into(),
             query: None,
+            adhoc_provider: None,
             path_model: None,
         };
         let lane = Lane {
