@@ -167,9 +167,10 @@ leaf_op! {
     }
 }
 
-/// The two synthetic directive texts the transcription writer prepends, named so the reader can
-/// skip them when recovering the caller's own `prompt` (`read_transcription_request`); otherwise a
-/// round trip would mistake the directive for the prompt.
+/// The synthetic directive texts the reader skips when recovering the caller's own `prompt`
+/// (`read_transcription_request`); otherwise a round trip would mistake the directive for the prompt.
+/// The writer states only [`TRANSLATE_INSTRUCTION`]; [`TRANSCRIBE_INSTRUCTION`] is what earlier
+/// busbar versions wrote, still skipped on read.
 const TRANSCRIBE_INSTRUCTION: &str = "Transcribe the following audio verbatim.";
 const TRANSLATE_INSTRUCTION: &str = "Translate the following audio to text.";
 
@@ -182,28 +183,27 @@ fn b64_payload(payload: &MediaPayload) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// IR to Gemini transcription request wire ([`GeminiTranscription::write_request`]).
+/// IR to Gemini transcription request wire ([`GeminiTranscription::write_request`]): Gemini's
+/// `GenerateContentRequest` with one user `Content` whose `Part`s are the audio as `inlineData`
+/// (`{mimeType, data}`, the discovery document's spelling) and nothing the caller did not say. A
+/// translation is the one request that states a directive (it has no other place on Gemini's wire);
+/// the caller's own `prompt` is a text part ahead of the audio.
 pub fn write_transcription_request(r: &crate::codec::ir::audio::TranscriptionReq) -> Bytes {
     let (mime, data) = match &r.audio {
         Some(blob) => (blob.mime_type.as_str(), b64_payload(&blob.payload)),
         None => ("", std::borrow::Cow::Borrowed("")),
     };
 
-    let instruction = if r.target_language.is_some() {
-        TRANSLATE_INSTRUCTION
-    } else {
-        TRANSCRIBE_INSTRUCTION
-    };
-    let mut parts = vec![json!({ (keys::TEXT): instruction })];
-
+    let mut parts = Vec::new();
+    if r.target_language.is_some() {
+        parts.push(json!({ (keys::TEXT): TRANSLATE_INSTRUCTION }));
+    }
     if let Some(prompt) = &r.prompt {
         if !prompt.is_empty() {
             parts.push(json!({ (keys::TEXT): prompt }));
         }
     }
-    parts.push(
-        json!({ (FIELD_INLINE_DATA_SNAKE): { (FIELD_MIME_TYPE_SNAKE): mime, (keys::DATA): data } }),
-    );
+    parts.push(json!({ (FIELD_INLINE_DATA): { (FIELD_MIME_TYPE): mime, (keys::DATA): data } }));
     let mut body = json!({ (FIELD_CONTENTS): [{ (keys::ROLE): keys::USER, (FIELD_PARTS): null }] });
     // Moved into its slot: `json!` would serialize a second copy of the parts and their audio.
     body[FIELD_CONTENTS][0][FIELD_PARTS] = Value::Array(parts);
