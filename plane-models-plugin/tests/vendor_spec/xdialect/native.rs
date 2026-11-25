@@ -80,6 +80,17 @@ pub(super) fn admit(flight: &mut Flight, door: &mut Told, owns_record: bool) -> 
         }
         *door = flight.piece(p::FROM_CORE, p::P_LOOKUP, reply.as_bytes())?;
     }
+    // Core holds a WORK_OPEN (a write) until the unit is admitted, and admits the unit once, on the walk
+    // the plane stated before it: no FORWARD beside the held work admits the route's unnamed walk, and the
+    // FORWARD naming the model that would follow the work's answer is refused (`forward_walk_refused`, an
+    // empty 502). Core keeps the admitted FORWARD across the work's answer.
+    if door.native.work.is_some() && !door.forward {
+        return Err(
+            "the create's WORK_OPEN came with no FORWARD: core admits the unnamed walk and refuses the model's later FORWARD"
+                .to_owned(),
+        );
+    }
+    let forwarded = door.forward;
     let mut reply = Reply::new();
     let mut flags = 0;
     if let Some(check) = door.native.work {
@@ -98,6 +109,7 @@ pub(super) fn admit(flight: &mut Flight, door: &mut Told, owns_record: bool) -> 
     }
     if flags != 0 {
         *door = flight.piece(p::FROM_CORE, flags, reply.as_bytes())?;
+        door.forward |= forwarded;
     }
     Ok(())
 }

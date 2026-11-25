@@ -2382,6 +2382,21 @@ fn native_create_inspected(
         "the create waits for its work: {}",
         flight.told.text()
     );
+    // Core admits the unit once, on the walk the plane states before core answers a held write: the
+    // create's WORK_OPEN is held until admission, so its FORWARD (the model, the stream want) rides
+    // beside it. A FORWARD stated only after the work answered names another walk than the admitted
+    // one (the route's unnamed walk) and core refuses the session (`forward_walk_refused`).
+    assert!(
+        flight.told.forward
+            && flight
+                .told
+                .work_ops
+                .iter()
+                .any(|(op, _)| *op == p::WORK_OPEN),
+        "the create states its walk beside its WORK_OPEN: forward {} work {:?}",
+        flight.told.forward,
+        flight.told.work_ops
+    );
     let mut answers = Reply::new();
     encode_work_answers(
         &mut answers,
@@ -2396,8 +2411,8 @@ fn native_create_inspected(
     .expect("a work answer fits");
     let opened = flight.piece(p::FROM_CORE, 0, answers.as_bytes());
     assert!(
-        opened.forward,
-        "work opened, the create is forwarded: {:?} {}",
+        !opened.forward && opened.status.is_none(),
+        "work opened, the create's one walk stands and nothing is answered yet: {:?} {}",
         opened.status,
         opened.text()
     );
@@ -2480,7 +2495,13 @@ fn native_continuation_preflight_uses_the_authenticated_predecessor() {
         .unwrap();
         let projected = flight.piece(p::FROM_CORE, p::P_LOOKUP, answer.as_bytes());
         if row == original {
+            // The continuation's walk (its model, pinned to the predecessor's member) rides beside the
+            // held WORK_OPEN: core admits the unit on it.
             assert!(projected.work_ops.iter().any(|(op, _)| *op == p::WORK_OPEN));
+            assert!(
+                projected.forward,
+                "the continuation states its walk beside its WORK_OPEN"
+            );
         } else {
             assert!(projected.forward && projected.work_ops.is_empty());
             assert_eq!(
@@ -3173,6 +3194,8 @@ fn a_refused_create_closes_its_run_with_no_usage() {
             &json!({"model": "gemini-pinned", "input": "question"}),
         ),
     );
+    // The walk is stated once, beside the held WORK_OPEN; the work's answer states no second one.
+    assert!(flight.told.forward);
     let mut answers = Reply::new();
     encode_work_answers(
         &mut answers,
@@ -3186,7 +3209,7 @@ fn a_refused_create_closes_its_run_with_no_usage() {
     )
     .unwrap();
     let opened = flight.piece(p::FROM_CORE, 0, answers.as_bytes());
-    assert!(opened.forward);
+    assert!(!opened.forward && opened.status.is_none());
     let _ = flight.upstream("gemini", "gemini-2.5-pro");
     let refused = flight.feed(429, JSON_HEAD, &[br#"{"error":{"code":429}}"#]);
     assert_eq!(refused.status, Some(429));
@@ -3196,7 +3219,10 @@ fn a_refused_create_closes_its_run_with_no_usage() {
     let _ = flight.end();
 }
 
-/// Core refused the create's work: 503, nothing dispatched, nothing stated.
+/// Core refused the create's work: 503, nothing dispatched, nothing stated. The create's walk was
+/// stated beside its WORK_OPEN (core admits the unit on it before it answers the held work), so the
+/// refusal is held: every member core's walk reaches is declined unsent and the caller reads 503 when
+/// the walk ends.
 #[test]
 fn a_create_without_recorded_work_is_refused_before_any_paid_send() {
     let port = port(NATIVE);
@@ -3233,12 +3259,32 @@ fn a_create_without_recorded_work_is_refused_before_any_paid_send() {
         }],
     )
     .unwrap();
+    assert!(
+        flight.told.forward,
+        "the create's walk rides beside its WORK_OPEN"
+    );
     let opened = flight.piece(p::FROM_CORE, 0, answers.as_bytes());
-    assert_eq!(opened.status, Some(503));
+    assert!(
+        opened.status.is_none(),
+        "the refusal is held for the walk's end"
+    );
     assert!(!opened.forward && opened.stores.is_empty() && opened.run_usage.is_empty());
     assert!(
         opened.work_ops.is_empty(),
         "nothing opened, nothing to release"
+    );
+    let attempt = flight.attempt("gemini", "gemini-2.5-pro");
+    assert_eq!(attempt.attempts.len(), 1, "{:?}", attempt.attempts);
+    assert_eq!(
+        attempt.attempts[0].0,
+        p::ATT_DECLINE,
+        "no paid send without a run"
+    );
+    assert!(attempt.up_method.is_none() && attempt.up_path.is_none() && attempt.up_body.is_none());
+    let refused = flight.exhausted();
+    assert_eq!(refused.status, Some(503));
+    assert!(
+        refused.stores.is_empty() && refused.run_usage.is_empty() && refused.work_ops.is_empty()
     );
     let _ = flight.end();
 }
