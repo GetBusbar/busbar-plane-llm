@@ -18,6 +18,7 @@ mod root_usage;
 
 use super::wire;
 use crate::codec::ir::proto_stream::StreamTranslate;
+use crate::codec::proto_codec::{PROTO_GEMINI, PROTO_OPENAI};
 use crate::codec::usage_tail::StopKeyScanner;
 use crate::codec::DECLS;
 use crate::exchange::decl;
@@ -247,7 +248,7 @@ impl Relay {
         relay.chat_usage = operation == crate::sdk::operation::OpVerb::CHAT;
         relay.image_usage = operation == crate::sdk::operation::OpVerb::IMAGE;
         relay.openai_embeddings =
-            relay.ingress == "openai" && operation == crate::sdk::operation::OpVerb::EMBEDDINGS;
+            relay.ingress == PROTO_OPENAI && operation == crate::sdk::operation::OpVerb::EMBEDDINGS;
         relay
     }
 
@@ -889,7 +890,7 @@ impl Relay {
 
     fn ambiguous_gemini_chat_usage(&self) -> bool {
         self.chat_usage
-            && self.ingress == "gemini"
+            && self.ingress == PROTO_GEMINI
             && self
                 .root_usage
                 .as_ref()
@@ -900,7 +901,7 @@ impl Relay {
     /// still establish uniqueness without materializing unrelated fields.
     fn ambiguous_retained_gemini_usage(&self) -> bool {
         if !self.chat_usage
-            || self.ingress != "gemini"
+            || self.ingress != PROTO_GEMINI
             || self.nonstream_buf_truncated
             || !self
                 .root_usage

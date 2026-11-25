@@ -7,6 +7,7 @@
 //! name from that same caller-visible list and uses the requested dialect's model object.
 
 use super::refuse::{self, Rendered};
+use crate::codec::proto_codec::PROTO_ANTHROPIC;
 use crate::codec::protocol::ProtocolDecl;
 
 use crate::codec::DECLS;
@@ -73,10 +74,10 @@ pub fn render_listing(
         let found = names
             .iter()
             .find(|name| !requested.is_empty() && **name == requested);
-        if found.is_none() && dialect.is_some_and(|d| d.name == "anthropic") {
+        if found.is_none() && dialect.is_some_and(|d| d.name == PROTO_ANTHROPIC) {
             return refuse::render(
                 host,
-                "anthropic",
+                PROTO_ANTHROPIC,
                 404,
                 crate::codec::protocol::KIND_NOT_FOUND,
                 MISSING,
