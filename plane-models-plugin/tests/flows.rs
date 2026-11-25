@@ -69,6 +69,8 @@ struct Told {
     probe_ok: Option<u64>,
     /// USAGE_UNREAD reasons (INTERFACE-MOVE row 11), in order.
     unread: Vec<u8>,
+    /// Every W_PROVIDER word stated (the walk's provider constraint, plane revision 3), in order.
+    providers: Vec<String>,
 }
 
 impl Told {
@@ -83,6 +85,9 @@ impl Told {
                 self.model = Some(model.to_owned());
             }
             PlaneOut::Want(code, FactRef::U(n)) if code == p::W_STREAM => self.stream = n == 1,
+            PlaneOut::Want(code, FactRef::Text(word)) if code == p::W_PROVIDER => {
+                self.providers.push(word.to_owned());
+            }
             PlaneOut::ProjectField("max_tokens", cap) => {
                 self.max_tokens = Some(cap.parse().expect("a decimal cap"));
             }
@@ -2976,6 +2981,33 @@ fn native_gemini_array_audits_a_long_refused_count_and_accepts_the_next_correcti
         assert_eq!(settled.usage_of("input"), Some(7));
         assert_eq!(settled.usage_of("output"), Some(3));
     }
+}
+
+/// S-LLM-PROVIDER-MISMATCH (PT1 item 35; 2A-sec RULING 25 Nov 03:05): `POST /{provider}/{model}/v1/messages`
+/// states its provider word to core as the walk's provider constraint (W_PROVIDER, plane revision 3), once,
+/// beside its model: core then walks only the members that provider serves, and refuses a provider none of
+/// the model's members is served by before any dial. Every other door states none: the one-segment form and
+/// the dialect's own path name no provider.
+#[test]
+fn adhoc_route_states_its_provider_word_as_the_walks_provider_constraint() {
+    const BODY: &[u8] = br#"{"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
+    const MODEL_BODY: &[u8] =
+        br#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
+    let port = port(CANONICAL);
+    let told = |route: u32, path: &str, body: &[u8]| {
+        let flight = Flight::open(&port, route, "POST", path, ANTHROPIC_HEAD, body);
+        assert!(
+            flight.told.forward,
+            "{path}: forwarded: {}",
+            flight.told.text()
+        );
+        assert_eq!(flight.told.model.as_deref(), Some("m"), "{path}");
+        flight.told.providers.clone()
+    };
+    assert_eq!(told(route::ADHOC, "/wrong/m/v1/messages", BODY), ["wrong"]);
+    assert_eq!(told(route::ADHOC, "/right/m/v1/messages", BODY), ["right"]);
+    assert!(told(route::NAMED, "/m/v1/messages", BODY).is_empty());
+    assert!(told(route::MESSAGES, "/v1/messages", MODEL_BODY).is_empty());
 }
 
 /// `POST /{provider}/{model}/v1/messages` is written to the member core's walk chose for the model. The
