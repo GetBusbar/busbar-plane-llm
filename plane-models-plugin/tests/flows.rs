@@ -3294,6 +3294,61 @@ fn a_faulted_tap_never_takes_the_block_present_excuse() {
     }
 }
 
+/// A same-dialect embeddings answer with one stray closing brace after its root: the operation's usage tap
+/// cannot parse it (a faulted tap, decode) and its reader refuses it, while the usage block recovered from
+/// the bytes in hand names only its zero total: it reads nothing.
+const FAULTED_ZERO_TOTAL_EMBEDDINGS: &[u8] = br#"{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.5]}],"model":"gpt-wire","usage":{"total_tokens":0}}}"#;
+
+/// MONEY, INTERFACE-MOVE row 11 (designer 1A, l8): "a faulted tap or refused body whose recovered usage reads
+/// nothing is unread, never a silent zero." A non-chat answer (embeddings, the operation's own tap) whose
+/// tap faulted and whose recovered usage reads nothing states the fee, no usage class and ONE USAGE_UNREAD
+/// UR_UNREADABLE (the body is complete, not cut short).
+#[test]
+fn a_faulted_non_chat_tap_whose_recovered_usage_reads_nothing_is_unread() {
+    let port = port(CANONICAL);
+    let body = FAULTED_ZERO_TOTAL_EMBEDDINGS;
+    for chunk in [1, 7, body.len()] {
+        let ctx =
+            format!("a faulted embeddings tap over a zero-total block in {chunk}-byte pieces");
+        let unit = same_dialect_unit(&port, EMBEDDINGS_UNIT, 200, body, chunk);
+        assert_eq!(unit.status, Some(200), "{ctx}: delivered");
+        assert!(unit.ended, "{ctx}: the caller's answer ended");
+        assert_eq!(
+            unit.unread,
+            [p::UR_UNREADABLE],
+            "{ctx}: one USAGE_UNREAD, never a silent zero"
+        );
+        assert_fee_only(&unit, &ctx);
+    }
+}
+
+/// MONEY, INTERFACE-MOVE rows 11 + 20 (designer 1A, l8): a body past the usage tap's cap bills only its
+/// projected root, which the chat reader refuses (it holds no `choices`): its usage is recovered by the
+/// dialect's root scan. When that recovered usage reads nothing (a block naming only its zero total) the
+/// answer is unread: the fee, no usage class and ONE USAGE_UNREAD UR_TRUNCATED, never a silent zero.
+#[test]
+fn a_refused_body_over_the_cap_whose_recovered_usage_reads_nothing_is_unread() {
+    let port = port(br#"{"format": 2, "limits": {"request_body_max_bytes": 256}}"#);
+    let body = format!(
+        r#"{{"id":"chatcmpl-big","object":"chat.completion","created":0,"model":"gpt-wire","choices":[{{"index":0,"message":{{"role":"assistant","content":"{}"}},"finish_reason":"stop"}}],"usage":{{"total_tokens":0}}}}"#,
+        "x".repeat(2048)
+    );
+    let body = body.as_bytes();
+    for chunk in [64, 512, body.len()] {
+        let ctx = format!("a refused zero-total root over the cap in {chunk}-byte pieces");
+        let unit = same_dialect_unit(&port, CHAT_UNIT, 200, body, chunk);
+        assert_eq!(unit.status, Some(200), "{ctx}: delivered");
+        assert!(unit.ended, "{ctx}: the caller's answer ended");
+        assert_eq!(unit.body, body, "{ctx}: the body relays verbatim");
+        assert_eq!(
+            unit.unread,
+            [p::UR_TRUNCATED],
+            "{ctx}: one USAGE_UNREAD, never a silent zero"
+        );
+        assert_fee_only(&unit, &ctx);
+    }
+}
+
 /// A complete same-dialect embeddings answer that carries no usage at all.
 const EMBEDDINGS_NO_USAGE: &[u8] = br#"{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.5]}],"model":"gpt-wire"}"#;
 
