@@ -2310,6 +2310,91 @@ fn a_translated_stream_states_its_usage_when_it_moves_not_on_every_chunk() {
     assert_eq!(all.usage_of("per_request"), Some(1), "the request fee");
 }
 
+/// XD-MIDSTREAM: a far end that fails mid-stream after the caller's answer began. Every caller reads
+/// its dialect's in-band failure bytes; a caller whose document ends a failed stream with an event
+/// of its own (Anthropic `error`, Responses `response.failed`) then reads END, and one whose document
+/// names no failed ending (OpenAI chat, Cohere: `failed: {"cut": true}` in the xdialect cases) is cut:
+/// no END, so core ends its transfer without an orderly end and it never reads as a whole stream.
+#[test]
+fn a_stream_failing_after_the_answer_began_ends_as_the_callers_document_ends_a_failed_one() {
+    let port = port(CANONICAL);
+    let mut head = Reply::new();
+    encode_upstream_head(
+        &mut head,
+        200,
+        &pairs(&[("content-type", "text/event-stream")]),
+        None,
+        None,
+    )
+    .expect("a head fits");
+    let mut refusal = Reply::new();
+    encode_refusal(
+        &mut refusal,
+        502,
+        refused::R_NO_ROUTE,
+        "the upstream failed before its reply ended",
+    )
+    .expect("a refusal fits");
+    let opened: &[u8] = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-wire\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}\n\n";
+    for (caller, request, cut) in [
+        (
+            OPENAI,
+            r#"{"model":"claude","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+            true,
+        ),
+        (
+            COHERE,
+            r#"{"model":"claude","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+            true,
+        ),
+        (
+            ANTHROPIC,
+            r#"{"model":"claude","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+            false,
+        ),
+        (
+            RESPONSES,
+            r#"{"model":"claude","max_output_tokens":64,"stream":true,"input":"hi"}"#,
+            false,
+        ),
+    ] {
+        let ctx = caller.dialect;
+        let mut flight = Flight::open(
+            &port,
+            caller.route,
+            "POST",
+            caller.target,
+            caller.head,
+            request.as_bytes(),
+        );
+        assert!(flight.told.stream && flight.told.forward, "{ctx}");
+        let attempt = flight.upstream(0, "anthropic", "claude-wire", "an", "{}");
+        assert!(attempt.attempts.is_empty(), "{ctx}: {:?}", attempt.attempts);
+        let mut began = piece(&mut flight, p::P_HEAD, head.as_bytes());
+        let body = piece(&mut flight, p::P_BODY, opened);
+        began.status = began.status.or(body.status);
+        assert_eq!(began.status, Some(200), "{ctx}: the caller's answer began");
+        assert!(!body.ended, "{ctx}");
+        let failed = piece(&mut flight, p::P_ERROR, refusal.as_bytes());
+        assert!(failed.attempts.is_empty(), "{ctx}: {:?}", failed.attempts);
+        assert!(
+            !failed.body.is_empty(),
+            "{ctx}: the caller reads its dialect's in-band failure"
+        );
+        assert_eq!(
+            failed.ended,
+            !cut,
+            "{ctx}: END after the failure only where the caller's document ends a failed stream with an event ({})",
+            failed.text()
+        );
+        let end = flight.end();
+        assert!(
+            !end.ended,
+            "{ctx}: nothing ends the stream after the failure"
+        );
+    }
+}
+
 #[test]
 fn a_translated_openai_prompt_snapshot_withdraws_previously_billed_cache_classes() {
     let port = port(CANONICAL);
