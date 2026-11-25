@@ -728,10 +728,7 @@ impl Reply {
 
                 // A local translation abort or an interrupted native array can still have
                 // complete, independently measured work.
-                let interrupted = matches!(
-                    end.stream_fault,
-                    Some("stream-translate-abort" | "mid-stream")
-                );
+                let interrupted = relay::interrupted(end.stream_fault);
                 let bills =
                     !*refunded && (end.stream_fault.is_none() || failed_generation || interrupted);
                 let mut units = if bills {

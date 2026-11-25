@@ -41,7 +41,7 @@ use crate::exchange::arrive::{self, envelope_for, Arrived, Catalogue};
 use crate::exchange::attempt::{self, stream_intent, StreamIntent};
 use crate::exchange::refuse::{self, Rendered};
 use crate::exchange::reply::{
-    At, Fault, Piece, Reply, ReplyCtx, Units, UsageUpdate, Verdict, FAILED_GENERATION,
+    At, Fault, Piece, Reply, ReplyCtx, Units, Unread, UsageUpdate, Verdict, FAILED_GENERATION,
 };
 use crate::exchange::shaping::Shaping;
 use crate::exchange::{catalog, handler_of, probe, project, webhook};
@@ -1131,16 +1131,19 @@ fn write_piece(
     }
     // MONEY, INTERFACE-MOVE rows 11 + 20: a delivered, billed answer none of whose usage could be read
     // states no usage class (never an estimate or a floor; the request fee stays exactly as it is) and
-    // one USAGE_UNREAD record naming why (UR_TRUNCATED or UR_UNREADABLE), once per unit.
-    let unread = piece.unread.filter(|_| {
+    // one USAGE_UNREAD record naming why (UR_TRUNCATED or UR_UNREADABLE), once per unit. An answer cut
+    // before its final report (UR_TRUNCATED) states the mark also beside the rows it did read: those rows
+    // stand as stated and the mark says the rest never came (designer 1A, l2).
+    let unread = piece.unread.filter(|reason| {
         relay.bills
             && relay.fee
             && !relay.unread_stated
-            && usage_rows(&piece.units).is_empty()
-            && relay
-                .units
-                .as_ref()
-                .is_none_or(|units| usage_rows(units).is_empty())
+            && (*reason == Unread::Truncated
+                || (usage_rows(&piece.units).is_empty()
+                    && relay
+                        .units
+                        .as_ref()
+                        .is_none_or(|units| usage_rows(units).is_empty())))
     });
     let mut after_body = None;
     if relay.bills && piece.usage_update == UsageUpdate::Refund {

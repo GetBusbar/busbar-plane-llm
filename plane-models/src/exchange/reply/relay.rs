@@ -432,8 +432,15 @@ impl Relay {
                 open_units: BTreeMap::new(),
                 dropped: Vec::new(),
                 tap_fault: None,
-                // An array that carried no usageMetadata at all: stated, never estimated.
-                unread: (self.meter && array.usage().is_none()).then_some(super::Unread::Absent),
+                // An array that carried no usageMetadata at all: stated, never estimated. One that ended
+                // interrupted (unclosed) was cut before its usage: TRUNCATED, not UNREADABLE.
+                unread: (self.meter && array.usage().is_none()).then_some(
+                    if interrupted(stream_fault) {
+                        super::Unread::Truncated
+                    } else {
+                        super::Unread::Absent
+                    },
+                ),
             };
         }
         let mut tail = self
@@ -624,6 +631,12 @@ impl Relay {
             .is_some()
             || translate_aborted
             || generation_failed;
+        // A stream that ended interrupted (its translation stopped at a frame it could not carry) before its
+        // usage arrived was cut before its usage: TRUNCATED, not UNREADABLE (designer 1A, l2). The one mark of
+        // the answer, never a second.
+        if interrupted(stream_fault) && unread.is_some() {
+            unread = Some(super::Unread::Truncated);
+        }
         End {
             output,
             bytes,
@@ -661,10 +674,11 @@ impl Relay {
                 usage: array.usage().map(crate::codec::ir::IrUsage::to_token_usage),
                 refund_usage: array.refunds(),
                 open_units: BTreeMap::new(),
-                unread: if array.refunds() || array.usage().is_some() {
+                // The usage read so far stands; the cut array's final report never came.
+                unread: if array.refunds() {
                     None
                 } else {
-                    self.cut_unread(None, &BTreeMap::new())
+                    self.cut_unread()
                 },
             };
         }
@@ -682,11 +696,7 @@ impl Relay {
                         .as_mut()
                         .map(|framer| framer.finish_for_translate(false)),
                     reason,
-                    unread: if keep_usage {
-                        self.cut_unread(usage.as_ref(), &BTreeMap::new())
-                    } else {
-                        None
-                    },
+                    unread: if keep_usage { self.cut_unread() } else { None },
                     usage: if keep_usage { usage } else { None },
                     refund_usage: !keep_usage,
                     open_units: BTreeMap::new(),
@@ -705,7 +715,7 @@ impl Relay {
             return Cut {
                 bytes: Some(bytes),
                 reason: "mid-stream",
-                unread: self.cut_unread(usage.as_ref(), &BTreeMap::new()),
+                unread: self.cut_unread(),
                 usage,
                 refund_usage: false,
                 open_units: BTreeMap::new(),
@@ -726,22 +736,23 @@ impl Relay {
                 "pre-first-byte-transport"
             },
             refund_usage: false,
-            unread: self.cut_unread(usage.as_ref(), &open_units),
+            unread: self.cut_unread(),
             usage,
             open_units,
         }
     }
 
-    /// The USAGE_UNREAD reason of a cut answer: `Truncated` when the relay meters and the cut came
-    /// before any of its usage was read (no token count, no open class), `None` otherwise. Owner rule
-    /// UNREADABLE USAGE: the bytes relayed before the cut are never turned into a token guess.
-    fn cut_unread(
-        &self,
-        usage: Option<&TokenUsage>,
-        open_units: &BTreeMap<String, u64>,
-    ) -> Option<super::Unread> {
-        (self.meter && usage.is_none_or(reads_nothing) && open_units.is_empty())
-            .then_some(super::Unread::Truncated)
+    /// The USAGE_UNREAD reason of a cut answer (designer 1A, l2): `Truncated` whenever the relay meters, also
+    /// when part of the usage was read: the rows read stand as stated and the mark says the final report never
+    /// came (partial and unmarked would be a silent undercharge). `None` only when the far end's stream had
+    /// already reached its own terminal ([`StreamTranslate::source_ended`]): its final report is behind it.
+    /// Owner rule UNREADABLE USAGE: the bytes relayed before the cut are never turned into a token guess.
+    fn cut_unread(&self) -> Option<super::Unread> {
+        let ended = self
+            .translate
+            .as_ref()
+            .is_some_and(StreamTranslate::source_ended);
+        (self.meter && !ended).then_some(super::Unread::Truncated)
     }
 
     /// Whether the stream's terminal error is its far end's failed generation: the far dialect's own
@@ -1009,6 +1020,12 @@ fn far_reported_failure(
             e.provider_signal.as_deref() != Some(crate::codec::framework::SIGNAL_IR_PARSE)
         })
     })
+}
+
+/// Whether a stream ended interrupted: a local translation abort, or a native array the far end left
+/// unclosed. Its incurred work still bills; usage it never read was cut before it arrived.
+pub(super) fn interrupted(stream_fault: Option<&str>) -> bool {
+    matches!(stream_fault, Some("stream-translate-abort" | "mid-stream"))
 }
 
 /// A JSON body that ends before its value does: the far end's transfer stopped short. Neither a

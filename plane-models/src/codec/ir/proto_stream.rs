@@ -1358,6 +1358,13 @@ impl StreamTranslate {
         self.responses_upstream_done
     }
 
+    /// The far end's stream reached its own terminal (an OpenAI Chat `[DONE]`, an accepted Responses
+    /// terminal): its final usage report, if any, is behind it, so a transport cut after it cut nothing
+    /// the money reads.
+    pub(crate) fn source_ended(&self) -> bool {
+        self.chat_upstream_done || self.responses_upstream_done
+    }
+
     /// The terminal stream error message, or `None` for a clean stream (Change A). The
     /// `FirstByteBody` stream-end arm reads it for breaker disposition (non-`None` records a breaker
     /// transient and suppresses token billing).
