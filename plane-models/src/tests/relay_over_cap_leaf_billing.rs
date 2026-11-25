@@ -572,3 +572,115 @@ fn same_dialect_gemini_transcription_bills_thoughts_cached_and_tool_use() {
         }
     }
 }
+
+/// An operation whose usage tap reads nothing (as Imagen's does) while its reader hands back
+/// `Billing::Tokens`: the OpenAI embeddings reader behind a tap that answers `Ok(None)`.
+struct ReaderTokensOp;
+
+impl ReaderTokensOp {
+    fn embeddings() -> &'static dyn crate::codec::cells::OperationHandler {
+        crate::codec::DECLS
+            .iter()
+            .find(|d| d.name == "openai")
+            .unwrap()
+            .handler
+            .unwrap()
+            .operation_handler(OpVerb::EMBEDDINGS)
+            .unwrap()
+    }
+}
+
+impl crate::codec::cells::OperationHandler for ReaderTokensOp {
+    fn taps_usage(&self) -> bool {
+        true
+    }
+    fn extract_usage(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        _ingress: &str,
+        _body: &[u8],
+    ) -> Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault>
+    {
+        Ok(None)
+    }
+    fn read_request(
+        &self,
+        body: &[u8],
+        content_type: &str,
+    ) -> Result<Box<dyn crate::sdk::ir::handle::IrHandle>, crate::codec::cells::IngressReject> {
+        Self::embeddings().read_request(body, content_type)
+    }
+    fn read_response(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        wire: &[u8],
+    ) -> Result<Box<dyn crate::sdk::ir::handle::IrHandle>, crate::codec::cells::CodecError> {
+        Self::embeddings().read_response(host, wire)
+    }
+}
+
+static READER_TOKENS_OP: ReaderTokensOp = ReaderTokensOp;
+
+/// A same-dialect non-chat answer relayed whole through [`ReaderTokensOp`], fed in `chunk`-byte pieces.
+fn reader_tokens_end(body: &[u8], chunk: usize) -> End {
+    let mut relay = Relay::new(RelayCtx {
+        ingress: "openai",
+        egress: "openai",
+        far_is_stream: false,
+        json_array: false,
+        client_include_usage: false,
+        request: None,
+        handler: &READER_TOKENS_OP,
+        meter: true,
+        translate_cap: body.len() + 1,
+        reported_model: "",
+    });
+    for piece in body.chunks(chunk) {
+        let _ = relay.feed(&common::TestHost, piece);
+    }
+    relay.end(&common::TestHost)
+}
+
+/// MONEY, INTERFACE-MOVE row 11 (designer 1A, l9): "an operation reader's Tokens billing becomes the unit's
+/// usage under the same rule, never dropped silently (wire.rs:290 open_units_of)." A non-chat answer whose
+/// tap read nothing but whose operation reader hands back `Billing::Tokens` with a non-zero amount states
+/// those tokens as the unit's usage (rows read stand) and no USAGE_UNREAD; one whose reader's tokens read
+/// nothing (a block naming only its zero total) follows l8: no usage class, ONE mark, UR_UNREADABLE (the
+/// body is complete, not cut short). Nothing is estimated.
+#[test]
+fn an_operation_readers_tokens_become_the_units_usage_never_dropped_silently() {
+    let read = br#"{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.5]}],"model":"gpt-wire","usage":{"prompt_tokens":5,"total_tokens":5}}"#;
+    for chunk in [1, 7, read.len()] {
+        let end = reader_tokens_end(read, chunk);
+        let ctx = format!("reader tokens in {chunk}-byte pieces");
+        assert!(!end.failed, "{ctx}: delivered");
+        assert_eq!(
+            end.usage.as_ref().map(|u| u.input),
+            Some(5),
+            "{ctx}: the reader's tokens are the unit's usage, never dropped: {:?}",
+            end.usage
+        );
+        assert_eq!(end.unread, None, "{ctx}: tokens read are never marked");
+        assert!(end.open_units.is_empty(), "{ctx}: {:?}", end.open_units);
+    }
+
+    let zero = br#"{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.5]}],"model":"gpt-wire","usage":{"total_tokens":0}}"#;
+    for chunk in [1, 7, zero.len()] {
+        let end = reader_tokens_end(zero, chunk);
+        let ctx = format!("reader zero-total tokens in {chunk}-byte pieces");
+        assert!(!end.failed, "{ctx}: delivered");
+        assert_eq!(
+            end.unread.map(crate::exchange::reply::Unread::wire_reason),
+            Some(busbar_plugin_abi::plane::UR_UNREADABLE),
+            "{ctx}: one USAGE_UNREAD, never a silent zero"
+        );
+        assert!(
+            end.usage
+                .as_ref()
+                .is_none_or(|u| u.input == 0 && u.output == 0),
+            "{ctx}: nothing estimated: {:?}",
+            end.usage
+        );
+        assert!(end.open_units.is_empty(), "{ctx}: {:?}", end.open_units);
+    }
+}
