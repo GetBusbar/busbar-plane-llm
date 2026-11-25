@@ -228,7 +228,7 @@ impl Relay {
 }
 
 /// The plane checks no catalogue at the door (which models and providers exist is core's, and an
-/// ad-hoc route's provider is checked at the attempt); it knows only the operator's default model for the arrival's route (`default_models`), when configured.
+/// ad-hoc route's provider is judged by core's walk, W_PROVIDER); it knows only the operator's default model for the arrival's route (`default_models`), when configured.
 struct NoCatalogue<'a> {
     default_model: Option<&'a str>,
 }
@@ -599,6 +599,12 @@ impl Llm {
         out.put_pod(tag::FORWARD, &Forward { flags, _r: 0 })?;
         if !arrived.model.is_empty() {
             out.put_fact_text(plane::W_MEMBER, &arrived.model)?;
+        }
+        // The ad-hoc route's provider word, stated as the walk's provider constraint (W_PROVIDER, plane revision
+        // 3; 2A-sec RULING S-LLM-PROVIDER-MISMATCH): core walks only the members that provider serves and refuses
+        // a provider none of them is served by before any dial. This plane judges no word.
+        if let Some(provider) = arrive::adhoc_provider(&arrived.path) {
+            out.put_fact_text(plane::W_PROVIDER, &provider)?;
         }
         out.put_fact_text(crate::describe::FACT_INGRESS, arrived.dialect)?;
         out.put_fact_text(crate::describe::FACT_OP, arrived.operation.name())?;

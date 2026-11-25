@@ -86,7 +86,7 @@ pub struct Arrived {
 }
 
 /// What the plane knows of the configured catalogue at the door: the operator's default model. Which
-/// models and providers exist is core's; an ad-hoc route's provider is checked at the attempt.
+/// models and providers exist is core's; an ad-hoc route's provider is judged by core's walk (W_PROVIDER).
 pub trait Catalogue {
     /// The model or pool the operator configured for this arrival's route when its JSON body has no
     /// `model` member (`default_models`, on the routes whose specification makes `model` optional):
@@ -182,8 +182,13 @@ fn content_type(fields: HeadFields<'_>) -> String {
 /// `/{name}/{model}/v1/messages` (an ad-hoc route).
 enum Convenience {
     Named(String),
-    /// The ad-hoc form's model; its provider word is core's to judge, never this plane's.
-    Adhoc(String),
+    /// The ad-hoc form's model and the provider word its path names. The plane judges no word: it states
+    /// it to core as the walk's provider constraint ([`adhoc_provider`], W_PROVIDER), and core walks only
+    /// the members that provider serves.
+    Adhoc {
+        provider: String,
+        model: String,
+    },
 }
 
 fn convenience(path: &str) -> Option<Convenience> {
@@ -192,9 +197,22 @@ fn convenience(path: &str) -> Option<Convenience> {
     match segs.as_slice() {
         [name] if !name.is_empty() => Some(Convenience::Named(percent_decode(name))),
         [provider, model] if !provider.is_empty() && !model.is_empty() => {
-            Some(Convenience::Adhoc(percent_decode(model)))
+            Some(Convenience::Adhoc {
+                provider: percent_decode(provider),
+                model: percent_decode(model),
+            })
         }
         _ => None,
+    }
+}
+
+/// The provider word an ad-hoc route's path (`/{provider}/{model}/v1/messages`) names, percent-decoded:
+/// what the FORWARD states as W_PROVIDER (plane revision 3, 2A-sec RULING S-LLM-PROVIDER-MISMATCH). `None`
+/// for every other path.
+pub fn adhoc_provider(path: &str) -> Option<String> {
+    match convenience(path)? {
+        Convenience::Adhoc { provider, .. } => Some(provider),
+        Convenience::Named(_) => None,
     }
 }
 
@@ -217,10 +235,10 @@ pub fn arrive(
             return Err(method_not_allowed(path));
         }
         let proto = residual("/v1/messages").unwrap_or("");
-        // The ad-hoc form's provider word is not this plane's to judge: core walks the model's member
-        // and names it, never its provider entry, in `Target.upstream`.
+        // The ad-hoc form's provider word is not this plane's to judge: the FORWARD states it to core
+        // (W_PROVIDER, [`adhoc_provider`]), whose walk takes only that provider's members.
         let hint = match c {
-            Convenience::Named(name) | Convenience::Adhoc(name) => name,
+            Convenience::Named(name) | Convenience::Adhoc { model: name, .. } => name,
         };
         return body_arrival(proto, path, query, fields, body, BodyModel::Hint(hint));
     }
