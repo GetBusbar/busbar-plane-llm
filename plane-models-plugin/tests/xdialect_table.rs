@@ -2121,10 +2121,13 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
                 None,
             );
         }
+        // As the engine's runner reads `owns_record` (`e2e_support/xdialect.rs` `creator_of`): only a
+        // served row's caller created the record it reads; a refused row runs no creating case, so
+        // its key owns nothing and the stored lookup misses (404 not attributable, never the lane).
         if let Err(why) = native::admit(
             &mut flight,
             &mut door,
-            side["owns_record"].as_bool().unwrap_or(false),
+            matches!(cell.expect, Expect::Served) && side["owns_record"].as_bool().unwrap_or(false),
         ) {
             return (vec![fault(3, why)], None);
         }

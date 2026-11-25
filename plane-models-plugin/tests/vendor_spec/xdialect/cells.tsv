@@ -550,15 +550,15 @@ gemini	cohere	interactions	whole	interaction_create_on_cohere	refused	400 INVALI
 gemini	gemini	interactions	stream	interaction_create_stream	served	-	-
 gemini	gemini	interaction	whole	interaction_get	served	-	-
 anthropic	gemini	interaction	whole	interaction_get	refused	404 NOT_FOUND interaction is not attributable to this caller	-
-gemini	anthropic	interaction	whole	interaction_get	refused	400 INVALID_ARGUMENT native interactions require an unmodified Gemini lane	-
+gemini	anthropic	interaction	whole	interaction_get	refused	404 NOT_FOUND interaction is not attributable to this caller	-
 openai	gemini	interaction	whole	interaction_get	refused	404 NOT_FOUND interaction is not attributable to this caller	-
-gemini	openai	interaction	whole	interaction_get	refused	400 INVALID_ARGUMENT native interactions require an unmodified Gemini lane	-
+gemini	openai	interaction	whole	interaction_get	refused	404 NOT_FOUND interaction is not attributable to this caller	-
 responses	gemini	interaction	whole	interaction_get	refused	404 NOT_FOUND interaction is not attributable to this caller	-
-gemini	responses	interaction	whole	interaction_get	refused	400 INVALID_ARGUMENT native interactions require an unmodified Gemini lane	-
+gemini	responses	interaction	whole	interaction_get	refused	404 NOT_FOUND interaction is not attributable to this caller	-
 bedrock	gemini	interaction	whole	interaction_get	refused	404 NOT_FOUND interaction is not attributable to this caller	-
-gemini	bedrock	interaction	whole	interaction_get	refused	400 INVALID_ARGUMENT native interactions require an unmodified Gemini lane	-
+gemini	bedrock	interaction	whole	interaction_get	refused	404 NOT_FOUND interaction is not attributable to this caller	-
 cohere	gemini	interaction	whole	interaction_get	refused	404 NOT_FOUND interaction is not attributable to this caller	-
-gemini	cohere	interaction	whole	interaction_get	refused	400 INVALID_ARGUMENT native interactions require an unmodified Gemini lane	-
+gemini	cohere	interaction	whole	interaction_get	refused	404 NOT_FOUND interaction is not attributable to this caller	-
 gemini	gemini	interaction	stream	interaction_get_stream	served	-	-
 gemini	gemini	interaction	whole	interaction_cancel	served	-	-
 gemini	gemini	interaction	whole	interaction_delete	served	-	-
