@@ -659,6 +659,26 @@ fn every_route_states_a_record_that_fits_its_class() {
     }
 }
 
+/// THE INTERACTIONS ROUTES KEEP STATE PER CALLER: a create opens the caller's durable work and
+/// usage custody (WORK_OPEN, OBS_CREATE) and a stored operation reattaches it, so both routes state
+/// CALLERS_DISTINCT (2) in their record's fourth word; core drives that custody on a DATA unit only
+/// for a verified caller on such a route. Every other route states CALLERS_SHARED (1).
+#[test]
+fn only_the_interactions_routes_keep_state_per_caller() {
+    for route in ROUTES {
+        let item = route.admission.item(route.id);
+        let distinct = matches!(route.id, id::INTERACTIONS | id::INTERACTION);
+        let want: u32 = if distinct { 2 } else { 1 };
+        assert_eq!(
+            &item[12..16],
+            &want.to_le_bytes(),
+            "route {} {}",
+            route.id,
+            route.path
+        );
+    }
+}
+
 /// THE TOKEN COUNT IS DECLARED beside Messages and governed as one (owner ruling, 19 Nov): the same
 /// method, callers and caller class, the key's pools walked under `pool` (an ungranted model is refused
 /// before any dial), and the same admission: a unit opens, so core admits the count against the key's
