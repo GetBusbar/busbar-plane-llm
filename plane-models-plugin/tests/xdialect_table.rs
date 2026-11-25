@@ -1481,17 +1481,39 @@ fn multipart(form: &Value) -> Vec<u8> {
     out
 }
 
-/// A `multipart/form-data` body read back into the `form` spelling.
+/// Where `needle` first occurs in `haystack` at or after `from`.
+fn find_bytes(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    haystack
+        .get(from..)?
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|at| at + from)
+}
+
+/// A `multipart/form-data` body read back into the `form` spelling. The parts are cut on bytes: a
+/// file part is binary (a WAV's samples are not UTF-8), and reading it as text would replace its
+/// bytes and so state audio the plane never wrote.
 fn form_of(content_type: &str, body: &[u8]) -> Option<Value> {
     let boundary = content_type.split("boundary=").nth(1)?.trim_matches('"');
-    let text = String::from_utf8_lossy(body).into_owned();
+    let delimiter = format!("--{boundary}").into_bytes();
+    let mut starts = Vec::new();
+    let mut at = 0;
+    while let Some(found) = find_bytes(body, &delimiter, at) {
+        starts.push(found);
+        at = found + delimiter.len();
+    }
     let mut form = Map::new();
-    for part in text.split(&format!("--{boundary}")) {
-        let part = part.strip_prefix("\r\n").unwrap_or(part);
-        let Some((head, content)) = part.split_once("\r\n\r\n") else {
+    for (i, start) in starts.iter().enumerate() {
+        let from = start + delimiter.len();
+        let to = starts.get(i + 1).copied().unwrap_or(body.len());
+        let part = &body[from..to];
+        let part = part.strip_prefix(b"\r\n").unwrap_or(part);
+        let Some(split) = find_bytes(part, b"\r\n\r\n", 0) else {
             continue;
         };
-        let content = content.strip_suffix("\r\n").unwrap_or(content);
+        let head = String::from_utf8_lossy(&part[..split]).into_owned();
+        let content = &part[split + 4..];
+        let content = content.strip_suffix(b"\r\n").unwrap_or(content);
         let field = |key: &str| {
             head.split(';')
                 .find_map(|p| p.trim().strip_prefix(&format!("{key}=\"")))
@@ -1508,9 +1530,9 @@ fn form_of(content_type: &str, body: &[u8]) -> Option<Value> {
                     .find_map(|l| l.strip_prefix("Content-Type: "))
                     .unwrap_or("application/octet-stream");
                 json!({"filename": filename, "content_type": content_type,
-                    "base64": base64_encode(content.as_bytes())})
+                    "base64": base64_encode(content)})
             }
-            None => Value::String(content.to_owned()),
+            None => Value::String(String::from_utf8_lossy(content).into_owned()),
         };
         form.insert(name, value);
     }
