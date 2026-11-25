@@ -2356,21 +2356,35 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
         read = taken.and(told);
         Ok(())
     };
-    let mut fed = feed(&mut flight, p::P_HEAD, far_head.as_bytes());
-    for piece in &pieces {
-        if fed.is_ok() {
-            fed = feed(&mut flight, p::P_BODY, piece);
+    // A transient far status (the connector's reading: 3xx, 408, 429, 5xx) is core's, never the
+    // plane's: core's breaker records it and the walk fails over before the plane reads any of that
+    // answer (busbar-kernel plane_driver far_end.rs, step 3; docs/failover.md:37). With no other
+    // member the walk is exhausted below.
+    let fails_over = matches!(status, 300..=399 | 408 | 429 | 500..=599);
+    let mut fed: Result<(), String> = Ok(());
+    if !fails_over {
+        fed = feed(&mut flight, p::P_HEAD, far_head.as_bytes());
+        for piece in &pieces {
+            if fed.is_ok() {
+                fed = feed(&mut flight, p::P_BODY, piece);
+            }
         }
-    }
-    if fed.is_ok() {
-        fed = feed(&mut flight, p::P_END, &[]);
+        if fed.is_ok() {
+            fed = feed(&mut flight, p::P_END, &[]);
+        }
     }
     if fed.is_ok() && read.status.is_none() {
         // The member failed and core's walk found no other: the caller reads the failure the plane
-        // classified, in its own dialect.
+        // classified, else core's own refusal (R_NO_ROUTE with its words, busbar-kernel
+        // refusal.rs), in its own dialect.
         let mut exhausted = Reply::new();
-        encode_refusal(&mut exhausted, 503, refused::R_NO_ROUTE, "no member served")
-            .expect("a refusal fits");
+        encode_refusal(
+            &mut exhausted,
+            503,
+            refused::R_NO_ROUTE,
+            "no upstream is available for this request",
+        )
+        .expect("a refusal fits");
         fed = flight
             .piece(p::FROM_CORE, p::P_EXHAUSTED, exhausted.as_bytes())
             .map(|told| {
