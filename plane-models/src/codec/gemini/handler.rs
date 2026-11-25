@@ -762,6 +762,10 @@ pub fn read_speech_request(
         input,
         timbre,
         speakers,
+        // Gemini's TTS answer is always headerless 16-bit 24 kHz mono PCM (the
+        // `audio/L16;codec=pcm;rate=24000` `read_speech_response` defaults to): OpenAI's `pcm`. A
+        // writer that names a format asks for the bytes this caller reads, not its own default.
+        response_format: Some(GEMINI_SPEECH_FORMAT.to_owned()),
         ..Default::default()
     })
 }
@@ -825,6 +829,9 @@ fn speech_pcm_format(mime: &str) -> Option<(&'static str, PcmParams)> {
         },
     ))
 }
+
+/// The speech format a Gemini caller reads, in the IR's (OpenAI's) words.
+const GEMINI_SPEECH_FORMAT: &str = "pcm";
 
 /// Wire to concrete `SpeechResp`, shared by the leaf-op handle and the `leaf_codec` read dispatch.
 pub fn read_speech_response(
