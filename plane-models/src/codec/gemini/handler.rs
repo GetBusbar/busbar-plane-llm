@@ -179,11 +179,12 @@ leaf_op! {
     }
 }
 
-/// The synthetic directive texts the reader skips when recovering the caller's own `prompt`
-/// (`read_transcription_request`); otherwise a round trip would mistake the directive for the prompt.
-/// The writer states only a translate directive ([`TRANSLATE_INSTRUCTION`] for English, the same
-/// words naming another target language); [`TRANSCRIBE_INSTRUCTION`] and
-/// [`LEGACY_TRANSLATE_INSTRUCTION`] are what earlier busbar versions wrote, still skipped on read.
+/// The directive texts the transcription writer prepends: the operation (transcribe or translate)
+/// as Gemini's wire states it, which has no other place for it. Named so the reader can skip them
+/// when recovering the caller's own `prompt` (`read_transcription_request`); otherwise a round trip
+/// would mistake the directive for the prompt. A translation to another language than English
+/// names it in the same words; [`LEGACY_TRANSLATE_INSTRUCTION`] is what earlier versions wrote,
+/// still skipped on read.
 const TRANSCRIBE_INSTRUCTION: &str = "Transcribe the following audio verbatim.";
 const TRANSLATE_INSTRUCTION: &str = "Translate the following audio into English text.";
 const LEGACY_TRANSLATE_INSTRUCTION: &str = "Translate the following audio to text.";
@@ -198,25 +199,21 @@ fn b64_payload(payload: &MediaPayload) -> std::borrow::Cow<'_, str> {
 }
 
 /// IR to Gemini transcription request wire ([`GeminiTranscription::write_request`]): Gemini's
-/// `GenerateContentRequest` with one user `Content` whose `Part`s are the audio as `inlineData`
-/// (`{mimeType, data}`, the discovery document's spelling) and nothing the caller did not say. A
-/// translation is the one request that states a directive (it has no other place on Gemini's wire);
-/// the caller's own `prompt` is a text part ahead of the audio.
+/// `GenerateContentRequest` with one user `Content` whose `Part`s are the operation's directive
+/// (transcribe or translate), the caller's own `prompt` as a text part, then the audio as
+/// `inlineData` (`{mimeType, data}`, the discovery document's spelling).
 pub fn write_transcription_request(r: &crate::codec::ir::audio::TranscriptionReq) -> Bytes {
     let (mime, data) = match &r.audio {
         Some(blob) => (blob.mime_type.as_str(), b64_payload(&blob.payload)),
         None => ("", std::borrow::Cow::Borrowed("")),
     };
 
-    let mut parts = Vec::new();
-    match r.target_language.as_deref() {
-        None => {}
-        Some("en") => parts.push(json!({ (keys::TEXT): TRANSLATE_INSTRUCTION })),
-        Some(language) => {
-            let instruction = format!("Translate the following audio into {language} text.");
-            parts.push(json!({ (keys::TEXT): instruction }));
-        }
-    }
+    let instruction: std::borrow::Cow<'_, str> = match r.target_language.as_deref() {
+        None => TRANSCRIBE_INSTRUCTION.into(),
+        Some("en") => TRANSLATE_INSTRUCTION.into(),
+        Some(language) => format!("Translate the following audio into {language} text.").into(),
+    };
+    let mut parts = vec![json!({ (keys::TEXT): instruction })];
     if let Some(prompt) = &r.prompt {
         if !prompt.is_empty() {
             parts.push(json!({ (keys::TEXT): prompt }));
