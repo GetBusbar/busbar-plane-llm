@@ -94,6 +94,22 @@ pub const UPSTREAM_CARRIERS: &[&str] = &[
     "x-amz-security-token",
 ];
 
+/// INTERFACE-MOVE row 15 (BYOK-MODEL rule 1, D_PROTOCOL_CALLER_CARRIER): the head fields a caller may present
+/// ITS OWN upstream key on (`upstream_credentials: passthrough`), in preference order, stated for every
+/// protocol word this plane serves. They are the carriers 1.5.5 read a passthrough caller's credential from, in
+/// its fixed order and for every protocol alike: `Authorization: Bearer`, then `x-api-key`, then
+/// `x-goog-api-key` (1.5.5 `auth::extract_client_token`); the protocol's own outbound binding then presents the
+/// key upstream (D_PROTOCOL_AUTH: a bearer, a key header, a SigV4 `ACCESS:SECRET[:SESSION]`). Core fixes one
+/// of them per passthrough member at assembly (the first the data chain does not read) and strips them all from
+/// the head the plane and the upstream receive; the plane never sees the key. An operator-keyed member
+/// (`upstream_credentials: own`, the default) reads none of them.
+pub(crate) const CALLER_CARRIERS: &[(&str, Option<&str>)] = &[
+    ("authorization", Some("Bearer")),
+    ("x-api-key", None),
+    ("x-goog-api-key", None),
+];
+const _: () = assert!(CALLER_CARRIERS.len() <= plane::CALLER_CARRIERS_PER_PROTOCOL);
+
 /// The fact key of `ingress`.
 pub(crate) const FACT_INGRESS: u32 = plane::FACT_KEY_FIRST;
 /// The fact key of `op`.
@@ -634,6 +650,13 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
             w.put_text(rec::TEXT, style)?;
             w.put_text(rec::TEXT, &settings)
         });
+    }
+    // INTERFACE-MOVE row 15: per protocol word, the carriers a passthrough caller presents its own upstream key
+    // on (D_PROTOCOL_CALLER_CARRIER, [`CALLER_CARRIERS`]), beside the word's default outbound binding above.
+    for word in dialect_words() {
+        for &(field, scheme) in CALLER_CARRIERS {
+            plane::protocol_caller_carrier(d, word, field, scheme);
+        }
     }
 }
 
