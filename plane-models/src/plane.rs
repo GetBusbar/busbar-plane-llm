@@ -921,7 +921,7 @@ impl Llm {
                 // it) is withheld, so core ends its transfer without an orderly end (UnexpectedEof,
                 // listener_native_data.rs) and it never reads as a whole stream. write_piece still writes
                 // the bytes and the usage.
-                if failed_stream_is_cut(ctx.arrived, cut.fault.as_ref()) {
+                if failed_stream_is_cut(ctx.arrived, &cut) {
                     relay.ended = true;
                 }
                 cut.fault = None;
@@ -956,18 +956,18 @@ impl Llm {
 /// Whether a stream the far end cut after the caller's answer began ends the caller's response cut, with no
 /// END: the cut ended on the generic in-band failure bytes ([`MID_STREAM`]: no terminal error of the far end
 /// was relayed before it), the caller's document names no event a failed stream ends on (OpenAI chat,
-/// Gemini's SSE stream, Bedrock, Cohere; the xdialect cases state `failed: {"cut": true}`), and its body is
-/// no JSON array (a Gemini array caller is left an unclosed array, which reads as no whole answer). An
-/// Anthropic caller reads its `error` event and a Responses caller its `response.failed`, then END.
-fn failed_stream_is_cut(arrived: &Arrived, fault: Option<&Fault>) -> bool {
+/// Gemini's SSE stream and JSON array, Bedrock, Cohere; the xdialect cases state `failed: {"cut": true}`),
+/// and the cut wrote those bytes. A streamed far end re-framed into a Gemini array caller's array writes
+/// them as a closing `google.rpc.Status` element and `]`, a whole array, so it too is cut. A native Gemini
+/// array relayed as the far end sent it writes none (relay.rs `cut`): its body is left an unclosed array,
+/// which already reads as no whole answer, and keeps END. An Anthropic caller reads its `error` event and a
+/// Responses caller its `response.failed`, then END.
+fn failed_stream_is_cut(arrived: &Arrived, cut: &Piece<'_>) -> bool {
     use crate::codec::proto_codec::{PROTO_ANTHROPIC, PROTO_RESPONSES};
-    fault == Some(&Fault::Transient(MID_STREAM))
+    cut.fault == Some(Fault::Transient(MID_STREAM))
         && arrived.dialect != PROTO_ANTHROPIC
         && arrived.dialect != PROTO_RESPONSES
-        && !arrived
-            .path_model
-            .as_ref()
-            .is_some_and(|path| path.json_array)
+        && !cut.bytes.is_empty()
 }
 
 /// The attempt verdict a failed piece states for core's walk, or `None` when the piece is the caller's to

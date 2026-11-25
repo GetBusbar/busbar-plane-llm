@@ -2486,8 +2486,8 @@ fn a_stream_failing_after_the_answer_began_bills_alike_whether_or_not_the_caller
 /// stream ends as a whole stream ends", gemini->{anthropic,bedrock,cohere,gemini,openai,responses}). A
 /// Gemini SSE caller's document names no event a failed stream ends on, and the close IS its whole
 /// ending, so after the in-band failure bytes it must read no END (core then ends its transfer cut), for
-/// a translated far end (anthropic) and a same-dialect one (gemini) alike. Unlike a Gemini JSON-array
-/// caller (no `alt=sse`), which is left an unclosed array.
+/// a translated far end (anthropic) and a same-dialect one (gemini) alike. A Gemini JSON-array caller
+/// (no `alt=sse`) is cut alike (XD-PART10, below).
 #[test]
 fn a_gemini_sse_stream_failing_after_the_answer_began_is_cut_with_no_end() {
     let port = port(CANONICAL);
