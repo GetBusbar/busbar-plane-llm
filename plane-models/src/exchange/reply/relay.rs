@@ -542,7 +542,8 @@ impl Relay {
                             .is_some_and(|root| self.reports_usage(&root))
                     };
                     // Usage the tap did not read from the projected root (its reader refused it, or its
-                    // tap faulted) takes no block-present excuse (designer 1A, l8).
+                    // tap faulted) takes no block-present excuse (designer 1A, l8); a chat usage member
+                    // read whole is read, its reported zero stands (c1).
                     if usage_unread(Some(&tokens), recovered, projected) {
                         unread = Some(super::Unread::Truncated);
                     }
@@ -944,7 +945,9 @@ impl Relay {
 
     /// The billing a projected root states, and whether it was RECOVERED: the tap did not read it (the
     /// tap faulted, or the dialect's reader refused the root), so a usage block that reads nothing in it
-    /// takes no block-present excuse (designer 1A, l8).
+    /// takes no block-present excuse (designer 1A, l8). On chat, a kept `usage` member the dialect's usage
+    /// reader reads whole is read, not recovered: the reader's refusal of a root the projection stripped of
+    /// its `choices` is no refusal of the answer (designer 1A, c1).
     fn billing_from_projection(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -957,13 +960,19 @@ impl Relay {
             if failed {
                 return (None, false);
             }
-            let recovered = refused || !matches!(tapped, Ok(Some(_)));
-            let billing = tapped
+            // The projection keeps no `choices`, so the chat reader refuses every projected root: that
+            // refusal is the projection's, not the answer's. Usage the dialect's usage reader reads whole
+            // from the kept `usage` member (the tap parsed the root and its reader ran, no count refused)
+            // is READ, never recovered, and a reported zero stands (designer 1A, c1). Only a tap that
+            // faulted before any reader ran, or a member that did not read whole, is recovered (l8).
+            let reader_ran = tapped.is_ok() || refused;
+            let usage = tapped
                 .ok()
                 .flatten()
-                .or_else(|| wire::reported_usage(self.ingress, buf))
-                .map(Billing::Tokens);
-            return (billing, recovered);
+                .or_else(|| wire::reported_usage(self.ingress, buf));
+            let read_whole =
+                reader_ran && usage.as_ref().is_some_and(|u| u.refused_counts.is_empty());
+            return (usage.map(Billing::Tokens), !read_whole);
         }
         if far_reported_failure(host, self.ingress, buf) {
             return (None, false);
