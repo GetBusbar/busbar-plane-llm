@@ -3349,6 +3349,54 @@ fn a_refused_body_over_the_cap_whose_recovered_usage_reads_nothing_is_unread() {
     }
 }
 
+/// MONEY, INTERFACE-MOVE rows 11 + 20 (designer 1A, c1): "an over-cap chat answer whose kept usage member
+/// reads whole is read, not recovered" (reported zero stands). A body past the usage tap's cap bills only its
+/// projected root; the chat reader refuses that root because the projection keeps no `choices`, which is the
+/// projection's refusal, not the answer's. A kept `usage` member the dialect's usage reader reads whole is
+/// READ: a present zero block stands as l3 rules under the cap (its zero rows as reported, whether it names
+/// its zero counts or only its zero total) and NO USAGE_UNREAD.
+#[test]
+fn an_over_cap_chat_answer_whose_kept_usage_member_reads_whole_is_read_not_recovered() {
+    let port = port(br#"{"format": 2, "limits": {"request_body_max_bytes": 256}}"#);
+    for usage in [
+        r#"{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}"#,
+        r#"{"total_tokens":0}"#,
+    ] {
+        let body = format!(
+            r#"{{"id":"chatcmpl-big","object":"chat.completion","created":0,"model":"gpt-wire","choices":[{{"index":0,"message":{{"role":"assistant","content":"{}"}},"finish_reason":"stop"}}],"usage":{usage}}}"#,
+            "x".repeat(2048)
+        );
+        let body = body.as_bytes();
+        for chunk in [64, 512, body.len()] {
+            let ctx = format!("an over-cap answer with usage {usage} in {chunk}-byte pieces");
+            let unit = same_dialect_unit(&port, CHAT_UNIT, 200, body, chunk);
+            assert_eq!(unit.status, Some(200), "{ctx}: delivered");
+            assert!(unit.ended, "{ctx}: the caller's answer ended");
+            assert_eq!(unit.body, body, "{ctx}: the body relays verbatim");
+            assert_eq!(unit.usage_of("per_request"), Some(1), "{ctx}: the fee");
+            assert!(
+                unit.usage.iter().all(|(class, amount, _, source)| {
+                    *source == p::SRC_REPORTED && (class == "per_request" || *amount == 0)
+                }),
+                "{ctx}: zero rows as reported: {:?}",
+                unit.usage
+            );
+            assert!(
+                unit.unread.is_empty(),
+                "{ctx}: a kept usage member read whole is read, not recovered: {:?}",
+                unit.unread
+            );
+        }
+    }
+    let body = format!(
+        r#"{{"id":"chatcmpl-big","object":"chat.completion","created":0,"model":"gpt-wire","choices":[{{"index":0,"message":{{"role":"assistant","content":"{}"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}}}"#,
+        "x".repeat(2048)
+    );
+    let unit = same_dialect_unit(&port, CHAT_UNIT, 200, body.as_bytes(), body.len());
+    assert_eq!(unit.usage_of("input"), Some(0), "{:?}", unit.usage);
+    assert_eq!(unit.usage_of("output"), Some(0), "{:?}", unit.usage);
+}
+
 /// A complete same-dialect embeddings answer that carries no usage at all.
 const EMBEDDINGS_NO_USAGE: &[u8] = br#"{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.5]}],"model":"gpt-wire"}"#;
 
