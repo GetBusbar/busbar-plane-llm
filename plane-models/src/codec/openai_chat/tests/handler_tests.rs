@@ -1164,3 +1164,41 @@ fn embeddings_writer_omits_user_when_absent() {
         "an unset user must not be fabricated on the wire: {v}"
     );
 }
+
+/// RULED 2A-sec 19:53 (4): a transcription written from another dialect has no caller filename
+/// (the caller's own one is relayed unchanged on the same-dialect path), so the OpenAI writer
+/// states a fixed name whose extension is the stated audio type's: OpenAI reads the upload's
+/// format from the file's name.
+#[test]
+fn transcription_file_part_is_named_with_the_stated_types_extension() {
+    for (mime, filename) in [
+        ("audio/wav", "audio.wav"),
+        ("audio/x-wav", "audio.wav"),
+        ("audio/mpeg", "audio.mp3"),
+        ("audio/flac", "audio.flac"),
+        ("audio/ogg", "audio.ogg"),
+        ("audio/webm", "audio.webm"),
+        ("audio/mp4", "audio.mp4"),
+        ("Audio/WAV; rate=8000", "audio.wav"),
+    ] {
+        let ir = crate::codec::ir::audio::TranscriptionReq {
+            model: "whisper-1".into(),
+            audio: Some(crate::codec::framework::MediaBlob {
+                payload: crate::codec::framework::MediaPayload::Bytes(
+                    busbar_contract::SlabBytes::from(&b"x"[..]),
+                ),
+                mime_type: mime.into(),
+                pcm: None,
+            }),
+            ..Default::default()
+        };
+        let out = super::super::super::leaf_codec::transcription_write_request("openai", &ir);
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.contains(&format!(
+                "Content-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n"
+            )),
+            "{mime}: {text}"
+        );
+    }
+}
