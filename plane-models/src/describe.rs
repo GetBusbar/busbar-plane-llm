@@ -609,7 +609,8 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     for (class, unit) in usage_classes() {
         let rec = UsageClassRec {
             unit,
-            _r: 0,
+            // INTERFACE-MOVE row 10: no UC_* flag, so every class is PRICE-REQUIRED (fail closed).
+            flags: 0,
             expected_units: expected_units(class),
         };
         d.item(tag::D_USAGE_CLASS, &body_of(&rec, class.as_bytes()));

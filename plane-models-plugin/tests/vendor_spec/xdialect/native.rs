@@ -55,7 +55,9 @@ impl Intents {
                 key,
                 ..
             } => self.lookup = Some(key.to_vec()),
-            PlaneOut::RunUsage(busbar_ports::plane::RunUsage { run, .. }) => self.run = Some(run.to_owned()),
+            PlaneOut::RunUsage(busbar_ports::plane::RunUsage { run, .. }) => {
+                self.run = Some(run.to_owned())
+            }
             _ => {}
         }
     }

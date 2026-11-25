@@ -507,7 +507,7 @@ impl Shapes {
                 Some(doc) => spec::schema(&label, &serde_json::to_vec(&doc).expect("JSON"), &at),
             }
             .unwrap_or_else(|e| panic!("shapes.tsv:{}: {e}", row.line));
-            by.entry((row.dialect.clone(), row.op.clone(), row.kind))
+            by.entry((row.protocol.clone(), row.op.clone(), row.kind))
                 .or_default()
                 .push(shape);
         }
@@ -1229,7 +1229,7 @@ fn the_guard_refuses_what_the_table_must_not_hold() {
         .is_ok());
     let dir = table_dir().join("..");
     let row = spec::shape_rows(&format!(
-        "dialect\top\tkind\tdocument\tsha256\treader\tpointer\nopenai\tchat\trequest\tgoogle-rpc-code.proto.txt\t{}\tschema\t#/x\n",
+        "protocol\top\tkind\tdocument\tsha256\treader\tpointer\nopenai\tchat\trequest\tgoogle-rpc-code.proto.txt\t{}\tschema\t#/x\n",
         "0".repeat(64)
     ))
     .expect("one row");

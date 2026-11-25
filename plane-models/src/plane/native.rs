@@ -33,7 +33,7 @@
 //! public index counts unresolved public claims.
 
 use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::host::{Hash, Host, HostExt};
+use busbar_plugin_abi::host::{Digest, Hash, Host, HostExt};
 use busbar_plugin_abi::plane::{
     self, tag, Forward, LookupHit, LookupRec, PlaneReq, StoreRec, Target, UsageRec, WorkAns,
     WorkRec,
@@ -438,7 +438,8 @@ fn put_run_usage(
             name.as_bytes(),
         )?;
     }
-    let digest = h.digest(Hash::Sha256, evidence)?;
+    let mut digest = Digest::empty();
+    h.digest_into(Hash::Sha256, evidence, &mut digest)?;
     let mut tail = Reply::new();
     // The run id rides WK_REF (the reference core answered at WORK_OPEN); the digest is recorded,
     // never compared: the receipt is (run, class, count) only.

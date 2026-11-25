@@ -14,7 +14,7 @@
 # No row, no shape: Bedrock InvokeModel bodies (Titan embeddings and images, Cohere rerank on Bedrock) are a
 # `blob` in botocore, defined only by each model's prose page, none of them pinned (NEEDS XD-2-BEDROCK-INVOKE);
 # an OpenAI transcription request is multipart and a speech answer is audio bytes, no JSON message.
-dialect	op	kind	document	sha256	reader	pointer
+protocol	op	kind	document	sha256	reader	pointer
 openai	chat	request	openai-openapi-91cc0564.yaml	5f2358ee412d4220e5673068c02fc34c36653cdc60e18f72bddc707caec587ae	schema	#/components/schemas/CreateChatCompletionRequest
 openai	chat	answer	openai-openapi-91cc0564.yaml	5f2358ee412d4220e5673068c02fc34c36653cdc60e18f72bddc707caec587ae	schema	#/components/schemas/CreateChatCompletionResponse
 openai	chat	event	openai-openapi-91cc0564.yaml	5f2358ee412d4220e5673068c02fc34c36653cdc60e18f72bddc707caec587ae	schema	#/components/schemas/CreateChatCompletionStreamResponse
