@@ -151,6 +151,9 @@ pub(crate) struct StreamUsage {
     metadata: Value,
     latest: Option<IrUsage>,
     failure: Option<StreamFailure>,
+    /// The far end's own terminal (a first-candidate `finishReason`, or a prompt block with no candidates) was
+    /// read: the stream's source ended (designer 1A, l6).
+    ended: bool,
 }
 
 impl Default for StreamUsage {
@@ -159,6 +162,7 @@ impl Default for StreamUsage {
             metadata: Value::Object(Map::new()),
             latest: None,
             failure: None,
+            ended: false,
         }
     }
 }
@@ -204,7 +208,14 @@ impl StreamUsage {
         })
     }
 
+    /// Whether the far end's own terminal was read (designer 1A, l6): one fact, the same for an SSE stream,
+    /// a same-dialect relay and a native JSON array.
+    pub(crate) fn ended(&self) -> bool {
+        self.ended
+    }
+
     pub(super) fn note_terminal(&mut self) {
+        self.ended = true;
         if self.latest.is_none() {
             self.latest = Some(self.terminal_usage());
         }

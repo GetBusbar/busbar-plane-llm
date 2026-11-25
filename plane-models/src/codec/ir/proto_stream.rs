@@ -40,6 +40,9 @@ pub struct StreamTranslate {
     chat_upstream_done: bool,
     /// The first accepted Responses terminal has been decoded and accounted for.
     responses_upstream_done: bool,
+    /// The far end's stream reached its own terminal (designer 1A, l6): one fact for every dialect, set by
+    /// [`Self::note_source_frame`] and a Chat `[DONE]`, read by [`Self::source_ended`].
+    source_ended: bool,
     /// ingress == "openai": the stream must end with `data: [DONE]\n\n`.
     emit_done: bool,
     /// egress == "bedrock": frames are binary `application/vnd.amazon.eventstream`, not SSE.
@@ -158,6 +161,7 @@ impl StreamTranslate {
             aborted: false,
             chat_upstream_done: false,
             responses_upstream_done: false,
+            source_ended: false,
             emit_done,
             egress_eventstream,
             ingress_eventstream,
@@ -299,7 +303,24 @@ impl StreamTranslate {
                 self.translate_ir_event(host, ingress_name, ev, out);
             }
         }
+        self.note_source_frame(saw_stop);
         self.capture_responses_frame(event_type, data, saw_stop);
+    }
+
+    /// Note a far-end frame its dialect's reader closed the message on (`closed`): that dialect's own
+    /// terminal (designer 1A, l6), its final report behind it: Anthropic `message_stop`, a Responses
+    /// terminal, a Gemini `finishReason` or prompt block, Cohere `message-end`, the Bedrock `metadata` after
+    /// `messageStop`. A dialect whose stream ends at a `[DONE]` sentinel (OpenAI Chat, whose reader closes
+    /// the message at `finish_reason`, ahead of its usage chunk) ends at the sentinel only (`drain_sse`).
+    fn note_source_frame(&mut self, closed: bool) {
+        if closed
+            && !self
+                .egress
+                .decl()
+                .is_some_and(|d| d.emits_sse_done_terminator)
+        {
+            self.source_ended = true;
+        }
     }
 
     fn finish_chat_done(&mut self, host: &dyn crate::codec::cells::CodecHost, out: &mut Vec<u8>) {
@@ -803,6 +824,8 @@ impl StreamTranslate {
             {
                 self.record_upstream_error(error.provider_signal);
             }
+            // Gemini's own terminal, read by the same rule its translated reader closes the message on.
+            self.note_source_frame(self.decode.gemini_usage.ended());
             return;
         }
         let events =
@@ -829,6 +852,7 @@ impl StreamTranslate {
                 self.fold_reported_usage(&trailing);
             }
         }
+        self.note_source_frame(saw_stop);
         self.capture_responses_frame(event_type, data, saw_stop);
     }
 
@@ -1242,6 +1266,7 @@ impl StreamTranslate {
             if data == SSE_DONE_SENTINEL {
                 if is_chat {
                     self.chat_upstream_done = true;
+                    self.source_ended = true;
                     if !self.same_proto {
                         self.finish_chat_done(host, &mut out);
                         consumed = src.len();
@@ -1358,11 +1383,12 @@ impl StreamTranslate {
         self.responses_upstream_done
     }
 
-    /// The far end's stream reached its own terminal (an OpenAI Chat `[DONE]`, an accepted Responses
-    /// terminal): its final usage report, if any, is behind it, so a transport cut after it cut nothing
-    /// the money reads.
+    /// The far end's stream reached its own terminal (designer 1A, l6): one fact for every dialect, same
+    /// dialect or translated: an OpenAI Chat `[DONE]`, else the far-end frame its dialect's reader closes
+    /// the message on ([`Self::note_source_frame`]). Its final usage report, if any, is behind it, so a
+    /// transport cut after it cut nothing the money reads; a stream that ended before it was interrupted.
     pub(crate) fn source_ended(&self) -> bool {
-        self.chat_upstream_done || self.responses_upstream_done
+        self.source_ended
     }
 
     /// The terminal stream error message, or `None` for a clean stream (Change A). The

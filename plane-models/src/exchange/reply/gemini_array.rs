@@ -135,6 +135,12 @@ impl GeminiArray {
         self.usage.failure() == Some(StreamFailure::Provider)
     }
 
+    /// The far end's answer reached its own terminal (designer 1A, l6): Gemini's (a first-candidate
+    /// `finishReason` or a prompt block, as on its SSE stream), or the array's closing `]`.
+    pub(super) fn ended(&self) -> bool {
+        self.usage.ended() || matches!(self.position, Position::Closed)
+    }
+
     /// A cut or missing array close retains the last complete frame's work. A native
     /// terminal signal keeps its disposition even when the connection ends before ']'.
     pub(super) fn fault(&self, cut: bool) -> Option<&'static str> {

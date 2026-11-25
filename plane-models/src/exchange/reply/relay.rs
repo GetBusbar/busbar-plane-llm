@@ -432,15 +432,18 @@ impl Relay {
                 open_units: BTreeMap::new(),
                 dropped: Vec::new(),
                 tap_fault: None,
-                // An array that carried no usageMetadata at all: stated, never estimated. One that ended
-                // interrupted (unclosed) was cut before its usage: TRUNCATED, not UNREADABLE.
-                unread: (self.meter && array.usage().is_none()).then_some(
-                    if interrupted(stream_fault) {
-                        super::Unread::Truncated
-                    } else {
-                        super::Unread::Absent
-                    },
-                ),
+                // Designer 1A, l6 + (b): an array whose far end never reached its own terminal was interrupted:
+                // TRUNCATED, also beside the rows it read (they stand). One that ended and carried no
+                // usageMetadata at all: stated UNREADABLE, never estimated. No mark after its terminal.
+                unread: if !self.meter {
+                    None
+                } else if !array.ended() {
+                    Some(super::Unread::Truncated)
+                } else if array.usage().is_none() {
+                    Some(super::Unread::Absent)
+                } else {
+                    None
+                },
             };
         }
         let mut tail = self
@@ -508,15 +511,18 @@ impl Relay {
         } else if let Some(t) = self.translate.as_ref() {
             // What the far end's readers read before any fault, and nothing else.
             let usage = t.usage().map(|u| u.to_token_usage());
-            if usage.is_none() {
-                // No usage event arrived: the readers refused the stream, or it carried none.
-                unread = Some(
-                    if t.terminal_error() == Some(crate::codec::framework::SIGNAL_IR_PARSE) {
-                        super::Unread::Decode
-                    } else {
-                        super::Unread::Absent
-                    },
-                );
+            let refused = t.terminal_error() == Some(crate::codec::framework::SIGNAL_IR_PARSE);
+            if usage.is_none() && refused {
+                // No usage event arrived: the readers refused the stream.
+                unread = Some(super::Unread::Decode);
+            } else if !t.source_ended() {
+                // Designer 1A, l6 + (b): the far end never reached its own terminal (one fact for every
+                // dialect): the answer was interrupted and its final report never came. TRUNCATED, also
+                // beside the rows it read (they stand as stated), never UNREADABLE.
+                unread = Some(super::Unread::Truncated);
+            } else if usage.is_none() {
+                // It ended and carried no usage: stated, never estimated. No mark after its terminal else.
+                unread = Some(super::Unread::Absent);
             }
             usage
         } else if self.ambiguous_gemini_chat_usage() || self.ambiguous_retained_gemini_usage() {
@@ -644,11 +650,8 @@ impl Relay {
             || translate_aborted
             || generation_failed;
         // A stream that ended interrupted (its translation stopped at a frame it could not carry) before its
-        // usage arrived was cut before its usage: TRUNCATED, not UNREADABLE (designer 1A, l2). The one mark of
-        // the answer, never a second.
-        if interrupted(stream_fault) && unread.is_some() {
-            unread = Some(super::Unread::Truncated);
-        }
+        // far end's terminal is TRUNCATED, not UNREADABLE (designer 1A, l2): the source_ended rule above (l6),
+        // the one mark of the answer, never a second.
         End {
             output,
             bytes,
@@ -760,11 +763,22 @@ impl Relay {
     /// already reached its own terminal ([`StreamTranslate::source_ended`]): its final report is behind it.
     /// Owner rule UNREADABLE USAGE: the bytes relayed before the cut are never turned into a token guess.
     fn cut_unread(&self) -> Option<super::Unread> {
-        let ended = self
-            .translate
+        (self.meter && !self.source_ended()).then_some(super::Unread::Truncated)
+    }
+
+    /// The far end's answer reached its own terminal (designer 1A, l6): one fact for every dialect the plane
+    /// serves, read one way. A stream's is its translator's ([`StreamTranslate::source_ended`]: an OpenAI
+    /// Chat `[DONE]`, a Responses terminal, Anthropic `message_stop`, a Gemini `finishReason`, Cohere
+    /// `message-end`, Bedrock `metadata`), same dialect or translated; a native Gemini array's is Gemini's
+    /// own or its closing `]`. A whole body has none to read: never ended before its relay ends.
+    fn source_ended(&self) -> bool {
+        self.translate
             .as_ref()
-            .is_some_and(StreamTranslate::source_ended);
-        (self.meter && !ended).then_some(super::Unread::Truncated)
+            .is_some_and(StreamTranslate::source_ended)
+            || self
+                .native_array
+                .as_ref()
+                .is_some_and(|array| array.ended())
     }
 
     /// Whether the stream's terminal error is its far end's failed generation: the far dialect's own

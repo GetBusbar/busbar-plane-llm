@@ -82,11 +82,12 @@ impl ProtocolReader for AnthropicReader {
         crate::codec::dialect_classify::anthropic(status, body)
     }
 
-    /// Usage rides only `message_start` and `message_delta`, and the terminal failure is `error`.
+    /// Usage rides only `message_start` and `message_delta`, the terminal failure is `error`, and
+    /// `message_stop` is the stream's own terminal (designer 1A, l6: the source ended).
     fn same_proto_reads(&self, event_type: &str, _payload: &[u8]) -> bool {
         matches!(
             event_type,
-            EVT_MESSAGE_START | EVT_MESSAGE_DELTA | keys::ERROR_WORD
+            EVT_MESSAGE_START | EVT_MESSAGE_DELTA | EVT_MESSAGE_STOP | keys::ERROR_WORD
         )
     }
 
