@@ -2395,6 +2395,85 @@ fn a_stream_failing_after_the_answer_began_ends_as_the_callers_document_ends_a_f
     }
 }
 
+/// XD-MIDSTREAM m1 (designer 1A money half, 23:22): withholding END changes only the caller's framing,
+/// never the money. The same far-end cut after `message_start` (input 10, output 1) bills the same for an
+/// OpenAI caller (cut: no END) and an Anthropic caller (its `error` event, then END): the request fee 1,
+/// input 10, output 1, and ONE USAGE_UNREAD UR_TRUNCATED (the final report never came, l2/l6).
+#[test]
+fn a_stream_failing_after_the_answer_began_bills_alike_whether_or_not_the_caller_reads_end() {
+    let port = port(CANONICAL);
+    let mut head = Reply::new();
+    encode_upstream_head(
+        &mut head,
+        200,
+        &pairs(&[("content-type", "text/event-stream")]),
+        None,
+        None,
+    )
+    .expect("a head fits");
+    let mut refusal = Reply::new();
+    encode_refusal(
+        &mut refusal,
+        502,
+        refused::R_NO_ROUTE,
+        "the upstream failed before its reply ended",
+    )
+    .expect("a refusal fits");
+    let request: &[u8] =
+        br#"{"model":"claude","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+    let mut billed = Vec::new();
+    for (caller, cut) in [(OPENAI, true), (ANTHROPIC, false)] {
+        let ctx = caller.dialect;
+        let mut flight = Flight::open(
+            &port,
+            caller.route,
+            "POST",
+            caller.target,
+            caller.head,
+            request,
+        );
+        assert!(flight.told.stream && flight.told.forward, "{ctx}");
+        let mut all = std::mem::take(&mut flight.told);
+        let attempt = flight.upstream(0, "anthropic", "claude-wire", "an", "{}");
+        assert!(attempt.attempts.is_empty(), "{ctx}: {:?}", attempt.attempts);
+        absorb(&mut all, attempt);
+        absorb(&mut all, piece(&mut flight, p::P_HEAD, head.as_bytes()));
+        absorb(&mut all, piece(&mut flight, p::P_BODY, ANTHROPIC_START));
+        absorb(&mut all, piece(&mut flight, p::P_BODY, ANTHROPIC_TEXT));
+        absorb(&mut all, piece(&mut flight, p::P_ERROR, refusal.as_bytes()));
+        absorb(&mut all, flight.end());
+        assert_eq!(all.status, Some(200), "{ctx}: delivered");
+        assert_eq!(
+            all.ended, !cut,
+            "{ctx}: END only where the document ends a failed stream"
+        );
+        assert_eq!(
+            all.usage_of("per_request"),
+            Some(1),
+            "{ctx}: the fee: {:?}",
+            all.usage
+        );
+        assert_eq!(all.usage_of("input"), Some(10), "{ctx}: {:?}", all.usage);
+        assert_eq!(all.usage_of("output"), Some(1), "{ctx}: {:?}", all.usage);
+        assert_eq!(
+            all.unread,
+            [p::UR_TRUNCATED],
+            "{ctx}: one USAGE_UNREAD, beside the rows read"
+        );
+        billed.push((
+            ctx,
+            ["per_request", "input", "output"].map(|class| all.usage_of(class)),
+            all.unread,
+        ));
+    }
+    assert_eq!(
+        (&billed[0].1, &billed[0].2),
+        (&billed[1].1, &billed[1].2),
+        "{} and {} callers bill the same cut alike",
+        billed[0].0,
+        billed[1].0
+    );
+}
 #[test]
 fn a_translated_openai_prompt_snapshot_withdraws_previously_billed_cache_classes() {
     let port = port(CANONICAL);
