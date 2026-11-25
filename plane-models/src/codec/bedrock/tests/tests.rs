@@ -2302,11 +2302,12 @@ fn test_write_request_url_sentinel_image_not_emitted_as_base64() {
     );
 }
 
-/// A user/assistant turn whose blocks are ALL non-representable on the
-/// Bedrock wire (here a user message holding only a URL-sentinel image) must NOT be silently
-/// dropped.
+/// A user/assistant turn whose blocks are ALL non-representable on the Bedrock wire (here a user
+/// message holding only a URL-sentinel image) is omitted rather than sent as a blank Converse
+/// text block, and its dropped block is warned (never silent); every other turn is kept (9c0a8b91
+/// "llm: omit unrepresentable Bedrock turns and decline empty translations").
 #[test]
-fn test_write_request_all_nonrepresentable_turn_kept_with_placeholder() {
+fn test_write_request_all_nonrepresentable_turn_omitted_and_warned() {
     let writer = BedrockWriter;
     let req = crate::codec::ir::IrRequest {
         messages: vec![
@@ -2340,25 +2341,32 @@ fn test_write_request_all_nonrepresentable_turn_kept_with_placeholder() {
         ],
         ..Default::default()
     };
-    let out = writer.write_request(crate::codec::test_host::HOST, &req);
+    let (cap, cap_subscriber) = warnings();
+    let out = tracing::dispatcher::with_default(&cap_subscriber, || {
+        writer.write_request(crate::codec::test_host::HOST, &req)
+    });
 
     let msgs = out
         .get("messages")
         .and_then(|v| v.as_array())
         .expect("messages array present");
-    assert_eq!(msgs.len(), 3, "no turn may be dropped; got {out:?}");
+    assert_eq!(
+        msgs.len(),
+        2,
+        "the emptied turn is omitted, the others kept; got {out:?}"
+    );
 
     assert_eq!(
         msgs[0].pointer("/role").and_then(|v| v.as_str()),
         Some("user")
     );
     assert_eq!(
-        msgs[1].pointer("/role").and_then(|v| v.as_str()),
-        Some("assistant")
+        msgs[0].pointer("/content"),
+        Some(&serde_json::json!([{"text": "hello"}]))
     );
     assert_eq!(
-        msgs[2].pointer("/role").and_then(|v| v.as_str()),
-        Some("user")
+        msgs[1].pointer("/role").and_then(|v| v.as_str()),
+        Some("assistant")
     );
 
     assert_eq!(
@@ -2376,10 +2384,20 @@ fn test_write_request_all_nonrepresentable_turn_kept_with_placeholder() {
         Some(1)
     );
 
+    assert!(
+        !out.to_string().contains("example.com/cat.png"),
+        "the URL-sentinel image never reaches the Converse wire: {out:?}"
+    );
     assert_eq!(
-        msgs[2].pointer("/content/0/text").and_then(|v| v.as_str()),
-        Some(""),
-        "image-only (URL-sentinel) user turn must carry a placeholder text block"
+        diagnostic_texts(&cap)
+            .iter()
+            .filter(|m| m.contains(
+                "dropping image with no Bedrock Converse projection (URL or foreign vendor ref)"
+            ))
+            .count(),
+        1,
+        "the omitted turn's image is warned, never silently dropped: {:?}",
+        diagnostic_texts(&cap)
     );
 }
 
