@@ -541,7 +541,8 @@ impl Relay {
                             .and_then(root_usage::RootUsage::finish)
                             .is_some_and(|root| self.reports_usage(&root))
                     };
-                    if usage_unread(Some(&tokens), projected) {
+                    // No tap read the capped body (only its projected root was kept): nothing faulted.
+                    if usage_unread(Some(&tokens), None, projected) {
                         unread = Some(super::Unread::Truncated);
                     }
                     Some(tokens)
@@ -578,7 +579,8 @@ impl Relay {
                         .ok()
                         .flatten()
                         .or_else(|| wire::reported_usage(self.ingress, &buf));
-                    if usage_unread(usage.as_ref(), || self.reports_usage(&buf)) {
+                    // A faulted tap never takes the block-present excuse (designer 1A, l7).
+                    if usage_unread(usage.as_ref(), tap_fault, || self.reports_usage(&buf)) {
                         // A body that ends before its value does was cut before its usage arrived.
                         unread = Some(if cut_short(&buf) {
                             super::Unread::Truncated
@@ -1081,9 +1083,15 @@ fn cow_or_nothing(out: Cow<'_, [u8]>) -> Fed<'_> {
 
 /// Whether the answer's usage is unread (designer 1A, l3): none was read, or what was read holds nothing
 /// ([`reads_nothing`]) AND the answer carried no usage block (`block_present`, asked only then). A far end
-/// that REPORTS zero is read: its block's zero rows stand and nothing is marked.
-fn usage_unread(usage: Option<&TokenUsage>, block_present: impl FnOnce() -> bool) -> bool {
-    usage.is_none_or(|usage| reads_nothing(usage) && !block_present())
+/// that REPORTS zero is read: its block's zero rows stand and nothing is marked. That excuse is for a block
+/// the tap READ: a faulted tap (`tap_fault`) never takes it (designer 1A, l7), so usage that reads nothing
+/// beside a tap fault is unread whatever the root scan finds.
+fn usage_unread(
+    usage: Option<&TokenUsage>,
+    tap_fault: Option<UsageTapFault>,
+    block_present: impl FnOnce() -> bool,
+) -> bool {
+    usage.is_none_or(|usage| reads_nothing(usage) && (tap_fault.is_some() || !block_present()))
 }
 
 /// Whether `usage` holds nothing the far end stated: no count read (exact or whole), none refused.
