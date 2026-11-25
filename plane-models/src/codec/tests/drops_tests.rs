@@ -878,6 +878,31 @@ fn the_answer_walk_names_only_true_drops_over_the_golden_corpus() {
 }
 
 #[test]
+fn a_responses_answer_echoing_the_documented_sampling_defaults_names_no_drop() {
+    let carried =
+        crate::codec::proto_codec::with_reader("responses", |r| r.grammar().response_carried)
+            .flatten()
+            .expect("Responses response map");
+    // The Responses `Response` echoes `temperature` and `top_p` (ModelResponseProperties, both
+    // `default: 1`); the far end spells the default as an integer or a float.
+    for body in [
+        json!({"temperature": 1, "top_p": 1}),
+        json!({"temperature": 1.0, "top_p": 1.0}),
+    ] {
+        assert!(
+            carried.unmapped("", &tree::shared(&body)).is_empty(),
+            "an echoed default carries nothing the caller set: {body:?}"
+        );
+    }
+    let set = json!({"temperature": 0.2, "top_p": 0.5});
+    assert_eq!(
+        carried.unmapped("", &tree::shared(&set)),
+        ["temperature", "top_p"],
+        "any other echoed value is named like every drop"
+    );
+}
+
+#[test]
 fn anthropic_web_fetch_usage_is_carried_without_hiding_unknown_siblings() {
     let carried =
         crate::codec::proto_codec::with_reader("anthropic", |r| r.grammar().response_carried)
