@@ -115,6 +115,9 @@ pub struct Cut {
     pub refund_usage: bool,
     /// Independently measured leaf-operation classes on a complete native body.
     pub open_units: BTreeMap<String, u64>,
+    /// `Truncated` when the cut came before any of the answer's usage was read (only when metering):
+    /// the plane states USAGE_UNREAD UR_TRUNCATED for it, never a guess over the bytes relayed.
+    pub unread: Option<super::Unread>,
 }
 
 /// THE RELAY of one far-end success answer.
@@ -429,7 +432,8 @@ impl Relay {
                 open_units: BTreeMap::new(),
                 dropped: Vec::new(),
                 tap_fault: None,
-                unread: None,
+                // An array that carried no usageMetadata at all: stated, never estimated.
+                unread: (self.meter && array.usage().is_none()).then_some(super::Unread::Absent),
             };
         }
         let mut tail = self
@@ -497,10 +501,15 @@ impl Relay {
         } else if let Some(t) = self.translate.as_ref() {
             // What the far end's readers read before any fault, and nothing else.
             let usage = t.usage().map(|u| u.to_token_usage());
-            if usage.is_none()
-                && t.terminal_error() == Some(crate::codec::framework::SIGNAL_IR_PARSE)
-            {
-                unread = Some(super::Unread::Decode);
+            if usage.is_none() {
+                // No usage event arrived: the readers refused the stream, or it carried none.
+                unread = Some(
+                    if t.terminal_error() == Some(crate::codec::framework::SIGNAL_IR_PARSE) {
+                        super::Unread::Decode
+                    } else {
+                        super::Unread::Absent
+                    },
+                );
             }
             usage
         } else if self.ambiguous_gemini_chat_usage() || self.ambiguous_retained_gemini_usage() {
@@ -551,7 +560,12 @@ impl Relay {
                         .flatten()
                         .or_else(|| wire::reported_usage(self.ingress, &buf));
                     if usage.as_ref().is_none_or(reads_nothing) {
-                        unread = Some(tap_fault.map_or(super::Unread::Absent, super::Unread::from));
+                        // A body that ends before its value does was cut before its usage arrived.
+                        unread = Some(if cut_short(&buf) {
+                            super::Unread::Truncated
+                        } else {
+                            tap_fault.map_or(super::Unread::Absent, super::Unread::from)
+                        });
                     }
                     usage
                 }
@@ -592,7 +606,11 @@ impl Relay {
                     && open_billing.is_none()
                     && (refused_body || tap_fault.is_some())
                 {
-                    unread = Some(tap_fault.map_or(super::Unread::Decode, super::Unread::from));
+                    unread = Some(if refused_body && cut_short(&buf) {
+                        super::Unread::Truncated
+                    } else {
+                        tap_fault.map_or(super::Unread::Decode, super::Unread::from)
+                    });
                 }
                 usage
             }
@@ -643,6 +661,11 @@ impl Relay {
                 usage: array.usage().map(crate::codec::ir::IrUsage::to_token_usage),
                 refund_usage: array.refunds(),
                 open_units: BTreeMap::new(),
+                unread: if array.refunds() || array.usage().is_some() {
+                    None
+                } else {
+                    self.cut_unread(None, &BTreeMap::new())
+                },
             };
         }
         let had_first = self.first_byte;
@@ -659,6 +682,11 @@ impl Relay {
                         .as_mut()
                         .map(|framer| framer.finish_for_translate(false)),
                     reason,
+                    unread: if keep_usage {
+                        self.cut_unread(usage.as_ref(), &BTreeMap::new())
+                    } else {
+                        None
+                    },
                     usage: if keep_usage { usage } else { None },
                     refund_usage: !keep_usage,
                     open_units: BTreeMap::new(),
@@ -677,6 +705,7 @@ impl Relay {
             return Cut {
                 bytes: Some(bytes),
                 reason: "mid-stream",
+                unread: self.cut_unread(usage.as_ref(), &BTreeMap::new()),
                 usage,
                 refund_usage: false,
                 open_units: BTreeMap::new(),
@@ -685,6 +714,10 @@ impl Relay {
         self.upstream_failed = had_first && transport;
         let billing = self.incurred_billing(host);
         let open_units = wire::open_units_of(&billing);
+        let usage = match billing {
+            Some(Billing::Tokens(tokens)) => Some(tokens),
+            _ => None,
+        };
         Cut {
             bytes: self.defer_nonstream.then(|| self.nonstream_buf.clone()),
             reason: if had_first {
@@ -693,12 +726,22 @@ impl Relay {
                 "pre-first-byte-transport"
             },
             refund_usage: false,
-            usage: match billing {
-                Some(Billing::Tokens(tokens)) => Some(tokens),
-                _ => None,
-            },
+            unread: self.cut_unread(usage.as_ref(), &open_units),
+            usage,
             open_units,
         }
+    }
+
+    /// The USAGE_UNREAD reason of a cut answer: `Truncated` when the relay meters and the cut came
+    /// before any of its usage was read (no token count, no open class), `None` otherwise. Owner rule
+    /// UNREADABLE USAGE: the bytes relayed before the cut are never turned into a token guess.
+    fn cut_unread(
+        &self,
+        usage: Option<&TokenUsage>,
+        open_units: &BTreeMap<String, u64>,
+    ) -> Option<super::Unread> {
+        (self.meter && usage.is_none_or(reads_nothing) && open_units.is_empty())
+            .then_some(super::Unread::Truncated)
     }
 
     /// Whether the stream's terminal error is its far end's failed generation: the far dialect's own
@@ -968,10 +1011,9 @@ fn far_reported_failure(
     })
 }
 
-/// A JSON body that ends before its value does: the far end's transfer stopped short. The relay no
-/// longer branches on it (a cut-short body and a complete unreadable one both bill only what the
-/// dialect's scan finds reported, never a floor); its tests keep the parser's EOF and depth contract.
-#[cfg(test)]
+/// A JSON body that ends before its value does: the far end's transfer stopped short. Neither a
+/// cut-short body nor a complete unreadable one bills a floor: both bill only what the dialect's scan
+/// finds reported; a cut-short one with nothing read is marked `Truncated`, any other `Unreadable`.
 fn cut_short(buf: &[u8]) -> bool {
     busbar_contract::json::parse_foreign::<serde::de::IgnoredAny>(buf).is_err_and(|e| e.is_eof())
 }

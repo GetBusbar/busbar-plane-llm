@@ -1061,7 +1061,10 @@ impl Reply {
                 ..
             } => {
                 let cut = relay.cut(host, transport);
-                let (units, usage_update) = if refunded || cut.refund_usage {
+                let refund = refunded || cut.refund_usage;
+                // A cut that bills and read none of its usage carries UR_TRUNCATED; a refund bills nothing.
+                let unread = if refund { None } else { cut.unread };
+                let (units, usage_update) = if refund {
                     (Units::default(), UsageUpdate::Refund)
                 } else {
                     (
@@ -1080,7 +1083,7 @@ impl Reply {
                     dropped: Vec::new(),
                     synthesized: false,
                     tap_fault: None,
-                    unread: None,
+                    unread,
                 }
             }
         };
