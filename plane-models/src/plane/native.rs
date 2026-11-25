@@ -33,12 +33,12 @@
 //! - **A create that does not succeed**: only a definite provider refusal (a 4xx other than 408)
 //!   proves the provider started nothing: the create's own run (a continuation's too: it is new work)
 //!   is closed with an empty final. An ambiguous answer (a 408, a 5xx, a far end cut, a stream the
-//!   plane cannot follow) proves nothing: a run whose provider id the plane learned stays open for a
-//!   later read or core's ceiling; one whose provider never named it can never be read, so it settles
-//!   at zero WITH the unread mark at once (empty RUN_USAGE plus USAGE_UNREAD, one statement). A crash
-//!   after the paid send and before the provider id is published leaves a recorded run with no
-//!   provider id: core closes it at its ceiling with the unread mark (the published crash loss of one
-//!   in-flight unit; designer 1A (b)).
+//!   plane cannot follow, a 2xx naming no valid id) proves nothing: a run whose provider id the
+//!   plane learned stays open for a later read or core's ceiling; one whose provider never named it
+//!   can never be read, so it settles at zero WITH the unread mark at once (empty RUN_USAGE plus
+//!   USAGE_UNREAD, one statement). A crash after the paid send and before the provider id is
+//!   published leaves a recorded run with no provider id: core closes it at its ceiling with the
+//!   unread mark (the published crash loss of one in-flight unit; designer 1A (b)).
 //! - **A failed record publication**: the held answer is dropped whole, its request fee included
 //!   (R13), but the run's statement it carried rides the failure answer: RUN_USAGE is keyed by core's
 //!   work id, not by the plane's index, so a finished run's bill is never dropped with the index.
@@ -1458,6 +1458,9 @@ impl Native {
                     USAGE_UNRESOLVED,
                     &["provider response names no interaction id"],
                 )?;
+                // The same unnamed run as a stream that ends unbound: no read can ever state it, so it
+                // settles at zero with the unread mark. The fee above stays: the answer opened.
+                self.abandon(h, out, &rendered.body)?;
                 return self.answer(out, &rendered);
             };
             self.bind(&id);
@@ -1582,11 +1585,12 @@ impl Native {
         Ok(())
     }
 
-    /// An ambiguous create (a 408, a 5xx, a cut, a stream the plane cannot follow) whose provider never
-    /// named its run: no read can ever state it (a recovery poll refuses a create with no provider id),
-    /// so its run settles now at zero WITH the unread mark, one statement (an empty RUN_USAGE plus
-    /// USAGE_UNREAD), never a zero as if read. A run the provider named (its id bound, published or
-    /// not) stays open for a later read or core's ceiling. Anything but a create states nothing here.
+    /// An ambiguous create (a 408, a 5xx, a cut, a stream the plane cannot follow, a 2xx naming no
+    /// valid id) whose provider never named its run: no read can ever state it (a recovery poll
+    /// refuses a create with no provider id), so its run settles now at zero WITH the unread mark,
+    /// one statement (an empty RUN_USAGE plus USAGE_UNREAD), never a zero as if read. A run the
+    /// provider named (its id bound, published or not) stays open for a later read or core's
+    /// ceiling. Anything but a create states nothing here.
     fn abandon(&mut self, h: &Host, out: &mut impl Writer, evidence: &[u8]) -> Result<(), Fail> {
         if self.create.is_none() || self.record.as_ref().is_some_and(|r| !r.id.is_empty()) {
             return Ok(());
