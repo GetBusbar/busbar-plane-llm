@@ -2722,12 +2722,22 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
         .collect();
     // The fee a case states is core's to charge or refund (the engine's check 6 judges it against
     // `usage.fee_count`): out of both sides here, as out of the plane's rows above.
-    let want: BTreeMap<String, u64> = case
+    let mut want: BTreeMap<String, u64> = case
         .read
         .units_for(u)
         .into_iter()
         .filter(|(class, _)| class.as_str() != FEE_CLASS)
         .collect();
+    // A mode spelling's `run` (an answer showing a finished run): the plane states the run's usage
+    // rows on this answer beside RUN_USAGE; core moves them to the run's one bill, judged on its
+    // payer by the engine (`e2e_support/xdialect.rs` `Matrix::run_bill`), never on this unit's
+    // record. Here, in the plane's own rows, they are stated beside the unit's.
+    if let Some(run) = side["run"].as_object() {
+        for (class, count) in run {
+            let count = count.as_u64().expect("a `run` count is a whole number");
+            *want.entry(class.clone()).or_default() += count;
+        }
+    }
     if usage != want {
         faults.push(fault(
             6,

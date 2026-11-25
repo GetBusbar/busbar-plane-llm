@@ -23,7 +23,12 @@
         "failed": {
           "name": "error"
         },
-        "content": "/delta/text"
+        "content": "/delta/text",
+        "run": {
+          "input": 18,
+          "cache_read": 2,
+          "output": 8
+        }
       }
     }
   },
@@ -141,9 +146,6 @@
     }
   ],
   "units": {
-    "per_request": 1,
-    "input": 18,
-    "cache_read": 2,
-    "output": 8
+    "per_request": 1
   }
 }

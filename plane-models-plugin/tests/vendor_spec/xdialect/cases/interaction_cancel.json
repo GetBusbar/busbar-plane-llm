@@ -12,7 +12,12 @@
         "method": "POST",
         "content": "/steps/0/content/0/text",
         "route": "/v1beta/interactions/{id}/cancel",
-        "owns_record": true
+        "owns_record": true,
+        "run": {
+          "input": 18,
+          "cache_read": 2,
+          "output": 8
+        }
       }
     }
   },
@@ -69,9 +74,6 @@
     }
   ],
   "units": {
-    "per_request": 1,
-    "input": 18,
-    "cache_read": 2,
-    "output": 8
+    "per_request": 1
   }
 }
