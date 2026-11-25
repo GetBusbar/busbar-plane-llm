@@ -4,7 +4,6 @@
 caller	upstream	op	mode	case	check	words	needs
 gemini	gemini	transcription	whole	transcription_audio	6	billed {"input": 11, "output": 7} where openai->openai transcription whole billed {"audio_	XD-2-MULTIPART
 gemini	gemini	transcription	whole	transcription_audio	6	the unit billed {"input": 11, "output": 7}; the case bills {"audio_ms": 1000}	XD-2-MULTIPART
-gemini	openai	speech	whole	speech_text	4	fact `format` was not carried: openai has nothing at /body/response_format	XD-2-AUDIO-BYTES
 gemini	openai	transcription	whole	transcription_audio	2	the request the far end is sent is not JSON	XD-2-MULTIPART
 gemini	openai	transcription	whole	transcription_audio	4	fact `audio_type` was not carried: openai has nothing at /form/file/content_type	XD-2-MULTIPART
 gemini	openai	transcription	whole	transcription_audio	4	fact `audio` was not carried: openai has nothing at /form/file/base64	XD-2-MULTIPART
