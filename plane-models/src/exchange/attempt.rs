@@ -1208,6 +1208,9 @@ fn head_fields(
 ) -> Result<Vec<(String, Vec<u8>)>, Answer> {
     let egress = lane.dialect;
     let far = decl(egress);
+    // The head names the body that is written: a same-dialect relay keeps the caller's framing; a
+    // translated body is the far operation's own wire (JSON, or the multipart form an OpenAI
+    // transcription is), whatever the caller's body was.
     let content_type: &str = if arrived.dialect == egress {
         if body_is_json {
             APPLICATION_JSON

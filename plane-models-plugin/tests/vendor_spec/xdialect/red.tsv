@@ -4,20 +4,6 @@
 caller	upstream	op	mode	case	check	words	needs
 gemini	gemini	transcription	whole	transcription_audio	6	billed {"input": 11, "output": 7} where openai->openai transcription whole billed {"audio_	XD-2-MULTIPART
 gemini	gemini	transcription	whole	transcription_audio	6	the unit billed {"input": 11, "output": 7}; the case bills {"audio_ms": 1000}	XD-2-MULTIPART
-gemini	openai	transcription	whole	transcription_audio	2	the request the far end is sent is not JSON	XD-2-MULTIPART
-gemini	openai	transcription	whole	transcription_audio	4	fact `audio_type` was not carried: openai has nothing at /form/file/content_type	XD-2-MULTIPART
-gemini	openai	transcription	whole	transcription_audio	4	fact `audio` was not carried: openai has nothing at /form/file/base64	XD-2-MULTIPART
-gemini	openai	transcription	whole	transcription_audio	4	fact `model` was not carried: openai has nothing at /form/model	XD-2-MULTIPART
-gemini	openai	transcription	whole	transcription_audio	4	openai's request carries , which no carried fact and no `set` entry explains: invented	XD-2-MULTIPART
 openai	gemini	speech	whole	speech_text	3	the caller reads content type "audio/L16;codec=pcm;rate=24000", its document's is audio/pc	XD-2-AUDIO-BYTES
-openai	gemini	transcription	whole	transcription_audio	4	[case] openai's request member /form/file/filename is covered by no fact	XD-2-MULTIPART
-openai	gemini	transcription	whole	transcription_audio	4	fact `audio_type` was not carried: gemini has nothing at /body/contents/0/parts/0/inlineDa	XD-2-MULTIPART
-openai	gemini	transcription	whole	transcription_audio	4	fact `audio` was not carried: gemini has nothing at /body/contents/0/parts/0/inlineData/da	XD-2-MULTIPART
-openai	gemini	transcription	whole	transcription_audio	4	gemini's request carries /body/contents/0/parts/0/text, which no carried fact and no `set`	XD-2-MULTIPART
-openai	gemini	transcription	whole	transcription_audio	4	gemini's request carries /body/contents/0/parts/1/inline_data/data, which no carried fact 	XD-2-MULTIPART
-openai	gemini	transcription	whole	transcription_audio	4	gemini's request carries /body/contents/0/parts/1/inline_data/mime_type, which no carried 	XD-2-MULTIPART
 openai	gemini	transcription	whole	transcription_audio	6	billed {"input": 11, "output": 7} where openai->openai transcription whole billed {"audio_	XD-2-MULTIPART
 openai	gemini	transcription	whole	transcription_audio	6	the unit billed {"input": 11, "output": 7}; the case bills {"audio_ms": 1000}	XD-2-MULTIPART
-openai	openai	transcription	whole	transcription_audio	4	[case] openai's request member /form/file/filename is covered by no fact	XD-2-MULTIPART
-openai	openai	transcription	whole	transcription_audio	4	fact `audio` reached openai as "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAO+/vT4AAAIAEABkYXRhAA	XD-2-MULTIPART
-openai	openai	transcription	whole	transcription_audio	4	openai's request carries /form/file/filename, which no carried fact and no `set` entry exp	XD-2-MULTIPART

@@ -12,7 +12,6 @@
         "form": {
           "model": "xd-{upstream}",
           "file": {
-            "filename": "colour.wav",
             "content_type": "audio/wav",
             "base64": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA="
           }
@@ -143,5 +142,13 @@
   ],
   "units": {
     "audio_ms": 1000
+  },
+  "set": {
+    "openai": [
+      {
+        "at": "/form/file/filename",
+        "why": "a multipart file part is framed with a filename (RFC 7578); it names the framing, not the request: the audio is the part's bytes and its content type, so the caller's and the writer's filename are no fact"
+      }
+    ]
   }
 }

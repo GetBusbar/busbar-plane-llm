@@ -194,7 +194,11 @@ fn b64_payload(payload: &MediaPayload) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// IR to Gemini transcription request wire ([`GeminiTranscription::write_request`]).
+/// IR to Gemini transcription request wire ([`GeminiTranscription::write_request`]): Gemini's
+/// `GenerateContentRequest` with one user `Content` whose `Part`s are the audio as `inlineData`
+/// (`{mimeType, data}`, the discovery document's spelling) and nothing the caller did not say. A
+/// translation is the one request that states a directive (it has no other place on Gemini's wire);
+/// the caller's own `prompt` is a text part ahead of the audio.
 pub fn write_transcription_request(r: &crate::codec::ir::audio::TranscriptionReq) -> Bytes {
     let (mime, data) = match &r.audio {
         Some(blob) => (blob.mime_type.as_str(), b64_payload(&blob.payload)),
@@ -213,9 +217,7 @@ pub fn write_transcription_request(r: &crate::codec::ir::audio::TranscriptionReq
             parts.push(json!({ (keys::TEXT): prompt }));
         }
     }
-    parts.push(
-        json!({ (FIELD_INLINE_DATA_SNAKE): { (FIELD_MIME_TYPE_SNAKE): mime, (keys::DATA): data } }),
-    );
+    parts.push(json!({ (FIELD_INLINE_DATA): { (FIELD_MIME_TYPE): mime, (keys::DATA): data } }));
     let mut body = json!({ (FIELD_CONTENTS): [{ (keys::ROLE): keys::USER, (FIELD_PARTS): null }] });
     // Moved into its slot: `json!` would serialize a second copy of the parts and their audio.
     body[FIELD_CONTENTS][0][FIELD_PARTS] = Value::Array(parts);
