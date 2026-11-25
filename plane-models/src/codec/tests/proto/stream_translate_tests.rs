@@ -5387,9 +5387,21 @@ fn standalone_gemini_usage_reaches_responses_cohere_and_bedrock_at_the_terminal(
         let frames = decode_wire_frames(dialect == "bedrock", &t.finish(host));
         let usage = match dialect {
             "responses" => {
-                assert_eq!(frames.len(), 1, "{frames:?}");
-                assert_eq!(frames[0].0, "response.completed");
-                &frames[0].1["response"]["usage"]
+                // A Gemini far end may still revise citations on earlier text, so the Responses
+                // text part is finalized at the terminal (ca778a13), right before its one
+                // `response.completed`.
+                let names: Vec<&str> = frames.iter().map(|(event, _)| event.as_str()).collect();
+                assert_eq!(
+                    names,
+                    [
+                        "response.output_text.done",
+                        "response.content_part.done",
+                        "response.output_item.done",
+                        "response.completed",
+                    ],
+                    "{frames:?}"
+                );
+                &frames[3].1["response"]["usage"]
             }
             "cohere" => {
                 assert_eq!(frames.len(), 1, "{frames:?}");
