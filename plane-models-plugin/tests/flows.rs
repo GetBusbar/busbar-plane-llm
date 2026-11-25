@@ -3151,3 +3151,50 @@ fn a_stream_that_ended_interrupted_before_its_usage_states_usage_unread_truncate
         "one USAGE_UNREAD, truncated, not unreadable"
     );
 }
+
+/// A same-dialect chat answer whose far end REPORTS zero in every count it states.
+const ZERO_USAGE_CHAT: &[u8] = br#"{"id":"chatcmpl-zero","object":"chat.completion","created":0,"model":"gpt-wire","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}"#;
+/// A same-dialect chat answer whose far end reports a usage block holding only its zero total (a far end
+/// that leaves its zero counts out).
+const ZERO_TOTAL_CHAT: &[u8] = br#"{"id":"chatcmpl-zero","object":"chat.completion","created":0,"model":"gpt-wire","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}],"usage":{"total_tokens":0}}"#;
+
+/// MONEY, INTERFACE-MOVE row 11 (designer 1A, l3): a far end that REPORTS zero is read. A usage block that is
+/// present states its zero rows (the counts it names, as reported) and NO USAGE_UNREAD, whether it names its
+/// zero counts or only its zero total; only an answer with no usage block at all is unread. Never a false
+/// degraded row per call.
+#[test]
+fn a_far_end_that_reports_zero_is_read_its_zero_rows_stand_and_no_usage_unread() {
+    let port = port(CANONICAL);
+    for body in [ZERO_USAGE_CHAT, ZERO_TOTAL_CHAT] {
+        for chunk in [1, 7, body.len()] {
+            let ctx = format!(
+                "{} in {chunk}-byte pieces",
+                String::from_utf8_lossy(&body[body.len() - 64..])
+            );
+            let unit = same_dialect_unit(&port, CHAT_UNIT, 200, body, chunk);
+            assert_eq!(unit.status, Some(200), "{ctx}: delivered");
+            assert_eq!(unit.usage_of("per_request"), Some(1), "{ctx}: the fee");
+            assert!(
+                unit.usage.iter().all(|(class, amount, _, source)| {
+                    *source == p::SRC_REPORTED && (class == "per_request" || *amount == 0)
+                }),
+                "{ctx}: zero rows as reported: {:?}",
+                unit.usage
+            );
+            assert!(
+                unit.unread.is_empty(),
+                "{ctx}: a reported zero is read: {:?}",
+                unit.unread
+            );
+        }
+    }
+    let unit = same_dialect_unit(
+        &port,
+        CHAT_UNIT,
+        200,
+        ZERO_USAGE_CHAT,
+        ZERO_USAGE_CHAT.len(),
+    );
+    assert_eq!(unit.usage_of("input"), Some(0), "{:?}", unit.usage);
+    assert_eq!(unit.usage_of("output"), Some(0), "{:?}", unit.usage);
+}
