@@ -100,6 +100,17 @@ pub const GUARDRAIL_TOPIC_POLICY_UNITS_CLASS: &str = "guardrail_topic_policy_uni
 /// Bedrock guardrail `invocationMetrics.usage.wordPolicyUnits`.
 pub(crate) const GUARDRAIL_WORD_POLICY_UNITS_CLASS: &str = "guardrail_word_policy_units";
 
+/// Gemini `usageMetadata.toolUsePromptTokenCount`: the server-side tool-use prompt tokens, an additive
+/// term BESIDE `promptTokenCount` (never inside `input`, as 1.5.5 counted it). Its own class, outside
+/// the `tokens` sum and declared price-optional ([`PRICE_OPTIONAL_CLASSES`]): metered and recorded,
+/// unpriced by default, charged only at a rate the operator writes for it by name
+/// (UNITS-COUNT-DRIFT C1).
+pub const TOOL_USE_PROMPT_TOKENS_CLASS: &str = "tool_use_prompt_tokens";
+
+/// The declared classes a present rate card may leave unpriced (UC_PRICE_OPTIONAL): each then costs
+/// nothing. Every other class is price-required.
+pub const PRICE_OPTIONAL_CLASSES: [&str; 1] = [TOOL_USE_PROMPT_TOKENS_CLASS];
+
 /// Disjoint Responses cache writes, priced by their own operator-supplied rates.
 pub const CACHE_WRITE_30M_CLASS: &str = "cache_write_30m";
 /// Disjoint Responses twelve-hour cache writes.
@@ -152,10 +163,11 @@ pub const OPEN_CLASSES: &[(&str, &str)] = &[
     (RESPONSES_TOOL_CLASSES[13], COUNT),
     (RESPONSES_TOOL_CLASSES[14], COUNT),
     (CHARACTERS_CLASS, COUNT),
+    (TOOL_USE_PROMPT_TOKENS_CLASS, COUNT),
 ];
 
 /// The number of [`OPEN_CLASSES`], for the const tables that state them one by one.
-pub const OPEN_CLASS_COUNT: usize = 34;
+pub const OPEN_CLASS_COUNT: usize = 35;
 const _: () = assert!(OPEN_CLASSES.len() == OPEN_CLASS_COUNT);
 
 /// Bedrock's guardrail usage counts (`GuardrailUsage`), each with the open class it is ledgered

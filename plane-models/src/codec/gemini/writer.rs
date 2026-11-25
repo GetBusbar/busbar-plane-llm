@@ -1261,10 +1261,11 @@ fn gemini_usage_metadata(
     emit_total: bool,
 ) -> (serde_json::Map<String, serde_json::Value>, u64) {
     let cache_read = usage.cache_read_input_tokens.unwrap_or(0);
+    // The tool-use prompt term is its own count beside the prompt (never inside IR `input_tokens`):
+    // the prompt is input plus the cache classes, the total adds the tool-use term back.
     let tool_use = usage.detail.tool_use_prompt_tokens.unwrap_or(0);
     let prompt_total = usage
         .input_tokens
-        .saturating_sub(tool_use)
         .saturating_add(cache_read)
         .saturating_add(usage.cache_creation_input_tokens.unwrap_or(0));
     let total = prompt_total
@@ -1280,25 +1281,15 @@ fn gemini_usage_metadata(
             use busbar_contract::Count;
 
             let input = exact_class(exact, "input").unwrap_or(Count::ZERO);
-            let tool = usage
-                .detail
-                .exact_tool_use_prompt_tokens
-                .unwrap_or_else(|| Count::from(tool_use));
-            input
-                .checked_sub(tool)
-                .ok()
-                .filter(|prompt| *prompt >= Count::ZERO)
-                .and_then(|prompt| {
-                    Count::total(
-                        std::iter::once(prompt).chain(
-                            ["cache_read", "cache_write"]
-                                .into_iter()
-                                .filter_map(|class| exact_class(exact, class)),
-                        ),
-                    )
-                    .ok()
-                })
-                .map_or(serde_json::Value::Null, |n| serde_json::json!(n))
+            Count::total(
+                std::iter::once(input).chain(
+                    ["cache_read", "cache_write"]
+                        .into_iter()
+                        .filter_map(|class| exact_class(exact, class)),
+                ),
+            )
+            .ok()
+            .map_or(serde_json::Value::Null, |n| serde_json::json!(n))
         }
         (None, false) => serde_json::json!(prompt_total),
     };
@@ -1378,7 +1369,16 @@ fn gemini_total_tokens(usage: &crate::codec::ir::IrUsage, whole: u64) -> serde_j
     {
         return serde_json::Value::Null;
     }
-    usage.wire_known_total(&["input", "output", "cache_read", "cache_write"], whole)
+    usage.wire_known_total(
+        &[
+            "input",
+            "output",
+            "cache_read",
+            "cache_write",
+            crate::codec::ir::open_class::TOOL_USE_PROMPT_TOKENS_CLASS,
+        ],
+        whole,
+    )
 }
 
 /// Google's `candidatesTokenCount` and `thoughtsTokenCount` for IR usage, whose `output_tokens`

@@ -566,13 +566,16 @@ fn anthropic_input_and_cache_write_refusals_displace_prior_charges() {
 }
 
 #[test]
-fn exact_tool_use_cannot_borrow_from_cached_prompt_tokens() {
+fn exact_tool_use_is_never_subtracted_from_the_prompt() {
+    // The tool-use term is its own class beside the prompt (UNITS-COUNT-DRIFT C1), never inside
+    // input: writing it back never takes it out of input or the cached prompt tokens.
     let mut usage = read(json!({"promptTokenCount": 10, "cachedContentTokenCount": 8,
         "candidatesTokenCount": 2}));
     usage.detail.exact_tool_use_prompt_tokens = Some(Count::from(3_u64));
     for um in <[Value; 2]>::from(written(&usage)) {
-        assert_eq!(um["promptTokenCount"], Value::Null, "{um}");
+        assert_eq!(um["promptTokenCount"], 10, "{um}");
         assert_eq!(um["cachedContentTokenCount"], 8, "{um}");
+        assert_eq!(um["toolUsePromptTokenCount"], 3, "{um}");
     }
 }
 

@@ -239,9 +239,9 @@ pub fn write_transcription_response(r: &crate::codec::ir::audio::TranscriptionRe
     if let Some(busbar_contract::billing::Billing::Tokens(t)) = &r.usage {
         // Google's `promptTokenCount` includes the cached slice, so the uncached input and the
         // cache classes are summed back into it; `candidatesTokenCount` carries `output`, which
-        // includes thinking, as the chat echo does. `TokenUsage` has no tool-use field, so a
-        // nonzero `toolUsePromptTokenCount` echoes inside the prompt (transcription requests carry
-        // no tools; the chat writer subtracts `exact_tool_use_prompt_tokens` for this).
+        // includes thinking, as the chat echo does. The tool-use prompt tokens are their own class,
+        // never input, so they never echo inside the prompt (transcription requests carry no
+        // tools; the term is not re-emitted here).
         body[FIELD_USAGE_METADATA] = json!({
             (FIELD_PROMPT_TOKEN_COUNT): r.wire_input_tokens(t),
             (FIELD_CANDIDATES_TOKEN_COUNT): crate::codec::usage_count::wire_token_count(t, "output", t.output),
@@ -674,8 +674,9 @@ pub fn read_transcription_request(
 }
 
 /// A transcription answer's `usageMetadata` as billing, through the dialect's one usage table
-/// ([`super::usage::read_gemini_usage`], the chat path's reader): input = prompt - cached + toolUse,
-/// output = candidates + thoughts (Google prices output "including thinking tokens"), cache read =
+/// ([`super::usage::read_gemini_usage`], the chat path's reader): input = prompt - cached (toolUse is
+/// its own class `tool_use_prompt_tokens`), output = candidates + thoughts (Google prices output
+/// "including thinking tokens"), cache read =
 /// cached, and a stated total above the itemized counts is billed as unitemized tokens. An unreadable
 /// count is refused per slot (warned, recorded in `refused_counts`) and the transcript is still
 /// served (LLM3#6). No `usageMetadata` is no usage. Shared by the cross-dialect reader and the

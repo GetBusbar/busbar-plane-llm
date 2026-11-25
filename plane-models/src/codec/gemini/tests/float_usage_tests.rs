@@ -15,9 +15,9 @@ fn recover_truncated_usage_reads_float_encoded_counts() {
         .recover_truncated_usage(tail)
         .expect("usageMetadata tail must be recoverable");
     assert_eq!(
-        usage.input, 832,
-        "promptTokenCount(1000.0) - cachedContentTokenCount(200.0) + toolUsePromptTokenCount(32.0), \
-         every term float-spelled"
+        usage.input, 800,
+        "promptTokenCount(1000.0) - cachedContentTokenCount(200.0); toolUsePromptTokenCount(32.0) is \
+         its own class, never input; every term float-spelled"
     );
     assert_eq!(
         usage.output, 4050,
@@ -52,8 +52,8 @@ fn buffered_read_response_reads_float_encoded_counts() {
         .read_response(crate::codec::test_host::HOST, &body)
         .expect("read_response");
     assert_eq!(
-        ir.usage.input_tokens, 45,
-        "18.0 - 5.0(cached) + 32.0(tool-use), every additive term float-spelled"
+        ir.usage.input_tokens, 13,
+        "18.0 - 5.0(cached); the 32.0 tool-use term is its own class, every term float-spelled"
     );
     assert_eq!(
         ir.usage.output_tokens, 172,
@@ -100,8 +100,8 @@ fn streaming_terminal_reads_float_encoded_counts() {
         })
         .expect("a finishReason chunk must emit a MessageDelta carrying usage");
     assert_eq!(
-        usage.input_tokens, 45,
-        "18.0 - 5.0(cached) + 32.0(tool-use), streamed terminal, every term float-spelled"
+        usage.input_tokens, 13,
+        "18.0 - 5.0(cached), streamed terminal, every term float-spelled; tool-use apart"
     );
     assert_eq!(
         usage.output_tokens, 172,
@@ -130,14 +130,14 @@ fn additive_sum_is_correct_when_exactly_one_term_is_float_spelled() {
         "89(candidates, int) + 83.0(thoughts, FLOAT) must equal 172, not 89"
     );
     assert_eq!(
-        u.input_tokens, 50,
-        "18(prompt, int) + 32(tool-use, int) must equal 50"
+        u.input_tokens, 18,
+        "18(prompt, int): the 32 tool-use tokens are their own class, never input"
     );
     assert_eq!(
-        u.billable_tokens(),
+        u.billable_tokens() + u.detail.tool_use_prompt_tokens.unwrap_or(0),
         222,
-        "the sum of all four terms must reach Google's own stated total even though one term of \
-         the sum was float-spelled"
+        "the four token classes and the tool-use class reach Google's own stated total even though \
+         one term of the sum was float-spelled"
     );
     assert_eq!(
         u.detail.usage_identity_note, None,
@@ -211,9 +211,10 @@ fn an_unreadable_transcription_count_refuses_itself_and_the_transcript_is_served
 /// THE TRANSCRIPTION READER BILLS EVERY `usageMetadata` COUNT UNDER ITS OWN CLASS, through the one
 /// dialect table the chat path uses (`gemini::usage::USAGE`): thinking is output (Google prices output
 /// "including thinking tokens"), the cached slice inside `promptTokenCount` is a cache read, and the
-/// tool-use prompt tokens are input (AGREED §1, LEDGER-100). Nothing is left as an unbilled residual.
+/// tool-use prompt tokens are their own price-optional class (UNITS-COUNT-DRIFT C1), never input. Nothing is
+/// left as an unbilled residual.
 #[test]
-fn transcription_bills_thoughts_as_output_cached_as_cache_read_and_tool_use_as_input() {
+fn transcription_bills_thoughts_as_output_cached_as_cache_read_and_tool_use_as_its_own_class() {
     let wire = br#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":5,"thoughtsTokenCount":40,"cachedContentTokenCount":8,"toolUsePromptTokenCount":3,"totalTokenCount":68}}"#;
     let resp = crate::codec::gemini::handler::read_transcription_response(wire).expect("reads");
     assert_eq!(resp.text, "hi");
@@ -221,8 +222,8 @@ fn transcription_bills_thoughts_as_output_cached_as_cache_read_and_tool_use_as_i
         Some(busbar_contract::billing::Billing::Tokens(t)) => {
             assert_eq!(
                 (t.input, t.output),
-                (15, 45),
-                "input = prompt - cached + toolUse; output = candidates + thoughts"
+                (12, 45),
+                "input = prompt - cached; output = candidates + thoughts"
             );
             assert_eq!((t.cache_read, t.cache_creation), (Some(8), None));
             assert!(
@@ -235,8 +236,12 @@ fn transcription_bills_thoughts_as_output_cached_as_cache_read_and_tool_use_as_i
                 t.exact_counts,
                 Some(std::collections::BTreeMap::from([
                     ("cache_read".to_string(), busbar_contract::Count::from(8u64)),
-                    ("input".to_string(), busbar_contract::Count::from(15u64)),
+                    ("input".to_string(), busbar_contract::Count::from(12u64)),
                     ("output".to_string(), busbar_contract::Count::from(45u64)),
+                    (
+                        "tool_use_prompt_tokens".to_string(),
+                        busbar_contract::Count::from(3u64),
+                    ),
                 ]))
             );
         }
@@ -302,8 +307,8 @@ fn an_absent_count_still_reads_as_zero_and_no_usage_object_still_reads() {
 /// THE GEMINI TRANSCRIPTION ECHO ADDS UP. The reader puts the cached slice in `cache_read` and the
 /// thinking in `output`; the writer folds the cache back into `promptTokenCount` (Google's own
 /// convention), echoes `cachedContentTokenCount`, and carries thinking inside `candidatesTokenCount`,
-/// as the chat echo does. `promptTokenCount` is 23 = prompt 20 + toolUse 3: transcription has no
-/// tool-use field to subtract back out (requests carry no tools), so the tool-use slice echoes as prompt.
+/// as the chat echo does. `promptTokenCount` is 20 = input 12 + cached 8: the tool-use tokens are their
+/// own class, never input, so the echo never folds them into the prompt.
 #[test]
 fn gemini_transcription_echo_counts_cached_inside_prompt_and_thinking_inside_candidates() {
     let wire = br#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":5,"thoughtsTokenCount":40,"cachedContentTokenCount":8,"toolUsePromptTokenCount":3,"totalTokenCount":68}}"#;
@@ -313,7 +318,7 @@ fn gemini_transcription_echo_counts_cached_inside_prompt_and_thinking_inside_can
     assert_eq!(
         v["usageMetadata"],
         serde_json::json!({
-            "promptTokenCount": 23,
+            "promptTokenCount": 20,
             "cachedContentTokenCount": 8,
             "candidatesTokenCount": 45,
             "totalTokenCount": 68,

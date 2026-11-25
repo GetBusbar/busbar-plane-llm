@@ -636,7 +636,10 @@ fn gemini_response_usage_buckets_survive() {
         "cachedContentTokenCount must reach the IR"
     );
 
-    assert_eq!(ir.usage.input_tokens, 82);
+    assert_eq!(
+        ir.usage.input_tokens, 70,
+        "prompt - cached only: the tool-use term is its own class, never input"
+    );
 
     assert_eq!(
         ir.usage.detail.tool_use_prompt_tokens,

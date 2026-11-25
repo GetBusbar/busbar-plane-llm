@@ -16,8 +16,13 @@ its tokens the models plane ledgers `search_units` (rerank search units, Anthrop
 `classifications` (Cohere `billed_units.classifications`), `web_fetch_requests` (Anthropic),
 `unitemized_tokens` (the tokens a provider's stated total counts above its itemized buckets),
 `images` (per-image answers: dall-e, Imagen, Titan, SDXL), `audio_ms` (a transcription's reported
-duration, in whole milliseconds) and one class per Bedrock guardrail policy-unit count
-(`guardrail_*`). None of these counts toward a `tokens:` cap;
+duration, in whole milliseconds), one class per Bedrock guardrail policy-unit count
+(`guardrail_*`) and `tool_use_prompt_tokens` (Gemini `usageMetadata.toolUsePromptTokenCount`, the
+server-side tool-use prompt tokens Google reports beside the prompt). None of these counts toward a
+`tokens:` cap. `tool_use_prompt_tokens` is the plane's one PRICE-OPTIONAL class: it is always
+recorded and can be limited and budgeted by count, but a present rate card may leave it unpriced,
+and then it costs nothing; write `units: { tool_use_prompt_tokens: <rate> }` on a lane to charge it.
+Every other class is price-required;
 every spend figure is DERIVED at read time from exact class counts and the applicable dated rates,
 including fee units. A new card prices subsequent arrivals without repricing earlier usage.
 An attributed backdated amendment corrects only its declared window; `as_of` selects a reproducible
@@ -74,6 +79,30 @@ configure 0 to make it free, or a rate in range
 
 — rather than booting and refusing on the first hit. Configure an explicit `0`, or a rate inside
 the representable range.
+
+### Counts that differ from 1.5.5 (upgrade notes)
+
+A rate conversion cannot make these equal: the plane counts the same traffic differently from
+1.5.5. Each is listed, exactly, in the plane's `COUNT_EXCEPTIONS` test.
+
+- **Gemini tool-use prompt tokens.** 1.5.5 counted input as `promptTokenCount -
+  cachedContentTokenCount` and never read `toolUsePromptTokenCount`. 1.6.0 counts input the same
+  way and meters the tool-use prompt tokens as their own price-optional unit
+  `tool_use_prompt_tokens`. It costs nothing until you price it, so a Gemini lane bills what 1.5.5
+  billed. UNPROVEN: whether Google bills these tokens. Its API reference says only "Number of tokens
+  present in tool-use prompt(s)", and its pricing page says grounding's retrieved context "is not
+  charged as input tokens". A Cloud Billing export line for a grounded request, compared with that
+  request's `usageMetadata`, would settle it. If your invoice bills them, price the unit at your
+  input rate.
+- **Cohere chat input and output.** 1.5.5 counted the raw `tokens` input and output. 1.6.0 counts
+  `billed_units`, which is what Cohere invoices (docs.cohere.com/reference/chat: "The number of
+  billed input tokens"). Responses without `billed_units` are counted as before. A Cohere lane's
+  metered tokens can differ from 1.5.5 by the gap between Cohere's raw and billed counts. UNPROVEN:
+  the size and sign of that gap. The docs do not state which count is larger on which traffic. A
+  recorded response that carries both objects would settle it.
+- **Cohere chat `search_units` and `classifications`.** 1.5.5 read `billed_units.search_units` on
+  embed and rerank only, and never read `classifications`. 1.6.0 ledgers both on chat when Cohere
+  reports them. The upgrade writes both units at 0, so the bill is unchanged until you price them.
 
 ---
 

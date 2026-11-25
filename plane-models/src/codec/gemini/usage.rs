@@ -10,7 +10,9 @@ use serde_json::{Map, Value};
 
 /// Gemini's usage counts, as data. `cachedContentTokenCount` is a slice inside `promptTokenCount`, so
 /// it is subtracted (saturating) there and carried as `cache_read_input_tokens`, as Bedrock's and
-/// Anthropic's cache reads are.
+/// Anthropic's cache reads are. `toolUsePromptTokenCount` is an additive term beside the prompt, read
+/// into its own slot only: never into `input` (1.5.5 never counted it there); it is ledgered as the
+/// price-optional class `tool_use_prompt_tokens` (UNITS-COUNT-DRIFT C1).
 pub(super) const USAGE: &[UsageCount] = &[
     (
         CountSlot::Input,
@@ -19,10 +21,6 @@ pub(super) const USAGE: &[UsageCount] = &[
     (
         CountSlot::Input,
         CountRead::Less(&[FIELD_CACHED_CONTENT_TOKEN_COUNT]),
-    ),
-    (
-        CountSlot::Input,
-        CountRead::More(&[FIELD_TOOL_USE_PROMPT_TOKEN_COUNT]),
     ),
     (
         CountSlot::Output,

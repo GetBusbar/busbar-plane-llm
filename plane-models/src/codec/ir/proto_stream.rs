@@ -1933,7 +1933,8 @@ fn backfill_from_start_usage(
     latest: Option<&crate::codec::ir::IrUsage>,
 ) {
     use crate::codec::ir::open_class::{
-        CACHE_WRITE_12H_CLASS, CACHE_WRITE_30M_CLASS, UNITEMIZED_TOKENS_CLASS,
+        CACHE_WRITE_12H_CLASS, CACHE_WRITE_30M_CLASS, TOOL_USE_PROMPT_TOKENS_CLASS,
+        UNITEMIZED_TOKENS_CLASS,
     };
 
     let latest = latest.unwrap_or(start);
@@ -1945,6 +1946,10 @@ fn backfill_from_start_usage(
         usage.cache_read_input_tokens.is_some() || usage.has_exact_count("cache_read");
     let has_cache_write =
         usage.cache_creation_input_tokens.is_some() || usage.has_exact_count("cache_write");
+    // The tool-use prompt count is its own class: its exact value and its attribution move together.
+    let has_tool_use = usage.detail.exact_tool_use_prompt_tokens.is_some()
+        || usage.detail.tool_use_prompt_tokens.is_some()
+        || usage.has_exact_count(TOOL_USE_PROMPT_TOKENS_CLASS);
     usage.detail.token_count_refusals = usage
         .detail
         .token_count_refusals
@@ -1970,10 +1975,15 @@ fn backfill_from_start_usage(
         "output" => !has_output && !refused.output,
         "cache_read" => inherit_prompt && !has_cache_read && !refused.cache_read,
         class if cache_write(class) => inherit_prompt && !has_cache_write && !refused.cache_write,
+        TOOL_USE_PROMPT_TOKENS_CLASS => !has_tool_use && !refused.tool_use,
         _ => false,
     };
-    let token_class =
-        |class: &str| matches!(class, "input" | "output" | "cache_read") || cache_write(class);
+    let token_class = |class: &str| {
+        matches!(
+            class,
+            "input" | "output" | "cache_read" | TOOL_USE_PROMPT_TOKENS_CLASS
+        ) || cache_write(class)
+    };
     if prompt.exact_counts.is_some() || start.detail.exact_counts.is_some() {
         let exact = usage
             .detail
@@ -2116,7 +2126,9 @@ fn merge_trailing_usage(acc: &mut crate::codec::ir::IrUsage, trailing: &crate::c
 }
 
 fn clear_refused_token_counts(usage: &mut crate::codec::ir::IrUsage) {
-    use crate::codec::ir::open_class::{CACHE_WRITE_12H_CLASS, CACHE_WRITE_30M_CLASS};
+    use crate::codec::ir::open_class::{
+        CACHE_WRITE_12H_CLASS, CACHE_WRITE_30M_CLASS, TOOL_USE_PROMPT_TOKENS_CLASS,
+    };
 
     let refused = usage.detail.token_count_refusals;
     if let Some(exact) = &mut usage.detail.exact_counts {
@@ -2127,6 +2139,7 @@ fn clear_refused_token_counts(usage: &mut crate::codec::ir::IrUsage) {
             ("cache_write", refused.cache_write),
             (CACHE_WRITE_30M_CLASS, refused.cache_write),
             (CACHE_WRITE_12H_CLASS, refused.cache_write),
+            (TOOL_USE_PROMPT_TOKENS_CLASS, refused.tool_use),
         ] {
             if refused {
                 exact.remove(class);

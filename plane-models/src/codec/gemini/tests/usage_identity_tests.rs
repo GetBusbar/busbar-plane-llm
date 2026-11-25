@@ -22,9 +22,10 @@
 //! 2. `toolUsePromptTokenCount` is NOT a slice of the prompt (32 tool-use tokens against an
 //!    18-token prompt — a sub-bucket cannot exceed its bucket).
 //! 3. The billed figures the real decoder produces for each recording, pinned exactly.
-//! 4. The decoder BILLS the fourth term (1.6.0 money change) — a grounded turn now reconciles
-//!    against Google's own stated total instead of falling 14% short of it — and the identity
-//!    cross-check stays as a DISCREPANCY METRIC for whatever the table does not model yet.
+//! 4. The decoder LEDGERS the fourth term as its own price-optional class `tool_use_prompt_tokens`
+//!    (UNITS-COUNT-DRIFT C1), never inside input (input stays 1.5.5's count): a grounded turn
+//!    reconciles against Google's own stated total, and the identity cross-check stays as a
+//!    DISCREPANCY METRIC for whatever the table does not model yet.
 
 use super::super::proto_codec::Protocol;
 
@@ -168,7 +169,7 @@ fn billed_figures_for_every_recording_are_pinned() {
         ("tool_call", RESP_TOOL_CALL, 47u64, 74u64),
         ("tool_result", RESP_TOOL_RESULT, 137, 19),
         ("thinking", RESP_THINKING, 42, 518),
-        ("grounding", RESP_GROUNDING, 50, 172),
+        ("grounding", RESP_GROUNDING, 18, 172),
     ] {
         let v: serde_json::Value = serde_json::from_str(body).expect("parses");
         let ir = reader
@@ -188,35 +189,45 @@ fn billed_figures_for_every_recording_are_pinned() {
     }
 }
 
-/// THE 1.6.0 MONEY CHANGE, stated as arithmetic. busbar used to bill 18 + 172 = 190 tokens for the
-/// grounding turn while Google counted 222 — a 14% under-count on every grounded turn, and the
-/// 32-token difference was exactly `toolUsePromptTokenCount`.
+/// UNITS-COUNT-DRIFT C1, stated as arithmetic. Google counted 222 for the grounding turn: 18 + 172
+/// tokens in the four token classes (1.5.5's count) and the 32-token `toolUsePromptTokenCount`
+/// under its own price-optional class `tool_use_prompt_tokens`, never inside input.
 #[test]
-fn a_grounded_turn_bills_the_tool_use_term() {
+fn a_grounded_turn_ledgers_the_tool_use_term_as_its_own_class() {
     let v: serde_json::Value = serde_json::from_str(RESP_GROUNDING).expect("parses");
     let ir = Protocol::gemini()
         .reader()
         .read_response(crate::codec::test_host::HOST, &v)
         .expect("read");
     assert_eq!(
-        ir.usage.input_tokens, 50,
-        "18 uncached prompt + the 32-token additive tool-use term"
+        ir.usage.input_tokens, 18,
+        "the uncached prompt only: the tool-use term is not input"
     );
     assert_eq!(
         ir.usage.billable_tokens(),
-        222,
-        "what busbar bills now == what Google counted (was 190)"
+        190,
+        "the four token classes count what 1.5.5 counted"
     );
     assert_eq!(
         ir.usage.detail.usage_identity_note, None,
-        "every term Google stated is now billed, so there is no shortfall left to report"
+        "every term Google stated is ledgered, so there is no shortfall left to report"
     );
 
     assert_eq!(ir.usage.detail.tool_use_prompt_tokens, Some(32));
 
     let billed = ir.usage.to_token_usage();
-    assert_eq!(billed.input, 50, "the ledger's input tier carries the term");
+    assert_eq!(
+        billed.input, 18,
+        "the ledger's input tier never carries the term"
+    );
     assert_eq!(billed.output, 172);
+    assert_eq!(
+        billed
+            .open_units
+            .get(crate::codec::ir::open_class::TOOL_USE_PROMPT_TOKENS_CLASS),
+        Some(&32),
+        "the term is its own ledger line"
+    );
 }
 
 #[test]
@@ -271,9 +282,11 @@ fn a_total_above_its_terms_ledgers_the_itemized_counts_on_every_path() {
         .read_response(crate::codec::test_host::HOST, &body)
         .expect("read");
     let ledgered = ir.usage.to_token_usage();
-    assert_eq!((ledgered.input, ledgered.output), (50, 7));
+    assert_eq!((ledgered.input, ledgered.output), (18, 7));
     let unitemized = crate::codec::ir::open_class::UNITEMIZED_TOKENS_CLASS;
+    let tool_use = crate::codec::ir::open_class::TOOL_USE_PROMPT_TOKENS_CLASS;
     assert_eq!(ledgered.open_units.get(unitemized), Some(&7));
+    assert_eq!(ledgered.open_units.get(tool_use), Some(&32));
     let note = ir
         .usage
         .detail
@@ -288,8 +301,9 @@ fn a_total_above_its_terms_ledgers_the_itemized_counts_on_every_path() {
         .reader()
         .recover_truncated_usage(RESP.as_bytes())
         .expect("the trailing usageMetadata is recoverable");
-    assert_eq!((recovered.input, recovered.output), (50, 7));
+    assert_eq!((recovered.input, recovered.output), (18, 7));
     assert_eq!(recovered.open_units.get(unitemized), Some(&7));
+    assert_eq!(recovered.open_units.get(tool_use), Some(&32));
 }
 
 /// A total at or below the sum of its terms adds nothing: an early stream frame states none, and a
@@ -325,22 +339,27 @@ fn a_total_that_closes_or_is_absent_adds_nothing() {
 /// THE TRUNCATED PATH BILLS THE SAME. A response too large to reassemble is metered through
 /// `recover_truncated_usage`, which parses the trailing `usageMetadata` on its own.
 #[test]
-fn a_truncated_grounded_turn_bills_the_tool_use_term_too() {
+fn a_truncated_grounded_turn_ledgers_the_tool_use_term_as_its_own_class_too() {
     let recovered = Protocol::gemini()
         .reader()
         .recover_truncated_usage(RESP_GROUNDING.as_bytes())
         .expect("the trailing usageMetadata is recoverable");
     assert_eq!(
-        recovered.input, 50,
-        "18 uncached prompt + the 32-token additive tool-use term — same as the buffered path"
+        recovered.input, 18,
+        "the uncached prompt only, the tool-use term apart — same as the buffered path"
     );
     assert_eq!(recovered.output, 172, "89 visible + 83 thinking");
+    assert_eq!(
+        recovered
+            .open_units
+            .get(crate::codec::ir::open_class::TOOL_USE_PROMPT_TOKENS_CLASS),
+        Some(&32)
+    );
 }
 
-/// THE WRITER IS THE READER'S INVERSE. `input_tokens` now carries the tool-use term, so a
-/// cross-protocol Gemini egress must NOT re-emit that term inside `promptTokenCount` as well — the
-/// wire shape puts it beside the prompt, and double-counting it would hand a native google-genai
-/// client a `usageMetadata` that no longer reconciles with its own `totalTokenCount`.
+/// THE WRITER IS THE READER'S INVERSE. `input_tokens` never carries the tool-use term, so a
+/// Gemini egress writes the prompt from input and the cache classes and puts the term back beside
+/// it, and the `usageMetadata` reconciles with its own `totalTokenCount`.
 #[test]
 fn the_writer_reconstructs_the_recorded_wire_shape() {
     let v: serde_json::Value = serde_json::from_str(RESP_GROUNDING).expect("parses");
@@ -352,10 +371,7 @@ fn the_writer_reconstructs_the_recorded_wire_shape() {
         .writer()
         .write_response(crate::codec::test_host::HOST, &ir);
     let meta = &out["usageMetadata"];
-    assert_eq!(
-        meta["promptTokenCount"], 18,
-        "the prompt term, not 50: {out}"
-    );
+    assert_eq!(meta["promptTokenCount"], 18, "the prompt term alone: {out}");
     assert_eq!(meta["toolUsePromptTokenCount"], 32, "beside it: {out}");
     assert_eq!(
         meta["totalTokenCount"], 222,
@@ -539,13 +555,14 @@ fn a_grounded_stream_never_relays_the_totals_remainder() {
 }
 
 /// What each `usageMetadata` count IS, per Google's own usage semantics, as the meter-class move
-/// one more reported token makes: (input, cache read, output).
-const GEMINI_COUNT_CLASSES: &[(&str, (i64, i64, i64))] = &[
-    ("promptTokenCount", (1, 0, 0)),
-    ("cachedContentTokenCount", (-1, 1, 0)),
-    ("toolUsePromptTokenCount", (1, 0, 0)),
-    ("candidatesTokenCount", (0, 0, 1)),
-    ("thoughtsTokenCount", (0, 0, 1)),
+/// one more reported token makes: (input, cache read, output, tool-use prompt). The tool-use term is
+/// its own class, never input (UNITS-COUNT-DRIFT C1).
+const GEMINI_COUNT_CLASSES: &[(&str, (i64, i64, i64, i64))] = &[
+    ("promptTokenCount", (1, 0, 0, 0)),
+    ("cachedContentTokenCount", (-1, 1, 0, 0)),
+    ("toolUsePromptTokenCount", (0, 0, 0, 1)),
+    ("candidatesTokenCount", (0, 0, 1, 0)),
+    ("thoughtsTokenCount", (0, 0, 1, 0)),
 ];
 
 #[test]
@@ -570,14 +587,24 @@ fn every_usage_count_in_the_wire_lock_is_ledgered_in_its_class() {
         GEMINI_COUNT_CLASSES.len(),
         "the lock's usageMetadata counts {counts:?} each need exactly one class"
     );
-    let ledger = |usage: serde_json::Value| -> [(i64, i64, i64); 2] {
+    let ledger = |usage: serde_json::Value| -> [(i64, i64, i64, i64); 2] {
         let body = serde_json::json!({
             "candidates": [{"content": {"role": "model", "parts": [{"text": "hi"}]}, "finishReason": "STOP"}],
             "usageMetadata": usage
         });
         let units = |u: busbar_contract::billing::TokenUsage| {
             let n = |x: u64| i64::try_from(x).expect("small fixture");
-            (n(u.input), n(u.cache_read.unwrap_or(0)), n(u.output))
+            let tool_use = u
+                .open_units
+                .get(crate::codec::ir::open_class::TOOL_USE_PROMPT_TOKENS_CLASS)
+                .copied()
+                .unwrap_or(0);
+            (
+                n(u.input),
+                n(u.cache_read.unwrap_or(0)),
+                n(u.output),
+                n(tool_use),
+            )
         };
         let buffered = Protocol::gemini()
             .reader()
@@ -594,7 +621,7 @@ fn every_usage_count_in_the_wire_lock_is_ledgered_in_its_class() {
     let base = serde_json::json!({"promptTokenCount": 1000, "candidatesTokenCount": 100});
     let before = ledger(base.clone());
     for field in counts {
-        let (_, (di, dc, dout)) = GEMINI_COUNT_CLASSES
+        let (_, (di, dc, dout, dtool)) = GEMINI_COUNT_CLASSES
             .iter()
             .find(|(f, _)| *f == field)
             .unwrap_or_else(|| {
@@ -609,9 +636,10 @@ fn every_usage_count_in_the_wire_lock_is_ledgered_in_its_class() {
             .zip(before.iter().zip(after.iter()))
         {
             assert_eq!(
-                (a.0 - b.0, a.1 - b.1, a.2 - b.2),
-                (7 * di, 7 * dc, 7 * dout),
-                "{path}: 7 more `{field}` must move (input, cache read, output) by its class"
+                (a.0 - b.0, a.1 - b.1, a.2 - b.2, a.3 - b.3),
+                (7 * di, 7 * dc, 7 * dout, 7 * dtool),
+                "{path}: 7 more `{field}` must move (input, cache read, output, tool-use prompt) \
+                 by its class"
             );
         }
     }
