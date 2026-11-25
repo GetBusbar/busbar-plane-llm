@@ -173,6 +173,26 @@ fn speech_response_sanitizes_foreign_mime_without_changing_audio() {
 }
 
 #[test]
+fn speech_response_of_24khz_pcm_is_labelled_as_openais_pcm_format() {
+    let audio = SlabBytes::from(b"\x00\x01\x02\x03".as_slice());
+    let response = SpeechResp {
+        audio: Some(MediaBlob {
+            payload: MediaPayload::Bytes(audio.clone()),
+            mime_type: "audio/L16;codec=pcm;rate=24000".into(),
+            pcm: Some(crate::codec::framework::PcmParams {
+                sample_rate: 24000,
+                channels: 1,
+                bit_depth: 16,
+            }),
+        }),
+        ..Default::default()
+    };
+    let wire = write_speech_response(&response);
+    assert_eq!(wire.content_type, "audio/pcm");
+    assert_eq!(wire.bytes, audio, "the bytes are OpenAI's pcm already");
+}
+
+#[test]
 fn transcription_part_content_type_is_case_insensitive() {
     let body = String::from_utf8(multipart_body("B"))
         .unwrap()
