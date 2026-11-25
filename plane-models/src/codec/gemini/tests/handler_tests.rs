@@ -621,6 +621,27 @@ fn speech_read_request_captures_prompt_text() {
     assert_eq!(r.input, "hello");
 }
 
+/// Gemini's TTS answer is always headerless 16-bit 24 kHz mono PCM (`audio/L16;codec=pcm;rate=24000`,
+/// the mime its own answer reader defaults to), which is OpenAI's `pcm` speech format. A Gemini speech
+/// request read into the IR states that format, so the OpenAI writer asks for the bytes the Gemini
+/// caller is documented to read instead of OpenAI's default mp3 (xdialect `speech_text` fact `format`:
+/// gemini `@route` = "pcm"; red.tsv gemini->openai speech whole, XD-2-AUDIO-BYTES).
+#[test]
+fn speech_read_request_states_geminis_pcm_format_for_an_openai_writer() {
+    let body = serde_json::to_vec(&json!({
+        "contents": [{ "role": "user", "parts": [{ "text": "Teal." }] }],
+        "generationConfig": { "responseModalities": ["AUDIO"] },
+    }))
+    .unwrap();
+    let ir =
+        super::super::super::leaf_codec::speech_read_request("gemini", &body, "application/json")
+            .expect("valid speech body");
+    assert_eq!(ir.response_format.as_deref(), Some("pcm"));
+    let out = super::super::super::leaf_codec::speech_write_request("openai", &ir);
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["response_format"], "pcm", "{v}");
+}
+
 #[test]
 fn speech_write_request_prefixes_instructions_to_prompt_not_language_code() {
     let ir = crate::codec::ir::audio::SpeechReq {
