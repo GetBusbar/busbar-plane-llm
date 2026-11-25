@@ -3701,3 +3701,39 @@ fn a_complete_answer_that_carries_no_usage_states_usage_unread_unreadable() {
         }
     }
 }
+
+/// Core's `Target.upstream` is the configured member's name (busbar-plugin-abi `kinds/plane.rs`
+/// `Target`: "upstream = the configured upstream (member) name"; engine `port_upstream.rs`
+/// `Candidate::with_admission_target` lends `upstream: &self.upstream`, the walked member), never its
+/// provider entry. A model `test-model` served by provider `mock` is the member `test-model`, so
+/// `POST /mock/test-model/v1/messages` (engine inbound table V76, e2e_checkpoint_settles) reaches the
+/// attempt with upstream `test-model` and must be written upstream, not refused as a misnamed provider.
+#[test]
+fn adhoc_route_is_written_to_the_member_core_chose_named_for_its_model() {
+    const BODY: &[u8] = br#"{"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
+    let port = port(CANONICAL);
+    let mut flight = Flight::open(
+        &port,
+        route::ADHOC,
+        "POST",
+        "/mock/m/v1/messages",
+        ANTHROPIC_HEAD,
+        BODY,
+    );
+    assert!(
+        flight.told.forward,
+        "forwarded: {:?} {}",
+        flight.told.status,
+        flight.told.text()
+    );
+    assert_eq!(flight.told.model.as_deref(), Some("m"));
+    // Core's walk reached the member `m` (the model's own member), on its provider `mock`.
+    let attempt = flight.upstream(0, "anthropic", "m", "m", "{}");
+    assert!(
+        attempt.attempts.is_empty(),
+        "the member core chose is never declined for the path's provider word: {:?}",
+        attempt.attempts
+    );
+    assert_eq!(attempt.up_method.as_deref(), Some("POST"));
+    assert!(attempt.up_body.is_some(), "the request is written upstream");
+}
