@@ -28,6 +28,10 @@
 //!   wait: core bills the run once by its receipt, and settles the work when the receipt commits. A
 //!   terminal snapshot whose usage cannot be read states the usage-unread mark (USAGE_UNREAD), never an
 //!   estimate and never zero as if read; the run stays open for a later read or core's ceiling.
+//! - **Request fee**: every caller answer that opens under a success status (create, GET, cancel,
+//!   DELETE, whole or streamed) states `per_request` 1 once, by the relay's rule (`fee_incurred`); it is
+//!   the request's, never the run's usage, and stays on the unit beside any RUN_USAGE. A recovery poll
+//!   (RQ_RECOVERY) and a refused or failed answer state none.
 //!
 //! Records (the plane's namespace, scoped to the caller by core): `ix/<interaction id>` and
 //! `in/<intent>` hold the frozen [`Record`] (format 2: the run id, no custody scope). An ambiguous
@@ -39,7 +43,7 @@ use busbar_plugin_abi::plane::{
     self, tag, Forward, LookupHit, LookupRec, PlaneReq, StoreRec, Target, UsageRec, WorkAns,
     WorkRec,
 };
-use busbar_plugin_abi::records::{tag as rtag, Out, Records, Reply, Writer};
+use busbar_plugin_abi::records::{tag as rtag, Full, Out, Records, Reply, Writer};
 use serde::{Deserialize, Serialize};
 
 use crate::describe::{self, id};
@@ -256,6 +260,9 @@ pub struct Native {
     refused: Option<Rendered>,
     /// A create's refusal (status, why), held until core admitted the model it names ([`Stage::Refusing`]).
     judged: Option<(u16, &'static str)>,
+    /// The request fee is this session's to state: a billed route (`route_bills`) and a caller's request,
+    /// never a recovery poll (RQ_RECOVERY: core's read of a run, not a caller's request).
+    bills: bool,
 }
 
 /// A streamed answer's state.
@@ -534,6 +541,7 @@ pub fn request(
         stream: None,
         refused: None,
         judged: None,
+        bills: super::route_bills(req.route) && req.flags & plane::RQ_RECOVERY == 0,
     };
     let enabled = !settings.native.models.is_empty();
     if req.route == id::RECOVERY {
@@ -1356,6 +1364,8 @@ impl Native {
             }
             return self.answer(out, &rendered);
         }
+        // The client's answer opens under this success status: the request fee, once, in this answer.
+        self.put_fee(out, rendered.status)?;
         if matches!(self.op, Operation::Delete { .. }) {
             // A completed 200 or empty-success 204 confirms deletion. An acceptance
             // or another unspecified 2xx still relays raw and leaves disposition pending.
@@ -1482,6 +1492,14 @@ impl Native {
             Some(Change::Bind) => self.finalize = true,
             Some(_) => {}
         }
+    }
+
+    /// The request fee of a caller's answer opening under `status`, by the relay's rule
+    /// ([`super::fee_incurred`]) and as the relay states it ([`super::put_usage_rows`]): a request's fee,
+    /// never the run's usage (core keeps it on this unit beside a RUN_USAGE). Called where the answer
+    /// opens, once per answer; a held answer that never leaves (a failed publication) takes it along.
+    fn put_fee(&self, out: &mut impl Writer, status: u16) -> Result<(), Full> {
+        super::put_usage_rows(out, &[], super::fee_incurred(self.bills, status))
     }
 
     /// A create the provider refused started no paid run: its run is closed once, with no usage (an
@@ -1649,6 +1667,9 @@ impl Native {
         if !state.head_sent && (has_output || last) {
             put_respond(out, self.status, &self.fields).map_err(|_| "answer does not fit")?;
             state.head_sent = true;
+            // The client's answer opened (once: the head is written once): the request fee.
+            self.put_fee(out, self.status)
+                .map_err(|_| "answer does not fit")?;
         }
         if has_output {
             // The writer reserves the whole BODY before copying any frame. First-ID

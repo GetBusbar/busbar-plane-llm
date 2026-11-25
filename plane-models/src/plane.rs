@@ -1144,7 +1144,7 @@ fn write_piece(
         if !relay.responded {
             put_respond(out, head.status, &head.fields)?;
             relay.responded = true;
-            relay.fee |= relay.bills && (200..=299).contains(&head.status);
+            relay.fee |= fee_incurred(relay.bills, head.status);
         }
     }
     // MONEY, INTERFACE-MOVE rows 11 + 20: a delivered, billed answer none of whose usage could be read
@@ -1312,6 +1312,13 @@ fn route_bills(route: u32) -> bool {
             r.admission.money == crate::route_record::Money::Unit
                 && r.charges.is_none_or(|names| !names.is_empty())
         })
+}
+
+/// Whether the request fee is incurred: on a billed route (`bills`, [`route_bills`]), the client's answer
+/// opened under a success `status`. The one rule for every answer that states the fee (the relay's
+/// head, a native Interactions answer); the fee row itself is [`put_usage_rows`]'s.
+fn fee_incurred(bills: bool, status: u16) -> bool {
+    bills && (200..=299).contains(&status)
 }
 
 /// Whether `units` states nothing.
