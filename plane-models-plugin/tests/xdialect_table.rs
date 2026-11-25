@@ -2077,8 +2077,10 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
     let req = PlaneIn {
         route: route_of(&cell.caller, path),
         flags: if native { p::RQ_PROJECT } else { 0 },
+        // PlaneIn.auth is core's admission class (route_who); the loader tells the plane
+        // CALLER_SIGNED for a signed sender (engine 37431ef0ba).
         auth: if cell.op == "webhook" && cell.caller == "responses" {
-            p::CALLER_SIGNED
+            busbar_ports::plane::route_who::SIGNED_INGRESS
         } else {
             CALLER_HOLDER
         },
