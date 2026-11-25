@@ -608,8 +608,22 @@ pub fn write_speech_response(r: &SpeechResp) -> WireBody {
             decoded
         }
     };
+    // Headerless 24 kHz 16-bit mono PCM (Gemini TTS's `audio/L16;codec=pcm;rate=24000`, which the
+    // Gemini reader states as such) is OpenAI's own `pcm` format byte for byte: it is labelled as
+    // OpenAI labels that format, `audio/pcm`.
+    let openai_pcm = crate::codec::framework::PcmParams {
+        sample_rate: 24000,
+        channels: 1,
+        bit_depth: 16,
+    };
+    if blob.pcm == Some(openai_pcm) {
+        return WireBody::typed(bytes, OPENAI_PCM);
+    }
     WireBody::typed(bytes, &sanitize_mime_type(&blob.mime_type))
 }
+
+/// The media type OpenAI's speech endpoint answers its `pcm` response format with.
+const OPENAI_PCM: &str = "audio/pcm";
 
 use crate::codec::ir::embeddings::{
     EmbInput, EmbeddingItem, EmbeddingsReq, EmbeddingsResp, EncFmt, VectorData,
