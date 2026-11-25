@@ -2117,7 +2117,6 @@ mod rehomed_answers {
                 let end = native.end();
                 assert!(end.done);
                 assert_eq!((end.units.tokens_in, end.units.tokens_out), (5, 2));
-                assert!(!end.units.floor);
                 assert!(end.units.refused_counts.is_empty());
                 assert_eq!(end.fault, cut.then_some(Fault::Transient("mid-stream")));
                 assert_eq!(end.verdict, if cut { Verdict::Hard } else { Verdict::Ok });
@@ -4733,7 +4732,6 @@ mod rehomed_metering {
             (600, 400),
             "validated root usage survives the prefix cap"
         );
-        assert!(!read.end().units.floor, "reported counts are never a floor");
         assert!(read.end().units.refused_counts.is_empty());
         assert!(read.end().units.open.is_empty());
         assert_eq!(read.end().verdict, Verdict::Ok);
@@ -4764,7 +4762,6 @@ mod rehomed_metering {
             (600, 400),
             "validated leading root usage survives the prefix cap"
         );
-        assert!(!read.end().units.floor, "reported counts are never a floor");
         assert!(read.end().units.refused_counts.is_empty());
         assert!(read.end().units.open.is_empty());
         assert_eq!(read.end().verdict, Verdict::Ok);
@@ -5960,7 +5957,6 @@ fn malformed_rerank_retains_full_billing_variants_and_units() {
         );
         assert_eq!((units.tokens_in, units.tokens_out), (0, 0));
         assert_eq!(units.open.get("search_units").copied(), counted);
-        assert!(!units.floor);
         assert_eq!(units.refused_counts.len(), usize::from(refused));
         far["results"][0]["relevance_score"] = json!(0.75);
         let success = whole::translate(HOST, &context, 200, &tree::bytes(&far));
@@ -6102,7 +6098,6 @@ fn failed_responses_preserve_same_dialect_refunds_and_cross_dialect_reported_wor
                 Some(Fault::Transient("upstream-generation-failed"))
             );
         }
-        assert!(!end.units.floor);
         if ingress == "responses" {
             assert_eq!(end.units, Units::default());
             assert_eq!(

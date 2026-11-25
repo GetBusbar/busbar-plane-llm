@@ -63,6 +63,9 @@ pub(crate) const STREAM_SYNTHESIZED: &str = "egress.stream_synthesized";
 const COUNT_REFUSED: &str = "usage.count_refused";
 /// An audit row's resource text is at most this many bytes (IF §8.6 AuditRec).
 const AUDIT_RESOURCE_MAX: usize = 256;
+/// At most this many distinct (dialect, reason) pairs are remembered for the unread-usage WARN; both sets
+/// are closed and far smaller, so the bound only keeps the set finite. Past it every case logs at debug.
+const UNREAD_WARN_KEYS: usize = 64;
 /// An ATTEMPT's operator reason is cut to this many bytes.
 const REASON_MAX: usize = 512;
 
@@ -194,6 +197,9 @@ struct Relay {
     bills: bool,
     /// The request fee was incurred: the client's answer opened under a success status.
     fee: bool,
+    /// The unit's USAGE_UNREAD record is stated (INTERFACE-MOVE row 11): set once, never reset, so a
+    /// unit carries one.
+    unread_stated: bool,
     /// The far end's last cumulative units.
     units: Option<Units>,
     /// Last amounts published to core, including authoritative withdrawals.
@@ -627,6 +633,7 @@ impl Llm {
                 ended: false,
                 bills: route_bills(req.route),
                 fee: false,
+                unread_stated: false,
                 units: None,
                 reported_classes: BTreeMap::new(),
                 failure: None,
@@ -1122,6 +1129,19 @@ fn write_piece(
             relay.fee |= relay.bills && (200..=299).contains(&head.status);
         }
     }
+    // MONEY, INTERFACE-MOVE rows 11 + 20: a delivered, billed answer none of whose usage could be read
+    // states no usage class (never an estimate or a floor; the request fee stays exactly as it is) and
+    // one USAGE_UNREAD record naming why (UR_TRUNCATED or UR_UNREADABLE), once per unit.
+    let unread = piece.unread.filter(|_| {
+        relay.bills
+            && relay.fee
+            && !relay.unread_stated
+            && usage_rows(&piece.units).is_empty()
+            && relay
+                .units
+                .as_ref()
+                .is_none_or(|units| usage_rows(units).is_empty())
+    });
     let mut after_body = None;
     if relay.bills && piece.usage_update == UsageUpdate::Refund {
         let (rows, _) = reconcile_usage_rows(&mut relay.reported_classes, None, piece.usage_update);
@@ -1153,6 +1173,26 @@ fn write_piece(
     }
     if let Some(rows) = after_body {
         put_usage_rows(out, &rows, relay.fee)?;
+    }
+    if let Some(unread) = unread {
+        let reason = unread.reason();
+        if unread_warn_fresh(dialect, reason) {
+            tracing::warn!(
+                dialect,
+                reason,
+                "usage of a delivered answer could not be read; the unit states the request fee, \
+                 no usage class (never an estimate) and USAGE_UNREAD; later cases of this dialect \
+                 and reason log at debug"
+            );
+        } else {
+            tracing::debug!(
+                dialect,
+                reason,
+                "usage of a delivered answer could not be read"
+            );
+        }
+        out.put(tag::USAGE_UNREAD, &[unread.wire_reason()])?;
+        relay.unread_stated = true;
     }
     if piece.done && relay.responded && !relay.ended {
         // OUTPUT-GATE: the answer's OUTPUT document rides the answer that carries END (core holds the
@@ -1284,7 +1324,7 @@ fn put_one_usage(
 }
 
 /// One USAGE row the plane states for a class: the running total in whole units (`scale` 0) or in
-/// micro-units (`scale` 6), and whether the far end reported it or it is a floor.
+/// micro-units (`scale` 6), as the far end reported it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct UsageRow {
     /// The billable class (a declared D_USAGE_CLASS).
@@ -1293,7 +1333,7 @@ pub(crate) struct UsageRow {
     pub amount: u64,
     /// 0 (whole units) or 6 (micro-units).
     pub scale: u32,
-    /// `SRC_REPORTED` or `SRC_FLOOR`.
+    /// Always `SRC_REPORTED` (INTERFACE-MOVE row 20).
     pub source: u32,
 }
 
@@ -1310,11 +1350,9 @@ impl UsageRow {
 /// a count outside the store's range is refused (logged here; audited where the piece carried it), never
 /// floored.
 pub(crate) fn usage_rows(units: &Units) -> Vec<UsageRow> {
-    let source = if units.floor {
-        plane::SRC_FLOOR
-    } else {
-        plane::SRC_REPORTED
-    };
+    // INTERFACE-MOVE row 20: every row is one the far end reported; usage the plane could not read is
+    // stated with USAGE_UNREAD, never as an estimate or a floor.
+    let source = plane::SRC_REPORTED;
     let mut rows = Vec::new();
     if let Some(exact) = &units.exact_counts {
         let classes = TOKEN_CLASSES.iter().copied().chain(
@@ -1480,6 +1518,33 @@ pub(crate) fn put_audit(
         },
         &tail,
     )
+}
+
+/// Whether an unread usage of `dialect` and `reason` is the first this process saw (it WARNs; every later
+/// one logs at debug), so a provider format change across many requests writes one WARN line per pair.
+/// Memory only: one short list of `&'static` pairs behind a lock, no store, no wait.
+fn unread_warn_fresh(dialect: &'static str, reason: &'static str) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<Vec<(&'static str, &'static str)>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(|| Mutex::new(Vec::new()));
+    let mut seen = seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fresh_pair(&mut seen, dialect, reason)
+}
+
+/// [`unread_warn_fresh`] over a given set: `true` (and remembered) for a pair not seen yet while the set
+/// holds fewer than [`UNREAD_WARN_KEYS`]; `false` for a seen pair and for every pair once it is full.
+fn fresh_pair(
+    seen: &mut Vec<(&'static str, &'static str)>,
+    dialect: &'static str,
+    reason: &'static str,
+) -> bool {
+    if seen.len() >= UNREAD_WARN_KEYS || seen.contains(&(dialect, reason)) {
+        return false;
+    }
+    seen.push((dialect, reason));
+    true
 }
 
 /// `text` cut to at most `max` bytes, at a character boundary.

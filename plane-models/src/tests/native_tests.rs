@@ -2,9 +2,9 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! Native Gemini Interactions on the MIN-3 intents (`crate::plane::native`), their pure seams: the
-//! record a run is stored under, the binding it pins, the class names its usage is observed under, the
+//! record a run is stored under, the binding it pins, the class names its usage is stated under, the
 //! core answers a FROM_CORE piece carries, and the plane's own fail-closed answers. The intent flows
-//! (WORK, OBS_SCOPE, LOOKUP, deferred FORWARD, OBSERVE) run in the plugin crate's `tests/flows.rs`.
+//! (WORK, LOOKUP, deferred FORWARD, USAGE + RUN_USAGE) run in the plugin crate's tests.
 
 use super::*;
 use crate::common::tree::{self, json, JsonValueMutTrait, Value};
@@ -12,13 +12,13 @@ use busbar_plugin_abi::records::Reply;
 
 fn record() -> Record {
     Record {
-        v: 1,
+        v: RECORD_V,
         model: "gemini-live".to_owned(),
         upstream: "google-a".to_owned(),
         wire_model: "gemini-2.5-pro".to_owned(),
         account_namespace: "acct".to_owned(),
         pricing_mode: "standard".to_owned(),
-        scope: "ab".repeat(32),
+        work: "work-1".to_owned(),
         id: "interaction-1".to_owned(),
         intent: "intent-1".to_owned(),
         claim_generation: None,
@@ -62,13 +62,13 @@ fn a_live_record_is_unsettled_and_a_final_or_deleted_one_is_settled() {
     }
 }
 
-/// The binding a stored run pins is the one it was created under: its scope, account, route entry,
+/// The binding a stored run pins is the one it was created under: its run id, account, route entry,
 /// wire model and tier, with the tier's own classes; a record that does not read as a binding is
 /// refused, never re-bound.
 #[test]
 fn a_records_binding_is_the_one_it_was_created_under() {
     let binding = record().binding().expect("the record binds");
-    assert_eq!(binding.scope, [0xab; 32]);
+    assert_eq!(binding.run, "work-1");
     assert_eq!(binding.pricing_mode, "standard");
     let classes = profiles::text_classes("standard").unwrap();
     assert_eq!(binding.input_class, classes.input);
@@ -92,11 +92,7 @@ fn a_records_binding_is_the_one_it_was_created_under() {
             ..record()
         },
         Record {
-            scope: "zz".repeat(32),
-            ..record()
-        },
-        Record {
-            scope: "ab".to_owned(),
+            work: "w".repeat(129),
             ..record()
         },
     ] {
@@ -104,7 +100,7 @@ fn a_records_binding_is_the_one_it_was_created_under() {
     }
 }
 
-/// Usage is observed under class names: the four token classes by index, then the native tier classes
+/// Usage is stated under class names: the four token classes by index, then the native tier classes
 /// from their first index; no other index names a class.
 #[test]
 fn a_class_index_names_a_token_or_tier_class_and_nothing_else() {
@@ -151,7 +147,7 @@ fn a_failed_stream_ends_on_one_error_event() {
     assert_eq!(data["event_type"], "error");
 }
 
-/// 1.5.5's fail-closed answer when core cannot open durable work or custody: 503 `UNAVAILABLE`.
+/// 1.5.5's fail-closed answer when core cannot open durable work: 503 `UNAVAILABLE`.
 #[test]
 fn the_fail_closed_answer_is_gemini_unavailable() {
     let r = unavailable("custody refused");
@@ -163,9 +159,9 @@ fn the_fail_closed_answer_is_gemini_unavailable() {
 }
 
 /// A FROM_CORE piece's answers, as the session reads them: the work's status, state, reference and
-/// target, the custody scope, the first lookup's value, and every observation receipt.
+/// target, and the first lookup's value.
 #[test]
-fn core_answers_read_their_work_scope_hit_and_receipts() {
+fn core_answers_read_their_work_and_hit() {
     let mut bytes = Reply::new();
     let mut work_tail = Reply::new();
     work_tail.put_text(tag::WK_REF, "w-1").unwrap();
@@ -184,16 +180,6 @@ fn core_answers_read_their_work_scope_hit_and_receipts() {
             work_tail.as_bytes(),
         )
         .unwrap();
-    bytes
-        .put_pod_tail(
-            tag::OBS_SCOPE_ANS,
-            &ObsScopeAns {
-                check: CHECK_SCOPE,
-                status: 0,
-            },
-            &[7; 32],
-        )
-        .unwrap();
     let stored = tree::bytes(&record());
     let mut hit = b"ix/interaction-1".to_vec();
     hit.extend_from_slice(&stored);
@@ -207,11 +193,6 @@ fn core_answers_read_their_work_scope_hit_and_receipts() {
             &hit,
         )
         .unwrap();
-    for status in [0, 3] {
-        bytes
-            .put_pod_tail(tag::OBS_RECEIPT, &ObsReceipt { check: 1, status }, &[])
-            .unwrap();
-    }
     let answers = read_core(bytes.as_bytes()).unwrap();
     assert_eq!(
         answers.work,
@@ -222,10 +203,48 @@ fn core_answers_read_their_work_scope_hit_and_receipts() {
             Some("/_busbar/llm/interactions/w-1".to_owned())
         ))
     );
-    assert_eq!(answers.scope, Some((0, Some([7; 32]))));
     assert_eq!(answers.hit.as_deref(), Some(stored.as_slice()));
-    assert_eq!(answers.receipts, [0, 3]);
 
     let none = read_core(Reply::new().as_bytes()).unwrap();
-    assert!(none.work.is_none() && none.scope.is_none() && none.hit.is_none());
+    assert!(none.work.is_none() && none.hit.is_none());
+}
+
+/// A create's WORK_OPEN states the run's lifetime once (WK_LIFETIME, U32Rec with `_r` 0), within core's
+/// 1..=RUN_LIFETIME_MAX_S (30 days).
+#[test]
+fn a_work_open_states_the_run_lifetime_within_thirty_days() {
+    assert!((1..=plane::RUN_LIFETIME_MAX_S).contains(&RUN_LIFETIME_S));
+    let mut bytes = Reply::new();
+    put_work(
+        &mut bytes,
+        plane::WORK_OPEN,
+        &[(tag::WK_TARGET, "/_busbar/llm/interactions/x")],
+        Some(RUN_LIFETIME_S),
+    )
+    .unwrap();
+    let record = Records::new(bytes.as_bytes()).next().unwrap().unwrap();
+    assert_eq!(record.tag, tag::WORK);
+    let (work, tail) = record.pod_tail::<WorkRec>().unwrap();
+    assert_eq!(work.op, plane::WORK_OPEN);
+    let lifetimes: Vec<u32> = Records::new(tail)
+        .map(|nested| nested.unwrap())
+        .filter(|nested| nested.tag == tag::WK_LIFETIME)
+        .map(|nested| {
+            let rec = nested.pod::<busbar_plugin_abi::records::U32Rec>().unwrap();
+            assert_eq!(rec._r, 0);
+            rec.value
+        })
+        .collect();
+    assert_eq!(lifetimes, [RUN_LIFETIME_S]);
+}
+
+/// A format-1 record (a custody scope, no run id) is not a run this plane can bill: it is refused,
+/// never re-bound to a run it does not name.
+#[test]
+fn a_format_1_record_with_a_custody_scope_and_no_run_is_not_trusted() {
+    let mut value: Value = tree::read(&tree::bytes(&record()));
+    value.as_object_mut().unwrap().remove(&"work");
+    value["scope"] = json!("ab".repeat(32));
+    value["v"] = json!(1);
+    assert!(busbar_contract::json::from_value::<Record>(&value).is_err());
 }

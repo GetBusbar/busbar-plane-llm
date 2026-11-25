@@ -4,7 +4,7 @@ use serde_json::Value;
 
 pub(super) fn binding() -> Binding {
     Binding {
-        scope: [7; 32],
+        run: "work-a".into(),
         account_namespace: "account-a".into(),
         route_entry: "original-member".into(),
         model: "gemini-pinned".into(),

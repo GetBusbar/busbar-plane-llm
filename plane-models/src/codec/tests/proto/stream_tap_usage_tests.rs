@@ -245,7 +245,6 @@ fn assert_exact_numeric_stream(raw: &str, refused: bool) {
                 refused,
                 "{raw}, same={same}, split={at}"
             );
-            assert!(!units.floor);
             let reported = crate::plane::usage_rows(&units);
             let input = reported.iter().find(|u| u.class == "input");
             if refused {

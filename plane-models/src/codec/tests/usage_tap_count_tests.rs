@@ -87,7 +87,6 @@ fn assert_exact_numeric_body(raw: &str, leaf: bool, refused: bool) {
         refused,
         "{raw}, leaf={leaf}"
     );
-    assert!(!units.floor);
     let reported = crate::plane::usage_rows(&units);
     let input = reported.iter().find(|u| u.class == "input");
     if refused {

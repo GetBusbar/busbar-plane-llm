@@ -95,6 +95,10 @@ pub struct End {
     /// Why the usage tap could not read a same-dialect whole body (only when metering): returned
     /// as data for the kernel to count, never reported from here.
     pub tap_fault: Option<UsageTapFault>,
+    /// Why the answer's usage could not be read, when none of it could (only when metering). Owner
+    /// rule UNREADABLE USAGE: such usage is never estimated; the plane states no usage class for it
+    /// and marks the unit with this reason.
+    pub unread: Option<super::Unread>,
 }
 
 /// How a relayed answer was cut: by the far end's transport, or by the stream's ceiling.
@@ -134,7 +138,6 @@ pub struct Relay {
     probe_gemini_array: bool,
     native_array: Option<Box<GeminiArray>>,
     stop_scan: Option<StopKeyScanner>,
-    upstream_bytes: usize,
     upstream_failed: bool,
     first_byte: bool,
     /// The translator's usage as [`Relay::streamed_usage_update`] last reported it, so a piece that
@@ -289,7 +292,6 @@ impl Relay {
             probe_gemini_array: false,
             native_array: None,
             stop_scan,
-            upstream_bytes: 0,
             upstream_failed: false,
             first_byte: false,
             reported_usage: None,
@@ -348,7 +350,6 @@ impl Relay {
         chunk: &'a [u8],
     ) -> (Fed<'a>, bool) {
         self.first_byte = true;
-        self.upstream_bytes = self.upstream_bytes.saturating_add(chunk.len());
         if self.probe_gemini_array {
             if let Some(first) = chunk
                 .iter()
@@ -428,6 +429,7 @@ impl Relay {
                 open_units: BTreeMap::new(),
                 dropped: Vec::new(),
                 tap_fault: None,
+                unread: None,
             };
         }
         let mut tail = self
@@ -486,24 +488,40 @@ impl Relay {
         let mut open_billing: Option<Billing> = None;
         let mut tap_fault = None;
         let mut output = None;
+        // Why none of the answer's usage could be read, when none could. Owner rule UNREADABLE
+        // USAGE: such usage is never estimated (no floor over the bytes in hand, at any size); the
+        // plane states no usage class for it and marks the unit with this reason.
+        let mut unread = None;
         let usage = if !self.meter {
             None
         } else if let Some(t) = self.translate.as_ref() {
-            if t.terminal_error() == Some(crate::codec::framework::SIGNAL_IR_PARSE) {
-                fault_unreadable(self.ingress, self.upstream_bytes);
-                Some(wire::estimate_usage_from_truncated_tail(
-                    self.upstream_bytes,
-                ))
-            } else {
-                t.usage().map(|u| u.to_token_usage())
+            // What the far end's readers read before any fault, and nothing else.
+            let usage = t.usage().map(|u| u.to_token_usage());
+            if usage.is_none()
+                && t.terminal_error() == Some(crate::codec::framework::SIGNAL_IR_PARSE)
+            {
+                unread = Some(super::Unread::Decode);
             }
+            usage
         } else if self.ambiguous_gemini_chat_usage() || self.ambiguous_retained_gemini_usage() {
             tap_fault = Some(UsageTapFault::BadJson);
+            unread = Some(super::Unread::BadJson);
             None
         } else if !self.far_is_stream && self.nonstream_buf_truncated {
             self.nonstream_buf.clear();
+            // The tap kept only what fit under its cap: what the complete root it projected reports,
+            // and nothing else. No usage readable in it is the `truncated` mark, never a floor.
             match self.projected_billing(host) {
-                Some(Billing::Tokens(tokens)) => Some(tokens),
+                Some(Billing::Tokens(tokens)) => {
+                    if reads_nothing(&tokens) {
+                        unread = Some(super::Unread::Truncated);
+                    }
+                    Some(tokens)
+                }
+                None => {
+                    unread = Some(super::Unread::Truncated);
+                    None
+                }
                 other => {
                     open_billing = other;
                     None
@@ -526,32 +544,33 @@ impl Relay {
                     None
                 } else {
                     tap_fault = tapped.as_ref().err().copied();
-                    tapped.ok().flatten().or_else(|| {
-                        if cut_short(&buf) {
-                            wire::reported_usage(self.ingress, &buf)
-                        } else {
-                            fault_unreadable(self.ingress, buf.len());
-                            Some(wire::unrecovered_usage(self.ingress, &buf))
-                        }
-                    })
+                    // A body the tap could not read bills only what the dialect's own scan finds
+                    // the far end reported in the bytes in hand: never a floor.
+                    let usage = tapped
+                        .ok()
+                        .flatten()
+                        .or_else(|| wire::reported_usage(self.ingress, &buf));
+                    if usage.as_ref().is_none_or(reads_nothing) {
+                        unread = Some(tap_fault.map_or(super::Unread::Absent, super::Unread::from));
+                    }
+                    usage
                 }
             } else if far_reported_failure(host, self.ingress, &buf) {
                 None
             } else {
                 let tapped = self.handler.extract_usage(host, self.ingress, &buf);
                 tap_fault = tapped.as_ref().err().copied();
-                tapped
-                    .ok()
-                    .flatten()
-                    .or_else(|| match self.handler.read_response(host, &buf) {
+                let mut refused_body = false;
+                let usage = tapped.ok().flatten().or_else(|| {
+                    match self.handler.read_response(host, &buf) {
                         Ok(read) => {
                             open_billing = read.billing();
                             None
                         }
 
                         Err(_) if self.image_usage => {
-                            // The op reader refused the body: the tap's decode fault, whether or
-                            // not the op's own tap read it (an Imagen tap reads nothing).
+                            // The op reader refused the body: the tap's decode fault, whether
+                            // or not the op's own tap read it (an Imagen tap reads nothing).
                             tap_fault.get_or_insert(UsageTapFault::Decode);
                             match self.handler.recover_response_billing(host, &buf) {
                                 Some(Billing::Tokens(tokens)) => Some(tokens),
@@ -561,14 +580,21 @@ impl Relay {
                                 }
                             }
                         }
-                        Err(_) if cut_short(&buf) => self.prefix_usage(&buf),
+                        // The op reader refused the body: only what the far end reported in the
+                        // bytes in hand, never a floor.
                         Err(_) => {
-                            fault_unreadable(self.ingress, buf.len());
-                            Some(self.prefix_usage(&buf).unwrap_or_else(|| {
-                                wire::estimate_usage_from_truncated_tail(buf.len())
-                            }))
+                            refused_body = true;
+                            self.prefix_usage(&buf)
                         }
-                    })
+                    }
+                });
+                if usage.is_none()
+                    && open_billing.is_none()
+                    && (refused_body || tap_fault.is_some())
+                {
+                    unread = Some(tap_fault.map_or(super::Unread::Decode, super::Unread::from));
+                }
+                usage
             }
         } else {
             None
@@ -594,6 +620,7 @@ impl Relay {
                 .map(|t| t.dropped().to_vec())
                 .unwrap_or_default(),
             tap_fault,
+            unread,
         }
     }
 
@@ -941,7 +968,10 @@ fn far_reported_failure(
     })
 }
 
-/// A JSON body that ends before its value does: the far end's transfer stopped short.
+/// A JSON body that ends before its value does: the far end's transfer stopped short. The relay no
+/// longer branches on it (a cut-short body and a complete unreadable one both bill only what the
+/// dialect's scan finds reported, never a floor); its tests keep the parser's EOF and depth contract.
+#[cfg(test)]
 fn cut_short(buf: &[u8]) -> bool {
     busbar_contract::json::parse_foreign::<serde::de::IgnoredAny>(buf).is_err_and(|e| e.is_eof())
 }
@@ -958,14 +988,16 @@ fn cow_or_nothing(out: Cow<'_, [u8]>) -> Fed<'_> {
     }
 }
 
-/// The fault an unreadable usage raises: it is billed (the floor), and it is still a fault.
-fn fault_unreadable(protocol: &str, delivered: usize) {
-    tracing::warn!(
-        protocol,
-        delivered,
-        "usage is present but unreadable on a delivered response; billing the floor estimate, \
-         never 0"
-    );
+/// Whether `usage` holds nothing the far end stated: no count read (exact or whole), none refused.
+/// A reader that found no usage block in an answer that carries one answers this shape.
+fn reads_nothing(usage: &TokenUsage) -> bool {
+    usage.refused_counts.is_empty()
+        && usage.exact_counts.as_ref().is_none_or(BTreeMap::is_empty)
+        && usage.input == 0
+        && usage.output == 0
+        && usage.cache_read.is_none()
+        && usage.cache_creation.is_none()
+        && usage.open_units.is_empty()
 }
 
 #[cfg(test)]

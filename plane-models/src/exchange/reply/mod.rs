@@ -112,9 +112,7 @@ pub struct Units {
     pub cache_write: u64,
     /// Every open class the answer counted beside its tokens, verbatim.
     pub open: BTreeMap<String, u64>,
-    /// The token counts are a FLOOR over the bytes relayed so far, not the far end's report.
-    pub floor: bool,
-    /// The token counts are stated even at zero: they replace a floor the answer stated before.
+    /// The token counts are stated even at zero (a far end that reported zero tokens).
     pub stated: bool,
 }
 
@@ -155,7 +153,6 @@ impl Units {
             cache_read: u.cache_read.unwrap_or(0),
             cache_write: u.cache_creation.unwrap_or(0),
             open,
-            floor: false,
             stated: false,
         }
     }
@@ -200,6 +197,65 @@ pub struct Piece<'a> {
     /// Why the usage tap could not read a same-dialect whole body, on the end that read it: the
     /// door carries it out beside its units, and the kernel counts it.
     pub tap_fault: Option<UsageTapFault>,
+    /// Why none of the answer's usage could be read, on the end that found it so (owner rule UNREADABLE
+    /// USAGE): the units state no usage class for it, never an estimate, and the door marks the unit
+    /// with this reason once.
+    pub unread: Option<Unread>,
+}
+
+/// WHY A DELIVERED ANSWER'S USAGE COULD NOT BE READ (owner rule UNREADABLE USAGE: usage that cannot
+/// be read is never estimated). The door states no usage class for such a unit (the request fee
+/// stays), states one USAGE_UNREAD record (INTERFACE-MOVE row 11: [`Unread::wire_reason`]) and warns
+/// once per (dialect, reason). Every reason is a fixed word: no byte of the body ever reaches the log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unread {
+    /// The dialect's reader refused the body (`decode`).
+    Decode,
+    /// The body is not JSON (`bad_json`).
+    BadJson,
+    /// The caller's dialect is not one the tap reads (`unknown_protocol`).
+    UnknownProtocol,
+    /// The body ran past the usage tap's cap and no usage was readable in what it kept
+    /// (`truncated`).
+    Truncated,
+    /// The body read, and carried no usage block (`absent`).
+    Absent,
+}
+
+impl Unread {
+    /// The fixed word the log names the reason by.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Unread::Decode => "decode",
+            Unread::BadJson => "bad_json",
+            Unread::UnknownProtocol => "unknown_protocol",
+            Unread::Truncated => "truncated",
+            Unread::Absent => "absent",
+        }
+    }
+
+    /// The USAGE_UNREAD reason byte (the wire set is closed): `UR_TRUNCATED` when the answer ran past
+    /// the tap's cap before its usage could be read, `UR_UNREADABLE` for every other reason.
+    #[must_use]
+    pub const fn wire_reason(self) -> u8 {
+        match self {
+            Unread::Truncated => busbar_plugin_abi::plane::UR_TRUNCATED,
+            Unread::Decode | Unread::BadJson | Unread::UnknownProtocol | Unread::Absent => {
+                busbar_plugin_abi::plane::UR_UNREADABLE
+            }
+        }
+    }
+}
+
+impl From<UsageTapFault> for Unread {
+    fn from(fault: UsageTapFault) -> Self {
+        match fault {
+            UsageTapFault::Decode => Unread::Decode,
+            UsageTapFault::BadJson => Unread::BadJson,
+            UsageTapFault::UnknownProtocol => Unread::UnknownProtocol,
+        }
+    }
 }
 
 enum State {
@@ -300,6 +356,7 @@ fn answered<'a>(r: Rendered, units: Units, verdict: Verdict, fault: Option<Fault
         dropped: Vec::new(),
         synthesized: false,
         tap_fault: None,
+        unread: None,
     }
 }
 
@@ -536,6 +593,7 @@ impl Reply {
                 dropped: p.dropped,
                 synthesized: p.synthesized,
                 tap_fault: p.tap_fault,
+                unread: p.unread,
             }
         };
         if let Some(transcoder) = self.invoke.as_mut() {
@@ -608,6 +666,8 @@ impl Reply {
                 units,
                 refunded,
             } => {
+                // The feed's second answer (the usage tap's copy ran past its cap) is the relay's own
+                // flag: its end reads it and names the reason `truncated` when nothing was readable.
                 let (fed, _) = relay.feed(host, bytes);
                 let mut out: Cow<'a, [u8]> = match fed {
                     relay::Fed::Bytes(b) => b,
@@ -650,6 +710,7 @@ impl Reply {
                         dropped: Vec::new(),
                         synthesized: false,
                         tap_fault: None,
+                        unread: None,
                     };
                 }
                 let end = relay.end(host);
@@ -674,10 +735,7 @@ impl Reply {
                 let bills =
                     !*refunded && (end.stream_fault.is_none() || failed_generation || interrupted);
                 let mut units = if bills {
-                    Units {
-                        stated: units.floor,
-                        ..Units::of_owned(end.usage, end.open_units)
-                    }
+                    Units::of_owned(end.usage, end.open_units)
                 } else {
                     Units::default()
                 };
@@ -714,6 +772,8 @@ impl Reply {
                     dropped: end.dropped,
                     synthesized: false,
                     tap_fault: end.tap_fault,
+                    // Only an answer that bills carries the mark: a failed stream states no units at all.
+                    unread: if bills { end.unread } else { None },
                 }
             }
         }
@@ -1020,6 +1080,7 @@ impl Reply {
                     dropped: Vec::new(),
                     synthesized: false,
                     tap_fault: None,
+                    unread: None,
                 }
             }
         };

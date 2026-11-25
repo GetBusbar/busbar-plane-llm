@@ -569,7 +569,6 @@ fn actual_reply_transport_failure_settles_the_reported_start_and_tail() {
         assert_eq!(cut.units.cache_read, 42);
         assert_eq!(cut.units.open.get("search_units"), Some(&3));
         assert_eq!(cut.units.open.get("web_fetch_requests"), Some(&2));
-        assert!(!cut.units.floor);
         assert_eq!(cut.verdict, Verdict::Hard);
         assert_eq!(cut.fault, Some(Fault::Transient("mid-stream")));
         assert!(cut.done);

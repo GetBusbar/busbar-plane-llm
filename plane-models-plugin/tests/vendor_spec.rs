@@ -57,12 +57,10 @@ use busbar_plugin_test::fake_needs::FakeNeeds;
 use busbar_plugin_test::spec;
 use busbar_plugin_test::suites::harness::Harness;
 use busbar_ports::codec::plane::{
-    encode_catalog, encode_committed, encode_lookup_hits, encode_observed, encode_refusal,
-    encode_upstream_head, encode_work_answers,
+    encode_catalog, encode_committed, encode_lookup_hits, encode_refusal, encode_upstream_head,
+    encode_work_answers,
 };
-use busbar_ports::plane::{
-    ObservedAnswer, PlaneIn, PlaneOut, PlanePort, PlaneSession, TargetIn, WorkAnswer,
-};
+use busbar_ports::plane::{PlaneIn, PlaneOut, PlanePort, PlaneSession, TargetIn, WorkAnswer};
 use busbar_ports::PortError;
 use serde_json::{json, Value};
 
@@ -593,14 +591,6 @@ const ANTHROPIC_HEAD: &[(&str, &str)] = &[
 ];
 const INVOKE_HEAD: &[(&str, &str)] = &[("content-type", "application/vnd.amazon.eventstream")];
 
-#[derive(Debug)]
-struct ReportedComponent {
-    component: String,
-    scope: [u8; 32],
-    state: u32,
-    counts: Vec<(String, u64, u32, u32)>,
-}
-
 /// What the plane told core.
 #[derive(Default, Debug)]
 struct Told {
@@ -613,10 +603,13 @@ struct Told {
     up_path: Option<String>,
     up_body: Option<Vec<u8>>,
     attempts: Vec<(u32, u32, String)>,
-    observes: Vec<u32>,
-    observed_components: Vec<ReportedComponent>,
-    scope_ops: Vec<(u32, Option<[u8; 32]>)>,
+    /// RUN_USAGE: (the run id, the evidence digest): the USAGE rows of that answer are the run's.
+    run_usage: Vec<(String, [u8; 32])>,
+    /// USAGE_UNREAD reasons.
+    unread: Vec<u8>,
     work_ops: Vec<(u32, Option<String>)>,
+    /// WK_LIFETIME of every WORK_OPEN (seconds).
+    lifetimes: Vec<u32>,
     stores: Vec<(Vec<u8>, Vec<u8>)>,
     audits: Vec<String>,
     usage: Vec<(String, u64, u32, u32)>,
@@ -645,38 +638,18 @@ impl Told {
                 reason,
                 ..
             } => self.attempts.push((verdict, class, reason.to_owned())),
-            PlaneOut::Observe {
-                check,
-                component,
-                scope,
-                state,
-                counts,
+            PlaneOut::RunUsage(busbar_ports::plane::RunUsage { run, evidence }) => {
+                self.run_usage.push((run.to_owned(), evidence));
+            }
+            PlaneOut::UsageUnread { reason } => self.unread.push(reason),
+            PlaneOut::Work {
+                op,
+                reference,
+                lifetime_s,
                 ..
             } => {
-                self.observes.push(check);
-                let counts = counts
-                    .map(|record| {
-                        let record = record.expect("valid observation count");
-                        assert_eq!(record.tag, p::tag::OBS_COUNT);
-                        let (value, class) = record.pod_tail::<p::UsageRec>().expect("typed count");
-                        (
-                            text(class).to_owned(),
-                            value.amount,
-                            value.scale,
-                            value.source,
-                        )
-                    })
-                    .collect();
-                self.observed_components.push(ReportedComponent {
-                    component: text(component).to_owned(),
-                    scope,
-                    state,
-                    counts,
-                });
-            }
-            PlaneOut::ObsScope { op, scope, .. } => self.scope_ops.push((op, scope)),
-            PlaneOut::Work { op, reference, .. } => {
                 self.work_ops.push((op, reference.map(str::to_owned)));
+                self.lifetimes.extend(lifetime_s);
             }
             PlaneOut::Lookup { key, .. } => self.lookups.push(key.to_vec()),
             PlaneOut::Commit { check, ops } => self.commit = Some((check, ops.rest().to_vec())),
@@ -701,10 +674,10 @@ impl Told {
         self.headers.extend(later.headers);
         self.body.extend(later.body);
         self.ended |= later.ended;
-        self.observes.extend(later.observes);
-        self.observed_components.extend(later.observed_components);
-        self.scope_ops.extend(later.scope_ops);
+        self.run_usage.extend(later.run_usage);
+        self.unread.extend(later.unread);
         self.work_ops.extend(later.work_ops);
+        self.lifetimes.extend(later.lifetimes);
         self.stores.extend(later.stores);
         self.attempts.extend(later.attempts);
         self.audits.extend(later.audits);
@@ -892,8 +865,7 @@ impl Flight {
                     told.status.is_none()
                         && told.body.is_empty()
                         && !told.ended
-                        && told.observes.is_empty()
-                        && told.scope_ops.is_empty()
+                        && told.run_usage.is_empty()
                         && told.work_ops.is_empty()
                 );
                 let mut answer = Reply::new();
@@ -916,8 +888,7 @@ impl Flight {
                 told.status.is_none()
                     && told.body.is_empty()
                     && !told.ended
-                    && told.observes.is_empty()
-                    && told.scope_ops.is_empty()
+                    && told.run_usage.is_empty()
                     && told.work_ops.is_empty()
             );
             let mut writes = Vec::new();
@@ -2372,8 +2343,9 @@ fn interaction(status: &str, steps: Value) -> Value {
     })
 }
 
-/// A native Interactions create, opted in, served by a Gemini member: core opens its work and
-/// custody, the far end answers, and core accepts each final usage observation.
+/// A native Interactions create, opted in, served by a Gemini member: core opens its work (the run id
+/// `work-1`), the far end answers, and the answer goes without waiting for core: a terminal snapshot's
+/// usage rides it as USAGE rows plus one RUN_USAGE.
 fn native_create(
     stream: bool,
     head: &[(&'static str, &'static str)],
@@ -2388,10 +2360,10 @@ fn native_create_with_conflicts(
     events: &[&[u8]],
     conflicts: u8,
 ) -> (Told, Told) {
-    native_create_before_receipts(stream, head, events, conflicts, |_| {})
+    native_create_inspected(stream, head, events, conflicts, |_| {})
 }
 
-fn native_create_before_receipts(
+fn native_create_inspected(
     stream: bool,
     head: &[(&'static str, &'static str)],
     events: &[&[u8]],
@@ -2407,7 +2379,7 @@ fn native_create_before_receipts(
     let mut flight = Flight::open(&port, &call);
     assert!(
         flight.told.status.is_none(),
-        "the create waits for its work and custody: {}",
+        "the create waits for its work: {}",
         flight.told.text()
     );
     let mut answers = Reply::new();
@@ -2422,41 +2394,18 @@ fn native_create_before_receipts(
         }],
     )
     .expect("a work answer fits");
-    encode_observed(
-        &mut answers,
-        &[ObservedAnswer::Scope {
-            check: 2,
-            status: p::OBS_READY,
-            scope: Some([7u8; 32]),
-        }],
-    )
-    .expect("a scope answer fits");
     let opened = flight.piece(p::FROM_CORE, 0, answers.as_bytes());
     assert!(
         opened.forward,
-        "work and custody opened, the create is forwarded: {:?} {}",
+        "work opened, the create is forwarded: {:?} {}",
         opened.status,
         opened.text()
     );
     flight.native_records = Some(opened.stores.into_iter().collect());
     flight.native_conflicts = conflicts;
     let sent = flight.upstream("gemini", "gemini-2.5-pro");
-    let mut answer = flight.feed(200, head, events);
+    let answer = flight.feed(200, head, events);
     inspect(&answer);
-    if answer.status.is_none() || (stream && !answer.ended) {
-        let receipts: Vec<ObservedAnswer<'_>> = answer
-            .observes
-            .iter()
-            .map(|check| ObservedAnswer::Receipt {
-                check: *check,
-                status: p::OBS_ACCEPTED,
-                receipt: b"receipt",
-            })
-            .collect();
-        let mut bytes = Reply::new();
-        encode_observed(&mut bytes, &receipts).expect("receipts fit");
-        answer = answer.and(flight.piece(p::FROM_CORE, p::P_OBSERVED, bytes.as_bytes()));
-    }
     (sent, answer.and(flight.end()))
 }
 
@@ -2481,14 +2430,14 @@ fn an_unsendable_native_create_never_opens_work_or_custody() {
             },
         );
         assert!(flight.told.forward && flight.told.status.is_none());
-        assert!(flight.told.work_ops.is_empty() && flight.told.scope_ops.is_empty());
+        assert!(flight.told.work_ops.is_empty());
         assert!(flight.told.lookups.is_empty() && flight.told.stores.is_empty());
         let attempt = flight.attempt("gemini", "gemini-2.5-pro");
         assert_eq!(attempt.attempts[0].0, p::ATT_DECLINE);
         assert!(attempt.up_method.is_none() && attempt.up_body.is_none());
         let refused = flight.exhausted();
         assert_eq!(refused.status, Some(400));
-        assert!(refused.work_ops.is_empty() && refused.scope_ops.is_empty());
+        assert!(refused.work_ops.is_empty());
         let _ = flight.end();
     }
 }
@@ -2515,12 +2464,12 @@ fn native_continuation_preflight_uses_the_authenticated_predecessor() {
     for (field, value) in [
         ("account_namespace", json!("different-account")),
         ("pricing_mode", json!("priority")),
-        ("scope", json!("00".repeat(32))),
+        ("work", json!("")),
         ("account_namespace", original["account_namespace"].clone()),
     ] {
         let mut flight = Flight::open(&port, &call);
         assert_eq!(flight.told.lookups, [b"ix/run-1".to_vec()]);
-        assert!(flight.told.scope_ops.is_empty() && flight.told.work_ops.is_empty());
+        assert!(flight.told.work_ops.is_empty());
         let mut row = original.clone();
         row[field] = value;
         let mut answer = Reply::new();
@@ -2531,14 +2480,9 @@ fn native_continuation_preflight_uses_the_authenticated_predecessor() {
         .unwrap();
         let projected = flight.piece(p::FROM_CORE, p::P_LOOKUP, answer.as_bytes());
         if row == original {
-            assert_eq!(projected.scope_ops, [(p::OBS_CREATE, None)]);
             assert!(projected.work_ops.iter().any(|(op, _)| *op == p::WORK_OPEN));
         } else {
-            assert!(
-                projected.forward
-                    && projected.work_ops.is_empty()
-                    && projected.scope_ops.is_empty()
-            );
+            assert!(projected.forward && projected.work_ops.is_empty());
             assert_eq!(
                 flight.attempt("gemini", "gemini-2.5-pro").attempts[0].0,
                 p::ATT_DECLINE
@@ -2550,7 +2494,7 @@ fn native_continuation_preflight_uses_the_authenticated_predecessor() {
 }
 
 #[test]
-fn confirmed_delete_stops_native_recovery_without_closing_custody_or_settling_work() {
+fn confirmed_delete_stops_native_recovery_without_stating_usage_or_settling_work() {
     let (_, made) = native_create(
         false,
         JSON_HEAD,
@@ -2576,25 +2520,10 @@ fn confirmed_delete_stops_native_recovery_without_closing_custody_or_settling_wo
     delete.native_records = Some(records.clone());
     let mut answer = Reply::new();
     encode_lookup_hits(&mut answer, &[(0, &key, live)]).unwrap();
-    assert_eq!(
-        delete
-            .piece(p::FROM_CORE, p::P_LOOKUP, answer.as_bytes())
-            .scope_ops,
-        [(p::OBS_ATTACH, Some([7u8; 32]))]
-    );
-    let mut scope = Reply::new();
-    encode_observed(
-        &mut scope,
-        &[ObservedAnswer::Scope {
-            check: 2,
-            status: p::OBS_READY,
-            scope: Some([7; 32]),
-        }],
-    )
-    .unwrap();
+    // A stored run is served under its own record: no custody to reattach before the deletion.
     assert!(
         delete
-            .piece(p::FROM_CORE, p::P_OBSERVED, scope.as_bytes())
+            .piece(p::FROM_CORE, p::P_LOOKUP, answer.as_bytes())
             .forward
     );
     assert_eq!(
@@ -2630,19 +2559,17 @@ fn confirmed_delete_stops_native_recovery_without_closing_custody_or_settling_wo
         encode_lookup_hits(&mut answer, &[(0, &key, &pending[&key])]).unwrap();
         let blocked = contender.piece(p::FROM_CORE, p::P_LOOKUP, answer.as_bytes());
         assert_eq!(blocked.status, Some(503));
-        assert!(!blocked.forward && blocked.scope_ops.is_empty() && blocked.commit.is_none());
+        assert!(!blocked.forward && blocked.run_usage.is_empty() && blocked.commit.is_none());
         let _ = contender.end();
     }
     let deleted = delete.feed(204, JSON_HEAD, &[]);
     assert_eq!(deleted.status, Some(204));
-    assert!(
-        deleted.work_ops.is_empty() && deleted.scope_ops.is_empty() && deleted.observes.is_empty()
-    );
+    assert!(deleted.work_ops.is_empty() && deleted.run_usage.is_empty());
     let after = delete.native_records.take().unwrap();
     let saved: Value = serde_json::from_slice(&after[&private]).unwrap();
     assert_eq!(saved["state"], "live");
     assert_eq!(saved["content"], "deleted_with_pending_usage");
-    assert_eq!(saved["scope"], record["scope"]);
+    assert_eq!(saved["work"], record["work"]);
 
     let mut old = after.clone();
     let mut legacy = record.clone();
@@ -2686,7 +2613,7 @@ fn confirmed_delete_stops_native_recovery_without_closing_custody_or_settling_wo
         let held = recovery.piece(p::FROM_CORE, p::P_WORK, answer.as_bytes());
         assert_eq!(held.status, Some(503));
         assert!(held.ended && !held.forward && held.up_method.is_none());
-        assert!(held.scope_ops.is_empty() && held.work_ops.is_empty() && held.observes.is_empty());
+        assert!(held.work_ops.is_empty() && held.run_usage.is_empty());
         assert!(held.text().contains("requires reconciliation"));
         let retained: Value =
             serde_json::from_slice(&recovery.native_records.as_ref().unwrap()[&private]).unwrap();
@@ -2783,7 +2710,7 @@ fn native_delete_dispatch_requires_its_own_applied_commit_and_proof_to_undo() {
         }
         let result = delete.piece(p::FROM_CORE, p::P_EXHAUSTED, refused.as_bytes());
         assert_eq!(result.status, Some(503));
-        assert!(result.work_ops.is_empty() && result.scope_ops.is_empty());
+        assert!(result.work_ops.is_empty());
         for value in delete.native_records.as_ref().unwrap().values() {
             let row: Value = serde_json::from_slice(value).unwrap();
             assert_eq!(row["state"], "final");
@@ -2813,7 +2740,7 @@ fn native_delete_dispatch_requires_its_own_applied_commit_and_proof_to_undo() {
             assert_eq!(result.body.as_slice(), b"original response");
         }
         assert_eq!(delete.native_records, pending);
-        assert!(result.work_ops.is_empty() && result.scope_ops.is_empty());
+        assert!(result.work_ops.is_empty());
         let _ = delete.end();
     }
 }
@@ -2827,7 +2754,7 @@ fn native_create_releases_its_id_only_after_a_successful_conditional_commit() {
     let (_, refused) = native_create_with_conflicts(false, JSON_HEAD, &[response], u8::MAX);
     assert_eq!(refused.status, Some(503));
     assert!(!refused.text().contains("run-1"));
-    assert!(refused.observes.is_empty() && refused.stores.is_empty());
+    assert!(refused.run_usage.is_empty() && refused.stores.is_empty());
 }
 
 #[test]
@@ -2869,24 +2796,26 @@ fn native_live_frames_can_share_a_callback_larger_than_one_retained_frame() {
         ),
     ] {
         pieces.push(&completed);
-        let (_, answer) = native_create_before_receipts(true, SSE_HEAD, &pieces, 0, |pending| {
-            assert_eq!(pending.status, Some(200));
-            assert!(!pending.ended && pending.body == expected);
-            assert_eq!(pending.observed_components.len(), 4);
-            assert!(pending.work_ops.is_empty() && pending.scope_ops.is_empty());
-        });
+        let (_, answer) = native_create(true, SSE_HEAD, &pieces);
+        assert_eq!(answer.status, Some(200));
+        // The terminal frames are not held for core: the run's final usage rides the answer once.
         assert!(answer.ended && answer.body == [&expected[..], &completed].concat());
+        assert_eq!(answer.run_usage.len(), 1);
+        assert_eq!(answer.run_usage[0].0, "work-1");
         assert!(answer
             .stores
             .iter()
             .any(|(key, _)| key.as_slice() == b"ix/run-1"));
-        assert_eq!(answer.work_ops, [(p::WORK_SETTLE, Some("work-1".into()))]);
+        assert!(
+            answer.work_ops.is_empty(),
+            "core settles the run's work when its receipt commits, never the plane"
+        );
     }
 
     let (_, refused) =
         native_create_with_conflicts(true, SSE_HEAD, &[&first, &created_and_second], u8::MAX);
     assert_eq!(refused.status, Some(503));
-    assert!(!refused.body.starts_with(&first) && refused.observes.is_empty());
+    assert!(!refused.body.starts_with(&first) && refused.run_usage.is_empty());
 
     // The same amounts of data are still bounded when they actually need retention.
     let unfinished = &first[..first.len() - 2];
@@ -2896,7 +2825,7 @@ fn native_live_frames_can_share_a_callback_larger_than_one_retained_frame() {
         vec![&first[..], &second],                  // prelude before any ID
     ] {
         let (_, failed) = native_create(true, SSE_HEAD, &pieces);
-        assert!(failed.ended && failed.observes.is_empty() && failed.work_ops.is_empty());
+        assert!(failed.ended && failed.run_usage.is_empty() && failed.work_ops.is_empty());
         assert!(failed.body.len() < first.len());
     }
 }
@@ -2914,7 +2843,7 @@ fn native_stream_preserves_a_validated_creation_before_a_later_frame_fails() {
         vec![created.as_slice(), bad.as_slice()],
     ] {
         let (_, answer) = native_create(true, SSE_HEAD, &pieces);
-        assert!(answer.ended && answer.observes.is_empty());
+        assert!(answer.ended && answer.run_usage.is_empty());
         let bindings: Vec<_> = answer
             .stores
             .iter()
@@ -2932,7 +2861,7 @@ fn native_stream_preserves_a_validated_creation_before_a_later_frame_fails() {
         .stores
         .iter()
         .all(|(key, _)| key.as_slice() != b"ix/run-1"));
-    assert!(rejected.observes.is_empty());
+    assert!(rejected.run_usage.is_empty());
 }
 
 #[test]
@@ -2944,7 +2873,7 @@ fn native_stream_reports_a_fatal_frame_after_an_unsupported_event_and_omits_cut_
         b"data: {unfinished".as_slice(),
     ] {
         let (_, answer) = native_create(true, SSE_HEAD, &[created, unsupported, tail]);
-        assert!(answer.ended && answer.observes.is_empty());
+        assert!(answer.ended && answer.run_usage.is_empty());
         let body = answer.text();
         assert!(!body.contains("{broken") && !body.contains("{unfinished"));
         let error = body
@@ -2968,32 +2897,34 @@ fn native_interactions_are_the_documents_resource_and_stream_events() {
     let resource = interactions("#/components/schemas/Interaction");
     let whole = serde_json::to_vec(&interaction("completed", steps.clone())).expect("JSON");
     resource.holds("the far end's resource (the fixture)", &whole);
-    let (sent, answer) = native_create_before_receipts(false, JSON_HEAD, &[&whole], 0, |pending| {
-        assert!(pending.status.is_none() && pending.body.is_empty() && !pending.ended);
-        assert!(pending.scope_ops.is_empty() && pending.work_ops.is_empty());
-        assert_eq!(pending.observed_components.len(), 4);
-        for (name, class, amount) in [
-            ("prompt", "input", 18),
-            ("cache_read", "cache_read", 2),
-            ("output", "output", 5),
-            ("thoughts", "output", 3),
-        ] {
-            let observed = pending
-                .observed_components
-                .iter()
-                .find(|row| row.component == name)
-                .expect("all four priced components must reach the host");
-            assert_eq!(observed.scope, [7u8; 32]);
-            assert_eq!(observed.state, p::OBS_FINAL);
-            assert_eq!(
-                observed.counts,
-                [(class.to_owned(), amount, 0, p::SRC_REPORTED)]
-            );
-        }
+    let (sent, answer) = native_create_inspected(false, JSON_HEAD, &[&whole], 0, |told| {
+        // The answer does not wait for core: it carries the run's final usage, once, as USAGE rows by
+        // class (thoughts bill on the output class: 5 + 3) and one RUN_USAGE naming the run.
+        let mut usage = told.usage.clone();
+        usage.sort();
+        let mut expected = vec![
+            ("cache_read".to_owned(), 2, 0, p::SRC_REPORTED),
+            ("input".to_owned(), 18, 0, p::SRC_REPORTED),
+            ("output".to_owned(), 8, 0, p::SRC_REPORTED),
+        ];
+        expected.sort();
+        assert_eq!(usage, expected);
+        assert_eq!(told.run_usage.len(), 1, "one RUN_USAGE per answer");
+        assert_eq!(
+            told.run_usage[0].0, "work-1",
+            "the run is the create's work"
+        );
+        assert_ne!(
+            told.run_usage[0].1, [0; 32],
+            "the evidence is the snapshot's digest"
+        );
+        assert!(told.unread.is_empty());
+        assert!(
+            told.work_ops.is_empty(),
+            "core settles the run's work when its receipt commits, never the plane"
+        );
     });
     assert!(answer.ended);
-    assert_eq!(answer.scope_ops, [(p::OBS_CLOSE, Some([7u8; 32]))]);
-    assert_eq!(answer.work_ops, [(p::WORK_SETTLE, Some("work-1".into()))]);
     interactions("#/components/schemas/CreateModelInteractionParams")
         .holds("the create sent", sent.sent());
     assert_eq!(answer.status, Some(200), "{}", answer.text());
@@ -3036,6 +2967,8 @@ fn native_interactions_are_the_documents_resource_and_stream_events() {
     let (_, answer) = native_create(true, SSE_HEAD, &refs(&events));
     assert_eq!(answer.status, Some(200), "{}", answer.text());
     assert!(answer.ended);
+    assert_eq!(answer.run_usage.len(), 1);
+    assert_eq!(answer.run_usage[0].0, "work-1");
     assert_eq!(
         answer.body,
         events.concat(),
@@ -3045,6 +2978,269 @@ fn native_interactions_are_the_documents_resource_and_stream_events() {
     for (i, event) in data.iter().enumerate() {
         shape.holds(&format!("Interactions stream event {i}"), event);
     }
+}
+
+/// A background run (the create answered in progress): its records, as the create left them, and the
+/// terminal resource a later read finds.
+fn background_run() -> (std::collections::BTreeMap<Vec<u8>, Vec<u8>>, Vec<u8>) {
+    let (_, made) = native_create(
+        false,
+        JSON_HEAD,
+        &[br#"{"id":"run-1","status":"in_progress","model":"gemini-2.5-pro"}"#],
+    );
+    assert!(
+        made.run_usage.is_empty() && made.usage.is_empty() && made.unread.is_empty(),
+        "a run still in flight states nothing"
+    );
+    let steps = json!([{"type":"model_output","content":[{"type":"text","text":"answer"}]}]);
+    let finished = serde_json::to_vec(&interaction("completed", steps)).expect("JSON");
+    (made.stores.into_iter().collect(), finished)
+}
+
+/// A caller's GET of a stored run: what the plane told core while serving `resource` as the far end's
+/// answer, and the records after it.
+fn stored_get(
+    records: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+    resource: &[u8],
+) -> (Told, std::collections::BTreeMap<Vec<u8>, Vec<u8>>) {
+    let port = port(NATIVE);
+    let key = b"ix/run-1".to_vec();
+    let mut get = Flight::open(
+        &port,
+        &Call {
+            route: route::INTERACTION,
+            method: "GET",
+            path: "/v1beta/interactions/run-1",
+            query: "",
+            body: Vec::new(),
+        },
+    );
+    assert_eq!(get.told.lookups, [key.clone()]);
+    get.native_records = Some(records.clone());
+    let mut hit = Reply::new();
+    encode_lookup_hits(&mut hit, &[(0, &key, &records[&key])]).unwrap();
+    let found = get.piece(p::FROM_CORE, p::P_LOOKUP, hit.as_bytes());
+    assert!(
+        found.forward,
+        "a stored run is forwarded at once: {}",
+        found.text()
+    );
+    assert!(get.upstream("gemini", "gemini-2.5-pro").up_method.is_some());
+    let answer = get.feed(200, JSON_HEAD, &[resource]);
+    let records = get.native_records.take().unwrap();
+    (answer.and(get.end()), records)
+}
+
+/// The stored record is format 2: it names its run (core's work reference), and no custody scope.
+#[test]
+fn a_native_run_record_names_its_run_and_no_custody_scope() {
+    let (records, _) = background_run();
+    for (key, value) in &records {
+        let row: Value = serde_json::from_slice(value).unwrap();
+        assert_eq!(row["v"], 2, "{}", String::from_utf8_lossy(key));
+        assert_eq!(row["work"], "work-1");
+        assert!(row.get("scope").is_none());
+    }
+    assert!(records.contains_key(b"ix/run-1".as_slice()));
+}
+
+/// Whichever request reads a run's terminal snapshot states its final usage: here the caller's own
+/// GET (no work reference on the request), under the run id its record names. Two reads state the same
+/// rows and digest (core's receipt makes them one bill); the answer never waits for core.
+#[test]
+fn a_get_of_a_finished_background_run_states_its_usage_once_under_the_run_id() {
+    let (records, finished) = background_run();
+    let (first, records) = stored_get(&records, &finished);
+    assert_eq!(first.status, Some(200), "{}", first.text());
+    assert_eq!(first.body, finished);
+    assert_eq!(first.run_usage.len(), 1);
+    assert_eq!(first.run_usage[0].0, "work-1");
+    assert_eq!(first.usage.len(), 3, "{:?}", first.usage);
+    assert!(first.unread.is_empty() && first.work_ops.is_empty());
+    let saved: Value = serde_json::from_slice(&records[b"ix/run-1".as_slice()]).unwrap();
+    assert_eq!(saved["state"], "final");
+    let (again, _) = stored_get(&records, &finished);
+    assert_eq!(again.status, Some(200));
+    assert_eq!(
+        (again.usage, again.run_usage),
+        (first.usage, first.run_usage),
+        "a second read of the same snapshot states the same rows and digest"
+    );
+}
+
+/// A terminal snapshot whose usage cannot be read (here: tool-use tokens no class prices) states the
+/// usage-unread mark: no USAGE row, no RUN_USAGE (a later read or core's ceiling closes the run), and
+/// never zero as if read.
+#[test]
+fn an_unreadable_final_usage_states_the_unread_mark_and_closes_nothing() {
+    let (records, finished) = background_run();
+    let mut unreadable: Value = serde_json::from_slice(&finished).unwrap();
+    unreadable["usage"]["total_tool_use_tokens"] = json!(4);
+    let unreadable = serde_json::to_vec(&unreadable).unwrap();
+    let (answer, records) = stored_get(&records, &unreadable);
+    assert_eq!(answer.status, Some(200));
+    assert_eq!(
+        answer.unread,
+        [p::UR_UNREADABLE],
+        "one usage-unread mark, the wire reason a plane can know"
+    );
+    assert!(answer.usage.is_empty() && answer.run_usage.is_empty());
+    assert!(answer.work_ops.is_empty());
+    let saved: Value = serde_json::from_slice(&records[b"ix/run-1".as_slice()]).unwrap();
+    assert_eq!(saved["state"], "live");
+}
+
+/// A recovery poll while core's work is live reads and states the run's usage even when the plane's
+/// record is already `final` (its first statement may never have committed); a poll whose work is not
+/// the record's run is refused before any read.
+#[test]
+fn a_recovery_poll_states_a_run_core_has_not_settled_whatever_the_record_says() {
+    let (records, finished) = background_run();
+    let intent = serde_json::from_slice::<Value>(&records[b"ix/run-1".as_slice()]).unwrap()
+        ["intent"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let finals: std::collections::BTreeMap<_, _> = records
+        .iter()
+        .map(|(key, value)| {
+            let mut row: Value = serde_json::from_slice(value).unwrap();
+            row["state"] = json!("final");
+            (key.clone(), serde_json::to_vec(&row).unwrap())
+        })
+        .collect();
+    let port = port(NATIVE);
+    for (work, served) in [("work-1", true), ("work-2", false)] {
+        let mut poll = Flight::open_with_work(
+            &port,
+            &Call {
+                route: route::RECOVERY,
+                method: "GET",
+                path: "/_busbar/llm/interactions/recover",
+                query: "",
+                body: Vec::new(),
+            },
+            work,
+        );
+        poll.native_records = Some(finals.clone());
+        let mut answer = Reply::new();
+        let target = format!("/_busbar/llm/interactions/{intent}");
+        encode_work_answers(
+            &mut answer,
+            &[WorkAnswer {
+                check: 1,
+                status: 0,
+                state: p::WORK_LIVE,
+                reference: work,
+                target: &target,
+            }],
+        )
+        .unwrap();
+        let found = poll.piece(p::FROM_CORE, p::P_WORK, answer.as_bytes());
+        if !served {
+            assert_eq!(found.status, Some(503));
+            assert!(!found.forward && found.run_usage.is_empty() && found.work_ops.is_empty());
+            let _ = poll.end();
+            continue;
+        }
+        assert!(found.forward, "{:?} {}", found.status, found.text());
+        assert!(poll
+            .upstream("gemini", "gemini-2.5-pro")
+            .up_method
+            .is_some());
+        let read = poll.feed(200, JSON_HEAD, &[&finished]);
+        assert_eq!(read.run_usage.len(), 1);
+        assert_eq!(read.run_usage[0].0, "work-1");
+        assert!(
+            read.work_ops.is_empty(),
+            "core settles the work on the receipt; the plane never sends WORK_SETTLE"
+        );
+        let _ = poll.end();
+    }
+}
+
+/// A create the provider refused started no paid run: its run is closed once with no usage (an empty
+/// RUN_USAGE), so core settles its work and bills nothing beyond the create; the plane sends no
+/// WORK_SETTLE.
+#[test]
+fn a_refused_create_closes_its_run_with_no_usage() {
+    let port = port(NATIVE);
+    let mut flight = Flight::open(
+        &port,
+        &post(
+            route::INTERACTIONS,
+            "/v1beta/interactions",
+            &json!({"model": "gemini-pinned", "input": "question"}),
+        ),
+    );
+    let mut answers = Reply::new();
+    encode_work_answers(
+        &mut answers,
+        &[WorkAnswer {
+            check: 1,
+            status: 0,
+            state: 0,
+            reference: "work-1",
+            target: "",
+        }],
+    )
+    .unwrap();
+    let opened = flight.piece(p::FROM_CORE, 0, answers.as_bytes());
+    assert!(opened.forward);
+    let _ = flight.upstream("gemini", "gemini-2.5-pro");
+    let refused = flight.feed(429, JSON_HEAD, &[br#"{"error":{"code":429}}"#]);
+    assert_eq!(refused.status, Some(429));
+    assert_eq!(refused.run_usage.len(), 1);
+    assert_eq!(refused.run_usage[0].0, "work-1");
+    assert!(refused.usage.is_empty() && refused.work_ops.is_empty());
+    let _ = flight.end();
+}
+
+/// Core refused the create's work: 503, nothing dispatched, nothing stated.
+#[test]
+fn a_create_without_recorded_work_is_refused_before_any_paid_send() {
+    let port = port(NATIVE);
+    let mut flight = Flight::open(
+        &port,
+        &post(
+            route::INTERACTIONS,
+            "/v1beta/interactions",
+            &json!({"model": "gemini-pinned", "input": "question"}),
+        ),
+    );
+    assert!(flight
+        .told
+        .work_ops
+        .iter()
+        .any(|(op, _)| *op == p::WORK_OPEN));
+    // The WORK_OPEN states the run's lifetime (a provider fact), once, within core's maximum.
+    assert_eq!(
+        flight.told.lifetimes.len(),
+        1,
+        "{:?}",
+        flight.told.lifetimes
+    );
+    assert!((1..=p::RUN_LIFETIME_MAX_S).contains(&flight.told.lifetimes[0]));
+    let mut answers = Reply::new();
+    encode_work_answers(
+        &mut answers,
+        &[WorkAnswer {
+            check: 1,
+            status: refused::R_UNSUPPORTED,
+            state: 0,
+            reference: "",
+            target: "",
+        }],
+    )
+    .unwrap();
+    let opened = flight.piece(p::FROM_CORE, 0, answers.as_bytes());
+    assert_eq!(opened.status, Some(503));
+    assert!(!opened.forward && opened.stores.is_empty() && opened.run_usage.is_empty());
+    assert!(
+        opened.work_ops.is_empty(),
+        "nothing opened, nothing to release"
+    );
+    let _ = flight.end();
 }
 
 // ---------------------------------------------------------------------------------------------------

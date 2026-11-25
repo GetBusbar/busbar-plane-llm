@@ -1333,9 +1333,8 @@ impl Told {
         self.body.extend(later.body);
         self.forward |= later.forward;
         self.projected |= later.projected;
-        self.native.receipts.extend(later.native.receipts);
-        for (class, amount) in later.native.counts {
-            *self.native.counts.entry(class).or_default() += amount;
+        if later.native.run.is_some() {
+            self.native.run = later.native.run;
         }
         self.declined.extend(later.declined);
         self.audit.extend(later.audit);
@@ -2073,7 +2072,7 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
             if read.forward
                 || read.up_path.is_some()
                 || !read.usage.is_empty()
-                || !read.native.counts.is_empty()
+                || read.native.run.is_some()
             {
                 faults.push(fault(
                     4,
@@ -2307,14 +2306,6 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
     if fed.is_ok() {
         fed = feed(&mut flight, p::P_END, &[]);
     }
-    if fed.is_ok() && !read.native.receipts.is_empty() {
-        let receipts = native::receipt(&read.native.receipts);
-        fed = flight
-            .piece(p::FROM_CORE, p::P_OBSERVED, receipts.as_bytes())
-            .map(|told| {
-                read = std::mem::take(&mut read).and(told);
-            });
-    }
     if fed.is_ok() && read.status.is_none() {
         // The member failed and core's walk found no other: the caller reads the failure the plane
         // classified, in its own dialect.
@@ -2328,10 +2319,7 @@ fn run_cell(table: &Table, cell: &Cell) -> (Vec<Fault>, Option<Served>) {
                 read = taken.and(told);
             });
     }
-    let mut read = read.and(flight.end());
-    for (class, amount) in std::mem::take(&mut read.native.counts) {
-        *read.usage.entry(class).or_default() += amount;
-    }
+    let read = read.and(flight.end());
     if let Err(why) = fed {
         faults.push(fault(3, format!("the far end's answer was refused: {why}")));
         return (faults, None);

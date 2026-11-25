@@ -12,15 +12,11 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// A core-issued usage-observation custody scope (OBS_SCOPE_ID): 32 opaque bytes.
-pub type ScopeId = [u8; 32];
-
-/// One economic component of a run's final usage, stated to core as one OBSERVE (OBS_FINAL): its scope,
-/// the run's economic identity, the component name, its counts by class index and the evidence reference.
+/// One economic component of a run's final usage. The plane states the components' counts as USAGE rows by
+/// class, with one RUN_USAGE naming the run they belong to: the run's economic identity, the component name,
+/// its counts by class index and the evidence reference.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Observation {
-    /// The run's custody scope.
-    pub scope: ScopeId,
     /// The run's economic identity, `[account, id]` as JSON: the same for every component of one run.
     pub event_key: Vec<u8>,
     /// The component (`prompt`, `cache_read`, `output`, `thoughts`, `tool_use_prompt`).
@@ -76,11 +72,11 @@ pub enum Operation {
 /// A validated create envelope; the original body remains the bytes sent upstream.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Create {
-    /// Caller-selected route name, resolved and frozen before the scope is issued.
+    /// Caller-selected route name, resolved and frozen before the run is opened.
     pub model: Inline<MAX_MODEL>,
     /// Requested provider service tier, frozen into the admitted accounting binding.
     pub pricing_mode: &'static str,
-    /// Context from another run. This never reuses that run's accounting scope.
+    /// Context from another run. This never reuses that run's accounting identity.
     pub previous_interaction_id: Option<Inline<MAX_ID>>,
     /// Background execution requested by the caller.
     pub background: bool,
@@ -400,15 +396,16 @@ pub(crate) fn valid_id(id: &str) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Binding {
-    /// Host-issued original ownership and price-era scope.
-    pub scope: ScopeId,
+    /// The run: the work reference (WK_REF text form) core opened for it. Its final usage is stated
+    /// under this id (RUN_USAGE); core keeps who pays for it.
+    pub run: String,
     /// Provider account namespace frozen at creation.
     pub account_namespace: Inline<MAX_PARTITION>,
     /// Original concrete destination entry, recorded after route selection; polls never fail over.
     pub route_entry: Inline<MAX_MODEL>,
     /// Actual model selected at creation, never selected by a poll response.
     pub model: Inline<MAX_MODEL>,
-    /// Original service tier; its host-issued scope freezes the associated rate era.
+    /// Original service tier, frozen into the run's binding.
     pub pricing_mode: Cow<'static, str>,
     /// Operator-approved usage interpretation/version.
     pub usage_schema: Cow<'static, str>,
@@ -422,28 +419,6 @@ pub struct Binding {
     pub tool_use_class: Option<u32>,
     /// Classes confirmed priced by the admitted configuration, including explicit zero rates.
     pub priced_classes: Cow<'static, [u32]>,
-}
-
-impl Binding {
-    /// Exact classes whose rates must be proved by the host before any dispatch. The pinned
-    /// profile, rather than today's model configuration or a standard-tier fallback, determines
-    /// reattachment requirements for an existing run.
-    pub fn required_classes(&self) -> impl Iterator<Item = u32> {
-        // One slot per declared component class, including the optional tool class.
-        let mut classes = [
-            Some(self.input_class),
-            Some(self.output_class),
-            Some(self.cache_read_class),
-            self.tool_use_class,
-        ];
-        classes.sort();
-        let mut previous = None;
-        classes.into_iter().flatten().filter(move |class| {
-            let distinct = previous != Some(*class);
-            previous = Some(*class);
-            distinct
-        })
-    }
 }
 
 /// A protected provider response and its attributable original run.
@@ -472,7 +447,7 @@ pub enum Normalized {
     },
     /// More evidence or an explicitly supported tariff is necessary.
     Pending(&'static str),
-    /// No original durable ownership binding exists; do not invent a charging scope.
+    /// No original durable ownership binding exists; do not invent a charging run.
     Unattributed,
     /// A failed retrieval is not provider run usage.
     RetrievalFailed,
@@ -501,7 +476,7 @@ fn normalize_inner(
     if bytes.len() > MAX_BODY {
         return Err("oversized interaction evidence");
     }
-    if binding.scope == [0; 32]
+    if binding.run.is_empty()
         || binding.account_namespace.is_empty()
         || binding.account_namespace.len() > 128
         || binding.model.is_empty()
@@ -633,7 +608,6 @@ fn component_observation(
         return Err("invalid usage observation");
     }
     Ok(Observation {
-        scope: binding.scope,
         event_key: key.to_vec(),
         component: component.as_bytes().to_vec(),
         counts: BTreeMap::from([(class, count)]),

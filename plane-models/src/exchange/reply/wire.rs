@@ -13,7 +13,6 @@ use crate::sdk::upstream::CanonicalSignal;
 use busbar_contract::billing::{Billing, TokenUsage};
 use busbar_contract::upstream::StatusClass;
 
-use crate::codec::wire_shim::TRUNCATED_TAIL_BYTES_PER_TOKEN;
 use crate::codec::DECLS;
 use crate::exchange::decl;
 
@@ -246,15 +245,6 @@ pub fn agnostic_stream_error_frame(message: &str) -> Vec<u8> {
     format!("data: {data}\n\n").into_bytes()
 }
 
-/// The floor a delivered body that demonstrably spent tokens bills when its usage cannot be read:
-#[must_use]
-pub fn estimate_usage_from_truncated_tail(tail_len: usize) -> TokenUsage {
-    TokenUsage {
-        output: (tail_len as u64 / TRUNCATED_TAIL_BYTES_PER_TOKEN).max(1),
-        ..Default::default()
-    }
-}
-
 /// The usage the far end reported in the bytes in hand (the dialect's own scan for its usage
 /// object), and nothing else.
 #[must_use]
@@ -262,13 +252,6 @@ pub fn reported_usage(protocol: &str, buf: &[u8]) -> Option<TokenUsage> {
     decl(protocol)
         .and_then(|d| d.dialect())
         .and_then(|di| di.recover_truncated_usage(buf))
-}
-
-/// The usage of a delivered body whose usage could not be read whole: what the dialect's scan
-/// recovers, else the floor over the bytes in hand.
-#[must_use]
-pub fn unrecovered_usage(protocol: &str, buf: &[u8]) -> TokenUsage {
-    reported_usage(protocol, buf).unwrap_or_else(|| estimate_usage_from_truncated_tail(buf.len()))
 }
 
 /// The token figures of a delivery's billing, or `None` for a billing that counts no tokens.

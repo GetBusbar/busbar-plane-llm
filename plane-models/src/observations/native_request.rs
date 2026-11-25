@@ -5,8 +5,8 @@
 //!
 //! This module does not dispatch requests or establish ownership. Before preparing a
 //! dispatch, the runtime must perform principal-scoped durable lookup for stored IDs and
-//! continuations, obtain host custody for each new paid run, and pin the selected
-//! destination. A continuation gets a new scope; its predecessor grants no scope
+//! continuations, open durable work (the run id) for each new paid run, and pin the selected
+//! destination. A continuation is a new run; its predecessor grants no billing
 //! authority. Host admission must prove required classes have approved rates;
 //! unexpected provider modalities/tool economics prevent final accounting closure.
 //!
@@ -68,7 +68,7 @@ impl NativeConfig {
 pub struct Continuation<'a> {
     /// Exact owned predecessor ID; never inferred from a client-supplied binding.
     pub id: &'a str,
-    /// Original selected destination/account/model; its scope is never reused.
+    /// Original selected destination/account/model; its run id is never reused.
     pub binding: &'a Binding,
 }
 
@@ -90,7 +90,7 @@ fn check_create(
         (None, None) => {}
         (Some(id), Some(previous)) if id == previous.id && interactions::valid_id(id) => {
             validate_binding_route(lane, opt_in, previous.binding)?;
-            // Previous prices and scope belong exclusively to the original run.
+            // Previous prices and the run id belong exclusively to the original run.
         }
         _ => return Err("continuation requires matching owned predecessor lookup"),
     }
@@ -324,14 +324,14 @@ fn validate_binding_route(
     Ok(())
 }
 
-/// Check the authenticated predecessor's account, scope and tariff before reserving a new run.
+/// Check the authenticated predecessor's account, run and tariff before reserving a new run.
 /// Its selected wire model and member must still be checked when core chooses the target.
 pub(crate) fn check_binding_profile(
     opt_in: &NativeModel,
     binding: &Binding,
 ) -> Result<(), &'static str> {
     let classes = super::profiles::text_classes(&binding.pricing_mode)?;
-    if binding.scope == [0; 32]
+    if binding.run.is_empty()
         || *binding.account_namespace != *opt_in.account_namespace
         || !opt_in.pricing_modes.contains(binding.pricing_mode.as_ref())
         || binding.input_class != classes.input
@@ -406,7 +406,7 @@ mod tests {
     }
     fn binding() -> Binding {
         Binding {
-            scope: [1; 32],
+            run: "work-1".into(),
             account_namespace: "account-a".into(),
             route_entry: "entry".into(),
             model: "gemini-pinned".into(),
@@ -621,7 +621,7 @@ mod tests {
                 1 => original.route_entry = "other".into(),
                 2 => original.model = "other".into(),
                 3 => original.pricing_mode = "priority".into(),
-                _ => original.scope = [0; 32],
+                _ => original.run.clear(),
             }
             assert!(
                 prepare_stored(&shaping().lanes["entry"], &opt_in(), &original, &operation)

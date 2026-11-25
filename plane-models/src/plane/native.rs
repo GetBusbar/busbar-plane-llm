@@ -2,35 +2,41 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! Native Interactions on the MIN-3 intents (IF §8.6 mapping rows, §12.4, §12.24; round 18
-//! deferred FORWARD). Provider semantics stay here; ownership, custody, recovery and prices are core's:
+//! deferred FORWARD). Provider semantics stay here; ownership, billing, recovery and prices are core's:
 //!
 //! - **Create** (`POST /v1beta/interactions`): the model must be opted in (`interactions.models`). The
-//!   plane opens durable work for the run (WORK(WORK_OPEN), its poll target on the ROUTE_RECOVERY route)
-//!   and usage-observation custody (OBS_SCOPE(OBS_CREATE), requiring the tier's priced classes) before any
-//!   paid send; either refused = 503, no dispatch (fail closed, as 1.5.5 refused without core recovery).
-//!   Then the deferred FORWARD names the model (and, for a continuation, pins the original member).
+//!   plane opens durable work for the run (WORK(WORK_OPEN): its poll target on the ROUTE_RECOVERY route
+//!   and the run's lifetime, [`RUN_LIFETIME_S`]) before any paid send; refused = 503, no dispatch (fail
+//!   closed). The work reference core answers is the RUN ID: core binds the payer to it, the plane never
+//!   sees or states a payer. Then the deferred FORWARD names the model (and, for a continuation, pins the
+//!   original member).
 //!   A create the plane will not serve names its model to core first (FORWARD, W_MEMBER, nothing else):
 //!   only a body whose model cannot be read is refused before core judged the model; any other refusal
 //!   is held, every member core admits is declined unsent, and the caller reads it when the walk ends.
 //! - **Stored operations** (GET, DELETE, `:cancel` by interaction id) and **continuations**
 //!   (`previous_interaction_id`): LOOKUP(LK_CALLER) of the stored record; a miss (another caller's
-//!   interaction misses by scope) = 404. A live run's custody is reattached (OBS_SCOPE(OBS_ATTACH)) and the
-//!   deferred FORWARD pins the member that created it (W_UPSTREAM): a stored operation never fails over.
+//!   interaction misses by scope) = 404, before any usage is read. The deferred FORWARD pins the member
+//!   that created it (W_UPSTREAM): a stored operation never fails over.
 //! - **Recovery polls** (core's scheduler on ROUTE_RECOVERY, RQ_RECOVERY, `PlaneReq.work`): WORK(WORK_FIND)
 //!   confirms the work and its target, LOOKUP reads the intent's record, and a create whose provider id was
-//!   never learned is refused (automatic resubmission is forbidden). Otherwise the poll retrieves the run.
-//! - **Usage**: a terminal snapshot with complete usage is normalized into one OBSERVE(OBS_FINAL) per
-//!   economic component; the client's answer waits for P_OBSERVED, and an accepted final closes custody and
-//!   settles the work. Unresolved evidence is audited degraded, never billed as zero.
+//!   never learned is refused (automatic resubmission is forbidden). Otherwise the poll retrieves the run
+//!   while core's work is live, whatever the plane's record says (core settles the work, not the plane).
+//! - **Usage**: whichever answer reads a terminal snapshot with complete usage (the create's, a caller's
+//!   GET or resumed stream, or a recovery poll) states its components as USAGE rows by class plus ONE
+//!   RUN_USAGE naming the run (the record's `work`) and the snapshot's evidence digest. The answer does not
+//!   wait: core bills the run once by its receipt, and settles the work when the receipt commits. A
+//!   terminal snapshot whose usage cannot be read states the usage-unread mark (USAGE_UNREAD), never an
+//!   estimate and never zero as if read; the run stays open for a later read or core's ceiling.
 //!
 //! Records (the plane's namespace, scoped to the caller by core): `ix/<interaction id>` and
-//! `in/<intent>` hold the frozen [`Record`]. An ambiguous public index counts unresolved public claims.
+//! `in/<intent>` hold the frozen [`Record`] (format 2: the run id, no custody scope). An ambiguous
+//! public index counts unresolved public claims.
 
 use busbar_plugin_abi::fail::{failed, refused, Fail};
 use busbar_plugin_abi::host::{Hash, Host, HostExt};
 use busbar_plugin_abi::plane::{
-    self, tag, Forward, LookupHit, LookupRec, ObsReceipt, ObsScopeAns, ObsScopeRec, ObserveRec,
-    PlaneReq, StoreRec, Target, UsageRec, WorkAns, WorkRec,
+    self, tag, Forward, LookupHit, LookupRec, PlaneReq, StoreRec, Target, UsageRec, WorkAns,
+    WorkRec,
 };
 use busbar_plugin_abi::records::{tag as rtag, Out, Records, Reply, Writer};
 use serde::{Deserialize, Serialize};
@@ -41,7 +47,7 @@ use crate::exchange::refuse::{self, Rendered};
 use crate::host::PlaneHost;
 use crate::observations::inline::Inline;
 use crate::observations::interactions::{
-    self, Binding, Create, Evidence, Normalized, Observation, Operation, ScopeId, Unserved, MAX_ID,
+    self, Binding, Create, Evidence, Normalized, Observation, Operation, Unserved, MAX_ID,
 };
 use crate::observations::native_request::{self, Continuation, NativeModel};
 use crate::observations::native_stream::{NativeStream, StreamFrame, StreamIssue, StreamMode};
@@ -65,6 +71,7 @@ const RECOVERY_PREFIX: &str = "/_busbar/llm/interactions/";
 const KEY_INTERACTION: &str = "ix/";
 const KEY_INTENT: &str = "in/";
 /// A record of a run still in flight never expires; a settled one is kept this long (seconds).
+/// "Settled" is the plane's own record state; core owns the run's billing and settles its work.
 const SETTLED_TTL_S: u64 = 30 * 24 * 3_600;
 /// The audit action of an answer whose usage could not be settled (outcome `degraded`).
 const USAGE_UNRESOLVED: &str = "interaction.usage_unresolved";
@@ -74,12 +81,19 @@ const DELETED_RECOVERY: &str =
     "provider interaction was deleted; original accounting requires reconciliation";
 /// Intent ids (`check`) this module states.
 const CHECK_WORK: u32 = 1;
-const CHECK_SCOPE: u32 = 2;
+/// The run's lifetime stated at WORK_OPEN (seconds): core follows the work this long, then closes the run
+/// once with its own usage-unread mark (expired: core's word, never on the wire). Core refuses 0 and
+/// anything above `plane::RUN_LIFETIME_MAX_S` (30 days; BUSBAR-7116). A provider fact (how long a run and
+/// its stored snapshot can stay readable), not an operator setting.
+pub(crate) const RUN_LIFETIME_S: u32 = 7 * 24 * 3_600;
+const _: () = assert!(RUN_LIFETIME_S >= 1 && RUN_LIFETIME_S <= plane::RUN_LIFETIME_MAX_S);
+/// The record format this plane writes (2: the run id `work`, no custody scope).
+const RECORD_V: u32 = 2;
+/// A WK_REF is at most this many bytes (§12.24).
+const MAX_WORK_REF: usize = 128;
 /// The `Normalized::Pending` reason of a run that has not reached a terminal snapshot: not unresolved,
 /// just not final yet.
 const NOT_TERMINAL: &str = "run has no authoritative terminal snapshot";
-/// An OBS_EVIDENCE is at most this many bytes.
-const EVIDENCE_MAX: usize = 256;
 
 /// Provider content and economic settlement have independent lifetimes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,12 +126,13 @@ pub(crate) struct DeleteIntent {
     unsettled: bool,
 }
 
-/// One stored record (`ix/<id>`, `in/<intent>`): the binding a run was created under, which member served
-/// it, and where it stands.
+/// One stored record (`ix/<id>`, `in/<intent>`), format 2: the run it is (core's work reference), the
+/// binding it was created under, which member served it, and where it stands. Who pays is core's: the
+/// record names no payer and no custody scope.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Record {
-    /// Record format.
+    /// Record format ([`RECORD_V`]).
     pub v: u32,
     /// The route entry (the model the caller named) the run was created on.
     pub model: String,
@@ -129,8 +144,9 @@ pub(crate) struct Record {
     pub account_namespace: String,
     /// The provider service tier frozen at creation.
     pub pricing_mode: String,
-    /// The custody scope, hex.
-    pub scope: String,
+    /// The run id: the work reference (WK_REF text form) core answered to this run's WORK_OPEN. Its
+    /// final usage is stated under this id (RUN_USAGE), by whichever request reads it.
+    pub work: String,
     /// The provider interaction id (empty before the provider answered).
     #[serde(default)]
     pub id: String,
@@ -146,7 +162,7 @@ pub(crate) struct Record {
     /// A confirmed deletion prevents further provider retrieval through this intent.
     #[serde(default, skip_serializing_if = "Content::untracked")]
     pub content: Content,
-    /// `live`, `final` (its usage settled) or `deleted`.
+    /// `live`, `final` (its final usage was stated) or `deleted`.
     pub state: String,
 }
 
@@ -154,10 +170,12 @@ impl Record {
     /// The binding this record pins, for the attempt's checks and the usage normalizer.
     fn binding(&self) -> Result<Binding, &'static str> {
         let classes = profiles::text_classes(&self.pricing_mode)?;
-        let mut scope: ScopeId = [0; 32];
-        hex::decode_to_slice(&self.scope, &mut scope).map_err(|_| "invalid stored scope")?;
+        // An empty run id reads as a binding but bills nothing: every check of a run refuses it.
+        if self.work.len() > MAX_WORK_REF {
+            return Err("invalid stored run");
+        }
         Ok(Binding {
-            scope,
+            run: self.work.clone(),
             account_namespace: Inline::new(&self.account_namespace)
                 .ok_or("invalid stored account namespace")?,
             route_entry: Inline::new(&self.model).ok_or("invalid stored model")?,
@@ -182,7 +200,7 @@ impl Record {
 /// Where a native session stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
-    /// A create waits for its work and custody (P_WORK, P_OBSERVED).
+    /// A create waits for its work (P_WORK).
     Opening,
     /// A stored operation or continuation waits for its record (P_LOOKUP).
     Lookup,
@@ -192,8 +210,6 @@ enum Stage {
     FindIntent(Inline<64>),
     /// A legacy private row did not record deletion. Check its original public singleton.
     FindLegacyContent,
-    /// A live run's custody is being reattached (P_OBSERVED).
-    Attaching,
     /// Reads the public and private snapshots for the deletion reservation.
     ReadDelete,
     /// The first FORWARD accompanied the reservation. No head is allowed before APPLIED.
@@ -205,8 +221,6 @@ enum Stage {
     Refusing,
     /// Forwarded: the far end's answer is read.
     Forwarded,
-    /// The answer waits for its final observation receipts (P_OBSERVED).
-    Observing,
     /// The client's answer is written.
     Done,
 }
@@ -221,43 +235,24 @@ pub struct Native {
     caller: Vec<(String, Vec<u8>)>,
     /// The record a stored operation, continuation or recovery found.
     found: Option<Record>,
-    /// This run's record (a create's, once its custody is open; a stored run's, as found).
+    /// This run's record (a create's, once its work is open; a stored run's, as found).
     record: Option<Record>,
     publication: Option<Box<Publication>>,
     change: Option<Change>,
+    /// A create bound its provider id and stated its final usage in the same answer: once the bind
+    /// commits, the record also moves to `final`.
+    finalize: bool,
+    /// The work reference core answered (a create's WORK_OPEN) or polled (a recovery's `PlaneReq.work`).
     work_ref: Option<String>,
-    /// The custody scope this session holds (a create's new one, or a stored run's reattached one).
-    scope: Option<ScopeId>,
     /// What the far end answered.
     status: u16,
     fields: Vec<(String, Vec<u8>)>,
     response: Vec<u8>,
     stream: Option<Box<StreamState>>,
-    /// The answer held until the final observation is receipted.
-    held: Option<Held>,
-    /// The final observation settles the run: close custody and settle the work once receipted.
-    settles: bool,
     /// A refusal the plane kept for the caller should core's walk end without a member it can send to.
     refused: Option<Rendered>,
     /// A create's refusal (status, why), held until core admitted the model it names ([`Stage::Refusing`]).
     judged: Option<(u16, &'static str)>,
-}
-
-/// What a session holds back until its final observation is receipted.
-enum Held {
-    /// A whole answer, not yet headed.
-    Whole(Rendered),
-    /// A stream's terminal bytes, after its head and the frames already written.
-    Tail(Vec<u8>),
-}
-
-/// Whether a terminal snapshot's usage is being observed or the answer may go now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Settle {
-    /// OBSERVE was stated: hold the answer for its receipts.
-    Observing,
-    /// Nothing to observe (a run still in flight, or evidence that does not settle, audited).
-    Now,
 }
 
 /// A streamed answer's state.
@@ -365,11 +360,26 @@ fn put_store(out: &mut Out<'_>, key: &[u8], record: &Record) -> Result<(), Fail>
     Ok(())
 }
 
-/// WORK(op) with its nested texts.
-fn put_work(out: &mut impl Writer, op: u32, texts: &[(u16, &str)]) -> Result<(), Fail> {
+/// WORK(op) with its nested texts and, for WORK_OPEN, the run's lifetime in seconds (nested
+/// WK_LIFETIME, U32Rec).
+fn put_work(
+    out: &mut impl Writer,
+    op: u32,
+    texts: &[(u16, &str)],
+    lifetime_s: Option<u32>,
+) -> Result<(), Fail> {
     let mut tail = Reply::new();
     for (t, text) in texts {
         tail.put_text(*t, text)?;
+    }
+    if let Some(seconds) = lifetime_s {
+        tail.put_pod(
+            tag::WK_LIFETIME,
+            &busbar_plugin_abi::records::U32Rec {
+                value: seconds,
+                _r: 0,
+            },
+        )?;
     }
     out.put_pod_tail(
         tag::WORK,
@@ -382,79 +392,67 @@ fn put_work(out: &mut impl Writer, op: u32, texts: &[(u16, &str)]) -> Result<(),
     Ok(())
 }
 
-/// OBS_SCOPE(op) with its scope id (ATTACH, CLOSE) and the classes it requires priced.
-fn put_scope(
+/// A run's final usage, stated once per answer: one USAGE row per class (the components of one class
+/// summed, since USAGE is one running total per class: thoughts bill on the output class), then ONE
+/// RUN_USAGE naming the run and the SHA-256 of the snapshot the usage was read from. Core bills these
+/// rows to the run's payer, never to the stating request, exactly once by the run's receipt.
+fn put_run_usage(
+    h: &Host,
     out: &mut impl Writer,
-    op: u32,
-    scope: Option<&ScopeId>,
-    require: impl IntoIterator<Item = u32>,
+    run: &str,
+    rows: &[Observation],
+    evidence: &[u8],
 ) -> Result<(), Fail> {
+    let mut classes = std::collections::BTreeMap::new();
+    for row in rows {
+        for (class, count) in &row.counts {
+            let total = classes
+                .entry(*class)
+                .or_insert(busbar_contract::Count::ZERO);
+            *total = total
+                .checked_add(*count)
+                .map_err(|_| Fail::failed(failed::F_LIMIT))?;
+        }
+    }
+    for (class, count) in &classes {
+        let Some(name) = class_name(*class) else {
+            return Err(Fail::failed_because(
+                failed::F_INTERNAL,
+                "a final usage class is not declared",
+            ));
+        };
+        let micros = count.micros();
+        let (amount, scale) = if micros % 1_000_000 == 0 {
+            (micros / 1_000_000, 0)
+        } else {
+            (micros, 6)
+        };
+        let amount = u64::try_from(amount).map_err(|_| Fail::failed(failed::F_LIMIT))?;
+        out.put_pod_tail(
+            tag::USAGE,
+            &UsageRec {
+                amount,
+                scale,
+                source: plane::SRC_REPORTED,
+            },
+            name.as_bytes(),
+        )?;
+    }
+    let digest = h.digest(Hash::Sha256, evidence)?;
     let mut tail = Reply::new();
-    if let Some(scope) = scope {
-        tail.put(tag::OBS_SCOPE_ID, scope)?;
-    }
-    for class in require.into_iter().filter_map(class_name) {
-        tail.put_text(tag::OBS_REQUIRE, class)?;
-    }
-    out.put_pod_tail(
-        tag::OBS_SCOPE,
-        &ObsScopeRec {
-            check: CHECK_SCOPE,
-            op,
-        },
-        tail.as_bytes(),
-    )?;
+    // The run id rides WK_REF (the reference core answered at WORK_OPEN); the digest is recorded,
+    // never compared: the receipt is (run, class, count) only.
+    tail.put_text(tag::WK_REF, run)?;
+    tail.put(tag::RU_EVIDENCE, digest.as_slice())?;
+    out.put(tag::RUN_USAGE, tail.as_bytes())?;
     Ok(())
 }
 
-/// One OBSERVE(OBS_FINAL) per economic component. The event identity is the SHA-256 of the run's
-/// economic key, the same for every component and every replay of one run.
-fn put_observations(h: &Host, out: &mut impl Writer, rows: &[Observation]) -> Result<(), Fail> {
-    for (check, row) in (10_u32..).zip(rows) {
-        let event = h.digest(Hash::Sha256, &row.event_key)?;
-        let mut tail = Reply::new();
-        tail.put(tag::OBS_SCOPE_ID, &row.scope)?;
-        tail.put(tag::OBS_EVENT, event.as_slice())?;
-        tail.put(tag::OBS_COMPONENT, &row.component)?;
-        for (class, count) in &row.counts {
-            let Some(name) = class_name(*class) else {
-                return Err(Fail::failed_because(
-                    failed::F_INTERNAL,
-                    "an observed class is not declared",
-                ));
-            };
-            let micros = count.micros();
-            let (amount, scale) = if micros % 1_000_000 == 0 {
-                (micros / 1_000_000, 0)
-            } else {
-                (micros, 6)
-            };
-            let amount = u64::try_from(amount).map_err(|_| Fail::failed(failed::F_LIMIT))?;
-            tail.put_pod_tail(
-                tag::OBS_COUNT,
-                &UsageRec {
-                    amount,
-                    scale,
-                    source: plane::SRC_REPORTED,
-                },
-                name.as_bytes(),
-            )?;
-        }
-        if !row.evidence.is_empty() && row.evidence.len() <= EVIDENCE_MAX {
-            tail.put(tag::OBS_EVIDENCE, &row.evidence)?;
-        }
-        out.put_pod_tail(
-            tag::OBSERVE,
-            &ObserveRec {
-                check,
-                state: plane::OBS_FINAL,
-                rated_subject: 0,
-                _r: 0,
-                revision_order: 0,
-            },
-            tail.as_bytes(),
-        )?;
-    }
+/// The one form of "this usage could not be read" (USAGE_UNREAD, reason UR_UNREADABLE: a terminal
+/// snapshot the plane read whose usage it cannot state): never an estimate, never a zero stated as if
+/// read. UR_TRUNCATED is not this plane's to state for a run: a cut answer leaves the run readable later.
+fn put_unread(out: &mut impl Writer) -> Result<(), Fail> {
+    out.put(tag::USAGE_UNREAD, &[plane::UR_UNREADABLE])?;
     Ok(())
 }
 
@@ -462,9 +460,7 @@ fn put_observations(h: &Host, out: &mut impl Writer, rows: &[Observation]) -> Re
 #[derive(Default)]
 struct CoreAnswers {
     work: Option<(u32, u32, Option<String>, Option<String>)>,
-    scope: Option<(u32, Option<ScopeId>)>,
     hit: Option<Vec<u8>>,
-    receipts: Vec<u32>,
 }
 
 fn read_core(bytes: &[u8]) -> Result<CoreAnswers, Fail> {
@@ -485,11 +481,6 @@ fn read_core(bytes: &[u8]) -> Result<CoreAnswers, Fail> {
                 }
                 answers.work = Some((ans.status, ans.state, reference, target));
             }
-            tag::OBS_SCOPE_ANS => {
-                let (ans, tail) = record.pod_tail::<ObsScopeAns>()?;
-                let scope = <ScopeId>::try_from(tail).ok();
-                answers.scope = Some((ans.status, scope));
-            }
             tag::LOOKUP_HIT => {
                 let (hit, tail) = record.pod_tail::<LookupHit>()?;
                 if hit.lookup == 0 {
@@ -498,10 +489,6 @@ fn read_core(bytes: &[u8]) -> Result<CoreAnswers, Fail> {
                         answers.hit = Some(value.to_vec());
                     }
                 }
-            }
-            tag::OBS_RECEIPT => {
-                let (receipt, _) = record.pod_tail::<ObsReceipt>()?;
-                answers.receipts.push(receipt.status);
             }
             _ => {}
         }
@@ -535,14 +522,12 @@ pub fn request(
         record: None,
         publication: None,
         change: None,
+        finalize: false,
         work_ref: None,
-        scope: None,
         status: 0,
         fields: Vec::new(),
         response: Vec::new(),
         stream: None,
-        held: None,
-        settles: false,
         refused: None,
         judged: None,
     };
@@ -553,7 +538,7 @@ pub fn request(
             return Ok(native);
         }
         let work = req.work.get();
-        if req.flags & plane::RQ_RECOVERY == 0 || work.is_empty() || work.len() > 128 {
+        if req.flags & plane::RQ_RECOVERY == 0 || work.is_empty() || work.len() > MAX_WORK_REF {
             put_rendered(out, &refusal(&host, 400, "invalid native recovery poll"))?;
             return Ok(native);
         }
@@ -563,7 +548,7 @@ pub fn request(
             stream: false,
             last_event_id: None,
         };
-        put_work(out, plane::WORK_FIND, &[(tag::WK_REF, work)])?;
+        put_work(out, plane::WORK_FIND, &[(tag::WK_REF, work)], None)?;
         native.work_ref = Some(work.to_owned());
         native.stage = Stage::FindWork;
         return Ok(native);
@@ -664,7 +649,7 @@ pub fn request(
 }
 
 impl Native {
-    /// A create's durable work and custody, before any paid send.
+    /// A create's durable work (the run id and its lifetime), before any paid send.
     fn open(&mut self, h: &Host, opt_in: &NativeModel, out: &mut Out<'_>) -> Result<(), Fail> {
         let Some(create) = &self.create else {
             return Err(Fail::failed(failed::F_INTERNAL));
@@ -690,18 +675,23 @@ impl Native {
         let mut poll = String::with_capacity(RECOVERY_PREFIX.len() + intent.len());
         poll.push_str(RECOVERY_PREFIX);
         poll.push_str(&intent);
-        let classes = profiles::priced_classes(create.pricing_mode)
+        // The tier must name priced classes; core proves their prices at config apply, not per request.
+        profiles::priced_classes(create.pricing_mode)
             .map_err(|why| Fail::refused_because(refused::R_INVALID, why))?;
-        put_work(out, plane::WORK_OPEN, &[(tag::WK_TARGET, &poll)])?;
-        put_scope(out, plane::OBS_CREATE, None, classes.iter().copied())?;
+        put_work(
+            out,
+            plane::WORK_OPEN,
+            &[(tag::WK_TARGET, &poll)],
+            Some(RUN_LIFETIME_S),
+        )?;
         self.record = Some(Record {
-            v: 1,
+            v: RECORD_V,
             model: create.model.as_str().to_owned(),
             upstream: String::new(),
             wire_model: String::new(),
             account_namespace: opt_in.account_namespace.clone(),
             pricing_mode: create.pricing_mode.to_owned(),
-            scope: String::new(),
+            work: String::new(),
             id: String::new(),
             intent,
             claim_generation: None,
@@ -830,6 +820,20 @@ impl Native {
                 return Ok(());
             }
             return match result {
+                Ok(true) if self.finalize && publication.change() == Change::Bind => {
+                    // The run's id is published; its final usage, stated in the same answer, now marks
+                    // the record final. The answer is still held until that write commits.
+                    self.finalize = false;
+                    let record = self
+                        .record
+                        .clone()
+                        .ok_or(Fail::failed(failed::F_INTERNAL))?;
+                    let held = std::mem::replace(&mut publication.held, Reply::new());
+                    let next = Publication::new(Change::Final, record, held, publication.head_sent);
+                    next.lookup(out)?;
+                    self.publication = Some(Box::new(next));
+                    Ok(())
+                }
                 Ok(true) => index::send(&publication.held, out),
                 Ok(false) => {
                     self.publication = Some(publication);
@@ -881,66 +885,37 @@ impl Native {
             (plane::FROM_CORE, Stage::FindLegacyContent) if flags & plane::P_LOOKUP != 0 => {
                 self.found_legacy_content(bytes, out)
             }
-            (plane::FROM_CORE, Stage::Attaching) => {
-                let answers = read_core(bytes)?;
-                match answers.scope {
-                    Some((plane::OBS_READY, Some(scope))) => {
-                        self.scope = Some(scope);
-                        self.forward_stored(h, out)
-                    }
-                    _ => self.answer(out, &unavailable("usage observation custody unavailable")),
-                }
-            }
-            (plane::FROM_CORE, Stage::Observing) => {
+            (plane::FROM_UPSTREAM, Stage::Forwarded) if exchange == 0 => {
+                // Every far-end piece is held: a first bind, a deletion, or a run's final usage can
+                // each publish the record before the answer leaves.
                 let head_sent = self.stream.as_ref().is_some_and(|stream| stream.head_sent);
                 let mut held = Reply::new();
-                self.receipted(h, bytes, &mut held)?;
+                self.far_end(h, flags, bytes, &mut held)?;
                 self.publish_or_send(held, head_sent, out)
-            }
-            (plane::FROM_UPSTREAM, Stage::Forwarded) if exchange == 0 => {
-                let may_publish = self.record.as_ref().is_some_and(|r| r.id.is_empty())
-                    || matches!(self.op, Operation::Delete { .. });
-                if may_publish {
-                    let head_sent = self.stream.as_ref().is_some_and(|stream| stream.head_sent);
-                    let mut held = Reply::new();
-                    self.far_end(h, flags, bytes, &mut held)?;
-                    self.publish_or_send(held, head_sent, out)
-                } else {
-                    self.far_end(h, flags, bytes, out)
-                }
             }
             _ => Ok(()),
         }
     }
 
-    /// A create's work and custody answered.
+    /// A create's work answered: its reference is the run id.
     fn opened(&mut self, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
         let answers = read_core(bytes)?;
-        if let Some((0, _, Some(reference), _)) = &answers.work {
-            self.work_ref = Some(reference.clone());
-        }
-        if let Some((plane::OBS_READY, Some(scope))) = answers.scope {
-            self.scope = Some(scope);
-        }
-        let (Some(_), Some(scope)) = (&self.work_ref, self.scope) else {
-            // Fail closed: no paid send without core's recovery and custody. What was opened is released.
-            if let Some(reference) = self.work_ref.take() {
-                put_work(out, plane::WORK_SETTLE, &[(tag::WK_REF, &reference)])?;
+        let reference = match answers.work {
+            Some((0, _, Some(reference), _))
+                if !reference.is_empty() && reference.len() <= MAX_WORK_REF =>
+            {
+                reference
             }
-            if let Some(scope) = self.scope.take() {
-                put_scope(out, plane::OBS_CLOSE, Some(&scope), [])?;
-            }
-            return self.answer(
-                out,
-                &unavailable("host durable recovery and usage custody are required"),
-            );
+            // Fail closed: no paid send without a recorded run (core opened nothing to release).
+            _ => return self.answer(out, &unavailable("host durable run recovery is required")),
         };
         if let Some(record) = self.record.as_mut() {
-            record.scope = hex::encode(scope);
+            reference.clone_into(&mut record.work);
             let key = key(KEY_INTENT, &record.intent);
             let record = record.clone();
             put_store(out, &key, &record)?;
         }
+        self.work_ref = Some(reference);
         self.forward(out)
     }
 
@@ -1025,26 +1000,14 @@ impl Native {
                 .cloned()
                 .ok_or_else(|| Fail::failed(failed::F_INTERNAL))?;
             self.found = Some(record);
-            // A continuation is a new paid run: new work and new custody, never the predecessor's scope.
+            // A continuation is a new paid run: new work (a new run id), never the predecessor's.
             return self.open(h, &opt_in, out);
         }
-        let live = !record.settled();
-        let scope = record.binding().ok().map(|b| b.scope);
-        let require = record
-            .binding()
-            .ok()
-            .into_iter()
-            .flat_map(|b| b.required_classes());
+        // The stored run is served under its own record: a read of its terminal snapshot states its
+        // usage under the record's run id, whoever reads it (another caller already missed above).
         self.record = Some(record.clone());
         self.found = Some(record);
-        match (live, scope) {
-            (true, Some(scope)) => {
-                put_scope(out, plane::OBS_ATTACH, Some(&scope), require)?;
-                self.stage = Stage::Attaching;
-                Ok(())
-            }
-            _ => self.forward_stored(h, out),
-        }
+        self.forward_stored(h, out)
     }
 
     /// A recovery poll's work answered.
@@ -1146,18 +1109,13 @@ impl Native {
     }
 
     fn resume_recovery(&mut self, record: Record, out: &mut Out<'_>) -> Result<(), Fail> {
-        if record.settled() {
-            // The run's usage already settled: the work is done, nothing is retrieved again.
-            if let Some(reference) = self.work_ref.take() {
-                put_work(out, plane::WORK_SETTLE, &[(tag::WK_REF, &reference)])?;
-            }
+        // Core polls only while the run's work is live, and core alone settles it (when the run's
+        // receipt commits): a record already `final` may have stated a usage whose commit was lost, so
+        // the poll reads and states it again; the receipt makes it one bill.
+        if self.work_ref.as_deref() != Some(record.work.as_str()) {
             return self.answer(
                 out,
-                &Rendered {
-                    status: 204,
-                    fields: Vec::new(),
-                    body: Vec::new(),
-                },
+                &unavailable("recovery work differs from the run's record"),
             );
         }
         self.op = Operation::Get {
@@ -1165,19 +1123,12 @@ impl Native {
             stream: false,
             last_event_id: None,
         };
-        let binding = record
+        record
             .binding()
             .map_err(|why| Fail::failed_because(failed::F_INTERNAL, why))?;
         self.record = Some(record.clone());
         self.found = Some(record);
-        put_scope(
-            out,
-            plane::OBS_ATTACH,
-            Some(&binding.scope),
-            binding.required_classes(),
-        )?;
-        self.stage = Stage::Attaching;
-        Ok(())
+        self.forward(out)
     }
 
     /// Encode the attempt on the member core chose (pinned for a stored run).
@@ -1382,7 +1333,7 @@ impl Native {
         if !(200..300).contains(&self.status) {
             // The run was not created (or the stored operation failed): nothing paid to recover.
             if self.create.is_some() && self.found.is_none() {
-                self.release(out)?;
+                self.release(h, out, &rendered.body)?;
             }
             return self.answer(out, &rendered);
         }
@@ -1415,13 +1366,8 @@ impl Native {
             self.bind(&id);
         }
         let profile = native_request::final_text_profile(&rendered.body).is_ok();
-        match self.settle_usage(h, out, rendered.status, &rendered.body, profile)? {
-            Settle::Observing => {
-                self.held = Some(Held::Whole(rendered));
-                Ok(())
-            }
-            Settle::Now => self.answer(out, &rendered),
-        }
+        self.settle_usage(h, out, rendered.status, &rendered.body, profile)?;
+        self.answer(out, &rendered)
     }
 
     /// The provider ID is local until the public claim and private intent commit atomically.
@@ -1453,9 +1399,11 @@ impl Native {
         Ok(())
     }
 
-    /// Settle a terminal snapshot's usage (`body`, answered under `status`): OBSERVE each component (the
-    /// caller holds its answer for the receipts), or nothing to observe (a run still in flight, or evidence
-    /// that does not settle, audited degraded).
+    /// Settle a terminal snapshot's usage (`body`, answered under `status`), without waiting for core:
+    /// complete usage is stated once as USAGE rows plus the run's RUN_USAGE ([`put_run_usage`]) and the
+    /// record moves to `final`; a run still in flight states nothing; a snapshot whose usage cannot be
+    /// read states the usage-unread mark and leaves the run open (a later read, or core's ceiling, closes
+    /// it); a response that names no run of this caller is audited degraded.
     fn settle_usage(
         &mut self,
         h: &Host,
@@ -1463,16 +1411,13 @@ impl Native {
         status: u16,
         body: &[u8],
         profile: bool,
-    ) -> Result<Settle, Fail> {
+    ) -> Result<(), Fail> {
         let record = self.record.clone();
-        let normalized = match (&record, self.scope) {
-            (Some(record), Some(_)) if !record.id.is_empty() => match record.binding() {
-                Ok(mut binding) => {
-                    if let Some(scope) = self.scope {
-                        binding.scope = scope;
-                    }
+        let (normalized, run) = match &record {
+            Some(record) if !record.id.is_empty() => match record.binding() {
+                Ok(binding) => {
                     let evidence = format!("{}:{}", interactions::USAGE_SCHEMA, record.id);
-                    interactions::normalize(
+                    let normalized = interactions::normalize(
                         &binding,
                         Evidence {
                             known_id: Some(record.id.as_str()),
@@ -1480,82 +1425,56 @@ impl Native {
                             body,
                             evidence_ref: evidence.as_bytes(),
                         },
-                    )
+                    );
+                    (normalized, binding.run)
                 }
-                Err(_) => Normalized::Unattributed,
+                Err(_) => (Normalized::Unattributed, String::new()),
             },
-            _ => Normalized::Unattributed,
+            _ => (Normalized::Unattributed, String::new()),
         };
         match normalized {
             Normalized::Final { observations, .. } if profile => {
-                put_observations(h, out, &observations)?;
-                self.settles = true;
-                self.stage = Stage::Observing;
-                Ok(Settle::Observing)
+                put_run_usage(h, out, &run, &observations, body)?;
+                self.mark_final();
+                Ok(())
             }
-            Normalized::Pending(NOT_TERMINAL) => Ok(Settle::Now),
-            _ => {
+            Normalized::Pending(NOT_TERMINAL) => Ok(()),
+            Normalized::Final { .. } | Normalized::Pending(_) => put_unread(out),
+            Normalized::Unattributed | Normalized::RetrievalFailed => {
                 put_audit(
                     out,
                     plane::AUDIT_DEGRADED,
                     USAGE_UNRESOLVED,
-                    &["terminal provider response lacks supported complete usage evidence"],
+                    &["provider response names no run of this caller"],
                 )?;
-                Ok(Settle::Now)
+                Ok(())
             }
         }
     }
 
-    /// The final observation's receipts: write the held answer; an accepted final settles the run.
-    fn receipted(&mut self, h: &Host, bytes: &[u8], out: &mut impl Writer) -> Result<(), Fail> {
-        let _ = h;
-        let answers = read_core(bytes)?;
-        let accepted = !answers.receipts.is_empty()
-            && answers.receipts.iter().all(|s| *s == plane::OBS_ACCEPTED);
-        if accepted && self.settles {
-            self.change = Some(Change::Final);
-        } else {
-            put_audit(
-                out,
-                plane::AUDIT_DEGRADED,
-                USAGE_UNRESOLVED,
-                &["final usage observation was not accepted; custody is kept for reconciliation"],
-            )?;
+    /// The run's final usage was stated: its record moves to `final` (after the first bind, when this
+    /// answer also binds the provider id). Only the plane's record: core settles the work itself.
+    fn mark_final(&mut self) {
+        if !self.record.as_ref().is_some_and(|r| r.state == "live") {
+            return;
         }
-        match self.held.take() {
-            Some(Held::Whole(held)) => put_rendered(out, &held)?,
-            Some(Held::Tail(tail)) => {
-                if !tail.is_empty() {
-                    out.put(tag::BODY, &tail)?;
-                }
-                out.put(tag::END, &[])?;
-            }
-            None => {}
+        match self.change {
+            None => self.change = Some(Change::Final),
+            Some(Change::Bind) => self.finalize = true,
+            Some(_) => {}
         }
-        if accepted && self.settles {
-            if let Some(scope) = self.scope.take() {
-                put_scope(out, plane::OBS_CLOSE, Some(&scope), [])?;
-            }
-            if let Some(reference) = self.work_ref.take() {
-                put_work(out, plane::WORK_SETTLE, &[(tag::WK_REF, &reference)])?;
-            }
-        }
-        self.stage = Stage::Done;
-        Ok(())
     }
 
-    /// Release what a create opened when no paid run exists.
-    fn release(&mut self, out: &mut impl Writer) -> Result<(), Fail> {
-        if let Some(scope) = self.scope.take() {
-            put_scope(out, plane::OBS_CLOSE, Some(&scope), [])?;
-        }
+    /// A create the provider refused started no paid run: its run is closed once, with no usage (an
+    /// empty final), so core settles the work and bills nothing beyond the create.
+    fn release(&mut self, h: &Host, out: &mut impl Writer, evidence: &[u8]) -> Result<(), Fail> {
         if let Some(reference) = self.work_ref.take() {
-            put_work(out, plane::WORK_SETTLE, &[(tag::WK_REF, &reference)])?;
+            put_run_usage(h, out, &reference, &[], evidence)?;
         }
         Ok(())
     }
 
-    /// The far end failed mid-answer: accounting stays unresolved (custody and work are kept for core's
+    /// The far end failed mid-answer: accounting stays unresolved (the run stays open for core's
     /// reconciliation); the client reads the failure in its stream, or a 503.
     fn interrupted(&mut self, out: &mut impl Writer, message: &str) -> Result<(), Fail> {
         let head_sent = self.stream.as_ref().is_some_and(|s| s.head_sent);
@@ -1626,8 +1545,8 @@ impl Native {
         Ok(())
     }
 
-    /// One streamed piece: forward frames once the run's provider id is bound; hold the terminal frames
-    /// until the final observation is receipted.
+    /// One streamed piece: forward frames once the run's provider id is bound; the terminal frames go
+    /// with the run's final usage.
     fn stream_piece(
         &mut self,
         h: &Host,
@@ -1748,24 +1667,17 @@ impl Native {
             crate::observations::native_stream::ProfileVerdict::Supported(_)
         );
         let status = self.status;
-        match self.settle_usage(h, out, status, &terminal.interaction, supported) {
-            Ok(Settle::Observing) => {
-                // The tail goes once the final observation is receipted: never a second RESPOND.
-                self.held = Some(Held::Tail(tail));
-                Ok(())
-            }
-            Ok(Settle::Now) => {
-                out.put(tag::BODY, &tail)
-                    .map_err(|_| "answer does not fit")?;
-                out.put(tag::END, &[]).map_err(|_| "answer does not fit")?;
-                self.stage = Stage::Done;
-                Ok(())
-            }
-            Err(_) => Err("cannot settle the stream's usage"),
-        }
+        // The run's usage is stated beside the terminal frames; the tail is never held for core.
+        self.settle_usage(h, out, status, &terminal.interaction, supported)
+            .map_err(|_| "cannot settle the stream's usage")?;
+        out.put(tag::BODY, &tail)
+            .map_err(|_| "answer does not fit")?;
+        out.put(tag::END, &[]).map_err(|_| "answer does not fit")?;
+        self.stage = Stage::Done;
+        Ok(())
     }
 
-    /// The session is over: any final observation still unanswered was stated; nothing more is owed.
+    /// The session is over: a run's final usage, if read, was stated in an answer; nothing more is owed.
     pub fn end(self, _h: &Host, _out: &mut Out<'_>) -> Result<(), Fail> {
         Ok(())
     }

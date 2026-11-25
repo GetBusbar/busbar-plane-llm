@@ -47,7 +47,6 @@ fn invalid_scale_and_store_overflow_are_explicit_refusals_without_a_floor() {
         assert!(!usage.exact_counts.as_ref().unwrap().contains_key("input"));
         let units = Units::of(Some(&usage), Default::default());
         assert!(!units.refused_counts.is_empty());
-        assert!(!units.floor);
         let emitted = counts(&units);
         assert!(emitted.iter().all(|unit| unit.class != "input"));
         assert_eq!(

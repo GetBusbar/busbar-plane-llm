@@ -18,31 +18,33 @@ pub(super) enum Change {
 }
 
 /// The first collision may involve a legacy singleton with no private intent. Keep its
-/// live scope here until retirement. Each subsequent owner carries a generation in its
+/// live run id (`work`) here until retirement. Each subsequent owner carries a generation in its
 /// own private intent. Its first bind and retirement update the count in the same CAS.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Ambiguous {
     generation: Option<String>,
-    original_live_scope: Option<String>,
+    /// The original singleton's run id while its claim is live (stored name kept from format 1).
+    #[serde(rename = "original_live_scope")]
+    original_live_run: Option<String>,
     live_intents: u128,
 }
 
 impl Ambiguous {
     fn has_live_claims(&self) -> bool {
-        self.original_live_scope.is_some() || self.live_intents != 0
+        self.original_live_run.is_some() || self.live_intents != 0
     }
 
     fn add(&mut self, run: &mut Record) -> Result<(), Fail> {
         self.live_intents = self.live_intents.checked_add(1).ok_or_else(invalid)?;
-        let generation = self.generation.get_or_insert_with(|| run.scope.clone());
+        let generation = self.generation.get_or_insert_with(|| run.work.clone());
         run.claim_generation = Some(generation.clone());
         Ok(())
     }
 
     fn retire(&mut self, run: &Record, private: Option<&Record>) -> Result<bool, Fail> {
-        if self.original_live_scope.as_deref() == Some(run.scope.as_str()) {
-            self.original_live_scope = None;
+        if self.original_live_run.as_deref() == Some(run.work.as_str()) {
+            self.original_live_run = None;
         } else if self.generation.is_some()
             && private.is_some_and(|p| p.claim_generation == self.generation)
         {
@@ -93,7 +95,7 @@ fn private_record(intent: &str, bytes: &[u8]) -> Result<Record, Fail> {
     Ok(row)
 }
 
-/// A legacy public row may omit the intent. The provider ID and original host-issued scope,
+/// A legacy public row may omit the intent. The provider ID and original run id,
 /// account, route, member, model and tier must still match the authenticated private binding.
 pub(super) fn same_public_run(public: &Record, private: &Record) -> bool {
     if public.intent.is_empty() {
@@ -138,6 +140,11 @@ pub(super) fn send(held: &Reply, out: &mut Out<'_>) -> Result<(), Fail> {
 }
 
 impl Publication {
+    /// What this publication writes.
+    pub(super) fn change(&self) -> Change {
+        self.change
+    }
+
     pub(super) fn new(change: Change, record: Record, held: Reply, head_sent: bool) -> Self {
         Self {
             change,
@@ -284,7 +291,7 @@ fn encode(value: &impl Serialize, live: bool) -> Result<Write, Fail> {
 fn same_run(a: &Record, b: &Record) -> bool {
     a.v == b.v
         && a.intent == b.intent
-        && a.scope == b.scope
+        && a.work == b.work
         && a.model == b.model
         && a.account_namespace == b.account_namespace
         && a.pricing_mode == b.pricing_mode
@@ -296,7 +303,7 @@ fn same_bound(a: &Record, b: &Record) -> bool {
 
 fn record(bytes: &[u8]) -> Result<Record, Fail> {
     let row: Record = serde_json::from_slice(bytes).map_err(|_| invalid())?;
-    if row.v != 1 || !matches!(row.state.as_str(), "live" | "final" | "deleted") {
+    if row.v != RECORD_V || !matches!(row.state.as_str(), "live" | "final" | "deleted") {
         return Err(invalid());
     }
     Ok(row)
@@ -481,12 +488,12 @@ fn writes(
                         }
                     }
                 } else if change == Change::Bind {
-                    if !first_bind || current.scope == run.scope {
+                    if !first_bind || current.work == run.work {
                         return Err(invalid());
                     }
                     let mut marker = Ambiguous {
                         generation: None,
-                        original_live_scope: (!current.settled()).then_some(current.scope),
+                        original_live_run: (!current.settled()).then_some(current.work),
                         live_intents: 0,
                     };
                     marker.add(next_private.as_mut().ok_or_else(invalid)?)?;
@@ -509,17 +516,17 @@ fn writes(
 mod tests {
     use super::*;
 
-    fn make_run(account: &str, scope: u64) -> Record {
+    fn make_run(account: &str, run: u64) -> Record {
         Record {
-            v: 1,
+            v: RECORD_V,
             model: "entry".into(),
             upstream: "lane".into(),
             wire_model: "gemini".into(),
             account_namespace: account.into(),
             pricing_mode: "standard".into(),
-            scope: format!("{scope:064x}"),
+            work: format!("work-{run}"),
             id: "provider-id".into(),
-            intent: format!("{scope:064x}"),
+            intent: format!("{run:064x}"),
             claim_generation: None,
             delete_intent: None,
             content: Content::Untracked,

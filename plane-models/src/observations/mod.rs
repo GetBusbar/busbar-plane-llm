@@ -1,7 +1,7 @@
-//! Provider evidence adapters for core-owned observation settlement (IF §12.4).
+//! Provider evidence adapters for core-owned run settlement (IF §12.4, RUN_USAGE).
 //!
 //! Native Interactions serving ([`crate::plane::native`]) uses these adapters behind explicit model
-//! opt-in and core's durable work and custody intents; no ownership or paid-create recovery is
+//! opt-in and core's durable work; no ownership or paid-create recovery is
 //! reconstructed from process memory alone.
 
 // busbar:request-path

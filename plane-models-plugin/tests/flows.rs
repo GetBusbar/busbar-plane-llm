@@ -67,6 +67,8 @@ struct Told {
     usage_after_body: bool,
     audits: Vec<(u32, String, String)>,
     probe_ok: Option<u64>,
+    /// USAGE_UNREAD reasons (INTERFACE-MOVE row 11), in order.
+    unread: Vec<u8>,
 }
 
 impl Told {
@@ -116,6 +118,7 @@ impl Told {
             } => self
                 .audits
                 .push((verdict, action.to_owned(), resource.to_owned())),
+            PlaneOut::UsageUnread { reason } => self.unread.push(reason),
             _ => {}
         }
     }
@@ -2766,4 +2769,167 @@ fn adhoc_provider_that_does_not_serve_the_model_is_refused_at_the_attempt() {
     let attempt = flight.upstream(0, "anthropic", "m", "right", "{}");
     assert!(attempt.attempts.is_empty(), "{:?}", attempt.attempts);
     assert!(attempt.up_body.is_some());
+}
+
+// ---- usage the far end's answer does not let the plane read (INTERFACE-MOVE rows 11 + 20) ----
+
+/// `describe::id::EMBEDDINGS`: an operation route whose usage the op handler reads (not the chat reader).
+const EMBEDDINGS: u32 = 17;
+
+/// Everything `part` told core, added to `all` in order.
+fn absorb(all: &mut Told, part: Told) {
+    all.status = all.status.or(part.status);
+    all.ended |= part.ended;
+    all.body.extend(part.body);
+    all.attempts.extend(part.attempts);
+    all.usage.extend(part.usage);
+    all.audits.extend(part.audits);
+    all.unread.extend(part.unread);
+}
+
+/// ONE UNIT, one dialect, non-stream: an OpenAI caller on `route` (`path`, asking `request`) served by
+/// an OpenAI member. The far end answers `status` with `body` in `chunk`-byte pieces, then its end; a
+/// failure is the walk's last (P_EXHAUSTED writes it). Answers everything the plane told core, from the
+/// arrival to the unit's end.
+fn same_dialect_unit(
+    port: &Arc<dyn PlanePort>,
+    (route, path, request): (u32, &str, &[u8]),
+    status: u16,
+    body: &[u8],
+    chunk: usize,
+) -> Told {
+    let mut flight = Flight::open(port, route, "POST", path, JSON, request);
+    assert!(flight.told.forward, "{path}: the arrival is forwarded");
+    let mut all = std::mem::take(&mut flight.told);
+    let attempt = flight.upstream(0, "openai", "gpt-wire", "oa", "{}");
+    assert!(
+        attempt.attempts.is_empty(),
+        "{path}: {:?}",
+        attempt.attempts
+    );
+    absorb(&mut all, attempt);
+    let mut head = Reply::new();
+    encode_upstream_head(&mut head, status, &pairs(JSON), None, None).expect("a head fits");
+    absorb(&mut all, piece(&mut flight, p::P_HEAD, head.as_bytes()));
+    for bytes in body.chunks(chunk.max(1)) {
+        absorb(&mut all, piece(&mut flight, p::P_BODY, bytes));
+    }
+    absorb(&mut all, piece(&mut flight, p::P_END, &[]));
+    if !(200..=299).contains(&status) {
+        absorb(&mut all, flight.exhausted());
+    }
+    absorb(&mut all, flight.end());
+    all
+}
+
+/// The chat route of [`same_dialect_unit`].
+const CHAT_UNIT: (u32, &str, &[u8]) = (
+    route::CHAT,
+    "/v1/chat/completions",
+    br#"{"model":"gpt","messages":[{"role":"user","content":"hi"}]}"#,
+);
+
+/// The embeddings route of [`same_dialect_unit`].
+const EMBEDDINGS_UNIT: (u32, &str, &[u8]) = (
+    EMBEDDINGS,
+    "/v1/embeddings",
+    br#"{"model":"gpt","input":["alpha"]}"#,
+);
+
+/// The unit stated no usage class but the request fee, and the fee as 1: nothing was estimated, and
+/// every USAGE row is SRC_REPORTED (the estimate and floor sources are retired).
+fn assert_fee_only(unit: &Told, ctx: &str) {
+    assert!(
+        unit.usage.iter().all(|(class, ..)| class == "per_request"),
+        "{ctx}: no usage class is stated for usage nobody read: {:?}",
+        unit.usage
+    );
+    assert!(
+        unit.usage
+            .iter()
+            .all(|(_, amount, _, source)| *amount == 1 && *source == p::SRC_REPORTED),
+        "{ctx}: the fee is 1, reported: {:?}",
+        unit.usage
+    );
+    assert_eq!(unit.usage_of("per_request"), Some(1), "{ctx}: the fee");
+}
+
+/// A same-dialect chat body cut before its value ends: the usage tap cannot read it and no usage prefix
+/// is recoverable.
+const CUT_SHORT_CHAT: &[u8] = br#"{"id":"chatcmpl-cut","object":"chat.completion","created":0,"model":"gpt-wire","choices":[{"index":0,"message":{"role":"assistant","content":"ok"}"#;
+
+/// MONEY, INTERFACE-MOVE rows 11 + 20 (under the cap): a delivered same-dialect 2xx whose usage cannot be
+/// read is never estimated. A body the tap could not decode used to bill a floor (output = delivered
+/// bytes / 4, at least 1) nobody measured; now the unit states NO usage class, the request fee exactly as
+/// before (1), and one USAGE_UNREAD record with UR_UNREADABLE, in every piece size. Chat (the chat
+/// reader's tap) and embeddings (the op handler's tap) both.
+#[test]
+fn an_unreadable_usage_under_the_cap_states_the_fee_and_usage_unread_once() {
+    let port = port(CANONICAL);
+    for (unit_route, body) in [
+        (CHAT_UNIT, b"not json".as_slice()),
+        (
+            CHAT_UNIT,
+            b"not json, but a complete same-dialect answer".as_slice(),
+        ),
+        (CHAT_UNIT, CUT_SHORT_CHAT),
+        (EMBEDDINGS_UNIT, b"not json".as_slice()),
+    ] {
+        for chunk in [1, 7, body.len()] {
+            let ctx = format!(
+                "{} {} in {chunk}-byte pieces",
+                unit_route.1,
+                String::from_utf8_lossy(body)
+            );
+            let unit = same_dialect_unit(&port, unit_route, 200, body, chunk);
+            assert_eq!(unit.status, Some(200), "{ctx}: delivered");
+            assert!(unit.ended, "{ctx}: the caller's answer ended");
+            assert_fee_only(&unit, &ctx);
+            assert_eq!(unit.unread, [p::UR_UNREADABLE], "{ctx}: one USAGE_UNREAD");
+        }
+    }
+}
+
+/// MONEY, INTERFACE-MOVE rows 11 + 20 (over the cap): the one rule holds whatever the size. A
+/// same-dialect 2xx body past the usage tap's cap whose root holds no readable usage states no usage
+/// class, the fee once, and one USAGE_UNREAD record with UR_TRUNCATED (the tap kept only what fit).
+#[test]
+fn an_unreadable_usage_over_the_cap_states_the_fee_and_usage_unread_truncated() {
+    let port = port(br#"{"format": 2, "limits": {"request_body_max_bytes": 256}}"#);
+    let body = format!(
+        r#"{{"id":"chatcmpl-big","object":"chat.completion","created":0,"model":"gpt-wire","choices":[{{"index":0,"message":{{"role":"assistant","content":"{}"}},"finish_reason":"stop"}}]}}"#,
+        "x".repeat(2048)
+    );
+    let body = body.as_bytes();
+    for chunk in [64, 512, body.len()] {
+        let ctx = format!("over the cap in {chunk}-byte pieces");
+        let unit = same_dialect_unit(&port, CHAT_UNIT, 200, body, chunk);
+        assert_eq!(unit.status, Some(200), "{ctx}: delivered");
+        assert!(unit.ended, "{ctx}: the caller's answer ended");
+        assert_eq!(unit.body, body, "{ctx}: the body relays verbatim");
+        assert_fee_only(&unit, &ctx);
+        assert_eq!(unit.unread, [p::UR_TRUNCATED], "{ctx}: one USAGE_UNREAD");
+    }
+}
+
+/// A readable usage block states its figures and no USAGE_UNREAD; a failed (non-2xx) answer, even one
+/// whose body is unreadable, states no fee and no USAGE_UNREAD.
+#[test]
+fn a_readable_or_failed_answer_states_no_usage_unread() {
+    let port = port(CANONICAL);
+    let readable = br#"{"id":"chatcmpl-ok","object":"chat.completion","created":0,"model":"gpt-wire","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#;
+    let unit = same_dialect_unit(&port, CHAT_UNIT, 200, readable, readable.len());
+    assert_eq!(unit.usage_of("output"), Some(2), "{:?}", unit.usage);
+    assert_eq!(unit.usage_of("per_request"), Some(1), "the fee");
+    assert!(unit.unread.is_empty(), "{:?}", unit.unread);
+    for body in [
+        br#"{"error":{"message":"boom","type":"server_error"}}"#.as_slice(),
+        CUT_SHORT_CHAT,
+        b"not json".as_slice(),
+    ] {
+        let ctx = String::from_utf8_lossy(body).into_owned();
+        let unit = same_dialect_unit(&port, CHAT_UNIT, 500, body, body.len());
+        assert!(unit.unread.is_empty(), "500 {ctx}: {:?}", unit.unread);
+        assert_eq!(unit.usage_of("per_request"), None, "500 {ctx}: no fee");
+    }
 }

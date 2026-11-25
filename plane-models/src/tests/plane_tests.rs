@@ -41,13 +41,10 @@ fn the_token_classes_are_stated_in_order_and_nothing_before_one_is_reported() {
             ("cache_write", 1, plane::SRC_REPORTED),
         ]
     );
-    let floor = Units {
-        floor: true,
-        ..units
-    };
-    assert!(usage_rows(&floor)
+    // INTERFACE-MOVE row 20: there is no floor source; every row the plane states is one it read.
+    assert!(usage_rows(&units)
         .iter()
-        .all(|r| r.source == plane::SRC_FLOOR && r.scale == 0));
+        .all(|r| r.source == plane::SRC_REPORTED && r.scale == 0));
     let stated_zero = Units {
         stated: true,
         ..Units::default()
@@ -158,13 +155,14 @@ fn an_exact_count_keeps_its_fraction_and_one_out_of_range_is_refused() {
 }
 
 #[test]
-fn authoritative_usage_withdraws_the_prior_floor_at_its_own_source() {
+fn an_exact_snapshot_replaces_a_whole_report_and_a_refund_withdraws_it() {
+    // INTERFACE-MOVE row 20: SRC_FLOOR is retired, so the prior whole report and the exact snapshot share
+    // the one source (SRC_REPORTED) and the snapshot replaces it in place.
     use busbar_contract::Count;
 
     let mut keys = BTreeMap::new();
-    let floor = Units {
+    let whole = Units {
         tokens_in: 5,
-        floor: true,
         ..Units::default()
     };
     let exact = Units {
@@ -181,13 +179,10 @@ fn authoritative_usage_withdraws_the_prior_floor_at_its_own_source() {
             .collect::<Vec<_>>()
     };
     assert_eq!(
-        units(reconcile_usage_rows(&mut keys, Some(&floor), UsageUpdate::Retain).0),
-        [(5, 0, plane::SRC_FLOOR)]
+        units(reconcile_usage_rows(&mut keys, Some(&whole), UsageUpdate::Retain).0),
+        [(5, 0, plane::SRC_REPORTED)]
     );
-    let after = [
-        (3_500_000, 6, plane::SRC_REPORTED),
-        (0, 0, plane::SRC_FLOOR),
-    ];
+    let after = [(3_500_000, 6, plane::SRC_REPORTED)];
     let (rows, decreases) = reconcile_usage_rows(&mut keys, Some(&exact), UsageUpdate::Snapshot);
     assert!(decreases);
     assert_eq!(units(rows), after);
@@ -195,11 +190,10 @@ fn authoritative_usage_withdraws_the_prior_floor_at_its_own_source() {
     let (rows, decreases) = reconcile_usage_rows(&mut keys, None, UsageUpdate::Refund);
     assert!(decreases);
     assert_eq!(units(rows), [(0, 0, plane::SRC_REPORTED)]);
-    let mut final_rows = units(final_usage_rows(None, &keys));
-    let mut expected = [(0, 0, plane::SRC_FLOOR), (0, 0, plane::SRC_REPORTED)];
-    final_rows.sort_unstable();
-    expected.sort_unstable();
-    assert_eq!(final_rows, expected);
+    assert_eq!(
+        units(final_usage_rows(None, &keys)),
+        [(0, 0, plane::SRC_REPORTED)]
+    );
 }
 
 #[test]

@@ -348,9 +348,13 @@ fn malformed_embedding_vectors_keep_root_usage_on_eof_and_cut() {
     let missing = br#"{"data":[,]}"#;
     let mut ended = operation_relay("openai", OpVerb::EMBEDDINGS);
     let _ = ended.feed(HOST, missing);
+    // INTERFACE-MOVE row 20: an embeddings body with no readable usage bills no estimate (it used to bill
+    // body bytes / 4); it is marked unread, stated to core as USAGE_UNREAD UR_UNREADABLE.
+    let end = ended.end(HOST);
+    assert_eq!(end.usage, None);
     assert_eq!(
-        ended.end(HOST).usage,
-        Some(crate::exchange::reply::wire::estimate_usage_from_truncated_tail(missing.len()))
+        end.unread.map(crate::exchange::reply::Unread::wire_reason),
+        Some(busbar_plugin_abi::plane::UR_UNREADABLE)
     );
     let mut cut = operation_relay("openai", OpVerb::EMBEDDINGS);
     let _ = cut.feed(HOST, missing);

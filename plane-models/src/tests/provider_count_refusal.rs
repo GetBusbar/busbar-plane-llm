@@ -163,7 +163,6 @@ fn exact_numeric_ingress_whole_reply_preserves_microcounts_and_bytes() {
                 received.extend_from_slice(&end.bytes);
                 assert_eq!(received, body);
                 assert!(end.done);
-                assert!(!end.units.floor);
                 assert!(end.units.refused_counts.is_empty());
                 assert_eq!(
                     end.units.exact_counts.as_ref().unwrap()["input"],
@@ -184,7 +183,6 @@ fn exact_numeric_ingress_whole_reply_refuses_long_decimal_before_eof() {
                 for bytes in body.chunks(7) {
                     let piece = reply.feed(&Host, ctx, bytes, false, At::default());
                     if !piece.units.refused_counts.is_empty() {
-                        assert!(!piece.units.floor);
                         assert!(!piece
                             .units
                             .exact_counts
