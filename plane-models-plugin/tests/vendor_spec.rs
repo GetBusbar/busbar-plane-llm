@@ -4524,3 +4524,42 @@ fn a_refused_continuation_create_closes_its_own_run() {
         assert!(answered.work_ops.is_empty());
     }
 }
+
+/// c1: a whole 2xx create whose answer names no valid interaction id (none, or one the plane cannot
+/// accept) is the same unnamed run as a streamed create that ends unbound: no read can ever state it,
+/// so it settles at zero WITH the unread mark, beside the degraded audit. The answer opened under a
+/// success status, so its request fee stays (the fee is the request's, never the run's).
+#[test]
+fn a_whole_create_naming_no_valid_id_settles_its_run_at_zero_with_the_unread_mark() {
+    for body in [
+        br#"{"status":"completed","model":"gemini-2.5-pro"}"#.as_slice(),
+        br#"{"id":"","status":"in_progress","model":"gemini-2.5-pro"}"#,
+        br#"{"id":7,"status":"in_progress","model":"gemini-2.5-pro"}"#,
+        b"not json",
+    ] {
+        let (_, answer) = native_create(false, JSON_HEAD, &[body]);
+        let shown = String::from_utf8_lossy(body);
+        assert_eq!(answer.status, Some(200), "{shown}");
+        assert_eq!(
+            answer.body, body,
+            "{shown}: the provider's answer is relayed"
+        );
+        assert!(
+            answer
+                .audits
+                .iter()
+                .any(|a| a == "interaction.usage_unresolved"),
+            "{shown}: {:?}",
+            answer.audits
+        );
+        let mut fee = vec![("per_request".to_owned(), 1_u64, 0_u32, p::SRC_REPORTED)];
+        fee.sort();
+        assert_eq!(
+            statement(&answer),
+            (fee, vec!["work-1".to_owned()]),
+            "{shown}: the run settles at zero; only the request fee is usage"
+        );
+        assert_eq!(answer.unread, [p::UR_UNREADABLE], "{shown}");
+        assert!(answer.work_ops.is_empty());
+    }
+}
