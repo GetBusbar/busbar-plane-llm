@@ -2920,13 +2920,15 @@ fn native_interactions_are_the_documents_resource_and_stream_events() {
     resource.holds("the far end's resource (the fixture)", &whole);
     let (sent, answer) = native_create_inspected(false, JSON_HEAD, &[&whole], 0, |told| {
         // The answer does not wait for core: it carries the run's final usage, once, as USAGE rows by
-        // class (thoughts bill on the output class: 5 + 3) and one RUN_USAGE naming the run.
+        // class (thoughts bill on the output class: 5 + 3) and one RUN_USAGE naming the run, and the
+        // request fee its success-status answer incurred (per_request 1), which stays on this unit.
         let mut usage = told.usage.clone();
         usage.sort();
         let mut expected = vec![
             ("cache_read".to_owned(), 2, 0, p::SRC_REPORTED),
             ("input".to_owned(), 18, 0, p::SRC_REPORTED),
             ("output".to_owned(), 8, 0, p::SRC_REPORTED),
+            ("per_request".to_owned(), 1, 0, p::SRC_REPORTED),
         ];
         expected.sort();
         assert_eq!(usage, expected);
@@ -3010,8 +3012,11 @@ fn background_run() -> (std::collections::BTreeMap<Vec<u8>, Vec<u8>>, Vec<u8>) {
         &[br#"{"id":"run-1","status":"in_progress","model":"gemini-2.5-pro"}"#],
     );
     assert!(
-        made.run_usage.is_empty() && made.usage.is_empty() && made.unread.is_empty(),
-        "a run still in flight states nothing"
+        made.run_usage.is_empty()
+            && made.unread.is_empty()
+            && made.usage == [("per_request".to_owned(), 1_u64, 0_u32, p::SRC_REPORTED)],
+        "a run still in flight states no usage, only the fee its 200 answer incurred: {:?}",
+        made.usage
     );
     let steps = json!([{"type":"model_output","content":[{"type":"text","text":"answer"}]}]);
     let finished = serde_json::to_vec(&interaction("completed", steps)).expect("JSON");
@@ -3024,15 +3029,33 @@ fn stored_get(
     records: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
     resource: &[u8],
 ) -> (Told, std::collections::BTreeMap<Vec<u8>, Vec<u8>>) {
+    stored_op(
+        records,
+        ("GET", "/v1beta/interactions/run-1", ""),
+        200,
+        JSON_HEAD,
+        &[resource],
+    )
+}
+
+/// A caller's stored operation (`method`, `path`, `query`) on `run-1`: what the plane told core while
+/// the far end answered `status` with `head` and `events`, and the records after it.
+fn stored_op(
+    records: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+    (method, path, query): (&'static str, &'static str, &'static str),
+    status: u16,
+    head: &[(&'static str, &'static str)],
+    events: &[&[u8]],
+) -> (Told, std::collections::BTreeMap<Vec<u8>, Vec<u8>>) {
     let port = port(NATIVE);
     let key = b"ix/run-1".to_vec();
     let mut get = Flight::open(
         &port,
         &Call {
             route: route::INTERACTION,
-            method: "GET",
-            path: "/v1beta/interactions/run-1",
-            query: "",
+            method,
+            path,
+            query,
             body: Vec::new(),
         },
     );
@@ -3047,7 +3070,7 @@ fn stored_get(
         found.text()
     );
     assert!(get.upstream("gemini", "gemini-2.5-pro").up_method.is_some());
-    let answer = get.feed(200, JSON_HEAD, &[resource]);
+    let answer = get.feed(status, head, events);
     let records = get.native_records.take().unwrap();
     (answer.and(get.end()), records)
 }
@@ -3076,7 +3099,13 @@ fn a_get_of_a_finished_background_run_states_its_usage_once_under_the_run_id() {
     assert_eq!(first.body, finished);
     assert_eq!(first.run_usage.len(), 1);
     assert_eq!(first.run_usage[0].0, "work-1");
-    assert_eq!(first.usage.len(), 3, "{:?}", first.usage);
+    assert_eq!(
+        first.usage.len(),
+        4,
+        "three classes and the fee: {:?}",
+        first.usage
+    );
+    assert_eq!(fee_rows(&first), [FEE]);
     assert!(first.unread.is_empty() && first.work_ops.is_empty());
     let saved: Value = serde_json::from_slice(&records[b"ix/run-1".as_slice()]).unwrap();
     assert_eq!(saved["state"], "final");
@@ -3105,7 +3134,12 @@ fn an_unreadable_final_usage_states_the_unread_mark_and_closes_nothing() {
         [p::UR_UNREADABLE],
         "one usage-unread mark, the wire reason a plane can know"
     );
-    assert!(answer.usage.is_empty() && answer.run_usage.is_empty());
+    assert!(answer.run_usage.is_empty());
+    assert_eq!(
+        answer.usage,
+        [("per_request".to_owned(), 1_u64, 0_u32, p::SRC_REPORTED)],
+        "no usage class, only the fee the 200 answer incurred"
+    );
     assert!(answer.work_ops.is_empty());
     let saved: Value = serde_json::from_slice(&records[b"ix/run-1".as_slice()]).unwrap();
     assert_eq!(saved["state"], "live");
@@ -3287,6 +3321,263 @@ fn a_create_without_recorded_work_is_refused_before_any_paid_send() {
         refused.stores.is_empty() && refused.run_usage.is_empty() && refused.work_ops.is_empty()
     );
     let _ = flight.end();
+}
+
+/// The request fee as the plane states it (`describe.rs` FEE_CLASS): one `per_request` unit, reported.
+const FEE: (u64, u32, u32) = (1, 0, p::SRC_REPORTED);
+
+/// The fee rows (`per_request`) an answer stated, as (amount, scale, source).
+fn fee_rows(told: &Told) -> Vec<(u64, u32, u32)> {
+    told.usage
+        .iter()
+        .filter(|(class, ..)| class == "per_request")
+        .map(|&(_, amount, scale, source)| (amount, scale, source))
+        .collect()
+}
+
+/// A native stream of `run-1`: created, one text step, then `interaction.completed` with its usage.
+fn native_stream_events() -> Vec<Vec<u8>> {
+    let event = |data: Value| {
+        format!(
+            "event: {}\ndata: {data}\n\n",
+            data["event_type"].as_str().unwrap_or("")
+        )
+        .into_bytes()
+    };
+    let steps = json!([{"type":"model_output","content":[{"type":"text","text":"answer"}]}]);
+    vec![
+        event(
+            json!({"event_type": "interaction.created", "event_id": "e1",
+            "interaction": {"id": "run-1", "model": "gemini-2.5-pro", "status": "in_progress"}}),
+        ),
+        event(
+            json!({"event_type": "step.start", "event_id": "e2", "index": 0,
+            "step": {"type": "model_output"}}),
+        ),
+        event(
+            json!({"event_type": "step.delta", "event_id": "e3", "index": 0,
+            "delta": {"type": "text", "text": "answer"}}),
+        ),
+        event(json!({"event_type": "step.stop", "event_id": "e4", "index": 0})),
+        event(
+            json!({"event_type": "interaction.completed", "event_id": "e5",
+            "interaction": interaction("completed", steps)}),
+        ),
+    ]
+}
+
+/// R13-RUNBILL Q1 (the relay rule, `plane.rs` `fee`): every native caller answer that opens under a
+/// success status states the request fee, `per_request` 1, exactly once, beside whatever run usage
+/// (USAGE + RUN_USAGE) the same answer states: a create whole and streamed (finished or still in
+/// flight), a stored GET whole and streamed, a cancel and a delete as served. Synchronous test (no
+/// executor): the plane port is driven by direct calls.
+#[test]
+fn a_native_caller_answer_opened_under_success_states_the_request_fee_once() {
+    let steps = json!([{"type":"model_output","content":[{"type":"text","text":"answer"}]}]);
+    let whole = serde_json::to_vec(&interaction("completed", steps.clone())).expect("JSON");
+    let (_, created) = native_create(false, JSON_HEAD, &[&whole]);
+    assert_eq!(created.status, Some(200), "{}", created.text());
+    assert_eq!(
+        created.run_usage.len(),
+        1,
+        "the finished create bills its run"
+    );
+    assert_eq!(
+        fee_rows(&created),
+        [FEE],
+        "create whole: {:?}",
+        created.usage
+    );
+
+    let events = native_stream_events();
+    let (_, streamed) = native_create(true, SSE_HEAD, &refs(&events));
+    assert_eq!(streamed.status, Some(200), "{}", streamed.text());
+    assert!(streamed.ended && streamed.run_usage.len() == 1);
+    assert_eq!(
+        fee_rows(&streamed),
+        [FEE],
+        "create stream: {:?}",
+        streamed.usage
+    );
+
+    let (records, finished) = background_run();
+    let (got, _) = stored_get(&records, &finished);
+    assert_eq!(got.status, Some(200), "{}", got.text());
+    assert_eq!(fee_rows(&got), [FEE], "get: {:?}", got.usage);
+
+    let (got_stream, _) = stored_op(
+        &records,
+        ("GET", "/v1beta/interactions/run-1", "stream=true"),
+        200,
+        SSE_HEAD,
+        &refs(&events),
+    );
+    assert_eq!(got_stream.status, Some(200), "{}", got_stream.text());
+    assert!(got_stream.ended);
+    assert_eq!(
+        fee_rows(&got_stream),
+        [FEE],
+        "get stream: {:?}",
+        got_stream.usage
+    );
+
+    let cancelled = serde_json::to_vec(&interaction("cancelled", steps)).expect("JSON");
+    let (cancel, _) = stored_op(
+        &records,
+        ("POST", "/v1beta/interactions/run-1/cancel", ""),
+        200,
+        JSON_HEAD,
+        &[&cancelled],
+    );
+    assert_eq!(cancel.status, Some(200), "{}", cancel.text());
+    assert_eq!(fee_rows(&cancel), [FEE], "cancel: {:?}", cancel.usage);
+
+    let (deleted, _) = stored_op(
+        &records,
+        ("DELETE", "/v1beta/interactions/run-1", ""),
+        204,
+        JSON_HEAD,
+        &[],
+    );
+    assert_eq!(deleted.status, Some(204), "{}", deleted.text());
+    assert!(deleted.run_usage.is_empty());
+    assert_eq!(fee_rows(&deleted), [FEE], "delete: {:?}", deleted.usage);
+}
+
+/// R13-RUNBILL Q1: a recovery poll (RQ_RECOVERY) is core's read of a run, never a caller's request: its
+/// answer states the run's usage (RUN_USAGE) and no request fee. Synchronous test (no executor).
+#[test]
+fn a_native_recovery_poll_states_no_request_fee() {
+    let (records, finished) = background_run();
+    let intent = serde_json::from_slice::<Value>(&records[b"ix/run-1".as_slice()]).unwrap()
+        ["intent"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let port = port(NATIVE);
+    let mut poll = Flight::open_with_work(
+        &port,
+        &Call {
+            route: route::RECOVERY,
+            method: "GET",
+            path: "/_busbar/llm/interactions/recover",
+            query: "",
+            body: Vec::new(),
+        },
+        "work-1",
+    );
+    poll.native_records = Some(records);
+    let mut answer = Reply::new();
+    let target = format!("/_busbar/llm/interactions/{intent}");
+    encode_work_answers(
+        &mut answer,
+        &[WorkAnswer {
+            check: 1,
+            status: 0,
+            state: p::WORK_LIVE,
+            reference: "work-1",
+            target: &target,
+        }],
+    )
+    .unwrap();
+    let found = poll.piece(p::FROM_CORE, p::P_WORK, answer.as_bytes());
+    assert!(found.forward, "{:?} {}", found.status, found.text());
+    assert!(poll
+        .upstream("gemini", "gemini-2.5-pro")
+        .up_method
+        .is_some());
+    let read = poll.feed(200, JSON_HEAD, &[&finished]).and(poll.end());
+    assert_eq!(read.status, Some(200), "{}", read.text());
+    assert_eq!(read.run_usage.len(), 1, "the poll bills the run");
+    assert_eq!(
+        read.usage.len(),
+        3,
+        "the run's classes only: {:?}",
+        read.usage
+    );
+    assert!(
+        fee_rows(&read).is_empty(),
+        "no fee on a recovery answer: {:?}",
+        read.usage
+    );
+}
+
+/// R13-RUNBILL Q1: an answer that does not open under a success status states no request fee: a
+/// provider refusal of a create, a stored GET the far end failed, a far end cut before the answer
+/// opened (the plane's 503), and the plane's own refusal of a stored run it cannot attribute.
+/// Synchronous test (no executor).
+#[test]
+fn a_refused_or_failed_native_answer_states_no_request_fee() {
+    let port = port(NATIVE);
+    let open_create = |port: &Arc<dyn PlanePort>| {
+        let mut flight = Flight::open(
+            port,
+            &post(
+                route::INTERACTIONS,
+                "/v1beta/interactions",
+                &json!({"model": "gemini-pinned", "input": "question"}),
+            ),
+        );
+        let mut answers = Reply::new();
+        encode_work_answers(
+            &mut answers,
+            &[WorkAnswer {
+                check: 1,
+                status: 0,
+                state: 0,
+                reference: "work-1",
+                target: "",
+            }],
+        )
+        .unwrap();
+        let _ = flight.piece(p::FROM_CORE, 0, answers.as_bytes());
+        let _ = flight.upstream("gemini", "gemini-2.5-pro");
+        flight
+    };
+
+    let mut flight = open_create(&port);
+    let refused = flight
+        .feed(429, JSON_HEAD, &[br#"{"error":{"code":429}}"#])
+        .and(flight.end());
+    assert_eq!(refused.status, Some(429));
+    assert!(refused.usage.is_empty(), "{:?}", refused.usage);
+
+    let mut flight = open_create(&port);
+    let mut head = Reply::new();
+    encode_upstream_head(&mut head, 200, &pairs(JSON_HEAD), None, None).expect("a head fits");
+    let cut = flight
+        .piece(p::FROM_UPSTREAM, p::P_HEAD, head.as_bytes())
+        .and(flight.piece(p::FROM_UPSTREAM, p::P_ERROR, &[]))
+        .and(flight.end());
+    assert_eq!(cut.status, Some(503), "{}", cut.text());
+    assert!(cut.usage.is_empty(), "{:?}", cut.usage);
+
+    let (records, _) = background_run();
+    let (failed, _) = stored_op(
+        &records,
+        ("GET", "/v1beta/interactions/run-1", ""),
+        500,
+        JSON_HEAD,
+        &[br#"{"error":{"code":500}}"#],
+    );
+    assert_eq!(failed.status, Some(500));
+    assert!(failed.usage.is_empty(), "{:?}", failed.usage);
+
+    let mut missing = Flight::open(
+        &port,
+        &Call {
+            route: route::INTERACTION,
+            method: "GET",
+            path: "/v1beta/interactions/run-1",
+            query: "",
+            body: Vec::new(),
+        },
+    );
+    let missed = missing
+        .piece(p::FROM_CORE, p::P_LOOKUP, &[])
+        .and(missing.end());
+    assert_eq!(missed.status, Some(404), "{}", missed.text());
+    assert!(missed.usage.is_empty(), "{:?}", missed.usage);
 }
 
 // ---------------------------------------------------------------------------------------------------
