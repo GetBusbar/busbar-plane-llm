@@ -106,29 +106,43 @@ impl TranscriptionResp {
         self.usage.clone()
     }
 
+    /// The prompt a Gemini caller reads (`promptTokenCount`): input plus the cache classes. Gemini
+    /// states the tool-use term in its own field, never inside the prompt.
     pub(crate) fn wire_input_tokens(&self, tokens: &TokenUsage) -> serde_json::Value {
+        self.wire_prompt(tokens, &["input", "cache_read", "cache_write"], 0)
+    }
+
+    /// The `input_tokens` an OpenAI caller reads. OpenAI has no field for a far end's tool-use
+    /// prompt term, so it rides inside the caller's input (OPENAI_PROMPT_TOKEN_CLASSES), and
+    /// input + output == total for the caller. Caller-visible only: the ledger keeps the class.
+    pub(crate) fn wire_openai_input_tokens(&self, tokens: &TokenUsage) -> serde_json::Value {
+        let tool_use = tokens
+            .open_units
+            .get(crate::codec::ir::open_class::TOOL_USE_PROMPT_TOKENS_CLASS)
+            .copied()
+            .unwrap_or(0);
+        self.wire_prompt(
+            tokens,
+            crate::codec::ir::OPENAI_PROMPT_TOKEN_CLASSES,
+            tool_use,
+        )
+    }
+
+    fn wire_prompt(&self, tokens: &TokenUsage, classes: &[&str], extra: u64) -> serde_json::Value {
         if self
             .prompt_counts_refused
             .unwrap_or(!tokens.refused_counts.is_empty())
         {
             return serde_json::Value::Null;
         }
-        // A far end's tool-use prompt term rides inside the caller's input (OpenAI has no field for
-        // it; OPENAI_PROMPT_TOKEN_CLASSES), so input + output == total for the caller.
         crate::codec::usage_count::wire_known_token_sum(
             tokens,
-            crate::codec::ir::OPENAI_PROMPT_TOKEN_CLASSES,
+            classes,
             tokens
                 .input
                 .saturating_add(tokens.cache_read.unwrap_or(0))
                 .saturating_add(tokens.cache_creation.unwrap_or(0))
-                .saturating_add(
-                    tokens
-                        .open_units
-                        .get(crate::codec::ir::open_class::TOOL_USE_PROMPT_TOKENS_CLASS)
-                        .copied()
-                        .unwrap_or(0),
-                ),
+                .saturating_add(extra),
         )
     }
 

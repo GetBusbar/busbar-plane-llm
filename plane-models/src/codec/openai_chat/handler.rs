@@ -399,7 +399,7 @@ impl Serialize for TranscriptionUsageWire<'_> {
             }
             .serialize(s),
             Billing::Tokens(t) => TokenUsageWire {
-                input_tokens: self.response.wire_input_tokens(t),
+                input_tokens: self.response.wire_openai_input_tokens(t),
                 output_tokens: crate::codec::usage_count::wire_token_count(t, "output", t.output),
                 total_tokens: self.response.wire_total_tokens(t),
                 kind: "tokens",
