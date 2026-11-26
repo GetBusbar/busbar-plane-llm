@@ -29,7 +29,7 @@ pub struct TextClasses {
     pub cache_read: u32,
 }
 impl TextClasses {
-    /// All rates required before creating or reattaching original host custody.
+    /// The classes a run of this tier can state: all required-priced (core proves their prices at config apply).
     pub fn required(self) -> [u32; 3] {
         [self.input, self.output, self.cache_read]
     }

@@ -2853,13 +2853,24 @@ fn native_live_frames_can_share_a_callback_larger_than_one_retained_frame() {
 
     // The same amounts of data are still bounded when they actually need retention.
     let unfinished = &first[..first.len() - 2];
-    for pieces in [
-        vec![created, unfinished, &second],         // one oversized frame
-        vec![created, &completed, &first, &second], // held terminal bytes
-        vec![&first[..], &second],                  // prelude before any ID
+    for (pieces, named) in [
+        (vec![created, unfinished, &second], true), // one oversized frame
+        (vec![created, &completed, &first, &second], true), // held terminal bytes
+        (vec![&first[..], &second], false),         // prelude before any ID
     ] {
         let (_, failed) = native_create(true, SSE_HEAD, &pieces);
-        assert!(failed.ended && failed.run_usage.is_empty() && failed.work_ops.is_empty());
+        assert!(failed.ended && failed.work_ops.is_empty());
+        // A run the provider named stays open (a later read states it); one it never named settles
+        // at zero with the unread mark (the X4 ambiguous-create ruling).
+        let (runs, unread): (Vec<String>, Vec<u8>) = if named {
+            (Vec::new(), Vec::new())
+        } else {
+            (vec![WORK_1.to_owned()], vec![p::UR_UNREADABLE])
+        };
+        assert_eq!(
+            (statement(&failed), failed.unread.clone()),
+            ((Vec::new(), runs), unread)
+        );
         assert!(failed.body.len() < first.len());
     }
 }
@@ -2895,7 +2906,14 @@ fn native_stream_preserves_a_validated_creation_before_a_later_frame_fails() {
         .stores
         .iter()
         .all(|(key, _)| key.as_slice() != b"ix/run-1"));
-    assert!(rejected.run_usage.is_empty());
+    // The provider never named a run this plane accepted: it settles at zero with the unread mark.
+    assert_eq!(
+        (statement(&rejected), rejected.unread.clone()),
+        (
+            (Vec::new(), vec![WORK_1.to_owned()]),
+            vec![p::UR_UNREADABLE]
+        )
+    );
 }
 
 #[test]
@@ -3224,18 +3242,16 @@ fn a_recovery_poll_states_a_run_core_has_not_settled_whatever_the_record_says() 
     }
 }
 
-/// A create the provider refused started no paid run: its run is closed once with no usage (an empty
-/// RUN_USAGE), so core settles its work and bills nothing beyond the create; the plane sends no
-/// WORK_SETTLE.
-#[test]
-fn a_refused_create_closes_its_run_with_no_usage() {
+/// A native create (opted in, `stream` as asked) whose work core opened (the run id `WORK_1`), sent to
+/// its Gemini member: the flight waits for the far end's answer.
+fn opened_create(stream: bool) -> Flight {
     let port = port(NATIVE);
     let mut flight = Flight::open(
         &port,
         &post(
             route::INTERACTIONS,
             "/v1beta/interactions",
-            &json!({"model": "gemini-pinned", "input": "question"}),
+            &json!({"model": "gemini-pinned", "input": "question", "stream": stream}),
         ),
     );
     // The walk is stated once, beside the held WORK_OPEN; the work's answer states no second one.
@@ -3254,13 +3270,106 @@ fn a_refused_create_closes_its_run_with_no_usage() {
     .unwrap();
     let opened = flight.piece(p::FROM_CORE, 0, answers.as_bytes());
     assert!(!opened.forward && opened.status.is_none());
+    flight.native_records = Some(opened.stores.into_iter().collect());
     let _ = flight.upstream("gemini", "gemini-2.5-pro");
-    let refused = flight.feed(429, JSON_HEAD, &[br#"{"error":{"code":429}}"#]);
-    assert_eq!(refused.status, Some(429));
-    assert_eq!(refused.run_usage.len(), 1);
-    assert_eq!(refused.run_usage[0].0, WORK_1);
-    assert!(refused.usage.is_empty() && refused.work_ops.is_empty());
-    let _ = flight.end();
+    flight
+}
+
+/// A create the provider answered `status` (its error envelope), after core opened its work.
+fn create_answered(status: u16) -> Told {
+    let mut flight = opened_create(false);
+    let body = format!(r#"{{"error":{{"code":{status}}}}}"#);
+    let answered = flight.feed(status, JSON_HEAD, &[body.as_bytes()]);
+    assert_eq!(answered.status, Some(status));
+    answered.and(flight.end())
+}
+
+/// A create the provider definitely refused (a 4xx other than 408) started no paid run: its run is
+/// closed once with no usage (an empty RUN_USAGE) and no unread mark, so core settles its work and
+/// bills nothing beyond the create; the plane sends no WORK_SETTLE.
+#[test]
+fn a_refused_create_closes_its_run_with_no_usage() {
+    for status in [400, 404, 429] {
+        let refused = create_answered(status);
+        assert_eq!(
+            statement(&refused),
+            (Vec::new(), vec![WORK_1.to_owned()]),
+            "{status}"
+        );
+        assert!(refused.unread.is_empty(), "{status}: {:?}", refused.unread);
+        assert!(refused.work_ops.is_empty());
+    }
+}
+
+/// An ambiguous create (a 408, a 5xx, a far end cut) whose provider never named its run (no provider
+/// id: the run can never be read, by the caller or by a recovery poll) settles its run at zero WITH
+/// the unread mark, at once: an empty RUN_USAGE plus USAGE_UNREAD in the same answer, never a zero
+/// stated as if read, and never the request fee (the answer did not open under a success status).
+/// (Replaces `a_create_the_provider_failed_with_a_5xx_states_no_final_and_leaves_the_run_open`: the
+/// X4 ruling leaves only a run WITH a provider id open, below.)
+#[test]
+fn an_ambiguous_create_without_a_provider_id_settles_its_run_at_zero_with_the_unread_mark() {
+    let mut answers: Vec<(&str, u16, Told)> = [408, 500, 502, 503, 504]
+        .into_iter()
+        .map(|status| ("provider error", status, create_answered(status)))
+        .collect();
+    let mut flight = opened_create(false);
+    let cut = flight
+        .piece(p::FROM_UPSTREAM, p::P_ERROR, &[])
+        .and(flight.end());
+    answers.push(("cut before the head", 503, cut));
+    for (stream, head) in [(false, JSON_HEAD), (true, SSE_HEAD)] {
+        let mut flight = opened_create(stream);
+        let mut bytes = Reply::new();
+        encode_upstream_head(&mut bytes, 200, &pairs(head), None, None).expect("a head fits");
+        let cut = flight
+            .piece(p::FROM_UPSTREAM, p::P_HEAD, bytes.as_bytes())
+            .and(flight.piece(p::FROM_UPSTREAM, p::P_ERROR, &[]))
+            .and(flight.end());
+        answers.push(("cut after a 200 head", 503, cut));
+    }
+    for (what, status, told) in &answers {
+        assert_eq!(told.status, Some(*status), "{what}: {}", told.text());
+        assert_eq!(
+            statement(told),
+            (Vec::new(), vec![WORK_1.to_owned()]),
+            "{what} {status}: the run settles at zero, no usage row and no fee"
+        );
+        assert_eq!(
+            told.unread,
+            [p::UR_UNREADABLE],
+            "{what} {status}: with the unread mark"
+        );
+        assert!(told.work_ops.is_empty(), "the plane never settles work");
+    }
+}
+
+/// An ambiguous create whose provider already named its run (a stream cut after
+/// `interaction.created`) leaves the run open: no final and no unread mark, and its id is published,
+/// so a later read (the caller's GET or core's recovery poll) states its usage.
+#[test]
+fn an_ambiguous_create_with_a_provider_id_leaves_its_run_open() {
+    let created = b"event: interaction.created\ndata: {\"event_type\":\"interaction.created\",\"event_id\":\"e1\",\"interaction\":{\"id\":\"run-1\",\"model\":\"gemini-2.5-pro\",\"status\":\"in_progress\"}}\n\n";
+    let mut flight = opened_create(true);
+    let mut bytes = Reply::new();
+    encode_upstream_head(&mut bytes, 200, &pairs(SSE_HEAD), None, None).expect("a head fits");
+    let cut = flight
+        .piece(p::FROM_UPSTREAM, p::P_HEAD, bytes.as_bytes())
+        .and(flight.piece(p::FROM_UPSTREAM, p::P_BODY, created))
+        .and(flight.piece(p::FROM_UPSTREAM, p::P_ERROR, &[]))
+        .and(flight.end());
+    assert!(cut.ended, "{}", cut.text());
+    assert!(
+        cut.run_usage.is_empty() && cut.unread.is_empty(),
+        "the run stays open: {:?} {:?}",
+        cut.run_usage,
+        cut.unread
+    );
+    assert!(cut
+        .stores
+        .iter()
+        .any(|(key, _)| key.as_slice() == b"ix/run-1"));
+    assert!(cut.work_ops.is_empty());
 }
 
 /// Core refused the create's work: 503, nothing dispatched, nothing stated. The create's walk was
@@ -4307,5 +4416,160 @@ fn gemini_cut_after_padding_uses_the_object_error_or_preserves_the_active_native
             .usage
             .iter()
             .any(|r| r.0 == "per_request" && r.1 == 1));
+    }
+}
+
+/// The run's statement, sorted: its USAGE rows by class, and the run ids its RUN_USAGE named.
+fn statement(told: &Told) -> (Vec<(String, u64, u32, u32)>, Vec<String>) {
+    let mut usage = told.usage.clone();
+    usage.sort();
+    let runs = told.run_usage.iter().map(|(run, _)| run.clone()).collect();
+    (usage, runs)
+}
+
+/// The background run's final usage by class (input 20 - cached 2; output 5 + thoughts 3).
+fn background_final() -> Vec<(String, u64, u32, u32)> {
+    let mut rows = vec![
+        ("cache_read".to_owned(), 2, 0, p::SRC_REPORTED),
+        ("input".to_owned(), 18, 0, p::SRC_REPORTED),
+        ("output".to_owned(), 8, 0, p::SRC_REPORTED),
+    ];
+    rows.sort();
+    rows
+}
+
+/// A create the provider answered terminal at once, whose record publication then fails: the 503
+/// still carries the run's statement (its USAGE rows + RUN_USAGE). RUN_USAGE is keyed by core's work
+/// id, not by the plane's index: dropping it would lose the bill for a run the provider finished.
+/// The held answer itself is dropped whole, its request fee included (R13: a held answer whose
+/// publication fails is never sent), so the 503 states the run's rows and never `per_request`.
+#[test]
+fn a_failed_publication_still_states_the_runs_final_usage() {
+    let steps = json!([{"type":"model_output","content":[{"type":"text","text":"answer"}]}]);
+    let whole = serde_json::to_vec(&interaction("completed", steps)).expect("JSON");
+    let (_, refused) = native_create_with_conflicts(false, JSON_HEAD, &[&whole], u8::MAX);
+    assert_eq!(refused.status, Some(503), "{}", refused.text());
+    assert!(!refused.text().contains("run-1"));
+    assert_eq!(
+        statement(&refused),
+        (background_final(), vec![WORK_1.to_owned()]),
+        "the run's statement rides the 503"
+    );
+    assert!(fee_rows(&refused).is_empty(), "never the held answer's fee");
+    assert!(refused.unread.is_empty() && refused.work_ops.is_empty());
+}
+
+/// A continuation create is a new run (new work, `WORK_2`): its own run is closed by its own answer,
+/// never its predecessor's (`WORK_1`). A definite provider refusal (4xx other than 408) closes it
+/// with an empty final; an ambiguous one (408, 5xx) names no provider id, so it settles at zero with
+/// the unread mark. It never holds a live-run slot for its whole lifetime because it continued
+/// another run.
+#[test]
+fn a_refused_continuation_create_closes_its_own_run() {
+    let (_, made) = native_create(
+        false,
+        JSON_HEAD,
+        &[br#"{"id":"run-1","status":"in_progress","model":"gemini-2.5-pro"}"#],
+    );
+    let (_, public) = made
+        .stores
+        .iter()
+        .find(|(key, _)| key.as_slice() == b"ix/run-1")
+        .expect("the predecessor's public record");
+    let public = public.clone();
+    let port = port(NATIVE);
+    let call = post(
+        route::INTERACTIONS,
+        "/v1beta/interactions",
+        &json!({"model":"gemini-pinned","input":"more","previous_interaction_id":"run-1"}),
+    );
+    for (status, definite) in [
+        (400, true),
+        (429, true),
+        (408, false),
+        (500, false),
+        (503, false),
+    ] {
+        let mut flight = Flight::open(&port, &call);
+        assert_eq!(flight.told.lookups, [b"ix/run-1".to_vec()]);
+        let mut hit = Reply::new();
+        encode_lookup_hits(&mut hit, &[(0, b"ix/run-1", &public)]).unwrap();
+        let projected = flight.piece(p::FROM_CORE, p::P_LOOKUP, hit.as_bytes());
+        assert!(
+            projected.forward && projected.work_ops.iter().any(|(op, _)| *op == p::WORK_OPEN),
+            "a continuation opens new work beside its walk: {:?} {}",
+            projected.work_ops,
+            projected.text()
+        );
+        let mut answers = Reply::new();
+        encode_work_answers(
+            &mut answers,
+            &[WorkAnswer {
+                check: 1,
+                status: 0,
+                state: 0,
+                reference: WORK_2,
+                target: "",
+            }],
+        )
+        .unwrap();
+        let opened = flight.piece(p::FROM_CORE, 0, answers.as_bytes());
+        assert!(opened.status.is_none(), "{}", opened.text());
+        assert!(flight
+            .upstream("gemini", "gemini-2.5-pro")
+            .up_method
+            .is_some());
+        let body = format!(r#"{{"error":{{"code":{status}}}}}"#);
+        let answered = flight
+            .feed(status, JSON_HEAD, &[body.as_bytes()])
+            .and(flight.end());
+        assert_eq!(answered.status, Some(status));
+        assert_eq!(
+            statement(&answered),
+            (Vec::new(), vec![WORK_2.to_owned()]),
+            "{status}: the continuation closes its own run, never its predecessor's"
+        );
+        let unread: &[u8] = if definite { &[] } else { &[p::UR_UNREADABLE] };
+        assert_eq!(answered.unread, unread, "{status}");
+        assert!(answered.work_ops.is_empty());
+    }
+}
+
+/// c1: a whole 2xx create whose answer names no valid interaction id (none, or one the plane cannot
+/// accept) is the same unnamed run as a streamed create that ends unbound: no read can ever state it,
+/// so it settles at zero WITH the unread mark, beside the degraded audit. The answer opened under a
+/// success status, so its request fee stays (the fee is the request's, never the run's).
+#[test]
+fn a_whole_create_naming_no_valid_id_settles_its_run_at_zero_with_the_unread_mark() {
+    for body in [
+        br#"{"status":"completed","model":"gemini-2.5-pro"}"#.as_slice(),
+        br#"{"id":"","status":"in_progress","model":"gemini-2.5-pro"}"#,
+        br#"{"id":7,"status":"in_progress","model":"gemini-2.5-pro"}"#,
+        b"not json",
+    ] {
+        let (_, answer) = native_create(false, JSON_HEAD, &[body]);
+        let shown = String::from_utf8_lossy(body);
+        assert_eq!(answer.status, Some(200), "{shown}");
+        assert_eq!(
+            answer.body, body,
+            "{shown}: the provider's answer is relayed"
+        );
+        assert!(
+            answer
+                .audits
+                .iter()
+                .any(|a| a == "interaction.usage_unresolved"),
+            "{shown}: {:?}",
+            answer.audits
+        );
+        let mut fee = vec![("per_request".to_owned(), 1_u64, 0_u32, p::SRC_REPORTED)];
+        fee.sort();
+        assert_eq!(
+            statement(&answer),
+            (fee, vec![WORK_1.to_owned()]),
+            "{shown}: the run settles at zero; only the request fee is usage"
+        );
+        assert_eq!(answer.unread, [p::UR_UNREADABLE], "{shown}");
+        assert!(answer.work_ops.is_empty());
     }
 }

@@ -403,3 +403,25 @@ fn cached_modality_partition_is_validated_without_adding_to_token_total() {
         Normalized::Pending(_)
     ));
 }
+
+/// Status first: a snapshot still in flight is just not final yet, whatever else it says (a changed
+/// model, service tier or id); only a terminal snapshot can be judged unreadable (USAGE_UNREAD).
+#[test]
+fn an_in_flight_snapshot_is_not_terminal_before_any_other_judgement() {
+    let mut changed_model = body();
+    changed_model["model"] = json!("gemini-other");
+    let mut changed_tier = body();
+    changed_tier["service_tier"] = json!("priority");
+    let mut other_id = body();
+    other_id["id"] = json!("interaction-b");
+    for mut snapshot in [changed_model, changed_tier, other_id] {
+        snapshot["status"] = json!("in_progress");
+        match normalized(&binding(), &snapshot) {
+            Normalized::Pending(reason) => assert_eq!(
+                reason, "run has no authoritative terminal snapshot",
+                "{snapshot}"
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+}

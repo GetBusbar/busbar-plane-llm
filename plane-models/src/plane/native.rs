@@ -28,6 +28,20 @@
 //!   wait: core bills the run once by its receipt, and settles the work when the receipt commits. A
 //!   terminal snapshot whose usage cannot be read states the usage-unread mark (USAGE_UNREAD), never an
 //!   estimate and never zero as if read; the run stays open for a later read or core's ceiling.
+//!   A run's statement (its USAGE rows and RUN_USAGE) is one unit: staged whole, then handed to the
+//!   answer in one `Writer::put_records`, so a row never leaves without its RUN_USAGE.
+//! - **A create that does not succeed**: only a definite provider refusal (a 4xx other than 408)
+//!   proves the provider started nothing: the create's own run (a continuation's too: it is new work)
+//!   is closed with an empty final. An ambiguous answer (a 408, a 5xx, a far end cut, a stream the
+//!   plane cannot follow, a 2xx naming no valid id) proves nothing: a run whose provider id the
+//!   plane learned stays open for a later read or core's ceiling; one whose provider never named it
+//!   can never be read, so it settles at zero WITH the unread mark at once (empty RUN_USAGE plus
+//!   USAGE_UNREAD, one statement). A crash after the paid send and before the provider id is
+//!   published leaves a recorded run with no provider id: core closes it at its ceiling with the
+//!   unread mark (the published crash loss of one in-flight unit; designer 1A (b)).
+//! - **A failed record publication**: the held answer is dropped whole, its request fee included
+//!   (R13), but the run's statement it carried rides the failure answer: RUN_USAGE is keyed by core's
+//!   work id, not by the plane's index, so a finished run's bill is never dropped with the index.
 //! - **Request fee**: every caller answer that opens under a success status (create, GET, cancel,
 //!   DELETE, whole or streamed) states `per_request` 1 once, by the relay's rule (`fee_incurred`); it is
 //!   the request's, never the run's usage, and stays on the unit beside any RUN_USAGE. A recovery poll
@@ -263,6 +277,9 @@ pub struct Native {
     /// The request fee is this session's to state: a billed route (`route_bills`) and a caller's request,
     /// never a recovery poll (RQ_RECOVERY: core's read of a run, not a caller's request).
     bills: bool,
+    /// The run statement the answer now held carries (its USAGE rows and RUN_USAGE, as staged): should
+    /// that answer's record publication fail, this alone rides the failure answer, never its fee.
+    statement: Option<Reply>,
 }
 
 /// A streamed answer's state.
@@ -406,13 +423,32 @@ fn put_work(
 /// summed, since USAGE is one running total per class: thoughts bill on the output class), then ONE
 /// RUN_USAGE naming the run and the SHA-256 of the snapshot the usage was read from. Core bills these
 /// rows to the run's payer, never to the stating request, exactly once by the run's receipt.
+///
+/// All or nothing: the statement is staged whole ([`run_statement`]) and handed to `out` in one
+/// [`put_statement`]; on any failure `out` is untouched. A USAGE row that left without its RUN_USAGE
+/// would bill the answering request, and the open run would be billed again by its next read. Returns
+/// the statement, for the session to keep while its answer is held.
 fn put_run_usage(
     h: &Host,
     out: &mut impl Writer,
     run: &str,
     rows: &[Observation],
     evidence: &[u8],
-) -> Result<(), Fail> {
+) -> Result<Reply, Fail> {
+    let staged = run_statement(h, run, rows, evidence)?;
+    put_statement(out, &staged)?;
+    Ok(staged)
+}
+
+/// [`put_run_usage`]'s statement, staged: every class checked, every row and the RUN_USAGE written to
+/// its own buffer and the digest taken before anything reaches an answer.
+fn run_statement(
+    h: &Host,
+    run: &str,
+    rows: &[Observation],
+    evidence: &[u8],
+) -> Result<Reply, Fail> {
+    let mut staged = Reply::new();
     let mut classes = std::collections::BTreeMap::new();
     for row in rows {
         for (class, count) in &row.counts {
@@ -438,7 +474,7 @@ fn put_run_usage(
             (micros, 6)
         };
         let amount = u64::try_from(amount).map_err(|_| Fail::failed(failed::F_LIMIT))?;
-        out.put_pod_tail(
+        staged.put_pod_tail(
             tag::USAGE,
             &UsageRec {
                 amount,
@@ -455,13 +491,22 @@ fn put_run_usage(
     // never compared: the receipt is (run, class, count) only.
     tail.put_text(tag::WK_REF, run)?;
     tail.put(tag::RU_EVIDENCE, digest.as_slice())?;
-    out.put(tag::RUN_USAGE, tail.as_bytes())?;
+    staged.put(tag::RUN_USAGE, tail.as_bytes())?;
+    Ok(staged)
+}
+
+/// The one hand-off of a staged statement (USAGE rows and their RUN_USAGE, or an empty final and its
+/// unread mark) to an answer: ONE append, room for every record checked first, so a writer that fills
+/// between two records takes none of them (a USAGE row never leaves without its RUN_USAGE).
+fn put_statement(out: &mut impl Writer, staged: &Reply) -> Result<(), Fail> {
+    out.put_records(staged)?;
     Ok(())
 }
 
 /// The one form of "this usage could not be read" (USAGE_UNREAD, reason UR_UNREADABLE: a terminal
-/// snapshot the plane read whose usage it cannot state): never an estimate, never a zero stated as if
-/// read. UR_TRUNCATED is not this plane's to state for a run: a cut answer leaves the run readable later.
+/// snapshot the plane read whose usage it cannot state, or a create whose provider never named its run,
+/// settled at zero beside it): never an estimate, never a zero stated as if read. UR_TRUNCATED is not
+/// this plane's to state for a run: a cut answer of a named run leaves the run readable later.
 fn put_unread(out: &mut impl Writer) -> Result<(), Fail> {
     out.put(tag::USAGE_UNREAD, &[plane::UR_UNREADABLE])?;
     Ok(())
@@ -542,6 +587,7 @@ pub fn request(
         refused: None,
         judged: None,
         bills: super::route_bills(req.route) && req.flags & plane::RQ_RECOVERY == 0,
+        statement: None,
     };
     let enabled = !settings.native.models.is_empty();
     if req.route == id::RECOVERY {
@@ -849,16 +895,28 @@ impl Native {
                     self.publication = Some(Box::new(next));
                     Ok(())
                 }
-                Ok(true) => index::send(&publication.held, out),
+                Ok(true) => {
+                    self.statement = None;
+                    index::send(&publication.held, out)
+                }
                 Ok(false) => {
                     self.publication = Some(publication);
                     Ok(())
                 }
-                Err(_) => self.failed(
-                    out,
-                    "native interaction record publication failed",
-                    publication.head_sent,
-                ),
+                Err(_) => {
+                    // The held answer is dropped whole, its request fee included (R13). The record's
+                    // publication failed, not the run: the run's statement is keyed by core's work id,
+                    // so it alone rides the failure answer (a bill never dropped with the index).
+                    if let Some(statement) = self.statement.take() {
+                        put_statement(out, &statement)?;
+                    }
+                    self.failed(
+                        h,
+                        out,
+                        "native interaction record publication failed",
+                        publication.head_sent,
+                    )
+                }
             };
         }
         if self.stage == Stage::Done {
@@ -1323,6 +1381,7 @@ impl Native {
         }
         if flags & plane::P_ERROR != 0 {
             return self.interrupted(
+                h,
                 out,
                 "native upstream response interrupted; accounting remains unresolved",
             );
@@ -1338,6 +1397,7 @@ impl Native {
         }
         if self.response.len().saturating_add(body.len()) > MAX_RESPONSE {
             return self.interrupted(
+                h,
                 out,
                 "native response exceeds buffered limit; accounting remains unresolved",
             );
@@ -1358,9 +1418,17 @@ impl Native {
             body,
         };
         if !(200..300).contains(&self.status) {
-            // The run was not created (or the stored operation failed): nothing paid to recover.
-            if self.create.is_some() && self.found.is_none() {
-                self.release(h, out, &rendered.body)?;
+            // A create's own run (a continuation's too: its create is new work) is closed by its own
+            // answer. Only a definite refusal (a 4xx other than 408: a timed-out request may have
+            // started the run) proves the provider started nothing: an empty final. Anything else is
+            // ambiguous: the run stays open if its provider named it, else it settles at zero with the
+            // unread mark ([`Self::abandon`]). A stored operation's failure states nothing.
+            if self.create.is_some() {
+                if (400..500).contains(&self.status) && self.status != 408 {
+                    self.release(h, out, &rendered.body)?;
+                } else {
+                    self.abandon(h, out, &rendered.body)?;
+                }
             }
             return self.answer(out, &rendered);
         }
@@ -1390,6 +1458,9 @@ impl Native {
                     USAGE_UNRESOLVED,
                     &["provider response names no interaction id"],
                 )?;
+                // The same unnamed run as a stream that ends unbound: no read can ever state it, so it
+                // settles at zero with the unread mark. The fee above stays: the answer opened.
+                self.abandon(h, out, &rendered.body)?;
                 return self.answer(out, &rendered);
             };
             self.bind(&id);
@@ -1416,6 +1487,7 @@ impl Native {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let Some(change) = self.change.take() else {
+            self.statement = None;
             return index::send(&held, out);
         };
         let record = self
@@ -1463,7 +1535,7 @@ impl Native {
         };
         match normalized {
             Normalized::Final { observations, .. } if profile => {
-                put_run_usage(h, out, &run, &observations, body)?;
+                self.statement = Some(put_run_usage(h, out, &run, &observations, body)?);
                 self.mark_final();
                 Ok(())
             }
@@ -1497,35 +1569,60 @@ impl Native {
     /// The request fee of a caller's answer opening under `status`, by the relay's rule
     /// ([`super::fee_incurred`]) and as the relay states it ([`super::put_usage_rows`]): a request's fee,
     /// never the run's usage (core keeps it on this unit beside a RUN_USAGE). Called where the answer
-    /// opens, once per answer; a held answer that never leaves (a failed publication) takes it along.
+    /// opens, once per answer; a held answer that never leaves (a failed publication) takes it along:
+    /// the fee is dropped with it, never forwarded (only the run's statement is, [`Self::statement`]).
     fn put_fee(&self, out: &mut impl Writer, status: u16) -> Result<(), Full> {
         super::put_usage_rows(out, &[], super::fee_incurred(self.bills, status))
     }
 
-    /// A create the provider refused started no paid run: its run is closed once, with no usage (an
-    /// empty final), so core settles the work and bills nothing beyond the create.
+    /// A create the provider definitely refused (a 4xx other than 408) started no paid run: its own run
+    /// is closed once, with no usage (an empty final), so core settles the work and bills nothing beyond
+    /// the create. Never for an ambiguous answer: the receipt would make the zero final.
     fn release(&mut self, h: &Host, out: &mut impl Writer, evidence: &[u8]) -> Result<(), Fail> {
         if let Some(reference) = self.work_ref.take() {
-            put_run_usage(h, out, &reference, &[], evidence)?;
+            self.statement = Some(put_run_usage(h, out, &reference, &[], evidence)?);
         }
         Ok(())
     }
 
-    /// The far end failed mid-answer: accounting stays unresolved (the run stays open for core's
-    /// reconciliation); the client reads the failure in its stream, or a 503.
-    fn interrupted(&mut self, out: &mut impl Writer, message: &str) -> Result<(), Fail> {
+    /// An ambiguous create (a 408, a 5xx, a cut, a stream the plane cannot follow, a 2xx naming no
+    /// valid id) whose provider never named its run: no read can ever state it (a recovery poll
+    /// refuses a create with no provider id), so its run settles now at zero WITH the unread mark,
+    /// one statement (an empty RUN_USAGE plus USAGE_UNREAD), never a zero as if read. A run the
+    /// provider named (its id bound, published or not) stays open for a later read or core's
+    /// ceiling. Anything but a create states nothing here.
+    fn abandon(&mut self, h: &Host, out: &mut impl Writer, evidence: &[u8]) -> Result<(), Fail> {
+        if self.create.is_none() || self.record.as_ref().is_some_and(|r| !r.id.is_empty()) {
+            return Ok(());
+        }
+        let Some(reference) = self.work_ref.take() else {
+            return Ok(());
+        };
+        let mut staged = run_statement(h, &reference, &[], evidence)?;
+        put_unread(&mut staged)?;
+        put_statement(out, &staged)?;
+        self.statement = Some(staged);
+        Ok(())
+    }
+
+    /// The far end failed mid-answer: accounting stays unresolved (a named run stays open for a later
+    /// read or core's ceiling, [`Self::abandon`] settles an unnamed one); the client reads the failure in
+    /// its stream, or a 503.
+    fn interrupted(&mut self, h: &Host, out: &mut impl Writer, message: &str) -> Result<(), Fail> {
         let head_sent = self.stream.as_ref().is_some_and(|s| s.head_sent);
-        self.failed(out, message, head_sent)
+        self.failed(h, out, message, head_sent)
     }
 
     /// [`Self::interrupted`], knowing whether the client's head was already written.
     fn failed(
         &mut self,
+        h: &Host,
         out: &mut impl Writer,
         message: &str,
         head_sent: bool,
     ) -> Result<(), Fail> {
         put_audit(out, plane::AUDIT_DEGRADED, USAGE_UNRESOLVED, &[message])?;
+        self.abandon(h, out, &[])?;
         self.stream = None;
         if head_sent {
             let mut event = Vec::new();
@@ -1601,7 +1698,7 @@ impl Native {
         }
         match result {
             Ok(()) => Ok(()),
-            Err(message) => self.failed(out, message, head_sent),
+            Err(message) => self.failed(h, out, message, head_sent),
         }
     }
 
