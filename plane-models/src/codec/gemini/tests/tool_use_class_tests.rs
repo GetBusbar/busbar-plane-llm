@@ -134,3 +134,31 @@ fn an_unreadable_tool_use_count_refuses_only_its_own_class() {
         "the refusal is recorded: {t:?}"
     );
 }
+
+/// AN OPENAI CALLER'S PROMPT CARRIES THE TOOL-USE TERM (reviewer 1, B1 on 160607). OpenAI Chat and
+/// Responses have no field for Gemini's tool-use prompt count, so the writers keep it inside the
+/// caller's `prompt_tokens` / `input_tokens` and the caller's arithmetic closes (prompt + output ==
+/// total). Caller-visible only: the ledger keeps input 18 and tool_use_prompt_tokens 32 apart.
+#[test]
+fn an_openai_caller_reads_the_tool_use_term_inside_its_prompt() {
+    let v: serde_json::Value = serde_json::from_str(RESP_GROUNDING).expect("parses");
+    let ir = Protocol::gemini()
+        .reader()
+        .read_response(crate::codec::test_host::HOST, &v)
+        .expect("read");
+    assert_eq!(ir.usage.input_tokens, 18, "the ledger is unchanged");
+    let chat = Protocol::openai()
+        .writer()
+        .try_write_response(crate::codec::test_host::HOST, &ir)
+        .expect("chat answer");
+    assert_eq!(chat["usage"]["prompt_tokens"], 50, "{chat}");
+    assert_eq!(chat["usage"]["completion_tokens"], 172, "{chat}");
+    assert_eq!(chat["usage"]["total_tokens"], 222, "{chat}");
+    let responses = Protocol::responses()
+        .writer()
+        .try_write_response(crate::codec::test_host::HOST, &ir)
+        .expect("responses answer");
+    assert_eq!(responses["usage"]["input_tokens"], 50, "{responses}");
+    assert_eq!(responses["usage"]["output_tokens"], 172, "{responses}");
+    assert_eq!(responses["usage"]["total_tokens"], 222, "{responses}");
+}
