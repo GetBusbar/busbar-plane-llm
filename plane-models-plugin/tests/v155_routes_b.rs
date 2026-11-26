@@ -507,9 +507,9 @@ fn openai_audio_routes_send_distinct_directives_to_gemini() {
         let parts = &sent["contents"][0]["parts"];
         assert_eq!(parts[0]["text"], directive);
         assert_eq!(parts[1]["text"], LEGACY_TRANSLATION);
-        assert_eq!(parts[2]["inline_data"]["mime_type"], "audio/mpeg");
+        assert_eq!(parts[2]["inlineData"]["mimeType"], "audio/mpeg");
         assert_eq!(
-            parts[2]["inline_data"]["data"],
+            parts[2]["inlineData"]["data"],
             "SUQzBAD//oBhdWRpb1xwcm9tcHRfY2FjaGVfb3B0aW9ucw=="
         );
 
