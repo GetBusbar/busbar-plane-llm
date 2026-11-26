@@ -297,12 +297,23 @@ fn openai_stream_total_refusal_persists_until_a_readable_total_arrives() {
             assert_eq!(usage["candidatesTokenCount"], output);
             assert!(usage.get("totalTokenCount").is_some_and(Value::is_null));
         }
+        // The refusal persists while no readable total has arrived ...
+        let before = translation.usage().expect("usage before the repair");
+        assert!(
+            !before.detail.refused_counts.is_empty(),
+            "the unreadable total stays refused: {before:?}"
+        );
         source["total_tokens"] = json!(input + output);
         let repaired = openai_usage_frame(&mut translation, source, true);
         assert_eq!(repaired["totalTokenCount"], input + output);
+        // ... and clears once one does: the counts were readable throughout, so the stated
+        // cumulative total supersedes the refusal (91e91b32 clears openai_total_refusal).
         let billed = translation.usage().unwrap();
         assert_eq!(billed.detail.usage_identity_note, None);
-        assert!(!billed.detail.refused_counts.is_empty());
+        assert!(
+            billed.detail.refused_counts.is_empty(),
+            "the readable total clears the refusal: {billed:?}"
+        );
     }
 }
 

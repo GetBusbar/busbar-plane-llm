@@ -2867,9 +2867,18 @@ fn native_live_frames_can_share_a_callback_larger_than_one_retained_frame() {
         } else {
             (vec![WORK_1.to_owned()], vec![p::UR_UNREADABLE])
         };
+        // The native fee rule (R13, fee_incurred): every caller answer that opened 2xx states the
+        // request fee once, whatever failed after it; one that never opened 2xx states none.
+        let status = failed.status.expect("the failed create answers its caller");
+        let fee = if (200..300).contains(&status) {
+            vec![("per_request".to_owned(), 1, 0, p::SRC_REPORTED)]
+        } else {
+            Vec::new()
+        };
         assert_eq!(
             (statement(&failed), failed.unread.clone()),
-            ((Vec::new(), runs), unread)
+            ((fee, runs), unread),
+            "named {named}, status {status}"
         );
         assert!(failed.body.len() < first.len());
     }
