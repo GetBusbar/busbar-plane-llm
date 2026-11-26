@@ -37,16 +37,25 @@ pub(super) fn settings() -> Vec<u8> {
     .expect("native settings are JSON")
 }
 
-/// The stored interaction the get, cancel and delete cells read (its creator's caller-scoped record).
+/// The stored interaction the get, cancel and delete cells read (its creator's caller-scoped public
+/// record, keyed by the provider id).
 const RECORD_KEY: &[u8] = b"ix/run-1";
+/// The creator's private intent row for the same run is keyed `in/` + this intent.
+const INTENT: &str = "intent-1";
 
-fn stored_record() -> Vec<u8> {
-    serde_json::to_vec(&json!({
+/// The run as its creator's first bind left it: the public record, or (`private`) the private intent
+/// row, content `bound`. Every later publication (a read's `final`, a delete's arm and tombstone)
+/// rechecks both rows in one conditional COMMIT, so an owner holds both, never the public one alone.
+fn stored_record(private: bool) -> Vec<u8> {
+    let mut row = json!({
         "v":2, "model":"gemini-2.5-pro", "upstream":"far-gemini", "wire_model":"gemini-2.5-pro",
         "account_namespace":"matrix", "pricing_mode":"standard", "work":WORK,
-        "id":"run-1", "intent":"intent-1", "state":"live"
-    }))
-    .unwrap()
+        "id":"run-1", "intent":INTENT, "state":"live"
+    });
+    if private {
+        row["content"] = json!("bound");
+    }
+    serde_json::to_vec(&row).unwrap()
 }
 
 /// The record callbacks a piece's answer stated that core has not answered yet.
@@ -56,6 +65,9 @@ pub(super) struct Callbacks {
     lookups: Vec<Vec<u8>>,
     /// The answer's conditional COMMIT: its check and its ops.
     commit: Option<(u32, Vec<u8>)>,
+    /// The answer's caller-scoped STOREs (key, value), in order: core writes them before it hands the
+    /// plane its next piece (a create's private intent row, once its work opened). Never answered.
+    stores: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 #[derive(Default, Debug)]
@@ -88,6 +100,12 @@ impl Intents {
             PlaneOut::Commit { check, ops } => {
                 self.callbacks.commit = Some((check, ops.rest().to_vec()));
             }
+            PlaneOut::Store {
+                flags: p::LK_CALLER,
+                key,
+                value,
+                ..
+            } => self.callbacks.stores.push((key.to_vec(), value.to_vec())),
             PlaneOut::RunUsage(busbar_ports::plane::RunUsage { run, .. }) => {
                 self.run = Some(run.to_owned())
             }
@@ -107,7 +125,10 @@ impl Store {
     pub(super) fn seeded(owns_record: bool) -> Store {
         let mut store = Store::default();
         if owns_record {
-            store.0.insert(RECORD_KEY.to_vec(), stored_record());
+            store.0.insert(RECORD_KEY.to_vec(), stored_record(false));
+            store
+                .0
+                .insert(format!("in/{INTENT}").into_bytes(), stored_record(true));
         }
         store
     }
@@ -125,6 +146,8 @@ impl Store {
 
     /// Core's answer to the open callbacks (its piece flags and bytes), or None when none is open.
     pub(super) fn answer(&mut self, open: &mut Callbacks) -> Result<Option<(u32, Reply)>, String> {
+        // Core applies a STORE as it reads the answer, before any LOOKUP or COMMIT the answer states.
+        self.0.extend(std::mem::take(&mut open.stores));
         let mut reply = Reply::new();
         if !open.lookups.is_empty() {
             if open.commit.is_some() {
