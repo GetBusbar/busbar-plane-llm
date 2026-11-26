@@ -749,10 +749,13 @@ impl ProtocolWriter for OpenAiWriter {
 
                 let cache_read = usage.cache_read_input_tokens.unwrap_or(0);
 
+                // A far end's tool-use prompt term rides inside the caller's prompt (Chat has no
+                // field for it; OPENAI_PROMPT_TOKEN_CLASSES).
                 let prompt_tokens = usage
                     .input_tokens
                     .saturating_add(cache_read)
-                    .saturating_add(usage.cache_creation_input_tokens.unwrap_or(0));
+                    .saturating_add(usage.cache_creation_input_tokens.unwrap_or(0))
+                    .saturating_add(usage.detail.tool_use_prompt_tokens.unwrap_or(0));
                 let completion_tokens = usage.output_tokens;
                 if prompt_tokens != 0
                     || completion_tokens != 0
@@ -760,9 +763,9 @@ impl ProtocolWriter for OpenAiWriter {
                 {
                     if let Some(obj) = chunk_obj.as_object_mut() {
                         let mut usage_obj = serde_json::json!({
-                            (PROMPT_TOKENS): usage.wire_total(&["input", "cache_read", "cache_write"], prompt_tokens),
+                            (PROMPT_TOKENS): usage.wire_total(crate::codec::ir::OPENAI_PROMPT_TOKEN_CLASSES, prompt_tokens),
                             (COMPLETION_TOKENS): usage.wire_count("output", completion_tokens),
-                            (keys::TOTAL_TOKENS): usage.wire_total(&["input", "output", "cache_read", "cache_write"], prompt_tokens.saturating_add(completion_tokens)),
+                            (keys::TOTAL_TOKENS): usage.wire_total(crate::codec::ir::OPENAI_TOTAL_TOKEN_CLASSES, prompt_tokens.saturating_add(completion_tokens)),
                         });
                         if usage.cache_read_input_tokens.is_some()
                             || usage
@@ -1101,12 +1104,15 @@ impl ProtocolWriter for OpenAiWriter {
             .usage
             .input_tokens
             .saturating_add(cache_read)
-            .saturating_add(resp.usage.cache_creation_input_tokens.unwrap_or(0));
+            .saturating_add(resp.usage.cache_creation_input_tokens.unwrap_or(0))
+            // A far end's tool-use prompt term rides inside the caller's prompt (Chat has no field
+            // for it; OPENAI_PROMPT_TOKEN_CLASSES).
+            .saturating_add(resp.usage.detail.tool_use_prompt_tokens.unwrap_or(0));
         let mut usage_map = serde_json::Map::new();
         usage_map.insert(
             PROMPT_TOKENS.to_string(),
             resp.usage
-                .wire_total(&["input", "cache_read", "cache_write"], prompt_tokens),
+                .wire_total(crate::codec::ir::OPENAI_PROMPT_TOKEN_CLASSES, prompt_tokens),
         );
         usage_map.insert(
             COMPLETION_TOKENS.to_string(),
@@ -1115,7 +1121,7 @@ impl ProtocolWriter for OpenAiWriter {
         usage_map.insert(
             keys::TOTAL_TOKENS.to_string(),
             resp.usage.wire_total(
-                &["input", "output", "cache_read", "cache_write"],
+                crate::codec::ir::OPENAI_TOTAL_TOKEN_CLASSES,
                 prompt_tokens.saturating_add(resp.usage.output_tokens),
             ),
         );

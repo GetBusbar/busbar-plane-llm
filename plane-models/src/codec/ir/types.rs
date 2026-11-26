@@ -1131,13 +1131,37 @@ pub struct IrUsage {
     pub detail: IrUsageDetail,
 }
 
-/// The Responses total includes separately measured tokens outside the four itemized classes.
+/// The Responses total includes separately measured tokens outside the four itemized classes, and
+/// the tool-use prompt term (a Responses caller has no field for it: [`OPENAI_PROMPT_TOKEN_CLASSES`]).
 pub(crate) const RESPONSES_TOTAL_TOKEN_CLASSES: &[&str] = &[
     "input",
     "output",
     "cache_read",
     "cache_write",
+    crate::codec::ir::open_class::TOOL_USE_PROMPT_TOKENS_CLASS,
     crate::codec::ir::open_class::UNITEMIZED_TOKENS_CLASS,
+];
+
+/// The classes an OpenAI caller's prompt count sums (Chat `prompt_tokens`, Responses and
+/// transcription `input_tokens`). OpenAI has no field for a far end's tool-use prompt term, so it
+/// stays inside the caller's prompt and prompt + output == total for the caller. This is
+/// caller-visible only: the ledger keeps `tool_use_prompt_tokens` its own class (A-33a; reviewer 1
+/// B1).
+pub(crate) const OPENAI_PROMPT_TOKEN_CLASSES: &[&str] = &[
+    "input",
+    "cache_read",
+    "cache_write",
+    crate::codec::ir::open_class::TOOL_USE_PROMPT_TOKENS_CLASS,
+];
+
+/// The itemized total an OpenAI Chat caller reads: its prompt ([`OPENAI_PROMPT_TOKEN_CLASSES`]) plus
+/// output.
+pub(crate) const OPENAI_TOTAL_TOKEN_CLASSES: &[&str] = &[
+    "input",
+    "output",
+    "cache_read",
+    "cache_write",
+    crate::codec::ir::open_class::TOOL_USE_PROMPT_TOKENS_CLASS,
 ];
 
 /// Refusals are independent so consecutive usage reports can resolve one count at a time.
@@ -1468,7 +1492,12 @@ impl IrUsage {
     /// [`IrUsage::wire_total`] as the number a writer writes (no tree).
     pub fn wire_total_out(&self, classes: &[&str], whole: u64) -> crate::codec::wire::NumOut {
         let refused = self.detail.token_count_refusals;
-        let itemized_total = classes == ["input", "output", "cache_read", "cache_write"];
+        // The itemized total, with or without the tool-use prompt term an OpenAI caller reads
+        // inside its prompt (OPENAI_TOTAL_TOKEN_CLASSES).
+        let itemized_total = classes
+            .iter()
+            .filter(|class| **class != crate::codec::ir::open_class::TOOL_USE_PROMPT_TOKENS_CLASS)
+            .eq(["input", "output", "cache_read", "cache_write"].iter());
         if itemized_total && self.detail.stated_token_total == StatedTokenTotal::Refused {
             return crate::codec::wire::NumOut::Null;
         }
@@ -1477,6 +1506,7 @@ impl IrUsage {
             "output" => refused.output,
             "cache_read" => refused.cache_read,
             "cache_write" => refused.cache_write,
+            crate::codec::ir::open_class::TOOL_USE_PROMPT_TOKENS_CLASS => refused.tool_use,
             crate::codec::ir::open_class::UNITEMIZED_TOKENS_CLASS => {
                 self.detail.stated_token_total == StatedTokenTotal::Refused
             }

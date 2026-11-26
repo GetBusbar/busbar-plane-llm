@@ -113,13 +113,22 @@ impl TranscriptionResp {
         {
             return serde_json::Value::Null;
         }
+        // A far end's tool-use prompt term rides inside the caller's input (OpenAI has no field for
+        // it; OPENAI_PROMPT_TOKEN_CLASSES), so input + output == total for the caller.
         crate::codec::usage_count::wire_known_token_sum(
             tokens,
-            &["input", "cache_read", "cache_write"],
+            crate::codec::ir::OPENAI_PROMPT_TOKEN_CLASSES,
             tokens
                 .input
                 .saturating_add(tokens.cache_read.unwrap_or(0))
-                .saturating_add(tokens.cache_creation.unwrap_or(0)),
+                .saturating_add(tokens.cache_creation.unwrap_or(0))
+                .saturating_add(
+                    tokens
+                        .open_units
+                        .get(crate::codec::ir::open_class::TOOL_USE_PROMPT_TOKENS_CLASS)
+                        .copied()
+                        .unwrap_or(0),
+                ),
         )
     }
 

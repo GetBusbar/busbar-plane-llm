@@ -287,10 +287,12 @@ fn an_absent_duration_is_still_not_a_billing() {
     assert_eq!(r.usage, None, "no seconds means no duration billing");
 }
 
-/// A GEMINI TRANSCRIPTION ECHOED TO AN OPENAI-SHAPED CALLER ADDS UP. The Gemini reader bills the
-/// uncached input (prompt - cached + toolUse), the cache read and the thinking-inclusive output; the
-/// OpenAI writer keeps cached tokens inside `input_tokens` (OpenAI's convention, as the chat writer's
+/// A GEMINI TRANSCRIPTION ECHOED TO AN OPENAI-SHAPED CALLER ADDS UP. The Gemini reader ledgers the
+/// uncached input (prompt - cached, the 1.5.5 count), the cache read, the thinking-inclusive output
+/// and the tool-use term as its own class (A-33a). The OpenAI writer keeps cached tokens and the
+/// tool-use term inside `input_tokens` (OpenAI has no other field for either, as the chat writer's
 /// `prompt_tokens`), so `input_tokens + output_tokens == total_tokens`. 23 = prompt 20 + toolUse 3.
+/// This is caller-visible only: the ledger keeps input 12, cache 8, tool_use_prompt_tokens 3.
 #[test]
 fn gemini_transcription_echo_to_openai_counts_cached_inside_input_tokens() {
     let wire = br#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":5,"thoughtsTokenCount":40,"cachedContentTokenCount":8,"toolUsePromptTokenCount":3,"totalTokenCount":68}}"#;

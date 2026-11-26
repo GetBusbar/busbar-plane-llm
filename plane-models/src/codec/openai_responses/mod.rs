@@ -463,13 +463,16 @@ fn synthesize_item_id(
 fn build_responses_usage(usage: &crate::codec::ir::IrUsage) -> Value {
     let cache_read = usage.cache_read_input_tokens.unwrap_or(0);
     let cache_write = usage.cache_creation_input_tokens.unwrap_or(0);
+    // A far end's tool-use prompt term rides inside the caller's input (Responses has no field for
+    // it; OPENAI_PROMPT_TOKEN_CLASSES).
     let input_total = usage
         .input_tokens
         .saturating_add(cache_read)
-        .saturating_add(cache_write);
+        .saturating_add(cache_write)
+        .saturating_add(usage.detail.tool_use_prompt_tokens.unwrap_or(0));
     let total = input_total.saturating_add(usage.output_tokens);
     let mut wire = json!({
-        (keys::INPUT_TOKENS): wire_total(usage, &["input", "cache_read", "cache_write"], input_total),
+        (keys::INPUT_TOKENS): wire_total(usage, crate::codec::ir::OPENAI_PROMPT_TOKEN_CLASSES, input_total),
         (INPUT_TOKENS_DETAILS): {
             (keys::CACHED_TOKENS): wire_count(usage, "cache_read", cache_read),
             (keys::CACHE_WRITE_TOKENS): wire_count(usage, "cache_write", cache_write),
