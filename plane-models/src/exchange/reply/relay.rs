@@ -18,6 +18,7 @@ mod root_usage;
 
 use super::wire;
 use crate::codec::ir::proto_stream::StreamTranslate;
+use crate::codec::proto_codec::{PROTO_GEMINI, PROTO_OPENAI};
 use crate::codec::usage_tail::StopKeyScanner;
 use crate::codec::DECLS;
 use crate::exchange::decl;
@@ -247,7 +248,7 @@ impl Relay {
         relay.chat_usage = operation == crate::sdk::operation::OpVerb::CHAT;
         relay.image_usage = operation == crate::sdk::operation::OpVerb::IMAGE;
         relay.openai_embeddings =
-            relay.ingress == "openai" && operation == crate::sdk::operation::OpVerb::EMBEDDINGS;
+            relay.ingress == PROTO_OPENAI && operation == crate::sdk::operation::OpVerb::EMBEDDINGS;
         relay
     }
 
@@ -520,8 +521,11 @@ impl Relay {
                 // dialect): the answer was interrupted and its final report never came. TRUNCATED, also
                 // beside the rows it read (they stand as stated), never UNREADABLE.
                 unread = Some(super::Unread::Truncated);
-            } else if usage.is_none() {
+            } else if usage.as_ref().is_none_or(reads_nothing) {
                 // It ended and carried no usage: stated, never estimated. No mark after its terminal else.
+                // A Chat finish frame naming no usage is read as an empty report (the far end stated
+                // nothing): it reads nothing, so it is the same unread answer, never a silent zero. A
+                // usage block the far end did send reads its zero counts and is not marked (l3).
                 unread = Some(super::Unread::Absent);
             }
             usage
@@ -889,7 +893,7 @@ impl Relay {
 
     fn ambiguous_gemini_chat_usage(&self) -> bool {
         self.chat_usage
-            && self.ingress == "gemini"
+            && self.ingress == PROTO_GEMINI
             && self
                 .root_usage
                 .as_ref()
@@ -900,7 +904,7 @@ impl Relay {
     /// still establish uniqueness without materializing unrelated fields.
     fn ambiguous_retained_gemini_usage(&self) -> bool {
         if !self.chat_usage
-            || self.ingress != "gemini"
+            || self.ingress != PROTO_GEMINI
             || self.nonstream_buf_truncated
             || !self
                 .root_usage

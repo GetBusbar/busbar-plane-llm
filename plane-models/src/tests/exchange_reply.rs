@@ -4151,6 +4151,8 @@ mod rehomed_metering {
         }
     }
 
+    // `"tool_use"` (quoted) is a tool_use block or stop reason; the bare word also matches the
+    // `server_tool_use` usage member every Anthropic message_start carries.
     #[test]
     fn chat_tool_translation_failure_preserves_same_frame_and_later_settlement() {
         let (arrived, lane) = ask("anthropic", "openai", true);
@@ -4190,7 +4192,7 @@ mod rehomed_metering {
             let text = read.text();
             assert_eq!(text.matches("event: error\n").count(), 1, "{text}");
             assert!(
-                !text.contains("tool_use") && !text.contains("message_stop"),
+                !text.contains("\"tool_use\"") && !text.contains("message_stop"),
                 "{text}"
             );
         }
@@ -4215,12 +4217,13 @@ mod rehomed_metering {
             let text = read.text();
             assert_eq!(text.matches("event: error\n").count(), 1, "{text}");
             assert!(
-                !text.contains("tool_use") && !text.contains("message_stop"),
+                !text.contains("\"tool_use\"") && !text.contains("message_stop"),
                 "{text}"
             );
         }
     }
 
+    // Quoted `"tool_use"`, as above: never the `server_tool_use` usage member.
     #[test]
     fn unfinished_chat_tools_are_discarded_on_eof_upstream_error_and_cut() {
         let (arrived, lane) = ask("anthropic", "openai", true);
@@ -4234,11 +4237,11 @@ mod rehomed_metering {
             Some(Fault::Transient("stream-translate-abort"))
         );
         assert_eq!(eof.tokens(), (7, 3));
-        assert!(!eof.text().contains("tool_use"));
+        assert!(!eof.text().contains("\"tool_use\""));
         let cut = answer(&ctx, 200, SSE_HEAD, &[&pending], true);
         assert_eq!(cut.end().fault, Some(Fault::Transient("mid-stream")));
         assert_eq!(cut.tokens(), (7, 3));
-        assert!(!cut.text().contains("tool_use"));
+        assert!(!cut.text().contains("\"tool_use\""));
         let error = data_frames(&[
             r#"{"error":{"type":"server_error","message":"upstream failed"}}"#,
             "[DONE]",
@@ -4249,7 +4252,7 @@ mod rehomed_metering {
             Some(Fault::Transient("stream-terminal-error"))
         );
         assert_eq!(failed.tokens(), (0, 0));
-        assert!(!failed.text().contains("tool_use"));
+        assert!(!failed.text().contains("\"tool_use\""));
     }
 
     #[test]
@@ -6141,9 +6144,24 @@ fn responses_content_parse_failure_keeps_observation_without_billing_abort() {
     let nested = br#"{"status":"completed","output":"unreadable content","metadata":{"usage":{"input_tokens":999,"output_tokens":888}}}"#;
     let no_report = whole::translate(HOST, &ctx("openai", "responses", false, false), 200, nested);
     assert_eq!(no_report.end, WholeEnd::NotTranslatable);
+    // RULING N1 (PT1 queue, PLT-LLM): an off-structure usage is unread, never read. The non-array
+    // `output` is refused as a hosted-tool quantity (2a03aaf3): the recovered usage is that one
+    // refusal and no count, and the nested `metadata.usage` 999/888 is never stated.
+    let unread = crate::exchange::reply::wire::token_usage_of(&no_report.usage)
+        .expect("the off-structure answer states its one refusal");
     assert_eq!(
-        no_report.usage, None,
-        "recovery uses only structurally located provider usage"
+        unread.refused_counts,
+        vec!["Responses hosted-tool quantity is malformed or inconsistent".to_owned()],
+        "exactly one unread mark: recovery uses only structurally located provider usage"
+    );
+    assert_eq!((unread.input, unread.output), (0, 0));
+    assert!(unread.exact_counts.as_ref().is_none_or(|c| c.is_empty()));
+    assert_eq!((unread.cache_read, unread.cache_creation), (None, None));
+    assert!(unread.open_units.is_empty() && unread.residual_units.is_empty());
+    let stated = format!("{:?}", no_report.usage);
+    assert!(
+        !stated.contains("999") && !stated.contains("888"),
+        "{stated}"
     );
 
     let arrived = arrival("openai", false);
@@ -6163,6 +6181,14 @@ fn responses_content_parse_failure_keeps_observation_without_billing_abort() {
         Units::default(),
         "recovered usage is not a billable delivery"
     );
+    assert!(crate::plane::units_empty(&end.units));
+    assert_eq!(reply.cut(HOST, &reply_ctx, false).units, Units::default());
+
+    // Nothing is billed for the off-structure answer either: no unit, no 999/888.
+    let mut reply = Reply::new(HOST, &reply_ctx, 200, JSON_HEAD);
+    let end = reply.feed(HOST, &reply_ctx, nested, true, AT);
+    assert_eq!(end.head.unwrap().status, 500);
+    assert_eq!(end.units, Units::default(), "an unread usage bills nothing");
     assert!(crate::plane::units_empty(&end.units));
     assert_eq!(reply.cut(HOST, &reply_ctx, false).units, Units::default());
 }

@@ -266,7 +266,12 @@ fn openai_usage_frame(
     let body = json!({"id": "chatcmpl-x", "object": "chat.completion.chunk",
         "model": "m", "choices": choices, "usage": usage});
     let frame = format!("data: {body}\n\n");
-    let frames = translation.feed(crate::codec::test_host::HOST, frame.as_bytes());
+    let mut frames = translation.feed(crate::codec::test_host::HOST, frame.as_bytes());
+    if terminal {
+        // A Gemini caller's terminal usage is folded and written once, at the stream's end
+        // (`StreamFraming::folds_terminal_usage`), as every live stream reaches it.
+        frames.extend(translation.finish(crate::codec::test_host::HOST));
+    }
     std::str::from_utf8(&frames)
         .expect("UTF-8 SSE")
         .lines()

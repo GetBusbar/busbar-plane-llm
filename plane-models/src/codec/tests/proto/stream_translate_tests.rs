@@ -988,9 +988,10 @@ fn a2_cross_protocol_cache_creation_included_in_prompt_total() {
     assert_eq!(ir.usage.billable_tokens(), 76);
 }
 
-/// (f) UNDERFLOW edge case: a hostile/odd upstream where cached > prompt must NOT underflow.
+/// (f) UNDERFLOW edge case: a hostile/odd upstream where cached > prompt must NOT underflow, and an
+/// OpenAI Chat answer stating more cached reads than its prompt has its input side refused.
 #[test]
-fn a2_cached_exceeds_prompt_saturates_to_zero() {
+fn a2_cached_exceeds_prompt_never_underflows_and_refuses_the_chat_input_side() {
     use crate::common::tree::json;
 
     let p = protocol_for("openai").unwrap();
@@ -1006,7 +1007,21 @@ fn a2_cached_exceeds_prompt_saturates_to_zero() {
         ir.usage.input_tokens, 0,
         "saturating_sub clamps to 0, no underflow"
     );
-    assert_eq!(ir.usage.cache_read_input_tokens, Some(50));
+    // Cached reads above the stated prompt are a provider accounting error: the input side is
+    // refused, never ledgered as more cache reads than the prompt (4fbce153,
+    // openai_cache_reads_plus_writes_over_total_refuse).
+    assert_eq!(ir.usage.cache_read_input_tokens, None);
+    assert!(ir.usage.detail.token_count_refusals.input);
+    assert!(ir.usage.detail.token_count_refusals.cache_read);
+    assert!(
+        ir.usage
+            .detail
+            .refused_counts
+            .iter()
+            .any(|r| r.contains("cached + cache-write tokens exceed the prompt total")),
+        "{:?}",
+        ir.usage.detail.refused_counts
+    );
 
     let pg = protocol_for("gemini").unwrap();
     let gnative = native_response_with_usage(
@@ -5373,9 +5388,21 @@ fn standalone_gemini_usage_reaches_responses_cohere_and_bedrock_at_the_terminal(
         let frames = decode_wire_frames(dialect == "bedrock", &t.finish(host));
         let usage = match dialect {
             "responses" => {
-                assert_eq!(frames.len(), 1, "{frames:?}");
-                assert_eq!(frames[0].0, "response.completed");
-                &frames[0].1["response"]["usage"]
+                // A Gemini far end may still revise citations on earlier text, so the Responses
+                // text part is finalized at the terminal (ca778a13), right before its one
+                // `response.completed`.
+                let names: Vec<&str> = frames.iter().map(|(event, _)| event.as_str()).collect();
+                assert_eq!(
+                    names,
+                    [
+                        "response.output_text.done",
+                        "response.content_part.done",
+                        "response.output_item.done",
+                        "response.completed",
+                    ],
+                    "{frames:?}"
+                );
+                &frames[3].1["response"]["usage"]
             }
             "cohere" => {
                 assert_eq!(frames.len(), 1, "{frames:?}");

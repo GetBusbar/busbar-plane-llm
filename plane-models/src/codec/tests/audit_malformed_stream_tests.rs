@@ -24,12 +24,17 @@ fn malformed_sse_aborts_before_later_content_and_success() {
             b"data: {broken\n\n".to_vec()
         };
         input.extend_from_slice(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"must not appear\"},\"finish_reason\":\"stop\"}]}\n\n");
-        assert!(stream.feed(HOST, &input).is_empty());
-        assert!(stream.aborted());
+        // A malformed OpenAI Chat frame is the caller's terminal failure at once; the far end
+        // stays open only for its usage (0de204de, fail_chat_stream).
+        let failed = String::from_utf8(stream.feed(HOST, &input)).unwrap();
+        assert_eq!(failed.matches("event: error\n").count(), 1, "{failed}");
+        assert!(!failed.contains("message_stop"), "{failed}");
+        assert!(!failed.contains("must not appear"), "{failed}");
+        assert!(stream.local_encoding_failure());
         assert!(stream.buf.is_empty());
         assert!(stream.feed(HOST, b"data: {}\n\n").is_empty());
         let tail = String::from_utf8(stream.finish(HOST)).unwrap();
-        assert!(tail.contains("error"), "{tail}");
+        assert!(!tail.contains("event: error"), "one terminal only: {tail}");
         assert!(!tail.contains("message_stop"), "{tail}");
         assert!(!tail.contains("must not appear"), "{tail}");
     }

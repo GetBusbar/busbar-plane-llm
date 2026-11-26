@@ -36,7 +36,7 @@ fn shaping() -> Shaping {
 
 const CHAT: &str = r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
 const MESSAGES: &str =
-    r#"{"model":"m","max_tokens":5,"messages":[{"role":"user","content":"hi"}]}"#;
+    r#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
 
 fn far(target: &str, body: &str, caller_ua: Option<&'static str>, member: &str) -> FarRequest {
     let mut h: Vec<(&[u8], &[u8])> =

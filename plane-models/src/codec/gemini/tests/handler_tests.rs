@@ -712,7 +712,9 @@ fn gemini_speech_joins_pcm_with_equivalent_mime_parameters_and_writes_foreign_au
 
 #[test]
 fn gemini_speech_preserves_single_audio_base64_and_describes_pcm() {
-    for (mime, expected) in [
+    // The OpenAI label: Gemini's 24 kHz 16-bit mono PCM is OpenAI's own `pcm` format and reads as
+    // `audio/pcm` (changed on purpose in 6a9bfbfc, XD-LLM-CELLS-3); every other blob keeps its type.
+    for (mime, expected, openai_type) in [
         (
             "audio/L16",
             Some(PcmParams {
@@ -720,6 +722,7 @@ fn gemini_speech_preserves_single_audio_base64_and_describes_pcm() {
                 channels: 1,
                 bit_depth: 16,
             }),
+            "audio/pcm",
         ),
         (
             "audio/pcm;rate=16000;channels=2;bit_depth=24",
@@ -728,8 +731,9 @@ fn gemini_speech_preserves_single_audio_base64_and_describes_pcm() {
                 channels: 2,
                 bit_depth: 24,
             }),
+            "audio/pcm;rate=16000;channels=2;bit_depth=24",
         ),
-        ("audio/wav", None),
+        ("audio/wav", None, "audio/wav"),
     ] {
         let body = json!({"candidates":[{"content":{"parts":[
             {"inlineData":{"mimeType":mime,"data":"AAE="}}
@@ -741,7 +745,7 @@ fn gemini_speech_preserves_single_audio_base64_and_describes_pcm() {
         assert!(matches!(&audio.payload, MediaPayload::B64(data) if data == "AAE="));
         let openai = crate::codec::leaf_codec::speech_write_response("openai", &response);
         assert_eq!(openai.bytes.as_ref(), [0, 1]);
-        assert_eq!(openai.content_type.to_str().unwrap(), mime);
+        assert_eq!(openai.content_type.to_str().unwrap(), openai_type);
     }
 }
 

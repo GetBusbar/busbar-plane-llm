@@ -690,7 +690,7 @@ impl Llm {
                 "no webhook receiver is served here",
                 0,
             )
-        } else if req.auth != plane::CALLER_SIGNED {
+        } else if !webhook_sender_admitted(req) {
             refuse::render(
                 host,
                 WEBHOOK_DIALECT,
@@ -1830,3 +1830,10 @@ pub(crate) fn refusal_of(bytes: &[u8]) -> Result<Refusal<'_>, Fail> {
 #[cfg(test)]
 #[path = "tests/plane_tests.rs"]
 mod tests;
+
+/// Whether core admitted this request as a signed sender, the only caller the OpenAI webhook
+/// receiver serves (every other `PlaneReq.auth` is the one 401): exactly `CALLER_SIGNED`, never a bit
+/// test, so no other class number and no mix that holds its bits passes for a signature.
+fn webhook_sender_admitted(req: &PlaneReq<'_>) -> bool {
+    req.auth == plane::CALLER_SIGNED
+}

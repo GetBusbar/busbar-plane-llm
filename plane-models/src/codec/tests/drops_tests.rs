@@ -812,6 +812,40 @@ fn every_section_e_path_is_named_by_the_drop_walk() {
     );
 }
 
+/// The Cohere citation `content_index` left section E when 47889e2c ("Preserve Cohere citation
+/// groups and visible source spans") began carrying it: the walk must not name it as a drop, while
+/// its uncarried sibling `tool_output` stays named.
+#[test]
+fn the_cohere_citation_content_index_crosses_and_its_tool_output_sibling_does_not() {
+    for (direction, carried_path, dropped_path) in [
+        (
+            "response",
+            "message.citations[].content_index",
+            "message.citations[].sources[].type=tool.tool_output",
+        ),
+        (
+            "stream",
+            "type=citation-start.delta.message.citations.content_index",
+            "type=citation-start.delta.message.citations.sources[].type=tool.tool_output",
+        ),
+    ] {
+        let carried = crate::codec::proto_codec::with_reader("cohere", |r| match direction {
+            "response" => r.grammar().response_carried,
+            _ => r.grammar().stream_carried,
+        })
+        .flatten()
+        .unwrap_or_else(|| panic!("cohere {direction}: no answer map"));
+        assert!(
+            !carried.names_path(carried_path),
+            "cohere {direction} {carried_path} is carried, never named as a drop"
+        );
+        assert!(
+            carried.names_path(dropped_path),
+            "cohere {direction} {dropped_path} is still named as a drop"
+        );
+    }
+}
+
 #[test]
 fn the_answer_walk_names_only_true_drops_over_the_golden_corpus() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/codec/tests/proto/golden");

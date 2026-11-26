@@ -66,6 +66,10 @@ fn test_openai_read_fanout_text() {
                             ]
                             .into()
                         ),
+                        // A Chat report's `prompt_tokens` is its inclusive prompt (91e91b32).
+                        openai_prompt: crate::codec::ir::OpenAiPromptReport::Inclusive(Some(
+                            busbar_contract::Count::parse("10").unwrap()
+                        )),
                         ..Default::default()
                     },
                 },

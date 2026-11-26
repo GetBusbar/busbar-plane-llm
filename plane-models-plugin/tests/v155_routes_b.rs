@@ -499,7 +499,9 @@ fn openai_audio_routes_send_distinct_directives_to_gemini() {
         );
         let sent: Value = serde_json::from_slice(&sent_to(
             &attempt,
-            "/v1beta/models/gemini-audio:generateContent",
+            // The plane writes every reserved byte of a far end's path as `%XX`, `:` included, as
+            // 1.5.5 did (exchange_attempt pins it; vendor_spec reads the document's path decoded).
+            "/v1beta/models/gemini-audio%3AgenerateContent",
         ))
         .expect("JSON");
         let parts = &sent["contents"][0]["parts"];

@@ -1680,7 +1680,13 @@ fn final_cr_failed_generation_reaches_core_with_its_usage_in_one_or_two_callback
             let answer = if split {
                 let opened = flight.piece(p::FROM_UPSTREAM, p::P_BODY, event);
                 assert_eq!(opened.status, Some(200));
-                assert!(opened.body.is_empty() && !opened.ended);
+                if call.route == route::CHAT {
+                    assert!(opened.body.is_empty() && !opened.ended, "{opened:?}");
+                } else {
+                    // A same-protocol stream reaches the caller piece for piece, an unfinished
+                    // frame too (C62, aa9c9869); its end is still the far end's END.
+                    assert!(opened.body == event && !opened.ended, "{opened:?}");
+                }
                 opened.and(flight.piece(p::FROM_UPSTREAM, p::P_END, &[]))
             } else {
                 flight.piece(p::FROM_UPSTREAM, p::P_BODY | p::P_END, event)

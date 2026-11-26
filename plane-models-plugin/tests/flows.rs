@@ -24,7 +24,7 @@ use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::fake_needs::FakeNeeds;
 use busbar_plugin_test::suites::harness::Harness;
 use busbar_ports::codec::plane::{encode_catalog, encode_refusal, encode_upstream_head};
-use busbar_ports::plane::{PlaneIn, PlaneOut, PlanePort, PlaneSession, TargetIn};
+use busbar_ports::plane::{route_who, PlaneIn, PlaneOut, PlanePort, PlaneSession, TargetIn};
 use busbar_ports::{FactRef, PortError};
 use serde_json::Value;
 
@@ -1566,7 +1566,7 @@ fn the_openai_webhook_receiver_serves_nothing_until_switched_on_and_refuses_what
     let flight = Flight::open_as(
         &off,
         route::WEBHOOK,
-        p::CALLER_SIGNED,
+        route_who::SIGNED_INGRESS,
         "POST",
         "/v1/llm/webhooks/openai",
         JSON,
@@ -1578,7 +1578,7 @@ fn the_openai_webhook_receiver_serves_nothing_until_switched_on_and_refuses_what
     let flight = Flight::open_as(
         &on,
         route::WEBHOOK,
-        p::CALLER_SIGNED,
+        route_who::SIGNED_INGRESS,
         "POST",
         "/v1/llm/webhooks/openai",
         JSON,
@@ -1592,6 +1592,9 @@ fn the_openai_webhook_receiver_serves_nothing_until_switched_on_and_refuses_what
 /// webhook-timestamp, webhook-signature over id.timestamp.body); core verifies that signature over the
 /// exact body and claims the webhook-id against replay before the plane sees a byte. The plane serves
 /// a delivery only when core says it admitted this request as a signed sender (CALLER_SIGNED).
+/// These flows drive the host plane port, so `PlaneIn.auth` is core's own admission class
+/// (`busbar_ports::plane::route_who`); the loader hands the plane the caller class (`PlaneReq.auth`,
+/// CALLER_*), SIGNED_INGRESS as CALLER_SIGNED (engine 37431ef0ba, ruling RED-FIRST-E01-P2-ROUTES).
 const DELIVERY: &[u8] =
     br#"{"id":"evt_1","type":"response.completed","created_at":1719000000,"data":{"id":"resp_abc"}}"#;
 
@@ -1606,7 +1609,7 @@ fn an_openai_webhook_delivery_core_verified_as_signed_is_acknowledged() {
         let flight = Flight::open_as(
             &on,
             route::WEBHOOK,
-            p::CALLER_SIGNED,
+            route_who::SIGNED_INGRESS,
             "POST",
             "/v1/llm/webhooks/openai",
             JSON,
@@ -1627,16 +1630,20 @@ fn an_openai_webhook_delivery_core_did_not_verify_as_signed_is_refused_401_and_n
 {
     let on = port(br#"{"format": 2, "webhooks": {"openai_responses": true}}"#);
     for auth in [
+        // Every admission core runs a request under but a signed sender: the plane is told nobody (0),
+        // CALLER_HOLDER (principal, ticket, operator), CALLER_ANYONE (optional) or CALLER_PUBLIC
+        // (public), so every caller class the plane can be told but CALLER_SIGNED is refused.
         0,
-        CALLER_HOLDER,
-        p::CALLER_ANYONE,
-        // Never a signed sender: the old mask bits (4, 8, 16, 32) and anything but CALLER_SIGNED
-        // exactly; 16 was the retired signed-ingress bit and must not pass for a signature now.
-        4,
-        8,
-        16,
-        32,
-        CALLER_HOLDER | p::CALLER_SIGNED | 16,
+        route_who::PRINCIPAL,
+        route_who::OPTIONAL,
+        route_who::PUBLIC,
+        route_who::TICKET,
+        route_who::OPERATOR,
+        route_who::PRINCIPAL | route_who::TICKET,
+        route_who::PRINCIPAL | route_who::OPERATOR,
+        // The plane's own class number stated where core's admission belongs is no signature.
+        p::CALLER_SIGNED,
+        CALLER_HOLDER | p::CALLER_SIGNED,
     ] {
         let flight = Flight::open_as(
             &on,
