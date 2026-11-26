@@ -424,7 +424,31 @@ fn special_cell(outcome: &str, ingress: &str, egress: &str) -> Result<(), String
             if input != 18 {
                 return Err(format!("billed input {input}, not the 1.5.5 count 18"));
             }
-            expect("gemini answer", &out, "toolUsePromptTokenCount")
+            let ledgered = protocol_for(egress)
+                .ok_or("egress dialect not registered")?
+                .reader()
+                .read_response(HOST, &answer)
+                .map_err(|e| format!("{egress} answer refused: {e:?}"))?
+                .usage
+                .to_token_usage()
+                .exact_counts
+                .and_then(|exact| exact.get("tool_use_prompt_tokens").copied());
+            if ledgered != Some(busbar_contract::Count::from(32_u64)) {
+                return Err(format!(
+                    "ledgered tool_use_prompt_tokens {ledgered:?}, not 32"
+                ));
+            }
+            // The count the ingress dialect writes back: Gemini states it beside the prompt.
+            let written: serde_json::Value = serde_json::from_str(&out)
+                .map_err(|e| format!("{ingress} answer is not JSON: {e}"))?;
+            let stated = match ingress {
+                "gemini" => written["usageMetadata"]["toolUsePromptTokenCount"].clone(),
+                other => return Err(format!("no written tool-use count for {other}")),
+            };
+            if stated != 32 {
+                return Err(format!("{ingress} answer states tool-use {stated}, not 32"));
+            }
+            Ok(())
         }
         // A URL citation on the answer's text survives the answer seam.
         "ok_citation" => {
