@@ -246,6 +246,10 @@ EOF
 tp_nginx subject "$nconf"
 tp_wait_http "http://127.0.0.1:$PROXY/" 30 "$TP_NGINX_LAST" || tp_die "the harness proxy did not come up"
 leg subject "http://127.0.0.1:$PROXY/v1"
+# the gate's report: pytest's own counts of the subject's run and the state of both controls
+tp_report openai/openai-python v3.56.0 de5720ee96e6b8da24a4b6116e92bb24adda70fd \
+  "$subject_P" "$subject_F" "$subject_S" "$subject_T" \
+  "$(tp_control_state "$control_P" "$control_F" "$control_T")" "$(tp_negative_state "$negative_P" "$negative_F" "$negative_T")"
 docker logs "tp-engine-openai-$DATA" > "$CONFORMANCE_OUT/engine.log" 2>&1 || true
 docker logs "tp-engine-responses-$RESPONSES_DATA" > "$CONFORMANCE_OUT/engine-responses.log" 2>&1 || true
 if grep -rqF -e "$KEY" -e "$RESPONSES_KEY" "$CONFORMANCE_OUT"/*.log 2> /dev/null; then tp_die "a caller key appears in a log"; fi

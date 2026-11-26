@@ -33,7 +33,8 @@ $TP_POOLS"
 key=$(tp_mint "$admin" '{"name":"browser","group":"conformance","allowed_pools":["weather"]}')
 [[ -n $key ]] || tp_die "no fixture caller key"
 
-for protocol in ag-ui ui-message-stream; do
+check() { # check <protocol>: one browser protocol, preflight then keyed stream; any failed step ends it non-zero
+  local protocol=$1 url headers status body response
   url="http://127.0.0.1:$data/v1/$protocol/weather"
   headers="$TP_W/$protocol.headers"
   status=$(curl -sS -o /dev/null -D "$headers" -w '%{http_code}' -X OPTIONS -H "Origin: $TP_BROWSER_ORIGIN" \
@@ -64,6 +65,19 @@ for protocol in ag-ui ui-message-stream; do
     sed -n '/^data: \[DONE\]/!s/^data: //p' "$response" | jq -es '
       first.type == "start" and last.type == "finish" and any(.[]; .type == "text-delta" and .delta == "Sunny")' >/dev/null
   fi
+}
+# This suite is the plane's own (no third-party judge): each protocol is one case, passed when every check of its
+# subshell held. The tally is the case results themselves, never an assumed count.
+passed=0; failed=0
+for protocol in ag-ui ui-message-stream; do
+  set +e; ( set -e; check "$protocol" ); rc=$?; set -e
+  if [ "$rc" -eq 0 ]; then passed=$((passed + 1)); else failed=$((failed + 1)); echo "browser-streams: $protocol failed (exit $rc)" >&2; fi
 done
-tp_result subject 2 0 2 "$TP_W"
-tp_verdict pass true "Both preflights and authenticated model streams matched"
+tp_result subject "$passed" "$failed" "$((passed + failed))" "$TP_W"
+tp_report busbar-plane-llm/browser-streams 1 "$(git -C "$here" rev-parse HEAD 2> /dev/null || echo unknown)" "$passed" "$failed" 0 "$((passed + failed))" not-run not-run
+if [ "$failed" -eq 0 ]; then
+  tp_verdict pass true "Both preflights and authenticated model streams matched"
+else
+  tp_verdict fail true "$failed of $((passed + failed)) browser protocols failed"
+  exit 1
+fi

@@ -54,6 +54,9 @@ $TP_POOLS"
 KEY=$(tp_mint "$ADMIN" "{\"name\":\"conformance\",\"group\":\"conformance\",\"allowed_pools\":[$TP_GRANT]}")
 [ -n "$KEY" ] || tp_die "the admin API minted no caller key"
 leg subject "http://127.0.0.1:$DATA" "$KEY"
+# the gate's report: pytest's own counts of the subject's run; the suite has no control leg (header), so it is not-run
+tp_report cohere-ai/cohere-python 7.3.3 9e042ec65c7b9620b6b0566e55d129649d165b8a \
+  "$subject_P" "$subject_F" "$subject_S" "$subject_T" not-run "$(tp_negative_state "$negative_P" "$negative_F" "$negative_T")"
 docker logs "tp-engine-cohere-$DATA" > "$CONFORMANCE_OUT/engine.log" 2>&1 || true
 if grep -rqF "$KEY" "$CONFORMANCE_OUT"/*.log 2> /dev/null; then tp_die "the caller key appears in a log"; fi
 

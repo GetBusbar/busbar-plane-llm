@@ -37,9 +37,9 @@ sd="$TP_W/steady"; mkdir -p "$sd"
 cp "$SDK/scripts/mock-lock.json" "$sd/package-lock.json"
 echo '{"dependencies":{"@stdy/cli":"0.22.2"}}' > "$sd/package.json"
 # Steady's packages come through the Artifact Registry npmjs pull-through repository (busbar-release
-# ci/instruments/registry.sh in the policy checkout P), registry.npmjs.org last; npm checks the lockfile integrity
+# conformance/instruments/registry.sh in the policy checkout P), registry.npmjs.org last; npm checks the lockfile integrity
 # whatever served them. The token's .npmrc lives outside the evidence directory and is gone before the judge runs.
-. "$P/ci/instruments/registry.sh"
+tp_registry
 NR=$(mktemp -d); ar_npmrc "$NR"; rc=0
 ( cd "$sd" && npm ci --ignore-scripts --no-audit --no-fund --loglevel=error ) || rc=$?
 rm -f "$NR/.npmrc"; rmdir "$NR"
@@ -122,6 +122,10 @@ EOF
 tp_nginx subject "$nconf"
 tp_wait_http "http://127.0.0.1:$PROXY/" 30 "$TP_NGINX_LAST" || tp_die "the harness proxy did not come up"
 leg subject "http://127.0.0.1:$PROXY"
+# the gate's report: pytest's own counts of the subject's run and the state of both controls
+tp_report anthropics/anthropic-sdk-python v2.11.0 bf5a883fbb7b31eedeed348c9056a61e8574ff90 \
+  "$subject_P" "$subject_F" "$subject_S" "$subject_T" \
+  "$(tp_control_state "$control_P" "$control_F" "$control_T")" "$(tp_negative_state "$negative_P" "$negative_F" "$negative_T")"
 docker logs "tp-engine-anthropic-$DATA" > "$CONFORMANCE_OUT/engine.log" 2>&1 || true
 if grep -rqF "$KEY" "$CONFORMANCE_OUT"/*.log 2> /dev/null; then tp_die "the caller key appears in a log"; fi
 

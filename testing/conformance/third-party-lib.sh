@@ -13,7 +13,9 @@
 # Secrets (admin token, signing key, caller key) are made here, kept in mode-600 files, never printed.
 set -euo pipefail
 
-TP_HOME="${TP_HOME:?TP_HOME: the staged judges directory (the conformance harness sets it)}"
+# The gate (busbar-conformance gate) runs a row with P and the staged instruments under /opt/busbar-conformance and
+# sets no TP_HOME; the product driver sets TP_HOME and TP_INSTRUMENTS to that same staged directory.
+TP_HOME="${TP_HOME:-${TP_INSTRUMENTS:-/opt/busbar-conformance}}"
 TP_PORT_BASE="${TP_PORT_BASE:-18480}"
 TP_ENGINE_IMAGE="${TP_ENGINE_IMAGE:-ubuntu:24.04}"
 TP_NGINX_IMAGE="${TP_NGINX_IMAGE:-nginx:stable}"
@@ -177,6 +179,39 @@ tp_result() { # tp_result <leg> <passed> <failed> <total> <log>: one line per le
   printf 'JUDGE\t%s\t%s\tpassed=%s\tfailed=%s\ttotal=%s\tlog=%s\n' "$TP_SUITE" "$1" "$2" "$3" "$4" "$5" | tee -a "$CONFORMANCE_OUT/result.tsv"
 }
 
+tp_registry() { # sources the Artifact Registry helpers (ar_token, ar_npmrc, ...) of the policy checkout P
+  [ -f "${P:-}/conformance/instruments/registry.sh" ] || tp_die "no \$P/conformance/instruments/registry.sh (P=${P:-unset}): the policy checkout"
+  . "$P/conformance/instruments/registry.sh"
+}
+
+tp_tester_count() { # tp_tester_count <log>: "<passed> <failed> 0 <total>" from the beranekio tester's own `  [PASS] name` / `  [FAIL] name: why` rows
+  local p f
+  p=$(grep -cE '^  \[PASS\] ' "$1" || true)
+  f=$(grep -cE '^  \[FAIL\] ' "$1" || true)
+  echo "$p $f 0 $(( p + f ))"
+}
+
+tp_control_state() { # tp_control_state <passed> <failed> <total> of the control leg: pass | fail (the judge against its own reference passes every case)
+  if [ "$1" -gt 0 ] && [ "$2" -eq 0 ] && [ "$3" -gt 0 ]; then echo pass; else echo fail; fi
+}
+
+tp_negative_state() { # tp_negative_state <passed> <failed> <total> of the negative-control leg: graded-red | not-red (a peer answering 404 passes nothing)
+  if [ "$1" -eq 0 ] && [ "$2" -gt 0 ] && [ "$3" -gt 0 ]; then echo graded-red; else echo not-red; fi
+}
+
+tp_report() { # tp_report <suite name> <version> <commit> <passed> <failed> <skipped> <total> <control pass|fail|not-run> <negative graded-red|not-red|not-run>
+  # $CONFORMANCE_OUT/report.json (busbar.conformance.report/1) for `busbar-conformance gate`: the subject's counts as
+  # the judge itself printed them (never a tally of this script's), and the state of each control leg. A leg that was
+  # not run is `not-run`, never a pass. No baseline: no row here pins an exact failing set for its control.
+  local n
+  for n in "$4" "$5" "$6" "$7"; do [[ $n =~ ^[0-9]+$ ]] || tp_die "tp_report: not a count: $n"; done
+  case "$1$2$3" in *[\"\\]*) tp_die "tp_report: a quote or backslash in the suite identity" ;; esac
+  case "$8" in pass | fail | not-run) ;; *) tp_die "tp_report: control state $8" ;; esac
+  case "$9" in graded-red | not-red | not-run) ;; *) tp_die "tp_report: negative control state $9" ;; esac
+  printf '{"schema":"busbar.conformance.report/1","suite":{"name":"%s","version":"%s","commit":"%s"},"passed":%s,"total":%s,"failed":%s,"skipped":%s,"controls":{"control":"%s","negative_control":"%s","baseline":null}}\n' \
+    "$1" "$2" "$3" "$4" "$7" "$5" "$6" "$8" "$9" > "$CONFORMANCE_OUT/report.json"
+}
+
 tp_pytest_count() { # tp_pytest_count <log>: "<passed> <failed+errors> <skipped> <total>" of the first pytest summary line (deselected ids did not run: not in the total)
   local line p f s e x
   line=$(sed 's/\x1b\[[0-9;]*m//g' "$1" | grep -E '^=+ .* in [0-9.]+s' | head -1 || true)
@@ -195,6 +230,9 @@ TP_BERANEKIO_REF=65fbb9b836e8f3ce417d10bca1b06a8a789eb528
 TP_BERANEKIO_SHA256=5a9c223879739cd9f1383ca9ba9e509d634ccbb661fef0de8c286f899357f09b
 tp_beranekio() { # builds $TP_HOME/beranekio/{tester,mock} once, one builder at a time: the CI conformance job runs a
   # repository's suites in parallel (busbar-release ci/conformance.yml) and four of them share this build directory.
+  # the gate stages the bundle (beranekio-stage.sh) into the instruments directory: nothing to build or lock
+  local d="$TP_HOME/beranekio"
+  if [ -x "$d/tester" ] && [ -x "$d/mock" ] && [ "$(cat "$d/revision" 2> /dev/null)" = "$TP_BERANEKIO_REF" ]; then return 0; fi
   mkdir -p "$TP_HOME"
   if command -v flock > /dev/null; then (flock 8 && tp_beranekio_build) 8> "$TP_HOME/beranekio.lock" || exit 1
   else tp_beranekio_build; fi

@@ -139,6 +139,12 @@ busbar_red=$(grep -c 'busbar-plane-models$' "$CONFORMANCE_OUT/blame.tsv" || true
 red_ids=$(cut -f1,2 "$CONFORMANCE_OUT/blame.tsv" | tr '\t' ':' | paste -sd, - | tr -d '"')
 unserved=$(cut -f1 "$CONFORMANCE_OUT/not-served.tsv" | paste -sd, -)
 
+# the gate's report: the runner's own counts of both subjects (same-dialect and translated) and both controls
+if [ "$control_F" -eq 0 ] && [ "$control_S" -eq 0 ]; then control_state=$(tp_control_state "$control_P" "$control_F" "$control_T"); else control_state=fail; fi
+tp_report openresponses/openresponses "$OR_REF" "$OR_REF" \
+  "$((same_P + xlate_P))" "$((same_F + xlate_F))" "$((same_S + xlate_S))" "$((same_T + xlate_T))" \
+  "$control_state" "$(tp_negative_state "$negative_P" "$negative_F" "$negative_T")"
+
 armed=true; { [ "$control_F" -ne 0 ] || [ "$control_P" -eq 0 ] || [ "$control_S" -ne 0 ]; } && armed=false
 if [ "$negative_P" -ne 0 ]; then
   tp_verdict fail true "the negative control (a peer answering 404) was not red: $negative_P passed"

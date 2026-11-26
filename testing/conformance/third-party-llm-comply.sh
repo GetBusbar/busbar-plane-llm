@@ -33,7 +33,7 @@ LC_URL=https://files.pythonhosted.org/packages/98/81/195f3fc977d02f627e012ea19d8
 FORMATS=(open-responses openai-chat anthropic google-genai google-interactions)
 MODEL=gpt-4o-mini
 
-tp_uv
+tp_uv llm-comply
 L="$TP_HOME/llm-comply"; mkdir -p "$L"
 w="$L/llm_comply-$LC_VERSION-py3-none-any.whl"
 [ -f "$w" ] || curl -fsSL --max-time 120 -o "$w" "$LC_URL"
@@ -43,9 +43,9 @@ if [ "$(cat "$L/revision" 2> /dev/null)" != "$LC_SHA256" ]; then
   uv python install 3.12 > "$CONFORMANCE_OUT/interpreter-install.log" 2>&1
   uv venv --python 3.12 "$L/venv" >> "$CONFORMANCE_OUT/interpreter-install.log" 2>&1
   # Its dependencies come through the Artifact Registry pypi pull-through repository (busbar-release
-  # ci/instruments/registry.sh in the policy checkout P), pypi.org last. The token goes to uv in a netrc outside the
+  # conformance/instruments/registry.sh in the policy checkout P), pypi.org last. The token goes to uv in a netrc outside the
   # evidence directory, never in a URL or a log, and is gone before the judge runs.
-  . "$P/ci/instruments/registry.sh"
+  tp_registry
   N=$(mktemp -d); t=$(ar_token); ok=0
   [ -z "$t" ] || ( umask 077; printf 'machine us-west1-python.pkg.dev login oauth2accesstoken password %s\n' "$t" > "$N/netrc" )
   [ -s "$N/netrc" ] && NETRC="$N/netrc" UV_INDEX_URL="https://us-west1-python.pkg.dev/$AR_PROJECT/pypi/simple/" \
@@ -132,6 +132,14 @@ for f in "${FORMATS[@]}"; do
   v=${f//-/_}; p=subject_${v}_P; t=subject_${v}_T; summary="$summary $f ${!p} of ${!t};"
 done
 neg=0; for f in "${FORMATS[@]}"; do p=negative_${f//-/_}_P; neg=$((neg + ${!p})); done
+# the gate's report: the tool's own counts summed over the five formats; no control leg exists (header), so it is not-run
+sp=0; sf=0; ss=0; st=0; nf=0; nt=0
+for f in "${FORMATS[@]}"; do
+  v=${f//-/_}
+  for k in P F S T; do s=subject_${v}_$k; case $k in P) sp=$((sp + ${!s}));; F) sf=$((sf + ${!s}));; S) ss=$((ss + ${!s}));; T) st=$((st + ${!s}));; esac; done
+  s=negative_${v}_F; nf=$((nf + ${!s})); s=negative_${v}_T; nt=$((nt + ${!s}))
+done
+tp_report Oaklight/llm-comply "$LC_VERSION" "$LC_SHA256" "$sp" "$sf" "$ss" "$st" not-run "$(tp_negative_state "$neg" "$nf" "$nt")"
 if [ "$neg" -ne 0 ]; then
   tp_verdict fail true "a negative control (a peer answering 404) was not red: $neg tests passed"
 else

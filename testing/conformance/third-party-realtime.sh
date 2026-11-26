@@ -50,6 +50,10 @@ streams:
 KEY=$(tp_mint "$ADMIN" '{"name":"conformance","group":"conformance","allowed_streams":["gpt-realtime"]}')
 [ -n "$KEY" ] || tp_die "the admin API minted no caller key"
 leg subject "http://127.0.0.1:$DATA/v1" "$KEY"
+# the gate's report: the tester's own rows of the subject's run and the state of both controls
+tp_report beranekio/openai-compatibility-tester 65fbb9b836e8f3ce417d10bca1b06a8a789eb528 65fbb9b836e8f3ce417d10bca1b06a8a789eb528 \
+  "$subject_P" "$subject_F" 0 "$subject_T" \
+  "$(tp_control_state "$control_P" "$control_F" "$control_T")" "$(tp_negative_state "$negative_P" "$negative_F" "$negative_T")"
 docker logs "tp-engine-realtime-$DATA" > "$CONFORMANCE_OUT/engine.log" 2>&1 || true
 if grep -rqF "$KEY" "$CONFORMANCE_OUT"/*.log 2> /dev/null; then tp_die "the caller key appears in a log"; fi
 
