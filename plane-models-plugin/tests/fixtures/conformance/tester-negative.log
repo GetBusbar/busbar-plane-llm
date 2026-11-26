@@ -1,0 +1,8 @@
+==> running suite "realtime_client_secrets"
+    FAIL (3ms): unexpected status 404
+==> running suite "realtime_transcription_client_secrets"
+    FAIL (2ms): unexpected status 404
+
+0 of 2 suites passed
+  [FAIL] realtime_client_secrets: unexpected status 404
+  [FAIL] realtime_transcription_client_secrets: unexpected status 404

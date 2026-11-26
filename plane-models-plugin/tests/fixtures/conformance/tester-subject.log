@@ -1,0 +1,8 @@
+==> running suite "realtime_client_secrets"
+    PASS (14ms)
+==> running suite "realtime_transcription_client_secrets"
+    FAIL (8ms): unexpected status 502
+
+1 of 2 suites passed
+  [PASS] realtime_client_secrets
+  [FAIL] realtime_transcription_client_secrets: unexpected status 502
