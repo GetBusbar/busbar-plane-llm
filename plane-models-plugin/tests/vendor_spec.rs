@@ -67,6 +67,13 @@ use serde_json::{json, Value};
 #[path = "vendor_spec/readers.rs"]
 mod readers;
 
+/// The work references core answers this fixture's WORK_OPEN and WORK_FIND with, in core's one WK_REF
+/// text form (32 lowercase hex digits, `busbar_ports::codec::plane::parse_work_reference`): the host
+/// decodes a RUN_USAGE run through that parser, and any other text is the image's FAULT
+/// BadRecords(Size), never a billed run.
+const WORK_1: &str = "00000000000000000000000000000001";
+const WORK_2: &str = "00000000000000000000000000000002";
+
 // ---------------------------------------------------------------------------------------------------
 // The publications.
 
@@ -2350,7 +2357,7 @@ fn interaction(status: &str, steps: Value) -> Value {
 }
 
 /// A native Interactions create, opted in, served by a Gemini member: core opens its work (the run id
-/// `work-1`), the far end answers, and the answer goes without waiting for core: a terminal snapshot's
+/// `WORK_1`), the far end answers, and the answer goes without waiting for core: a terminal snapshot's
 /// usage rides it as USAGE rows plus one RUN_USAGE.
 fn native_create(
     stream: bool,
@@ -2410,7 +2417,7 @@ fn native_create_inspected(
             check: 1,
             status: 0,
             state: 0,
-            reference: "work-1",
+            reference: WORK_1,
             target: "",
         }],
     )
@@ -2617,11 +2624,11 @@ fn confirmed_delete_stops_native_recovery_without_stating_usage_or_settling_work
                 query: "",
                 body: Vec::new(),
             },
-            "work-1",
+            WORK_1,
         );
         assert_eq!(
             recovery.told.work_ops,
-            [(p::WORK_FIND, Some("work-1".into()))]
+            [(p::WORK_FIND, Some(WORK_1.into()))]
         );
         recovery.native_records = Some(durable);
         let mut answer = Reply::new();
@@ -2632,7 +2639,7 @@ fn confirmed_delete_stops_native_recovery_without_stating_usage_or_settling_work
                 check: 1,
                 status: 0,
                 state: p::WORK_LIVE,
-                reference: "work-1",
+                reference: WORK_1,
                 target: &target,
             }],
         )
@@ -2828,7 +2835,7 @@ fn native_live_frames_can_share_a_callback_larger_than_one_retained_frame() {
         // The terminal frames are not held for core: the run's final usage rides the answer once.
         assert!(answer.ended && answer.body == [&expected[..], &completed].concat());
         assert_eq!(answer.run_usage.len(), 1);
-        assert_eq!(answer.run_usage[0].0, "work-1");
+        assert_eq!(answer.run_usage[0].0, WORK_1);
         assert!(answer
             .stores
             .iter()
@@ -2939,10 +2946,7 @@ fn native_interactions_are_the_documents_resource_and_stream_events() {
         expected.sort();
         assert_eq!(usage, expected);
         assert_eq!(told.run_usage.len(), 1, "one RUN_USAGE per answer");
-        assert_eq!(
-            told.run_usage[0].0, "work-1",
-            "the run is the create's work"
-        );
+        assert_eq!(told.run_usage[0].0, WORK_1, "the run is the create's work");
         assert_ne!(
             told.run_usage[0].1, [0; 32],
             "the evidence is the snapshot's digest"
@@ -2997,7 +3001,7 @@ fn native_interactions_are_the_documents_resource_and_stream_events() {
     assert_eq!(answer.status, Some(200), "{}", answer.text());
     assert!(answer.ended);
     assert_eq!(answer.run_usage.len(), 1);
-    assert_eq!(answer.run_usage[0].0, "work-1");
+    assert_eq!(answer.run_usage[0].0, WORK_1);
     assert_eq!(
         answer.body,
         events.concat(),
@@ -3088,7 +3092,7 @@ fn a_native_run_record_names_its_run_and_no_custody_scope() {
     for (key, value) in &records {
         let row: Value = serde_json::from_slice(value).unwrap();
         assert_eq!(row["v"], 2, "{}", String::from_utf8_lossy(key));
-        assert_eq!(row["work"], "work-1");
+        assert_eq!(row["work"], WORK_1);
         assert!(row.get("scope").is_none());
     }
     assert!(records.contains_key(b"ix/run-1".as_slice()));
@@ -3104,7 +3108,7 @@ fn a_get_of_a_finished_background_run_states_its_usage_once_under_the_run_id() {
     assert_eq!(first.status, Some(200), "{}", first.text());
     assert_eq!(first.body, finished);
     assert_eq!(first.run_usage.len(), 1);
-    assert_eq!(first.run_usage[0].0, "work-1");
+    assert_eq!(first.run_usage[0].0, WORK_1);
     assert_eq!(
         first.usage.len(),
         4,
@@ -3171,7 +3175,7 @@ fn a_recovery_poll_states_a_run_core_has_not_settled_whatever_the_record_says() 
         })
         .collect();
     let port = port(NATIVE);
-    for (work, served) in [("work-1", true), ("work-2", false)] {
+    for (work, served) in [(WORK_1, true), (WORK_2, false)] {
         let mut poll = Flight::open_with_work(
             &port,
             &Call {
@@ -3211,7 +3215,7 @@ fn a_recovery_poll_states_a_run_core_has_not_settled_whatever_the_record_says() 
             .is_some());
         let read = poll.feed(200, JSON_HEAD, &[&finished]);
         assert_eq!(read.run_usage.len(), 1);
-        assert_eq!(read.run_usage[0].0, "work-1");
+        assert_eq!(read.run_usage[0].0, WORK_1);
         assert!(
             read.work_ops.is_empty(),
             "core settles the work on the receipt; the plane never sends WORK_SETTLE"
@@ -3243,7 +3247,7 @@ fn a_refused_create_closes_its_run_with_no_usage() {
             check: 1,
             status: 0,
             state: 0,
-            reference: "work-1",
+            reference: WORK_1,
             target: "",
         }],
     )
@@ -3254,7 +3258,7 @@ fn a_refused_create_closes_its_run_with_no_usage() {
     let refused = flight.feed(429, JSON_HEAD, &[br#"{"error":{"code":429}}"#]);
     assert_eq!(refused.status, Some(429));
     assert_eq!(refused.run_usage.len(), 1);
-    assert_eq!(refused.run_usage[0].0, "work-1");
+    assert_eq!(refused.run_usage[0].0, WORK_1);
     assert!(refused.usage.is_empty() && refused.work_ops.is_empty());
     let _ = flight.end();
 }
@@ -3470,7 +3474,7 @@ fn a_native_recovery_poll_states_no_request_fee() {
             query: "",
             body: Vec::new(),
         },
-        "work-1",
+        WORK_1,
     );
     poll.native_records = Some(records);
     let mut answer = Reply::new();
@@ -3481,7 +3485,7 @@ fn a_native_recovery_poll_states_no_request_fee() {
             check: 1,
             status: 0,
             state: p::WORK_LIVE,
-            reference: "work-1",
+            reference: WORK_1,
             target: &target,
         }],
     )
@@ -3531,7 +3535,7 @@ fn a_refused_or_failed_native_answer_states_no_request_fee() {
                 check: 1,
                 status: 0,
                 state: 0,
-                reference: "work-1",
+                reference: WORK_1,
                 target: "",
             }],
         )
