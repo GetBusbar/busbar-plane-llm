@@ -636,6 +636,10 @@ pub fn read_usage<'a, J: Json<'a>>(
             CountSlot::Classifications,
             crate::codec::ir::open_class::CLASSIFICATIONS_CLASS,
         ),
+        (
+            CountSlot::ToolUsePrompt,
+            crate::codec::ir::open_class::TOOL_USE_PROMPT_TOKENS_CLASS,
+        ),
     ] {
         if let Some(n) = slots[slot as usize] {
             let old = exact_counts.get(class).copied().unwrap_or(Count::ZERO);
@@ -820,6 +824,17 @@ pub fn stated_total_note_if<'a, J: Json<'a>>(
     }
 }
 
+/// The classes a stated token total is the sum of: the four token classes and the tool-use prompt
+/// count, which a provider reports beside its prompt and this plane ledgers as its own class. A
+/// positive remainder is `unitemized_tokens`.
+const STATED_TOTAL_TERMS: [&str; 5] = [
+    "input",
+    "output",
+    "cache_read",
+    "cache_write",
+    crate::codec::ir::open_class::TOOL_USE_PROMPT_TOKENS_CLASS,
+];
+
 /// Reconcile a readable total against the itemized counts for the same usage snapshot.
 pub fn reconcile_stated_total(
     protocol: Option<&str>,
@@ -829,7 +844,7 @@ pub fn reconcile_stated_total(
 ) -> Option<crate::codec::ir::UsageIdentityNote> {
     if let Some(exact) = &mut ledgered.detail.exact_counts {
         let summed = Count::total(
-            ["input", "output", "cache_read", "cache_write"]
+            STATED_TOTAL_TERMS
                 .iter()
                 .filter_map(|class| exact_class(exact, class)),
         )
@@ -852,7 +867,11 @@ pub fn reconcile_stated_total(
         return None;
     }
     let reported_total = u64::try_from(reported.micros() / 1_000_000).ok()?;
-    let summed_total = ledgered.billable_tokens();
+    // The tool-use prompt count is its own class beside the four token classes (never inside
+    // `input`): a stated total that counts it closes against it, never leaving it as a gap.
+    let summed_total = ledgered
+        .billable_tokens()
+        .saturating_add(ledgered.detail.tool_use_prompt_tokens.unwrap_or(0));
     if summed_total == reported_total {
         return None;
     }
@@ -869,8 +888,8 @@ pub fn reconcile_stated_total(
             summed_total,
             unaccounted,
             "usage does not reconcile: the provider's stated total disagrees with the sum of the \
-             meter classes its itemized counts ledger (input, cache read, cache write, output). The \
-             itemized counts are ledgered as reported; a positive gap is ledgered as the open class \
+             meter classes its itemized counts ledger (input, cache read, cache write, output, tool-use \
+             prompt). The itemized counts are ledgered as reported; a positive gap is ledgered as the open class \
              unitemized_tokens, a count the provider reports that this dialect's usage table does not \
              itemize."
         );

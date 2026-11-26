@@ -414,8 +414,8 @@ const FIELD_THOUGHTS_TOKEN_COUNT: &str = "thoughtsTokenCount";
 /// JSON key for the context-cache token count inside `usageMetadata`.
 const FIELD_CACHED_CONTENT_TOKEN_COUNT: &str = "cachedContentTokenCount";
 /// Key for the server-side tool-use prompt tokens in `usageMetadata`. Despite the name it is not a
-/// slice of `promptTokenCount` but a fourth additive term beside it, charged at the input rate and
-/// billed since 1.6.0 (see `GEMINI_USAGE_ADDITIVE_TERMS`).
+/// slice of `promptTokenCount` but a fourth additive term beside it, ledgered as its own price-optional
+/// class `tool_use_prompt_tokens`, never inside input (see `GEMINI_USAGE_ADDITIVE_TERMS`).
 const FIELD_TOOL_USE_PROMPT_TOKEN_COUNT: &str = "toolUsePromptTokenCount";
 /// Key for the billing-lane marker in `usageMetadata` (`ON_DEMAND` / `PROVISIONED`). Informational,
 /// not billed (see [`crate::codec::ir::types::IrUsageDetail::traffic_type`]).
@@ -442,10 +442,10 @@ const FIELD_TRAFFIC_TYPE: &str = "trafficType";
 ///   interpretation required: `toolUsePromptTokenCount` is **32** while the whole
 ///   `promptTokenCount` is **18**. A sub-bucket cannot exceed its bucket.
 ///
-/// All four terms are billed: `gemini_usage` adds the tool-use term to `input_tokens` (Google
-/// charges it at the input rate) and `GeminiReader::recover_truncated_usage` does the same for a
-/// response too large to reassemble; otherwise a tool-using turn would be under-counted by exactly
-/// `toolUsePromptTokenCount` (32 of 222 tokens on the recording above).
+/// All four terms are ledgered, each in its own class: the tool-use term is NOT input (1.5.5 never
+/// counted it there, and Google does not document billing it as input: UNITS-COUNT-DRIFT C1) but the
+/// price-optional class `tool_use_prompt_tokens`, unpriced until an operator prices it, on the buffered
+/// path and `GeminiReader::recover_truncated_usage` alike (32 of 222 tokens on the recording above).
 ///
 /// The table is also the guard: [`crate::codec::usage_count::stated_total_note`] fires when Google's stated total
 /// cannot be reached from it, i.e. when Google reports a counter this dialect does not model. The
@@ -1573,6 +1573,10 @@ mod field_carry_tests;
 #[cfg(test)]
 #[path = "tests/usage_identity_tests.rs"]
 mod usage_identity_tests;
+
+#[cfg(test)]
+#[path = "tests/tool_use_class_tests.rs"]
+mod tool_use_class_tests;
 
 #[cfg(test)]
 #[path = "tests/float_usage_tests.rs"]

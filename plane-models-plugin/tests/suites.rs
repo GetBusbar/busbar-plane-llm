@@ -300,6 +300,60 @@ fn the_image_states_the_tokens_sum_over_its_token_classes() {
     );
 }
 
+/// UNITS-COUNT-DRIFT C1 (A-33a): the admitted image declares the Gemini tool-use prompt count as its
+/// own class `tool_use_prompt_tokens`, and it is one of exactly TWO price-optional classes
+/// (UC_PRICE_OPTIONAL: metered, unpriced by default), with Cohere chat `classifications` (PM ruling
+/// C3-COHERE-CLASSIFICATIONS); every other declared class stays price-required (fail closed).
+#[test]
+fn the_image_declares_tool_use_prompt_tokens_and_classifications_as_its_price_optional_classes() {
+    use busbar_plugin_abi::plane::{tag as t, UsageClassRec, UC_PRICE_OPTIONAL};
+    let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
+        &busbar_plane_models::PLUGIN,
+        FakeNeeds::new(),
+    )
+    .expect("admitted");
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("describe");
+    // A D_USAGE_CLASS body is the UsageClassRec followed by the class text.
+    let head = std::mem::size_of::<UsageClassRec>();
+    let at = std::mem::offset_of!(UsageClassRec, flags);
+    let classes: Vec<(String, u32)> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == t::D_USAGE_CLASS)
+        .map(|(_, bytes)| {
+            let flags = u32::from_ne_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
+            let class = String::from_utf8(bytes[head..].to_vec()).expect("class text");
+            (class, flags)
+        })
+        .collect();
+    assert!(
+        classes
+            .iter()
+            .any(|(class, _)| class == "tool_use_prompt_tokens"),
+        "the tool-use prompt count is a declared class: {classes:?}"
+    );
+    let mut optional: Vec<&str> = classes
+        .iter()
+        .filter(|(_, flags)| flags & UC_PRICE_OPTIONAL != 0)
+        .map(|(class, _)| class.as_str())
+        .collect();
+    optional.sort_unstable();
+    assert_eq!(
+        optional,
+        ["classifications", "tool_use_prompt_tokens"],
+        "{classes:?}"
+    );
+    assert!(
+        classes
+            .iter()
+            .all(|(_, flags)| flags & !UC_PRICE_OPTIONAL == 0),
+        "no other flag bit: {classes:?}"
+    );
+}
+
 /// The admitted image declares one projection key, `max_tokens` (D_PROJECT_KEY), as the engine's loader
 /// reads it: the name its RQ_PROJECT answer states the client's output cap under (PROJECT_FIELD).
 #[test]

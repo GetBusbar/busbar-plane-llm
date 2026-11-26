@@ -1296,7 +1296,8 @@ pub struct IrUsageDetail {
     pub(crate) openai_prompt_refusals: Vec<(OpenAiPromptRefusalScope, String)>,
     /// Active reason for a separately malformed OpenAI stated total.
     pub(crate) openai_total_refusal: Option<String>,
-    /// Exact additive tool prompt term, retained to reverse normalization on Gemini egress.
+    /// Exact additive tool prompt term (also the exact `tool_use_prompt_tokens` class), re-emitted
+    /// beside the prompt on Gemini egress.
     pub exact_tool_use_prompt_tokens: Option<busbar_contract::Count>,
     /// Authoritative exact billed counts. None is a legacy whole-count producer.
     /// A missing key in Some is unreported or refused; it must not use the integer fallback.
@@ -1342,9 +1343,10 @@ pub struct IrUsageDetail {
     /// Unlike the other buckets it is NOT a slice of the prompt count: in the Vertex recording
     /// `resp_g2g_vertex_grounding.json` it is 32 against a `promptTokenCount` of 18, and Google's
     /// `totalTokenCount` reconciles only when it is added as a fourth term (see
-    /// `gemini/mod.rs::GEMINI_USAGE_ADDITIVE_TERMS`). The Gemini reader adds it to `input_tokens`
-    /// (billed at the input rate); this field keeps the attribution so the writer can put the term
-    /// back beside `promptTokenCount`. `billable_tokens` ignores it, so nothing double-counts.
+    /// `gemini/mod.rs::GEMINI_USAGE_ADDITIVE_TERMS`). It is NOT added to `input_tokens` (1.5.5
+    /// never counted it there): it is ledgered as its own price-optional class
+    /// `tool_use_prompt_tokens` (UNITS-COUNT-DRIFT C1), and the writer puts it back beside
+    /// `promptTokenCount`. `billable_tokens` ignores it, so nothing double-counts.
     pub tool_use_prompt_tokens: Option<u64>,
     /// Gemini/Vertex `usageMetadata.trafficType` (`ON_DEMAND` vs `PROVISIONED`): which billing lane
     /// served the turn. Informational, not a count. Only the Gemini reader and writer touch it.
@@ -1567,6 +1569,11 @@ impl IrUsage {
             &mut open,
             CLASSIFICATIONS_CLASS,
             self.detail.billed_classifications.unwrap_or(0),
+        );
+        add(
+            &mut open,
+            crate::codec::ir::open_class::TOOL_USE_PROMPT_TOKENS_CLASS,
+            self.detail.tool_use_prompt_tokens.unwrap_or(0),
         );
         if let Some(note) = &self.detail.usage_identity_note {
             add(

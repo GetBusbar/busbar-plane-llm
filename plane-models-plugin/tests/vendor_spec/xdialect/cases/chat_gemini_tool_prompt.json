@@ -335,7 +335,8 @@
   },
   "units": {
     "per_request": 1,
-    "input": 15,
-    "output": 7
+    "input": 11,
+    "output": 7,
+    "tool_use_prompt_tokens": 4
   }
 }

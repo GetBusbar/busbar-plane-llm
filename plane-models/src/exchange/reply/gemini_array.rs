@@ -237,9 +237,22 @@ mod tests {
             result
         }
 
-        for (field, initial_input, corrected_input) in [
-            ("cachedContentTokenCount", 16, 17),
-            ("toolUsePromptTokenCount", 24, 23),
+        // The class a duplicate of the counter refuses, and the input and tool-use counts before and
+        // after the correction: the cached slice is taken out of input; the tool-use term is its own
+        // class and never moves input (UNITS-COUNT-DRIFT C1).
+        for (field, class, (initial_input, initial_tool), (corrected_input, corrected_tool)) in [
+            (
+                "cachedContentTokenCount",
+                "input",
+                (16, None::<u64>),
+                (17, None),
+            ),
+            (
+                "toolUsePromptTokenCount",
+                crate::codec::ir::open_class::TOOL_USE_PROMPT_TOKENS_CLASS,
+                (20, Some(4)),
+                (20, Some(3)),
+            ),
         ] {
             let spelling = escaped(field);
             let initial = format!(
@@ -256,13 +269,14 @@ mod tests {
                 (usage.input_tokens, usage.output_tokens),
                 (initial_input, 2)
             );
+            assert_eq!(usage.detail.tool_use_prompt_tokens, initial_tool);
 
             assert_eq!(usage.detail.output_audio_tokens, Some(1));
 
             let duplicate = format!(r#",{{"usageMetadata":{{"{field}":7,"{spelling}":1}}}}"#);
             array.feed(duplicate.as_bytes());
             let usage = array.usage().unwrap();
-            assert!(!usage.has_exact_count("input"));
+            assert!(!usage.has_exact_count(class), "{field}: {class} is refused");
             assert!(usage
                 .detail
                 .refused_counts
@@ -276,6 +290,7 @@ mod tests {
                 (usage.input_tokens, usage.output_tokens),
                 (corrected_input, 2)
             );
+            assert_eq!(usage.detail.tool_use_prompt_tokens, corrected_tool);
             assert!(usage.detail.refused_counts.is_empty());
             assert_eq!(array.fault(false), None);
         }

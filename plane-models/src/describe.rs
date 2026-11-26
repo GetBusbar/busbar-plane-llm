@@ -15,7 +15,7 @@ use busbar_plugin_abi::plane::{self, tag, RouteCallerRec, RouteRec, UsageClassRe
 use busbar_plugin_abi::plugin::Describe;
 use busbar_plugin_abi::records::{tag as rec, FormatsRec, Pod, Writer, FMT_NARRATES};
 
-use crate::codec::ir::open_class::OPEN_CLASSES;
+use crate::codec::ir::open_class::{OPEN_CLASSES, PRICE_OPTIONAL_CLASSES};
 #[cfg(test)]
 use crate::codec::ir::provider::Presentation;
 #[cfg(test)]
@@ -625,8 +625,13 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     for (class, unit) in usage_classes() {
         let rec = UsageClassRec {
             unit,
-            // INTERFACE-MOVE row 10: no UC_* flag, so every class is PRICE-REQUIRED (fail closed).
-            flags: 0,
+            // INTERFACE-MOVE row 10: a class is PRICE-REQUIRED (no UC_* flag, fail closed) unless this
+            // plane declares it price-optional (UNITS-COUNT-DRIFT C1: the Gemini tool-use prompt count).
+            flags: if PRICE_OPTIONAL_CLASSES.contains(&class) {
+                plane::UC_PRICE_OPTIONAL
+            } else {
+                0
+            },
             expected_units: expected_units(class),
         };
         d.item(tag::D_USAGE_CLASS, &body_of(&rec, class.as_bytes()));
