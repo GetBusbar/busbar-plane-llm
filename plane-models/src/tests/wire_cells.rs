@@ -409,7 +409,7 @@ fn special_cell(outcome: &str, ingress: &str, egress: &str) -> Result<(), String
             expect("bedrock request", &out, "document")?;
             expect("bedrock request", &out, "ping")
         }
-        // The Vertex tool-use prompt term beside `promptTokenCount` is part of the billed input.
+        // The Vertex tool-use prompt term beside `promptTokenCount` is its own class, not input.
         "ok_tool_use_tokens" => {
             let answer = tree::shared(
                 &json!({"candidates": [{"content": {"parts": [{"text": "oracle-marker"}],
@@ -419,10 +419,12 @@ fn special_cell(outcome: &str, ingress: &str, egress: &str) -> Result<(), String
             );
             let (out, input, _) = answer_hop(ingress, egress, &answer)?;
             expect("gemini answer", &out, "oracle-marker")?;
-            if input != 50 {
-                return Err(format!("billed input {input}, not 18 + 32"));
+            // UNITS-COUNT-DRIFT C1 (A-33a): input stays the 1.5.5 count; the tool-use term is its own
+            // class beside the prompt, which the Gemini writer states back beside it.
+            if input != 18 {
+                return Err(format!("billed input {input}, not the 1.5.5 count 18"));
             }
-            Ok(())
+            expect("gemini answer", &out, "toolUsePromptTokenCount")
         }
         // A URL citation on the answer's text survives the answer seam.
         "ok_citation" => {

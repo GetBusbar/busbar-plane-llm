@@ -564,10 +564,20 @@ fn same_dialect_gemini_transcription_bills_thoughts_cached_and_tool_use() {
             let usage = end
                 .usage
                 .unwrap_or_else(|| panic!("billed (cap {cap}, chunk {chunk})"));
+            // UNITS-COUNT-DRIFT C1 (A-33a): input is the 1.5.5 count (prompt 20 - cached 8); the
+            // tool-use term 3 is its own class beside it, never inside input.
             assert_eq!(
                 (usage.input, usage.output, usage.cache_read),
-                (15, 45, Some(8)),
+                (12, 45, Some(8)),
                 "cap {cap}, chunk {chunk}"
+            );
+            assert_eq!(
+                usage
+                    .exact_counts
+                    .as_ref()
+                    .and_then(|exact| exact.get("tool_use_prompt_tokens")),
+                Some(&busbar_contract::Count::from(3_u64)),
+                "cap {cap}, chunk {chunk}: tool-use is its own class"
             );
         }
     }
