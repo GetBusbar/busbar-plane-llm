@@ -83,17 +83,6 @@ pub const HEAD_READ: &[&str] = &[
     "x-goog-*",
 ];
 
-/// The head fields this plane's upstream protocols carry a credential in (D_UPSTREAM_CARRIER): Anthropic's
-/// `x-api-key`, Azure OpenAI's `api-key`, Gemini's `x-goog-api-key` and Bedrock's SigV4 session
-/// `x-amz-security-token` (`authorization` is core's own carrier already). Core adds them to its declared
-/// carrier set, so a caller's copy is never lent to this plane, labelled or seen by a hook.
-pub const UPSTREAM_CARRIERS: &[&str] = &[
-    "x-api-key",
-    "api-key",
-    "x-goog-api-key",
-    "x-amz-security-token",
-];
-
 /// INTERFACE-MOVE row 15 (BYOK-MODEL rule 1, D_PROTOCOL_CALLER_CARRIER): the head fields a caller may present
 /// ITS OWN upstream key on (`upstream_credentials: passthrough`), in preference order, stated for every
 /// protocol word this plane serves. They are the carriers 1.5.5 read a passthrough caller's credential from, in
@@ -554,9 +543,6 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     }
     for name in HEAD_READ {
         plane::head_read(d, name);
-    }
-    for name in UPSTREAM_CARRIERS {
-        plane::upstream_carrier(d, name);
     }
     for route in ROUTES {
         let rec = RouteRec {
