@@ -694,6 +694,23 @@ pub(crate) fn mask_ambiguous(bytes: &[u8], value: &mut Value) {
         }
     }
 }
+/// [`mask_ambiguous`] over the plane's own tree (SR5 ASK-1: the answer read with no shared tree):
+/// the same members masked `false` the same way, so the tree equals the shared tree masked and
+/// then converted (`legacy::to_contract`).
+pub(crate) fn mask_ambiguous_tree(bytes: &[u8], value: &mut crate::codec::json::Value) {
+    use busbar_contract::json::JsonValueMutTrait as _;
+    let Some(seen) = members::<3>(bytes, response_slot) else {
+        return;
+    };
+    let Some(value) = value.as_object_mut() else {
+        return;
+    };
+    for (key, member) in RESPONSE_KEYS.into_iter().zip(seen) {
+        if ambiguous(member) {
+            value.insert(key, crate::codec::json::Value::from(false));
+        }
+    }
+}
 pub(crate) fn mask_ambiguous_event(bytes: &[u8], value: &mut Value) {
     let Some(seen) = members::<5>(bytes, event_slot) else {
         return;

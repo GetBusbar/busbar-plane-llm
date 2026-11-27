@@ -256,18 +256,24 @@ impl ProtocolReader for ResponsesReader {
         self.answer_from(&legacy::to_contract(body).ok_or_else(ir_parse_error)?)
     }
 
-    /// The shared tree with its ambiguous tool-usage members masked (`tool_usage::mask_ambiguous`:
-    /// the accounting view only, the relayed bytes stay as they are), read as [`Self::read_response`].
+    /// The answer with its ambiguous tool-usage members masked (`tool_usage::mask_ambiguous`: the
+    /// accounting view only, the relayed bytes stay as they are), read as [`Self::read_response`].
+    ///
+    /// SR5 ASK-1: read straight from its bytes into the tree [`Self::answer_from`] reads
+    /// (`proto_codec::answer_tree`, masked by `tool_usage::mask_ambiguous_tree`): the tree
+    /// `read_response` builds from the shared tree masked, with no shared tree and no re-serialized
+    /// copy of the answer. A body that is not one document is read through the shared tree.
     fn read_response_body(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Result<crate::codec::ir::IrResponse, crate::codec::proto_codec::BodyRefused> {
         use crate::codec::proto_codec::BodyRefused;
-        let mut tree: serde_json::Value =
-            serde_json::from_slice(body).map_err(BodyRefused::Tree)?;
-        super::tool_usage::mask_ambiguous(body, &mut tree);
-        self.read_response(host, &tree).map_err(BodyRefused::Ir)
+        if let Some(mut tree) = crate::codec::proto_codec::answer_tree(body) {
+            super::tool_usage::mask_ambiguous_tree(body, &mut tree);
+            return self.answer_from(&tree).map_err(BodyRefused::Ir);
+        }
+        self.read_response_shared(host, body)
     }
 
     /// IR-18: a reasoning item's `encrypted_content` on the Responses wire is OpenAI-minted.
@@ -1408,6 +1414,22 @@ impl ResponsesReader {
         }
 
         out
+    }
+
+    /// The answer read through the shared tree, masked: `read_response_body` before SR5 ASK-1, now
+    /// only for a body that is not one document (cold).
+    #[cold]
+    #[inline(never)]
+    fn read_response_shared(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        body: &[u8],
+    ) -> Result<crate::codec::ir::IrResponse, crate::codec::proto_codec::BodyRefused> {
+        use crate::codec::proto_codec::{BodyRefused, ProtocolReader as _};
+        let mut tree: serde_json::Value =
+            serde_json::from_slice(body).map_err(BodyRefused::Tree)?;
+        super::tool_usage::mask_ambiguous(body, &mut tree);
+        self.read_response(host, &tree).map_err(BodyRefused::Ir)
     }
 
     /// A whole answer read from its document (the trait's `read_response`).
