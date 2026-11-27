@@ -307,6 +307,18 @@ pub fn arrive(
     arrive_with(false, method, target, fields, body, catalogue)
 }
 
+/// [`arrive`] over a body core lent past the call (SR5c: `plane::hold_body`): the arrival keeps `kept`
+/// itself as its body, so the door makes no copy.
+pub fn arrive_kept(
+    method: &str,
+    target: &str,
+    fields: HeadFields<'_>,
+    kept: bytes::Bytes,
+    catalogue: &dyn Catalogue,
+) -> Result<Arrived, Declined> {
+    arrive_with(false, method, target, fields, &kept, catalogue)
+}
+
 /// [`arrive`], reading a body-model JSON body by the span scan (`dom` false: the production door) or
 /// as a tree (`dom` true: the read the scan replaced, the oracle of the differential fuzz, SR5).
 pub fn arrive_with(
@@ -532,7 +544,7 @@ fn body_arrival(
         operation,
         model,
         content_type: ct,
-        body: bytes::Bytes::copy_from_slice(body),
+        body: copied(body),
         parsed,
         dom: scanned.map_or_else(LazyDom::default, |head| LazyDom::scanned(head.intent)),
         path: path.to_string(),
@@ -573,6 +585,39 @@ pub(crate) mod dom_count {
 fn counted_dom() {
     #[cfg(test)]
     dom_count::bump();
+}
+
+/// Test-only (SR5c): how many times this thread's arrivals copied the caller's body at the door, so a
+/// test proves a body core lent past the call is kept, not copied.
+#[cfg(test)]
+pub(crate) mod copy_count {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COPIES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// One door copy of the body.
+    pub(crate) fn bump() {
+        COPIES.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The count since the last [`reset`].
+    pub(crate) fn copies() -> usize {
+        COPIES.with(Cell::get)
+    }
+
+    /// Start counting from zero.
+    pub(crate) fn reset() {
+        COPIES.with(|c| c.set(0));
+    }
+}
+
+/// The door's copy of a borrowed body (counted in test builds).
+fn copied(body: &[u8]) -> bytes::Bytes {
+    #[cfg(test)]
+    copy_count::bump();
+    bytes::Bytes::copy_from_slice(body)
 }
 
 pub(super) fn json_or_unspecified(essence: &str) -> bool {

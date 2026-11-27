@@ -180,6 +180,10 @@ mod regression_llm_provider_regressions;
 mod regression_passthrough_no_dom;
 
 #[cfg(test)]
+#[path = "tests/door_keeps_lent_body.rs"]
+mod regression_door_keeps_lent_body;
+
+#[cfg(test)]
 #[path = "tests/provider_count_refusal.rs"]
 mod regression_provider_count_refusal;
 
