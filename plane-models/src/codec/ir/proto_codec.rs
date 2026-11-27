@@ -135,6 +135,43 @@ pub fn read_response_tree<R: ProtocolReader + ?Sized>(
     reader.read_response(host, &tree).map_err(BodyRefused::Ir)
 }
 
+/// SR5 ASK-1: the checked document of an answer, to be read where it lies: `None` unless the shared
+/// tree's reader accepts the body (`scan::valid`, its exact refusal set) and the plane's document
+/// check does too. A reader takes the default tree read for a `None` body (cold), so every body
+/// reads as its tree read reads it.
+#[must_use]
+pub fn answer_document(body: &[u8]) -> Option<crate::codec::wire::Raw<'_>> {
+    if !crate::exchange::arrive::scan::valid(body) {
+        return None;
+    }
+    crate::codec::wire::document(body).ok()
+}
+
+/// SR5 ASK-1: one value of an answer, read where it lies (a span of [`answer_document`]) or in the
+/// plane's tree (the tree read), for a whole-answer reader written once over both. A member the
+/// reader still hands to a shared tree reader is [`AnswerValue::tree`]: the member itself in a
+/// tree; read from the member's own span for a span (the same parser over the same bytes, so the
+/// same subtree), never the whole answer.
+pub trait AnswerValue<'a>: crate::codec::wire::Json<'a> {
+    /// The value as the plane's tree.
+    fn tree(self) -> std::borrow::Cow<'a, crate::codec::json::Value>;
+}
+
+impl<'a> AnswerValue<'a> for &'a crate::codec::json::Value {
+    fn tree(self) -> std::borrow::Cow<'a, crate::codec::json::Value> {
+        std::borrow::Cow::Borrowed(self)
+    }
+}
+
+impl<'a> AnswerValue<'a> for crate::codec::wire::Raw<'a> {
+    fn tree(self) -> std::borrow::Cow<'a, crate::codec::json::Value> {
+        std::borrow::Cow::Owned(
+            crate::codec::json::parse::<crate::codec::json::Value>(self.bytes())
+                .unwrap_or_default(),
+        )
+    }
+}
+
 /// SR5 ASK-1: an answer as the plane's own tree, read straight from its bytes, for a reader whose
 /// tree read is `legacy::to_contract` of the shared tree (anthropic, responses, cohere). `None`
 /// unless the shared tree's reader accepts the body (`scan::valid`, its exact refusal set).

@@ -376,17 +376,17 @@ impl ProtocolReader for AnthropicReader {
         self.read_answer(&legacy::to_contract(body).ok_or_else(ir_parse_error)?)
     }
 
-    /// SR5 ASK-1: the answer read straight from its bytes into the tree [`Self::read_answer`] reads
-    /// (`proto_codec::answer_tree`: the tree `read_response` builds, with no shared tree and no
-    /// re-serialized copy of the answer); a body that is not one document is read as the default.
+    /// SR5 ASK-1: the answer read where it lies (`proto_codec::answer_document`), by the same
+    /// [`Self::read_answer`] the tree read takes: no tree of the whole answer and no copy of it. A
+    /// body the shared tree's reader refuses is read as the default (cold).
     fn read_response_answer(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Result<crate::codec::ir::IrResponse, crate::codec::proto_codec::BodyRefused> {
-        use crate::codec::proto_codec::{answer_tree, read_response_tree, BodyRefused};
-        match answer_tree(body) {
-            Some(tree) => self.read_answer(&tree).map_err(BodyRefused::Ir),
+        use crate::codec::proto_codec::{answer_document, read_response_tree, BodyRefused};
+        match answer_document(body) {
+            Some(doc) => self.read_answer(doc).map_err(BodyRefused::Ir),
             None => read_response_tree(self, host, body),
         }
     }
@@ -703,58 +703,76 @@ impl AnthropicReader {
         }
     }
 
-    /// A whole answer read from its document (the trait's `read_response`).
-    fn read_answer(&self, body: &Value) -> Result<crate::codec::ir::IrResponse, IrError> {
-        if !body.is_object() {
+    /// A whole answer read from its document (the trait's `read_response`): over the plane's tree
+    /// (the tree read) or over spans (SR5 ASK-1), one reading for both. Each content block, the
+    /// usage and the stop details are handed to their shared tree readers as their own subtrees
+    /// ([`crate::codec::proto_codec::AnswerValue::tree`]); every other member is read as it lies.
+    fn read_answer<'a, J: crate::codec::proto_codec::AnswerValue<'a>>(
+        &self,
+        body: J,
+    ) -> Result<crate::codec::ir::IrResponse, IrError> {
+        use crate::codec::proto_codec::AnswerValue as _;
+        use crate::codec::wire::{Json, Kind};
+        if body.kind() != Kind::Object {
             return Err(ir_parse_error());
         }
         let obj = body;
 
-        let role_str = obj.get(keys::ROLE).and_then(|r| r.as_str()).unwrap_or("");
-        let role = match role_str {
+        let role = match obj
+            .member(keys::ROLE)
+            .and_then(Json::text)
+            .as_deref()
+            .unwrap_or("")
+        {
             keys::ASSISTANT => crate::codec::ir::IrRole::Assistant,
             _ => return Err(ir_parse_error()),
         };
 
-        let content_val = obj.get(keys::CONTENT).ok_or_else(ir_parse_error)?;
-        if !content_val.is_array() {
+        let content_val = obj.member(keys::CONTENT).ok_or_else(ir_parse_error)?;
+        if content_val.kind() != Kind::Array {
             return Err(ir_parse_error());
         }
         let mut content: Vec<crate::codec::ir::IrBlock> = Vec::new();
         let mut block_origins = crate::codec::ir::IrBlockOrigins::default();
-        if let Some(arr) = content_val.as_array() {
-            for block_val in arr.iter().filter(|b| {
-                // The grammar rows still judge the serde tree (a bridge, #13 F4 deletes it).
-                legacy::from_contract(b)
-                    .is_some_and(|b| super::RESPONSE_BLOCKS.iter().all(|g| g.models(&b)))
-            }) {
-                let (block, origin) = read_block_with_origin(block_val, OriginSite::Response)?;
-                content.push(block);
-                block_origins.response.push(origin);
+        for block_val in content_val.elems() {
+            let block_val = block_val.tree();
+            // The grammar rows still judge the serde tree (a bridge, #13 F4 deletes it).
+            if !legacy::from_contract(&block_val)
+                .is_some_and(|b| super::RESPONSE_BLOCKS.iter().all(|g| g.models(&b)))
+            {
+                continue;
             }
+            let (block, origin) = read_block_with_origin(&block_val, OriginSite::Response)?;
+            content.push(block);
+            block_origins.response.push(origin);
         }
 
-        let stop_reason = obj
-            .get(super::STOP_REASON)
-            .and_then(|r| r.as_str())
-            .map(read_anthropic_stop_reason);
+        let stop_word = obj.member(super::STOP_REASON).and_then(Json::text);
+        let stop_reason = stop_word.as_deref().map(read_anthropic_stop_reason);
 
-        let usage_val = obj.get(keys::USAGE);
+        let usage_val = obj.member(keys::USAGE).map(|usage| usage.tree());
 
-        let usage = read_anthropic_usage(usage_val)?;
+        let usage = read_anthropic_usage(usage_val.as_deref())?;
 
         let model = obj
-            .get(keys::MODEL)
-            .and_then(|m| m.as_str())
+            .member(keys::MODEL)
+            .and_then(Json::text)
             .filter(|s| !s.is_empty())
-            .map(String::from);
+            .map(std::borrow::Cow::into_owned);
 
-        let id = obj.get(keys::ID).and_then(|i| i.as_str()).map(String::from);
+        let id = obj
+            .member(keys::ID)
+            .and_then(Json::text)
+            .map(std::borrow::Cow::into_owned);
 
         let stop_sequence = obj
-            .get(keys::STOP_SEQUENCE)
-            .and_then(|s| s.as_str())
-            .map(String::from);
+            .member(keys::STOP_SEQUENCE)
+            .and_then(Json::text)
+            .map(std::borrow::Cow::into_owned);
+
+        let stop_details = obj
+            .member(super::STOP_DETAILS)
+            .map(|details| details.tree());
 
         Ok(crate::codec::ir::IrResponse {
             logprobs: Vec::new(),
@@ -771,10 +789,7 @@ impl AnthropicReader {
 
             request_echo: None,
 
-            stop_detail: read_anthropic_stop_detail(
-                obj.get(super::STOP_REASON).and_then(|r| r.as_str()),
-                obj.get(super::STOP_DETAILS),
-            ),
+            stop_detail: read_anthropic_stop_detail(stop_word.as_deref(), stop_details.as_deref()),
             ..Default::default()
         })
     }
