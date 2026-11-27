@@ -488,3 +488,94 @@ fn mutated_edges_keep_the_scan_and_the_tree_read_equal() {
         }
     }
 }
+
+/// Answer bodies for the END usage read's differential (the `usage_scan_vs_dom` fuzz seeds): well
+/// formed, repeated and escaped names, unusual number spellings, tool calls, refused shapes, a
+/// failure in a 2xx, bodies that are not JSON, a lone surrogate, cut short.
+const ANSWERS: &[&[u8]] = &[
+    OPENAI_ANSWER,
+    GEMINI_ANSWER,
+    br#"{"choices":[{"message":{"role":"assistant","content":"a"},"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":9},"usage":{"prompt_tokens":2,"completion_tokens":5}}"#,
+    br#"{"choices":[{"message":{"content":"a"},"finish_reason":"stop"}],"\u0075sage":{"prompt_tokens":2,"completion_tokens":1}}"#,
+    br#"{"usage":{"prompt_tokens":2,"completion_tokens":1}}"#,
+    br#"{"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":1}}"#,
+    br#"{"choices":[{"message":"x"}],"usage":{"prompt_tokens":2,"completion_tokens":1}}"#,
+    br#"{"choices":[{"message":{"content":"\ud800"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1}}"#,
+    br#"{"choices":[{"message":{"content":"a"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1e2,"completion_tokens":-0,"total_tokens":1.0}}"#,
+    br#"{"choices":[{"message":{"content":"a"},"finish_reason":"stop"}],"usage":{"prompt_tokens":123456789012345678901234567890,"completion_tokens":1}}"#,
+    br#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{\"b\": 1, \"a\": [1e2, \"\\u00e9\"], \"b\": 2}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":4,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":1}}}"#,
+    b"  {\n \"choices\" : [ { \"message\" : { \"content\" : \"ok\\/\\u00e9\" } , \"finish_reason\" : \"length\" } ] ,\n \"usage\" : { \"prompt_tokens\" : 1 , \"completion_tokens\" : 1 } }\n",
+    br#"{"id":"chatcmpl-sr5","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"comple"#,
+    br#"{"error":{"message":"boom","type":"server_error","code":"x"}}"#,
+    br#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"f","args":{"b":1,"a":[1e2,"\u00e9"],"b":2}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"thoughtsTokenCount":1,"cachedContentTokenCount":1}}"#,
+    br#"{"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":3,"totalTokenCount":3}}"#,
+    br#"{"candidates":[{"content":{"parts":[{"text":"a"}]},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":9},"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":1}}"#,
+    br#"{"candidates":[{"content":{"parts":[{"text":"a","thought":true},{"text":"b"}]},"finishReason":"SAFETY"}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":1}}"#,
+    b"",
+    b"null",
+    b"{}",
+    b"[]",
+    b"\xef\xbb\xbf{}",
+    b"{\"choices\":[{\"message\":{\"content\":\"\xc3\"}}]}",
+];
+
+/// The END usage read's outcome, on the in-place read (`dom` false) or the tree read: the failure
+/// signal, the usage or fault, the refused flag and the OUTPUT document of the IR it read.
+fn usage_read(dom: bool, dialect: &str, body: &[u8]) -> impl PartialEq + std::fmt::Debug {
+    let mut output = None;
+    let (failed, tapped, refused) =
+        crate::codec::chat_handle::inspect_response_usage_with(dom, HOST, dialect, body, |ir| {
+            output = crate::exchange::reply::output::document(ir)
+        });
+    (failed, tapped, refused, output)
+}
+
+/// The deterministic floor under the `usage_scan_vs_dom` fuzz target: every answer on every chat
+/// dialect, then a bounded, seeded byte-mutation walk over the answers on the dialects read in
+/// place, one to three mutations deep. The in-place read and the tree read agree on every one.
+#[test]
+fn mutated_answers_keep_the_in_place_usage_read_and_the_tree_read_equal() {
+    use crate::codec::registry::{
+        PROTO_ANTHROPIC, PROTO_BEDROCK, PROTO_COHERE, PROTO_GEMINI, PROTO_OPENAI, PROTO_RESPONSES,
+    };
+    let deep: Vec<Vec<u8>> = [127, 128, 129].into_iter().map(nested).collect();
+    let all = [
+        PROTO_OPENAI,
+        PROTO_GEMINI,
+        PROTO_ANTHROPIC,
+        PROTO_RESPONSES,
+        PROTO_BEDROCK,
+        PROTO_COHERE,
+    ];
+    for body in ANSWERS
+        .iter()
+        .copied()
+        .chain(deep.iter().map(Vec::as_slice))
+    {
+        for dialect in all {
+            assert_eq!(
+                usage_read(false, dialect, body),
+                usage_read(true, dialect, body),
+                "{dialect} {:?}: the in-place and tree usage reads differ",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+    let mut rng = Xorshift(0x2545_f491_4f6c_dd1d);
+    for answer in ANSWERS {
+        for _ in 0..48 {
+            let mut doc = mutate(&mut rng, answer);
+            for _ in 0..rng.below(3) {
+                doc = mutate(&mut rng, &doc);
+            }
+            for dialect in [PROTO_OPENAI, PROTO_GEMINI] {
+                assert_eq!(
+                    usage_read(false, dialect, &doc),
+                    usage_read(true, dialect, &doc),
+                    "{dialect} {:?}: the in-place and tree usage reads differ",
+                    String::from_utf8_lossy(&doc)
+                );
+            }
+        }
+    }
+}

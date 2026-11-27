@@ -179,3 +179,88 @@ pub fn json_valid_dom(body: &[u8]) -> bool {
 pub fn arrival_paths() -> &'static [&'static str] {
     PATHS
 }
+
+/// SR5 ASK-1's differential pair: what the END usage read of a buffered same-dialect chat answer
+/// finds, compared between the in-place read ([`usage_scan`], production) and the tree read it
+/// replaced ([`usage_dom`]). Equal for every dialect and every body: the same failure signal, the
+/// same usage (or the same tap fault), the same refused flag, and the same OUTPUT document.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsageOutcome {
+    /// The far end reported a failure in the body (billing reads none of it).
+    pub failed: bool,
+    /// The usage the tap read or recovered, or its fault (`decode`, `bad_json`,
+    /// `unknown_protocol`).
+    pub usage: Result<Option<busbar_contract::billing::TokenUsage>, &'static str>,
+    /// The dialect's reader refused the body (any usage given was recovered, not read).
+    pub refused: bool,
+    /// The OUTPUT document of the answer's IR, when the reader read one.
+    pub output: Option<Vec<u8>>,
+}
+
+/// The fuzz's codec host: fixed entropy, no clock.
+struct FuzzHost;
+
+impl crate::codec::cells::CodecHost for FuzzHost {
+    fn fill_entropy(&self, out: &mut [u8]) -> bool {
+        out.fill(7);
+        true
+    }
+
+    fn wall_clock_now(&self) -> Option<u64> {
+        None
+    }
+}
+
+/// The chat dialects the usage tap reads, those whose reader reads the answer in place first.
+const USAGE_DIALECTS: &[&str] = &[
+    crate::codec::registry::PROTO_OPENAI,
+    crate::codec::registry::PROTO_GEMINI,
+    crate::codec::registry::PROTO_ANTHROPIC,
+    crate::codec::registry::PROTO_RESPONSES,
+    crate::codec::registry::PROTO_BEDROCK,
+    crate::codec::registry::PROTO_COHERE,
+];
+
+fn usage_outcome(dom: bool, dialect: &str, body: &[u8]) -> UsageOutcome {
+    use crate::codec::cells::UsageTapFault;
+    let mut output = None;
+    let (failed, tapped, refused) = crate::codec::chat_handle::inspect_response_usage_with(
+        dom,
+        &FuzzHost,
+        dialect,
+        body,
+        |ir| output = crate::exchange::reply::output::document(ir),
+    );
+    UsageOutcome {
+        failed,
+        usage: tapped.map_err(|fault| match fault {
+            UsageTapFault::Decode => "decode",
+            UsageTapFault::BadJson => "bad_json",
+            UsageTapFault::UnknownProtocol => "unknown_protocol",
+        }),
+        refused,
+        output,
+    }
+}
+
+/// SR5 ASK-1 scan path: the production END usage read of `body` as a `dialect` chat answer.
+#[doc(hidden)]
+#[must_use]
+pub fn usage_scan(dialect: &str, body: &[u8]) -> UsageOutcome {
+    usage_outcome(false, dialect, body)
+}
+
+/// SR5 ASK-1 DOM path: the tree read the in-place read replaced, on the same answer.
+#[doc(hidden)]
+#[must_use]
+pub fn usage_dom(dialect: &str, body: &[u8]) -> UsageOutcome {
+    usage_outcome(true, dialect, body)
+}
+
+/// The dialects [`usage_scan`] and [`usage_dom`] are fuzzed over, by the first fuzz byte.
+#[doc(hidden)]
+#[must_use]
+pub fn usage_dialects() -> &'static [&'static str] {
+    USAGE_DIALECTS
+}
