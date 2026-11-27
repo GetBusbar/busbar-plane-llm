@@ -532,7 +532,10 @@ fn display_text(e: &dyn std::fmt::Display) -> String {
 /// again only on this refusal path; the wire reader's own word stands when that parser takes them.
 /// A dialect refusal (Ir) takes the same path: the wire bound admits a document the parser refuses
 /// (its recursion limit), and that body keeps the parser's text.
-fn refused_text(body: &[u8], refused: &crate::codec::proto_codec::BodyRefused) -> String {
+pub(crate) fn refused_text(
+    body: &[u8],
+    refused: &crate::codec::proto_codec::BodyRefused,
+) -> String {
     use crate::codec::proto_codec::BodyRefused;
     match refused {
         BodyRefused::Tree(e) => display_text(e),

@@ -52,6 +52,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "whole_scan_vs_dom"
+path = "fuzz_targets/whole_scan_vs_dom.rs"
+test = false
+doc = false
+bench = false
+
 # Make this its own workspace so the root workspace does not try to build the fuzz crate (and its
 # sanitizer flags) during ordinary builds.
 [workspace]

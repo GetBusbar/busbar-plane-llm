@@ -264,3 +264,61 @@ pub fn usage_dom(dialect: &str, body: &[u8]) -> UsageOutcome {
 pub fn usage_dialects() -> &'static [&'static str] {
     USAGE_DIALECTS
 }
+
+/// The whole-answer read's differential pair (the crossing read, the Gemini array answer): what
+/// `read_response_body` reads from an answer's bytes ([`whole_scan`], production: the in-place
+/// readers behind serde's default depth guard) against the tree read it replaced ([`whole_dom`]:
+/// `serde_json::from_slice`, the dialect's accounting mask, `read_response`). Equal for every
+/// dialect and every body: the same usage, IR stop reason and OUTPUT document, or the same refusal
+/// text (`chat_handle::refused_text`, the words a refused crossing read answers with).
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WholeOutcome(
+    pub  Result<
+        (
+            busbar_contract::billing::TokenUsage,
+            String,
+            Option<Vec<u8>>,
+        ),
+        String,
+    >,
+);
+
+fn whole_outcome(
+    body: &[u8],
+    read: Result<crate::codec::ir::IrResponse, crate::codec::proto_codec::BodyRefused>,
+) -> WholeOutcome {
+    WholeOutcome(match read {
+        Ok(ir) => Ok((
+            ir.usage.to_token_usage(),
+            format!("{:?}", ir.stop_reason),
+            crate::exchange::reply::output::document(&ir),
+        )),
+        Err(refused) => Err(crate::codec::chat_handle::refused_text(body, &refused)),
+    })
+}
+
+/// The production whole-answer read of `body` as a `dialect` chat answer.
+#[doc(hidden)]
+#[must_use]
+pub fn whole_scan(dialect: &str, body: &[u8]) -> WholeOutcome {
+    let p = crate::codec::proto_codec::protocol_for(dialect).expect("a chat dialect");
+    whole_outcome(body, p.reader().read_response_body(&FuzzHost, body))
+}
+
+/// The tree read the whole-answer read replaced, on the same answer.
+#[doc(hidden)]
+#[must_use]
+pub fn whole_dom(dialect: &str, body: &[u8]) -> WholeOutcome {
+    use crate::codec::proto_codec::BodyRefused;
+    let p = crate::codec::proto_codec::protocol_for(dialect).expect("a chat dialect");
+    let read = serde_json::from_slice::<serde_json::Value>(body)
+        .map_err(BodyRefused::Tree)
+        .and_then(|mut tree| {
+            crate::codec::registry::mask_ambiguous_usage(dialect, body, &mut tree);
+            p.reader()
+                .read_response(&FuzzHost, &tree)
+                .map_err(BodyRefused::Ir)
+        });
+    whole_outcome(body, read)
+}

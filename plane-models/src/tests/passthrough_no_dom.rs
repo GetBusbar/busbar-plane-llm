@@ -596,7 +596,7 @@ fn mutated_answers_keep_the_in_place_usage_read_and_the_tree_read_equal() {
     use crate::codec::registry::{
         PROTO_ANTHROPIC, PROTO_BEDROCK, PROTO_COHERE, PROTO_GEMINI, PROTO_OPENAI, PROTO_RESPONSES,
     };
-    let deep: Vec<Vec<u8>> = [127, 128, 129].into_iter().map(nested).collect();
+    let deep = deep_bodies();
     let all = [
         PROTO_OPENAI,
         PROTO_GEMINI,
@@ -743,5 +743,102 @@ fn anthropic_responses_and_cohere_read_the_answer_over_spans() {
             0,
             "{dialect}: the whole-answer read built a tree of the whole answer"
         );
+    }
+}
+
+/// Deep bodies for the differentials: bare nesting 127, 128 and 129 deep, and each dialect's plain
+/// answer with one member nesting it 127, 128 and 129 deep (serde's default limit refuses the
+/// 128th container; the plane's own bound, the 129th).
+fn deep_bodies() -> Vec<Vec<u8>> {
+    let mut deep: Vec<Vec<u8>> = [127, 128, 129].into_iter().map(nested).collect();
+    for answer in [
+        OPENAI_ANSWER,
+        GEMINI_ANSWER,
+        ANTHROPIC_ANSWER,
+        RESPONSES_ANSWER,
+        BEDROCK_ANSWER,
+        COHERE_ANSWER,
+    ] {
+        deep.extend([126, 127, 128].into_iter().map(|n| deep_answer(answer, n)));
+    }
+    deep
+}
+
+/// The whole-answer read's outcome (`read_response_body`, the crossing read), or (`dom`) the tree
+/// read it replaced (`serde_json::from_slice`, the dialect's accounting mask, `read_response`): the
+/// usage, stop reason and OUTPUT document, or the refusal text a crossing read answers with.
+fn whole_answer_read(dom: bool, dialect: &str, body: &[u8]) -> impl PartialEq + std::fmt::Debug {
+    use crate::codec::proto_codec::{protocol_for, BodyRefused};
+    let p = protocol_for(dialect).expect("a chat dialect");
+    let read = if dom {
+        serde_json::from_slice::<serde_json::Value>(body)
+            .map_err(BodyRefused::Tree)
+            .and_then(|mut tree| {
+                crate::codec::registry::mask_ambiguous_usage(dialect, body, &mut tree);
+                p.reader()
+                    .read_response(HOST, &tree)
+                    .map_err(BodyRefused::Ir)
+            })
+    } else {
+        p.reader().read_response_body(HOST, body)
+    };
+    match read {
+        Ok(ir) => Ok((
+            ir.usage.to_token_usage(),
+            format!("{:?}", ir.stop_reason),
+            crate::exchange::reply::output::document(&ir),
+        )),
+        Err(refused) => Err(crate::codec::chat_handle::refused_text(body, &refused)),
+    }
+}
+
+/// The deterministic floor under the `whole_scan_vs_dom` fuzz target: every answer and every deep
+/// body on every chat dialect, then a bounded, seeded byte-mutation walk over the answers. The
+/// whole-answer read and the tree read it replaced agree on every one, at serde's default depth
+/// limit included.
+#[test]
+fn mutated_answers_keep_the_whole_answer_read_and_the_tree_read_equal() {
+    use crate::codec::registry::{
+        PROTO_ANTHROPIC, PROTO_BEDROCK, PROTO_COHERE, PROTO_GEMINI, PROTO_OPENAI, PROTO_RESPONSES,
+    };
+    let all = [
+        PROTO_OPENAI,
+        PROTO_GEMINI,
+        PROTO_ANTHROPIC,
+        PROTO_RESPONSES,
+        PROTO_BEDROCK,
+        PROTO_COHERE,
+    ];
+    let deep = deep_bodies();
+    for body in ANSWERS
+        .iter()
+        .copied()
+        .chain(deep.iter().map(Vec::as_slice))
+    {
+        for dialect in all {
+            assert_eq!(
+                whole_answer_read(false, dialect, body),
+                whole_answer_read(true, dialect, body),
+                "{dialect} {:?}: the whole-answer read and its tree read differ",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+    let mut rng = Xorshift(0x9e37_79b9_7f4a_7c15);
+    for answer in ANSWERS {
+        for _ in 0..24 {
+            let mut doc = mutate(&mut rng, answer);
+            for _ in 0..rng.below(3) {
+                doc = mutate(&mut rng, &doc);
+            }
+            for dialect in all {
+                assert_eq!(
+                    whole_answer_read(false, dialect, &doc),
+                    whole_answer_read(true, dialect, &doc),
+                    "{dialect} {:?}: the whole-answer read and its tree read differ",
+                    String::from_utf8_lossy(&doc)
+                );
+            }
+        }
     }
 }
