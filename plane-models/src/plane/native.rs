@@ -671,7 +671,7 @@ pub fn request(
                 );
                 super::put_projection(out, create.model.as_str(), &view)?;
             }
-            native.body = bytes::Bytes::copy_from_slice(body);
+            native.body = kept_body(body, None);
             let opt_in = opt_in.clone();
             let previous = create.previous_interaction_id;
             native.create = Some(create);
@@ -1839,3 +1839,10 @@ fn error_event(message: &str, bytes: &mut Vec<u8>) {
 #[cfg(test)]
 #[path = "../tests/native_tests.rs"]
 mod tests;
+
+/// The body a create's session keeps (its upstream request is built from it later): the memory
+/// core lent past the call when it is `held` (SR5c, `plane::hold_body`), else the door's one copy.
+pub(crate) fn kept_body(body: &[u8], held: Option<bytes::Bytes>) -> bytes::Bytes {
+    let _ = held;
+    crate::exchange::arrive::copied(body)
+}

@@ -641,7 +641,7 @@ pub(crate) mod copy_count {
 }
 
 /// The door's copy of a borrowed body (counted in test builds).
-fn copied(body: &[u8]) -> bytes::Bytes {
+pub(crate) fn copied(body: &[u8]) -> bytes::Bytes {
     #[cfg(test)]
     copy_count::bump();
     bytes::Bytes::copy_from_slice(body)
