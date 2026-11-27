@@ -637,3 +637,69 @@ fn mutated_answers_keep_the_in_place_usage_read_and_the_tree_read_equal() {
         }
     }
 }
+
+/// `answer` with one more top-level member, `"x"`, holding `n` nested arrays: the answer then nests
+/// `n + 1` deep and still reads (no reader models `x`).
+fn deep_answer(answer: &[u8], n: usize) -> Vec<u8> {
+    let mut out = answer[..answer.len() - 1].to_vec();
+    out.extend_from_slice(br#","x":"#);
+    out.extend(nested(n));
+    out.push(b'}');
+    out
+}
+
+/// What a whole-answer read gave: the answer's usage and OUTPUT document, or the kind of refusal
+/// and the parser's words for a body the parser refused.
+fn whole_read(
+    read: Result<crate::codec::ir::IrResponse, crate::codec::proto_codec::BodyRefused>,
+) -> Result<(busbar_contract::billing::TokenUsage, Option<Vec<u8>>), String> {
+    use crate::codec::proto_codec::BodyRefused;
+    match read {
+        Ok(ir) => Ok((
+            ir.usage.to_token_usage(),
+            crate::exchange::reply::output::document(&ir),
+        )),
+        Err(BodyRefused::Tree(e)) => Err(format!("tree: {e}")),
+        Err(BodyRefused::Document(e)) => Err(format!("document: {e:?}")),
+        Err(BodyRefused::Ir(e)) => Err(format!("ir: {:?}", e.provider_signal)),
+    }
+}
+
+/// A whole answer read from its bytes (`read_response_body`: the crossing read, the Gemini array
+/// answer) refuses a body nested as deep as serde_json's default recursion limit refuses (the 128th
+/// nested container) exactly as the default tree read does, on every chat dialect; one container
+/// shallower it reads. The END usage tap keeps its own bound (the shared tree's, 128).
+#[test]
+fn a_whole_answer_at_the_serde_default_depth_is_refused_as_the_tree_read_refuses_it() {
+    use crate::codec::proto_codec::{protocol_for, read_response_tree};
+    use crate::codec::registry::{
+        PROTO_ANTHROPIC, PROTO_BEDROCK, PROTO_COHERE, PROTO_GEMINI, PROTO_OPENAI, PROTO_RESPONSES,
+    };
+    for (dialect, answer) in [
+        (PROTO_OPENAI, OPENAI_ANSWER),
+        (PROTO_GEMINI, GEMINI_ANSWER),
+        (PROTO_ANTHROPIC, ANTHROPIC_ANSWER),
+        (PROTO_RESPONSES, RESPONSES_ANSWER),
+        (PROTO_BEDROCK, BEDROCK_ANSWER),
+        (PROTO_COHERE, COHERE_ANSWER),
+    ] {
+        let p = protocol_for(dialect).expect("a chat dialect");
+        let at_limit = deep_answer(answer, 127);
+        let in_place = whole_read(p.reader().read_response_body(HOST, &at_limit));
+        let tree = whole_read(read_response_tree(p.reader(), HOST, &at_limit));
+        assert!(
+            in_place.is_err(),
+            "{dialect}: a body at serde's default depth limit was read in place"
+        );
+        assert_eq!(
+            in_place, tree,
+            "{dialect}: a body at the limit is refused as the tree read refuses it"
+        );
+        let within = deep_answer(answer, 126);
+        assert_eq!(
+            whole_read(p.reader().read_response_body(HOST, &within)),
+            whole_read(read_response_tree(p.reader(), HOST, &within)),
+            "{dialect}: a body one container shallower reads as the tree read reads it"
+        );
+    }
+}
