@@ -82,7 +82,7 @@ pub(crate) fn requires_unique_json(name: &str) -> bool {
 
 /// The dialects whose whole-answer reader reads the answer from its bytes with no shared tree and no
 /// copy of it (`read_response_body`): over the checked document where it lies (openai, gemini), or
-/// straight into the plane's own tree the reader reads (anthropic, responses:
+/// straight into the plane's own tree the reader reads (anthropic, responses, cohere:
 /// `proto_codec::answer_tree`).
 /// Each reads every body as its tree read does. Their usage tap reads the answer so (SR5 ASK-1).
 pub(crate) fn reads_response_in_place(name: &str) -> bool {
@@ -90,6 +90,7 @@ pub(crate) fn reads_response_in_place(name: &str) -> bool {
         || name == gemini::DECL.name
         || name == anthropic::DECL.name
         || name == openai_responses::DECL.name
+        || name == cohere::DECL.name
 }
 
 pub(crate) fn has_terminal_usage_snapshot(name: &str) -> bool {
