@@ -88,6 +88,14 @@ pub fn stream_intent(handler: &dyn OperationHandler, body: Option<&Value>) -> St
     }
 }
 
+/// The stream intent of one arrival, read by its operation's handler (none: no stream).
+#[must_use]
+pub fn intent_of(arrived: &Arrived) -> StreamIntent {
+    super::handler_of(arrived)
+        .map(|h| stream_intent(h, arrived.parsed.as_ref()))
+        .unwrap_or_default()
+}
+
 /// The message a request the plane cannot write is answered with.
 pub const DETAIL_INTERNAL_ERROR: &str =
     "We received an unexpected internal error. Please try again.";

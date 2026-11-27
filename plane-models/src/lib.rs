@@ -176,6 +176,10 @@ mod regression_hook_unknown_role_1_5_5;
 mod regression_llm_provider_regressions;
 
 #[cfg(test)]
+#[path = "tests/passthrough_no_dom.rs"]
+mod regression_passthrough_no_dom;
+
+#[cfg(test)]
 #[path = "tests/provider_count_refusal.rs"]
 mod regression_provider_count_refusal;
 

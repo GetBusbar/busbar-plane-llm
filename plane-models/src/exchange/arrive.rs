@@ -369,6 +369,7 @@ fn body_arrival(
         Some(match parsed_body {
             Some(parsed) => parsed,
             None => {
+                counted_dom();
                 crate::codec::json::legacy::parse(body).map_err(|_| body_parse_declined(proto))?
             }
         })
@@ -416,6 +417,39 @@ fn body_arrival(
         adhoc_provider: None,
         path_model: None,
     })
+}
+
+/// Test-only: how many request-body JSON trees (DOMs) this thread's arrivals have built, so a test
+/// proves which paths build none (SR5: a same-dialect passthrough builds none).
+#[cfg(test)]
+pub(crate) mod dom_count {
+    use std::cell::Cell;
+
+    thread_local! {
+        static BUILDS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// One request-body DOM was built.
+    pub(crate) fn bump() {
+        BUILDS.with(|b| b.set(b.get() + 1));
+    }
+
+    /// The count since the last [`reset`].
+    pub(crate) fn builds() -> usize {
+        BUILDS.with(Cell::get)
+    }
+
+    /// Start counting from zero.
+    pub(crate) fn reset() {
+        BUILDS.with(|b| b.set(0));
+    }
+}
+
+/// Count one request-body DOM build (test builds only).
+#[inline]
+fn counted_dom() {
+    #[cfg(test)]
+    dom_count::bump();
 }
 
 pub(super) fn json_or_unspecified(essence: &str) -> bool {
@@ -496,6 +530,7 @@ fn path_model_arrival(
     }
     let refuse =
         |why, message: &'static str| Err(declined(why, 400, proto, KIND_INVALID_REQUEST, message));
+    counted_dom();
     let mut v: Value = match crate::codec::json::legacy::parse(body) {
         Ok(v) => v,
         Err(_) => {
