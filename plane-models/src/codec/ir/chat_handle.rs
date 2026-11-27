@@ -590,8 +590,8 @@ fn counted_answer_dom() {
 /// recovered from a body the tap did not read (designer 1A, l8), never a block the tap read.
 ///
 /// SR5 ASK-1: a dialect whose reader reads the answer where it lies
-/// ([`crate::codec::registry::reads_response_in_place`]) is read so, with no tree and no copy of the
-/// answer; every other dialect reads it through the shared tree.
+/// ([`crate::codec::registry::reads_response_in_place`]: every chat dialect) is read so, with no
+/// shared tree and no copy of the answer; any other dialect reads it through the shared tree.
 pub(crate) fn inspect_response_usage(
     host: &dyn crate::codec::cells::CodecHost,
     ingress_protocol: &str,
@@ -642,7 +642,9 @@ pub(crate) fn inspect_response_usage_with(
             // The answer read where it lies. `scan::valid` refuses exactly what the tree read refuses
             // (SR5's differential proof), and over a body it accepts the reader's document check
             // answers as it does over that tree written back to bytes (the same nesting, both UTF-8,
-            // both one document), so each outcome below is the tree read's.
+            // both one document), and each in-place reader reads an accepted body as its tree read
+            // does (a body it does not read so goes to the tree read), so each outcome below is the
+            // tree read's.
             if !crate::exchange::arrive::scan::valid(body) {
                 crate::codec::diagnostics::diag_debug!(crate::codec::diagnostics::USAGE_TAP_BAD_JSON,
                     protocol = ingress_protocol,

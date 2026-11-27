@@ -212,7 +212,7 @@ impl crate::codec::cells::CodecHost for FuzzHost {
     }
 }
 
-/// The chat dialects the usage tap reads, those whose reader reads the answer in place first.
+/// The chat dialects the usage tap reads; every one reads the answer in place (SR5 ASK-1).
 const USAGE_DIALECTS: &[&str] = &[
     crate::codec::registry::PROTO_OPENAI,
     crate::codec::registry::PROTO_GEMINI,

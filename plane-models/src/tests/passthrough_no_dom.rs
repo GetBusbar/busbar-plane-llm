@@ -559,6 +559,22 @@ const ANSWERS: &[&[u8]] = &[
     b"[]",
     b"\xef\xbb\xbf{}",
     b"{\"choices\":[{\"message\":{\"content\":\"\xc3\"}}]}",
+    ANTHROPIC_ANSWER,
+    RESPONSES_ANSWER,
+    BEDROCK_ANSWER,
+    COHERE_ANSWER,
+    br#"{"id":"msg_t","type":"message","role":"assistant","model":"claude","content":[{"type":"thinking","thinking":"t","signature":"s"},{"type":"tool_use","id":"tu","name":"f","input":{"b":1,"a":[1e2,"\u00e9"]}}],"stop_reason":"tool_use","usage":{"input_tokens":4,"output_tokens":2,"cache_read_input_tokens":1,"cache_creation_input_tokens":-0}}"#,
+    br#"{"type":"message","role":"assistant","content":[{"type":"text","text":"a"}],"usage":{"input_tokens":2,"output_tokens":1},"usage":{"input_tokens":9,"output_tokens":9}}"#,
+    br#"{"role":"user","content":[],"usage":{"input_tokens":2,"output_tokens":1}}"#,
+    br#"{"id":"resp_t","object":"response","status":"completed","model":"m","output":[{"type":"function_call","id":"fc","call_id":"c1","name":"f","arguments":"{\"b\": 1, \"a\": [1e2], \"b\": 2}","status":"completed"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"\u00e9"}]}],"usage":{"input_tokens":4,"output_tokens":2,"input_tokens_details":{"cached_tokens":1},"output_tokens_details":{"reasoning_tokens":1}},"tool_usage":{"web_search":{"num_requests":1}}}"#,
+    br#"{"id":"resp_t","status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":1},"usage":{"input_tokens":5,"output_tokens":5},"output":[]}"#,
+    br#"{"id":"resp_f","status":"failed","output":[],"error":{"code":"server_error","message":"boom"},"usage":{"input_tokens":5,"output_tokens":2}}"#,
+    br#"{"output":{"message":{"role":"assistant","content":[{"toolUse":{"toolUseId":"t1","name":"f","input":{"b":1,"a":[1e2,-0,"\u00e9"],"b":2}}},{"reasoningContent":{"reasoningText":{"text":"r","signature":"s"}}},{"image":{"format":"png","source":{"s3Location":{"uri":"s3://b/k","uri":"s3://b/j","bucketOwner":"1"}}}}]}},"stopReason":"tool_use","usage":{"inputTokens":4,"outputTokens":2,"totalTokens":6,"cacheReadInputTokens":1},"serviceTier":{"type":"priority"}}"#,
+    br#"{"output":{"message":{"content":[{"text":"a"}]}},"stopReason":"guardrail_intervened","usage":{"inputTokens":{"b":1,"a":2},"outputTokens":1e2},"trace":{"guardrail":{"inputAssessment":{"z":{"contentPolicy":{"filters":[{"type":"HATE","detected":true,"action":"BLOCKED"}]},"invocationMetrics":{"usage":{"contentPolicyUnits":2}}},"a":{"invocationMetrics":{"usage":{"contentPolicyUnits":1}}},"z":{"invocationMetrics":{"usage":{"contentPolicyUnits":3}}}},"outputAssessments":{"y":[{"contentPolicy":{"filters":[{"type":"VIOLENCE","action":"NONE","detected":true}]}}]}}}}"#,
+    br#"{"output":{"message":{"content":[{"citationsContent":{"content":[{"text":"c"}],"citations":[{"location":{"documentChar":{"documentIndex":0,"start":1,"end":-0}},"sourceContent":[{"text":"q"}]}]}}]}},"stopReason":"end_turn","usage":{"inputTokens":3,"outputTokens":1},"additionalModelResponseFields":{"stop_sequence":"\u0024"}}"#,
+    br#"{"output":{"message":"x"},"usage":{"inputTokens":3,"outputTokens":1}}"#,
+    br#"{"id":"c_t","finish_reason":"TOOL_CALL","message":{"role":"assistant","tool_plan":"p","tool_calls":[{"id":"t1","type":"function","function":{"name":"f","arguments":"{\"b\":1,\"a\":[1e2]}"}}],"citations":[{"start":0,"end":1,"text":"a","sources":[{"type":"document","id":"d"}]}]},"usage":{"billed_units":{"input_tokens":4,"output_tokens":2},"tokens":{"input_tokens":5,"output_tokens":2}}}"#,
+    br#"{"finish_reason":"COMPLETE","message":{"content":[{"type":"text","text":"a"}]},"usage":{"tokens":{"input_tokens":2,"output_tokens":1}},"usage":{"billed_units":{"input_tokens":3,"output_tokens":"x"}}}"#,
 ];
 
 /// The END usage read's outcome, on the in-place read (`dom` false) or the tree read: the failure
@@ -573,8 +589,8 @@ fn usage_read(dom: bool, dialect: &str, body: &[u8]) -> impl PartialEq + std::fm
 }
 
 /// The deterministic floor under the `usage_scan_vs_dom` fuzz target: every answer on every chat
-/// dialect, then a bounded, seeded byte-mutation walk over the answers on the dialects read in
-/// place, one to three mutations deep. The in-place read and the tree read agree on every one.
+/// dialect, then a bounded, seeded byte-mutation walk over the answers on every chat dialect, one
+/// to three mutations deep. The in-place read and the tree read agree on every one.
 #[test]
 fn mutated_answers_keep_the_in_place_usage_read_and_the_tree_read_equal() {
     use crate::codec::registry::{
@@ -610,7 +626,7 @@ fn mutated_answers_keep_the_in_place_usage_read_and_the_tree_read_equal() {
             for _ in 0..rng.below(3) {
                 doc = mutate(&mut rng, &doc);
             }
-            for dialect in [PROTO_OPENAI, PROTO_GEMINI] {
+            for dialect in all {
                 assert_eq!(
                     usage_read(false, dialect, &doc),
                     usage_read(true, dialect, &doc),
