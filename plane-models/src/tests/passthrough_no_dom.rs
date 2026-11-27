@@ -55,6 +55,14 @@ struct Wire {
     answered: Vec<u8>,
     /// The caller's answer status.
     status: u16,
+    /// The uncached input tokens the answer's last piece bills.
+    tokens_in: u64,
+    /// The output tokens the answer's last piece bills.
+    tokens_out: u64,
+    /// The usage tap's fault, on the last piece.
+    tap_fault: Option<crate::codec::cells::UsageTapFault>,
+    /// The unread mark, on the last piece.
+    unread: Option<crate::exchange::reply::Unread>,
 }
 
 /// ONE served forward as the door runs it: arrive, write the attempt for `member` of `pool`, relay
@@ -85,6 +93,7 @@ fn forward(
     let mut reply = Reply::new(HOST, &ctx, 200, head);
     let mut answered = Vec::new();
     let mut status = 0;
+    let (mut tokens_in, mut tokens_out, mut tap_fault, mut unread) = (0, 0, None, None);
     let pieces: Vec<&[u8]> = far.chunks(piece.max(1)).collect();
     for (i, bytes) in pieces.iter().enumerate() {
         let last = i + 1 == pieces.len();
@@ -94,11 +103,19 @@ fn forward(
         }
         answered.extend_from_slice(&p.bytes);
         assert_eq!(p.done, last, "the answer ends on its last piece");
+        if last {
+            (tokens_in, tokens_out) = (p.units.tokens_in, p.units.tokens_out);
+            (tap_fault, unread) = (p.tap_fault, p.unread);
+        }
     }
     Wire {
         sent: attempt.body.to_vec(),
         answered,
         status,
+        tokens_in,
+        tokens_out,
+        tap_fault,
+        unread,
     }
 }
 
@@ -196,6 +213,66 @@ fn a_crossing_forward_builds_the_request_dom_once() {
         1,
         "a crossing forward reads the caller's body as a tree once"
     );
+}
+
+const GEMINI_ANSWER: &[u8] = br#"{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1,"totalTokenCount":4},"modelVersion":"gemini-2.0-flash"}"#;
+
+/// SR5 ASK-1: the usage read at the END of a buffered same-dialect chat answer builds no tree of the
+/// answer and no copy of it: the dialect's reader reads the relayed bytes where they lie, once. The
+/// answer still bills what it reported and relays byte for byte.
+#[test]
+fn a_buffered_same_dialect_answer_usage_read_builds_no_answer_dom() {
+    use crate::codec::chat_handle::{answer_dom_count, inspect_response_usage};
+    let openai = br#"{"model":"p","messages":[{"role":"user","content":"hi"}],"max_tokens":16}"#;
+    answer_dom_count::reset();
+    let wire = forward(
+        "/v1/chat/completions",
+        openai,
+        "p",
+        "gpt-4o",
+        b"application/json",
+        OPENAI_ANSWER,
+        64,
+    );
+    assert_eq!(
+        answer_dom_count::builds(),
+        0,
+        "openai buffered: the END usage read built a DOM (and a copy) of the answer"
+    );
+    assert_eq!(wire.status, 200, "openai buffered: the answer status");
+    assert_eq!(
+        String::from_utf8_lossy(&wire.answered),
+        String::from_utf8_lossy(OPENAI_ANSWER),
+        "openai buffered: the caller is answered with the far end's bytes"
+    );
+    assert_eq!(
+        (wire.tokens_in, wire.tokens_out, wire.tap_fault, wire.unread),
+        (3, 1, None, None),
+        "openai buffered: the answer bills what it reported, with no fault and no unread mark"
+    );
+
+    // The tap itself, on each dialect whose reader reads the answer in place.
+    for (dialect, answer) in [
+        (crate::codec::registry::PROTO_OPENAI, OPENAI_ANSWER),
+        (crate::codec::registry::PROTO_GEMINI, GEMINI_ANSWER),
+    ] {
+        answer_dom_count::reset();
+        let (failed, tapped, refused) = inspect_response_usage(HOST, dialect, answer, |_| {});
+        assert_eq!(
+            answer_dom_count::builds(),
+            0,
+            "{dialect}: the usage tap built a DOM of the answer"
+        );
+        assert!(!failed && !refused, "{dialect}: the answer reads");
+        let usage = tapped
+            .expect("the tap reads the answer")
+            .expect("the answer reports usage");
+        assert_eq!(
+            (usage.input, usage.output),
+            (3, 1),
+            "{dialect}: the tap reads what the answer reported"
+        );
+    }
 }
 
 /// Edge documents for the validator: each is accepted by the span scan exactly when the tree read
