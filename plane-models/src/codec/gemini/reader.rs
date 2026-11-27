@@ -717,11 +717,16 @@ impl ProtocolReader for GeminiReader {
 
     fn read_response_answer(
         &self,
-        _host: &dyn crate::codec::cells::CodecHost,
+        host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Result<crate::codec::ir::IrResponse, crate::codec::proto_codec::BodyRefused> {
         let doc = crate::codec::wire::document(body)
             .map_err(crate::codec::proto_codec::BodyRefused::Document)?;
+        if !crate::exchange::arrive::scan::valid(body) {
+            // Cold: the plane's document check admits a body the shared tree's reader refuses;
+            // it is read as the tree read reads it.
+            return crate::codec::proto_codec::read_response_tree(self, host, body);
+        }
         read_response_doc(doc).map_err(crate::codec::proto_codec::BodyRefused::Ir)
     }
 
