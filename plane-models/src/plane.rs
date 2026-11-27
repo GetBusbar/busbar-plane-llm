@@ -307,7 +307,7 @@ impl Plane for Llm {
         body: Bytes<'_>,
         out: &mut Out<'_>,
     ) -> Result<Session, Fail> {
-        tracing::dispatcher::with_default(&self.logs, || self.request_in(h, req, body.get(), out))
+        tracing::dispatcher::with_default(&self.logs, || self.request_in(h, req, body, out))
     }
 
     fn upstream(
@@ -543,10 +543,11 @@ impl Llm {
         &self,
         h: &Host,
         req: &PlaneReq<'_>,
-        body: &[u8],
+        lent: Bytes<'_>,
         out: &mut Out<'_>,
     ) -> Result<Session, Fail> {
         let host = PlaneHost::new(h);
+        let body = lent.get();
         match req.route {
             id::WEBHOOK => self.webhook(&host, req, body, out),
             id::ADMIN_POOLS | id::ADMIN_MODELS => self.admin_view(req.route, out),
@@ -559,7 +560,11 @@ impl Llm {
                 refused::R_NOT_FOUND,
                 "a model listing is answered by core",
             )),
-            _ => self.arrival(&host, req, body, out),
+            _ => {
+                // SR5c: core lent the body past the call: keep that memory, not a copy.
+                let kept = plane::hold_body(req, lent, out).map(bytes::Bytes::from_owner);
+                self.arrival(&host, req, body, kept, out)
+            }
         }
     }
 
@@ -569,6 +574,7 @@ impl Llm {
         host: &PlaneHost<'_>,
         req: &PlaneReq<'_>,
         body: &[u8],
+        kept: Option<bytes::Bytes>,
         out: &mut Out<'_>,
     ) -> Result<Session, Fail> {
         let caller = Caller::of(req);
@@ -578,7 +584,10 @@ impl Llm {
             let door = NoCatalogue {
                 default_model: self.settings.default_models.for_route(req.route),
             };
-            arrive::arrive(req.method.get(), &target, &fields, body, &door)
+            match kept {
+                Some(kept) => arrive::arrive_kept(req.method.get(), &target, &fields, kept, &door),
+                None => arrive::arrive(req.method.get(), &target, &fields, body, &door),
+            }
         };
         let arrived = match arrival {
             Ok(arrived) => arrived,

@@ -316,7 +316,8 @@ pub fn arrive_kept(
     kept: bytes::Bytes,
     catalogue: &dyn Catalogue,
 ) -> Result<Arrived, Declined> {
-    arrive_with(false, method, target, fields, &kept, catalogue)
+    let body = kept.clone();
+    arrive_in(false, method, target, fields, &body, Some(kept), catalogue)
 }
 
 /// [`arrive`], reading a body-model JSON body by the span scan (`dom` false: the production door) or
@@ -327,6 +328,20 @@ pub fn arrive_with(
     target: &str,
     fields: HeadFields<'_>,
     body: &[u8],
+    catalogue: &dyn Catalogue,
+) -> Result<Arrived, Declined> {
+    arrive_in(dom, method, target, fields, body, None, catalogue)
+}
+
+/// The one arrival: `kept`, when core lent the body past the call, is what the arrival keeps as its body
+/// (`body` is its bytes); None: the door copies `body`.
+fn arrive_in(
+    dom: bool,
+    method: &str,
+    target: &str,
+    fields: HeadFields<'_>,
+    body: &[u8],
+    kept: Option<bytes::Bytes>,
     catalogue: &dyn Catalogue,
 ) -> Result<Arrived, Declined> {
     let (path, query) = match target.split_once('?') {
@@ -345,12 +360,20 @@ pub fn arrive_with(
             Convenience::Named(name) => (name, None),
             Convenience::Adhoc { provider, model } => (model, Some(provider)),
         };
-        return body_arrival(dom, proto, path, query, fields, body, BodyModel::Hint(hint)).map(
-            |mut arrived| {
-                arrived.adhoc_provider = adhoc_provider;
-                arrived
-            },
-        );
+        return body_arrival(
+            dom,
+            proto,
+            path,
+            query,
+            fields,
+            body,
+            kept,
+            BodyModel::Hint(hint),
+        )
+        .map(|mut arrived| {
+            arrived.adhoc_provider = adhoc_provider;
+            arrived
+        });
     }
     let Some(proto) = detect(path, fields) else {
         return Err(no_resource(path));
@@ -367,6 +390,7 @@ pub fn arrive_with(
             query,
             fields,
             body,
+            kept,
             BodyModel::Default(catalogue.default_model()),
         ),
         Ok(ModelSource::ParsedBody {
@@ -380,6 +404,7 @@ pub fn arrive_with(
             query,
             fields,
             body,
+            kept,
             BodyModel::Parsed {
                 model,
                 operation,
@@ -434,6 +459,7 @@ enum BodyModel<'a> {
 /// A body-model arrival: the operation off the path and body, then the arrival step (the body
 /// read), then the decode step (the handler, then the model ladder). `default_model` is read only for
 /// a JSON object with no `model` member: a `model` written empty, null or not a string stays refused.
+#[allow(clippy::too_many_arguments)]
 fn body_arrival(
     dom: bool,
     proto: &'static str,
@@ -441,6 +467,7 @@ fn body_arrival(
     query: Option<&str>,
     fields: HeadFields<'_>,
     body: &[u8],
+    kept: Option<bytes::Bytes>,
     source: BodyModel<'_>,
 ) -> Result<Arrived, Declined> {
     let rh = decl(proto).and_then(|d| d.handler);
@@ -544,7 +571,7 @@ fn body_arrival(
         operation,
         model,
         content_type: ct,
-        body: copied(body),
+        body: kept.unwrap_or_else(|| copied(body)),
         parsed,
         dom: scanned.map_or_else(LazyDom::default, |head| LazyDom::scanned(head.intent)),
         path: path.to_string(),
