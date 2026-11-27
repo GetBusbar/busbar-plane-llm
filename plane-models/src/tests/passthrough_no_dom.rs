@@ -317,3 +317,97 @@ fn the_scan_door_refuses_what_the_dom_door_refuses() {
         }
     }
 }
+
+/// A fixed-seed xorshift: the same mutations on every run.
+struct Xorshift(u64);
+
+impl Xorshift {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+/// One byte-level mutation of `doc`: flip, replace with a JSON-significant byte, insert, delete,
+/// truncate or duplicate a span.
+fn mutate(rng: &mut Xorshift, doc: &[u8]) -> Vec<u8> {
+    const SIGNIFICANT: &[u8] = b"{}[]\",:\\ue+-.0123456789 \t\n\x00\xc3\xed\xff";
+    let mut out = doc.to_vec();
+    let at = if out.is_empty() {
+        0
+    } else {
+        rng.below(out.len())
+    };
+    match rng.below(6) {
+        0 if !out.is_empty() => out[at] ^= 1 << rng.below(8),
+        1 if !out.is_empty() => out[at] = SIGNIFICANT[rng.below(SIGNIFICANT.len())],
+        2 => out.insert(at, SIGNIFICANT[rng.below(SIGNIFICANT.len())]),
+        3 if !out.is_empty() => {
+            out.remove(at);
+        }
+        4 => out.truncate(at),
+        _ if !out.is_empty() => {
+            let end = (at + 1 + rng.below(8)).min(out.len());
+            let span = out[at..end].to_vec();
+            out.splice(at..at, span);
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The deterministic floor under the differential fuzz targets (`fuzz/`): a bounded, seeded
+/// byte-mutation walk over the edge documents, one to three mutations deep, checking that the scan
+/// and the tree read agree on validity and, on every route, on the whole arrival.
+#[test]
+fn mutated_edges_keep_the_scan_and_the_tree_read_equal() {
+    use crate::exchange::arrive::arrive_with;
+    let fields: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
+    let paths = [
+        "/v1/chat/completions",
+        "/v1/messages",
+        "/v1/responses",
+        "/v1/embeddings",
+    ];
+    let mut rng = Xorshift(0x9e37_79b9_7f4a_7c15);
+    for edge in EDGES {
+        for _ in 0..48 {
+            let mut doc = mutate(&mut rng, edge);
+            for _ in 0..rng.below(3) {
+                doc = mutate(&mut rng, &doc);
+            }
+            let shown = String::from_utf8_lossy(&doc);
+            assert_eq!(
+                crate::exchange::arrive::scan::valid(&doc),
+                crate::codec::json::legacy::parse::<serde_json::Value>(&doc).is_ok(),
+                "the scan and the tree read disagree on {shown:?}"
+            );
+            for path in paths {
+                let scan = arrive_with(false, "POST", path, fields, &doc, &());
+                let dom = arrive_with(true, "POST", path, fields, &doc, &());
+                match (scan, dom) {
+                    (Err(s), Err(d)) => assert_eq!(s, d, "{path} {shown:?}: the refusals differ"),
+                    (Ok(s), Ok(d)) => {
+                        assert_eq!(
+                            (s.dialect, s.operation, &s.model, s.is_json(), &s.body),
+                            (d.dialect, d.operation, &d.model, d.is_json(), &d.body),
+                            "{path} {shown:?}: the arrivals differ"
+                        );
+                        assert_eq!(
+                            intent_of(&s),
+                            intent_of(&d),
+                            "{path} {shown:?}: the stream intents differ"
+                        );
+                    }
+                    (s, d) => panic!("{path} {shown:?}: scan {s:?} but dom {d:?}"),
+                }
+            }
+        }
+    }
+}

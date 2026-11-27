@@ -1,5 +1,7 @@
 # cargo-fuzz build + run artifacts — never committed.
 /target
-/corpus
+# Seeds (seed-*) are committed; what the fuzzer grows is not.
+/corpus/*/*
+!/corpus/*/seed-*
 /artifacts
 /coverage
