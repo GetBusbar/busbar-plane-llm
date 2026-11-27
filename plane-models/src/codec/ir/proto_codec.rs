@@ -112,6 +112,41 @@ impl BodyRefused {
     }
 }
 
+/// [`ProtocolReader::read_response_body`]'s default: the body read into the shared tree and handed
+/// to [`ProtocolReader::read_response`]. A reader that reads the answer in place falls back to it
+/// for a body it does not read so (cold: a body that is not one JSON document).
+///
+/// # Errors
+/// As [`ProtocolReader::read_response_body`].
+#[cold]
+#[inline(never)]
+pub fn read_response_tree<R: ProtocolReader + ?Sized>(
+    reader: &R,
+    host: &dyn crate::codec::cells::CodecHost,
+    body: &[u8],
+) -> Result<crate::codec::ir::IrResponse, BodyRefused> {
+    let tree: serde_json::Value = serde_json::from_slice(body).map_err(BodyRefused::Tree)?;
+    reader.read_response(host, &tree).map_err(BodyRefused::Ir)
+}
+
+/// SR5 ASK-1: an answer as the plane's own tree, read straight from its bytes, for a reader whose
+/// tree read is `legacy::to_contract` of the shared tree (anthropic, responses, cohere). `None`
+/// unless the shared tree's reader accepts the body (`scan::valid`, its exact refusal set).
+///
+/// Over a body it accepts this is the tree `to_contract(legacy::parse(body))` gives, with no shared
+/// tree and no re-serialized copy: both trees keep the last of duplicate members at every level
+/// (serde's map, `parse_value`'s duplicate pass), both keep each number's lexeme (serde's
+/// `arbitrary_precision` writes it back verbatim), strings decode to the same text whatever their
+/// escapes, and an object of either iterates in key order (`parse_value` edits every object, and
+/// the facade keeps an edited object's members in key order).
+#[must_use]
+pub fn answer_tree(body: &[u8]) -> Option<crate::codec::json::Value> {
+    if !crate::exchange::arrive::scan::valid(body) {
+        return None;
+    }
+    crate::codec::json::parse::<crate::codec::json::Value>(body).ok()
+}
+
 /// ProtocolReader extracts signals from wire responses (Stage 1a + 1b): provider-specific
 /// normalizers that feed the breaker's Stage 2 classifier.
 pub trait ProtocolReader: Send + Sync {
@@ -254,8 +289,7 @@ pub trait ProtocolReader: Send + Sync {
         host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Result<crate::codec::ir::IrResponse, BodyRefused> {
-        let tree: serde_json::Value = serde_json::from_slice(body).map_err(BodyRefused::Tree)?;
-        self.read_response(host, &tree).map_err(BodyRefused::Ir)
+        read_response_tree(self, host, body)
     }
 
     /// IR-18: the model family that minted the reasoning signatures this reader emits as

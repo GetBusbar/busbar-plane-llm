@@ -375,6 +375,21 @@ impl ProtocolReader for AnthropicReader {
     ) -> Result<crate::codec::ir::IrResponse, IrError> {
         self.read_answer(&legacy::to_contract(body).ok_or_else(ir_parse_error)?)
     }
+
+    /// SR5 ASK-1: the answer read straight from its bytes into the tree [`Self::read_answer`] reads
+    /// (`proto_codec::answer_tree`: the tree `read_response` builds, with no shared tree and no
+    /// re-serialized copy of the answer); a body that is not one document is read as the default.
+    fn read_response_body(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        body: &[u8],
+    ) -> Result<crate::codec::ir::IrResponse, crate::codec::proto_codec::BodyRefused> {
+        use crate::codec::proto_codec::{answer_tree, read_response_tree, BodyRefused};
+        match answer_tree(body) {
+            Some(tree) => self.read_answer(&tree).map_err(BodyRefused::Ir),
+            None => read_response_tree(self, host, body),
+        }
+    }
 }
 
 impl AnthropicReader {
