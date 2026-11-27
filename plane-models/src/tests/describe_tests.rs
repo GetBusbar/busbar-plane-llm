@@ -405,7 +405,10 @@ fn the_tokens_sum_is_the_four_token_classes() {
 fn the_projection_keys_are_max_tokens_alone() {
     assert_eq!(tag::D_PROJECT_KEY, 0x01A6);
     assert_eq!(tag::PROJECT_FIELD, 0x015B);
-    assert_eq!(PROJECT_KEYS, ["max_tokens", "tool_count"]);
+    assert_eq!(
+        PROJECT_KEYS,
+        ["max_tokens", "tool_count", "message_count", "system_chars"]
+    );
     assert_eq!(FIELD_MAX_TOKENS, "max_tokens");
     assert_eq!(FIELD_TOOL_COUNT, "tool_count");
     let unique: BTreeSet<&str> = PROJECT_KEYS.iter().copied().collect();

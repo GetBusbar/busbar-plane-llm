@@ -48,8 +48,8 @@ impl Told {
             PlaneOut::Fact(code, FactRef::U(n)) if code == fact::PJ_TOTAL_CHARS => {
                 self.total_chars = usize::try_from(n).expect("projection count fits usize")
             }
-            PlaneOut::Fact(code, FactRef::U(n)) if code == fact::PJ_MESSAGE_COUNT => {
-                self.message_count = usize::try_from(n).expect("projection count fits usize")
+            PlaneOut::ProjectField("message_count", n) => {
+                self.message_count = n.parse().expect("projected turn count is a decimal usize")
             }
             PlaneOut::Fact(code, FactRef::Text(user)) if code == fact::PJ_END_USER => {
                 self.end_user = Some(user.to_owned())

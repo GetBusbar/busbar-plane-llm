@@ -65,8 +65,18 @@ pub(crate) const LABEL_FACTS: &[(u32, &str)] = &[(FACT_INGRESS, "ingress"), (FAC
 pub(crate) const FIELD_MAX_TOKENS: &str = "max_tokens";
 /// The request field the count of the client's declared tools is stated under (PROJECT_FIELD, decimal text).
 pub(crate) const FIELD_TOOL_COUNT: &str = "tool_count";
+/// The request field the client's wire turn count is stated under (PROJECT_FIELD, decimal text).
+pub(crate) const FIELD_MESSAGE_COUNT: &str = "message_count";
+/// The request field the chars of the protocol's own system field are stated under (PROJECT_FIELD,
+/// decimal text).
+pub(crate) const FIELD_SYSTEM_CHARS: &str = "system_chars";
 /// The projection keys this plane declares (D_PROJECT_KEY) and may state on RQ_PROJECT as PROJECT_FIELD.
-pub(crate) const PROJECT_KEYS: &[&str] = &[FIELD_MAX_TOKENS, FIELD_TOOL_COUNT];
+pub(crate) const PROJECT_KEYS: &[&str] = &[
+    FIELD_MAX_TOKENS,
+    FIELD_TOOL_COUNT,
+    FIELD_MESSAGE_COUNT,
+    FIELD_SYSTEM_CHARS,
+];
 /// The client head fields this plane reads (D_HEAD_READ; a trailing `*` is a prefix). Core lends a plane no
 /// client head field it did not state, and never a credential carrier. The plane reads `content-type` to
 /// classify an arrival, and a same-protocol relay hands the far end the caller's own head (busbar is invisible

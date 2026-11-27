@@ -1430,8 +1430,8 @@ fn interactions_create_projects_the_native_prompt_only_when_requested() {
         } else {
             assert_eq!(model.as_deref(), Some("gemini-pinned"));
             assert_eq!(facts[&fact::PJ_TOTAL_CHARS], 4);
-            assert_eq!(facts[&fact::PJ_SYSTEM_CHARS], 2);
-            assert_eq!(facts[&fact::PJ_MESSAGE_COUNT], 1);
+            assert_eq!(fields["system_chars"], "2");
+            assert_eq!(fields["message_count"], "1");
             assert_eq!(fields["tool_count"], "0");
             assert_eq!(facts[&fact::PJ_STREAM], 1);
             assert_eq!(fields["max_tokens"], "17");

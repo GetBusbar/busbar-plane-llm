@@ -1662,21 +1662,29 @@ fn decline(out: &mut Out<'_>, class: u32, reason: &str) -> Result<(), Fail> {
     Ok(())
 }
 
-/// RQ_PROJECT: the hook projection (IF §4.1 PJ_* facts, the client's output cap as the PROJECT_FIELD
-/// `max_tokens`, and one CONVERSATION) of the request as the caller sent it.
+/// RQ_PROJECT: the hook projection (IF §4.1 PJ_* facts; the client's output cap, tool count, turn count
+/// and system chars as this plane's own PROJECT_FIELDs; and one CONVERSATION) of the request as the caller sent it.
 fn put_projection(out: &mut Out<'_>, model: &str, view: &project::HookView) -> Result<(), Fail> {
     if !model.is_empty() {
         out.put_fact_text(fact::PJ_MEMBER, model)?;
     }
     let system_chars = view.system.as_deref().map_or(0, |s| s.chars().count());
     out.put_fact(fact::PJ_TOTAL_CHARS, view.text_chars as u64)?;
-    out.put_fact(fact::PJ_MESSAGE_COUNT, view.turn_count as u64)?;
+    out.put_pair(
+        tag::PROJECT_FIELD,
+        describe::FIELD_MESSAGE_COUNT,
+        view.turn_count.to_string().as_bytes(),
+    )?;
     out.put_pair(
         tag::PROJECT_FIELD,
         describe::FIELD_TOOL_COUNT,
         view.tool_count.to_string().as_bytes(),
     )?;
-    out.put_fact(fact::PJ_SYSTEM_CHARS, system_chars as u64)?;
+    out.put_pair(
+        tag::PROJECT_FIELD,
+        describe::FIELD_SYSTEM_CHARS,
+        system_chars.to_string().as_bytes(),
+    )?;
     out.put_fact(fact::PJ_STREAM, u64::from(view.stream))?;
     if let Some(cap) = view.max_tokens {
         // The client's output cap, under the name a hook reads it by (no generic key carries it).
