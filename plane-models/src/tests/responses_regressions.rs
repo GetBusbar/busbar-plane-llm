@@ -18,6 +18,7 @@ fn arrived(dialect: &'static str, request: Value) -> Arrived {
         content_type: "application/json".into(),
         body: tree::bytes(&request).into(),
         parsed: Some(tree::shared(&request)),
+        dom: Default::default(),
         path: "/v1/responses".into(),
         query: None,
         adhoc_provider: None,

@@ -589,7 +589,7 @@ impl Llm {
         };
         let handler = handler_of(&arrived);
         let intent = handler
-            .map(|h| stream_intent(h, arrived.parsed.as_ref()))
+            .map(|h| stream_intent(h, arrived.intent_view()))
             .unwrap_or_default();
         let flags = if intent.wants_stream {
             plane::FWD_STREAM
@@ -613,7 +613,7 @@ impl Llm {
         }
         if req.flags & plane::RQ_AFFINITY != 0 {
             if let Some(key) = handler
-                .zip(arrived.parsed.as_ref())
+                .zip(arrived.json())
                 .and_then(|(h, body)| h.body_affinity_key(body))
                 .filter(|key| !key.is_empty() && key.len() <= 256)
             {

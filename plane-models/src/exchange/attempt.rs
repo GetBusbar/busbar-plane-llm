@@ -88,11 +88,12 @@ pub fn stream_intent(handler: &dyn OperationHandler, body: Option<&Value>) -> St
     }
 }
 
-/// The stream intent of one arrival, read by its operation's handler (none: no stream).
+/// The stream intent of one arrival, read by its operation's handler (none: no stream). Builds no
+/// tree of a scanned body ([`Arrived::intent_view`]).
 #[must_use]
 pub fn intent_of(arrived: &Arrived) -> StreamIntent {
     super::handler_of(arrived)
-        .map(|h| stream_intent(h, arrived.parsed.as_ref()))
+        .map(|h| stream_intent(h, arrived.intent_view()))
         .unwrap_or_default()
 }
 
@@ -1335,6 +1336,20 @@ pub(crate) fn native_forward_fields<'a>(
     forward_over(own, forwarded)
 }
 
+/// Whether a body could carry a prompt cache control: the exact complement of the byte test
+/// [`crate::codec::ir::prompt_cache::validate_request_bytes`] passes a body without a tree on (an
+/// escaped name, or a control's name written plainly), so it is handed the tree whenever it would
+/// otherwise read one, and its answer is the tree read's.
+fn may_carry_cache_controls(bytes: &[u8]) -> bool {
+    use crate::codec::ir::prompt_cache::{BREAKPOINT, OPTIONS, RETENTION};
+    bytes.contains(&b'\\')
+        || [OPTIONS, BREAKPOINT, RETENTION].iter().any(|name| {
+            bytes
+                .windows(name.len())
+                .any(|window| window == name.as_bytes())
+        })
+}
+
 /// Build one attempt's far-end request for `member` of `pool`.
 pub fn build(
     host: &dyn crate::codec::cells::CodecHost,
@@ -1361,10 +1376,21 @@ pub fn build(
         .and_then(|d| d.handler)
         .and_then(|rh| rh.operation_handler(arrived.operation))
         .ok_or_else(|| internal(ingress))?;
-    let body_is_json = arrived.parsed.is_some();
-    let intent = stream_intent(handler, arrived.parsed.as_ref());
-    // Native relay also uses the already-parsed view to validate lane-bound controls.
-    let hop_v = arrived.parsed.as_ref();
+    let body_is_json = arrived.is_json();
+    let intent = stream_intent(handler, arrived.intent_view());
+    // A crossing reads the caller's tree. A same-dialect relay reads none (SR5): its body goes out as
+    // byte-level splices, and the one control it validates off a tree (the prompt cache controls,
+    // chat only) is handed the tree exactly when a body could carry one, as it was before.
+    let hop_v = if ingress != lane.dialect {
+        arrived.json()
+    } else if arrived.operation == OpVerb::CHAT
+        && crate::codec::registry::cache_surface(ingress).is_some()
+        && may_carry_cache_controls(&arrived.body)
+    {
+        arrived.json()
+    } else {
+        arrived.parsed.as_ref()
+    };
     let reasoning = shaping.reasoning(pool, member).unwrap_or(lane.reasoning);
     let t = translate_request(
         host,

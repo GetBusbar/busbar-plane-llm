@@ -22,6 +22,7 @@ fn answer<'a>(ingress: &'static str, egress: &'static str, body: &'a [u8]) -> Pi
         content_type: "application/json".into(),
         body: tree::bytes(&request).into(),
         parsed: Some(tree::shared(&request)),
+        dom: Default::default(),
         path: "/v2/embed".into(),
         query: None,
         adhoc_provider: None,

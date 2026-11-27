@@ -54,3 +54,128 @@ pub fn read_arrival(data: &[u8]) {
         let _ = project::project(&arrived);
     }
 }
+
+/// SR5's differential pair: one arrival's outcome as the door reads it, compared between the span
+/// scan ([`arrival_scan`], production) and the tree read it replaced ([`arrival_dom`]). Equal for every
+/// input: the same refusal (its reason, status, envelope, kind and text, byte for byte), or the same
+/// accepted facts.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArrivalOutcome {
+    /// The door refused the arrival.
+    Refused {
+        /// The refusal's stable reason ([`arrive::Decline`] as its number).
+        why: u32,
+        /// Its status.
+        status: u16,
+        /// The dialect envelope it is answered in.
+        envelope: &'static str,
+        /// Its error kind token.
+        kind: &'static str,
+        /// Its message text.
+        message: String,
+    },
+    /// The door served the arrival.
+    Accepted {
+        /// The dialect it speaks.
+        dialect: &'static str,
+        /// The operation it asks for.
+        operation: &'static str,
+        /// The model it names.
+        model: String,
+        /// The body is JSON.
+        json: bool,
+        /// The caller asked for a stream.
+        wants_stream: bool,
+        /// The caller opted into streamed usage.
+        client_include_usage: bool,
+        /// The bytes a unit forwards.
+        body: Vec<u8>,
+    },
+}
+
+/// The fuzz's catalogue: an optional default model for routes that make `model` optional.
+struct Door<'a>(Option<&'a str>);
+
+impl arrive::Catalogue for Door<'_> {
+    fn default_model(&self) -> Option<&str> {
+        self.0
+    }
+}
+
+fn outcome(
+    dom: bool,
+    path: &str,
+    content_type: &str,
+    body: &[u8],
+    default_model: Option<&str>,
+) -> ArrivalOutcome {
+    let fields: crate::codec::protocol::HeadFields<'_> =
+        &[(b"content-type", content_type.as_bytes())];
+    match arrive::arrive_with(dom, "POST", path, fields, body, &Door(default_model)) {
+        Err(d) => ArrivalOutcome::Refused {
+            why: d.why as u32,
+            status: d.status,
+            envelope: d.envelope,
+            kind: d.kind,
+            message: d.message.into_owned(),
+        },
+        Ok(a) => {
+            let intent = crate::exchange::attempt::intent_of(&a);
+            ArrivalOutcome::Accepted {
+                dialect: a.dialect,
+                operation: a.operation.name(),
+                model: a.model.clone(),
+                json: a.is_json(),
+                wants_stream: intent.wants_stream,
+                client_include_usage: intent.client_include_usage,
+                body: a.body.to_vec(),
+            }
+        }
+    }
+}
+
+/// SR5 scan path: the production door ([`arrive::arrive`]) on one arrival.
+#[doc(hidden)]
+#[must_use]
+pub fn arrival_scan(
+    path: &str,
+    content_type: &str,
+    body: &[u8],
+    default_model: Option<&str>,
+) -> ArrivalOutcome {
+    outcome(false, path, content_type, body, default_model)
+}
+
+/// SR5 DOM path: the tree read the scan replaced (`arrive_with` with `dom`) on one arrival.
+#[doc(hidden)]
+#[must_use]
+pub fn arrival_dom(
+    path: &str,
+    content_type: &str,
+    body: &[u8],
+    default_model: Option<&str>,
+) -> ArrivalOutcome {
+    outcome(true, path, content_type, body, default_model)
+}
+
+/// SR5 validator, scan side: whether the span scan accepts `body` as one JSON document.
+#[doc(hidden)]
+#[must_use]
+pub fn json_valid_scan(body: &[u8]) -> bool {
+    arrive::scan::valid(body)
+}
+
+/// SR5 validator, DOM side: whether the tree read the door used accepts `body`.
+#[doc(hidden)]
+#[must_use]
+pub fn json_valid_dom(body: &[u8]) -> bool {
+    crate::codec::json::legacy::parse::<serde_json::Value>(body).is_ok()
+}
+
+/// The paths [`read_arrival`] selects from, for a differential target that picks its own.
+#[doc(hidden)]
+#[must_use]
+pub fn arrival_paths() -> &'static [&'static str] {
+    PATHS
+}

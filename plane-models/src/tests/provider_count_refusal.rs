@@ -28,6 +28,7 @@ fn with_reply(cap: usize, check: impl FnOnce(&mut Reply, &ReplyCtx<'_>)) {
         content_type: "application/json".into(),
         body: tree::bytes(&request).into(),
         parsed: Some(tree::shared(&request)),
+        dom: Default::default(),
         path: "/v1/chat/completions".into(),
         query: None,
         adhoc_provider: None,

@@ -197,3 +197,123 @@ fn a_crossing_forward_builds_the_request_dom_once() {
         "a crossing forward reads the caller's body as a tree once"
     );
 }
+
+/// Edge documents for the validator: each is accepted by the span scan exactly when the tree read
+/// accepts it (the fuzz partner's corpus seeds; the differential fuzz covers the rest).
+const EDGES: &[&[u8]] = &[
+    b"",
+    b" ",
+    b"{}",
+    b" {} ",
+    b"[]",
+    b"[ ]",
+    b"{ }",
+    b"null",
+    b"true",
+    b"false",
+    b"nul",
+    b"truex",
+    b"0",
+    b"-0",
+    b"01",
+    b"-",
+    b"1.",
+    b".5",
+    b"1e",
+    b"1e+",
+    b"1E-7",
+    b"1.5e+400",
+    b"123456789012345678901234567890",
+    b"+1",
+    b"NaN",
+    b"[1,]",
+    b"{\"a\":1,}",
+    b"{\"a\" 1}",
+    b"{a:1}",
+    b"{\"a\":1}{",
+    b"{\"a\":1} x",
+    b"\"\\u0041\"",
+    b"\"\\uD83D\\uDE00\"",
+    b"\"\\uD83D\"",
+    b"\"\\uDE00\"",
+    b"\"\\uD83Dx\"",
+    b"\"\\uD83D\\n\"",
+    b"\"\\uD83D\\uD83D\"",
+    b"\"\\u00zz\"",
+    b"\"\\x\"",
+    b"\"\\/\"",
+    b"\"tab\there\"",
+    b"\"\x7f\"",
+    b"\"\xc3\xa9\"",
+    b"\"\xc3\"",
+    b"\"\xed\xa0\x80\"",
+    b"\xef\xbb\xbf{}",
+    b"{\"model\":\"p\",\"model\":\"q\"}",
+    b"{\"mod\\u0065l\":\"p\"}",
+    b"[[[[[[[[[[]]]]]]]]]]",
+    b"\x0c{}",
+    b"{}\x00",
+];
+
+/// `n` nested arrays.
+fn nested(n: usize) -> Vec<u8> {
+    let mut out = vec![b'['; n];
+    out.extend(std::iter::repeat_n(b']', n));
+    out
+}
+
+#[test]
+fn the_scan_accepts_exactly_what_the_tree_read_accepts() {
+    let deep: Vec<Vec<u8>> = [1, 127, 128, 129, 400].into_iter().map(nested).collect();
+    for doc in EDGES.iter().copied().chain(deep.iter().map(Vec::as_slice)) {
+        assert_eq!(
+            crate::exchange::arrive::scan::valid(doc),
+            crate::codec::json::legacy::parse::<serde_json::Value>(doc).is_ok(),
+            "the scan and the tree read disagree on {:?}",
+            String::from_utf8_lossy(doc)
+        );
+    }
+}
+
+/// The door's refusal or acceptance is the same on both reads, byte for byte, for every edge body
+/// on a chat route.
+#[test]
+fn the_scan_door_refuses_what_the_dom_door_refuses() {
+    use crate::exchange::arrive::arrive_with;
+    let fields: &[(&[u8], &[u8])] = &[(b"content-type", b"application/json")];
+    let bodies: Vec<&[u8]> = EDGES
+        .iter()
+        .copied()
+        .chain([
+            br#"{"model":1}"#.as_slice(),
+            br#"{"model":""}"#,
+            br#"{"messages":[]}"#,
+            br#"{"model":"p","stream":true,"stream":false}"#,
+            br#"{"model":"p","stream_options":{"include_usage":true},"stream":true}"#,
+            br#"{"model":"p\u0021","str\u0065am":true}"#,
+        ])
+        .collect();
+    for path in ["/v1/chat/completions", "/v1/messages", "/v1/responses"] {
+        for body in &bodies {
+            let scan = arrive_with(false, "POST", path, fields, body, &());
+            let dom = arrive_with(true, "POST", path, fields, body, &());
+            let shown = String::from_utf8_lossy(body);
+            match (scan, dom) {
+                (Err(s), Err(d)) => assert_eq!(s, d, "{path} {shown}: the refusals differ"),
+                (Ok(s), Ok(d)) => {
+                    assert_eq!(
+                        (s.dialect, s.operation, &s.model, s.is_json(), &s.body),
+                        (d.dialect, d.operation, &d.model, d.is_json(), &d.body),
+                        "{path} {shown}: the arrivals differ"
+                    );
+                    assert_eq!(
+                        intent_of(&s),
+                        intent_of(&d),
+                        "{path} {shown}: the stream intents differ"
+                    );
+                }
+                (s, d) => panic!("{path} {shown}: scan {s:?} but dom {d:?}"),
+            }
+        }
+    }
+}

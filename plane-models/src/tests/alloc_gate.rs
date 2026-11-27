@@ -81,7 +81,7 @@ fn one_forward_with_host(
         arrived: &arrived,
         lane,
         intent: handler_of(&arrived)
-            .map(|h| stream_intent(h, arrived.parsed.as_ref()))
+            .map(|h| stream_intent(h, arrived.intent_view()))
             .unwrap_or_default(),
         caller_owned: false,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,

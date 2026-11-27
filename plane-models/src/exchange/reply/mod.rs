@@ -530,7 +530,14 @@ impl Reply {
                 far_is_stream,
                 json_array: json_array(ctx),
                 client_include_usage: ctx.intent.client_include_usage,
-                request: ctx.arrived.parsed.as_ref(),
+                // SR5: a same-dialect relay re-emits the far end's bytes; only a writer that echoes
+                // request members into frames it writes itself (Responses) reads the caller's tree.
+                request: if ingress != egress || ingress == crate::codec::registry::PROTO_RESPONSES
+                {
+                    ctx.arrived.json()
+                } else {
+                    ctx.arrived.parsed.as_ref()
+                },
                 handler: op,
                 meter: true,
                 translate_cap: ctx.translate_cap,
@@ -1237,7 +1244,7 @@ fn whole_piece<'a>(
             },
             wants_stream: ctx.intent.wants_stream,
             json_array: json_array(ctx),
-            request: ctx.arrived.parsed.as_ref().or(multipart_echo.as_ref()),
+            request: ctx.arrived.json().or(multipart_echo.as_ref()),
             now_s: at.now_s,
             elapsed_ms: at.elapsed_ms,
             translate_cap: ctx.translate_cap,

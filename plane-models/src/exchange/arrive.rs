@@ -12,6 +12,8 @@ pub use crate::codec::ir::arrival::{percent_decode, PathModel};
 use crate::codec::ir::arrival::{ModelSource, PathError};
 use crate::codec::DECLS;
 
+pub mod scan;
+
 /// Why an arrival was refused. The values are stable and never zero; none is renumbered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -78,8 +80,13 @@ pub struct Arrived {
     /// Shared: an attempt that relays it untouched (and a hook's retry copy) hands it on without
     /// copying it.
     pub body: bytes::Bytes,
-    /// The body as JSON, when it is JSON.
+    /// The body as a JSON tree, when one was built at the door (a path-model arrival's, a body the
+    /// dialect's own model source already read, a hook's rewrite). A body-model JSON arrival builds
+    /// none: it is validated by the span scan and its tree is read on first need ([`Self::json`]).
     pub parsed: Option<Value>,
+    /// The body's scanned facts and its tree on first need (SR5); empty when [`Self::parsed`] holds
+    /// the tree or the body is not JSON.
+    pub dom: LazyDom,
     /// The request path (a same-dialect relay keeps it where the dialect serves one operation on two
     /// paths: [`super::attempt::caller_operation_path`]).
     pub path: String,
@@ -87,6 +94,84 @@ pub struct Arrived {
     pub query: Option<String>,
     /// Set when the URL names the model.
     pub path_model: Option<PathModel>,
+}
+
+/// A body-model JSON arrival's body without a tree (SR5): validated by [`scan::valid`] (the DOM read's
+/// refusal set), the stream-intent members read off it ([`scan::Head`]), and its tree built only when
+/// a path asks for it (a crossing attempt, a hook projection, a body affinity key, an echoing
+/// writer), then kept.
+#[derive(Clone, Debug, Default)]
+pub struct LazyDom {
+    /// The body was validated by the scan; no tree was built at the door.
+    validated: bool,
+    /// The stream-intent members, an object holding only them (`None`: the body is not an object).
+    intent: Option<Value>,
+    /// The tree, once read.
+    tree: std::sync::OnceLock<Option<Value>>,
+}
+
+impl LazyDom {
+    /// A scanned body's lazy tree.
+    fn scanned(intent: Option<Value>) -> Self {
+        Self {
+            validated: true,
+            intent,
+            tree: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+impl Arrived {
+    /// Whether the body is JSON (a tree was built, or the scan validated it).
+    #[must_use]
+    pub fn is_json(&self) -> bool {
+        self.parsed.is_some() || self.dom.validated
+    }
+
+    /// The body as a JSON tree: the one built at the door, or (a scanned body) read now and kept.
+    /// `None`: the body is not JSON.
+    #[must_use]
+    pub fn json(&self) -> Option<&Value> {
+        if let Some(v) = self.parsed.as_ref() {
+            return Some(v);
+        }
+        if !self.dom.validated {
+            return None;
+        }
+        self.dom
+            .tree
+            .get_or_init(|| {
+                counted_dom();
+                crate::codec::json::legacy::parse(&self.body).ok()
+            })
+            .as_ref()
+    }
+
+    /// What a handler reads the stream intent off ([`super::attempt::stream_intent`]): the tree when
+    /// one is held, else the scanned intent members. Builds no tree.
+    #[must_use]
+    pub fn intent_view(&self) -> Option<&Value> {
+        self.parsed
+            .as_ref()
+            .or_else(|| self.dom.tree.get().and_then(Option::as_ref))
+            .or(self.dom.intent.as_ref())
+    }
+
+    /// The tree a hook's rewrite edits, moved into [`Self::parsed`] (read now if it was not).
+    pub fn materialize(&mut self) {
+        if self.parsed.is_some() || !self.dom.validated {
+            return;
+        }
+        let tree = match self.dom.tree.take() {
+            Some(tree) => tree,
+            None => {
+                counted_dom();
+                crate::codec::json::legacy::parse(&self.body).ok()
+            }
+        };
+        self.parsed = tree;
+        self.dom = LazyDom::default();
+    }
 }
 
 /// What the plane knows of the configured catalogue at the door: the operator's default model. Which
@@ -219,6 +304,19 @@ pub fn arrive(
     body: &[u8],
     catalogue: &dyn Catalogue,
 ) -> Result<Arrived, Declined> {
+    arrive_with(false, method, target, fields, body, catalogue)
+}
+
+/// [`arrive`], reading a body-model JSON body by the span scan (`dom` false: the production door) or
+/// as a tree (`dom` true: the read the scan replaced, the oracle of the differential fuzz, SR5).
+pub fn arrive_with(
+    dom: bool,
+    method: &str,
+    target: &str,
+    fields: HeadFields<'_>,
+    body: &[u8],
+    catalogue: &dyn Catalogue,
+) -> Result<Arrived, Declined> {
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p, Some(q)),
         None => (target, None),
@@ -235,7 +333,7 @@ pub fn arrive(
             Convenience::Named(name) => (name, None),
             Convenience::Adhoc { provider, model } => (model, Some(provider)),
         };
-        return body_arrival(proto, path, query, fields, body, BodyModel::Hint(hint)).map(
+        return body_arrival(dom, proto, path, query, fields, body, BodyModel::Hint(hint)).map(
             |mut arrived| {
                 arrived.adhoc_provider = adhoc_provider;
                 arrived
@@ -251,6 +349,7 @@ pub fn arrive(
     let d = decl(proto).ok_or_else(|| no_resource(path))?;
     match crate::codec::registry::model_source(d, path, query, body) {
         Ok(ModelSource::Body) => body_arrival(
+            dom,
             proto,
             path,
             query,
@@ -263,6 +362,7 @@ pub fn arrive(
             operation,
             parsed,
         }) => body_arrival(
+            dom,
             proto,
             path,
             query,
@@ -323,6 +423,7 @@ enum BodyModel<'a> {
 /// read), then the decode step (the handler, then the model ladder). `default_model` is read only for
 /// a JSON object with no `model` member: a `model` written empty, null or not a string stays refused.
 fn body_arrival(
+    dom: bool,
     proto: &'static str,
     path: &str,
     query: Option<&str>,
@@ -365,14 +466,27 @@ fn body_arrival(
     };
     let ct = content_type(fields);
     let media_type = crate::codec::ir::media_type_essence(&ct);
+    // The body read: a tree (the DOM path, or a body the dialect's model source already read), or
+    // the validating span scan, which refuses exactly the bodies the tree read refuses (SR5).
+    let mut scanned = None;
     let parsed = if handled.is_ok() && json_or_unspecified(media_type) {
-        Some(match parsed_body {
-            Some(parsed) => parsed,
-            None => {
+        match (parsed_body, dom) {
+            (Some(parsed), _) => Some(parsed),
+            (None, true) => {
                 counted_dom();
-                crate::codec::json::legacy::parse(body).map_err(|_| body_parse_declined(proto))?
+                Some(
+                    crate::codec::json::legacy::parse(body)
+                        .map_err(|_| body_parse_declined(proto))?,
+                )
             }
-        })
+            (None, false) => {
+                if !scan::valid(body) {
+                    return Err(body_parse_declined(proto));
+                }
+                scanned = Some(scan::head(body));
+                None
+            }
+        }
     } else {
         None
     };
@@ -385,12 +499,20 @@ fn body_arrival(
         {
             super::multipart::multipart_model(&ct, body)
         }
-        None => match parsed.as_ref().and_then(|v| v.get("model")) {
-            Some(named) => named.as_str().map(str::to_string),
-            None if parsed.as_ref().is_some_and(Value::is_object) => {
-                default_model.map(str::to_string)
-            }
-            None => None,
+        None => match scanned.as_mut() {
+            // The scanned body: its last `model` member, read where it lies.
+            Some(head) => match head.model.take() {
+                Some(named) => named,
+                None if head.object => default_model.map(str::to_string),
+                None => None,
+            },
+            None => match parsed.as_ref().and_then(|v| v.get("model")) {
+                Some(named) => named.as_str().map(str::to_string),
+                None if parsed.as_ref().is_some_and(Value::is_object) => {
+                    default_model.map(str::to_string)
+                }
+                None => None,
+            },
         },
     };
     let model = match model {
@@ -412,6 +534,7 @@ fn body_arrival(
         content_type: ct,
         body: bytes::Bytes::copy_from_slice(body),
         parsed,
+        dom: scanned.map_or_else(LazyDom::default, |head| LazyDom::scanned(head.intent)),
         path: path.to_string(),
         query: query.map(str::to_string),
         adhoc_provider: None,
@@ -569,6 +692,7 @@ fn path_model_arrival(
         content_type: content_type(fields),
         body: spliced.into(),
         parsed: Some(v),
+        dom: LazyDom::default(),
         path: path.to_string(),
         query: query.map(str::to_string),
         adhoc_provider: None,

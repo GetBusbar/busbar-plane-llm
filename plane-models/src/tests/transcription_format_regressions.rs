@@ -49,7 +49,7 @@ fn a_native_text_format_survives_a_gemini_transcription_reply() {
         let body = multipart("text");
         let arrived = arrive("POST", "/v1/audio/transcriptions", caller, &body, &shaping).unwrap();
         assert!(
-            arrived.parsed.is_none(),
+            !arrived.is_json(),
             "the native request is multipart, not a JSON echo"
         );
         let attempt = build(&Host, &arrived, caller, &shaping, "", "model").unwrap();

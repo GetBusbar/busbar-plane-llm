@@ -19,6 +19,7 @@ fn arrived(dialect: &'static str, body: &[u8], parsed: Option<Value>) -> Arrived
         content_type: "application/json".to_string(),
         body: body.to_vec().into(),
         parsed: parsed.as_ref().map(tree::shared),
+        dom: Default::default(),
         path: "/v1/embeddings".to_string(),
         query: None,
         adhoc_provider: None,

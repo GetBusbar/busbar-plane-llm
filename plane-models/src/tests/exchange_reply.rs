@@ -721,6 +721,7 @@ fn arrival(dialect: &'static str, stream: bool) -> Arrived {
         content_type: "application/json".to_string(),
         body: tree::bytes(&body).into(),
         parsed: Some(tree::shared(&body)),
+        dom: Default::default(),
         path: "/v1/chat/completions".to_string(),
         query: None,
         adhoc_provider: None,
@@ -742,7 +743,7 @@ fn a_reply_relays_a_stream_piece_by_piece() {
     let ctx = ReplyCtx {
         arrived: &arrived,
         lane: &lane,
-        intent: stream_intent(chat_handler("openai"), arrived.parsed.as_ref()),
+        intent: stream_intent(chat_handler("openai"), arrived.intent_view()),
         caller_owned: false,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
     };
@@ -793,7 +794,7 @@ fn a_reply_takes_a_whole_answer_whole() {
     let ctx = ReplyCtx {
         arrived: &arrived,
         lane: &lane,
-        intent: stream_intent(chat_handler("openai"), arrived.parsed.as_ref()),
+        intent: stream_intent(chat_handler("openai"), arrived.intent_view()),
         caller_owned: false,
         translate_cap: far.len(),
     };
@@ -824,7 +825,7 @@ fn a_whole_answer_handed_to_the_caller_bills_when_the_caller_leaves_early() {
     let ctx = ReplyCtx {
         arrived: &arrived,
         lane: &lane,
-        intent: stream_intent(chat_handler("openai"), arrived.parsed.as_ref()),
+        intent: stream_intent(chat_handler("openai"), arrived.intent_view()),
         caller_owned: false,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
     };
@@ -864,7 +865,7 @@ fn a_reply_judges_a_far_end_error() {
     let ctx = ReplyCtx {
         arrived: &arrived,
         lane: &lane,
-        intent: stream_intent(chat_handler("openai"), arrived.parsed.as_ref()),
+        intent: stream_intent(chat_handler("openai"), arrived.intent_view()),
         caller_owned: false,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
     };
@@ -912,7 +913,7 @@ fn a_judged_far_end_error_carries_the_breakers_reading_apart_from_its_verdict() 
     let ctx = ReplyCtx {
         arrived: &arrived,
         lane: &lane,
-        intent: stream_intent(chat_handler("openai"), arrived.parsed.as_ref()),
+        intent: stream_intent(chat_handler("openai"), arrived.intent_view()),
         caller_owned: false,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
     };
@@ -992,7 +993,7 @@ fn a_reply_that_is_cut_says_so() {
     let ctx = ReplyCtx {
         arrived: &arrived,
         lane: &lane,
-        intent: stream_intent(chat_handler("openai"), arrived.parsed.as_ref()),
+        intent: stream_intent(chat_handler("openai"), arrived.intent_view()),
         caller_owned: false,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
     };
@@ -1009,7 +1010,7 @@ fn a_reply_that_is_cut_says_so() {
     let ctx = ReplyCtx {
         arrived: &arrived,
         lane: &lane,
-        intent: stream_intent(chat_handler("openai"), arrived.parsed.as_ref()),
+        intent: stream_intent(chat_handler("openai"), arrived.intent_view()),
         caller_owned: false,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
     };
@@ -1614,6 +1615,7 @@ mod rehomed_answers {
             content_type: "application/json".to_string(),
             body: tree::bytes(&request).into(),
             parsed: Some(tree::shared(&request)),
+            dom: Default::default(),
             path: String::new(),
             query: None,
             adhoc_provider: None,
@@ -1635,8 +1637,7 @@ mod rehomed_answers {
 
     fn reply_ctx<'a>(arrived: &'a Arrived, lane: &'a Lane, caller_owned: bool) -> ReplyCtx<'a> {
         let wants_stream = arrived
-            .parsed
-            .as_ref()
+            .json()
             .and_then(|request| request["stream"].as_bool())
             .unwrap_or(false);
         ReplyCtx {
@@ -3780,7 +3781,7 @@ fn a_responses_stream_that_fails_bills_no_tokens_and_agrees_with_its_buffered_tw
     let ctx = ReplyCtx {
         arrived: &arrived,
         lane: &lane,
-        intent: stream_intent(chat_handler("responses"), arrived.parsed.as_ref()),
+        intent: stream_intent(chat_handler("responses"), arrived.intent_view()),
         caller_owned: false,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
     };
@@ -3814,7 +3815,7 @@ fn a_responses_stream_that_fails_bills_no_tokens_and_agrees_with_its_buffered_tw
     let ctx = ReplyCtx {
         arrived: &arrived,
         lane: &lane,
-        intent: stream_intent(chat_handler("responses"), arrived.parsed.as_ref()),
+        intent: stream_intent(chat_handler("responses"), arrived.intent_view()),
         caller_owned: false,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
     };
@@ -3842,7 +3843,7 @@ fn a_responses_streams_top_level_error_event_fails_the_exchange_without_changing
     let ctx = ReplyCtx {
         arrived: &arrived,
         lane: &lane,
-        intent: stream_intent(chat_handler("responses"), arrived.parsed.as_ref()),
+        intent: stream_intent(chat_handler("responses"), arrived.intent_view()),
         caller_owned: false,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
     };
@@ -3920,6 +3921,7 @@ mod rehomed_metering {
                 .unwrap_or_default()
                 .into(),
             parsed: request.as_ref().map(tree::shared),
+            dom: Default::default(),
             path: String::new(),
             query: None,
             adhoc_provider: None,
@@ -3959,8 +3961,7 @@ mod rehomed_metering {
         translate_cap: usize,
     ) -> ReplyCtx<'a> {
         let wants_stream = arrived
-            .parsed
-            .as_ref()
+            .json()
             .and_then(|request| request["stream"].as_bool())
             .unwrap_or(false);
         ReplyCtx {
@@ -4532,7 +4533,7 @@ mod rehomed_metering {
             request["stream_options"] = json!({"include_usage": include_usage});
             let arrived = arrived_for("openai", OpVerb::CHAT, Some(request), false);
             let mut ctx = reply_ctx(&arrived, &lane);
-            ctx.intent = stream_intent(chat_handler("openai"), arrived.parsed.as_ref());
+            ctx.intent = stream_intent(chat_handler("openai"), arrived.intent_view());
 
             let read = answer(&ctx, 200, SSE_HEAD, &[&far], false);
             assert_eq!(read.tokens(), (7, 5));
@@ -5865,7 +5866,7 @@ fn malformed_anthropic_answer_keeps_observation_but_bills_no_translate_abort() {
     let reply_ctx = ReplyCtx {
         arrived: &arrived,
         lane: &far_lane,
-        intent: stream_intent(chat_handler("openai"), arrived.parsed.as_ref()),
+        intent: stream_intent(chat_handler("openai"), arrived.intent_view()),
         caller_owned: false,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
     };
@@ -6073,13 +6074,13 @@ fn failed_responses_preserve_same_dialect_refunds_and_cross_dialect_reported_wor
         if ingress == "responses" {
             arrived.path = "/v1/responses".into();
             arrived.parsed = Some(tree::shared(&json!({"model":"p","input":"hi"})));
-            arrived.body = tree::bytes(arrived.parsed.as_ref().unwrap()).into();
+            arrived.body = tree::bytes(arrived.json().unwrap()).into();
         }
         let lane = lane("responses");
         let reply_ctx = ReplyCtx {
             arrived: &arrived,
             lane: &lane,
-            intent: stream_intent(chat_handler(ingress), arrived.parsed.as_ref()),
+            intent: stream_intent(chat_handler(ingress), arrived.intent_view()),
             caller_owned: false,
             translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
         };
@@ -6169,7 +6170,7 @@ fn responses_content_parse_failure_keeps_observation_without_billing_abort() {
     let reply_ctx = ReplyCtx {
         arrived: &arrived,
         lane: &far_lane,
-        intent: stream_intent(chat_handler("openai"), arrived.parsed.as_ref()),
+        intent: stream_intent(chat_handler("openai"), arrived.intent_view()),
         caller_owned: false,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
     };
@@ -6201,7 +6202,7 @@ fn buffered_reported_usage_is_billable_only_after_a_delivered_translation() {
     let context = ReplyCtx {
         arrived: &arrived,
         lane: &far_lane,
-        intent: stream_intent(chat_handler("openai"), arrived.parsed.as_ref()),
+        intent: stream_intent(chat_handler("openai"), arrived.intent_view()),
         caller_owned: false,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
     };
@@ -6239,7 +6240,7 @@ fn oversized_error_bodies_keep_the_upstream_status_and_bounded_prefix() {
             let ctx = ReplyCtx {
                 arrived: &arrived,
                 lane: &far_lane,
-                intent: stream_intent(chat_handler("openai"), arrived.parsed.as_ref()),
+                intent: stream_intent(chat_handler("openai"), arrived.intent_view()),
                 caller_owned: false,
                 translate_cap: cap,
             };
@@ -6342,7 +6343,7 @@ mod stream_identity {
         let ctx = ReplyCtx {
             arrived: &arrived,
             lane: &lane,
-            intent: stream_intent(chat_handler(caller), arrived.parsed.as_ref()),
+            intent: stream_intent(chat_handler(caller), arrived.intent_view()),
             caller_owned: false,
             translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
         };

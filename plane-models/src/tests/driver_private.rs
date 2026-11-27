@@ -139,10 +139,10 @@ fn a_rewrite_with_tools_is_refused_before_replacing_the_conversation() {
     ] {
         let mut arrived = arrive("POST", target, head, body.as_bytes(), &()).expect("arrives");
         let original_bytes = arrived.body.clone();
-        let original_parsed = arrived.parsed.clone();
+        let original_parsed = arrived.json().cloned();
         assert_eq!(apply_rewrite(&mut arrived, with_tools), None, "{target}");
         assert_eq!(arrived.body, original_bytes, "{target}");
-        assert_eq!(arrived.parsed, original_parsed, "{target}");
+        assert_eq!(arrived.json().cloned(), original_parsed, "{target}");
 
         let bytes = apply_rewrite(&mut arrived, messages_only).expect("text rewrite applies");
         let rewritten: Value = tree::read(&bytes);

@@ -69,7 +69,7 @@ fn facts(arrived: &Arrived) -> Result<Option<ProjectionFacts>, Unreadable> {
     // The neutral facts walk intentionally omits media. Determine completeness on the concrete
     // normalized chat IR before taking that projection, using the same protocol reader once.
     if arrived.operation == OpVerb::CHAT {
-        if let Some(value) = arrived.parsed.as_ref().filter(|v| v.is_object()) {
+        if let Some(value) = arrived.json().filter(|v| v.is_object()) {
             if let Some(read) = crate::codec::proto_codec::with_reader(arrived.dialect, |reader| {
                 reader.read_request(value).map(|request| {
                     use crate::codec::ir::{IrBlock, IrRole};
@@ -103,7 +103,7 @@ fn facts(arrived: &Arrived) -> Result<Option<ProjectionFacts>, Unreadable> {
             }
         }
     }
-    let read = match &arrived.parsed {
+    let read = match arrived.json() {
         Some(v) if v.is_object() => handler.read_facts_value(v),
         _ if arrived.body.is_empty() => return Ok(None),
 
@@ -188,26 +188,20 @@ fn declared_tool_count(body: &Value, dialect: &str) -> usize {
 #[must_use]
 pub fn project(arrived: &Arrived) -> HookView {
     let stream = handler_of(arrived)
-        .map(|h| stream_intent(h, arrived.parsed.as_ref()).wants_stream)
+        .map(|h| stream_intent(h, arrived.intent_view()).wants_stream)
         .unwrap_or(false);
     let max_tokens = arrived
-        .parsed
-        .as_ref()
+        .json()
         .and_then(|v| max_tokens_for(v, arrived.dialect));
     let declared = arrived
-        .parsed
-        .as_ref()
+        .json()
         .map_or(0, |body| declared_tool_count(body, arrived.dialect));
     let read = match facts(arrived) {
         Ok(read) => read,
 
         Err(Unreadable) => {
             let null = Value::Null;
-            let v = arrived
-                .parsed
-                .as_ref()
-                .filter(|v| v.is_object())
-                .unwrap_or(&null);
+            let v = arrived.json().filter(|v| v.is_object()).unwrap_or(&null);
             let raw = raw::raw_view(v, arrived.dialect);
             return HookView {
                 text_complete: false,
@@ -294,6 +288,8 @@ pub fn apply_rewrite_keeping(
         return None;
     }
     let dialect = decl(arrived.dialect).and_then(|d| d.dialect())?;
+    // A scanned body's tree is read now: the rewrite edits it and keeps it ([`Arrived::materialize`]).
+    arrived.materialize();
     let before = arrived.parsed.as_ref()?.as_object()?;
     let mut v = arrived.parsed.clone()?;
     let obj = v.as_object_mut()?;

@@ -82,7 +82,7 @@ fn a_multipart_arrival_reads_the_model_part() {
         b"--zz\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n--zz--\r\n";
     let a = ok("/v1/audio/transcriptions", &h, body);
     assert_eq!(a.model, "whisper-1");
-    assert!(a.parsed.is_none());
+    assert!(!a.is_json());
 }
 
 #[test]
@@ -256,7 +256,7 @@ fn gemini_from_openai<'a>(a: &'a Arrived, model: &'a str, json_array: bool) -> W
         model,
         wants_stream: a.path_model.as_ref().is_some_and(|p| p.stream),
         json_array,
-        request: a.parsed.as_ref(),
+        request: a.json(),
         now_s: 1_752_000_000,
         elapsed_ms: Some(12),
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
@@ -424,7 +424,7 @@ fn a_path_model_arrival_carries_the_urls_model_and_stream_both_ways() {
         );
         for v in [
             body_json(&a.body),
-            tree::own(&a.parsed.clone().expect("parsed")),
+            tree::own(&a.json().cloned().expect("parsed")),
         ] {
             assert_eq!(v["model"], model, "{target}");
             assert_eq!(v["stream"], stream, "{target}");
@@ -1008,7 +1008,7 @@ fn bedrock_invoke_selects_operation_from_decoded_root_members() {
         assert_eq!(a.model, "a/b");
         assert_eq!(a.query.as_deref(), Some("foo=bar"));
         assert_eq!(a.body.as_ref(), body);
-        assert!(a.parsed.is_some());
+        assert!(a.is_json());
     }
 }
 
@@ -1112,11 +1112,7 @@ fn the_url_facts_land_on_the_live_splice_and_the_live_handler() {
             obj.insert(&shim_key(), json!(true));
         }
         assert_eq!(body_json(&a.body), doc, "{target}");
-        assert_eq!(
-            a.parsed.as_ref().map(tree::own).as_ref(),
-            Some(&doc),
-            "{target}"
-        );
+        assert_eq!(a.json().map(tree::own).as_ref(), Some(&doc), "{target}");
         let resolved = crate::exchange::handler_of(&a).expect("a handler");
         assert!(
             same_handler(resolved, live_chat_handler(dialect)),
@@ -1161,7 +1157,7 @@ fn every_recorded_request_keeps_its_bytes_under_the_path_model_splice() {
             obj.insert("stream", json!(true));
             assert_eq!(body_json(&a.body), doc, "{name} {target}");
             assert_eq!(
-                a.parsed.as_ref().map(tree::own).as_ref(),
+                a.json().map(tree::own).as_ref(),
                 Some(&doc),
                 "{name} {target}"
             );
@@ -1188,7 +1184,7 @@ fn the_urls_model_and_stream_win_over_the_bodys() {
         assert_eq!(a.model, "from-the-url", "{target}");
         for v in [
             body_json(&a.body),
-            tree::own(&a.parsed.clone().expect("parsed")),
+            tree::own(&a.json().cloned().expect("parsed")),
         ] {
             assert_eq!(v["model"], "from-the-url", "{target}");
             assert_eq!(v["stream"], true, "{target}");
@@ -1209,8 +1205,7 @@ fn the_array_stream_key_is_spliced_only_when_asked() {
     assert_eq!(body_json(&asked.body)[key], true);
     assert_eq!(
         asked
-            .parsed
-            .as_ref()
+            .json()
             .map(tree::own)
             .and_then(|v| v.get(key).cloned()),
         Some(json!(true))
@@ -1221,10 +1216,7 @@ fn the_array_stream_key_is_spliced_only_when_asked() {
         br#"{"a":1}"#,
     );
     assert!(body_json(&unasked.body).get(key).is_none());
-    assert!(unasked
-        .parsed
-        .as_ref()
-        .is_some_and(|v| v.get(key).is_none()));
+    assert!(unasked.json().is_some_and(|v| v.get(key).is_none()));
     let keyed: Vec<&str> = crate::codec::DECLS
         .iter()
         .filter(|d| d.array_stream_shim_key.is_some())
@@ -1244,7 +1236,7 @@ fn the_array_stream_key_is_spliced_only_when_asked() {
 fn an_arrival_with_no_content_type_is_read_as_json() {
     let a = ok("/v1/chat/completions", &head(&[]), br#"{"model":"m"}"#);
     assert_eq!(a.content_type, "");
-    assert!(a.parsed.is_some());
+    assert!(a.is_json());
 }
 
 /// Rehomes `crates/busbar-llm/src/unit/tests/arrival.rs::a_json_content_type_with_parameters_still_parses`.
@@ -1255,7 +1247,7 @@ fn a_json_content_type_with_a_charset_still_parses() {
         &head(&[("content-type", "application/json; charset=utf-8")]),
         br#"{"model":"m"}"#,
     );
-    assert!(a.parsed.is_some());
+    assert!(a.is_json());
     assert_eq!(a.model, "m");
 }
 
@@ -1640,10 +1632,10 @@ fn browser_stream_routes_select_the_path_pool_even_with_a_vendor_header() {
         assert_eq!(arrived.dialect, word);
         assert_eq!(arrived.model, "sales");
         assert!(arrived.path_model.as_ref().unwrap().stream);
-        assert_eq!(arrived.parsed.as_ref().unwrap()["stream"], true);
+        assert_eq!(arrived.json().unwrap()["stream"], true);
         assert!(crate::dialect::dialect(word).is_none());
         let protocol = crate::codec::proto_codec::protocol_for(word).unwrap();
-        let request = protocol.reader().read_request(arrived.parsed.as_ref().unwrap()).unwrap();
+        let request = protocol.reader().read_request(arrived.json().unwrap()).unwrap();
         assert!(request.stream);
         assert_eq!(request.messages.len(), 1);
         assert_eq!(arrive("GET", &path, &headers, body, &()).unwrap_err().status, 405);

@@ -417,6 +417,7 @@ fn native_images_and_citation_responses_retain_literal_bytes() {
             content_type: "application/json".into(),
             body: b"{}".to_vec().into(),
             parsed: Some(tree::shared(&json!({}))),
+            dom: Default::default(),
             path: "/model/model/converse".into(),
             query: None,
             adhoc_provider: None,
