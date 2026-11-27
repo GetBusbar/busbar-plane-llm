@@ -77,6 +77,15 @@ pub(crate) const PROJECT_KEYS: &[&str] = &[
     FIELD_MESSAGE_COUNT,
     FIELD_SYSTEM_CHARS,
 ];
+/// The REWRITE key of the conversation's turns (`exchange::project::read_rewrite`).
+pub(crate) const REWRITE_MESSAGES: &str = "messages";
+/// The REWRITE key of the request's tool definitions (`exchange::project::read_rewrite`).
+pub(crate) const REWRITE_TOOLS: &str = "tools";
+/// The top-level keys of a hook's REWRITE this plane applies (D_REWRITE_KEY, PT2b F13G): exactly the keys
+/// `exchange::project::read_rewrite` reads. Core hands the plane no REWRITE carrying any other key, so a key this
+/// plane would ignore (`system`, which the projection shows but the rewrite does not apply, or a key a
+/// later rename retires) refuses the rewrite (the hook's `on_error` decides) instead of half-applying it.
+pub(crate) const REWRITE_KEYS: &[&str] = &[REWRITE_MESSAGES, REWRITE_TOOLS];
 /// The client head fields this plane reads (D_HEAD_READ; a trailing `*` is a prefix). Core lends a plane no
 /// client head field it did not state, and never a credential carrier. The plane reads `content-type` to
 /// classify an arrival, and a same-protocol relay hands the far end the caller's own head (busbar is invisible
@@ -553,6 +562,9 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     }
     for name in HEAD_READ {
         plane::head_read(d, name);
+    }
+    for key in REWRITE_KEYS {
+        plane::rewrite_key(d, key);
     }
     for route in ROUTES {
         let rec = RouteRec {

@@ -271,8 +271,8 @@ fn read_rewrite(rewrite: &[u8]) -> Option<Rewrite> {
         _ => Vec::new(),
     };
     Some(Rewrite {
-        messages: list("messages"),
-        tools: list("tools"),
+        messages: list(crate::describe::REWRITE_MESSAGES),
+        tools: list(crate::describe::REWRITE_TOOLS),
     })
 }
 
