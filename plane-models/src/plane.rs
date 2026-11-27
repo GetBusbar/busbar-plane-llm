@@ -552,7 +552,7 @@ impl Llm {
             id::WEBHOOK => self.webhook(&host, req, body, out),
             id::ADMIN_POOLS | id::ADMIN_MODELS => self.admin_view(req.route, out),
             id::INTERACTIONS | id::INTERACTION | id::RECOVERY => {
-                native::request(h, &self.settings, req, body, out).map(|native| Session {
+                native::request(h, &self.settings, req, lent, out).map(|native| Session {
                     kind: Kind::Native(Box::new(native)),
                 })
             }
