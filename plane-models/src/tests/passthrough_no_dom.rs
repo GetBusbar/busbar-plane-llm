@@ -705,7 +705,7 @@ fn a_whole_answer_at_the_serde_default_depth_is_refused_as_the_tree_read_refuses
 }
 
 /// SR5 ASK-1 (rc.2, no DOMs): anthropic, responses and cohere read a buffered answer over spans as
-/// openai and gemini do, building no tree of the whole answer (`proto_codec::answer_tree`, the one
+/// openai and gemini do, building no tree of the whole answer (`proto_codec::whole_answer_tree`, the
 /// whole-answer tree they read before), at the END usage tap and in the whole-answer read; each
 /// still bills what the answer reported.
 #[test]

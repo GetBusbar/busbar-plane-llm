@@ -172,28 +172,18 @@ impl<'a> AnswerValue<'a> for crate::codec::wire::Raw<'a> {
     }
 }
 
-/// SR5 ASK-1: an answer as the plane's own tree, read straight from its bytes, for a reader whose
-/// tree read is `legacy::to_contract` of the shared tree (anthropic, responses, cohere). `None`
-/// unless the shared tree's reader accepts the body (`scan::valid`, its exact refusal set).
-///
-/// Over a body it accepts this is the tree `to_contract(legacy::parse(body))` gives, with no shared
-/// tree and no re-serialized copy: both trees keep the last of duplicate members at every level
-/// (serde's map, `parse_value`'s duplicate pass), both keep each number's lexeme (serde's
-/// `arbitrary_precision` writes it back verbatim), strings decode to the same text whatever their
-/// escapes, and an object of either iterates in key order (`parse_value` edits every object, and
-/// the facade keeps an edited object's members in key order).
+/// The plane's tree of a whole answer the shared tree holds (`legacy::to_contract`): the tree read
+/// of the readers that read the plane's tree (anthropic, responses, cohere), counted in test builds.
+/// SR5 ASK-1: their in-place read never takes it.
 #[must_use]
-pub fn answer_tree(body: &[u8]) -> Option<crate::codec::json::Value> {
-    if !crate::exchange::arrive::scan::valid(body) {
-        return None;
-    }
+pub fn whole_answer_tree(body: &serde_json::Value) -> Option<crate::codec::json::Value> {
     #[cfg(test)]
     answer_tree_count::bump();
-    crate::codec::json::parse::<crate::codec::json::Value>(body).ok()
+    crate::codec::json::legacy::to_contract(body)
 }
 
-/// Test-only: how many whole-answer trees [`answer_tree`] built on this thread. SR5 ASK-1: an
-/// answer read over spans builds none.
+/// Test-only: how many whole-answer trees of the plane's kind were built on this thread
+/// ([`whole_answer_tree`]). SR5 ASK-1: an answer read over spans builds none.
 #[cfg(test)]
 pub(crate) mod answer_tree_count {
     use std::cell::Cell;

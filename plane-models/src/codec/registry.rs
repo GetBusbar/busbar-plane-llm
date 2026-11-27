@@ -80,12 +80,9 @@ pub(crate) fn requires_unique_json(name: &str) -> bool {
     name == anthropic::DECL.name
 }
 
-/// The dialects whose whole-answer reader reads the answer from its bytes with no shared tree and no
-/// copy of it (`read_response_answer`): over the checked document where it lies (openai, gemini,
-/// bedrock), or
-/// straight into the plane's own tree the reader reads (anthropic, responses, cohere:
-/// `proto_codec::answer_tree`).
-/// Each reads every body as its tree read does. Their usage tap reads the answer so (SR5 ASK-1).
+/// The dialects whose whole-answer reader reads the answer where it lies, over the checked document
+/// (`read_response_answer`): no tree of the whole answer and no copy of it. Each reads every body as
+/// its tree read does. Their usage tap reads the answer so (SR5 ASK-1): every chat dialect.
 pub(crate) fn reads_response_in_place(name: &str) -> bool {
     name == openai_chat::DECL.name
         || name == gemini::DECL.name

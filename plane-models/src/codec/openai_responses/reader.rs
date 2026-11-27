@@ -253,7 +253,9 @@ impl ProtocolReader for ResponsesReader {
         _host: &dyn crate::codec::cells::CodecHost,
         body: &serde_json::Value,
     ) -> Result<crate::codec::ir::IrResponse, IrError> {
-        self.answer_from(&legacy::to_contract(body).ok_or_else(ir_parse_error)?)
+        self.answer_from(
+            &crate::codec::proto_codec::whole_answer_tree(body).ok_or_else(ir_parse_error)?,
+        )
     }
 
     /// The answer with its ambiguous tool-usage members masked (`tool_usage::mask_ambiguous`: the

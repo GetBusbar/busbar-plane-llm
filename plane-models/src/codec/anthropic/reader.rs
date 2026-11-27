@@ -373,7 +373,9 @@ impl ProtocolReader for AnthropicReader {
         _host: &dyn crate::codec::cells::CodecHost,
         body: &serde_json::Value,
     ) -> Result<crate::codec::ir::IrResponse, IrError> {
-        self.read_answer(&legacy::to_contract(body).ok_or_else(ir_parse_error)?)
+        self.read_answer(
+            &crate::codec::proto_codec::whole_answer_tree(body).ok_or_else(ir_parse_error)?,
+        )
     }
 
     /// SR5 ASK-1: the answer read where it lies (`proto_codec::answer_document`), by the same

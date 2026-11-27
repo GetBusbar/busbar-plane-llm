@@ -1170,41 +1170,51 @@ impl ProtocolReader for CohereReader {
         _host: &dyn crate::codec::cells::CodecHost,
         body: &serde_json::Value,
     ) -> Result<crate::codec::ir::IrResponse, IrError> {
-        read_cohere_answer(&legacy::to_contract(body).ok_or_else(ir_parse_error)?)
+        read_cohere_answer(
+            &crate::codec::proto_codec::whole_answer_tree(body).ok_or_else(ir_parse_error)?,
+        )
     }
 
-    /// SR5 ASK-1: the answer read straight from its bytes into the tree [`read_cohere_answer`]
-    /// reads (`proto_codec::answer_tree`: the tree `read_response` builds, with no shared tree and
-    /// no re-serialized copy of the answer); a body that is not one document is read as the default.
+    /// SR5 ASK-1: the answer read where it lies (`proto_codec::answer_document`), by the same
+    /// [`read_cohere_answer`] the tree read takes: no tree of the whole answer and no copy of it. A
+    /// body the shared tree's reader refuses is read as the default (cold).
     fn read_response_answer(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Result<crate::codec::ir::IrResponse, crate::codec::proto_codec::BodyRefused> {
-        use crate::codec::proto_codec::{answer_tree, read_response_tree, BodyRefused};
-        match answer_tree(body) {
-            Some(tree) => read_cohere_answer(&tree).map_err(BodyRefused::Ir),
+        use crate::codec::proto_codec::{answer_document, read_response_tree, BodyRefused};
+        match answer_document(body) {
+            Some(doc) => read_cohere_answer(doc).map_err(BodyRefused::Ir),
             None => read_response_tree(self, host, body),
         }
     }
 }
 
-/// A whole answer read from the plane's tree (the trait's `read_response`).
-fn read_cohere_answer(body: &Value) -> Result<crate::codec::ir::IrResponse, IrError> {
-    if !body.is_object() {
+/// A whole answer read from its document (the trait's `read_response`): over the plane's tree (the
+/// tree read) or over spans (SR5 ASK-1), one reading for both. The citations, the usage and the
+/// logprobs are handed to their shared tree readers as their own subtrees
+/// ([`crate::codec::proto_codec::AnswerValue::tree`]); every other member is read as it lies.
+fn read_cohere_answer<'a, J: crate::codec::proto_codec::AnswerValue<'a>>(
+    body: J,
+) -> Result<crate::codec::ir::IrResponse, IrError> {
+    use crate::codec::proto_codec::AnswerValue as _;
+    use crate::codec::wire::{Json, Kind};
+    use std::borrow::Cow;
+    if body.kind() != Kind::Object {
         return Err(ir_parse_error());
     }
     let obj = body;
     let mut citation_budget = super::CohereCitationBudget::default();
     let message_val = obj
-        .get(keys::MESSAGE)
-        .filter(|message| message.is_object())
+        .member(keys::MESSAGE)
+        .filter(|message| message.kind() == Kind::Object)
         .ok_or_else(ir_parse_error)?;
 
     let mut content: Vec<crate::codec::ir::IrBlock> = Vec::new();
     let mut block_origins = crate::codec::ir::IrBlockOrigins::default();
 
-    if let Some(plan) = message_val.get(TOOL_PLAN).and_then(|p| p.as_str()) {
+    if let Some(plan) = message_val.member(TOOL_PLAN).and_then(Json::text) {
         if !plan.is_empty() {
             {
                 block_origins
@@ -1213,7 +1223,7 @@ fn read_cohere_answer(body: &Value) -> Result<crate::codec::ir::IrResponse, IrEr
                         &SOURCE_RESPONSE_TOOL_PLAN,
                     ));
                 content.push(crate::codec::ir::IrBlock::Thinking {
-                    text: plan.to_string(),
+                    text: plan.into_owned(),
                     signature: None,
                     redacted: false,
                     cache_control: None,
@@ -1225,18 +1235,22 @@ fn read_cohere_answer(body: &Value) -> Result<crate::codec::ir::IrResponse, IrEr
     }
 
     let response_citations = message_val
-        .get(keys::CITATIONS)
-        .map(super::read_cohere_citations)
+        .member(keys::CITATIONS)
+        .map(|citations| super::read_cohere_citations(&citations.tree()))
         .unwrap_or_default();
 
     let mut text_parts = Vec::new();
-    if let Some(content_arr) = message_val.get(keys::CONTENT).and_then(|c| c.as_array()) {
-        text_parts.resize(content_arr.len(), None);
-        for (part_index, block_val) in content_arr.iter().enumerate() {
-            if let Some(block_obj) = block_val.is_object().then_some(block_val) {
-                match block_obj.get(keys::TYPE).and_then(|t| t.as_str()) {
+    if let Some(content_arr) = message_val
+        .member(keys::CONTENT)
+        .filter(|c| c.kind() == Kind::Array)
+    {
+        text_parts.resize(content_arr.elems().count(), None);
+        for (part_index, block_val) in content_arr.elems().enumerate() {
+            if let Some(block_obj) = (block_val.kind() == Kind::Object).then_some(block_val) {
+                let block_type = block_obj.member(keys::TYPE).and_then(Json::text);
+                match block_type.as_deref() {
                     Some(keys::TEXT) => {
-                        if let Some(text) = block_obj.get(keys::TEXT).and_then(|t| t.as_str()) {
+                        if let Some(text) = block_obj.member(keys::TEXT).and_then(Json::text) {
                             {
                                 text_parts[part_index] = Some(content.len());
                                 block_origins
@@ -1245,7 +1259,7 @@ fn read_cohere_answer(body: &Value) -> Result<crate::codec::ir::IrResponse, IrEr
                                         &SOURCE_RESPONSE_TEXT,
                                     ));
                                 content.push(crate::codec::ir::IrBlock::Text {
-                                    text: text.to_string(),
+                                    text: text.into_owned(),
                                     cache_control: None,
                                     citations: Vec::new(),
                                     refusal: false,
@@ -1256,8 +1270,8 @@ fn read_cohere_answer(body: &Value) -> Result<crate::codec::ir::IrResponse, IrEr
 
                     Some(keys::THINKING) => {
                         if let Some(text) = block_obj
-                            .get(keys::THINKING)
-                            .and_then(|t| t.as_str())
+                            .member(keys::THINKING)
+                            .and_then(Json::text)
                             .filter(|s| !s.is_empty())
                         {
                             {
@@ -1267,7 +1281,7 @@ fn read_cohere_answer(body: &Value) -> Result<crate::codec::ir::IrResponse, IrEr
                                         &SOURCE_RESPONSE_THINKING,
                                     ));
                                 content.push(crate::codec::ir::IrBlock::Thinking {
-                                    text: text.to_string(),
+                                    text: text.into_owned(),
                                     signature: None,
                                     redacted: false,
                                     cache_control: None,
@@ -1297,28 +1311,31 @@ fn read_cohere_answer(body: &Value) -> Result<crate::codec::ir::IrResponse, IrEr
             ));
     }
 
-    if let Some(tool_calls_arr) = message_val.get(keys::TOOL_CALLS).and_then(|t| t.as_array()) {
-        for tc_val in tool_calls_arr {
-            if let Some(func_obj) = tc_val.get(keys::FUNCTION) {
+    if let Some(tool_calls_arr) = message_val
+        .member(keys::TOOL_CALLS)
+        .filter(|t| t.kind() == Kind::Array)
+    {
+        for tc_val in tool_calls_arr.elems() {
+            if let Some(func_obj) = tc_val.member(keys::FUNCTION) {
                 let id = tc_val
-                    .get(keys::ID)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                    .member(keys::ID)
+                    .and_then(Json::text)
+                    .unwrap_or_default()
+                    .into_owned();
                 let name = func_obj
-                    .get(keys::NAME)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                    .member(keys::NAME)
+                    .and_then(Json::text)
+                    .unwrap_or_default()
+                    .into_owned();
                 let arguments = func_obj
-                    .get(keys::ARGUMENTS)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("{}");
+                    .member(keys::ARGUMENTS)
+                    .and_then(Json::text)
+                    .unwrap_or(Cow::Borrowed("{}"));
                 let input = crate::codec::json::RawJson::capture_text(
                     arguments.as_bytes(),
                     &mut crate::codec::wire::Scratch::default(),
                 )
-                .unwrap_or_else(|| crate::codec::json::RawJson::string(arguments));
+                .unwrap_or_else(|| crate::codec::json::RawJson::string(&arguments));
                 {
                     block_origins
                         .response
@@ -1337,36 +1354,36 @@ fn read_cohere_answer(body: &Value) -> Result<crate::codec::ir::IrResponse, IrEr
         }
     }
 
-    let raw_finish_reason = obj
-        .get(keys::FINISH_REASON)
-        .and_then(|r| r.as_str())
-        .unwrap_or("");
+    let raw_finish_reason = obj.member(keys::FINISH_REASON).and_then(Json::text);
+    let raw_finish_reason = raw_finish_reason.as_deref().unwrap_or("");
     let stop_reason = if raw_finish_reason.is_empty() {
         None
     } else {
         Some(read_cohere_stop_reason(raw_finish_reason))
     };
 
-    let usage_val = obj.get(keys::USAGE);
+    let usage_val = obj.member(keys::USAGE).map(|usage| usage.tree());
 
-    let usage = read_cohere_usage(usage_val)?;
+    let usage = read_cohere_usage(usage_val.as_deref())?;
 
     let logprobs: Vec<crate::codec::ir::IrTokenLogprob> = obj
-        .get(keys::LOGPROBS)
-        .and_then(|l| l.as_array())
+        .member(keys::LOGPROBS)
+        .map(|logprobs| logprobs.tree())
+        .as_deref()
+        .and_then(|l| busbar_contract::json::JsonContainerTrait::as_array(l))
         .map(|items| items.iter().filter_map(read_cohere_logprob).collect())
         .unwrap_or_default();
 
     let model = obj
-        .get(keys::MODEL)
-        .and_then(|m| m.as_str())
-        .map(String::from);
+        .member(keys::MODEL)
+        .and_then(Json::text)
+        .map(Cow::into_owned);
 
     let id = obj
-        .get(keys::ID)
-        .and_then(|v| v.as_str())
+        .member(keys::ID)
+        .and_then(Json::text)
         .filter(|s| !s.is_empty())
-        .map(String::from);
+        .map(Cow::into_owned);
 
     Ok(crate::codec::ir::IrResponse {
         block_origins,
