@@ -657,7 +657,16 @@ fn ambiguous((count, first): (usize, Option<&serde_json::value::RawValue>)) -> b
         })
 }
 
-const RESPONSE_KEYS: [&str; 3] = ["usage", "tool_usage", "output"];
+/// The top-level answer members [`mask_ambiguous`] masks, in its slot order.
+pub(super) const RESPONSE_KEYS: [&str; 3] = ["usage", "tool_usage", "output"];
+
+/// The output item types whose call facts this module reads (`call_fact`); of any other item it
+/// reads only `type` and `id`.
+pub(super) const CALL_ITEM_TYPES: [&str; 3] = [
+    "image_generation_call",
+    "code_interpreter_call",
+    "shell_call",
+];
 fn response_slot(name: &str) -> Option<usize> {
     match name {
         "usage" => Some(0),
@@ -694,22 +703,11 @@ pub(crate) fn mask_ambiguous(bytes: &[u8], value: &mut Value) {
         }
     }
 }
-/// [`mask_ambiguous`] over the plane's own tree (SR5 ASK-1: the answer read with no shared tree):
-/// the same members masked `false` the same way, so the tree equals the shared tree masked and
-/// then converted (`legacy::to_contract`).
-pub(crate) fn mask_ambiguous_tree(bytes: &[u8], value: &mut crate::codec::json::Value) {
-    use busbar_contract::json::JsonValueMutTrait as _;
-    let Some(seen) = members::<3>(bytes, response_slot) else {
-        return;
-    };
-    let Some(value) = value.as_object_mut() else {
-        return;
-    };
-    for (key, member) in RESPONSE_KEYS.into_iter().zip(seen) {
-        if ambiguous(member) {
-            value.insert(key, crate::codec::json::Value::from(false));
-        }
-    }
+/// Which of [`RESPONSE_KEYS`] [`mask_ambiguous`] masks `false` on an answer of these bytes, by
+/// slot (SR5 ASK-1: an answer read over spans reads a masked member as `false`, as the tree read
+/// sees it). All false when the bytes are not an object [`mask_ambiguous`] reads.
+pub(super) fn ambiguous_members(bytes: &[u8]) -> [bool; 3] {
+    members::<3>(bytes, response_slot).map_or([false; 3], |seen| seen.map(ambiguous))
 }
 pub(crate) fn mask_ambiguous_event(bytes: &[u8], value: &mut Value) {
     let Some(seen) = members::<5>(bytes, event_slot) else {

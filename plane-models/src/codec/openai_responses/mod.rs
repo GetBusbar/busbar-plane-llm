@@ -2376,12 +2376,12 @@ const MODERATION_CATEGORIES: &str = "categories";
 
 /// A response's `moderation.{input,output}` (each a `moderation_result`) -> the IR's safety verdicts
 /// one flagged verdict per category set `true`; scores do not cross.
-fn read_moderation(body: &Value) -> Vec<crate::codec::ir::IrSafetyVerdict> {
+fn read_moderation_of(moderation: Option<&Value>) -> Vec<crate::codec::ir::IrSafetyVerdict> {
     [MODERATION_INPUT, MODERATION_OUTPUT]
         .into_iter()
         .flat_map(|side| {
             crate::codec::ir::IrSafetyVerdict::flagged_categories(
-                body.get(MODERATION)
+                moderation
                     .and_then(|m| m.get(side))
                     .and_then(|r| r.get(MODERATION_CATEGORIES))
                     .and_then(legacy::from_contract)
