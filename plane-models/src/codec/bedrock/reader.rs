@@ -309,7 +309,7 @@ impl ProtocolReader for BedrockReader {
     /// tool's input) are handed to them as their own small trees (`legacy::tree`, the same parser
     /// over the member's span), so every count, refusal spelling and pass-through byte is the tree
     /// read's. A body the shared tree's reader refuses is read as the default (cold).
-    fn read_response_body(
+    fn read_response_answer(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],

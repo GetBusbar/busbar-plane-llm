@@ -1176,7 +1176,7 @@ impl ProtocolReader for CohereReader {
     /// SR5 ASK-1: the answer read straight from its bytes into the tree [`read_cohere_answer`]
     /// reads (`proto_codec::answer_tree`: the tree `read_response` builds, with no shared tree and
     /// no re-serialized copy of the answer); a body that is not one document is read as the default.
-    fn read_response_body(
+    fn read_response_answer(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],

@@ -263,7 +263,7 @@ impl ProtocolReader for ResponsesReader {
     /// (`proto_codec::answer_tree`, masked by `tool_usage::mask_ambiguous_tree`): the tree
     /// `read_response` builds from the shared tree masked, with no shared tree and no re-serialized
     /// copy of the answer. A body that is not one document is read through the shared tree.
-    fn read_response_body(
+    fn read_response_answer(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],

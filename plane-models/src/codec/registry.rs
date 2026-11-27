@@ -81,7 +81,7 @@ pub(crate) fn requires_unique_json(name: &str) -> bool {
 }
 
 /// The dialects whose whole-answer reader reads the answer from its bytes with no shared tree and no
-/// copy of it (`read_response_body`): over the checked document where it lies (openai, gemini,
+/// copy of it (`read_response_answer`): over the checked document where it lies (openai, gemini,
 /// bedrock), or
 /// straight into the plane's own tree the reader reads (anthropic, responses, cohere:
 /// `proto_codec::answer_tree`).

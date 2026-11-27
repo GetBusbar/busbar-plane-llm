@@ -715,7 +715,7 @@ impl ProtocolReader for GeminiReader {
         read_response_doc(crate::codec::wire::document(&bytes).map_err(|_| ir_parse_error())?)
     }
 
-    fn read_response_body(
+    fn read_response_answer(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],

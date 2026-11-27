@@ -653,7 +653,7 @@ pub(crate) fn inspect_response_usage_with(
                 );
                 return Err(UsageTapFault::BadJson);
             }
-            return match p.reader().read_response_body(host, body) {
+            return match p.reader().read_response_answer(host, body) {
                 Ok(ir) => {
                     observe_ir(&ir);
                     Ok(Some(ir.usage.to_token_usage()))

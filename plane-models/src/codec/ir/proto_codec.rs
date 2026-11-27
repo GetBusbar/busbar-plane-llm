@@ -112,9 +112,15 @@ impl BodyRefused {
     }
 }
 
-/// [`ProtocolReader::read_response_body`]'s default: the body read into the shared tree and handed
-/// to [`ProtocolReader::read_response`]. A reader that reads the answer in place falls back to it
-/// for a body it does not read so (cold: a body that is not one JSON document).
+/// The deepest nesting serde_json's default reader reads: its recursion limit refuses the 128th
+/// nested container. [`ProtocolReader::read_response_body`] refuses deeper bodies as that reader
+/// does, though the plane's own bound (`MAX_JSON_DEPTH`) reads one more.
+pub const SERDE_DEFAULT_DEPTH: usize = 127;
+
+/// [`ProtocolReader::read_response_answer`]'s default (and [`ProtocolReader::read_response_body`]'s
+/// for a body past serde_json's default depth): the body read into the shared tree and handed to
+/// [`ProtocolReader::read_response`]. A reader that reads the answer in place falls back to it for
+/// a body it does not read so (cold: a body that is not one JSON document).
 ///
 /// # Errors
 /// As [`ProtocolReader::read_response_body`].
@@ -278,13 +284,33 @@ pub trait ProtocolReader: Send + Sync {
         body: &serde_json::Value,
     ) -> Result<crate::codec::ir::IrResponse, IrError>;
 
-    /// Read a whole (non-streaming) response from the provider's body bytes. The default reads them
-    /// into the shared tree and hands it to [`Self::read_response`]; a reader that reads the checked
-    /// document where it lies (design `DESIGN-plane-llm.md` 1.3, W0) overrides it.
+    /// Read a whole (non-streaming) response from the provider's body bytes (the crossing read,
+    /// the Gemini array answer). A body nested as deep as serde_json's default recursion limit
+    /// refuses ([`SERDE_DEFAULT_DEPTH`]) is read by the default tree read, which refuses it as it
+    /// always has; every other body goes to [`Self::read_response_answer`]. Readers override that,
+    /// not this.
     ///
     /// # Errors
     /// [`BodyRefused`]: the body is not one JSON document, or this dialect cannot read it.
     fn read_response_body(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        body: &[u8],
+    ) -> Result<crate::codec::ir::IrResponse, BodyRefused> {
+        if busbar_contract::json::exceeds_max_depth(body, SERDE_DEFAULT_DEPTH) {
+            return read_response_tree(self, host, body);
+        }
+        self.read_response_answer(host, body)
+    }
+
+    /// Read a whole response from its bytes within the plane's own bound (the END usage tap reads
+    /// with this, as its tree read reads to that bound). The default reads them into the shared tree
+    /// and hands it to [`Self::read_response`]; a reader that reads the answer where it lies (design
+    /// `DESIGN-plane-llm.md` 1.3, W0; SR5 ASK-1) overrides it.
+    ///
+    /// # Errors
+    /// As [`Self::read_response_body`].
+    fn read_response_answer(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
