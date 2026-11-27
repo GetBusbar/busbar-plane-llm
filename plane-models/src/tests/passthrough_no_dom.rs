@@ -275,6 +275,48 @@ fn a_buffered_same_dialect_answer_usage_read_builds_no_answer_dom() {
     }
 }
 
+const RESPONSES_ANSWER: &[u8] = br#"{"id":"resp_sr5","object":"response","created_at":0,"status":"completed","model":"gpt-4o","output":[{"type":"message","id":"msg_sr5","status":"completed","role":"assistant","content":[{"type":"output_text","text":"ok","annotations":[]}]}],"usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}"#;
+
+const BEDROCK_ANSWER: &[u8] = br#"{"output":{"message":{"role":"assistant","content":[{"text":"ok"}]}},"stopReason":"end_turn","usage":{"inputTokens":3,"outputTokens":1,"totalTokens":4},"metrics":{"latencyMs":1}}"#;
+
+const COHERE_ANSWER: &[u8] = br#"{"id":"c_sr5","finish_reason":"COMPLETE","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]},"usage":{"billed_units":{"input_tokens":3,"output_tokens":1},"tokens":{"input_tokens":3,"output_tokens":1}}}"#;
+
+/// SR5 ASK-1, every chat dialect: the END usage read of a buffered same-dialect answer builds no
+/// whole-answer tree of the shared kind and no copy of the answer, on each of the six chat
+/// dialects, and bills what the answer reported with no fault.
+#[test]
+fn every_chat_dialect_reads_its_buffered_answer_with_no_answer_dom() {
+    use crate::codec::chat_handle::{answer_dom_count, inspect_response_usage};
+    use crate::codec::registry::{
+        PROTO_ANTHROPIC, PROTO_BEDROCK, PROTO_COHERE, PROTO_GEMINI, PROTO_OPENAI, PROTO_RESPONSES,
+    };
+    for (dialect, answer) in [
+        (PROTO_ANTHROPIC, ANTHROPIC_ANSWER),
+        (PROTO_RESPONSES, RESPONSES_ANSWER),
+        (PROTO_BEDROCK, BEDROCK_ANSWER),
+        (PROTO_COHERE, COHERE_ANSWER),
+        (PROTO_OPENAI, OPENAI_ANSWER),
+        (PROTO_GEMINI, GEMINI_ANSWER),
+    ] {
+        answer_dom_count::reset();
+        let (failed, tapped, refused) = inspect_response_usage(HOST, dialect, answer, |_| {});
+        assert_eq!(
+            answer_dom_count::builds(),
+            0,
+            "{dialect}: the END usage read built a DOM (and a copy) of the answer"
+        );
+        assert!(!failed && !refused, "{dialect}: the answer reads");
+        let usage = tapped
+            .expect("the tap reads the answer")
+            .expect("the answer reports usage");
+        assert_eq!(
+            (usage.input, usage.output),
+            (3, 1),
+            "{dialect}: the tap reads what the answer reported"
+        );
+    }
+}
+
 /// Edge documents for the validator: each is accepted by the span scan exactly when the tree read
 /// accepts it (the fuzz partner's corpus seeds; the differential fuzz covers the rest).
 const EDGES: &[&[u8]] = &[
