@@ -150,7 +150,35 @@ pub fn answer_tree(body: &[u8]) -> Option<crate::codec::json::Value> {
     if !crate::exchange::arrive::scan::valid(body) {
         return None;
     }
+    #[cfg(test)]
+    answer_tree_count::bump();
     crate::codec::json::parse::<crate::codec::json::Value>(body).ok()
+}
+
+/// Test-only: how many whole-answer trees [`answer_tree`] built on this thread. SR5 ASK-1: an
+/// answer read over spans builds none.
+#[cfg(test)]
+pub(crate) mod answer_tree_count {
+    use std::cell::Cell;
+
+    thread_local! {
+        static BUILDS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// One whole-answer tree was built.
+    pub(crate) fn bump() {
+        BUILDS.with(|b| b.set(b.get() + 1));
+    }
+
+    /// The count since the last [`reset`].
+    pub(crate) fn builds() -> usize {
+        BUILDS.with(Cell::get)
+    }
+
+    /// Start counting from zero.
+    pub(crate) fn reset() {
+        BUILDS.with(|b| b.set(0));
+    }
 }
 
 /// ProtocolReader extracts signals from wire responses (Stage 1a + 1b): provider-specific

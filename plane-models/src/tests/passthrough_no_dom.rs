@@ -703,3 +703,45 @@ fn a_whole_answer_at_the_serde_default_depth_is_refused_as_the_tree_read_refuses
         );
     }
 }
+
+/// SR5 ASK-1 (rc.2, no DOMs): anthropic, responses and cohere read a buffered answer over spans as
+/// openai and gemini do, building no tree of the whole answer (`proto_codec::answer_tree`, the one
+/// whole-answer tree they read before), at the END usage tap and in the whole-answer read; each
+/// still bills what the answer reported.
+#[test]
+fn anthropic_responses_and_cohere_read_the_answer_over_spans() {
+    use crate::codec::chat_handle::inspect_response_usage;
+    use crate::codec::proto_codec::{answer_tree_count, protocol_for};
+    use crate::codec::registry::{PROTO_ANTHROPIC, PROTO_COHERE, PROTO_RESPONSES};
+    for (dialect, answer) in [
+        (PROTO_ANTHROPIC, ANTHROPIC_ANSWER),
+        (PROTO_RESPONSES, RESPONSES_ANSWER),
+        (PROTO_COHERE, COHERE_ANSWER),
+    ] {
+        answer_tree_count::reset();
+        let (failed, tapped, refused) = inspect_response_usage(HOST, dialect, answer, |_| {});
+        assert_eq!(
+            answer_tree_count::builds(),
+            0,
+            "{dialect}: the END usage read built a tree of the whole answer"
+        );
+        assert!(!failed && !refused, "{dialect}: the answer reads");
+        let usage = tapped
+            .expect("the tap reads the answer")
+            .expect("the answer reports usage");
+        assert_eq!(
+            (usage.input, usage.output),
+            (3, 1),
+            "{dialect}: the tap bills"
+        );
+        let p = protocol_for(dialect).expect("a chat dialect");
+        p.reader()
+            .read_response_body(HOST, answer)
+            .expect("the whole answer reads");
+        assert_eq!(
+            answer_tree_count::builds(),
+            0,
+            "{dialect}: the whole-answer read built a tree of the whole answer"
+        );
+    }
+}
