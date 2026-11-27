@@ -1637,11 +1637,18 @@ const GUARDRAIL_INVOCATION_METRICS: &str = "invocationMetrics";
 fn guardrail_units(
     holder: &serde_json::Value,
 ) -> Result<busbar_contract::billing::TokenUsage, IrError> {
+    guardrail_trace_units(holder.get(TRACE))
+}
+
+/// [`guardrail_units`] of a turn's `trace` member (`None`: the turn has none).
+fn guardrail_trace_units(
+    trace: Option<&serde_json::Value>,
+) -> Result<busbar_contract::billing::TokenUsage, IrError> {
     let mut units = busbar_contract::billing::TokenUsage {
         exact_counts: Some(Default::default()),
         ..Default::default()
     };
-    let Some(guardrail) = holder.get(TRACE).and_then(|t| t.get(GUARDRAIL)) else {
+    let Some(guardrail) = trace.and_then(|t| t.get(GUARDRAIL)) else {
         return Ok(units);
     };
     fn usage_of(a: &serde_json::Value) -> Option<&serde_json::Value> {
@@ -1725,10 +1732,10 @@ fn apply_guardrail_usage(
 }
 
 /// The tier that served a Converse answer (`serviceTier.type`), as `IrUsageDetail::service_tier`.
-fn read_served_tier(answer: &serde_json::Value) -> Option<String> {
+fn read_served_tier<'a, J: wire::Json<'a>>(answer: J) -> Option<String> {
     let word = answer
-        .get(SERVICE_TIER_CAMEL)
-        .and_then(|t| t.get(keys::TYPE));
+        .member(SERVICE_TIER_CAMEL)
+        .and_then(|t| t.member(keys::TYPE));
     crate::codec::carry::read_word(map::WORDS_SERVICE_TIER, word)
 }
 

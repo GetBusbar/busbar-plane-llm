@@ -300,7 +300,31 @@ impl ProtocolReader for BedrockReader {
         _host: &dyn crate::codec::cells::CodecHost,
         body: &serde_json::Value,
     ) -> Result<crate::codec::ir::IrResponse, IrError> {
-        self.answer_from(body)
+        self.answer_from(body, std::borrow::Cow::Borrowed)
+    }
+
+    /// SR5 ASK-1: the answer read where it lies (PT1's shape: `wire::document`, then
+    /// [`BedrockReader::answer_from`] over spans), with no tree of the whole answer and no copy of
+    /// it. The members the shared serde readers still take (the usage, the guardrail trace, a
+    /// tool's input) are handed to them as their own small trees (`legacy::tree`, the same parser
+    /// over the member's span), so every count, refusal spelling and pass-through byte is the tree
+    /// read's. A body the shared tree's reader refuses is read as the default (cold).
+    fn read_response_body(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        body: &[u8],
+    ) -> Result<crate::codec::ir::IrResponse, crate::codec::proto_codec::BodyRefused> {
+        use crate::codec::proto_codec::{read_response_tree, BodyRefused};
+        if crate::exchange::arrive::scan::valid(body) {
+            if let Ok(doc) = crate::codec::wire::document(body) {
+                return self
+                    .answer_from(doc, |member| {
+                        std::borrow::Cow::Owned(crate::codec::json::legacy::tree(member))
+                    })
+                    .map_err(BodyRefused::Ir);
+            }
+        }
+        read_response_tree(self, host, body)
     }
 
     fn reads_eventstream_event(&self, event_type: &str) -> bool {
@@ -851,7 +875,7 @@ impl BedrockReader {
                     {
                         if state.started {
                             let tu_id = tool_use
-                                .get(super::TOOL_USE_ID)
+                                .member(super::TOOL_USE_ID)
                                 .and_then(Json::text)
                                 .unwrap_or_default()
                                 .into_owned();
@@ -1137,9 +1161,16 @@ impl BedrockReader {
         }
     }
 
-    /// A whole answer read from its document (the trait's `read_response`).
-    fn answer_from(&self, body: &Value) -> Result<crate::codec::ir::IrResponse, IrError> {
-        if !body.is_object() {
+    /// A whole answer read from its document (the trait's `read_response`), over the shared tree or
+    /// over spans (SR5 ASK-1). `tree_of` gives a member as the shared tree, for the readers that
+    /// still take one: the member itself for a tree, its own small tree for a span.
+    fn answer_from<'a, J: Json<'a>>(
+        &self,
+        body: J,
+        tree_of: impl Fn(J) -> std::borrow::Cow<'a, serde_json::Value>,
+    ) -> Result<crate::codec::ir::IrResponse, IrError> {
+        use crate::codec::wire::Kind;
+        if body.kind() != Kind::Object {
             return Err(ir_parse_error());
         }
         let obj = body;
@@ -1149,7 +1180,7 @@ impl BedrockReader {
             super::ADDITIONAL_MODEL_RESPONSE_FIELDS,
             "performanceConfig",
         ] {
-            if obj.get(dropped).is_some() {
+            if obj.member(dropped).is_some() {
                 crate::codec::drops::writer_drop!(
                     crate::codec::drops::wire(dropped),
                     &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
@@ -1160,9 +1191,11 @@ impl BedrockReader {
             }
         }
 
-        let output_val = obj.get(keys::OUTPUT).ok_or_else(ir_parse_error)?;
+        let output_val = obj.member(keys::OUTPUT).ok_or_else(ir_parse_error)?;
 
-        let message_val = output_val.get(keys::MESSAGE).ok_or_else(ir_parse_error)?;
+        let message_val = output_val
+            .member(keys::MESSAGE)
+            .ok_or_else(ir_parse_error)?;
 
         let mut ir = crate::codec::ir::IrResponse {
             role: crate::codec::ir::IrRole::Assistant,
@@ -1173,32 +1206,33 @@ impl BedrockReader {
 
         {
             let content_arr = message_val
-                .get(keys::CONTENT)
-                .and_then(|v| v.as_array())
+                .member(keys::CONTENT)
+                .filter(|v| v.kind() == Kind::Array)
                 .ok_or_else(ir_parse_error)?;
-            for block_val in content_arr {
-                if let Some(text_val) = block_val.get(keys::TEXT).and_then(Json::text) {
+            for block_val in content_arr.elems() {
+                if let Some(text_val) = block_val.member(keys::TEXT).and_then(Json::text) {
                     content.push(crate::codec::ir::IrBlock::text(text_val.into_owned()));
                     block_origins.response.push(BlockOrigin::at(&RESPONSE_TEXT));
                 } else if let Some(tool_use) = block_val
-                    .get(super::TOOL_USE_CAMEL)
-                    .filter(|t| t.is_object())
+                    .member(super::TOOL_USE_CAMEL)
+                    .filter(|t| t.kind() == Kind::Object)
                 {
                     let tu_id = tool_use
-                        .get(super::TOOL_USE_ID)
+                        .member(super::TOOL_USE_ID)
                         .and_then(Json::text)
                         .unwrap_or_default()
                         .into_owned();
                     let name = tool_use
-                        .get(keys::NAME)
+                        .member(keys::NAME)
                         .and_then(Json::text)
                         .unwrap_or_default()
                         .into_owned();
-                    let input = tool_use.get(keys::INPUT).map_or_else(
+                    let input = tool_use.member(keys::INPUT).map_or_else(
                         crate::codec::json::RawJson::null,
                         |value| {
+                            let value = tree_of(value);
                             crate::codec::json::RawJson::written(|out| {
-                                crate::codec::json::write_into(out, value)
+                                crate::codec::json::write_into(out, &*value)
                             })
                         },
                     );
@@ -1213,12 +1247,12 @@ impl BedrockReader {
                     block_origins
                         .response
                         .push(BlockOrigin::at(&RESPONSE_TOOL_USE));
-                } else if let Some(cc) = block_val.get(super::CITATIONS_CONTENT) {
+                } else if let Some(cc) = block_val.member(super::CITATIONS_CONTENT) {
                     content.push(read_bedrock_citations_content(cc));
                     block_origins
                         .response
                         .push(BlockOrigin::at(&RESPONSE_CITATIONS));
-                } else if let Some(reasoning) = block_val.get(super::REASONING_CONTENT) {
+                } else if let Some(reasoning) = block_val.member(super::REASONING_CONTENT) {
                     if let Some(block) = read_bedrock_reasoning_block(reasoning) {
                         content.push(block);
                         block_origins
@@ -1236,7 +1270,7 @@ impl BedrockReader {
                              member (neither reasoningText nor redactedContent)"
                         );
                     }
-                } else if let Some(image) = block_val.get(keys::IMAGE) {
+                } else if let Some(image) = block_val.member(keys::IMAGE) {
                     if let Some(block) = read_bedrock_image_block(image) {
                         content.push(block);
                         block_origins
@@ -1258,34 +1292,31 @@ impl BedrockReader {
             }
         }
 
-        let stop_reason_val = obj
-            .get(super::STOP_REASON)
-            .and_then(|s| s.as_str())
-            .map(stop_reason_map);
+        let stop_word = obj.member(super::STOP_REASON).and_then(Json::text);
+        let stop_reason_val = stop_word.as_deref().map(stop_reason_map);
 
-        let stop_detail = obj
-            .get(super::STOP_REASON)
-            .and_then(|s| s.as_str())
-            .and_then(stop_detail_map);
+        let stop_detail = stop_word.as_deref().and_then(stop_detail_map);
 
-        let usage_obj = obj.get(keys::USAGE);
+        // The usage and the guardrail trace are read by the shared serde readers, as trees.
+        let usage_obj = obj.member(keys::USAGE).map(&tree_of);
+        let trace = obj.member(TRACE).map(&tree_of);
 
-        let mut usage = read_bedrock_usage(usage_obj)?;
+        let mut usage = read_bedrock_usage(usage_obj.as_deref())?;
         if let Some(tier) = read_served_tier(body) {
             usage.detail.service_tier = Some(tier);
         }
 
-        apply_guardrail_usage(&mut usage, guardrail_units(body)?);
+        apply_guardrail_usage(&mut usage, guardrail_trace_units(trace.as_deref())?);
 
         ir.stop_reason = stop_reason_val;
         ir.usage = usage;
         ir.stop_sequence = obj
-            .get(super::ADDITIONAL_MODEL_RESPONSE_FIELDS)
-            .and_then(|f| f.get(keys::STOP_SEQUENCE))
-            .and_then(|v| v.as_str())
-            .map(String::from);
+            .member(super::ADDITIONAL_MODEL_RESPONSE_FIELDS)
+            .and_then(|f| f.member(keys::STOP_SEQUENCE))
+            .and_then(Json::text)
+            .map(std::borrow::Cow::into_owned);
         ir.stop_detail = stop_detail;
-        ir.safety = super::read_guardrail_verdicts(obj.get(TRACE));
+        ir.safety = super::read_guardrail_verdicts(trace.as_deref());
         Ok(ir)
     }
 }
