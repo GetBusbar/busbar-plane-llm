@@ -1,7 +1,7 @@
 use super::*;
 use crate::codec::ir::{IrBlockMeta, IrStreamEvent};
 use crate::common::tree::{
-    self, json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Map, Value,
+    self, json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Value,
 };
 use busbar_contract::http::StatusCode;
 

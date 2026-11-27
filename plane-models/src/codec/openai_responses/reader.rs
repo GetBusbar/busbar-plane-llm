@@ -1512,7 +1512,6 @@ impl ResponsesReader {
         body: J,
         top: impl Fn(&str) -> Option<J>,
     ) -> Result<crate::codec::ir::IrResponse, IrError> {
-        use crate::codec::proto_codec::AnswerValue as _;
         use crate::codec::wire::{Json, Kind};
         use std::borrow::Cow;
         if body.kind() != Kind::Object {

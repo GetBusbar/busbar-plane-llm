@@ -1,6 +1,6 @@
 use super::*;
 use crate::codec::proto_codec::ProtocolReader;
-use crate::common::tree::{self, json, JsonValueTrait};
+use crate::common::tree::{self, json};
 
 #[test]
 fn actual_buffered_origins_follow_compacted_and_reordered_stream_indices() {

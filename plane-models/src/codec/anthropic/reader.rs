@@ -713,7 +713,6 @@ impl AnthropicReader {
         &self,
         body: J,
     ) -> Result<crate::codec::ir::IrResponse, IrError> {
-        use crate::codec::proto_codec::AnswerValue as _;
         use crate::codec::wire::{Json, Kind};
         if body.kind() != Kind::Object {
             return Err(ir_parse_error());

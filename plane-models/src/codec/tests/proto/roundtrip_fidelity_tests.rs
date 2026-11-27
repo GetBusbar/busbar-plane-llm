@@ -3,7 +3,7 @@
 
 //! READ → WRITE round-trip fidelity, per protocol, on a RICH body.
 
-use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Value};
+use crate::common::tree::{self, json, JsonContainerTrait, Value};
 
 /// One field-level divergence between an original body and its round-tripped form.
 ///

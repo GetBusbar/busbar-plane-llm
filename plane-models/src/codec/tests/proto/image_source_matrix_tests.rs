@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::codec::ir::{IrBlock, IrImageSource, IrMessage, IrRole};
-use crate::common::tree::{self, json, JsonValueTrait};
+use crate::common::tree::{self, json};
 
 fn req_with_image(source: IrImageSource) -> crate::codec::ir::IrRequest {
     crate::codec::ir::IrRequest {

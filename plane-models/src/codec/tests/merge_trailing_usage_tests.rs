@@ -5,7 +5,7 @@
 
 use super::merge_trailing_usage;
 use crate::codec::ir::IrUsage;
-use crate::common::tree::{self, JsonValueTrait};
+use crate::common::tree;
 
 fn usage(i: u64, o: u64, cc: Option<u64>, cr: Option<u64>) -> IrUsage {
     IrUsage {

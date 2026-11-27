@@ -20,7 +20,6 @@
     )
 )]
 
-use crate::codec::dialect::*;
 use crate::codec::framework::ERR_TYPE_OVERLOADED;
 use crate::codec::ir::IrStreamEvent;
 use crate::codec::keys;

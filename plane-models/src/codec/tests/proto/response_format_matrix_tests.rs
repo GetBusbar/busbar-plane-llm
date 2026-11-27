@@ -3,7 +3,7 @@
 use super::*;
 use crate::codec::ir::{IrBlock, IrMessage, IrResponseFormat, IrRole};
 use crate::codec_diagnostics::{diagnostic_texts, warnings, DiagnosticEvents};
-use crate::common::tree::{self, json, JsonContainerTrait, JsonValueTrait, Value};
+use crate::common::tree::{self, json, JsonValueTrait, Value};
 
 fn req_with_format(rf: IrResponseFormat) -> crate::codec::ir::IrRequest {
     crate::codec::ir::IrRequest {

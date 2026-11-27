@@ -726,7 +726,7 @@ impl BedrockReader {
         let tools = &mut ir.tools;
         if let Some(tool_config) = obj
             .member(keys::TOOL_CONFIG)
-            .filter(|t| (t.kind() == crate::codec::wire::Kind::Object))
+            .filter(|t| t.kind() == crate::codec::wire::Kind::Object)
         {
             if let Some(tools_arr) = tool_config
                 .member(keys::TOOLS)
@@ -735,7 +735,7 @@ impl BedrockReader {
                 for tool_val in tools_arr.elems() {
                     if let Some(tool_spec) = tool_val
                         .member(super::TOOL_SPEC)
-                        .filter(|t| (t.kind() == crate::codec::wire::Kind::Object))
+                        .filter(|t| t.kind() == crate::codec::wire::Kind::Object)
                     {
                         let name = tool_spec
                             .member(keys::NAME)
@@ -799,7 +799,7 @@ impl BedrockReader {
 
         let amrf = obj
             .member(super::ADDITIONAL_MODEL_REQUEST_FIELDS)
-            .filter(|v| (v.kind() == crate::codec::wire::Kind::Object));
+            .filter(|v| v.kind() == crate::codec::wire::Kind::Object);
         let mut top_k_was_camel = false;
         let top_k = amrf
             .and_then(|amrf| {

@@ -23,7 +23,6 @@
 use crate::codec::json::Value;
 use crate::codec::keys;
 use crate::codec::wire::{Json, Kind};
-use busbar_contract::json::{JsonContainerTrait, JsonValueTrait};
 /// A borrowed projection shared by buffered and streaming writes. Deciding the union member
 /// records each drop once; writing it never allocates a member tree or copies citation strings.
 pub(super) struct Citation<'a> {
