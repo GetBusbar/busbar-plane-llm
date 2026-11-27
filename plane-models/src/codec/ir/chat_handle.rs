@@ -588,16 +588,38 @@ fn counted_answer_dom() {
 /// A caller needing output facts observes the same decoded IR before it is released.
 /// The third value is `true` when the dialect's reader REFUSED the body: any usage then given was
 /// recovered from a body the tap did not read (designer 1A, l8), never a block the tap read.
+///
+/// SR5 ASK-1: a dialect whose reader reads the answer where it lies
+/// ([`crate::codec::registry::reads_response_in_place`]) is read so, with no tree and no copy of the
+/// answer; every other dialect reads it through the shared tree.
 pub(crate) fn inspect_response_usage(
     host: &dyn crate::codec::cells::CodecHost,
     ingress_protocol: &str,
     body: &[u8],
     observe_ir: impl FnOnce(&IrResponse),
-) -> (
+) -> Inspection {
+    inspect_response_usage_with(false, host, ingress_protocol, body, observe_ir)
+}
+
+/// What [`inspect_response_usage`] found: the far end reported a failure, the tap's usage (or its
+/// fault), and the dialect's reader refused the body.
+pub(crate) type Inspection = (
     bool,
     Result<Option<busbar_contract::billing::TokenUsage>, crate::codec::cells::UsageTapFault>,
     bool,
-) {
+);
+
+/// [`inspect_response_usage`], or with `dom` the tree read every dialect took before SR5 ASK-1: the
+/// whole answer parsed into the shared tree and handed to the dialect's tree reader (which, for a
+/// reader that reads documents, writes it back to bytes). Production passes `false`; `true` is the
+/// reference the differential fuzz (`fuzzing::usage_dom`) and its seeded test compare against.
+pub(crate) fn inspect_response_usage_with(
+    dom: bool,
+    host: &dyn crate::codec::cells::CodecHost,
+    ingress_protocol: &str,
+    body: &[u8],
+    observe_ir: impl FnOnce(&IrResponse),
+) -> Inspection {
     let mut reported_failure = false;
     let mut refused = false;
     let tapped = (|| {
@@ -615,6 +637,61 @@ pub(crate) fn inspect_response_usage(
             && crate::codec::json::validate_unique_json(body).is_err()
         {
             return Err(UsageTapFault::BadJson);
+        }
+        if !dom && crate::codec::registry::reads_response_in_place(ingress_protocol) {
+            // The answer read where it lies. `scan::valid` refuses exactly what the tree read refuses
+            // (SR5's differential proof), and over a body it accepts the reader's document check
+            // answers as it does over that tree written back to bytes (the same nesting, both UTF-8,
+            // both one document), so each outcome below is the tree read's.
+            if !crate::exchange::arrive::scan::valid(body) {
+                crate::codec::diagnostics::diag_debug!(crate::codec::diagnostics::USAGE_TAP_BAD_JSON,
+                    protocol = ingress_protocol,
+                    error = %crate::codec::json::parse_err_log(body.len()),
+                    "usage tap: failed to parse a same-protocol 2xx body as JSON"
+                );
+                return Err(UsageTapFault::BadJson);
+            }
+            return match p.reader().read_response_body(host, body) {
+                Ok(ir) => {
+                    observe_ir(&ir);
+                    Ok(Some(ir.usage.to_token_usage()))
+                }
+                Err(refusal) => {
+                    use crate::codec::proto_codec::BodyRefused;
+                    refused = true;
+                    // A document the reader's check refused is the tree read's `ir_parse` refusal.
+                    reported_failure = match &refusal {
+                        BodyRefused::Ir(e) => {
+                            e.provider_signal.as_deref()
+                                != Some(crate::codec::framework::SIGNAL_IR_PARSE)
+                        }
+                        BodyRefused::Tree(_) | BodyRefused::Document(_) => false,
+                    };
+                    // Cold: only a refused answer is read again, through the tree, for the usage
+                    // the dialect recovers from it independently (as the tree read did).
+                    counted_answer_dom();
+                    let recovered = crate::codec::json::legacy::parse::<Value>(body)
+                        .ok()
+                        .and_then(|mut v| {
+                            crate::codec::registry::mask_ambiguous_usage(
+                                ingress_protocol,
+                                body,
+                                &mut v,
+                            );
+                            p.reader().recover_response_usage(&v)
+                        });
+                    if let Some(usage) = recovered {
+                        return Ok(Some(usage));
+                    }
+                    ::tracing::debug!(
+                        protocol = ingress_protocol,
+                        error = ?refusal,
+                        "usage tap: read_response failed to decode a same-protocol 2xx body; \
+                         billing 0 tokens for this request"
+                    );
+                    Err(UsageTapFault::Decode)
+                }
+            };
         }
         counted_answer_dom();
         let mut v = match crate::codec::json::legacy::parse::<Value>(body) {

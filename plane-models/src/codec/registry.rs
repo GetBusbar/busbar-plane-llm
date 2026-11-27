@@ -80,6 +80,13 @@ pub(crate) fn requires_unique_json(name: &str) -> bool {
     name == anthropic::DECL.name
 }
 
+/// The dialects whose whole-answer reader reads the checked document where it lies
+/// (`read_response_body` over `wire::document`), its tree read being that same reader over the tree
+/// written back to bytes. Their usage tap reads the answer in place: no tree, no copy (SR5 ASK-1).
+pub(crate) fn reads_response_in_place(name: &str) -> bool {
+    name == openai_chat::DECL.name || name == gemini::DECL.name
+}
+
 pub(crate) fn has_terminal_usage_snapshot(name: &str) -> bool {
     name == openai_responses::DECL.name
 }
