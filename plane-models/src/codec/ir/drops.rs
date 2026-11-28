@@ -251,7 +251,7 @@ macro_rules! writer_drop {
             $crate::codec::drops::note($crate::codec::drops::Dropped::member(
                 $member,
                 $diag,
-                format!($($msg)+),
+                $crate::codec::drops::message(format_args!($($msg)+)),
             ));
         } else {
             tracing::warn!($($field)* $($msg)+);
@@ -259,6 +259,22 @@ macro_rules! writer_drop {
     }};
 }
 pub(crate) use writer_drop;
+
+/// The warn text of a [`writer_drop!`]: a literal message (no arguments) is its own `&'static str`, so
+/// the common drop allocates nothing; only a message with arguments is rendered, and only on an open
+/// attempt (a cross-protocol drop, never the same-dialect path).
+#[cold]
+#[inline(never)]
+pub fn message(args: std::fmt::Arguments<'_>) -> Cow<'static, str> {
+    match args.as_str() {
+        Some(text) => Cow::Borrowed(text),
+        None => {
+            let mut text = String::new();
+            let _ = std::fmt::Write::write_fmt(&mut text, args);
+            Cow::Owned(text)
+        }
+    }
+}
 
 /// The name resolver: the wire path (notation A, as its map file's rows spell it) at which request
 /// dialect `dialect` carries the IR name `name` ([`crate::codec::ir::carry::wire_path`]; the first of

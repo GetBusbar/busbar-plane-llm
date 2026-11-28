@@ -115,18 +115,43 @@ pub(crate) fn multipart_field_name(headers: &str) -> Option<Cow<'_, str>> {
 
 /// Borrowed multipart segments, excluding delimiter lines but retaining the CRLF before each
 /// delimiter.
-pub(crate) struct MultipartSegments<'a> {
+pub(crate) struct MultipartSegments<'a, 'b> {
     body: &'a [u8],
-    delimiter: String,
+    /// The boundary parameter; every delimiter is `--` then this.
+    boundary: Cow<'b, str>,
     next: Option<usize>,
     closed: bool,
 }
 
-impl MultipartSegments<'_> {
+impl MultipartSegments<'_, '_> {
+    /// The first `--boundary` in `hay`, spelled without building the delimiter string.
+    fn find_delimiter(&self, hay: &[u8]) -> Option<usize> {
+        let mut from = 0;
+        while let Some(at) = find_sub(&hay[from..], b"--") {
+            let at = from + at;
+            if hay[at + 2..].starts_with(self.boundary.as_bytes()) {
+                return Some(at);
+            }
+            from = at + 1;
+        }
+        None
+    }
+
+    /// The delimiter `--boundary`'s length.
+    fn delimiter_len(&self) -> usize {
+        2 + self.boundary.len()
+    }
+
+    /// Whether `text` begins with the delimiter.
+    fn starts_with_delimiter(&self, text: &str) -> bool {
+        text.strip_prefix("--")
+            .is_some_and(|rest| rest.starts_with(&*self.boundary))
+    }
+
     fn delimiter_after(&self, mut at: usize) -> Option<(usize, usize, bool)> {
         while at < self.body.len() {
-            let start = at + find_sub(&self.body[at..], self.delimiter.as_bytes())?;
-            at = start + self.delimiter.len();
+            let start = at + self.find_delimiter(&self.body[at..])?;
+            at = start + self.delimiter_len();
             if start != 0 && !self.body[..start].ends_with(b"\r\n") {
                 continue;
             }
@@ -150,7 +175,7 @@ impl MultipartSegments<'_> {
     }
 }
 
-impl<'a> Iterator for MultipartSegments<'a> {
+impl<'a> Iterator for MultipartSegments<'a, '_> {
     type Item = &'a [u8];
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -162,14 +187,14 @@ impl<'a> Iterator for MultipartSegments<'a> {
     }
 }
 
-pub(crate) fn multipart_segments<'a>(
-    content_type: &str,
+pub(crate) fn multipart_segments<'a, 'b>(
+    content_type: &'b str,
     body: &'a [u8],
-) -> Option<MultipartSegments<'a>> {
+) -> Option<MultipartSegments<'a, 'b>> {
     let boundary = multipart_boundary(content_type)?;
     let mut parts = MultipartSegments {
         body,
-        delimiter: format!("--{boundary}"),
+        boundary,
         next: None,
         closed: false,
     };
@@ -180,10 +205,19 @@ pub(crate) fn multipart_segments<'a>(
 }
 
 /// Rung 2 of the model ladder: the `model` form field of a multipart arrival, read as a document.
-pub fn multipart_model(content_type: &str, body: &[u8]) -> Option<String> {
-    multipart_field_value(content_type, body, "model", true)
-        .map(|value| String::from_utf8_lossy(value).trim().to_string())
-        .filter(|m| !m.is_empty())
+pub fn multipart_model<'a>(content_type: &str, body: &'a [u8]) -> Option<Cow<'a, str>> {
+    let value = String::from_utf8_lossy(multipart_field_value(content_type, body, "model", true)?);
+    let trimmed = match value {
+        Cow::Borrowed(text) => Cow::Borrowed(text.trim()),
+        // A lossy decode only owns when the bytes were not UTF-8; trim it in place.
+        Cow::Owned(mut text) => {
+            text.truncate(text.trim_end().len());
+            let lead = text.len() - text.trim_start().len();
+            text.drain(..lead);
+            Cow::Owned(text)
+        }
+    };
+    Some(trimmed).filter(|m| !m.is_empty())
 }
 
 /// The last form field, as the transcription reader resolves repeated format fields, borrowed
@@ -279,11 +313,11 @@ fn multipart_field_value<'a>(
 /// Replace the unique routed model without reserializing any other multipart bytes.
 pub(crate) fn rewrite_model(content_type: &str, body: &[u8], model: &str) -> Option<Vec<u8>> {
     let mut parts = multipart_segments(content_type, body)?;
-    if model.starts_with(&parts.delimiter)
+    if parts.starts_with_delimiter(model)
         || model
             .split('\n')
             .skip(1)
-            .any(|line| line.starts_with(&parts.delimiter))
+            .any(|line| parts.starts_with_delimiter(line))
     {
         return None;
     }
@@ -317,7 +351,8 @@ pub(crate) fn rewrite_model(content_type: &str, body: &[u8], model: &str) -> Opt
         out.extend_from_slice(b"Content-Disposition: form-data; name=\"model\"\r\n\r\n");
         out.extend_from_slice(model.as_bytes());
         out.extend_from_slice(b"\r\n");
-        out.extend_from_slice(parts.delimiter.as_bytes());
+        out.extend_from_slice(b"--");
+        out.extend_from_slice(parts.boundary.as_bytes());
         out.extend_from_slice(b"\r\n");
         out.extend_from_slice(&body[insertion..]);
     }

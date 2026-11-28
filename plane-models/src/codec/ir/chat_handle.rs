@@ -552,34 +552,6 @@ fn parser_text_or(body: &[u8], refusal: &dyn std::fmt::Debug) -> String {
     }
 }
 
-/// Test-only: how many trees (DOMs) of a whole answer this thread's usage taps have built. The tree
-/// read also re-serializes the answer for a dialect reader that reads a document (a copy of the
-/// answer), so one count is one tree and one copy. SR5 ASK-1: a buffered same-dialect answer whose
-/// reader reads in place builds none.
-#[cfg(test)]
-pub(crate) mod answer_dom_count {
-    use std::cell::Cell;
-
-    thread_local! {
-        static BUILDS: Cell<usize> = const { Cell::new(0) };
-    }
-
-    /// One answer DOM was built.
-    pub(crate) fn bump() {
-        BUILDS.with(|b| b.set(b.get() + 1));
-    }
-
-    /// The count since the last [`reset`].
-    pub(crate) fn builds() -> usize {
-        BUILDS.with(Cell::get)
-    }
-
-    /// Start counting from zero.
-    pub(crate) fn reset() {
-        BUILDS.with(|b| b.set(0));
-    }
-}
-
 /// Count one whole-answer DOM build (test builds only).
 #[inline]
 fn counted_answer_dom() {
@@ -850,5 +822,33 @@ impl OperationHandler for ChatOperation {
                 )) as Box<dyn IrHandle>
             })
             .map_err(|refused| CodecError::Malformed(refused_text(wire, &refused)))
+    }
+}
+
+/// Test-only: how many trees (DOMs) of a whole answer this thread's usage taps have built. The tree
+/// read also re-serializes the answer for a dialect reader that reads a document (a copy of the
+/// answer), so one count is one tree and one copy. SR5 ASK-1: a buffered same-dialect answer whose
+/// reader reads in place builds none.
+#[cfg(test)]
+pub(crate) mod answer_dom_count {
+    use std::cell::Cell;
+
+    thread_local! {
+        static BUILDS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// One answer DOM was built.
+    pub(crate) fn bump() {
+        BUILDS.with(|b| b.set(b.get() + 1));
+    }
+
+    /// The count since the last [`reset`].
+    pub(crate) fn builds() -> usize {
+        BUILDS.with(Cell::get)
+    }
+
+    /// Start counting from zero.
+    pub(crate) fn reset() {
+        BUILDS.with(|b| b.set(0));
     }
 }
