@@ -50,7 +50,12 @@ pub fn protocol() -> Protocol {
 
 /// OpenAI's `GET /v1/models` envelope: `model` objects (`owned_by: "busbar"`, `created: 0`) in
 /// `{ "object": "list", "data": [...] }`.
-fn models_list_envelope(names: &[&str]) -> serde_json::Value {
+fn models_list_envelope(names: &[&str], out: &mut Vec<u8>) {
+    crate::codec::json::legacy::write_into(out, &models_list_tree(names));
+}
+
+/// The envelope [`models_list_envelope`] writes, as the shared tree.
+fn models_list_tree(names: &[&str]) -> serde_json::Value {
     let data: Vec<serde_json::Value> = names.iter().map(|id| model_object(id)).collect();
     serde_json::json!({ (keys::OBJECT): LIST, (keys::DATA): data })
 }

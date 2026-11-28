@@ -164,16 +164,6 @@ pub fn protocol() -> Protocol {
     Protocol::new(VENDOR_NAME, BedrockReader, BedrockWriter::new())
 }
 
-/// The upstream target `/model/{model}/{tail}`, written once into one allocation.
-pub(crate) fn model_path(model: &str, tail: &str) -> String {
-    let mut target = String::with_capacity("/model//".len() + model.len() + tail.len());
-    target.push_str("/model/");
-    target.push_str(model);
-    target.push('/');
-    target.push_str(tail);
-    target
-}
-
 /// Router detection. The AWS SigV4 `Authorization: AWS4-HMAC-SHA256…` signature is the tightest
 /// claim of any dialect (rung 1, path-independent), then `/converse` (rung 12) and
 /// `/model/{id}/invoke` (rung 13).
@@ -209,12 +199,10 @@ fn residual_claims(path: &str) -> Option<crate::codec::protocol::ClaimStrength> 
 }
 
 /// Response-side untranslatable metadata: the guardrail assessment under a top-level `trace`
-fn vendor_response_metadata(body: &serde_json::Value) -> Vec<&'static str> {
-    let mut found = Vec::new();
-    if body.get(TRACE).is_some() {
+fn vendor_response_metadata(body: crate::codec::wire::Raw<'_>, found: &mut Vec<&'static str>) {
+    if body.member(TRACE).is_some() {
         found.push(TRACE);
     }
-    found
 }
 
 /// Bedrock's declaration. The only protocol with SigV4 ingress auth and a non-SSE streaming

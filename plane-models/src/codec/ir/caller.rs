@@ -59,9 +59,7 @@ impl RequestHandler for PoolPath {
     fn resolve_operation(&self, path: &str, _: &[u8]) -> Option<OpVerb> {
         self.pool(path).map(|_| OpVerb::CHAT)
     }
-    fn upstream_path(&self, _: &EgressCtx<'_>) -> String {
-        String::new()
-    }
+    fn write_upstream_path(&self, _: &EgressCtx<'_>, _out: &mut String) {}
 }
 
 pub(crate) fn invalid(reason: impl Into<String>) -> IrError {

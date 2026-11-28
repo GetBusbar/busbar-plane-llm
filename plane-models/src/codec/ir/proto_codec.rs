@@ -1020,16 +1020,26 @@ pub trait ProtocolWriter: Send + Sync {
     /// The upstream path suffix (e.g. "/v1/messages").
     fn upstream_path(&self) -> &str;
 
-    /// The upstream path for a specific model. Most protocols return a fixed path; Gemini's embeds
-    /// the model (`/v1beta/models/{model}:generateContent`).
-    fn upstream_path_for(&self, _model: &str) -> String {
-        self.upstream_path().to_string()
+    /// THE UPSTREAM PATH for `model`, knowing whether the caller wants a stream, appended to `out`.
+    /// The default is [`Self::upstream_path`]; Gemini embeds the model and the stream mode
+    /// (`:streamGenerateContent?alt=sse` vs `:generateContent`), Bedrock the model.
+    fn write_upstream_path(&self, model: &str, stream: bool, out: &mut String) {
+        let _ = (model, stream);
+        out.push_str(self.upstream_path());
     }
 
-    /// Per-request upstream path that also knows whether the caller wants a stream. Defaults to
-    /// `upstream_path_for`; Gemini uses `:streamGenerateContent?alt=sse` vs `:generateContent`.
-    fn upstream_path_for_stream(&self, model: &str, _stream: bool) -> String {
-        self.upstream_path_for(model)
+    /// [`Self::write_upstream_path`] as a fresh string (test view).
+    #[cfg(test)]
+    fn upstream_path_for_stream(&self, model: &str, stream: bool) -> String {
+        let mut out = String::new();
+        self.write_upstream_path(model, stream, &mut out);
+        out
+    }
+
+    /// [`Self::write_upstream_path`] for a single answer, as a fresh string (test view).
+    #[cfg(test)]
+    fn upstream_path_for(&self, model: &str) -> String {
+        self.upstream_path_for_stream(model, false)
     }
 
     /// Rewrites the body's `model`, returning whether the body actually changed. The default
@@ -1101,21 +1111,36 @@ pub trait ProtocolWriter: Send + Sync {
         true
     }
 
-    /// Caller controls this writer drops for `req` on cross-protocol egress (no native
-    /// representation).
-    fn dropped_egress_controls(&self, _req: &crate::codec::ir::IrRequest) -> Vec<&'static str> {
-        Vec::new()
-    }
-
-    /// [`Self::dropped_egress_controls`] for a lane with the declared [`LaneCaps`], the set
-    /// [`Self::write_request_for_lane`] drops.
+    /// The caller controls this writer drops for `req` on cross-protocol egress to a lane with the
+    /// declared [`LaneCaps`] (no native representation), appended to `out`: the set
+    /// [`Self::write_request_into`] drops. The default drops none.
     fn dropped_egress_controls_for_lane(
         &self,
         req: &crate::codec::ir::IrRequest,
         caps: &LaneCaps,
+        out: &mut Vec<&'static str>,
+    ) {
+        let _ = (req, caps, out);
+    }
+
+    /// [`Self::dropped_egress_controls_for_lane`] for `caps`, as a fresh list (test view).
+    #[cfg(test)]
+    fn dropped_egress_controls_with(
+        &self,
+        req: &crate::codec::ir::IrRequest,
+        caps: &LaneCaps,
     ) -> Vec<&'static str> {
-        let _ = caps;
-        self.dropped_egress_controls(req)
+        let mut out = Vec::new();
+        self.dropped_egress_controls_for_lane(req, caps, &mut out);
+        out
+    }
+
+    /// [`Self::dropped_egress_controls_for_lane`] for the default lane, as a fresh list (test view).
+    #[cfg(test)]
+    fn dropped_egress_controls(&self, req: &crate::codec::ir::IrRequest) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        self.dropped_egress_controls_for_lane(req, &LaneCaps::default(), &mut out);
+        out
     }
 
     /// Perform the dialect’s `path_base` body reshape,
@@ -1211,7 +1236,7 @@ pub trait ProtocolWriter: Send + Sync {
     /// router's shaping applied in place (the shim keys never written, the lane's `model` and the
     /// `path_base` members written where the tree writer's key order puts them). The default is the
     /// tree bridge: [`Self::try_write_request_contract`], the router's tree shaping
-    /// ([`crate::codec::wire_shim::strip_router_shim_keys`], [`Self::rewrite_model_if_needed`],
+    /// ([`crate::codec::json::legacy::strip_router_shim_keys`], [`Self::rewrite_model_if_needed`],
     /// [`Self::reshape_for_path_base`]) and its bytes, exactly as the exchange shaped it. A writer
     /// that writes bytes overrides this.
     ///
@@ -1231,7 +1256,7 @@ pub trait ProtocolWriter: Send + Sync {
         };
         let mut body =
             crate::codec::json::legacy::from_contract(&tree).ok_or(WriteRefusal::Internal)?;
-        crate::codec::wire_shim::strip_router_shim_keys(&mut body, lane.egress);
+        crate::codec::json::legacy::strip_router_shim_keys(&mut body, lane.egress);
         if lane.shape.names_model {
             let _ = self.rewrite_model_if_needed(&mut body, lane.model);
         }
@@ -2013,8 +2038,8 @@ impl DialectCodec for DialectRef {
     fn make_array_stream_framer(&self) -> Option<Box<dyn ArrayStreamFramer>> {
         with_writer(self.0, |w| w.make_array_stream_framer()).flatten()
     }
-    fn upstream_path_for_stream(&self, model: &str, stream: bool) -> String {
-        with_writer(self.0, |w| w.upstream_path_for_stream(model, stream)).unwrap_or_default()
+    fn write_upstream_path(&self, model: &str, stream: bool, out: &mut String) {
+        with_writer(self.0, |w| w.write_upstream_path(model, stream, out));
     }
     fn rewrite_model_if_needed(&self, body: &mut serde_json::Value, model: &str) -> bool {
         with_writer(self.0, |w| w.rewrite_model_if_needed(body, model)).unwrap_or(false)

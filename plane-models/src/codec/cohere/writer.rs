@@ -10,11 +10,17 @@ impl ProtocolWriter for CohereWriter {
     }
 
     /// The typed request slots Cohere v2 `/chat` has no form for:
-    fn dropped_egress_controls(&self, req: &crate::codec::ir::IrRequest) -> Vec<&'static str> {
-        crate::codec::carry::dropped(super::map::REQUEST, super::map::CONTROLS, req)
-            .map(crate::codec::carry::Slot::name)
-            .chain(req.hosted_tools.iter().map(|h| h.kind_str()))
-            .collect()
+    fn dropped_egress_controls_for_lane(
+        &self,
+        req: &crate::codec::ir::IrRequest,
+        _caps: &crate::codec::egress_prep::LaneCaps,
+        out: &mut Vec<&'static str>,
+    ) {
+        out.extend(
+            crate::codec::carry::dropped(super::map::REQUEST, super::map::CONTROLS, req)
+                .map(crate::codec::carry::Slot::name)
+                .chain(req.hosted_tools.iter().map(|h| h.kind_str())),
+        );
     }
 
     fn write_request_for_lane(

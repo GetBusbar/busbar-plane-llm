@@ -105,15 +105,17 @@ pub fn render_listing(
         };
     }
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let value = dialect
-        .and_then(|d| d.models_list_envelope)
-        .map_or_else(|| serde_json::json!({}), |build| build(&names));
+    let mut body = Vec::new();
+    match dialect.and_then(|d| d.models_list_envelope) {
+        Some(build) => build(&names, &mut body),
+        None => body.extend_from_slice(b"{}"),
+    }
     Rendered {
         status: 200,
         fields: vec![(
             "content-type".to_string(),
             crate::codec::protocol::APPLICATION_JSON.as_bytes().to_vec(),
         )],
-        body: crate::codec::json::legacy::to_vec(&value).unwrap_or_default(),
+        body,
     }
 }

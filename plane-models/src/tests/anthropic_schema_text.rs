@@ -294,7 +294,9 @@ fn anthropic_model_list_emits_required_nullable_unknown_metadata() {
     let required = spec["components"]["schemas"]["ModelInfo"]["required"]
         .as_array()
         .unwrap();
-    let wire = tree::own(&envelope(&["first", "last"]));
+    let mut written = Vec::new();
+    envelope(&["first", "last"], &mut written);
+    let wire: serde_json::Value = serde_json::from_slice(&written).unwrap();
     assert_eq!(wire["has_more"], false);
     assert_eq!(wire["first_id"], "first");
     assert_eq!(wire["last_id"], "last");

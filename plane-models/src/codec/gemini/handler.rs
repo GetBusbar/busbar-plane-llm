@@ -67,12 +67,14 @@ static ACTIONS: &[(OpVerb, &str)] = &[
 
 impl RequestHandler for GeminiRequestHandler {
     dialect_identity!(COUNT_LABEL);
-    fn upstream_path(&self, ctx: &EgressCtx) -> String {
-        let m = ctx.model;
-
-        let base = ctx.path_base.unwrap_or("/v1beta/models");
+    fn write_upstream_path(&self, ctx: &EgressCtx, out: &mut String) {
+        out.push_str(ctx.path_base.unwrap_or("/v1beta/models"));
+        out.push('/');
+        out.push_str(ctx.model);
+        out.push(':');
         if let Some(action) = crate::codec::framework::path_of(ACTIONS, ctx.operation) {
-            return format!("{base}/{m}:{action}");
+            out.push_str(action);
+            return;
         }
 
         let stream_aware =
@@ -82,9 +84,14 @@ impl RequestHandler for GeminiRequestHandler {
             // framer re-frames those events for a caller that asked for an array), so a stream is
             // always asked for with `alt=sse`, whoever the caller is.
             let (key, value) = super::STREAM_QUERY;
-            return format!("{base}/{m}:{FIELD_STREAM_GENERATE_CONTENT}?{key}={value}");
+            out.push_str(FIELD_STREAM_GENERATE_CONTENT);
+            out.push('?');
+            out.push_str(key);
+            out.push('=');
+            out.push_str(value);
+            return;
         }
-        format!("{base}/{m}:{FIELD_GENERATE_CONTENT}")
+        out.push_str(FIELD_GENERATE_CONTENT);
     }
     fn resolve_operation(&self, path: &str, body: &[u8]) -> Option<OpVerb> {
         let (_, action) = model_and_action(path).ok()?;

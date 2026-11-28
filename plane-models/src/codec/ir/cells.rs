@@ -187,5 +187,14 @@ pub trait RequestHandler: Send + Sync {
     }
 
     /// The `(protocol, operation) → path template` map: this protocol's upstream URL for the operation
-    fn upstream_path(&self, ctx: &EgressCtx) -> String;
+    /// appended to `out`.
+    fn write_upstream_path(&self, ctx: &EgressCtx, out: &mut String);
+
+    /// [`Self::write_upstream_path`] as a fresh string (test view).
+    #[cfg(test)]
+    fn upstream_path(&self, ctx: &EgressCtx) -> String {
+        let mut out = String::new();
+        self.write_upstream_path(ctx, &mut out);
+        out
+    }
 }

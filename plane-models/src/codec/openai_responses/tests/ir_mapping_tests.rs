@@ -34,7 +34,7 @@ fn xreq(ingress: &'static str, egress: &str, body: &serde_json::Value) -> serde_
     let mut out = egress_p
         .writer()
         .write_request(crate::codec::test_host::HOST, &req);
-    crate::codec::wire_shim::strip_router_shim_keys(&mut out, egress);
+    crate::codec::json::legacy::strip_router_shim_keys(&mut out, egress);
     out
 }
 

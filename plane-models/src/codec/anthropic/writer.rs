@@ -124,24 +124,19 @@ impl ProtocolWriter for AnthropicWriter {
         }
     }
 
-    fn dropped_egress_controls(&self, req: &crate::codec::ir::IrRequest) -> Vec<&'static str> {
-        self.dropped_egress_controls_for_lane(req, &LaneCaps::default())
-    }
-
     fn dropped_egress_controls_for_lane(
         &self,
         req: &crate::codec::ir::IrRequest,
         _caps: &LaneCaps,
-    ) -> Vec<&'static str> {
+        dropped: &mut Vec<&'static str>,
+    ) {
         // A JSON output mode is carried or refused (`try_write_request_for_lane`), never dropped.
-        let mut dropped = Vec::new();
         dropped.extend(
             crate::codec::carry::dropped(super::map::REQUEST, super::map::CONTROLS, req)
                 .map(crate::codec::carry::Slot::name),
         );
 
         dropped.extend(req.hosted_tools.iter().map(|h| h.kind_str()));
-        dropped
     }
 
     fn write_request_for_lane(

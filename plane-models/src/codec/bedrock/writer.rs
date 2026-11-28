@@ -24,16 +24,14 @@ impl ProtocolWriter for BedrockWriter {
         "/model"
     }
 
-    fn upstream_path_for(&self, model: &str) -> String {
-        super::model_path(model, "converse")
-    }
-
-    fn upstream_path_for_stream(&self, model: &str, stream: bool) -> String {
-        if stream {
-            super::model_path(model, "converse-stream")
+    fn write_upstream_path(&self, model: &str, stream: bool, out: &mut String) {
+        out.push_str("/model/");
+        out.push_str(model);
+        out.push_str(if stream {
+            "/converse-stream"
         } else {
-            super::model_path(model, "converse")
-        }
+            "/converse"
+        });
     }
 
     fn rewrite_model_if_needed(&self, _body: &mut serde_json::Value, _model: &str) -> bool {
@@ -71,17 +69,12 @@ impl ProtocolWriter for BedrockWriter {
         }
     }
 
-    fn dropped_egress_controls(&self, req: &crate::codec::ir::IrRequest) -> Vec<&'static str> {
-        self.dropped_egress_controls_for_lane(req, &LaneCaps::default())
-    }
-
     fn dropped_egress_controls_for_lane(
         &self,
         req: &crate::codec::ir::IrRequest,
         caps: &LaneCaps,
-    ) -> Vec<&'static str> {
-        let mut dropped = Vec::new();
-
+        dropped: &mut Vec<&'static str>,
+    ) {
         if req.response_format.as_ref().is_some_and(|rf| {
             !caps.native_structured_output || !super::bedrock_text_format_representable(rf)
         }) {
@@ -98,7 +91,6 @@ impl ProtocolWriter for BedrockWriter {
         if req.reasoning.is_some() {
             dropped.push(crate::codec::drops::name::REASONING);
         }
-        dropped
     }
 
     /// The production write: the lane's [`LaneCaps`] choose the structured-output form (see

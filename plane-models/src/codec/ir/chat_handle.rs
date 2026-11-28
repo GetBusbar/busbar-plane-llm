@@ -284,7 +284,7 @@ pub fn drop_untranslatable_response(
         return;
     }
     let body = answer.tree();
-    crate::codec::dialect::drop_untranslatable_response_metadata(egress_protocol, body);
+    crate::codec::dialect::drop_untranslatable_response_metadata(egress_protocol, answer.raw());
     super::proto_codec::with_reader(egress_protocol, |r| {
         drops::note_unmodelled_blocks(
             r.grammar().response_blocks,
@@ -391,12 +391,12 @@ impl IrHandle for ChatReqHandle {
         Ok(())
     }
     fn egress_dropped_controls(&self, egress_proto: &str) -> Vec<&'static str> {
-        super::proto_codec::protocol_for(egress_proto)
-            .map(|p| {
-                p.writer()
-                    .dropped_egress_controls_for_lane(&self.0, &self.1)
-            })
-            .unwrap_or_default()
+        let mut dropped = Vec::new();
+        if let Some(p) = super::proto_codec::protocol_for(egress_proto) {
+            p.writer()
+                .dropped_egress_controls_for_lane(&self.0, &self.1, &mut dropped);
+        }
+        dropped
     }
     fn write_egress_request(
         &mut self,

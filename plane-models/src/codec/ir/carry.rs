@@ -483,6 +483,29 @@ pub fn read_fields(table: Table, obj: &Map<String, Value>, ir: &mut IrRequest) {
     }
 }
 
+/// [`read_fields`] over the wire body as it lies: the top-level members `table` names are read out
+/// of `obj` (the last of a repeated name, as the tree read keeps it) into the shared tree the slots
+/// fill from; no other member is built. A body that is not an object fills nothing, as an empty
+/// object does.
+pub fn read_fields_doc(table: Table, obj: crate::codec::wire::Raw<'_>, ir: &mut IrRequest) {
+    let mut members = Map::new();
+    for f in rows(table) {
+        if matches!(f.codec, ValueCodec::Prim(_)) && !f.park {
+            continue;
+        }
+        let Some(key) = f.path.first() else {
+            continue;
+        };
+        if members.contains_key(*key) {
+            continue;
+        }
+        if let Some(raw) = obj.member(key) {
+            members.insert((*key).to_string(), crate::codec::json::legacy::tree(raw));
+        }
+    }
+    read_fields(table, &members, ir);
+}
+
 /// The wire value of `f` for `req` before any modifier.
 fn value_of(f: &Field, req: &IrRequest) -> Option<Value> {
     match f.codec {

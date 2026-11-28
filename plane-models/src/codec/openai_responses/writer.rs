@@ -95,11 +95,16 @@ impl ProtocolWriter for ResponsesWriter {
         self.store_translate_cap(cap);
     }
 
-    fn dropped_egress_controls(&self, req: &crate::codec::ir::IrRequest) -> Vec<&'static str> {
-        let mut dropped: Vec<&'static str> =
+    fn dropped_egress_controls_for_lane(
+        &self,
+        req: &crate::codec::ir::IrRequest,
+        _caps: &crate::codec::egress_prep::LaneCaps,
+        dropped: &mut Vec<&'static str>,
+    ) {
+        dropped.extend(
             crate::codec::carry::dropped(super::map::REQUEST, super::map::CONTROLS, req)
-                .map(crate::codec::carry::Slot::name)
-                .collect();
+                .map(crate::codec::carry::Slot::name),
+        );
 
         for tool in &req.hosted_tools {
             if matches!(tool, crate::codec::ir::IrHostedTool::WebFetch(_)) {
@@ -110,7 +115,6 @@ impl ProtocolWriter for ResponsesWriter {
         if crate::codec::carry::Slot::OutputModalities.carried(req) {
             dropped.push("modalities");
         }
-        dropped
     }
 
     /// `input` may be a list of items or a bare string (one implicit user turn); either is replaced

@@ -468,21 +468,12 @@ fn tool_input_of_args(
 /// strings the caller wrote. The members the shared (serde) carry, tool and slot readers still take
 /// are handed to them as a tree (`legacy::tree`, a bridge #13 F4 deletes).
 fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError> {
-    use crate::codec::json::{legacy, RawJson};
+    use crate::codec::json::RawJson;
     if !doc.is_object() {
         return Err(ir_parse_error());
     }
     // One scratch for the exchange's captures and member walks, released when the read ends.
     let mut scratch = crate::codec::wire::Scratch::default();
-    // Every top-level member but `contents` (read in place below), for the shared readers.
-    let mut top = serde_json::Map::new();
-    doc.each_member(&mut scratch, |key, value, _| {
-        if !key.is(FIELD_CONTENTS) {
-            top.insert(key.decode(), legacy::tree(value));
-        }
-        true
-    });
-    let obj = &top;
 
     let mut system_blocks: Vec<crate::codec::ir::IrBlock> = Vec::new();
     let mut block_origins = IrBlockOrigins::default();
@@ -747,7 +738,7 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
         output_modalities: read_gemini_response_modalities(gen_config),
         ..Default::default()
     };
-    crate::codec::carry::read_fields(super::map::REQUEST, obj, &mut ir);
+    crate::codec::carry::read_fields_doc(super::map::REQUEST, doc, &mut ir);
     Ok(ir)
 }
 

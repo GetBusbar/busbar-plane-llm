@@ -863,7 +863,7 @@ fn translate_into<'a>(
             ))
         }
     };
-    crate::codec::wire_shim::strip_router_shim_keys(&mut body, egress);
+    crate::codec::json::legacy::strip_router_shim_keys(&mut body, egress);
     let far_dialect = far.and_then(|d| d.dialect());
     if let Some(dc) = far_dialect.as_ref() {
         if egress_shape.names_model {
@@ -892,12 +892,19 @@ fn upstream_path_for(lane: &Lane, operation: OpVerb, stream: bool, model: &str) 
     Some(match &lane.path {
         Some(p) => p.clone(),
         None if lane.invoke => super::invoke::path(model, stream),
-        None => rh.upstream_path(&EgressCtx {
-            operation,
-            model,
-            stream,
-            path_base: lane.path_base.as_deref(),
-        }),
+        None => {
+            let mut path = String::new();
+            rh.write_upstream_path(
+                &EgressCtx {
+                    operation,
+                    model,
+                    stream,
+                    path_base: lane.path_base.as_deref(),
+                },
+                &mut path,
+            );
+            path
+        }
     })
 }
 

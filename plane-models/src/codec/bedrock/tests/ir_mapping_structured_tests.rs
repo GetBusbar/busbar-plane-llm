@@ -108,7 +108,7 @@ fn bed08_output_config_and_tool_strict_map_both_ways() {
         "{out}"
     );
     assert!(writer()
-        .dropped_egress_controls_for_lane(&cross, &native)
+        .dropped_egress_controls_with(&cross, &native)
         .is_empty());
 
     let out = writer().write_request(crate::codec::test_host::HOST, &cross);

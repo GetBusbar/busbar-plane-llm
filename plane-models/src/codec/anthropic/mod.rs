@@ -57,7 +57,12 @@ const ANTHROPIC_PING_SSE_FRAME: &[u8] = b"event: ping\ndata: {\"type\":\"ping\"}
 
 /// Anthropic's `GET /v1/models` envelope: `model` objects in a single complete page
 /// (`data`, `has_more: false`, `first_id`, `last_id`).
-fn models_list_envelope(names: &[&str]) -> serde_json::Value {
+fn models_list_envelope(names: &[&str], out: &mut Vec<u8>) {
+    crate::codec::json::legacy::write_into(out, &models_list_tree(names));
+}
+
+/// The envelope [`models_list_envelope`] writes, as the shared tree.
+fn models_list_tree(names: &[&str]) -> serde_json::Value {
     let data: Vec<serde_json::Value> = names.iter().map(|id| model_object(id)).collect();
     serde_json::json!({
         (keys::DATA): data,

@@ -78,10 +78,10 @@ static PATHS: &[(OpVerb, &str)] = &[
 
 impl RequestHandler for OpenAiRequestHandler {
     dialect_identity!(super::VENDOR_NAME);
-    fn upstream_path(&self, ctx: &EgressCtx) -> String {
-        crate::codec::framework::path_of(PATHS, ctx.operation)
-            .unwrap_or(PATH_CHAT_COMPLETIONS)
-            .into()
+    fn write_upstream_path(&self, ctx: &EgressCtx, out: &mut String) {
+        out.push_str(
+            crate::codec::framework::path_of(PATHS, ctx.operation).unwrap_or(PATH_CHAT_COMPLETIONS),
+        );
     }
     fn resolve_operation(&self, path: &str, _body: &[u8]) -> Option<OpVerb> {
         if path.ends_with(PATH_CHAT_COMPLETIONS) {

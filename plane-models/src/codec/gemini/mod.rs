@@ -73,10 +73,9 @@ pub fn protocol() -> Protocol {
 /// The [`ProtocolDecl::models_list_envelope`] builder: Gemini's `GET /v1(beta)/models` shape. Each
 /// name becomes a `Model` resource (`models/{id}`, with the two generation methods busbar serves),
 /// wrapped in the `{ "models": [...] }` envelope the SDK expects.
-fn models_list_envelope(names: &[&str]) -> serde_json::Value {
+fn models_list_envelope(names: &[&str], out: &mut Vec<u8>) {
     use crate::codec::wire::{put_str_parts, Obj};
-    let mut out = Vec::new();
-    let mut envelope = Obj::open(&mut out);
+    let mut envelope = Obj::open(out);
     if let Some(mut models) = envelope.arr("models") {
         for id in names {
             let mut model = models.obj();
@@ -94,7 +93,6 @@ fn models_list_envelope(names: &[&str]) -> serde_json::Value {
         models.close();
     }
     envelope.close();
-    crate::codec::json::legacy::parse(&out).unwrap_or_default()
 }
 
 /// Router detection, stated here so core folds it without naming Gemini: the unique `x-goog-api-key`
@@ -228,16 +226,19 @@ pub(crate) const ENTRY: super::proto_codec::DialectEntry = super::proto_codec::D
 
 /// Response-side untranslatable metadata: `safetyRatings` under `candidates[].safetyRatings`, present
 /// only when requested.
-fn vendor_response_metadata(body: &serde_json::Value) -> Vec<&'static str> {
-    let mut found = Vec::new();
+fn vendor_response_metadata(body: crate::codec::wire::Raw<'_>, found: &mut Vec<&'static str>) {
+    use crate::codec::wire::Kind;
     let rated = body
-        .get(FIELD_CANDIDATES)
-        .and_then(|c| c.as_array())
-        .is_some_and(|cands| cands.iter().any(|c| c.get(FIELD_SAFETY_RATINGS).is_some()));
+        .member(FIELD_CANDIDATES)
+        .filter(|c| c.kind() == Kind::Array)
+        .is_some_and(|cands| {
+            cands
+                .elems()
+                .any(|c| c.member(FIELD_SAFETY_RATINGS).is_some())
+        });
     if rated {
         found.push("candidates[].safetyRatings");
     }
-    found
 }
 
 const FIELD_RESPONSE_JSON_SCHEMA: &str = "responseJsonSchema";

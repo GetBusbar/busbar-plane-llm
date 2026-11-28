@@ -55,17 +55,16 @@ pub(crate) fn invoke_operation([query, documents, image, input]: [bool; 4]) -> O
 
 impl RequestHandler for BedrockRequestHandler {
     dialect_identity!(super::VENDOR_NAME);
-    fn upstream_path(&self, ctx: &EgressCtx) -> String {
-        if ctx.operation == OpVerb::CHAT {
-            let verb = if ctx.stream {
-                "converse-stream"
-            } else {
-                "converse"
-            };
-            return super::model_path(ctx.model, verb);
-        }
-
-        super::model_path(ctx.model, "invoke")
+    fn write_upstream_path(&self, ctx: &EgressCtx, out: &mut String) {
+        out.push_str("/model/");
+        out.push_str(ctx.model);
+        out.push_str(if ctx.operation != OpVerb::CHAT {
+            "/invoke"
+        } else if ctx.stream {
+            "/converse-stream"
+        } else {
+            "/converse"
+        });
     }
     fn resolve_operation(&self, path: &str, body: &[u8]) -> Option<OpVerb> {
         if path.ends_with("/converse") || path.ends_with("/converse-stream") {

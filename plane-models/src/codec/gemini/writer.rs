@@ -32,10 +32,16 @@ impl ProtocolWriter for GeminiWriter {
 
     /// The controls Gemini has no form for, derived from the mapping file; `write_request` drops
     /// each with a warn and the seam audits it from here.
-    fn dropped_egress_controls(&self, req: &crate::codec::ir::IrRequest) -> Vec<&'static str> {
-        crate::codec::carry::dropped(super::map::REQUEST, super::map::CONTROLS, req)
-            .map(crate::codec::carry::Slot::name)
-            .collect()
+    fn dropped_egress_controls_for_lane(
+        &self,
+        req: &crate::codec::ir::IrRequest,
+        _caps: &crate::codec::egress_prep::LaneCaps,
+        out: &mut Vec<&'static str>,
+    ) {
+        out.extend(
+            crate::codec::carry::dropped(super::map::REQUEST, super::map::CONTROLS, req)
+                .map(crate::codec::carry::Slot::name),
+        );
     }
 
     fn upstream_path(&self) -> &str {
@@ -54,17 +60,19 @@ impl ProtocolWriter for GeminiWriter {
     /// Gemini's URL embeds the model AND the stream mode. Streaming requests go to
     /// `:streamGenerateContent?alt=sse` (the gemini reader already decodes those SSE chunks);
     /// non-streaming to `:generateContent`.
-    fn upstream_path_for_stream(&self, model: &str, stream: bool) -> String {
+    fn write_upstream_path(&self, model: &str, stream: bool, out: &mut String) {
+        out.push_str(GEMINI_PATH_BASE);
+        out.push('/');
+        out.push_str(model);
         if stream {
             let (key, value) = super::STREAM_QUERY;
-            format!("{GEMINI_PATH_BASE}/{model}:streamGenerateContent?{key}={value}")
+            out.push_str(":streamGenerateContent?");
+            out.push_str(key);
+            out.push('=');
+            out.push_str(value);
         } else {
-            format!("{GEMINI_PATH_BASE}/{model}:generateContent")
+            out.push_str(":generateContent");
         }
-    }
-
-    fn upstream_path_for(&self, model: &str) -> String {
-        format!("{GEMINI_PATH_BASE}/{model}:generateContent")
     }
 
     /// Gemini carries turns in `contents` as `{role, parts: [{text}]}`, and spells the assistant

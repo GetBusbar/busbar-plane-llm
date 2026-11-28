@@ -92,10 +92,11 @@ pub(crate) fn count_refusal(
 
 impl RequestHandler for AnthropicRequestHandler {
     dialect_identity!(super::VENDOR_NAME);
-    fn upstream_path(&self, ctx: &EgressCtx) -> String {
+    fn write_upstream_path(&self, ctx: &EgressCtx, out: &mut String) {
         if ctx.operation == COUNT_TOKENS {
             // Only a lane that `counts_tokens` is sent a count: no path base reaches here.
-            return PATH_COUNT_TOKENS.into();
+            out.push_str(PATH_COUNT_TOKENS);
+            return;
         }
         match ctx.path_base {
             Some(base) => {
@@ -104,10 +105,14 @@ impl RequestHandler for AnthropicRequestHandler {
                 } else {
                     "rawPredict"
                 };
-                format!("{base}/{}:{verb}", ctx.model)
+                out.push_str(base);
+                out.push('/');
+                out.push_str(ctx.model);
+                out.push(':');
+                out.push_str(verb);
             }
 
-            None => PATH_MESSAGES.into(),
+            None => out.push_str(PATH_MESSAGES),
         }
     }
     fn resolve_operation(&self, path: &str, _body: &[u8]) -> Option<OpVerb> {

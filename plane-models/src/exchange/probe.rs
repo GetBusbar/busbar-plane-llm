@@ -46,10 +46,11 @@ pub fn probe_body(
 #[must_use]
 pub fn probe_path(lane: &Lane) -> String {
     lane.path.clone().unwrap_or_else(|| {
-        decl(lane.dialect)
-            .and_then(|d| d.dialect())
-            .map(|dc| dc.upstream_path_for_stream(lane.wire_model(), false))
-            .unwrap_or_default()
+        let mut path = String::new();
+        if let Some(dc) = decl(lane.dialect).and_then(|d| d.dialect()) {
+            dc.write_upstream_path(lane.wire_model(), false, &mut path);
+        }
+        path
     })
 }
 

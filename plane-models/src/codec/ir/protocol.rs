@@ -33,7 +33,7 @@ pub type ClaimsFn = fn(HeadFields<'_>, &str) -> Option<ClaimStrength>;
 pub type ResidualClaimsFn = fn(&str) -> Option<ClaimStrength>;
 
 /// A protocol's RESPONSE-side vendor-metadata reporter: given a response body, the vendor-scoped
-pub type VendorResponseMetadataFn = fn(&serde_json::Value) -> Vec<&'static str>;
+pub type VendorResponseMetadataFn = fn(crate::codec::wire::Raw<'_>, &mut Vec<&'static str>);
 
 /// A streaming JSON-array reframer: consumes a protocol's event-stream response bytes and re-emits
 pub trait ArrayStreamFramer: Send {
@@ -102,7 +102,7 @@ pub trait DialectCodec: Send + Sync {
     /// The dialect's array-stream framer for a JSON-array ingress client, or `None` when this
     fn make_array_stream_framer(&self) -> Option<Box<dyn ArrayStreamFramer>>;
     /// The upstream request path for a (streaming) request against this dialect — the health probe's
-    fn upstream_path_for_stream(&self, model: &str, stream: bool) -> String;
+    fn write_upstream_path(&self, model: &str, stream: bool, out: &mut String);
     /// Install the authoritative lane model into a same-protocol passthrough body if the dialect
     fn rewrite_model_if_needed(&self, body: &mut serde_json::Value, model: &str) -> bool;
     /// Reshape a path-base (URL-model) lane's body for this dialect (e.g. drop the body `model`,
@@ -205,7 +205,7 @@ pub struct ProtocolDecl {
     pub egress_stream_accept: &'static str,
 
     /// This protocol's `GET /v1(beta)/models` (list-models) response ENVELOPE builder, or `None`
-    pub models_list_envelope: Option<fn(&[&str]) -> serde_json::Value>,
+    pub models_list_envelope: Option<fn(&[&str], &mut Vec<u8>)>,
 
     /// This dialect's single caller-visible catalog model, shared by list and retrieve.
     pub model_object: Option<fn(&str) -> serde_json::Value>,

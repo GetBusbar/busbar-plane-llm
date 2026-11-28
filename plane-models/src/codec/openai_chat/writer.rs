@@ -85,14 +85,17 @@ impl ProtocolWriter for OpenAiWriter {
 
     /// A hosted tool Chat has no built-in for (code execution, web fetch) is dropped by the writer;
     /// the seam records each as a dropped control.
-    fn dropped_egress_controls(&self, req: &crate::codec::ir::IrRequest) -> Vec<&'static str> {
-        let mut dropped = Vec::new();
-        dropped.extend(
+    fn dropped_egress_controls_for_lane(
+        &self,
+        req: &crate::codec::ir::IrRequest,
+        _caps: &crate::codec::egress_prep::LaneCaps,
+        out: &mut Vec<&'static str>,
+    ) {
+        out.extend(
             crate::codec::carry::dropped(super::map::REQUEST, super::map::CONTROLS, req)
-                .map(crate::codec::carry::Slot::name),
+                .map(crate::codec::carry::Slot::name)
+                .chain(super::slots::dropped_hosted_kinds(req)),
         );
-        dropped.extend(super::slots::dropped_hosted_kinds(req));
-        dropped
     }
 
     fn write_request_for_lane(

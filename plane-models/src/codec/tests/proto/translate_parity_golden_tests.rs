@@ -108,7 +108,7 @@ fn translate_request_a2o(body: &str) -> Vec<u8> {
     let mut out = openai
         .writer()
         .write_request(crate::codec::test_host::HOST, &ir);
-    crate::codec::wire_shim::strip_router_shim_keys(&mut out, "openai");
+    crate::codec::json::legacy::strip_router_shim_keys(&mut out, "openai");
     openai
         .writer()
         .rewrite_model_if_needed(&mut out, LANE_MODEL);

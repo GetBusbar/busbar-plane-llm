@@ -22,8 +22,6 @@
     )
 )]
 
-use serde_json::Value;
-
 /// How many registered dialects declare an array-stream shim key.
 const SHIM_KEY_COUNT: usize = shim_key_count();
 
@@ -58,41 +56,6 @@ const fn shim_keys<const N: usize>() -> [&'static str; N] {
         i += 1;
     }
     out
-}
-
-/// Remove the router-internal shim keys the route layer injects for path-model ingress protocols
-/// (`gemini`, `bedrock`), whose wire carries the model in the URL and stream intent in the path.
-///
-///   - The gemini JSON-array key is never a native body field for any backend (it only affects
-///     response framing), so it is stripped unconditionally, for body-model ingress too.
-///   - `stream` is a body field for body-model protocols (openai/anthropic/cohere/responses), where
-///     the egress writer authoritatively writes `"stream": <ir.stream>`, and a path shim for
-///     path-model egress (`gemini`/`bedrock`). So it is stripped iff the egress is gemini/bedrock,
-///     never by ingress: an ingress-gated strip would delete the writer-authored `"stream": true` on a
-///     path-model-ingress to body-model-egress streaming hop, and the backend would answer non-streaming.
-///   - `model` is never stripped here: a body-model egress requires it and `rewrite_model` installs
-///     the authoritative one. Within one dialect the relay removes the spliced `model`.
-///
-/// Returns whether the body changed. It runs on a translated body only; within one dialect the relay
-/// removes the same members by byte splices (`exchange::attempt::relay_request`).
-pub fn strip_router_shim_keys(v: &mut Value, egress_protocol: &str) -> bool {
-    let mut changed = false;
-    if let Some(obj) = v.as_object_mut() {
-        for key in SHIM_KEYS {
-            if obj.remove(key).is_some() {
-                changed = true;
-            }
-        }
-
-        if crate::codec::decl_of(egress_protocol)
-            .map(|d| d.has_model_in_url)
-            .unwrap_or(false)
-            && obj.remove("stream").is_some()
-        {
-            changed = true;
-        }
-    }
-    changed
 }
 
 /// The byte writers' form of the shim-key strip: the router's injected keys removed from the

@@ -425,11 +425,11 @@ pub(crate) fn top_level_usage_cut(json: &str) -> Option<(usize, usize)> {
 
 /// Drop the response-side provider metadata an egress dialect carries and no ingress dialect can
 /// express, on the open translate attempt (`codec::drops`), so it does not vanish silently.
-pub fn drop_untranslatable_response_metadata(egress: &str, body: &serde_json::Value) {
-    let present: Vec<&str> = crate::codec::decl_of(egress)
-        .and_then(|d| d.vendor_response_metadata)
-        .map(|report| report(body))
-        .unwrap_or_default();
+pub fn drop_untranslatable_response_metadata(egress: &str, body: crate::codec::wire::Raw<'_>) {
+    let mut present: Vec<&'static str> = Vec::new();
+    if let Some(report) = crate::codec::decl_of(egress).and_then(|d| d.vendor_response_metadata) {
+        report(body, &mut present);
+    }
     for path in present {
         crate::codec::drops::note(crate::codec::drops::Dropped::new(
             path,
