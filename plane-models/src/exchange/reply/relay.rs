@@ -1098,11 +1098,12 @@ fn far_reported_failure(
     protocol: &str,
     buf: &[u8],
 ) -> bool {
-    let Ok(v) = crate::codec::json::legacy::parse::<Value>(buf) else {
+    let tree = crate::codec::proto_codec::TreeCell::new();
+    let Some(answer) = crate::codec::proto_codec::AnswerDoc::read(buf, &tree) else {
         return false;
     };
     crate::codec::proto_codec::protocol_for(protocol).is_some_and(|p| {
-        p.reader().read_response(host, &v).is_err_and(|e| {
+        p.reader().read_response_doc(host, answer).is_err_and(|e| {
             e.provider_signal.as_deref() != Some(crate::codec::framework::SIGNAL_IR_PARSE)
         })
     })

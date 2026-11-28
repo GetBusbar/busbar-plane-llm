@@ -51,10 +51,13 @@ pub enum TranslateReqReject {
     Unrepresentable(String),
 }
 
-/// What a non-stream response-translation hop reads from: the upstream 2xx body, a parsed JSON
-/// `Value` (value-codec path) or opaque bytes (a non-JSON wire such as speech audio).
+/// What a non-stream response-translation hop reads from: the upstream 2xx body, a JSON answer's
+/// view (value-codec path; its tree built only for a reader that bridges) or opaque bytes (a
+/// non-JSON wire such as speech audio).
 pub enum TranslateRespInput<'a> {
-    Json(&'a Value),
+    /// A JSON answer, checked, read through [`OperationHandler::read_response_doc`].
+    Json(crate::codec::proto_codec::AnswerDoc<'a>),
+    /// An opaque/binary answer, routed through the byte codecs.
     Opaque(&'a [u8]),
 }
 
@@ -196,7 +199,7 @@ pub trait TranslateCodec: OperationHandler {
 
     /// Cross-protocol non-stream response translation: `self` is the egress codec (it reads the
     /// upstream 2xx body), `ingress_op`/`ingress_writer` write the caller's dialect.
-    ///   - read (`read_response` / `read_response_value`, `Err` is [`CodecError`]), capture the
+    ///   - read (`read_response` / `read_response_doc`, `Err` is [`CodecError`]), capture the
     ///     billable usage from the pre-`prepare_for_ingress` IR, fill the serving model from
     ///     `lane_model` iff the upstream body carried none
     ///     ([`crate::sdk::ir::handle::IrHandle::fill_response_model_if_absent`]), then
@@ -254,8 +257,8 @@ pub trait TranslateCodec: OperationHandler {
                     ir.write_ingress_response_bytes(host, ingress_protocol, ingress_serves_op),
                 ))
             }
-            TranslateRespInput::Json(v) => {
-                let mut ir = self.read_response_value(host, v)?;
+            TranslateRespInput::Json(answer) => {
+                let mut ir = self.read_response_doc(host, answer)?;
                 Ok(write_response_ir(
                     host,
                     ir.as_mut(),

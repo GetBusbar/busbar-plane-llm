@@ -119,9 +119,9 @@ pub struct StreamTranslate {
     /// The model a cross-protocol stream reports when the far end names none: the name the caller
     /// sent ([`StreamTranslate::set_reported_model`]). Never set on a same-protocol stream.
     reported_model: Option<String>,
-    /// Test-only: counts frames that reached the `crate::codec::json::legacy::parse_str` DOM parse in the
-    /// SSE loop, proving the same-proto read probe elides the parse for frames with no usage or
-    /// failure.
+    /// Test-only: counts the SSE frames whose bridge tree was built (the one DOM parse a frame may
+    /// take, [`super::proto_codec::StreamFrame::tree`]), proving the same-proto read probe elides
+    /// the parse for frames with no usage or failure.
     #[cfg(test)]
     pub decode_calls: std::cell::Cell<usize>,
 }
@@ -257,15 +257,14 @@ impl StreamTranslate {
     fn translate_event(
         &mut self,
         host: &dyn crate::codec::cells::CodecHost,
-        event_type: &str,
-        data: &serde_json::Value,
+        frame: super::proto_codec::StreamFrame<'_>,
         out: &mut Vec<u8>,
     ) {
         if self.egress.name_static() == super::proto_codec::PROTO_OPENAI
             && (self.encoding_failed || self.upstream_error)
         {
-            self.recover_unread_stream_usage(event_type, data, &[]);
-            if let Some(error) = registry::chat_stream_error(data) {
+            self.recover_unread_stream_usage(frame, &[]);
+            if let Some(error) = registry::chat_stream_error(frame) {
                 self.record_upstream_error(error.provider_signal);
             }
             return;
@@ -283,27 +282,29 @@ impl StreamTranslate {
         let events = crate::codec::ir::drops::read_stream_frame(
             seam,
             reader,
-            event_type,
-            data,
+            frame,
             &mut self.decode,
             |state| {
                 if let Some(staging) = staging {
-                    if let Some(events) = staging.read(event_type, data, state, open_blocks)? {
+                    // The Bedrock redacted-block staging reads the frame's bridge tree.
+                    if let Some(events) =
+                        staging.read(frame.event(), frame.tree(), state, open_blocks)?
+                    {
                         return Ok(events);
                     }
                 }
-                Ok(reader.read_response_events(host, event_type, data, state))
+                Ok(reader.read_response_frame_events(host, frame, state))
             },
         );
         let events = match events {
             Ok(events) => events,
             Err(error) => {
-                self.recover_unread_stream_usage(event_type, data, &[]);
+                self.recover_unread_stream_usage(frame, &[]);
                 self.fail_bedrock_redacted(host, error, out);
                 return;
             }
         };
-        self.recover_unread_stream_usage(event_type, data, &events);
+        self.recover_unread_stream_usage(frame, &events);
         if let Some(detail) = self.decode.chat_stream_tools.failure {
             self.fail_chat_stream(host, detail, out);
             return;
@@ -321,7 +322,7 @@ impl StreamTranslate {
             }
         }
         self.note_source_frame(saw_stop);
-        self.capture_responses_frame(event_type, data, saw_stop);
+        self.capture_responses_frame(frame, saw_stop);
     }
 
     /// Note a far-end frame its dialect's reader closed the message on (`closed`): that dialect's own
@@ -779,8 +780,7 @@ impl StreamTranslate {
     /// usage-bearing IR event keeps its existing read, warning, backfill and writer path.
     fn recover_unread_stream_usage(
         &mut self,
-        event_type: &str,
-        data: &serde_json::Value,
+        frame: super::proto_codec::StreamFrame<'_>,
         events: &[crate::codec::ir::IrStreamEvent],
     ) {
         if events.iter().any(|event| {
@@ -792,7 +792,7 @@ impl StreamTranslate {
         }) {
             return;
         }
-        match self.egress.reader().recover_stream_usage(event_type, data) {
+        match self.egress.reader().recover_frame_usage(frame) {
             Some(super::proto_codec::ReportedStreamUsage::Start(usage)) => {
                 self.start_usage = Some(usage.clone());
                 self.fold_reported_usage(&usage);
@@ -808,12 +808,15 @@ impl StreamTranslate {
     }
 
     // Account for the complete accepted terminal frame before sealing its source.
-    fn capture_responses_frame(&mut self, event: &str, data: &serde_json::Value, saw_stop: bool) {
+    fn capture_responses_frame(
+        &mut self,
+        frame: super::proto_codec::StreamFrame<'_>,
+        saw_stop: bool,
+    ) {
         if registry::has_terminal_usage_snapshot(self.egress.name_static()) {
             registry::capture_tool_usage(
                 self.egress.name_static(),
-                event,
-                data,
+                frame,
                 saw_stop,
                 &mut self.decode,
                 &mut self.last_usage,
@@ -828,21 +831,20 @@ impl StreamTranslate {
     fn extract_usage_only(
         &mut self,
         host: &dyn crate::codec::cells::CodecHost,
-        event_type: &str,
-        data: &serde_json::Value,
+        frame: super::proto_codec::StreamFrame<'_>,
     ) {
         if self.egress.name_static() == super::proto_codec::PROTO_OPENAI {
-            if let Some(error) = registry::chat_stream_error(data) {
+            if let Some(error) = registry::chat_stream_error(frame) {
                 self.record_upstream_error(error.provider_signal);
             }
-            if let Some(usage) = registry::chat_stream_usage(data) {
+            if let Some(usage) = registry::chat_stream_usage(frame) {
                 self.fold_reported_usage(&usage);
             }
             return;
         }
         if self.egress.name_static() == super::proto_codec::PROTO_GEMINI {
             if let Some(error) =
-                registry::observe_native_stream_usage(data, &mut self.decode.gemini_usage)
+                registry::observe_stream_frame_usage(frame, &mut self.decode.gemini_usage)
             {
                 self.record_upstream_error(error.provider_signal);
             }
@@ -850,11 +852,11 @@ impl StreamTranslate {
             self.note_source_frame(self.decode.gemini_usage.ended());
             return;
         }
-        let events =
-            self.egress
-                .reader()
-                .read_response_events(host, event_type, data, &mut self.decode);
-        self.recover_unread_stream_usage(event_type, data, &events);
+        let events = self
+            .egress
+            .reader()
+            .read_response_frame_events(host, frame, &mut self.decode);
+        self.recover_unread_stream_usage(frame, &events);
         let mut saw_stop = false;
         for ev in events {
             saw_stop |= matches!(ev, IrStreamEvent::MessageStop);
@@ -875,7 +877,15 @@ impl StreamTranslate {
             }
         }
         self.note_source_frame(saw_stop);
-        self.capture_responses_frame(event_type, data, saw_stop);
+        self.capture_responses_frame(frame, saw_stop);
+    }
+
+    /// Test-only: count the frame whose bridge tree `tree` holds, when a consumer built it.
+    #[cfg(test)]
+    fn count_tree_build(&self, tree: &super::proto_codec::TreeCell) {
+        if tree.get().is_some() {
+            self.decode_calls.set(self.decode_calls.get() + 1);
+        }
     }
 
     fn record_upstream_error(&mut self, signal: Option<String>) {
@@ -1261,23 +1271,22 @@ impl StreamTranslate {
             if self.same_proto && !self.egress.reader().same_proto_reads(&event_type, &payload) {
                 continue;
             }
-            let Ok(mut data) = serde_json::from_slice::<serde_json::Value>(&payload) else {
+            // The payload's view: refused exactly where its tree parse refused; the tree (the
+            // `:event-type` header folded in as `type`) is built only for a consumer that bridges.
+            let tree = super::proto_codec::TreeCell::new();
+            let Some(frame) =
+                super::proto_codec::StreamFrame::eventstream(&event_type, &payload, &tree)
+            else {
                 if !self.same_proto {
                     self.abort();
                     break;
                 }
                 continue;
             };
-            if let Some(obj) = data.as_object_mut() {
-                obj.insert(
-                    "type".to_string(),
-                    serde_json::Value::String(event_type.clone()),
-                );
-            }
             if self.same_proto {
-                self.extract_usage_only(host, &event_type, &data);
+                self.extract_usage_only(host, frame);
             } else {
-                self.translate_event(host, &event_type, &data, &mut out);
+                self.translate_event(host, frame, &mut out);
             }
         }
 
@@ -1371,12 +1380,16 @@ impl StreamTranslate {
                 self.abort();
                 break;
             }
+            // The frame's view: refused exactly where its tree parse refused (one scan, no tree);
+            // the tree (`prepare_stream_event` applied) is built once, only if a consumer bridges.
+            let tree = super::proto_codec::TreeCell::new();
             if !self.same_proto {
-                #[cfg(test)]
-                self.decode_calls.set(self.decode_calls.get() + 1);
-                let Ok(mut value) =
-                    crate::codec::json::legacy::parse_str::<serde_json::Value>(&data)
-                else {
+                let Some(view) = super::proto_codec::StreamFrame::sse(
+                    self.egress.name_static(),
+                    event_type,
+                    &data,
+                    &tree,
+                ) else {
                     if self.egress.name_static() == super::proto_codec::PROTO_OPENAI {
                         self.fail_chat_stream(host, STREAM_ABORT_DETAIL, &mut out);
                         continue;
@@ -1384,13 +1397,9 @@ impl StreamTranslate {
                     self.abort();
                     break;
                 };
-                registry::prepare_stream_event(
-                    self.egress.name_static(),
-                    data.as_bytes(),
-                    event_type,
-                    &mut value,
-                );
-                self.translate_event(host, event_type, &value, &mut out);
+                self.translate_event(host, view, &mut out);
+                #[cfg(test)]
+                self.count_tree_build(&tree);
                 continue;
             }
             self.ingress
@@ -1402,20 +1411,17 @@ impl StreamTranslate {
                     .reader()
                     .same_proto_reads(event_type, data.as_bytes());
             if reads {
-                #[cfg(test)]
-                self.decode_calls.set(self.decode_calls.get() + 1);
-                let Ok(mut value) =
-                    crate::codec::json::legacy::parse_str::<serde_json::Value>(&data)
-                else {
+                let Some(view) = super::proto_codec::StreamFrame::sse(
+                    self.egress.name_static(),
+                    event_type,
+                    &data,
+                    &tree,
+                ) else {
                     continue;
                 };
-                registry::prepare_stream_event(
-                    self.egress.name_static(),
-                    data.as_bytes(),
-                    event_type,
-                    &mut value,
-                );
-                self.extract_usage_only(host, event_type, &value);
+                self.extract_usage_only(host, view);
+                #[cfg(test)]
+                self.count_tree_build(&tree);
             }
 
             let edit = self.framing.same_proto_edit(data.as_bytes());

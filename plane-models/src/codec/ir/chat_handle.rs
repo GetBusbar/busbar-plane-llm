@@ -274,8 +274,16 @@ pub(crate) fn drop_request_extra(ir: &mut IrRequest, ingress_protocol: &str) {
 
 /// What a translate attempt's answer drops: the far end's vendor-scoped response metadata, content
 /// blocks its reader does not model, and every other member its dialect does not carry (the answer
-/// walk), each named by wire path.
-pub fn drop_untranslatable_response(egress_protocol: &str, body: &Value) {
+/// walk), each named by wire path. Only an open translate attempt notes a drop, so the answer's
+/// tree (which the walks read) is not built for a same-protocol answer.
+pub fn drop_untranslatable_response(
+    egress_protocol: &str,
+    answer: crate::codec::proto_codec::AnswerDoc<'_>,
+) {
+    if !drops::is_open() {
+        return;
+    }
+    let body = answer.tree();
     crate::codec::dialect::drop_untranslatable_response_metadata(egress_protocol, body);
     super::proto_codec::with_reader(egress_protocol, |r| {
         drops::note_unmodelled_blocks(
@@ -713,19 +721,18 @@ pub(crate) fn inspect_response_usage_with(
                         }
                         BodyRefused::Tree(_) | BodyRefused::Document(_) => false,
                     };
-                    // Cold: only a refused answer is read again, through the tree, for the usage
-                    // the dialect recovers from it independently (as the tree read did).
-                    counted_answer_dom();
-                    let recovered = crate::codec::json::legacy::parse::<Value>(body)
-                        .ok()
-                        .and_then(|mut v| {
-                            crate::codec::registry::mask_ambiguous_usage(
-                                ingress_protocol,
-                                body,
-                                &mut v,
-                            );
-                            p.reader().recover_response_usage(&v)
+                    // Cold: only a refused answer is read again, for the usage the dialect recovers
+                    // from it independently (as the tree read did); its tree, when a bridging
+                    // reader builds one, is counted.
+                    let tree = crate::codec::proto_codec::TreeCell::new();
+                    let recovered = crate::codec::proto_codec::AnswerDoc::read(body, &tree)
+                        .and_then(|answer| {
+                            p.reader()
+                                .recover_response_usage_doc(answer.masked(ingress_protocol))
                         });
+                    if tree.get().is_some() {
+                        counted_answer_dom();
+                    }
                     if let Some(usage) = recovered {
                         return Ok(Some(usage));
                     }
@@ -813,18 +820,19 @@ impl OperationHandler for ChatOperation {
         host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Option<Billing> {
-        let mut value = crate::codec::json::legacy::parse::<Value>(body).ok()?;
-        crate::codec::registry::mask_ambiguous_usage(self.0, body, &mut value);
-        let body = value;
+        let tree = crate::codec::proto_codec::TreeCell::new();
+        let answer = crate::codec::proto_codec::AnswerDoc::read(body, &tree)?.masked(self.0);
         let protocol = self.proto()?;
         let reader = protocol.reader();
 
-        if reader.read_response(host, &body).is_err_and(|error| {
+        if reader.read_response_doc(host, answer).is_err_and(|error| {
             error.provider_signal.as_deref() != Some(crate::codec::framework::SIGNAL_IR_PARSE)
         }) {
             return None;
         }
-        reader.recover_response_usage(&body).map(Billing::Tokens)
+        reader
+            .recover_response_usage_doc(answer)
+            .map(Billing::Tokens)
     }
 
     fn read_request_value(&self, v: &Value) -> Result<Box<dyn IrHandle>, IngressReject> {
@@ -846,6 +854,25 @@ impl OperationHandler for ChatOperation {
             .ok_or_else(|| CodecError::Malformed(unknown_protocol(self.0)))?;
         p.reader()
             .read_response(host, v)
+            .map(|r| {
+                Box::new(ChatRespHandle(
+                    r,
+                    crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
+                    false,
+                )) as Box<dyn IrHandle>
+            })
+            .map_err(|e| CodecError::Malformed(debug_text(&e)))
+    }
+    fn read_response_doc(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        answer: crate::codec::proto_codec::AnswerDoc<'_>,
+    ) -> Result<Box<dyn IrHandle>, CodecError> {
+        let p = self
+            .proto()
+            .ok_or_else(|| CodecError::Malformed(unknown_protocol(self.0)))?;
+        p.reader()
+            .read_response_doc(host, answer)
             .map(|r| {
                 Box::new(ChatRespHandle(
                     r,

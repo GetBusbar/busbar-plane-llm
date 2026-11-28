@@ -131,6 +131,16 @@ pub trait OperationHandler: Send + Sync {
         let bytes = serde_json::to_vec(v).map_err(|e| CodecError::Malformed(e.to_string()))?;
         self.read_response(host, &bytes)
     }
+    /// A2 response read seam: [`Self::read_response_value`] over a JSON answer's view. The default
+    /// bridges one way from it through the view's tree (built once); an operation whose reader
+    /// reads the view overrides this.
+    fn read_response_doc(
+        &self,
+        host: &dyn CodecHost,
+        answer: crate::codec::proto_codec::AnswerDoc<'_>,
+    ) -> Result<Box<dyn IrHandle>, CodecError> {
+        self.read_response_value(host, answer.tree())
+    }
 
     /// Wire → IR HANDLE (request). The OperationHandler owns the ENTIRE wire format: it receives RAW
     fn read_request(

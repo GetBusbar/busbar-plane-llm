@@ -720,7 +720,8 @@ fn tail_usage_recovery_ignores_later_nonobject_members_named_usage() {
             r#"{{"content":"received content","usage":{{"prompt_tokens":7,"completion_tokens":11}}{suffix}"#
         );
         assert_eq!(
-            isolate_tail_usage_object(tail.as_bytes(), b"\"usage\""),
+            isolate_tail_usage_object(tail.as_bytes(), b"\"usage\"")
+                .map(crate::codec::json::legacy::tree),
             Some(tree::shared(
                 &json!({"prompt_tokens":7,"completion_tokens":11})
             ))
@@ -730,7 +731,8 @@ fn tail_usage_recovery_ignores_later_nonobject_members_named_usage() {
         isolate_tail_usage_object(
             br#"{"content":"received","usage": {"prompt_tokens":7},"other":true}"#,
             b"\"usage\""
-        ),
+        )
+        .map(crate::codec::json::legacy::tree),
         Some(tree::shared(&json!({"prompt_tokens":7})))
     );
     assert!(isolate_tail_usage_object(br#"{"metadata":{"usage":"echo"}}"#, b"\"usage\"").is_none());
@@ -760,7 +762,8 @@ fn tail_usage_recovery_accepts_only_json_whitespace() {
         isolate_tail_usage_object(
             b"{\"usage\" \t\r\n: \t\r\n{\"prompt_tokens\":7}",
             b"\"usage\""
-        ),
+        )
+        .map(crate::codec::json::legacy::tree),
         Some(tree::shared(&json!({"prompt_tokens":7})))
     );
 }

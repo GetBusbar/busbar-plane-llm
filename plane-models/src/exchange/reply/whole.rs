@@ -2,7 +2,9 @@
 //! (written as the caller's own stream when the caller asked for one).
 
 use crate::codec::cells::{OperationHandler, TranslatedResponse};
-use crate::codec::proto_codec::{with_reader, BodyRefused, CheckedEntropy, PROTO_GEMINI};
+use crate::codec::proto_codec::{
+    with_reader, AnswerDoc, BodyRefused, CheckedEntropy, PROTO_GEMINI,
+};
 use crate::codec::protocol::{APPLICATION_JSON, KIND_API_ERROR, KIND_NOT_FOUND, TEXT_EVENT_STREAM};
 use crate::sdk::operation::OpVerb;
 use busbar_plugin_sdk::billing::Billing;
@@ -213,11 +215,13 @@ fn native_gemini_array(
             if error.provider_signal.as_deref()
                 != Some(crate::codec::framework::SIGNAL_IR_PARSE) =>
         {
-            let usage = crate::codec::json::legacy::parse::<Value>(body)
-                .ok()
-                .and_then(|value| {
-                    with_reader(PROTO_GEMINI, |reader| reader.recover_response_usage(&value))
-                        .flatten()
+            let tree = crate::codec::proto_codec::TreeCell::new();
+            let usage = AnswerDoc::read(body, &tree)
+                .and_then(|answer| {
+                    with_reader(PROTO_GEMINI, |reader| {
+                        reader.recover_response_usage_doc(answer)
+                    })
+                    .flatten()
                 })
                 .map(Billing::Tokens);
             whole(
@@ -272,12 +276,12 @@ pub fn translate(
     {
         return native_gemini_array(host, ctx, status, bytes);
     }
-    let mut body_json = crate::codec::json::legacy::parse::<Value>(bytes);
-    if let Ok(value) = &mut body_json {
-        crate::codec::registry::mask_ambiguous_usage(ctx.egress, bytes, value);
-    }
+    // The answer's view: refused exactly where its tree parse refused; its tree (the egress
+    // dialect's usage mask applied) is built once, only for a consumer that bridges.
+    let tree = crate::codec::proto_codec::TreeCell::new();
+    let answer = AnswerDoc::read(bytes, &tree).map(|answer| answer.masked(ctx.egress));
     let mut refused = None;
-    if body_json.is_err() {
+    if answer.is_none() {
         match opaque(
             host,
             ctx,
@@ -297,9 +301,9 @@ pub fn translate(
             }
         }
     }
-    if let (Ok(rv), Some(eh)) = (&body_json, egress_op) {
+    if let (Some(answer), Some(eh)) = (answer, egress_op) {
         if decl(ctx.ingress).is_some_and(|d| d.codec.is_some()) {
-            match json(host, ctx, status, eh, ingress_serves, rv) {
+            match json(host, ctx, status, eh, ingress_serves, answer) {
                 Ok(Some(w)) => return w,
                 Ok(None) => {}
                 Err(detail) => {
@@ -387,10 +391,10 @@ fn json(
     status: u16,
     eh: &dyn OperationHandler,
     ingress_serves: bool,
-    rv: &Value,
+    answer: AnswerDoc<'_>,
 ) -> Result<Option<Whole>, String> {
     let same_protocol = ctx.ingress == ctx.egress;
-    let read = || json_inner(host, ctx, status, eh, ingress_serves, rv);
+    let read = || json_inner(host, ctx, status, eh, ingress_serves, answer);
     let (answer, dropped) = if same_protocol {
         (read(), Vec::new())
     } else {
@@ -418,7 +422,7 @@ fn json_inner(
     status: u16,
     eh: &dyn OperationHandler,
     ingress_serves: bool,
-    rv: &Value,
+    answer: AnswerDoc<'_>,
 ) -> Result<Option<Whole>, String> {
     use crate::sdk::ir::handle::IrHandle as _;
 
@@ -428,13 +432,15 @@ fn json_inner(
     let decoded = (ctx.operation == OpVerb::CHAT)
         .then(|| {
             crate::codec::proto_codec::with_reader(ctx.egress, |reader| {
-                match reader.read_response(&checked, rv) {
+                match reader.read_response_doc(&checked, answer) {
                     Ok(ir) => Ok(Ok(ir)),
                     Err(error)
                         if error.provider_signal.as_deref()
                             != Some(crate::codec::framework::SIGNAL_IR_PARSE) =>
                     {
-                        Ok(Err(reader.recover_response_usage(rv).map(Billing::Tokens)))
+                        Ok(Err(reader
+                            .recover_response_usage_doc(answer)
+                            .map(Billing::Tokens)))
                     }
                     Err(error) => Err(error_text(&error)),
                 }
@@ -489,7 +495,7 @@ fn json_inner(
     } else {
         eh.translate_response(
             &checked,
-            TranslateRespInput::Json(rv),
+            TranslateRespInput::Json(answer),
             ingress_serves,
             ctx.ingress,
             same_protocol,
@@ -503,7 +509,7 @@ fn json_inner(
         )
         .map_err(|error| error_text(&error))?
     };
-    crate::codec::chat_handle::drop_untranslatable_response(ctx.egress, rv);
+    crate::codec::chat_handle::drop_untranslatable_response(ctx.egress, answer);
 
     if checked.failed() {
         return Ok(Some(whole(

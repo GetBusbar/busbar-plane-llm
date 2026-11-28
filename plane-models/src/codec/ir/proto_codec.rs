@@ -335,6 +335,223 @@ pub(crate) mod answer_tree_count {
     }
 }
 
+// ------------------------------------------------------------------------------------------------
+// A2 RESPONSE READ VIEWS (#13 F4 flip, read side). A view is the checked document where it lies
+// (`raw()`, read through `crate::codec::wire::Json`) plus a shared tree built lazily, at most once,
+// by the SAME parser and preparation as the tree the reader was handed before (`tree()`, the bridge
+// the default reader methods take). Acceptance is decided by a scan with the tree parser's exact
+// refusal set, so a frame or answer the tree read refused is still refused, at the same point; once
+// every consumer reads `raw()`, `tree()` is never called and nothing builds a DOM.
+// ------------------------------------------------------------------------------------------------
+
+/// The cell a view's bridge tree is built into, once. Whoever holds the bytes owns it (one per
+/// frame, one per answer) and lends it to the view.
+pub type TreeCell = std::sync::OnceLock<serde_json::Value>;
+
+/// The value of `bytes` as it lies, outer JSON whitespace removed, when the shared tree's parser
+/// (`legacy::parse::<Value>`) accepts them: `scan::valid` refuses exactly what that parser refuses
+/// and allocates nothing.
+fn checked_value(bytes: &[u8]) -> Option<crate::codec::wire::Raw<'_>> {
+    if !crate::exchange::arrive::scan::valid(bytes) {
+        return None;
+    }
+    let ws = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+    let start = bytes.iter().position(|b| !ws(b))?;
+    let end = bytes.iter().rposition(|b| !ws(b))?;
+    bytes.get(start..=end).map(crate::codec::wire::Raw::new)
+}
+
+/// serde_json's arbitrary-precision number marker: an object whose first key decodes to it is read
+/// by `serde_json::from_slice::<Value>` (the event-stream payload parser) as a number.
+const SERDE_NUMBER_TOKEN: &[u8] = b"$serde_json::private::Number";
+
+/// How a [`StreamFrame`]'s bridge tree is built: exactly as the stream built the tree it handed out.
+#[derive(Clone, Copy)]
+enum FrameTree<'a> {
+    /// An SSE frame's data: `legacy::parse_str`, then the egress dialect's `prepare_stream_event`.
+    Sse { egress: &'a str },
+    /// An AWS event-stream payload: `serde_json::from_slice`, its `:event-type` header folded in as
+    /// the object's `type` member.
+    EventStream,
+}
+
+/// One far-end stream frame as the response readers are handed it: its event name, its data as a
+/// checked document ([`Self::raw`]) and the bridge tree ([`Self::tree`]).
+///
+/// The bridge tree is the tree the stream built before the view: for an SSE frame the egress
+/// dialect's `prepare_stream_event` applied (a Responses frame's top-level `type` set to the event
+/// name, its ambiguous usage masked); for an event-stream payload the `:event-type` header folded in
+/// as `type`. [`Self::raw`] is the data as the far end wrote it, with neither: a native reader takes
+/// the event name from [`Self::event`] and applies the same rules itself.
+#[derive(Clone, Copy)]
+pub struct StreamFrame<'a> {
+    raw: crate::codec::wire::Raw<'a>,
+    bytes: &'a [u8],
+    event: &'a str,
+    build: FrameTree<'a>,
+    tree: &'a TreeCell,
+}
+
+impl<'a> StreamFrame<'a> {
+    /// The SSE frame `data` of `egress`'s stream named `event`, when the shared tree's parser
+    /// (`legacy::parse_str::<Value>`) accepts it; `None` exactly where that parse failed.
+    #[must_use]
+    pub fn sse(egress: &'a str, event: &'a str, data: &'a str, tree: &'a TreeCell) -> Option<Self> {
+        Some(Self {
+            raw: checked_value(data.as_bytes())?,
+            bytes: data.as_bytes(),
+            event,
+            build: FrameTree::Sse { egress },
+            tree,
+        })
+    }
+
+    /// The event-stream `payload` named `event`, when `serde_json::from_slice::<Value>` accepts it;
+    /// `None` exactly where that parse failed. Its acceptance differs from the shared tree parser's
+    /// only past serde_json's recursion limit and on its number marker key, so a payload nested that
+    /// deep is refused, and one that may spell the marker (cold: the marker itself, or a `\u` escape
+    /// that may spell any key) is decided by that parser, whose tree is kept as the bridge tree.
+    #[must_use]
+    pub fn eventstream(event: &'a str, payload: &'a [u8], tree: &'a TreeCell) -> Option<Self> {
+        if busbar_plugin_sdk::json::exceeds_max_depth(payload, SERDE_DEFAULT_DEPTH) {
+            return None;
+        }
+        let raw = checked_value(payload)?;
+        let frame = Self {
+            raw,
+            bytes: payload,
+            event,
+            build: FrameTree::EventStream,
+            tree,
+        };
+        if contains(payload, SERDE_NUMBER_TOKEN) || contains(payload, b"\\u") {
+            let built = frame.build_tree()?;
+            let _ = tree.set(built);
+        }
+        Some(frame)
+    }
+
+    /// The frame's event name (the SSE `event:` line, the Responses name read from the data, or the
+    /// event-stream `:event-type` header).
+    #[must_use]
+    pub fn event(self) -> &'a str {
+        self.event
+    }
+
+    /// The frame's data, checked, as it lies.
+    #[must_use]
+    pub fn raw(self) -> crate::codec::wire::Raw<'a> {
+        self.raw
+    }
+
+    /// The bridge tree (see the type's docs), built on first use and shared by every later caller.
+    /// TRANSITIONAL: the tree readers' bridge; Stage C deletes it.
+    #[cold]
+    #[must_use]
+    pub fn tree(self) -> &'a serde_json::Value {
+        self.tree
+            .get_or_init(|| self.build_tree().unwrap_or(serde_json::Value::Null))
+    }
+
+    /// The tree exactly as the stream built it before the view (the parse reads the checked value:
+    /// outer whitespace parses alike). `None` only where the parser refuses, which a constructed
+    /// view has ruled out (the event-stream cold path excepted, which asks it).
+    #[cold]
+    #[inline(never)]
+    fn build_tree(self) -> Option<serde_json::Value> {
+        match self.build {
+            FrameTree::Sse { egress } => {
+                let mut value =
+                    crate::codec::json::legacy::parse::<serde_json::Value>(self.raw().bytes())
+                        .ok()?;
+                crate::codec::registry::prepare_stream_event(
+                    egress, self.bytes, self.event, &mut value,
+                );
+                Some(value)
+            }
+            FrameTree::EventStream => {
+                let mut value =
+                    serde_json::from_slice::<serde_json::Value>(self.raw().bytes()).ok()?;
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert(
+                        "type".to_string(),
+                        serde_json::Value::String(self.event.to_string()),
+                    );
+                }
+                Some(value)
+            }
+        }
+    }
+}
+
+/// Whether `needle` occurs in `haystack`.
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// A whole far-end answer as the response readers are handed it: the body as a checked document
+/// ([`Self::raw`]) and the bridge tree ([`Self::tree`]): `legacy::parse::<Value>`, then, for a
+/// [`Self::masked`] answer, the egress dialect's `mask_ambiguous_usage`, exactly the tree the
+/// exchange built before the view.
+#[derive(Clone, Copy)]
+pub struct AnswerDoc<'a> {
+    raw: crate::codec::wire::Raw<'a>,
+    bytes: &'a [u8],
+    mask: Option<&'a str>,
+    tree: &'a TreeCell,
+}
+
+impl<'a> AnswerDoc<'a> {
+    /// The answer `bytes`, when the shared tree's parser (`legacy::parse::<Value>`) accepts them;
+    /// `None` exactly where that parse failed.
+    #[must_use]
+    pub fn read(bytes: &'a [u8], tree: &'a TreeCell) -> Option<Self> {
+        Some(Self {
+            raw: checked_value(bytes)?,
+            bytes,
+            mask: None,
+            tree,
+        })
+    }
+
+    /// The same answer, its bridge tree masked as `egress` masks its ambiguous usage.
+    #[must_use]
+    pub fn masked(self, egress: &'a str) -> Self {
+        Self {
+            mask: Some(egress),
+            ..self
+        }
+    }
+
+    /// The answer, checked, as it lies.
+    #[must_use]
+    pub fn raw(self) -> crate::codec::wire::Raw<'a> {
+        self.raw
+    }
+
+    /// The answer's bytes as received.
+    #[must_use]
+    pub fn bytes(self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// The bridge tree, built on first use and shared by every later caller. TRANSITIONAL: the tree
+    /// readers' bridge; Stage C deletes it.
+    #[cold]
+    #[must_use]
+    pub fn tree(self) -> &'a serde_json::Value {
+        self.tree.get_or_init(|| {
+            let mut value =
+                crate::codec::json::legacy::parse::<serde_json::Value>(self.raw().bytes())
+                    .unwrap_or(serde_json::Value::Null);
+            if let Some(egress) = self.mask {
+                crate::codec::registry::mask_ambiguous_usage(egress, self.bytes(), &mut value);
+            }
+            value
+        })
+    }
+}
+
 /// ProtocolReader extracts signals from wire responses (Stage 1a + 1b): provider-specific
 /// normalizers that feed the breaker's Stage 2 classifier.
 pub trait ProtocolReader: Send + Sync {
@@ -499,6 +716,51 @@ pub trait ProtocolReader: Send + Sync {
     ) -> Result<crate::codec::ir::IrResponse, BodyRefused> {
         read_response_tree(self, host, body)
     }
+
+    // --------------------------------------------------------------------------------------------
+    // A2 RESPONSE READ SEAM (#13 F4 flip, read side): the view siblings of the tree methods above.
+    // Callers hand these the borrowed views ([`StreamFrame`], [`AnswerDoc`]). Each default bridges
+    // ONE WAY from its tree method through the view's lazily built tree (`tree()`, parsed at most
+    // once per frame or answer however many consumers bridge); the tree methods stay required and
+    // never call these. A reader that reads `raw()` overrides the sibling (Stage B).
+    // --------------------------------------------------------------------------------------------
+
+    /// [`Self::read_response_events`] over one far-end stream frame. The default is the tree bridge.
+    fn read_response_frame_events(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        frame: StreamFrame<'_>,
+        state: &mut crate::codec::ir::StreamDecodeState,
+    ) -> Vec<IrStreamEvent> {
+        self.read_response_events(host, frame.event(), frame.tree(), state)
+    }
+
+    /// [`Self::recover_stream_usage`] over one far-end stream frame. The default is the tree bridge.
+    fn recover_frame_usage(&self, frame: StreamFrame<'_>) -> Option<ReportedStreamUsage> {
+        self.recover_stream_usage(frame.event(), frame.tree())
+    }
+
+    /// [`Self::read_response`] over a whole answer's view. The default is the tree bridge.
+    ///
+    /// # Errors
+    /// As [`Self::read_response`].
+    fn read_response_doc(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        answer: AnswerDoc<'_>,
+    ) -> Result<crate::codec::ir::IrResponse, IrError> {
+        self.read_response(host, answer.tree())
+    }
+
+    /// [`Self::recover_response_usage`] over a whole answer's view. The default is the tree bridge.
+    fn recover_response_usage_doc(
+        &self,
+        answer: AnswerDoc<'_>,
+    ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
+        self.recover_response_usage(answer.tree())
+    }
+
+    // ---- end of the A2 response read seam ----
 
     /// IR-18: the model family that minted the reasoning signatures this reader emits as
     /// `IrDelta::SignatureDelta` on a stream (a delta has no origin of its own).

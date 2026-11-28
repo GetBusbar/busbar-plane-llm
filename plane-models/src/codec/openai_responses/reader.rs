@@ -177,10 +177,9 @@ impl ProtocolReader for ResponsesReader {
         &self,
         tail: &[u8],
     ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
-        let v = legacy::to_contract(&super::super::usage_tail::isolate_tail_usage_object(
-            tail,
-            b"\"usage\"",
-        )?)?;
+        let v = legacy::to_contract(&legacy::tree(
+            super::super::usage_tail::isolate_tail_usage_object(tail, b"\"usage\"")?,
+        ))?;
 
         Some(read_usage_tree(Some(&v), None).ok()?.to_token_usage())
     }

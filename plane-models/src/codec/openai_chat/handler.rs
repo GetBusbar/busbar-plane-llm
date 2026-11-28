@@ -1425,7 +1425,9 @@ pub fn read_embeddings_response(
 pub(crate) fn truncated_embeddings_usage(
     prefix: &[u8],
 ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
-    let usage = crate::codec::usage_tail::isolate_tail_usage_object(prefix, b"\"usage\"")?;
+    let usage = crate::codec::json::legacy::tree(
+        crate::codec::usage_tail::isolate_tail_usage_object(prefix, b"\"usage\"")?,
+    );
     read_embeddings_usage(Some(&usage)).map(|u| u.to_token_usage())
 }
 

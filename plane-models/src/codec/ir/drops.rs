@@ -1192,12 +1192,12 @@ fn note_unmapped_in(carried: &Carried, root: &str, body: &Value, path: &mut Stri
 
 /// Read one far-end stream frame on a translate attempt, for either host (the engine's stream
 /// translator, the plane's own crossing; design F7): run the wire decoder under the drop scope
-/// and use the reader's grammar to audit each dropped path once per stream.
+/// and use the reader's grammar to audit each dropped path once per stream (the answer walk reads
+/// the frame's bridge tree, built only when the reader's grammar carries a stream walk).
 pub(super) fn read_stream_frame<T>(
     seam: Seam<'_>,
     reader: &dyn crate::codec::proto_codec::ProtocolReader,
-    event_type: &str,
-    data: &Value,
+    frame: crate::codec::proto_codec::StreamFrame<'_>,
     state: &mut crate::codec::ir::StreamDecodeState,
     read: impl FnOnce(&mut crate::codec::ir::StreamDecodeState) -> T,
 ) -> T {
@@ -1209,11 +1209,11 @@ pub(super) fn read_stream_frame<T>(
         let decoded = read(state);
         if let Some(carried) = reader.grammar().stream_carried {
             let root = if reader.grammar().stream_keyed_by_event {
-                event_type
+                frame.event()
             } else {
                 ""
             };
-            note_unmapped_in(&carried, root, data, &mut state.walk_path);
+            note_unmapped_in(&carried, root, frame.tree(), &mut state.walk_path);
         }
         decoded
     });

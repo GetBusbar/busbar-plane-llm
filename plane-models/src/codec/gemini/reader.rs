@@ -104,7 +104,9 @@ impl ProtocolReader for GeminiReader {
         &self,
         tail: &[u8],
     ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
-        let v = super::super::usage_tail::isolate_tail_usage_object(tail, b"\"usageMetadata\"")?;
+        let v = crate::codec::json::legacy::tree(
+            super::super::usage_tail::isolate_tail_usage_object(tail, b"\"usageMetadata\"")?,
+        );
 
         let mut usage = crate::codec::usage_count::read_usage(COUNT_LABEL, Some(&v), USAGE).ok()?;
         usage.detail.usage_identity_note = crate::codec::usage_count::stated_total_note(

@@ -176,12 +176,15 @@ impl ProtocolReader for BedrockReader {
         &self,
         tail: &[u8],
     ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
-        let v = super::super::usage_tail::isolate_tail_usage_object(tail, b"\"usage\"")?;
+        let v = crate::codec::json::legacy::tree(
+            super::super::usage_tail::isolate_tail_usage_object(tail, b"\"usage\"")?,
+        );
         if !TOKEN_USAGE_MEMBERS.iter().any(|k| v.get(*k).is_some()) {
             return None;
         }
         let mut usage = read_bedrock_usage(Some(&v)).ok()?;
         if let Some(trace) = super::super::usage_tail::isolate_tail_usage_object(tail, b"\"trace\"")
+            .map(crate::codec::json::legacy::tree)
         {
             let mut holder = Map::new();
             holder.insert(String::from(TRACE), trace);
