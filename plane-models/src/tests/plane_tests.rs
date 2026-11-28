@@ -7,7 +7,6 @@
 //! `tests/flows.rs`.
 
 use super::*;
-use crate::common::tree::{self, json};
 use busbar_plugin_sdk::records::Reply;
 use busbar_plugin_sdk::upstream::{Disposition, StatusClass};
 
@@ -369,17 +368,18 @@ fn chat_declares_its_capabilities() {
     assert!(chat.streaming(), "chat streams");
     assert!(chat.taps_usage(), "chat bills tokens from the body");
     assert!(
-        chat.wants_stream(&tree::shared(&json!({"stream": true}))),
+        chat.wants_stream(crate::codec::wire::doc(r#"{"stream": true}"#)),
         "chat reads the stream boolean"
     );
-    assert!(!chat.wants_stream(&tree::shared(&json!({}))));
-    assert!(!chat.wants_stream(&tree::shared(&json!({"stream": false}))));
+    assert!(!chat.wants_stream(crate::codec::wire::doc("{}")));
+    assert!(!chat.wants_stream(crate::codec::wire::doc(r#"{"stream": false}"#)));
     assert_eq!(
-        chat.body_affinity_key(&tree::shared(&json!({"system": "you are helpful"}))),
+        chat.body_affinity_key(crate::codec::wire::doc(r#"{"system": "you are helpful"}"#))
+            .as_deref(),
         Some("you are helpful")
     );
     assert_eq!(
-        chat.body_affinity_key(&tree::shared(&json!({"system": ""}))),
+        chat.body_affinity_key(crate::codec::wire::doc(r#"{"system": ""}"#)),
         None
     );
 }

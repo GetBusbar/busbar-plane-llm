@@ -277,7 +277,11 @@ fn drop_index_full_request_instruction_probe() {
     let output = tracing::subscriber::with_default(CountWarnings(warnings.clone()), || {
         handler.translate_request(
             crate::codec::test_host::HOST,
-            TranslateReqInput::Json(&tree::shared(&body)),
+            TranslateReqInput::Json(
+                crate::codec::proto_codec::DocBuf::of_tree(&tree::shared(&body))
+                    .doc()
+                    .expect("a JSON document"),
+            ),
             Some("anthropic"),
             &super::tests::prep("openai"),
             "m",

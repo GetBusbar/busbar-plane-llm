@@ -175,7 +175,7 @@ pub struct RelayCtx<'a> {
     pub client_include_usage: bool,
     /// The caller's request, when it was JSON (a dialect whose stream mirrors request members
     /// reads them).
-    pub request: Option<&'a Value>,
+    pub request: Option<crate::codec::proto_codec::Doc<'a>>,
     /// The caller's operation, as the caller's dialect serves it.
     pub handler: &'static dyn OperationHandler,
     /// Read usage from a bounded prefix and incremental root-member projection, including when
@@ -208,7 +208,7 @@ pub fn parts(ctx: &RelayCtx<'_>) -> Parts {
     .map(|mut t| {
         t.set_client_include_usage(ctx.client_include_usage);
         if let Some(body) = ctx.request {
-            t.set_request_echo(body);
+            t.set_request_echo_doc(body);
         }
         if ctx.ingress != ctx.egress && !ctx.reported_model.is_empty() {
             t.set_reported_model(ctx.reported_model);

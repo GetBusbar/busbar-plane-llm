@@ -103,7 +103,11 @@ fn the_translate_seam_refuses_an_unrepresentable_write() {
     let reject = DefaultWriteCodec
         .translate_request(
             crate::codec::test_host::HOST,
-            TranslateReqInput::Json(&body),
+            TranslateReqInput::Json(
+                crate::codec::proto_codec::DocBuf::of_tree(&body)
+                    .doc()
+                    .expect("a JSON document"),
+            ),
             Some("some-other-dialect"),
             &prep(),
             "a-model",
@@ -163,7 +167,11 @@ fn prepared_chat_wire(
     let translated = crate::codec::chat_handle::ChatOperation(ingress)
         .translate_request(
             crate::codec::test_host::HOST,
-            TranslateReqInput::Json(body),
+            TranslateReqInput::Json(
+                crate::codec::proto_codec::DocBuf::of_tree(body)
+                    .doc()
+                    .expect("a JSON document"),
+            ),
             Some(egress),
             &context,
             "m",
@@ -254,7 +262,11 @@ fn translate_gemini_validated(
     context.ingress_protocol = "gemini";
     crate::codec::chat_handle::ChatOperation("gemini").translate_request(
         crate::codec::test_host::HOST,
-        TranslateReqInput::Json(body),
+        TranslateReqInput::Json(
+            crate::codec::proto_codec::DocBuf::of_tree(body)
+                .doc()
+                .expect("a JSON document"),
+        ),
         Some(egress),
         &context,
         "m",

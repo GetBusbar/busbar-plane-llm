@@ -94,7 +94,7 @@ pub struct WholeCtx<'a> {
     pub json_array: bool,
     /// The caller's request, when it was JSON (a dialect whose answer mirrors request members
     /// reads them here).
-    pub request: Option<&'a Value>,
+    pub request: Option<crate::codec::proto_codec::Doc<'a>>,
     /// Wall-clock seconds, for a translated answer's creation stamp.
     pub now_s: u64,
     /// Milliseconds from the attempt's start, for a dialect whose answer reports its latency.

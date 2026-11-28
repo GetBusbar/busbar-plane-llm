@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 
 use crate::codec::cells::{EgressCtx, EgressWire, IngressReject, OperationHandler};
 use crate::codec::egress_prep::EgressPrep;
+use crate::codec::proto_codec::Doc;
 use crate::codec::protocol::{
     HeadFields, ProtocolDecl, APPLICATION_JSON, KIND_API_ERROR, KIND_INVALID_REQUEST,
     KIND_NOT_FOUND, KIND_REQUEST_TOO_LARGE,
@@ -15,8 +16,8 @@ use crate::codec::registry::{
     BATCH_EMBED_CONTENTS_ACTION, EMBED_CONTENT_ACTION, PROTO_BEDROCK, PROTO_GEMINI, PROTO_OPENAI,
     TRANSCRIPT_PATH, TRANSLATION_PATH,
 };
+use crate::codec::wire::Raw;
 use crate::sdk::operation::OpVerb;
-use serde_json::Value;
 
 use super::arrive::Arrived;
 use super::decl;
@@ -75,12 +76,12 @@ pub struct StreamIntent {
 
 /// The caller's stream intent under `handler` (an operation that never streams asks for none).
 #[must_use]
-pub fn stream_intent(handler: &dyn OperationHandler, body: Option<&Value>) -> StreamIntent {
+pub fn stream_intent(handler: &dyn OperationHandler, body: Option<Raw<'_>>) -> StreamIntent {
     let wants_stream = body.is_some_and(|v| handler.wants_stream(v));
     let client_include_usage = wants_stream
         && body
-            .and_then(|v| v.pointer("/stream_options/include_usage"))
-            .and_then(Value::as_bool)
+            .and_then(|v| v.at(&["stream_options", "include_usage"]))
+            .and_then(Raw::as_bool)
             .unwrap_or(false);
     StreamIntent {
         wants_stream,
@@ -668,7 +669,7 @@ pub fn translate_request<'a>(
     default_max_tokens: u32,
     reasoning_budgets: [u32; 4],
     reasoning_allowed: bool,
-    body: Option<&Value>,
+    body: Option<Doc<'_>>,
     content_type: &str,
     hop_bytes: &'a [u8],
 ) -> Translation<'a> {
@@ -710,18 +711,24 @@ fn translate_into<'a>(
     default_max_tokens: u32,
     reasoning_budgets: [u32; 4],
     reasoning_allowed: bool,
-    body: Option<&Value>,
+    body: Option<Doc<'_>>,
     content_type: &str,
     hop_bytes: &'a [u8],
 ) -> Result<Translated<'a>, Answer> {
     let egress = lane.dialect;
     if ingress == egress {
         if operation == OpVerb::CHAT {
-            super::cache::validate_request_bytes(ingress, egress, lane.caps, body, hop_bytes)
-                .map_err(|message| Answer {
-                    audit: Some(Cow::Borrowed(message)),
-                    ..answer(envelope, 400, KIND_INVALID_REQUEST, message)
-                })?;
+            super::cache::validate_request_bytes(
+                ingress,
+                egress,
+                lane.caps,
+                body.map(Doc::raw),
+                hop_bytes,
+            )
+            .map_err(|message| Answer {
+                audit: Some(Cow::Borrowed(message)),
+                ..answer(envelope, 400, KIND_INVALID_REQUEST, message)
+            })?;
         }
         let relayed = relay_request(lane, content_type, hop_bytes)?;
         if relayed.bytes.is_empty() && !hop_bytes.is_empty() {
@@ -805,15 +812,14 @@ fn translate_into<'a>(
         });
     };
     t.crossed = true;
-    let Some(ingress_protocol) = decl(ingress).and_then(|d| d.dialect()) else {
+    if decl(ingress).and_then(|d| d.dialect()).is_none() {
         return Err(answer(
             envelope,
             400,
             KIND_INVALID_REQUEST,
             DETAIL_INTERNAL_ERROR,
         ));
-    };
-    let _ = ingress_protocol.requested_candidate_count(body);
+    }
     let Some(ingress_handler) = handler_of(ingress) else {
         return Err(answer(
             envelope,
@@ -1365,20 +1371,6 @@ pub(crate) fn native_forward_fields<'a>(
     forward_over(own, forwarded)
 }
 
-/// Whether a body could carry a prompt cache control: the exact complement of the byte test
-/// [`crate::codec::ir::prompt_cache::validate_request_bytes`] passes a body without a tree on (an
-/// escaped name, or a control's name written plainly), so it is handed the tree whenever it would
-/// otherwise read one, and its answer is the tree read's.
-fn may_carry_cache_controls(bytes: &[u8]) -> bool {
-    use crate::codec::ir::prompt_cache::{BREAKPOINT, OPTIONS, RETENTION};
-    bytes.contains(&b'\\')
-        || [OPTIONS, BREAKPOINT, RETENTION].iter().any(|name| {
-            bytes
-                .windows(name.len())
-                .any(|window| window == name.as_bytes())
-        })
-}
-
 /// Build one attempt's far-end request for `member` of `pool`.
 pub fn build(
     host: &dyn crate::codec::cells::CodecHost,
@@ -1407,18 +1399,9 @@ pub fn build(
         .ok_or_else(|| internal(ingress))?;
     let body_is_json = arrived.is_json();
     let intent = stream_intent(handler, arrived.intent_view());
-    // A crossing reads the caller's tree. A same-dialect relay reads none (SR5): its body goes out as
-    // byte-level splices, and the one control it validates off a tree (the prompt cache controls,
-    // chat only) is handed the tree exactly when a body could carry one, as it was before.
-    let hop_v = if ingress != lane.dialect
-        || (arrived.operation == OpVerb::CHAT
-            && crate::codec::registry::cache_surface(ingress).is_some()
-            && may_carry_cache_controls(&arrived.body))
-    {
-        arrived.json()
-    } else {
-        arrived.parsed.as_ref()
-    };
+    // The caller's checked document: a crossing reads it, a same-dialect relay reads only its prompt
+    // cache controls off it in place (SR5: its body goes out as byte-level splices, no tree).
+    let hop_v = arrived.doc();
     let reasoning = shaping.reasoning(pool, member).unwrap_or(lane.reasoning);
     let t = translate_request(
         host,

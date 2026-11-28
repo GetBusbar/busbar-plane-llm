@@ -25,7 +25,11 @@ fn translate(ingress: &str, egress: &str, body: &Value) -> (Vec<String>, Diagnos
     let out = tracing::dispatcher::with_default(&cap_subscriber, || {
         handler.translate_request(
             crate::codec::test_host::HOST,
-            TranslateReqInput::Json(&tree::shared(body)),
+            TranslateReqInput::Json(
+                crate::codec::proto_codec::DocBuf::of_tree(&tree::shared(body))
+                    .doc()
+                    .expect("a JSON document"),
+            ),
             Some(egress),
             &prep,
             "m",
@@ -283,7 +287,11 @@ fn refused_natively(ingress: &str, egress: &str, body: &Value) {
     let prep = prep(ingress);
     let out = handler.translate_request(
         crate::codec::test_host::HOST,
-        TranslateReqInput::Json(&tree::shared(body)),
+        TranslateReqInput::Json(
+            crate::codec::proto_codec::DocBuf::of_tree(&tree::shared(body))
+                .doc()
+                .expect("a JSON document"),
+        ),
         Some(egress),
         &prep,
         "m",

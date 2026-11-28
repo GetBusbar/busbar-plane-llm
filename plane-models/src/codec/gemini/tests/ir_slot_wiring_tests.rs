@@ -413,7 +413,11 @@ fn ir09_gemini_zero_budget_disables_reasoning_across_dialects() {
             }
             let Ok(translated) = handler.translate_request(
                 crate::codec::test_host::HOST,
-                TranslateReqInput::Json(&body),
+                TranslateReqInput::Json(
+                    crate::codec::proto_codec::DocBuf::of_tree(&body)
+                        .doc()
+                        .expect("a JSON document"),
+                ),
                 Some(dialect),
                 &prep,
                 "model",

@@ -55,7 +55,11 @@ fn translate(
     let out = tracing::dispatcher::with_default(&cap_subscriber, || {
         handler.translate_request(
             crate::codec::test_host::HOST,
-            TranslateReqInput::Json(&tree::shared(body)),
+            TranslateReqInput::Json(
+                crate::codec::proto_codec::DocBuf::of_tree(&tree::shared(body))
+                    .doc()
+                    .expect("a JSON document"),
+            ),
             Some(egress),
             &prep,
             "m",

@@ -345,7 +345,10 @@ fn invoke_eof_drains_complete_frames_and_reports_one_truncation_error() {
     let ctx = ReplyCtx {
         arrived: &arrived,
         lane: s.lane("claude-invoke").expect("invoke lane"),
-        intent: stream_intent(handler_of(&arrived).expect("handler"), arrived.json()),
+        intent: stream_intent(
+            handler_of(&arrived).expect("handler"),
+            arrived.intent_view(),
+        ),
         caller_owned: false,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
     };
@@ -411,7 +414,10 @@ fn a_restated_invoke_error_has_one_length_for_the_final_body() {
     let ctx = ReplyCtx {
         arrived: &arrived,
         lane: s.lane("claude-invoke").expect("invoke lane"),
-        intent: stream_intent(handler_of(&arrived).expect("handler"), arrived.json()),
+        intent: stream_intent(
+            handler_of(&arrived).expect("handler"),
+            arrived.intent_view(),
+        ),
         caller_owned: false,
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
     };

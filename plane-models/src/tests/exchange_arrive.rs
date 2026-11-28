@@ -256,7 +256,7 @@ fn gemini_from_openai<'a>(a: &'a Arrived, model: &'a str, json_array: bool) -> W
         model,
         wants_stream: a.path_model.as_ref().is_some_and(|p| p.stream),
         json_array,
-        request: a.json(),
+        request: a.doc(),
         now_s: 1_752_000_000,
         elapsed_ms: Some(12),
         translate_cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,

@@ -11,17 +11,18 @@ use crate::codec::cells::{
     CodecError, EgressWire, IngressReject, OperationHandler, TranslatedResponse,
 };
 use crate::codec::egress_prep::EgressPrep;
+use crate::codec::proto_codec::Doc;
 use crate::sdk::ir::facts::IrFacts;
 use busbar_plugin_sdk::billing::Billing;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-/// What a request-translation hop reads from: a parsed JSON object `Value` (the value-codec fast
+/// What a request-translation hop reads from: the caller's checked document (the document readers;
 /// path chat overrides to avoid a re-serialize), or opaque bytes plus content-type (a
 /// multipart/binary wire the byte codec owns). [`TranslateCodec`] branches on this.
 pub enum TranslateReqInput<'a> {
-    /// A JSON-object body, routed through the value codecs.
-    Json(&'a Value),
+    /// A JSON body, the caller's checked document, routed through the document readers.
+    Json(Doc<'a>),
     /// An opaque/binary body (multipart transcription, audio speech), routed through the byte codecs.
     Opaque {
         bytes: &'a [u8],
@@ -65,7 +66,7 @@ pub enum TranslateRespInput<'a> {
 /// flows through it so core never orchestrates the concrete read, prepare, write pipeline:
 /// `wire.rs`'s request seam calls [`Self::translate_request`], the engine's non-stream response arm
 /// calls [`Self::translate_response`], and the hook / lazy-body side calls [`Self::read_facts`] /
-/// [`Self::read_facts_value`].
+/// [`Self::read_facts_doc`].
 pub trait TranslateCodec: OperationHandler {
     /// Cross-protocol request translation: `self` is the ingress codec (it reads), `egress` the
     /// lane's codec (it writes).
@@ -86,7 +87,7 @@ pub trait TranslateCodec: OperationHandler {
     ) -> Result<TranslatedRequest, TranslateReqReject> {
         if self.has_prompt_cache_controls() {
             let (body, bytes) = match &input {
-                TranslateReqInput::Json(value) => (Some(*value), &[][..]),
+                TranslateReqInput::Json(doc) => (Some(doc.raw()), &[][..]),
                 TranslateReqInput::Opaque { bytes, .. } => (None, *bytes),
             };
             super::prompt_cache::validate_request_bytes(
@@ -128,7 +129,7 @@ pub trait TranslateCodec: OperationHandler {
                     audio_translation: ir.translates_audio_to_english(),
                 })
             }
-            TranslateReqInput::Json(v) => {
+            TranslateReqInput::Json(doc) => {
                 let seam = crate::codec::ir::drops::Seam {
                     direction: crate::codec::ir::drops::Direction::Request,
                     ingress: prep.ingress_protocol,
@@ -136,7 +137,7 @@ pub trait TranslateCodec: OperationHandler {
                 };
                 let (written, dropped) = crate::codec::ir::drops::scope(seam, || {
                     let mut ir = self
-                        .read_request_value(v)
+                        .read_request_doc(doc)
                         .map_err(TranslateReqReject::Ingress)?;
                     ir.prepare_for_egress(prep)
                         .map_err(|CodecError::Malformed(reason)| {
@@ -146,7 +147,7 @@ pub trait TranslateCodec: OperationHandler {
                     crate::codec::proto_codec::with_reader(prep.ingress_protocol, |r| {
                         crate::codec::ir::drops::note_unmodelled_blocks(
                             r.grammar().request_blocks,
-                            v,
+                            doc.raw(),
                             crate::codec::ir::drops::UNMODELLED_REQUEST_BLOCK,
                         )
                     });
@@ -183,11 +184,14 @@ pub trait TranslateCodec: OperationHandler {
 
     /// Read the request facts the hook seam / lazy-body projects from: the one read through this
     /// codec's reader, projected to [`IrFacts`].
-    fn read_facts_value(&self, v: &Value) -> Result<Box<dyn IrFacts + Send + Sync>, IngressReject> {
-        Ok(self.read_request_value(v)?.facts())
+    fn read_facts_doc(
+        &self,
+        doc: Doc<'_>,
+    ) -> Result<Box<dyn IrFacts + Send + Sync>, IngressReject> {
+        Ok(self.read_request_doc(doc)?.facts())
     }
 
-    /// Byte-codec sibling of [`Self::read_facts_value`], for an opaque/multipart body whose caller
+    /// Byte-codec sibling of [`Self::read_facts_doc`], for an opaque/multipart body whose caller
     /// text is reachable only through the byte reader.
     fn read_facts(
         &self,
@@ -234,7 +238,7 @@ pub trait TranslateCodec: OperationHandler {
         elapsed_ms: Option<u64>,
         metrics: Option<crate::codec::cells::ResponseMetrics>,
 
-        ingress_request_body: Option<&Value>,
+        ingress_request_body: Option<Doc<'_>>,
 
         translate_cap: usize,
     ) -> Result<(Option<Billing>, TranslatedResponse), CodecError> {
@@ -243,10 +247,8 @@ pub trait TranslateCodec: OperationHandler {
                 let mut ir = self.read_response(host, bytes)?;
                 let usage = ir.billing();
                 ir.fill_response_model_if_absent(lane_model);
-                if let Some(body) =
-                    ingress_request_body.and_then(crate::codec::json::legacy::to_contract)
-                {
-                    ir.apply_request_echo(&body);
+                if let Some(doc) = ingress_request_body {
+                    ir.apply_request_echo_doc(doc);
                 }
                 if !same_protocol && ir.prepare_for_ingress(ingress_protocol, now).is_err() {
                     return Ok((usage, TranslatedResponse::Untranslatable));
@@ -294,13 +296,13 @@ pub(crate) fn write_response_ir(
     wants_stream: bool,
     elapsed_ms: Option<u64>,
     metrics: Option<crate::codec::cells::ResponseMetrics>,
-    ingress_request_body: Option<&Value>,
+    ingress_request_body: Option<Doc<'_>>,
     translate_cap: usize,
 ) -> (Option<Billing>, TranslatedResponse) {
     let usage = ir.billing();
     ir.fill_response_model_if_absent(lane_model);
-    if let Some(body) = ingress_request_body.and_then(crate::codec::json::legacy::to_contract) {
-        ir.apply_request_echo(&body);
+    if let Some(doc) = ingress_request_body {
+        ir.apply_request_echo_doc(doc);
     }
     ir.apply_translate_cap(translate_cap);
     if !same_protocol && ir.prepare_for_ingress(ingress_protocol, now).is_err() {

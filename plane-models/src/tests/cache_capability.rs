@@ -92,7 +92,7 @@ fn malformed_or_unknown_controls_never_silently_degrade() {
                 "responses",
                 "responses",
                 caps,
-                Some(&tree::shared(&body)),
+                Some(crate::codec::wire::document(&tree::bytes(&body)).expect("a JSON document")),
                 &[]
             )
             .is_err(),
@@ -112,7 +112,7 @@ fn malformed_or_unknown_controls_never_silently_degrade() {
                 "responses",
                 "responses",
                 caps,
-                Some(&tree::shared(&body)),
+                Some(crate::codec::wire::document(&tree::bytes(&body)).expect("a JSON document")),
                 &[]
             )
             .is_err(),
@@ -128,7 +128,7 @@ fn malformed_or_unknown_controls_never_silently_degrade() {
         "responses",
         "responses",
         caps,
-        Some(&tree::shared(&body)),
+        Some(crate::codec::wire::document(&tree::bytes(&body)).expect("a JSON document")),
         &[]
     )
     .is_ok());
@@ -137,7 +137,7 @@ fn malformed_or_unknown_controls_never_silently_degrade() {
         "responses",
         "responses",
         caps,
-        Some(&tree::shared(&body)),
+        Some(crate::codec::wire::document(&tree::bytes(&body)).expect("a JSON document")),
         &[]
     )
     .is_err());
@@ -146,7 +146,7 @@ fn malformed_or_unknown_controls_never_silently_degrade() {
         "responses",
         "openai",
         LaneCaps::NONE,
-        Some(&tree::shared(&schema)),
+        Some(crate::codec::wire::document(&tree::bytes(&schema)).expect("a JSON document")),
         &[]
     )
     .is_ok());
@@ -155,7 +155,7 @@ fn malformed_or_unknown_controls_never_silently_degrade() {
         "responses",
         "responses",
         LaneCaps::NONE,
-        Some(&tree::shared(&retention)),
+        Some(crate::codec::wire::document(&tree::bytes(&retention)).expect("a JSON document")),
         &[]
     )
     .is_ok());
@@ -165,7 +165,7 @@ fn malformed_or_unknown_controls_never_silently_degrade() {
         "responses",
         "openai",
         LaneCaps::NONE,
-        Some(&tree::shared(&retention)),
+        Some(crate::codec::wire::document(&tree::bytes(&retention)).expect("a JSON document")),
         &[]
     )
     .is_ok());

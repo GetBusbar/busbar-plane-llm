@@ -50,12 +50,6 @@ pub trait ArrayStreamFramer: Send {
 /// **THE 4TH NEUTRAL SEAM.** The per-PROTOCOL computed-codec facade
 pub trait DialectCodec: Send + Sync {
     fn probe_body(&self, host: &dyn CodecHost, model: &str) -> Vec<u8>;
-    fn apply_rewrite_to_ingress_body(
-        &self,
-        obj: &mut serde_json::Map<String, serde_json::Value>,
-        messages: &[serde_json::Value],
-        tools: &[serde_json::Value],
-    ) -> bool;
     fn recover_truncated_usage(
         &self,
         tail: &[u8],
@@ -73,7 +67,6 @@ pub trait DialectCodec: Send + Sync {
         kind: &str,
         message: &str,
     ) -> serde_json::Value;
-    fn requested_candidate_count(&self, body: &serde_json::Value) -> Option<u64>;
     fn write_response_exception(
         &self,
         host: &dyn CodecHost,
@@ -114,6 +107,16 @@ pub trait DialectCodec: Send + Sync {
     fn rewrite_model_if_needed(&self, body: &mut serde_json::Value, model: &str) -> bool;
     /// Reshape a path-base (URL-model) lane's body for this dialect (e.g. drop the body `model`,
     fn reshape_for_path_base(&self, body: &mut serde_json::Value) -> bool;
+
+    /// A2 request-body read seam ([`crate::codec::proto_codec::Doc`]). Apply a hook's rewrite reply to the caller's body of this dialect, the rewritten body written
+    /// into `out` ([`crate::codec::proto_codec::ProtocolWriter::rewrite_ingress_body_into`]).
+    fn rewrite_ingress_body_into(
+        &self,
+        body: crate::codec::proto_codec::Doc<'_>,
+        messages: Option<crate::codec::wire::Raw<'_>>,
+        tools: Option<crate::codec::wire::Raw<'_>>,
+        out: &mut Vec<u8>,
+    ) -> crate::codec::proto_codec::RewriteOutcome;
 }
 
 /// EVERYTHING CORE KNOWS ABOUT A PROTOCOL, declared once by the protocol itself.

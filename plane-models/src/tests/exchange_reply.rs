@@ -720,8 +720,7 @@ fn arrival(dialect: &'static str, stream: bool) -> Arrived {
         model: "p".to_string(),
         content_type: "application/json".to_string(),
         body: tree::bytes(&body).into(),
-        parsed: Some(tree::shared(&body)),
-        dom: Default::default(),
+        dom: crate::exchange::arrive::LazyDom::held(tree::shared(&body)),
         path: "/v1/chat/completions".to_string(),
         query: None,
         adhoc_provider: None,
@@ -1614,8 +1613,7 @@ mod rehomed_answers {
             model: "p".to_string(),
             content_type: "application/json".to_string(),
             body: tree::bytes(&request).into(),
-            parsed: Some(tree::shared(&request)),
-            dom: Default::default(),
+            dom: crate::exchange::arrive::LazyDom::held(tree::shared(&request)),
             path: String::new(),
             query: None,
             adhoc_provider: None,
@@ -3775,8 +3773,7 @@ fn a_responses_stream_that_fails_bills_no_tokens_and_agrees_with_its_buffered_tw
     let mut arrived = arrival("responses", true);
     arrived.path = "/v1/responses".to_string();
     let body = json!({"model": "p", "stream": true, "input": "hi"});
-    arrived.body = tree::bytes(&body).into();
-    arrived.parsed = Some(tree::shared(&body));
+    arrived.replace_body(tree::bytes(&body).into());
     let lane = lane("responses");
     let ctx = ReplyCtx {
         arrived: &arrived,
@@ -3808,8 +3805,7 @@ fn a_responses_stream_that_fails_bills_no_tokens_and_agrees_with_its_buffered_tw
         let mut a = arrival("responses", false);
         a.path = "/v1/responses".to_string();
         let body = json!({"model": "p", "input": "hi"});
-        a.body = tree::bytes(&body).into();
-        a.parsed = Some(tree::shared(&body));
+        a.replace_body(tree::bytes(&body).into());
         a
     };
     let ctx = ReplyCtx {
@@ -3837,8 +3833,7 @@ fn a_responses_streams_top_level_error_event_fails_the_exchange_without_changing
     let mut arrived = arrival("responses", true);
     arrived.path = "/v1/responses".to_string();
     let body = json!({"model": "p", "stream": true, "input": "hi"});
-    arrived.body = tree::bytes(&body).into();
-    arrived.parsed = Some(tree::shared(&body));
+    arrived.replace_body(tree::bytes(&body).into());
     let lane = lane("responses");
     let ctx = ReplyCtx {
         arrived: &arrived,
@@ -3916,8 +3911,9 @@ mod rehomed_metering {
             model: "p".to_string(),
             content_type: "application/json".to_string(),
             body: request.as_ref().map(tree::bytes).unwrap_or_default().into(),
-            parsed: request.as_ref().map(tree::shared),
-            dom: Default::default(),
+            dom: request.as_ref().map_or_else(Default::default, |request| {
+                crate::exchange::arrive::LazyDom::held(tree::shared(request))
+            }),
             path: String::new(),
             query: None,
             adhoc_provider: None,
@@ -6072,8 +6068,7 @@ fn failed_responses_preserve_same_dialect_refunds_and_cross_dialect_reported_wor
         let mut arrived = arrival(ingress, false);
         if ingress == "responses" {
             arrived.path = "/v1/responses".into();
-            arrived.parsed = Some(tree::shared(&json!({"model":"p","input":"hi"})));
-            arrived.body = tree::bytes(arrived.json().unwrap()).into();
+            arrived.replace_body(tree::bytes(&json!({"model":"p","input":"hi"})).into());
         }
         let lane = lane("responses");
         let reply_ctx = ReplyCtx {
@@ -6314,8 +6309,7 @@ mod stream_identity {
                 "messages": [{"role": "user", "content": "hi"}]}),
         };
         let mut arrived = arrival(dialect, true);
-        arrived.body = tree::bytes(&body).into();
-        arrived.parsed = Some(tree::shared(&body));
+        arrived.replace_body(tree::bytes(&body).into());
         arrived.path = match dialect {
             "anthropic" => "/v1/messages",
             "responses" => "/v1/responses",

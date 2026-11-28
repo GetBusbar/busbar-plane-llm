@@ -233,6 +233,16 @@ impl StreamTranslate {
         self.ingress.writer().set_request_echo(ingress_request_body);
     }
 
+    /// [`Self::set_request_echo`] over the caller's checked document (A2 request-body read seam).
+    pub fn set_request_echo_doc(
+        &mut self,
+        ingress_request_body: crate::codec::proto_codec::Doc<'_>,
+    ) {
+        self.ingress
+            .writer()
+            .set_request_echo_doc(ingress_request_body);
+    }
+
     /// Hand a cross-protocol stream the model it reports when the far end names none (the name the
     /// caller sent), and forward it to the ingress writer. Fill-only: a `MessageStart` model the far
     /// end reports passes through unchanged. A no-op on a same-protocol stream, which stays

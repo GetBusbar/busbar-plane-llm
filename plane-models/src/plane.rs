@@ -623,11 +623,11 @@ impl Llm {
         }
         if req.flags & plane::RQ_AFFINITY != 0 {
             if let Some(key) = handler
-                .zip(arrived.json())
+                .zip(arrived.intent_view())
                 .and_then(|(h, body)| h.body_affinity_key(body))
                 .filter(|key| !key.is_empty() && key.len() <= 256)
             {
-                out.put_fact_text(plane::W_STICKY, key)?;
+                out.put_fact_text(plane::W_STICKY, &key)?;
             }
         }
         if req.flags & plane::RQ_PROJECT != 0 {

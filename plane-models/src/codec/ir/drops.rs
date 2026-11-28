@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use crate::codec::diagnostics::Diagnostic;
+use crate::codec::wire::{Json, Kind};
 use serde_json::{Map, Value};
 
 /// Which way a TRANSLATE attempt runs.
@@ -742,35 +743,48 @@ pub struct Blocks {
 impl Blocks {
     /// The kind of `block` the reader does not model (`""` for a tagged block that names no kind);
     /// `None` when it models it, or when `block` is not an object at all (wrong-typed input the
-    /// reader refuses in its own error envelope).
-    fn unmodelled_kind<'v>(&self, block: &'v Value) -> Option<&'v str> {
-        let obj = block.as_object()?;
+    /// reader refuses in its own error envelope). A keyed block's kind is its least member name
+    /// that is no companion (the first a tree held, in name order).
+    fn unmodelled_kind<'a, J: Json<'a>>(&self, block: J) -> Option<Cow<'a, str>> {
+        if block.kind() != Kind::Object {
+            return None;
+        }
         match self.tag {
-            Some(tag) => match obj.get(tag).and_then(Value::as_str) {
-                Some(kind) if self.modelled.contains(&kind) => None,
+            Some(tag) => match block.member(tag).and_then(J::text) {
+                Some(kind) if self.modelled.contains(&kind.as_ref()) => None,
                 Some(kind) => Some(kind),
-                None => Some(""),
+                None => Some(Cow::Borrowed("")),
             },
             None => {
-                if obj.keys().any(|k| self.modelled.contains(&k.as_str())) {
-                    return None;
+                let mut modelled = false;
+                let mut least: Option<Cow<'a, str>> = None;
+                block.members(|key, _| {
+                    if self.modelled.contains(&key.as_ref()) {
+                        modelled = true;
+                    } else if !self.companions.contains(&key.as_ref())
+                        && least.as_ref().is_none_or(|least| key < *least)
+                    {
+                        least = Some(key);
+                    }
+                });
+                if modelled {
+                    None
+                } else {
+                    least
                 }
-                obj.keys()
-                    .map(String::as_str)
-                    .find(|k| !self.companions.contains(k))
             }
         }
     }
 
     /// Whether the reader models `block`.
-    pub fn models(&self, block: &Value) -> bool {
+    pub fn models<'a, J: Json<'a>>(&self, block: J) -> bool {
         self.unmodelled_kind(block).is_none()
     }
 
     /// The notation-A path of every block kind in `body` the reader does not model, each once, in
     /// the order met: `messages[].content[].type=document`, or `contents[].parts[].toolCall` for a
     /// keyed block.
-    pub fn unmodelled(&self, body: &Value) -> Vec<String> {
+    pub fn unmodelled<'a, J: Json<'a>>(&self, body: J) -> Vec<String> {
         let at = self.at.join(".");
         let mut out = Paths::default();
         visit(body, self.at, &mut |block| {
@@ -779,8 +793,8 @@ impl Blocks {
                     Some(_) if kind.is_empty() => {
                         out.push(&at);
                     }
-                    Some(tag) => out.push_parts(&[&at, ".", tag, "=", kind]),
-                    None => out.push_parts(&[&at, ".", kind]),
+                    Some(tag) => out.push_parts(&[&at, ".", tag, "=", &kind]),
+                    None => out.push_parts(&[&at, ".", &kind]),
                 }
             }
             !out.full
@@ -790,20 +804,20 @@ impl Blocks {
 }
 
 /// Visit matching blocks without retaining an input-sized intermediate collection.
-fn visit(v: &Value, at: &[&str], f: &mut impl FnMut(&Value) -> bool) -> bool {
+fn visit<'a, J: Json<'a>>(v: J, at: &[&str], f: &mut impl FnMut(J) -> bool) -> bool {
     let Some((step, rest)) = at.split_first() else {
         return f(v);
     };
     match step.strip_suffix("[]") {
         Some(key) => {
-            for item in v.get(key).and_then(Value::as_array).into_iter().flatten() {
+            for item in v.member(key).into_iter().flat_map(J::elems) {
                 if !visit(item, rest, f) {
                     return false;
                 }
             }
         }
         None => {
-            if let Some(inner) = v.get(*step) {
+            if let Some(inner) = v.member(step) {
                 return visit(inner, rest, f);
             }
         }
@@ -824,7 +838,7 @@ pub const UNMODELLED_ANSWER_BLOCK: &str =
      place). Route the request to a same-protocol lane if the block is load-bearing";
 
 /// Drop, on the open attempt, every block of `body` that `grammar` does not model, with `message`.
-pub fn note_unmodelled_blocks(grammar: &[Blocks], body: &Value, message: &'static str) {
+pub fn note_unmodelled_blocks<'a, J: Json<'a>>(grammar: &[Blocks], body: J, message: &'static str) {
     for path in grammar.iter().flat_map(|g| g.unmodelled(body)) {
         note(Dropped::new(
             path,

@@ -83,19 +83,32 @@ fn grammar(name: &str) -> &'static Projection {
     crate::codec::decl_of(name).map_or(&MESSAGES, |d| &d.projection)
 }
 
-pub(crate) fn max_tokens_for(v: &Value, dialect: &str) -> Option<u32> {
+/// The caller's output cap, saturated, read off the request (its checked document, or a tree).
+pub(crate) fn max_tokens_for<'a, J: crate::codec::wire::Json<'a>>(
+    v: J,
+    dialect: &str,
+) -> Option<u32> {
     let grammar = grammar(dialect);
-    v.get(grammar.cap)
-        .filter(|value| !value.is_null())
-        .or_else(|| grammar.alternate_cap.and_then(|key| v.get(key)))
-        .and_then(Value::as_u64)
+    v.member(grammar.cap)
+        .filter(|value| value.kind() != crate::codec::wire::Kind::Null)
+        .or_else(|| grammar.alternate_cap.and_then(|key| v.member(key)))
+        .and_then(J::as_u64)
         .or_else(|| {
             grammar
                 .nested_cap
-                .and_then(|p| v.pointer(p))
-                .and_then(Value::as_u64)
+                .and_then(|p| pointer(v, p))
+                .and_then(J::as_u64)
         })
         .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+/// The member a JSON pointer of plain object member names (`/a/b`) names.
+fn pointer<'a, J: crate::codec::wire::Json<'a>>(v: J, path: &str) -> Option<J> {
+    let mut at = v;
+    for key in path.split('/').skip(1) {
+        at = at.member(key)?;
+    }
+    Some(at)
 }
 
 /// What the raw body shows a hook.
@@ -409,4 +422,21 @@ pub(crate) fn raw_view(v: &Value, dialect: &str) -> RawView {
         turns,
         end_user: body_end_user(v),
     }
+}
+
+/// [`raw_view`] of the caller's checked document, over its shared bridge tree (the projection a hook
+/// is shown when the operation's reader refuses the body; `None` or a body that is no object: the
+/// empty view).
+#[cold]
+#[inline(never)]
+pub(crate) fn raw_view_doc(
+    doc: Option<crate::codec::proto_codec::Doc<'_>>,
+    dialect: &str,
+) -> RawView {
+    let null = Value::Null;
+    let v = doc
+        .and_then(crate::codec::proto_codec::Doc::tree)
+        .filter(|v| v.is_object())
+        .unwrap_or(&null);
+    raw_view(v, dialect)
 }

@@ -534,9 +534,9 @@ impl Reply {
                 // request members into frames it writes itself (Responses) reads the caller's tree.
                 request: if ingress != egress || ingress == crate::codec::registry::PROTO_RESPONSES
                 {
-                    ctx.arrived.json()
+                    ctx.arrived.doc()
                 } else {
-                    ctx.arrived.parsed.as_ref()
+                    None
                 },
                 handler: op,
                 meter: true,
@@ -1230,7 +1230,12 @@ fn whole_piece<'a>(
         })
         .flatten()
         .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        .map(|format| serde_json::json!({"response_format":format.trim()}));
+        .map(|format| {
+            let mut echo = br#"{"response_format":"#.to_vec();
+            crate::codec::wire::put_str(&mut echo, format.trim());
+            echo.push(b'}');
+            crate::codec::proto_codec::DocBuf::new(echo)
+        });
     let mut w = whole::translate(
         host,
         &whole::WholeCtx {
@@ -1244,7 +1249,11 @@ fn whole_piece<'a>(
             },
             wants_stream: ctx.intent.wants_stream,
             json_array: json_array(ctx),
-            request: ctx.arrived.json().or(multipart_echo.as_ref()),
+            request: ctx.arrived.doc().or_else(|| {
+                multipart_echo
+                    .as_ref()
+                    .and_then(crate::codec::proto_codec::DocBuf::doc)
+            }),
             now_s: at.now_s,
             elapsed_ms: at.elapsed_ms,
             translate_cap: ctx.translate_cap,

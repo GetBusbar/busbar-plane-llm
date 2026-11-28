@@ -795,14 +795,18 @@ impl OperationHandler for ChatOperation {
     fn taps_usage(&self) -> bool {
         true
     }
-    fn wants_stream(&self, body: &Value) -> bool {
-        body.get("stream")
-            .and_then(|s| s.as_bool())
+    fn wants_stream(&self, body: crate::codec::wire::Raw<'_>) -> bool {
+        body.member("stream")
+            .and_then(crate::codec::wire::Raw::as_bool)
             .unwrap_or(false)
     }
-    fn body_affinity_key<'a>(&self, body: &'a Value) -> Option<&'a str> {
-        body.get("system")
-            .and_then(|s| s.as_str())
+    fn body_affinity_key<'a>(
+        &self,
+        body: crate::codec::wire::Raw<'a>,
+    ) -> Option<std::borrow::Cow<'a, str>> {
+        use crate::codec::wire::Json as _;
+        body.member("system")
+            .and_then(|s| s.text())
             .filter(|s| !s.is_empty())
     }
     fn extract_usage(
@@ -841,6 +845,18 @@ impl OperationHandler for ChatOperation {
             .ok_or_else(|| IngressReject::BadRequest(unknown_protocol(self.0)))?;
         p.reader()
             .read_request(v)
+            .map(|r| Box::new(ChatReqHandle(r, Default::default())) as Box<dyn IrHandle>)
+            .map_err(|e| IngressReject::BadRequest(debug_text(&e)))
+    }
+    fn read_request_doc(
+        &self,
+        doc: crate::codec::proto_codec::Doc<'_>,
+    ) -> Result<Box<dyn IrHandle>, IngressReject> {
+        let p = self
+            .proto()
+            .ok_or_else(|| IngressReject::BadRequest(unknown_protocol(self.0)))?;
+        p.reader()
+            .read_request_doc(doc)
             .map(|r| Box::new(ChatReqHandle(r, Default::default())) as Box<dyn IrHandle>)
             .map_err(|e| IngressReject::BadRequest(debug_text(&e)))
     }

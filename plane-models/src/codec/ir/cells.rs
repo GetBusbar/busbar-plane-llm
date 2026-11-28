@@ -20,6 +20,8 @@
     )
 )]
 
+use crate::codec::proto_codec::Doc;
+use crate::codec::wire::Raw;
 pub use crate::sdk::codec::{CodecError, TRANSLATE_BODY_MAX_BYTES_DEFAULT};
 pub use crate::sdk::codec::{
     CodecHost, EgressShape, EgressWire, ResponseMetrics, TranslatedResponse, UsageTapFault,
@@ -29,6 +31,7 @@ use crate::sdk::ir::handle::IrHandle;
 use crate::sdk::operation::OpVerb;
 use busbar_plugin_sdk::billing::{Billing, TokenUsage};
 use serde_json::Value;
+use std::borrow::Cow;
 
 /// What routing hands a request handler so it can render the upstream URL path. RESOLVED PRIMITIVES
 pub struct EgressCtx<'a> {
@@ -69,12 +72,13 @@ pub trait OperationHandler: Send + Sync {
     fn taps_usage(&self) -> bool {
         false
     }
-    /// The caller's stream intent, from the parsed ingress body. Chat reads the body's top-level
-    fn wants_stream(&self, _body: &Value) -> bool {
+    /// The caller's stream intent, read off the caller's checked document. Chat reads its top-level
+    fn wants_stream(&self, _body: Raw<'_>) -> bool {
         false
     }
-    /// A body-derived session-affinity key (used only when no affinity header is present). Chat uses
-    fn body_affinity_key<'a>(&self, _body: &'a Value) -> Option<&'a str> {
+    /// A body-derived session-affinity key (used only when no affinity header is present), read off
+    /// the caller's checked document. Chat uses
+    fn body_affinity_key<'a>(&self, _body: Raw<'a>) -> Option<Cow<'a, str>> {
         None
     }
     /// Extract billable usage from a complete same-protocol non-stream 2xx body (called once at stream
@@ -121,6 +125,15 @@ pub trait OperationHandler: Send + Sync {
     fn read_request_value(&self, v: &Value) -> Result<Box<dyn IrHandle>, IngressReject> {
         let bytes = serde_json::to_vec(v).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
         self.read_request(&bytes, crate::codec::protocol::APPLICATION_JSON)
+    }
+    /// Read the caller's checked document into this operation's IR (A2 request-body read seam). The
+    /// default bridges to [`Self::read_request_value`] over the document's shared tree (read once,
+    /// kept); an operation that reads the document where it lies overrides it.
+    fn read_request_doc(&self, doc: Doc<'_>) -> Result<Box<dyn IrHandle>, IngressReject> {
+        match doc.tree() {
+            Some(tree) => self.read_request_value(tree),
+            None => Err(IngressReject::BadRequest(String::new())),
+        }
     }
     /// Value-level codec bridge (response).
     fn read_response_value(

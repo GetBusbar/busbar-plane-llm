@@ -59,6 +59,14 @@ impl OperationHandler for CountTokens {
     ) -> Result<Box<dyn IrHandle>, IngressReject> {
         CHAT.read_request(body, content_type)
     }
+    /// The caller's document is a Messages body: read where it lies by the chat reader's byte read,
+    /// no tree built.
+    fn read_request_doc(
+        &self,
+        doc: crate::codec::proto_codec::Doc<'_>,
+    ) -> Result<Box<dyn IrHandle>, IngressReject> {
+        CHAT.read_request(doc.raw().bytes(), crate::codec::protocol::APPLICATION_JSON)
+    }
     fn read_response(
         &self,
         _host: &dyn CodecHost,

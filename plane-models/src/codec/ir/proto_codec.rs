@@ -552,6 +552,193 @@ impl<'a> AnswerDoc<'a> {
     }
 }
 
+// ---- A2 request-body read seam: the caller's checked document and the one lazily shared bridge
+// tree beside it. Every reader of the caller's request takes a [`Doc`]; the tree methods it bridges
+// to stay until every reader reads the document natively (#13 F4 Stage C deletes them). ----
+
+/// The caller's request body as a checked document: the bytes as they lie (always the
+/// authoritative document), read natively through [`crate::codec::wire::Json`], and beside them
+/// the one bridge tree a not-yet-native reader asks for, read on first need and kept, so the body
+/// is parsed into a tree at most once however many readers bridge (none, once every reader is
+/// native).
+#[derive(Clone, Copy)]
+pub struct Doc<'a> {
+    raw: crate::codec::wire::Raw<'a>,
+    tree: &'a std::sync::OnceLock<Option<serde_json::Value>>,
+}
+
+impl<'a> Doc<'a> {
+    /// The document `raw` (checked: [`crate::codec::wire::document`], or a body the arrival's scan
+    /// accepted), its bridge tree kept in `tree` once read (a tree already there is the one read).
+    #[must_use]
+    pub const fn new(
+        raw: crate::codec::wire::Raw<'a>,
+        tree: &'a std::sync::OnceLock<Option<serde_json::Value>>,
+    ) -> Self {
+        Self { raw, tree }
+    }
+
+    /// The document where it lies.
+    #[must_use]
+    pub const fn raw(self) -> crate::codec::wire::Raw<'a> {
+        self.raw
+    }
+
+    /// BRIDGE ONLY: the document as the plane's request tree, read by the door's own tree reader
+    /// (`legacy::parse`) on the first ask and kept for every later one. `None` when that reader
+    /// refuses it (a checked document never is).
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn tree(self) -> Option<&'a serde_json::Value> {
+        let raw = self.raw;
+        self.tree
+            .get_or_init(|| {
+                crate::exchange::arrive::counted_dom();
+                crate::codec::json::legacy::parse(raw.bytes()).ok()
+            })
+            .as_ref()
+    }
+}
+
+impl core::fmt::Debug for Doc<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.raw.fmt(f)
+    }
+}
+
+/// An owned request document and its bridge tree: a document the plane writes itself (a
+/// multipart field echoed as JSON), or a test's.
+#[derive(Debug, Default)]
+pub struct DocBuf {
+    bytes: Vec<u8>,
+    tree: std::sync::OnceLock<Option<serde_json::Value>>,
+}
+
+impl DocBuf {
+    /// `bytes` held as a document, its tree read on first need.
+    #[must_use]
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            tree: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Test-only: the document of `tree` as the plane writes it, `tree` itself kept as its bridge
+    /// tree (so a bridging reader reads exactly the tree the test built).
+    #[cfg(test)]
+    #[must_use]
+    pub fn of_tree(tree: &serde_json::Value) -> Self {
+        Self {
+            bytes: crate::codec::json::legacy::to_vec(tree).unwrap_or_default(),
+            tree: std::sync::OnceLock::from(Some(tree.clone())),
+        }
+    }
+
+    /// The document; `None` when the bytes are not one JSON document within the plane's bounds.
+    #[must_use]
+    pub fn doc(&self) -> Option<Doc<'_>> {
+        crate::codec::wire::document(&self.bytes)
+            .ok()
+            .map(|raw| Doc::new(raw, &self.tree))
+    }
+}
+
+/// The checked document of `bytes` read with the acceptance of the serde reader a caller read them
+/// with before (`serde_json::from_slice`, its recursion limit [`SERDE_DEFAULT_DEPTH`] included), so a
+/// reader moved onto the document refuses exactly what it refused: `None` for bytes that reader
+/// refuses. Builds no tree.
+#[must_use]
+pub fn serde_document(bytes: &[u8]) -> Option<crate::codec::wire::Raw<'_>> {
+    if busbar_plugin_sdk::json::exceeds_max_depth(bytes, SERDE_DEFAULT_DEPTH)
+        || !crate::exchange::arrive::scan::valid(bytes)
+    {
+        return None;
+    }
+    crate::codec::wire::Raw::checked(bytes)
+}
+
+/// What a writer's hook rewrite did to the caller's body
+/// ([`ProtocolWriter::rewrite_ingress_body_into`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RewriteOutcome {
+    /// The rewrite has nowhere to go in this body; the body is untouched.
+    Refused,
+    /// The rewrite applies and leaves every member as it was; nothing was written.
+    Unchanged,
+    /// The rewritten body was written into the buffer.
+    Written,
+}
+
+/// The tree bridge of a hook rewrite (the default of
+/// [`ProtocolWriter::rewrite_ingress_body_into`]): the body's
+/// shared tree and the reply's `messages`/`tools` read as trees, `apply` edits the body's members
+/// in place, and every member it changed or removed is spliced into the caller's bytes in `out`
+/// (the members it left alone keep their bytes).
+#[cold]
+#[inline(never)]
+pub fn rewrite_by_tree(
+    body: Doc<'_>,
+    messages: Option<crate::codec::wire::Raw<'_>>,
+    tools: Option<crate::codec::wire::Raw<'_>>,
+    out: &mut Vec<u8>,
+    apply: impl FnOnce(
+        &mut serde_json::Map<String, serde_json::Value>,
+        &[serde_json::Value],
+        &[serde_json::Value],
+    ) -> bool,
+) -> RewriteOutcome {
+    use busbar_plugin_sdk::spans;
+    let list = |items: Option<crate::codec::wire::Raw<'_>>| match items {
+        Some(items) if items.is_array() => {
+            serde_json::from_slice::<Vec<serde_json::Value>>(items.bytes()).ok()
+        }
+        _ => Some(Vec::new()),
+    };
+    let (Some(messages), Some(tools)) = (list(messages), list(tools)) else {
+        return RewriteOutcome::Refused;
+    };
+    let Some(before) = body.tree().and_then(serde_json::Value::as_object) else {
+        return RewriteOutcome::Refused;
+    };
+    let mut obj = before.clone();
+    if !apply(&mut obj, &messages, &tools) {
+        return RewriteOutcome::Refused;
+    }
+    let mut set = Vec::new();
+    for (key, value) in &obj {
+        if before.get(key) != Some(value) {
+            match crate::codec::json::legacy::to_vec(value) {
+                Ok(bytes) => set.push((key.as_str(), bytes)),
+                Err(_) => return RewriteOutcome::Refused,
+            }
+        }
+    }
+    let mut edits: Vec<spans::Edit<'_>> = set
+        .into_iter()
+        .map(|(key, bytes)| spans::Edit::Set(key, bytes.into()))
+        .collect();
+    edits.extend(
+        before
+            .keys()
+            .filter(|key| !obj.contains_key(key.as_str()))
+            .map(|key| spans::Edit::Remove(key.as_str())),
+    );
+    if edits.is_empty() {
+        return RewriteOutcome::Unchanged;
+    }
+    match spans::apply_top(body.raw().bytes(), &edits) {
+        Some(written) => {
+            *out = written;
+            RewriteOutcome::Written
+        }
+        None => RewriteOutcome::Refused,
+    }
+}
+
+// ---- end of the A2 request-body read seam block ----
+
 /// ProtocolReader extracts signals from wire responses (Stage 1a + 1b): provider-specific
 /// normalizers that feed the breaker's Stage 2 classifier.
 pub trait ProtocolReader: Send + Sync {
@@ -598,6 +785,21 @@ pub trait ProtocolReader: Send + Sync {
     fn read_request_body(&self, body: &[u8]) -> Result<crate::codec::ir::IrRequest, BodyRefused> {
         let tree: serde_json::Value = serde_json::from_slice(body).map_err(BodyRefused::Tree)?;
         self.read_request(&tree).map_err(BodyRefused::Ir)
+    }
+
+    // ---- A2 request-body read seam (see [`Doc`]) ----
+
+    /// Read an IR request from the caller's checked document. The default bridges to
+    /// [`Self::read_request`] over the document's shared tree (read once, kept); a reader that
+    /// reads the document where it lies overrides it.
+    ///
+    /// # Errors
+    /// As [`Self::read_request`].
+    fn read_request_doc(&self, doc: Doc<'_>) -> Result<crate::codec::ir::IrRequest, IrError> {
+        match doc.tree() {
+            Some(tree) => self.read_request(tree),
+            None => Err(crate::codec::dialect::ir_parse_error()),
+        }
     }
 
     /// Recover neutral token totals from the original prefix of a non-stream response cut by its
@@ -1319,6 +1521,34 @@ pub trait ProtocolWriter: Send + Sync {
     /// `metadata`, `tool_choice`, `parallel_tool_calls`, `tools`).
     fn set_request_echo(&self, _ingress_request_body: &serde_json::Value) {}
 
+    // ---- A2 request-body read seam (see [`Doc`]): the request-body readers over the caller's
+    // checked document. Each default bridges to its tree method over the document's shared tree;
+    // a writer that reads the document where it lies overrides it. ----
+
+    /// [`Self::set_request_echo`] over the caller's checked document.
+    fn set_request_echo_doc(&self, ingress_request_body: Doc<'_>) {
+        if let Some(tree) = ingress_request_body.tree() {
+            self.set_request_echo(tree);
+        }
+    }
+
+    /// Apply a hook's rewrite reply (its `messages` and `tools`, each an array or absent) to the
+    /// caller's body of this dialect, the rewritten body written into `out`. The default bridges to
+    /// [`Self::apply_rewrite_to_ingress_body`] over the body's shared tree ([`rewrite_by_tree`]).
+    fn rewrite_ingress_body_into(
+        &self,
+        body: Doc<'_>,
+        messages: Option<crate::codec::wire::Raw<'_>>,
+        tools: Option<crate::codec::wire::Raw<'_>>,
+        out: &mut Vec<u8>,
+    ) -> RewriteOutcome {
+        rewrite_by_tree(body, messages, tools, out, |obj, messages, tools| {
+            self.apply_rewrite_to_ingress_body(obj, messages, tools)
+        })
+    }
+
+    // ---- end of the A2 request-body readers ----
+
     /// Hand this writer the model a cross-protocol stream reports when the far end names none (the
     /// name the caller sent), for a writer that names the model on frames written before any
     /// `MessageStart` (OpenAI Responses `response.failed`). A model the far end reports wins.
@@ -1695,17 +1925,6 @@ impl DialectCodec for DialectRef {
     fn probe_body(&self, host: &dyn crate::codec::cells::CodecHost, model: &str) -> Vec<u8> {
         with_writer(self.0, |w| w.probe_body(host, model)).unwrap_or_default()
     }
-    fn apply_rewrite_to_ingress_body(
-        &self,
-        obj: &mut serde_json::Map<String, serde_json::Value>,
-        messages: &[serde_json::Value],
-        tools: &[serde_json::Value],
-    ) -> bool {
-        with_writer(self.0, |w| {
-            w.apply_rewrite_to_ingress_body(obj, messages, tools)
-        })
-        .unwrap_or(false)
-    }
     fn recover_truncated_usage(
         &self,
         tail: &[u8],
@@ -1731,9 +1950,6 @@ impl DialectCodec for DialectRef {
         message: &str,
     ) -> serde_json::Value {
         with_writer(self.0, |w| w.write_error(host, status, kind, message)).unwrap_or_default()
-    }
-    fn requested_candidate_count(&self, body: &serde_json::Value) -> Option<u64> {
-        with_writer(self.0, |w| w.requested_candidate_count(body)).flatten()
     }
     fn write_response_exception(
         &self,
@@ -1805,6 +2021,19 @@ impl DialectCodec for DialectRef {
     }
     fn reshape_for_path_base(&self, body: &mut serde_json::Value) -> bool {
         with_writer(self.0, |w| w.reshape_for_path_base(body)).unwrap_or(false)
+    }
+    // A2 request-body read seam forwarder.
+    fn rewrite_ingress_body_into(
+        &self,
+        body: Doc<'_>,
+        messages: Option<crate::codec::wire::Raw<'_>>,
+        tools: Option<crate::codec::wire::Raw<'_>>,
+        out: &mut Vec<u8>,
+    ) -> RewriteOutcome {
+        with_writer(self.0, |w| {
+            w.rewrite_ingress_body_into(body, messages, tools, out)
+        })
+        .unwrap_or(RewriteOutcome::Refused)
     }
 }
 

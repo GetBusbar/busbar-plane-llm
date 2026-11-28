@@ -68,6 +68,15 @@ impl<'a> Raw<'a> {
         Self(bytes)
     }
 
+    /// The one value of a body another check already accepted as one JSON document within the
+    /// plane's bounds (the arrival's scan, `exchange::arrive::scan::valid`), outer whitespace
+    /// removed. Reads no byte twice and checks nothing again; `None` when there is no value.
+    pub(crate) fn checked(bytes: &'a [u8]) -> Option<Self> {
+        let start = past_ws(bytes, 0);
+        let end = value_end(bytes, start)?;
+        bytes.get(start..end).map(Raw)
+    }
+
     /// The value's bytes, as spelled.
     #[must_use]
     pub const fn bytes(self) -> &'a [u8] {
