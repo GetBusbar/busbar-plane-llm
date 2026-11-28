@@ -2069,6 +2069,43 @@ impl IrCustomTool {
         })
     }
 
+    /// [`Self::read_members`] over the caller's member where it lies (or any JSON view of it).
+    pub fn read_json<'a, J: crate::codec::ir::JsonBridge<'a>>(
+        obj: J,
+        extra_ok: &[&str],
+    ) -> Option<Self> {
+        use crate::codec::wire::Kind;
+        if obj.kind() != Kind::Object {
+            return None;
+        }
+        let mut foreign = false;
+        let _ = obj.members(|key, _| {
+            foreign |= !["name", "description", "format"].contains(&key.as_ref())
+                && !extra_ok.contains(&key.as_ref());
+        });
+        if foreign {
+            return None;
+        }
+        let name = obj.member("name")?.string().filter(|n| !n.is_empty())?;
+        let description = match obj.member("description") {
+            None => None,
+            Some(d) if d.kind() == Kind::Null => None,
+            Some(d) => Some(d.string()?),
+        };
+        let format = obj
+            .member("format")
+            .filter(|f| f.kind() != Kind::Null)
+            .map(|f| {
+                f.capture_json(&mut crate::codec::wire::Scratch::default())
+                    .unwrap_or_else(crate::codec::json::RawJson::null)
+            });
+        Some(IrCustomTool {
+            name,
+            description,
+            format,
+        })
+    }
+
     /// The members as a JSON object (`name`, then `description` / `format` when set).
     pub fn write_members(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut out = serde_json::Map::new();

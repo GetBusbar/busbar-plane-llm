@@ -28,6 +28,92 @@ use crate::codec::keys;
 /// The `tool_choice.type` of a Chat allowed-tools subset.
 pub(super) const TOOL_CHOICE_ALLOWED_TOOLS: &str = "allowed_tools";
 
+/// IR-10: the allowed-tools subset of `tool_choice`, then the `tool_choice` fidelity park, read off
+/// the caller's member where it lies.
+pub(super) fn read_tool_choice_slots(
+    tool_choice: Option<crate::codec::wire::Raw<'_>>,
+    ir: &mut IrRequest,
+) {
+    let Some(raw) = tool_choice else {
+        return;
+    };
+    if let Some((names, mode)) = read_allowed_tools(raw) {
+        ir.allowed_tools = Some(names);
+        ir.tool_choice = Some(mode);
+    }
+    // The caller's member crosses as the writer would spell it, or it is parked verbatim.
+    let mut mine = Vec::new();
+    if has_tool_choice(ir) {
+        write_tool_choice_into(ir, &mut mine);
+    }
+    let crosses = crate::codec::wire::document(&mine).is_ok_and(|written| written.same(raw));
+    if !crosses {
+        super::cold::park_tool_choice(ir, raw);
+    }
+}
+
+/// OAI-09: a Chat `{"type":"custom","custom":{name, description?, format?}}`
+pub(super) fn read_custom_tool(tool: crate::codec::wire::Raw<'_>) -> Option<IrHostedTool> {
+    if !tool.is_object()
+        || tool
+            .member(keys::TYPE)
+            .is_none_or(|t| !is_text(t, keys::CUSTOM))
+    {
+        return None;
+    }
+    let mut foreign = false;
+    let _ = tool.each_member(&mut crate::codec::wire::Scratch::default(), |key, _, _| {
+        foreign |= !key.is(keys::TYPE) && !key.is(keys::CUSTOM);
+        !foreign
+    });
+    if foreign {
+        return None;
+    }
+    crate::codec::ir::IrCustomTool::read_json(tool.member(keys::CUSTOM)?, &[])
+        .map(IrHostedTool::Custom)
+}
+/// Whether `v` is the string `want`.
+fn is_text(v: crate::codec::wire::Raw<'_>, want: &str) -> bool {
+    v.str().is_some_and(|s| s.is(want))
+}
+
+/// Chat `tool_choice:{type:"allowed_tools", allowed_tools:{mode, tools:[{type:"function",
+/// function:{name}}]}}` → (the FUNCTION tool names, the directive).
+fn read_allowed_tools(v: crate::codec::wire::Raw<'_>) -> Option<(Vec<String>, IrToolChoice)> {
+    if v.member(keys::TYPE)
+        .is_none_or(|t| !is_text(t, TOOL_CHOICE_ALLOWED_TOOLS))
+    {
+        return None;
+    }
+    let at = v.member(TOOL_CHOICE_ALLOWED_TOOLS)?;
+    let mode = at.member(keys::MODE)?;
+    let mode = if is_text(mode, keys::AUTO) {
+        IrToolChoice::Auto
+    } else if is_text(mode, keys::REQUIRED) {
+        IrToolChoice::Required
+    } else {
+        return None;
+    };
+    let tools = at.member(keys::TOOLS).filter(|t| t.is_array())?;
+    let mut names = Vec::new();
+    for tool in tools.elems() {
+        if tool
+            .member(keys::TYPE)
+            .is_none_or(|t| !is_text(t, super::TOOL_TYPE_FUNCTION))
+        {
+            continue;
+        }
+        if let Some(name) = tool
+            .member(keys::FUNCTION)
+            .and_then(|f| f.member(keys::NAME))
+            .and_then(|n| n.str())
+        {
+            names.push(name.decode());
+        }
+    }
+    (!names.is_empty()).then_some((names, mode))
+}
+
 /// Whether the IR carries a custom tool (a Chat `tools[]` entry of its own).
 pub(super) fn has_custom_tools(req: &IrRequest) -> bool {
     req.hosted_tools

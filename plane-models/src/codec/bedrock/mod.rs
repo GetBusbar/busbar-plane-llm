@@ -1918,6 +1918,35 @@ enum BedrockStreamFraming {
     Finished,
 }
 
+/// `data` (one JSON object) with its `metrics.latencyMs` stated, written onto `out`: `false` (nothing
+/// written) when the far end stated an integer one or `data` is not an object, so the caller sends
+/// `data` as it is. Every other member is kept where it lies; `metrics` is written in key order.
+pub(crate) fn write_latency_over(data: &[u8], elapsed_ms: Option<u64>, out: &mut Vec<u8>) -> bool {
+    let Ok(frame) = wire::document(data) else {
+        return false;
+    };
+    if !frame.is_object()
+        || frame
+            .member(FIELD_METRICS)
+            .and_then(|m| m.member(FIELD_LATENCY_MS))
+            .is_some_and(|ms| ms.as_u64().is_some() || ms.as_i64().is_some())
+    {
+        return false;
+    }
+    let Some(kept) = crate::codec::json::RawJson::capture(frame, &mut wire::Scratch::default())
+    else {
+        return false;
+    };
+    let mut object =
+        wire::Obj::open_over(out, kept.canon(), &[FIELD_METRICS], wire::Clash::FixedWins);
+    if let Some(mut metrics) = object.obj(FIELD_METRICS) {
+        metrics.u64(FIELD_LATENCY_MS, elapsed_ms.unwrap_or(0));
+        metrics.close();
+    }
+    object.close();
+    true
+}
+
 impl super::proto_codec::StreamFraming for BedrockStreamFraming {
     fn folds_terminal_usage(&self) -> bool {
         false
@@ -1937,32 +1966,7 @@ impl super::proto_codec::StreamFraming for BedrockStreamFraming {
         out: &mut Vec<u8>,
         _trailing: &mut Vec<u8>,
     ) -> bool {
-        if event_type != ET_METADATA {
-            return false;
-        }
-        let Ok(frame) = wire::document(data) else {
-            return false;
-        };
-        if !frame.is_object()
-            || frame
-                .member(FIELD_METRICS)
-                .and_then(|m| m.member(FIELD_LATENCY_MS))
-                .is_some_and(|ms| ms.as_u64().is_some() || ms.as_i64().is_some())
-        {
-            return false;
-        }
-        let Some(kept) = crate::codec::json::RawJson::capture(frame, &mut wire::Scratch::default())
-        else {
-            return false;
-        };
-        let mut object =
-            wire::Obj::open_over(out, kept.canon(), &[FIELD_METRICS], wire::Clash::FixedWins);
-        if let Some(mut metrics) = object.obj(FIELD_METRICS) {
-            metrics.u64(FIELD_LATENCY_MS, elapsed_ms.unwrap_or(0));
-            metrics.close();
-        }
-        object.close();
-        true
+        event_type == ET_METADATA && write_latency_over(data, elapsed_ms, out)
     }
 
     fn emit_message_delta(&mut self, has_stop_reason: bool) -> bool {

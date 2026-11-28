@@ -12,8 +12,11 @@ use crate::codec::keys;
 /// hop carries it in `extra`.
 #[cold]
 #[inline(never)]
-pub(super) fn park_tool_choice(ir: &mut IrRequest, raw: &serde_json::Value) {
-    ir.extra.insert(keys::TOOL_CHOICE.to_string(), raw.clone());
+pub(super) fn park_tool_choice(ir: &mut IrRequest, raw: crate::codec::wire::Raw<'_>) {
+    ir.extra.insert(
+        keys::TOOL_CHOICE.to_string(),
+        crate::codec::json::legacy::tree(raw),
+    );
 }
 
 /// The refusal for a request or answer that cannot be encoded: it nests past the plane's bound.

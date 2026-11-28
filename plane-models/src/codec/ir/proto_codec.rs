@@ -905,35 +905,6 @@ pub fn contract_request_into<W: ProtocolWriter + ?Sized>(
     Ok(())
 }
 
-/// The whole-answer bridge for a writer that still builds the contract's tree (Stage B: native):
-/// [`ProtocolWriter::inject_response_metrics`] applied to `tree` (when the caller asked for
-/// metrics) and its bytes appended to `out`, exactly as the exchange wrote it.
-///
-/// # Errors
-/// [`WriteRefusal`]: the dialect refused the answer, or the document does not cross.
-pub fn contract_response_into<W: ProtocolWriter + ?Sized>(
-    writer: &W,
-    tree: Result<Option<busbar_plugin_sdk::json::Value>, IrError>,
-    metrics: Option<crate::sdk::codec::ResponseMetrics>,
-    out: &mut Vec<u8>,
-) -> Result<(), WriteRefusal> {
-    let tree = match tree {
-        Ok(Some(tree)) => tree,
-        Ok(None) => return Err(WriteRefusal::Unencodable),
-        Err(error) => return Err(WriteRefusal::Ir(error)),
-    };
-    let mut body =
-        crate::codec::json::legacy::from_contract(&tree).ok_or(WriteRefusal::Internal)?;
-    if let Some(metrics) = metrics {
-        if writer.carries_response_metrics() {
-            inject_latency_metrics(&mut body, metrics.elapsed_ms);
-        }
-    }
-    let bytes = crate::codec::json::legacy::to_vec(&body).map_err(|_| WriteRefusal::Internal)?;
-    out.extend_from_slice(&bytes);
-    Ok(())
-}
-
 /// The minimum probe request `ping` for `model` through `writer`'s own request write, the model
 /// named as a lane that names it in the body would (no other router shaping).
 pub fn probe_body_of<W: ProtocolWriter + ?Sized>(
@@ -1554,8 +1525,7 @@ pub trait ProtocolWriter: Send + Sync {
     ) -> Result<(), WriteRefusal>;
 
     /// THE WHOLE-ANSWER WRITE, as bytes: the caller's answer written onto `out`, with `metrics`
-    /// (when the caller asked for them) in place. A writer still building trees bridges through
-    /// [`contract_response_into`] (Stage B: native).
+    /// (when the caller asked for them) in place.
     ///
     /// # Errors
     /// [`WriteRefusal`]: the dialect refused the answer, or the document does not cross.

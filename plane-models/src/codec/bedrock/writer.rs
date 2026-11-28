@@ -200,9 +200,17 @@ impl ProtocolWriter for BedrockWriter {
         metrics: Option<crate::sdk::codec::ResponseMetrics>,
         out: &mut Vec<u8>,
     ) -> Result<(), crate::codec::proto_codec::WriteRefusal> {
-        // Stage B: native
-        let tree = Ok(crate::codec::json::parse::<Value>(&self.response_bytes(host, resp)).ok());
-        crate::codec::proto_codec::contract_response_into(self, tree, metrics, out)
+        let bytes = self.response_bytes(host, resp);
+        if crate::codec::wire::document(&bytes).is_err() {
+            return Err(crate::codec::proto_codec::WriteRefusal::Unencodable);
+        }
+        // The caller's metrics (the attempt's latency) are written in place, kept when the far
+        // end stated its own, as the stream's metadata frame carries them.
+        let written = metrics.is_some_and(|m| super::write_latency_over(&bytes, m.elapsed_ms, out));
+        if !written {
+            out.extend_from_slice(&bytes);
+        }
+        Ok(())
     }
 
     /// Native Converse error envelope: a flat body with the detail in lowercase `message` and the
