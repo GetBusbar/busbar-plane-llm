@@ -702,7 +702,14 @@ fn carried_text(
         }),
         // A map: a repeated name keeps its last value and members go in name order.
         Carried::Pairs(_) => legacy::raw(&value.to_value(), scratch),
-        Carried::Hook(hook) => legacy::raw(&hook.write(req)?, scratch),
+        Carried::Hook(hook) => {
+            let mut written = false;
+            let text = RawJson::written(|out| written = hook.write_into(req, out));
+            if !written {
+                return None;
+            }
+            text
+        }
     })
 }
 

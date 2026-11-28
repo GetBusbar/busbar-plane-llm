@@ -306,17 +306,23 @@ impl Hook {
         }
     }
 
-    pub(super) fn write(self, req: &IrRequest) -> Option<Value> {
+    /// The hook's member for `req` written onto `out`; `false` (nothing written) when it writes none.
+    pub(super) fn write_into(self, req: &IrRequest, out: &mut Vec<u8>) -> bool {
         use openai_chat::slots;
+        match self {
+            Hook::ChatModalities => slots::write_modalities_into(req, out),
+            Hook::ChatWebSearch => slots::write_web_search_into(req, out),
+        }
+    }
+
+    /// [`Self::write_into`] as the tree a tree sink holds (the carry's map sink and its nested
+    /// paths; the byte sink takes the bytes as they are).
+    pub(super) fn write(self, req: &IrRequest) -> Option<Value> {
         let mut out = Vec::new();
-        let written = match self {
-            Hook::ChatModalities => slots::write_modalities_into(req, &mut out),
-            Hook::ChatWebSearch => slots::write_web_search_into(req, &mut out),
-        };
-        // The carry still takes the hook's member as a tree (its write is the tree bridge).
-        written
-            .then(|| crate::codec::json::legacy::parse(&out).ok())
-            .flatten()
+        if !self.write_into(req, &mut out) {
+            return None;
+        }
+        crate::codec::json::legacy::parse(&out).ok()
     }
 }
 
