@@ -1010,8 +1010,13 @@ fn bedrock_media_content_block(
             json!({ (keys::BYTES): data })
         }
         crate::codec::ir::IrImageSource::Vendor { vendor, value } if *vendor == VENDOR_NAME => {
-            legacy::to_contract(value.tree().get(keys::SOURCE).unwrap_or(value.tree()))
-                .unwrap_or_default()
+            legacy::to_contract(
+                value
+                    .tree()
+                    .get(keys::SOURCE)
+                    .unwrap_or_else(|| value.tree()),
+            )
+            .unwrap_or_default()
         }
         crate::codec::ir::IrImageSource::Url(_)
         | crate::codec::ir::IrImageSource::UrlWithMime { .. }
