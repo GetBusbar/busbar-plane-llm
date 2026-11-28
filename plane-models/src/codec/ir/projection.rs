@@ -231,6 +231,10 @@ impl<'a> crate::codec::wire::Json<'a> for BlockNode<'a> {
         crate::codec::wire::Json::text(self.0)
     }
 
+    fn string(self) -> Option<String> {
+        crate::codec::wire::Json::string(self.0)
+    }
+
     fn members(self, mut each: impl FnMut(Cow<'a, str>, Self)) -> bool {
         crate::codec::wire::Json::members(self.0, |key, value| each(key, BlockNode(value)))
     }

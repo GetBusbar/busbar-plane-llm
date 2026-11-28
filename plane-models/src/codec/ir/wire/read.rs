@@ -400,6 +400,9 @@ pub trait Json<'a>: Copy {
     fn text_is(self, want: &str) -> bool;
     /// The string, borrowed unless it spells an escape.
     fn text(self) -> Option<Cow<'a, str>>;
+    /// The string as the caller owns it: decoded once into the allocation kept (a span reads it
+    /// straight from the body, a tree copies its text).
+    fn string(self) -> Option<String>;
     /// Each member as the representation holds it, in its order (a span meets a repeated name each
     /// time it is written, a tree once): `each` meets the name and the value. False unless an object.
     fn members(self, each: impl FnMut(Cow<'a, str>, Self)) -> bool;
@@ -454,6 +457,10 @@ impl<'a> Json<'a> for Raw<'a> {
 
     fn text(self) -> Option<Cow<'a, str>> {
         self.str().map(text_of)
+    }
+
+    fn string(self) -> Option<String> {
+        self.str().map(Str::decode)
     }
 
     fn members(self, mut each: impl FnMut(Cow<'a, str>, Self)) -> bool {

@@ -426,6 +426,10 @@ impl<'a> crate::codec::wire::Json<'a> for &'a Value {
         Value::as_str(self).map(std::borrow::Cow::Borrowed)
     }
 
+    fn string(self) -> Option<String> {
+        Value::as_str(self).map(String::from)
+    }
+
     fn members(self, mut each: impl FnMut(std::borrow::Cow<'a, str>, Self)) -> bool {
         let Some(object) = Value::as_object(self) else {
             return false;

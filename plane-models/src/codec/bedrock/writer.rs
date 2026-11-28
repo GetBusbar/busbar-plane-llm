@@ -25,14 +25,14 @@ impl ProtocolWriter for BedrockWriter {
     }
 
     fn upstream_path_for(&self, model: &str) -> String {
-        format!("/model/{}/converse", model)
+        super::model_path(model, "converse")
     }
 
     fn upstream_path_for_stream(&self, model: &str, stream: bool) -> String {
         if stream {
-            format!("/model/{}/converse-stream", model)
+            super::model_path(model, "converse-stream")
         } else {
-            format!("/model/{}/converse", model)
+            super::model_path(model, "converse")
         }
     }
 
@@ -58,13 +58,13 @@ impl ProtocolWriter for BedrockWriter {
         let Some(pairs) = crate::codec::dialect::rewrite_text_pairs(messages) else {
             return false;
         };
-        let framed: Vec<Value> = pairs
-            .into_iter()
-            .map(|(role, text)| json!({ (keys::ROLE): role, (keys::CONTENT): [{ (keys::TEXT): text }] }))
-            .collect();
+        let mut framed: Vec<Value> = Vec::new();
+        framed.extend(pairs.into_iter().map(
+            |(role, text)| json!({ (keys::ROLE): role, (keys::CONTENT): [{ (keys::TEXT): text }] }),
+        ));
         match legacy::from_contract(&Value::from(framed)) {
             Some(framed) => {
-                obj.insert(keys::MESSAGES.to_string(), framed);
+                obj.insert(String::from(keys::MESSAGES), framed);
                 true
             }
             None => false,
@@ -130,10 +130,13 @@ impl ProtocolWriter for BedrockWriter {
         host: &dyn crate::codec::cells::CodecHost,
         ev: &IrStreamEvent,
     ) -> Vec<(String, serde_json::Value)> {
-        self.events_tree(host, ev)
-            .into_iter()
-            .map(|(event, tree)| (event, legacy::from_contract(&tree).unwrap_or_default()))
-            .collect()
+        let mut out = Vec::new();
+        out.extend(
+            self.events_tree(host, ev)
+                .into_iter()
+                .map(|(event, tree)| (event, legacy::from_contract(&tree).unwrap_or_default())),
+        );
+        out
     }
 
     /// Maps an IR error to the `(exception_name, message)` of the modeled-exception event-stream
@@ -148,7 +151,7 @@ impl ProtocolWriter for BedrockWriter {
         self.finish_stream();
         let (exception_name, message) = bedrock_stream_exception_for(err);
         // TODO(cold): the exception frame owns its member name.
-        Some((exception_name.to_string(), String::from(message)))
+        Some((String::from(exception_name), String::from(message)))
     }
 
     fn write_response(
@@ -228,7 +231,23 @@ impl ProtocolWriter for BedrockWriter {
     }
 
     fn inject_response_metrics(&self, value: &mut serde_json::Value, elapsed_ms: Option<u64>) {
-        super::ensure_serde_metrics(value, elapsed_ms);
+        if value
+            .get(super::FIELD_METRICS)
+            .and_then(|m| m.get(super::FIELD_LATENCY_MS))
+            .is_some_and(|ms| ms.is_u64() || ms.is_i64())
+        {
+            return;
+        }
+        if let Some(members) = value.as_object_mut() {
+            let mut metrics = Vec::new();
+            let mut object = Obj::open(&mut metrics);
+            object.u64(super::FIELD_LATENCY_MS, elapsed_ms.unwrap_or(0));
+            object.close();
+            members.insert(
+                String::from(super::FIELD_METRICS),
+                legacy::parse(&metrics).unwrap_or_default(),
+            );
+        }
     }
 
     fn ingress_response_request_id(
@@ -268,7 +287,7 @@ impl BedrockWriter {
             IrStreamEvent::MessageStart { .. } => {
                 self.begin_stream();
                 Some((
-                    ET_MESSAGE_START.to_string(),
+                    String::from(ET_MESSAGE_START),
                     json!({ (keys::ROLE): keys::ASSISTANT }),
                 ))
             }
@@ -281,7 +300,7 @@ impl BedrockWriter {
                 crate::codec::ir::IrBlockMeta::ToolUse { id, name } => {
                     let index = self.mark_block_open(*index);
                     Some((
-                        ET_CONTENT_BLOCK_START.to_string(),
+                        String::from(ET_CONTENT_BLOCK_START),
                         json!({
                             (super::CONTENT_BLOCK_INDEX): index,
                             (keys::START): { (super::TOOL_USE_CAMEL): { (super::TOOL_USE_ID): id, (keys::NAME): name } }
@@ -353,7 +372,7 @@ impl BedrockWriter {
                     self.implicit_block_index(*index)
                 };
                 Some((
-                    ET_CONTENT_BLOCK_DELTA.to_string(),
+                    String::from(ET_CONTENT_BLOCK_DELTA),
                     json!({
                         (super::CONTENT_BLOCK_INDEX): index,
                         (keys::DELTA): payload
@@ -364,7 +383,7 @@ impl BedrockWriter {
             IrStreamEvent::BlockStop { index } => {
                 if self.take_block_open(*index) {
                     Some((
-                        ET_CONTENT_BLOCK_STOP.to_string(),
+                        String::from(ET_CONTENT_BLOCK_STOP),
                         json!({ (super::CONTENT_BLOCK_INDEX): self.wire_index(*index) }),
                     ))
                 } else {
@@ -379,7 +398,7 @@ impl BedrockWriter {
                 stop_detail,
             } => match stop_reason {
                 Some(reason) => Some((
-                    ET_MESSAGE_STOP.to_string(),
+                    String::from(ET_MESSAGE_STOP),
                     json!({
                         (super::STOP_REASON): stop_reason_reverse_detailed(*reason, stop_detail.as_ref())
                     }),
@@ -410,7 +429,7 @@ impl BedrockWriter {
                     {
                         obj.insert(super::SERVICE_TIER_CAMEL, tier);
                     }
-                    Some((ET_METADATA.to_string(), metadata))
+                    Some((String::from(ET_METADATA), metadata))
                 }
             },
 
@@ -424,7 +443,7 @@ impl BedrockWriter {
                 let (exception_name, message) = bedrock_stream_exception_for(err);
                 // TODO(cold): the exception event owns its member name.
                 Some((
-                    exception_name.to_string(),
+                    String::from(exception_name),
                     json!({ (keys::MESSAGE): message }),
                 ))
             }
@@ -443,21 +462,21 @@ impl BedrockWriter {
         } = ev
         {
             if cits.len() > 1 {
-                return cits
-                    .iter()
-                    .filter_map(|c| {
-                        self.event_tree(
-                            host,
-                            &IrStreamEvent::BlockDelta {
-                                index: *index,
-                                delta: IrDelta::CitationsDelta(vec![c.clone()]),
-                            },
-                        )
-                    })
-                    .collect();
+                let mut events = Vec::new();
+                for c in cits.iter() {
+                    events.extend(self.event_tree(
+                        host,
+                        &IrStreamEvent::BlockDelta {
+                            index: *index,
+                            delta: IrDelta::CitationsDelta(vec![c.clone()]),
+                        },
+                    ));
+                }
+                return events;
             }
         }
-        self.event_tree(host, ev).into_iter().collect()
+        self.event_tree(host, ev)
+            .map_or_else(Vec::new, |event| vec![event])
     }
 
     /// Write the buffered answer from borrowed IR into its one output buffer. The trait's two
@@ -799,10 +818,8 @@ impl BedrockWriter {
                                  rejected (COH-17)"
                             );
                         } else {
-                            let cits: Vec<Value> = citations
-                                .iter()
-                                .filter_map(super::write_bedrock_citation)
-                                .collect();
+                            let mut cits: Vec<Value> = Vec::new();
+                            cits.extend(citations.iter().filter_map(super::write_bedrock_citation));
                             if cits.is_empty() {
                                 content_arr.push(json!({ (keys::TEXT): text }));
                             } else {
@@ -849,7 +866,8 @@ impl BedrockWriter {
                                     );
                                 }
                                 crate::codec::ir::IrBlock::Json(value) => {
-                                    inner_content.push(json!({ (keys::JSON): legacy::to_contract(value.tree()).unwrap_or_default() }));
+                                    inner_content
+                                        .push(json!({ (keys::JSON): super::plane_tree(value) }));
                                 }
                                 crate::codec::ir::IrBlock::Image { source, .. } => {
                                     if let Some(image_block) = bedrock_image_block(source) {
@@ -1277,23 +1295,30 @@ fn merge_member(out: &mut Map, key: &str, value: Value) {
 /// Borrow the image projection before opening an array element, so a refused image writes no
 /// placeholder. These are the same source forms accepted by the Converse request writer.
 struct ConverseImage<'a> {
-    format: Option<&'a str>,
+    format: Option<std::borrow::Cow<'a, str>>,
     bytes: Option<&'a str>,
-    s3: Option<&'a serde_json::Value>,
+    vendor: Option<&'a crate::codec::ir::IrJson>,
 }
 
 impl<'a> ConverseImage<'a> {
     fn project(source: &'a crate::codec::ir::IrImageSource) -> Option<Self> {
         match source {
             crate::codec::ir::IrImageSource::Vendor { vendor, value } if *vendor == VENDOR_NAME => {
-                Some(Self {
-                    format: value
+                let format = match value.canon() {
+                    Some(canon) => canon
+                        .raw()
+                        .member(keys::FORMAT)
+                        .and_then(crate::codec::wire::Json::text),
+                    None => value
                         .tree()
                         .get(keys::FORMAT)
                         .and_then(|f| f.as_str())
-                        .filter(|s| !s.is_empty()),
+                        .map(std::borrow::Cow::Borrowed),
+                };
+                Some(Self {
+                    format: format.filter(|s| !s.is_empty()),
                     bytes: None,
-                    s3: value.tree().get(S3_LOCATION),
+                    vendor: Some(value),
                 })
             }
             crate::codec::ir::IrImageSource::Base64 { media_type, data } => {
@@ -1308,9 +1333,9 @@ impl<'a> ConverseImage<'a> {
                     return None;
                 };
                 Some(Self {
-                    format: Some(format),
+                    format: Some(std::borrow::Cow::Borrowed(format)),
                     bytes: Some(data),
-                    s3: None,
+                    vendor: None,
                 })
             }
             crate::codec::ir::IrImageSource::Url(_)
@@ -1327,33 +1352,44 @@ impl<'a> ConverseImage<'a> {
         }
     }
 
+    /// The vendor source's `s3Location`, copied as the plane spells it (`{}` when it cannot be read).
+    fn write_s3(&self, out: &mut Vec<u8>, scratch: &mut Scratch) {
+        let kept = match self.vendor {
+            None => false,
+            Some(vendor) => match vendor.canon() {
+                Some(canon) => canon
+                    .raw()
+                    .member(S3_LOCATION)
+                    .is_some_and(|s3| crate::codec::wire::respell(s3, out, scratch)),
+                None => {
+                    // A bridged tree: its member is written, checked and re-spelled as before.
+                    let mut text = core::mem::take(&mut scratch.text);
+                    text.clear();
+                    if let Some(s3) = vendor.tree().get(S3_LOCATION) {
+                        legacy::write_into(&mut text, s3);
+                    }
+                    let kept = crate::codec::wire::document(&text)
+                        .is_ok_and(|raw| crate::codec::wire::respell(raw, out, scratch));
+                    scratch.text = text;
+                    kept
+                }
+            },
+        };
+        if !kept {
+            Obj::open(out).close();
+        }
+    }
+
     fn write(&self, out: &mut Vec<u8>, scratch: &mut Scratch) {
         let mut image = Obj::open(out);
-        if let Some(format) = self.format {
+        if let Some(format) = self.format.as_deref() {
             image.str(keys::FORMAT, format);
         }
         if let Some(mut source) = image.obj(keys::SOURCE) {
             if let Some(bytes) = self.bytes {
                 source.str(keys::BYTES, bytes);
             } else if let Some(out) = source.key(S3_LOCATION) {
-                // Vendor IR is still a serde tree. Reuse the exchange's scratch to retain the
-                // old per-member bound and fallback before nesting it under source.s3Location.
-                let mut text = core::mem::take(&mut scratch.text);
-                text.clear();
-                if let Some(s3) = self.s3 {
-                    legacy::write_into(&mut text, s3);
-                }
-                match crate::codec::wire::document(&text) {
-                    Ok(raw) => {
-                        if !crate::codec::wire::respell(raw, out, scratch) {
-                            Obj::open(out).close();
-                        }
-                    }
-                    Err(_) => {
-                        Obj::open(out).close();
-                    }
-                }
-                scratch.text = text;
+                self.write_s3(out, scratch);
             }
             source.close();
         }
