@@ -29,8 +29,10 @@ use crate::codec::keys;
 use blocks::*;
 use busbar_plugin_sdk::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
 use citations::*;
+#[cfg(test)]
+pub use ids::request_id_from_entropy;
+pub use ids::synth_anthropic_request_id;
 use ids::*;
-pub use ids::{request_id_from_entropy, synth_anthropic_request_id};
 use slots::*;
 use usage::*;
 

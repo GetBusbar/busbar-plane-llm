@@ -35,6 +35,10 @@ pub type ResidualClaimsFn = fn(&str) -> Option<ClaimStrength>;
 /// A protocol's RESPONSE-side vendor-metadata reporter: given a response body, the vendor-scoped
 pub type VendorResponseMetadataFn = fn(crate::codec::wire::Raw<'_>, &mut Vec<&'static str>);
 
+/// A protocol's list-models envelope writer: the caller-visible model names written as the
+/// dialect's `GET /v1(beta)/models` answer onto the buffer.
+pub type ModelsListEnvelopeFn = fn(&[&str], &mut Vec<u8>);
+
 /// A streaming JSON-array reframer: consumes a protocol's event-stream response bytes and re-emits
 pub trait ArrayStreamFramer: Send {
     /// Feed a chunk of event-stream bytes; return JSON-array bytes for whatever complete frames are
@@ -205,7 +209,7 @@ pub struct ProtocolDecl {
     pub egress_stream_accept: &'static str,
 
     /// This protocol's `GET /v1(beta)/models` (list-models) response ENVELOPE builder, or `None`
-    pub models_list_envelope: Option<fn(&[&str], &mut Vec<u8>)>,
+    pub models_list_envelope: Option<ModelsListEnvelopeFn>,
 
     /// This dialect's single caller-visible catalog model, shared by list and retrieve.
     pub model_object: Option<fn(&str) -> serde_json::Value>,

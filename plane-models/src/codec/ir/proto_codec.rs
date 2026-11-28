@@ -862,7 +862,9 @@ pub fn contract_request_into<W: ProtocolWriter + ?Sized>(
         crate::codec::json::legacy::from_contract(&tree).ok_or(WriteRefusal::Internal)?;
     crate::codec::json::legacy::strip_router_shim_keys(&mut body, lane.egress);
     if lane.shape.names_model {
-        let _ = writer.rewrite_model_if_needed(&mut body, lane.model);
+        if writer.body_names_model() {
+            let _ = rewrite_model_in_tree(&mut body, lane.model);
+        }
     }
     if lane.shape.path_base {
         let _ = writer.reshape_for_path_base(&mut body);
@@ -892,7 +894,9 @@ pub fn contract_response_into<W: ProtocolWriter + ?Sized>(
     let mut body =
         crate::codec::json::legacy::from_contract(&tree).ok_or(WriteRefusal::Internal)?;
     if let Some(metrics) = metrics {
-        writer.inject_response_metrics(&mut body, metrics.elapsed_ms);
+        if writer.carries_response_metrics() {
+            inject_latency_metrics(&mut body, metrics.elapsed_ms);
+        }
     }
     let bytes = crate::codec::json::legacy::to_vec(&body).map_err(|_| WriteRefusal::Internal)?;
     out.extend_from_slice(&bytes);
@@ -924,8 +928,47 @@ pub fn probe_body_of<W: ProtocolWriter + ?Sized>(
     }
 }
 
+/// The router's model rewrite on a tree it shapes: a top-level `"model"` string inserted or
+/// overwritten with `model`; whether the body changed.
+pub fn rewrite_model_in_tree(body: &mut serde_json::Value, model: &str) -> bool {
+    if let Some(obj) = body.as_object_mut() {
+        if obj.get("model").and_then(|m| m.as_str()) == Some(model) {
+            return false;
+        }
+        obj.insert("model".to_string(), serde_json::json!(model));
+        return true;
+    }
+    false
+}
+
+/// A whole answer's `metrics.latencyMs` written into a tree the router holds (Bedrock's
+/// per-response metrics): kept when the far end stated an integer one, else the attempt's elapsed
+/// time (`0` when the host measured none).
+pub fn inject_latency_metrics(value: &mut serde_json::Value, elapsed_ms: Option<u64>) {
+    const FIELD_METRICS: &str = "metrics";
+    const FIELD_LATENCY_MS: &str = "latencyMs";
+    if value
+        .get(FIELD_METRICS)
+        .and_then(|m| m.get(FIELD_LATENCY_MS))
+        .is_some_and(|ms| ms.is_u64() || ms.is_i64())
+    {
+        return;
+    }
+    if let Some(members) = value.as_object_mut() {
+        let mut metrics = Vec::new();
+        let mut object = crate::codec::wire::Obj::open(&mut metrics);
+        object.u64(FIELD_LATENCY_MS, elapsed_ms.unwrap_or(0));
+        object.close();
+        members.insert(
+            String::from(FIELD_METRICS),
+            crate::codec::json::legacy::parse(&metrics).unwrap_or_default(),
+        );
+    }
+}
+
 /// Each frame of `frames` read back as a tree (the tree views of the byte stream write; a frame
 /// that does not read back is `null`).
+#[cfg(test)]
 pub fn frames_as_trees(frames: &Frames) -> Vec<(String, serde_json::Value)> {
     frames
         .iter()
@@ -1262,18 +1305,18 @@ pub trait ProtocolWriter: Send + Sync {
         self.upstream_path_for_stream(model, false)
     }
 
-    /// Rewrites the body's `model`, returning whether the body actually changed. The default
-    /// inserts/overwrites a top-level `"model"` string (Anthropic, Cohere, OpenAI, Gemini,
-    /// Responses); `BedrockWriter` overrides with a no-op `false` because its model is in the URL.
+    /// Whether this dialect's request body names the model (the router writes the lane's wire
+    /// model there, [`rewrite_model_in_tree`] on a tree it shapes). `BedrockWriter` answers `false`:
+    /// its model is in the URL.
+    fn body_names_model(&self) -> bool {
+        true
+    }
+
+    /// Test view of the router's model rewrite: [`rewrite_model_in_tree`] when the body names the
+    /// model.
+    #[cfg(test)]
     fn rewrite_model_if_needed(&self, body: &mut serde_json::Value, model: &str) -> bool {
-        if let Some(obj) = body.as_object_mut() {
-            if obj.get("model").and_then(|m| m.as_str()) == Some(model) {
-                return false;
-            }
-            obj.insert("model".to_string(), serde_json::json!(model));
-            return true;
-        }
-        false
+        self.body_names_model() && rewrite_model_in_tree(body, model)
     }
 
     /// Test-only tree view of the request write: [`Self::try_write_request_for_lane`], a refusal
@@ -1704,9 +1747,20 @@ pub trait ProtocolWriter: Send + Sync {
         None
     }
 
-    /// Inject protocol-required per-response metrics into a translated buffered body (the
-    /// `serde_json::Value` from `write_response`) when timing is available.
-    fn inject_response_metrics(&self, _value: &mut serde_json::Value, _elapsed_ms: Option<u64>) {}
+    /// Whether this dialect's whole answer carries a per-response `metrics.latencyMs` (Bedrock):
+    /// the router writes it into a translated tree it holds ([`inject_latency_metrics`]).
+    fn carries_response_metrics(&self) -> bool {
+        false
+    }
+
+    /// Test view of the metrics injection into a tree: [`inject_latency_metrics`] when the dialect
+    /// carries them.
+    #[cfg(test)]
+    fn inject_response_metrics(&self, value: &mut serde_json::Value, elapsed_ms: Option<u64>) {
+        if self.carries_response_metrics() {
+            inject_latency_metrics(value, elapsed_ms);
+        }
+    }
 
     /// The request-id response header (name, value) to attach to a 2xx/relay response on this
     /// protocol's ingress path, or `None`.
@@ -2168,7 +2222,9 @@ impl DialectCodec for DialectRef {
         with_writer(self.0, |w| w.write_response_exception(host, err)).flatten()
     }
     fn inject_response_metrics(&self, value: &mut serde_json::Value, elapsed_ms: Option<u64>) {
-        with_writer(self.0, |w| w.inject_response_metrics(value, elapsed_ms));
+        if with_writer(self.0, |w| w.carries_response_metrics()).unwrap_or(false) {
+            inject_latency_metrics(value, elapsed_ms);
+        }
     }
     fn write_error_response(
         &self,
@@ -2227,7 +2283,8 @@ impl DialectCodec for DialectRef {
         with_writer(self.0, |w| w.write_upstream_path(model, stream, out));
     }
     fn rewrite_model_if_needed(&self, body: &mut serde_json::Value, model: &str) -> bool {
-        with_writer(self.0, |w| w.rewrite_model_if_needed(body, model)).unwrap_or(false)
+        with_writer(self.0, |w| w.body_names_model()).unwrap_or(false)
+            && rewrite_model_in_tree(body, model)
     }
     fn reshape_for_path_base(&self, body: &mut serde_json::Value) -> bool {
         with_writer(self.0, |w| w.reshape_for_path_base(body)).unwrap_or(false)

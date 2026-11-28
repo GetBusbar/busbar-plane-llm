@@ -23,8 +23,8 @@ pub(crate) fn refusal_debug(reason: impl core::fmt::Debug) -> String {
 #[cold]
 #[inline(never)]
 pub(crate) fn parser_refusal(body: &[u8], fallback: &'static str) -> String {
-    match serde_json::from_slice::<serde_json::Value>(body) {
-        Err(error) => format!("{error}"),
-        Ok(_) => format!("{fallback}"),
+    match crate::codec::json::legacy::serde_refusal(body) {
+        Some(error) => format!("{error}"),
+        None => String::from(fallback),
     }
 }

@@ -48,6 +48,7 @@ pub(super) fn minted_request_id(
 /// The same `req_01<24 base62>` id built from entropy the caller supplies (a plane may read no
 /// random source; it is handed one).
 #[must_use]
+#[cfg(test)]
 pub fn request_id_from_entropy(entropy: &[u8]) -> Option<String> {
     const BASE62_REJECT_FLOOR: u8 = crate::codec::dialect::BASE62_REJECT_THRESHOLD;
     let alphabet = ANTHROPIC_NATIVE_ALPHABET;

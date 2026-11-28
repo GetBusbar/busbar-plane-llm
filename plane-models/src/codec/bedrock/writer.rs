@@ -34,7 +34,7 @@ impl ProtocolWriter for BedrockWriter {
         });
     }
 
-    fn rewrite_model_if_needed(&self, _body: &mut serde_json::Value, _model: &str) -> bool {
+    fn body_names_model(&self) -> bool {
         false
     }
 
@@ -57,7 +57,7 @@ impl ProtocolWriter for BedrockWriter {
                 if !tools.is_empty()
                     || !obj
                         .get(keys::MESSAGES)
-                        .is_some_and(serde_json::Value::is_array)
+                        .is_some_and(|messages| messages.is_array())
                 {
                     return false;
                 }
@@ -245,24 +245,8 @@ impl ProtocolWriter for BedrockWriter {
         Some(bedrock_response_to_eventstream(host, ir, elapsed_ms))
     }
 
-    fn inject_response_metrics(&self, value: &mut serde_json::Value, elapsed_ms: Option<u64>) {
-        if value
-            .get(super::FIELD_METRICS)
-            .and_then(|m| m.get(super::FIELD_LATENCY_MS))
-            .is_some_and(|ms| ms.is_u64() || ms.is_i64())
-        {
-            return;
-        }
-        if let Some(members) = value.as_object_mut() {
-            let mut metrics = Vec::new();
-            let mut object = Obj::open(&mut metrics);
-            object.u64(super::FIELD_LATENCY_MS, elapsed_ms.unwrap_or(0));
-            object.close();
-            members.insert(
-                String::from(super::FIELD_METRICS),
-                legacy::parse(&metrics).unwrap_or_default(),
-            );
-        }
+    fn carries_response_metrics(&self) -> bool {
+        true
     }
 
     fn ingress_response_request_id(

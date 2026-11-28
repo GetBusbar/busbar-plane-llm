@@ -370,6 +370,14 @@ pub fn strip_router_shim_keys(v: &mut Value, egress_protocol: &str) -> bool {
     }
     changed
 }
+/// The default serde reader's refusal of `body`, when it refuses it (the text a refused body is
+/// answered with is that reader's own words); `None` when it reads.
+#[cold]
+#[inline(never)]
+pub fn serde_refusal(body: &[u8]) -> Option<serde_json::Error> {
+    serde_json::from_slice::<Value>(body).err()
+}
+
 // ---------------------------------------------------------------------------------------------------
 // Bridges for the marked files (design 2.5). A marked file names no tree type; until F4 flips the IR
 // these three are where it meets a shared serde tree. All greppable by `legacy::`; F4 deletes them.
