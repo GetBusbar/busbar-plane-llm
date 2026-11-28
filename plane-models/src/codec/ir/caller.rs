@@ -200,13 +200,15 @@ impl<S: ClientStream> ProtocolWriter for Writer<S> {
         {
             return false;
         }
-        match frames.iter().next() {
+        let first = frames.iter().next();
+        let framed = match first {
             Some((event, data)) => {
                 out.push(event, |buf| buf.extend_from_slice(data));
                 true
             }
             None => false,
-        }
+        };
+        framed
     }
     fn carries_tool_signatures(&self) -> bool {
         true

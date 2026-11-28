@@ -182,17 +182,6 @@ impl ProtocolReader for OpenAiReader {
         &self,
         doc: crate::codec::proto_codec::Doc<'_>,
     ) -> Result<crate::codec::ir::IrRequest, IrError> {
-        // Stage B: native (the document's shared tree, as the default bridge read it).
-        let body = doc.tree().ok_or_else(ir_parse_error)?;
-        // A tree a caller already holds (the projection, a test): its bytes read as the document.
-        let bytes = crate::codec::json::legacy::to_vec(body).map_err(|_| ir_parse_error())?;
-        read_request_doc(crate::codec::wire::document(&bytes).map_err(|_| ir_parse_error())?)
-    }
-
-    fn read_request_doc(
-        &self,
-        doc: crate::codec::proto_codec::Doc<'_>,
-    ) -> Result<crate::codec::ir::IrRequest, IrError> {
         read_request_doc(doc.raw())
     }
 
@@ -558,19 +547,6 @@ impl ProtocolReader for OpenAiReader {
 
     fn grammar(&self) -> &'static crate::codec::drops::Grammar {
         &GRAMMAR
-    }
-
-    fn read_response_doc(
-        &self,
-        _host: &dyn crate::codec::cells::CodecHost,
-        answer: crate::codec::proto_codec::AnswerDoc<'_>,
-    ) -> Result<crate::codec::ir::IrResponse, IrError> {
-        // Stage B: native (the answer's bridge tree, masked as the caller asked, as the default
-        // bridge read it).
-        let body = answer.tree();
-        // A tree a caller already holds (the usage tap, a test): its bytes read as the document.
-        let bytes = crate::codec::json::legacy::to_vec(body).map_err(|_| ir_parse_error())?;
-        read_response_doc(crate::codec::wire::document(&bytes).map_err(|_| ir_parse_error())?)
     }
 
     fn read_response_answer(
