@@ -188,7 +188,9 @@ fn anthropic_cache_prewarming_requires_an_anthropic_egress() {
             DEFAULT_MAX_TOKENS,
             DEFAULT_REASONING_BUDGETS,
             false,
-            body,
+            body.map(crate::codec::proto_codec::DocBuf::of_tree)
+                .as_ref()
+                .and_then(crate::codec::proto_codec::DocBuf::doc),
             "application/json",
             raw,
         )

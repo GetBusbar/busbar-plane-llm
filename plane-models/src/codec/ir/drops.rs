@@ -9,7 +9,6 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use crate::codec::diagnostics::Diagnostic;
-use crate::codec::wire::{Json, Kind};
 use serde_json::{Map, Value};
 
 /// Which way a TRANSLATE attempt runs.
@@ -745,8 +744,11 @@ impl Blocks {
     /// `None` when it models it, or when `block` is not an object at all (wrong-typed input the
     /// reader refuses in its own error envelope). A keyed block's kind is its least member name
     /// that is no companion (the first a tree held, in name order).
-    fn unmodelled_kind<'a, J: Json<'a>>(&self, block: J) -> Option<Cow<'a, str>> {
-        if block.kind() != Kind::Object {
+    fn unmodelled_kind<'a, J: crate::codec::wire::Json<'a>>(
+        &self,
+        block: J,
+    ) -> Option<Cow<'a, str>> {
+        if block.kind() != crate::codec::wire::Kind::Object {
             return None;
         }
         match self.tag {
@@ -777,14 +779,14 @@ impl Blocks {
     }
 
     /// Whether the reader models `block`.
-    pub fn models<'a, J: Json<'a>>(&self, block: J) -> bool {
+    pub fn models<'a, J: crate::codec::wire::Json<'a>>(&self, block: J) -> bool {
         self.unmodelled_kind(block).is_none()
     }
 
     /// The notation-A path of every block kind in `body` the reader does not model, each once, in
     /// the order met: `messages[].content[].type=document`, or `contents[].parts[].toolCall` for a
     /// keyed block.
-    pub fn unmodelled<'a, J: Json<'a>>(&self, body: J) -> Vec<String> {
+    pub fn unmodelled<'a, J: crate::codec::wire::Json<'a>>(&self, body: J) -> Vec<String> {
         let at = self.at.join(".");
         let mut out = Paths::default();
         visit(body, self.at, &mut |block| {
@@ -804,7 +806,11 @@ impl Blocks {
 }
 
 /// Visit matching blocks without retaining an input-sized intermediate collection.
-fn visit<'a, J: Json<'a>>(v: J, at: &[&str], f: &mut impl FnMut(J) -> bool) -> bool {
+fn visit<'a, J: crate::codec::wire::Json<'a>>(
+    v: J,
+    at: &[&str],
+    f: &mut impl FnMut(J) -> bool,
+) -> bool {
     let Some((step, rest)) = at.split_first() else {
         return f(v);
     };
@@ -838,7 +844,11 @@ pub const UNMODELLED_ANSWER_BLOCK: &str =
      place). Route the request to a same-protocol lane if the block is load-bearing";
 
 /// Drop, on the open attempt, every block of `body` that `grammar` does not model, with `message`.
-pub fn note_unmodelled_blocks<'a, J: Json<'a>>(grammar: &[Blocks], body: J, message: &'static str) {
+pub fn note_unmodelled_blocks<'a, J: crate::codec::wire::Json<'a>>(
+    grammar: &[Blocks],
+    body: J,
+    message: &'static str,
+) {
     for path in grammar.iter().flat_map(|g| g.unmodelled(body)) {
         note(Dropped::new(
             path,

@@ -31,7 +31,7 @@ fn hop<'a>(ingress: &str, egress: &'static str, body: &Value, raw: &'a [u8]) -> 
         100,
         [1024, 4096, 8192, 16384],
         false,
-        Some(&tree::shared(body)),
+        crate::codec::proto_codec::DocBuf::of_tree(&tree::shared(body)).doc(),
         "application/json",
         raw,
     )
