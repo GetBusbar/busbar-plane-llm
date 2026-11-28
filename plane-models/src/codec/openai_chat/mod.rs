@@ -14,7 +14,7 @@ use crate::codec::ir_encode::{
 use crate::codec::keys;
 use http::StatusCode;
 
-use crate::codec::dialect::{bearer_error_code, context_length_prose_scan};
+use crate::codec::dialect::context_length_prose_scan;
 
 use crate::codec::framework::{ERR_TYPE_OVERLOADED, ERR_TYPE_SERVER_ERROR};
 use crate::codec::protocol::*;
