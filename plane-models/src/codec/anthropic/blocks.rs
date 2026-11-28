@@ -593,7 +593,7 @@ pub(super) fn read_tool(tool_val: &Value) -> Result<crate::codec::ir::IrTool, Ir
         description,
         input_schema,
         cache_control,
-        hosted,
+        hosted: hosted.map(Into::into),
         strict,
     })
 }
