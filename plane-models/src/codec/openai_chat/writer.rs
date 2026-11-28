@@ -519,6 +519,36 @@ impl ProtocolWriter for OpenAiWriter {
     }
 }
 
+/// Whether a hosted tool entry is an OpenAI custom tool (`{"type":"custom", ..}`).
+fn is_custom_tool(hosted: &crate::codec::ir::IrJson) -> bool {
+    match hosted.canon() {
+        Some(canon) => canon
+            .raw()
+            .member(keys::TYPE)
+            .and_then(crate::codec::wire::Raw::str)
+            .is_some_and(|kind| kind.is(TOOL_TYPE_CUSTOM)),
+        None => hosted.tree().get(keys::TYPE).and_then(|t| t.as_str()) == Some(TOOL_TYPE_CUSTOM),
+    }
+}
+
+/// The native `response_format` members of an IR response format, written onto `wire`.
+fn write_response_format(
+    format: &crate::codec::ir::IrResponseFormat,
+    wire: &mut crate::codec::wire::Obj<'_, '_>,
+) {
+    match (&format.schema, format.json) {
+        (Some(schema), true) => {
+            if let Some(mut members) = wire.obj(keys::JSON_SCHEMA) {
+                format.write_json_schema_members_into(schema, &mut members);
+                members.close();
+            }
+            wire.str(keys::TYPE, RESP_FORMAT_JSON_SCHEMA);
+        }
+        (None, true) => wire.str(keys::TYPE, RESP_FORMAT_JSON_OBJECT),
+        (_, false) => wire.str(keys::TYPE, RESP_FORMAT_TEXT),
+    }
+}
+
 /// `index` as the wire's unsigned count.
 fn index_u64(index: usize) -> u64 {
     u64::try_from(index).unwrap_or(u64::MAX)
@@ -929,6 +959,7 @@ impl OpenAiWriter {
         let mut messages: Vec<u8> = Vec::new();
         let mut staged: Vec<u8> = Vec::new();
         let mut content: Vec<u8> = Vec::new();
+        let mut json: Vec<u8> = Vec::new();
         let mut list = crate::codec::wire::Arr::open(&mut messages);
 
         let system_role = req
@@ -1154,8 +1185,11 @@ impl OpenAiWriter {
                                     text.push_str(part);
                                 }
                                 crate::codec::ir::IrBlock::Json(v) => {
-                                    use core::fmt::Write as _;
-                                    let _ = write!(text, "{}", v.tree());
+                                    json.clear();
+                                    v.write_into(&mut json);
+                                    if let Ok(rendered) = std::str::from_utf8(&json) {
+                                        text.push_str(rendered);
+                                    }
                                 }
                                 _ => {
                                     crate::codec::drops::writer_drop!(
@@ -1253,23 +1287,11 @@ impl OpenAiWriter {
             None
         };
 
-        let response_format = req
-            .response_format
-            .as_ref()
-            .map(write_openai_response_format);
-
         let callable = !req.tools.is_empty() || super::slots::has_custom_tools(req);
         let write_tools = callable && !req.extra.contains_key(FUNCTIONS);
-        let is_custom = |hosted: &serde_json::Value| {
-            hosted.get(keys::TYPE).and_then(|t| t.as_str()) == Some(TOOL_TYPE_CUSTOM)
-        };
         if write_tools {
-            for hosted in req
-                .tools
-                .iter()
-                .filter_map(|tool| tool.hosted.as_ref().map(crate::codec::ir::IrJson::tree))
-            {
-                if !is_custom(hosted) {
+            for hosted in req.tools.iter().filter_map(|tool| tool.hosted.as_ref()) {
+                if !is_custom_tool(hosted) {
                     crate::codec::drops::writer_drop!(
                         crate::codec::drops::TOOLS,
                         &crate::codec::diagnostics::IR_DROP_HOSTED_TOOLS,
@@ -1351,8 +1373,11 @@ impl OpenAiWriter {
         if let Some(effort) = reasoning_effort {
             obj.str(REASONING_EFFORT, effort);
         }
-        if let Some(response_format) = &response_format {
-            crate::codec::json::legacy::put(obj.key(keys::RESPONSE_FORMAT), response_format);
+        if let Some(response_format) = &req.response_format {
+            if let Some(mut wire) = obj.obj(keys::RESPONSE_FORMAT) {
+                write_response_format(response_format, &mut wire);
+                wire.close();
+            }
         }
         obj.bool(keys::STREAM, req.stream);
         if write_choice {
@@ -1365,9 +1390,9 @@ impl OpenAiWriter {
             let before = obj.mark();
             if let Some(mut tools) = obj.arr(keys::TOOLS) {
                 for tool in &req.tools {
-                    match tool.hosted.as_ref().map(crate::codec::ir::IrJson::tree) {
-                        Some(hosted) if is_custom(hosted) => {
-                            crate::codec::json::legacy::write_into(tools.item(), hosted);
+                    match tool.hosted.as_ref() {
+                        Some(hosted) if is_custom_tool(hosted) => {
+                            hosted.put(Some(tools.item()));
                         }
                         Some(_) => {}
                         None => write_function_tool(&mut tools, tool),

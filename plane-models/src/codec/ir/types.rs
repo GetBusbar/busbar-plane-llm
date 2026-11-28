@@ -989,6 +989,24 @@ impl IrResponseFormat {
             );
         }
     }
+
+    /// [`Self::write_json_schema_members`] as bytes, in key order, onto `out` (the schema as the IR
+    /// holds it, lexemes kept).
+    pub fn write_json_schema_members_into(
+        &self,
+        schema: &crate::codec::ir::IrJson,
+        out: &mut crate::codec::wire::Obj<'_, '_>,
+    ) {
+        use crate::codec::keys;
+        if let Some(d) = &self.description {
+            out.str(keys::DESCRIPTION, d);
+        }
+        out.str(keys::NAME, self.name.as_deref().unwrap_or(keys::RESPONSE));
+        schema.put(out.key(keys::SCHEMA));
+        if let Some(s) = self.strict {
+            out.bool(keys::STRICT, s);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
