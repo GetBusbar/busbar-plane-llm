@@ -1191,10 +1191,10 @@ fn read_bedrock_response_format<'a, J: wire::Json<'a>>(
         return None;
     }
     let js = tf.member(STRUCTURE)?.member(JSON_SCHEMA_CAMEL)?;
-    let schema = legacy::parse_str(&js.member(keys::SCHEMA)?.text()?).ok()?;
+    let schema = crate::codec::ir::IrJson::parse(js.member(keys::SCHEMA)?.text()?.as_bytes())?;
     Some(crate::codec::ir::IrResponseFormat {
         json: true,
-        schema: Some(schema.into()),
+        schema: Some(schema),
         name: js.member(keys::NAME).and_then(wire::Json::string),
         strict: None,
         description: js.member(keys::DESCRIPTION).and_then(wire::Json::string),
