@@ -891,8 +891,7 @@ fn bedrock_document_text<'a, J: wire::Json<'a>>(
     let Some(second) = parts.next() else {
         return Some(first);
     };
-    let mut text: std::borrow::Cow<'a, str> = std::borrow::Cow::Owned(String::new());
-    let joined = text.to_mut();
+    let mut joined = String::new();
     joined.push_str(&first);
     joined.push('\n');
     joined.push_str(&second);
@@ -900,7 +899,7 @@ fn bedrock_document_text<'a, J: wire::Json<'a>>(
         joined.push('\n');
         joined.push_str(&part);
     }
-    Some(text)
+    Some(std::borrow::Cow::Owned(joined))
 }
 
 /// Mime type of a text document source: the format's own text type (`md`, `csv`, `html`, `txt`),

@@ -4,7 +4,6 @@
 //! Bedrock Blob deltas form one opaque Anthropic redacted-thinking block at the source stop.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use serde_json::Value;
 use std::collections::BTreeMap;
 use std::mem::size_of;
 
@@ -77,10 +76,10 @@ impl RedactedStream {
 
     /// Intercept just the wire frames that belong to the redacted block. Other blocks retain
     /// the standard Bedrock reader's lifecycle, including its independent text and tool stops.
-    pub(crate) fn read(
+    pub(crate) fn read<'a, J: crate::codec::wire::Json<'a>>(
         &mut self,
         event_type: &str,
-        data: &Value,
+        data: J,
         state: &mut StreamDecodeState,
         open_blocks: &BTreeMap<usize, bool>,
     ) -> Result<Option<Vec<IrStreamEvent>>, RedactedStreamError> {
@@ -136,19 +135,25 @@ impl RedactedStream {
 
         if event_type == ET_CONTENT_BLOCK_DELTA {
             let fragment = data
-                .get(keys::DELTA)
-                .and_then(Value::as_object)
+                .member(keys::DELTA)
+                .filter(|delta| delta.kind() == crate::codec::wire::Kind::Object)
                 .and_then(|delta| {
-                    let reasoning = delta.get(REASONING_CONTENT)?.as_object()?;
-                    let fragment = reasoning.get(REDACTED_CONTENT)?;
-                    Some((fragment, delta.len() == 1 && reasoning.len() == 1))
+                    let reasoning = delta
+                        .member(REASONING_CONTENT)
+                        .filter(|r| r.kind() == crate::codec::wire::Kind::Object)?;
+                    let fragment = reasoning.member(REDACTED_CONTENT)?;
+                    let (mut delta_members, mut reasoning_members) = (0usize, 0usize);
+                    delta.members(|_, _| delta_members += 1);
+                    reasoning.members(|_, _| reasoning_members += 1);
+                    Some((fragment, delta_members == 1 && reasoning_members == 1))
                 });
             if let Some((fragment, unique_variant)) = fragment {
                 if self.ended || origin.is_some() || !unique_variant {
                     return Err(Ambiguous);
                 }
                 if state.started {
-                    self.push(index, pending, fragment.as_str().ok_or(Ambiguous)?)?;
+                    let text = fragment.text().ok_or(Ambiguous)?;
+                    self.push(index, pending, &text)?;
                 }
                 return Ok(Some(Vec::new()));
             }
