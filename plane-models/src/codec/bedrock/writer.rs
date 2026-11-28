@@ -142,8 +142,8 @@ impl ProtocolWriter for BedrockWriter {
             return Err(crate::codec::proto_codec::WriteRefusal::Unencodable);
         };
         if let Some(members) = body.as_object_mut() {
-            for key in crate::codec::wire_shim::ROUTER_SHIM_KEYS.iter().copied() {
-                members.remove(&key);
+            for key in crate::codec::wire_shim::ROUTER_SHIM_KEYS {
+                members.remove(key);
             }
             if crate::codec::decl_of(lane.egress).is_some_and(|decl| decl.has_model_in_url) {
                 members.remove(&"stream");
