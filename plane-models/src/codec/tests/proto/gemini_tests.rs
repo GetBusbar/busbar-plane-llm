@@ -728,6 +728,7 @@ fn gemini_cached_content_warns_naming_truncation_and_billing() {
         reasoning_budgets: crate::codec::ir::REASONING_BUDGET_DEFAULTS,
         prompt_caching_allowed: true,
         cache_control_cap: None,
+        egress_shape: Default::default(),
         lane_caps: Default::default(),
     };
 

@@ -1817,6 +1817,10 @@ enum BedrockStreamFraming {
 }
 
 impl super::proto_codec::StreamFraming for BedrockStreamFraming {
+    /// Its metrics are injected into each frame's tree (`inject_streaming_metrics`).
+    fn edits_frame_trees(&self) -> bool {
+        true
+    }
     fn folds_terminal_usage(&self) -> bool {
         false
     }

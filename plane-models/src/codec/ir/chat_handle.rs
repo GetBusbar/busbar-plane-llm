@@ -7,7 +7,7 @@
 //! `super::proto_codec::protocol_for(proto).writer()`, without downcasting the request handle.
 
 use crate::codec::cells::{CodecError, IngressReject, OperationHandler};
-use crate::codec::cells::{EgressWire, TranslatedResponse};
+use crate::codec::cells::{EgressShape, EgressWire, ResponseMetrics, TranslatedResponse};
 use crate::codec::egress_prep::EgressPrep;
 use crate::codec::ir::drops::{self, Dropped};
 use crate::codec::ir::{IrReasoningAsk, IrRequest, IrResponse};
@@ -412,7 +412,48 @@ impl IrHandle for ChatReqHandle {
             })
             .unwrap_or_else(|| EgressWire::Bytes(SlabBytes::default()))
     }
+    fn write_egress_body(
+        &mut self,
+        host: &dyn crate::codec::cells::CodecHost,
+        egress_proto: &str,
+        model: &str,
+        shape: EgressShape,
+    ) -> EgressWire {
+        let Some(p) = super::proto_codec::protocol_for(egress_proto) else {
+            return EgressWire::Bytes(SlabBytes::default());
+        };
+        let writer = p.writer();
+        if !writer.carries_image_detail() {
+            warn_dropped_image_details(&self.0);
+        }
+        let lane = super::proto_codec::EgressLane {
+            egress: egress_proto,
+            model,
+            caps: &self.1,
+            shape,
+        };
+        let mut out = Vec::new();
+        match writer.write_request_into(host, &self.0, &lane, &mut out) {
+            Ok(()) => EgressWire::Body(out),
+            Err(super::proto_codec::WriteRefusal::Ir(error)) => EgressWire::Unrepresentable {
+                reason: error
+                    .provider_signal
+                    .unwrap_or_else(|| REQUEST_ENCODING_FAILED.into()),
+            },
+            Err(super::proto_codec::WriteRefusal::Unencodable) => EgressWire::Unrepresentable {
+                reason: REQUEST_ENCODING_FAILED.into(),
+            },
+            // The tree the bridge was handed did not read back: the router's own read of it
+            // refuses it as it always has (an internal answer).
+            Err(super::proto_codec::WriteRefusal::Internal) => {
+                self.write_egress_request(host, egress_proto, model)
+            }
+        }
+    }
 }
+
+/// The refusal a request that does not encode carries.
+const REQUEST_ENCODING_FAILED: &str = "request encoding failed";
 
 impl IrHandle for ChatRespHandle {
     fn billing(&self) -> Option<Billing> {
@@ -492,6 +533,30 @@ impl IrHandle for ChatRespHandle {
                 None => TranslatedResponse::Untranslatable,
             },
             None => TranslatedResponse::IngressUnsupported,
+        }
+    }
+    fn write_ingress_body(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        ingress_protocol: &str,
+        ingress_serves_op: bool,
+        metrics: Option<ResponseMetrics>,
+    ) -> TranslatedResponse {
+        if !ingress_serves_op {
+            return TranslatedResponse::IngressUnsupported;
+        }
+        let Some(p) = super::proto_codec::protocol_for(ingress_protocol) else {
+            return TranslatedResponse::IngressUnsupported;
+        };
+        let mut out = Vec::new();
+        // Every refusal answers as the tree path's did: a document that does not cross, does not
+        // read back or does not serialize is not translatable.
+        match p
+            .writer()
+            .write_response_into(host, &self.0, metrics, &mut out)
+        {
+            Ok(()) => TranslatedResponse::Body(out),
+            Err(_) => TranslatedResponse::Untranslatable,
         }
     }
 }

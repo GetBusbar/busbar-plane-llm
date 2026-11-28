@@ -6,7 +6,9 @@
 pub mod handle_impl {
     use super::sealed;
     use crate::sdk::codec::CodecError;
-    use crate::sdk::codec::{CodecHost, EgressWire, TranslatedResponse};
+    use crate::sdk::codec::{
+        CodecHost, EgressShape, EgressWire, ResponseMetrics, TranslatedResponse,
+    };
     use crate::sdk::ir::facts::IrFacts;
     use busbar_plugin_sdk::billing::{Billing, TokenUsage};
     use busbar_plugin_sdk::bounded::SlabBytes;
@@ -51,6 +53,20 @@ pub mod handle_impl {
                      writer for that dialect"
                 ),
             }
+        }
+
+        /// The final-body sibling of [`Self::write_egress_request`]: the egress body written with the
+        /// router's `shape` applied ([`EgressWire::Body`]), for a handle whose writer writes bytes. The
+        /// default hands back [`Self::write_egress_request`], which the router still shapes.
+        fn write_egress_body(
+            &mut self,
+            host: &dyn CodecHost,
+            egress_proto: &str,
+            model: &str,
+            shape: EgressShape,
+        ) -> EgressWire {
+            let _ = shape;
+            self.write_egress_request(host, egress_proto, model)
         }
 
         /// OPAQUE egress path (multipart/audio): `set_model` + the `egress_proto` dialect's final bytes.
@@ -107,6 +123,20 @@ pub mod handle_impl {
             _ingress_serves_op: bool,
         ) -> TranslatedResponse {
             TranslatedResponse::Untranslatable
+        }
+
+        /// The final-body sibling of [`Self::write_ingress_response`]: the answer written with the
+        /// `metrics` the caller asked for in place ([`TranslatedResponse::Body`]). The default hands
+        /// back [`Self::write_ingress_response`], which the caller still post-processes.
+        fn write_ingress_body(
+            &self,
+            host: &dyn CodecHost,
+            ingress_protocol: &str,
+            ingress_serves_op: bool,
+            metrics: Option<ResponseMetrics>,
+        ) -> TranslatedResponse {
+            let _ = metrics;
+            self.write_ingress_response(host, ingress_protocol, ingress_serves_op)
         }
 
         /// OPAQUE ingress path (audio / the opaque bridge). Default `Untranslatable`.

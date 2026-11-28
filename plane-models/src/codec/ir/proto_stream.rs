@@ -6,8 +6,8 @@
 
 use crate::codec::framework::STREAM_ABORT_DETAIL;
 use crate::codec::ir::dialect::{
-    line_spans, parse_sse_frame_checked, sse_data_start, write_sse_frame, SSE_DONE_FRAME,
-    SSE_DONE_SENTINEL,
+    line_spans, parse_sse_frame_checked, sse_data_start, write_sse_frame, write_sse_frame_bytes,
+    SSE_DONE_FRAME, SSE_DONE_SENTINEL,
 };
 use crate::codec::ir::{IrDelta, IrStreamEvent};
 use crate::codec::protocol::{find_frame_terminator, IrError};
@@ -57,6 +57,8 @@ pub struct StreamTranslate {
     /// and finish flush) live behind this vtable in the owning protocol's module
     /// ([`StreamFraming`]).
     framing: Box<dyn StreamFraming>,
+    /// The frames one translated event became, kept across events so the buffer is reused.
+    frames: crate::codec::proto_codec::Frames,
     bedrock_gemini: Option<BedrockGeminiStream>,
     bedrock_redacted: Option<RedactedStream>,
     /// A terminal frame was emitted by the Bedrock-to-Anthropic redacted block translator.
@@ -167,6 +169,7 @@ impl StreamTranslate {
             ingress_eventstream,
             started_at: None,
             framing,
+            frames: crate::codec::proto_codec::Frames::default(),
             bedrock_gemini,
             bedrock_redacted,
             bedrock_redacted_terminal: None,
@@ -914,9 +917,25 @@ impl StreamTranslate {
             }
             _ => None,
         };
+        // A framing that edits each frame's tree takes the trees; every other stream takes the
+        // writer's bytes into the frame buffer it keeps.
+        let edits_trees = self.framing.edits_frame_trees();
+        let mut frames = std::mem::take(&mut self.frames);
+        frames.clear();
+        let write = |writer: &dyn crate::codec::proto_codec::ProtocolWriter,
+                     frames: &mut crate::codec::proto_codec::Frames|
+         -> Result<Vec<(String, serde_json::Value)>, IrError> {
+            if edits_trees {
+                writer.try_write_response_events(host, ev)
+            } else {
+                writer
+                    .write_response_frames(host, ev, frames)
+                    .map(|()| Vec::new())
+            }
+        };
         let encoded = if self.ingress.name_static() == self.egress.name_static() {
             crate::codec::ir::drops::with_block_origin(origin.as_ref(), || {
-                self.ingress.writer().try_write_response_events(host, ev)
+                write(self.ingress.writer(), &mut frames)
             })
         } else {
             let mut dropped = std::mem::take(&mut self.decode.dropped);
@@ -927,28 +946,36 @@ impl StreamTranslate {
             };
             let encoded = crate::codec::ir::drops::scope_more(seam, &mut dropped, || {
                 crate::codec::ir::drops::with_block_origin(origin.as_ref(), || {
-                    self.ingress.writer().try_write_response_events(host, ev)
+                    write(self.ingress.writer(), &mut frames)
                 })
             });
             self.decode.dropped = dropped;
             encoded
         };
-        let frames = match encoded {
-            Ok(frames) => frames,
+        let trees = match encoded {
+            Ok(trees) => trees,
             Err(error) => {
                 self.bedrock_redacted = None;
-                let native = self.ingress.writer().encoding_error_frame(host, &error);
+                frames.clear();
+                let native =
+                    self.ingress
+                        .writer()
+                        .encoding_error_frame_into(host, &error, &mut frames);
                 self.encoding_failed = true;
                 if self.terminal_error.is_none() {
                     self.terminal_error = error.provider_signal.map(Cow::Owned);
                 }
 
-                if let Some((kind, frame)) = native {
-                    write_sse_frame(out, &kind, &frame);
+                if native {
+                    for (kind, frame) in frames.iter() {
+                        write_sse_frame_bytes(out, kind, frame);
+                    }
+                    self.frames = frames;
                     return;
                 }
-                let error = if let crate::codec::ir::IrStreamEvent::Error(original) = ev {
-                    self.ingress.writer().write_error(
+                out.extend_from_slice(b"event: error\ndata: ");
+                if let crate::codec::ir::IrStreamEvent::Error(original) = ev {
+                    self.ingress.writer().write_error_into(
                         host,
                         500,
                         "server_error",
@@ -956,23 +983,38 @@ impl StreamTranslate {
                             .provider_signal
                             .as_deref()
                             .unwrap_or(UPSTREAM_STREAM_ERROR),
-                    )
+                        out,
+                    );
                 } else {
-                    self.ingress.writer().encoding_failure(host)
-                };
-                write_sse_frame(out, "error", &error);
+                    self.ingress.writer().encoding_failure_into(host, out);
+                }
+                out.extend_from_slice(b"\n\n");
+                self.frames = frames;
                 return;
             }
         };
+        let produced = if edits_trees {
+            !trees.is_empty()
+        } else {
+            !frames.is_empty()
+        };
         // One clock read per translated event: every frame it fans out to carries the same latency.
-        let elapsed_ms = if self.ingress_eventstream && !frames.is_empty() {
+        let elapsed_ms = if self.ingress_eventstream && produced {
             self.started_at
                 .zip(host.monotonic_ns())
                 .map(|(start, now)| now.saturating_sub(start) / 1_000_000)
         } else {
             None
         };
-        for (out_et, mut out_data) in frames {
+        for (out_et, data) in frames.iter() {
+            if self.ingress_eventstream {
+                out.extend_from_slice(&crate::codec::eventstream::encode_frame(out_et, data));
+            } else {
+                write_sse_frame_bytes(out, out_et, data);
+            }
+        }
+        self.frames = frames;
+        for (out_et, mut out_data) in trees {
             if self.ingress_eventstream {
                 self.framing
                     .inject_streaming_metrics(&out_et, &mut out_data, elapsed_ms);

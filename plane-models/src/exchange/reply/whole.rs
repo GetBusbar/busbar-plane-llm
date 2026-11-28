@@ -350,6 +350,7 @@ fn opaque(
             ctx.now_s,
             false,
             None,
+            None,
             ctx.request,
             ctx.translate_cap,
         )
@@ -440,6 +441,13 @@ fn json_inner(
             })
         })
         .flatten();
+    // A chat answer in a dialect with response metrics carries them (Bedrock's `metrics.latencyMs`),
+    // written by the caller's writer in place.
+    let metrics = (ctx.operation == OpVerb::CHAT
+        && decl(ctx.ingress).and_then(|d| d.dialect()).is_some())
+    .then_some(crate::codec::cells::ResponseMetrics {
+        elapsed_ms: ctx.elapsed_ms,
+    });
     let (usage, answered) = if let Some(decoded) = decoded {
         let mut ir = match decoded? {
             Ok(ir) => crate::codec::chat_handle::ChatRespHandle(ir, ctx.translate_cap, false),
@@ -474,6 +482,7 @@ fn json_inner(
             ctx.now_s,
             ctx.wants_stream && !ctx.json_array,
             ctx.elapsed_ms,
+            metrics,
             ctx.request,
             ctx.translate_cap,
         )
@@ -488,6 +497,7 @@ fn json_inner(
             ctx.now_s,
             ctx.wants_stream && !ctx.json_array,
             ctx.elapsed_ms,
+            metrics,
             ctx.request,
             ctx.translate_cap,
         )
@@ -536,6 +546,15 @@ fn json_inner(
                 wire.content_type.as_bytes(),
                 wire.bytes.as_slice().to_vec(),
             ),
+        ),
+        // The caller's dialect wrote the final answer, its response metrics already in place.
+        TranslatedResponse::Body(body) if ctx.json_array && ctx.wants_stream => {
+            synthesized_array(host, ctx, status, usage, &body)
+        }
+        TranslatedResponse::Body(body) => whole(
+            WholeEnd::Delivered,
+            usage,
+            delivered(host, ctx, status, APPLICATION_JSON.as_bytes(), body),
         ),
         TranslatedResponse::Json(translated) => {
             match crate::codec::json::legacy::from_contract(&translated) {

@@ -81,6 +81,101 @@ pub enum ReportedStreamUsage {
     Trailing(crate::codec::ir::IrUsage),
 }
 
+/// The egress lane a request is written for ([`ProtocolWriter::write_request_into`]): its dialect,
+/// its resolved wire `model` (`""` when model-blind), its declared capabilities and the router's
+/// shaping of the body for it.
+#[derive(Debug, Clone, Copy)]
+pub struct EgressLane<'a> {
+    /// The egress dialect's name.
+    pub egress: &'a str,
+    /// The lane's resolved wire model.
+    pub model: &'a str,
+    /// The lane's declared request-shape capabilities.
+    pub caps: &'a LaneCaps,
+    /// What the router applies to the body for this far end.
+    pub shape: crate::sdk::codec::EgressShape,
+}
+
+/// Why a byte write ([`ProtocolWriter::write_request_into`], [`ProtocolWriter::write_response_into`])
+/// wrote no document. Whatever it had begun to write is left in the buffer for the caller to drop.
+#[derive(Debug)]
+pub enum WriteRefusal {
+    /// The dialect cannot carry this payload, and says why.
+    Ir(IrError),
+    /// The document does not cross: it does not serialize, or nests past the contract's bound.
+    Unencodable,
+    /// The bridge could not read back the document it was handed (an internal fault).
+    Internal,
+}
+
+/// The wire frames one IR stream event became ([`ProtocolWriter::write_response_frames`]): each an
+/// event name and its JSON data, written into one buffer a stream keeps and clears per event.
+#[derive(Debug, Default)]
+pub struct Frames {
+    bytes: Vec<u8>,
+    spans: Vec<FrameSpan>,
+}
+
+/// One frame of [`Frames`]: `bytes[start..name_end]` is its event name (UTF-8, copied from a
+/// `&str`), `bytes[name_end..end]` its data.
+#[derive(Debug, Clone, Copy)]
+struct FrameSpan {
+    start: usize,
+    name_end: usize,
+    end: usize,
+}
+
+impl Frames {
+    /// Forget every frame, keeping the buffers.
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+        self.spans.clear();
+    }
+
+    /// Append one frame named `event` whose data `write` writes onto the buffer it is handed.
+    pub fn push(&mut self, event: &str, write: impl FnOnce(&mut Vec<u8>)) {
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(event.as_bytes());
+        let name_end = self.bytes.len();
+        write(&mut self.bytes);
+        self.spans.push(FrameSpan {
+            start,
+            name_end,
+            end: self.bytes.len(),
+        });
+    }
+
+    /// Append one frame whose data is a shared tree, written as the SSE framer writes it (the tree
+    /// bridge; a writer that writes bytes calls [`Self::push`]).
+    pub fn push_tree(&mut self, event: &str, data: &serde_json::Value) {
+        self.push(event, |out| {
+            crate::codec::json::legacy::write_into(out, data)
+        });
+    }
+
+    /// How many frames there are.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    /// Whether there are none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    /// Each frame's event name and data, in order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &[u8])> + '_ {
+        self.spans.iter().map(|span| {
+            (
+                std::str::from_utf8(&self.bytes[span.start..span.name_end]).unwrap_or_default(),
+                &self.bytes[span.name_end..span.end],
+            )
+        })
+    }
+}
+
 /// Why [`ProtocolReader::read_request_body`] read no request, or
 /// [`ProtocolReader::read_response_body`] no response.
 #[derive(Debug)]
@@ -616,6 +711,125 @@ pub trait ProtocolWriter: Send + Sync {
             .map(|tree| crate::codec::json::legacy::to_contract(&tree))
     }
 
+    /// THE REQUEST WRITE, as bytes: the final egress body for `lane` written onto `out`, the
+    /// router's shaping applied in place (the shim keys never written, the lane's `model` and the
+    /// `path_base` members written where the tree writer's key order puts them). The default is the
+    /// tree bridge: [`Self::try_write_request_contract`], the router's tree shaping
+    /// ([`crate::codec::wire_shim::strip_router_shim_keys`], [`Self::rewrite_model_if_needed`],
+    /// [`Self::reshape_for_path_base`]) and its bytes, exactly as the exchange shaped it. A writer
+    /// that writes bytes overrides this.
+    ///
+    /// # Errors
+    /// [`WriteRefusal`]: the dialect refused the request, or the document does not cross.
+    fn write_request_into(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        req: &crate::codec::ir::IrRequest,
+        lane: &EgressLane<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), WriteRefusal> {
+        let tree = match self.try_write_request_contract(host, req, lane.model, lane.caps) {
+            Ok(Some(tree)) => tree,
+            Ok(None) => return Err(WriteRefusal::Unencodable),
+            Err(error) => return Err(WriteRefusal::Ir(error)),
+        };
+        let mut body =
+            crate::codec::json::legacy::from_contract(&tree).ok_or(WriteRefusal::Internal)?;
+        crate::codec::wire_shim::strip_router_shim_keys(&mut body, lane.egress);
+        if lane.shape.names_model {
+            let _ = self.rewrite_model_if_needed(&mut body, lane.model);
+        }
+        if lane.shape.path_base {
+            let _ = self.reshape_for_path_base(&mut body);
+        }
+        let bytes =
+            crate::codec::json::legacy::to_vec(&body).map_err(|_| WriteRefusal::Internal)?;
+        out.extend_from_slice(&bytes);
+        Ok(())
+    }
+
+    /// THE WHOLE-ANSWER WRITE, as bytes: the caller's answer written onto `out`, with `metrics`
+    /// (when the caller asked for them) in place. The default is the tree bridge:
+    /// [`Self::try_write_response_contract`], [`Self::inject_response_metrics`] and its bytes,
+    /// exactly as the exchange wrote it. A writer that writes bytes overrides this.
+    ///
+    /// # Errors
+    /// [`WriteRefusal`]: the dialect refused the answer, or the document does not cross.
+    fn write_response_into(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        resp: &crate::codec::ir::IrResponse,
+        metrics: Option<crate::sdk::codec::ResponseMetrics>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), WriteRefusal> {
+        let tree = match self.try_write_response_contract(host, resp) {
+            Ok(Some(tree)) => tree,
+            Ok(None) => return Err(WriteRefusal::Unencodable),
+            Err(error) => return Err(WriteRefusal::Ir(error)),
+        };
+        let mut body =
+            crate::codec::json::legacy::from_contract(&tree).ok_or(WriteRefusal::Internal)?;
+        if let Some(metrics) = metrics {
+            self.inject_response_metrics(&mut body, metrics.elapsed_ms);
+        }
+        let bytes =
+            crate::codec::json::legacy::to_vec(&body).map_err(|_| WriteRefusal::Internal)?;
+        out.extend_from_slice(&bytes);
+        Ok(())
+    }
+
+    /// THE STREAM WRITE, as bytes: one IR stream event's wire frames appended to `out`. The default
+    /// is the tree bridge over [`Self::try_write_response_events`], each frame's data written as
+    /// the SSE framer writes it. A writer that writes bytes overrides this.
+    ///
+    /// # Errors
+    /// As [`Self::try_write_response_events`]: an error contributes no frames.
+    fn write_response_frames(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        ev: &IrStreamEvent,
+        out: &mut Frames,
+    ) -> Result<(), IrError> {
+        for (event, data) in self.try_write_response_events(host, ev)? {
+            out.push_tree(&event, &data);
+        }
+        Ok(())
+    }
+
+    /// [`Self::encoding_error_frame`] as bytes: the native error frame appended to `out`, `false`
+    /// when the dialect has none. The default is the tree bridge.
+    fn encoding_error_frame_into(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        error: &IrError,
+        out: &mut Frames,
+    ) -> bool {
+        match self.encoding_error_frame(host, error) {
+            Some((event, data)) => {
+                out.push_tree(&event, &data);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// [`Self::write_error`] as bytes, appended to `out`. The default is the tree bridge.
+    fn write_error_into(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        status: u16,
+        kind: &str,
+        message: &str,
+        out: &mut Vec<u8>,
+    ) {
+        crate::codec::json::legacy::write_into(out, &self.write_error(host, status, kind, message));
+    }
+
+    /// [`Self::encoding_failure`] as bytes, appended to `out`. The default is the tree bridge.
+    fn encoding_failure_into(&self, host: &dyn crate::codec::cells::CodecHost, out: &mut Vec<u8>) {
+        crate::codec::json::legacy::write_into(out, &self.encoding_failure(host));
+    }
+
     /// Render a local encoding refusal independently of stream identity. A dialect's optional
     /// error correlation id may be absent when its entropy is unavailable.
     fn encoding_failure(&self, host: &dyn crate::codec::cells::CodecHost) -> serde_json::Value {
@@ -806,6 +1020,15 @@ pub trait StreamFraming: Send {
     /// `out` exactly as the writer's chunk, [`Self::on_egress_chunk`] and the SSE frame together
     /// would, without building the chunk. `false`: this framing has no such path, nothing written.
     fn write_text_chunk(&mut self, _key: &'static str, _text: &str, _out: &mut Vec<u8>) -> bool {
+        false
+    }
+
+    /// Whether this framing edits a frame's tree ([`Self::on_egress_chunk`],
+    /// [`Self::inject_streaming_metrics`]): the stream then writes each event through
+    /// [`ProtocolWriter::try_write_response_events`] and frames the edited trees, not through
+    /// [`ProtocolWriter::write_response_frames`]. A framing that edits frames as bytes answers
+    /// `false` (the default).
+    fn edits_frame_trees(&self) -> bool {
         false
     }
 

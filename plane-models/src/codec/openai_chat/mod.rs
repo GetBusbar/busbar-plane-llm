@@ -930,6 +930,10 @@ struct OpenAiStreamFraming {
 }
 
 impl StreamFraming for OpenAiStreamFraming {
+    /// Its identity replay and usage un-fold edit each chunk's tree (`on_egress_chunk`).
+    fn edits_frame_trees(&self) -> bool {
+        true
+    }
     /// The chunk the writer makes for a text delta (`{object, choices: [{index, delta: {key: text},
     /// finish_reason: null}]}`) with the latched identity replayed onto it, as its `Map` would lay
     /// it out. Neither the tool-call remap nor the usage un-fold touches such a chunk.

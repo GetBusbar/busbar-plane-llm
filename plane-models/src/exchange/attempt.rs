@@ -735,6 +735,19 @@ fn translate_into<'a>(
         return Ok(relayed);
     }
     let far = decl(egress);
+    let handler_of = |p: &str| {
+        decl(p)
+            .and_then(|d| d.handler)
+            .and_then(|rh| rh.operation_handler(operation))
+    };
+    // The router's shaping of a translated JSON body, which the far end's writer writes in place:
+    // its model where its body names one, its `path_base` reshape behind a `path_base`.
+    let far_has_dialect = far.and_then(|d| d.dialect()).is_some();
+    let egress_shape = crate::codec::cells::EgressShape {
+        names_model: far_has_dialect
+            && handler_of(egress).is_none_or(|h| h.egress_body_names_model()),
+        path_base: far_has_dialect && lane.path_base.is_some(),
+    };
     let prep = EgressPrep {
         ingress_protocol: envelope,
         ingress_audio_translation: t.audio_translation,
@@ -749,11 +762,7 @@ fn translate_into<'a>(
         lane_caps: lane.caps,
         thought_signature_fill: far.is_some_and(|d| d.fills_thought_signature)
             && lane.path_base.is_none(),
-    };
-    let handler_of = |p: &str| {
-        decl(p)
-            .and_then(|d| d.handler)
-            .and_then(|rh| rh.operation_handler(operation))
+        egress_shape,
     };
     let Some(body) = body else {
         let (Some(ih), Some(_eh)) = (handler_of(ingress), handler_of(egress)) else {
@@ -779,6 +788,7 @@ fn translate_into<'a>(
         t.audio_translation = translated.audio_translation;
         let bytes = match translated.wire {
             EgressWire::Bytes(b) => Cow::Owned(b.as_slice().to_vec()),
+            EgressWire::Body(b) => Cow::Owned(b),
             EgressWire::Json(v) => {
                 Cow::Owned(busbar_plugin_sdk::json::to_vec(&v).map_err(|_| internal(envelope))?)
             }
@@ -833,6 +843,13 @@ fn translate_into<'a>(
                 pristine: false,
             })
         }
+        // The far end's writer wrote the final body, the shaping below already applied.
+        EgressWire::Body(b) => {
+            return Ok(Translated {
+                bytes: Cow::Owned(b),
+                pristine: false,
+            })
+        }
         EgressWire::Unrepresentable { reason } => {
             return Err(translate_reject(
                 envelope,
@@ -843,10 +860,10 @@ fn translate_into<'a>(
     crate::codec::wire_shim::strip_router_shim_keys(&mut body, egress);
     let far_dialect = far.and_then(|d| d.dialect());
     if let Some(dc) = far_dialect.as_ref() {
-        if handler_of(egress).is_none_or(|h| h.egress_body_names_model()) {
+        if egress_shape.names_model {
             dc.rewrite_model_if_needed(&mut body, lane.wire_model);
         }
-        if lane.path_base.is_some() {
+        if egress_shape.path_base {
             dc.reshape_for_path_base(&mut body);
         }
     }

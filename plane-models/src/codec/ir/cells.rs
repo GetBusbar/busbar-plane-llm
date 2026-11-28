@@ -21,7 +21,10 @@
 )]
 
 pub use crate::sdk::codec::{CodecError, TRANSLATE_BODY_MAX_BYTES_DEFAULT};
-pub use crate::sdk::codec::{CodecHost, EgressWire, TranslatedResponse, UsageTapFault, WireBody};
+pub use crate::sdk::codec::{
+    CodecHost, EgressShape, EgressWire, ResponseMetrics, TranslatedResponse, UsageTapFault,
+    WireBody,
+};
 use crate::sdk::ir::handle::IrHandle;
 use crate::sdk::operation::OpVerb;
 use busbar_plugin_sdk::billing::{Billing, TokenUsage};

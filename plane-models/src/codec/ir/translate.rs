@@ -154,7 +154,7 @@ pub trait TranslateCodec: OperationHandler {
                     }
                     let controls = ir.egress_dropped_controls(egress_proto);
 
-                    let wire = ir.write_egress_request(host, egress_proto, model);
+                    let wire = ir.write_egress_body(host, egress_proto, model, prep.egress_shape);
 
                     if let EgressWire::Unrepresentable { reason } = wire {
                         return Err(TranslateReqReject::Unrepresentable(reason));
@@ -229,6 +229,7 @@ pub trait TranslateCodec: OperationHandler {
         now: u64,
         wants_stream: bool,
         elapsed_ms: Option<u64>,
+        metrics: Option<crate::codec::cells::ResponseMetrics>,
 
         ingress_request_body: Option<&Value>,
 
@@ -265,6 +266,7 @@ pub trait TranslateCodec: OperationHandler {
                     now,
                     wants_stream,
                     elapsed_ms,
+                    metrics,
                     ingress_request_body,
                     translate_cap,
                 ))
@@ -288,6 +290,7 @@ pub(crate) fn write_response_ir(
     now: u64,
     wants_stream: bool,
     elapsed_ms: Option<u64>,
+    metrics: Option<crate::codec::cells::ResponseMetrics>,
     ingress_request_body: Option<&Value>,
     translate_cap: usize,
 ) -> (Option<Billing>, TranslatedResponse) {
@@ -307,7 +310,7 @@ pub(crate) fn write_response_ir(
     }
     (
         usage,
-        ir.write_ingress_response(host, ingress_protocol, ingress_serves_op),
+        ir.write_ingress_body(host, ingress_protocol, ingress_serves_op, metrics),
     )
 }
 

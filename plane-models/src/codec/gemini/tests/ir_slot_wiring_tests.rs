@@ -38,6 +38,7 @@ fn read_then_seam_from(ingress: &'static str, body: &Value) -> IrRequest {
             reasoning_budgets: crate::codec::ir::REASONING_BUDGET_DEFAULTS,
             prompt_caching_allowed: true,
             cache_control_cap: None,
+            egress_shape: Default::default(),
             lane_caps: Default::default(),
         },
     );
@@ -394,6 +395,7 @@ fn ir09_gemini_zero_budget_disables_reasoning_across_dialects() {
         prompt_caching_allowed: true,
         cache_control_cap: None,
         thought_signature_fill: false,
+        egress_shape: Default::default(),
         lane_caps: LaneCaps {
             reasoning_none: true,
             ..Default::default()

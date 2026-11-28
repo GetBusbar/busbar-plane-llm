@@ -59,6 +59,9 @@ pub enum EgressWire {
     Json(Value),
     /// A final egress body a non-JSON wire already serialized.
     Bytes(SlabBytes),
+    /// A final JSON egress body its dialect wrote with the router's shaping already applied (shim keys
+    /// never written, the lane's model and `path_base` members written in place): sent as it is.
+    Body(Vec<u8>),
     /// NO egress body could be written, and `reason` says why. The loud arm: a handle that cannot
     Unrepresentable {
         /// Why the requested representation cannot carry this payload.
@@ -71,6 +74,9 @@ pub enum EgressWire {
 pub enum TranslatedResponse {
     /// A JSON ingress body (`application/json`) the caller still post-processes (native response-metrics
     Json(Value),
+    /// A final JSON ingress body (`application/json`) its dialect wrote with the response metrics the
+    /// caller asked for already in place: delivered as it is.
+    Body(Vec<u8>),
     /// A final ingress body + its own content-type (a non-JSON ingress wire — speech audio — or the
     Typed(WireBody),
     /// Synthesized native stream frames (a wants-stream ingress answered by a BUFFERED upstream —
@@ -79,6 +85,24 @@ pub enum TranslatedResponse {
     IngressUnsupported,
     /// Opaque path only: the egress read succeeded but the ingress handler is absent, so no client body
     Untranslatable,
+}
+
+/// How the router shapes a translated JSON request for its far end, handed to the writer so it
+/// writes the final body ([`EgressWire::Body`]) instead of a tree the router edits afterwards.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EgressShape {
+    /// The far end reads the model from the body: the lane's wire model is written as `model`.
+    pub names_model: bool,
+    /// The far end sits behind a `path_base`: its dialect's path-base reshape applies.
+    pub path_base: bool,
+}
+
+/// The per-response metrics a dialect writes into a whole answer (Bedrock's `metrics.latencyMs`),
+/// handed to the writer so it writes the final body ([`TranslatedResponse::Body`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResponseMetrics {
+    /// The attempt's elapsed time, when the host measured one.
+    pub elapsed_ms: Option<u64>,
 }
 
 /// A USAGE-TAP FAULT: why a cell's usage tap could not read a same-protocol 2xx body, so the request

@@ -43,5 +43,9 @@ fn a_request_written_past_the_bound_is_refused_not_sent_as_null() {
             "a body past the bound must not cross, got {} bytes",
             b.len()
         ),
+        EgressWire::Body(b) => panic!(
+            "a body past the bound must not cross, got {} bytes",
+            b.len()
+        ),
     }
 }

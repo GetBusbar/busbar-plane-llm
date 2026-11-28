@@ -23,6 +23,7 @@ fn prep() -> EgressPrep {
         reasoning_budgets: [0; 4],
         prompt_caching_allowed: true,
         cache_control_cap: None,
+        egress_shape: Default::default(),
         lane_caps: Default::default(),
         thought_signature_fill: false,
     }
@@ -57,6 +58,10 @@ fn the_write_default_is_unrepresentable_and_names_the_dialect() {
         ),
         EgressWire::Json(v) => panic!("the write default must not invent a body, got {v}"),
         EgressWire::Bytes(b) => panic!(
+            "the write default must not answer with a body, got {} bytes",
+            b.len()
+        ),
+        EgressWire::Body(b) => panic!(
             "the write default must not answer with a body, got {} bytes",
             b.len()
         ),

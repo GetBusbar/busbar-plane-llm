@@ -388,6 +388,18 @@ pub fn write_sse_frame(out: &mut Vec<u8>, event_type: &str, data: &serde_json::V
     out.extend_from_slice(b"\n\n");
 }
 
+/// [`write_sse_frame`] for data already written as bytes: the same frame, byte for byte.
+pub fn write_sse_frame_bytes(out: &mut Vec<u8>, event_type: &str, data: &[u8]) {
+    if !event_type.is_empty() {
+        out.extend_from_slice(b"event: ");
+        out.extend_from_slice(event_type.as_bytes());
+        out.push(b'\n');
+    }
+    out.extend_from_slice(b"data: ");
+    out.extend_from_slice(data);
+    out.extend_from_slice(b"\n\n");
+}
+
 /// Byte-level removal of a top-level `"usage"` member from a JSON object string, preserving every
 /// other byte.
 #[cfg(test)]
