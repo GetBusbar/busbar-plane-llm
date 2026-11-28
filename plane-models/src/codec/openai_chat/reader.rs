@@ -1420,12 +1420,34 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
     let mut custom_tools: Vec<crate::codec::ir::IrHostedTool> = Vec::new();
     if let Some(tools_val) = obj.get(keys::TOOLS) {
         let tools_arr = tools_val.as_array().ok_or_else(ir_parse_error)?;
-        for tool_val in tools_arr {
+        // The same tools as spans of the caller's document: a schema keeps the caller's numbers.
+        let spans: Vec<Raw<'_>> = doc
+            .member(keys::TOOLS)
+            .map(|tools| tools.elems().collect())
+            .unwrap_or_default();
+        for (index, tool_val) in tools_arr.iter().enumerate() {
             if let Some(custom) = super::slots::read_custom_tool(tool_val) {
                 custom_tools.push(custom);
                 continue;
             }
-            tools.push(read_openai_tool(tool_val)?);
+            let mut tool = read_openai_tool(tool_val)?;
+            if tool.hosted.is_none() {
+                let source = spans.get(index).copied().map(|span| {
+                    span.member(keys::FUNCTION)
+                        .filter(|function| function.is_object())
+                        .unwrap_or(span)
+                });
+                if let Some(schema) = source
+                    .and_then(|src| {
+                        src.member(keys::PARAMETERS)
+                            .or_else(|| src.member("input_schema"))
+                    })
+                    .and_then(|schema| crate::codec::json::RawJson::capture(schema, &mut scratch))
+                {
+                    tool.input_schema = schema;
+                }
+            }
+            tools.push(tool);
         }
     } else if let Some(functions) = obj.get(FUNCTIONS).and_then(|f| f.as_array()) {
         for f in functions {
