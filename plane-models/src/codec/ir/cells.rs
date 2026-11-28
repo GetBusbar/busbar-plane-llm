@@ -30,6 +30,7 @@ pub use crate::sdk::codec::{
 use crate::sdk::ir::handle::IrHandle;
 use crate::sdk::operation::OpVerb;
 use busbar_plugin_sdk::billing::{Billing, TokenUsage};
+#[cfg(test)]
 use serde_json::Value;
 use std::borrow::Cow;
 
@@ -121,38 +122,49 @@ pub trait OperationHandler: Send + Sync {
         }
     }
 
-    /// Value-level codec bridge (request) — for engine seams that already hold a PARSED JSON body
+    /// Test-only tree view of [`Self::read_request_doc`]: the test's tree as the document.
+    #[cfg(test)]
     fn read_request_value(&self, v: &Value) -> Result<Box<dyn IrHandle>, IngressReject> {
-        let bytes = serde_json::to_vec(v).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
-        self.read_request(&bytes, crate::codec::protocol::APPLICATION_JSON)
-    }
-    /// Read the caller's checked document into this operation's IR (A2 request-body read seam). The
-    /// default bridges to [`Self::read_request_value`] over the document's shared tree (read once,
-    /// kept); an operation that reads the document where it lies overrides it.
-    fn read_request_doc(&self, doc: Doc<'_>) -> Result<Box<dyn IrHandle>, IngressReject> {
-        match doc.tree() {
-            Some(tree) => self.read_request_value(tree),
+        let buf = crate::codec::proto_codec::DocBuf::of_tree(v);
+        match buf.doc() {
+            Some(doc) => self.read_request_doc(doc),
             None => Err(IngressReject::BadRequest(String::new())),
         }
     }
-    /// Value-level codec bridge (response).
+    /// Read the caller's checked document into this operation's IR. The default hands
+    /// [`Self::read_request`] the document as its shared tree writes it (Stage B: native); an
+    /// operation that reads the document where it lies overrides it.
+    fn read_request_doc(&self, doc: Doc<'_>) -> Result<Box<dyn IrHandle>, IngressReject> {
+        match crate::codec::proto_codec::bridge_doc_bytes(doc) {
+            Some(bytes) => self.read_request(&bytes, crate::codec::protocol::APPLICATION_JSON),
+            None => Err(IngressReject::BadRequest(String::new())),
+        }
+    }
+    /// Test-only tree view of [`Self::read_response_doc`]: the test's tree as the answer.
+    #[cfg(test)]
     fn read_response_value(
         &self,
         host: &dyn CodecHost,
         v: &Value,
     ) -> Result<Box<dyn IrHandle>, CodecError> {
-        let bytes = serde_json::to_vec(v).map_err(|e| CodecError::Malformed(e.to_string()))?;
-        self.read_response(host, &bytes)
+        let (bytes, cell) = crate::codec::proto_codec::tree_view_answer(v);
+        match crate::codec::proto_codec::AnswerDoc::read(&bytes, &cell) {
+            Some(answer) => self.read_response_doc(host, answer),
+            None => Err(CodecError::Malformed(String::new())),
+        }
     }
-    /// A2 response read seam: [`Self::read_response_value`] over a JSON answer's view. The default
-    /// bridges one way from it through the view's tree (built once); an operation whose reader
-    /// reads the view overrides this.
+    /// Read a JSON answer's view into this operation's IR. The default hands
+    /// [`Self::read_response`] the answer as its bridge tree writes it (Stage B: native); an
+    /// operation whose reader reads the view overrides this.
     fn read_response_doc(
         &self,
         host: &dyn CodecHost,
         answer: crate::codec::proto_codec::AnswerDoc<'_>,
     ) -> Result<Box<dyn IrHandle>, CodecError> {
-        self.read_response_value(host, answer.tree())
+        match crate::codec::proto_codec::bridge_answer_bytes(answer) {
+            Ok(bytes) => self.read_response(host, &bytes),
+            Err(refusal) => Err(CodecError::Malformed(refusal)),
+        }
     }
 
     /// Wire → IR HANDLE (request). The OperationHandler owns the ENTIRE wire format: it receives RAW

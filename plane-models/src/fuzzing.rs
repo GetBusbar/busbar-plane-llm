@@ -314,11 +314,16 @@ pub fn whole_dom(dialect: &str, body: &[u8]) -> WholeOutcome {
     let p = crate::codec::proto_codec::protocol_for(dialect).expect("a chat dialect");
     let read = serde_json::from_slice::<serde_json::Value>(body)
         .map_err(BodyRefused::Tree)
-        .and_then(|mut tree| {
-            crate::codec::registry::mask_ambiguous_usage(dialect, body, &mut tree);
-            p.reader()
-                .read_response(&FuzzHost, &tree)
-                .map_err(BodyRefused::Ir)
+        .and_then(|_: serde_json::Value| {
+            // The masked view's bridge tree is this tree read and masked again, as before.
+            let cell = crate::codec::proto_codec::TreeCell::new();
+            match crate::codec::proto_codec::AnswerDoc::read(body, &cell) {
+                Some(answer) => p
+                    .reader()
+                    .read_response_doc(&FuzzHost, answer.masked(dialect))
+                    .map_err(BodyRefused::Ir),
+                None => Err(BodyRefused::Ir(crate::codec::dialect::ir_parse_error())),
+            }
         });
     whole_outcome(body, read)
 }

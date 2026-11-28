@@ -41,11 +41,12 @@ impl ProtocolReader for CohereReader {
         (!token.is_empty()).then(|| read_cohere_stop_reason(token))
     }
 
-    fn recover_response_usage(
+    // Stage B: native (the answer's bridge tree).
+    fn recover_response_usage_doc(
         &self,
-        body: &serde_json::Value,
+        answer: crate::codec::proto_codec::AnswerDoc<'_>,
     ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
-        let body = legacy::to_contract(body)?;
+        let body = legacy::to_contract(answer.tree())?;
         Some(
             read_cohere_usage(Some(body.get(keys::USAGE)?))
                 .ok()?
@@ -98,10 +99,12 @@ impl ProtocolReader for CohereReader {
         crate::codec::dialect_classify::cohere(status, body)
     }
 
-    fn read_request(
+    // Stage B: native (the document's shared tree, read once and kept).
+    fn read_request_doc(
         &self,
-        wire: &serde_json::Value,
+        doc: crate::codec::proto_codec::Doc<'_>,
     ) -> Result<crate::codec::ir::IrRequest, IrError> {
+        let wire = doc.tree().ok_or_else(ir_parse_error)?;
         // The caller's document read through the plane's tree; `wire` itself goes to the shared
         // carry helpers that still take the serde tree (a bridge at that boundary, #13 F4 deletes it).
         let body = legacy::to_contract(wire).ok_or_else(ir_parse_error)?;
@@ -121,15 +124,15 @@ impl ProtocolReader for CohereReader {
         self.request_from(&exact, &wire).map_err(BodyRefused::Ir)
     }
 
-    fn read_response_events(
+    // Stage B: native (the frame's bridge tree).
+    fn read_response_frame_events(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
-        _event_type: &str,
-        data: &serde_json::Value,
+        frame: crate::codec::proto_codec::StreamFrame<'_>,
         state: &mut crate::codec::ir::StreamDecodeState,
     ) -> Vec<IrStreamEvent> {
         let mut out: Vec<IrStreamEvent> = Vec::new();
-        let Some(data) = legacy::to_contract(data) else {
+        let Some(data) = legacy::to_contract(frame.tree()) else {
             return out;
         };
         let data = &data;
@@ -632,13 +635,15 @@ impl ProtocolReader for CohereReader {
         &GRAMMAR
     }
 
-    fn read_response(
+    // Stage B: native (the answer's bridge tree, masked as the caller asked).
+    fn read_response_doc(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
-        body: &serde_json::Value,
+        answer: crate::codec::proto_codec::AnswerDoc<'_>,
     ) -> Result<crate::codec::ir::IrResponse, IrError> {
         read_cohere_answer(
-            &crate::codec::proto_codec::whole_answer_tree(body).ok_or_else(ir_parse_error)?,
+            &crate::codec::proto_codec::whole_answer_tree(answer.tree())
+                .ok_or_else(ir_parse_error)?,
         )
     }
 

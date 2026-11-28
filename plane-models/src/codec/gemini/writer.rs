@@ -48,15 +48,6 @@ impl ProtocolWriter for GeminiWriter {
         GEMINI_PATH_BASE
     }
 
-    /// Gemini expresses the candidate count as `generationConfig.candidateCount` (the snake_case
-    /// `candidate_count` is also tolerated).
-    fn requested_candidate_count(&self, body: &serde_json::Value) -> Option<u64> {
-        body.pointer("/generationConfig/candidateCount")
-            .or_else(|| body.pointer("/generationConfig/candidate_count"))
-            .and_then(|v| v.as_u64())
-            .filter(|&k| k > 1)
-    }
-
     /// Gemini's URL embeds the model AND the stream mode. Streaming requests go to
     /// `:streamGenerateContent?alt=sse` (the gemini reader already decodes those SSE chunks);
     /// non-streaming to `:generateContent`.
@@ -77,24 +68,32 @@ impl ProtocolWriter for GeminiWriter {
 
     /// Gemini carries turns in `contents` as `{role, parts: [{text}]}`, and spells the assistant
     /// role `model`.
-    fn apply_rewrite_to_ingress_body(
+    // Stage B: native (the body's shared tree, through `proto_codec::rewrite_by_tree`).
+    fn rewrite_ingress_body_into(
         &self,
-        obj: &mut serde_json::Map<String, serde_json::Value>,
-        messages: &[serde_json::Value],
-        tools: &[serde_json::Value],
-    ) -> bool {
-        // Hook tool records need conversion and grouping into Gemini's native tool objects.
-        if !tools.is_empty()
-            || !obj
-                .get(FIELD_CONTENTS)
-                .is_some_and(serde_json::Value::is_array)
-        {
-            return false;
-        }
-        let Some(pairs) = crate::codec::dialect::rewrite_text_pairs(messages) else {
-            return false;
-        };
-        let framed: Vec<serde_json::Value> = pairs
+        body: crate::codec::proto_codec::Doc<'_>,
+        messages: Option<crate::codec::wire::Raw<'_>>,
+        tools: Option<crate::codec::wire::Raw<'_>>,
+        out: &mut Vec<u8>,
+    ) -> crate::codec::proto_codec::RewriteOutcome {
+        crate::codec::proto_codec::rewrite_by_tree(
+            body,
+            messages,
+            tools,
+            out,
+            |obj, messages, tools| {
+                // Hook tool records need conversion and grouping into Gemini's native tool objects.
+                if !tools.is_empty()
+                    || !obj
+                        .get(FIELD_CONTENTS)
+                        .is_some_and(serde_json::Value::is_array)
+                {
+                    return false;
+                }
+                let Some(pairs) = crate::codec::dialect::rewrite_text_pairs(messages) else {
+                    return false;
+                };
+                let framed: Vec<serde_json::Value> = pairs
             .into_iter()
             .map(|(role, text)| {
                 let g_role = if role == "assistant" || role == keys::MODEL {
@@ -107,10 +106,13 @@ impl ProtocolWriter for GeminiWriter {
                 turn
             })
             .collect();
-        obj.insert(FIELD_CONTENTS.to_string(), serde_json::Value::Array(framed));
-        true
+                obj.insert(FIELD_CONTENTS.to_string(), serde_json::Value::Array(framed));
+                true
+            },
+        )
     }
 
+    #[cfg(test)]
     fn write_request_for_lane(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -122,6 +124,7 @@ impl ProtocolWriter for GeminiWriter {
             .unwrap_or_default()
     }
 
+    #[cfg(test)]
     fn try_write_request_for_lane(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
@@ -159,6 +162,7 @@ impl ProtocolWriter for GeminiWriter {
     }
 
     /// Native Gemini error envelope: `{"error":{"code":<int>,"message":<msg>,"status":<UPPER_SNAKE>}}`.
+    #[cfg(test)]
     fn write_error(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -211,6 +215,7 @@ impl ProtocolWriter for GeminiWriter {
         Ok(())
     }
 
+    #[cfg(test)]
     fn try_write_response_events(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -237,6 +242,7 @@ impl ProtocolWriter for GeminiWriter {
         self.write_event_frames(host, ev, out, true)
     }
 
+    #[cfg(test)]
     fn write_response_event(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -252,6 +258,7 @@ impl ProtocolWriter for GeminiWriter {
         ))
     }
 
+    #[cfg(test)]
     fn write_response(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -262,6 +269,7 @@ impl ProtocolWriter for GeminiWriter {
         crate::codec::json::legacy::parse(&out).unwrap_or_default()
     }
 
+    #[cfg(test)]
     fn try_write_response_contract(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -276,12 +284,6 @@ impl ProtocolWriter for GeminiWriter {
         &self,
     ) -> Option<Box<dyn crate::codec::protocol::ArrayStreamFramer>> {
         Some(Box::new(GeminiJsonArrayFramer::new()))
-    }
-
-    fn wants_array_stream(&self, body: &serde_json::Value) -> bool {
-        body.get(GEMINI_JSON_ARRAY_SHIM_KEY)
-            .and_then(|b| b.as_bool())
-            .unwrap_or(false)
     }
 
     /// IR-18: a `thoughtSignature` is read back as Gemini-minted.

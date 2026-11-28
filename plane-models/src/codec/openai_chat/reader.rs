@@ -178,10 +178,12 @@ impl ProtocolReader for OpenAiReader {
         crate::codec::dialect_classify::bearer(status.as_u16(), body)
     }
 
-    fn read_request(
+    fn read_request_doc(
         &self,
-        body: &serde_json::Value,
+        doc: crate::codec::proto_codec::Doc<'_>,
     ) -> Result<crate::codec::ir::IrRequest, IrError> {
+        // Stage B: native (the document's shared tree, as the default bridge read it).
+        let body = doc.tree().ok_or_else(ir_parse_error)?;
         // A tree a caller already holds (the projection, a test): its bytes read as the document.
         let bytes = crate::codec::json::legacy::to_vec(body).map_err(|_| ir_parse_error())?;
         read_request_doc(crate::codec::wire::document(&bytes).map_err(|_| ir_parse_error())?)
@@ -213,13 +215,14 @@ impl ProtocolReader for OpenAiReader {
 
     /// OpenAI's flat stream → IR block-structured events. One chat.completion.chunk
     /// may carry role + content + finish at once → up to several IR events.
-    fn read_response_events(
+    fn read_response_frame_events(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
-        _event_type: &str,
-        data: &serde_json::Value,
+        frame: crate::codec::proto_codec::StreamFrame<'_>,
         state: &mut crate::codec::ir::StreamDecodeState,
     ) -> Vec<IrStreamEvent> {
+        // Stage B: native (the frame's bridge tree).
+        let data = frame.tree();
         let mut out: Vec<IrStreamEvent> = Vec::new();
 
         if let Some(error) = read_native_stream_error(data) {
@@ -522,12 +525,12 @@ impl ProtocolReader for OpenAiReader {
         out
     }
 
-    fn recover_stream_usage(
+    fn recover_frame_usage(
         &self,
-        _event_type: &str,
-        data: &serde_json::Value,
+        frame: crate::codec::proto_codec::StreamFrame<'_>,
     ) -> Option<ReportedStreamUsage> {
-        read_stream_usage(data)
+        // Stage B: native (the frame's bridge tree).
+        read_stream_usage(frame.tree())
             .ok()
             .flatten()
             .map(ReportedStreamUsage::Trailing)
@@ -557,11 +560,14 @@ impl ProtocolReader for OpenAiReader {
         &GRAMMAR
     }
 
-    fn read_response(
+    fn read_response_doc(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
-        body: &serde_json::Value,
+        answer: crate::codec::proto_codec::AnswerDoc<'_>,
     ) -> Result<crate::codec::ir::IrResponse, IrError> {
+        // Stage B: native (the answer's bridge tree, masked as the caller asked, as the default
+        // bridge read it).
+        let body = answer.tree();
         // A tree a caller already holds (the usage tap, a test): its bytes read as the document.
         let bytes = crate::codec::json::legacy::to_vec(body).map_err(|_| ir_parse_error())?;
         read_response_doc(crate::codec::wire::document(&bytes).map_err(|_| ir_parse_error())?)

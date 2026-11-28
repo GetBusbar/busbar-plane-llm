@@ -109,10 +109,12 @@ impl ProtocolReader for AnthropicReader {
         Some(crate::codec::ir::IrSignatureOrigin::Anthropic)
     }
 
-    fn read_request(
+    // Stage B: native (the document's shared tree, read once and kept, as the default bridge read it).
+    fn read_request_doc(
         &self,
-        wire: &serde_json::Value,
+        doc: crate::codec::proto_codec::Doc<'_>,
     ) -> Result<crate::codec::ir::IrRequest, IrError> {
+        let wire = doc.tree().ok_or_else(ir_parse_error)?;
         // The caller's document read through the plane's tree; `wire` itself goes to the shared
         // carry helpers that still take the serde tree (a bridge at that boundary, #13 F4 deletes it).
         let body = legacy::to_contract(wire).ok_or_else(ir_parse_error)?;
@@ -132,21 +134,23 @@ impl ProtocolReader for AnthropicReader {
         self.request_from(&exact, &wire).map_err(BodyRefused::Ir)
     }
 
-    fn recover_response_usage(
+    // Stage B: native (the answer's bridge tree).
+    fn recover_response_usage_doc(
         &self,
-        body: &serde_json::Value,
+        answer: crate::codec::proto_codec::AnswerDoc<'_>,
     ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
-        let body = legacy::to_contract(body)?;
+        let body = legacy::to_contract(answer.tree())?;
         let usage = body.get(keys::USAGE)?;
         Some(read_anthropic_usage(Some(usage)).ok()?.to_token_usage())
     }
 
-    fn recover_stream_usage(
+    // Stage B: native (the frame's bridge tree).
+    fn recover_frame_usage(
         &self,
-        event_type: &str,
-        data: &serde_json::Value,
+        frame: crate::codec::proto_codec::StreamFrame<'_>,
     ) -> Option<ReportedStreamUsage> {
-        let data = legacy::to_contract(data)?;
+        let event_type = frame.event();
+        let data = legacy::to_contract(frame.tree())?;
         let (usage, at_start) = match event_type {
             EVT_MESSAGE_START => (data.get(keys::MESSAGE)?.get(keys::USAGE)?, true),
             EVT_MESSAGE_DELTA => (data.get(keys::USAGE)?, false),
@@ -163,35 +167,28 @@ impl ProtocolReader for AnthropicReader {
         })
     }
 
-    fn read_response_event(
+    // Stage B: native (the frame's bridge tree).
+    fn read_response_frame_events(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
-        event_type: &str,
-        data: &serde_json::Value,
-    ) -> Option<IrStreamEvent> {
-        self.read_event(host, event_type, &legacy::to_contract(data)?)
-    }
-
-    fn read_response_events(
-        &self,
-        host: &dyn crate::codec::cells::CodecHost,
-        event_type: &str,
-        data: &serde_json::Value,
+        frame: crate::codec::proto_codec::StreamFrame<'_>,
         state: &mut crate::codec::ir::StreamDecodeState,
     ) -> Vec<IrStreamEvent> {
-        match legacy::to_contract(data) {
-            Some(data) => self.read_events(host, event_type, &data, state),
+        match legacy::to_contract(frame.tree()) {
+            Some(data) => self.read_events(host, frame.event(), &data, state),
             None => Vec::new(),
         }
     }
 
-    fn read_response(
+    // Stage B: native (the answer's bridge tree, masked as the caller asked).
+    fn read_response_doc(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
-        body: &serde_json::Value,
+        answer: crate::codec::proto_codec::AnswerDoc<'_>,
     ) -> Result<crate::codec::ir::IrResponse, IrError> {
         self.read_answer(
-            &crate::codec::proto_codec::whole_answer_tree(body).ok_or_else(ir_parse_error)?,
+            &crate::codec::proto_codec::whole_answer_tree(answer.tree())
+                .ok_or_else(ir_parse_error)?,
         )
     }
 

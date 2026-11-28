@@ -268,13 +268,6 @@ impl ProtocolReader for BedrockReader {
         crate::codec::dialect_classify::bedrock(status, body)
     }
 
-    fn read_request(
-        &self,
-        wire: &serde_json::Value,
-    ) -> Result<crate::codec::ir::IrRequest, IrError> {
-        self.request_from(wire)
-    }
-
     fn read_request_doc(
         &self,
         doc: crate::codec::proto_codec::Doc<'_>,
@@ -308,26 +301,6 @@ impl ProtocolReader for BedrockReader {
         use crate::codec::proto_codec::BodyRefused;
         let document = crate::codec::wire::document(body).map_err(BodyRefused::Document)?;
         self.request_from(document).map_err(BodyRefused::Ir)
-    }
-
-    fn read_response_events(
-        &self,
-        _host: &dyn crate::codec::cells::CodecHost,
-        _event_type: &str,
-        data: &serde_json::Value,
-        state: &mut crate::codec::ir::StreamDecodeState,
-    ) -> Vec<IrStreamEvent> {
-        let mut events = Vec::new();
-        self.events_from(data, state, &mut events);
-        events
-    }
-
-    fn read_response(
-        &self,
-        _host: &dyn crate::codec::cells::CodecHost,
-        body: &serde_json::Value,
-    ) -> Result<crate::codec::ir::IrResponse, IrError> {
-        self.answer_from(body)
     }
 
     /// SR5 ASK-1: the answer read where it lies (PT1's shape: `wire::document`, then
@@ -847,17 +820,6 @@ impl BedrockReader {
         crate::codec::carry::read_fields(super::map::REQUEST, extra.tree(), &mut ir);
         ir.extra = extra;
         Ok(ir)
-    }
-
-    /// One wire event to its IR events (the trait's `read_response_events`).
-    fn events_from<'a, J: Json<'a>>(
-        &self,
-        data: J,
-        state: &mut crate::codec::ir::StreamDecodeState,
-        out: &mut Vec<IrStreamEvent>,
-    ) {
-        let event = data.member(keys::TYPE).and_then(Json::text);
-        self.events_at(event.as_deref(), data, state, out);
     }
 
     /// One wire event named `event` (the `type` the stream folds in) to its IR events.

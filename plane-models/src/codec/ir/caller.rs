@@ -2,8 +2,10 @@
 use super::arrival::{percent_decode, ModelSource, PathError, PathModel};
 use super::cells::{CodecHost, EgressCtx, OperationHandler, RequestHandler};
 use super::chat_handle::ChatOperation;
-use super::egress_prep::LaneCaps;
-use super::proto_codec::{DialectEntry, Protocol, ProtocolReader, ProtocolWriter, StreamCell};
+use super::proto_codec::{
+    rewrite_by_tree, AnswerDoc, DialectEntry, Doc, EgressLane, Frames, Protocol, ProtocolReader,
+    ProtocolWriter, RewriteOutcome, StreamCell, StreamFrame, WriteRefusal,
+};
 use super::protocol::{ClaimStrength, DialectCodec, IrError, ProtocolDecl, TEXT_EVENT_STREAM};
 use super::provider::{Dialect, BEARER};
 use super::surface::Route;
@@ -148,20 +150,27 @@ pub(crate) trait ClientStream: Default + Clone + Send + Sync + 'static {
 struct Reader(fn(&Value) -> Result<IrRequest, IrError>);
 
 impl ProtocolReader for Reader {
-    fn read_request(&self, body: &Value) -> Result<IrRequest, IrError> {
-        (self.0)(body)
+    // The caller stream's reader takes the document's shared tree (read once, kept).
+    fn read_request_doc(&self, doc: Doc<'_>) -> Result<IrRequest, IrError> {
+        (self.0)(
+            doc.tree()
+                .ok_or_else(crate::codec::dialect::ir_parse_error)?,
+        )
     }
     fn extract_error(&self, status: StatusCode, _: &[u8]) -> RawUpstreamError {
         RawUpstreamError::from_status(status.as_u16())
     }
-    fn read_response(&self, _: &dyn CodecHost, _: &Value) -> Result<IrResponse, IrError> {
-        Err(invalid("a caller stream cannot be a provider"))
-    }
-    fn read_response_events(
+    fn read_response_doc(
         &self,
         _: &dyn CodecHost,
-        _: &str,
-        _: &Value,
+        _: AnswerDoc<'_>,
+    ) -> Result<IrResponse, IrError> {
+        Err(invalid("a caller stream cannot be a provider"))
+    }
+    fn read_response_frame_events(
+        &self,
+        _: &dyn CodecHost,
+        _: StreamFrame<'_>,
         _: &mut StreamDecodeState,
     ) -> Vec<IrStreamEvent> {
         Vec::new()
@@ -178,12 +187,26 @@ impl<S: ClientStream> ProtocolWriter for Writer<S> {
     fn requires_terminal_event(&self) -> bool {
         true
     }
-    fn encoding_error_frame(
+    fn encoding_error_frame_into(
         &self,
         host: &dyn CodecHost,
         error: &IrError,
-    ) -> Option<(String, Value)> {
-        self.write_response_event(host, &IrStreamEvent::Error(error.clone()))
+        out: &mut Frames,
+    ) -> bool {
+        let mut frames = Frames::default();
+        if self
+            .write_response_frames(host, &IrStreamEvent::Error(error.clone()), &mut frames)
+            .is_err()
+        {
+            return false;
+        }
+        match frames.iter().next() {
+            Some((event, data)) => {
+                out.push(event, |buf| buf.extend_from_slice(data));
+                true
+            }
+            None => false,
+        }
     }
     fn carries_tool_signatures(&self) -> bool {
         true
@@ -191,29 +214,32 @@ impl<S: ClientStream> ProtocolWriter for Writer<S> {
     fn upstream_path(&self) -> &str {
         ""
     }
-    fn write_request_for_lane(
+    fn write_request_into(
         &self,
         _: &dyn CodecHost,
         _: &IrRequest,
-        _: &str,
-        _: &LaneCaps,
-    ) -> Value {
-        Value::Null
+        _: &EgressLane<'_>,
+        _: &mut Vec<u8>,
+    ) -> Result<(), WriteRefusal> {
+        Err(WriteRefusal::Ir(invalid(
+            "a caller stream cannot be a provider",
+        )))
     }
-    fn try_write_request_for_lane(
+    /// A caller stream writes no whole answer: the document is `null`, as its tree was.
+    fn write_response_into(
         &self,
         _: &dyn CodecHost,
-        _: &IrRequest,
-        _: &str,
-        _: &LaneCaps,
-    ) -> Result<Value, IrError> {
-        Err(invalid("a caller stream cannot be a provider"))
+        _: &IrResponse,
+        _: Option<crate::sdk::codec::ResponseMetrics>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), WriteRefusal> {
+        out.extend_from_slice(b"null");
+        Ok(())
     }
-    fn write_response(&self, _: &dyn CodecHost, _: &IrResponse) -> Value {
-        Value::Null
-    }
-    fn set_request_echo(&self, body: &Value) {
-        self.0.lock().echo(body);
+    fn set_request_echo_doc(&self, body: Doc<'_>) {
+        if let Some(body) = body.tree() {
+            self.0.lock().echo(body);
+        }
     }
     fn set_translate_cap(&self, cap: usize) {
         self.0.lock().limit(cap);
@@ -231,27 +257,25 @@ impl<S: ClientStream> ProtocolWriter for Writer<S> {
             .map(|v| (String::new(), v))
             .collect())
     }
-    fn write_response_events(
+    fn write_response_frames(
         &self,
         host: &dyn CodecHost,
         ev: &IrStreamEvent,
-    ) -> Vec<(String, Value)> {
-        self.try_write_response_events(host, ev).unwrap_or_default()
+        out: &mut Frames,
+    ) -> Result<(), IrError> {
+        for (event, data) in self.try_write_response_events(host, ev)? {
+            out.push_tree(&event, &data);
+        }
+        Ok(())
     }
-    fn write_response_event(
+    fn rewrite_ingress_body_into(
         &self,
-        host: &dyn CodecHost,
-        ev: &IrStreamEvent,
-    ) -> Option<(String, Value)> {
-        self.write_response_events(host, ev).into_iter().next()
-    }
-    fn apply_rewrite_to_ingress_body(
-        &self,
-        obj: &mut serde_json::Map<String, Value>,
-        messages: &[Value],
-        tools: &[Value],
-    ) -> bool {
-        S::rewrite(obj, messages, tools)
+        body: Doc<'_>,
+        messages: Option<crate::codec::wire::Raw<'_>>,
+        tools: Option<crate::codec::wire::Raw<'_>>,
+        out: &mut Vec<u8>,
+    ) -> RewriteOutcome {
+        rewrite_by_tree(body, messages, tools, out, S::rewrite)
     }
     fn clone_box(&self) -> Box<dyn ProtocolWriter> {
         Box::new(self.clone())

@@ -230,10 +230,17 @@ impl StreamTranslate {
 
     /// Forward the original ingress request body to the ingress writer for the stream's life.
     pub fn set_request_echo(&mut self, ingress_request_body: &serde_json::Value) {
-        self.ingress.writer().set_request_echo(ingress_request_body);
+        // The echo the IR kept is a tree: written once as the document the writer reads (cold: a
+        // buffered answer re-emitted as a stream).
+        let buf = crate::codec::proto_codec::DocBuf::new(
+            crate::codec::json::legacy::to_vec(ingress_request_body).unwrap_or_default(),
+        );
+        if let Some(doc) = buf.doc() {
+            self.ingress.writer().set_request_echo_doc(doc);
+        }
     }
 
-    /// [`Self::set_request_echo`] over the caller's checked document (A2 request-body read seam).
+    /// The writer's request echo over the caller's checked document (A2 request-body read seam).
     pub fn set_request_echo_doc(
         &mut self,
         ingress_request_body: crate::codec::proto_codec::Doc<'_>,

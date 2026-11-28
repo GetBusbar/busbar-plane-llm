@@ -48,6 +48,7 @@ impl ProtocolWriter for AnthropicWriter {
 
     /// Replace only the minted top-level `request_id`, and only where the writer put one, with the
     /// id the caller's entropy produces; every other byte is the writer's.
+    #[cfg(test)]
     fn write_error_from_entropy(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -69,6 +70,7 @@ impl ProtocolWriter for AnthropicWriter {
         legacy::from_contract(&envelope).unwrap_or_default()
     }
 
+    #[cfg(test)]
     fn write_error(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -84,10 +86,16 @@ impl ProtocolWriter for AnthropicWriter {
         _host: &dyn crate::codec::cells::CodecHost,
         headers: &mut http::HeaderMap,
         _kind: &str,
-        envelope: &serde_json::Value,
+        envelope: &[u8],
     ) {
-        if let Some(rid) = envelope.get(super::REQUEST_ID).and_then(|v| v.as_str()) {
-            if let Ok(hv) = http::HeaderValue::from_str(rid) {
+        use crate::codec::wire::Json as _;
+        // The written envelope's top-level `request_id` string, read where it lies.
+        let rid = crate::codec::wire::document(envelope)
+            .ok()
+            .and_then(|doc| doc.member(super::REQUEST_ID))
+            .and_then(|v| v.text());
+        if let Some(rid) = rid {
+            if let Ok(hv) = http::HeaderValue::from_str(&rid) {
                 headers.insert(HDR_REQUEST_ID, hv);
             }
         }
@@ -139,6 +147,7 @@ impl ProtocolWriter for AnthropicWriter {
         dropped.extend(req.hosted_tools.iter().map(|h| h.kind_str()));
     }
 
+    #[cfg(test)]
     fn write_request_for_lane(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -161,6 +170,7 @@ impl ProtocolWriter for AnthropicWriter {
             })
     }
 
+    #[cfg(test)]
     fn try_write_request_for_lane(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
@@ -178,6 +188,7 @@ impl ProtocolWriter for AnthropicWriter {
         })
     }
 
+    #[cfg(test)]
     fn try_write_request_contract(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
@@ -197,6 +208,7 @@ impl ProtocolWriter for AnthropicWriter {
             })
     }
 
+    #[cfg(test)]
     fn write_response_event(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -221,6 +233,7 @@ impl ProtocolWriter for AnthropicWriter {
         })
     }
 
+    #[cfg(test)]
     fn write_response(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -240,6 +253,7 @@ impl ProtocolWriter for AnthropicWriter {
         legacy::from_contract(&tree).unwrap_or_default()
     }
 
+    #[cfg(test)]
     fn try_write_response(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -249,6 +263,7 @@ impl ProtocolWriter for AnthropicWriter {
             .map(|tree| legacy::from_contract(&tree).unwrap_or_default())
     }
 
+    #[cfg(test)]
     fn try_write_response_contract(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -323,6 +338,7 @@ impl ProtocolWriter for AnthropicWriter {
         Self::write_error_envelope(host, ERR_TYPE_API_ERROR, self.failure_message(), out);
     }
 
+    #[cfg(test)]
     fn encoding_failure(&self, host: &dyn crate::codec::cells::CodecHost) -> serde_json::Value {
         legacy::from_contract(&self.encoding_failure_tree(host)).unwrap_or_default()
     }
@@ -330,6 +346,7 @@ impl ProtocolWriter for AnthropicWriter {
 
 impl AnthropicWriter {
     /// The error envelope for a failure kind: the status picks the Anthropic `error.type`.
+    #[cfg(test)]
     fn error_tree(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -350,6 +367,7 @@ impl AnthropicWriter {
     }
 
     /// The native error envelope as the plane's tree, read back from the bytes `auth.rs` writes.
+    #[cfg(test)]
     fn envelope_tree(
         host: &dyn crate::codec::cells::CodecHost,
         error_type: &str,
@@ -700,6 +718,7 @@ impl AnthropicWriter {
         Ok(Value::from(obj))
     }
 
+    #[cfg(test)]
     fn encoding_failure_tree(&self, host: &dyn crate::codec::cells::CodecHost) -> Value {
         self.error_tree(host, 500, ERR_TYPE_API_ERROR, self.failure_message())
     }

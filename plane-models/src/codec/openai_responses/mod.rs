@@ -1564,7 +1564,7 @@ struct ResponsesStream {
     /// Thinking signature by `output_index` (`IrDelta::SignatureDelta`). Responses has no signature
     /// frame; the blob is the finalized item's `encrypted_content` (RSP-01). Bounded like `reasoning_accum`.
     reasoning_sig_accum: std::collections::BTreeMap<usize, String>,
-    /// The original ingress request body, captured via [`ProtocolWriter::set_request_echo`] before
+    /// The original ingress request body, captured via [`ProtocolWriter::set_request_echo_doc`] before
     /// the first event. The spec requires every `Response` to mirror certain request members
     /// (`temperature`, `top_p`, `instructions`, `metadata`, `tool_choice`, `parallel_tool_calls`,
     /// `tools`). Streaming twin of `IrResponse::request_echo`. `None` when never set; the spec
@@ -1770,7 +1770,7 @@ impl ResponsesWriter {
     }
 
     /// Store the request-echo members of the original ingress request body (see
-    /// [`ProtocolWriter::set_request_echo`]): only the [`REQUEST_ECHO_MEMBERS`] that
+    /// [`ProtocolWriter::set_request_echo_doc`]): only the [`REQUEST_ECHO_MEMBERS`] that
     /// `fill_required_response_members` reads, not the whole body (its `input` can be megabytes).
     /// A non-object body echoes nothing, as it did when stored whole. A poisoned lock is a no-op
     /// (echo members take the spec defaults).

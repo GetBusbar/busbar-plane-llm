@@ -22,16 +22,25 @@ impl ProtocolWriter for ResponsesWriter {
         "/v1/responses"
     }
 
+    #[cfg(test)]
     fn probe_request(&self, host: &dyn crate::codec::cells::CodecHost) -> serde_json::Value {
         let mut probe = crate::codec::ir_encode::ping_request();
         probe.max_tokens = Some(MIN_OUTPUT_TOKENS);
         self.write_request(host, &probe)
     }
 
-    /// Latch the original ingress request body so `write_response_events` can answer the spec's
+    /// The probe asks for the dialect's minimum output tokens.
+    fn probe_body(&self, host: &dyn crate::codec::cells::CodecHost, model: &str) -> Vec<u8> {
+        let mut probe = crate::codec::ir_encode::ping_request();
+        probe.max_tokens = Some(MIN_OUTPUT_TOKENS);
+        crate::codec::proto_codec::probe_body_of(self, host, &probe, model)
+    }
+
+    /// Latch the original ingress request body so the stream write can answer the spec's
     /// request-echo members with the client's values (see `ResponsesWriter::store_request_echo`).
-    fn set_request_echo(&self, ingress_request_body: &serde_json::Value) {
-        if let Some(body) = legacy::to_contract(ingress_request_body) {
+    // Stage B: native (the document's shared tree).
+    fn set_request_echo_doc(&self, ingress_request_body: crate::codec::proto_codec::Doc<'_>) {
+        if let Some(body) = ingress_request_body.tree().and_then(legacy::to_contract) {
             self.store_request_echo(&body);
         }
     }
@@ -119,32 +128,43 @@ impl ProtocolWriter for ResponsesWriter {
 
     /// `input` may be a list of items or a bare string (one implicit user turn); either is replaced
     /// by the EasyInputMessage list.
-    fn apply_rewrite_to_ingress_body(
+    // Stage B: native (the body's shared tree, through `proto_codec::rewrite_by_tree`).
+    fn rewrite_ingress_body_into(
         &self,
-        obj: &mut serde_json::Map<String, serde_json::Value>,
-        messages: &[serde_json::Value],
-        tools: &[serde_json::Value],
-    ) -> bool {
-        // Hook tool records need conversion into Responses' flat function definitions.
-        if !tools.is_empty() || obj.get(keys::INPUT).is_none() {
-            return false;
-        }
-        let Some(pairs) = crate::codec::dialect::rewrite_text_pairs(messages) else {
-            return false;
-        };
-        let framed: Vec<Value> = pairs
-            .into_iter()
-            .map(|(role, text)| json!({ (keys::ROLE): role, (keys::CONTENT): text }))
-            .collect();
-        match legacy::from_contract(&Value::from(framed)) {
-            Some(framed) => {
-                obj.insert(keys::INPUT.to_string(), framed);
-                true
-            }
-            None => false,
-        }
+        body: crate::codec::proto_codec::Doc<'_>,
+        messages: Option<crate::codec::wire::Raw<'_>>,
+        tools: Option<crate::codec::wire::Raw<'_>>,
+        out: &mut Vec<u8>,
+    ) -> crate::codec::proto_codec::RewriteOutcome {
+        crate::codec::proto_codec::rewrite_by_tree(
+            body,
+            messages,
+            tools,
+            out,
+            |obj, messages, tools| {
+                // Hook tool records need conversion into Responses' flat function definitions.
+                if !tools.is_empty() || obj.get(keys::INPUT).is_none() {
+                    return false;
+                }
+                let Some(pairs) = crate::codec::dialect::rewrite_text_pairs(messages) else {
+                    return false;
+                };
+                let framed: Vec<Value> = pairs
+                    .into_iter()
+                    .map(|(role, text)| json!({ (keys::ROLE): role, (keys::CONTENT): text }))
+                    .collect();
+                match legacy::from_contract(&Value::from(framed)) {
+                    Some(framed) => {
+                        obj.insert(keys::INPUT.to_string(), framed);
+                        true
+                    }
+                    None => false,
+                }
+            },
+        )
     }
 
+    #[cfg(test)]
     fn write_request_for_lane(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -158,6 +178,7 @@ impl ProtocolWriter for ResponsesWriter {
         legacy::from_contract(&tree).unwrap_or_default()
     }
 
+    #[cfg(test)]
     fn try_write_request_for_lane(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -169,6 +190,7 @@ impl ProtocolWriter for ResponsesWriter {
             .map(|tree| legacy::from_contract(&tree).unwrap_or_default())
     }
 
+    #[cfg(test)]
     fn try_write_request_contract(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -180,6 +202,7 @@ impl ProtocolWriter for ResponsesWriter {
             .map(crate::codec::json::to_contract)
     }
 
+    #[cfg(test)]
     fn write_response_event(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -188,6 +211,7 @@ impl ProtocolWriter for ResponsesWriter {
         self.write_response_events(host, ev).into_iter().next()
     }
 
+    #[cfg(test)]
     fn write_response_events(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -210,6 +234,7 @@ impl ProtocolWriter for ResponsesWriter {
         })
     }
 
+    #[cfg(test)]
     fn write_response(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -221,6 +246,7 @@ impl ProtocolWriter for ResponsesWriter {
         legacy::from_contract(&tree).unwrap_or_default()
     }
 
+    #[cfg(test)]
     fn try_write_response(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -230,6 +256,7 @@ impl ProtocolWriter for ResponsesWriter {
             .map(|tree| legacy::from_contract(&tree).unwrap_or_default())
     }
 
+    #[cfg(test)]
     fn try_write_response_contract(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -240,6 +267,7 @@ impl ProtocolWriter for ResponsesWriter {
     }
 
     /// Native Responses error envelope, the OpenAI shape SDKs decode into `APIError`.
+    #[cfg(test)]
     fn write_error(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -250,6 +278,7 @@ impl ProtocolWriter for ResponsesWriter {
         legacy::from_contract(&self.error_tree(host, status, kind, message)).unwrap_or_default()
     }
 
+    #[cfg(test)]
     fn encoding_failure(&self, host: &dyn crate::codec::cells::CodecHost) -> serde_json::Value {
         legacy::from_contract(&self.failure_tree(host)).unwrap_or_default()
     }

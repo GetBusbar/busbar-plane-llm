@@ -23,6 +23,7 @@ impl ProtocolWriter for CohereWriter {
         );
     }
 
+    #[cfg(test)]
     fn write_request_for_lane(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
@@ -33,6 +34,7 @@ impl ProtocolWriter for CohereWriter {
         legacy::from_contract(&self.request_tree(req)).unwrap_or_default()
     }
 
+    #[cfg(test)]
     fn write_response_event(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -42,6 +44,7 @@ impl ProtocolWriter for CohereWriter {
             .map(|(event, tree)| (event, legacy::from_contract(&tree).unwrap_or_default()))
     }
 
+    #[cfg(test)]
     fn write_response_events(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -53,6 +56,7 @@ impl ProtocolWriter for CohereWriter {
             .collect()
     }
 
+    #[cfg(test)]
     fn write_response(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -77,6 +81,7 @@ impl ProtocolWriter for CohereWriter {
         })
     }
 
+    #[cfg(test)]
     fn try_write_response(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -86,6 +91,7 @@ impl ProtocolWriter for CohereWriter {
             .map(|tree| legacy::from_contract(&tree).unwrap_or_default())
     }
 
+    #[cfg(test)]
     fn try_write_request_contract(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
@@ -96,6 +102,7 @@ impl ProtocolWriter for CohereWriter {
         Ok(crate::codec::json::to_contract(self.request_tree(req)))
     }
 
+    #[cfg(test)]
     fn try_write_response_contract(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -108,6 +115,7 @@ impl ProtocolWriter for CohereWriter {
     /// NATIVE Cohere v2 error envelope. The Cohere v2 chat API conveys the error *category* via the
     /// HTTP status (400/401/404/429/5xx) and carries only a human-readable `{"message": <detail>}`
     /// body — it has no typed `error.type`/`code` field the way OpenAI/Anthropic do.
+    #[cfg(test)]
     fn write_error(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
@@ -187,7 +195,9 @@ impl ProtocolWriter for CohereWriter {
 impl CohereWriter {
     /// The failure body as the plane's tree.
     fn failure_tree(&self, host: &dyn crate::codec::cells::CodecHost) -> Value {
-        legacy::to_contract(&self.encoding_failure(host)).unwrap_or_default()
+        let mut out = Vec::new();
+        self.encoding_failure_into(host, &mut out);
+        crate::codec::json::parse::<Value>(&out).unwrap_or_default()
     }
 
     /// The request body written as the plane's tree.

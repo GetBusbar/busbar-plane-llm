@@ -410,16 +410,34 @@ impl IrHandle for ChatReqHandle {
                 if !writer.carries_image_detail() {
                     warn_dropped_image_details(&self.0);
                 }
-                match writer.try_write_request_contract(host, &self.0, model, &self.1) {
-                    Ok(Some(value)) => EgressWire::Json(value),
-                    Ok(None) => EgressWire::Unrepresentable {
-                        reason: "request encoding failed".into(),
+                // The unshaped body as the contract's tree (the router shapes it afterwards).
+                let lane = super::proto_codec::EgressLane {
+                    egress: egress_proto,
+                    model,
+                    caps: &self.1,
+                    shape: EgressShape::default(),
+                };
+                let mut out = Vec::new();
+                match writer.write_request_into(host, &self.0, &lane, &mut out) {
+                    Ok(()) => match crate::codec::json::parse::<crate::codec::json::Value>(&out) {
+                        Ok(value) => EgressWire::Json(value),
+                        Err(_) => EgressWire::Unrepresentable {
+                            reason: REQUEST_ENCODING_FAILED.into(),
+                        },
                     },
-                    Err(error) => EgressWire::Unrepresentable {
-                        reason: error
-                            .provider_signal
-                            .unwrap_or_else(|| "request encoding failed".into()),
+                    Err(
+                        super::proto_codec::WriteRefusal::Unencodable
+                        | super::proto_codec::WriteRefusal::Internal,
+                    ) => EgressWire::Unrepresentable {
+                        reason: REQUEST_ENCODING_FAILED.into(),
                     },
+                    Err(super::proto_codec::WriteRefusal::Ir(error)) => {
+                        EgressWire::Unrepresentable {
+                            reason: error
+                                .provider_signal
+                                .unwrap_or_else(|| "request encoding failed".into()),
+                        }
+                    }
                 }
             })
             .unwrap_or_else(|| EgressWire::Bytes(SlabBytes::default()))
@@ -535,15 +553,17 @@ impl IrHandle for ChatRespHandle {
         }
 
         match super::proto_codec::protocol_for(ingress_protocol) {
-            Some(p) => match p
-                .writer()
-                .try_write_response_contract(host, &self.0)
-                .ok()
-                .flatten()
-            {
-                Some(value) => TranslatedResponse::Json(value),
-                None => TranslatedResponse::Untranslatable,
-            },
+            Some(p) => {
+                let mut out = Vec::new();
+                match p
+                    .writer()
+                    .write_response_into(host, &self.0, None, &mut out)
+                {
+                    Ok(()) => crate::codec::json::parse::<crate::codec::json::Value>(&out)
+                        .map_or(TranslatedResponse::Untranslatable, TranslatedResponse::Json),
+                    Err(_) => TranslatedResponse::Untranslatable,
+                }
+            }
             None => TranslatedResponse::IngressUnsupported,
         }
     }
@@ -747,19 +767,19 @@ pub(crate) fn inspect_response_usage_with(
             };
         }
         counted_answer_dom();
-        let mut v = match crate::codec::json::legacy::parse::<Value>(body) {
-            Ok(v) => v,
-            Err(_e) => {
-                crate::codec::diagnostics::diag_debug!(crate::codec::diagnostics::USAGE_TAP_BAD_JSON,
-                    protocol = ingress_protocol,
-                    error = %crate::codec::json::parse_err_log(body.len()),
-                    "usage tap: failed to parse a same-protocol 2xx body as JSON"
-                );
-                return Err(UsageTapFault::BadJson);
-            }
+        // The masked view: its bridge tree is the tree this read built before (`legacy::parse`,
+        // then the dialect's ambiguous-usage mask), built once for both reads below.
+        let cell = crate::codec::proto_codec::TreeCell::new();
+        let Some(answer) = crate::codec::proto_codec::AnswerDoc::read(body, &cell) else {
+            crate::codec::diagnostics::diag_debug!(crate::codec::diagnostics::USAGE_TAP_BAD_JSON,
+                protocol = ingress_protocol,
+                error = %crate::codec::json::parse_err_log(body.len()),
+                "usage tap: failed to parse a same-protocol 2xx body as JSON"
+            );
+            return Err(UsageTapFault::BadJson);
         };
-        crate::codec::registry::mask_ambiguous_usage(ingress_protocol, body, &mut v);
-        match p.reader().read_response(host, &v) {
+        let answer = answer.masked(ingress_protocol);
+        match p.reader().read_response_doc(host, answer) {
             Ok(ir) => {
                 observe_ir(&ir);
                 Ok(Some(ir.usage.to_token_usage()))
@@ -768,7 +788,7 @@ pub(crate) fn inspect_response_usage_with(
                 refused = true;
                 reported_failure =
                     e.provider_signal.as_deref() != Some(crate::codec::framework::SIGNAL_IR_PARSE);
-                if let Some(usage) = p.reader().recover_response_usage(&v) {
+                if let Some(usage) = p.reader().recover_response_usage_doc(answer) {
                     return Ok(Some(usage));
                 }
                 ::tracing::debug!(
@@ -839,6 +859,7 @@ impl OperationHandler for ChatOperation {
             .map(Billing::Tokens)
     }
 
+    #[cfg(test)]
     fn read_request_value(&self, v: &Value) -> Result<Box<dyn IrHandle>, IngressReject> {
         let p = self
             .proto()
@@ -860,6 +881,7 @@ impl OperationHandler for ChatOperation {
             .map(|r| Box::new(ChatReqHandle(r, Default::default())) as Box<dyn IrHandle>)
             .map_err(|e| IngressReject::BadRequest(debug_text(&e)))
     }
+    #[cfg(test)]
     fn read_response_value(
         &self,
         host: &dyn crate::codec::cells::CodecHost,

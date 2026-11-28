@@ -233,15 +233,6 @@ impl ProtocolReader for GeminiReader {
         crate::codec::dialect_classify::gemini(status, body)
     }
 
-    fn read_request(
-        &self,
-        body: &serde_json::Value,
-    ) -> Result<crate::codec::ir::IrRequest, IrError> {
-        // A tree a caller already holds (the projection, a test): its bytes read as the document.
-        let bytes = crate::codec::json::legacy::to_vec(body).map_err(|_| ir_parse_error())?;
-        read_request_doc(crate::codec::wire::document(&bytes).map_err(|_| ir_parse_error())?)
-    }
-
     fn read_request_body(
         &self,
         body: &[u8],
@@ -249,23 +240,6 @@ impl ProtocolReader for GeminiReader {
         let doc = crate::codec::wire::document(body)
             .map_err(crate::codec::proto_codec::BodyRefused::Document)?;
         read_request_doc(doc).map_err(crate::codec::proto_codec::BodyRefused::Ir)
-    }
-
-    fn read_response_events(
-        &self,
-        _host: &dyn crate::codec::cells::CodecHost,
-        _event_type: &str,
-        data: &serde_json::Value,
-        state: &mut crate::codec::ir::StreamDecodeState,
-    ) -> Vec<IrStreamEvent> {
-        // A tree a caller already holds (a test, an unmigrated caller): its bytes read as the frame.
-        let Ok(bytes) = crate::codec::json::legacy::to_vec(data) else {
-            return Vec::new();
-        };
-        match crate::codec::wire::document(&bytes) {
-            Ok(frame) => read_frame_events(frame, state),
-            Err(_) => Vec::new(),
-        }
     }
 
     fn read_response_frame_events(
@@ -306,16 +280,6 @@ impl ProtocolReader for GeminiReader {
         doc: crate::codec::proto_codec::Doc<'_>,
     ) -> Result<crate::codec::ir::IrRequest, IrError> {
         read_request_doc(doc.raw())
-    }
-
-    fn read_response(
-        &self,
-        _host: &dyn crate::codec::cells::CodecHost,
-        body: &serde_json::Value,
-    ) -> Result<crate::codec::ir::IrResponse, IrError> {
-        // A tree a caller already holds (the projection, a test): its bytes read as the document.
-        let bytes = crate::codec::json::legacy::to_vec(body).map_err(|_| ir_parse_error())?;
-        read_response_doc(crate::codec::wire::document(&bytes).map_err(|_| ir_parse_error())?)
     }
 
     fn read_response_answer(

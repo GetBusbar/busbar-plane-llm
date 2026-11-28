@@ -152,11 +152,12 @@ static GRAMMAR: crate::codec::drops::Grammar = crate::codec::drops::Grammar {
 };
 
 impl ProtocolReader for ResponsesReader {
-    fn recover_response_usage(
+    // Stage B: native (the answer's bridge tree).
+    fn recover_response_usage_doc(
         &self,
-        body: &serde_json::Value,
+        answer: crate::codec::proto_codec::AnswerDoc<'_>,
     ) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
-        let body = &legacy::to_contract(body)?;
+        let body = &legacy::to_contract(answer.tree())?;
         let usage = body.get(keys::USAGE);
         if usage.is_none() && body.get("tool_usage").is_none() && body.get("output").is_none() {
             return None;
@@ -226,10 +227,12 @@ impl ProtocolReader for ResponsesReader {
     fn classify(&self, status: StatusCode, body: &[u8]) -> CanonicalSignal {
         crate::codec::dialect_classify::bearer(status.as_u16(), body)
     }
-    fn read_request(
+    // Stage B: native (the document's shared tree, read once and kept).
+    fn read_request_doc(
         &self,
-        wire: &serde_json::Value,
+        doc: crate::codec::proto_codec::Doc<'_>,
     ) -> Result<crate::codec::ir::IrRequest, IrError> {
+        let wire = doc.tree().ok_or_else(ir_parse_error)?;
         // The caller's document read through the plane's tree; `wire` itself goes to the shared carry
         // table that still takes the serde tree (a bridge at that boundary, #13 F4 deletes it).
         let body = legacy::to_contract(wire).ok_or_else(ir_parse_error)?;
@@ -253,31 +256,33 @@ impl ProtocolReader for ResponsesReader {
         self.request_from(&exact, wire_obj).map_err(BodyRefused::Ir)
     }
 
-    fn read_response_events(
+    // Stage B: native (the frame's bridge tree).
+    fn read_response_frame_events(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
-        event_type: &str,
-        data: &serde_json::Value,
+        frame: crate::codec::proto_codec::StreamFrame<'_>,
         state: &mut crate::codec::ir::StreamDecodeState,
     ) -> Vec<IrStreamEvent> {
-        match legacy::to_contract(data) {
-            Some(data) => self.events_from(event_type, &data, state),
+        match legacy::to_contract(frame.tree()) {
+            Some(data) => self.events_from(frame.event(), &data, state),
             None => Vec::new(),
         }
     }
 
-    fn read_response(
+    // Stage B: native (the answer's bridge tree, masked as the caller asked).
+    fn read_response_doc(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
-        body: &serde_json::Value,
+        answer: crate::codec::proto_codec::AnswerDoc<'_>,
     ) -> Result<crate::codec::ir::IrResponse, IrError> {
         self.answer_from(
-            &crate::codec::proto_codec::whole_answer_tree(body).ok_or_else(ir_parse_error)?,
+            &crate::codec::proto_codec::whole_answer_tree(answer.tree())
+                .ok_or_else(ir_parse_error)?,
         )
     }
 
     /// The answer with its ambiguous tool-usage members masked (`tool_usage::mask_ambiguous`: the
-    /// accounting view only, the relayed bytes stay as they are), read as [`Self::read_response`].
+    /// accounting view only, the relayed bytes stay as they are), read as [`Self::read_response_doc`].
     ///
     /// SR5 ASK-1: read where it lies (`proto_codec::answer_document`, then
     /// [`Self::answer_in_place`]: the masked members read as `false`), with no tree of the whole
@@ -1451,7 +1456,14 @@ impl ResponsesReader {
         let mut tree: serde_json::Value =
             serde_json::from_slice(body).map_err(BodyRefused::Tree)?;
         super::tool_usage::mask_ambiguous(body, &mut tree);
-        self.read_response(host, &tree).map_err(BodyRefused::Ir)
+        // The masked tree kept as the answer's bridge tree (Stage B: native).
+        let cell = crate::codec::proto_codec::TreeCell::from(tree);
+        match crate::codec::proto_codec::AnswerDoc::read(body, &cell) {
+            Some(answer) => self
+                .read_response_doc(host, answer)
+                .map_err(BodyRefused::Ir),
+            None => Err(BodyRefused::Ir(ir_parse_error())),
+        }
     }
 
     /// A whole answer read from its document (the trait's `read_response`): the plane's tree, its

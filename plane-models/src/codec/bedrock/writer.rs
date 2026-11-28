@@ -39,34 +39,44 @@ impl ProtocolWriter for BedrockWriter {
     }
 
     /// Converse frames a turn as `{role, content: [{text}]}`.
-    fn apply_rewrite_to_ingress_body(
+    // Stage B: native (the body's shared tree, through `proto_codec::rewrite_by_tree`).
+    fn rewrite_ingress_body_into(
         &self,
-        obj: &mut serde_json::Map<String, serde_json::Value>,
-        messages: &[serde_json::Value],
-        tools: &[serde_json::Value],
-    ) -> bool {
-        // Hook tool records need conversion into Converse's toolConfig.tools union.
-        if !tools.is_empty()
-            || !obj
-                .get(keys::MESSAGES)
-                .is_some_and(serde_json::Value::is_array)
-        {
-            return false;
-        }
-        let Some(pairs) = crate::codec::dialect::rewrite_text_pairs(messages) else {
-            return false;
-        };
-        let mut framed: Vec<Value> = Vec::new();
-        framed.extend(pairs.into_iter().map(
+        body: crate::codec::proto_codec::Doc<'_>,
+        messages: Option<crate::codec::wire::Raw<'_>>,
+        tools: Option<crate::codec::wire::Raw<'_>>,
+        out: &mut Vec<u8>,
+    ) -> crate::codec::proto_codec::RewriteOutcome {
+        crate::codec::proto_codec::rewrite_by_tree(
+            body,
+            messages,
+            tools,
+            out,
+            |obj, messages, tools| {
+                // Hook tool records need conversion into Converse's toolConfig.tools union.
+                if !tools.is_empty()
+                    || !obj
+                        .get(keys::MESSAGES)
+                        .is_some_and(serde_json::Value::is_array)
+                {
+                    return false;
+                }
+                let Some(pairs) = crate::codec::dialect::rewrite_text_pairs(messages) else {
+                    return false;
+                };
+                let mut framed: Vec<Value> = Vec::new();
+                framed.extend(pairs.into_iter().map(
             |(role, text)| json!({ (keys::ROLE): role, (keys::CONTENT): [{ (keys::TEXT): text }] }),
         ));
-        match legacy::from_contract(&Value::from(framed)) {
-            Some(framed) => {
-                obj.insert(String::from(keys::MESSAGES), framed);
-                true
-            }
-            None => false,
-        }
+                match legacy::from_contract(&Value::from(framed)) {
+                    Some(framed) => {
+                        obj.insert(String::from(keys::MESSAGES), framed);
+                        true
+                    }
+                    None => false,
+                }
+            },
+        )
     }
 
     fn dropped_egress_controls_for_lane(
@@ -95,6 +105,7 @@ impl ProtocolWriter for BedrockWriter {
 
     /// The production write: the lane's [`LaneCaps`] choose the structured-output form (see
     /// `write_request_with`).
+    #[cfg(test)]
     fn write_request_for_lane(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
@@ -106,6 +117,32 @@ impl ProtocolWriter for BedrockWriter {
         legacy::from_contract(&body).unwrap_or_default()
     }
 
+    /// The production write as bytes (Stage B: native): the contract tree `write_request_with`
+    /// builds, shaped and written as the trait's old tree default wrote it.
+    fn write_request_into(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        req: &crate::codec::ir::IrRequest,
+        lane: &crate::codec::proto_codec::EgressLane<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), crate::codec::proto_codec::WriteRefusal> {
+        // Stage B: native
+        let (body, lost_all_message_content) = self.write_request_with(req, lane.caps);
+        let tree = if lost_all_message_content {
+            Err(IrError {
+                class: StatusClass::ClientError,
+                provider_signal: Some(
+                    "Bedrock Converse cannot represent any of the request's messages.".into(),
+                ),
+                retry_after: None,
+            })
+        } else {
+            Ok(crate::codec::json::to_contract(body))
+        };
+        crate::codec::proto_codec::contract_request_into(self, tree, lane, out)
+    }
+
+    #[cfg(test)]
     fn write_response_event(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -117,18 +154,17 @@ impl ProtocolWriter for BedrockWriter {
 
     /// A `citation` delta carries one citation, so a multi-citation delta frames as several events at
     /// the same `contentBlockIndex`, as a native stream interleaves them.
-    fn write_response_events(
+    fn write_response_frames(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         ev: &IrStreamEvent,
-    ) -> Vec<(String, serde_json::Value)> {
-        let mut out = Vec::new();
-        out.extend(
-            self.events_tree(host, ev)
-                .into_iter()
-                .map(|(event, tree)| (event, legacy::from_contract(&tree).unwrap_or_default())),
-        );
-        out
+        out: &mut crate::codec::proto_codec::Frames,
+    ) -> Result<(), IrError> {
+        // Stage B: native (each frame's tree written as the plane writes it, key order).
+        for (event, tree) in self.events_tree(host, ev) {
+            out.push(&event, |buf| crate::codec::json::write_into(buf, &tree));
+        }
+        Ok(())
     }
 
     /// Maps an IR error to the `(exception_name, message)` of the modeled-exception event-stream
@@ -146,6 +182,7 @@ impl ProtocolWriter for BedrockWriter {
         Some((String::from(exception_name), String::from(message)))
     }
 
+    #[cfg(test)]
     fn write_response(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -154,49 +191,35 @@ impl ProtocolWriter for BedrockWriter {
         legacy::parse(&self.response_bytes(host, resp)).unwrap_or_default()
     }
 
-    fn try_write_request_contract(
-        &self,
-        _host: &dyn crate::codec::cells::CodecHost,
-        req: &crate::codec::ir::IrRequest,
-        _model: &str,
-        caps: &LaneCaps,
-    ) -> Result<Option<Value>, IrError> {
-        let (body, lost_all_message_content) = self.write_request_with(req, caps);
-        if lost_all_message_content {
-            return Err(IrError {
-                class: StatusClass::ClientError,
-                provider_signal: Some(
-                    "Bedrock Converse cannot represent any of the request's messages.".into(),
-                ),
-                retry_after: None,
-            });
-        }
-        Ok(crate::codec::json::to_contract(body))
-    }
-
-    fn try_write_response_contract(
+    /// The whole answer as bytes (Stage B: native): `response_bytes` read as the contract's tree,
+    /// the caller's metrics injected and written as the trait's old tree default wrote it.
+    fn write_response_into(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         resp: &crate::codec::ir::IrResponse,
-    ) -> Result<Option<Value>, IrError> {
-        Ok(crate::codec::json::parse(&self.response_bytes(host, resp)).ok())
+        metrics: Option<crate::sdk::codec::ResponseMetrics>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), crate::codec::proto_codec::WriteRefusal> {
+        // Stage B: native
+        let tree = Ok(crate::codec::json::parse::<Value>(&self.response_bytes(host, resp)).ok());
+        crate::codec::proto_codec::contract_response_into(self, tree, metrics, out)
     }
 
     /// Native Converse error envelope: a flat body with the detail in lowercase `message` and the
-    /// exception name in `__type` (the two fields `BedrockReader::extract_error` reads).
-    fn write_error(
+    /// exception name in `__type` (the two fields `BedrockReader::extract_error` reads), members in
+    /// key order.
+    fn write_error_into(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         _status: u16,
         kind: &str,
         message: &str,
-    ) -> serde_json::Value {
-        let mut out = Vec::new();
-        let mut error = Obj::open(&mut out);
+        out: &mut Vec<u8>,
+    ) {
+        let mut error = Obj::open(out);
         error.str(super::DUNDER_TYPE, error_kind_to_bedrock_type(kind));
         error.str(keys::MESSAGE, message);
         error.close();
-        legacy::parse(&out).unwrap_or_default()
     }
 
     fn attach_error_response_headers(
@@ -204,7 +227,7 @@ impl ProtocolWriter for BedrockWriter {
         host: &dyn crate::codec::cells::CodecHost,
         headers: &mut http::HeaderMap,
         kind: &str,
-        _envelope: &serde_json::Value,
+        _envelope: &[u8],
     ) {
         attach_bedrock_error_headers(host, headers, kind);
     }

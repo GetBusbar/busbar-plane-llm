@@ -77,12 +77,6 @@ impl ProtocolWriter for OpenAiWriter {
         PATH_UPSTREAM
     }
 
-    /// The candidate count is top-level `n`. `Some(k)` only for `k > 1`; absent, 1 or unparseable
-    /// is `None`.
-    fn requested_candidate_count(&self, body: &serde_json::Value) -> Option<u64> {
-        body.get(W_N).and_then(|v| v.as_u64()).filter(|&k| k > 1)
-    }
-
     /// A hosted tool Chat has no built-in for (code execution, web fetch) is dropped by the writer;
     /// the seam records each as a dropped control.
     fn dropped_egress_controls_for_lane(
@@ -98,6 +92,7 @@ impl ProtocolWriter for OpenAiWriter {
         );
     }
 
+    #[cfg(test)]
     fn write_request_for_lane(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -111,6 +106,7 @@ impl ProtocolWriter for OpenAiWriter {
 
     /// The request record as the shared tree: the bytes [`Self::write_request_into`] writes (no
     /// lane shaping), read back. `Err`: it nests past the plane's bound, so it cannot be carried.
+    #[cfg(test)]
     fn try_write_request_for_lane(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
@@ -148,6 +144,7 @@ impl ProtocolWriter for OpenAiWriter {
         }
     }
 
+    #[cfg(test)]
     fn write_response_event(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -164,6 +161,7 @@ impl ProtocolWriter for OpenAiWriter {
         }
     }
 
+    #[cfg(test)]
     fn try_write_response_events(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -458,6 +456,7 @@ impl ProtocolWriter for OpenAiWriter {
     }
 
     /// Native error envelope, served as `application/json`.
+    #[cfg(test)]
     fn write_error(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -492,6 +491,7 @@ impl ProtocolWriter for OpenAiWriter {
         );
     }
 
+    #[cfg(test)]
     fn write_response(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -501,6 +501,7 @@ impl ProtocolWriter for OpenAiWriter {
             .unwrap_or_else(|_| self.encoding_failure(host))
     }
 
+    #[cfg(test)]
     fn try_write_response(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
