@@ -5305,25 +5305,53 @@ fn a_same_dialect_buffered_answer_gets_no_translator_in_any_dialect() {
 
 #[test]
 fn streaming_metadata_metrics_is_always_present_and_never_overwrites_upstream() {
-    let framing = BedrockStreamFraming::default();
+    use crate::codec::proto_codec::StreamFraming as _;
+    let mut framing = BedrockStreamFraming::default();
+    // The frame as the stream sends it: the framing's rewrite when it makes one, else the
+    // writer's own data.
+    let mut sent = |event_type: &str, data: serde_json::Value, elapsed_ms: Option<u64>| {
+        let written = serde_json::to_vec(&data).unwrap();
+        let (mut out, mut trailing) = (Vec::new(), Vec::new());
+        let bytes = if framing.edit_frame_bytes(
+            event_type,
+            &written,
+            elapsed_ms,
+            &mut out,
+            &mut trailing,
+        ) {
+            out
+        } else {
+            written
+        };
+        assert!(trailing.is_empty(), "no trailing frame on a Bedrock stream");
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    };
 
-    let mut data =
-        serde_json::json!({"usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2}});
-    framing.inject_streaming_metrics(ET_METADATA, &mut data, None);
+    let data = sent(
+        ET_METADATA,
+        serde_json::json!({"usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2}}),
+        None,
+    );
     assert_eq!(
         data.pointer("/metrics/latencyMs").and_then(|v| v.as_u64()),
         Some(0)
     );
 
-    let mut data = serde_json::json!({"usage": {}, "metrics": {"latencyMs": 31}});
-    framing.inject_streaming_metrics(ET_METADATA, &mut data, Some(0));
+    let data = sent(
+        ET_METADATA,
+        serde_json::json!({"usage": {}, "metrics": {"latencyMs": 31}}),
+        Some(0),
+    );
     assert_eq!(
         data.pointer("/metrics/latencyMs").and_then(|v| v.as_u64()),
         Some(31)
     );
 
-    let mut other = serde_json::json!({"stopReason": "end_turn"});
-    framing.inject_streaming_metrics(ET_MESSAGE_STOP, &mut other, Some(0));
+    let other = sent(
+        ET_MESSAGE_STOP,
+        serde_json::json!({"stopReason": "end_turn"}),
+        Some(0),
+    );
     assert!(other.get("metrics").is_none());
 }
 
