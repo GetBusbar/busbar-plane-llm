@@ -892,10 +892,8 @@ pub fn contract_request_into<W: ProtocolWriter + ?Sized>(
     let mut body =
         crate::codec::json::legacy::from_contract(&tree).ok_or(WriteRefusal::Internal)?;
     crate::codec::json::legacy::strip_router_shim_keys(&mut body, lane.egress);
-    if lane.shape.names_model {
-        if writer.body_names_model() {
-            let _ = rewrite_model_in_tree(&mut body, lane.model);
-        }
+    if lane.shape.names_model && writer.body_names_model() {
+        let _ = rewrite_model_in_tree(&mut body, lane.model);
     }
     if lane.shape.path_base {
         let _ = writer.reshape_for_path_base(&mut body);
