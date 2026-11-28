@@ -29,7 +29,7 @@ use busbar_plugin_abi::fail::{fact, refused, Fail};
 use busbar_plugin_abi::host::{Host, HostExt};
 use busbar_plugin_abi::need::ChainBytes;
 use busbar_plugin_abi::plane::{
-    self, tag, AttemptRec, AuditRec, Forward, PlaneReq, RefusalRec, Respond, Target, UsageRec,
+    self, tag, AttemptRec, AuditRec, Forward, PlaneReq, RefusalRec, Respond, Target,
 };
 use busbar_plugin_abi::plugin::{BootLines, Describe, Endpoints, Lanes, Open};
 use busbar_plugin_abi::records::{settled, tag as rtag, Full, Out, Records, U32Rec, Writer};
@@ -47,6 +47,7 @@ use crate::exchange::reply::{
 use crate::exchange::shaping::Shaping;
 use crate::exchange::{catalog, handler_of, probe, project, webhook};
 use crate::host::{LogBridge, PlaneHost};
+use crate::ledger;
 use crate::migrate;
 use crate::settings::Settings;
 
@@ -198,7 +199,7 @@ struct Relay {
     bills: bool,
     /// The request fee was incurred: the client's answer opened under a success status.
     fee: bool,
-    /// The unit's USAGE_UNREAD record is stated (INTERFACE-MOVE row 11): set once, never reset, so a
+    /// The unit's LEDGER_UNREAD record is stated (INTERFACE-MOVE row 11): set once, never reset, so a
     /// unit carries one.
     unread_stated: bool,
     /// The far end's last cumulative units.
@@ -1158,8 +1159,8 @@ fn write_piece(
     }
     // MONEY, INTERFACE-MOVE rows 11 + 20: a delivered, billed answer none of whose usage could be read
     // states no usage class (never an estimate or a floor; the request fee stays exactly as it is) and
-    // one USAGE_UNREAD record naming why (UR_TRUNCATED or UR_UNREADABLE), once per unit. An answer cut
-    // before its final report (UR_TRUNCATED) states the mark also beside the rows it did read: those rows
+    // one LEDGER_UNREAD record naming why (LU_TRUNCATED or LU_UNREADABLE), once per unit. An answer cut
+    // before its final report (LU_TRUNCATED) states the mark also beside the rows it did read: those rows
     // stand as stated and the mark says the rest never came (designer 1A, l2).
     let unread = piece.unread.filter(|reason| {
         relay.bills
@@ -1211,7 +1212,7 @@ fn write_piece(
                 dialect,
                 reason,
                 "usage of a delivered answer could not be read; the unit states the request fee, \
-                 no usage class (never an estimate) and USAGE_UNREAD; later cases of this dialect \
+                 no usage class (never an estimate) and LEDGER_UNREAD; later cases of this dialect \
                  and reason log at debug"
             );
         } else {
@@ -1221,7 +1222,7 @@ fn write_piece(
                 "usage of a delivered answer could not be read"
             );
         }
-        out.put(tag::USAGE_UNREAD, &[unread.wire_reason()])?;
+        out.put_ledger_unread(unread.wire_reason())?;
         relay.unread_stated = true;
     }
     if piece.done && relay.responded && !relay.ended {
@@ -1341,55 +1342,30 @@ pub(crate) fn units_empty(units: &Units) -> bool {
         && units.open.is_empty()
 }
 
-/// One USAGE record.
-fn put_one_usage(
-    out: &mut impl Writer,
-    class: &str,
-    amount: u64,
-    scale: u32,
-    source: u32,
-) -> Result<(), Full> {
-    out.put_pod_tail(
-        tag::USAGE,
-        &UsageRec {
-            amount,
-            scale,
-            source,
-        },
-        class.as_bytes(),
-    )
-}
-
-/// One USAGE row the plane states for a class: the running total in whole units (`scale` 0) or in
-/// micro-units (`scale` 6), as the far end reported it.
+/// One LEDGER row the plane states for a class: the request's running total in millionths (1 token =
+/// 1_000_000), as the far end reported it. Core keeps the latest per class and bills the last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct UsageRow {
-    /// The billable class (a declared D_USAGE_CLASS).
+    /// The billable class (a declared D_LEDGER thing).
     pub class: &'static str,
-    /// The running total, at `scale`.
-    pub amount: u64,
-    /// 0 (whole units) or 6 (micro-units).
-    pub scale: u32,
-    /// Always `SRC_REPORTED` (INTERFACE-MOVE row 20).
-    pub source: u32,
+    /// The running total, in millionths.
+    pub total_micros: u64,
 }
 
 #[cfg(test)]
 impl UsageRow {
-    /// The row's amount as an exact count (the tests compare rows as counts).
+    /// The row's total as an exact count (the tests compare rows as counts).
     pub(crate) fn count(&self) -> Result<busbar_contract::Count, busbar_contract::CountError> {
-        busbar_contract::Count::from_stored(i128::from(self.amount), self.scale)
+        busbar_contract::Count::from_stored(i128::from(self.total_micros), 6)
     }
 }
 
-/// The far end's cumulative units as USAGE rows, in declared class order: the token classes, then each
-/// open class it counted. An exact count is stated whole when it is a whole number, else in micro-units;
-/// a count outside the store's range is refused (logged here; audited where the piece carried it), never
-/// floored.
+/// The far end's cumulative units as LEDGER rows, in declared class order: the token classes, then each
+/// open class it counted. A count outside what a total holds is refused (logged here; audited where the
+/// piece carried it), never floored.
 pub(crate) fn usage_rows(units: &Units) -> Vec<UsageRow> {
     // INTERFACE-MOVE row 20: every row is one the far end reported; usage the plane could not read is
-    // stated with USAGE_UNREAD, never as an estimate or a floor.
-    let source = plane::SRC_REPORTED;
+    // stated with LEDGER_UNREAD, never as an estimate or a floor.
     let mut rows = Vec::new();
     if let Some(exact) = &units.exact_counts {
         let classes = TOKEN_CLASSES.iter().copied().chain(
@@ -1401,19 +1377,13 @@ pub(crate) fn usage_rows(units: &Units) -> Vec<UsageRow> {
             let Some(count) = exact.get(class) else {
                 continue;
             };
-            let micros = count.micros();
-            let (amount, scale) = if micros % 1_000_000 == 0 {
-                (micros / 1_000_000, 0)
-            } else {
-                (micros, 6)
-            };
-            match u64::try_from(amount) {
-                Ok(amount) if count.fits_a_64_bit_column() => rows.push(UsageRow {
-                    class,
-                    amount,
-                    scale,
-                    source,
-                }),
+            match u64::try_from(count.micros()) {
+                Ok(total_micros) if count.fits_a_64_bit_column() => {
+                    rows.push(UsageRow {
+                        class,
+                        total_micros,
+                    });
+                }
                 _ => tracing::warn!(class, "usage count REFUSED at declared store range"),
             }
         }
@@ -1426,26 +1396,16 @@ pub(crate) fn usage_rows(units: &Units) -> Vec<UsageRow> {
         units.cache_write,
     ];
     if units.stated || tokens.iter().any(|&n| n != 0) {
-        for (&class, amount) in TOKEN_CLASSES.iter().zip(tokens) {
-            rows.push(UsageRow {
-                class,
-                amount,
-                scale: 0,
-                source,
-            });
+        for (&class, count) in TOKEN_CLASSES.iter().zip(tokens) {
+            push_whole(&mut rows, class, count);
         }
     }
-    for (name, &amount) in &units.open {
+    for (name, &count) in &units.open {
         match crate::codec::ir::open_class::OPEN_CLASSES
             .iter()
             .find(|(class, _)| class == name)
         {
-            Some(&(class, _)) => rows.push(UsageRow {
-                class,
-                amount,
-                scale: 0,
-                source: plane::SRC_REPORTED,
-            }),
+            Some(&(class, _)) => push_whole(&mut rows, class, count),
             None => {
                 tracing::warn!(class = %name, "an open count names a class the plane does not state");
             }
@@ -1454,12 +1414,22 @@ pub(crate) fn usage_rows(units: &Units) -> Vec<UsageRow> {
     rows
 }
 
-/// A stated amount in micro-units, or None for a locally issued withdrawal. Legacy whole
-/// quantities can span u64, so widening before scaling preserves exact ordering.
-type ReportedClasses = BTreeMap<(&'static str, u32), Option<u128>>;
+/// A whole-unit `count` of `class` as a row; one past what a total holds is refused, never floored.
+fn push_whole(rows: &mut Vec<UsageRow>, class: &'static str, count: u64) {
+    match ledger::whole(count) {
+        Some(total_micros) => rows.push(UsageRow {
+            class,
+            total_micros,
+        }),
+        None => tracing::warn!(class, "usage count REFUSED at declared store range"),
+    }
+}
 
-/// Core keeps the last count per class and source. Only an authoritative snapshot or a refund
-/// can replace omissions. A later explicit report restores its key, even if it reports zero.
+/// The total last stated for each class; `None` once a refund or snapshot took it back to zero.
+type ReportedClasses = BTreeMap<&'static str, Option<u64>>;
+
+/// Core keeps the latest total per class, so a class a later authoritative snapshot or a refund leaves out
+/// is stated again as zero (a lower total). A later explicit report restores its key, even at zero.
 fn reconcile_usage_rows(
     reported_classes: &mut ReportedClasses,
     units: Option<&Units>,
@@ -1468,24 +1438,15 @@ fn reconcile_usage_rows(
     let mut rows = units.map(usage_rows).unwrap_or_default();
     let mut decreases = false;
     for row in &rows {
-        let micros = if row.scale == 0 {
-            u128::from(row.amount) * 1_000_000
-        } else {
-            u128::from(row.amount)
-        };
-        let prior = reported_classes.insert((row.class, row.source), Some(micros));
-        decreases |= prior.flatten().is_some_and(|old| old > micros);
+        let prior = reported_classes.insert(row.class, Some(row.total_micros));
+        decreases |= prior.flatten().is_some_and(|old| old > row.total_micros);
     }
     if update != UsageUpdate::Retain {
         let reported = rows.len();
-        for (&key, amount) in reported_classes {
-            if amount.is_some()
-                && !rows[..reported]
-                    .iter()
-                    .any(|row| (row.class, row.source) == key)
-            {
-                decreases |= amount.take().is_some_and(|old| old > 0);
-                rows.push(zero_usage_row(key));
+        for (&class, total) in reported_classes {
+            if total.is_some() && !rows[..reported].iter().any(|row| row.class == class) {
+                decreases |= total.take().is_some_and(|old| old > 0);
+                rows.push(zero_usage_row(class));
             }
         }
     }
@@ -1497,23 +1458,21 @@ fn final_usage_rows(units: Option<&Units>, reported_classes: &ReportedClasses) -
     rows.extend(
         reported_classes
             .iter()
-            .filter(|(_, amount)| amount.is_none())
-            .map(|(&key, _)| zero_usage_row(key)),
+            .filter(|(_, total)| total.is_none())
+            .map(|(&class, _)| zero_usage_row(class)),
     );
     rows
 }
 
-fn zero_usage_row((class, source): (&'static str, u32)) -> UsageRow {
+fn zero_usage_row(class: &'static str) -> UsageRow {
     UsageRow {
         class,
-        amount: 0,
-        scale: 0,
-        source,
+        total_micros: 0,
     }
 }
 
-/// The far end's cumulative units as USAGE (IF §8.6, round 11: each USAGE states the running total of
-/// its class and replaces the last; [`usage_rows`]), and the request fee once it is incurred.
+/// The far end's cumulative units as LEDGER rows (each states the running total of its class and core keeps
+/// the latest; [`usage_rows`]), and the request fee once it is incurred.
 pub(crate) fn put_usage(
     out: &mut impl Writer,
     units: Option<&Units>,
@@ -1524,10 +1483,10 @@ pub(crate) fn put_usage(
 
 fn put_usage_rows(out: &mut impl Writer, rows: &[UsageRow], fee: bool) -> Result<(), Full> {
     for row in rows {
-        put_one_usage(out, row.class, row.amount, row.scale, row.source)?;
+        out.put_ledger(row.class, row.total_micros)?;
     }
     if fee {
-        put_one_usage(out, FEE_CLASS, 1, 0, plane::SRC_REPORTED)?;
+        out.put_ledger(FEE_CLASS, ledger::MICROS)?;
     }
     Ok(())
 }

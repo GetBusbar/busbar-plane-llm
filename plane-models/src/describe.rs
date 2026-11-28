@@ -11,7 +11,7 @@
 //! SDK's `Describe`, the one writer.
 
 use busbar_contract::plane::metric_labels;
-use busbar_plugin_abi::plane::{self, tag, RouteCallerRec, RouteRec, UsageClassRec};
+use busbar_plugin_abi::plane::{self, tag, RouteCallerRec, RouteRec};
 use busbar_plugin_abi::plugin::Describe;
 use busbar_plugin_abi::records::{tag as rec, FormatsRec, Pod, Writer, FMT_NARRATES};
 
@@ -30,6 +30,7 @@ use crate::codec::registry::HEAD_SPANS;
 use crate::codec::registry::PROTOCOL_AUTH;
 pub(crate) use crate::codec::registry::ROUTES;
 use crate::dialect::DIALECTS;
+use crate::ledger;
 use crate::observations::profiles::CLASSES as TIER_CLASSES;
 use crate::route_record;
 
@@ -276,48 +277,27 @@ pub(crate) const FEE_CLASS: &str = "per_request";
 /// The four token classes every dialect reports, in the order the ledger knows them.
 pub(crate) const TOKEN_CLASSES: [&str; 4] = crate::codec::ir::open_class::TOKEN_CLASSES;
 
-/// The one unit sum this plane declares (D_UNIT_SUM): the count of its four token classes together, a
+/// The one ledger sum this plane declares (D_LEDGER_SUM): the count of its four token classes together, a
 /// unit in the same list as the classes, priced, limited and budgeted under this name.
 pub(crate) const TOKENS_SUM: &str = "tokens";
 
-/// The body of the `D_UNIT_SUM` item: [`TOKENS_SUM`] over exactly [`TOKEN_CLASSES`].
+/// The body of the `D_LEDGER_SUM` item: [`TOKENS_SUM`] over exactly [`TOKEN_CLASSES`] (the tests read it back;
+/// describe writes it with `Describe::ledger_sum`).
+#[cfg(test)]
 pub(crate) fn tokens_sum_item() -> Vec<u8> {
     busbar_plugin_abi::unit_sum::body(TOKENS_SUM, &TOKEN_CLASSES)
         .expect("each text fits one length byte")
 }
 
-/// The unit a class is counted in, by the family the codec files it under: a duration in milliseconds,
-/// everything else (tokens included) a count; the class text is the unit word core prices (ARCH D3).
-fn unit_of(family: &str) -> u32 {
-    match family {
-        "duration" => plane::UNIT_MILLISECONDS,
-        _ => plane::UNIT_COUNT,
-    }
-}
-
-/// Every billable class this plane may report: the four token classes, the open classes a far end
-/// counts beside them (each priced under `rate_card.<model>.units`), the native-Interactions tier
-/// classes and the request fee, as `(class, unit)`.
-pub(crate) fn usage_classes() -> impl Iterator<Item = (&'static str, u32)> {
+/// Every billable thing this plane may state: the four token classes, the open classes a far end counts
+/// beside them (each priced under `rate_card.<model>.units`), the native-Interactions tier classes and the
+/// request fee. Each is stated as a total in millionths (1 token = 1_000_000); its unit is in its name.
+pub(crate) fn ledger_things() -> impl Iterator<Item = &'static str> {
     TOKEN_CLASSES
         .into_iter()
-        .map(|c| (c, plane::UNIT_COUNT))
-        .chain(OPEN_CLASSES.iter().map(|&(c, family)| (c, unit_of(family))))
-        .chain(TIER_CLASSES.into_iter().map(|c| (c, plane::UNIT_COUNT)))
-        .chain(std::iter::once((FEE_CLASS, plane::UNIT_COUNT)))
-}
-
-/// The units of `class` one request is expected to use when the request states no EXPECT for it
-/// (`UsageClassRec.expected_units`; NaN = none, the class stays out of candidate cost recipes). The input
-/// and output token classes weigh one half each: a candidate's cost term is the mean of its input and
-/// output token rates, the 1.5.5 default routing score (its route cost weights, 0.5 each).
-#[must_use]
-pub(crate) fn expected_units(class: &str) -> f64 {
-    if class == TOKEN_CLASSES[0] || class == TOKEN_CLASSES[1] {
-        0.5
-    } else {
-        f64::NAN
-    }
+        .chain(OPEN_CLASSES.iter().map(|&(c, _)| c))
+        .chain(TIER_CLASSES)
+        .chain(std::iter::once(FEE_CLASS))
 }
 
 /// The JSON Schema of the provider keys this plane owns in a resolved `providers:` entry
@@ -630,21 +610,20 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     for dialect in dialect_words() {
         d.item_text(tag::D_PROVIDER_PROTOCOL, dialect);
     }
-    for (class, unit) in usage_classes() {
-        let rec = UsageClassRec {
-            unit,
-            // INTERFACE-MOVE row 10: a class is PRICE-REQUIRED (no UC_* flag, fail closed) unless this
-            // plane declares it price-optional (UNITS-COUNT-DRIFT C1: the Gemini tool-use prompt count).
-            flags: if PRICE_OPTIONAL_CLASSES.contains(&class) {
-                plane::UC_PRICE_OPTIONAL
+    for thing in ledger_things() {
+        // A thing is PRICE-REQUIRED (no flag, fail closed) unless this plane declares it price-optional
+        // (UNITS-COUNT-DRIFT C1: the Gemini tool-use prompt count). No expectation is stated: the
+        // operator's `expected_units` is core's.
+        d.ledger(
+            thing,
+            if PRICE_OPTIONAL_CLASSES.contains(&thing) {
+                ledger::LD_PRICE_OPTIONAL
             } else {
                 0
             },
-            expected_units: expected_units(class),
-        };
-        d.item(tag::D_USAGE_CLASS, &body_of(&rec, class.as_bytes()));
+        );
     }
-    d.item(tag::D_UNIT_SUM, &tokens_sum_item());
+    d.ledger_sum(TOKENS_SUM, &TOKEN_CLASSES);
     d.item_text(tag::D_PROVIDER_SCHEMA, &provider_schema());
     d.item_text(tag::D_ADMIN_OPENAPI, ADMIN_OPENAPI);
     // OUTPUT-GATE: the plane states what a unit answered (assistant text, refusal text, tool calls) from its

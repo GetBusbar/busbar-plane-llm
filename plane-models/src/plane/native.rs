@@ -23,12 +23,12 @@
 //!   never learned is refused (automatic resubmission is forbidden). Otherwise the poll retrieves the run
 //!   while core's work is live, whatever the plane's record says (core settles the work, not the plane).
 //! - **Usage**: whichever answer reads a terminal snapshot with complete usage (the create's, a caller's
-//!   GET or resumed stream, or a recovery poll) states its components as USAGE rows by class plus ONE
+//!   GET or resumed stream, or a recovery poll) states its components as LEDGER rows by class plus ONE
 //!   RUN_USAGE naming the run (the record's `work`) and the snapshot's evidence digest. The answer does not
 //!   wait: core bills the run once by its receipt, and settles the work when the receipt commits. A
-//!   terminal snapshot whose usage cannot be read states the usage-unread mark (USAGE_UNREAD), never an
+//!   terminal snapshot whose usage cannot be read states the usage-unread mark (LEDGER_UNREAD), never an
 //!   estimate and never zero as if read; the run stays open for a later read or core's ceiling.
-//!   A run's statement (its USAGE rows and RUN_USAGE) is one unit: staged whole, then handed to the
+//!   A run's statement (its LEDGER rows and RUN_USAGE) is one unit: staged whole, then handed to the
 //!   answer in one `Writer::put_records`, so a row never leaves without its RUN_USAGE.
 //! - **A create that does not succeed**: only a definite provider refusal (a 4xx other than 408)
 //!   proves the provider started nothing: the create's own run (a continuation's too: it is new work)
@@ -36,7 +36,7 @@
 //!   plane cannot follow, a 2xx naming no valid id) proves nothing: a run whose provider id the
 //!   plane learned stays open for a later read or core's ceiling; one whose provider never named it
 //!   can never be read, so it settles at zero WITH the unread mark at once (empty RUN_USAGE plus
-//!   USAGE_UNREAD, one statement). A crash after the paid send and before the provider id is
+//!   LEDGER_UNREAD, one statement). A crash after the paid send and before the provider id is
 //!   published leaves a recorded run with no provider id: core closes it at its ceiling with the
 //!   unread mark (the published crash loss of one in-flight unit; designer 1A (b)).
 //! - **A failed record publication**: the held answer is dropped whole, its request fee included
@@ -54,8 +54,7 @@
 use busbar_plugin_abi::fail::{failed, refused, Fail};
 use busbar_plugin_abi::host::{Digest, Hash, Host, HostExt};
 use busbar_plugin_abi::plane::{
-    self, tag, Forward, LookupHit, LookupRec, PlaneReq, StoreRec, Target, UsageRec, WorkAns,
-    WorkRec,
+    self, tag, Forward, LookupHit, LookupRec, PlaneReq, StoreRec, Target, WorkAns, WorkRec,
 };
 use busbar_plugin_abi::records::{tag as rtag, Full, Out, Records, Reply, Writer};
 use serde::{Deserialize, Serialize};
@@ -277,7 +276,7 @@ pub struct Native {
     /// The request fee is this session's to state: a billed route (`route_bills`) and a caller's request,
     /// never a recovery poll (RQ_RECOVERY: core's read of a run, not a caller's request).
     bills: bool,
-    /// The run statement the answer now held carries (its USAGE rows and RUN_USAGE, as staged): should
+    /// The run statement the answer now held carries (its LEDGER rows and RUN_USAGE, as staged): should
     /// that answer's record publication fail, this alone rides the failure answer, never its fee.
     statement: Option<Reply>,
 }
@@ -419,13 +418,13 @@ fn put_work(
     Ok(())
 }
 
-/// A run's final usage, stated once per answer: one USAGE row per class (the components of one class
+/// A run's final usage, stated once per answer: one LEDGER row per class (the components of one class
 /// summed, since USAGE is one running total per class: thoughts bill on the output class), then ONE
 /// RUN_USAGE naming the run and the SHA-256 of the snapshot the usage was read from. Core bills these
 /// rows to the run's payer, never to the stating request, exactly once by the run's receipt.
 ///
 /// All or nothing: the statement is staged whole ([`run_statement`]) and handed to `out` in one
-/// [`put_statement`]; on any failure `out` is untouched. A USAGE row that left without its RUN_USAGE
+/// [`put_statement`]; on any failure `out` is untouched. A LEDGER row that left without its RUN_USAGE
 /// would bill the answering request, and the open run would be billed again by its next read. Returns
 /// the statement, for the session to keep while its answer is held.
 fn put_run_usage(
@@ -467,22 +466,9 @@ fn run_statement(
                 "a final usage class is not declared",
             ));
         };
-        let micros = count.micros();
-        let (amount, scale) = if micros % 1_000_000 == 0 {
-            (micros / 1_000_000, 0)
-        } else {
-            (micros, 6)
-        };
-        let amount = u64::try_from(amount).map_err(|_| Fail::failed(failed::F_LIMIT))?;
-        staged.put_pod_tail(
-            tag::USAGE,
-            &UsageRec {
-                amount,
-                scale,
-                source: plane::SRC_REPORTED,
-            },
-            name.as_bytes(),
-        )?;
+        let total_micros =
+            u64::try_from(count.micros()).map_err(|_| Fail::failed(failed::F_LIMIT))?;
+        staged.put_ledger(name, total_micros)?;
     }
     let mut digest = Digest::empty();
     h.digest_into(Hash::Sha256, evidence, &mut digest)?;
@@ -495,20 +481,20 @@ fn run_statement(
     Ok(staged)
 }
 
-/// The one hand-off of a staged statement (USAGE rows and their RUN_USAGE, or an empty final and its
+/// The one hand-off of a staged statement (LEDGER rows and their RUN_USAGE, or an empty final and its
 /// unread mark) to an answer: ONE append, room for every record checked first, so a writer that fills
-/// between two records takes none of them (a USAGE row never leaves without its RUN_USAGE).
+/// between two records takes none of them (a LEDGER row never leaves without its RUN_USAGE).
 fn put_statement(out: &mut impl Writer, staged: &Reply) -> Result<(), Fail> {
     out.put_records(staged)?;
     Ok(())
 }
 
-/// The one form of "this usage could not be read" (USAGE_UNREAD, reason UR_UNREADABLE: a terminal
+/// The one form of "this usage could not be read" (LEDGER_UNREAD, reason LU_UNREADABLE: a terminal
 /// snapshot the plane read whose usage it cannot state, or a create whose provider never named its run,
-/// settled at zero beside it): never an estimate, never a zero stated as if read. UR_TRUNCATED is not
+/// settled at zero beside it): never an estimate, never a zero stated as if read. LU_TRUNCATED is not
 /// this plane's to state for a run: a cut answer of a named run leaves the run readable later.
 fn put_unread(out: &mut impl Writer) -> Result<(), Fail> {
-    out.put(tag::USAGE_UNREAD, &[plane::UR_UNREADABLE])?;
+    out.put(tag::LEDGER_UNREAD, &[plane::LU_UNREADABLE])?;
     Ok(())
 }
 
@@ -1504,7 +1490,7 @@ impl Native {
     }
 
     /// Settle a terminal snapshot's usage (`body`, answered under `status`), without waiting for core:
-    /// complete usage is stated once as USAGE rows plus the run's RUN_USAGE ([`put_run_usage`]) and the
+    /// complete usage is stated once as LEDGER rows plus the run's RUN_USAGE ([`put_run_usage`]) and the
     /// record moves to `final`; a run still in flight states nothing; a snapshot whose usage cannot be
     /// read states the usage-unread mark and leaves the run open (a later read, or core's ceiling, closes
     /// it); a response that names no run of this caller is audited degraded.
@@ -1591,7 +1577,7 @@ impl Native {
     /// An ambiguous create (a 408, a 5xx, a cut, a stream the plane cannot follow, a 2xx naming no
     /// valid id) whose provider never named its run: no read can ever state it (a recovery poll
     /// refuses a create with no provider id), so its run settles now at zero WITH the unread mark,
-    /// one statement (an empty RUN_USAGE plus USAGE_UNREAD), never a zero as if read. A run the
+    /// one statement (an empty RUN_USAGE plus LEDGER_UNREAD), never a zero as if read. A run the
     /// provider named (its id bound, published or not) stays open for a later read or core's
     /// ceiling. Anything but a create states nothing here.
     fn abandon(&mut self, h: &Host, out: &mut impl Writer, evidence: &[u8]) -> Result<(), Fail> {

@@ -32,6 +32,7 @@ mod exchange;
 #[doc(hidden)]
 pub mod fuzzing;
 mod host;
+mod ledger;
 mod migrate;
 mod narrate;
 mod observations;

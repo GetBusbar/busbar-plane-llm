@@ -109,7 +109,7 @@ pub(crate) const GUARDRAIL_WORD_POLICY_UNITS_CLASS: &str = "guardrail_word_polic
 /// (UNITS-COUNT-DRIFT C1).
 pub const TOOL_USE_PROMPT_TOKENS_CLASS: &str = "tool_use_prompt_tokens";
 
-/// The declared classes a present rate card may leave unpriced (UC_PRICE_OPTIONAL): each then costs
+/// The declared classes a present rate card may leave unpriced (LD_PRICE_OPTIONAL): each then costs
 /// nothing. Every other class is price-required. Both are counts 1.5.5 never billed
 /// (UNITS-COUNT-DRIFT C1 and C3).
 pub const PRICE_OPTIONAL_CLASSES: [&str; 2] = [CLASSIFICATIONS_CLASS, TOOL_USE_PROMPT_TOKENS_CLASS];

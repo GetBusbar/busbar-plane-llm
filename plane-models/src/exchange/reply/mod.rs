@@ -205,7 +205,7 @@ pub struct Piece<'a> {
 
 /// WHY A DELIVERED ANSWER'S USAGE COULD NOT BE READ (owner rule UNREADABLE USAGE: usage that cannot
 /// be read is never estimated). The door states no usage class for such a unit (the request fee
-/// stays), states one USAGE_UNREAD record (INTERFACE-MOVE row 11: [`Unread::wire_reason`]) and warns
+/// stays), states one LEDGER_UNREAD record (INTERFACE-MOVE row 11: [`Unread::wire_reason`]) and warns
 /// once per (dialect, reason). Every reason is a fixed word: no byte of the body ever reaches the log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unread {
@@ -235,14 +235,14 @@ impl Unread {
         }
     }
 
-    /// The USAGE_UNREAD reason byte (the wire set is closed): `UR_TRUNCATED` when the answer ran past
-    /// the tap's cap before its usage could be read, `UR_UNREADABLE` for every other reason.
+    /// The LEDGER_UNREAD reason byte (the wire set is closed): `LU_TRUNCATED` when the answer ran past
+    /// the tap's cap before its usage could be read, `LU_UNREADABLE` for every other reason.
     #[must_use]
     pub const fn wire_reason(self) -> u8 {
         match self {
-            Unread::Truncated => busbar_plugin_abi::plane::UR_TRUNCATED,
+            Unread::Truncated => crate::ledger::LU_TRUNCATED,
             Unread::Decode | Unread::BadJson | Unread::UnknownProtocol | Unread::Absent => {
-                busbar_plugin_abi::plane::UR_UNREADABLE
+                crate::ledger::LU_UNREADABLE
             }
         }
     }
@@ -1070,7 +1070,7 @@ impl Reply {
             } => {
                 let cut = relay.cut(host, transport);
                 let refund = refunded || cut.refund_usage;
-                // A cut that bills and read none of its usage carries UR_TRUNCATED; a refund bills nothing.
+                // A cut that bills and read none of its usage carries LU_TRUNCATED; a refund bills nothing.
                 let unread = if refund { None } else { cut.unread };
                 let (units, usage_update) = if refund {
                     (Units::default(), UsageUpdate::Refund)

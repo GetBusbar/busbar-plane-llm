@@ -117,7 +117,7 @@ pub struct Cut {
     /// Independently measured leaf-operation classes on a complete native body.
     pub open_units: BTreeMap<String, u64>,
     /// `Truncated` when the cut came before any of the answer's usage was read (only when metering):
-    /// the plane states USAGE_UNREAD UR_TRUNCATED for it, never a guess over the bytes relayed.
+    /// the plane states LEDGER_UNREAD LU_TRUNCATED for it, never a guess over the bytes relayed.
     pub unread: Option<super::Unread>,
 }
 
@@ -786,7 +786,7 @@ impl Relay {
         }
     }
 
-    /// The USAGE_UNREAD reason of a cut answer (designer 1A, l2): `Truncated` whenever the relay meters, also
+    /// The LEDGER_UNREAD reason of a cut answer (designer 1A, l2): `Truncated` whenever the relay meters, also
     /// when part of the usage was read: the rows read stand as stated and the mark says the final report never
     /// came (partial and unmarked would be a silent undercharge). `None` only when the far end's stream had
     /// already reached its own terminal ([`StreamTranslate::source_ended`]): its final report is behind it.
