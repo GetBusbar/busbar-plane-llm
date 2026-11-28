@@ -56,21 +56,6 @@ impl SecretScopedExtra {
             self.0.insert(source, members);
         }
     }
-
-    /// `source`'s member `name`.
-    #[must_use]
-    pub fn get(&self, source: &str, name: &str) -> Option<&SecretJson> {
-        self.0.get(source)?.get(name)
-    }
-
-    /// Every `(source, name, value)`, sources and then names in byte order.
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &str, &SecretJson)> + '_ {
-        self.0.iter().flat_map(|(source, members)| {
-            members
-                .iter()
-                .map(move |(name, value)| (source.as_str(), name.as_str(), value))
-        })
-    }
 }
 
 /// `name` → `value` in one source's members; a name already present keeps its key, and the one

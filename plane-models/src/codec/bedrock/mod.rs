@@ -2216,32 +2216,6 @@ fn ensure_serde_metrics(value: &mut serde_json::Value, elapsed_ms: Option<u64>) 
     }
 }
 
-/// A `metrics` object carrying `latencyMs`, the one member the Converse `metrics` shape has.
-fn metrics_object(latency_ms: u64) -> Value {
-    let mut metrics = Map::new();
-    metrics.insert(FIELD_LATENCY_MS, Value::from(latency_ms));
-    Value::from(metrics)
-}
-
-/// True when `value` already has an integer `metrics.latencyMs` (the upstream's own, preferred).
-fn has_valid_metrics(value: &Value) -> bool {
-    value
-        .get(FIELD_METRICS)
-        .and_then(|m| m.get(FIELD_LATENCY_MS))
-        .is_some_and(|ms| ms.is_u64() || ms.is_i64())
-}
-
-/// Ensure a Converse JSON object carries `metrics.latencyMs`. An upstream `metrics` is kept;
-/// otherwise busbar's measured latency is written.
-pub fn ensure_metrics(value: &mut Value, elapsed_ms: Option<u64>) {
-    if has_valid_metrics(value) {
-        return;
-    }
-    if let Some(obj) = value.as_object_mut() {
-        obj.insert(FIELD_METRICS, metrics_object(elapsed_ms.unwrap_or(0)));
-    }
-}
-
 #[cfg(test)]
 #[path = "tests/tests.rs"]
 mod tests;

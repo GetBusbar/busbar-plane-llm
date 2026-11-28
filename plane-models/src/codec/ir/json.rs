@@ -108,6 +108,7 @@ pub fn to_contract(value: Value) -> Option<Value> {
 }
 
 /// This plane's tree of a contract document: the inverse of [`to_contract`].
+#[cfg(test)]
 #[must_use]
 pub fn from_contract(value: &Value) -> Option<Value> {
     within_bound(value).then(|| value.clone())

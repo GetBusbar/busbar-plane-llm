@@ -1216,14 +1216,6 @@ fn empty_object_if_absent(args: Option<&serde_json::Value>) -> serde_json::Value
     }
 }
 
-/// [`empty_object_if_absent`] as the IR's pass-through tool input, captured once where it is read.
-fn tool_input_or_empty(args: Option<&serde_json::Value>) -> crate::codec::json::RawJson {
-    match args {
-        Some(v) => crate::codec::json::legacy::raw(v, &mut crate::codec::wire::Scratch::default()),
-        None => crate::codec::json::RawJson::empty_object(),
-    }
-}
-
 /// Coerce an `IrBlock::ToolUse.input` into a valid `functionCall.args` (a protobuf Struct, so it
 /// must be a JSON object): a string holding a document is that document.
 fn coerce_tool_args(input: &crate::codec::json::RawJson) -> serde_json::Value {

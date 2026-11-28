@@ -6,7 +6,9 @@
 //! the only bytes they touch are `out`. An [`Obj`] that is not closed leaves `out` unbalanced.
 
 use super::canon::Canon;
-use super::read::{Num, Str, Unescaped};
+#[cfg(test)]
+use super::read::Num;
+use super::read::{Str, Unescaped};
 use crate::codec::json::{self, Extra};
 use std::io::Write as _;
 
@@ -34,6 +36,7 @@ pub fn put_str(out: &mut Vec<u8>, text: &str) {
 }
 
 /// A caller's string, re-spelled as the tree wrote it (decoded, then escaped as `put_str` does).
+#[cfg(test)]
 pub fn put_text(out: &mut Vec<u8>, text: Str<'_>) {
     push_string(out, Unescaped::of(text.bytes()));
 }
@@ -68,6 +71,7 @@ pub fn put_null(out: &mut Vec<u8>) {
 }
 
 /// The caller's lexeme, verbatim.
+#[cfg(test)]
 pub fn put_lexeme(out: &mut Vec<u8>, n: Num<'_>) {
     put_lexeme_bytes(out, n.lexeme().as_bytes());
 }
@@ -354,6 +358,7 @@ impl<'o, 'r> Obj<'o, 'r> {
     }
 
     /// Member `key` as a caller's string, re-spelled.
+    #[cfg(test)]
     pub fn text(&mut self, key: &str, value: Str<'_>) {
         if let Some(out) = self.key(key) {
             put_text(out, value);
@@ -382,6 +387,7 @@ impl<'o, 'r> Obj<'o, 'r> {
     }
 
     /// Member `key` as a float.
+    #[cfg(test)]
     pub fn f64(&mut self, key: &str, value: f64) {
         if let Some(out) = self.key(key) {
             put_f64(out, value);
@@ -507,11 +513,13 @@ impl<'o> Arr<'o> {
     }
 
     /// An element as an unsigned integer.
+    #[cfg(test)]
     pub fn u64(&mut self, value: u64) {
         put_u64(self.item(), value);
     }
 
     /// An element as a pass-through value: a copy.
+    #[cfg(test)]
     pub fn canon(&mut self, value: Canon<'_>) {
         self.item().extend_from_slice(value.bytes());
     }
@@ -522,6 +530,7 @@ impl<'o> Arr<'o> {
     }
 
     /// An element as a nested array.
+    #[cfg(test)]
     pub fn arr(&mut self) -> Arr<'_> {
         Arr::open(self.item())
     }
