@@ -1723,7 +1723,7 @@ fn eventstream_every_content_block_start_has_exactly_one_stop() {
                 is_error: false,
                 cache_control: None,
             },
-            crate::codec::ir::IrBlock::Json(serde_json::json!({"k": "v"})),
+            crate::codec::ir::IrBlock::Json(serde_json::json!({"k": "v"}).into()),
         ],
         stop_reason: Some(crate::codec::ir::IrStopReason::EndTurn),
         usage: IrUsage {
@@ -2058,7 +2058,7 @@ fn test_top_k_camel_spelling_round_trips_and_cross_protocol_stays_snake() {
 
     let ir_cross = crate::codec::ir::IrRequest {
         top_k: Some(40),
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         ..ir.clone()
     };
     let out_cross = writer.write_request(crate::codec::test_host::HOST, &ir_cross);
@@ -2108,7 +2108,7 @@ fn test_inference_config_typed_fields_override_raw_and_cross_protocol() {
             content: vec![crate::codec::ir::IrBlock::text("hi".to_string())],
         }],
         max_tokens: Some(999),
-        extra,
+        extra: extra.into(),
         ..Default::default()
     };
     let out = writer.write_request(crate::codec::test_host::HOST, &ir);
@@ -2586,17 +2586,21 @@ fn test_read_request_image_s3_location_captured() {
                 "S3-source image is a bedrock vendor reference"
             );
             assert_eq!(
-                value.pointer("/s3Location/uri").and_then(|v| v.as_str()),
+                value
+                    .tree()
+                    .pointer("/s3Location/uri")
+                    .and_then(|v| v.as_str()),
                 Some("s3://my-bucket/img.jpg")
             );
             assert_eq!(
                 value
+                    .tree()
                     .pointer("/s3Location/bucketOwner")
                     .and_then(|v| v.as_str()),
                 Some("123456789012")
             );
             assert_eq!(
-                value.pointer("/format").and_then(|v| v.as_str()),
+                value.tree().pointer("/format").and_then(|v| v.as_str()),
                 Some("jpeg")
             );
         }
@@ -2754,7 +2758,8 @@ fn test_bedrock_image_block_s3_vendor() {
         value: serde_json::json!({
             "format": "png",
             "s3Location": { "uri": "s3://bk/i.png", "bucketOwner": "111122223333" }
-        }),
+        })
+        .into(),
     };
     let block = bedrock_image_block(&source).expect("bedrock vendor ref must emit a block");
     assert_eq!(
@@ -2776,7 +2781,7 @@ fn test_bedrock_image_block_s3_vendor() {
 
     let foreign = crate::codec::ir::IrImageSource::Vendor {
         vendor: "responses",
-        value: serde_json::json!({ "file_id": "x" }),
+        value: serde_json::json!({ "file_id": "x" }).into(),
     };
     assert!(
         bedrock_image_block(&foreign).is_none(),
@@ -4794,7 +4799,7 @@ fn test_write_request_response_format_projects_output_config() {
         }],
         response_format: Some(crate::codec::ir::IrResponseFormat {
             json: true,
-            schema: Some(serde_json::json!({"type": "object"})),
+            schema: Some(serde_json::json!({"type": "object"}).into()),
             name: Some("s".to_string()),
             strict: None,
             description: None,

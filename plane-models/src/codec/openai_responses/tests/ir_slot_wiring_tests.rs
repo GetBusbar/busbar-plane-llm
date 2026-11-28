@@ -653,7 +653,7 @@ fn ir17_a_buffered_summary_thought_is_written_as_a_summary() {
 fn shr03_chat_file_id_reaches_responses_input() {
     let vendor = |id: &str| crate::codec::ir::IrImageSource::Vendor {
         vendor: "openai",
-        value: serde_json::json!({ "file_id": id }),
+        value: serde_json::json!({ "file_id": id }).into(),
     };
     let req = request_with(vec![crate::codec::ir::IrMessage {
         role: crate::codec::ir::IrRole::User,

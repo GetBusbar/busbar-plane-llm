@@ -471,7 +471,7 @@ fn write_openai_response_format(rf: &crate::codec::ir::IrResponseFormat) -> serd
     match &rf.schema {
         Some(schema) => {
             let mut js = serde_json::Map::new();
-            rf.write_json_schema_members(schema, &mut js);
+            rf.write_json_schema_members(schema.tree(), &mut js);
             serde_json::json!({(keys::TYPE): RESP_FORMAT_JSON_SCHEMA, (keys::JSON_SCHEMA): js})
         }
         None => serde_json::json!({(keys::TYPE): RESP_FORMAT_JSON_OBJECT}),
@@ -782,7 +782,7 @@ fn read_openai_block(block_val: &serde_json::Value) -> Result<crate::codec::ir::
                         .to_string();
                     crate::codec::ir::IrImageSource::Vendor {
                         vendor: VENDOR_NAME,
-                        value: serde_json::json!({ (keys::FILE_ID): file_id }),
+                        value: serde_json::json!({ (keys::FILE_ID): file_id }).into(),
                     }
                 }
             };
@@ -832,7 +832,7 @@ fn read_openai_tool(tool_val: &serde_json::Value) -> Result<crate::codec::ir::Ir
                 description: None,
                 input_schema: crate::codec::json::RawJson::null(),
                 cache_control: None,
-                hosted: Some(tool_val.clone()),
+                hosted: Some(tool_val.clone().into()),
                 strict: None,
             });
         }

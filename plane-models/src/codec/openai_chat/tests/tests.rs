@@ -394,7 +394,7 @@ fn write_request_tool_result_multi_text_concatenates_without_separator() {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -463,7 +463,7 @@ fn write_request_emits_max_tokens_from_modeled_cap() {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -553,7 +553,7 @@ fn response_format_survives_same_protocol_roundtrip() {
         ir.response_format,
         Some(crate::codec::ir::IrResponseFormat {
             json: true,
-            schema: Some(serde_json::json!({"type": "object"})),
+            schema: Some(serde_json::json!({"type": "object"}).into()),
             name: Some("out".to_string()),
             strict: None,
             description: None,
@@ -600,7 +600,7 @@ fn write_request_omits_token_cap_when_absent() {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -654,7 +654,7 @@ fn write_request_keeps_tool_use_on_user_message() {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -719,7 +719,7 @@ fn write_request_pure_tool_result_message_emits_only_flat_entries() {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -791,7 +791,7 @@ fn write_request_tool_role_mixed_content_not_dropped() {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -873,7 +873,7 @@ fn write_request_tool_result_on_user_message_emits_tool_message() {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -1496,7 +1496,7 @@ fn write_request_tool_call_only_assistant_has_null_content() {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -1755,7 +1755,7 @@ fn write_request_non_text_system_block_does_not_vanish_silently() {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -1930,7 +1930,7 @@ fn write_request_assistant_tool_result_block_not_emitted_as_content() {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -2004,7 +2004,7 @@ fn write_request_thinking_block_dropped_from_message_content() {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -3356,7 +3356,7 @@ fn write_request_string_tool_arguments_emitted_verbatim() {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -4063,7 +4063,7 @@ fn phase0_sampling_fields_written_from_ir() {
         n: Some(4),
         response_format: Some(crate::codec::ir::IrResponseFormat {
             json: true,
-            schema: Some(serde_json::json!({"type": "object"})),
+            schema: Some(serde_json::json!({"type": "object"}).into()),
             name: Some("out".to_string()),
             strict: None,
             description: None,
@@ -4142,7 +4142,7 @@ fn test_write_request_file_id_image_dropped_not_corrupted() {
                 crate::codec::ir::IrBlock::Image {
                     source: crate::codec::ir::IrImageSource::Vendor {
                         vendor: "responses",
-                        value: serde_json::json!({ "file_id": "file-abc123" }),
+                        value: serde_json::json!({ "file_id": "file-abc123" }).into(),
                     },
                     cache_control: None,
                     detail: None,
@@ -4162,7 +4162,7 @@ fn test_write_request_file_id_image_dropped_not_corrupted() {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -4223,7 +4223,7 @@ fn test_write_request_image_s3_dropped_not_corrupted() {
                 crate::codec::ir::IrBlock::Image {
                     source: crate::codec::ir::IrImageSource::Vendor {
                         vendor: "bedrock",
-                        value: serde_json::json!({ "format": "png", "s3Location": { "uri": "s3://bucket/key.png" } }),
+                        value: serde_json::json!({ "format": "png", "s3Location": { "uri": "s3://bucket/key.png" } }).into(),
                     },
                     cache_control: None,
                     detail: None,
@@ -4243,7 +4243,7 @@ fn test_write_request_image_s3_dropped_not_corrupted() {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -4453,7 +4453,10 @@ fn response_format_json_schema_round_trips() {
     assert_eq!(rf.name.as_deref(), Some("Person"));
     assert_eq!(rf.strict, Some(true));
     assert_eq!(rf.description.as_deref(), Some("a person"));
-    assert_eq!(rf.schema.as_ref(), Some(&schema));
+    assert_eq!(
+        rf.schema.as_ref().map(crate::codec::ir::IrJson::tree),
+        Some(&schema)
+    );
 
     assert!(!ir.extra.contains_key("response_format"));
 

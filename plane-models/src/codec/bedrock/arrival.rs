@@ -23,9 +23,9 @@ pub(crate) fn model_source(path: &str, body: &[u8]) -> Result<ModelSource, PathE
                 PathError::InvalidInvoke("InvokeModel body is not a supported operation (expected inputText or textToImageParams).")
             };
             let model = model.ok_or_else(invalid)?;
-            let parsed: serde_json::Value =
-                crate::codec::json::legacy::parse(body).map_err(|_| PathError::BodyParse)?;
+            let parsed = crate::codec::ir::IrJson::parse(body).ok_or(PathError::BodyParse)?;
             let operation = parsed
+                .tree()
                 .as_object()
                 .and_then(|fields| {
                     super::handler::invoke_operation(

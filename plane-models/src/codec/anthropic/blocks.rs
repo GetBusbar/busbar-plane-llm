@@ -383,7 +383,7 @@ pub(super) fn read_block_with_origin(
                         crate::codec::ir::IrBlock::Image {
                             source: crate::codec::ir::IrImageSource::Vendor {
                                 vendor: VENDOR_NAME,
-                                value: legacy::from_contract(source).unwrap_or_default(),
+                                value: legacy::from_contract(source).unwrap_or_default().into(),
                             },
                             cache_control,
                             detail: None,
@@ -487,7 +487,7 @@ pub(super) fn read_block_with_origin(
                 },
                 _ => crate::codec::ir::IrImageSource::Vendor {
                     vendor: VENDOR_NAME,
-                    value: legacy::from_contract(source).unwrap_or_default(),
+                    value: legacy::from_contract(source).unwrap_or_default().into(),
                 },
             };
             Ok(crate::codec::ir::IrBlock::Media {

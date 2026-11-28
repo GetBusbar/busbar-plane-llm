@@ -151,7 +151,7 @@ fn read_cohere_citation(entry: &Value) -> Option<crate::codec::ir::IrCitation> {
         start_index,
         end_index,
         cohere: Some(IrCohereCitation {
-            group: Some(legacy::from_contract(entry)?),
+            group: Some(legacy::from_contract(entry)?.into()),
             answer_start: 0,
         }),
         ..Default::default()
@@ -180,7 +180,7 @@ fn cohere_document_sources(
 ) -> impl Iterator<Item = (Option<&str>, Option<&str>)> {
     citation
         .cohere_group()
-        .and_then(|raw| raw.get(SOURCES))
+        .and_then(|raw| raw.tree().get(SOURCES))
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
@@ -206,13 +206,14 @@ fn cohere_document_sources(
 fn cohere_text_citation(citation: &crate::codec::ir::IrCitation) -> bool {
     citation
         .cohere_group()
-        .and_then(|raw| raw.get(keys::TYPE))
+        .and_then(|raw| raw.tree().get(keys::TYPE))
         .is_none_or(|kind| kind.as_str() == Some("TEXT_CONTENT"))
 }
 
 fn cohere_citation_index(citation: &crate::codec::ir::IrCitation) -> Option<Option<usize>> {
     citation
         .cohere_group()?
+        .tree()
         .get(CITATION_CONTENT_INDEX)
         .map(|index| index.as_u64().and_then(|index| usize::try_from(index).ok()))
 }
@@ -428,7 +429,7 @@ fn cohere_citation_cost(citation: &crate::codec::ir::IrCitation) -> Result<usize
         }
     }
     for raw in citation.raw.iter().chain(citation.cohere_group()) {
-        value_cost(raw, &mut budget, 0)?;
+        value_cost(raw.tree(), &mut budget, 0)?;
     }
     Ok(budget.bytes)
 }
@@ -598,7 +599,7 @@ fn write_cohere_citation(
         return None;
     }
     if let Some(raw) = c.cohere_group() {
-        let mut raw = legacy::to_contract(raw)?;
+        let mut raw = legacy::to_contract(raw.tree())?;
         let span = span.filter(|_| raw.get(CITATION_CONTENT_INDEX).is_none());
         if let (Some(object), Some((start, end))) = (raw.as_object_mut(), span) {
             object.insert(keys::START, json!(start));
@@ -961,7 +962,7 @@ fn write_cohere_response_format(rf: &crate::codec::ir::IrResponseFormat) -> Valu
     }
     match &rf.schema {
         Some(schema) => {
-            json!({ (keys::TYPE): keys::JSON_OBJECT, (keys::JSON_SCHEMA): legacy::to_contract(schema).unwrap_or_default() })
+            json!({ (keys::TYPE): keys::JSON_OBJECT, (keys::JSON_SCHEMA): legacy::to_contract(schema.tree()).unwrap_or_default() })
         }
         None => json!({ (keys::TYPE): keys::JSON_OBJECT }),
     }
@@ -1050,7 +1051,7 @@ fn read_cohere_document(doc: &Value) -> crate::codec::ir::IrBlock {
         kind: crate::codec::ir::IrMediaKind::Document,
         source: crate::codec::ir::IrImageSource::Vendor {
             vendor: VENDOR_NAME,
-            value: legacy::from_contract(doc).unwrap_or_default(),
+            value: legacy::from_contract(doc).unwrap_or_default().into(),
         },
         name: id.map(String::from),
         cache_control: None,
@@ -1083,13 +1084,13 @@ fn read_cohere_tool_result_document(doc: &Value) -> crate::codec::ir::IrBlock {
             crate::codec::ir::IrBlock::text(data.as_str().unwrap_or_default().to_string())
         }
         Some(data) if !data.is_null() => {
-            crate::codec::ir::IrBlock::Json(legacy::from_contract(data).unwrap_or_default())
+            crate::codec::ir::IrBlock::Json(legacy::from_contract(data).unwrap_or_default().into())
         }
         _ => crate::codec::ir::IrBlock::Media {
             kind: crate::codec::ir::IrMediaKind::Document,
             source: crate::codec::ir::IrImageSource::Vendor {
                 vendor: VENDOR_NAME,
-                value: legacy::from_contract(doc).unwrap_or_default(),
+                value: legacy::from_contract(doc).unwrap_or_default().into(),
             },
             name: doc
                 .get(keys::ID)
@@ -1110,7 +1111,7 @@ fn write_cohere_document(
 ) -> Option<Value> {
     match source {
         crate::codec::ir::IrImageSource::Vendor { vendor, value } if *vendor == VENDOR_NAME => {
-            legacy::to_contract(value)
+            legacy::to_contract(value.tree())
         }
         crate::codec::ir::IrImageSource::Base64 { media_type, data }
             if media_type

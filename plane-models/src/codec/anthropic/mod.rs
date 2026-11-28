@@ -977,7 +977,7 @@ fn write_block_prepared<'a>(
                         Some(match b {
                         crate::codec::ir::IrBlock::Json(v) => json!({
                             (keys::TYPE): keys::TEXT,
-                            (keys::TEXT): legacy::to_contract(v)
+                            (keys::TEXT): legacy::to_contract(v.tree())
                                 .and_then(|v| crate::codec::json::to_string(&v).ok())
                                 .unwrap_or_default(),
                         }),
@@ -1031,7 +1031,7 @@ fn write_block_prepared<'a>(
                 crate::codec::ir::IrImageSource::Vendor { vendor, value }
                     if *vendor == VENDOR_NAME =>
                 {
-                    json!({ (keys::TYPE): keys::IMAGE, (keys::SOURCE): legacy::to_contract(value).unwrap_or_default() })
+                    json!({ (keys::TYPE): keys::IMAGE, (keys::SOURCE): legacy::to_contract(value.tree()).unwrap_or_default() })
                 }
                 crate::codec::ir::IrImageSource::Vendor { .. } => {
                     json!({ (keys::TYPE): keys::TEXT, (keys::TEXT): "" })
@@ -1078,7 +1078,7 @@ fn write_block_prepared<'a>(
                 }
 
                 crate::codec::ir::IrImageSource::Vendor { value, .. } => {
-                    legacy::to_contract(value).unwrap_or_default()
+                    legacy::to_contract(value.tree()).unwrap_or_default()
                 }
             };
             let mut doc = json!({ (keys::TYPE): BLOCK_TYPE_DOCUMENT, (keys::SOURCE): src });
@@ -1272,7 +1272,7 @@ fn write_search_result(
     if let Some(cfg) = sr.citations_config {
         obj.insert(
             keys::CITATIONS,
-            legacy::to_contract(cfg).unwrap_or_default(),
+            legacy::to_contract(cfg.tree()).unwrap_or_default(),
         );
     }
     if let crate::codec::ir::IrBlock::Text {
@@ -1313,7 +1313,7 @@ fn put_cache_control(
 enum DocumentSource<'a> {
     Inline(InlineDocument<'a>),
     Url(&'a str),
-    Vendor(&'a serde_json::Value),
+    Vendor(&'a crate::codec::ir::IrJson),
 }
 
 /// One request content block written by the W0 writer into `out` (an element's buffer).
@@ -1480,7 +1480,7 @@ fn put_block_prepared<'a>(
                 }
 
                 IrImageSource::Vendor { vendor, value } if *vendor == VENDOR_NAME => {
-                    legacy::put(obj.key(keys::SOURCE), value);
+                    value.put(obj.key(keys::SOURCE));
                     keys::IMAGE
                 }
                 IrImageSource::Vendor { .. } => {
@@ -1549,7 +1549,7 @@ fn put_block_prepared<'a>(
                         url_src.str(keys::URL, url);
                         url_src.close();
                     }
-                    DocumentSource::Vendor(value) => legacy::put(Some(out), value),
+                    DocumentSource::Vendor(value) => value.put(Some(out)),
                 }
             }
             if let Some(n) = name {
@@ -1585,7 +1585,7 @@ fn put_tool_result_content(out: &mut Vec<u8>, content: &[crate::codec::ir::IrBlo
                 IrBlock::Json(v) => {
                     // The document's text in the plane's spelling, written as the part's string.
                     let mut scratch = crate::codec::wire::Scratch::default();
-                    let document = legacy::raw(v, &mut scratch);
+                    let document = v.to_raw(&mut scratch);
                     let mut part = list.obj();
                     part.embedded(keys::TEXT, document.canon());
                     part.str(keys::TYPE, keys::TEXT);
@@ -1618,7 +1618,7 @@ fn put_search_result(
         put_cache_control(&mut obj, cc);
     }
     if let Some(cfg) = sr.citations_config {
-        legacy::put(obj.key(keys::CITATIONS), cfg);
+        cfg.put(obj.key(keys::CITATIONS));
     }
     if let Some(mut content) = obj.arr(keys::CONTENT) {
         for text in &sr.parts {
@@ -1738,7 +1738,7 @@ fn put_message(
 /// hosted tool that is not Anthropic-defined (a Responses `{"type":"web_search"}` has no `name`); as
 /// a function tool it would 400.
 fn put_tool(list: &mut crate::codec::wire::Arr<'_>, tool: &crate::codec::ir::IrTool) {
-    if let Some(hosted) = &tool.hosted {
+    if let Some(hosted) = tool.hosted.as_ref().map(crate::codec::ir::IrJson::tree) {
         let anthropic_shaped = hosted
             .get(keys::TYPE)
             .and_then(|t| t.as_str())

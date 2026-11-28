@@ -849,7 +849,7 @@ impl BedrockWriter {
                                     );
                                 }
                                 crate::codec::ir::IrBlock::Json(value) => {
-                                    inner_content.push(json!({ (keys::JSON): legacy::to_contract(value).unwrap_or_default() }));
+                                    inner_content.push(json!({ (keys::JSON): legacy::to_contract(value.tree()).unwrap_or_default() }));
                                 }
                                 crate::codec::ir::IrBlock::Image { source, .. } => {
                                     if let Some(image_block) = bedrock_image_block(source) {
@@ -1288,11 +1288,12 @@ impl<'a> ConverseImage<'a> {
             crate::codec::ir::IrImageSource::Vendor { vendor, value } if *vendor == VENDOR_NAME => {
                 Some(Self {
                     format: value
+                        .tree()
                         .get(keys::FORMAT)
                         .and_then(|f| f.as_str())
                         .filter(|s| !s.is_empty()),
                     bytes: None,
-                    s3: value.get(S3_LOCATION),
+                    s3: value.tree().get(S3_LOCATION),
                 })
             }
             crate::codec::ir::IrImageSource::Base64 { media_type, data } => {

@@ -194,6 +194,7 @@ pub fn files_api_id(source: &crate::codec::ir::IrImageSource) -> Option<&str> {
             if FILES_API_VENDOR_TAGS.contains(vendor) =>
         {
             value
+                .tree()
                 .get("file_id")
                 .and_then(|i| i.as_str())
                 .filter(|id| !id.is_empty())

@@ -564,7 +564,7 @@ fn shr03_openai_file_id_is_read_from_either_openai_dialects_reference() {
     for vendor in crate::codec::url_citation_wire::FILES_API_VENDOR_TAGS {
         let src = IrImageSource::Vendor {
             vendor,
-            value: tree::shared(&json!({"file_id": "file-abc"})),
+            value: tree::shared(&json!({"file_id": "file-abc"})).into(),
         };
         assert_eq!(
             crate::codec::url_citation_wire::files_api_id(&src),
@@ -574,12 +574,12 @@ fn shr03_openai_file_id_is_read_from_either_openai_dialects_reference() {
     }
     let s3 = IrImageSource::Vendor {
         vendor: "bedrock",
-        value: tree::shared(&json!({"file_id": "file-abc"})),
+        value: tree::shared(&json!({"file_id": "file-abc"})).into(),
     };
     assert_eq!(crate::codec::url_citation_wire::files_api_id(&s3), None);
     let empty = IrImageSource::Vendor {
         vendor: "openai",
-        value: tree::shared(&json!({"file_id": ""})),
+        value: tree::shared(&json!({"file_id": ""})).into(),
     };
     assert_eq!(crate::codec::url_citation_wire::files_api_id(&empty), None);
 }

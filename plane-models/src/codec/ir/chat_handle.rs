@@ -181,7 +181,11 @@ pub fn chat_prepare_for_egress(ir: &mut IrRequest, prep: &EgressPrep) {
         }
     }
 
-    for hosted in ir.tools.iter().filter_map(|t| t.hosted.as_ref()) {
+    for hosted in ir
+        .tools
+        .iter()
+        .filter_map(|t| t.hosted.as_ref().map(crate::codec::ir::IrJson::tree))
+    {
         let path = if prep.ingress_protocol == super::registry::PROTO_GEMINI {
             hosted
                 .as_object()
@@ -250,11 +254,11 @@ pub(crate) fn drop_request_extra(ir: &mut IrRequest, ingress_protocol: &str) {
     }
 
     let paths = super::proto_codec::with_reader(ingress_protocol, |r| {
-        drops::extra_paths(&ir.extra, r.grammar().parked, |path| {
+        drops::extra_paths(ir.extra.tree(), r.grammar().parked, |path| {
             crate::codec::carry::crosses(r.grammar().request_map, path)
         })
     })
-    .unwrap_or_else(|| drops::extra_paths(&ir.extra, &[], |_| false));
+    .unwrap_or_else(|| drops::extra_paths(ir.extra.tree(), &[], |_| false));
     for path in paths {
         drops::note(Dropped::new(
             path,

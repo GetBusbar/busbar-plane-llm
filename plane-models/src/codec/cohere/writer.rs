@@ -326,7 +326,7 @@ impl CohereWriter {
                                     text_run.push_str(text);
                                 }
                                 crate::codec::ir::IrBlock::Json(v) => {
-                                    if let Some(text) = legacy::to_contract(v)
+                                    if let Some(text) = legacy::to_contract(v.tree())
                                         .and_then(|v| crate::codec::json::to_string(&v).ok())
                                     {
                                         text_run.push_str(&text);
@@ -339,9 +339,9 @@ impl CohereWriter {
                                         crate::codec::ir::IrImageSource::Vendor {
                                             vendor,
                                             value,
-                                        } if *vendor == VENDOR_NAME => {
-                                            Some(legacy::to_contract(value).unwrap_or_default())
-                                        }
+                                        } if *vendor == VENDOR_NAME => Some(
+                                            legacy::to_contract(value.tree()).unwrap_or_default(),
+                                        ),
                                         _ if *kind == crate::codec::ir::IrMediaKind::Document => {
                                             write_cohere_document(source, name.as_deref())
                                         }

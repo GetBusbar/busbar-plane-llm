@@ -97,7 +97,8 @@ pub struct IrRequest {
     /// `generationConfig.responseModalities`. `None` == absent (text).
     pub output_modalities: Option<Vec<IrModality>>,
     pub stream: bool,
-    pub extra: serde_json::Map<String, serde_json::Value>,
+    /// The members the reader parks (same-dialect fidelity): captured text, or a bridge map.
+    pub extra: crate::codec::ir::IrMembers,
 }
 
 /// Normalized cross-protocol `tool_choice`, so forced/targeted tool use round-trips instead of
@@ -628,7 +629,7 @@ pub enum IrBlock {
     },
     /// Structured JSON content, a Bedrock `{"json": <value>}` tool-result content block. Bedrock
     /// re-emits it; protocols whose tool-result content is text/image-only drop it with a warn.
-    Json(Value),
+    Json(crate::codec::ir::IrJson),
     /// A record of a tool the provider ran (Anthropic `web_search_tool_result`, Responses
     /// `web_search_call`, Gemini grounding). Citations stay on the text blocks ([`IrCitation`]).
     HostedToolRecord {
@@ -648,7 +649,7 @@ pub struct IrSearchResultParts<'a> {
     /// The original text parts in citation index order, borrowed from the flattened IR text.
     pub parts: Vec<&'a str>,
     /// The block's `citations` switch (`{"enabled": bool}`) verbatim, when the caller sent one.
-    pub citations_config: Option<&'a Value>,
+    pub citations_config: Option<&'a crate::codec::ir::IrJson>,
 }
 
 impl IrBlock {
@@ -716,7 +717,7 @@ impl IrBlock {
             kind: Some(crate::codec::keys::SEARCH_RESULT_LOCATION.to_string()),
             title: (!title.is_empty()).then(|| title.to_string()),
             url: (!source.is_empty()).then(|| source.to_string()),
-            raw: citations_config,
+            raw: citations_config.map(crate::codec::ir::IrJson::from_tree),
             search_result_part_lengths: Some(part_lengths),
             ..Default::default()
         }];
@@ -905,7 +906,10 @@ pub enum IrImageSource {
     UrlWithMime { url: String, media_type: String },
     /// Opaque vendor-scoped reference with no neutral form. `vendor` is the producing protocol; only
     /// its writer re-emits `value`, others drop it.
-    Vendor { vendor: &'static str, value: Value },
+    Vendor {
+        vendor: &'static str,
+        value: crate::codec::ir::IrJson,
+    },
 }
 
 /// Protocol-neutral structured-output directive. Each protocol module owns its own reader (native
@@ -916,7 +920,7 @@ pub struct IrResponseFormat {
     /// `false` is plain text, `true` means the model must emit JSON.
     pub json: bool,
     /// The JSON Schema to conform to, if any (`None` is free-form JSON).
-    pub schema: Option<Value>,
+    pub schema: Option<crate::codec::ir::IrJson>,
     /// Schema name (OpenAI/Responses `json_schema.name`).
     pub name: Option<String>,
     /// Strict-schema flag (OpenAI/Responses `strict`).
@@ -928,6 +932,12 @@ pub struct IrResponseFormat {
 impl IrResponseFormat {
     /// A directive with no `name`/`strict`/`description`.
     pub fn bare(json: bool, schema: Option<Value>) -> Self {
+        Self::with_schema(json, schema.map(crate::codec::ir::IrJson::from_tree))
+    }
+
+    /// A directive with no `name`/`strict`/`description`, its schema already the IR's (captured
+    /// text, the native form).
+    pub fn with_schema(json: bool, schema: Option<crate::codec::ir::IrJson>) -> Self {
         Self {
             json,
             schema,
@@ -946,7 +956,10 @@ impl IrResponseFormat {
         };
         Self {
             json: true,
-            schema: js.and_then(|j| j.get(crate::codec::keys::SCHEMA)).cloned(),
+            schema: js
+                .and_then(|j| j.get(crate::codec::keys::SCHEMA))
+                .cloned()
+                .map(crate::codec::ir::IrJson::from_tree),
             name: text(crate::codec::keys::NAME),
             strict: js
                 .and_then(|j| j.get(crate::codec::keys::STRICT))
@@ -1041,7 +1054,7 @@ pub struct IrCitation {
     pub encrypted_index: Option<String>,
     /// Verbatim source citation object for byte-exact same-protocol re-emission (Anthropic, and the
     /// Gemini `citationSources[]` entry). `None` for a citation synthesized from neutral fields.
-    pub raw: Option<Value>,
+    pub raw: Option<crate::codec::ir::IrJson>,
     /// Character offset of the Gemini text block in the answer, used by flat streaming writers.
     pub gemini_answer_start: usize,
     /// Reassembly of one native, candidate-wide citation split across multiple IR text blocks.
@@ -1069,13 +1082,13 @@ pub enum IrGeminiCitationSource {
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrCohereCitation {
     /// The first projection owns the wire group. Its additional sources have no native payload.
-    pub(crate) group: Option<Value>,
+    pub(crate) group: Option<crate::codec::ir::IrJson>,
     /// Visible character count before this text block, used by the flat Chat streaming schema.
     pub(crate) answer_start: usize,
 }
 
 impl IrCitation {
-    pub(crate) fn cohere_group(&self) -> Option<&Value> {
+    pub(crate) fn cohere_group(&self) -> Option<&crate::codec::ir::IrJson> {
         self.cohere.as_ref()?.group.as_ref()
     }
 
@@ -1107,7 +1120,7 @@ pub struct IrTool {
     /// projecting it as a function tool would emit `{"type":"function","name":""}`, which 400s.
     /// Only the Responses reader sets it and only its writer re-emits it. `IrReq::prepare_for_egress`
     /// drops every hosted tool on the cross-protocol seam with a warn.
-    pub hosted: Option<Value>,
+    pub hosted: Option<crate::codec::ir::IrJson>,
     /// Strict function calling (OpenAI Chat `function.strict`, Responses `strict`). A behavioural
     /// contract: the caller may parse arguments unvalidated, so dropping it silently breaks that.
     /// Carried by OpenAI Chat/Responses, Anthropic (ANT-04/05), Bedrock `toolSpec.strict`
@@ -1229,10 +1242,18 @@ impl StatedTokenTotal {
         self,
         tokens: &busbar_plugin_sdk::billing::TokenUsage,
     ) -> serde_json::Value {
+        num_value(self.wire_total_out(tokens))
+    }
+
+    /// [`StatedTokenTotal::wire_total`] as the number a writer writes (no tree).
+    pub(crate) fn wire_total_out(
+        self,
+        tokens: &busbar_plugin_sdk::billing::TokenUsage,
+    ) -> crate::codec::wire::NumOut {
         match self {
-            Self::Known { count, .. } => serde_json::json!(count),
-            Self::Refused => serde_json::Value::Null,
-            Self::Absent => crate::codec::usage_count::wire_token_total(tokens),
+            Self::Known { count, .. } => crate::codec::wire::NumOut::Count(count),
+            Self::Refused => crate::codec::wire::NumOut::Null,
+            Self::Absent => crate::codec::usage_count::wire_token_total_out(tokens),
         }
     }
 
@@ -1440,8 +1461,9 @@ pub struct UsageIdentityNote {
     pub identity: &'static str,
 }
 
-/// A decided number as the tree spells it.
-fn num_value(n: crate::codec::wire::NumOut) -> serde_json::Value {
+/// A decided number as the tree spells it (the bridge for a tree writer; a byte writer writes the
+/// [`crate::codec::wire::NumOut`] itself).
+pub fn num_value(n: crate::codec::wire::NumOut) -> serde_json::Value {
     use crate::codec::wire::NumOut;
     match n {
         NumOut::U64(n) => serde_json::Value::from(n),
@@ -1523,7 +1545,8 @@ impl IrUsage {
         num_value(self.wire_known_total_out(classes, whole))
     }
 
-    fn wire_known_total_out(&self, classes: &[&str], whole: u64) -> crate::codec::wire::NumOut {
+    /// [`IrUsage::wire_known_total`] as the number a writer writes (no tree).
+    pub fn wire_known_total_out(&self, classes: &[&str], whole: u64) -> crate::codec::wire::NumOut {
         use crate::codec::wire::NumOut;
         match &self.detail.exact_counts {
             Some(exact) => {

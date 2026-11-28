@@ -709,11 +709,13 @@ fn bedrock_image_block(source: &crate::codec::ir::IrImageSource) -> Option<Value
     match source {
         crate::codec::ir::IrImageSource::Vendor { vendor, value } if *vendor == VENDOR_NAME => {
             let s3_location = value
+                .tree()
                 .get(S3_LOCATION)
                 .and_then(legacy::to_contract)
                 .unwrap_or_else(Value::new_object);
             let mut block = Map::new();
             if let Some(format_str) = value
+                .tree()
                 .get(keys::FORMAT)
                 .and_then(|f| f.as_str())
                 .filter(|s| !s.is_empty())
@@ -799,7 +801,7 @@ fn write_bedrock_search_result(sr: &crate::codec::ir::IrSearchResultParts<'_>) -
     if let Some(cfg) = sr.citations_config {
         obj.insert(
             keys::CITATIONS,
-            legacy::to_contract(cfg).unwrap_or_default(),
+            legacy::to_contract(cfg.tree()).unwrap_or_default(),
         );
     }
     json!({ (SEARCH_RESULT_CAMEL): obj })
@@ -840,7 +842,7 @@ fn bedrock_media_block<'a, J: wire::Json<'a>>(
                 value: serde_json::json!({
                     (keys::FORMAT): format,
                     (keys::SOURCE): source.map(bedrock_owned_json).unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new())),
-                }),
+                }).into(),
             },
         },
     };
@@ -1003,7 +1005,8 @@ fn bedrock_media_content_block(
             json!({ (keys::BYTES): data })
         }
         crate::codec::ir::IrImageSource::Vendor { vendor, value } if *vendor == VENDOR_NAME => {
-            legacy::to_contract(value.get(keys::SOURCE).unwrap_or(value)).unwrap_or_default()
+            legacy::to_contract(value.tree().get(keys::SOURCE).unwrap_or(value.tree()))
+                .unwrap_or_default()
         }
         crate::codec::ir::IrImageSource::Url(_)
         | crate::codec::ir::IrImageSource::UrlWithMime { .. }
@@ -1020,9 +1023,10 @@ fn bedrock_media_content_block(
     };
     let format = match source {
         crate::codec::ir::IrImageSource::Vendor { vendor, value }
-            if *vendor == VENDOR_NAME && value.get(keys::SOURCE).is_some() =>
+            if *vendor == VENDOR_NAME && value.tree().get(keys::SOURCE).is_some() =>
         {
             value
+                .tree()
                 .get(keys::FORMAT)
                 .and_then(|value| value.as_str())
                 .filter(|format| !format.is_empty())
@@ -1185,7 +1189,7 @@ fn read_bedrock_response_format<'a, J: wire::Json<'a>>(
     let schema: serde_json::Value = serde_json::from_str(&js.member(keys::SCHEMA)?.text()?).ok()?;
     Some(crate::codec::ir::IrResponseFormat {
         json: true,
-        schema: Some(schema),
+        schema: Some(schema.into()),
         name: js
             .member(keys::NAME)
             .and_then(wire::Json::text)
@@ -1208,7 +1212,7 @@ fn write_bedrock_text_format(rf: &crate::codec::ir::IrResponseFormat) -> Option<
     if !rf.json {
         return None;
     }
-    let schema = rf.schema.as_ref()?;
+    let schema = rf.schema.as_ref()?.tree();
     let mut js = Map::new();
     js.insert(keys::SCHEMA, json!(schema.to_string()));
     if let Some(n) = rf.name.as_deref().filter(|s| !s.is_empty()) {
@@ -1322,7 +1326,8 @@ fn read_bedrock_image_block<'a, J: wire::Json<'a>>(image: J) -> Option<crate::co
                     value: serde_json::json!({
                         (keys::FORMAT): format_str,
                         (S3_LOCATION): bedrock_owned_json(s3_location),
-                    }),
+                    })
+                    .into(),
                 },
                 cache_control: None,
                 detail: None,

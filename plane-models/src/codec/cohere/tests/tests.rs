@@ -4359,7 +4359,7 @@ fn response_format_json_schema_round_trips_cohere_shape() {
         .expect("response_format canonicalizes into the typed IR");
     assert!(rf.json, "json_object must set json=true");
     assert_eq!(
-        rf.schema.as_ref(),
+        rf.schema.as_ref().map(crate::codec::ir::IrJson::tree),
         Some(&schema),
         "the schema sits directly under json_schema in Cohere's shape"
     );

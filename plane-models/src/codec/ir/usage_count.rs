@@ -83,18 +83,28 @@ pub fn wire_token_count(
     class: &str,
     whole: u64,
 ) -> serde_json::Value {
+    crate::codec::ir::num_value(wire_token_count_out(usage, class, whole))
+}
+
+/// [`wire_token_count`] as the number a writer writes (no tree).
+pub fn wire_token_count_out(
+    usage: &busbar_plugin_sdk::billing::TokenUsage,
+    class: &str,
+    whole: u64,
+) -> crate::codec::wire::NumOut {
+    use crate::codec::wire::NumOut;
     match &usage.exact_counts {
         Some(exact) => exact_class(exact, class).map_or_else(
             || {
                 if usage.refused_counts.is_empty() {
-                    serde_json::Value::from(0)
+                    NumOut::U64(0)
                 } else {
-                    serde_json::Value::Null
+                    NumOut::Null
                 }
             },
-            |n| serde_json::json!(n),
+            NumOut::Count,
         ),
-        None => serde_json::Value::from(whole),
+        None => NumOut::U64(whole),
     }
 }
 
@@ -106,10 +116,19 @@ pub fn wire_token_sum(
     classes: &[&str],
     whole: u64,
 ) -> serde_json::Value {
+    crate::codec::ir::num_value(wire_token_sum_out(usage, classes, whole))
+}
+
+/// [`wire_token_sum`] as the number a writer writes (no tree).
+pub fn wire_token_sum_out(
+    usage: &busbar_plugin_sdk::billing::TokenUsage,
+    classes: &[&str],
+    whole: u64,
+) -> crate::codec::wire::NumOut {
     if !usage.refused_counts.is_empty() {
-        return serde_json::Value::Null;
+        return crate::codec::wire::NumOut::Null;
     }
-    wire_known_token_sum(usage, classes, whole)
+    wire_known_token_sum_out(usage, classes, whole)
 }
 
 /// Render an exact sum when the caller knows the requested classes were not refused.
@@ -118,16 +137,33 @@ pub fn wire_known_token_sum(
     classes: &[&str],
     whole: u64,
 ) -> serde_json::Value {
+    crate::codec::ir::num_value(wire_known_token_sum_out(usage, classes, whole))
+}
+
+/// [`wire_known_token_sum`] as the number a writer writes (no tree).
+pub fn wire_known_token_sum_out(
+    usage: &busbar_plugin_sdk::billing::TokenUsage,
+    classes: &[&str],
+    whole: u64,
+) -> crate::codec::wire::NumOut {
+    use crate::codec::wire::NumOut;
     match &usage.exact_counts {
         Some(exact) => Count::total(classes.iter().filter_map(|class| exact_class(exact, class)))
-            .map_or(serde_json::Value::Null, |n| serde_json::json!(n)),
-        None => serde_json::Value::from(whole),
+            .map_or(NumOut::Null, NumOut::Count),
+        None => NumOut::U64(whole),
     }
 }
 
 /// Serialize the exact token total of a leaf response.
 pub fn wire_token_total(usage: &busbar_plugin_sdk::billing::TokenUsage) -> serde_json::Value {
-    wire_token_sum(
+    crate::codec::ir::num_value(wire_token_total_out(usage))
+}
+
+/// [`wire_token_total`] as the number a writer writes (no tree).
+pub fn wire_token_total_out(
+    usage: &busbar_plugin_sdk::billing::TokenUsage,
+) -> crate::codec::wire::NumOut {
+    wire_token_sum_out(
         usage,
         &["input", "output", "cache_read", "cache_write"],
         usage

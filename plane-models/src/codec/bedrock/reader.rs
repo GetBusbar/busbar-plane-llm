@@ -303,7 +303,7 @@ impl ProtocolReader for BedrockReader {
         _host: &dyn crate::codec::cells::CodecHost,
         body: &serde_json::Value,
     ) -> Result<crate::codec::ir::IrResponse, IrError> {
-        self.answer_from(body, std::borrow::Cow::Borrowed)
+        self.answer_from(body)
     }
 
     /// SR5 ASK-1: the answer read where it lies (PT1's shape: `wire::document`, then
@@ -320,11 +320,7 @@ impl ProtocolReader for BedrockReader {
         use crate::codec::proto_codec::{read_response_tree, BodyRefused};
         if crate::exchange::arrive::scan::valid(body) {
             if let Ok(doc) = crate::codec::wire::document(body) {
-                return self
-                    .answer_from(doc, |member| {
-                        std::borrow::Cow::Owned(crate::codec::json::legacy::tree(member))
-                    })
-                    .map_err(BodyRefused::Ir);
+                return self.answer_from(doc).map_err(BodyRefused::Ir);
             }
         }
         read_response_tree(self, host, body)
@@ -365,30 +361,16 @@ impl ProtocolReader for BedrockReader {
 }
 
 /// Capture only the tool argument value the final IR owns, using the caller's document form.
-trait RequestDocument<'a>: Json<'a> {
-    fn capture_input(
-        self,
-        scratch: &mut crate::codec::wire::Scratch,
-    ) -> crate::codec::json::RawJson;
-}
-
-impl<'a> RequestDocument<'a> for Raw<'a> {
+trait RequestDocument<'a>: crate::codec::ir::JsonBridge<'a> {
     fn capture_input(
         self,
         scratch: &mut crate::codec::wire::Scratch,
     ) -> crate::codec::json::RawJson {
-        crate::codec::json::RawJson::capture(self, scratch).expect("checked tool input")
+        self.capture_json(scratch).expect("checked tool input")
     }
 }
 
-impl<'a> RequestDocument<'a> for &'a Value {
-    fn capture_input(
-        self,
-        _scratch: &mut crate::codec::wire::Scratch,
-    ) -> crate::codec::json::RawJson {
-        crate::codec::json::RawJson::written(|out| crate::codec::json::write_into(out, self))
-    }
-}
+impl<'a, J: crate::codec::ir::JsonBridge<'a>> RequestDocument<'a> for J {}
 
 impl BedrockReader {
     /// Read the caller's borrowed document directly; owned values belong to the resulting IR.
@@ -402,7 +384,7 @@ impl BedrockReader {
         let obj = body;
 
         let mut ir = crate::codec::ir::IrRequest::default();
-        let extra = &mut ir.extra;
+        let extra = ir.extra.tree_mut();
         let mut scratch = crate::codec::wire::Scratch::default();
         body.members(|key, value| {
             let key = key.into_owned();
@@ -574,7 +556,7 @@ impl BedrockReader {
                                         inner_origins.push(BlockOrigin::at(&RESULT_TEXT));
                                     } else if let Some(json_val) = inner_val.member(keys::JSON) {
                                         inner_content.push(crate::codec::ir::IrBlock::Json(
-                                            bedrock_owned_json(json_val),
+                                            bedrock_owned_json(json_val).into(),
                                         ));
                                         inner_origins.push(BlockOrigin::at(&RESULT_JSON));
                                     } else if let Some(image) = inner_val.member(keys::IMAGE) {
@@ -832,7 +814,7 @@ impl BedrockReader {
         read_bedrock_request_metadata(obj, &mut ir.metadata);
         // The carry table reads the retained config containers, without a second tree.
         let extra = std::mem::take(&mut ir.extra);
-        crate::codec::carry::read_fields(super::map::REQUEST, &extra, &mut ir);
+        crate::codec::carry::read_fields(super::map::REQUEST, extra.tree(), &mut ir);
         ir.extra = extra;
         Ok(ir)
     }
@@ -1166,12 +1148,12 @@ impl BedrockReader {
     }
 
     /// A whole answer read from its document (the trait's `read_response`), over the shared tree or
-    /// over spans (SR5 ASK-1). `tree_of` gives a member as the shared tree, for the readers that
-    /// still take one: the member itself for a tree, its own small tree for a span.
+    /// over spans (SR5 ASK-1). A member the shared serde readers still take is handed over by
+    /// [`crate::codec::ir::JsonBridge::serde_tree`]: the member itself for a tree, its own small tree
+    /// for a span.
     fn answer_from<'a, J: RequestDocument<'a>>(
         &self,
         body: J,
-        tree_of: impl Fn(J) -> std::borrow::Cow<'a, serde_json::Value>,
     ) -> Result<crate::codec::ir::IrResponse, IrError> {
         use crate::codec::wire::Kind;
         if body.kind() != Kind::Object {
@@ -1298,8 +1280,12 @@ impl BedrockReader {
         let stop_detail = stop_word.as_deref().and_then(stop_detail_map);
 
         // The usage and the guardrail trace are read by the shared serde readers, as trees.
-        let usage_obj = obj.member(keys::USAGE).map(&tree_of);
-        let trace = obj.member(TRACE).map(&tree_of);
+        let usage_obj = obj
+            .member(keys::USAGE)
+            .map(crate::codec::ir::JsonBridge::serde_tree);
+        let trace = obj
+            .member(TRACE)
+            .map(crate::codec::ir::JsonBridge::serde_tree);
 
         let mut usage = read_bedrock_usage(usage_obj.as_deref())?;
         if let Some(tier) = read_served_tier(body) {

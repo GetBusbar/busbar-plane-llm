@@ -361,7 +361,7 @@ impl ProtocolWriter for OpenAiWriter {
                                 }
                                 crate::codec::ir::IrBlock::Json(v) => {
                                     use core::fmt::Write as _;
-                                    let _ = write!(text, "{v}");
+                                    let _ = write!(text, "{}", v.tree());
                                 }
                                 _ => {
                                     crate::codec::drops::writer_drop!(
@@ -471,7 +471,11 @@ impl ProtocolWriter for OpenAiWriter {
             hosted.get(keys::TYPE).and_then(|t| t.as_str()) == Some(TOOL_TYPE_CUSTOM)
         };
         if write_tools {
-            for hosted in req.tools.iter().filter_map(|tool| tool.hosted.as_ref()) {
+            for hosted in req
+                .tools
+                .iter()
+                .filter_map(|tool| tool.hosted.as_ref().map(crate::codec::ir::IrJson::tree))
+            {
                 if !is_custom(hosted) {
                     crate::codec::drops::writer_drop!(
                         crate::codec::drops::TOOLS,
@@ -559,7 +563,7 @@ impl ProtocolWriter for OpenAiWriter {
             let before = obj.mark();
             if let Some(mut tools) = obj.arr(keys::TOOLS) {
                 for tool in &req.tools {
-                    match &tool.hosted {
+                    match tool.hosted.as_ref().map(crate::codec::ir::IrJson::tree) {
                         Some(hosted) if is_custom(hosted) => {
                             crate::codec::json::legacy::write_into(tools.item(), hosted);
                         }

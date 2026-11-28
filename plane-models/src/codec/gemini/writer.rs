@@ -1155,7 +1155,7 @@ fn write_content_part(
             };
 
             let mut json_values = content.iter().filter_map(|b| match b {
-                crate::codec::ir::IrBlock::Json(v) => Some(v),
+                crate::codec::ir::IrBlock::Json(v) => Some(v.tree()),
                 _ => None,
             });
             let payload: serde_json::Value = match json_values.next() {

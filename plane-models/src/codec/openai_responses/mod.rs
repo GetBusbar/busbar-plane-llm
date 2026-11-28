@@ -258,7 +258,7 @@ fn citation_bytes(c: &crate::codec::ir::IrCitation) -> usize {
     }
     let mut raw = Count(0);
     for payload in c.raw.iter().chain(c.cohere_group()) {
-        let _ = serde_json::to_writer(&mut raw, payload);
+        let _ = serde_json::to_writer(&mut raw, payload.tree());
     }
     std::mem::size_of::<crate::codec::ir::IrCitation>()
         .saturating_add(len(&c.kind))
@@ -901,7 +901,7 @@ fn responses_block_with_origin(
                     value: legacy::from_contract(&json!({
                         (keys::FILE_ID): obj.get(keys::FILE_ID).and_then(|v| v.as_str()).unwrap_or("")
                     }))
-                    .unwrap_or_default(),
+                    .unwrap_or_default().into(),
                 }
             };
             let kind = match &source {
@@ -1169,7 +1169,8 @@ fn responses_input_image_block(item: &Value) -> Option<crate::codec::ir::IrBlock
             source: crate::codec::ir::IrImageSource::Vendor {
                 vendor: VENDOR_NAME,
                 value: legacy::from_contract(&json!({ (keys::FILE_ID): file_id }))
-                    .unwrap_or_default(),
+                    .unwrap_or_default()
+                    .into(),
             },
             cache_control: None,
             detail,
@@ -1344,7 +1345,7 @@ fn write_text_format(rf: &crate::codec::ir::IrResponseFormat) -> Value {
             // The IR writes the schema members into the shared serde map (a bridge at that boundary).
             let mut f = serde_json::Map::new();
             f.insert(keys::TYPE.to_string(), serde_json::json!(keys::JSON_SCHEMA));
-            rf.write_json_schema_members(schema, &mut f);
+            rf.write_json_schema_members(schema.tree(), &mut f);
             legacy::to_contract(&serde_json::Value::Object(f)).unwrap_or_default()
         }
         None => json!({(keys::TYPE): "json_object"}),
@@ -2338,7 +2339,7 @@ fn read_file_annotations(annotations: Option<&Value>) -> Vec<crate::codec::ir::I
                     filename: text(keys::FILENAME),
                     index: a.get(keys::INDEX).and_then(|v| v.as_i64()),
                 }),
-                raw: legacy::from_contract(a),
+                raw: legacy::from_contract(a).map(crate::codec::ir::IrJson::from_tree),
                 ..Default::default()
             })
         })
@@ -2353,7 +2354,7 @@ fn file_annotations(citations: &[crate::codec::ir::IrCitation]) -> Vec<Value> {
         .filter_map(|c| {
             let f = c.file.as_ref()?;
             if let Some(raw) = &c.raw {
-                return legacy::to_contract(raw);
+                return legacy::to_contract(raw.tree());
             }
             let mut a = Map::new();
             a.insert(keys::TYPE, json!(FILE_CITATION));

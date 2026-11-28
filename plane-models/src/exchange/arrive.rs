@@ -408,7 +408,7 @@ fn arrive_in(
             BodyModel::Parsed {
                 model,
                 operation,
-                parsed,
+                parsed: parsed.into_tree(),
             },
         ),
         Ok(ModelSource::Path {

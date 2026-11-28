@@ -123,7 +123,10 @@ fn a_bedrock_search_result_reads_into_the_search_result_slot() {
         sr.parts,
         ["Refunds within 30 days.\nRead the policy.", "Étude 🧾"]
     );
-    assert_eq!(sr.citations_config, Some(&json!({ "enabled": true })));
+    assert_eq!(
+        sr.citations_config.map(crate::codec::ir::IrJson::tree),
+        Some(&json!({ "enabled": true }))
+    );
     let crate::codec::ir::IrBlock::ToolResult { content, .. } = &ir.messages[2].content[0] else {
         panic!("tool result: {:?}", ir.messages[2].content);
     };
@@ -131,7 +134,10 @@ fn a_bedrock_search_result_reads_into_the_search_result_slot() {
         .as_search_result()
         .expect("toolResult searchResult");
     assert_eq!(inner.parts, ["", "Receipts required.", ""]);
-    assert_eq!(inner.citations_config, Some(&json!({ "enabled": false })));
+    assert_eq!(
+        inner.citations_config.map(crate::codec::ir::IrJson::tree),
+        Some(&json!({ "enabled": false }))
+    );
 }
 
 #[test]

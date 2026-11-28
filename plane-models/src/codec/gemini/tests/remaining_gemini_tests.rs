@@ -468,7 +468,13 @@ fn assert_schema_slots(schema: Value, expected: Value, json_schema: bool) {
         assert!(wire.pointer(omitted).is_none());
     }
     assert_eq!(
-        request.response_format.as_ref().unwrap().schema.as_ref(),
+        request
+            .response_format
+            .as_ref()
+            .unwrap()
+            .schema
+            .as_ref()
+            .map(crate::codec::ir::IrJson::tree),
         Some(&schema)
     );
     assert_eq!(request.tools[0].input_schema, schema);
@@ -1161,7 +1167,7 @@ fn citation_list_revisions_keep_distinct_native_sources_and_occurrences() {
         );
         let sources: Vec<_> = citations(&events)
             .into_iter()
-            .map(|c| c.raw.unwrap())
+            .map(|c| c.raw.unwrap().into_tree())
             .collect();
         assert_eq!(json!(sources), expected);
     }

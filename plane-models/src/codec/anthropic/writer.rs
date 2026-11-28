@@ -605,7 +605,7 @@ impl AnthropicWriter {
                     }
                     crate::codec::ir::IrBlock::Json(v) => Some(json!({
                         (keys::TYPE): keys::TEXT,
-                        (keys::TEXT): legacy::to_contract(v)
+                        (keys::TEXT): legacy::to_contract(v.tree())
                             .and_then(|v| crate::codec::json::to_string(&v).ok())
                             .unwrap_or_default(),
                         (keys::CITATIONS): null,
@@ -809,7 +809,12 @@ fn write_request(req: &crate::codec::ir::IrRequest, caps: &LaneCaps) -> Result<V
         if !caps.native_structured_output {
             return Err(json_output_refused(JSON_OUTPUT_NOT_NATIVE));
         }
-        let Some(mut schema) = rf.schema.as_ref().and_then(legacy::to_contract) else {
+        let Some(mut schema) = rf
+            .schema
+            .as_ref()
+            .map(crate::codec::ir::IrJson::tree)
+            .and_then(legacy::to_contract)
+        else {
             return Err(json_output_refused(JSON_OUTPUT_WITHOUT_SCHEMA));
         };
         if close_object_schemas(&mut schema) {

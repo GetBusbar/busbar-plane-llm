@@ -1094,7 +1094,7 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
     });
     let obj = &top;
 
-    let mut extra = serde_json::Map::new();
+    let mut extra = crate::codec::ir::IrMembers::default();
     let mut system_blocks: Vec<crate::codec::ir::IrBlock> = Vec::new();
     let mut block_origins = IrBlockOrigins::default();
 

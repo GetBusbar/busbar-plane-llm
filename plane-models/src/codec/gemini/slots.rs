@@ -65,7 +65,7 @@ pub(super) fn read_gemini_hosted_tools(
                     description: None,
                     input_schema: crate::codec::json::RawJson::null(),
                     cache_control: None,
-                    hosted: Some(serde_json::Value::Object(raw)),
+                    hosted: Some(serde_json::Value::Object(raw).into()),
                     strict: None,
                 });
             }

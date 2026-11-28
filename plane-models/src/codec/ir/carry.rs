@@ -965,7 +965,11 @@ fn warn_slot(slot: Slot, text: &str, value: bool, req: &IrRequest) {
 
 /// Keep in `extra` every top-level member of `obj` that `table` does not model (same-dialect
 /// fidelity for what the dialect has no row or structural code for).
-pub fn keep_unmodelled(table: Table, obj: &Map<String, Value>, extra: &mut Map<String, Value>) {
+pub fn keep_unmodelled(
+    table: Table,
+    obj: &Map<String, Value>,
+    extra: &mut crate::codec::ir::IrMembers,
+) {
     for (key, value) in obj {
         if !models(table, key) {
             extra.insert(key.clone(), value.clone());

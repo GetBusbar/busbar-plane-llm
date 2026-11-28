@@ -727,7 +727,8 @@ impl ResponsesReader {
                         description: None,
                         input_schema: crate::codec::json::RawJson::null(),
                         cache_control: None,
-                        hosted: legacy::from_contract(tool_val),
+                        hosted: legacy::from_contract(tool_val)
+                            .map(crate::codec::ir::IrJson::from_tree),
                         strict: None,
                     });
                     continue;

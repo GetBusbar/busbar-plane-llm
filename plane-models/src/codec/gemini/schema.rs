@@ -35,7 +35,7 @@ pub(super) fn write_gemini_response_format(
         return;
     }
     gen_config.insert(FIELD_RESPONSE_MIME_TYPE, Member::Str(MIME_APPLICATION_JSON));
-    if let Some(schema) = &rf.schema {
+    if let Some(schema) = rf.schema.as_ref().map(crate::codec::ir::IrJson::tree) {
         let (field, schema) =
             project_gemini_schema(schema, FIELD_RESPONSE_SCHEMA, FIELD_RESPONSE_JSON_SCHEMA);
         gen_config.insert(

@@ -616,7 +616,7 @@ fn ant15_response_image_and_json_blocks_are_not_invalid_blocks() {
                 cache_control: None,
                 detail: None,
             },
-            crate::codec::ir::IrBlock::Json(json!({"k": 1})),
+            crate::codec::ir::IrBlock::Json(json!({"k": 1}).into()),
         ],
         stop_reason: Some(crate::codec::ir::IrStopReason::EndTurn),
         usage: crate::codec::ir::IrUsage {
@@ -690,7 +690,7 @@ fn ant17_tool_result_content_is_filtered_like_message_content() {
                     crate::codec::ir::IrBlock::Image {
                         source: crate::codec::ir::IrImageSource::Vendor {
                             vendor: "responses",
-                            value: json!({"file_id": "file_1"}),
+                            value: json!({"file_id": "file_1"}).into(),
                         },
                         cache_control: None,
                         detail: None,

@@ -630,7 +630,7 @@ fn read_citation_source(src: &serde_json::Value, anchor: &Anchor<'_>) -> IrCitat
         start_index,
         end_index,
         encrypted_index: None,
-        raw: Some(src.clone()),
+        raw: Some(src.clone().into()),
         gemini_source: Some(IrGeminiCitationSource::Original),
         ..Default::default()
     }
@@ -743,7 +743,7 @@ fn push_grounding_source(
         start_index: None,
         end_index: None,
         encrypted_index: None,
-        raw: Some(chunk.clone()),
+        raw: Some(chunk.clone().into()),
         ..Default::default()
     });
 
@@ -887,7 +887,7 @@ fn push_grounding_span(
         end_index: end,
         encrypted_index: None,
 
-        raw: Some(chunk.clone()),
+        raw: Some(chunk.clone().into()),
         ..Default::default()
     });
     true
@@ -1057,12 +1057,15 @@ pub(super) fn attach_gemini_citations_to_text_blocks(
 pub(super) fn native_citation_source(
     c: &crate::codec::ir::IrCitation,
 ) -> Option<&serde_json::Value> {
-    c.raw.as_ref().filter(|raw| {
-        c.gemini_source == Some(IrGeminiCitationSource::Original)
-            || raw.get(FIELD_URI).is_some()
-            || raw.get(FIELD_START_INDEX).is_some()
-            || raw.get(FIELD_END_INDEX).is_some()
-    })
+    c.raw
+        .as_ref()
+        .map(crate::codec::ir::IrJson::tree)
+        .filter(|raw| {
+            c.gemini_source == Some(IrGeminiCitationSource::Original)
+                || raw.get(FIELD_URI).is_some()
+                || raw.get(FIELD_START_INDEX).is_some()
+                || raw.get(FIELD_END_INDEX).is_some()
+        })
 }
 
 /// Map a neutral [`crate::codec::ir::IrCitation`] to a Gemini `citationSources[]` entry.
@@ -1098,6 +1101,7 @@ pub(super) fn write_gemini_citation(
     if let Some(d) = c
         .raw
         .as_ref()
+        .map(crate::codec::ir::IrJson::tree)
         .and_then(|r| r.get(keys::WEB).or_else(|| r.get(FIELD_RETRIEVED_CONTEXT)))
         .and_then(|w| w.get(keys::DOMAIN))
         .and_then(|d| d.as_str())

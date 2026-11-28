@@ -529,7 +529,7 @@ impl ResponsesWriter {
         // are tools exactly when that array is non-empty.
         let mut tools_arr: Vec<Value> = Vec::new();
         for tool in &req.tools {
-            if let Some(hosted) = &tool.hosted {
+            if let Some(hosted) = tool.hosted.as_ref().map(crate::codec::ir::IrJson::tree) {
                 tools_arr.extend(legacy::to_contract(hosted));
                 continue;
             }
@@ -1595,6 +1595,7 @@ fn input_image_source_part(source: &crate::codec::ir::IrImageSource) -> Option<V
     match source {
         crate::codec::ir::IrImageSource::Vendor { vendor, value } if *vendor == VENDOR_NAME => {
             value
+                .tree()
                 .get(keys::FILE_ID)
                 .and_then(|i| i.as_str())
                 .map(|id| json!({ (keys::TYPE): INPUT_IMAGE, (keys::FILE_ID): id }))
@@ -1655,7 +1656,7 @@ fn input_file_part(
         }
 
         crate::codec::ir::IrImageSource::Vendor { vendor, value } if *vendor == VENDOR_NAME => {
-            let id = value.get(keys::FILE_ID).and_then(|i| i.as_str())?;
+            let id = value.tree().get(keys::FILE_ID).and_then(|i| i.as_str())?;
             part.insert(keys::FILE_ID, json!(id));
         }
         crate::codec::ir::IrImageSource::Vendor { vendor, .. } => {
@@ -1717,7 +1718,7 @@ fn function_call_output_value(
     let text_of = |b: &crate::codec::ir::IrBlock| -> Option<String> {
         match b {
             crate::codec::ir::IrBlock::Text { text, .. } => Some(text.clone()),
-            crate::codec::ir::IrBlock::Json(v) => Some(v.to_string()),
+            crate::codec::ir::IrBlock::Json(v) => Some(v.tree().to_string()),
             _ => None,
         }
     };

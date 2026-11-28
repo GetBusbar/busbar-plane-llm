@@ -724,7 +724,7 @@ fn test_write_request_image_s3_dropped_not_corrupted() {
                 crate::codec::ir::IrBlock::Image {
                     source: crate::codec::ir::IrImageSource::Vendor {
                         vendor: "bedrock",
-                        value: serde_json::json!({ "format": "png", "s3Location": { "uri": "s3://bucket/key.png" } }),
+                        value: serde_json::json!({ "format": "png", "s3Location": { "uri": "s3://bucket/key.png" } }).into(),
                     },
                     cache_control: None,
                     detail: None,
@@ -2805,7 +2805,7 @@ fn test_generation_config_typed_fields_override_raw_extra() {
             content: vec![crate::codec::ir::IrBlock::text("hi".to_string())],
         }],
         max_tokens: Some(999),
-        extra,
+        extra: extra.into(),
         ..Default::default()
     };
     let wire = writer.write_request(crate::codec::test_host::HOST, &ir);
@@ -4585,7 +4585,7 @@ fn base_ir_request() -> crate::codec::ir::IrRequest {
         seed: None,
         n: None,
         response_format: None,
-        extra: serde_json::Map::new(),
+        extra: Default::default(),
         metadata: None,
         service_tier: None,
         store: None,
@@ -4716,10 +4716,13 @@ fn test_response_format_maps_to_gemini_and_sanitizes_schema() {
     let mut req = base_ir_request();
     req.response_format = Some(crate::codec::ir::IrResponseFormat {
         json: true,
-        schema: Some(serde_json::json!({
-            "type": "object",
-            "$schema": "http://json-schema.org/draft-07/schema#"
-        })),
+        schema: Some(
+            serde_json::json!({
+                "type": "object",
+                "$schema": "http://json-schema.org/draft-07/schema#"
+            })
+            .into(),
+        ),
         name: None,
         strict: None,
         description: None,
@@ -5615,12 +5618,15 @@ fn stream_anthropic_citation_projects_to_gemini_citation_metadata() {
         start_index: Some(3),
         end_index: Some(9),
         encrypted_index: Some("enc-xyz".to_string()),
-        raw: Some(serde_json::json!({
-            "type": "web_search_result_location",
-            "url": "https://anthropic.example/doc",
-            "title": "Doc Title",
-            "encrypted_index": "enc-xyz"
-        })),
+        raw: Some(
+            serde_json::json!({
+                "type": "web_search_result_location",
+                "url": "https://anthropic.example/doc",
+                "title": "Doc Title",
+                "encrypted_index": "enc-xyz"
+            })
+            .into(),
+        ),
         ..Default::default()
     };
     let ev = IrStreamEvent::BlockDelta {

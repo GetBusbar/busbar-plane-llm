@@ -272,7 +272,7 @@ fn openai_attachments_survive_the_ir_rather_than_becoming_empty_text() {
             crate::codec::ir::IrBlock::Media {
                 source: crate::codec::ir::IrImageSource::Vendor { value, .. },
                 ..
-            } if value["file_id"] == "file-1"
+            } if value.tree()["file_id"] == "file-1"
         ),
         "a file_id must ride the opaque vendor escape, got {:?}",
         blocks[2]
@@ -559,9 +559,9 @@ fn cohere_tool_result_document_is_not_stringified() {
     };
     assert_eq!(
         content,
-        &vec![crate::codec::ir::IrBlock::Json(tree::shared(
-            &json!({"t": "x"})
-        ))],
+        &vec![crate::codec::ir::IrBlock::Json(
+            tree::shared(&json!({"t": "x"})).into()
+        )],
         "a tool-result document's data must reach the IR as a structured Json block"
     );
     let anthropic = crate::codec::proto_codec::protocol_for("anthropic").expect("anthropic");
