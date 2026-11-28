@@ -31,6 +31,7 @@ use super::proto_codec::{Protocol, ProtocolReader, ProtocolWriter, StreamFraming
 #[rustfmt::skip]
 #[path = "map.gen.rs"]
 mod map;
+mod cold;
 pub mod handler;
 mod provider;
 mod reader;

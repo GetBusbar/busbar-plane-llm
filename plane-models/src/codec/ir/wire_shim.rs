@@ -92,6 +92,14 @@ pub fn strip_router_shim_keys(v: &mut Value, egress_protocol: &str) -> bool {
     changed
 }
 
+/// The byte writers' form of the shim-key strip: the router's injected keys removed from the
+/// pass-through members before they are written (`stream` is the egress writer's own member).
+pub(crate) fn strip_shim_extra(extra: &mut crate::codec::json::Extra) {
+    for key in SHIM_KEYS {
+        extra.remove(key);
+    }
+}
+
 #[cfg(test)]
 #[path = "../tests/wire_shim_tests.rs"]
 mod tests;
