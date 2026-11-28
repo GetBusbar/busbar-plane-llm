@@ -343,11 +343,14 @@ pub fn parse_sse_frame(frame: &[u8]) -> Option<(&str, std::borrow::Cow<'_, str>)
         .map(|(event_type, data)| (event_type.unwrap_or_default(), data))
 }
 
+/// A parsed SSE frame: its optional `event` field and its joined `data` payload.
+pub(crate) type SseFrame<'a> = (Option<&'a str>, std::borrow::Cow<'a, str>);
+
 /// Distinguish invalid UTF-8 from frames carrying no data, and absent event fields from
 /// explicitly empty ones.
 pub(crate) fn parse_sse_frame_checked(
     frame: &[u8],
-) -> Result<Option<(Option<&str>, std::borrow::Cow<'_, str>)>, std::str::Utf8Error> {
+) -> Result<Option<SseFrame<'_>>, std::str::Utf8Error> {
     let text = std::str::from_utf8(frame)?;
     let mut event_type = None;
     let mut data: Option<std::borrow::Cow<'_, str>> = None;

@@ -536,7 +536,7 @@ fn body_arrival(
             .split_once('/')
             .is_some_and(|(kind, _)| kind.eq_ignore_ascii_case("multipart")) =>
         {
-            super::multipart::multipart_model(&ct, body)
+            super::multipart::multipart_model(&ct, body).map(std::borrow::Cow::into_owned)
         }
         None => match scanned.as_mut() {
             // The scanned body: its last `model` member, read where it lies.
