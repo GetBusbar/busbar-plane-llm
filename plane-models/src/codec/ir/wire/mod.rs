@@ -41,6 +41,8 @@ mod write;
 pub use canon::{respell, Canon, Scratch};
 pub use read::{document, Json, Kind, Raw, Str};
 pub use write::{put_bool, put_null, put_num, put_str, Arr, Clash, NumOut, Obj};
+#[cfg(test)]
+pub use write::{put_embedded, put_f64, put_i64, put_lexeme, put_text, put_u64};
 
 /// The document `text` holds, for a test: panics when it is refused.
 ///

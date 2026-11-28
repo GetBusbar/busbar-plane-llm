@@ -10,12 +10,12 @@
 //! The tables are plain data so a test reads them without a host; [`describe`] writes them through the
 //! SDK's `Describe`, the one writer.
 
-use busbar_plugin_sdk::plane::{self, tag, RouteCallerRec, RouteRec};
+use busbar_plugin_sdk::plane::{self, tag, DescribeExt as _, RouteCallerRec, RouteRec};
 use busbar_plugin_sdk::plane_words::metric_labels;
 use busbar_plugin_sdk::plugin::Describe;
 use busbar_plugin_sdk::records::{tag as rec, FormatsRec, Pod, Writer, FMT_NARRATES};
 
-use crate::codec::ir::open_class::{OPEN_CLASSES, PRICE_OPTIONAL_CLASSES};
+use crate::codec::ir::open_class::OPEN_CLASSES;
 #[cfg(test)]
 use crate::codec::ir::provider::Presentation;
 #[cfg(test)]
@@ -30,7 +30,6 @@ use crate::codec::registry::HEAD_SPANS;
 use crate::codec::registry::PROTOCOL_AUTH;
 pub(crate) use crate::codec::registry::ROUTES;
 use crate::dialect::DIALECTS;
-use crate::ledger;
 use crate::observations::profiles::CLASSES as TIER_CLASSES;
 use crate::route_record;
 
@@ -473,7 +472,7 @@ pub(crate) fn session_ceiling_item() -> Vec<u8> {
 /// D_FORMATS: the bag format this plane writes (`settings::FORMAT`), the oldest it converts (0, the 1.5.5
 /// block), no data of its own, `FMT_CHECK_SETTLES` (MG-5: `check` emits its settlement records) and
 /// `FMT_NARRATES` (D295: it answers the `narrate` call with its boot lines). One item: core refuses a second.
-const FORMATS: FormatsRec = FormatsRec {
+pub(crate) const FORMATS: FormatsRec = FormatsRec {
     settings: crate::settings::FORMAT as u32,
     settings_oldest: 0,
     data: 0,
@@ -610,18 +609,9 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
     for dialect in dialect_words() {
         d.item_text(tag::D_PROVIDER_PROTOCOL, dialect);
     }
+    // No expectation is stated: the operator's `expected_units` is core's.
     for thing in ledger_things() {
-        // A thing is PRICE-REQUIRED (no flag, fail closed) unless this plane declares it price-optional
-        // (UNITS-COUNT-DRIFT C1: the Gemini tool-use prompt count). No expectation is stated: the
-        // operator's `expected_units` is core's.
-        d.ledger(
-            thing,
-            if PRICE_OPTIONAL_CLASSES.contains(&thing) {
-                ledger::LD_PRICE_OPTIONAL
-            } else {
-                0
-            },
-        );
+        d.ledger(thing);
     }
     d.ledger_sum(TOKENS_SUM, &TOKEN_CLASSES);
     d.item_text(tag::D_PROVIDER_SCHEMA, &provider_schema());

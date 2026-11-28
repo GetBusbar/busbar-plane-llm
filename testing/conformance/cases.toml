@@ -51,6 +51,11 @@ body = "providers"
 [[describe.items]]
 tag = 0x01B5
 body = "llm.output+json"
+# D_FORMATS: the plane writes bag format 5, converts from 0 (no marker), has no data of its own, and states
+# FMT_CHECK_SETTLES | FMT_NARRATES.
+[[describe.items]]
+tag = 0x004E
+body = { hex = "05000000 00000000 00000000 00000000 06000000 00000000" }
 
 # D_REWRITE_KEY: exactly the top-level keys the rewrite applies (was tests/rewrite_key.rs; presence here).
 [[describe.items]]

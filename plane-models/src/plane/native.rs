@@ -494,7 +494,7 @@ fn put_statement(out: &mut impl Writer, staged: &Reply) -> Result<(), Fail> {
 /// settled at zero beside it): never an estimate, never a zero stated as if read. LU_TRUNCATED is not
 /// this plane's to state for a run: a cut answer of a named run leaves the run readable later.
 fn put_unread(out: &mut impl Writer) -> Result<(), Fail> {
-    out.put(tag::LEDGER_UNREAD, &[plane::LU_UNREADABLE])?;
+    out.put_ledger_unread(crate::ledger::LU_UNREADABLE)?;
     Ok(())
 }
 

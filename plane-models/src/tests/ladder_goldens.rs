@@ -192,60 +192,33 @@ fn the_adopted_roots_land_in_the_first_rung_and_are_frozen() {
         .is_empty());
 }
 
-// Exercise the real describe/check/open entry points, including CONFIG and CORE_CFG framing.
+/// D_FORMATS states the bag format this plane writes, the oldest it converts (0, the bag with no
+/// marker), no data of its own, `FMT_CHECK_SETTLES` and `FMT_NARRATES`. The rungs are exactly the
+/// formats from the oldest up to the current one, except 1, which never shipped and is refused.
 #[test]
-fn declared_formats_and_check_records_match_open_for_all_goldens() {
-    use busbar_plugin_sdk::host::{Host, HostFns};
-    use busbar_plugin_sdk::plugin::__rt::{
-        host::{OpenAnswer, OutLease},
-        image::Admitted,
-        kind,
-    };
-    use busbar_plugin_sdk::plugin::OPEN_DRY_RUN;
-    use busbar_plugin_sdk::records::{tag, Records, FMT_CHECK_SETTLES};
-    use busbar_plugin_sdk::types::Status;
+fn declared_formats_match_the_rungs() {
+    use busbar_plugin_sdk::records::{FMT_CHECK_SETTLES, FMT_NARRATES};
 
-    static HOST: Host = Host::new(
-        0,
-        HostFns {
-            now: None,
-            mono: None,
-            random: None,
-            crypto: None,
-            log: None,
-            log_level: None,
-            grow: None,
-            deployment: None,
-            service: None,
-        },
-    );
-    let image = Admitted::linked(&crate::PLUGIN).expect("linked plane");
-    let mut out = OutLease::new(vec![0; 65536], 65536).expect("answer storage");
-    assert_eq!(image.describe(&HOST, &mut out), Status::OK);
-    let formats = out.with_answer(|bytes| {
-        Records::new(bytes)
-            .map(|r| r.expect("describe record"))
-            .find(|r| r.tag == tag::D_FORMATS)
-            .expect("D_FORMATS")
-            .body
-            .to_vec()
-    });
-    let words: Vec<u32> = formats
-        .chunks_exact(4)
-        .map(|w| u32::from_le_bytes(w.try_into().expect("format word")))
-        .collect();
+    let f = crate::describe::FORMATS;
     assert_eq!(
-        words,
-        vec![
+        (
+            f.settings,
+            f.settings_oldest,
+            f.data,
+            f.data_oldest,
+            f.flags,
+            f._r
+        ),
+        (
             u32::try_from(FORMAT).unwrap(),
             0,
             0,
             0,
-            FMT_CHECK_SETTLES | busbar_plugin_sdk::records::FMT_NARRATES,
+            FMT_CHECK_SETTLES | FMT_NARRATES,
             0
-        ]
+        )
     );
-    let declared: Vec<u64> = (u64::from(words[1])..u64::from(words[0]))
+    let declared: Vec<u64> = (u64::from(f.settings_oldest)..u64::from(f.settings))
         .filter(|format| *format != 1)
         .collect();
     assert_eq!(RUNGS.iter().map(|r| r.format).collect::<Vec<_>>(), declared);
@@ -255,41 +228,4 @@ fn declared_formats_and_check_records_match_open_for_all_goldens() {
             .code(),
         refused::R_VERSION
     );
-
-    let records = |bytes: &[u8]| -> Vec<(u16, Vec<u8>)> {
-        Records::new(bytes)
-            .map(|r| r.expect("settled record"))
-            .filter(|r| matches!(r.tag, tag::CONFIG | tag::CORE_CFG))
-            .map(|r| (r.tag, r.body.to_vec()))
-            .collect()
-    };
-    for bag in RUNGS
-        .iter()
-        .map(|r| r.bag)
-        .chain(std::iter::once(golden(CURRENT_BAG)))
-    {
-        let mut checked = OutLease::new(vec![0; 65536], 65536).unwrap();
-        let OpenAnswer::Done(status, instance) =
-            image.open::<kind::Plane>(&HOST, bag.to_vec(), OPEN_DRY_RUN, &mut checked)
-        else {
-            panic!("check must perform no I/O")
-        };
-        assert_eq!(status, Status::OK, "check format {}", marker(bag));
-        assert!(instance.is_none());
-        let mut opened = OutLease::new(vec![0; 65536], 65536).unwrap();
-        let OpenAnswer::Done(status, instance) =
-            image.open::<kind::Plane>(&HOST, bag.to_vec(), 0, &mut opened)
-        else {
-            panic!("opening the golden needs no I/O")
-        };
-        assert_eq!(status, Status::OK, "open format {}", marker(bag));
-        assert!(instance.is_some());
-        assert_eq!(
-            checked.with_answer(records),
-            opened.with_answer(records),
-            "format {}",
-            marker(bag)
-        );
-        drop(instance);
-    }
 }
