@@ -117,8 +117,10 @@ impl ProtocolWriter for BedrockWriter {
         legacy::from_contract(&body).unwrap_or_default()
     }
 
-    /// The production write as bytes (Stage B: native): the contract tree `write_request_with`
-    /// builds, shaped and written as the trait's old tree default wrote it.
+    /// The production write as bytes: the plane's tree `write_request_with` builds, shaped as the
+    /// router shapes a Converse body (the shim keys, and `stream` where the model rides in the URL;
+    /// the model is never a member) and written straight onto `out`, members in key order and every
+    /// number as spelled. No second tree is made.
     fn write_request_into(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
@@ -126,20 +128,29 @@ impl ProtocolWriter for BedrockWriter {
         lane: &crate::codec::proto_codec::EgressLane<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), crate::codec::proto_codec::WriteRefusal> {
-        // Stage B: native
         let (body, lost_all_message_content) = self.write_request_with(req, lane.caps);
-        let tree = if lost_all_message_content {
-            Err(IrError {
+        if lost_all_message_content {
+            return Err(crate::codec::proto_codec::WriteRefusal::Ir(IrError {
                 class: StatusClass::ClientError,
                 provider_signal: Some(
                     "Bedrock Converse cannot represent any of the request's messages.".into(),
                 ),
                 retry_after: None,
-            })
-        } else {
-            Ok(crate::codec::json::to_contract(body))
+            }));
+        }
+        let Some(mut body) = crate::codec::json::to_contract(body) else {
+            return Err(crate::codec::proto_codec::WriteRefusal::Unencodable);
         };
-        crate::codec::proto_codec::contract_request_into(self, tree, lane, out)
+        if let Some(members) = body.as_object_mut() {
+            for key in crate::codec::wire_shim::ROUTER_SHIM_KEYS.iter().copied() {
+                members.remove(&key);
+            }
+            if crate::codec::decl_of(lane.egress).is_some_and(|decl| decl.has_model_in_url) {
+                members.remove(&"stream");
+            }
+        }
+        crate::codec::json::write_into(out, &body);
+        Ok(())
     }
 
     #[cfg(test)]
