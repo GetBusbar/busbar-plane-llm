@@ -19,13 +19,6 @@ fn stream_tool_error(signal: &'static str) -> crate::codec::protocol::IrError {
     }
 }
 
-/// `{key: value}` with `value` moved into its slot, where `json!` would serialize a copy of it.
-fn keyed(key: &str, value: serde_json::Value) -> serde_json::Value {
-    let mut obj = serde_json::json!({ (key): null });
-    obj[key] = value;
-    obj
-}
-
 impl ProtocolWriter for GeminiWriter {
     /// Latch the stream's translation cap, the one its plane's settings carry.
     fn set_translate_cap(&self, cap: usize) {
@@ -404,9 +397,7 @@ fn write_response_citations(
                     crate::codec::url_citation_wire::citation_span(text, 0, c)
                         .map(|(start, end)| (convert(start), convert(end)))
                 };
-                if let Some(source) = write_gemini_citation(c, span) {
-                    crate::codec::json::legacy::write_into(sources.item(), &source);
-                }
+                write_gemini_citation(c, span, sources);
             }
         }
         byte_prefix += text.len() as i64;
@@ -488,7 +479,6 @@ fn write_content_part(
     block: &crate::codec::ir::IrBlock,
     tool_name_by_id: &foldhash::HashMap<&str, &str>,
 ) {
-    use crate::codec::json::legacy;
     match block {
         b @ crate::codec::ir::IrBlock::Text { .. } if b.is_citation_carrier() => {}
         crate::codec::ir::IrBlock::Text { text, .. } => {
@@ -545,42 +535,14 @@ fn write_content_part(
                 }
             };
 
-            let mut json_values = content.iter().filter_map(|b| match b {
-                crate::codec::ir::IrBlock::Json(v) => Some(v.tree()),
-                _ => None,
-            });
-            let payload: serde_json::Value = match json_values.next() {
-                None => legacy::parse_str(&response_text)
-                    .unwrap_or_else(|_| serde_json::json!(response_text)),
-                Some(first) if response_text.is_empty() => match json_values.next() {
-                    None => first.clone(),
-                    Some(second) => {
-                        let mut many = vec![first.clone(), second.clone()];
-                        many.extend(json_values.cloned());
-                        serde_json::Value::Array(many)
-                    }
-                },
-                Some(first) => {
-                    let mut all = vec![serde_json::json!(response_text), first.clone()];
-                    all.extend(json_values.cloned());
-                    serde_json::Value::Array(all)
-                }
-            };
-            let response_val: serde_json::Value = if *is_error {
-                match payload {
-                    serde_json::Value::Object(o) if o.contains_key(keys::ERROR_WORD) => {
-                        serde_json::Value::Object(o)
-                    }
-                    serde_json::Value::Null => serde_json::json!({ (keys::ERROR_WORD): {} }),
-                    other => keyed(keys::ERROR_WORD, other),
-                }
-            } else if payload.is_object() {
-                payload
-            } else if payload.is_null() {
-                serde_json::json!({})
-            } else {
-                keyed(keys::OUTPUT, payload)
-            };
+            // The result's JSON blocks, read where they lie.
+            let json_count = content
+                .iter()
+                .filter(|b| matches!(b, crate::codec::ir::IrBlock::Json(_)))
+                .count();
+            let parsed_text = (json_count == 0)
+                .then(|| crate::codec::wire::document(response_text.as_bytes()).ok())
+                .flatten();
 
             let mut part = parts.obj();
             if let Some(mut response) = part.obj(FIELD_FUNCTION_RESPONSE) {
@@ -602,7 +564,16 @@ fn write_content_part(
                         response.undo(before_media);
                     }
                 }
-                legacy::put(response.key(keys::RESPONSE), &response_val);
+                if let Some(out) = response.key(keys::RESPONSE) {
+                    write_function_response(
+                        out,
+                        *is_error,
+                        &response_text,
+                        parsed_text,
+                        json_count,
+                        content,
+                    );
+                }
                 response.close();
             }
             part.close();
@@ -947,7 +918,7 @@ fn write_gemini_request(
     out: &mut Vec<u8>,
 ) {
     use crate::codec::carry::Member;
-    use crate::codec::json::{legacy, RawJson};
+    use crate::codec::json::RawJson;
     use crate::codec::wire::{Arr, Clash, NumOut, Obj};
 
     // Each array member is written by the W0 writer where the tree writer built it, so its
@@ -1137,15 +1108,21 @@ fn write_gemini_request(
     }
 
     let mut scratch = crate::codec::wire::Scratch::default();
-    // The caller's own `generationConfig` / `toolConfig`: an object, or nothing.
-    let caller_object = |name: &str| req.extra.get(name).filter(|value| value.is_object());
-    let caller_has =
-        |name: &str, key: &str| caller_object(name).is_some_and(|value| value.get(key).is_some());
-    let caller_filled = |name: &str| {
-        caller_object(name)
-            .and_then(serde_json::Value::as_object)
-            .is_some_and(|object| !object.is_empty())
+    // The caller's own `generationConfig` / `toolConfig` as canonical text: an object, or nothing.
+    let caller_gen_config = caller_member(&req.extra, FIELD_GENERATION_CONFIG, &mut scratch);
+    let caller_tool_config = caller_member(&req.extra, keys::TOOL_CONFIG, &mut scratch);
+    let caller_object = |name: &str| {
+        if name == FIELD_GENERATION_CONFIG {
+            caller_gen_config.as_ref()
+        } else {
+            caller_tool_config.as_ref()
+        }
     };
+    let caller_has = |name: &str, key: &str| {
+        caller_object(name).is_some_and(|value| value.canon().raw().member(key).is_some())
+    };
+    let caller_filled =
+        |name: &str| caller_object(name).is_some_and(|value| value.canon().bytes() != b"{}");
 
     // The carried rows: top-level ones into the pass-through members, `generationConfig.*`
     // into its record, which the writer's own members join (they win over the caller's).
@@ -1254,15 +1231,7 @@ fn write_gemini_request(
     // The caller's unknown members over the carried ones (a shared name keeps the caller's
     // value, as when it was inserted last); its generationConfig / toolConfig are written
     // under the writer's own below.
-    for (key, value) in &req.extra {
-        if key == FIELD_GENERATION_CONFIG || key == keys::TOOL_CONFIG {
-            continue;
-        }
-        rest.insert(
-            std::borrow::Cow::Owned(key.clone()),
-            legacy::raw(value, &mut scratch),
-        );
-    }
+    carry_caller_members(&req.extra, &mut rest, &mut scratch);
 
     // The router's shaping for the lane, applied where the members are written: its shim keys and
     // (a model-in-URL far end) `stream` never written, the lane's `model` written in place.
@@ -1282,8 +1251,8 @@ fn write_gemini_request(
         obj.canon(FIELD_CONTENTS, contents.canon());
     }
     if !gen_config.is_empty() || caller_filled(FIELD_GENERATION_CONFIG) {
-        let over = caller_object(FIELD_GENERATION_CONFIG)
-            .map_or_else(RawJson::empty_object, |gc| legacy::raw(gc, &mut scratch));
+        let empty = RawJson::empty_object();
+        let over = caller_object(FIELD_GENERATION_CONFIG).unwrap_or(&empty);
         let skip: &[&str] = if gen_config.contains_key(FIELD_RESPONSE_JSON_SCHEMA) {
             &[FIELD_RESPONSE_SCHEMA]
         } else if gen_config.contains_key(FIELD_RESPONSE_SCHEMA) {
@@ -1315,8 +1284,8 @@ fn write_gemini_request(
         obj.canon(FIELD_SYSTEM_INSTRUCTION, system.canon());
     }
     if function_calling.is_some() || caller_filled(keys::TOOL_CONFIG) {
-        let over = caller_object(keys::TOOL_CONFIG)
-            .map_or_else(RawJson::empty_object, |tc| legacy::raw(tc, &mut scratch));
+        let empty = RawJson::empty_object();
+        let over = caller_object(keys::TOOL_CONFIG).unwrap_or(&empty);
         if let Some(mut config) =
             obj.obj_over(keys::TOOL_CONFIG, over.canon(), &[], Clash::FixedWins)
         {
@@ -1619,9 +1588,7 @@ impl GeminiWriter {
                                         )
                                     })
                             });
-                            if let Some(source) = write_gemini_citation(citation, span) {
-                                crate::codec::json::legacy::write_into(list.item(), &source);
-                            }
+                            write_gemini_citation(citation, span, &mut list);
                         }
                         let any = !list.is_empty();
                         list.close();
@@ -1710,4 +1677,175 @@ fn write_model_part_frame(
             content.close();
         }
     });
+}
+
+/// The kind of a JSON block, and whether it is an object holding an `error` member.
+fn ir_json_shape(value: &crate::codec::ir::IrJson) -> (crate::codec::wire::Kind, bool) {
+    use crate::codec::wire::Kind;
+    match value.canon() {
+        Some(text) => {
+            let raw = text.raw();
+            (
+                raw.kind(),
+                raw.is_object() && raw.member(keys::ERROR_WORD).is_some(),
+            )
+        }
+        None => {
+            let tree = value.tree();
+            let kind = if tree.is_object() {
+                Kind::Object
+            } else if tree.is_null() {
+                Kind::Null
+            } else if tree.is_array() {
+                Kind::Array
+            } else if tree.is_string() {
+                Kind::String
+            } else if tree.is_boolean() {
+                Kind::Bool
+            } else {
+                Kind::Number
+            };
+            (kind, tree.get(keys::ERROR_WORD).is_some())
+        }
+    }
+}
+
+/// A tool result's `functionResponse.response` onto `out`: the result's JSON (its one JSON block;
+/// several, or text beside them, as an array; else its text read as JSON, else as a string),
+/// carried as Gemini requires an object: an object as is, `null` as `{}` (an error's as
+/// `{"error":{}}`), anything else under `output` (an error's under `error`).
+fn write_function_response(
+    out: &mut Vec<u8>,
+    is_error: bool,
+    response_text: &str,
+    parsed_text: Option<crate::codec::wire::Raw<'_>>,
+    json_count: usize,
+    content: &[crate::codec::ir::IrBlock],
+) {
+    use crate::codec::wire::Kind;
+    let mut json_values = content.iter().filter_map(|b| match b {
+        crate::codec::ir::IrBlock::Json(v) => Some(v),
+        _ => None,
+    });
+    let first = json_values.next();
+    let (kind, has_error) = match (first, parsed_text) {
+        (None, Some(text)) => (
+            text.kind(),
+            text.is_object() && text.member(keys::ERROR_WORD).is_some(),
+        ),
+        (None, None) => (Kind::String, false),
+        (Some(only), _) if json_count == 1 && response_text.is_empty() => ir_json_shape(only),
+        (Some(_), _) => (Kind::Array, false),
+    };
+    let write_payload = |out: &mut Vec<u8>| match first {
+        None => match parsed_text {
+            Some(text) => {
+                let mut scratch = crate::codec::wire::Scratch::default();
+                if !crate::codec::wire::respell(text, out, &mut scratch) {
+                    crate::codec::wire::put_null(out);
+                }
+            }
+            None => crate::codec::wire::put_str(out, response_text),
+        },
+        Some(only) if json_count == 1 && response_text.is_empty() => only.write_into(out),
+        Some(first) => {
+            let mut all = crate::codec::wire::Arr::open(out);
+            if !response_text.is_empty() {
+                all.str(response_text);
+            }
+            first.write_into(all.item());
+            for value in content
+                .iter()
+                .filter_map(|b| match b {
+                    crate::codec::ir::IrBlock::Json(v) => Some(v),
+                    _ => None,
+                })
+                .skip(1)
+            {
+                value.write_into(all.item());
+            }
+            all.close();
+        }
+    };
+    let wrapper = match (is_error, kind) {
+        (true, Kind::Object) if has_error => None,
+        (false, Kind::Object) => None,
+        (true, Kind::Null) => {
+            out.extend_from_slice(br#"{"error":{}}"#);
+            return;
+        }
+        (false, Kind::Null) => {
+            out.extend_from_slice(b"{}");
+            return;
+        }
+        (true, _) => Some(keys::ERROR_WORD),
+        (false, _) => Some(keys::OUTPUT),
+    };
+    match wrapper {
+        None => write_payload(out),
+        Some(key) => {
+            let mut wrapped = crate::codec::wire::Obj::open(out);
+            if let Some(slot) = wrapped.key(key) {
+                write_payload(slot);
+            }
+            wrapped.close();
+        }
+    }
+}
+
+/// The caller's own member `name` (`generationConfig`, `toolConfig`) as canonical text, when it is
+/// an object.
+fn caller_member(
+    extra: &crate::codec::ir::IrMembers,
+    name: &str,
+    scratch: &mut crate::codec::wire::Scratch,
+) -> Option<crate::codec::json::RawJson> {
+    match extra.canon() {
+        Some(members) => members
+            .raw()
+            .member(name)
+            .filter(|value| value.is_object())
+            .and_then(|value| crate::codec::json::RawJson::capture(value, scratch)),
+        // Bridge: members an unmigrated reader built (Stage C removes the arm).
+        None => extra
+            .get(name)
+            .filter(|value| value.is_object())
+            .map(|value| crate::codec::json::legacy::raw(value, scratch)),
+    }
+}
+
+/// The caller's unknown members over the carried ones in `rest` (a shared name keeps the caller's
+/// value, as when it was inserted last); its `generationConfig` / `toolConfig` are written under
+/// the writer's own.
+fn carry_caller_members(
+    extra: &crate::codec::ir::IrMembers,
+    rest: &mut crate::codec::json::Extra,
+    scratch: &mut crate::codec::wire::Scratch,
+) {
+    match extra.canon() {
+        Some(members) => {
+            for (key, value) in members.members() {
+                if key.is(FIELD_GENERATION_CONFIG) || key.is(keys::TOOL_CONFIG) {
+                    continue;
+                }
+                if let Some(text) = crate::codec::json::RawJson::capture(value.raw(), scratch) {
+                    rest.insert(std::borrow::Cow::Owned(key.decode()), text);
+                }
+            }
+        }
+        // Bridge: members an unmigrated reader built (Stage C removes the arm).
+        None => {
+            for (key, value) in extra {
+                if key == FIELD_GENERATION_CONFIG || key == keys::TOOL_CONFIG {
+                    continue;
+                }
+                let mut name = String::with_capacity(key.len());
+                name.push_str(key);
+                rest.insert(
+                    std::borrow::Cow::Owned(name),
+                    crate::codec::json::legacy::raw(value, scratch),
+                );
+            }
+        }
+    }
 }
