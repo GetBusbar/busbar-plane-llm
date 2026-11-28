@@ -25,6 +25,12 @@ pub(super) fn push_string(out: &mut Vec<u8>, content: impl Iterator<Item = u8>) 
     out.push(b'"');
 }
 
+/// `parts` joined as ONE JSON string (quotes and `serde_json`'s escapes once): the concatenation of the
+/// pieces, without building it.
+pub fn put_str_parts<'a>(out: &mut Vec<u8>, parts: impl Iterator<Item = &'a str>) {
+    push_string(out, parts.flat_map(str::bytes));
+}
+
 /// A number's lexeme, verbatim.
 pub(super) fn put_lexeme_bytes(out: &mut Vec<u8>, lexeme: &[u8]) {
     out.extend_from_slice(lexeme);

@@ -275,16 +275,6 @@ fn function_call_text(name: &str, input: &crate::codec::json::RawJson) -> Vec<u8
     bytes
 }
 
-/// [`function_call_text`] read back as a shared tree for the writers that still build one. At F4
-/// those writers open the member in their own `Obj` and this goes.
-pub fn function_call_tree(name: &str, input: &crate::codec::json::RawJson) -> serde_json::Value {
-    crate::codec::json::legacy::parse::<serde_json::Value>(&function_call_text(name, input))
-        .unwrap_or_else(|_| {
-            // TODO(cold): the writer's own text always reads back; an unreadable one is the empty object.
-            serde_json::json!({})
-        })
-}
-
 /// [`function_call_text`] read back as the plane's tree, for the writers that build one (Cohere).
 /// At F4 those writers open the member in their own `Obj` and this goes.
 pub fn function_call_value(

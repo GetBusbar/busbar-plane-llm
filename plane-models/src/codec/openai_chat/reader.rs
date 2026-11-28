@@ -187,6 +187,21 @@ impl ProtocolReader for OpenAiReader {
         read_request_doc(crate::codec::wire::document(&bytes).map_err(|_| ir_parse_error())?)
     }
 
+    fn read_request_doc(
+        &self,
+        doc: crate::codec::proto_codec::Doc<'_>,
+    ) -> Result<crate::codec::ir::IrRequest, IrError> {
+        read_request_doc(doc.raw())
+    }
+
+    fn read_response_doc(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        answer: crate::codec::proto_codec::AnswerDoc<'_>,
+    ) -> Result<crate::codec::ir::IrResponse, IrError> {
+        read_response_doc(answer.raw())
+    }
+
     fn read_request_body(
         &self,
         body: &[u8],
