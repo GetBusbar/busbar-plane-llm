@@ -1425,7 +1425,7 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
             .map(|tools| tools.elems().collect())
             .unwrap_or_default();
         for (index, tool_val) in tools_arr.iter().enumerate() {
-            if let Some(custom) = super::slots::read_custom_tool(tool_val) {
+            if let Some(custom) = read_custom_tool(tool_val) {
                 custom_tools.push(custom);
                 continue;
             }
@@ -1569,6 +1569,74 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
     };
 
     crate::codec::carry::read_fields(super::map::REQUEST, obj, &mut ir);
-    super::slots::read_tool_choice_slots(obj, &mut ir);
+    read_tool_choice_slots(obj, &mut ir);
     Ok(ir)
+}
+
+// The request reader's tool-choice and custom-tool reads over its tree (moved beside their one
+// caller from `slots`, whose request-path writer slots name no tree).
+
+/// IR-10: the allowed-tools subset of `tool_choice`, then the `tool_choice` fidelity park.
+fn read_tool_choice_slots(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    ir: &mut crate::codec::ir::IrRequest,
+) {
+    if let Some((names, mode)) = obj.get(keys::TOOL_CHOICE).and_then(read_allowed_tools) {
+        ir.allowed_tools = Some(names);
+        ir.tool_choice = Some(mode);
+    }
+    if let Some(raw) = obj.get(keys::TOOL_CHOICE) {
+        // The caller's member crosses as the writer would spell it, or it is parked verbatim.
+        let mut mine = Vec::new();
+        if super::slots::has_tool_choice(ir) {
+            super::slots::write_tool_choice_into(ir, &mut mine);
+        }
+        let mut theirs = Vec::new();
+        crate::codec::json::legacy::write_into(&mut theirs, raw);
+        if mine != theirs {
+            super::cold::park_tool_choice(ir, raw);
+        }
+    }
+}
+
+/// OAI-09: a Chat `{"type":"custom","custom":{name, description?, format?}}`
+fn read_custom_tool(tool: &serde_json::Value) -> Option<crate::codec::ir::IrHostedTool> {
+    let obj = tool.as_object()?;
+    if obj.get(keys::TYPE).and_then(|t| t.as_str()) != Some(keys::CUSTOM)
+        || obj.keys().any(|k| k != keys::TYPE && k != keys::CUSTOM)
+    {
+        return None;
+    }
+    crate::codec::ir::IrCustomTool::read_members(obj.get(keys::CUSTOM)?.as_object()?, &[])
+        .map(crate::codec::ir::IrHostedTool::Custom)
+}
+
+/// Chat `tool_choice:{type:"allowed_tools", allowed_tools:{mode, tools:[{type:"function",
+/// function:{name}}]}}` → (the FUNCTION tool names, the directive).
+fn read_allowed_tools(
+    v: &serde_json::Value,
+) -> Option<(Vec<String>, crate::codec::ir::IrToolChoice)> {
+    if v.get(keys::TYPE).and_then(|t| t.as_str()) != Some(super::slots::TOOL_CHOICE_ALLOWED_TOOLS) {
+        return None;
+    }
+    let at = v.get(super::slots::TOOL_CHOICE_ALLOWED_TOOLS)?;
+    let mode = match at.get(keys::MODE).and_then(|m| m.as_str())? {
+        keys::AUTO => crate::codec::ir::IrToolChoice::Auto,
+        keys::REQUIRED => crate::codec::ir::IrToolChoice::Required,
+        _ => return None,
+    };
+    let mut names = Vec::new();
+    for tool in at.get(keys::TOOLS)?.as_array()? {
+        if tool.get(keys::TYPE).and_then(|x| x.as_str()) != Some(super::TOOL_TYPE_FUNCTION) {
+            continue;
+        }
+        if let Some(name) = tool
+            .get(keys::FUNCTION)
+            .and_then(|f| f.get(keys::NAME))
+            .and_then(|n| n.as_str())
+        {
+            names.push(String::from(name));
+        }
+    }
+    (!names.is_empty()).then_some((names, mode))
 }

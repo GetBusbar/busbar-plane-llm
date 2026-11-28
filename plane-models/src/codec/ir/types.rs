@@ -2167,6 +2167,22 @@ impl IrUserLocation {
         loc
     }
 
+    /// [`Self::read_members`] over any JSON view of the object (a span of the caller's document, or
+    /// a tree node).
+    pub fn read_json<'a, J: crate::codec::wire::Json<'a>>(obj: J) -> Self {
+        let mut loc = Self::default();
+        let slots = [
+            &mut loc.city,
+            &mut loc.region,
+            &mut loc.country,
+            &mut loc.timezone,
+        ];
+        for (name, slot) in Self::MEMBERS.iter().zip(slots) {
+            *slot = obj.member(name).and_then(J::string);
+        }
+        loc
+    }
+
     /// The set members as a JSON object.
     pub fn write_members(&self) -> serde_json::Map<String, serde_json::Value> {
         let values = [&self.city, &self.region, &self.country, &self.timezone];

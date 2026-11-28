@@ -792,6 +792,37 @@ pub fn rewrite_by_tree(
     }
 }
 
+/// A hook rewrite that gives the body's top-level `key` the JSON `value`, every other byte of the
+/// body as it lies: [`RewriteOutcome::Unchanged`] when the member already reads the same,
+/// [`RewriteOutcome::Refused`] when the body is not one object.
+pub fn rewrite_member_into(
+    body: Doc<'_>,
+    key: &str,
+    value: &[u8],
+    out: &mut Vec<u8>,
+) -> RewriteOutcome {
+    let raw = body.raw();
+    if !raw.is_object() {
+        return RewriteOutcome::Refused;
+    }
+    let Ok(new) = crate::codec::wire::document(value) else {
+        return RewriteOutcome::Refused;
+    };
+    if raw.member(key).is_some_and(|old| old.same(new)) {
+        return RewriteOutcome::Unchanged;
+    }
+    match busbar_plugin_sdk::spans::apply_top(
+        raw.bytes(),
+        &[busbar_plugin_sdk::spans::Edit::Set(key, value.into())],
+    ) {
+        Some(written) => {
+            *out = written;
+            RewriteOutcome::Written
+        }
+        None => RewriteOutcome::Refused,
+    }
+}
+
 /// The default hook rewrite over a body's tree ([`ProtocolWriter::rewrite_ingress_body_into`]):
 /// a `messages` array is replaced by the reply's and its `tools` are appended (a `tools` array
 /// created when absent). `false`: the body has no `messages` array; it is left untouched.

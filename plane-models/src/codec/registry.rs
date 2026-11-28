@@ -308,10 +308,15 @@ impl Hook {
 
     pub(super) fn write(self, req: &IrRequest) -> Option<Value> {
         use openai_chat::slots;
-        match self {
-            Hook::ChatModalities => slots::write_modalities(req),
-            Hook::ChatWebSearch => slots::write_web_search(req),
-        }
+        let mut out = Vec::new();
+        let written = match self {
+            Hook::ChatModalities => slots::write_modalities_into(req, &mut out),
+            Hook::ChatWebSearch => slots::write_web_search_into(req, &mut out),
+        };
+        // The carry still takes the hook's member as a tree (its write is the tree bridge).
+        written
+            .then(|| crate::codec::json::legacy::parse(&out).ok())
+            .flatten()
     }
 }
 

@@ -68,7 +68,6 @@ impl ProtocolWriter for GeminiWriter {
 
     /// Gemini carries turns in `contents` as `{role, parts: [{text}]}`, and spells the assistant
     /// role `model`.
-    // Stage B: native (the body's shared tree, through `proto_codec::rewrite_by_tree`).
     fn rewrite_ingress_body_into(
         &self,
         body: crate::codec::proto_codec::Doc<'_>,
@@ -76,40 +75,55 @@ impl ProtocolWriter for GeminiWriter {
         tools: Option<crate::codec::wire::Raw<'_>>,
         out: &mut Vec<u8>,
     ) -> crate::codec::proto_codec::RewriteOutcome {
-        crate::codec::proto_codec::rewrite_by_tree(
-            body,
-            messages,
-            tools,
-            out,
-            |obj, messages, tools| {
-                // Hook tool records need conversion and grouping into Gemini's native tool objects.
-                if !tools.is_empty()
-                    || !obj
-                        .get(FIELD_CONTENTS)
-                        .is_some_and(serde_json::Value::is_array)
-                {
-                    return false;
-                }
-                let Some(pairs) = crate::codec::dialect::rewrite_text_pairs(messages) else {
-                    return false;
-                };
-                let framed: Vec<serde_json::Value> = pairs
-            .into_iter()
-            .map(|(role, text)| {
-                let g_role = if role == "assistant" || role == keys::MODEL {
-                    keys::MODEL
-                } else {
-                    keys::USER
-                };
-                let mut turn = serde_json::json!({ (keys::ROLE): g_role, (FIELD_PARTS): [{ (keys::TEXT): null }] });
-                turn[FIELD_PARTS][0][keys::TEXT] = serde_json::Value::String(text);
-                turn
-            })
-            .collect();
-                obj.insert(FIELD_CONTENTS.to_string(), serde_json::Value::Array(framed));
-                true
-            },
-        )
+        use crate::codec::proto_codec::RewriteOutcome;
+        use crate::codec::wire::Json as _;
+        // Hook tool records need conversion and grouping into Gemini's native tool objects.
+        if tools.is_some_and(|t| t.is_array() && t.elems().next().is_some())
+            || !body
+                .raw()
+                .member(FIELD_CONTENTS)
+                .is_some_and(|contents| contents.is_array())
+        {
+            return RewriteOutcome::Refused;
+        }
+        let messages = messages.filter(|m| m.is_array());
+        // Every turn names its role and its text, or the reply is not one Gemini can carry.
+        let readable = messages.into_iter().flat_map(|m| m.elems()).all(|m| {
+            m.member(keys::ROLE).is_some_and(|r| r.is_string())
+                && m.member(keys::CONTENT).is_some_and(|c| c.is_string())
+        });
+        if !readable {
+            return RewriteOutcome::Refused;
+        }
+        let mut contents = Vec::new();
+        let mut turns = crate::codec::wire::Arr::open(&mut contents);
+        for m in messages.into_iter().flat_map(|m| m.elems()) {
+            let role = m
+                .member(keys::ROLE)
+                .and_then(|r| r.text())
+                .unwrap_or_default();
+            let text = m
+                .member(keys::CONTENT)
+                .and_then(|c| c.text())
+                .unwrap_or_default();
+            let g_role = if role == "assistant" || role == keys::MODEL {
+                keys::MODEL
+            } else {
+                keys::USER
+            };
+            // Members in key order: `parts`, then `role`.
+            let mut turn = turns.obj();
+            if let Some(mut parts) = turn.arr(FIELD_PARTS) {
+                let mut part = parts.obj();
+                part.str(keys::TEXT, &text);
+                part.close();
+                parts.close();
+            }
+            turn.str(keys::ROLE, g_role);
+            turn.close();
+        }
+        turns.close();
+        crate::codec::proto_codec::rewrite_member_into(body, FIELD_CONTENTS, &contents, out)
     }
 
     #[cfg(test)]
