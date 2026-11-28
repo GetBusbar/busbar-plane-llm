@@ -792,15 +792,20 @@ pub fn rewrite_by_tree(
     }
 }
 
-/// A hook rewrite that gives the body's top-level `key` the JSON `value`, every other byte of the
-/// body as it lies: [`RewriteOutcome::Unchanged`] when the member already reads the same,
+/// A hook rewrite that gives the body's top-level `key` the JSON value `write` writes (into the
+/// caller's `out`, used first as the value's buffer), every other byte of the body as it lies:
+/// [`RewriteOutcome::Unchanged`] when the member already reads the same,
 /// [`RewriteOutcome::Refused`] when the body is not one object.
 pub fn rewrite_member_into(
     body: Doc<'_>,
     key: &str,
-    value: &[u8],
     out: &mut Vec<u8>,
+    write: impl FnOnce(&mut Vec<u8>),
 ) -> RewriteOutcome {
+    out.clear();
+    write(out);
+    let value = core::mem::take(out);
+    let value = value.as_slice();
     let raw = body.raw();
     if !raw.is_object() {
         return RewriteOutcome::Refused;

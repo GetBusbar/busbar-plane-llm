@@ -95,35 +95,35 @@ impl ProtocolWriter for GeminiWriter {
         if !readable {
             return RewriteOutcome::Refused;
         }
-        let mut contents = Vec::new();
-        let mut turns = crate::codec::wire::Arr::open(&mut contents);
-        for m in messages.into_iter().flat_map(|m| m.elems()) {
-            let role = m
-                .member(keys::ROLE)
-                .and_then(|r| r.text())
-                .unwrap_or_default();
-            let text = m
-                .member(keys::CONTENT)
-                .and_then(|c| c.text())
-                .unwrap_or_default();
-            let g_role = if role == "assistant" || role == keys::MODEL {
-                keys::MODEL
-            } else {
-                keys::USER
-            };
-            // Members in key order: `parts`, then `role`.
-            let mut turn = turns.obj();
-            if let Some(mut parts) = turn.arr(FIELD_PARTS) {
-                let mut part = parts.obj();
-                part.str(keys::TEXT, &text);
-                part.close();
-                parts.close();
+        crate::codec::proto_codec::rewrite_member_into(body, FIELD_CONTENTS, out, |contents| {
+            let mut turns = crate::codec::wire::Arr::open(contents);
+            for m in messages.into_iter().flat_map(|m| m.elems()) {
+                let role = m
+                    .member(keys::ROLE)
+                    .and_then(|r| r.text())
+                    .unwrap_or_default();
+                let text = m
+                    .member(keys::CONTENT)
+                    .and_then(|c| c.text())
+                    .unwrap_or_default();
+                let g_role = if role == "assistant" || role == keys::MODEL {
+                    keys::MODEL
+                } else {
+                    keys::USER
+                };
+                // Members in key order: `parts`, then `role`.
+                let mut turn = turns.obj();
+                if let Some(mut parts) = turn.arr(FIELD_PARTS) {
+                    let mut part = parts.obj();
+                    part.str(keys::TEXT, &text);
+                    part.close();
+                    parts.close();
+                }
+                turn.str(keys::ROLE, g_role);
+                turn.close();
             }
-            turn.str(keys::ROLE, g_role);
-            turn.close();
-        }
-        turns.close();
-        crate::codec::proto_codec::rewrite_member_into(body, FIELD_CONTENTS, &contents, out)
+            turns.close();
+        })
     }
 
     #[cfg(test)]
