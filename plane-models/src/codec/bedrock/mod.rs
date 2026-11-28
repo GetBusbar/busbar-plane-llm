@@ -617,6 +617,58 @@ const STREAM_DROPS: &[&str] = &[
     "modelStreamErrorException.originalStatusCode",
 ];
 
+/// A retained value as the plane's tree: its text read as it lies, or a bridged tree converted.
+fn plane_tree(value: &crate::codec::ir::IrJson) -> Value {
+    match value.canon() {
+        Some(canon) => crate::codec::json::parse::<Value>(canon.bytes()).unwrap_or_default(),
+        None => legacy::to_contract(value.tree()).unwrap_or_default(),
+    }
+}
+
+/// Member `key` of a retained object as the plane's tree.
+fn plane_member(value: &crate::codec::ir::IrJson, key: &str) -> Option<Value> {
+    match value.canon() {
+        Some(canon) => canon
+            .raw()
+            .member(key)
+            .and_then(|member| crate::codec::json::parse::<Value>(member.bytes()).ok()),
+        None => value.tree().get(key).and_then(legacy::to_contract),
+    }
+}
+
+/// Whether a retained object holds member `key`.
+fn has_member(value: &crate::codec::ir::IrJson, key: &str) -> bool {
+    match value.canon() {
+        Some(canon) => canon.raw().member(key).is_some(),
+        None => value.tree().get(key).is_some(),
+    }
+}
+
+/// Member `key` of a retained object when it is a string, borrowed unless it spells an escape.
+fn member_text<'a>(
+    value: &'a crate::codec::ir::IrJson,
+    key: &str,
+) -> Option<std::borrow::Cow<'a, str>> {
+    match value.canon() {
+        Some(canon) => canon.raw().member(key).and_then(wire::Json::text),
+        None => value
+            .tree()
+            .get(key)
+            .and_then(|member| member.as_str())
+            .map(std::borrow::Cow::Borrowed),
+    }
+}
+
+/// A retained schema as the text Converse carries it in `textFormat`.
+fn schema_text(schema: &crate::codec::ir::IrJson) -> String {
+    match schema.canon() {
+        Some(canon) => std::str::from_utf8(canon.bytes())
+            .map(String::from)
+            .unwrap_or_default(),
+        None => legacy::to_string(schema.tree()).unwrap_or_default(),
+    }
+}
+
 /// Append `value` as JSON text, members in the order held and numbers as spelled. The text is
 /// captured (`captured`) before the IR keeps it, which puts every object's members in name order.
 fn write_json<'a, J: wire::Json<'a>>(out: &mut Vec<u8>, value: J) {
@@ -767,18 +819,9 @@ fn bedrock_reasoning_block(text: &str, signature: &Option<String>, redacted: boo
 fn bedrock_image_block(source: &crate::codec::ir::IrImageSource) -> Option<Value> {
     match source {
         crate::codec::ir::IrImageSource::Vendor { vendor, value } if *vendor == VENDOR_NAME => {
-            let s3_location = value
-                .tree()
-                .get(S3_LOCATION)
-                .and_then(legacy::to_contract)
-                .unwrap_or_else(Value::new_object);
+            let s3_location = plane_member(value, S3_LOCATION).unwrap_or_else(Value::new_object);
             let mut block = Map::new();
-            if let Some(format_str) = value
-                .tree()
-                .get(keys::FORMAT)
-                .and_then(|f| f.as_str())
-                .filter(|s| !s.is_empty())
-            {
+            if let Some(format_str) = member_text(value, keys::FORMAT).filter(|s| !s.is_empty()) {
                 block.insert(keys::FORMAT, json!(format_str));
             }
             block.insert(keys::SOURCE, json!({ (S3_LOCATION): s3_location }));
@@ -858,10 +901,7 @@ fn write_bedrock_search_result(sr: &crate::codec::ir::IrSearchResultParts<'_>) -
     parts.extend(sr.parts.iter().map(|text| json!({ (keys::TEXT): text })));
     obj.insert(keys::CONTENT, Value::from(parts));
     if let Some(cfg) = sr.citations_config {
-        obj.insert(
-            keys::CITATIONS,
-            legacy::to_contract(cfg.tree()).unwrap_or_default(),
-        );
+        obj.insert(keys::CITATIONS, plane_tree(cfg));
     }
     json!({ (SEARCH_RESULT_CAMEL): obj })
 }
@@ -1060,13 +1100,7 @@ fn bedrock_media_content_block(
             json!({ (keys::BYTES): data })
         }
         crate::codec::ir::IrImageSource::Vendor { vendor, value } if *vendor == VENDOR_NAME => {
-            legacy::to_contract(
-                value
-                    .tree()
-                    .get(keys::SOURCE)
-                    .unwrap_or_else(|| value.tree()),
-            )
-            .unwrap_or_default()
+            plane_member(value, keys::SOURCE).unwrap_or_else(|| plane_tree(value))
         }
         crate::codec::ir::IrImageSource::Url(_)
         | crate::codec::ir::IrImageSource::UrlWithMime { .. }
@@ -1083,19 +1117,16 @@ fn bedrock_media_content_block(
     };
     let format = match source {
         crate::codec::ir::IrImageSource::Vendor { vendor, value }
-            if *vendor == VENDOR_NAME && value.tree().get(keys::SOURCE).is_some() =>
+            if *vendor == VENDOR_NAME && has_member(value, keys::SOURCE) =>
         {
-            value
-                .tree()
-                .get(keys::FORMAT)
-                .and_then(|value| value.as_str())
+            member_text(value, keys::FORMAT)
                 .filter(|format| !format.is_empty())
-                .unwrap_or(format)
+                .unwrap_or(std::borrow::Cow::Borrowed(format))
         }
-        _ => format,
+        _ => std::borrow::Cow::Borrowed(format),
     };
     let mut block = Map::new();
-    block.insert(keys::FORMAT, json!(format));
+    block.insert(keys::FORMAT, json!(&*format));
 
     if kind == crate::codec::ir::IrMediaKind::Document {
         let usable = name.filter(|name| {
@@ -1266,12 +1297,9 @@ fn write_bedrock_text_format(rf: &crate::codec::ir::IrResponseFormat) -> Option<
     if !rf.json {
         return None;
     }
-    let schema = rf.schema.as_ref()?.tree();
+    let schema = rf.schema.as_ref()?;
     let mut js = Map::new();
-    js.insert(
-        keys::SCHEMA,
-        json!(legacy::to_string(schema).unwrap_or_default()),
-    );
+    js.insert(keys::SCHEMA, json!(schema_text(schema)));
     if let Some(n) = rf.name.as_deref().filter(|s| !s.is_empty()) {
         js.insert(keys::NAME, json!(n));
     }
@@ -1904,10 +1932,6 @@ enum BedrockStreamFraming {
 }
 
 impl super::proto_codec::StreamFraming for BedrockStreamFraming {
-    /// Its metrics are injected into each frame's tree (`inject_streaming_metrics`).
-    fn edits_frame_trees(&self) -> bool {
-        true
-    }
     fn folds_terminal_usage(&self) -> bool {
         false
     }
@@ -1916,16 +1940,42 @@ impl super::proto_codec::StreamFraming for BedrockStreamFraming {
         Some(EXC_INTERNAL_SERVER)
     }
 
-    fn inject_streaming_metrics(
-        &self,
+    /// The `metadata` frame carries the upstream's integer `metrics.latencyMs`, else the stream's
+    /// own measure: the frame's other members are copied as written.
+    fn edit_frame_bytes(
+        &mut self,
         event_type: &str,
-        data: &mut serde_json::Value,
+        data: &[u8],
         elapsed_ms: Option<u64>,
-    ) {
+        out: &mut Vec<u8>,
+        _trailing: &mut Vec<u8>,
+    ) -> bool {
         if event_type != ET_METADATA {
-            return;
+            return false;
         }
-        ensure_serde_metrics(data, elapsed_ms);
+        let Ok(frame) = wire::document(data) else {
+            return false;
+        };
+        if !frame.is_object()
+            || frame
+                .member(FIELD_METRICS)
+                .and_then(|m| m.member(FIELD_LATENCY_MS))
+                .is_some_and(|ms| ms.as_u64().is_some() || ms.as_i64().is_some())
+        {
+            return false;
+        }
+        let Some(kept) = crate::codec::json::RawJson::capture(frame, &mut wire::Scratch::default())
+        else {
+            return false;
+        };
+        let mut object =
+            wire::Obj::open_over(out, kept.canon(), &[FIELD_METRICS], wire::Clash::FixedWins);
+        if let Some(mut metrics) = object.obj(FIELD_METRICS) {
+            metrics.u64(FIELD_LATENCY_MS, elapsed_ms.unwrap_or(0));
+            metrics.close();
+        }
+        object.close();
+        true
     }
 
     fn emit_message_delta(&mut self, has_stop_reason: bool) -> bool {
@@ -2280,30 +2330,6 @@ fn write_stream_usage(
             ),
         );
         fields.close();
-    }
-}
-
-/// Preserve an upstream integer latency or fill the metadata object in place at the serde boundary.
-fn ensure_serde_metrics(value: &mut serde_json::Value, elapsed_ms: Option<u64>) {
-    if value
-        .get(FIELD_METRICS)
-        .and_then(|m| m.get(FIELD_LATENCY_MS))
-        .is_some_and(|ms| ms.is_u64() || ms.is_i64())
-    {
-        return;
-    }
-    if let Some(obj) = value.as_object_mut() {
-        let metrics = obj.entry(FIELD_METRICS).or_insert(serde_json::Value::Null);
-        if !metrics.is_object() {
-            *metrics = serde_json::Value::Object(Default::default());
-        }
-        if let Some(metrics) = metrics.as_object_mut() {
-            metrics.clear();
-            metrics.insert(
-                String::from(FIELD_LATENCY_MS),
-                serde_json::Value::from(elapsed_ms.unwrap_or(0)),
-            );
-        }
     }
 }
 

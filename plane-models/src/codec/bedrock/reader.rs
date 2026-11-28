@@ -2,8 +2,6 @@ use super::*;
 use crate::codec::dialect::ir_parse_error;
 use crate::codec::keys;
 use crate::codec::wire::{Json, Raw, Str};
-#[cfg(test)]
-use serde_json::{json, Map, Value};
 
 type BlockOrigin = crate::codec::ir::IrBlockOrigin;
 type BlockSource = crate::codec::ir::IrBlockSource;
