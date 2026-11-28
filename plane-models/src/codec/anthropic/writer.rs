@@ -114,7 +114,7 @@ impl ProtocolWriter for AnthropicWriter {
             return false;
         };
         obj.remove(&keys::MODEL);
-        obj.insert("anthropic_version", "vertex-2023-10-16");
+        obj.insert("anthropic_version", VERTEX_ANTHROPIC_VERSION);
         match legacy::from_contract(&tree) {
             Some(shaped) => {
                 *body = shaped;
@@ -173,7 +173,8 @@ impl ProtocolWriter for AnthropicWriter {
         _model: &str,
         caps: &LaneCaps,
     ) -> Result<serde_json::Value, IrError> {
-        let bytes = write_request(req, caps)?;
+        let mut bytes = Vec::new();
+        write_request(req, caps, None, &mut bytes)?;
         // The dialect trait still hands the exchange a tree (#13 F4 flips it to these bytes).
         legacy::parse::<serde_json::Value>(&bytes).map_err(|_| IrError {
             class: StatusClass::ClientError,
@@ -189,7 +190,8 @@ impl ProtocolWriter for AnthropicWriter {
         _model: &str,
         caps: &LaneCaps,
     ) -> Result<Option<Value>, IrError> {
-        let bytes = write_request(req, caps)?;
+        let mut bytes = Vec::new();
+        write_request(req, caps, None, &mut bytes)?;
         // The contract still takes a document; read the W0 bytes directly so number lexemes survive.
         crate::codec::json::parse::<Value>(&bytes)
             .map(Some)
@@ -261,6 +263,71 @@ impl ProtocolWriter for AnthropicWriter {
             .map(crate::codec::json::to_contract)
     }
 
+    /// The final egress body written onto `out`: the router's shaping (shim keys never written, the
+    /// lane's `model`, the Vertex `path_base` reshape) is applied to the pass-through members before
+    /// the record is written, so the body is written once and members stay in key order.
+    fn write_request_into(
+        &self,
+        _host: &dyn crate::codec::cells::CodecHost,
+        req: &crate::codec::ir::IrRequest,
+        lane: &EgressLane<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), WriteRefusal> {
+        let mark = out.len();
+        let shaping = Shaping {
+            model: lane.shape.names_model.then_some(lane.model),
+            path_base: lane.shape.path_base,
+        };
+        write_request(req, lane.caps, Some(shaping), out).map_err(WriteRefusal::Ir)?;
+        if busbar_plugin_sdk::spans::exceeds_max_depth(
+            &out[mark..],
+            crate::codec::json::MAX_JSON_DEPTH,
+        ) {
+            return Err(WriteRefusal::Ir(request_encoding_failed()));
+        }
+        Ok(())
+    }
+
+    fn write_response_into(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        resp: &crate::codec::ir::IrResponse,
+        _metrics: Option<crate::sdk::codec::ResponseMetrics>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), WriteRefusal> {
+        // Anthropic writes no response metrics (the dialect's `inject_response_metrics` is a no-op).
+        let tree = self.response_tree(host, resp).map_err(WriteRefusal::Ir)?;
+        let tree = crate::codec::json::to_contract(tree).ok_or(WriteRefusal::Unencodable)?;
+        write_document(out, &tree)
+    }
+
+    fn write_response_frames(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        ev: &IrStreamEvent,
+        out: &mut Frames,
+    ) -> Result<(), IrError> {
+        for (event, tree) in self.frame_trees(host, ev)? {
+            out.push(&event, |buf| crate::codec::json::write_into(buf, &tree));
+        }
+        Ok(())
+    }
+
+    fn write_error_into(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        status: u16,
+        kind: &str,
+        message: &str,
+        out: &mut Vec<u8>,
+    ) {
+        Self::write_error_envelope(host, error_type_for(status, kind), message, out);
+    }
+
+    fn encoding_failure_into(&self, host: &dyn crate::codec::cells::CodecHost, out: &mut Vec<u8>) {
+        Self::write_error_envelope(host, ERR_TYPE_API_ERROR, self.failure_message(), out);
+    }
+
     fn encoding_failure(&self, host: &dyn crate::codec::cells::CodecHost) -> serde_json::Value {
         legacy::from_contract(&self.encoding_failure_tree(host)).unwrap_or_default()
     }
@@ -275,30 +342,16 @@ impl AnthropicWriter {
         kind: &str,
         message: &str,
     ) -> Value {
-        if status == STATUS_OVERLOADED || status == STATUS_ANTHROPIC_OVERLOADED {
-            return Self::envelope_tree(host, ERR_TYPE_OVERLOADED, message);
+        Self::envelope_tree(host, error_type_for(status, kind), message)
+    }
+
+    /// The message of a local encoding refusal.
+    fn failure_message(&self) -> &'static str {
+        if self.stream.lock().invalid_tool_input {
+            INVALID_TOOL_INPUT
+        } else {
+            "identifier entropy unavailable"
         }
-        let anthropic_type = match kind {
-            "invalid_request" | "bad_request" => ERR_TYPE_INVALID_REQUEST,
-            "authentication" | keys::UNAUTHORIZED => ERR_TYPE_AUTHENTICATION,
-            "permission" | "forbidden" => ERR_TYPE_PERMISSION,
-            "not_found" => ERR_TYPE_NOT_FOUND,
-            ERR_TYPE_REQUEST_TOO_LARGE | "payload_too_large" => ERR_TYPE_REQUEST_TOO_LARGE,
-            "rate_limit" | "too_many_requests" => ERR_TYPE_RATE_LIMIT,
-
-            crate::codec::protocol::KIND_INSUFFICIENT_QUOTA | "quota_exceeded" => ERR_TYPE_BILLING,
-
-            crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH
-            | crate::codec::protocol::DISPOSITION_CONTEXT_LENGTH => ERR_TYPE_INVALID_REQUEST,
-            crate::codec::protocol::KIND_OVERLOADED => ERR_TYPE_OVERLOADED,
-            crate::codec::framework::KIND_TIMEOUT => ERR_TYPE_TIMEOUT,
-            ERR_TYPE_API_ERROR | crate::codec::framework::KIND_SERVER_ERROR | "internal" => {
-                ERR_TYPE_API_ERROR
-            }
-
-            other => other,
-        };
-        Self::envelope_tree(host, anthropic_type, message)
     }
 
     /// The native error envelope as the plane's tree, read back from the bytes `auth.rs` writes.
@@ -653,12 +706,7 @@ impl AnthropicWriter {
     }
 
     fn encoding_failure_tree(&self, host: &dyn crate::codec::cells::CodecHost) -> Value {
-        let message = if self.stream.lock().invalid_tool_input {
-            INVALID_TOOL_INPUT
-        } else {
-            "identifier entropy unavailable"
-        };
-        self.error_tree(host, 500, ERR_TYPE_API_ERROR, message)
+        self.error_tree(host, 500, ERR_TYPE_API_ERROR, self.failure_message())
     }
 }
 
@@ -687,7 +735,12 @@ struct ToolChoiceOut<'a> {
 /// was inserted last). Content blocks, messages and tools are written by the W0 writer section by
 /// section in the order their drops are noted, each section then copied into the record at its
 /// key; the output schema is still the codec's tree, written in place as a member.
-fn write_request(req: &crate::codec::ir::IrRequest, caps: &LaneCaps) -> Result<Vec<u8>, IrError> {
+fn write_request(
+    req: &crate::codec::ir::IrRequest,
+    caps: &LaneCaps,
+    shaping: Option<Shaping<'_>>,
+    sink: &mut Vec<u8>,
+) -> Result<(), IrError> {
     use crate::codec::json::write_into;
     use crate::codec::wire::{Arr, Clash, Obj};
 
@@ -942,8 +995,31 @@ fn write_request(req: &crate::codec::ir::IrRequest, caps: &LaneCaps) -> Result<V
         );
     }
 
-    let mut bytes = Vec::new();
-    let mut obj = Obj::open_over_extra(&mut bytes, &rest, &[], Clash::RestWins);
+    // The router's shaping of the body, applied to the pass-through members before they are written
+    // (the tree pipeline applied it to the parsed body: shim keys removed, `model` set, then the
+    // `path_base` reshape drops `model` and adds `anthropic_version`).
+    if let Some(shaping) = shaping {
+        for dialect in crate::codec::DIALECTS {
+            if let Some(key) = dialect.decl.array_stream_shim_key {
+                rest.remove(key);
+            }
+        }
+        if let Some(model) = shaping.model {
+            rest.insert(
+                std::borrow::Cow::Borrowed(keys::MODEL),
+                crate::codec::json::RawJson::string(model),
+            );
+        }
+        if shaping.path_base {
+            rest.remove(keys::MODEL);
+            rest.insert(
+                std::borrow::Cow::Borrowed("anthropic_version"),
+                crate::codec::json::RawJson::string(VERTEX_ANTHROPIC_VERSION),
+            );
+        }
+    }
+
+    let mut obj = Obj::open_over_extra(sink, &rest, &[], Clash::RestWins);
     if let Some(max_tokens) = req.max_tokens {
         obj.u64(keys::MAX_TOKENS, u64::from(max_tokens));
     }
@@ -1010,7 +1086,7 @@ fn write_request(req: &crate::codec::ir::IrRequest, caps: &LaneCaps) -> Result<V
         }
     }
     obj.close();
-    Ok(bytes)
+    Ok(())
 }
 
 fn invalid_tool_input() -> IrError {
@@ -1085,4 +1161,60 @@ fn class_error_type(class: busbar_plugin_sdk::upstream::StatusClass) -> &'static
         C::ClientError | C::ContextLength => ERR_TYPE_INVALID_REQUEST,
         C::ServerError | C::Network => ERR_TYPE_API_ERROR,
     }
+}
+
+/// What the writer's request shaping asks of the body: the lane's wire `model` (when the far end
+/// reads it from the body) and the Vertex `path_base` reshape.
+#[derive(Clone, Copy)]
+struct Shaping<'a> {
+    model: Option<&'a str>,
+    path_base: bool,
+}
+
+/// The Vertex `anthropic_version` member the `path_base` reshape adds.
+const VERTEX_ANTHROPIC_VERSION: &str = "vertex-2023-10-16";
+
+/// The `error.type` a failure becomes: the overloaded statuses win, else the kind picks it.
+fn error_type_for(status: u16, kind: &str) -> &str {
+    if status == STATUS_OVERLOADED || status == STATUS_ANTHROPIC_OVERLOADED {
+        return ERR_TYPE_OVERLOADED;
+    }
+    match kind {
+        "invalid_request" | "bad_request" => ERR_TYPE_INVALID_REQUEST,
+        "authentication" | keys::UNAUTHORIZED => ERR_TYPE_AUTHENTICATION,
+        "permission" | "forbidden" => ERR_TYPE_PERMISSION,
+        "not_found" => ERR_TYPE_NOT_FOUND,
+        ERR_TYPE_REQUEST_TOO_LARGE | "payload_too_large" => ERR_TYPE_REQUEST_TOO_LARGE,
+        "rate_limit" | "too_many_requests" => ERR_TYPE_RATE_LIMIT,
+
+        crate::codec::protocol::KIND_INSUFFICIENT_QUOTA | "quota_exceeded" => ERR_TYPE_BILLING,
+
+        crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH
+        | crate::codec::protocol::DISPOSITION_CONTEXT_LENGTH => ERR_TYPE_INVALID_REQUEST,
+        crate::codec::protocol::KIND_OVERLOADED => ERR_TYPE_OVERLOADED,
+        crate::codec::framework::KIND_TIMEOUT => ERR_TYPE_TIMEOUT,
+        ERR_TYPE_API_ERROR | crate::codec::framework::KIND_SERVER_ERROR | "internal" => {
+            ERR_TYPE_API_ERROR
+        }
+
+        other => other,
+    }
+}
+
+/// The error a request body that did not encode is refused with.
+fn request_encoding_failed() -> IrError {
+    IrError {
+        class: StatusClass::ClientError,
+        provider_signal: Some("request encoding failed".into()),
+        retry_after: None,
+    }
+}
+
+/// Write a document onto `out`; a document that does not write leaves `out` as it was.
+fn write_document(out: &mut Vec<u8>, tree: &Value) -> Result<(), WriteRefusal> {
+    let mark = out.len();
+    busbar_plugin_sdk::json::to_writer(&mut *out, tree).map_err(|_| {
+        out.truncate(mark);
+        WriteRefusal::Internal
+    })
 }

@@ -255,6 +255,60 @@ impl ProtocolWriter for ResponsesWriter {
         origin == crate::codec::ir::IrSignatureOrigin::OpenAi
     }
 
+    fn write_request_into(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        req: &crate::codec::ir::IrRequest,
+        lane: &EgressLane<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), WriteRefusal> {
+        let tree = self
+            .request_tree(host, req, lane.model, lane.caps)
+            .map_err(WriteRefusal::Ir)?;
+        let mut tree = crate::codec::json::to_contract(tree).ok_or(WriteRefusal::Unencodable)?;
+        shape_request_tree(&mut tree, lane);
+        write_document(out, &tree)
+    }
+
+    fn write_response_into(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        resp: &crate::codec::ir::IrResponse,
+        _metrics: Option<crate::sdk::codec::ResponseMetrics>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), WriteRefusal> {
+        let tree = self.response_tree(host, resp).map_err(WriteRefusal::Ir)?;
+        let tree = crate::codec::json::to_contract(tree).ok_or(WriteRefusal::Unencodable)?;
+        write_document(out, &tree)
+    }
+
+    fn write_response_frames(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        ev: &IrStreamEvent,
+        out: &mut Frames,
+    ) -> Result<(), IrError> {
+        for (event, tree) in self.frames_tree(host, ev)? {
+            out.push(&event, |buf| crate::codec::json::write_into(buf, &tree));
+        }
+        Ok(())
+    }
+
+    fn write_error_into(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        status: u16,
+        kind: &str,
+        message: &str,
+        out: &mut Vec<u8>,
+    ) {
+        crate::codec::json::write_into(out, &self.error_tree(host, status, kind, message));
+    }
+
+    fn encoding_failure_into(&self, host: &dyn crate::codec::cells::CodecHost, out: &mut Vec<u8>) {
+        crate::codec::json::write_into(out, &self.failure_tree(host));
+    }
+
     fn clone_box(&self) -> Box<dyn ProtocolWriter> {
         Box::new(self.clone())
     }
@@ -1813,4 +1867,31 @@ fn merge_member(out: &mut Map, key: &str, value: Value) {
             out.insert(&key, value);
         }
     }
+}
+
+/// The router's shaping of a request tree for its lane, in place: the dialect-foreign shim keys are
+/// never written, and the lane's wire `model` is written where the far end reads it from the body
+/// (this dialect has no `path_base` reshape and its body names no model in the URL).
+fn shape_request_tree(tree: &mut Value, lane: &EgressLane<'_>) {
+    let Some(obj) = tree.as_object_mut() else {
+        return;
+    };
+    for dialect in crate::codec::DIALECTS {
+        if let Some(key) = dialect.decl.array_stream_shim_key {
+            obj.remove(&key);
+        }
+    }
+    if lane.shape.names_model {
+        obj.remove(&keys::MODEL);
+        obj.insert(keys::MODEL, lane.model);
+    }
+}
+
+/// Write a document onto `out`; a document that does not write leaves `out` as it was.
+fn write_document(out: &mut Vec<u8>, tree: &Value) -> Result<(), WriteRefusal> {
+    let mark = out.len();
+    busbar_plugin_sdk::json::to_writer(&mut *out, tree).map_err(|_| {
+        out.truncate(mark);
+        WriteRefusal::Internal
+    })
 }
