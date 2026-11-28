@@ -108,18 +108,9 @@ pub fn wire_token_count_out(
     }
 }
 
-/// Serialize the sum of a leaf response's named classes (the `TokenUsage` twin of
-/// `IrUsage::wire_total`): `null` if any count was refused, the exact sum of `classes` when exact
-/// counts are carried, otherwise the legacy whole figure `whole`.
-pub fn wire_token_sum(
-    usage: &busbar_plugin_sdk::billing::TokenUsage,
-    classes: &[&str],
-    whole: u64,
-) -> serde_json::Value {
-    crate::codec::ir::num_value(wire_token_sum_out(usage, classes, whole))
-}
-
-/// [`wire_token_sum`] as the number a writer writes (no tree).
+/// The sum of a leaf response's named classes (the `TokenUsage` twin of `IrUsage::wire_total`), as
+/// the number a writer writes: `null` if any count was refused, the exact sum of `classes` when
+/// exact counts are carried, otherwise the legacy whole figure `whole`.
 pub fn wire_token_sum_out(
     usage: &busbar_plugin_sdk::billing::TokenUsage,
     classes: &[&str],
