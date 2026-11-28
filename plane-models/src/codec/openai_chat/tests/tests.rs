@@ -5708,3 +5708,49 @@ fn system_turn_of_unmodelled_parts_gets_no_empty_text() {
         "the caller's own empty system turn is kept"
     );
 }
+
+/// The byte frame edit is pinned to the tree hook it replaced: the same chunks through
+/// `on_egress_chunk` (tree) and `edit_frame_bytes` (bytes) give the same frames, with and without
+/// `include_usage`.
+#[test]
+fn edit_frame_bytes_matches_the_tree_hook() {
+    let chunks = [
+        serde_json::json!({"id": "chatcmpl-1", "object": OBJ_CHUNK, "created": 7, "model": "m",
+            "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]}),
+        serde_json::json!({"object": OBJ_CHUNK,
+            "choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": null}]}),
+        serde_json::json!({"object": OBJ_CHUNK,
+            "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 3, "id": "c1",
+                "type": "function", "function": {"name": "f", "arguments": ""}}]},
+                "finish_reason": null}]}),
+        serde_json::json!({"object": OBJ_CHUNK,
+            "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 3,
+                "function": {"arguments": "{}"}}]}, "finish_reason": null}]}),
+        serde_json::json!({"object": OBJ_CHUNK,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}}),
+        serde_json::json!({"error": {"message": "x"}}),
+    ];
+    for include in [false, true] {
+        let mut by_tree = OpenAiStreamFraming::default();
+        let mut by_bytes = OpenAiStreamFraming::default();
+        by_tree.set_client_include_usage(include);
+        by_bytes.set_client_include_usage(include);
+        for chunk in &chunks {
+            let mut tree = chunk.clone();
+            let trailing = by_tree.on_egress_chunk(&mut tree);
+            let data = crate::codec::json::legacy::to_vec(chunk).unwrap();
+            let (mut out, mut tail) = (Vec::new(), Vec::new());
+            let edited = by_bytes.edit_frame_bytes("", &data, None, &mut out, &mut tail);
+            let got: serde_json::Value = if edited {
+                serde_json::from_slice(&out).unwrap()
+            } else {
+                chunk.clone()
+            };
+            assert_eq!(got, tree, "include_usage={include}, chunk {chunk}");
+            let got_tail: Option<serde_json::Value> =
+                (!tail.is_empty()).then(|| serde_json::from_slice(&tail).unwrap());
+            assert_eq!(got_tail, trailing, "include_usage={include}, chunk {chunk}");
+        }
+    }
+}
