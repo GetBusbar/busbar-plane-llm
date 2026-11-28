@@ -452,7 +452,7 @@ fn close_open_blocks(
 }
 
 /// A `functionCall.args` as the IR's pass-through tool input, captured once where it lies, with the
-/// numbers and strings the caller wrote; absent, `{}` (see [`empty_object_if_absent`]).
+/// numbers and strings the caller wrote; absent, `{}`.
 fn tool_input_of_args(
     args: Option<Raw<'_>>,
     scratch: &mut crate::codec::wire::Scratch,

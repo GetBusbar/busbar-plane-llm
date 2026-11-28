@@ -182,10 +182,9 @@ pub(super) fn read_gemini_streamed_citations(
                     .range((i, 0)..=(i, usize::MAX))
                     .next()
                     .is_none()
+                    && !push_grounding_source(chunk, cloned_bytes, &mut out)
                 {
-                    if !push_grounding_source(chunk, cloned_bytes, &mut out) {
-                        break;
-                    }
+                    break;
                 }
             }
         }
@@ -985,7 +984,7 @@ pub(super) fn project_citations(
                             url: c.url.clone(),
                             title: c.title.clone(),
                             kind: c.kind.clone(),
-                            cited_text: quote.map(str::to_owned),
+                            cited_text: quote.map(String::from),
                             start_index: Some(0),
                             end_index: Some((clipped_end - next) as i64),
                             gemini_answer_start: next,

@@ -1259,16 +1259,6 @@ fn write_gemini_tool_choice(
     config.close();
 }
 
-/// Default an absent `functionCall.args` to `{}`, not `null`. A zero-argument call omits `args` or
-/// sends an empty object; `null` leaked `"input": null` onto Anthropic/OpenAI egress, which strict
-/// SDKs reject.
-fn empty_object_if_absent(args: Option<&serde_json::Value>) -> serde_json::Value {
-    match args {
-        Some(v) => v.clone(),
-        None => serde_json::Value::Object(serde_json::Map::new()),
-    }
-}
-
 /// A tool call's `input` as a valid `functionCall.args` (a protobuf Struct, so a JSON object; a string
 /// holding a document is that document), written into `out` by the W0 writer: the arguments are read where they lie,
 /// never copied into a tree of their own (only a string holding a document is captured, once).
