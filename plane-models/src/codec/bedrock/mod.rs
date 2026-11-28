@@ -617,37 +617,87 @@ const STREAM_DROPS: &[&str] = &[
     "modelStreamErrorException.originalStatusCode",
 ];
 
-/// Own a retained JSON subtree in its final IR slot; request structure is read in place.
-fn bedrock_owned_json<'a, J: wire::Json<'a>>(value: J) -> serde_json::Value {
+/// Append `value` as JSON text, members in the order held and numbers as spelled. The text is
+/// captured (`captured`) before the IR keeps it, which puts every object's members in name order.
+fn write_json<'a, J: wire::Json<'a>>(out: &mut Vec<u8>, value: J) {
     use crate::codec::wire::Kind;
     match value.kind() {
-        Kind::Null => serde_json::Value::Null,
-        Kind::Bool => serde_json::Value::Bool(value.as_bool().expect("boolean")),
-        Kind::String => serde_json::Value::String(value.string().expect("string")),
-        Kind::Number => value
-            .lexeme(|n| {
-                n.parse::<serde_json::Number>()
-                    .map(serde_json::Value::Number)
-                    .expect("checked number")
-            })
-            .expect("number"),
+        Kind::Null => wire::put_null(out),
+        Kind::Bool => wire::put_bool(out, value.as_bool().unwrap_or(false)),
+        Kind::String => wire::put_str(out, &value.text().unwrap_or_default()),
+        Kind::Number => {
+            value.lexeme(|spelled| out.extend_from_slice(spelled.as_bytes()));
+        }
         Kind::Array => {
-            let mut owned = serde_json::Value::Array(Vec::new());
-            if let serde_json::Value::Array(elements) = &mut owned {
-                elements.extend(value.elems().map(bedrock_owned_json));
+            out.push(b'[');
+            let mut first = true;
+            for element in value.elems() {
+                if !first {
+                    out.push(b',');
+                }
+                first = false;
+                write_json(out, element);
             }
-            owned
+            out.push(b']');
         }
         Kind::Object => {
-            let mut owned = serde_json::Value::Object(serde_json::Map::new());
-            if let serde_json::Value::Object(members) = &mut owned {
-                value.members(|key, member| {
-                    members.insert(String::from(&*key), bedrock_owned_json(member));
-                });
-            }
-            owned
+            out.push(b'{');
+            let mut first = true;
+            value.members(|key, member| {
+                if !first {
+                    out.push(b',');
+                }
+                first = false;
+                wire::put_str(out, &key);
+                out.push(b':');
+                write_json(out, member);
+            });
+            out.push(b'}');
         }
     }
+}
+
+/// `text` (JSON, from [`write_json`]) as the IR keeps pass-through JSON; `null` when it is not a
+/// document.
+fn captured(text: &[u8]) -> crate::codec::ir::IrJson {
+    wire::document(text)
+        .ok()
+        .and_then(|document| {
+            crate::codec::json::RawJson::capture(document, &mut wire::Scratch::default())
+        })
+        .map_or_else(
+            crate::codec::ir::IrJson::default,
+            crate::codec::ir::IrJson::from_raw,
+        )
+}
+
+/// A retained JSON subtree in its final IR slot; request structure is read in place.
+fn owned_json<'a, J: crate::codec::ir::JsonBridge<'a>>(value: J) -> crate::codec::ir::IrJson {
+    value
+        .capture_json(&mut wire::Scratch::default())
+        .map_or_else(
+            crate::codec::ir::IrJson::default,
+            crate::codec::ir::IrJson::from_raw,
+        )
+}
+
+/// `{"format": format, key: member}` (`{}` when the member is absent) for a vendor image source.
+fn vendor_json<'a, J: wire::Json<'a>>(
+    format: &str,
+    key: &str,
+    member: Option<J>,
+) -> crate::codec::ir::IrJson {
+    let mut text = Vec::new();
+    let mut object = wire::Obj::open(&mut text);
+    object.str(keys::FORMAT, format);
+    if let Some(out) = object.key(key) {
+        match member {
+            Some(member) => write_json(out, member),
+            None => out.extend_from_slice(b"{}"),
+        }
+    }
+    object.close();
+    captured(&text)
 }
 
 /// Read a Converse `reasoningContent` block into an IR `Thinking`, or `None` when it carries
@@ -771,7 +821,9 @@ const VENDOR_NAME: &str = "bedrock";
 
 /// A Converse `searchResult` block (`{source, title, content: [{text}], citations: {enabled}}`) to
 /// the search-result slot (`IrBlock::search_result`), shared with Anthropic `search_result`.
-fn read_bedrock_search_result<'a, J: wire::Json<'a>>(sr: J) -> crate::codec::ir::IrBlock {
+fn read_bedrock_search_result<'a, J: crate::codec::ir::JsonBridge<'a>>(
+    sr: J,
+) -> crate::codec::ir::IrBlock {
     let source = sr
         .member(keys::SOURCE)
         .and_then(wire::Json::text)
@@ -790,7 +842,8 @@ fn read_bedrock_search_result<'a, J: wire::Json<'a>>(sr: J) -> crate::codec::ir:
         source.as_ref(),
         title.as_ref(),
         parts,
-        sr.member(keys::CITATIONS).map(bedrock_owned_json),
+        sr.member(keys::CITATIONS)
+            .map(|c| owned_json(c).into_tree()),
         None,
     )
 }
@@ -844,10 +897,7 @@ fn bedrock_media_block<'a, J: wire::Json<'a>>(
 
             None => crate::codec::ir::IrImageSource::Vendor {
                 vendor: VENDOR_NAME,
-                value: serde_json::json!({
-                    (keys::FORMAT): format,
-                    (keys::SOURCE): source.map(bedrock_owned_json).unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new())),
-                }).into(),
+                value: vendor_json(&format, keys::SOURCE, source),
             },
         },
     };
@@ -1334,11 +1384,7 @@ fn read_bedrock_image_block<'a, J: wire::Json<'a>>(image: J) -> Option<crate::co
             return Some(crate::codec::ir::IrBlock::Image {
                 source: crate::codec::ir::IrImageSource::Vendor {
                     vendor: VENDOR_NAME,
-                    value: serde_json::json!({
-                        (keys::FORMAT): format_str,
-                        (S3_LOCATION): bedrock_owned_json(s3_location),
-                    })
-                    .into(),
+                    value: vendor_json(&format_str, S3_LOCATION, Some(s3_location)),
                 },
                 cache_control: None,
                 detail: None,
