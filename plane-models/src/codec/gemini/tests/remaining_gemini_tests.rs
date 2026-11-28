@@ -602,7 +602,7 @@ fn regenerating_native_generation_config_keeps_only_the_projected_schema_field()
                 "contents":[{"role":"user","parts":[{"text":"hello"}]}], "generationConfig":config,
             }))
             .unwrap();
-        let wire = GeminiWriter.write_request(crate::codec::test_host::HOST, &request);
+        let wire = GeminiWriter::new().write_request(crate::codec::test_host::HOST, &request);
         let written = &wire["generationConfig"];
         assert!(written.get(wanted).is_some());
         assert!(written.get(other).is_none());
@@ -1277,7 +1277,7 @@ fn crossing_span_is_local_to_each_responses_part_and_round_trips_to_one_native_s
     let ir = GeminiReader
         .read_response_body(crate::codec::test_host::HOST, &bytes)
         .unwrap();
-    let native = GeminiWriter.write_response(crate::codec::test_host::HOST, &ir);
+    let native = GeminiWriter::new().write_response(crate::codec::test_host::HOST, &ir);
     assert_eq!(
         native.pointer("/candidates/0/citationMetadata/citationSources"),
         candidate.pointer("/citationMetadata/citationSources")

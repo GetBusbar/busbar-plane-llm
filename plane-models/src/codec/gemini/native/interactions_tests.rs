@@ -345,7 +345,7 @@ fn native_operation_table_preserves_retrieval_identity() {
         Ok(Operation::Get {
             id: "abc".into(),
             stream: true,
-            last_event_id: Some("evt-1".into())
+            last_event_id: Some(Box::new("evt-1".into()))
         })
     );
     assert_eq!(

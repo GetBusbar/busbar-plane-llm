@@ -35,6 +35,11 @@ pub fn put_str(out: &mut Vec<u8>, text: &str) {
     push_string(out, text.bytes());
 }
 
+/// The pieces of one text, end to end, as one JSON string (no joined copy is made).
+pub fn put_str_parts(out: &mut Vec<u8>, parts: &[&str]) {
+    push_string(out, parts.iter().flat_map(|part| part.bytes()));
+}
+
 /// A caller's string, re-spelled as the tree wrote it (decoded, then escaped as `put_str` does).
 #[cfg(test)]
 pub fn put_text(out: &mut Vec<u8>, text: Str<'_>) {

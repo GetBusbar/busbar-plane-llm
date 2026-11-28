@@ -543,7 +543,7 @@ mod tests {
         let operation = Operation::Get {
             id: "run-1".into(),
             stream: true,
-            last_event_id: Some("opaque/+= token".into()),
+            last_event_id: Some(Box::new("opaque/+= token".into())),
         };
         let request =
             prepare_stored(&shaping().lanes["entry"], &opt_in(), &binding(), &operation).unwrap();
@@ -561,7 +561,7 @@ mod tests {
         let invalid = Operation::Get {
             id: "run-1".into(),
             stream: false,
-            last_event_id: Some("evt-1".into()),
+            last_event_id: Some(Box::new("evt-1".into())),
         };
         assert!(
             prepare_stored(&shaping().lanes["entry"], &opt_in(), &binding(), &invalid).is_err()

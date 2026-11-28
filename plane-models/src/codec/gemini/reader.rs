@@ -5,20 +5,44 @@ const INITIAL_THINKING_INDEX: usize = 0;
 /// result in); read across to another dialect that envelope is the result itself, so a lone
 /// `output` member reads as its value: a string as its text, a number, boolean or array as its
 /// JSON. Any other response (several members, an object or null `output`, an `error`) reads as its
-/// own JSON text, as before; the writer reads that text back as the same object.
-fn function_response_text(response: &serde_json::Value) -> String {
-    let text = |value: &serde_json::Value| {
-        crate::codec::json::legacy::to_string(value).unwrap_or_else(|_| "unknown".to_string())
+/// own JSON text, as before; the writer reads that text back as the same object. An absent
+/// response reads as `null`.
+fn function_response_text(
+    response: Option<crate::codec::wire::Raw<'_>>,
+    scratch: &mut crate::codec::wire::Scratch,
+) -> String {
+    use crate::codec::json::legacy;
+    use crate::codec::wire::Raw;
+    // The JSON text as the shared tree wrote it (its spelling of numbers), until F4.
+    let text = |value: Raw<'_>| legacy::to_string(&legacy::tree(value)).unwrap_or_default();
+    let Some(response) = response else {
+        return text(Raw::new(b"null"));
     };
-    let lone_output = response
-        .as_object()
-        .filter(|members| members.len() == 1)
-        .and_then(|members| members.get(keys::OUTPUT));
-    match lone_output {
-        Some(serde_json::Value::String(result)) => result.clone(),
+    let mut members = 0usize;
+    let mut output = None;
+    response.each_member(scratch, |key, value, _| {
+        members += 1;
+        if key.is(keys::OUTPUT) {
+            output = Some(value);
+        }
+        true
+    });
+    match output.filter(|_| members == 1) {
+        Some(result) if result.is_string() => result
+            .str()
+            .map(crate::codec::wire::Str::decode)
+            .unwrap_or_default(),
         Some(result) if !result.is_object() && !result.is_null() => text(result),
         _ => text(response),
     }
+}
+
+/// The native call id on a `functionCall` / `functionResponse` object read in place (IR audit
+/// GEM-08): its `id` when that is a non-empty string.
+fn gemini_wire_call_id(obj: crate::codec::wire::Raw<'_>) -> Option<crate::codec::wire::Str<'_>> {
+    obj.member(keys::ID)
+        .and_then(crate::codec::wire::Raw::str)
+        .filter(|id| !id.is_empty())
 }
 
 use crate::codec::ir::{IrBlockOrigin, IrBlockOrigins, IrBlockSource};
@@ -137,27 +161,26 @@ impl ProtocolReader for GeminiReader {
         let provider_code = code
             .and_then(|c| {
                 c.as_u64()
-                    .map(|n| n.to_string())
+                    .map(crate::codec::cold::refusal)
                     .or_else(|| c.str().map(Str::decode))
             })
             .or_else(|| grpc_status.map(Str::decode));
 
         let structured_type = grpc_status.map(Str::decode);
 
-        // TODO(cold): a 400/413 body is lowercased once to name a context-length refusal.
+        // A 400/413 body is searched once, ASCII case folded, to name a context-length refusal.
         let provider_code = {
             let st = status.as_u16();
             if st == 400 || st == 413 {
-                let lower = String::from_utf8_lossy(body).to_lowercase();
-                if lower.contains("input is longer than the maximum number of tokens")
-                    || (lower.contains(keys::MAXIMUM_TOKENS) && lower.contains(keys::REQUESTED))
-                    || (lower.contains("token count")
-                        && (lower.contains("exceeds") || lower.contains("exceed"))
-                        && lower.contains("maximum"))
-                    || (lower.contains("exceeds the maximum")
-                        && (lower.contains(keys::TOKEN) || lower.contains("context")))
+                let has = |needle: &str| contains_ignore_ascii_case(body, needle);
+                if has("input is longer than the maximum number of tokens")
+                    || (has(keys::MAXIMUM_TOKENS) && has(keys::REQUESTED))
+                    || (has("token count") && (has("exceeds") || has("exceed")) && has("maximum"))
+                    || (has("exceeds the maximum") && (has(keys::TOKEN) || has("context")))
                 {
-                    Some(crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH.to_string())
+                    Some(crate::codec::cold::refusal(
+                        crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH,
+                    ))
                 } else {
                     provider_code
                 }
@@ -193,7 +216,7 @@ impl ProtocolReader for GeminiReader {
                     | Some(GRPC_UNAUTHENTICATED)
             );
             if has_api_key_invalid_reason || (status_is_auth_shaped && api_key_message) {
-                (401u16, Some(keys::AUTH_WORD.to_string()))
+                (401u16, Some(crate::codec::cold::refusal(keys::AUTH_WORD)))
             } else {
                 (status.as_u16(), provider_code)
             }
@@ -290,7 +313,7 @@ impl ProtocolReader for GeminiReader {
         if let Some(block_reason) = block_reason {
             close_open_blocks(state, &mut out);
             out.push(IrStreamEvent::MessageDelta {
-                stop_reason: Some(prompt_block_stop_reason(block_reason)),
+                stop_reason: Some(prompt_block_stop_reason(&block_reason)),
                 stop_sequence: None,
                 usage: state.gemini_usage.terminal_usage(),
                 stop_detail: None,
@@ -867,8 +890,7 @@ fn tool_input_of_args(
 /// strings the caller wrote. The members the shared (serde) carry, tool and slot readers still take
 /// are handed to them as a tree (`legacy::tree`, a bridge #13 F4 deletes).
 fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError> {
-    use crate::codec::json::legacy;
-    use crate::codec::wire::Json as _;
+    use crate::codec::json::{legacy, RawJson};
     if !doc.is_object() {
         return Err(ir_parse_error());
     }
@@ -892,16 +914,18 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
 
     let mut call_ledger = GeminiCallLedger::default();
 
-    if let Some(sys_instr) = obj.get(FIELD_SYSTEM_INSTRUCTION) {
-        if let Some(parts_arr) = sys_instr.get(FIELD_PARTS).and_then(|p| p.as_array()) {
-            for part in parts_arr {
-                if let Some(text_val) = part.get(keys::TEXT).and_then(|t| t.as_str()) {
-                    system_blocks.push(crate::codec::ir::IrBlock::text(text_val.to_string()));
-                    block_origins
-                        .system
-                        .push(IrBlockOrigin::at(&SYSTEM_PART_SOURCE));
-                }
-            }
+    for part in doc
+        .member(FIELD_SYSTEM_INSTRUCTION)
+        .and_then(|instruction| instruction.member(FIELD_PARTS))
+        .filter(|parts| parts.is_array())
+        .into_iter()
+        .flat_map(Raw::elems)
+    {
+        if let Some(text) = part.member(keys::TEXT).and_then(Raw::str) {
+            system_blocks.push(crate::codec::ir::IrBlock::text(text.decode()));
+            block_origins
+                .system
+                .push(IrBlockOrigin::at(&SYSTEM_PART_SOURCE));
         }
     }
 
@@ -911,11 +935,13 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
             return Err(ir_parse_error());
         }
         for (turn, content_val) in contents_val.elems().enumerate() {
-            let role_text = content_val.member(keys::ROLE).and_then(|r| r.text());
-            let role = match role_text.as_deref().unwrap_or("") {
-                keys::USER | "" => crate::codec::ir::IrRole::User,
-                keys::MODEL => crate::codec::ir::IrRole::Assistant,
-                _ => return Err(ir_parse_error()),
+            let role = match content_val.member(keys::ROLE).and_then(Raw::str) {
+                None => crate::codec::ir::IrRole::User,
+                Some(role) if role.is(keys::USER) || role.is_empty() => {
+                    crate::codec::ir::IrRole::User
+                }
+                Some(role) if role.is(keys::MODEL) => crate::codec::ir::IrRole::Assistant,
+                Some(_) => return Err(ir_parse_error()),
             };
 
             let mut msg_content = Vec::new();
@@ -929,13 +955,13 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                 if part.member(FIELD_THOUGHT).and_then(Raw::as_bool) == Some(true) {
                     let text = part
                         .member(keys::TEXT)
-                        .and_then(|t| t.text())
-                        .map(std::borrow::Cow::into_owned)
+                        .and_then(Raw::str)
+                        .map(Str::decode)
                         .unwrap_or_default();
                     let signature = part
                         .member(FIELD_THOUGHT_SIGNATURE)
-                        .and_then(|s| s.text())
-                        .map(std::borrow::Cow::into_owned);
+                        .and_then(Raw::str)
+                        .map(Str::decode);
 
                     let (signature, signature_origin) =
                         crate::codec::ir::sig_envelope::read_carried_opt(signature, None);
@@ -948,29 +974,29 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                         signature_origin,
                     });
                     msg_origins.push(IrBlockOrigin::at(&REQUEST_PART_SOURCE));
-                } else if let Some(text_val) = part.member(keys::TEXT).and_then(|t| t.text()) {
-                    msg_content.push(crate::codec::ir::IrBlock::text(text_val.into_owned()));
+                } else if let Some(text_val) = part.member(keys::TEXT).and_then(Raw::str) {
+                    msg_content.push(crate::codec::ir::IrBlock::text(text_val.decode()));
                     msg_origins.push(IrBlockOrigin::at(&REQUEST_PART_SOURCE));
                 } else if let Some(func_call) = part.member(FIELD_FUNCTION_CALL) {
                     let name = func_call
                         .member(keys::NAME)
-                        .and_then(|n| n.text())
-                        .map(std::borrow::Cow::into_owned)
+                        .and_then(Raw::str)
+                        .map(Str::decode)
                         .unwrap_or_default();
 
                     let args = tool_input_of_args(func_call.member(FIELD_ARGS), &mut scratch);
 
-                    let id = gemini_call_id(func_call)
-                        .map(std::borrow::Cow::into_owned)
+                    let id = gemini_wire_call_id(func_call)
+                        .map(Str::decode)
                         .unwrap_or_else(|| synth_tool_call_id(tool_call_index, &name, ""));
                     tool_call_index += 1;
                     call_ledger.record_call(&id, &name, turn);
 
                     let thought_signature = part
                         .member(FIELD_THOUGHT_SIGNATURE)
-                        .and_then(|s| s.text())
+                        .and_then(Raw::str)
                         .filter(|s| !s.is_empty())
-                        .map(std::borrow::Cow::into_owned);
+                        .map(Str::decode);
                     msg_content.push(crate::codec::ir::IrBlock::ToolUse {
                         id,
                         name,
@@ -982,21 +1008,19 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                 } else if let Some(func_resp) = part.member(FIELD_FUNCTION_RESPONSE) {
                     let name = func_resp
                         .member(keys::NAME)
-                        .and_then(|n| n.text())
-                        .map(std::borrow::Cow::into_owned)
+                        .and_then(Raw::str)
+                        .map(Str::decode)
                         .unwrap_or_default();
                     let response = func_resp.member(keys::RESPONSE);
-                    // The shared tree of the response until F4: its text and error test read it.
-                    let response_val = response.map_or(serde_json::Value::Null, legacy::tree);
-
-                    let response_text = function_response_text(&response_val);
+                    let response_text = function_response_text(response, &mut scratch);
 
                     let tool_use_id =
                         call_ledger.pair_response(gemini_call_id(func_resp).as_deref(), &name);
 
-                    let is_error = response_val.as_object().is_some_and(|o| {
-                        o.get(keys::ERROR_WORD).is_some_and(|e| !e.is_null())
-                            && !o.contains_key(keys::OUTPUT)
+                    let is_error = response.is_some_and(|o| {
+                        o.is_object()
+                            && o.member(keys::ERROR_WORD).is_some_and(|e| !e.is_null())
+                            && o.member(keys::OUTPUT).is_none()
                     });
                     let mut content = vec![crate::codec::ir::IrBlock::text(response_text)];
                     let response_origin = if response.is_some() {
@@ -1042,73 +1066,64 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
 
     let mut tools: Vec<crate::codec::ir::IrTool> = Vec::new();
     let mut hosted_tools: Vec<crate::codec::ir::IrHostedTool> = Vec::new();
-    if let Some(tools_arr) = obj.get(keys::TOOLS).and_then(|t| t.as_array()) {
-        for tool_val in tools_arr {
-            if let Some(func_decls) = tool_val
-                .get(FIELD_FUNCTION_DECLARATIONS)
-                .and_then(|f| f.as_array())
-            {
-                for func_decl in func_decls {
-                    let name = func_decl
-                        .get(keys::NAME)
-                        .and_then(|n| n.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let description = func_decl
-                        .get(keys::DESCRIPTION)
-                        .and_then(|d| d.as_str().map(String::from));
-
-                    let parameters = func_decl
-                        .get("parametersJsonSchema")
-                        .cloned()
-                        .or_else(|| {
-                            func_decl
-                                .get(keys::PARAMETERS)
-                                .map(gemini_openapi_schema_to_json_schema)
-                        })
-                        .unwrap_or(serde_json::Value::Null);
-
-                    tools.push(crate::codec::ir::IrTool {
-                        name,
-                        description,
-                        input_schema: parameters.into(),
-                        cache_control: None,
-                        hosted: None,
-                        strict: None,
-                    });
+    for tool_val in doc
+        .member(keys::TOOLS)
+        .filter(|tools| tools.is_array())
+        .into_iter()
+        .flat_map(Raw::elems)
+    {
+        for func_decl in tool_val
+            .member(FIELD_FUNCTION_DECLARATIONS)
+            .filter(|decls| decls.is_array())
+            .into_iter()
+            .flat_map(Raw::elems)
+        {
+            let [name, description, json_schema, parameters] = func_decl.pick([
+                keys::NAME,
+                keys::DESCRIPTION,
+                "parametersJsonSchema",
+                keys::PARAMETERS,
+            ]);
+            let input_schema = match (json_schema, parameters) {
+                (Some(schema), _) => RawJson::capture(schema, &mut scratch),
+                (None, Some(parameters)) => {
+                    read_gemini_openapi_schema(parameters, &mut scratch, RawJson::capture)
                 }
+                (None, None) => None,
             }
-
-            let (typed, raw) = read_gemini_hosted_tools(tool_val);
-            hosted_tools.extend(typed);
-            tools.extend(raw);
+            .unwrap_or_else(RawJson::null);
+            tools.push(crate::codec::ir::IrTool {
+                name: name.and_then(Raw::str).map(Str::decode).unwrap_or_default(),
+                description: description.and_then(Raw::str).map(Str::decode),
+                input_schema,
+                cache_control: None,
+                hosted: None,
+                strict: None,
+            });
         }
+        read_gemini_hosted_tools(tool_val, &mut scratch, &mut hosted_tools, &mut tools);
     }
 
-    let max_tokens = obj
-        .get(FIELD_GENERATION_CONFIG)
-        .and_then(|gc| gc.get(FIELD_MAX_OUTPUT_TOKENS))
-        .and_then(|v| v.as_i64())
+    let gen_config = doc.member(FIELD_GENERATION_CONFIG);
+    let max_tokens = gen_config
+        .and_then(|gc| gc.member(FIELD_MAX_OUTPUT_TOKENS))
+        .and_then(Raw::as_i64)
         .filter(|&v| v > 0)
         .and_then(|v| u32::try_from(v).ok());
 
-    let response_format = read_gemini_response_format(obj.get(FIELD_GENERATION_CONFIG));
+    let response_format = read_gemini_response_format(gen_config, &mut scratch);
 
-    let logprobs = obj
-        .get(FIELD_GENERATION_CONFIG)
-        .and_then(|gc| gc.get(FIELD_RESPONSE_LOGPROBS))
-        .and_then(|v| v.as_bool());
-    let top_logprobs = obj
-        .get(FIELD_GENERATION_CONFIG)
-        .and_then(|gc| gc.get(keys::LOGPROBS))
-        .and_then(|v| v.as_u64())
+    let logprobs = gen_config
+        .and_then(|gc| gc.member(FIELD_RESPONSE_LOGPROBS))
+        .and_then(Raw::as_bool);
+    let top_logprobs = gen_config
+        .and_then(|gc| gc.member(keys::LOGPROBS))
+        .and_then(Raw::as_u64)
         .and_then(|v| u32::try_from(v).ok());
 
-    let thinking_config = obj
-        .get(FIELD_GENERATION_CONFIG)
-        .and_then(|gc| gc.get(FIELD_THINKING_CONFIG));
+    let thinking_config = gen_config.and_then(|gc| gc.member(FIELD_THINKING_CONFIG));
     let reasoning = match thinking_config
-        .and_then(|tc| tc.get(FIELD_THINKING_BUDGET))
+        .and_then(|tc| tc.member(FIELD_THINKING_BUDGET))
         .filter(|b| !b.is_null())
     {
         Some(budget) => match read_gemini_thinking_budget(budget).ok_or_else(ir_parse_error)? {
@@ -1119,15 +1134,17 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
         },
 
         None => thinking_config
-            .and_then(|tc| tc.get("thinkingLevel"))
-            .and_then(|v| v.as_str())
-            .and_then(read_gemini_thinking_level),
+            .and_then(|tc| tc.member("thinkingLevel"))
+            .and_then(Raw::str)
+            .and_then(|level| short_text(level, read_gemini_thinking_level))
+            .flatten(),
     };
-    let stream = obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let stream = doc.member("stream").and_then(Raw::as_bool).unwrap_or(false);
 
-    let tool_choice = read_gemini_tool_choice(obj.get(keys::TOOL_CONFIG));
+    let tool_config = doc.member(keys::TOOL_CONFIG);
+    let tool_choice = read_gemini_tool_choice(tool_config);
 
-    let allowed_tools = read_gemini_allowed_tools(obj.get(keys::TOOL_CONFIG));
+    let allowed_tools = read_gemini_allowed_tools(tool_config);
 
     if let Some(model_val) = obj.get(keys::MODEL) {
         extra.insert(keys::MODEL.to_string(), model_val.clone());
@@ -1135,6 +1152,7 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
 
     crate::codec::carry::keep_unmodelled(super::map::REQUEST, obj, &mut extra);
 
+    let metadata = read_gemini_labels(doc.member(FIELD_LABELS), &mut scratch);
     let mut ir = crate::codec::ir::IrRequest {
         block_origins,
         reasoning,
@@ -1149,11 +1167,11 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
         response_format,
         extra,
 
-        metadata: read_gemini_labels(obj.get(FIELD_LABELS)),
+        metadata,
         allowed_tools,
         hosted_tools,
 
-        output_modalities: read_gemini_response_modalities(obj.get(FIELD_GENERATION_CONFIG)),
+        output_modalities: read_gemini_response_modalities(gen_config),
         ..Default::default()
     };
     crate::codec::carry::read_fields(super::map::REQUEST, obj, &mut ir);
@@ -1212,14 +1230,14 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
                 logprobs: Vec::new(),
                 role: crate::codec::ir::IrRole::Assistant,
                 content: Vec::new(),
-                stop_reason: Some(prompt_block_stop_reason(block_reason)),
+                stop_reason: Some(prompt_block_stop_reason(&block_reason)),
                 usage,
                 model,
                 id,
                 created: None,
                 system_fingerprint: None,
                 stop_sequence: None,
-                safety: super::read_safety_ratings(&body, &serde_json::Value::Null),
+                safety: super::read_safety_ratings(&body, None),
 
                 request_echo: None,
                 stop_detail: None,
@@ -1387,10 +1405,19 @@ fn read_response_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrResponse, IrErr
             .and_then(gemini_rfc3339_to_epoch),
         system_fingerprint: None,
         stop_sequence: None,
-        safety: super::read_safety_ratings(&body, &candidate_tree),
+        safety: super::read_safety_ratings(&body, Some(&candidate_tree)),
 
         request_echo: None,
         stop_detail: None,
         ..Default::default()
     })
+}
+
+/// Whether `needle` (lower-case ASCII) occurs in `body`, ASCII letters compared without case.
+fn contains_ignore_ascii_case(body: &[u8], needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    !needle.is_empty()
+        && body
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
 }

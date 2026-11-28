@@ -31,6 +31,9 @@ const SHIM_KEY_COUNT: usize = shim_key_count();
 /// compile time so the strip does not walk the dialect table per body.
 const SHIM_KEYS: [&str; SHIM_KEY_COUNT] = shim_keys();
 
+/// [`SHIM_KEYS`] for a writer that writes the shaped body itself and never writes these members.
+pub(crate) const ROUTER_SHIM_KEYS: &[&str] = &SHIM_KEYS;
+
 const fn shim_key_count() -> usize {
     let dialects = crate::codec::DIALECTS;
     let (mut i, mut n) = (0, 0);

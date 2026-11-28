@@ -56,7 +56,7 @@ pub enum Operation {
         /// Stream selection.
         stream: bool,
         /// Opaque provider event cursor; never an accounting revision.
-        last_event_id: Option<Inline<MAX_CURSOR>>,
+        last_event_id: Option<Box<Inline<MAX_CURSOR>>>,
     },
     /// Request cancellation; authoritative incurred usage can still settle afterwards.
     Cancel {
@@ -303,7 +303,7 @@ pub fn operation(method: &str, target: &str) -> Result<Operation, &'static str> 
                         })
                     }
                     "last_event_id" if event.is_none() => {
-                        event = Some(decode_cursor(value)?);
+                        event = Some(Box::new(decode_cursor(value)?));
                     }
                     _ => return Err("unsupported or repeated query parameter"),
                 }
@@ -565,7 +565,8 @@ fn normalize_inner(
         integer_value(total)?;
     }
     // The host stores the SHA-256 of this preimage. The account and id are already bounded.
-    let key = serde_json::to_vec(&(binding.account_namespace.as_str(), id.as_ref()))
+    let mut key = Vec::new();
+    serde_json::to_writer(&mut key, &(binding.account_namespace.as_str(), id.as_ref()))
         .map_err(|_| "cannot encode economic event identity")?;
     let mut observations = Vec::new();
     for (component, class, amount) in [
@@ -611,12 +612,19 @@ fn component_observation(
         return Err("invalid usage observation");
     }
     Ok(Observation {
-        event_key: key.to_vec(),
-        component: component.as_bytes().to_vec(),
+        event_key: owned_bytes(key),
+        component: owned_bytes(component.as_bytes()),
         counts: BTreeMap::from([(class, count)]),
         revision: None,
-        evidence: evidence.to_vec(),
+        evidence: owned_bytes(evidence),
     })
+}
+
+/// The bytes an observation owns (it outlives the request it is read from).
+fn owned_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut owned = Vec::with_capacity(bytes.len());
+    owned.extend_from_slice(bytes);
+    owned
 }
 
 fn integer(usage: Node<'_>, field: &str) -> Result<Count, &'static str> {
