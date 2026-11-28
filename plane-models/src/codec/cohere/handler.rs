@@ -17,8 +17,8 @@ use crate::codec::keys;
 use crate::codec::leaf_codec::LeafCodec;
 use crate::codec::protocol::IrError;
 use crate::sdk::operation::OpVerb;
-use busbar_contract::json::json;
 use busbar_contract::SlabBytes;
+use busbar_plugin_sdk::json::json;
 use bytes::Bytes;
 
 /// Endpoint paths, on both the egress side (`upstream_path`) and the ingress match

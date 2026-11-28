@@ -7,7 +7,7 @@ mod recorded_refusals;
 fn captured_plane(
     plugins: &busbar_kernel::config::PluginsCfg,
 ) -> busbar_plugin_loader::adapters::plane::PlaneDescribe {
-    use busbar_plugin_abi::records::{Records, Reply, Writer as _};
+    use busbar_plugin_sdk::records::{Records, Reply, Writer as _};
 
     let described = crate::root::min3_boot::fixture::described(plugins, "busbar-plane-models")
         .expect("the actual admitted LLM image declares its vocabulary");

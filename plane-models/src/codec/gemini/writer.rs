@@ -879,7 +879,7 @@ impl ProtocolWriter for GeminiWriter {
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         resp: &crate::codec::ir::IrResponse,
-    ) -> Result<Option<busbar_contract::json::Value>, crate::codec::protocol::IrError> {
+    ) -> Result<Option<busbar_plugin_sdk::json::Value>, crate::codec::protocol::IrError> {
         let mut out = Vec::new();
         write_response_json(host, resp, &mut out);
         Ok(crate::codec::json::parse(&out).ok())
@@ -1278,7 +1278,7 @@ fn gemini_usage_metadata(
         (_, true) => serde_json::Value::Null,
         (Some(exact), false) => {
             use crate::codec::usage_count::exact_class;
-            use busbar_contract::Count;
+            use busbar_plugin_sdk::count::Count;
 
             let input = exact_class(exact, "input").unwrap_or(Count::ZERO);
             Count::total(
@@ -1406,7 +1406,7 @@ fn gemini_output_split(usage: &crate::codec::ir::IrUsage) -> (serde_json::Value,
             None if full.is_null() => Some(full.clone()),
             None => None,
             Some(output) => {
-                let reasoning = busbar_contract::Count::from(reasoning);
+                let reasoning = busbar_plugin_sdk::count::Count::from(reasoning);
                 if reasoning <= output {
                     output
                         .checked_sub(reasoning)

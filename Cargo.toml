@@ -59,10 +59,10 @@ large_futures = "deny"
 
 [workspace.dependencies]
 agui-sdk = { version = "=0.9.1", default-features = false }
-busbar-contract = { git = "https://github.com/GetBusbar/busbar.git", rev = "be8e601f1615478d244b77fd443116aee9ba904d" }
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar.git", rev = "be8e601f1615478d244b77fd443116aee9ba904d" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar.git", rev = "be8e601f1615478d244b77fd443116aee9ba904d" }
-busbar-ports = { git = "https://github.com/GetBusbar/busbar.git", rev = "be8e601f1615478d244b77fd443116aee9ba904d" }
+busbar-contract = { git = "https://github.com/GetBusbar/busbar.git", rev = "9a6066484b3474e3d2de78b5f8ed86a22bc7cc7e" }
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "9a6066484b3474e3d2de78b5f8ed86a22bc7cc7e", version = "=1.6.0-rc.2" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar.git", rev = "9a6066484b3474e3d2de78b5f8ed86a22bc7cc7e" }
+busbar-ports = { git = "https://github.com/GetBusbar/busbar.git", rev = "9a6066484b3474e3d2de78b5f8ed86a22bc7cc7e" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -141,7 +141,7 @@ url = "2"
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std", "ring"] }
 webpki-roots = "1"
 zeroize = "1"
-"busbar-kernel" = { "default-features" = false, "git" = "https://github.com/GetBusbar/busbar.git", "rev" = "be8e601f1615478d244b77fd443116aee9ba904d" }
+"busbar-kernel" = { "default-features" = false, "git" = "https://github.com/GetBusbar/busbar.git", "rev" = "a4891fe540ebb1e7ab2341083ae4629b65644eea" }
 "metrics-exporter-prometheus" = { "default-features" = false, "version" = "0.18.3" }
 "serde_yaml" = { "package" = "serde_yaml_ng", "version" = "0.10" }
 "tikv-jemalloc-ctl" = "0.6"
@@ -168,7 +168,7 @@ ulid = "1"
 
 # The one crypto backend: core's busbar-crypto names it by its github rev; the pinned core's own crates/busbar-crypto-backend replaces it (as core's root patch does).
 [patch.'https://github.com/GetBusbar/busbar']
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "be8e601f1615478d244b77fd443116aee9ba904d", version = "=1.6.0" }
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "9a6066484b3474e3d2de78b5f8ed86a22bc7cc7e", version = "=1.6.0" }
 
 [patch.crates-io]
 # Aligned with busbar core root [patch.crates-io] at the pin cd197d58219f573fa55505d22ccc37a435809ea0, the rows this
@@ -190,4 +190,4 @@ sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef
 # row heal does not render, so this workspace takes that crate from core's tree at the core commit (plugin-checks
 # check 3: a path patch resolves from core at the pin's tree). No published dimpl carries the change (0.9.0 newest).
 # Drop when heal renders core's dimpl row in the block above (a second key fails the manifest) or a release has it.
-dimpl = { git = "https://github.com/GetBusbar/busbar.git", rev = "be8e601f1615478d244b77fd443116aee9ba904d" }
+dimpl = { git = "https://github.com/GetBusbar/busbar.git", rev = "9a6066484b3474e3d2de78b5f8ed86a22bc7cc7e" }

@@ -5,7 +5,7 @@ use crate::codec::protocol::{
     APPLICATION_JSON, KIND_API_ERROR, KIND_INSUFFICIENT_QUOTA, KIND_INVALID_REQUEST,
     KIND_NOT_FOUND, KIND_OVERLOADED, KIND_PERMISSION, KIND_RATE_LIMIT, KIND_REQUEST_TOO_LARGE,
 };
-use busbar_plugin_abi::fail::refused;
+use busbar_plugin_sdk::fail::refused;
 use serde::Serialize;
 
 use super::decl;

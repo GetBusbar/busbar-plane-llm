@@ -8,7 +8,7 @@
 //! plane states the count it read; the price comes only from the operator's rate (LEDGER-PLANE-DECIDES).
 
 use super::super::proto_codec::Protocol;
-use busbar_contract::Count;
+use busbar_plugin_sdk::count::Count;
 use std::collections::BTreeMap;
 
 /// The recorded Vertex grounding turn: prompt 18, candidates 89 + thoughts 83, tool-use 32, total 222.

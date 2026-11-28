@@ -1,6 +1,6 @@
 use crate::codec::ir::route_record::Admission;
 use crate::codec::ir::surface::*;
-use busbar_plugin_abi::plane;
+use busbar_plugin_sdk::plane;
 
 pub(crate) const RESPONSES: Route = data(id::RESPONSES, POST, "/v1/responses");
 

@@ -6,7 +6,7 @@
 //! `*` as a prefix; at most 64), and never a credential carrier. A plane that states none is lent none.
 //! Read from the describe the loader admitted, the bytes core sees. Driven through the SDK's safe test host.
 
-use busbar_plugin_abi::plane::{self, tag};
+use busbar_plugin_sdk::plane::{self, tag};
 use busbar_plugin_test::fake_needs::FakeNeeds;
 use busbar_plugin_test::suites::harness::Harness;
 

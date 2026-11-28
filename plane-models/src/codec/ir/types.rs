@@ -1216,7 +1216,7 @@ pub enum StatedTokenTotal {
     #[default]
     Absent,
     Known {
-        count: busbar_contract::Count,
+        count: busbar_plugin_sdk::count::Count,
         identity: &'static str,
         reconcile: bool,
     },
@@ -1250,7 +1250,7 @@ pub enum OpenAiPromptReport {
     #[default]
     Unrelated,
     Sparse,
-    Inclusive(Option<busbar_contract::Count>),
+    Inclusive(Option<busbar_plugin_sdk::count::Count>),
 }
 
 impl OpenAiPromptReport {
@@ -1264,7 +1264,7 @@ impl OpenAiPromptReport {
 pub(crate) enum OpenAiCacheRead {
     #[default]
     Omitted,
-    Known(busbar_contract::Count),
+    Known(busbar_plugin_sdk::count::Count),
     Refused,
 }
 
@@ -1273,11 +1273,11 @@ pub(crate) enum OpenAiCacheRead {
 pub(crate) enum OpenAiCacheWrites {
     #[default]
     Omitted,
-    Aggregate(busbar_contract::Count),
+    Aggregate(busbar_plugin_sdk::count::Count),
     Ttl {
-        aggregate: busbar_contract::Count,
-        ttl_30m: busbar_contract::Count,
-        ttl_12h: busbar_contract::Count,
+        aggregate: busbar_plugin_sdk::count::Count,
+        ttl_30m: busbar_plugin_sdk::count::Count,
+        ttl_12h: busbar_plugin_sdk::count::Count,
     },
     RefusedAggregate,
     RefusedPartition,
@@ -1322,10 +1322,10 @@ pub struct IrUsageDetail {
     pub(crate) openai_total_refusal: Option<String>,
     /// Exact additive tool prompt term (also the exact `tool_use_prompt_tokens` class), re-emitted
     /// beside the prompt on Gemini egress.
-    pub exact_tool_use_prompt_tokens: Option<busbar_contract::Count>,
+    pub exact_tool_use_prompt_tokens: Option<busbar_plugin_sdk::count::Count>,
     /// Authoritative exact billed counts. None is a legacy whole-count producer.
     /// A missing key in Some is unreported or refused; it must not use the integer fallback.
-    pub exact_counts: Option<std::collections::BTreeMap<String, busbar_contract::Count>>,
+    pub exact_counts: Option<std::collections::BTreeMap<String, busbar_plugin_sdk::count::Count>>,
     /// Reasoning tokens, a sub-bucket of `output_tokens` (never added to it). OpenAI
     /// `completion_tokens_details.reasoning_tokens`, Responses `output_tokens_details.reasoning_tokens`,
     /// Gemini `usageMetadata.thoughtsTokenCount`.
@@ -1526,7 +1526,7 @@ impl IrUsage {
         use crate::codec::wire::NumOut;
         match &self.detail.exact_counts {
             Some(exact) => {
-                let total = busbar_contract::Count::total(
+                let total = busbar_plugin_sdk::count::Count::total(
                     classes
                         .iter()
                         .filter_map(|c| crate::codec::usage_count::exact_class(exact, c)),

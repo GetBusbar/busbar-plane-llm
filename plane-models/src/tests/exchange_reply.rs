@@ -895,7 +895,7 @@ fn a_reply_judges_a_far_end_error() {
 #[test]
 fn a_judged_far_end_error_carries_the_breakers_reading_apart_from_its_verdict() {
     use crate::plane::attempt_of;
-    use busbar_plugin_abi::plane::{
+    use busbar_plugin_sdk::plane::{
         ATT_HARD, ATT_RELAY, ATT_RETRY, FC_AUTH, FC_BILLING, FC_CLIENT, FC_CONTEXT_LENGTH,
         FC_RATE_LIMIT, FC_SERVER,
     };

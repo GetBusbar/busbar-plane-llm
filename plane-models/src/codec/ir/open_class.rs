@@ -67,7 +67,7 @@ pub const UNITEMIZED_TOKENS_CLASS: &str = "unitemized_tokens";
 pub const IMAGES_CLASS: &str = "images";
 
 /// The audio duration a transcription far end reported (whisper `usage.seconds`), in whole
-/// milliseconds: the exact decimal (`busbar_contract::Count`, microsecond scale) floored to the
+/// milliseconds: the exact decimal (`busbar_plugin_sdk::count::Count`, microsecond scale) floored to the
 /// millisecond, integer only.
 pub const AUDIO_MS_CLASS: &str = "audio_ms";
 

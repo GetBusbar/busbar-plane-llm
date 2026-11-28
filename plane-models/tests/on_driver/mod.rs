@@ -9,7 +9,7 @@
 //! host crates' module paths differ by core revision. So the includer's crate root defines
 //! `mod host_seat` re-exporting, from whichever host crates it links: `FactRef`, `PortError`, `PlaneIn`,
 //! `PlaneOut`, `PlanePort`, `PlaneSession`, `TargetIn` (the plane port), `encode_refusal` (the plane refusal
-//! encoder), `FakeNeeds` and `Harness` (the safe test host). `busbar_plugin_abi` and `serde_json` are named
+//! encoder), `FakeNeeds` and `Harness` (the safe test host). `busbar_plugin_sdk` and `serde_json` are named
 //! directly. The proofs name no other host path.
 
 mod held;

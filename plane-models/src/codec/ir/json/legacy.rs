@@ -289,20 +289,20 @@ pub fn to_string<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, serd
 
 /// The contract's tree of a plane document. Core's IR-handle seam (`EgressWire::Json`,
 /// `TranslatedResponse::Json`, `IrHandle::apply_request_echo`) carries the facade's
-/// `busbar_contract::json::Value`; this plane's codecs build serde_json trees until
+/// `busbar_plugin_sdk::json::Value`; this plane's codecs build serde_json trees until
 /// busbar-plane-llm#13 moves them onto the facade. The document crosses as its own bytes, so
 /// every number keeps its lexeme and every object its key order. `None`: it does not serialize, or
 /// nests past the contract's bound.
 #[must_use]
-pub fn to_contract(value: &Value) -> Option<busbar_contract::json::Value> {
-    busbar_contract::json::parse_value(&to_vec(value).ok()?).ok()
+pub fn to_contract(value: &Value) -> Option<busbar_plugin_sdk::json::Value> {
+    busbar_plugin_sdk::json::parse_value(&to_vec(value).ok()?).ok()
 }
 
 /// This plane's tree of a contract document, read back through [`parse`] (exact numbers, the
 /// plane's nesting bound): the inverse of [`to_contract`]. `None`: it does not read.
 #[must_use]
-pub fn from_contract(value: &busbar_contract::json::Value) -> Option<Value> {
-    parse(&busbar_contract::json::to_vec(value).ok()?).ok()
+pub fn from_contract(value: &busbar_plugin_sdk::json::Value) -> Option<Value> {
+    parse(&busbar_plugin_sdk::json::to_vec(value).ok()?).ok()
 }
 
 /// A document written with every object's members in key order, whatever order its map holds them

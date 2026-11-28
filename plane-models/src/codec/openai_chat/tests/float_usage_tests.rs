@@ -191,7 +191,8 @@ fn an_unreadable_embeddings_count_refuses_itself_and_the_answer_is_served() {
 
 #[test]
 fn an_unreadable_transcription_count_refuses_itself_and_the_transcript_is_served() {
-    use busbar_contract::{billing::Billing, Count};
+    use busbar_contract::billing::Billing;
+    use busbar_plugin_sdk::count::Count;
     for (reported, kept_class, kept, refused) in [
         (
             r#""input_tokens":"12","output_tokens":5"#,

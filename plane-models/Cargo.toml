@@ -1,4 +1,4 @@
-# busbar-plane-models: the LLM plane on the MIN-3 plugin interface (`busbar_plugin_abi`, IF §8.6), over its
+# busbar-plane-models: the LLM plane on the MIN-3 plugin interface (`busbar_plugin_sdk`, IF §8.6), over its
 # provider and caller codecs (the `codec` module). The thin cdylib twin `busbar-plane-models-plugin` exports the same
 # `PLUGIN` header as the image's one symbol.
 [package]
@@ -31,8 +31,8 @@ crate-type = ["rlib"]
 
 [dependencies]
 agui-sdk = { workspace = true }
-# The ONE busbar crate a plugin names for its interface (IF §15 rule 1), pinned by git rev to `.busbar-ref`.
-busbar-plugin-abi = { workspace = true }
+# The plugin interface and its JSON, count and wiping helpers (the sdk), pinned by git rev to `.busbar-ref`.
+busbar-plugin-sdk = { workspace = true, features = ["json", "count"] }
 # The dialect codecs' shared vocabulary (IR, usage, upstream classes, spans): pure helpers only, nothing
 # under `busbar_contract::abi` at runtime.
 busbar-contract = { workspace = true }

@@ -2545,7 +2545,9 @@ fn anthropic_reader_preserves_explicit_zero_max_tokens() {
 #[test]
 fn test_anthropic_unknown_tool_choice_type_is_none() {
     assert_eq!(
-        read_anthropic_tool_choice(Some(&busbar_contract::json::json!({"type": "future_mode"}))),
+        read_anthropic_tool_choice(Some(
+            &busbar_plugin_sdk::json::json!({"type": "future_mode"})
+        )),
         None
     );
 }
@@ -2553,7 +2555,7 @@ fn test_anthropic_unknown_tool_choice_type_is_none() {
 #[test]
 fn test_anthropic_tool_choice_tool_without_name_is_none() {
     assert_eq!(
-        read_anthropic_tool_choice(Some(&busbar_contract::json::json!({"type": "tool"}))),
+        read_anthropic_tool_choice(Some(&busbar_plugin_sdk::json::json!({"type": "tool"}))),
         None
     );
 }

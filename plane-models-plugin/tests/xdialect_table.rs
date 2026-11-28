@@ -31,10 +31,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use busbar_plugin_abi::fail::refused;
-use busbar_plugin_abi::plane::{self as p, CALLER_HOLDER};
-use busbar_plugin_abi::records::Reply;
-use busbar_plugin_abi::types::{Bytes, Pair, Str};
+use busbar_plugin_sdk::fail::refused;
+use busbar_plugin_sdk::plane::{self as p, CALLER_HOLDER};
+use busbar_plugin_sdk::records::Reply;
+use busbar_plugin_sdk::types::{Bytes, Pair, Str};
 use busbar_plugin_test::fake_needs::FakeNeeds;
 use busbar_plugin_test::spec::{self, Cell, Expect, MessageKind, Mode, SchemaShape, Side};
 use busbar_plugin_test::suites::harness::Harness;
@@ -1302,8 +1302,8 @@ impl Told {
         match out {
             PlaneOut::Respond { status } => self.status = Some(status),
             PlaneOut::Fact(key, _)
-                if (busbar_plugin_abi::fail::fact::PJ_MEMBER
-                    ..=busbar_plugin_abi::fail::fact::PJ_TEXT_COMPLETE)
+                if (busbar_plugin_sdk::fail::fact::PJ_MEMBER
+                    ..=busbar_plugin_sdk::fail::fact::PJ_TEXT_COMPLETE)
                     .contains(&key) =>
             {
                 self.projected = true
@@ -1328,7 +1328,7 @@ impl Told {
             } => {
                 self.usage.insert(
                     thing.to_owned(),
-                    total_micros / busbar_plugin_abi::records::ledger::MICROS,
+                    total_micros / busbar_plugin_sdk::records::ledger::MICROS,
                 );
             }
             other => self.native.take(other),

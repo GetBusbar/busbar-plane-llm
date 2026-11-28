@@ -3146,19 +3146,19 @@ fn test_no_cache_point_no_sentinel() {
 /// past it.
 #[test]
 fn test_splice_cache_points_out_of_range_does_not_panic() {
-    let mut arr = vec![busbar_contract::json::json!({"text": "only block"})];
+    let mut arr = vec![busbar_plugin_sdk::json::json!({"text": "only block"})];
     let entries = vec![
-        busbar_contract::json::json!({"i": 999, "block": {"cachePoint": {"type": "default"}}}),
+        busbar_plugin_sdk::json::json!({"i": 999, "block": {"cachePoint": {"type": "default"}}}),
         // Missing fields are skipped, not panicked on.
-        busbar_contract::json::json!({"block": {"cachePoint": {"type": "default"}}}),
-        busbar_contract::json::json!({"i": 0}),
+        busbar_plugin_sdk::json::json!({"block": {"cachePoint": {"type": "default"}}}),
+        busbar_plugin_sdk::json::json!({"i": 0}),
     ];
     splice_cache_points(&mut arr, &entries);
 
     assert_eq!(arr.len(), 2);
     assert_eq!(
         arr[1].get("cachePoint"),
-        Some(&busbar_contract::json::json!({"type": "default"}))
+        Some(&busbar_plugin_sdk::json::json!({"type": "default"}))
     );
 }
 

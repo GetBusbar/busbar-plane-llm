@@ -195,15 +195,15 @@ fn the_adopted_roots_land_in_the_first_rung_and_are_frozen() {
 // Exercise the real describe/check/open entry points, including CONFIG and CORE_CFG framing.
 #[test]
 fn declared_formats_and_check_records_match_open_for_all_goldens() {
-    use busbar_plugin_abi::host::{Host, HostFns};
-    use busbar_plugin_abi::plugin::__rt::{
+    use busbar_plugin_sdk::host::{Host, HostFns};
+    use busbar_plugin_sdk::plugin::__rt::{
         host::{OpenAnswer, OutLease},
         image::Admitted,
         kind,
     };
-    use busbar_plugin_abi::plugin::OPEN_DRY_RUN;
-    use busbar_plugin_abi::records::{tag, Records, FMT_CHECK_SETTLES};
-    use busbar_plugin_abi::types::Status;
+    use busbar_plugin_sdk::plugin::OPEN_DRY_RUN;
+    use busbar_plugin_sdk::records::{tag, Records, FMT_CHECK_SETTLES};
+    use busbar_plugin_sdk::types::Status;
 
     static HOST: Host = Host::new(
         0,
@@ -241,7 +241,7 @@ fn declared_formats_and_check_records_match_open_for_all_goldens() {
             0,
             0,
             0,
-            FMT_CHECK_SETTLES | busbar_plugin_abi::records::FMT_NARRATES,
+            FMT_CHECK_SETTLES | busbar_plugin_sdk::records::FMT_NARRATES,
             0
         ]
     );

@@ -160,7 +160,7 @@ fn no_core_refusal_below_500_reads_as_an_internal_error() {
     use crate::codec::protocol::{KIND_API_ERROR, KIND_OVERLOADED};
     use crate::exchange::refuse::kind_of;
     let mut wrong = Vec::new();
-    for code in 0..=busbar_plugin_abi::fail::refused::R_VERSION + 1 {
+    for code in 0..=busbar_plugin_sdk::fail::refused::R_VERSION + 1 {
         for status in [400, 401, 402, 403, 404, 405, 408, 409, 413, 422, 429] {
             if kind_of(code, status) == KIND_API_ERROR {
                 wrong.push(format!(

@@ -12,7 +12,7 @@ fn invoke_facts_share_the_request_rather_than_cloning_it() {
     let req = Arc::new(InvokeReq {
         tool: "search".to_string(),
         arguments: crate::sdk::secret_json::SecretJson::from_secure(
-            busbar_contract::secure::SecureVec::from(r#"{"q":"hello"}"#.as_bytes()),
+            busbar_plugin_sdk::secure::SecureVec::from(r#"{"q":"hello"}"#.as_bytes()),
         )
         .expect("a public fixture"),
         extra: Default::default(),

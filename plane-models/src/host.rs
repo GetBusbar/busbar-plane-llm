@@ -8,7 +8,7 @@
 
 use std::fmt::{self, Write as _};
 
-use busbar_plugin_abi::host::{level, Host, HostExt};
+use busbar_plugin_sdk::host::{level, Host, HostExt};
 
 /// The most bytes one `random_into` call fills (IF §5.1).
 const RANDOM_CHUNK: usize = 65_536;

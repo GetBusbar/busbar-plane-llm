@@ -12,4 +12,4 @@ pub use busbar_plane_models::{Llm, ERRORS, PLUGIN, SETTINGS_SCHEMA};
 // The exported entry, behind `dropped-in` (the cdylib build only): a build that links this crate as a row, alone
 // or beside others, must carry no `busbar_plugin` symbol.
 #[cfg(feature = "dropped-in")]
-busbar_plugin_abi::export!(busbar_plane_models::PLUGIN);
+busbar_plugin_sdk::export!(busbar_plane_models::PLUGIN);

@@ -1,7 +1,7 @@
 //! Route and admission declarations shared by the plane and its dialects.
 
 use super::route_record::Admission;
-use busbar_plugin_abi::plane;
+use busbar_plugin_sdk::plane;
 
 /// `RouteRec.methods` bits (the transport method encoding, IF §8.6 / §12.26).
 pub(crate) const GET: u32 = 1;

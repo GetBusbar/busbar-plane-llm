@@ -605,7 +605,9 @@ pub fn read_transcription_request(
     // limit, is refused with the parser's own text, as every other request reader answers it (and as
     // this reader did before it read in place, e4e291a3). The tree is built only to name that text.
     let request = match wire::document(body) {
-        Ok(request) if !busbar_contract::json::exceeds_max_depth(body, SERDE_JSON_DEPTH_LIMIT) => {
+        Ok(request)
+            if !busbar_plugin_sdk::json::exceeds_max_depth(body, SERDE_JSON_DEPTH_LIMIT) =>
+        {
             request
         }
         _ => {

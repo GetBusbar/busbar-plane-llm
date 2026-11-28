@@ -9,7 +9,7 @@
 use super::*;
 use crate::codec::ir::{IrStreamEvent, IrUsage, IrUsageDetail};
 use crate::codec_diagnostics::warnings;
-use busbar_contract::Count;
+use busbar_plugin_sdk::count::Count;
 use serde_json::{json, Value};
 
 fn native(usage: Value) -> Value {

@@ -325,7 +325,7 @@ fn scalars_are_written_as_the_tree_wrote_them() {
 
 #[test]
 fn a_decided_number_displays_the_text_put_num_writes() {
-    let count = busbar_contract::Count::parse("27.5").expect("a count");
+    let count = busbar_plugin_sdk::count::Count::parse("27.5").expect("a count");
     for number in [
         NumOut::U64(7),
         NumOut::I64(-7),

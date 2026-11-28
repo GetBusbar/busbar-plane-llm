@@ -494,7 +494,7 @@ fn screening_an_invocation_leaves_no_argument_copy() {
 /// where no wipe reaches. If this stops finding one, revisit DES-SONIC-WIPE §2.
 #[test]
 fn a_sonic_map_of_short_keys_keeps_inline_copies_after_drop() {
-    use busbar_contract::json;
+    use busbar_plugin_sdk::json;
     let proof = WipeProof::short_text();
     let staging = proof.text_payload();
     let mut map = json::Map::new();
@@ -520,8 +520,8 @@ fn a_sonic_map_of_short_keys_keeps_inline_copies_after_drop() {
 #[test]
 fn refused_secret_text_is_wiped_and_never_quoted() {
     use crate::sdk::secret_json::SecretJsonError;
-    use busbar_contract::json::MAX_JSON_DEPTH;
-    use busbar_contract::secure::SecureVec;
+    use busbar_plugin_sdk::json::MAX_JSON_DEPTH;
+    use busbar_plugin_sdk::secure::SecureVec;
     for short in [false, true] {
         for case in ["truncated", "trailing", "too deep", "not UTF-8"] {
             let what = format!("a refused document, {case} (short: {short})");

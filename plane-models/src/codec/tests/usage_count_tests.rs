@@ -892,7 +892,7 @@ fn a_count_reads_the_same_in_the_span_reader_and_both_trees() {
     }
     assert_eq!(read_count_u64(&json!(27)), Some(27), "a built plane tree");
     assert_eq!(read_count_u64(&json!(27.0)), Some(27), "a built plane tree");
-    let half = busbar_contract::Count::parse("0.5").ok();
+    let half = busbar_plugin_sdk::count::Count::parse("0.5").ok();
     assert!(half.is_some());
     assert_eq!(
         super::read_count(&tree::read_exact_str("0.5")),

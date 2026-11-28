@@ -27,7 +27,7 @@ use crate::codec::dialect::ir_parse_error;
 use crate::codec::json::{legacy, Map, Value};
 use crate::codec::keys;
 use blocks::*;
-use busbar_contract::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
+use busbar_plugin_sdk::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
 use citations::*;
 use ids::*;
 pub use ids::{request_id_from_entropy, synth_anthropic_request_id};

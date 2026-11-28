@@ -5,7 +5,7 @@
 //! one core chose (IF §12.15: core picks the status, the plane renders it in the caller's dialect; a
 //! dialect whose vendor answers an unauthenticated call with 403 or 400 keeps answering so).
 
-use busbar_plugin_abi::fail::refused;
+use busbar_plugin_sdk::fail::refused;
 
 /// Whether `code` is an authentication refusal: no credential, a bad one, or an expired one. Those answer
 /// in the dialect's own vendor terms.

@@ -31,7 +31,7 @@ pub fn document(bytes: &[u8]) -> Result<Raw<'_>, Refused> {
     if core::str::from_utf8(bytes).is_err() {
         return Err(Refused::NotUtf8);
     }
-    if busbar_contract::json::exceeds_max_depth(bytes, json::MAX_JSON_DEPTH) {
+    if busbar_plugin_sdk::json::exceeds_max_depth(bytes, json::MAX_JSON_DEPTH) {
         return Err(Refused::TooDeep);
     }
     json::parse::<serde::de::IgnoredAny>(bytes).map_err(|_| Refused::NotJson)?;

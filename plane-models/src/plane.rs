@@ -25,16 +25,16 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use busbar_contract::upstream::{Disposition, StatusClass};
-use busbar_plugin_abi::fail::{fact, refused, Fail};
-use busbar_plugin_abi::host::{Host, HostExt};
-use busbar_plugin_abi::need::ChainBytes;
-use busbar_plugin_abi::plane::{
+use busbar_plugin_sdk::fail::{fact, refused, Fail};
+use busbar_plugin_sdk::host::{Host, HostExt};
+use busbar_plugin_sdk::need::ChainBytes;
+use busbar_plugin_sdk::plane::{
     self, tag, AttemptRec, AuditRec, Forward, PlaneReq, RefusalRec, Respond, Target,
 };
-use busbar_plugin_abi::plugin::{BootLines, Describe, Endpoints, Lanes, Open};
-use busbar_plugin_abi::records::{settled, tag as rtag, Full, Out, Records, U32Rec, Writer};
-use busbar_plugin_abi::types::Bytes;
-use busbar_plugin_abi::Plane;
+use busbar_plugin_sdk::plugin::{BootLines, Describe, Endpoints, Lanes, Open};
+use busbar_plugin_sdk::records::{settled, tag as rtag, Full, Out, Records, U32Rec, Writer};
+use busbar_plugin_sdk::types::Bytes;
+use busbar_plugin_sdk::Plane;
 
 use crate::describe::{self, id, FEE_CLASS, TOKEN_CLASSES};
 use crate::exchange::arrive::{self, envelope_for, Arrived, Catalogue};
@@ -136,7 +136,7 @@ struct ProbeState {
 
 /// The caller's head fields, kept for every attempt in one buffer that wipes on every drop path.
 struct Caller {
-    bytes: busbar_contract::secure::SecureVec,
+    bytes: busbar_plugin_sdk::secure::SecureVec,
     ends: Vec<(usize, usize)>,
 }
 
@@ -147,8 +147,8 @@ impl Caller {
             .iter()
             .map(|p| p.name.get().len() + p.value.get().len())
             .sum();
-        let mut bytes = busbar_contract::secure::SecureVec::with_capacity(size)
-            .unwrap_or_else(|_| busbar_contract::secure::SecureVec::new());
+        let mut bytes = busbar_plugin_sdk::secure::SecureVec::with_capacity(size)
+            .unwrap_or_else(|_| busbar_plugin_sdk::secure::SecureVec::new());
         let mut ends = Vec::with_capacity(pairs.len());
         for pair in pairs {
             bytes.extend_from_slice(pair.name.get().as_bytes());
@@ -1162,17 +1162,24 @@ fn write_piece(
     // one LEDGER_UNREAD record naming why (LU_TRUNCATED or LU_UNREADABLE), once per unit. An answer cut
     // before its final report (LU_TRUNCATED) states the mark also beside the rows it did read: those rows
     // stand as stated and the mark says the rest never came (designer 1A, l2).
-    let unread = piece.unread.filter(|reason| {
-        relay.bills
-            && relay.fee
-            && !relay.unread_stated
-            && (*reason == Unread::Truncated
-                || (usage_rows(&piece.units).is_empty()
-                    && relay
-                        .units
-                        .as_ref()
-                        .is_none_or(|units| usage_rows(units).is_empty())))
-    });
+    // A count refused for passing what a total holds is usage that exists and was not billed: it is stated
+    // as LEDGER_UNREAD (the rows that fit stand), never dropped without the mark.
+    let overflow = usage_rows_checked(&piece.units).1;
+    let unread = piece
+        .unread
+        .or(overflow.then_some(Unread::Decode))
+        .filter(|reason| {
+            relay.bills
+                && relay.fee
+                && !relay.unread_stated
+                && (*reason == Unread::Truncated
+                    || overflow
+                    || (usage_rows(&piece.units).is_empty()
+                        && relay
+                            .units
+                            .as_ref()
+                            .is_none_or(|units| usage_rows(units).is_empty())))
+        });
     let mut after_body = None;
     if relay.bills && piece.usage_update == UsageUpdate::Refund {
         let (rows, _) = reconcile_usage_rows(&mut relay.reported_classes, None, piece.usage_update);
@@ -1355,8 +1362,10 @@ pub(crate) struct UsageRow {
 #[cfg(test)]
 impl UsageRow {
     /// The row's total as an exact count (the tests compare rows as counts).
-    pub(crate) fn count(&self) -> Result<busbar_contract::Count, busbar_contract::CountError> {
-        busbar_contract::Count::from_stored(i128::from(self.total_micros), 6)
+    pub(crate) fn count(
+        &self,
+    ) -> Result<busbar_plugin_sdk::count::Count, busbar_plugin_sdk::count::CountError> {
+        busbar_plugin_sdk::count::Count::from_stored(i128::from(self.total_micros), 6)
     }
 }
 
@@ -1364,6 +1373,13 @@ impl UsageRow {
 /// open class it counted. A count outside what a total holds is refused (logged here; audited where the
 /// piece carried it), never floored.
 pub(crate) fn usage_rows(units: &Units) -> Vec<UsageRow> {
+    usage_rows_checked(units).0
+}
+
+/// [`usage_rows`] and whether a count was refused for passing what a total holds (the caller then states
+/// LEDGER_UNREAD: a refused count is usage that exists and was not billed, never silently dropped).
+fn usage_rows_checked(units: &Units) -> (Vec<UsageRow>, bool) {
+    let mut refused = false;
     // INTERFACE-MOVE row 20: every row is one the far end reported; usage the plane could not read is
     // stated with LEDGER_UNREAD, never as an estimate or a floor.
     let mut rows = Vec::new();
@@ -1384,10 +1400,13 @@ pub(crate) fn usage_rows(units: &Units) -> Vec<UsageRow> {
                         total_micros,
                     });
                 }
-                _ => tracing::warn!(class, "usage count REFUSED at declared store range"),
+                _ => {
+                    refused = true;
+                    tracing::warn!(class, "usage count REFUSED at declared store range");
+                }
             }
         }
-        return rows;
+        return (rows, refused);
     }
     let tokens = [
         units.tokens_in,
@@ -1397,7 +1416,7 @@ pub(crate) fn usage_rows(units: &Units) -> Vec<UsageRow> {
     ];
     if units.stated || tokens.iter().any(|&n| n != 0) {
         for (&class, count) in TOKEN_CLASSES.iter().zip(tokens) {
-            push_whole(&mut rows, class, count);
+            refused |= !push_whole(&mut rows, class, count);
         }
     }
     for (name, &count) in &units.open {
@@ -1405,23 +1424,29 @@ pub(crate) fn usage_rows(units: &Units) -> Vec<UsageRow> {
             .iter()
             .find(|(class, _)| class == name)
         {
-            Some(&(class, _)) => push_whole(&mut rows, class, count),
+            Some(&(class, _)) => refused |= !push_whole(&mut rows, class, count),
             None => {
                 tracing::warn!(class = %name, "an open count names a class the plane does not state");
             }
         }
     }
-    rows
+    (rows, refused)
 }
 
 /// A whole-unit `count` of `class` as a row; one past what a total holds is refused, never floored.
-fn push_whole(rows: &mut Vec<UsageRow>, class: &'static str, count: u64) {
+fn push_whole(rows: &mut Vec<UsageRow>, class: &'static str, count: u64) -> bool {
     match ledger::whole(count) {
-        Some(total_micros) => rows.push(UsageRow {
-            class,
-            total_micros,
-        }),
-        None => tracing::warn!(class, "usage count REFUSED at declared store range"),
+        Some(total_micros) => {
+            rows.push(UsageRow {
+                class,
+                total_micros,
+            });
+            true
+        }
+        None => {
+            tracing::warn!(class, "usage count REFUSED at declared store range");
+            false
+        }
     }
 }
 
@@ -1580,7 +1605,7 @@ pub(crate) fn put_respond(
 /// An admin view's answer: 200, the view as JSON, never cached.
 fn admin_json(view: &serde_json::Value, out: &mut Out<'_>) -> Result<(), Fail> {
     let body = crate::codec::json::legacy::to_vec(view)
-        .map_err(|_| Fail::failed(busbar_plugin_abi::fail::failed::F_INTERNAL))?;
+        .map_err(|_| Fail::failed(busbar_plugin_sdk::fail::failed::F_INTERNAL))?;
     let rendered = Rendered {
         status: 200,
         fields: vec![
@@ -1675,7 +1700,7 @@ fn put_projection(out: &mut Out<'_>, model: &str, view: &project::HookView) -> R
         object.insert("system".into(), serde_json::Value::from(system));
     }
     let bytes = crate::codec::json::legacy::to_vec(&conversation)
-        .map_err(|_| Fail::failed(busbar_plugin_abi::fail::failed::F_INTERNAL))?;
+        .map_err(|_| Fail::failed(busbar_plugin_sdk::fail::failed::F_INTERNAL))?;
     out.put(rtag::CONVERSATION, &bytes)?;
     Ok(())
 }
@@ -1766,7 +1791,7 @@ pub(crate) fn head_of(bytes: &[u8]) -> Result<Head<'_>, Fail> {
     }
     if head.status == 0 {
         return Err(Fail::failed_because(
-            busbar_plugin_abi::fail::failed::F_PROTOCOL,
+            busbar_plugin_sdk::fail::failed::F_PROTOCOL,
             "the far end's head states no status",
         ));
     }

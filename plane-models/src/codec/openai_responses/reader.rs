@@ -1735,7 +1735,7 @@ impl ResponsesReader {
             .map(Cow::into_owned);
         let created = obj
             .member(keys::CREATED_AT)
-            .and_then(|c| busbar_contract::json::JsonValueTrait::as_u64(&*c.tree()));
+            .and_then(|c| busbar_plugin_sdk::json::JsonValueTrait::as_u64(&*c.tree()));
 
         // An echo that is present, not null and not the empty string.
         let echoed = |value: J| value.kind() != Kind::Null && !value.text_is("");

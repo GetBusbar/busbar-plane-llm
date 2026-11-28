@@ -6,9 +6,9 @@
 
 use std::sync::Arc;
 
-use busbar_plugin_abi::plane as p;
-use busbar_plugin_abi::records::Reply;
-use busbar_plugin_abi::types::{Bytes, Pair, Str};
+use busbar_plugin_sdk::plane as p;
+use busbar_plugin_sdk::records::Reply;
+use busbar_plugin_sdk::types::{Bytes, Pair, Str};
 use busbar_plugin_test::fake_needs::FakeNeeds;
 use busbar_plugin_test::suites::harness::Harness;
 use busbar_ports::codec::plane::encode_catalog;

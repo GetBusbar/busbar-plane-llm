@@ -6,9 +6,9 @@
 //! (round 31: `open` is the migration, keyed on the plane's own `format` marker; a 1.5.5 bag carries no marker);
 //! and C-ERRORS' plane arm. The plane's own flows are `tests/flows.rs`.
 
-use busbar_plugin_abi::fail::refused;
-use busbar_plugin_abi::plane::CALLER_HOLDER;
-use busbar_plugin_abi::types::{Bytes, Pair, Str};
+use busbar_plugin_sdk::fail::refused;
+use busbar_plugin_sdk::plane::CALLER_HOLDER;
+use busbar_plugin_sdk::types::{Bytes, Pair, Str};
 use busbar_plugin_test::errors;
 use busbar_plugin_test::fake_needs::FakeNeeds;
 use busbar_plugin_test::suites::{self, MigrateExpect, PlaneCase, PlaneIn};
@@ -181,8 +181,8 @@ fn the_image_declares_only_its_own_registration_maps() {
 /// class it now is (D_LEGACY_CLASS), so core routes and prices LLM requests without reading the block.
 #[test]
 fn the_image_states_its_members_groups_and_legacy_classes() {
-    use busbar_plugin_abi::records::tag as t;
-    use busbar_plugin_abi::records::Records;
+    use busbar_plugin_sdk::records::tag as t;
+    use busbar_plugin_sdk::records::Records;
     let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
         &busbar_plane_models::PLUGIN,
         FakeNeeds::new(),
@@ -265,8 +265,8 @@ fn the_image_states_its_members_groups_and_legacy_classes() {
 /// token classes, each one of its declared D_LEDGER things, as the engine's loader reads it.
 #[test]
 fn the_image_states_the_tokens_sum_over_its_token_classes() {
-    use busbar_plugin_abi::records::tag as t;
-    use busbar_plugin_abi::unit_sum;
+    use busbar_plugin_sdk::records::tag as t;
+    use busbar_plugin_sdk::unit_sum;
     let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
         &busbar_plane_models::PLUGIN,
         FakeNeeds::new(),
@@ -277,7 +277,7 @@ fn the_image_states_the_tokens_sum_over_its_token_classes() {
         .described(harness.identity())
         .expect("describe");
     // A D_LEDGER body is the LedgerDeclRec followed by the thing text.
-    let head = std::mem::size_of::<busbar_plugin_abi::records::LedgerDeclRec>();
+    let head = std::mem::size_of::<busbar_plugin_sdk::records::LedgerDeclRec>();
     let declared: Vec<String> = described
         .items
         .iter()
@@ -306,8 +306,8 @@ fn the_image_states_the_tokens_sum_over_its_token_classes() {
 /// C3-COHERE-CLASSIFICATIONS); every other declared class stays price-required (fail closed).
 #[test]
 fn the_image_declares_tool_use_prompt_tokens_and_classifications_as_its_price_optional_classes() {
-    use busbar_plugin_abi::records::ledger::LD_PRICE_OPTIONAL;
-    use busbar_plugin_abi::records::{tag as t, LedgerDeclRec};
+    use busbar_plugin_sdk::records::ledger::LD_PRICE_OPTIONAL;
+    use busbar_plugin_sdk::records::{tag as t, LedgerDeclRec};
     let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
         &busbar_plane_models::PLUGIN,
         FakeNeeds::new(),
@@ -359,7 +359,7 @@ fn the_image_declares_tool_use_prompt_tokens_and_classifications_as_its_price_op
 /// reads it: the name its RQ_PROJECT answer states the client's output cap under (PROJECT_FIELD).
 #[test]
 fn the_image_declares_max_tokens_as_its_projection_key() {
-    use busbar_plugin_abi::records::tag as t;
+    use busbar_plugin_sdk::records::tag as t;
     let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
         &busbar_plane_models::PLUGIN,
         FakeNeeds::new(),
@@ -384,7 +384,7 @@ fn the_image_declares_max_tokens_as_its_projection_key() {
 /// no item and so charges every class it did.
 #[test]
 fn the_image_states_the_token_counts_as_counted_units() {
-    use busbar_plugin_abi::records::tag as t;
+    use busbar_plugin_sdk::records::tag as t;
     let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
         &busbar_plane_models::PLUGIN,
         FakeNeeds::new(),
@@ -414,7 +414,7 @@ fn the_image_states_the_token_counts_as_counted_units() {
 /// `x-amzn-errortype`, not core's neutral 401. No other route states one: core's envelope stays theirs.
 #[test]
 fn the_bedrock_routes_and_only_they_state_their_refusal_envelope() {
-    use busbar_plugin_abi::records::tag as t;
+    use busbar_plugin_sdk::records::tag as t;
     let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
         &busbar_plane_models::PLUGIN,
         FakeNeeds::new(),
@@ -459,7 +459,7 @@ fn the_bedrock_routes_and_only_they_state_their_refusal_envelope() {
 /// the 1.5.5 missing-field text. `models` is not required (a providers-only config serves).
 #[test]
 fn the_plane_requires_the_providers_section_and_no_other() {
-    use busbar_plugin_abi::records::tag as t;
+    use busbar_plugin_sdk::records::tag as t;
     let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
         &busbar_plane_models::PLUGIN,
         FakeNeeds::new(),
@@ -483,7 +483,7 @@ fn the_plane_requires_the_providers_section_and_no_other() {
 /// once, so core reads both from the declaration and names neither.
 #[test]
 fn the_image_states_its_scope_kind_and_its_want_key_once() {
-    use busbar_plugin_abi::records::tag as t;
+    use busbar_plugin_sdk::records::tag as t;
     let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
         &busbar_plane_models::PLUGIN,
         FakeNeeds::new(),
@@ -512,8 +512,8 @@ fn the_image_states_its_scope_kind_and_its_want_key_once() {
 /// `noun.member_sets` = `pools`, `noun.member` = `model`, `noun.members` = `models`.
 #[test]
 fn the_image_states_its_scope_kind_set_path_and_nouns() {
-    use busbar_plugin_abi::records::tag as t;
-    use busbar_plugin_abi::records::Records;
+    use busbar_plugin_sdk::records::tag as t;
+    use busbar_plugin_sdk::records::Records;
     let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
         &busbar_plane_models::PLUGIN,
         FakeNeeds::new(),
@@ -567,7 +567,7 @@ fn the_image_states_its_scope_kind_set_path_and_nouns() {
 /// screen the scopes it serves instead of refusing the attachment at load.
 #[test]
 fn the_image_states_its_output_document_type_once() {
-    use busbar_plugin_abi::records::tag as t;
+    use busbar_plugin_sdk::records::tag as t;
     let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
         &busbar_plane_models::PLUGIN,
         FakeNeeds::new(),

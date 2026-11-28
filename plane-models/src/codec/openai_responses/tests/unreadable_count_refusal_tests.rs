@@ -99,7 +99,7 @@ fn assert_refused_cache_preserves_output(usage: &busbar_contract::billing::Token
         Some(
             [(
                 "output".to_owned(),
-                busbar_contract::Count::parse("9").unwrap()
+                busbar_plugin_sdk::count::Count::parse("9").unwrap()
             )]
             .into()
         )
@@ -237,11 +237,11 @@ fn cache_write_tokens_keep_their_own_tier_on_every_path() {
                         [
                             (
                                 "input".to_owned(),
-                                busbar_contract::Count::parse("100").unwrap()
+                                busbar_plugin_sdk::count::Count::parse("100").unwrap()
                             ),
                             (
                                 "output".to_owned(),
-                                busbar_contract::Count::parse("9").unwrap()
+                                busbar_plugin_sdk::count::Count::parse("9").unwrap()
                             ),
                         ]
                         .into()
@@ -255,15 +255,15 @@ fn cache_write_tokens_keep_their_own_tier_on_every_path() {
                         [
                             (
                                 "input".to_owned(),
-                                busbar_contract::Count::parse("60").unwrap()
+                                busbar_plugin_sdk::count::Count::parse("60").unwrap()
                             ),
                             (
                                 "output".to_owned(),
-                                busbar_contract::Count::parse("9").unwrap()
+                                busbar_plugin_sdk::count::Count::parse("9").unwrap()
                             ),
                             (
                                 "cache_write".to_owned(),
-                                busbar_contract::Count::parse("40").unwrap()
+                                busbar_plugin_sdk::count::Count::parse("40").unwrap()
                             ),
                         ]
                         .into()

@@ -8,9 +8,9 @@ use std::sync::Arc;
 use crate::host_seat::{
     FactRef, FakeNeeds, Harness, PlaneIn, PlaneOut, PlanePort, PlaneSession, PortError, TargetIn,
 };
-use busbar_plugin_abi::fail::fact;
-use busbar_plugin_abi::plane::CALLER_HOLDER;
-use busbar_plugin_abi::types::{Bytes, Pair, Str};
+use busbar_plugin_sdk::fail::fact;
+use busbar_plugin_sdk::plane::CALLER_HOLDER;
+use busbar_plugin_sdk::types::{Bytes, Pair, Str};
 use serde_json::Value;
 
 /// `describe::id`: the routes `PlaneReq.route` carries.

@@ -50,7 +50,7 @@ fn a_word_the_plane_never_had_is_refused() {
 /// word the plane answers to is its root term.
 #[test]
 fn the_section_is_keyed_by_pools_never_by_the_models_alias() {
-    use busbar_plugin_abi::plane::tag::D_ROOT_TERM;
+    use busbar_plugin_sdk::plane::tag::D_ROOT_TERM;
     let harness = harness();
     let described = harness
         .registry()

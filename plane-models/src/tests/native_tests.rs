@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::common::tree::{self, json, JsonValueMutTrait, Value};
-use busbar_plugin_abi::records::Reply;
+use busbar_plugin_sdk::records::Reply;
 
 fn record() -> Record {
     Record {
@@ -36,14 +36,14 @@ fn a_record_round_trips_and_refuses_a_member_it_does_not_know() {
     let mut value: Value = tree::read(&stored);
     value["owner"] = json!("someone");
     assert!(
-        busbar_contract::json::from_value::<Record>(&value).is_err(),
+        busbar_plugin_sdk::json::from_value::<Record>(&value).is_err(),
         "a record carrying an unknown member is not trusted"
     );
-    let mut early = busbar_contract::json::to_value(&record()).unwrap();
+    let mut early = busbar_plugin_sdk::json::to_value(&record()).unwrap();
     let object = early.as_object_mut().unwrap();
     object.remove(&"id");
     object.remove(&"intent");
-    let early: Record = busbar_contract::json::from_value(&early).unwrap();
+    let early: Record = busbar_plugin_sdk::json::from_value(&early).unwrap();
     assert!(
         early.id.is_empty() && early.intent.is_empty(),
         "a run the provider has not yet named reads with no id"
@@ -230,7 +230,7 @@ fn a_work_open_states_the_run_lifetime_within_thirty_days() {
         .map(|nested| nested.unwrap())
         .filter(|nested| nested.tag == tag::WK_LIFETIME)
         .map(|nested| {
-            let rec = nested.pod::<busbar_plugin_abi::records::U32Rec>().unwrap();
+            let rec = nested.pod::<busbar_plugin_sdk::records::U32Rec>().unwrap();
             assert_eq!(rec._r, 0);
             rec.value
         })
@@ -246,7 +246,7 @@ fn a_format_1_record_with_a_custody_scope_and_no_run_is_not_trusted() {
     value.as_object_mut().unwrap().remove(&"work");
     value["scope"] = json!("ab".repeat(32));
     value["v"] = json!(1);
-    assert!(busbar_contract::json::from_value::<Record>(&value).is_err());
+    assert!(busbar_plugin_sdk::json::from_value::<Record>(&value).is_err());
 }
 
 /// A final usage that fails while being stated states NO LEDGER row: rows without their RUN_USAGE
@@ -255,7 +255,7 @@ fn a_format_1_record_with_a_custody_scope_and_no_run_is_not_trusted() {
 /// cannot take (no crypto service).
 #[test]
 fn a_final_that_fails_while_being_stated_states_no_usage_row() {
-    use busbar_plugin_abi::host::HostFns;
+    use busbar_plugin_sdk::host::HostFns;
     static HOST: Host = Host::new(
         0,
         HostFns {
@@ -273,7 +273,10 @@ fn a_final_that_fails_while_being_stated_states_no_usage_row() {
     let row = |class: u32| Observation {
         event_key: b"[\"acct\",\"run-1\"]".to_vec(),
         component: b"prompt".to_vec(),
-        counts: std::collections::BTreeMap::from([(class, busbar_contract::Count::from(1_u64))]),
+        counts: std::collections::BTreeMap::from([(
+            class,
+            busbar_plugin_sdk::count::Count::from(1_u64),
+        )]),
         revision: None,
         evidence: b"protected/ref".to_vec(),
     };
@@ -293,7 +296,7 @@ fn a_final_that_fails_while_being_stated_states_no_usage_row() {
 /// the run again by its next read); with room for all, every record arrives.
 #[test]
 fn a_statement_that_does_not_fit_leaves_the_answer_byte_identical() {
-    use busbar_plugin_abi::records::{record_size, Fixed};
+    use busbar_plugin_sdk::records::{record_size, Fixed};
     let mut staged = Reply::new();
     staged.put_ledger("input", 7_000_000).unwrap();
     staged.put(tag::RUN_USAGE, b"statement").unwrap();

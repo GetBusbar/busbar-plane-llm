@@ -14,7 +14,7 @@ use crate::common::tree::{
 };
 use crate::exchange::arrive::envelope_for;
 use crate::exchange::refuse::{core_refusal, Rendered};
-use busbar_plugin_abi::fail::{failed, refused};
+use busbar_plugin_sdk::fail::{failed, refused};
 
 fn golden() -> PathBuf {
     std::path::PathBuf::from(

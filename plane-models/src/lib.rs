@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! THE LLM PLANE for busbar's `kind: plane` plugin family, on the MIN-3 plugin interface
-//! (`busbar_plugin_abi`, IF §8.6): what bytes mean for six dialects of one protocol (Anthropic
+//! (`busbar_plugin_sdk`, IF §8.6): what bytes mean for six dialects of one protocol (Anthropic
 //! Messages, OpenAI Chat Completions and Responses, Gemini, Bedrock, Cohere), over the dialect codecs
 //! ([`codec`]) and the sans-I/O exchange ([`exchange`]).
 //!
@@ -50,7 +50,7 @@ pub use settings::SCHEMA as SETTINGS_SCHEMA;
 
 // Alias first, then the 1.6-dev alias and identity this plane had before the noun rename: a
 // plugins: row naming either still loads (the "sqlite,busbar-store-sqlite-plugin" pattern).
-busbar_plugin_abi::plugin!(Plane, Llm, former_names: "models,llm,busbar-plane-llm");
+busbar_plugin_sdk::plugin!(Plane, Llm, former_names: "models,llm,busbar-plane-llm");
 
 #[cfg(test)]
 #[path = "tests/codec_diagnostics.rs"]

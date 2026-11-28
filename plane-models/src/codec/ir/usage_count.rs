@@ -1,7 +1,7 @@
 //! The one seam every usage/billing count read in this crate goes through.
 
 use crate::codec::wire::{Json, Kind};
-use busbar_contract::Count;
+use busbar_plugin_sdk::count::Count;
 
 /// Read a count from the number's original decimal spelling (its lexeme), in whichever reading
 /// the value is: the span reader, the plane's tree or the legacy tree.

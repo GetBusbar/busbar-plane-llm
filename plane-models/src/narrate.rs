@@ -19,8 +19,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use busbar_plugin_abi::plugin::{BootLines, Lanes};
-use busbar_plugin_abi::records::Full;
+use busbar_plugin_sdk::plugin::{BootLines, Lanes};
+use busbar_plugin_sdk::records::Full;
 use serde_json::Value;
 
 use crate::pools::{self, Block, MAX_CONCURRENT};

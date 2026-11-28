@@ -451,7 +451,7 @@ fn chunk_event(payload: &[u8]) -> Option<busbar_contract::bounded::SlabBytes> {
     let encoded = last_str(payload, "bytes")?;
     let event = busbar_contract::media::base64_decode(&encoded)?;
     let bytes = event.as_slice();
-    busbar_contract::json::parse_foreign::<serde::de::IgnoredAny>(bytes).ok()?;
+    busbar_plugin_sdk::json::parse_foreign::<serde::de::IgnoredAny>(bytes).ok()?;
     if bytes.contains(&b'\n') || bytes.contains(&b'\r') {
         return Some(busbar_contract::bounded::SlabBytes::from(compact(bytes)));
     }

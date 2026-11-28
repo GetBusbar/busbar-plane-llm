@@ -9,7 +9,7 @@
 
 use busbar_contract::bounded::SlabBytes;
 use busbar_contract::http;
-use busbar_contract::json::Value;
+use busbar_plugin_sdk::json::Value;
 
 /// A serialized wire body plus the content type its producer chose for it. The engine relays both without
 #[derive(Debug)]

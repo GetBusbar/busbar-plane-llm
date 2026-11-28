@@ -8,9 +8,9 @@
 use crate::codec::cells::{Cell, OperationHandler};
 use crate::codec::protocol::HeadFields;
 use crate::sdk::operation::OpVerb;
-#[cfg(test)]
-use busbar_contract::Count;
 use busbar_contract::SlabBytes;
+#[cfg(test)]
+use busbar_plugin_sdk::count::Count;
 
 /// The row lookup every [`RequestHandler::operation_handler`] is, stated once. Rows are
 /// single-digit, so a few pointer comparisons beat a map.

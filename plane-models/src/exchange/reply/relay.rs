@@ -1118,7 +1118,7 @@ pub(super) fn interrupted(stream_fault: Option<&str>) -> bool {
 /// cut-short body nor a complete unreadable one bills a floor: both bill only what the dialect's scan
 /// finds reported; a cut-short one with nothing read is marked `Truncated`, any other `Unreadable`.
 fn cut_short(buf: &[u8]) -> bool {
-    busbar_contract::json::parse_foreign::<serde::de::IgnoredAny>(buf).is_err_and(|e| e.is_eof())
+    busbar_plugin_sdk::json::parse_foreign::<serde::de::IgnoredAny>(buf).is_err_and(|e| e.is_eof())
 }
 
 fn bytes_or_nothing<'a>(out: Vec<u8>) -> Fed<'a> {

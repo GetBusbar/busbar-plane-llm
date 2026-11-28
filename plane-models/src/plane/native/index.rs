@@ -2,8 +2,8 @@
 //! LOOKUP can report a read failure as a miss. Every read, including a miss, is
 //! therefore rechecked by the host in the same COMMIT as the writes.
 use super::*;
-use busbar_plugin_abi::plane::{CommitRec, CommittedRec};
-use busbar_plugin_abi::records::{commit, RecPredRec, RecPutRec};
+use busbar_plugin_sdk::plane::{CommitRec, CommittedRec};
+use busbar_plugin_sdk::records::{commit, RecPredRec, RecPutRec};
 
 const CHECK_INDEX: u32 = 3;
 const MAX_ATTEMPTS: u8 = 4;

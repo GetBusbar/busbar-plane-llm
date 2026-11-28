@@ -816,7 +816,8 @@ fn a_duration_billed_transcription_writes_no_usage_metadata() {
     let ir = TranscriptionResp {
         text: "hi".into(),
         usage: Some(busbar_contract::billing::Billing::Duration {
-            seconds: busbar_contract::Count::parse("12.5").expect("12.5 is an exact decimal"),
+            seconds: busbar_plugin_sdk::count::Count::parse("12.5")
+                .expect("12.5 is an exact decimal"),
         }),
         ..Default::default()
     };
@@ -1054,11 +1055,11 @@ fn transcription_response_reads_token_usage() {
                     [
                         (
                             "input".to_owned(),
-                            busbar_contract::Count::parse("7").unwrap()
+                            busbar_plugin_sdk::count::Count::parse("7").unwrap()
                         ),
                         (
                             "output".to_owned(),
-                            busbar_contract::Count::parse("3").unwrap()
+                            busbar_plugin_sdk::count::Count::parse("3").unwrap()
                         ),
                     ]
                     .into()

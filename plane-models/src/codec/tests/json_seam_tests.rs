@@ -201,7 +201,7 @@ fn the_one_pass_reader_matches_the_contract_reader() {
                 );
                 assert_eq!(
                     to_vec(a).unwrap(),
-                    busbar_contract::json::to_vec(b).unwrap(),
+                    busbar_plugin_sdk::json::to_vec(b).unwrap(),
                     "{}",
                     String::from_utf8_lossy(doc)
                 );
@@ -247,7 +247,7 @@ fn parse_err_log_renders_the_same_log_text() {
 #[test]
 fn objects_serialize_in_key_order_whatever_order_they_were_built_in() {
     let one = |item: Value| {
-        let mut array = busbar_contract::json::Array::new();
+        let mut array = busbar_plugin_sdk::json::Array::new();
         array.push(item);
         Value::from(array)
     };

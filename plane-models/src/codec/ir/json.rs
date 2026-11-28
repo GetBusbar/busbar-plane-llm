@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 //
 //! The LLM plane's own JSON seam (#83a O6, busbar-plane-llm#13): the one place this plane names its JSON
-//! library, and that library is the engine's facade (`busbar_contract::json`, DEP-3). A document read here
+//! library, and that library is the engine's facade (`busbar_plugin_sdk::json`, DEP-3). A document read here
 //! keeps every number's lexeme as the caller wrote it (`1e2` stays `1e2`, `-0` stays `-0`), is bounded by
 //! [`MAX_JSON_DEPTH`] before any parser recurses into it, keeps the last of duplicate members (as serde's maps
 //! did), and is written with every object's members in key order (the facade's `sort_keys`), the bytes the
@@ -12,21 +12,21 @@
 //! Code not yet converted still reads and writes through [`legacy`] (serde_json, as before the flip); the
 //! lanes of #13 move it here and the integration step deletes [`legacy`].
 
-#[cfg(test)]
-use busbar_contract::json::{JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
 use busbar_contract::spans::exceeds_max_depth;
 pub use busbar_contract::spans::MAX_JSON_DEPTH;
+#[cfg(test)]
+use busbar_plugin_sdk::json::{JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
 
 /// A refusal from the facade; its text never carries the input.
-pub use busbar_contract::json::Error;
+pub use busbar_plugin_sdk::json::Error;
 /// An object's members (the facade's, key-ordered on write).
-pub use busbar_contract::json::Map;
+pub use busbar_plugin_sdk::json::Map;
 /// The plane's document tree: the facade's (sonic, lexemes kept).
-pub use busbar_contract::json::Value;
+pub use busbar_plugin_sdk::json::Value;
 
 pub mod legacy;
 
-pub use busbar_contract::json::Deserializer;
+pub use busbar_plugin_sdk::json::Deserializer;
 
 use crate::codec::wire::{self, Canon, Raw, Scratch, Str};
 
@@ -41,13 +41,13 @@ pub trait JsonDocument: Sized {
 
 impl JsonDocument for Value {
     fn parse_json(bytes: &[u8]) -> Result<Self, Error> {
-        busbar_contract::json::parse_value(bytes)
+        busbar_plugin_sdk::json::parse_value(bytes)
     }
 }
 
 impl JsonDocument for serde::de::IgnoredAny {
     fn parse_json(bytes: &[u8]) -> Result<Self, Error> {
-        busbar_contract::json::parse(bytes)
+        busbar_plugin_sdk::json::parse(bytes)
     }
 }
 
@@ -76,7 +76,7 @@ pub fn parse_str<T: JsonDocument>(s: &str) -> Result<T, Error> {
 /// A value the facade cannot write (a map key that is not a string).
 #[inline]
 pub fn to_vec<T: serde::Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, Error> {
-    busbar_contract::json::to_vec(value)
+    busbar_plugin_sdk::json::to_vec(value)
 }
 
 /// Write a document onto the end of `out`, in place (no intermediate buffer). A document that does
@@ -84,7 +84,7 @@ pub fn to_vec<T: serde::Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, Error>
 #[inline]
 pub fn write_into<T: serde::Serialize + ?Sized>(out: &mut Vec<u8>, value: &T) {
     let mark = out.len();
-    if busbar_contract::json::to_writer(&mut *out, value).is_err() {
+    if busbar_plugin_sdk::json::to_writer(&mut *out, value).is_err() {
         out.truncate(mark);
     }
 }
@@ -95,7 +95,7 @@ pub fn write_into<T: serde::Serialize + ?Sized>(out: &mut Vec<u8>, value: &T) {
 /// As [`to_vec`].
 #[inline]
 pub fn to_string<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, Error> {
-    busbar_contract::json::to_string(value)
+    busbar_plugin_sdk::json::to_string(value)
 }
 
 /// The contract's tree of a plane document: the plane's tree is the facade's, so the document crosses
@@ -115,7 +115,7 @@ pub fn from_contract(value: &Value) -> Option<Value> {
 
 /// Whether `value` nests no deeper than [`MAX_JSON_DEPTH`] containers.
 fn within_bound(value: &Value) -> bool {
-    use busbar_contract::json::JsonContainerTrait;
+    use busbar_plugin_sdk::json::JsonContainerTrait;
     let mut stack: Vec<(&Value, usize)> = vec![(value, 0)];
     while let Some((node, depth)) = stack.pop() {
         if let Some(items) = node.as_array() {
@@ -243,7 +243,7 @@ pub type Extra = std::collections::BTreeMap<std::borrow::Cow<'static, str>, RawJ
 mod tree_reads {
     use super::Value;
     use crate::codec::wire::{Json, Kind};
-    use busbar_contract::json::{JsonContainerTrait, JsonType, JsonValueTrait};
+    use busbar_plugin_sdk::json::{JsonContainerTrait, JsonType, JsonValueTrait};
 
     impl<'a> Json<'a> for &'a Value {
         type Elems = std::slice::Iter<'a, Value>;

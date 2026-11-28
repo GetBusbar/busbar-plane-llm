@@ -429,7 +429,7 @@ impl IrHandle for ChatRespHandle {
         Ok(())
     }
 
-    fn apply_request_echo(&mut self, ingress_request_body: &busbar_contract::json::Value) {
+    fn apply_request_echo(&mut self, ingress_request_body: &busbar_plugin_sdk::json::Value) {
         self.0.request_echo = crate::codec::json::legacy::from_contract(ingress_request_body);
     }
     /// Fill-only: names `model` (the name the caller sent, on a cross-protocol answer) when the far

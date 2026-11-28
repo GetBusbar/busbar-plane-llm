@@ -197,10 +197,10 @@ fn every_route_but_the_webhook_is_a_credential_holders() {
 /// one D_ROUTE_CALLER with a class core knows.
 #[test]
 fn the_describe_answer_states_no_retired_item_and_every_route_its_class_alone() {
-    use busbar_plugin_abi::host::{Host, HostFns};
-    use busbar_plugin_abi::plugin::__rt::{host::OutLease, image::Admitted};
-    use busbar_plugin_abi::records::Records;
-    use busbar_plugin_abi::types::Status;
+    use busbar_plugin_sdk::host::{Host, HostFns};
+    use busbar_plugin_sdk::plugin::__rt::{host::OutLease, image::Admitted};
+    use busbar_plugin_sdk::records::Records;
+    use busbar_plugin_sdk::types::Status;
 
     static HOST: Host = Host::new(
         0,
@@ -386,7 +386,7 @@ fn the_ledger_things_are_unique_well_formed_and_cover_every_class_the_codec_repo
 /// each one it declares, read back by the engine's own loader rule (`unit_sum::read`).
 #[test]
 fn the_tokens_sum_is_the_four_token_classes() {
-    use busbar_plugin_abi::unit_sum;
+    use busbar_plugin_sdk::unit_sum;
     assert_eq!(rec::D_LEDGER_SUM, 0x0051);
     let declared: BTreeSet<&str> = ledger_things().collect();
     let body = tokens_sum_item();
@@ -759,7 +759,7 @@ fn the_scope_kind_and_the_want_key_are_stated_in_the_loader_s_grammar() {
     assert_eq!(WANT_KEYS, ["context_max"]);
     for kind in CHECKED_KINDS {
         assert!(
-            busbar_plugin_abi::resource_admission::valid_kind(kind),
+            busbar_plugin_sdk::resource_admission::valid_kind(kind),
             "{kind}"
         );
     }
@@ -1188,7 +1188,7 @@ fn every_refusal_envelope_route_names_its_refusal_dialect() {
             assert_eq!(
                 crate::refusal::status_for(
                     dialect,
-                    busbar_plugin_abi::fail::refused::R_AUTH_REQUIRED,
+                    busbar_plugin_sdk::fail::refused::R_AUTH_REQUIRED,
                     401
                 ),
                 403,
@@ -1209,11 +1209,11 @@ fn every_refusal_envelope_route_names_its_refusal_dialect() {
 /// `authorization`.
 #[test]
 fn every_protocol_word_states_the_1_5_5_caller_carriers_and_no_other_word_states_one() {
-    use busbar_plugin_abi::auth;
-    use busbar_plugin_abi::host::{Host, HostFns};
-    use busbar_plugin_abi::plugin::__rt::{host::OutLease, image::Admitted};
-    use busbar_plugin_abi::records::Records;
-    use busbar_plugin_abi::types::Status;
+    use busbar_plugin_sdk::auth;
+    use busbar_plugin_sdk::host::{Host, HostFns};
+    use busbar_plugin_sdk::plugin::__rt::{host::OutLease, image::Admitted};
+    use busbar_plugin_sdk::records::Records;
+    use busbar_plugin_sdk::types::Status;
 
     static HOST: Host = Host::new(
         0,

@@ -49,10 +49,10 @@
 
 use std::sync::Arc;
 
-use busbar_plugin_abi::fail::refused;
-use busbar_plugin_abi::plane::{self as p, CALLER_HOLDER};
-use busbar_plugin_abi::records::{commit, tag as rec_tag, RecPredRec, RecPutRec, Records, Reply};
-use busbar_plugin_abi::types::{Bytes, Pair, Str};
+use busbar_plugin_sdk::fail::refused;
+use busbar_plugin_sdk::plane::{self as p, CALLER_HOLDER};
+use busbar_plugin_sdk::records::{commit, tag as rec_tag, RecPredRec, RecPutRec, Records, Reply};
+use busbar_plugin_sdk::types::{Bytes, Pair, Str};
 use busbar_plugin_test::fake_needs::FakeNeeds;
 use busbar_plugin_test::spec;
 use busbar_plugin_test::suites::harness::Harness;
@@ -65,7 +65,7 @@ use busbar_ports::PortError;
 use serde_json::{json, Value};
 
 /// One whole unit (a token, a request) in a LEDGER row's millionths.
-const MICROS: u64 = busbar_plugin_abi::records::ledger::MICROS;
+const MICROS: u64 = busbar_plugin_sdk::records::ledger::MICROS;
 
 #[path = "vendor_spec/readers.rs"]
 mod readers;
@@ -2645,8 +2645,8 @@ fn confirmed_delete_stops_native_recovery_without_stating_usage_or_settling_work
 /// is needed. The caller and target still go through the regular public lookup.
 #[test]
 fn native_delete_dispatch_requires_its_own_applied_commit_and_proof_to_undo() {
-    use busbar_plugin_abi::fail::{fact::FACT_UNSENT, unsent::UN_NO_ROUTE};
-    use busbar_plugin_abi::records::Writer;
+    use busbar_plugin_sdk::fail::{fact::FACT_UNSENT, unsent::UN_NO_ROUTE};
+    use busbar_plugin_sdk::records::Writer;
 
     let (_, created) = native_create(
         false,
@@ -2852,7 +2852,7 @@ fn native_live_frames_can_share_a_callback_larger_than_one_retained_frame() {
         } else {
             (
                 vec![WORK_1.to_owned()],
-                vec![busbar_plugin_abi::records::ledger::LU_UNREADABLE],
+                vec![busbar_plugin_sdk::records::ledger::LU_UNREADABLE],
             )
         };
         // The native fee rule (R13, fee_incurred): every caller answer that opened 2xx states the
@@ -2908,7 +2908,7 @@ fn native_stream_preserves_a_validated_creation_before_a_later_frame_fails() {
         (statement(&rejected), rejected.unread.clone()),
         (
             (Vec::new(), vec![WORK_1.to_owned()]),
-            vec![busbar_plugin_abi::records::ledger::LU_UNREADABLE]
+            vec![busbar_plugin_sdk::records::ledger::LU_UNREADABLE]
         )
     );
 }
@@ -3156,7 +3156,7 @@ fn an_unreadable_final_usage_states_the_unread_mark_and_closes_nothing() {
     assert_eq!(answer.status, Some(200));
     assert_eq!(
         answer.unread,
-        [busbar_plugin_abi::records::ledger::LU_UNREADABLE],
+        [busbar_plugin_sdk::records::ledger::LU_UNREADABLE],
         "one usage-unread mark, the wire reason a plane can know"
     );
     assert!(answer.run_usage.is_empty());
@@ -3334,7 +3334,7 @@ fn an_ambiguous_create_without_a_provider_id_settles_its_run_at_zero_with_the_un
         );
         assert_eq!(
             told.unread,
-            [busbar_plugin_abi::records::ledger::LU_UNREADABLE],
+            [busbar_plugin_sdk::records::ledger::LU_UNREADABLE],
             "{what} {status}: with the unread mark"
         );
         assert!(told.work_ops.is_empty(), "the plane never settles work");
@@ -4528,7 +4528,7 @@ fn a_refused_continuation_create_closes_its_own_run() {
         let unread: &[u8] = if definite {
             &[]
         } else {
-            &[busbar_plugin_abi::records::ledger::LU_UNREADABLE]
+            &[busbar_plugin_sdk::records::ledger::LU_UNREADABLE]
         };
         assert_eq!(answered.unread, unread, "{status}");
         assert!(answered.work_ops.is_empty());
@@ -4571,7 +4571,7 @@ fn a_whole_create_naming_no_valid_id_settles_its_run_at_zero_with_the_unread_mar
         );
         assert_eq!(
             answer.unread,
-            [busbar_plugin_abi::records::ledger::LU_UNREADABLE],
+            [busbar_plugin_sdk::records::ledger::LU_UNREADABLE],
             "{shown}"
         );
         assert!(answer.work_ops.is_empty());

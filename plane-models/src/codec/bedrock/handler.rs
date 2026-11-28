@@ -146,7 +146,7 @@ fn invoke_document(body: &[u8]) -> Result<Raw<'_>, serde_json::Error> {
 /// Billing previously used the bounded legacy parser, which lifts serde's recursion limit inside
 /// the plane's depth bound. Keep that acceptance and its empty-input refusal past the bound.
 fn billing_document(body: &[u8]) -> Result<Raw<'_>, serde_json::Error> {
-    if busbar_contract::json::exceeds_max_depth(body, crate::codec::json::MAX_JSON_DEPTH) {
+    if busbar_plugin_sdk::json::exceeds_max_depth(body, crate::codec::json::MAX_JSON_DEPTH) {
         return invoke_document(b"");
     }
     let mut de = serde_json::Deserializer::from_slice(body);

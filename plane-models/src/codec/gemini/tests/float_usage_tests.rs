@@ -235,12 +235,21 @@ fn transcription_bills_thoughts_as_output_cached_as_cache_read_and_tool_use_as_i
             assert_eq!(
                 t.exact_counts,
                 Some(std::collections::BTreeMap::from([
-                    ("cache_read".to_string(), busbar_contract::Count::from(8u64)),
-                    ("input".to_string(), busbar_contract::Count::from(12u64)),
-                    ("output".to_string(), busbar_contract::Count::from(45u64)),
+                    (
+                        "cache_read".to_string(),
+                        busbar_plugin_sdk::count::Count::from(8u64)
+                    ),
+                    (
+                        "input".to_string(),
+                        busbar_plugin_sdk::count::Count::from(12u64)
+                    ),
+                    (
+                        "output".to_string(),
+                        busbar_plugin_sdk::count::Count::from(45u64)
+                    ),
                     (
                         "tool_use_prompt_tokens".to_string(),
-                        busbar_contract::Count::from(3u64),
+                        busbar_plugin_sdk::count::Count::from(3u64),
                     ),
                 ]))
             );

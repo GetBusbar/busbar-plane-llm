@@ -11,7 +11,7 @@ use crate::codec::ir::IrStreamEvent;
 use crate::codec::json::{legacy, Map, Value};
 use crate::codec::keys;
 use busbar_contract::http::StatusCode;
-use busbar_contract::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
+use busbar_plugin_sdk::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
 
 use crate::codec::dialect::{bearer_error_code, CODE_INVALID_API_KEY};
 use crate::codec::framework::ERR_TYPE_OVERLOADED;

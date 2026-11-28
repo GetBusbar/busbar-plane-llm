@@ -57,7 +57,7 @@ fn transcription_usage_duration_round_trips() {
     assert_eq!(
         r.usage,
         Some(Billing::Duration {
-            seconds: busbar_contract::Count::parse("1").expect("1 is exact"),
+            seconds: busbar_plugin_sdk::count::Count::parse("1").expect("1 is exact"),
         })
     );
     let back: Value = serde_json::from_slice(
@@ -533,7 +533,7 @@ fn embeddings_taps_usage_and_extract_usage_reads_prompt_tokens() {
 #[test]
 fn embeddings_stated_total_and_prompt_survive_billing_and_openai_projection() {
     use crate::codec::ir::open_class::UNITEMIZED_TOKENS_CLASS;
-    use busbar_contract::Count;
+    use busbar_plugin_sdk::count::Count;
 
     for (source, prompt, total, input, gap, refused) in [
         (json!({}), json!(0), json!(0), None, None, false),
@@ -906,7 +906,7 @@ fn image_response_usage_bills_its_stated_tokens() {
 fn transcription_stated_total_is_shared_by_native_billing_and_translated_usage() {
     use crate::codec::ir::open_class::UNITEMIZED_TOKENS_CLASS;
     use crate::codec::leaf_codec::transcription_write_response;
-    use busbar_contract::Count;
+    use busbar_plugin_sdk::count::Count;
 
     for (source_total, expected_wire_total, exact_gap) in [
         (Some(json!(19.125)), json!(19.125), Some("1.125")),

@@ -51,12 +51,12 @@
 //! `in/<intent>` hold the frozen [`Record`] (format 2: the run id, no custody scope). An ambiguous
 //! public index counts unresolved public claims.
 
-use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::host::{Digest, Hash, Host, HostExt};
-use busbar_plugin_abi::plane::{
+use busbar_plugin_sdk::fail::{failed, refused, Fail};
+use busbar_plugin_sdk::host::{Digest, Hash, Host, HostExt};
+use busbar_plugin_sdk::plane::{
     self, tag, Forward, LookupHit, LookupRec, PlaneReq, StoreRec, Target, WorkAns, WorkRec,
 };
-use busbar_plugin_abi::records::{tag as rtag, Full, Out, Records, Reply, Writer};
+use busbar_plugin_sdk::records::{tag as rtag, Full, Out, Records, Reply, Writer};
 use serde::{Deserialize, Serialize};
 
 use crate::describe::{self, id};
@@ -331,11 +331,11 @@ fn class_name(index: u32) -> Option<&'static str> {
 
 /// Core writes this fact only if no attempt of the exhausted walk sent a request.
 fn walk_unsent(bytes: &[u8]) -> Result<bool, Fail> {
-    use busbar_plugin_abi::fail::{fact::FACT_UNSENT, unsent};
+    use busbar_plugin_sdk::fail::{fact::FACT_UNSENT, unsent};
     for item in Records::new(bytes) {
         let item = item?;
         if item.tag == rtag::FACT {
-            let fact = item.pod::<busbar_plugin_abi::records::FactRec>()?;
+            let fact = item.pod::<busbar_plugin_sdk::records::FactRec>()?;
             if fact.key == FACT_UNSENT {
                 return Ok(
                     (u64::from(unsent::UN_NO_ATTEMPT)..=u64::from(unsent::UN_OPEN_REFUSED))
@@ -401,7 +401,7 @@ fn put_work(
     if let Some(seconds) = lifetime_s {
         tail.put_pod(
             tag::WK_LIFETIME,
-            &busbar_plugin_abi::records::U32Rec {
+            &busbar_plugin_sdk::records::U32Rec {
                 value: seconds,
                 _r: 0,
             },
@@ -453,7 +453,7 @@ fn run_statement(
         for (class, count) in &row.counts {
             let total = classes
                 .entry(*class)
-                .or_insert(busbar_contract::Count::ZERO);
+                .or_insert(busbar_plugin_sdk::count::Count::ZERO);
             *total = total
                 .checked_add(*count)
                 .map_err(|_| Fail::failed(failed::F_LIMIT))?;
@@ -543,7 +543,7 @@ pub fn request(
     h: &Host,
     settings: &Settings,
     req: &PlaneReq<'_>,
-    lent: busbar_plugin_abi::types::Bytes<'_>,
+    lent: busbar_plugin_sdk::types::Bytes<'_>,
     out: &mut Out<'_>,
 ) -> Result<Native, Fail> {
     let body = lent.get();

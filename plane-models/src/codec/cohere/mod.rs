@@ -10,9 +10,9 @@ use crate::codec::protocol::*;
 #[cfg(test)]
 use crate::sdk::upstream::CanonicalSignal;
 use busbar_contract::http::StatusCode;
-use busbar_contract::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
 #[cfg(test)]
 use busbar_contract::upstream::StatusClass;
+use busbar_plugin_sdk::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
 
 use super::proto_codec::*;
 

@@ -576,7 +576,7 @@ fn same_dialect_gemini_transcription_bills_thoughts_cached_and_tool_use() {
                     .exact_counts
                     .as_ref()
                     .and_then(|exact| exact.get("tool_use_prompt_tokens")),
-                Some(&busbar_contract::Count::from(3_u64)),
+                Some(&busbar_plugin_sdk::count::Count::from(3_u64)),
                 "cap {cap}, chunk {chunk}: tool-use is its own class"
             );
         }

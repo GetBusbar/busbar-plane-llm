@@ -9,7 +9,7 @@
 
 use crate::codec::ir::stream_state::{CallFact, ItemBindings, ShellEnvironment, StreamCalls};
 use crate::codec::ir::{open_class::RESPONSES_TOOL_CLASSES as C, IrUsage};
-use busbar_contract::Count;
+use busbar_plugin_sdk::count::Count;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 

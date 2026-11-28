@@ -47,7 +47,7 @@ fn switched_on_the_receiver_is_one_core_verified_post_route() {
         .collect();
     assert_eq!(routes.len(), 1);
     assert_eq!(routes[0].methods, crate::describe::POST);
-    assert_eq!(routes[0].caller, busbar_plugin_abi::plane::CALLER_SIGNED);
+    assert_eq!(routes[0].caller, busbar_plugin_sdk::plane::CALLER_SIGNED);
     assert_eq!(
         routes[0].flags, 0,
         "a data route, not an admin or catalog one"
@@ -61,7 +61,7 @@ fn switched_on_the_receiver_is_one_core_verified_post_route() {
 
 #[test]
 fn a_member_that_does_not_read_is_refused_naming_it() {
-    use busbar_plugin_abi::fail::refused;
+    use busbar_plugin_sdk::fail::refused;
     for bag in [
         &br#"{"format":2,"webhooks":{"openai_respones":true}}"#[..],
         br#"{"webhooks":{"openai_respones":true}}"#,

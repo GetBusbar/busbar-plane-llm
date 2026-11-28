@@ -378,7 +378,7 @@ struct TokenUsageWire<T> {
 /// The whisper duration usage object, `{"seconds": .., "type": "duration"}`.
 #[derive(Serialize)]
 struct DurationUsageWire<'a> {
-    seconds: &'a busbar_contract::Count,
+    seconds: &'a busbar_plugin_sdk::count::Count,
     #[serde(rename = "type")]
     kind: &'static str,
 }
@@ -519,7 +519,7 @@ fn parse_transcription_usage(
                 return Ok(None);
             }
             // TODO(cold): the malformed-usage refusal names the bad count.
-            let seconds = busbar_contract::Count::read_at(wire, "/usage/seconds")
+            let seconds = busbar_plugin_sdk::count::Count::read_at(wire, "/usage/seconds")
                 .map_err(|e| CodecError::Malformed(format!("usage.seconds: {e}")))?
                 .ok_or_else(|| {
                     CodecError::Malformed("usage.seconds: located then lost".to_string())

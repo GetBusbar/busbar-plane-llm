@@ -780,7 +780,7 @@ fn translate_into<'a>(
         let bytes = match translated.wire {
             EgressWire::Bytes(b) => Cow::Owned(b.as_slice().to_vec()),
             EgressWire::Json(v) => {
-                Cow::Owned(busbar_contract::json::to_vec(&v).map_err(|_| internal(envelope))?)
+                Cow::Owned(busbar_plugin_sdk::json::to_vec(&v).map_err(|_| internal(envelope))?)
             }
             EgressWire::Unrepresentable { reason } => {
                 return Err(translate_reject(

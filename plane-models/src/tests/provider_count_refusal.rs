@@ -109,7 +109,7 @@ fn oversized_valid_response_keeps_every_original_byte() {
             assert!(end.units.refused_counts.is_empty());
             assert_eq!(
                 end.units.exact_counts.as_ref().unwrap()["input"],
-                busbar_contract::Count::parse("27.5").unwrap()
+                busbar_plugin_sdk::count::Count::parse("27.5").unwrap()
             );
         });
     }
@@ -167,7 +167,7 @@ fn exact_numeric_ingress_whole_reply_preserves_microcounts_and_bytes() {
                 assert!(end.units.refused_counts.is_empty());
                 assert_eq!(
                     end.units.exact_counts.as_ref().unwrap()["input"],
-                    busbar_contract::Count::parse(raw).unwrap()
+                    busbar_plugin_sdk::count::Count::parse(raw).unwrap()
                 );
             });
         }

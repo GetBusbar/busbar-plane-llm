@@ -433,7 +433,7 @@ fn special_cell(outcome: &str, ingress: &str, egress: &str) -> Result<(), String
                 .to_token_usage()
                 .exact_counts
                 .and_then(|exact| exact.get("tool_use_prompt_tokens").copied());
-            if ledgered != Some(busbar_contract::Count::from(32_u64)) {
+            if ledgered != Some(busbar_plugin_sdk::count::Count::from(32_u64)) {
                 return Err(format!(
                     "ledgered tool_use_prompt_tokens {ledgered:?}, not 32"
                 ));

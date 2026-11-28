@@ -234,7 +234,7 @@ fn operation_relay(protocol: &str, verb: OpVerb) -> Relay {
 fn qualified_openai_embeddings_relay_keeps_bytes_and_itemizes_only_the_prompt() {
     use crate::codec::ir::open_class::UNITEMIZED_TOKENS_CLASS;
     use crate::exchange::reply::relay::Fed;
-    use busbar_contract::Count;
+    use busbar_plugin_sdk::count::Count;
 
     for (usage, expected, refused) in [
         (
@@ -295,7 +295,7 @@ fn qualified_openai_embeddings_relay_keeps_bytes_and_itemizes_only_the_prompt() 
 #[test]
 fn cut_embeddings_prefix_uses_the_embeddings_counts() {
     use crate::codec::ir::open_class::UNITEMIZED_TOKENS_CLASS;
-    use busbar_contract::Count;
+    use busbar_plugin_sdk::count::Count;
 
     let wire = br#"{"usage":{"total_tokens":3,"completion_tokens":2},"data":["#;
     assert!(wire.len() <= CAP);
@@ -311,7 +311,7 @@ fn cut_embeddings_prefix_uses_the_embeddings_counts() {
 #[test]
 fn malformed_embedding_vectors_keep_root_usage_on_eof_and_cut() {
     use crate::codec::ir::open_class::UNITEMIZED_TOKENS_CLASS;
-    use busbar_contract::Count;
+    use busbar_plugin_sdk::count::Count;
 
     for (wire, refused) in [
         (

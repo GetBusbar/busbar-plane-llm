@@ -17,10 +17,10 @@
 
 use std::sync::Arc;
 
-use busbar_plugin_abi::fail::refused;
-use busbar_plugin_abi::plane::{self as p, CALLER_HOLDER};
-use busbar_plugin_abi::records::Reply;
-use busbar_plugin_abi::types::{Bytes, Pair, Str};
+use busbar_plugin_sdk::fail::refused;
+use busbar_plugin_sdk::plane::{self as p, CALLER_HOLDER};
+use busbar_plugin_sdk::records::Reply;
+use busbar_plugin_sdk::types::{Bytes, Pair, Str};
 use busbar_plugin_test::fake_needs::FakeNeeds;
 use busbar_plugin_test::suites::harness::Harness;
 use busbar_ports::codec::plane::{encode_catalog, encode_refusal, encode_upstream_head};
@@ -29,7 +29,7 @@ use busbar_ports::{FactRef, PortError};
 use serde_json::Value;
 
 /// One whole unit (a token, a request) in a LEDGER row's millionths.
-const MICROS: u64 = busbar_plugin_abi::records::ledger::MICROS;
+const MICROS: u64 = busbar_plugin_sdk::records::ledger::MICROS;
 
 /// `describe::id`: the routes `PlaneReq.route` carries.
 mod route {
@@ -1372,7 +1372,7 @@ const NATIVE: &[u8] = br#"{"format": 2, "interactions": {"models": {"gemini-pinn
 
 #[test]
 fn interactions_create_projects_the_native_prompt_only_when_requested() {
-    use busbar_plugin_abi::fail::fact;
+    use busbar_plugin_sdk::fail::fact;
     let port = port(NATIVE);
     let heads = pairs(JSON);
     let body = br#"{"model":"gemini-pinned","input":"h\u00e9","system_instruction":"go","stream":true,"generation_config":{"max_output_tokens":17}}"#;
@@ -2458,7 +2458,7 @@ fn a_stream_failing_after_the_answer_began_bills_alike_whether_or_not_the_caller
         assert_eq!(all.usage_of("output"), Some(1), "{ctx}: {:?}", all.usage);
         assert_eq!(
             all.unread,
-            [busbar_plugin_abi::records::ledger::LU_TRUNCATED],
+            [busbar_plugin_sdk::records::ledger::LU_TRUNCATED],
             "{ctx}: one LEDGER_UNREAD, beside the rows read"
         );
         billed.push((
@@ -3235,7 +3235,7 @@ fn an_unreadable_usage_under_the_cap_states_the_fee_and_usage_unread_once() {
             assert_fee_only(&unit, &ctx);
             assert_eq!(
                 unit.unread,
-                [busbar_plugin_abi::records::ledger::LU_UNREADABLE],
+                [busbar_plugin_sdk::records::ledger::LU_UNREADABLE],
                 "{ctx}: one LEDGER_UNREAD"
             );
         }
@@ -3262,7 +3262,7 @@ fn an_unreadable_usage_over_the_cap_states_the_fee_and_usage_unread_truncated() 
         assert_fee_only(&unit, &ctx);
         assert_eq!(
             unit.unread,
-            [busbar_plugin_abi::records::ledger::LU_TRUNCATED],
+            [busbar_plugin_sdk::records::ledger::LU_TRUNCATED],
             "{ctx}: one LEDGER_UNREAD"
         );
     }
@@ -3303,7 +3303,7 @@ fn a_body_cut_short_states_the_fee_and_usage_unread_truncated() {
         assert_fee_only(&unit, &ctx);
         assert_eq!(
             unit.unread,
-            [busbar_plugin_abi::records::ledger::LU_TRUNCATED],
+            [busbar_plugin_sdk::records::ledger::LU_TRUNCATED],
             "{ctx}: one LEDGER_UNREAD"
         );
     }
@@ -3371,7 +3371,7 @@ fn a_stream_cut_before_its_usage_states_usage_unread_truncated() {
     assert_fee_only(&unit, "a cut stream");
     assert_eq!(
         unit.unread,
-        [busbar_plugin_abi::records::ledger::LU_TRUNCATED],
+        [busbar_plugin_sdk::records::ledger::LU_TRUNCATED],
         "one LEDGER_UNREAD"
     );
 }
@@ -3386,7 +3386,7 @@ fn a_stream_without_usage_states_usage_unread_unreadable() {
     assert_fee_only(&unit, "a stream without usage");
     assert_eq!(
         unit.unread,
-        [busbar_plugin_abi::records::ledger::LU_UNREADABLE],
+        [busbar_plugin_sdk::records::ledger::LU_UNREADABLE],
         "one LEDGER_UNREAD"
     );
 }
@@ -3486,7 +3486,7 @@ fn a_stream_cut_after_part_of_its_usage_states_the_rows_read_and_usage_unread_tr
     assert_eq!(unit.usage_of("per_request"), Some(1), "the fee");
     assert_eq!(
         unit.unread,
-        [busbar_plugin_abi::records::ledger::LU_TRUNCATED],
+        [busbar_plugin_sdk::records::ledger::LU_TRUNCATED],
         "one LEDGER_UNREAD, beside the rows read"
     );
 }
@@ -3502,7 +3502,7 @@ fn a_stream_that_ended_interrupted_before_its_usage_states_usage_unread_truncate
     assert_fee_only(&unit, "an interrupted stream");
     assert_eq!(
         unit.unread,
-        [busbar_plugin_abi::records::ledger::LU_TRUNCATED],
+        [busbar_plugin_sdk::records::ledger::LU_TRUNCATED],
         "one LEDGER_UNREAD, truncated, not unreadable"
     );
 }
@@ -3549,7 +3549,7 @@ fn an_answer_that_read_rows_but_not_its_far_ends_terminal_states_usage_unread_tr
         assert_eq!(unit.usage_of("per_request"), Some(1), "{ctx}: the fee");
         assert_eq!(
             unit.unread,
-            [busbar_plugin_abi::records::ledger::LU_TRUNCATED],
+            [busbar_plugin_sdk::records::ledger::LU_TRUNCATED],
             "{ctx}: one LEDGER_UNREAD, beside the rows read"
         );
     }
@@ -3643,7 +3643,7 @@ fn a_faulted_tap_never_takes_the_block_present_excuse() {
         assert_fee_only(&unit, &ctx);
         assert_eq!(
             unit.unread,
-            [busbar_plugin_abi::records::ledger::LU_UNREADABLE],
+            [busbar_plugin_sdk::records::ledger::LU_UNREADABLE],
             "{ctx}: one LEDGER_UNREAD, the faulted tap takes no excuse"
         );
     }
@@ -3670,7 +3670,7 @@ fn a_faulted_non_chat_tap_whose_recovered_usage_reads_nothing_is_unread() {
         assert!(unit.ended, "{ctx}: the caller's answer ended");
         assert_eq!(
             unit.unread,
-            [busbar_plugin_abi::records::ledger::LU_UNREADABLE],
+            [busbar_plugin_sdk::records::ledger::LU_UNREADABLE],
             "{ctx}: one LEDGER_UNREAD, never a silent zero"
         );
         assert_fee_only(&unit, &ctx);
@@ -3700,7 +3700,7 @@ fn a_refused_body_over_the_cap_whose_recovered_usage_reads_nothing_is_unread() {
         assert_eq!(unit.body, body, "{ctx}: the body relays verbatim");
         assert_eq!(
             unit.unread,
-            [busbar_plugin_abi::records::ledger::LU_TRUNCATED],
+            [busbar_plugin_sdk::records::ledger::LU_TRUNCATED],
             "{ctx}: one LEDGER_UNREAD, never a silent zero"
         );
         assert_fee_only(&unit, &ctx);
@@ -3782,14 +3782,14 @@ fn a_complete_answer_that_carries_no_usage_states_usage_unread_unreadable() {
             assert_fee_only(&unit, &ctx);
             assert_eq!(
                 unit.unread,
-                [busbar_plugin_abi::records::ledger::LU_UNREADABLE],
+                [busbar_plugin_sdk::records::ledger::LU_UNREADABLE],
                 "{ctx}: one LEDGER_UNREAD, never a silent zero"
             );
         }
     }
 }
 
-/// Core's `Target.upstream` is the configured member's name (busbar-plugin-abi `kinds/plane.rs`
+/// Core's `Target.upstream` is the configured member's name (busbar-plugin-sdk `kinds/plane.rs`
 /// `Target`: "upstream = the configured upstream (member) name"; engine `port_upstream.rs`
 /// `Candidate::with_admission_target` lends `upstream: &self.upstream`, the walked member), never its
 /// provider entry. A model `test-model` served by provider `mock` is the member `test-model`, so

@@ -352,7 +352,7 @@ pub trait ProtocolReader: Send + Sync {
         host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Result<crate::codec::ir::IrResponse, BodyRefused> {
-        if busbar_contract::json::exceeds_max_depth(body, SERDE_DEFAULT_DEPTH) {
+        if busbar_plugin_sdk::json::exceeds_max_depth(body, SERDE_DEFAULT_DEPTH) {
             return read_response_tree(self, host, body);
         }
         self.read_response_answer(host, body)
@@ -597,7 +597,7 @@ pub trait ProtocolWriter: Send + Sync {
         req: &crate::codec::ir::IrRequest,
         model: &str,
         caps: &LaneCaps,
-    ) -> Result<Option<busbar_contract::json::Value>, IrError> {
+    ) -> Result<Option<busbar_plugin_sdk::json::Value>, IrError> {
         self.try_write_request_for_lane(host, req, model, caps)
             .map(|tree| crate::codec::json::legacy::to_contract(&tree))
     }
@@ -611,7 +611,7 @@ pub trait ProtocolWriter: Send + Sync {
         &self,
         host: &dyn crate::codec::cells::CodecHost,
         resp: &crate::codec::ir::IrResponse,
-    ) -> Result<Option<busbar_contract::json::Value>, IrError> {
+    ) -> Result<Option<busbar_plugin_sdk::json::Value>, IrError> {
         self.try_write_response(host, resp)
             .map(|tree| crate::codec::json::legacy::to_contract(&tree))
     }

@@ -11,9 +11,9 @@
 //! SDK's `Describe`, the one writer.
 
 use busbar_contract::plane::metric_labels;
-use busbar_plugin_abi::plane::{self, tag, RouteCallerRec, RouteRec};
-use busbar_plugin_abi::plugin::Describe;
-use busbar_plugin_abi::records::{tag as rec, FormatsRec, Pod, Writer, FMT_NARRATES};
+use busbar_plugin_sdk::plane::{self, tag, RouteCallerRec, RouteRec};
+use busbar_plugin_sdk::plugin::Describe;
+use busbar_plugin_sdk::records::{tag as rec, FormatsRec, Pod, Writer, FMT_NARRATES};
 
 use crate::codec::ir::open_class::{OPEN_CLASSES, PRICE_OPTIONAL_CLASSES};
 #[cfg(test)]
@@ -285,7 +285,7 @@ pub(crate) const TOKENS_SUM: &str = "tokens";
 /// describe writes it with `Describe::ledger_sum`).
 #[cfg(test)]
 pub(crate) fn tokens_sum_item() -> Vec<u8> {
-    busbar_plugin_abi::unit_sum::body(TOKENS_SUM, &TOKEN_CLASSES)
+    busbar_plugin_sdk::unit_sum::body(TOKENS_SUM, &TOKEN_CLASSES)
         .expect("each text fits one length byte")
 }
 
@@ -464,7 +464,7 @@ const SESSION_CEILING_S: u64 = 300;
 
 /// The body of the `D_SESSION_CEILING_S` item: a U64Rec of whole seconds.
 pub(crate) fn session_ceiling_item() -> Vec<u8> {
-    let rec = busbar_plugin_abi::records::U64Rec {
+    let rec = busbar_plugin_sdk::records::U64Rec {
         value: SESSION_CEILING_S,
     };
     body_of(&rec, &[])
@@ -478,7 +478,7 @@ const FORMATS: FormatsRec = FormatsRec {
     settings_oldest: 0,
     data: 0,
     data_oldest: 0,
-    flags: busbar_plugin_abi::records::FMT_CHECK_SETTLES | FMT_NARRATES,
+    flags: busbar_plugin_sdk::records::FMT_CHECK_SETTLES | FMT_NARRATES,
     _r: 0,
 };
 
@@ -576,7 +576,7 @@ pub(crate) fn describe(d: &mut Describe<'_>) {
         // A body that cannot be written states no item: the route then charges every class.
         if let Some(body) = route
             .charges
-            .and_then(|names| busbar_plugin_abi::vocab::route1::charges_body(route.id, names))
+            .and_then(|names| busbar_plugin_sdk::vocab::route1::charges_body(route.id, names))
         {
             d.item(tag::D_ROUTE_CHARGES, &body);
         }

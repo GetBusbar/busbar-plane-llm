@@ -9,7 +9,7 @@
 use super::*;
 use crate::common::tree::{self, json};
 use busbar_contract::upstream::{Disposition, StatusClass};
-use busbar_plugin_abi::records::Reply;
+use busbar_plugin_sdk::records::Reply;
 
 use crate::exchange::reply::{Fault, Units};
 
@@ -115,7 +115,7 @@ fn every_open_class_becomes_one_declared_reported_row() {
 /// range is refused, never floored or replaced.
 #[test]
 fn an_exact_count_keeps_its_fraction_and_one_out_of_range_is_refused() {
-    use busbar_contract::Count;
+    use busbar_plugin_sdk::count::Count;
     let exact = |pairs: &[(&str, &str)]| Units {
         exact_counts: Some(std::sync::Arc::new(
             pairs
@@ -153,7 +153,7 @@ fn an_exact_count_keeps_its_fraction_and_one_out_of_range_is_refused() {
 #[test]
 fn an_exact_snapshot_replaces_a_whole_report_and_a_refund_withdraws_it() {
     // Every row is a total in millionths; the exact snapshot replaces the prior whole report in place.
-    use busbar_contract::Count;
+    use busbar_plugin_sdk::count::Count;
 
     let mut keys = BTreeMap::new();
     let whole = Units {
@@ -408,7 +408,7 @@ fn count_tokens_states_no_usage_and_no_fee_on_the_unit_it_opens() {
 /// class raises a need: a relayed answer is the caller's, every other failure is not about size.
 #[test]
 fn a_size_refusal_raises_a_larger_window_for_the_later_members() {
-    use busbar_plugin_abi::plane::{
+    use busbar_plugin_sdk::plane::{
         ATT_HARD, ATT_OK, ATT_RELAY, ATT_RETRY, FC_CLIENT, FC_CONTEXT_LENGTH, FC_RATE_LIMIT,
         FC_SERVER,
     };
@@ -453,7 +453,7 @@ fn a_size_refusal_raises_a_larger_window_for_the_later_members() {
 /// is exactly the one that raises the need.
 #[test]
 fn the_context_length_verdict_is_the_one_that_raises_the_need() {
-    use busbar_plugin_abi::plane::{ATT_RETRY, FC_CONTEXT_LENGTH};
+    use busbar_plugin_sdk::plane::{ATT_RETRY, FC_CONTEXT_LENGTH};
     let (verdict, class) = (ATT_RETRY, fc_of(StatusClass::ContextLength));
     assert_eq!(class, FC_CONTEXT_LENGTH);
     assert_eq!(
@@ -468,7 +468,7 @@ fn the_context_length_verdict_is_the_one_that_raises_the_need() {
 /// holding the signed class's bits and every other caller class are refused (the one 401).
 #[test]
 fn the_webhook_receiver_serves_exactly_caller_signed() {
-    use busbar_plugin_abi::types::{Bytes as AbiBytes, Slice, Str};
+    use busbar_plugin_sdk::types::{Bytes as AbiBytes, Slice, Str};
     let request = |auth: u32| PlaneReq {
         route: 0,
         flags: 0,
@@ -509,10 +509,10 @@ fn the_webhook_receiver_serves_exactly_caller_signed() {
 /// The LEDGER rows of a writer, as (thing, total_micros): the row is the total (u64) and
 /// the thing as tail.
 fn ledger_rows(out: &Reply) -> Vec<(String, u64)> {
-    use busbar_plugin_abi::records::Records;
+    use busbar_plugin_sdk::records::Records;
     Records::new(out.as_bytes())
         .map(|r| r.expect("framed"))
-        .filter(|r| r.tag == busbar_plugin_abi::records::tag::LEDGER)
+        .filter(|r| r.tag == busbar_plugin_sdk::records::tag::LEDGER)
         .map(|r| {
             let total = u64::from_le_bytes(r.body[..8].try_into().unwrap());
             (String::from_utf8(r.body[8..].to_vec()).unwrap(), total)

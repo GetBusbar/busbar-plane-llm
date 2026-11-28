@@ -258,7 +258,7 @@ fn a_per_image_answer_ledgers_one_images_line() {
 fn a_transcription_duration_ledgers_one_audio_ms_line() {
     let ms = |text: &str| {
         non_token_open(busbar_contract::billing::Billing::Duration {
-            seconds: busbar_contract::Count::parse(text).expect("a decimal"),
+            seconds: busbar_plugin_sdk::count::Count::parse(text).expect("a decimal"),
         })
         .get(crate::codec::ir::open_class::AUDIO_MS_CLASS)
         .copied()
@@ -267,7 +267,7 @@ fn a_transcription_duration_ledgers_one_audio_ms_line() {
     assert_eq!(ms("12.3456"), Some(12_345));
     assert_eq!(ms("0.0004"), None);
     let open = non_token_open(busbar_contract::billing::Billing::Duration {
-        seconds: busbar_contract::Count::parse("1.5").expect("a decimal"),
+        seconds: busbar_plugin_sdk::count::Count::parse("1.5").expect("a decimal"),
     });
     assert_eq!(open.len(), 1, "one line: {open:?}");
 }

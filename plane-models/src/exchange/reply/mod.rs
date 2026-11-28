@@ -101,7 +101,7 @@ pub struct Units {
     /// Authoritative exact billed counts; None preserves legacy whole-unit producers.
     /// Shared, so the cumulative units every relayed piece carries are handed on without copying
     /// the map.
-    pub exact_counts: Option<std::sync::Arc<BTreeMap<String, busbar_contract::Count>>>,
+    pub exact_counts: Option<std::sync::Arc<BTreeMap<String, busbar_plugin_sdk::count::Count>>>,
     /// Uncached input tokens.
     pub tokens_in: u64,
     /// Output tokens.
@@ -131,7 +131,7 @@ impl Units {
         if let Some(exact) = &mut u.exact_counts {
             // These are separately derived operation counts, not the legacy usage projections.
             for (class, amount) in &open {
-                let count = busbar_contract::Count::from_integer(i128::from(*amount))
+                let count = busbar_plugin_sdk::count::Count::from_integer(i128::from(*amount))
                     .expect("u64 count fits Count");
                 if count.fits_a_64_bit_column() {
                     exact.entry(class.clone()).or_insert(count);

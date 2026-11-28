@@ -32,8 +32,8 @@ use crate::codec::wire;
 #[cfg(test)]
 use crate::sdk::upstream::CanonicalSignal;
 use busbar_contract::http::{HeaderName, HeaderValue, StatusCode};
-use busbar_contract::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
 use busbar_contract::upstream::StatusClass;
+use busbar_plugin_sdk::json::{json, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait};
 
 use super::proto_codec::*;
 use crate::codec::egress_prep::LaneCaps;
@@ -1680,7 +1680,7 @@ fn guardrail_trace_units(
                     let previous = exact
                         .get(class)
                         .copied()
-                        .unwrap_or(busbar_contract::Count::ZERO);
+                        .unwrap_or(busbar_plugin_sdk::count::Count::ZERO);
                     match previous.checked_add(n) {
                         Ok(sum) if sum.fits_a_64_bit_column() => {
                             exact.insert(class.to_owned(), sum);
@@ -1974,7 +1974,7 @@ pub fn bedrock_response_to_eventstream(
                     if let Some(citation) = write_bedrock_citation(citation) {
                         write_stream_delta(index, &mut out, |delta| {
                             if let Some(out) = delta.key(keys::CITATION) {
-                                let _ = busbar_contract::json::to_writer(out, &citation);
+                                let _ = busbar_plugin_sdk::json::to_writer(out, &citation);
                             }
                         });
                     } else {

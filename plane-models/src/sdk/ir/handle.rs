@@ -87,7 +87,7 @@ pub mod handle_impl {
         }
 
         /// Capture the ORIGINAL ingress request body — called once (when the caller has a
-        fn apply_request_echo(&mut self, _ingress_request_body: &busbar_contract::json::Value) {}
+        fn apply_request_echo(&mut self, _ingress_request_body: &busbar_plugin_sdk::json::Value) {}
 
         /// Re-emit a buffered response as the `ingress_protocol` dialect's native STREAM bytes (an
         fn wrap_buffered_as_stream(

@@ -1369,7 +1369,7 @@ fn read_cohere_answer<'a, J: crate::codec::proto_codec::AnswerValue<'a>>(
         .member(keys::LOGPROBS)
         .map(|logprobs| logprobs.tree())
         .as_deref()
-        .and_then(|l| busbar_contract::json::JsonContainerTrait::as_array(l))
+        .and_then(|l| busbar_plugin_sdk::json::JsonContainerTrait::as_array(l))
         .map(|items| items.iter().filter_map(read_cohere_logprob).collect())
         .unwrap_or_default();
 

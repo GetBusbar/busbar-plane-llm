@@ -5,7 +5,7 @@
 //! REWRITE only when it is one JSON object whose every top-level key the plane states as `D_REWRITE_KEY`, and a
 //! plane that states none takes no REWRITE. Read from the describe the loader admitted, the bytes core sees.
 
-use busbar_plugin_abi::plane::tag;
+use busbar_plugin_sdk::plane::tag;
 use busbar_plugin_test::fake_needs::FakeNeeds;
 use busbar_plugin_test::suites::harness::Harness;
 

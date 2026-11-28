@@ -10,7 +10,7 @@
 
 use super::*;
 use busbar_contract::billing::TokenUsage;
-use busbar_contract::Count;
+use busbar_plugin_sdk::count::Count;
 use serde_json::json;
 
 fn body(usage: &serde_json::Value) -> serde_json::Value {

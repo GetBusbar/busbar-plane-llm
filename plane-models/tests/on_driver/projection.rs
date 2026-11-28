@@ -6,7 +6,7 @@
 use serde_json::{json, Value};
 
 use super::native::{port, route, Flight, Told as CapturedReq, ANTHROPIC_HEAD, CANONICAL, JSON};
-use busbar_plugin_abi::plane::RQ_PROJECT;
+use busbar_plugin_sdk::plane::RQ_PROJECT;
 
 /// The fixed non-content marker shown in place of opaque provider-encrypted reasoning.
 const MARKER: &str = "[busbar:redacted_reasoning]";

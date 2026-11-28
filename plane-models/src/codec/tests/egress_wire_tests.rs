@@ -32,7 +32,7 @@ fn a_request() -> InvokeReqHandle {
     InvokeReqHandle(std::sync::Arc::new(InvokeReq {
         tool: "search".to_string(),
         arguments: crate::sdk::secret_json::SecretJson::from_secure(
-            busbar_contract::secure::SecureVec::from(
+            busbar_plugin_sdk::secure::SecureVec::from(
                 r#"{"q":"the caller's own words"}"#.as_bytes(),
             ),
         )

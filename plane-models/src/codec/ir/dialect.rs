@@ -294,7 +294,7 @@ pub fn function_call_value(
     crate::codec::json::parse::<crate::codec::json::Value>(&function_call_text(name, input))
         .unwrap_or_else(|_| {
             // TODO(cold): the writer's own text always reads back; an unreadable one is the empty object.
-            busbar_contract::json::json!({})
+            busbar_plugin_sdk::json::json!({})
         })
 }
 

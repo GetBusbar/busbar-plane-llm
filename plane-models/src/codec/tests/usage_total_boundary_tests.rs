@@ -145,7 +145,7 @@ fn out_of_store_range_whole_counts_are_refused_in_every_live_reader() {
                 assert!(!usage.exact_counts.as_ref().unwrap().contains_key("input"));
                 assert_eq!(
                     usage.exact_counts.as_ref().unwrap()["output"],
-                    busbar_contract::Count::from_integer(7).unwrap()
+                    busbar_plugin_sdk::count::Count::from_integer(7).unwrap()
                 );
             }
         }

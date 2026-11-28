@@ -87,7 +87,7 @@ pub enum NumOut {
     /// A float (`null` when not finite).
     F64(f64),
     /// An exact decimal count, written as its `Serialize` impl writes it.
-    Count(busbar_contract::Count),
+    Count(busbar_plugin_sdk::count::Count),
     /// `null`.
     Null,
 }
@@ -117,11 +117,11 @@ impl core::fmt::Display for NumOut {
             NumOut::U64(n) => write!(f, "{n}"),
             NumOut::I64(n) => write!(f, "{n}"),
             NumOut::F64(n) if n.is_finite() => {
-                busbar_contract::json::to_writer(Sink(f), &n).map_err(|_| core::fmt::Error)
+                busbar_plugin_sdk::json::to_writer(Sink(f), &n).map_err(|_| core::fmt::Error)
             }
             NumOut::F64(_) | NumOut::Null => f.write_str("null"),
             NumOut::Count(count) => {
-                busbar_contract::json::to_writer(Sink(f), &count).map_err(|_| core::fmt::Error)
+                busbar_plugin_sdk::json::to_writer(Sink(f), &count).map_err(|_| core::fmt::Error)
             }
         }
     }
