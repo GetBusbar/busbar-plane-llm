@@ -16,7 +16,6 @@ use crate::codec::chat_handle::ChatOperation;
 const LEXEMES: [&str; 3] = ["1e2", "-0", "1E5"];
 
 #[test]
-#[ignore = "llm13-red: bedrock keeps a caller's number lexeme; green at F4"]
 fn a_request_number_reaches_core_as_the_caller_wrote_it() {
     for lexeme in LEXEMES {
         let body = format!(
@@ -41,7 +40,6 @@ fn a_request_number_reaches_core_as_the_caller_wrote_it() {
 }
 
 #[test]
-#[ignore = "llm13-red: bedrock keeps a caller's number lexeme; green at F4"]
 fn a_response_number_reaches_core_as_the_caller_wrote_it() {
     for lexeme in LEXEMES {
         let body = format!(
