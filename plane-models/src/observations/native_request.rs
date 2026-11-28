@@ -353,7 +353,8 @@ fn default_fields(lane: &Lane, stream: bool) -> Result<Vec<(String, Vec<u8>)>, &
         .map_or(crate::codec::protocol::EGRESS_UA_DEFAULT, |decl| {
             decl.egress_user_agent
         });
-    let (mut fields, forced) = attempt::default_head_fields(
+    // No caller credentials or hop-by-hop fields can enter the prepared request: none is built.
+    let (mut fields, forced) = attempt::head_fields_where(
         lane,
         [
             ("content-type", "application/json".as_bytes()),
@@ -367,13 +368,8 @@ fn default_fields(lane: &Lane, stream: bool) -> Result<Vec<(String, Vec<u8>)>, &
                 },
             ),
         ],
+        |name| !attempt::governed(name),
     );
-    // No caller credentials or hop-by-hop fields can enter the prepared request. The head is filtered
-    // in place (the allocation is reused), then the forced fields join it already filtered.
-    let mut fields: Vec<_> = fields
-        .into_iter()
-        .filter(|(name, _)| !attempt::governed(name))
-        .collect();
     fields.extend(
         forced
             .into_iter()

@@ -1111,10 +1111,21 @@ pub(crate) fn default_head_fields(
     lane: &Lane,
     standard: [(&str, &[u8]); 3],
 ) -> (Vec<HeadField>, Vec<HeadField>) {
+    head_fields_where(lane, standard, |_| true)
+}
+
+/// [`default_head_fields`] holding only the fields `keep` names (the forced options are returned whole:
+/// the caller filters them as it appends them).
+pub(crate) fn head_fields_where(
+    lane: &Lane,
+    standard: [(&str, &[u8]); 3],
+    keep: impl Fn(&str) -> bool,
+) -> (Vec<HeadField>, Vec<HeadField>) {
     let (defaults, forced) = option_fields(lane);
     let mut fields: Vec<HeadField> = lane
         .statics
         .iter()
+        .filter(|(n, _)| keep(n))
         .map(|(n, v)| {
             let value = defaults
                 .iter()
@@ -1127,12 +1138,13 @@ pub(crate) fn default_head_fields(
     fields.extend(
         standard
             .into_iter()
+            .filter(|(name, _)| keep(name))
             .map(|(name, value)| (name.to_string(), value.to_vec())),
     );
     fields.extend(
-        defaults
-            .into_iter()
-            .filter(|(d, _)| !lane.statics.iter().any(|(n, _)| n.eq_ignore_ascii_case(d))),
+        defaults.into_iter().filter(|(d, _)| {
+            keep(d) && !lane.statics.iter().any(|(n, _)| n.eq_ignore_ascii_case(d))
+        }),
     );
     (fields, forced)
 }
