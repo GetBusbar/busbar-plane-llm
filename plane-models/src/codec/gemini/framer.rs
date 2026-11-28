@@ -12,6 +12,8 @@ pub struct GeminiJsonArrayFramer {
     finished: bool,
     /// Abandon the stream on a malformed data frame or when reassembly grows past the cap.
     aborted: bool,
+    /// The re-spelling buffers the array members are written through, kept for the stream.
+    scratch: crate::codec::wire::Scratch,
 }
 
 impl Default for GeminiJsonArrayFramer {
@@ -29,6 +31,7 @@ impl GeminiJsonArrayFramer {
             started: false,
             finished: false,
             aborted: false,
+            scratch: crate::codec::wire::Scratch::default(),
         }
     }
 
@@ -41,7 +44,7 @@ impl GeminiJsonArrayFramer {
         self.frames.push(chunk);
         let mut out: Vec<u8> = Vec::new();
         while let Some(frame) = self.frames.next_frame() {
-            if write_array_frame(frame, &mut self.started, &mut out).is_err() {
+            if write_array_frame(frame, &mut self.started, &mut out, &mut self.scratch).is_err() {
                 self.aborted = true;
                 break;
             }
@@ -64,7 +67,8 @@ impl GeminiJsonArrayFramer {
         let pending = &buffer[buffer.len() - self.frames.pending()..];
         let mut out = Vec::new();
         if !self.aborted && crate::codec::dialect::sse_ends_in_final_blank_cr(pending) {
-            self.aborted = write_array_frame(pending, &mut self.started, &mut out).is_err();
+            self.aborted =
+                write_array_frame(pending, &mut self.started, &mut out, &mut self.scratch).is_err();
         } else if pending.iter().any(|byte| !byte.is_ascii_whitespace()) {
             self.aborted = true;
         }
@@ -124,7 +128,12 @@ impl GeminiJsonArrayFramer {
 }
 
 /// Write one complete SSE event as an array member, ignoring keepalives and the done marker.
-fn write_array_frame(frame: &[u8], started: &mut bool, out: &mut Vec<u8>) -> Result<(), ()> {
+fn write_array_frame(
+    frame: &[u8],
+    started: &mut bool,
+    out: &mut Vec<u8>,
+    scratch: &mut crate::codec::wire::Scratch,
+) -> Result<(), ()> {
     let Some((_event_type, data_str)) =
         crate::codec::dialect::parse_sse_frame_checked(frame).map_err(|_| ())?
     else {
@@ -133,11 +142,15 @@ fn write_array_frame(frame: &[u8], started: &mut bool, out: &mut Vec<u8>) -> Res
     if data_str.is_empty() || data_str == crate::codec::dialect::SSE_DONE_SENTINEL {
         return Ok(());
     }
-    let data =
-        crate::codec::json::legacy::parse_str::<serde_json::Value>(&data_str).map_err(|_| ())?;
+    let data = crate::codec::wire::document(data_str.as_bytes()).map_err(|_| ())?;
+    let mark = out.len();
     out.push(if *started { b',' } else { b'[' });
+    if !crate::codec::wire::respell(data, out, scratch) {
+        out.truncate(mark);
+        return Err(());
+    }
     *started = true;
-    serde_json::to_writer(out, &data).map_err(|_| ())
+    Ok(())
 }
 
 /// The in-band `{"error":{"code","message","status"}}` element (`google.rpc.Status`), written

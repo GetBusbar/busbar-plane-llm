@@ -5705,7 +5705,9 @@ fn tool_choice_variants_round_trip_via_function_calling_config() {
         ),
     ];
     for (variant, expect_mode, expect_name) in cases {
-        let wire = write_gemini_tool_choice(&variant);
+        let mut written = Vec::new();
+        write_gemini_tool_choice(&variant, None, &mut written);
+        let wire: serde_json::Value = serde_json::from_slice(&written).unwrap();
         assert_eq!(
             wire.pointer("/mode").and_then(|m| m.as_str()),
             Some(expect_mode),
@@ -5724,9 +5726,9 @@ fn tool_choice_variants_round_trip_via_function_calling_config() {
             );
         }
 
-        let tool_config = serde_json::json!({"functionCallingConfig": wire});
+        let tool_config = serde_json::json!({"functionCallingConfig": wire}).to_string();
         assert_eq!(
-            read_gemini_tool_choice(Some(&tool_config)),
+            read_gemini_tool_choice(Some(crate::codec::wire::doc(&tool_config))),
             Some(variant.clone()),
             "round-trip failed for {variant:?}"
         );

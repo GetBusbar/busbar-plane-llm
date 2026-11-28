@@ -554,10 +554,13 @@ fn a_grounded_stream_never_relays_the_totals_remainder() {
     );
 }
 
+/// One count's meter-class moves: (input, cache read, output, tool-use prompt).
+type CountClassMoves = (i64, i64, i64, i64);
+
 /// What each `usageMetadata` count IS, per Google's own usage semantics, as the meter-class move
 /// one more reported token makes: (input, cache read, output, tool-use prompt). The tool-use term is
 /// its own class, never input (UNITS-COUNT-DRIFT C1).
-const GEMINI_COUNT_CLASSES: &[(&str, (i64, i64, i64, i64))] = &[
+const GEMINI_COUNT_CLASSES: &[(&str, CountClassMoves)] = &[
     ("promptTokenCount", (1, 0, 0, 0)),
     ("cachedContentTokenCount", (-1, 1, 0, 0)),
     ("toolUsePromptTokenCount", (0, 0, 0, 1)),

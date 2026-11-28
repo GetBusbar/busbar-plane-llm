@@ -6,8 +6,10 @@ use super::{
     FIELD_RETRIEVED_CONTEXT, FIELD_START_INDEX, FIELD_THOUGHT, FIELD_URI,
 };
 use crate::codec::ir::stream_state::{CitationState, PartSpan, SourceOccurrences};
-use crate::codec::ir::{IrCitation, IrGeminiCitationSource};
+use crate::codec::ir::{IrCitation, IrGeminiCitationSource, IrJson};
+use crate::codec::json::RawJson;
 use crate::codec::keys;
+use crate::codec::wire::{Raw, Scratch, Str};
 use std::collections::BTreeMap;
 
 /// Byte-to-character offset index for one response text, built in one ordered pass over
@@ -119,62 +121,60 @@ impl<'a> GeminiCharIndex<'a> {
 /// The stream's read: `text` is the answer streamed so far and `marks` the index kept as it grew
 /// ([`extend_char_marks`]), so a citation chunk converts without walking the answer.
 pub(super) fn read_gemini_streamed_citations(
-    candidate: &serde_json::Value,
+    candidate: Raw<'_>,
     text: &str,
     marks: &[usize],
     state: &mut CitationState,
     cloned_bytes: &mut usize,
+    scratch: &mut Scratch,
 ) -> Result<Vec<crate::codec::ir::IrCitation>, Vec<crate::codec::ir::IrCitation>> {
     let anchor = Anchor {
         text: Some(text),
         index: std::cell::OnceCell::from(GeminiCharIndex::from_marks(text, marks)),
     };
 
-    let sources = candidate
-        .get(FIELD_CITATION_METADATA)
-        .and_then(|metadata| metadata.get(FIELD_CITATION_SOURCES))
-        .and_then(serde_json::Value::as_array);
+    let sources = array(
+        candidate
+            .member(FIELD_CITATION_METADATA)
+            .and_then(|metadata| metadata.member(FIELD_CITATION_SOURCES)),
+    );
     let mut out = Vec::new();
     if let Some(sources) = sources {
-        state.read_sources(sources, &anchor, &mut out);
+        state.read_sources(sources, &anchor, &mut out, scratch);
     }
     if state.overflowed {
         return state.retention_loss(out);
     }
-    let gm = candidate.get(FIELD_GROUNDING_METADATA);
-    let new_chunks = gm
-        .and_then(|g| g.get(FIELD_GROUNDING_CHUNKS))
-        .and_then(|v| v.as_array());
+    let gm = candidate.member(FIELD_GROUNDING_METADATA);
+    let new_chunks = array(gm.and_then(|g| g.member(FIELD_GROUNDING_CHUNKS)));
     let accepted_from = state.chunks.len();
     let mut ready = std::mem::take(&mut state.text_ready);
     // Gemini numbers groundingChunks across all responses in delivery order. Equal chunks,
     // including entries in byte-identical declarations, still occupy separate positions.
-    for chunk in new_chunks.into_iter().flatten() {
-        if !state.retain(chunk_size(chunk)) {
+    for chunk in new_chunks.into_iter().flat_map(Raw::elems) {
+        let chunk = captured(chunk, scratch);
+        if !state.retain(chunk_size(&chunk)) {
             break;
         }
         let index = state.chunks.len();
-        state.chunks.push(chunk.clone());
+        state.chunks.push(chunk);
         if let Some(segments) = state.pending.remove(&index) {
             for segment in segments {
                 state.wait_for_text((index, segment), &mut ready);
             }
         }
     }
-    let supports = gm
-        .and_then(|g| g.get("groundingSupports"))
-        .and_then(|v| v.as_array())
-        .map(Vec::as_slice)
-        .unwrap_or_default();
+    let supports = array(gm.and_then(|g| g.member("groundingSupports")));
+    let supports_empty = supports.is_none_or(|s| s.elems().next().is_none());
     let source_count = out.len();
-    for support in supports {
-        state.register_support(GroundingSupport::borrow(support), &mut ready);
+    for support in supports.into_iter().flat_map(Raw::elems) {
+        state.register_support(GroundingSupport::borrow(support), &mut ready, scratch);
         if state.overflowed {
             break;
         }
     }
     if !state.overflowed {
-        if supports.is_empty() {
+        if supports_empty {
             // New registry entries already matched to a pending span need no source-only copy.
             for (i, chunk) in state.chunks.iter().enumerate().skip(accepted_from) {
                 if state
@@ -182,10 +182,9 @@ pub(super) fn read_gemini_streamed_citations(
                     .range((i, 0)..=(i, usize::MAX))
                     .next()
                     .is_none()
+                    && !push_grounding_source(chunk, cloned_bytes, &mut out)
                 {
-                    if !push_grounding_source(chunk, cloned_bytes, &mut out) {
-                        break;
-                    }
+                    break;
                 }
             }
         }
@@ -213,6 +212,30 @@ pub(super) fn read_gemini_streamed_citations(
     }
     Ok(out)
 }
+
+/// `value` when it is an array.
+fn array(value: Option<Raw<'_>>) -> Option<Raw<'_>> {
+    value.filter(|value| value.is_array())
+}
+
+/// A value of the candidate as the IR keeps it: its canonical text (`null` when unreadable).
+fn captured(value: Raw<'_>, scratch: &mut Scratch) -> RawJson {
+    RawJson::capture(value, scratch).unwrap_or_else(RawJson::null)
+}
+
+/// What a kept value weighs against the grounding bounds: its canonical text's length (the size
+/// the tree it replaced serialized to).
+fn chunk_size(value: &RawJson) -> usize {
+    value.canon().bytes().len()
+}
+
+/// A kept value's canonical text, the identity a repeated source or segment is known by.
+fn identity(value: &RawJson) -> &str {
+    core::str::from_utf8(value.canon().bytes()).unwrap_or_default()
+}
+
+/// What one retained segment weighs beside its text (the tree node it once was).
+const SEGMENT_NODE_BYTES: usize = 4 * std::mem::size_of::<usize>();
 
 impl CitationState {
     fn retention_loss(
@@ -252,21 +275,22 @@ impl CitationState {
 
     fn read_sources(
         &mut self,
-        sources: &[serde_json::Value],
+        sources: Raw<'_>,
         anchor: &Anchor<'_>,
         out: &mut Vec<crate::codec::ir::IrCitation>,
+        scratch: &mut Scratch,
     ) {
         self.source_lists += 1;
-        for source in sources {
+        for source in sources.elems() {
             if self.text_truncated || self.overflowed {
                 let retained = self.indexed_bytes as u64;
                 if source
-                    .get(FIELD_START_INDEX)
-                    .and_then(|v| v.as_u64())
+                    .member(FIELD_START_INDEX)
+                    .and_then(Raw::as_u64)
                     .is_some_and(|start| start >= retained)
                     || source
-                        .get(FIELD_END_INDEX)
-                        .and_then(|v| v.as_u64())
+                        .member(FIELD_END_INDEX)
+                        .and_then(Raw::as_u64)
                         .is_some_and(|end| end > retained)
                 {
                     self.report_source_loss(
@@ -275,15 +299,18 @@ impl CitationState {
                     continue;
                 }
             }
-            let size = chunk_size(source);
+            let text = captured(source, scratch);
+            let size = chunk_size(&text);
             if size <= MAX_GROUNDING_CLONE_BYTES {
-                let key = crate::codec::json::legacy::to_string(source).expect("JSON value");
-                let entry = match self.sources.entry(key) {
-                    std::collections::btree_map::Entry::Occupied(entry) => Some(entry.into_mut()),
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        let bytes = size + std::mem::size_of::<(String, SourceOccurrences)>();
-                        reserve_bytes(&mut self.retained_bytes, bytes)
-                            .then(|| entry.insert(SourceOccurrences::default()))
+                let key = identity(&text);
+                let entry = if self.sources.contains_key(key) {
+                    self.sources.get_mut(key)
+                } else {
+                    let bytes = size + std::mem::size_of::<(String, SourceOccurrences)>();
+                    if reserve_bytes(&mut self.retained_bytes, bytes) {
+                        Some(self.sources.entry(String::from(key)).or_default())
+                    } else {
+                        None
                     }
                 };
                 if let Some(entry) = entry {
@@ -294,7 +321,7 @@ impl CitationState {
                     entry.count += 1;
                     if entry.count > entry.emitted {
                         entry.emitted = entry.count;
-                        out.push(read_citation_source(source, anchor));
+                        out.push(read_citation_source(source, text, anchor));
                     }
                     continue;
                 }
@@ -303,27 +330,32 @@ impl CitationState {
         }
     }
 
-    fn register_support(&mut self, support: GroundingSupport<'_>, ready: &mut Vec<(usize, usize)>) {
+    fn register_support(
+        &mut self,
+        support: GroundingSupport<'_>,
+        ready: &mut Vec<(usize, usize)>,
+        scratch: &mut Scratch,
+    ) {
         let mut indices = support.chunk_indices().peekable();
         if indices.peek().is_none() {
             return;
         }
-        let segment = support.segment.unwrap_or(&serde_json::Value::Null);
-        let size = chunk_size(segment);
+        let segment = captured(support.segment.unwrap_or(Raw::new(b"null")), scratch);
+        let size = chunk_size(&segment);
         if size > MAX_GROUNDING_CLONE_BYTES {
             self.overflowed = true;
             return;
         }
-        let key = crate::codec::json::legacy::to_string(segment).expect("JSON value");
-        let segment_id = if let Some(&id) = self.segment_ids.get(&key) {
+        let segment_id = if let Some(&id) = self.segment_ids.get(identity(&segment)) {
             id
         } else {
-            if !self.retain(size * 2 + std::mem::size_of::<serde_json::Value>()) {
+            if !self.retain(size * 2 + SEGMENT_NODE_BYTES) {
                 return;
             }
             let id = self.segments.len();
-            self.segments.push(segment.clone());
-            self.segment_ids.insert(key, id);
+            self.segment_ids
+                .insert(String::from(identity(&segment)), id);
+            self.segments.push(segment);
             id
         };
         for index in indices {
@@ -349,7 +381,7 @@ impl CitationState {
     }
 
     fn wait_for_text(&mut self, link: (usize, usize), ready: &mut Vec<(usize, usize)>) {
-        let segment = &self.segments[link.1];
+        let segment = self.segments[link.1].canon().raw();
         let (start, end) = segment_offsets(segment);
         if let Some(required) = start.into_iter().chain(end).max() {
             let part = segment_part(segment);
@@ -390,7 +422,7 @@ impl CitationState {
         cloned_bytes: &mut usize,
     ) {
         let chunk = &self.chunks[chunk];
-        let segment = &self.segments[segment];
+        let segment = self.segments[segment].canon().raw();
         let spans = self
             .parts
             .get(&segment_part(segment))
@@ -401,9 +433,11 @@ impl CitationState {
         let start = start.map(|offset| offset as usize);
         let end = end.map(|offset| offset as usize);
         let quote = segment
-            .get(keys::TEXT)
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty());
+            .member(keys::TEXT)
+            .and_then(Raw::str)
+            .filter(|s| !s.is_empty())
+            .map(Str::decode);
+        let quote = quote.as_deref();
         if let (Some(start), Some(end)) = (start, end) {
             if start < end {
                 let first = spans.partition_point(|s| s.part_start + s.bytes <= start);
@@ -517,50 +551,42 @@ fn reserve_bytes(used: &mut usize, amount: usize) -> bool {
     true
 }
 
-fn segment_offsets(segment: &serde_json::Value) -> (Option<u64>, Option<u64>) {
+fn segment_offsets(segment: Raw<'_>) -> (Option<u64>, Option<u64>) {
     let offset = |key| {
         segment
-            .get(key)
-            .and_then(|v| v.as_i64())
+            .member(key)
+            .and_then(Raw::as_i64)
             .map(|n| n.max(0) as u64)
     };
     (offset(FIELD_START_INDEX), offset(FIELD_END_INDEX))
 }
 
-fn segment_part(segment: &serde_json::Value) -> usize {
-    segment.get("partIndex").map_or(0, |v| {
+fn segment_part(segment: Raw<'_>) -> usize {
+    segment.member("partIndex").map_or(0, |v| {
         v.as_u64()
             .and_then(|n| usize::try_from(n).ok())
             .unwrap_or(usize::MAX)
     })
 }
 
+#[derive(Clone, Copy)]
 struct GroundingSupport<'a> {
-    indices: Option<&'a serde_json::Value>,
-    segment: Option<&'a serde_json::Value>,
+    indices: Option<Raw<'a>>,
+    segment: Option<Raw<'a>>,
 }
 
 impl<'a> GroundingSupport<'a> {
-    fn chunk_indices(&self) -> impl Iterator<Item = usize> + '_ {
-        self.indices
-            .and_then(|v| v.as_array())
+    fn chunk_indices(&self) -> impl Iterator<Item = usize> + 'a {
+        array(self.indices)
             .into_iter()
-            .flatten()
+            .flat_map(Raw::elems)
             .filter_map(|v| usize::try_from(v.as_u64()?).ok())
     }
 
-    fn borrow(support: &'a serde_json::Value) -> Self {
-        Self {
-            indices: support.get("groundingChunkIndices"),
-            segment: support.get("segment"),
-        }
+    fn borrow(support: Raw<'a>) -> Self {
+        let [indices, segment] = support.pick(["groundingChunkIndices", "segment"]);
+        Self { indices, segment }
     }
-}
-
-fn chunk_size(value: &(impl serde::Serialize + ?Sized)) -> usize {
-    let mut count = ByteCount(0);
-    let _ = serde_json::to_writer(&mut count, value);
-    count.0
 }
 
 /// The text a candidate's offsets convert against, indexed on first use (once for both citation
@@ -585,27 +611,35 @@ impl<'a> Anchor<'a> {
 }
 
 fn read_citations_at(
-    candidate: &serde_json::Value,
+    candidate: Raw<'_>,
     anchor: &Anchor<'_>,
     cloned_bytes: &mut usize,
+    scratch: &mut Scratch,
 ) -> Vec<IrCitation> {
-    let mut out = candidate
-        .get(FIELD_CITATION_METADATA)
-        .and_then(|m| m.get(FIELD_CITATION_SOURCES))
-        .and_then(|s| s.as_array())
-        .into_iter()
-        .flatten()
-        .map(|src| read_citation_source(src, anchor))
-        .collect();
-    extend_grounding_citations_at(candidate, anchor, &mut out, cloned_bytes);
+    let mut out = Vec::new();
+    for src in array(
+        candidate
+            .member(FIELD_CITATION_METADATA)
+            .and_then(|m| m.member(FIELD_CITATION_SOURCES)),
+    )
+    .into_iter()
+    .flat_map(Raw::elems)
+    {
+        let raw = captured(src, scratch);
+        out.push(read_citation_source(src, raw, anchor));
+    }
+    extend_grounding_citations_at(candidate, anchor, &mut out, cloned_bytes, scratch);
     out
 }
 
-/// Keep the complete native source identity along with its neutral coordinates.
-fn read_citation_source(src: &serde_json::Value, anchor: &Anchor<'_>) -> IrCitation {
+/// Keep the complete native source identity (`raw`, its canonical text) along with its neutral
+/// coordinates.
+fn read_citation_source(src: Raw<'_>, raw: RawJson, anchor: &Anchor<'_>) -> IrCitation {
     let char_index = anchor.index();
-    let raw_start = src.get(FIELD_START_INDEX).and_then(|v| v.as_i64());
-    let raw_end = src.get(FIELD_END_INDEX).and_then(|v| v.as_i64());
+    let [raw_start, raw_end, title, url] =
+        src.pick([FIELD_START_INDEX, FIELD_END_INDEX, keys::TITLE, FIELD_URI]);
+    let raw_start = raw_start.and_then(Raw::as_i64);
+    let raw_end = raw_end.and_then(Raw::as_i64);
     let (start_index, end_index) = match char_index {
         Some(idx) => (
             raw_start.map(|b| idx.char_offset(b)),
@@ -616,21 +650,15 @@ fn read_citation_source(src: &serde_json::Value, anchor: &Anchor<'_>) -> IrCitat
     };
     crate::codec::ir::IrCitation {
         domain: None,
-        kind: Some(keys::WEB_SEARCH_RESULT_LOCATION.to_string()),
+        kind: Some(String::from(keys::WEB_SEARCH_RESULT_LOCATION)),
         cited_text: None,
-        title: src
-            .get(keys::TITLE)
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
-        url: src
-            .get(FIELD_URI)
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
+        title: title.and_then(Raw::str).map(Str::decode),
+        url: url.and_then(Raw::str).map(Str::decode),
         document_index: None,
         start_index,
         end_index,
         encrypted_index: None,
-        raw: Some(src.clone().into()),
+        raw: Some(IrJson::from_raw(raw)),
         gemini_source: Some(IrGeminiCitationSource::Original),
         ..Default::default()
     }
@@ -643,64 +671,48 @@ const FIELD_GROUNDING_CHUNKS: &str = "groundingChunks";
 /// Most bytes of grounding chunks and cited text one candidate may clone into citations.
 const MAX_GROUNDING_CLONE_BYTES: usize = 8 * 1024 * 1024;
 
-/// An [`std::io::Write`] that only counts what it is handed.
-struct ByteCount(usize);
-
-impl std::io::Write for ByteCount {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.saturating_add(buf.len());
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 include!("tests/citations_read_gemini_grounding_citations_helper.rs");
 
 /// Append into the operation's final citation vector, shared with the legacy source slot.
 fn extend_grounding_citations_at(
-    candidate: &serde_json::Value,
+    candidate: Raw<'_>,
     anchor: &Anchor<'_>,
     out: &mut Vec<IrCitation>,
     cloned_bytes: &mut usize,
+    scratch: &mut Scratch,
 ) {
-    let Some(gm) = candidate.get(FIELD_GROUNDING_METADATA) else {
+    let Some(gm) = candidate.member(FIELD_GROUNDING_METADATA) else {
         return;
     };
-    let chunks = gm
-        .get(FIELD_GROUNDING_CHUNKS)
-        .and_then(|c| c.as_array())
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    if chunks.is_empty() {
+    let Some(chunks) =
+        array(gm.member(FIELD_GROUNDING_CHUNKS)).filter(|chunks| chunks.elems().next().is_some())
+    else {
         return;
-    }
+    };
 
-    let supports = gm
-        .get("groundingSupports")
-        .and_then(|s| s.as_array())
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    if supports.is_empty() {
-        for chunk in chunks {
-            if !push_grounding_source(chunk, cloned_bytes, out) {
+    let supports = array(gm.member("groundingSupports"));
+    if supports.is_none_or(|supports| supports.elems().next().is_none()) {
+        for chunk in chunks.elems() {
+            if !push_grounding_source(&captured(chunk, scratch), cloned_bytes, out) {
                 report_grounding_clone_loss();
                 break;
             }
         }
         return;
     }
-    let parts = candidate
-        .get(keys::CONTENT)
-        .and_then(|c| c.get(FIELD_PARTS))
-        .and_then(|v| v.as_array())
-        .map(Vec::as_slice);
+    // The chunks a support cites by index, each captured once.
+    let mut kept = Vec::new();
+    for chunk in chunks.elems() {
+        kept.push(captured(chunk, scratch));
+    }
+    let parts = array(candidate.at(&[keys::CONTENT, FIELD_PARTS]));
     extend_grounding_supports_at(
-        supports.iter().map(GroundingSupport::borrow),
-        chunks,
+        supports
+            .into_iter()
+            .flat_map(Raw::elems)
+            .map(GroundingSupport::borrow),
+        &kept,
         anchor,
         parts,
         out,
@@ -721,7 +733,7 @@ fn report_grounding_clone_loss() {
 }
 
 fn push_grounding_source(
-    chunk: &serde_json::Value,
+    chunk: &RawJson,
     cloned_bytes: &mut usize,
     out: &mut Vec<crate::codec::ir::IrCitation>,
 ) -> bool {
@@ -729,13 +741,13 @@ fn push_grounding_source(
     if *cloned_bytes > MAX_GROUNDING_CLONE_BYTES {
         return false;
     }
-    let (url, title) = grounding_chunk_source(chunk);
+    let (url, title) = grounding_chunk_source(chunk.canon().raw());
     if url.is_none() && title.is_none() {
         return true;
     }
     out.push(crate::codec::ir::IrCitation {
         domain: None,
-        kind: Some(keys::WEB_SEARCH_RESULT_LOCATION.to_string()),
+        kind: Some(String::from(keys::WEB_SEARCH_RESULT_LOCATION)),
         cited_text: None,
         title,
         url,
@@ -743,38 +755,34 @@ fn push_grounding_source(
         start_index: None,
         end_index: None,
         encrypted_index: None,
-        raw: Some(chunk.clone().into()),
+        raw: Some(IrJson::from_raw(chunk.clone())),
         ..Default::default()
     });
 
     true
 }
 
-fn grounding_chunk_source(chunk: &serde_json::Value) -> (Option<String>, Option<String>) {
+fn grounding_chunk_source(chunk: Raw<'_>) -> (Option<String>, Option<String>) {
     let inner = chunk
-        .get(keys::WEB)
-        .or_else(|| chunk.get(FIELD_RETRIEVED_CONTEXT))
+        .member(keys::WEB)
+        .or_else(|| chunk.member(FIELD_RETRIEVED_CONTEXT))
         .unwrap_or(chunk);
-    (
+    let text = |key| {
         inner
-            .get(FIELD_URI)
-            .and_then(|v| v.as_str())
+            .member(key)
+            .and_then(Raw::str)
             .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        inner
-            .get(keys::TITLE)
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-    )
+            .map(Str::decode)
+    };
+    (text(FIELD_URI), text(keys::TITLE))
 }
 
 /// Convert the available segment/chunk links into citations under the shared clone budget.
 fn extend_grounding_supports_at<'a>(
     supports: impl Iterator<Item = GroundingSupport<'a>>,
-    chunks: &[serde_json::Value],
+    chunks: &[RawJson],
     anchor: &Anchor<'_>,
-    parts: Option<&[serde_json::Value]>,
+    parts: Option<Raw<'_>>,
     out: &mut Vec<crate::codec::ir::IrCitation>,
     cloned_bytes: &mut usize,
 ) {
@@ -784,20 +792,20 @@ fn extend_grounding_supports_at<'a>(
     }
     let mut prefix = 0usize;
     let part_starts: Option<Vec<Option<(usize, usize)>>> = parts.map(|parts| {
-        parts
-            .iter()
-            .map(|part| {
-                let text = part
-                    .get(keys::TEXT)
-                    .and_then(|v| v.as_str())
-                    .filter(|_| part.get(FIELD_THOUGHT).and_then(|v| v.as_bool()) != Some(true));
-                text.map(|text| {
-                    let start = prefix;
-                    prefix += text.len();
-                    (start, text.len())
-                })
-            })
-            .collect()
+        let mut starts = Vec::new();
+        for part in parts.elems() {
+            let text = part
+                .member(keys::TEXT)
+                .and_then(Raw::str)
+                .filter(|_| part.member(FIELD_THOUGHT).and_then(Raw::as_bool) != Some(true));
+            starts.push(text.map(|text| {
+                let len = text.decoded().count();
+                let start = prefix;
+                prefix += len;
+                (start, len)
+            }));
+        }
+        starts
     });
     let char_index = anchor.index();
 
@@ -810,7 +818,7 @@ fn extend_grounding_supports_at<'a>(
         }
         let segment = support.segment;
         let part = segment
-            .and_then(|s| s.get("partIndex"))
+            .and_then(|s| s.member("partIndex"))
             .map_or(Some(0), |v| {
                 v.as_u64().and_then(|i| usize::try_from(i).ok())
             });
@@ -831,18 +839,19 @@ fn extend_grounding_supports_at<'a>(
         };
         let start = convert(
             segment
-                .and_then(|s| s.get(FIELD_START_INDEX))
-                .and_then(|v| v.as_i64()),
+                .and_then(|s| s.member(FIELD_START_INDEX))
+                .and_then(Raw::as_i64),
         );
         let end = convert(
             segment
-                .and_then(|s| s.get(FIELD_END_INDEX))
-                .and_then(|v| v.as_i64()),
+                .and_then(|s| s.member(FIELD_END_INDEX))
+                .and_then(Raw::as_i64),
         );
         let cited_text = segment
-            .and_then(|s| s.get(keys::TEXT))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty());
+            .and_then(|s| s.member(keys::TEXT))
+            .and_then(Raw::str)
+            .filter(|s| !s.is_empty())
+            .map(Str::decode);
         for i in support.chunk_indices() {
             let Some(chunk) = chunks.get(i) else {
                 continue;
@@ -852,7 +861,13 @@ fn extend_grounding_supports_at<'a>(
                 continue;
             }
             cited_by[i] = support_no;
-            if !push_grounding_span(chunk, (start, end), cited_text, cloned_bytes, out) {
+            if !push_grounding_span(
+                chunk,
+                (start, end),
+                cited_text.as_deref(),
+                cloned_bytes,
+                out,
+            ) {
                 break;
             }
         }
@@ -860,7 +875,7 @@ fn extend_grounding_supports_at<'a>(
 }
 
 fn push_grounding_span(
-    chunk: &serde_json::Value,
+    chunk: &RawJson,
     (start, end): (Option<i64>, Option<i64>),
     cited_text: Option<&str>,
     cloned_bytes: &mut usize,
@@ -872,13 +887,13 @@ fn push_grounding_span(
     if *cloned_bytes > MAX_GROUNDING_CLONE_BYTES {
         return false;
     }
-    let (url, title) = grounding_chunk_source(chunk);
+    let (url, title) = grounding_chunk_source(chunk.canon().raw());
     if url.is_none() && title.is_none() {
         return true;
     }
     out.push(crate::codec::ir::IrCitation {
         domain: None,
-        kind: Some(keys::WEB_SEARCH_RESULT_LOCATION.to_string()),
+        kind: Some(String::from(keys::WEB_SEARCH_RESULT_LOCATION)),
         cited_text: cited_text.map(String::from),
         title,
         url,
@@ -887,7 +902,7 @@ fn push_grounding_span(
         end_index: end,
         encrypted_index: None,
 
-        raw: Some(chunk.clone().into()),
+        raw: Some(IrJson::from_raw(chunk.clone())),
         ..Default::default()
     });
     true
@@ -969,7 +984,7 @@ pub(super) fn project_citations(
                             url: c.url.clone(),
                             title: c.title.clone(),
                             kind: c.kind.clone(),
-                            cited_text: quote.map(str::to_owned),
+                            cited_text: quote.map(String::from),
                             start_index: Some(0),
                             end_index: Some((clipped_end - next) as i64),
                             gemini_answer_start: next,
@@ -999,11 +1014,12 @@ pub(super) fn project_citations(
 }
 
 pub(super) fn attach_gemini_citations_to_text_blocks(
-    candidate: &serde_json::Value,
+    candidate: Raw<'_>,
     content: &mut [crate::codec::ir::IrBlock],
+    scratch: &mut Scratch,
 ) {
-    if candidate.get(FIELD_CITATION_METADATA).is_none()
-        && candidate.get(FIELD_GROUNDING_METADATA).is_none()
+    if candidate.member(FIELD_CITATION_METADATA).is_none()
+        && candidate.member(FIELD_GROUNDING_METADATA).is_none()
     {
         return;
     }
@@ -1025,7 +1041,7 @@ pub(super) fn attach_gemini_citations_to_text_blocks(
     let Some(first) = first else { return };
     let anchor = Anchor::text(Some(&text));
     let mut cloned_bytes = 0;
-    let citations = read_citations_at(candidate, &anchor, &mut cloned_bytes);
+    let citations = read_citations_at(candidate, &anchor, &mut cloned_bytes, scratch);
     if citations.is_empty() {
         return;
     }
@@ -1053,37 +1069,64 @@ pub(super) fn attach_gemini_citations_to_text_blocks(
     );
 }
 
-/// Native source objects carry their original candidate-wide byte coordinates verbatim.
-pub(super) fn native_citation_source(
-    c: &crate::codec::ir::IrCitation,
-) -> Option<&serde_json::Value> {
-    c.raw
-        .as_ref()
-        .map(crate::codec::ir::IrJson::tree)
-        .filter(|raw| {
-            c.gemini_source == Some(IrGeminiCitationSource::Original)
-                || raw.get(FIELD_URI).is_some()
-                || raw.get(FIELD_START_INDEX).is_some()
-                || raw.get(FIELD_END_INDEX).is_some()
-        })
+/// Whether the citation's kept source object holds `key` (whichever arm holds it).
+fn raw_has(raw: &IrJson, key: &str) -> bool {
+    match raw.canon() {
+        Some(text) => text.raw().member(key).is_some(),
+        None => raw.tree().get(key).is_some(),
+    }
 }
 
-/// Map a neutral [`crate::codec::ir::IrCitation`] to a Gemini `citationSources[]` entry.
+/// Native source objects carry their original candidate-wide byte coordinates verbatim.
+pub(super) fn native_citation_source(c: &crate::codec::ir::IrCitation) -> Option<&IrJson> {
+    c.raw.as_ref().filter(|raw| {
+        c.gemini_source == Some(IrGeminiCitationSource::Original)
+            || raw_has(raw, FIELD_URI)
+            || raw_has(raw, FIELD_START_INDEX)
+            || raw_has(raw, FIELD_END_INDEX)
+    })
+}
+
+/// The `web` / `retrievedContext` domain a kept source object names.
+fn citation_domain(raw: &IrJson) -> Option<std::borrow::Cow<'_, str>> {
+    use crate::codec::wire::Json as _;
+    match raw.canon() {
+        Some(text) => {
+            let raw = text.raw();
+            raw.member(keys::WEB)
+                .or_else(|| raw.member(FIELD_RETRIEVED_CONTEXT))
+                .and_then(|w| w.member(keys::DOMAIN))
+                .and_then(|d| d.text())
+        }
+        None => {
+            let tree = raw.tree();
+            tree.get(keys::WEB)
+                .or_else(|| tree.get(FIELD_RETRIEVED_CONTEXT))
+                .and_then(|w| w.get(keys::DOMAIN))
+                .and_then(|d| d.as_str())
+                .map(std::borrow::Cow::Borrowed)
+        }
+    }
+}
+
+/// Map a neutral [`crate::codec::ir::IrCitation`] to a Gemini `citationSources[]` entry, written
+/// as the next element of `sources` (members in key order); nothing for a citation Gemini has no
+/// form for.
 pub(super) fn write_gemini_citation(
     c: &crate::codec::ir::IrCitation,
     span: Option<(i64, i64)>,
-) -> Option<serde_json::Value> {
+    sources: &mut crate::codec::wire::Arr<'_>,
+) {
     if c.gemini_source == Some(IrGeminiCitationSource::Continuation) {
-        return None;
+        return;
     }
     if let Some(raw) = native_citation_source(c) {
-        return Some(raw.clone());
+        raw.write_into(sources.item());
+        return;
     }
-    let mut obj = serde_json::Map::new();
-    if let Some((start, end)) = span {
-        obj.insert(FIELD_START_INDEX.to_string(), serde_json::json!(start));
-        obj.insert(FIELD_END_INDEX.to_string(), serde_json::json!(end));
-    } else if c.start_index.is_some() || c.end_index.is_some() || c.cited_text.is_some() {
+    if span.is_none()
+        && (c.start_index.is_some() || c.end_index.is_some() || c.cited_text.is_some())
+    {
         crate::codec::drops::writer_drop!(
             crate::codec::drops::member("citations"),
             &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
@@ -1091,60 +1134,57 @@ pub(super) fn write_gemini_citation(
             "dropping unanchored citation coordinates on Gemini egress"
         );
     }
-    if let Some(u) = &c.url {
-        obj.insert(FIELD_URI.to_string(), serde_json::json!(u));
-    }
-    if let Some(t) = &c.title {
-        obj.insert(keys::TITLE.to_string(), serde_json::json!(t));
-    }
-
-    if let Some(d) = c
-        .raw
-        .as_ref()
-        .map(crate::codec::ir::IrJson::tree)
-        .and_then(|r| r.get(keys::WEB).or_else(|| r.get(FIELD_RETRIEVED_CONTEXT)))
-        .and_then(|w| w.get(keys::DOMAIN))
-        .and_then(|d| d.as_str())
-    {
-        obj.insert(keys::DOMAIN.to_string(), serde_json::json!(d));
-    }
-    if obj.is_empty() {
+    let domain = c.raw.as_ref().and_then(citation_domain);
+    if span.is_none() && c.url.is_none() && c.title.is_none() && domain.is_none() {
         crate::codec::drops::writer_drop!(
             crate::codec::drops::member("citations"),
             &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
             [],
             "dropping citation with no Gemini representation"
         );
-        None
-    } else {
-        Some(serde_json::Value::Object(obj))
+        return;
     }
+    let mut source = sources.obj();
+    if let Some(domain) = &domain {
+        source.str(keys::DOMAIN, domain);
+    }
+    if let Some((start, end)) = span {
+        source.i64(FIELD_END_INDEX, end);
+        source.i64(FIELD_START_INDEX, start);
+    }
+    if let Some(t) = &c.title {
+        source.str(keys::TITLE, t);
+    }
+    if let Some(u) = &c.url {
+        source.str(FIELD_URI, u);
+    }
+    source.close();
 }
 
 /// A grounded candidate's `groundingMetadata.groundingChunks[].web` as the IR's hosted web-search
 /// record (DF-MAP item 2): each web chunk's `uri` and `title` as a result.
-pub(super) fn read_grounding_record(
-    candidate: &serde_json::Value,
-) -> Option<crate::codec::ir::IrBlock> {
+pub(super) fn read_grounding_record(candidate: Raw<'_>) -> Option<crate::codec::ir::IrBlock> {
     // These results and strings are the hosted record's final IR ownership, not an
     // intermediate representation: the provider document is released after this read.
-    let results: Vec<crate::codec::ir::IrSearchResult> = candidate
-        .get(FIELD_GROUNDING_METADATA)?
-        .get(FIELD_GROUNDING_CHUNKS)?
-        .as_array()?
-        .iter()
-        .filter_map(|chunk| {
-            let web = chunk.get(keys::WEB)?;
-            Some(crate::codec::ir::IrSearchResult {
-                url: web.get(FIELD_URI)?.as_str()?.to_string(),
-                title: web
-                    .get(keys::TITLE)
-                    .and_then(|t| t.as_str())
-                    .map(String::from),
-                snippet: None,
-            })
-        })
-        .collect();
+    let chunks = array(
+        candidate
+            .member(FIELD_GROUNDING_METADATA)?
+            .member(FIELD_GROUNDING_CHUNKS),
+    )?;
+    let mut results = Vec::new();
+    for chunk in chunks.elems() {
+        let Some(web) = chunk.member(keys::WEB) else {
+            continue;
+        };
+        let Some(url) = web.member(FIELD_URI).and_then(Raw::str) else {
+            continue;
+        };
+        results.push(crate::codec::ir::IrSearchResult {
+            url: url.decode(),
+            title: web.member(keys::TITLE).and_then(Raw::str).map(Str::decode),
+            snippet: None,
+        });
+    }
     (!results.is_empty()).then_some(crate::codec::ir::IrBlock::HostedToolRecord {
         kind: crate::codec::ir::IrHostedToolKind::WebSearch,
         call_id: None,

@@ -103,6 +103,7 @@ pub(crate) mod bedrock;
 mod cohere;
 #[cfg(test)]
 pub(crate) mod cohere;
+mod cold;
 #[cfg(not(test))]
 mod gemini;
 #[cfg(test)]

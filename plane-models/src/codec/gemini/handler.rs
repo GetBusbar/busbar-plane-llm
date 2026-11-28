@@ -26,12 +26,13 @@ use crate::codec::leaf_codec::LeafCodec;
 use crate::codec::cells::OperationHandler;
 use crate::codec::cells::{EgressCtx, WireBody};
 use crate::codec::framework::{MediaBlob, MediaPayload, PcmParams};
+use crate::codec::json::legacy;
 use crate::codec::wire::{self, Raw, Str};
+use crate::codec::wire::{put_str, put_str_parts, Obj};
 use crate::sdk::operation::OpVerb;
 use busbar_plugin_sdk::bounded::SlabBytes;
 use busbar_plugin_sdk::media::base64_encode;
 use bytes::Bytes;
-use serde_json::{json, Value};
 
 pub struct GeminiRequestHandler;
 /// This protocol's own chat instance; remove it and the registry arm and chat 404s via the
@@ -171,8 +172,8 @@ leaf_op! {
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Option<busbar_plugin_sdk::billing::Billing> {
-        let value: Value = crate::codec::json::legacy::parse(body).ok()?;
-        transcription_usage(&value)
+        let value = wire::document(body).ok()?;
+        transcription_usage(value)
             .ok()
             .flatten()
             .map(|u| busbar_plugin_sdk::billing::Billing::Tokens(u.to_token_usage()))
@@ -197,64 +198,109 @@ fn b64_payload(payload: &MediaPayload) -> std::borrow::Cow<'_, str> {
 /// IR to Gemini transcription request wire ([`GeminiTranscription::write_request`]): Gemini's
 /// `GenerateContentRequest` with one user `Content` whose `Part`s are the operation's directive
 /// (transcribe or translate), the caller's own `prompt` as a text part, then the audio as
-/// `inlineData` (`{mimeType, data}`, the discovery document's spelling).
+/// `inlineData` (`{mimeType, data}`, the discovery document's spelling). Written once, members in
+/// key order.
 pub fn write_transcription_request(r: &crate::codec::ir::audio::TranscriptionReq) -> Bytes {
     let (mime, data) = match &r.audio {
         Some(blob) => (blob.mime_type.as_str(), b64_payload(&blob.payload)),
         None => ("", std::borrow::Cow::Borrowed("")),
     };
-
-    let instruction: std::borrow::Cow<'_, str> = match r.target_language.as_deref() {
-        None => TRANSCRIBE_INSTRUCTION.into(),
-        Some("en") => TRANSLATE_INSTRUCTION.into(),
-        Some(language) => format!("Translate the following audio into {language} text.").into(),
-    };
-    let mut parts = vec![json!({ (keys::TEXT): instruction })];
-
-    if let Some(prompt) = &r.prompt {
-        if !prompt.is_empty() {
-            parts.push(json!({ (keys::TEXT): prompt }));
+    let mut out = Vec::new();
+    let mut body = Obj::open(&mut out);
+    if let Some(mut contents) = body.arr(FIELD_CONTENTS) {
+        let mut content = contents.obj();
+        if let Some(mut parts) = content.arr(FIELD_PARTS) {
+            let mut part = parts.obj();
+            if let Some(slot) = part.key(keys::TEXT) {
+                match r.target_language.as_deref() {
+                    None => put_str(slot, TRANSCRIBE_INSTRUCTION),
+                    Some("en") => put_str(slot, TRANSLATE_INSTRUCTION),
+                    Some(language) => put_str_parts(
+                        slot,
+                        &["Translate the following audio into ", language, " text."],
+                    ),
+                }
+            }
+            part.close();
+            if let Some(prompt) = r.prompt.as_deref().filter(|prompt| !prompt.is_empty()) {
+                let mut part = parts.obj();
+                part.str(keys::TEXT, prompt);
+                part.close();
+            }
+            let mut part = parts.obj();
+            if let Some(mut inline) = part.obj(FIELD_INLINE_DATA) {
+                inline.str(keys::DATA, &data);
+                inline.str(FIELD_MIME_TYPE, mime);
+                inline.close();
+            }
+            part.close();
+            parts.close();
+        }
+        content.str(keys::ROLE, keys::USER);
+        content.close();
+        contents.close();
+    }
+    if let Some(t) = r.temperature {
+        if let Some(mut config) = body.obj(FIELD_GENERATION_CONFIG) {
+            if let Some(slot) = config.key("temperature") {
+                legacy::write_into(slot, &t);
+            }
+            config.close();
         }
     }
-    parts.push(json!({ (FIELD_INLINE_DATA): { (FIELD_MIME_TYPE): mime, (keys::DATA): data } }));
-    let mut body = json!({ (FIELD_CONTENTS): [{ (keys::ROLE): keys::USER, (FIELD_PARTS): null }] });
-    // Moved into its slot: `json!` would serialize a second copy of the parts and their audio.
-    body[FIELD_CONTENTS][0][FIELD_PARTS] = Value::Array(parts);
+    body.close();
+    Bytes::from(out)
+}
 
-    if let Some(t) = r.temperature {
-        body[FIELD_GENERATION_CONFIG] = json!({ "temperature": t });
+/// One `candidates[0]` whose content is the model's `part` and whose finish reason is `STOP`.
+fn write_model_candidate(body: &mut Obj<'_, '_>, part: impl FnOnce(&mut Obj<'_, '_>)) {
+    if let Some(mut candidates) = body.arr(FIELD_CANDIDATES) {
+        let mut candidate = candidates.obj();
+        if let Some(mut content) = candidate.obj(keys::CONTENT) {
+            if let Some(mut parts) = content.arr(FIELD_PARTS) {
+                let mut first = parts.obj();
+                part(&mut first);
+                first.close();
+                parts.close();
+            }
+            content.str(keys::ROLE, keys::MODEL);
+            content.close();
+        }
+        candidate.str(FIELD_FINISH_REASON, GEMINI_FINISH_STOP);
+        candidate.close();
+        candidates.close();
     }
-    Bytes::from(crate::codec::json::legacy::to_vec(&body).unwrap_or_default())
 }
 
 /// IR to Gemini transcription response wire ([`GeminiTranscription::write_response`]).
 pub fn write_transcription_response(r: &crate::codec::ir::audio::TranscriptionResp) -> WireBody {
-    let mut body = json!({
-        (FIELD_CANDIDATES): [{
-            (keys::CONTENT): { (FIELD_PARTS): [{ (keys::TEXT): r.text }], (keys::ROLE): keys::MODEL },
-            (FIELD_FINISH_REASON): GEMINI_FINISH_STOP,
-        }],
-    });
-
+    let mut out = Vec::new();
+    let mut body = Obj::open(&mut out);
+    write_model_candidate(&mut body, |part| part.str(keys::TEXT, &r.text));
     if let Some(busbar_plugin_sdk::billing::Billing::Tokens(t)) = &r.usage {
         // Google's `promptTokenCount` includes the cached slice, so the uncached input and the
         // cache classes are summed back into it; `candidatesTokenCount` carries `output`, which
         // includes thinking, as the chat echo does. The tool-use prompt tokens are their own class,
         // never input, so they never echo inside the prompt (transcription requests carry no
         // tools; the term is not re-emitted here).
-        body[FIELD_USAGE_METADATA] = json!({
-            (FIELD_PROMPT_TOKEN_COUNT): r.wire_input_tokens(t),
-            (FIELD_CANDIDATES_TOKEN_COUNT): crate::codec::usage_count::wire_token_count(t, "output", t.output),
-            (FIELD_TOTAL_TOKEN_COUNT): r.wire_total_tokens(t),
-        });
-        if let Some(cached) = t.cache_read {
-            body[FIELD_USAGE_METADATA][FIELD_CACHED_CONTENT_TOKEN_COUNT] =
-                crate::codec::usage_count::wire_token_count(t, "cache_read", cached);
+        if let Some(mut usage) = body.obj(FIELD_USAGE_METADATA) {
+            if let Some(cached) = t.cache_read {
+                legacy::put(
+                    usage.key(FIELD_CACHED_CONTENT_TOKEN_COUNT),
+                    &crate::codec::usage_count::wire_token_count(t, "cache_read", cached),
+                );
+            }
+            legacy::put(
+                usage.key(FIELD_CANDIDATES_TOKEN_COUNT),
+                &crate::codec::usage_count::wire_token_count(t, "output", t.output),
+            );
+            legacy::put(usage.key(FIELD_PROMPT_TOKEN_COUNT), &r.wire_input_tokens(t));
+            legacy::put(usage.key(FIELD_TOTAL_TOKEN_COUNT), &r.wire_total_tokens(t));
+            usage.close();
         }
     }
-    WireBody::json(SlabBytes::from(
-        crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
-    ))
+    body.close();
+    WireBody::json(SlabBytes::from(out))
 }
 
 /// Gemini speech (TTS): `models/{id}:generateContent` with `responseModalities: [AUDIO]`. It returns
@@ -267,55 +313,67 @@ leaf_op! {
     SpeechRespHandle = read_speech_response;
 }
 
-/// The `text` parts of the parts array at `pointer`, joined (empty when there are none).
-fn joined_text(v: &Value, pointer: &str) -> String {
-    v.pointer(pointer)
-        .and_then(Value::as_array)
-        .map(|parts| {
-            parts
-                .iter()
-                .filter_map(|p| p.get(keys::TEXT).and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("")
-        })
-        .unwrap_or_default()
-}
-
-/// One named prebuilt speaker: `{voiceConfig: {prebuiltVoiceConfig: {voiceName}}}` (the single
-/// speaker's config, and each multi-speaker entry's beside its `speaker`).
-fn prebuilt_speaker(name: &str) -> Value {
-    json!({ "voiceConfig": { "prebuiltVoiceConfig": { "voiceName": name } } })
+/// One named prebuilt speaker's `voiceConfig: {prebuiltVoiceConfig: {voiceName}}` member of
+/// `config` (the single speaker's config, and each multi-speaker entry's beside its `speaker`).
+fn write_prebuilt_speaker(config: &mut Obj<'_, '_>, name: &str) {
+    if let Some(mut voice) = config.obj("voiceConfig") {
+        if let Some(mut prebuilt) = voice.obj("prebuiltVoiceConfig") {
+            prebuilt.str("voiceName", name);
+            prebuilt.close();
+        }
+        voice.close();
+    }
 }
 
 /// IR to Gemini TTS request wire ([`GeminiSpeech::write_request`]).
 pub fn write_speech_request(r: &crate::codec::ir::audio::SpeechReq) -> Bytes {
-    let speech_config = if r.speakers.is_empty() {
-        prebuilt_speaker(&r.timbre)
-    } else {
-        let configs: Vec<Value> = r
-            .speakers
-            .iter()
-            .map(|(speaker, timbre)| {
-                let mut config = prebuilt_speaker(timbre);
-                config[keys::SPEAKER] = json!(speaker);
-                config
-            })
-            .collect();
-        json!({ "multiSpeakerVoiceConfig": { "speakerVoiceConfigs": configs } })
-    };
-
-    let text = match &r.instructions {
-        Some(instr) if !instr.trim().is_empty() => {
-            std::borrow::Cow::Owned(format!("{}: {}", instr.trim(), r.input))
+    let mut out = Vec::new();
+    let mut body = Obj::open(&mut out);
+    if let Some(mut contents) = body.arr(FIELD_CONTENTS) {
+        let mut content = contents.obj();
+        if let Some(mut parts) = content.arr(FIELD_PARTS) {
+            let mut part = parts.obj();
+            if let Some(slot) = part.key(keys::TEXT) {
+                match &r.instructions {
+                    Some(instr) if !instr.trim().is_empty() => {
+                        put_str_parts(slot, &[instr.trim(), ": ", &r.input]);
+                    }
+                    _ => put_str(slot, &r.input),
+                }
+            }
+            part.close();
+            parts.close();
         }
-        _ => std::borrow::Cow::Borrowed(r.input.as_str()),
-    };
-    let mut body = json!({
-        (FIELD_CONTENTS): [{ (keys::ROLE): keys::USER, (FIELD_PARTS): [{ (keys::TEXT): text }]}],
-        (FIELD_GENERATION_CONFIG): { (FIELD_RESPONSE_MODALITIES): [GEMINI_AUDIO], "speechConfig": null },
-    });
-    body[FIELD_GENERATION_CONFIG]["speechConfig"] = speech_config;
-    Bytes::from(crate::codec::json::legacy::to_vec(&body).unwrap_or_default())
+        content.str(keys::ROLE, keys::USER);
+        content.close();
+        contents.close();
+    }
+    if let Some(mut config) = body.obj(FIELD_GENERATION_CONFIG) {
+        if let Some(mut modalities) = config.arr(FIELD_RESPONSE_MODALITIES) {
+            modalities.str(GEMINI_AUDIO);
+            modalities.close();
+        }
+        if let Some(mut speech) = config.obj("speechConfig") {
+            if r.speakers.is_empty() {
+                write_prebuilt_speaker(&mut speech, &r.timbre);
+            } else if let Some(mut multi) = speech.obj("multiSpeakerVoiceConfig") {
+                if let Some(mut configs) = multi.arr("speakerVoiceConfigs") {
+                    for (speaker, timbre) in &r.speakers {
+                        let mut entry = configs.obj();
+                        entry.str(keys::SPEAKER, speaker);
+                        write_prebuilt_speaker(&mut entry, timbre);
+                        entry.close();
+                    }
+                    configs.close();
+                }
+                multi.close();
+            }
+            speech.close();
+        }
+        config.close();
+    }
+    body.close();
+    Bytes::from(out)
 }
 
 /// IR to Gemini TTS response wire ([`GeminiSpeech::write_response`]).
@@ -324,15 +382,17 @@ pub fn write_speech_response(r: &SpeechResp) -> WireBody {
         Some(blob) => (b64_payload(&blob.payload), blob.mime_type.as_str()),
         None => (std::borrow::Cow::Borrowed(""), keys::AUDIO_MPEG),
     };
-    let body = json!({
-        (FIELD_CANDIDATES): [{
-            (keys::CONTENT): { (FIELD_PARTS): [{ (FIELD_INLINE_DATA): { (FIELD_MIME_TYPE): mime, (keys::DATA): data } }], (keys::ROLE): keys::MODEL },
-            (FIELD_FINISH_REASON): GEMINI_FINISH_STOP,
-        }],
+    let mut out = Vec::new();
+    let mut body = Obj::open(&mut out);
+    write_model_candidate(&mut body, |part| {
+        if let Some(mut inline) = part.obj(FIELD_INLINE_DATA) {
+            inline.str(keys::DATA, &data);
+            inline.str(FIELD_MIME_TYPE, mime);
+            inline.close();
+        }
     });
-    WireBody::json(SlabBytes::from(
-        crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
-    ))
+    body.close();
+    WireBody::json(SlabBytes::from(out))
 }
 
 /// Gemini/Imagen image generation (`models/{id}:predict`): prompt in, `predictions[].bytesBase64Encoded`
@@ -378,65 +438,71 @@ leaf_op! {
 
 /// IR to Imagen `:predict` request wire ([`GeminiImage::write_request`]).
 pub fn write_image_request(r: &crate::codec::ir::image::ImageReq) -> Bytes {
-    let mut params = json!({ (FIELD_SAMPLE_COUNT): r.n.unwrap_or(1) });
-
-    if let Some(a) = &r.aspect_ratio {
-        params[FIELD_ASPECT_RATIO] = json!(a);
+    let mut out = Vec::new();
+    let mut body = Obj::open(&mut out);
+    if let Some(mut instances) = body.arr("instances") {
+        let mut instance = instances.obj();
+        instance.str("prompt", r.prompt.as_deref().unwrap_or_default());
+        instance.close();
+        instances.close();
     }
-    if let Some(p) = &r.person_generation {
-        params[FIELD_PERSON_GENERATION] = json!(p);
+    if let Some(mut params) = body.obj(keys::PARAMETERS) {
+        if let Some(a) = &r.aspect_ratio {
+            params.str(FIELD_ASPECT_RATIO, a);
+        }
+        if let Some(g) = r.guidance_scale {
+            if let Some(slot) = params.key(FIELD_GUIDANCE_SCALE) {
+                legacy::write_into(slot, &g);
+            }
+        }
+        if let Some(neg) = &r.negative_prompt {
+            params.str(FIELD_NEGATIVE_PROMPT, neg);
+        }
+        if let Some(p) = &r.person_generation {
+            params.str(FIELD_PERSON_GENERATION, p);
+        }
+        params.u64(FIELD_SAMPLE_COUNT, u64::from(r.n.unwrap_or(1)));
+        if let Some(tier) = &r.image_size_tier {
+            params.str(FIELD_SAMPLE_IMAGE_SIZE, tier);
+        }
+        if let Some(seed) = r.seed {
+            params.u64(keys::SEED, seed);
+        }
+        params.close();
     }
-
-    if let Some(neg) = &r.negative_prompt {
-        params[FIELD_NEGATIVE_PROMPT] = json!(neg);
-    }
-    if let Some(seed) = r.seed {
-        params[keys::SEED] = json!(seed);
-    }
-    if let Some(g) = r.guidance_scale {
-        params[FIELD_GUIDANCE_SCALE] = json!(g);
-    }
-    if let Some(tier) = &r.image_size_tier {
-        params[FIELD_SAMPLE_IMAGE_SIZE] = json!(tier);
-    }
-    let mut body = json!({
-        "instances": [{ "prompt": r.prompt.as_deref().unwrap_or_default() }],
-        (keys::PARAMETERS): null,
-    });
-    body[keys::PARAMETERS] = params;
-    Bytes::from(crate::codec::json::legacy::to_vec(&body).unwrap_or_default())
+    body.close();
+    Bytes::from(out)
 }
 
-/// IR to Imagen `:predict` response wire ([`GeminiImage::write_response`]).
+/// IR to Imagen `:predict` response wire ([`GeminiImage::write_response`]). An image with neither
+/// valid bytes nor a Cloud Storage object writes no answer.
 pub fn write_image_response(r: &crate::codec::ir::image::ImageResp) -> WireBody {
-    let predictions: Option<Vec<Value>> = r
-        .images
-        .iter()
-        .map(|img| {
+    let mut out = Vec::new();
+    let mut body = Obj::open(&mut out);
+    if let Some(mut predictions) = body.arr(FIELD_PREDICTIONS) {
+        for img in &r.images {
             let b64 = img.b64.as_deref().filter(|b64| valid_prediction_bytes(b64));
             let gcs_uri = img.url.as_deref().filter(|url| is_gcs_object_uri(url));
             if b64.is_none() && gcs_uri.is_none() {
-                return None;
+                return WireBody::json(SlabBytes::default());
             }
-            let mut p = json!({});
+            let mut p = predictions.obj();
             if let Some(b64) = b64 {
-                p[FIELD_BYTES_BASE64_ENCODED] = json!(b64);
+                p.str(FIELD_BYTES_BASE64_ENCODED, b64);
             }
             if let Some(gcs_uri) = gcs_uri {
-                p["gcsUri"] = json!(gcs_uri);
+                p.str("gcsUri", gcs_uri);
             }
-            p[FIELD_MIME_TYPE] = json!(img.mime_type.as_deref().unwrap_or("image/png"));
-            Some(p)
-        })
-        .collect();
-
-    let Some(predictions) = predictions else {
-        return WireBody::json(SlabBytes::default());
-    };
-    let body = json!({ (FIELD_PREDICTIONS): predictions });
-    WireBody::json(SlabBytes::from(
-        crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
-    ))
+            p.str(
+                FIELD_MIME_TYPE,
+                img.mime_type.as_deref().unwrap_or("image/png"),
+            );
+            p.close();
+        }
+        predictions.close();
+    }
+    body.close();
+    WireBody::json(SlabBytes::from(out))
 }
 
 /// Validate the bytes carrier without allocating a decoded copy of the image.
@@ -502,17 +568,17 @@ leaf_op! {
         _ingress: &str,
         body: &[u8],
     ) -> Result<Option<busbar_plugin_sdk::billing::TokenUsage>, crate::codec::cells::UsageTapFault> {
-        let value: Value = crate::codec::json::legacy::parse(body)
-            .map_err(|_| crate::codec::cells::UsageTapFault::Decode)?;
-        Ok(read_embeddings_usage(&value))
+        let value =
+            wire::document(body).map_err(|_| crate::codec::cells::UsageTapFault::Decode)?;
+        Ok(read_embeddings_usage(value))
     }
     fn recover_response_billing(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
         body: &[u8],
     ) -> Option<busbar_plugin_sdk::billing::Billing> {
-        let value: Value = crate::codec::json::legacy::parse(body).ok()?;
-        read_embeddings_usage(&value).map(busbar_plugin_sdk::billing::Billing::Tokens)
+        let value = wire::document(body).ok()?;
+        read_embeddings_usage(value).map(busbar_plugin_sdk::billing::Billing::Tokens)
     }
 }
 
@@ -530,17 +596,28 @@ pub fn write_embeddings_request(r: &EmbeddingsReq) -> Bytes {
     }
     let text = v.first().map_or("", String::as_str);
 
-    let mut body = json!({ (keys::CONTENT): { (FIELD_PARTS): [{ (keys::TEXT): text }] } });
+    let mut out = Vec::new();
+    let mut body = Obj::open(&mut out);
+    if let Some(mut content) = body.obj(keys::CONTENT) {
+        if let Some(mut parts) = content.arr(FIELD_PARTS) {
+            let mut part = parts.obj();
+            part.str(keys::TEXT, text);
+            part.close();
+            parts.close();
+        }
+        content.close();
+    }
     if let Some(d) = r.dimensions {
-        body[FIELD_OUTPUT_DIMENSIONALITY] = json!(d);
+        body.u64(FIELD_OUTPUT_DIMENSIONALITY, u64::from(d));
     }
     if let Some(t) = r.gemini_task_type() {
-        body[keys::TASK_TYPE] = json!(t);
+        body.str(keys::TASK_TYPE, t);
     }
     if let Some(t) = &r.title {
-        body[keys::TITLE] = json!(t);
+        body.str(keys::TITLE, t);
     }
-    Bytes::from(crate::codec::json::legacy::to_vec(&body).unwrap_or_default())
+    body.close();
+    Bytes::from(out)
 }
 
 fn float_values(item: &EmbeddingItem) -> Option<&[f32]> {
@@ -550,41 +627,66 @@ fn float_values(item: &EmbeddingItem) -> Option<&[f32]> {
     }
 }
 
-fn batch_embeddings(items: &[EmbeddingItem], expected: usize) -> Option<Vec<Value>> {
+/// `{values: [...]}` for one vector.
+fn write_values(obj: &mut Obj<'_, '_>, values: &[f32]) {
+    if let Some(slot) = obj.key(FIELD_VALUES) {
+        legacy::write_into(slot, values);
+    }
+}
+
+/// A caller's `:batchEmbedContents` answer: one `{values}` per request, in request order. `false`
+/// when the items are not exactly one float vector per request.
+fn write_batch_embeddings(items: &[EmbeddingItem], expected: usize, out: &mut Vec<u8>) -> bool {
     if items.len() != expected {
-        return None;
+        return false;
     }
-    let mut slots = vec![None; expected];
-    for item in items {
-        let slot = slots.get_mut(item.index)?;
-        if slot.replace(float_values(item)?).is_some() {
-            return None;
+    let mut body = Obj::open(out);
+    if let Some(mut embeddings) = body.arr(FIELD_EMBEDDINGS) {
+        for position in 0..expected {
+            let mut found = None;
+            for item in items.iter().filter(|item| item.index == position) {
+                if found.is_some() {
+                    return false;
+                }
+                let Some(values) = float_values(item) else {
+                    return false;
+                };
+                found = Some(values);
+            }
+            let Some(values) = found else {
+                return false;
+            };
+            let mut embedding = embeddings.obj();
+            write_values(&mut embedding, values);
+            embedding.close();
         }
+        embeddings.close();
     }
-    slots
-        .into_iter()
-        .map(|slot| slot.map(|values| json!({ (FIELD_VALUES): values })))
-        .collect()
+    body.close();
+    true
 }
 
 /// IR to Gemini embeddings response wire (the embeddings `OperationHandler::write_response`): an
 /// `EmbedContentResponse` (`embedding.values`), or, for a caller's `:batchEmbedContents`, a
 /// `BatchEmbedContentsResponse` (`embeddings[].values`, one per request, in request order).
 pub fn write_embeddings_response(r: &EmbeddingsResp) -> WireBody {
-    let body = if let Some(expected) = r.gemini_batch_count {
-        let Some(embeddings) = batch_embeddings(&r.embeddings, expected) else {
+    let mut out = Vec::new();
+    if let Some(expected) = r.gemini_batch_count {
+        if !write_batch_embeddings(&r.embeddings, expected, &mut out) {
             return WireBody::json(SlabBytes::default());
-        };
-        json!({ (FIELD_EMBEDDINGS): embeddings })
+        }
     } else {
         let Some(values) = r.embeddings.first().and_then(float_values) else {
             return WireBody::json(SlabBytes::default());
         };
-        json!({ (keys::EMBEDDING): { (FIELD_VALUES): values } })
-    };
-    WireBody::json(SlabBytes::from(
-        crate::codec::json::legacy::to_vec(&body).unwrap_or_default(),
-    ))
+        let mut body = Obj::open(&mut out);
+        if let Some(mut embedding) = body.obj(keys::EMBEDDING) {
+            write_values(&mut embedding, values);
+            embedding.close();
+        }
+        body.close();
+    }
+    WireBody::json(SlabBytes::from(out))
 }
 
 #[cfg(test)]
@@ -596,29 +698,64 @@ mod tests;
 /// own bound, [`crate::codec::json::MAX_JSON_DEPTH`] (128), which a document read accepts.
 const SERDE_JSON_DEPTH_LIMIT: usize = 127;
 
+/// The one document `body` holds, read in place; a body that is not one readable document, or that
+/// nests past serde_json's default recursion limit, is refused with the parser's own text (the text
+/// a serde read answered with). `fallback`: the text when the parser accepts what the scan refused.
+fn leaf_document<'b, E>(
+    body: &'b [u8],
+    fallback: &'static str,
+    refuse: impl FnOnce(String) -> E,
+) -> Result<Raw<'b>, E> {
+    match wire::document(body) {
+        Ok(document)
+            if !busbar_plugin_sdk::json::exceeds_max_depth(body, SERDE_JSON_DEPTH_LIMIT) =>
+        {
+            Ok(document)
+        }
+        _ => Err(refuse(crate::codec::cold::parser_refusal(body, fallback))),
+    }
+}
+
+/// The value at a JSON Pointer of plain tokens (`["candidates", "0", "content"]`): an object by
+/// member name, an array by index, as a tree's `pointer` reads it.
+fn leaf_at<'a>(value: Raw<'a>, path: &[&str]) -> Option<Raw<'a>> {
+    let mut at = value;
+    for token in path {
+        at = if at.is_array() {
+            if token.starts_with('+') || (token.starts_with('0') && token.len() != 1) {
+                return None;
+            }
+            at.elems().nth(token.parse().ok()?)?
+        } else {
+            at.member(token)?
+        };
+    }
+    Some(at)
+}
+
+/// The text `parts` (an array) joined onto `text`: the string `text` of each part, in order.
+fn joined_text(parts: Option<Raw<'_>>, text: &mut String) {
+    for part in parts
+        .filter(|parts| parts.is_array())
+        .into_iter()
+        .flat_map(Raw::elems)
+    {
+        if let Some(piece) = part.member(keys::TEXT).and_then(Raw::str) {
+            piece.decode_into(text);
+        }
+    }
+}
+
 /// Wire to concrete `TranscriptionReq`, shared by the leaf-op handle and the `leaf_codec` read dispatch.
 pub fn read_transcription_request(
     body: &[u8],
     _content_type: &str,
 ) -> Result<crate::codec::ir::audio::TranscriptionReq, IngressReject> {
-    // A body that is not one readable document, or that nests past serde_json's default recursion
-    // limit, is refused with the parser's own text, as every other request reader answers it (and as
-    // this reader did before it read in place, e4e291a3). The tree is built only to name that text.
-    let request = match wire::document(body) {
-        Ok(request)
-            if !busbar_plugin_sdk::json::exceeds_max_depth(body, SERDE_JSON_DEPTH_LIMIT) =>
-        {
-            request
-        }
-        _ => {
-            return Err(IngressReject::BadRequest(
-                serde_json::from_slice::<Value>(body).err().map_or_else(
-                    || "invalid Gemini transcription body".to_owned(),
-                    |e| e.to_string(),
-                ),
-            ))
-        }
-    };
+    let request = leaf_document(
+        body,
+        "invalid Gemini transcription body",
+        IngressReject::BadRequest,
+    )?;
     let mut audio = None;
     let mut prompt: Option<String> = None;
     let mut target_language = None;
@@ -701,36 +838,43 @@ pub fn read_transcription_request(
 /// count is refused per slot (warned, recorded in `refused_counts`) and the transcript is still
 /// served (LLM3#6). No `usageMetadata` is no usage. Shared by the cross-dialect reader and the
 /// same-dialect relay tap, so both seams bill the same.
-fn transcription_usage(v: &Value) -> Result<Option<crate::codec::ir::IrUsage>, CodecError> {
-    v.get(FIELD_USAGE_METADATA)
+fn transcription_usage(v: Raw<'_>) -> Result<Option<crate::codec::ir::IrUsage>, CodecError> {
+    v.member(FIELD_USAGE_METADATA)
         .map(|_| super::usage::read_gemini_usage(v))
         .transpose()
-        .map_err(|e| CodecError::Malformed(format!("{e:?}")))
+        .map_err(|e| CodecError::Malformed(crate::codec::cold::refusal_debug(e)))
+}
+
+/// The visible (non-thought) parts of the first candidate.
+fn visible_parts(v: Raw<'_>) -> impl Iterator<Item = Raw<'_>> {
+    leaf_at(v, &[FIELD_CANDIDATES, "0", keys::CONTENT, FIELD_PARTS])
+        .filter(|parts| parts.is_array())
+        .into_iter()
+        .flat_map(Raw::elems)
+        .filter(|part| part.member(FIELD_THOUGHT).and_then(Raw::as_bool) != Some(true))
 }
 
 /// Wire to concrete `TranscriptionResp`, shared by the leaf-op handle and the `leaf_codec` read dispatch.
 pub fn read_transcription_response(
     wire: &[u8],
 ) -> Result<crate::codec::ir::audio::TranscriptionResp, CodecError> {
-    let v: Value =
-        serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
-    let mut visible = v
-        .pointer("/candidates/0/content/parts")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|part| part.get(FIELD_THOUGHT).and_then(Value::as_bool) != Some(true))
-        .filter_map(|part| part.get(keys::TEXT).and_then(Value::as_str));
+    let v = leaf_document(
+        wire,
+        "invalid Gemini transcription answer",
+        CodecError::Malformed,
+    )?;
+    let mut visible =
+        visible_parts(v).filter_map(|part| part.member(keys::TEXT).and_then(Raw::str));
     let mut text = visible
         .next()
         .ok_or_else(|| {
             CodecError::Malformed("gemini transcription response has no visible text part".into())
         })?
-        .to_owned();
+        .decode();
     for part in visible {
-        text.push_str(part);
+        part.decode_into(&mut text);
     }
-    let usage = transcription_usage(&v)?;
+    let usage = transcription_usage(v)?;
 
     Ok(TranscriptionResp {
         text,
@@ -739,10 +883,15 @@ pub fn read_transcription_response(
             .map(|u| u.detail.token_count_refusals.any_prompt()),
         stated_token_total: usage
             .as_ref()
-            .map_or(Default::default(), |u| u.detail.stated_token_total),
+            .map_or_else(Default::default, |u| u.detail.stated_token_total),
         usage: usage.map(|u| busbar_plugin_sdk::billing::Billing::Tokens(u.to_token_usage())),
         ..Default::default()
     })
+}
+
+/// A prebuilt voice name under `config` (`voiceConfig.prebuiltVoiceConfig.voiceName`).
+fn prebuilt_voice(config: Raw<'_>) -> Option<Str<'_>> {
+    leaf_at(config, &["voiceConfig", "prebuiltVoiceConfig", "voiceName"]).and_then(Raw::str)
 }
 
 /// Wire to concrete `SpeechReq`, shared by the leaf-op handle and the `leaf_codec` read dispatch.
@@ -750,36 +899,39 @@ pub fn read_speech_request(
     body: &[u8],
     _content_type: &str,
 ) -> Result<crate::codec::ir::audio::SpeechReq, IngressReject> {
-    let wire: Value =
-        serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
-    let input = joined_text(&wire, "/contents/0/parts");
+    let wire = leaf_document(
+        body,
+        "invalid Gemini speech body",
+        IngressReject::BadRequest,
+    )?;
+    let mut input = String::new();
+    joined_text(
+        leaf_at(wire, &[FIELD_CONTENTS, "0", FIELD_PARTS]),
+        &mut input,
+    );
     if input.is_empty() {
         return Err(IngressReject::BadRequest(
             "speech requires a text part".into(),
         ));
     }
-    let timbre = wire
-        .pointer("/generationConfig/speechConfig/voiceConfig/prebuiltVoiceConfig/voiceName")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-
-    let speakers = wire
-        .pointer("/generationConfig/speechConfig/multiSpeakerVoiceConfig/speakerVoiceConfigs")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|c| {
-                    let speaker = c.get(keys::SPEAKER).and_then(Value::as_str)?;
-                    let timbre_name = c
-                        .pointer("/voiceConfig/prebuiltVoiceConfig/voiceName")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    Some((speaker.to_string(), timbre_name.to_string()))
-                })
-                .collect()
-        })
+    let speech = leaf_at(wire, &[FIELD_GENERATION_CONFIG, "speechConfig"]);
+    let timbre = speech
+        .and_then(prebuilt_voice)
+        .map(Str::decode)
         .unwrap_or_default();
+
+    let mut speakers = Vec::new();
+    for config in speech
+        .and_then(|speech| leaf_at(speech, &["multiSpeakerVoiceConfig", "speakerVoiceConfigs"]))
+        .filter(|configs| configs.is_array())
+        .into_iter()
+        .flat_map(Raw::elems)
+    {
+        if let Some(speaker) = config.member(keys::SPEAKER).and_then(Raw::str) {
+            let timbre_name = prebuilt_voice(config).map(Str::decode).unwrap_or_default();
+            speakers.push((speaker.decode(), timbre_name));
+        }
+    }
     Ok(crate::codec::ir::audio::SpeechReq {
         input,
         timbre,
@@ -787,7 +939,7 @@ pub fn read_speech_request(
         // Gemini's TTS answer is always headerless 16-bit 24 kHz mono PCM (the
         // `audio/L16;codec=pcm;rate=24000` `read_speech_response` defaults to): OpenAI's `pcm`. A
         // writer that names a format asks for the bytes this caller reads, not its own default.
-        response_format: Some(GEMINI_SPEECH_FORMAT.to_owned()),
+        response_format: Some(String::from(GEMINI_SPEECH_FORMAT)),
         ..Default::default()
     })
 }
@@ -815,23 +967,30 @@ fn speech_pcm_format(mime: &str) -> Option<(&'static str, PcmParams)> {
     let mut bit_depth = None;
     for param in params {
         let (key, value) = param.split_once('=')?;
+        let key = key.trim_ascii();
         let value = value.trim_ascii();
         let value = value
             .strip_prefix('"')
             .and_then(|value| value.strip_suffix('"'))
             .unwrap_or(value);
-        if key.trim_ascii().eq_ignore_ascii_case("codec") {
+        if key.eq_ignore_ascii_case("codec") {
             if !value.eq_ignore_ascii_case("pcm") || codec.replace(value).is_some() {
                 return None;
             }
             continue;
         }
         let number: u32 = value.parse().ok().filter(|&number| number > 0)?;
-        let previous = match key.trim_ascii().to_ascii_lowercase().as_str() {
-            "rate" => rate.replace(number),
-            "channels" => channels.replace(number),
-            "bits" | "bit-depth" | "bit_depth" => bit_depth.replace(number),
-            _ => return None,
+        let previous = if key.eq_ignore_ascii_case("rate") {
+            rate.replace(number)
+        } else if key.eq_ignore_ascii_case("channels") {
+            channels.replace(number)
+        } else if key.eq_ignore_ascii_case("bits")
+            || key.eq_ignore_ascii_case("bit-depth")
+            || key.eq_ignore_ascii_case("bit_depth")
+        {
+            bit_depth.replace(number)
+        } else {
+            return None;
         };
         if previous.is_some() {
             return None;
@@ -859,36 +1018,35 @@ const GEMINI_SPEECH_FORMAT: &str = "pcm";
 pub fn read_speech_response(
     wire: &[u8],
 ) -> Result<crate::codec::ir::audio::SpeechResp, CodecError> {
-    let v: Value =
-        serde_json::from_slice(wire).map_err(|error| CodecError::Malformed(error.to_string()))?;
-    let mut audio_parts = v
-        .pointer("/candidates/0/content/parts")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|part| part.get(FIELD_THOUGHT).and_then(Value::as_bool) != Some(true))
+    use crate::codec::wire::Json as _;
+    let v = leaf_document(wire, "invalid Gemini speech answer", CodecError::Malformed)?;
+    let mut audio_parts = visible_parts(v)
         .filter_map(|part| {
-            part.get(FIELD_INLINE_DATA)
-                .or_else(|| part.get(FIELD_INLINE_DATA_SNAKE))
+            part.member(FIELD_INLINE_DATA)
+                .or_else(|| part.member(FIELD_INLINE_DATA_SNAKE))
         })
         .filter_map(|inline| {
-            let mime = inline
-                .get(FIELD_MIME_TYPE)
-                .or_else(|| inline.get(FIELD_MIME_TYPE_SNAKE))
-                .map_or(Some(DEFAULT_SPEECH_MIME), Value::as_str);
-            let data = inline
-                .get(keys::DATA)
-                .and_then(Value::as_str)
-                .unwrap_or_default();
+            let mime = match inline
+                .member(FIELD_MIME_TYPE)
+                .or_else(|| inline.member(FIELD_MIME_TYPE_SNAKE))
+            {
+                None => Some(std::borrow::Cow::Borrowed(DEFAULT_SPEECH_MIME)),
+                Some(mime) => mime.text(),
+            };
+            let data = inline.member(keys::DATA).filter(|data| data.is_string());
+            let data_text = data.and_then(|data| data.text()).unwrap_or_default();
+            let data = data.and_then(Raw::str);
             match mime {
-                Some(mime) if super::starts_with_ascii_ci(mime, "audio/") => Some(Ok((mime, data))),
+                Some(mime) if super::starts_with_ascii_ci(&mime, "audio/") => {
+                    Some(Ok((mime, data_text, data)))
+                }
                 Some(_) => None,
                 None => Some(Err(CodecError::Malformed(
                     "gemini speech part has an invalid MIME type".into(),
                 ))),
             }
         });
-    let (mime, data) = audio_parts.next().transpose()?.ok_or_else(|| {
+    let (mime, data, data_str) = audio_parts.next().transpose()?.ok_or_else(|| {
         CodecError::Malformed("gemini speech response carries no visible inline audio".into())
     })?;
     let read_audio = |data: &str| {
@@ -898,8 +1056,8 @@ pub fn read_speech_response(
                 CodecError::Malformed("gemini speech part has no valid audio bytes".into())
             })
     };
-    let first = read_audio(data)?;
-    let format = speech_pcm_format(mime);
+    let first = read_audio(&data)?;
+    let format = speech_pcm_format(&mime);
     let payload = if let Some(second) = audio_parts.next().transpose()? {
         // Only compatible headerless PCM can be joined without decoding multiple clips.
         let Some(format) = format else {
@@ -908,25 +1066,28 @@ pub fn read_speech_response(
                     .into(),
             ));
         };
-        let mut bytes = first.to_vec();
+        let mut bytes = Vec::with_capacity(first.len());
+        bytes.extend_from_slice(&first);
         for part in std::iter::once(Ok(second)).chain(audio_parts) {
-            let (next_mime, next_data) = part?;
-            if speech_pcm_format(next_mime) != Some(format) {
+            let (next_mime, next_data, _) = part?;
+            if speech_pcm_format(&next_mime) != Some(format) {
                 return Err(CodecError::Malformed(
                     "gemini speech parts use different or unknown audio formats".into(),
                 ));
             }
-            bytes.extend_from_slice(&read_audio(next_data)?);
+            bytes.extend_from_slice(&read_audio(&next_data)?);
         }
         MediaPayload::Bytes(SlabBytes::from(bytes))
     } else {
-        MediaPayload::B64(data.to_owned())
+        MediaPayload::B64(data_str.map(Str::decode).unwrap_or_default())
     };
     let pcm = format.map(|(_, params)| params);
+    let mut mime_type = String::with_capacity(mime.len());
+    mime_type.push_str(&mime);
     Ok(SpeechResp {
         audio: Some(MediaBlob {
             payload,
-            mime_type: mime.to_owned(),
+            mime_type,
             pcm,
         }),
 
@@ -940,32 +1101,25 @@ pub fn read_image_request(
     body: &[u8],
     _content_type: &str,
 ) -> Result<crate::codec::ir::image::ImageReq, IngressReject> {
-    let wire: Value =
-        serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
-    let params = wire.get(keys::PARAMETERS);
-    let param = |key: &str| params.and_then(|p| p.get(key));
+    let wire = leaf_document(body, "invalid Gemini image body", IngressReject::BadRequest)?;
+    let params = wire.member(keys::PARAMETERS);
+    let param = |key: &str| params.and_then(|p| p.member(key));
+    let text = |key: &str| param(key).and_then(Raw::str).map(Str::decode);
     Ok(crate::codec::ir::image::ImageReq {
         from_gemini_predict: true,
-        prompt: wire
-            .pointer("/instances/0/prompt")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        prompt: leaf_at(wire, &["instances", "0", "prompt"])
+            .and_then(Raw::str)
+            .map(Str::decode),
         n: param(FIELD_SAMPLE_COUNT)
-            .and_then(Value::as_u64)
+            .and_then(Raw::as_u64)
             .and_then(|n| u32::try_from(n).ok()),
-        aspect_ratio: param(FIELD_ASPECT_RATIO)
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        person_generation: param(FIELD_PERSON_GENERATION)
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        aspect_ratio: text(FIELD_ASPECT_RATIO),
+        person_generation: text(FIELD_PERSON_GENERATION),
 
-        negative_prompt: param(FIELD_NEGATIVE_PROMPT)
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        seed: param(keys::SEED).and_then(Value::as_u64),
+        negative_prompt: text(FIELD_NEGATIVE_PROMPT),
+        seed: param(keys::SEED).and_then(Raw::as_u64),
         guidance_scale: param(FIELD_GUIDANCE_SCALE)
-            .and_then(Value::as_f64)
+            .and_then(Raw::as_f64)
             .map(|f| {
                 let value = f as f32;
                 value.is_finite().then_some(value).ok_or_else(|| {
@@ -973,9 +1127,7 @@ pub fn read_image_request(
                 })
             })
             .transpose()?,
-        image_size_tier: param(FIELD_SAMPLE_IMAGE_SIZE)
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        image_size_tier: text(FIELD_SAMPLE_IMAGE_SIZE),
         ..Default::default()
     })
 }
@@ -993,29 +1145,28 @@ pub(crate) fn note_unbilled_usage_metadata() {
 
 /// Wire to concrete `ImageResp`, shared by the leaf-op handle and the `leaf_codec` read dispatch.
 pub fn read_image_response(wire: &[u8]) -> Result<crate::codec::ir::image::ImageResp, CodecError> {
-    let v: Value =
-        serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
-    if v.get(FIELD_USAGE_METADATA).is_some() {
+    let v = leaf_document(wire, "invalid Gemini image answer", CodecError::Malformed)?;
+    if v.member(FIELD_USAGE_METADATA).is_some() {
         note_unbilled_usage_metadata();
     }
     let predictions = v
-        .get(FIELD_PREDICTIONS)
-        .and_then(Value::as_array)
+        .member(FIELD_PREDICTIONS)
+        .filter(|predictions| predictions.is_array())
         .ok_or_else(|| {
             CodecError::Malformed("image response requires a predictions array".into())
         })?;
     let mut images = Vec::new();
-    for prediction in predictions {
-        let b64 = prediction
-            .get(FIELD_BYTES_BASE64_ENCODED)
-            .and_then(Value::as_str);
-        let url = prediction.get("gcsUri").and_then(Value::as_str);
+    for prediction in predictions.elems() {
+        let [b64, url, rai, mime] = prediction.pick([
+            FIELD_BYTES_BASE64_ENCODED,
+            "gcsUri",
+            "raiFilteredReason",
+            FIELD_MIME_TYPE,
+        ]);
+        let b64 = b64.and_then(Raw::str);
+        let url = url.and_then(Raw::str);
         if b64.is_none() && url.is_none() {
-            if prediction
-                .get("raiFilteredReason")
-                .and_then(Value::as_str)
-                .is_some()
-            {
+            if rai.and_then(Raw::str).is_some() {
                 continue;
             }
             return Err(CodecError::Malformed(
@@ -1023,12 +1174,9 @@ pub fn read_image_response(wire: &[u8]) -> Result<crate::codec::ir::image::Image
             ));
         }
         images.push(crate::codec::framework::ImageOutput {
-            b64: b64.map(str::to_string),
-            url: url.map(str::to_string),
-            mime_type: prediction
-                .get(FIELD_MIME_TYPE)
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            b64: b64.map(Str::decode),
+            url: url.map(Str::decode),
+            mime_type: mime.and_then(Raw::str).map(Str::decode),
             ..Default::default()
         });
     }
@@ -1045,14 +1193,23 @@ pub fn read_image_response(wire: &[u8]) -> Result<crate::codec::ir::image::Image
     })
 }
 
-fn embedding_task_type(request: &Value) -> Option<&str> {
+fn embedding_task_type(request: Raw<'_>) -> Option<Str<'_>> {
     // Gemini's current configuration field takes precedence over the deprecated top-level field.
     request
-        .get("embedContentConfig")
-        .and_then(|config| config.get(keys::TASK_TYPE))
-        .and_then(Value::as_str)
-        .or_else(|| request.get(keys::TASK_TYPE).and_then(Value::as_str))
-        .filter(|role| *role != "TASK_TYPE_UNSPECIFIED")
+        .member("embedContentConfig")
+        .and_then(|config| config.member(keys::TASK_TYPE))
+        .and_then(Raw::str)
+        .or_else(|| request.member(keys::TASK_TYPE).and_then(Raw::str))
+        .filter(|role| !role.is("TASK_TYPE_UNSPECIFIED"))
+}
+
+/// Whether two task types name the same task (or both none).
+fn same_task_type(a: Option<Str<'_>>, b: Option<Str<'_>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.decoded().eq(b.decoded()),
+        _ => false,
+    }
 }
 
 /// Wire to concrete `EmbeddingsReq`, shared by the leaf-op handle and the `leaf_codec` read dispatch.
@@ -1060,51 +1217,59 @@ pub fn read_embeddings_request(
     body: &[u8],
     _content_type: &str,
 ) -> Result<crate::codec::ir::embeddings::EmbeddingsReq, IngressReject> {
-    let wire: Value =
-        serde_json::from_slice(body).map_err(|e| IngressReject::BadRequest(e.to_string()))?;
+    let wire = leaf_document(
+        body,
+        "invalid Gemini embeddings body",
+        IngressReject::BadRequest,
+    )?;
     // `:batchEmbedContents` carries `requests[]`, each an `EmbedContentRequest`; `:embedContent` is
     // one. Read the first request's options and check whether one task type can cover the batch.
-    let (texts, options, mixed_task_types) =
-        match wire.get(FIELD_REQUESTS).and_then(Value::as_array) {
-            Some(requests) => {
-                let texts: Vec<String> = requests
-                    .iter()
-                    .map(|request| joined_text(request, "/content/parts"))
-                    .collect();
-                if texts.is_empty() || texts.iter().any(String::is_empty) {
-                    return Err(IngressReject::BadRequest(
-                        "batchEmbedContents requires `requests[].content.parts[].text`".into(),
-                    ));
-                }
-                let first = requests.first().unwrap_or(&wire);
-                let first_task_type = embedding_task_type(first);
-                let mixed = requests
-                    .iter()
-                    .skip(1)
-                    .any(|request| embedding_task_type(request) != first_task_type);
-                (texts, first, mixed)
+    let (texts, options, mixed_task_types) = match wire
+        .member(FIELD_REQUESTS)
+        .filter(|requests| requests.is_array())
+    {
+        Some(requests) => {
+            let mut texts = Vec::new();
+            for request in requests.elems() {
+                let mut text = String::new();
+                joined_text(leaf_at(request, &[keys::CONTENT, FIELD_PARTS]), &mut text);
+                texts.push(text);
             }
-            None => {
-                let text = joined_text(&wire, "/content/parts");
-                if text.is_empty() {
-                    return Err(IngressReject::BadRequest(
-                        "embedContent requires `content.parts[].text`".into(),
-                    ));
-                }
-                (vec![text], &wire, false)
+            if texts.is_empty() || texts.iter().any(String::is_empty) {
+                return Err(IngressReject::BadRequest(
+                    "batchEmbedContents requires `requests[].content.parts[].text`".into(),
+                ));
             }
-        };
+            let first = requests.elems().next().unwrap_or(wire);
+            let first_task_type = embedding_task_type(first);
+            let mixed = requests
+                .elems()
+                .skip(1)
+                .any(|request| !same_task_type(embedding_task_type(request), first_task_type));
+            (texts, first, mixed)
+        }
+        None => {
+            let mut text = String::new();
+            joined_text(leaf_at(wire, &[keys::CONTENT, FIELD_PARTS]), &mut text);
+            if text.is_empty() {
+                return Err(IngressReject::BadRequest(
+                    "embedContent requires `content.parts[].text`".into(),
+                ));
+            }
+            (vec![text], wire, false)
+        }
+    };
     Ok(crate::codec::ir::embeddings::EmbeddingsReq {
         input: EmbInput::Text(texts),
-        task_type: embedding_task_type(options).map(str::to_string),
+        task_type: embedding_task_type(options).map(Str::decode),
         origin: EmbeddingsOrigin::Gemini { mixed_task_types },
         title: options
-            .get(keys::TITLE)
-            .and_then(Value::as_str)
-            .map(str::to_string),
+            .member(keys::TITLE)
+            .and_then(Raw::str)
+            .map(Str::decode),
         dimensions: options
-            .get(FIELD_OUTPUT_DIMENSIONALITY)
-            .and_then(Value::as_u64)
+            .member(FIELD_OUTPUT_DIMENSIONALITY)
+            .and_then(Raw::as_u64)
             .and_then(|d| u32::try_from(d).ok()),
         encoding_formats: vec![EncFmt::Float],
         ..Default::default()
@@ -1115,28 +1280,29 @@ pub fn read_embeddings_request(
 pub fn read_embeddings_response(
     wire: &[u8],
 ) -> Result<crate::codec::ir::embeddings::EmbeddingsResp, CodecError> {
-    let v: Value =
-        serde_json::from_slice(wire).map_err(|e| CodecError::Malformed(e.to_string()))?;
+    let v = leaf_document(
+        wire,
+        "invalid Gemini embeddings answer",
+        CodecError::Malformed,
+    )?;
     let mut item = EmbeddingItem::default();
-    let malformed = || CodecError::Malformed("invalid Gemini embedding values".to_string());
+    let malformed = || CodecError::Malformed("invalid Gemini embedding values".into());
     let values = v
-        .get(keys::EMBEDDING)
-        .and_then(|e| e.get(FIELD_VALUES))
-        .and_then(Value::as_array)
+        .member(keys::EMBEDDING)
+        .and_then(|e| e.member(FIELD_VALUES))
+        .filter(|values| values.is_array())
         .ok_or_else(malformed)?;
-    let coordinates = values
-        .iter()
-        .map(|value| {
-            let coordinate = value.as_f64().ok_or_else(malformed)? as f32;
-            coordinate
-                .is_finite()
-                .then_some(coordinate)
-                .ok_or_else(malformed)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut coordinates = Vec::new();
+    for value in values.elems() {
+        let coordinate = value.as_f64().ok_or_else(malformed)? as f32;
+        if !coordinate.is_finite() {
+            return Err(malformed());
+        }
+        coordinates.push(coordinate);
+    }
     item.vectors
         .insert(EncFmt::Float, VectorData::Float(coordinates));
-    let usage = read_embeddings_usage(&v);
+    let usage = read_embeddings_usage(v);
     Ok(EmbeddingsResp {
         embeddings: vec![item],
         usage,
@@ -1145,10 +1311,10 @@ pub fn read_embeddings_response(
 }
 
 /// Count usage independently of vector decoding so a refused vector still reports provider work.
-fn read_embeddings_usage(v: &Value) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
+fn read_embeddings_usage(v: Raw<'_>) -> Option<busbar_plugin_sdk::billing::TokenUsage> {
     crate::codec::usage_count::token_usage(
         COUNT_LABEL,
-        v.get(FIELD_USAGE_METADATA),
+        v.member(FIELD_USAGE_METADATA),
         &[(
             FIELD_PROMPT_TOKEN_COUNT,
             crate::codec::ir::open_class::INPUT_CLASS,

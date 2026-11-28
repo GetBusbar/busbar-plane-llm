@@ -18,7 +18,8 @@ pub(crate) struct PartSpan {
 pub(crate) struct CitationState {
     /// Last text index and answer-relative start after its active index was retired.
     pub(crate) last_closed_text: Option<(usize, usize)>,
-    pub(crate) chunks: Vec<serde_json::Value>,
+    /// Each grounding chunk as the IR keeps it: canonical text.
+    pub(crate) chunks: Vec<crate::codec::json::RawJson>,
     // Count occurrences within each list: a replay must preserve its original multiplicity.
     pub(crate) source_lists: usize,
     pub(crate) sources: BTreeMap<String, SourceOccurrences>,
@@ -29,7 +30,7 @@ pub(crate) struct CitationState {
     // A support is a segment/chunk association. The same index may support several segments,
     // and a later registry entry resolves each waiting association exactly once.
     pub(crate) segment_ids: BTreeMap<String, usize>,
-    pub(crate) segments: Vec<serde_json::Value>,
+    pub(crate) segments: Vec<crate::codec::json::RawJson>,
     pub(crate) linked: BTreeSet<(usize, usize)>,
     pub(crate) pending: BTreeMap<usize, Vec<usize>>,
     // Chunk is known. Wake each link only when its native Part has the required byte extent.
