@@ -27,6 +27,9 @@ use busbar_ports::plane::{PlaneIn, PlaneOut, PlanePort, PlaneSession, TargetIn};
 use busbar_ports::{FactRef, PortError};
 use serde_json::Value;
 
+/// One whole unit (a token, a request) in a LEDGER row's millionths.
+const MICROS: u64 = busbar_plugin_abi::records::ledger::MICROS;
+
 /// `describe::id`: the routes `PlaneReq.route` carries.
 mod route {
     pub const GEMINI_BETA: u32 = 5;
@@ -87,7 +90,7 @@ struct Told {
     up_path: Option<String>,
     up_body: Option<Vec<u8>>,
     attempts: Vec<(u32, u32, u64, String)>,
-    usage: Vec<(String, u64, u32, u32)>,
+    usage: Vec<(String, u64)>,
 }
 
 impl Told {
@@ -116,12 +119,10 @@ impl Told {
             } => self
                 .attempts
                 .push((verdict, class, retry_after_s, reason.to_owned())),
-            PlaneOut::Usage {
-                class,
-                amount,
-                scale,
-                source,
-            } => self.usage.push((class.to_owned(), amount, scale, source)),
+            PlaneOut::Ledger {
+                thing,
+                total_micros,
+            } => self.usage.push((thing.to_owned(), total_micros)),
             _ => {}
         }
     }
@@ -142,8 +143,8 @@ impl Told {
         self.usage
             .iter()
             .rev()
-            .find(|(c, ..)| c == class)
-            .map(|(_, amount, ..)| *amount)
+            .find(|(c, _)| c == class)
+            .map(|(_, micros)| micros / MICROS)
     }
 
     fn header(&self, name: &str) -> Option<String> {
@@ -396,7 +397,6 @@ fn v155_routes_b_transcription_reads_the_form_relays_the_audio_and_bills_its_sec
     let all = answer.and(flight.end());
     assert_eq!(all.usage_of("audio_ms"), Some(3250), "{:?}", all.usage);
     assert_eq!(all.usage_of("per_request"), Some(1), "the request fee");
-    assert!(all.usage.iter().all(|(_, _, _, s)| *s == p::SRC_REPORTED));
 }
 
 /// A gpt-4o-transcribe answer meters tokens, not seconds: billed as input and output tokens.

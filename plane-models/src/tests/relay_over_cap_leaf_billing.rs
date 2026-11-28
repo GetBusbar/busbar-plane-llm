@@ -654,8 +654,8 @@ fn reader_tokens_end(body: &[u8], chunk: usize) -> End {
 /// MONEY, INTERFACE-MOVE row 11 (designer 1A, l9): "an operation reader's Tokens billing becomes the unit's
 /// usage under the same rule, never dropped silently (wire.rs:290 open_units_of)." A non-chat answer whose
 /// tap read nothing but whose operation reader hands back `Billing::Tokens` with a non-zero amount states
-/// those tokens as the unit's usage (rows read stand) and no USAGE_UNREAD; one whose reader's tokens read
-/// nothing (a block naming only its zero total) follows l8: no usage class, ONE mark, UR_UNREADABLE (the
+/// those tokens as the unit's usage (rows read stand) and no LEDGER_UNREAD; one whose reader's tokens read
+/// nothing (a block naming only its zero total) follows l8: no usage class, ONE mark, LU_UNREADABLE (the
 /// body is complete, not cut short). Nothing is estimated.
 #[test]
 fn an_operation_readers_tokens_become_the_units_usage_never_dropped_silently() {
@@ -681,8 +681,8 @@ fn an_operation_readers_tokens_become_the_units_usage_never_dropped_silently() {
         assert!(!end.failed, "{ctx}: delivered");
         assert_eq!(
             end.unread.map(crate::exchange::reply::Unread::wire_reason),
-            Some(busbar_plugin_abi::plane::UR_UNREADABLE),
-            "{ctx}: one USAGE_UNREAD, never a silent zero"
+            Some(crate::ledger::LU_UNREADABLE),
+            "{ctx}: one LEDGER_UNREAD, never a silent zero"
         );
         assert!(
             end.usage

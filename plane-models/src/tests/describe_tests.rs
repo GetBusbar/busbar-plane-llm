@@ -357,8 +357,8 @@ fn the_six_rows_are_the_ones_the_interface_states() {
 }
 
 #[test]
-fn the_usage_classes_are_unique_well_formed_and_cover_every_class_the_codec_reports() {
-    let classes: Vec<&str> = usage_classes().map(|(c, _)| c).collect();
+fn the_ledger_things_are_unique_well_formed_and_cover_every_class_the_codec_reports() {
+    let classes: Vec<&str> = ledger_things().collect();
     let unique: BTreeSet<&str> = classes.iter().copied().collect();
     assert_eq!(unique.len(), classes.len(), "a class is declared twice");
     for c in &classes {
@@ -382,13 +382,13 @@ fn the_usage_classes_are_unique_well_formed_and_cover_every_class_the_codec_repo
     }
 }
 
-/// THE PLANE DECLARES ONE UNIT SUM (D_UNIT_SUM 0x01C8): `tokens` over exactly its four token classes,
+/// THE PLANE DECLARES ONE LEDGER SUM (D_LEDGER_SUM 0x0051): `tokens` over exactly its four token classes,
 /// each one it declares, read back by the engine's own loader rule (`unit_sum::read`).
 #[test]
 fn the_tokens_sum_is_the_four_token_classes() {
     use busbar_plugin_abi::unit_sum;
-    assert_eq!(tag::D_UNIT_SUM, 0x01C8);
-    let declared: BTreeSet<&str> = usage_classes().map(|(c, _)| c).collect();
+    assert_eq!(rec::D_LEDGER_SUM, 0x0051);
+    let declared: BTreeSet<&str> = ledger_things().collect();
     let body = tokens_sum_item();
     let sum = unit_sum::read(&body, &|class| declared.contains(class)).expect("a loadable sum");
     assert_eq!(sum.name, "tokens");
@@ -588,19 +588,6 @@ fn every_protocol_word_states_the_binding_core_derived_from_its_row() {
             settings.starts_with('{') && tree::try_read(settings).is_some(),
             "{word}: settings is a JSON object"
         );
-    }
-}
-
-/// The 1.5.5 default routing score: the mean of a candidate's input and output token rates.
-#[test]
-fn only_the_input_and_output_token_classes_carry_an_expected_amount() {
-    for (class, _) in usage_classes() {
-        let expected = expected_units(class);
-        if class == "input" || class == "output" {
-            assert_eq!(expected, 0.5, "{class}");
-        } else {
-            assert!(expected.is_nan(), "{class}");
-        }
     }
 }
 
@@ -980,7 +967,7 @@ fn the_head_rules_are_the_ladders_head_rung() {
 /// every token class has its 1.5.5 names.
 #[test]
 fn every_legacy_name_maps_to_a_declared_class() {
-    let classes: BTreeSet<&str> = usage_classes().map(|(class, _)| class).collect();
+    let classes: BTreeSet<&str> = ledger_things().collect();
     let froms: BTreeSet<&str> = LEGACY_CLASSES.iter().map(|(from, _)| *from).collect();
     assert_eq!(
         froms.len(),
@@ -1064,7 +1051,7 @@ fn every_1_5_5_rate_field_converts_by_every_1_5_5_protocol() {
 #[test]
 fn every_route_states_its_money_units() {
     use crate::route_record::Money;
-    let declared: BTreeSet<&str> = usage_classes().map(|(class, _)| class).collect();
+    let declared: BTreeSet<&str> = ledger_things().collect();
     for r in ROUTES {
         let counted = matches!(r.id, id::COUNT_TOKENS | id::BEDROCK_COUNT_TOKENS);
         let want: Option<&[&str]> = if counted { Some(&[]) } else { None };

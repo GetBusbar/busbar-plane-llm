@@ -1322,8 +1322,14 @@ impl Told {
             PlaneOut::Audit {
                 action, resource, ..
             } => self.audit.push((action.to_owned(), resource.to_owned())),
-            PlaneOut::Usage { class, amount, .. } => {
-                self.usage.insert(class.to_owned(), amount);
+            PlaneOut::Ledger {
+                thing,
+                total_micros,
+            } => {
+                self.usage.insert(
+                    thing.to_owned(),
+                    total_micros / busbar_plugin_abi::records::ledger::MICROS,
+                );
             }
             other => self.native.take(other),
         }

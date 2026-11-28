@@ -249,7 +249,7 @@ fn a_format_1_record_with_a_custody_scope_and_no_run_is_not_trusted() {
     assert!(busbar_contract::json::from_value::<Record>(&value).is_err());
 }
 
-/// A final usage that fails while being stated states NO USAGE row: rows without their RUN_USAGE
+/// A final usage that fails while being stated states NO LEDGER row: rows without their RUN_USAGE
 /// would bill the answering request, and the open run would be billed again by its next read. Two
 /// failures after a first class is ready: a later class no plane declares, and a digest the host
 /// cannot take (no crypto service).
@@ -289,25 +289,16 @@ fn a_final_that_fails_while_being_stated_states_no_usage_row() {
 }
 
 /// A run's statement is one unit: a writer with room for its first record only (or a few bytes more)
-/// gets nothing, never a USAGE row without its RUN_USAGE (that would bill the answering request, and
+/// gets nothing, never a LEDGER row without its RUN_USAGE (that would bill the answering request, and
 /// the run again by its next read); with room for all, every record arrives.
 #[test]
 fn a_statement_that_does_not_fit_leaves_the_answer_byte_identical() {
     use busbar_plugin_abi::records::{record_size, Fixed};
     let mut staged = Reply::new();
-    staged
-        .put_pod_tail(
-            tag::USAGE,
-            &UsageRec {
-                amount: 7,
-                scale: 0,
-                source: plane::SRC_REPORTED,
-            },
-            b"input",
-        )
-        .unwrap();
+    staged.put_ledger("input", 7_000_000).unwrap();
     staged.put(tag::RUN_USAGE, b"statement").unwrap();
-    let first = record_size(std::mem::size_of::<UsageRec>() + 5).unwrap();
+    // A LEDGER body is the 8-byte LedgerRec (the total) and the thing as tail.
+    let first = record_size(8 + "input".len()).unwrap();
     for room in [first, first + 8] {
         let mut backing = vec![0u8; room];
         let mut out = Fixed::new(&mut backing);

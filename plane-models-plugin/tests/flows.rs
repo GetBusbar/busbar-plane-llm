@@ -28,6 +28,9 @@ use busbar_ports::plane::{route_who, PlaneIn, PlaneOut, PlanePort, PlaneSession,
 use busbar_ports::{FactRef, PortError};
 use serde_json::Value;
 
+/// One whole unit (a token, a request) in a LEDGER row's millionths.
+const MICROS: u64 = busbar_plugin_abi::records::ledger::MICROS;
+
 /// `describe::id`: the routes `PlaneReq.route` carries.
 mod route {
     pub const MESSAGES: u32 = 1;
@@ -62,12 +65,12 @@ struct Told {
     up_path: Option<String>,
     up_body: Option<Vec<u8>>,
     attempts: Vec<(u32, u32, u64, String)>,
-    usage: Vec<(String, u64, u32, u32)>,
+    usage: Vec<(String, u64)>,
     usage_after_end: bool,
     usage_after_body: bool,
     audits: Vec<(u32, String, String)>,
     probe_ok: Option<u64>,
-    /// USAGE_UNREAD reasons (INTERFACE-MOVE row 11), in order.
+    /// LEDGER_UNREAD reasons (INTERFACE-MOVE row 11), in order.
     unread: Vec<u8>,
     /// Every W_PROVIDER word stated (the walk's provider constraint, plane revision 3), in order.
     providers: Vec<String>,
@@ -106,15 +109,13 @@ impl Told {
             } => self
                 .attempts
                 .push((verdict, class, retry_after_s, reason.to_owned())),
-            PlaneOut::Usage {
-                class,
-                amount,
-                scale,
-                source,
+            PlaneOut::Ledger {
+                thing,
+                total_micros,
             } => {
                 self.usage_after_end |= self.ended;
                 self.usage_after_body |= !self.body.is_empty();
-                self.usage.push((class.to_owned(), amount, scale, source));
+                self.usage.push((thing.to_owned(), total_micros));
             }
             PlaneOut::Audit {
                 verdict,
@@ -123,7 +124,7 @@ impl Told {
             } => self
                 .audits
                 .push((verdict, action.to_owned(), resource.to_owned())),
-            PlaneOut::UsageUnread { reason } => self.unread.push(reason),
+            PlaneOut::LedgerUnread { reason } => self.unread.push(reason),
             _ => {}
         }
     }
@@ -133,8 +134,8 @@ impl Told {
         self.usage
             .iter()
             .rev()
-            .find(|(c, ..)| c == class)
-            .map(|(_, amount, ..)| *amount)
+            .find(|(c, _)| c == class)
+            .map(|(_, micros)| micros / MICROS)
     }
 
     fn json(&self) -> Value {
@@ -431,10 +432,6 @@ fn a_cross_dialect_request_is_forwarded_written_for_the_member_and_answered_in_t
     assert_eq!(all.usage_of("input"), Some(7));
     assert_eq!(all.usage_of("output"), Some(3));
     assert_eq!(all.usage_of("per_request"), Some(1), "the request fee");
-    assert!(all
-        .usage
-        .iter()
-        .all(|(_, _, _, source)| *source == p::SRC_REPORTED));
 }
 
 /// A rate-limited far end is classified for core's walk (ATTEMPT RETRY, its class and retry advice), not
@@ -515,10 +512,6 @@ fn exhaustion_on_a_buffered_failed_generation_reports_its_usage_without_a_fee() 
     assert_eq!(last.usage_of("input"), Some(5));
     assert_eq!(last.usage_of("output"), Some(2));
     assert_eq!(last.usage_of("per_request"), None);
-    assert!(last
-        .usage
-        .iter()
-        .all(|(_, _, _, source)| *source == p::SRC_REPORTED));
     assert_eq!(flight.end().usage, last.usage);
 }
 
@@ -1933,11 +1926,8 @@ fn responses_image_partitions_and_hosted_shell_counts_reach_buffered_and_synthes
                 let mut actual: Vec<_> = settlement
                     .usage
                     .iter()
-                    .filter(|(class, _, _, _)| class.starts_with("image_tool_"))
-                    .map(|(class, n, scale, source)| {
-                        assert_eq!((*scale, *source), (0, p::SRC_REPORTED));
-                        (class.as_str(), *n)
-                    })
+                    .filter(|(class, _)| class.starts_with("image_tool_"))
+                    .map(|(class, micros)| (class.as_str(), micros / MICROS))
                     .collect();
                 expected.sort_unstable();
                 actual.sort_unstable();
@@ -2182,12 +2172,12 @@ fn a_responses_stream_refunds_only_published_usage_after_a_provider_failure() {
 
             let end = flight.end();
             for (callback, withdraw_tools) in [(&failed, true), (&sealed, false), (&end, true)] {
-                let mut expected = vec![("per_request", 1, 0, p::SRC_REPORTED)];
+                let mut expected = vec![("per_request", MICROS)];
                 if withdraw_tools {
-                    expected.extend(TOOL_CLASSES.map(|class| (class, 0, 0, p::SRC_REPORTED)));
+                    expected.extend(TOOL_CLASSES.map(|class| (class, 0)));
                 }
                 let mut rows: Vec<_> = callback.usage.iter()
-                    .map(|(class, amount, scale, source)| (class.as_str(), *amount, *scale, *source))
+                    .map(|(class, micros)| (class.as_str(), *micros))
                     .collect();
                 rows.sort_unstable();
                 expected.sort_unstable();
@@ -2203,11 +2193,10 @@ fn a_responses_stream_refunds_only_published_usage_after_a_provider_failure() {
             ];
             for (callback, expected_amount) in callbacks {
                 assert!(callback.attempts.is_empty(), "{:?}", callback.attempts);
-                for (class, amount, scale, source) in &callback.usage {
+                for (class, micros) in &callback.usage {
                     if class != "per_request" {
                         assert!(TOOL_CLASSES.contains(&class.as_str()), "{:?}", callback.usage);
-                        assert_eq!((*scale, *source), (0, p::SRC_REPORTED));
-                        assert_eq!(*amount, expected_amount, "{:?}", callback.usage);
+                        assert_eq!(*micros, expected_amount * MICROS, "{:?}", callback.usage);
                     }
                 }
             }
@@ -2262,7 +2251,7 @@ fn a_translated_stream_states_its_usage_when_it_moves_not_on_every_chunk() {
         b"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":5}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
     ];
 
-    let mut writes: Vec<Vec<(String, u64, u32, u32)>> = Vec::new();
+    let mut writes: Vec<Vec<(String, u64)>> = Vec::new();
     let mut text = String::new();
     let first = piece(&mut flight, p::P_HEAD, head.as_bytes());
     writes.push(first.usage);
@@ -2291,7 +2280,7 @@ fn a_translated_stream_states_its_usage_when_it_moves_not_on_every_chunk() {
     );
 
     // The token rows of each piece that wrote any (the fee row rides with them and never moves).
-    let tokens: Vec<Vec<(String, u64, u32, u32)>> = writes
+    let tokens: Vec<Vec<(String, u64)>> = writes
         .iter()
         .map(|rows| {
             rows.iter()
@@ -2410,7 +2399,7 @@ fn a_stream_failing_after_the_answer_began_ends_as_the_callers_document_ends_a_f
 /// XD-MIDSTREAM m1 (designer 1A money half, 23:22): withholding END changes only the caller's framing,
 /// never the money. The same far-end cut after `message_start` (input 10, output 1) bills the same for an
 /// OpenAI caller (cut: no END) and an Anthropic caller (its `error` event, then END): the request fee 1,
-/// input 10, output 1, and ONE USAGE_UNREAD UR_TRUNCATED (the final report never came, l2/l6).
+/// input 10, output 1, and ONE LEDGER_UNREAD LU_TRUNCATED (the final report never came, l2/l6).
 #[test]
 fn a_stream_failing_after_the_answer_began_bills_alike_whether_or_not_the_caller_reads_end() {
     let port = port(CANONICAL);
@@ -2469,8 +2458,8 @@ fn a_stream_failing_after_the_answer_began_bills_alike_whether_or_not_the_caller
         assert_eq!(all.usage_of("output"), Some(1), "{ctx}: {:?}", all.usage);
         assert_eq!(
             all.unread,
-            [p::UR_TRUNCATED],
-            "{ctx}: one USAGE_UNREAD, beside the rows read"
+            [busbar_plugin_abi::records::ledger::LU_TRUNCATED],
+            "{ctx}: one LEDGER_UNREAD, beside the rows read"
         );
         billed.push((
             ctx,
@@ -2768,9 +2757,7 @@ fn a_translated_openai_prompt_snapshot_withdraws_previously_billed_cache_classes
         assert_eq!(first.usage_of("output"), Some(1));
         for &(class, amount) in withdrawn {
             assert!(
-                first
-                    .usage
-                    .contains(&(class.to_owned(), amount, 0, p::SRC_REPORTED)),
+                first.usage.contains(&(class.to_owned(), amount * MICROS)),
                 "{class}: {:?}",
                 first.usage
             );
@@ -2790,9 +2777,7 @@ fn a_translated_openai_prompt_snapshot_withdraws_previously_billed_cache_classes
         assert_eq!(corrected.usage_of("output"), Some(2));
         for &(class, _) in withdrawn {
             assert!(
-                corrected
-                    .usage
-                    .contains(&(class.to_owned(), 0, 0, p::SRC_REPORTED)),
+                corrected.usage.contains(&(class.to_owned(), 0)),
                 "the correction must replace the previously published {class}: {:?}",
                 corrected.usage
             );
@@ -2804,16 +2789,16 @@ fn a_translated_openai_prompt_snapshot_withdraws_previously_billed_cache_classes
             arrival, attempt, head, opened, first, corrected, finished, end,
         ] {
             answer.extend(callback.body);
-            for (class, amount, scale, source) in callback.usage {
-                latest.insert((class, source), (amount, scale));
+            for (class, micros) in callback.usage {
+                latest.insert(class, micros);
             }
         }
-        let reported = |class: &str| latest.get(&(class.to_owned(), p::SRC_REPORTED)).copied();
-        assert_eq!(reported("input"), Some((5, 0)));
-        assert_eq!(reported("output"), Some((2, 0)));
-        assert_eq!(reported("per_request"), Some((1, 0)));
+        let reported = |class: &str| latest.get(class).copied();
+        assert_eq!(reported("input"), Some(5 * MICROS));
+        assert_eq!(reported("output"), Some(2 * MICROS));
+        assert_eq!(reported("per_request"), Some(MICROS));
         for &(class, _) in withdrawn {
-            assert_eq!(reported(class), Some((0, 0)), "{class}: {latest:?}");
+            assert_eq!(reported(class), Some(0), "{class}: {latest:?}");
         }
 
         let terminal = std::str::from_utf8(&answer)
@@ -2853,35 +2838,31 @@ fn native_gemini_array_flight(port: &Arc<dyn PlanePort>) -> Flight {
 }
 
 #[test]
-fn cumulative_decreases_precede_body_across_usage_scales() {
+fn cumulative_decreases_precede_body_across_fractional_totals() {
     let port = port(CANONICAL);
     let mut flight = native_gemini_array_flight(&port);
-    for (bytes, amount, scale, after_body) in [
+    for (bytes, total_micros, after_body) in [
         (
             br#"[{"usageMetadata":{"promptTokenCount":4}}"#.as_slice(),
-            4,
-            0,
+            4 * MICROS,
             true,
         ),
         (
             br#",{"usageMetadata":{"promptTokenCount":3.5}}"#,
             3_500_000,
-            6,
             false,
         ),
-        (br#",{"usageMetadata":{"promptTokenCount":5}}"#, 5, 0, true),
         (
-            br#",{"usageMetadata":{"promptTokenCount":0}}]"#,
-            0,
-            0,
-            false,
+            br#",{"usageMetadata":{"promptTokenCount":5}}"#,
+            5 * MICROS,
+            true,
         ),
+        (br#",{"usageMetadata":{"promptTokenCount":0}}]"#, 0, false),
     ] {
         let sent = piece(&mut flight, p::P_BODY, bytes);
         assert_eq!(sent.body, bytes);
         assert_eq!(sent.usage_after_body, after_body);
-        assert!(sent.usage.iter().any(|(class, n, s, src)| class == "input"
-            && (*n, *s, *src) == (amount, scale, p::SRC_REPORTED)));
+        assert!(sent.usage.contains(&("input".to_owned(), total_micros)));
     }
     assert!(piece(&mut flight, p::P_END, &[]).ended);
     assert_eq!(flight.end().usage_of("input"), Some(0));
@@ -2898,11 +2879,7 @@ fn native_gemini_json_array_streams_bytes_and_reconciles_exact_frame_reports() {
         let mut received = space.body;
         received.extend_from_slice(&sent.body);
         assert_eq!(received, [b" \n".as_slice(), first].concat());
-        assert!(sent
-            .usage
-            .iter()
-            .any(|(class, n, scale, source)| class == "input"
-                && (*n, *scale, *source) == (7_250_000, 6, p::SRC_REPORTED)));
+        assert!(sent.usage.iter().contains(&("input".to_owned(), 7_250_000)));
         assert_eq!(sent.usage_of("cache_read"), Some(2));
         let invalid = br#",{"usageMetadata":{"candidatesTokenCount":"bad"}}"#;
         let refused = piece(&mut flight, p::P_BODY, invalid);
@@ -2930,10 +2907,6 @@ fn native_gemini_json_array_streams_bytes_and_reconciles_exact_frame_reports() {
         let final_usage = flight.end();
         assert_eq!(final_usage.usage_of("output"), Some(2));
         assert_eq!(final_usage.usage_of("cache_read"), Some(2));
-        assert!(final_usage
-            .usage
-            .iter()
-            .all(|(_, _, _, source)| *source == p::SRC_REPORTED));
     }
 }
 
@@ -2986,14 +2959,10 @@ fn native_gemini_array_without_usage_has_no_byte_based_token_charge() {
     assert!(answer.ended);
     let final_usage = flight.end();
     assert_eq!(final_usage.usage_of("per_request"), Some(1));
-    assert!(final_usage
-        .usage
-        .iter()
-        .all(|(_, _, _, source)| *source == p::SRC_REPORTED));
     assert!(!final_usage
         .usage
         .iter()
-        .any(|(class, amount, _, _)| class != "per_request" && *amount != 0));
+        .any(|(class, micros)| class != "per_request" && *micros != 0));
 }
 
 #[test]
@@ -3045,10 +3014,6 @@ fn native_gemini_faults_commit_and_settle_identically_on_split_and_coalesced_eof
                 settled.usage_of("output").unwrap_or(0),
                 if refunds { 0 } else { 3 }
             );
-            assert!(settled
-                .usage
-                .iter()
-                .all(|(_, _, _, source)| *source == p::SRC_REPORTED));
         }
     }
 }
@@ -3223,8 +3188,7 @@ const EMBEDDINGS_UNIT: (u32, &str, &[u8]) = (
     br#"{"model":"gpt","input":["alpha"]}"#,
 );
 
-/// The unit stated no usage class but the request fee, and the fee as 1: nothing was estimated, and
-/// every USAGE row is SRC_REPORTED (the estimate and floor sources are retired).
+/// The unit stated no usage class but the request fee, and the fee as 1: nothing was estimated.
 fn assert_fee_only(unit: &Told, ctx: &str) {
     assert!(
         unit.usage.iter().all(|(class, ..)| class == "per_request"),
@@ -3232,10 +3196,8 @@ fn assert_fee_only(unit: &Told, ctx: &str) {
         unit.usage
     );
     assert!(
-        unit.usage
-            .iter()
-            .all(|(_, amount, _, source)| *amount == 1 && *source == p::SRC_REPORTED),
-        "{ctx}: the fee is 1, reported: {:?}",
+        unit.usage.iter().all(|(_, micros)| *micros == MICROS),
+        "{ctx}: the fee is 1: {:?}",
         unit.usage
     );
     assert_eq!(unit.usage_of("per_request"), Some(1), "{ctx}: the fee");
@@ -3248,7 +3210,7 @@ const CUT_SHORT_CHAT: &[u8] = br#"{"id":"chatcmpl-cut","object":"chat.completion
 /// MONEY, INTERFACE-MOVE rows 11 + 20 (under the cap): a delivered same-dialect 2xx whose usage cannot be
 /// read is never estimated. A body the tap could not decode used to bill a floor (output = delivered
 /// bytes / 4, at least 1) nobody measured; now the unit states NO usage class, the request fee exactly as
-/// before (1), and one USAGE_UNREAD record with UR_UNREADABLE, in every piece size. Chat (the chat
+/// before (1), and one LEDGER_UNREAD record with LU_UNREADABLE, in every piece size. Chat (the chat
 /// reader's tap) and embeddings (the op handler's tap) both.
 #[test]
 fn an_unreadable_usage_under_the_cap_states_the_fee_and_usage_unread_once() {
@@ -3271,14 +3233,18 @@ fn an_unreadable_usage_under_the_cap_states_the_fee_and_usage_unread_once() {
             assert_eq!(unit.status, Some(200), "{ctx}: delivered");
             assert!(unit.ended, "{ctx}: the caller's answer ended");
             assert_fee_only(&unit, &ctx);
-            assert_eq!(unit.unread, [p::UR_UNREADABLE], "{ctx}: one USAGE_UNREAD");
+            assert_eq!(
+                unit.unread,
+                [busbar_plugin_abi::records::ledger::LU_UNREADABLE],
+                "{ctx}: one LEDGER_UNREAD"
+            );
         }
     }
 }
 
 /// MONEY, INTERFACE-MOVE rows 11 + 20 (over the cap): the one rule holds whatever the size. A
 /// same-dialect 2xx body past the usage tap's cap whose root holds no readable usage states no usage
-/// class, the fee once, and one USAGE_UNREAD record with UR_TRUNCATED (the tap kept only what fit).
+/// class, the fee once, and one LEDGER_UNREAD record with LU_TRUNCATED (the tap kept only what fit).
 #[test]
 fn an_unreadable_usage_over_the_cap_states_the_fee_and_usage_unread_truncated() {
     let port = port(br#"{"format": 2, "limits": {"request_body_max_bytes": 256}}"#);
@@ -3294,12 +3260,16 @@ fn an_unreadable_usage_over_the_cap_states_the_fee_and_usage_unread_truncated() 
         assert!(unit.ended, "{ctx}: the caller's answer ended");
         assert_eq!(unit.body, body, "{ctx}: the body relays verbatim");
         assert_fee_only(&unit, &ctx);
-        assert_eq!(unit.unread, [p::UR_TRUNCATED], "{ctx}: one USAGE_UNREAD");
+        assert_eq!(
+            unit.unread,
+            [busbar_plugin_abi::records::ledger::LU_TRUNCATED],
+            "{ctx}: one LEDGER_UNREAD"
+        );
     }
 }
 
-/// A readable usage block states its figures and no USAGE_UNREAD; a failed (non-2xx) answer, even one
-/// whose body is unreadable, states no fee and no USAGE_UNREAD.
+/// A readable usage block states its figures and no LEDGER_UNREAD; a failed (non-2xx) answer, even one
+/// whose body is unreadable, states no fee and no LEDGER_UNREAD.
 #[test]
 fn a_readable_or_failed_answer_states_no_usage_unread() {
     let port = port(CANONICAL);
@@ -3322,7 +3292,7 @@ fn a_readable_or_failed_answer_states_no_usage_unread() {
 
 /// MONEY, INTERFACE-MOVE rows 11 + 20: a same-dialect body the far end cut before its value ended (the
 /// transfer stopped short of the usage block) is the answer cut before its usage arrived: the fee, no
-/// usage class, and one USAGE_UNREAD record with UR_TRUNCATED, in every piece size.
+/// usage class, and one LEDGER_UNREAD record with LU_TRUNCATED, in every piece size.
 #[test]
 fn a_body_cut_short_states_the_fee_and_usage_unread_truncated() {
     let port = port(CANONICAL);
@@ -3331,7 +3301,11 @@ fn a_body_cut_short_states_the_fee_and_usage_unread_truncated() {
         let unit = same_dialect_unit(&port, CHAT_UNIT, 200, CUT_SHORT_CHAT, chunk);
         assert_eq!(unit.status, Some(200), "{ctx}: delivered");
         assert_fee_only(&unit, &ctx);
-        assert_eq!(unit.unread, [p::UR_TRUNCATED], "{ctx}: one USAGE_UNREAD");
+        assert_eq!(
+            unit.unread,
+            [busbar_plugin_abi::records::ledger::LU_TRUNCATED],
+            "{ctx}: one LEDGER_UNREAD"
+        );
     }
 }
 
@@ -3387,30 +3361,38 @@ const STREAM_USAGE: &[u8] = b"data: {\"id\":\"chatcmpl-s\",\"object\":\"chat.com
 const STREAM_DONE: &[u8] = b"data: [DONE]\n\n";
 
 /// MONEY, INTERFACE-MOVE rows 11 + 20: a stream the far end's transfer cut (P_ERROR) before any usage
-/// arrived states the fee, no usage class (never a guess over the bytes relayed), and one USAGE_UNREAD
-/// record with UR_TRUNCATED.
+/// arrived states the fee, no usage class (never a guess over the bytes relayed), and one LEDGER_UNREAD
+/// record with LU_TRUNCATED.
 #[test]
 fn a_stream_cut_before_its_usage_states_usage_unread_truncated() {
     let port = port(CANONICAL);
     let unit = same_dialect_stream(&port, &[STREAM_TEXT], p::P_ERROR);
     assert_eq!(unit.status, Some(200), "delivered");
     assert_fee_only(&unit, "a cut stream");
-    assert_eq!(unit.unread, [p::UR_TRUNCATED], "one USAGE_UNREAD");
+    assert_eq!(
+        unit.unread,
+        [busbar_plugin_abi::records::ledger::LU_TRUNCATED],
+        "one LEDGER_UNREAD"
+    );
 }
 
 /// MONEY, INTERFACE-MOVE rows 11 + 20: a stream that ended cleanly and never carried a usage block
-/// states the fee, no usage class, and one USAGE_UNREAD record with UR_UNREADABLE.
+/// states the fee, no usage class, and one LEDGER_UNREAD record with LU_UNREADABLE.
 #[test]
 fn a_stream_without_usage_states_usage_unread_unreadable() {
     let port = port(CANONICAL);
     let unit = same_dialect_stream(&port, &[STREAM_TEXT, STREAM_STOP, STREAM_DONE], p::P_END);
     assert_eq!(unit.status, Some(200), "delivered");
     assert_fee_only(&unit, "a stream without usage");
-    assert_eq!(unit.unread, [p::UR_UNREADABLE], "one USAGE_UNREAD");
+    assert_eq!(
+        unit.unread,
+        [busbar_plugin_abi::records::ledger::LU_UNREADABLE],
+        "one LEDGER_UNREAD"
+    );
 }
 
-/// A stream whose far end reported its usage states exactly the reported figures (SRC_REPORTED) and no
-/// USAGE_UNREAD, whether it ended cleanly or was cut after the usage arrived.
+/// A stream whose far end reported its usage states exactly the reported figures and no
+/// LEDGER_UNREAD, whether it ended cleanly or was cut after the usage arrived.
 #[test]
 fn a_stream_with_reported_usage_states_it_unchanged_and_no_usage_unread() {
     let port = port(CANONICAL);
@@ -3429,13 +3411,6 @@ fn a_stream_with_reported_usage_states_it_unchanged_and_no_usage_unread() {
         assert_eq!(
             unit.usage_of("output"),
             Some(2),
-            "{terminal}: {:?}",
-            unit.usage
-        );
-        assert!(
-            unit.usage
-                .iter()
-                .all(|(.., source)| *source == p::SRC_REPORTED),
             "{terminal}: {:?}",
             unit.usage
         );
@@ -3497,7 +3472,7 @@ const ANTHROPIC_TEXT: &[u8] = b"event: content_block_start\ndata: {\"type\":\"co
 /// ends interrupted, `stream-translate-abort`); nothing after it is read.
 const ANTHROPIC_DUPLICATE_KEY: &[u8] = b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"lo\"}}\n\n";
 
-/// MONEY, INTERFACE-MOVE row 11 (designer 1A, l2): a CUT metered success states ONE USAGE_UNREAD UR_TRUNCATED
+/// MONEY, INTERFACE-MOVE row 11 (designer 1A, l2): a CUT metered success states ONE LEDGER_UNREAD LU_TRUNCATED
 /// also when part of its usage was read: the rows read stand as stated (input 10, output 1 from
 /// `message_start`), and the mark says the final report (`message_delta`) never came. Partial and unmarked
 /// would be a silent undercharge.
@@ -3509,23 +3484,16 @@ fn a_stream_cut_after_part_of_its_usage_states_the_rows_read_and_usage_unread_tr
     assert_eq!(unit.usage_of("input"), Some(10), "{:?}", unit.usage);
     assert_eq!(unit.usage_of("output"), Some(1), "{:?}", unit.usage);
     assert_eq!(unit.usage_of("per_request"), Some(1), "the fee");
-    assert!(
-        unit.usage
-            .iter()
-            .all(|(.., source)| *source == p::SRC_REPORTED),
-        "{:?}",
-        unit.usage
-    );
     assert_eq!(
         unit.unread,
-        [p::UR_TRUNCATED],
-        "one USAGE_UNREAD, beside the rows read"
+        [busbar_plugin_abi::records::ledger::LU_TRUNCATED],
+        "one LEDGER_UNREAD, beside the rows read"
     );
 }
 
 /// MONEY, INTERFACE-MOVE row 11 (designer 1A, l2): a stream that ended interrupted (its translation stopped
 /// at a frame it could not read: `stream-translate-abort`) before any usage arrived was cut before its usage:
-/// the fee, no usage class, and ONE USAGE_UNREAD UR_TRUNCATED, not UR_UNREADABLE.
+/// the fee, no usage class, and ONE LEDGER_UNREAD LU_TRUNCATED, not LU_UNREADABLE.
 #[test]
 fn a_stream_that_ended_interrupted_before_its_usage_states_usage_unread_truncated() {
     let port = port(CANONICAL);
@@ -3534,8 +3502,8 @@ fn a_stream_that_ended_interrupted_before_its_usage_states_usage_unread_truncate
     assert_fee_only(&unit, "an interrupted stream");
     assert_eq!(
         unit.unread,
-        [p::UR_TRUNCATED],
-        "one USAGE_UNREAD, truncated, not unreadable"
+        [busbar_plugin_abi::records::ledger::LU_TRUNCATED],
+        "one LEDGER_UNREAD, truncated, not unreadable"
     );
 }
 
@@ -3545,7 +3513,7 @@ const ANTHROPIC_FINAL: &[u8] = b"event: content_block_stop\ndata: {\"type\":\"co
 
 /// MONEY, INTERFACE-MOVE row 11 (designer 1A, l6 + (b)): source_ended is one fact for every dialect served. An
 /// answer that read rows but whose far end never reached its own terminal (the transfer ended without it) was
-/// interrupted: the rows read stand as stated and ONE USAGE_UNREAD UR_TRUNCATED says the final report never
+/// interrupted: the rows read stand as stated and ONE LEDGER_UNREAD LU_TRUNCATED says the final report never
 /// came. An Anthropic stream that read only `message_start` (input 10, output 1); an OpenAI chat stream that read
 /// its usage chunk but never its `[DONE]`.
 #[test]
@@ -3581,15 +3549,15 @@ fn an_answer_that_read_rows_but_not_its_far_ends_terminal_states_usage_unread_tr
         assert_eq!(unit.usage_of("per_request"), Some(1), "{ctx}: the fee");
         assert_eq!(
             unit.unread,
-            [p::UR_TRUNCATED],
-            "{ctx}: one USAGE_UNREAD, beside the rows read"
+            [busbar_plugin_abi::records::ledger::LU_TRUNCATED],
+            "{ctx}: one LEDGER_UNREAD, beside the rows read"
         );
     }
 }
 
 /// MONEY, INTERFACE-MOVE row 11 (designer 1A, l6 + (a)): no mark after the far end's own terminal, in every
 /// dialect. An Anthropic stream whose `message_stop` was read and whose transfer was cut after it states its
-/// final report (input 10, output 5) and no USAGE_UNREAD, as an OpenAI chat stream cut after its `[DONE]` does.
+/// final report (input 10, output 5) and no LEDGER_UNREAD, as an OpenAI chat stream cut after its `[DONE]` does.
 #[test]
 fn a_stream_cut_after_its_far_ends_own_terminal_states_no_usage_unread() {
     let port = port(CANONICAL);
@@ -3616,7 +3584,7 @@ const ZERO_USAGE_CHAT: &[u8] = br#"{"id":"chatcmpl-zero","object":"chat.completi
 const ZERO_TOTAL_CHAT: &[u8] = br#"{"id":"chatcmpl-zero","object":"chat.completion","created":0,"model":"gpt-wire","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}],"usage":{"total_tokens":0}}"#;
 
 /// MONEY, INTERFACE-MOVE row 11 (designer 1A, l3): a far end that REPORTS zero is read. A usage block that is
-/// present states its zero rows (the counts it names, as reported) and NO USAGE_UNREAD, whether it names its
+/// present states its zero rows (the counts it names, as reported) and NO LEDGER_UNREAD, whether it names its
 /// zero counts or only its zero total; only an answer with no usage block at all is unread. Never a false
 /// degraded row per call.
 #[test]
@@ -3632,9 +3600,9 @@ fn a_far_end_that_reports_zero_is_read_its_zero_rows_stand_and_no_usage_unread()
             assert_eq!(unit.status, Some(200), "{ctx}: delivered");
             assert_eq!(unit.usage_of("per_request"), Some(1), "{ctx}: the fee");
             assert!(
-                unit.usage.iter().all(|(class, amount, _, source)| {
-                    *source == p::SRC_REPORTED && (class == "per_request" || *amount == 0)
-                }),
+                unit.usage
+                    .iter()
+                    .all(|(class, micros)| class == "per_request" || *micros == 0),
                 "{ctx}: zero rows as reported: {:?}",
                 unit.usage
             );
@@ -3661,7 +3629,7 @@ fn a_far_end_that_reports_zero_is_read_its_zero_rows_stand_and_no_usage_unread()
 const FAULTED_ZERO_TOTAL_CHAT: &[u8] = br#"{"id":"chatcmpl-zero","object":"chat.completion","created":0,"model":"gpt-wire","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}],"usage":{"total_tokens":0}}}"#;
 
 /// MONEY, INTERFACE-MOVE row 11 (designer 1A, l7): a faulted tap never takes l3's block-present excuse. A body
-/// the usage tap could not read states the fee, no usage class and ONE USAGE_UNREAD UR_UNREADABLE, even when
+/// the usage tap could not read states the fee, no usage class and ONE LEDGER_UNREAD LU_UNREADABLE, even when
 /// the root scan finds a usage block that reads nothing: only a tap that read the block is excused (l3).
 #[test]
 fn a_faulted_tap_never_takes_the_block_present_excuse() {
@@ -3675,8 +3643,8 @@ fn a_faulted_tap_never_takes_the_block_present_excuse() {
         assert_fee_only(&unit, &ctx);
         assert_eq!(
             unit.unread,
-            [p::UR_UNREADABLE],
-            "{ctx}: one USAGE_UNREAD, the faulted tap takes no excuse"
+            [busbar_plugin_abi::records::ledger::LU_UNREADABLE],
+            "{ctx}: one LEDGER_UNREAD, the faulted tap takes no excuse"
         );
     }
 }
@@ -3688,8 +3656,8 @@ const FAULTED_ZERO_TOTAL_EMBEDDINGS: &[u8] = br#"{"object":"list","data":[{"obje
 
 /// MONEY, INTERFACE-MOVE row 11 (designer 1A, l8): "a faulted tap or refused body whose recovered usage reads
 /// nothing is unread, never a silent zero." A non-chat answer (embeddings, the operation's own tap) whose
-/// tap faulted and whose recovered usage reads nothing states the fee, no usage class and ONE USAGE_UNREAD
-/// UR_UNREADABLE (the body is complete, not cut short).
+/// tap faulted and whose recovered usage reads nothing states the fee, no usage class and ONE LEDGER_UNREAD
+/// LU_UNREADABLE (the body is complete, not cut short).
 #[test]
 fn a_faulted_non_chat_tap_whose_recovered_usage_reads_nothing_is_unread() {
     let port = port(CANONICAL);
@@ -3702,8 +3670,8 @@ fn a_faulted_non_chat_tap_whose_recovered_usage_reads_nothing_is_unread() {
         assert!(unit.ended, "{ctx}: the caller's answer ended");
         assert_eq!(
             unit.unread,
-            [p::UR_UNREADABLE],
-            "{ctx}: one USAGE_UNREAD, never a silent zero"
+            [busbar_plugin_abi::records::ledger::LU_UNREADABLE],
+            "{ctx}: one LEDGER_UNREAD, never a silent zero"
         );
         assert_fee_only(&unit, &ctx);
     }
@@ -3712,7 +3680,7 @@ fn a_faulted_non_chat_tap_whose_recovered_usage_reads_nothing_is_unread() {
 /// MONEY, INTERFACE-MOVE rows 11 + 20 (designer 1A, l8): a body past the usage tap's cap bills only its
 /// projected root, which the chat reader refuses (it holds no `choices`). When the usage member was not
 /// kept whole (here past the projection's cap, so nothing of it is read) the answer is unread: the fee,
-/// no usage class and ONE USAGE_UNREAD UR_TRUNCATED, never a silent zero. A member kept and read whole is
+/// no usage class and ONE LEDGER_UNREAD LU_TRUNCATED, never a silent zero. A member kept and read whole is
 /// read, not recovered (designer 1A, c1:
 /// [`an_over_cap_chat_answer_whose_kept_usage_member_reads_whole_is_read_not_recovered`]).
 #[test]
@@ -3732,8 +3700,8 @@ fn a_refused_body_over_the_cap_whose_recovered_usage_reads_nothing_is_unread() {
         assert_eq!(unit.body, body, "{ctx}: the body relays verbatim");
         assert_eq!(
             unit.unread,
-            [p::UR_TRUNCATED],
-            "{ctx}: one USAGE_UNREAD, never a silent zero"
+            [busbar_plugin_abi::records::ledger::LU_TRUNCATED],
+            "{ctx}: one LEDGER_UNREAD, never a silent zero"
         );
         assert_fee_only(&unit, &ctx);
     }
@@ -3744,7 +3712,7 @@ fn a_refused_body_over_the_cap_whose_recovered_usage_reads_nothing_is_unread() {
 /// projected root; the chat reader refuses that root because the projection keeps no `choices`, which is the
 /// projection's refusal, not the answer's. A kept `usage` member the dialect's usage reader reads whole is
 /// READ: a present zero block stands as l3 rules under the cap (its zero rows as reported, whether it names
-/// its zero counts or only its zero total) and NO USAGE_UNREAD.
+/// its zero counts or only its zero total) and NO LEDGER_UNREAD.
 #[test]
 fn an_over_cap_chat_answer_whose_kept_usage_member_reads_whole_is_read_not_recovered() {
     let port = port(br#"{"format": 2, "limits": {"request_body_max_bytes": 256}}"#);
@@ -3765,9 +3733,9 @@ fn an_over_cap_chat_answer_whose_kept_usage_member_reads_whole_is_read_not_recov
             assert_eq!(unit.body, body, "{ctx}: the body relays verbatim");
             assert_eq!(unit.usage_of("per_request"), Some(1), "{ctx}: the fee");
             assert!(
-                unit.usage.iter().all(|(class, amount, _, source)| {
-                    *source == p::SRC_REPORTED && (class == "per_request" || *amount == 0)
-                }),
+                unit.usage
+                    .iter()
+                    .all(|(class, micros)| class == "per_request" || *micros == 0),
                 "{ctx}: zero rows as reported: {:?}",
                 unit.usage
             );
@@ -3792,7 +3760,7 @@ const EMBEDDINGS_NO_USAGE: &[u8] = br#"{"object":"list","data":[{"object":"embed
 
 /// MONEY, INTERFACE-MOVE row 11 (designer 1A, l4): a complete metered success whose operation answer carries
 /// no usage and no open billing (an embeddings answer without `usage`, as Bedrock's and some audio answers
-/// are; an empty 2xx body) states the fee, no usage class and ONE USAGE_UNREAD UR_UNREADABLE: never a silent
+/// are; an empty 2xx body) states the fee, no usage class and ONE LEDGER_UNREAD LU_UNREADABLE: never a silent
 /// zero.
 #[test]
 fn a_complete_answer_that_carries_no_usage_states_usage_unread_unreadable() {
@@ -3814,8 +3782,8 @@ fn a_complete_answer_that_carries_no_usage_states_usage_unread_unreadable() {
             assert_fee_only(&unit, &ctx);
             assert_eq!(
                 unit.unread,
-                [p::UR_UNREADABLE],
-                "{ctx}: one USAGE_UNREAD, never a silent zero"
+                [busbar_plugin_abi::records::ledger::LU_UNREADABLE],
+                "{ctx}: one LEDGER_UNREAD, never a silent zero"
             );
         }
     }

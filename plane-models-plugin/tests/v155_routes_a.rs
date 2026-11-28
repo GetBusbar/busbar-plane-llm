@@ -28,6 +28,9 @@ use busbar_ports::plane::{PlaneIn, PlaneOut, PlanePort, PlaneSession, TargetIn};
 use busbar_ports::{FactRef, PortError};
 use serde_json::Value;
 
+/// One whole unit (a token, a request) in a LEDGER row's millionths.
+const MICROS: u64 = busbar_plugin_abi::records::ledger::MICROS;
+
 /// `describe::id`: the routes `PlaneReq.route` carries.
 const EMBEDDINGS: u32 = 17;
 const MODERATIONS: u32 = 18;
@@ -53,7 +56,7 @@ struct Told {
     up_path: Option<String>,
     up_body: Option<Vec<u8>>,
     attempts: Vec<(u32, u32)>,
-    usage: Vec<(String, u64, u32)>,
+    usage: Vec<(String, u64)>,
 }
 
 impl Told {
@@ -74,12 +77,10 @@ impl Told {
                 .get_or_insert_with(Vec::new)
                 .extend_from_slice(bytes),
             PlaneOut::Attempt { verdict, class, .. } => self.attempts.push((verdict, class)),
-            PlaneOut::Usage {
-                class,
-                amount,
-                source,
-                ..
-            } => self.usage.push((class.to_owned(), amount, source)),
+            PlaneOut::Ledger {
+                thing,
+                total_micros,
+            } => self.usage.push((thing.to_owned(), total_micros)),
             _ => {}
         }
     }
@@ -89,8 +90,8 @@ impl Told {
         self.usage
             .iter()
             .rev()
-            .find(|(c, ..)| c == class)
-            .map(|(_, amount, _)| *amount)
+            .find(|(c, _)| c == class)
+            .map(|(_, micros)| micros / MICROS)
     }
 
     fn json(&self) -> Value {
@@ -281,17 +282,6 @@ fn assert_sent_to(attempt: &Told, path: &str) {
     );
 }
 
-/// Every stated count is the far end's report.
-fn assert_reported(told: &Told) {
-    assert!(
-        told.usage
-            .iter()
-            .all(|(_, _, source)| *source == p::SRC_REPORTED),
-        "{:?}",
-        told.usage
-    );
-}
-
 // ---- POST /v1/embeddings ----
 
 /// v1.5.5 `OpenAiEmbeddings`: the request is the member's own embeddings request for its wire model, the
@@ -344,7 +334,6 @@ fn v155_routes_a_embeddings_bill_the_far_ends_input_tokens_and_the_fee() {
         answer.usage
     );
     assert_eq!(answer.usage_of("per_request"), Some(1), "the request fee");
-    assert_reported(&answer);
 }
 
 /// v1.5.5 bridged an OpenAI embeddings caller to a Cohere member through the IR: the attempt is Cohere's
@@ -380,7 +369,6 @@ fn v155_routes_a_embeddings_cross_dialect_reach_a_cohere_member_and_bill_its_uni
     assert_eq!(body["data"][0]["embedding"], serde_json::json!([0.5, 0.25]));
     assert_eq!(answer.usage_of("input"), Some(4), "{:?}", answer.usage);
     assert_eq!(answer.usage_of("per_request"), Some(1));
-    assert_reported(&answer);
 }
 
 // ---- POST /v1/moderations ----
@@ -421,7 +409,6 @@ fn v155_routes_a_moderations_bill_the_fee_and_no_tokens() {
         assert_eq!(answer.usage_of(class), None, "{class}: {:?}", answer.usage);
     }
     assert_eq!(answer.usage_of("per_request"), Some(1), "the request fee");
-    assert_reported(&answer);
 }
 
 /// 1.5.5 served moderation on the OpenAI dialect only: a member of another dialect is declined (no
@@ -504,7 +491,6 @@ fn v155_routes_a_images_bill_per_image_without_a_usage_object() {
         "no token count was reported"
     );
     assert_eq!(answer.usage_of("per_request"), Some(1), "the request fee");
-    assert_reported(&answer);
 }
 
 fn gemini_image_flight(port: &Arc<dyn PlanePort>) -> Flight {
@@ -662,7 +648,6 @@ fn v155_routes_a_images_bill_reported_tokens_instead_of_the_count() {
         "the count never bills beside tokens"
     );
     assert_eq!(answer.usage_of("per_request"), Some(1));
-    assert_reported(&answer);
 }
 
 // ---- the refusals the three routes share ----

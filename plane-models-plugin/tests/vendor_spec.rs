@@ -64,6 +64,9 @@ use busbar_ports::plane::{PlaneIn, PlaneOut, PlanePort, PlaneSession, TargetIn, 
 use busbar_ports::PortError;
 use serde_json::{json, Value};
 
+/// One whole unit (a token, a request) in a LEDGER row's millionths.
+const MICROS: u64 = busbar_plugin_abi::records::ledger::MICROS;
+
 #[path = "vendor_spec/readers.rs"]
 mod readers;
 
@@ -612,14 +615,14 @@ struct Told {
     attempts: Vec<(u32, u32, String)>,
     /// RUN_USAGE: (the run id, the evidence digest): the USAGE rows of that answer are the run's.
     run_usage: Vec<(String, [u8; 32])>,
-    /// USAGE_UNREAD reasons.
+    /// LEDGER_UNREAD reasons.
     unread: Vec<u8>,
     work_ops: Vec<(u32, Option<String>)>,
     /// WK_LIFETIME of every WORK_OPEN (seconds).
     lifetimes: Vec<u32>,
     stores: Vec<(Vec<u8>, Vec<u8>)>,
     audits: Vec<String>,
-    usage: Vec<(String, u64, u32, u32)>,
+    usage: Vec<(String, u64)>,
     usage_after_body: bool,
     lookups: Vec<Vec<u8>>,
     commit: Option<(u32, Vec<u8>)>,
@@ -648,7 +651,7 @@ impl Told {
             PlaneOut::RunUsage(busbar_ports::plane::RunUsage { run, evidence }) => {
                 self.run_usage.push((run.to_owned(), evidence));
             }
-            PlaneOut::UsageUnread { reason } => self.unread.push(reason),
+            PlaneOut::LedgerUnread { reason } => self.unread.push(reason),
             PlaneOut::Work {
                 op,
                 reference,
@@ -662,14 +665,12 @@ impl Told {
             PlaneOut::Commit { check, ops } => self.commit = Some((check, ops.rest().to_vec())),
             PlaneOut::Store { key, value, .. } => self.stores.push((key.to_vec(), value.to_vec())),
             PlaneOut::Audit { action, .. } => self.audits.push(action.to_owned()),
-            PlaneOut::Usage {
-                class,
-                amount,
-                scale,
-                source,
+            PlaneOut::Ledger {
+                thing,
+                total_micros,
             } => {
                 self.usage_after_body |= !self.body.is_empty();
-                self.usage.push((class.to_owned(), amount, scale, source));
+                self.usage.push((thing.to_owned(), total_micros));
             }
             _ => {}
         }
@@ -1583,11 +1584,11 @@ fn gemini_array_streams_wrap_whole_native_and_translated_answers() {
     assert!(answer
         .usage
         .iter()
-        .any(|(class, count, _, _)| class == "input" && *count == 5));
+        .any(|(class, micros)| class == "input" && *micros == 5 * MICROS));
     assert!(answer
         .usage
         .iter()
-        .any(|(class, count, _, _)| class == "output" && *count == 2));
+        .any(|(class, micros)| class == "output" && *micros == 2 * MICROS));
     assert!(!answer
         .audits
         .iter()
@@ -1610,14 +1611,14 @@ fn native_gemini_array_streams_are_relayed_without_synthesis() {
     let final_rows: std::collections::BTreeMap<_, _> = answer
         .usage
         .iter()
-        .map(|(class, count, scale, source)| (class.as_str(), (*count, *scale, *source)))
+        .map(|(class, micros)| (class.as_str(), *micros))
         .collect();
     assert_eq!(
         final_rows,
         std::collections::BTreeMap::from([
-            ("input", (5, 0, p::SRC_REPORTED)),
-            ("output", (2, 0, p::SRC_REPORTED)),
-            ("per_request", (1, 0, p::SRC_REPORTED)),
+            ("input", 5 * MICROS),
+            ("output", 2 * MICROS),
+            ("per_request", MICROS),
         ])
     );
     assert!(!answer
@@ -1660,7 +1661,7 @@ fn stated(told: &Told, class: &str) -> Option<u64> {
     told.usage
         .iter()
         .rev()
-        .find_map(|(name, amount, _, _)| (name == class).then_some(*amount))
+        .find_map(|(name, micros)| (name == class).then_some(micros / MICROS))
 }
 
 #[test]
@@ -1714,10 +1715,6 @@ fn final_cr_failed_generation_reaches_core_with_its_usage_in_one_or_two_callback
                 assert_eq!(stated(&settlement, "input"), Some(10));
                 assert_eq!(stated(&settlement, "output"), Some(5));
                 assert_eq!(stated(&settlement, "per_request"), Some(1));
-                assert!(settlement
-                    .usage
-                    .iter()
-                    .all(|(_, _, scale, source)| (*scale, *source) == (0, p::SRC_REPORTED)));
             }
         }
     }
@@ -1860,7 +1857,7 @@ fn invoke_eof_refunds_the_usage_rows_previously_written_to_core() {
                 assert!(!settlement
                     .usage
                     .iter()
-                    .any(|(name, n, _, _)| name == class && *n != 0));
+                    .any(|(name, micros)| name == class && *micros != 0));
             }
             assert_eq!(
                 stated(&settlement, "per_request"),
@@ -1910,10 +1907,7 @@ data: {"type":"message_delta","delta":{},"usage":{"output_tokens":99,"server_too
             let opened = flight.piece(p::FROM_UPSTREAM, p::P_BODY, start);
             assert_eq!(opened.status, Some(200), "{opened:?}");
             assert!(
-                opened.usage.iter().any(|(class, amount, scale, source)| {
-                    class == "input"
-                        && (*amount, *scale, *source) == (11_500_000, 6, p::SRC_REPORTED)
-                }),
+                opened.usage.contains(&("input".to_owned(), 11_500_000)),
                 "{opened:?}"
             );
             assert_eq!(stated(&opened, "output"), Some(1), "{opened:?}");
@@ -1929,25 +1923,16 @@ data: {"type":"message_delta","delta":{},"usage":{"output_tokens":99,"server_too
                 let end = flight.piece(p::FROM_UPSTREAM, terminal, &[]);
                 assert!(end.ended && end.attempts.is_empty(), "{end:?}");
                 assert!(!end.text().contains("\"error\":"), "{end:?}");
-                assert!(end
-                    .usage
-                    .iter()
-                    .all(|(class, _, _, _)| class == "per_request"));
+                assert!(end.usage.iter().all(|(class, _)| class == "per_request"));
             }
             for settlement in [marker, flight.end()] {
                 for class in ["input", "output", "search_units"] {
                     let amounts: Vec<_> = settlement
                         .usage
                         .iter()
-                        .filter_map(|(name, amount, scale, source)| {
-                            (class == name).then_some((*amount, *scale, *source))
-                        })
+                        .filter_map(|(name, micros)| (class == name).then_some(*micros))
                         .collect();
-                    assert_eq!(
-                        amounts,
-                        [(0, 0, p::SRC_REPORTED)],
-                        "{class}: {settlement:?}"
-                    );
+                    assert_eq!(amounts, [0], "{class}: {settlement:?}");
                 }
                 assert_eq!(
                     stated(&settlement, "per_request"),
@@ -2004,7 +1989,7 @@ fn cumulative_usage_snapshots_replace_refused_classes_and_allow_recovery() {
         let cached: Vec<_> = final_usage
             .usage
             .iter()
-            .filter_map(|(class, n, _, _)| (class == "cache_read").then_some(*n))
+            .filter_map(|(class, micros)| (class == "cache_read").then_some(micros / MICROS))
             .collect();
         assert_eq!(cached, [if restore { 4 } else { 0 }], "{final_usage:?}");
     }
@@ -2865,13 +2850,16 @@ fn native_live_frames_can_share_a_callback_larger_than_one_retained_frame() {
         let (runs, unread): (Vec<String>, Vec<u8>) = if named {
             (Vec::new(), Vec::new())
         } else {
-            (vec![WORK_1.to_owned()], vec![p::UR_UNREADABLE])
+            (
+                vec![WORK_1.to_owned()],
+                vec![busbar_plugin_abi::records::ledger::LU_UNREADABLE],
+            )
         };
         // The native fee rule (R13, fee_incurred): every caller answer that opened 2xx states the
         // request fee once, whatever failed after it; one that never opened 2xx states none.
         let status = failed.status.expect("the failed create answers its caller");
         let fee = if (200..300).contains(&status) {
-            vec![("per_request".to_owned(), 1, 0, p::SRC_REPORTED)]
+            vec![("per_request".to_owned(), MICROS)]
         } else {
             Vec::new()
         };
@@ -2920,7 +2908,7 @@ fn native_stream_preserves_a_validated_creation_before_a_later_frame_fails() {
         (statement(&rejected), rejected.unread.clone()),
         (
             (Vec::new(), vec![WORK_1.to_owned()]),
-            vec![p::UR_UNREADABLE]
+            vec![busbar_plugin_abi::records::ledger::LU_UNREADABLE]
         )
     );
 }
@@ -2965,10 +2953,10 @@ fn native_interactions_are_the_documents_resource_and_stream_events() {
         let mut usage = told.usage.clone();
         usage.sort();
         let mut expected = vec![
-            ("cache_read".to_owned(), 2, 0, p::SRC_REPORTED),
-            ("input".to_owned(), 18, 0, p::SRC_REPORTED),
-            ("output".to_owned(), 8, 0, p::SRC_REPORTED),
-            ("per_request".to_owned(), 1, 0, p::SRC_REPORTED),
+            ("cache_read".to_owned(), 2 * MICROS),
+            ("input".to_owned(), 18 * MICROS),
+            ("output".to_owned(), 8 * MICROS),
+            ("per_request".to_owned(), MICROS),
         ];
         expected.sort();
         assert_eq!(usage, expected);
@@ -3051,7 +3039,7 @@ fn background_run() -> (std::collections::BTreeMap<Vec<u8>, Vec<u8>>, Vec<u8>) {
     assert!(
         made.run_usage.is_empty()
             && made.unread.is_empty()
-            && made.usage == [("per_request".to_owned(), 1_u64, 0_u32, p::SRC_REPORTED)],
+            && made.usage == [("per_request".to_owned(), MICROS)],
         "a run still in flight states no usage, only the fee its 200 answer incurred: {:?}",
         made.usage
     );
@@ -3168,13 +3156,13 @@ fn an_unreadable_final_usage_states_the_unread_mark_and_closes_nothing() {
     assert_eq!(answer.status, Some(200));
     assert_eq!(
         answer.unread,
-        [p::UR_UNREADABLE],
+        [busbar_plugin_abi::records::ledger::LU_UNREADABLE],
         "one usage-unread mark, the wire reason a plane can know"
     );
     assert!(answer.run_usage.is_empty());
     assert_eq!(
         answer.usage,
-        [("per_request".to_owned(), 1_u64, 0_u32, p::SRC_REPORTED)],
+        [("per_request".to_owned(), MICROS)],
         "no usage class, only the fee the 200 answer incurred"
     );
     assert!(answer.work_ops.is_empty());
@@ -3312,7 +3300,7 @@ fn a_refused_create_closes_its_run_with_no_usage() {
 
 /// An ambiguous create (a 408, a 5xx, a far end cut) whose provider never named its run (no provider
 /// id: the run can never be read, by the caller or by a recovery poll) settles its run at zero WITH
-/// the unread mark, at once: an empty RUN_USAGE plus USAGE_UNREAD in the same answer, never a zero
+/// the unread mark, at once: an empty RUN_USAGE plus LEDGER_UNREAD in the same answer, never a zero
 /// stated as if read, and never the request fee (the answer did not open under a success status).
 /// (Replaces `a_create_the_provider_failed_with_a_5xx_states_no_final_and_leaves_the_run_open`: the
 /// X4 ruling leaves only a run WITH a provider id open, below.)
@@ -3346,7 +3334,7 @@ fn an_ambiguous_create_without_a_provider_id_settles_its_run_at_zero_with_the_un
         );
         assert_eq!(
             told.unread,
-            [p::UR_UNREADABLE],
+            [busbar_plugin_abi::records::ledger::LU_UNREADABLE],
             "{what} {status}: with the unread mark"
         );
         assert!(told.work_ops.is_empty(), "the plane never settles work");
@@ -3451,15 +3439,15 @@ fn a_create_without_recorded_work_is_refused_before_any_paid_send() {
     let _ = flight.end();
 }
 
-/// The request fee as the plane states it (`describe.rs` FEE_CLASS): one `per_request` unit, reported.
-const FEE: (u64, u32, u32) = (1, 0, p::SRC_REPORTED);
+/// The request fee as the plane states it (`describe.rs` FEE_CLASS): one `per_request` unit.
+const FEE: u64 = MICROS;
 
-/// The fee rows (`per_request`) an answer stated, as (amount, scale, source).
-fn fee_rows(told: &Told) -> Vec<(u64, u32, u32)> {
+/// The fee rows (`per_request`) an answer stated, as total_micros.
+fn fee_rows(told: &Told) -> Vec<u64> {
     told.usage
         .iter()
-        .filter(|(class, ..)| class == "per_request")
-        .map(|&(_, amount, scale, source)| (amount, scale, source))
+        .filter(|(class, _)| class == "per_request")
+        .map(|&(_, micros)| micros)
         .collect()
 }
 
@@ -4374,12 +4362,11 @@ fn gemini_padding_past_the_cap_keeps_array_and_object_framing_independent_of_cal
                     .iter()
                     .rev()
                     .find(|row| row.0 == class)
-                    .map(|row| row.1)
+                    .map(|row| row.1 / MICROS)
             };
             assert_eq!(last("input"), counts.map(|(i, _)| i));
             assert_eq!(last("output"), counts.map(|(_, o)| o));
             assert_eq!(last("per_request"), Some(1));
-            assert!(answer.usage.iter().all(|r| r.3 == p::SRC_REPORTED));
         }
     }
 }
@@ -4414,7 +4401,7 @@ fn gemini_cut_after_padding_uses_the_object_error_or_preserves_the_active_native
             assert!(answer
                 .usage
                 .iter()
-                .any(|r| r.0 == "input" && r.1 == 7 && r.3 == p::SRC_REPORTED));
+                .any(|r| r.0 == "input" && r.1 == 7 * MICROS));
         } else {
             let array: Value =
                 serde_json::from_slice(&answer.body).expect("complete in-band error");
@@ -4424,12 +4411,12 @@ fn gemini_cut_after_padding_uses_the_object_error_or_preserves_the_active_native
         assert!(answer
             .usage
             .iter()
-            .any(|r| r.0 == "per_request" && r.1 == 1));
+            .any(|r| r.0 == "per_request" && r.1 == MICROS));
     }
 }
 
 /// The run's statement, sorted: its USAGE rows by class, and the run ids its RUN_USAGE named.
-fn statement(told: &Told) -> (Vec<(String, u64, u32, u32)>, Vec<String>) {
+fn statement(told: &Told) -> (Vec<(String, u64)>, Vec<String>) {
     let mut usage = told.usage.clone();
     usage.sort();
     let runs = told.run_usage.iter().map(|(run, _)| run.clone()).collect();
@@ -4437,11 +4424,11 @@ fn statement(told: &Told) -> (Vec<(String, u64, u32, u32)>, Vec<String>) {
 }
 
 /// The background run's final usage by class (input 20 - cached 2; output 5 + thoughts 3).
-fn background_final() -> Vec<(String, u64, u32, u32)> {
+fn background_final() -> Vec<(String, u64)> {
     let mut rows = vec![
-        ("cache_read".to_owned(), 2, 0, p::SRC_REPORTED),
-        ("input".to_owned(), 18, 0, p::SRC_REPORTED),
-        ("output".to_owned(), 8, 0, p::SRC_REPORTED),
+        ("cache_read".to_owned(), 2 * MICROS),
+        ("input".to_owned(), 18 * MICROS),
+        ("output".to_owned(), 8 * MICROS),
     ];
     rows.sort();
     rows
@@ -4538,7 +4525,11 @@ fn a_refused_continuation_create_closes_its_own_run() {
             (Vec::new(), vec![WORK_2.to_owned()]),
             "{status}: the continuation closes its own run, never its predecessor's"
         );
-        let unread: &[u8] = if definite { &[] } else { &[p::UR_UNREADABLE] };
+        let unread: &[u8] = if definite {
+            &[]
+        } else {
+            &[busbar_plugin_abi::records::ledger::LU_UNREADABLE]
+        };
         assert_eq!(answered.unread, unread, "{status}");
         assert!(answered.work_ops.is_empty());
     }
@@ -4571,14 +4562,18 @@ fn a_whole_create_naming_no_valid_id_settles_its_run_at_zero_with_the_unread_mar
             "{shown}: {:?}",
             answer.audits
         );
-        let mut fee = vec![("per_request".to_owned(), 1_u64, 0_u32, p::SRC_REPORTED)];
+        let mut fee = vec![("per_request".to_owned(), MICROS)];
         fee.sort();
         assert_eq!(
             statement(&answer),
             (fee, vec![WORK_1.to_owned()]),
             "{shown}: the run settles at zero; only the request fee is usage"
         );
-        assert_eq!(answer.unread, [p::UR_UNREADABLE], "{shown}");
+        assert_eq!(
+            answer.unread,
+            [busbar_plugin_abi::records::ledger::LU_UNREADABLE],
+            "{shown}"
+        );
         assert!(answer.work_ops.is_empty());
     }
 }

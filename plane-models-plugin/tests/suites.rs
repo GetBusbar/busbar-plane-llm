@@ -181,7 +181,7 @@ fn the_image_declares_only_its_own_registration_maps() {
 /// class it now is (D_LEGACY_CLASS), so core routes and prices LLM requests without reading the block.
 #[test]
 fn the_image_states_its_members_groups_and_legacy_classes() {
-    use busbar_plugin_abi::plane::tag as t;
+    use busbar_plugin_abi::records::tag as t;
     use busbar_plugin_abi::records::Records;
     let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
         &busbar_plane_models::PLUGIN,
@@ -261,11 +261,11 @@ fn the_image_states_its_members_groups_and_legacy_classes() {
     assert_eq!(legacy, expected);
 }
 
-/// GENERIC UNITS (D_UNIT_SUM): the admitted image states exactly one unit sum, `tokens`, over its four
-/// token classes, each one of its declared usage classes, as the engine's loader reads it.
+/// GENERIC LEDGER (D_LEDGER_SUM): the admitted image states exactly one unit sum, `tokens`, over its four
+/// token classes, each one of its declared D_LEDGER things, as the engine's loader reads it.
 #[test]
 fn the_image_states_the_tokens_sum_over_its_token_classes() {
-    use busbar_plugin_abi::plane::tag as t;
+    use busbar_plugin_abi::records::tag as t;
     use busbar_plugin_abi::unit_sum;
     let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
         &busbar_plane_models::PLUGIN,
@@ -276,21 +276,21 @@ fn the_image_states_the_tokens_sum_over_its_token_classes() {
         .registry()
         .described(harness.identity())
         .expect("describe");
-    // A D_USAGE_CLASS body is the UsageClassRec followed by the class text.
-    let head = std::mem::size_of::<busbar_plugin_abi::plane::UsageClassRec>();
+    // A D_LEDGER body is the LedgerDeclRec followed by the thing text.
+    let head = std::mem::size_of::<busbar_plugin_abi::records::LedgerDeclRec>();
     let declared: Vec<String> = described
         .items
         .iter()
-        .filter(|(tag, _)| *tag == t::D_USAGE_CLASS)
+        .filter(|(tag, _)| *tag == t::D_LEDGER)
         .map(|(_, bytes)| String::from_utf8(bytes[head..].to_vec()).expect("class text"))
         .collect();
     let sums: Vec<&Vec<u8>> = described
         .items
         .iter()
-        .filter(|(tag, _)| *tag == t::D_UNIT_SUM)
+        .filter(|(tag, _)| *tag == t::D_LEDGER_SUM)
         .map(|(_, bytes)| bytes)
         .collect();
-    assert_eq!(sums.len(), 1, "one unit sum");
+    assert_eq!(sums.len(), 1, "one ledger sum");
     let sum = unit_sum::read(sums[0], &|class| declared.iter().any(|d| d == class))
         .expect("a loadable sum");
     assert_eq!(sum.name, "tokens");
@@ -302,11 +302,12 @@ fn the_image_states_the_tokens_sum_over_its_token_classes() {
 
 /// UNITS-COUNT-DRIFT C1 (A-33a): the admitted image declares the Gemini tool-use prompt count as its
 /// own class `tool_use_prompt_tokens`, and it is one of exactly TWO price-optional classes
-/// (UC_PRICE_OPTIONAL: metered, unpriced by default), with Cohere chat `classifications` (PM ruling
+/// (LD_PRICE_OPTIONAL: metered, unpriced by default), with Cohere chat `classifications` (PM ruling
 /// C3-COHERE-CLASSIFICATIONS); every other declared class stays price-required (fail closed).
 #[test]
 fn the_image_declares_tool_use_prompt_tokens_and_classifications_as_its_price_optional_classes() {
-    use busbar_plugin_abi::plane::{tag as t, UsageClassRec, UC_PRICE_OPTIONAL};
+    use busbar_plugin_abi::records::ledger::LD_PRICE_OPTIONAL;
+    use busbar_plugin_abi::records::{tag as t, LedgerDeclRec};
     let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
         &busbar_plane_models::PLUGIN,
         FakeNeeds::new(),
@@ -316,13 +317,13 @@ fn the_image_declares_tool_use_prompt_tokens_and_classifications_as_its_price_op
         .registry()
         .described(harness.identity())
         .expect("describe");
-    // A D_USAGE_CLASS body is the UsageClassRec followed by the class text.
-    let head = std::mem::size_of::<UsageClassRec>();
-    let at = std::mem::offset_of!(UsageClassRec, flags);
+    // A D_LEDGER body is the LedgerDeclRec followed by the thing text.
+    let head = std::mem::size_of::<LedgerDeclRec>();
+    let at = std::mem::offset_of!(LedgerDeclRec, flags);
     let classes: Vec<(String, u32)> = described
         .items
         .iter()
-        .filter(|(tag, _)| *tag == t::D_USAGE_CLASS)
+        .filter(|(tag, _)| *tag == t::D_LEDGER)
         .map(|(_, bytes)| {
             let flags = u32::from_ne_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
             let class = String::from_utf8(bytes[head..].to_vec()).expect("class text");
@@ -337,7 +338,7 @@ fn the_image_declares_tool_use_prompt_tokens_and_classifications_as_its_price_op
     );
     let mut optional: Vec<&str> = classes
         .iter()
-        .filter(|(_, flags)| flags & UC_PRICE_OPTIONAL != 0)
+        .filter(|(_, flags)| flags & LD_PRICE_OPTIONAL != 0)
         .map(|(class, _)| class.as_str())
         .collect();
     optional.sort_unstable();
@@ -349,7 +350,7 @@ fn the_image_declares_tool_use_prompt_tokens_and_classifications_as_its_price_op
     assert!(
         classes
             .iter()
-            .all(|(_, flags)| flags & !UC_PRICE_OPTIONAL == 0),
+            .all(|(_, flags)| flags & !LD_PRICE_OPTIONAL == 0),
         "no other flag bit: {classes:?}"
     );
 }
@@ -358,7 +359,7 @@ fn the_image_declares_tool_use_prompt_tokens_and_classifications_as_its_price_op
 /// reads it: the name its RQ_PROJECT answer states the client's output cap under (PROJECT_FIELD).
 #[test]
 fn the_image_declares_max_tokens_as_its_projection_key() {
-    use busbar_plugin_abi::plane::tag as t;
+    use busbar_plugin_abi::records::tag as t;
     let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
         &busbar_plane_models::PLUGIN,
         FakeNeeds::new(),
@@ -383,7 +384,7 @@ fn the_image_declares_max_tokens_as_its_projection_key() {
 /// no item and so charges every class it did.
 #[test]
 fn the_image_states_the_token_counts_as_counted_units() {
-    use busbar_plugin_abi::plane::tag as t;
+    use busbar_plugin_abi::records::tag as t;
     let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
         &busbar_plane_models::PLUGIN,
         FakeNeeds::new(),
@@ -413,7 +414,7 @@ fn the_image_states_the_token_counts_as_counted_units() {
 /// `x-amzn-errortype`, not core's neutral 401. No other route states one: core's envelope stays theirs.
 #[test]
 fn the_bedrock_routes_and_only_they_state_their_refusal_envelope() {
-    use busbar_plugin_abi::plane::tag as t;
+    use busbar_plugin_abi::records::tag as t;
     let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
         &busbar_plane_models::PLUGIN,
         FakeNeeds::new(),
@@ -458,7 +459,7 @@ fn the_bedrock_routes_and_only_they_state_their_refusal_envelope() {
 /// the 1.5.5 missing-field text. `models` is not required (a providers-only config serves).
 #[test]
 fn the_plane_requires_the_providers_section_and_no_other() {
-    use busbar_plugin_abi::plane::tag as t;
+    use busbar_plugin_abi::records::tag as t;
     let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
         &busbar_plane_models::PLUGIN,
         FakeNeeds::new(),
@@ -482,7 +483,7 @@ fn the_plane_requires_the_providers_section_and_no_other() {
 /// once, so core reads both from the declaration and names neither.
 #[test]
 fn the_image_states_its_scope_kind_and_its_want_key_once() {
-    use busbar_plugin_abi::plane::tag as t;
+    use busbar_plugin_abi::records::tag as t;
     let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
         &busbar_plane_models::PLUGIN,
         FakeNeeds::new(),
@@ -511,7 +512,7 @@ fn the_image_states_its_scope_kind_and_its_want_key_once() {
 /// `noun.member_sets` = `pools`, `noun.member` = `model`, `noun.members` = `models`.
 #[test]
 fn the_image_states_its_scope_kind_set_path_and_nouns() {
-    use busbar_plugin_abi::plane::tag as t;
+    use busbar_plugin_abi::records::tag as t;
     use busbar_plugin_abi::records::Records;
     let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
         &busbar_plane_models::PLUGIN,
@@ -566,7 +567,7 @@ fn the_image_states_its_scope_kind_set_path_and_nouns() {
 /// screen the scopes it serves instead of refusing the attachment at load.
 #[test]
 fn the_image_states_its_output_document_type_once() {
-    use busbar_plugin_abi::plane::tag as t;
+    use busbar_plugin_abi::records::tag as t;
     let harness = busbar_plugin_test::suites::harness::Harness::admit_linked(
         &busbar_plane_models::PLUGIN,
         FakeNeeds::new(),

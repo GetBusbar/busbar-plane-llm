@@ -495,7 +495,7 @@ fn billed_rows(usage: &busbar_contract::billing::TokenUsage) -> Vec<(&'static st
     let usage = crate::exchange::reply::Units::of(Some(usage), Default::default());
     crate::plane::usage_rows(&usage)
         .into_iter()
-        .map(|row| (row.class, row.amount))
+        .map(|row| (row.class, row.total_micros / crate::ledger::MICROS))
         .collect()
 }
 

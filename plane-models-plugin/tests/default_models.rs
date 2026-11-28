@@ -65,7 +65,7 @@ struct Told {
     up_method: Option<String>,
     up_path: Option<String>,
     up_body: Option<Vec<u8>>,
-    usage: Vec<(String, u64, u32)>,
+    usage: Vec<(String, u64)>,
 }
 
 impl Told {
@@ -83,12 +83,10 @@ impl Told {
                 .up_body
                 .get_or_insert_with(Vec::new)
                 .extend_from_slice(bytes),
-            PlaneOut::Usage {
-                class,
-                amount,
-                source,
-                ..
-            } => self.usage.push((class.to_owned(), amount, source)),
+            PlaneOut::Ledger {
+                thing,
+                total_micros,
+            } => self.usage.push((thing.to_owned(), total_micros)),
             _ => {}
         }
     }
