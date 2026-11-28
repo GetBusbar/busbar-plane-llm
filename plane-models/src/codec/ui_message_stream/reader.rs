@@ -156,7 +156,7 @@ pub(super) fn read(body: &Value) -> Result<IrRequest, IrError> {
             ir.tools.push(IrTool {
                 name: string(t, "name")?.into(),
                 description: Some(string(t, "description")?.into()),
-                input_schema: schema,
+                input_schema: schema.into(),
                 ..IrTool::default()
             });
         }

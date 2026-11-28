@@ -2955,7 +2955,7 @@ fn req_with_tool(
         tools: vec![crate::codec::ir::IrTool {
             name: "get_weather".to_string(),
             description: description.map(String::from),
-            input_schema,
+            input_schema: input_schema.into(),
             cache_control: None,
             hosted: None,
             strict: None,
@@ -3983,7 +3983,7 @@ fn test_anthropic_to_openai_tool_choice_directions() {
             tools: vec![crate::codec::ir::IrTool {
                 name: "get_weather".to_string(),
                 description: None,
-                input_schema: serde_json::json!({}),
+                input_schema: serde_json::json!({}).into(),
                 cache_control: None,
                 hosted: None,
                 strict: None,

@@ -1119,10 +1119,7 @@ impl BedrockWriter {
                 }
 
                 let mut input_schema = Map::new();
-                input_schema.insert(
-                    keys::JSON,
-                    legacy::to_contract(&tool.input_schema).unwrap_or_default(),
-                );
+                input_schema.insert(keys::JSON, tool.input_schema.to_tree());
                 tool_spec.insert(super::INPUT_SCHEMA_CAMEL, Value::from(input_schema));
 
                 let mut tool_obj = Map::new();

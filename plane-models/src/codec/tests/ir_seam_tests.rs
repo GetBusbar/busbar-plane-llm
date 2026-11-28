@@ -1045,7 +1045,7 @@ fn cohere_targeted_tool_degradation_is_visible() {
     let mut request = crate::codec::ir::IrRequest::default();
     request.tools.push(crate::codec::ir::IrTool {
         name: "chosen".into(),
-        input_schema: tree::shared(&json!({"type":"object"})),
+        input_schema: tree::shared(&json!({"type":"object"})).into(),
         description: None,
         cache_control: None,
         hosted: None,

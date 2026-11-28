@@ -4166,7 +4166,7 @@ fn tool_choice_overlay_survives_stale_raw_toolconfig_in_extra() {
     req.tools.push(crate::codec::ir::IrTool {
         name: "get_weather".to_string(),
         description: None,
-        input_schema: serde_json::json!({"type": "object", "properties": {}}),
+        input_schema: serde_json::json!({"type": "object", "properties": {}}).into(),
         cache_control: None,
         hosted: None,
         strict: None,
@@ -4944,7 +4944,8 @@ fn test_write_request_strips_rejected_schema_keywords() {
                 }
             },
             "required": ["loc"]
-        }),
+        })
+        .into(),
         cache_control: None,
 
         hosted: None,

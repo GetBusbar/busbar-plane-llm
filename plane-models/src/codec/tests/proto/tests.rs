@@ -405,7 +405,8 @@ fn test_openai_tool_schema_translates_to_anthropic() {
         "tool name (nested under function)"
     );
     assert_eq!(
-        ir.tools[0].input_schema["properties"]["city"]["type"], "string",
+        ir.tools[0].input_schema.to_serde()["properties"]["city"]["type"],
+        "string",
         "parameters schema must be read into IrTool.input_schema"
     );
 

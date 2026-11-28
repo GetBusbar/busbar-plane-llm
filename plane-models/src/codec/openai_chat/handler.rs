@@ -39,8 +39,6 @@ pub(crate) const PATH_AUDIO_TRANSCRIPTIONS: &str = "/v1/audio/transcriptions";
 /// preserves this intent for cross-dialect calls, and the OpenAI path uses it on generated paths.
 pub(crate) const PATH_AUDIO_TRANSLATIONS: &str = "/v1/audio/translations";
 const PATH_AUDIO_SPEECH: &str = "/v1/audio/speech";
-/// Egress-only (OpenAI ships no rerank surface; the arm is unreachable in practice).
-const PATH_RERANK: &str = "/v1/rerank";
 
 pub struct OpenAiRequestHandler;
 /// This protocol's OWN chat instance — delete this line (and the registry arm) and this
@@ -82,7 +80,7 @@ impl RequestHandler for OpenAiRequestHandler {
     dialect_identity!(super::VENDOR_NAME);
     fn upstream_path(&self, ctx: &EgressCtx) -> String {
         crate::codec::framework::path_of(PATHS, ctx.operation)
-            .unwrap_or(PATH_RERANK)
+            .unwrap_or(PATH_CHAT_COMPLETIONS)
             .into()
     }
     fn resolve_operation(&self, path: &str, _body: &[u8]) -> Option<OpVerb> {

@@ -1148,7 +1148,7 @@ fn function_tool(name: &str) -> crate::codec::ir::IrTool {
     crate::codec::ir::IrTool {
         name: name.to_string(),
         description: None,
-        input_schema: json!({"type": "object"}),
+        input_schema: json!({"type": "object"}).into(),
         cache_control: None,
         hosted: None,
         strict: None,

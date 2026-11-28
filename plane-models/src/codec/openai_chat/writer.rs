@@ -39,7 +39,7 @@ fn write_function_tool(tools: &mut crate::codec::wire::Arr<'_>, tool: &crate::co
                 crate::codec::json::RawJson::empty_object().canon(),
             );
         } else {
-            crate::codec::json::legacy::put(function.key(keys::PARAMETERS), &tool.input_schema);
+            function.canon(keys::PARAMETERS, tool.input_schema.canon());
         }
         if let Some(strict) = tool.strict {
             function.bool(keys::STRICT, strict);

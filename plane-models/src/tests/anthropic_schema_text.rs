@@ -65,7 +65,7 @@ fn absent_openai_parameters_reach_anthropic_as_an_empty_object_schema() {
         tree::at(&tree::own(&wire), "/tools/0/input_schema"),
         Some(&expected)
     );
-    assert_eq!(tree::own(&ir.tools[0].input_schema), expected);
+    assert_eq!(ir.tools[0].input_schema.to_tree(), expected);
 
     let raw = tree::bytes(&body);
     let translated = hop("openai", "anthropic", &body, &raw);
@@ -99,7 +99,7 @@ fn present_openai_schemas_are_preserved_instead_of_normalized_as_absent() {
             .reader()
             .read_request(&tree::shared(&body))
             .expect("retain existing present-schema reader behavior");
-        assert_eq!(tree::own(&ir.tools[0].input_schema), schema);
+        assert_eq!(ir.tools[0].input_schema.to_tree(), schema);
     }
     let body = openai_request(json!({"name":"weather","parameters":valid}));
     let raw = tree::bytes(&body);
@@ -131,7 +131,7 @@ fn openai_schema_alias_and_parameters_precedence_keep_present_values() {
             .reader()
             .read_request(&tree::shared(&body))
             .expect("the existing schema precedence remains accepted");
-        assert_eq!(tree::own(&ir.tools[0].input_schema), expected);
+        assert_eq!(ir.tools[0].input_schema.to_tree(), expected);
     }
 }
 

@@ -106,555 +106,20 @@ impl ProtocolReader for CohereReader {
         // The caller's document read through the plane's tree; `wire` itself goes to the shared
         // carry helpers that still take the serde tree (a bridge at that boundary, #13 F4 deletes it).
         let body = legacy::to_contract(wire).ok_or_else(ir_parse_error)?;
-        let obj = &body;
-        let wire_obj = wire.as_object().ok_or_else(ir_parse_error)?;
-        if !obj.is_object() {
-            return Err(ir_parse_error());
-        }
-        let mut citation_budget = super::CohereCitationBudget::default();
+        self.request_from(&body, wire)
+    }
 
-        let mut extra = crate::codec::ir::IrRequest::default().extra;
-        let mut block_origins = crate::codec::ir::IrBlockOrigins::default();
-        let mut system_blocks: Vec<crate::codec::ir::IrBlock> = Vec::new();
-
-        let mut system_turns_folded: usize = 0;
-
-        let mut system_folds: Vec<crate::codec::ir::IrSystemFold> = Vec::new();
-
-        let mut messages: Vec<crate::codec::ir::IrMessage> = Vec::new();
-        if let Some(messages_val) = obj.get(keys::MESSAGES) {
-            let msgs_arr = messages_val.as_array().ok_or_else(ir_parse_error)?;
-
-            for msg_val in msgs_arr {
-                let role_str = msg_val
-                    .get(keys::ROLE)
-                    .and_then(|r| r.as_str())
-                    .unwrap_or("");
-                let role = match role_str {
-                    keys::SYSTEM => crate::codec::ir::IrRole::System,
-                    keys::USER => crate::codec::ir::IrRole::User,
-                    keys::ASSISTANT => crate::codec::ir::IrRole::Assistant,
-                    keys::TOOL => crate::codec::ir::IrRole::Tool,
-                    _ => return Err(ir_parse_error()),
-                };
-
-                if let Some(cv) = msg_val.get(keys::CONTENT) {
-                    if !cv.is_null() && !cv.is_str() && !cv.is_array() {
-                        return Err(ir_parse_error());
-                    }
-                }
-
-                if role == crate::codec::ir::IrRole::System {
-                    system_turns_folded += 1;
-                    let blocks_before = system_blocks.len();
-                    if let Some(content_val) = msg_val.get(keys::CONTENT) {
-                        if let Some(s) = content_val.as_str() {
-                            {
-                                block_origins
-                                    .system
-                                    .push(crate::codec::ir::IrBlockOrigin::at(
-                                        &SOURCE_MESSAGE_CONTENT,
-                                    ));
-                                system_blocks.push(crate::codec::ir::IrBlock::text(s.to_string()))
-                            };
-                        } else if let Some(arr) = content_val.as_array() {
-                            for block_val in arr {
-                                if let Some(bo) = block_val.is_object().then_some(block_val) {
-                                    if bo.get(keys::TYPE).and_then(|t| t.as_str())
-                                        == Some(keys::TEXT)
-                                    {
-                                        if let Some(text) =
-                                            bo.get(keys::TEXT).and_then(|t| t.as_str())
-                                        {
-                                            {
-                                                block_origins.system.push(
-                                                    crate::codec::ir::IrBlockOrigin::at(
-                                                        &SOURCE_MESSAGE_TEXT,
-                                                    ),
-                                                );
-                                                system_blocks.push(crate::codec::ir::IrBlock::text(
-                                                    text.to_string(),
-                                                ))
-                                            };
-                                        }
-                                    } else {
-                                        let block_type = bo
-                                            .get(keys::TYPE)
-                                            .and_then(|t| t.as_str())
-                                            .unwrap_or("<missing>");
-                                        crate::codec::drops::writer_drop!(
-                                            crate::codec::drops::wire("messages[].content[]"),
-                                            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
-                                            [block_type,],
-                                            "dropping non-text block in cohere system array (cohere \
-                                             system is text-only)"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    crate::codec::ir::IrSystemFold::record(
-                        &mut system_folds,
-                        messages.len(),
-                        crate::codec::ir::IrSystemRole::System,
-                        blocks_before,
-                        system_blocks.len(),
-                    );
-                    continue;
-                }
-
-                let mut msg_content = Vec::new();
-                let mut msg_origins = Vec::new();
-                let mut text_parts = Vec::new();
-
-                if role != crate::codec::ir::IrRole::Tool {
-                    if let Some(content_val) = msg_val.get(keys::CONTENT) {
-                        if content_val.is_str() {
-                            text_parts.push(Some(msg_content.len()));
-                            {
-                                msg_origins.push(crate::codec::ir::IrBlockOrigin::at(
-                                    &SOURCE_MESSAGE_CONTENT,
-                                ));
-                                msg_content.push(crate::codec::ir::IrBlock::text(
-                                    content_val.as_str().unwrap_or("").to_string(),
-                                ))
-                            };
-                        } else if let Some(arr) = content_val.as_array() {
-                            text_parts.resize(arr.len(), None);
-                            for (part_index, block_val) in arr.iter().enumerate() {
-                                if let Some(block_obj) = block_val.is_object().then_some(block_val)
-                                {
-                                    match block_obj.get(keys::TYPE).and_then(|t| t.as_str()) {
-                                        Some(keys::TEXT) => {
-                                            if let Some(text) =
-                                                block_obj.get(keys::TEXT).and_then(|t| t.as_str())
-                                            {
-                                                {
-                                                    text_parts[part_index] =
-                                                        Some(msg_content.len());
-                                                    msg_origins.push(
-                                                        crate::codec::ir::IrBlockOrigin::at(
-                                                            &SOURCE_MESSAGE_TEXT,
-                                                        ),
-                                                    );
-                                                    msg_content.push(
-                                                        crate::codec::ir::IrBlock::text(
-                                                            text.to_string(),
-                                                        ),
-                                                    )
-                                                };
-                                            }
-                                        }
-
-                                        Some(keys::IMAGE_URL) => {
-                                            if let Some(url) = block_obj
-                                                .get(keys::IMAGE_URL)
-                                                .and_then(|iu| iu.get(keys::URL))
-                                                .and_then(|u| u.as_str())
-                                            {
-                                                {
-                                                    msg_origins.push(
-                                                        crate::codec::ir::IrBlockOrigin::at(
-                                                            &SOURCE_MESSAGE_IMAGE,
-                                                        ),
-                                                    );
-                                                    msg_content.push(crate::codec::ir::IrBlock::Image {
-                                                    source:
-                                                        super::super::ir_encode::parse_image_url(
-                                                            url,
-                                                        ),
-                                                    cache_control: None,
-
-                                                    detail: read_cohere_image_detail(
-                                                        block_obj.get(keys::IMAGE_URL),
-                                                    ),
-                                                })
-                                                };
-                                            }
-                                        }
-
-                                        Some(keys::DOCUMENT) => {
-                                            if let Some(doc) = block_obj.get(keys::DOCUMENT) {
-                                                {
-                                                    msg_origins.push(
-                                                        crate::codec::ir::IrBlockOrigin::at(
-                                                            &SOURCE_MESSAGE_DOCUMENT,
-                                                        ),
-                                                    );
-                                                    msg_content.push(read_cohere_document(doc))
-                                                };
-                                            }
-                                        }
-
-                                        Some(keys::THINKING)
-                                            if role == crate::codec::ir::IrRole::Assistant =>
-                                        {
-                                            if let Some(text) = block_obj
-                                                .get(keys::THINKING)
-                                                .and_then(|t| t.as_str())
-                                                .filter(|s| !s.is_empty())
-                                            {
-                                                {
-                                                    msg_origins.push(
-                                                        crate::codec::ir::IrBlockOrigin::at(
-                                                            &SOURCE_MESSAGE_THINKING,
-                                                        ),
-                                                    );
-                                                    msg_content.push(
-                                                        crate::codec::ir::IrBlock::Thinking {
-                                                            text: text.to_string(),
-                                                            signature: None,
-                                                            redacted: false,
-                                                            cache_control: None,
-                                                            kind: None,
-                                                            signature_origin: None,
-                                                        },
-                                                    )
-                                                };
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if role == crate::codec::ir::IrRole::Assistant {
-                    if let Some(plan) = msg_val.get(TOOL_PLAN).and_then(|p| p.as_str()) {
-                        if !plan.is_empty() {
-                            for index in text_parts.iter_mut().flatten() {
-                                *index += 1;
-                            }
-                            {
-                                msg_origins.insert(
-                                    0,
-                                    crate::codec::ir::IrBlockOrigin::at(&SOURCE_MESSAGE_TOOL_PLAN),
-                                );
-                                msg_content.insert(
-                                    0,
-                                    crate::codec::ir::IrBlock::Thinking {
-                                        text: plan.to_string(),
-                                        signature: None,
-                                        redacted: false,
-                                        cache_control: None,
-                                        kind: None,
-                                        signature_origin: None,
-                                    },
-                                )
-                            };
-                        }
-                    }
-                }
-
-                if role != crate::codec::ir::IrRole::Tool {
-                    if let Some(cits_val) = msg_val.get(keys::CITATIONS) {
-                        let cits = super::read_cohere_citations(cits_val);
-                        if super::attach_cohere_citations(
-                            &mut msg_content,
-                            cits,
-                            &mut citation_budget,
-                            &text_parts,
-                            SOURCE_MESSAGE_CITATIONS.path,
-                        )? {
-                            msg_origins.push(crate::codec::ir::IrBlockOrigin::at(
-                                &SOURCE_MESSAGE_CITATIONS,
-                            ));
-                        }
-                    }
-                }
-
-                if role == crate::codec::ir::IrRole::Assistant {
-                    if let Some(tool_calls) = msg_val
-                        .get(keys::TOOL_CALLS)
-                        .filter(|value| !value.is_null())
-                    {
-                        let calls = tool_calls.as_array().ok_or_else(ir_parse_error)?;
-                        for call in calls {
-                            let function = call
-                                .get(keys::FUNCTION)
-                                .filter(|v| v.is_object())
-                                .ok_or_else(ir_parse_error)?;
-                            let nonempty = |value: Option<&Value>| {
-                                value
-                                    .and_then(|v| v.as_str())
-                                    .filter(|value| !value.is_empty())
-                                    .map(String::from)
-                                    .ok_or_else(ir_parse_error)
-                            };
-                            let id = nonempty(call.get(keys::ID))?;
-                            let name = nonempty(function.get(keys::NAME))?;
-                            let input = match function.get(keys::ARGUMENTS).filter(|v| !v.is_null())
-                            {
-                                None => crate::codec::json::RawJson::empty_object(),
-                                Some(value) => {
-                                    let arguments = value.as_str().ok_or_else(ir_parse_error)?;
-                                    crate::codec::json::RawJson::capture_text(
-                                        arguments.as_bytes(),
-                                        &mut crate::codec::wire::Scratch::default(),
-                                    )
-                                    .ok_or_else(ir_parse_error)?
-                                }
-                            };
-                            {
-                                msg_origins.push(crate::codec::ir::IrBlockOrigin::at(
-                                    &SOURCE_MESSAGE_TOOL_CALL,
-                                ));
-                                msg_content.push(crate::codec::ir::IrBlock::ToolUse {
-                                    id,
-                                    name,
-                                    input,
-                                    cache_control: None,
-                                    thought_signature: None,
-                                })
-                            };
-                        }
-                    }
-                }
-
-                if role == crate::codec::ir::IrRole::Tool {
-                    let tool_call_id = msg_val
-                        .get(keys::TOOL_CALL_ID)
-                        .and_then(|v| v.as_str())
-                        .filter(|id| !id.is_empty())
-                        .ok_or_else(ir_parse_error)?
-                        .to_string();
-                    let mut result_content = Vec::new();
-                    let mut result_origins = Vec::new();
-                    let mut content_text = String::new();
-                    if let Some(content_val) = msg_val.get(keys::CONTENT) {
-                        if let Some(arr) = content_val.as_array() {
-                            for b in arr {
-                                let text = if let Some(s) = b.as_str() {
-                                    Some(s.to_owned())
-                                } else if b.is_object() {
-                                    let bo = b;
-                                    if bo.get(keys::TYPE).and_then(|t| t.as_str())
-                                        == Some(keys::TEXT)
-                                    {
-                                        bo.get(keys::TEXT)
-                                            .and_then(|t| t.as_str())
-                                            .map(String::from)
-                                    } else if bo.get(keys::DOCUMENT).is_some() {
-                                        None
-                                    } else {
-                                        crate::codec::json::to_string(b).ok()
-                                    }
-                                } else {
-                                    crate::codec::json::to_string(b).ok()
-                                };
-                                if let Some(text) = text {
-                                    content_text.push_str(&text);
-                                }
-                                if let Some(doc) = b.get(keys::DOCUMENT) {
-                                    if !content_text.is_empty() {
-                                        {
-                                            result_origins.push(
-                                                crate::codec::ir::IrBlockOrigin::at(
-                                                    &SOURCE_MESSAGE_CONTENT,
-                                                ),
-                                            );
-                                            result_content.push(crate::codec::ir::IrBlock::text(
-                                                std::mem::take(&mut content_text),
-                                            ))
-                                        };
-                                    }
-                                    {
-                                        result_origins.push(crate::codec::ir::IrBlockOrigin::at(
-                                            &SOURCE_MESSAGE_DOCUMENT,
-                                        ));
-                                        result_content.push(read_cohere_tool_result_document(doc))
-                                    };
-                                }
-                            }
-                        } else if let Some(s) = content_val.as_str() {
-                            content_text.push_str(s);
-                        } else {
-                            content_text =
-                                crate::codec::json::to_string(content_val).unwrap_or_default();
-                        }
-                    }
-                    if !content_text.is_empty() {
-                        {
-                            result_origins
-                                .push(crate::codec::ir::IrBlockOrigin::at(&SOURCE_MESSAGE_CONTENT));
-                            result_content.push(crate::codec::ir::IrBlock::text(content_text))
-                        };
-                    }
-
-                    if result_content.is_empty() {
-                        {
-                            result_origins.push(if msg_val.get(keys::CONTENT).is_some() {
-                                crate::codec::ir::IrBlockOrigin::at(&SOURCE_MESSAGE_CONTENT)
-                            } else {
-                                crate::codec::ir::IrBlockOrigin::default()
-                            });
-                            result_content.push(crate::codec::ir::IrBlock::text(String::new()))
-                        };
-                    }
-                    {
-                        msg_origins.push(crate::codec::ir::IrBlockOrigin {
-                            source: msg_val.get(keys::CONTENT).map(|_| &SOURCE_MESSAGE_CONTENT),
-                            children: result_origins,
-                        });
-                        msg_content.push(crate::codec::ir::IrBlock::ToolResult {
-                            tool_use_id: tool_call_id,
-                            content: result_content,
-                            is_error: false,
-                            cache_control: None,
-                        })
-                    };
-                }
-
-                {
-                    block_origins.messages.push(msg_origins);
-                    messages.push(crate::codec::ir::IrMessage {
-                        role,
-                        content: msg_content,
-                    })
-                };
-            }
-        } else {
-            return Err(ir_parse_error());
-        }
-
-        let mut tools: Vec<crate::codec::ir::IrTool> = Vec::new();
-        if let Some(tools_value) = obj.get(keys::TOOLS).filter(|value| !value.is_null()) {
-            let tools_arr = tools_value.as_array().ok_or_else(ir_parse_error)?;
-            for tool_val in tools_arr {
-                let func_obj = tool_val
-                    .get(keys::FUNCTION)
-                    .filter(|v| v.is_object())
-                    .ok_or_else(ir_parse_error)?;
-                let name = func_obj
-                    .get(keys::NAME)
-                    .and_then(|v| v.as_str())
-                    .filter(|name| !name.is_empty())
-                    .ok_or_else(ir_parse_error)?
-                    .to_string();
-                let description = func_obj
-                    .get(keys::DESCRIPTION)
-                    .and_then(|v| v.as_str().map(String::from));
-                let input_schema = func_obj
-                    .get(keys::PARAMETERS)
-                    .and_then(legacy::from_contract)
-                    .unwrap_or_default();
-                tools.push(crate::codec::ir::IrTool {
-                    name,
-                    description,
-                    input_schema,
-                    cache_control: None,
-                    hosted: None,
-                    strict: None,
-                });
-            }
-        }
-
-        let max_tokens = obj
-            .get(keys::MAX_TOKENS)
-            .filter(|value| !value.is_null())
-            .map(|value| {
-                value
-                    .as_u64()
-                    .filter(|value| *value > 0)
-                    .and_then(|value| u32::try_from(value).ok())
-                    .ok_or_else(ir_parse_error)
-            })
-            .transpose()?;
-
-        let tool_choice = read_cohere_tool_choice(obj.get(keys::TOOL_CHOICE));
-        if obj
-            .get(keys::TOOL_CHOICE)
-            .is_some_and(|value| !value.is_null())
-            && tool_choice.is_none()
-        {
-            tracing::warn!(
-                field = "tool_choice",
-                "unrecognized Cohere tool_choice uses the documented automatic tool policy"
-            );
-        }
-        let stream = obj
-            .get(keys::STREAM)
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        let response_format = obj
-            .get(keys::RESPONSE_FORMAT)
-            .and_then(read_cohere_response_format);
-
-        let logprobs = obj.get(keys::LOGPROBS).and_then(|v| v.as_bool());
-
-        crate::codec::carry::keep_unmodelled(super::map::REQUEST, wire_obj, &mut extra);
-
-        if !tools.is_empty() {
-            if let Some(strict) = obj.get(STRICT_TOOLS).and_then(|v| v.as_bool()) {
-                for tool in &mut tools {
-                    tool.strict = Some(strict);
-                }
-                extra.remove(STRICT_TOOLS);
-            }
-        }
-
-        if let Some(docs) = obj.get(keys::DOCUMENTS).and_then(|d| d.as_array()) {
-            let mut document_origins = Vec::new();
-            let blocks: Vec<crate::codec::ir::IrBlock> = docs
-                .iter()
-                .map(|document| {
-                    document_origins.push(crate::codec::ir::IrBlockOrigin::at(
-                        &SOURCE_GROUNDING_DOCUMENT,
-                    ));
-                    read_cohere_document(document)
-                })
-                .collect();
-            match messages
-                .iter()
-                .position(|m| m.role == crate::codec::ir::IrRole::User)
-            {
-                Some(first_user) => {
-                    messages[first_user].content.splice(0..0, blocks);
-                    block_origins.messages[first_user].splice(0..0, document_origins);
-                }
-                None if !blocks.is_empty() => {
-                    block_origins.messages.insert(0, document_origins);
-                    messages.insert(
-                        0,
-                        crate::codec::ir::IrMessage {
-                            role: crate::codec::ir::IrRole::User,
-                            content: blocks,
-                        },
-                    );
-                }
-                None => {}
-            }
-            extra.remove(keys::DOCUMENTS);
-        }
-
-        let reasoning = read_cohere_reasoning(obj.get(keys::THINKING));
-        if reasoning.is_some() {
-            extra.remove(keys::THINKING);
-        }
-
-        let mut ir = crate::codec::ir::IrRequest {
-            block_origins,
-            reasoning,
-
-            logprobs,
-            system: system_blocks,
-            system_turns_folded,
-            system_folds,
-            messages,
-            tools,
-            max_tokens,
-            tool_choice,
-            stream,
-            response_format,
-            extra,
-            ..Default::default()
+    fn read_request_body(
+        &self,
+        body: &[u8],
+    ) -> Result<crate::codec::ir::IrRequest, crate::codec::proto_codec::BodyRefused> {
+        use crate::codec::proto_codec::{read_request_tree, request_trees, BodyRefused};
+        // Every number keeps the caller's lexeme: the plane's tree is read from the bytes, not from
+        // the serde tree (whose scanner rewrites `1e2` as `1e+2` and `-0` as `0`).
+        let Some((exact, wire)) = request_trees(body) else {
+            return read_request_tree(self, body);
         };
-        crate::codec::carry::read_fields(super::map::REQUEST, wire_obj, &mut ir);
-        Ok(ir)
+        self.request_from(&exact, &wire).map_err(BodyRefused::Ir)
     }
 
     fn read_response_events(
@@ -1484,4 +949,564 @@ fn cohere_frame_limit_error() -> IrStreamEvent {
         provider_signal: Some("Cohere stream block limit exceeded".to_string()),
         retry_after: None,
     })
+}
+
+impl CohereReader {
+    /// The request read from the plane's tree of the caller's document (`body`) and the serde tree of the
+    /// same document (`wire`) the shared carry helpers still take.
+    fn request_from(
+        &self,
+        body: &Value,
+        wire: &serde_json::Value,
+    ) -> Result<crate::codec::ir::IrRequest, IrError> {
+        let obj = body;
+        let wire_obj = wire.as_object().ok_or_else(ir_parse_error)?;
+        if !obj.is_object() {
+            return Err(ir_parse_error());
+        }
+        let mut citation_budget = super::CohereCitationBudget::default();
+
+        let mut extra = crate::codec::ir::IrRequest::default().extra;
+        let mut block_origins = crate::codec::ir::IrBlockOrigins::default();
+        let mut system_blocks: Vec<crate::codec::ir::IrBlock> = Vec::new();
+
+        let mut system_turns_folded: usize = 0;
+
+        let mut system_folds: Vec<crate::codec::ir::IrSystemFold> = Vec::new();
+
+        let mut messages: Vec<crate::codec::ir::IrMessage> = Vec::new();
+        if let Some(messages_val) = obj.get(keys::MESSAGES) {
+            let msgs_arr = messages_val.as_array().ok_or_else(ir_parse_error)?;
+
+            for msg_val in msgs_arr {
+                let role_str = msg_val
+                    .get(keys::ROLE)
+                    .and_then(|r| r.as_str())
+                    .unwrap_or("");
+                let role = match role_str {
+                    keys::SYSTEM => crate::codec::ir::IrRole::System,
+                    keys::USER => crate::codec::ir::IrRole::User,
+                    keys::ASSISTANT => crate::codec::ir::IrRole::Assistant,
+                    keys::TOOL => crate::codec::ir::IrRole::Tool,
+                    _ => return Err(ir_parse_error()),
+                };
+
+                if let Some(cv) = msg_val.get(keys::CONTENT) {
+                    if !cv.is_null() && !cv.is_str() && !cv.is_array() {
+                        return Err(ir_parse_error());
+                    }
+                }
+
+                if role == crate::codec::ir::IrRole::System {
+                    system_turns_folded += 1;
+                    let blocks_before = system_blocks.len();
+                    if let Some(content_val) = msg_val.get(keys::CONTENT) {
+                        if let Some(s) = content_val.as_str() {
+                            {
+                                block_origins
+                                    .system
+                                    .push(crate::codec::ir::IrBlockOrigin::at(
+                                        &SOURCE_MESSAGE_CONTENT,
+                                    ));
+                                system_blocks.push(crate::codec::ir::IrBlock::text(s.to_string()))
+                            };
+                        } else if let Some(arr) = content_val.as_array() {
+                            for block_val in arr {
+                                if let Some(bo) = block_val.is_object().then_some(block_val) {
+                                    if bo.get(keys::TYPE).and_then(|t| t.as_str())
+                                        == Some(keys::TEXT)
+                                    {
+                                        if let Some(text) =
+                                            bo.get(keys::TEXT).and_then(|t| t.as_str())
+                                        {
+                                            {
+                                                block_origins.system.push(
+                                                    crate::codec::ir::IrBlockOrigin::at(
+                                                        &SOURCE_MESSAGE_TEXT,
+                                                    ),
+                                                );
+                                                system_blocks.push(crate::codec::ir::IrBlock::text(
+                                                    text.to_string(),
+                                                ))
+                                            };
+                                        }
+                                    } else {
+                                        let block_type = bo
+                                            .get(keys::TYPE)
+                                            .and_then(|t| t.as_str())
+                                            .unwrap_or("<missing>");
+                                        crate::codec::drops::writer_drop!(
+                                            crate::codec::drops::wire("messages[].content[]"),
+                                            &crate::codec::diagnostics::IR_DROP_UNMODELED_KEYS,
+                                            [block_type,],
+                                            "dropping non-text block in cohere system array (cohere \
+                                             system is text-only)"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    crate::codec::ir::IrSystemFold::record(
+                        &mut system_folds,
+                        messages.len(),
+                        crate::codec::ir::IrSystemRole::System,
+                        blocks_before,
+                        system_blocks.len(),
+                    );
+                    continue;
+                }
+
+                let mut msg_content = Vec::new();
+                let mut msg_origins = Vec::new();
+                let mut text_parts = Vec::new();
+
+                if role != crate::codec::ir::IrRole::Tool {
+                    if let Some(content_val) = msg_val.get(keys::CONTENT) {
+                        if content_val.is_str() {
+                            text_parts.push(Some(msg_content.len()));
+                            {
+                                msg_origins.push(crate::codec::ir::IrBlockOrigin::at(
+                                    &SOURCE_MESSAGE_CONTENT,
+                                ));
+                                msg_content.push(crate::codec::ir::IrBlock::text(
+                                    content_val.as_str().unwrap_or("").to_string(),
+                                ))
+                            };
+                        } else if let Some(arr) = content_val.as_array() {
+                            text_parts.resize(arr.len(), None);
+                            for (part_index, block_val) in arr.iter().enumerate() {
+                                if let Some(block_obj) = block_val.is_object().then_some(block_val)
+                                {
+                                    match block_obj.get(keys::TYPE).and_then(|t| t.as_str()) {
+                                        Some(keys::TEXT) => {
+                                            if let Some(text) =
+                                                block_obj.get(keys::TEXT).and_then(|t| t.as_str())
+                                            {
+                                                {
+                                                    text_parts[part_index] =
+                                                        Some(msg_content.len());
+                                                    msg_origins.push(
+                                                        crate::codec::ir::IrBlockOrigin::at(
+                                                            &SOURCE_MESSAGE_TEXT,
+                                                        ),
+                                                    );
+                                                    msg_content.push(
+                                                        crate::codec::ir::IrBlock::text(
+                                                            text.to_string(),
+                                                        ),
+                                                    )
+                                                };
+                                            }
+                                        }
+
+                                        Some(keys::IMAGE_URL) => {
+                                            if let Some(url) = block_obj
+                                                .get(keys::IMAGE_URL)
+                                                .and_then(|iu| iu.get(keys::URL))
+                                                .and_then(|u| u.as_str())
+                                            {
+                                                {
+                                                    msg_origins.push(
+                                                        crate::codec::ir::IrBlockOrigin::at(
+                                                            &SOURCE_MESSAGE_IMAGE,
+                                                        ),
+                                                    );
+                                                    msg_content.push(crate::codec::ir::IrBlock::Image {
+                                                    source:
+                                                        super::super::ir_encode::parse_image_url(
+                                                            url,
+                                                        ),
+                                                    cache_control: None,
+
+                                                    detail: read_cohere_image_detail(
+                                                        block_obj.get(keys::IMAGE_URL),
+                                                    ),
+                                                })
+                                                };
+                                            }
+                                        }
+
+                                        Some(keys::DOCUMENT) => {
+                                            if let Some(doc) = block_obj.get(keys::DOCUMENT) {
+                                                {
+                                                    msg_origins.push(
+                                                        crate::codec::ir::IrBlockOrigin::at(
+                                                            &SOURCE_MESSAGE_DOCUMENT,
+                                                        ),
+                                                    );
+                                                    msg_content.push(read_cohere_document(doc))
+                                                };
+                                            }
+                                        }
+
+                                        Some(keys::THINKING)
+                                            if role == crate::codec::ir::IrRole::Assistant =>
+                                        {
+                                            if let Some(text) = block_obj
+                                                .get(keys::THINKING)
+                                                .and_then(|t| t.as_str())
+                                                .filter(|s| !s.is_empty())
+                                            {
+                                                {
+                                                    msg_origins.push(
+                                                        crate::codec::ir::IrBlockOrigin::at(
+                                                            &SOURCE_MESSAGE_THINKING,
+                                                        ),
+                                                    );
+                                                    msg_content.push(
+                                                        crate::codec::ir::IrBlock::Thinking {
+                                                            text: text.to_string(),
+                                                            signature: None,
+                                                            redacted: false,
+                                                            cache_control: None,
+                                                            kind: None,
+                                                            signature_origin: None,
+                                                        },
+                                                    )
+                                                };
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if role == crate::codec::ir::IrRole::Assistant {
+                    if let Some(plan) = msg_val.get(TOOL_PLAN).and_then(|p| p.as_str()) {
+                        if !plan.is_empty() {
+                            for index in text_parts.iter_mut().flatten() {
+                                *index += 1;
+                            }
+                            {
+                                msg_origins.insert(
+                                    0,
+                                    crate::codec::ir::IrBlockOrigin::at(&SOURCE_MESSAGE_TOOL_PLAN),
+                                );
+                                msg_content.insert(
+                                    0,
+                                    crate::codec::ir::IrBlock::Thinking {
+                                        text: plan.to_string(),
+                                        signature: None,
+                                        redacted: false,
+                                        cache_control: None,
+                                        kind: None,
+                                        signature_origin: None,
+                                    },
+                                )
+                            };
+                        }
+                    }
+                }
+
+                if role != crate::codec::ir::IrRole::Tool {
+                    if let Some(cits_val) = msg_val.get(keys::CITATIONS) {
+                        let cits = super::read_cohere_citations(cits_val);
+                        if super::attach_cohere_citations(
+                            &mut msg_content,
+                            cits,
+                            &mut citation_budget,
+                            &text_parts,
+                            SOURCE_MESSAGE_CITATIONS.path,
+                        )? {
+                            msg_origins.push(crate::codec::ir::IrBlockOrigin::at(
+                                &SOURCE_MESSAGE_CITATIONS,
+                            ));
+                        }
+                    }
+                }
+
+                if role == crate::codec::ir::IrRole::Assistant {
+                    if let Some(tool_calls) = msg_val
+                        .get(keys::TOOL_CALLS)
+                        .filter(|value| !value.is_null())
+                    {
+                        let calls = tool_calls.as_array().ok_or_else(ir_parse_error)?;
+                        for call in calls {
+                            let function = call
+                                .get(keys::FUNCTION)
+                                .filter(|v| v.is_object())
+                                .ok_or_else(ir_parse_error)?;
+                            let nonempty = |value: Option<&Value>| {
+                                value
+                                    .and_then(|v| v.as_str())
+                                    .filter(|value| !value.is_empty())
+                                    .map(String::from)
+                                    .ok_or_else(ir_parse_error)
+                            };
+                            let id = nonempty(call.get(keys::ID))?;
+                            let name = nonempty(function.get(keys::NAME))?;
+                            let input = match function.get(keys::ARGUMENTS).filter(|v| !v.is_null())
+                            {
+                                None => crate::codec::json::RawJson::empty_object(),
+                                Some(value) => {
+                                    let arguments = value.as_str().ok_or_else(ir_parse_error)?;
+                                    crate::codec::json::RawJson::capture_text(
+                                        arguments.as_bytes(),
+                                        &mut crate::codec::wire::Scratch::default(),
+                                    )
+                                    .ok_or_else(ir_parse_error)?
+                                }
+                            };
+                            {
+                                msg_origins.push(crate::codec::ir::IrBlockOrigin::at(
+                                    &SOURCE_MESSAGE_TOOL_CALL,
+                                ));
+                                msg_content.push(crate::codec::ir::IrBlock::ToolUse {
+                                    id,
+                                    name,
+                                    input,
+                                    cache_control: None,
+                                    thought_signature: None,
+                                })
+                            };
+                        }
+                    }
+                }
+
+                if role == crate::codec::ir::IrRole::Tool {
+                    let tool_call_id = msg_val
+                        .get(keys::TOOL_CALL_ID)
+                        .and_then(|v| v.as_str())
+                        .filter(|id| !id.is_empty())
+                        .ok_or_else(ir_parse_error)?
+                        .to_string();
+                    let mut result_content = Vec::new();
+                    let mut result_origins = Vec::new();
+                    let mut content_text = String::new();
+                    if let Some(content_val) = msg_val.get(keys::CONTENT) {
+                        if let Some(arr) = content_val.as_array() {
+                            for b in arr {
+                                let text = if let Some(s) = b.as_str() {
+                                    Some(s.to_owned())
+                                } else if b.is_object() {
+                                    let bo = b;
+                                    if bo.get(keys::TYPE).and_then(|t| t.as_str())
+                                        == Some(keys::TEXT)
+                                    {
+                                        bo.get(keys::TEXT)
+                                            .and_then(|t| t.as_str())
+                                            .map(String::from)
+                                    } else if bo.get(keys::DOCUMENT).is_some() {
+                                        None
+                                    } else {
+                                        crate::codec::json::to_string(b).ok()
+                                    }
+                                } else {
+                                    crate::codec::json::to_string(b).ok()
+                                };
+                                if let Some(text) = text {
+                                    content_text.push_str(&text);
+                                }
+                                if let Some(doc) = b.get(keys::DOCUMENT) {
+                                    if !content_text.is_empty() {
+                                        {
+                                            result_origins.push(
+                                                crate::codec::ir::IrBlockOrigin::at(
+                                                    &SOURCE_MESSAGE_CONTENT,
+                                                ),
+                                            );
+                                            result_content.push(crate::codec::ir::IrBlock::text(
+                                                std::mem::take(&mut content_text),
+                                            ))
+                                        };
+                                    }
+                                    {
+                                        result_origins.push(crate::codec::ir::IrBlockOrigin::at(
+                                            &SOURCE_MESSAGE_DOCUMENT,
+                                        ));
+                                        result_content.push(read_cohere_tool_result_document(doc))
+                                    };
+                                }
+                            }
+                        } else if let Some(s) = content_val.as_str() {
+                            content_text.push_str(s);
+                        } else {
+                            content_text =
+                                crate::codec::json::to_string(content_val).unwrap_or_default();
+                        }
+                    }
+                    if !content_text.is_empty() {
+                        {
+                            result_origins
+                                .push(crate::codec::ir::IrBlockOrigin::at(&SOURCE_MESSAGE_CONTENT));
+                            result_content.push(crate::codec::ir::IrBlock::text(content_text))
+                        };
+                    }
+
+                    if result_content.is_empty() {
+                        {
+                            result_origins.push(if msg_val.get(keys::CONTENT).is_some() {
+                                crate::codec::ir::IrBlockOrigin::at(&SOURCE_MESSAGE_CONTENT)
+                            } else {
+                                crate::codec::ir::IrBlockOrigin::default()
+                            });
+                            result_content.push(crate::codec::ir::IrBlock::text(String::new()))
+                        };
+                    }
+                    {
+                        msg_origins.push(crate::codec::ir::IrBlockOrigin {
+                            source: msg_val.get(keys::CONTENT).map(|_| &SOURCE_MESSAGE_CONTENT),
+                            children: result_origins,
+                        });
+                        msg_content.push(crate::codec::ir::IrBlock::ToolResult {
+                            tool_use_id: tool_call_id,
+                            content: result_content,
+                            is_error: false,
+                            cache_control: None,
+                        })
+                    };
+                }
+
+                {
+                    block_origins.messages.push(msg_origins);
+                    messages.push(crate::codec::ir::IrMessage {
+                        role,
+                        content: msg_content,
+                    })
+                };
+            }
+        } else {
+            return Err(ir_parse_error());
+        }
+
+        let mut tools: Vec<crate::codec::ir::IrTool> = Vec::new();
+        if let Some(tools_value) = obj.get(keys::TOOLS).filter(|value| !value.is_null()) {
+            let tools_arr = tools_value.as_array().ok_or_else(ir_parse_error)?;
+            for tool_val in tools_arr {
+                let func_obj = tool_val
+                    .get(keys::FUNCTION)
+                    .filter(|v| v.is_object())
+                    .ok_or_else(ir_parse_error)?;
+                let name = func_obj
+                    .get(keys::NAME)
+                    .and_then(|v| v.as_str())
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(ir_parse_error)?
+                    .to_string();
+                let description = func_obj
+                    .get(keys::DESCRIPTION)
+                    .and_then(|v| v.as_str().map(String::from));
+                let input_schema = func_obj.get(keys::PARAMETERS).map_or_else(
+                    crate::codec::json::RawJson::null,
+                    crate::codec::json::RawJson::from_tree,
+                );
+                tools.push(crate::codec::ir::IrTool {
+                    name,
+                    description,
+                    input_schema,
+                    cache_control: None,
+                    hosted: None,
+                    strict: None,
+                });
+            }
+        }
+
+        let max_tokens = obj
+            .get(keys::MAX_TOKENS)
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                value
+                    .as_u64()
+                    .filter(|value| *value > 0)
+                    .and_then(|value| u32::try_from(value).ok())
+                    .ok_or_else(ir_parse_error)
+            })
+            .transpose()?;
+
+        let tool_choice = read_cohere_tool_choice(obj.get(keys::TOOL_CHOICE));
+        if obj
+            .get(keys::TOOL_CHOICE)
+            .is_some_and(|value| !value.is_null())
+            && tool_choice.is_none()
+        {
+            tracing::warn!(
+                field = "tool_choice",
+                "unrecognized Cohere tool_choice uses the documented automatic tool policy"
+            );
+        }
+        let stream = obj
+            .get(keys::STREAM)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let response_format = obj
+            .get(keys::RESPONSE_FORMAT)
+            .and_then(read_cohere_response_format);
+
+        let logprobs = obj.get(keys::LOGPROBS).and_then(|v| v.as_bool());
+
+        crate::codec::carry::keep_unmodelled(super::map::REQUEST, wire_obj, &mut extra);
+
+        if !tools.is_empty() {
+            if let Some(strict) = obj.get(STRICT_TOOLS).and_then(|v| v.as_bool()) {
+                for tool in &mut tools {
+                    tool.strict = Some(strict);
+                }
+                extra.remove(STRICT_TOOLS);
+            }
+        }
+
+        if let Some(docs) = obj.get(keys::DOCUMENTS).and_then(|d| d.as_array()) {
+            let mut document_origins = Vec::new();
+            let blocks: Vec<crate::codec::ir::IrBlock> = docs
+                .iter()
+                .map(|document| {
+                    document_origins.push(crate::codec::ir::IrBlockOrigin::at(
+                        &SOURCE_GROUNDING_DOCUMENT,
+                    ));
+                    read_cohere_document(document)
+                })
+                .collect();
+            match messages
+                .iter()
+                .position(|m| m.role == crate::codec::ir::IrRole::User)
+            {
+                Some(first_user) => {
+                    messages[first_user].content.splice(0..0, blocks);
+                    block_origins.messages[first_user].splice(0..0, document_origins);
+                }
+                None if !blocks.is_empty() => {
+                    block_origins.messages.insert(0, document_origins);
+                    messages.insert(
+                        0,
+                        crate::codec::ir::IrMessage {
+                            role: crate::codec::ir::IrRole::User,
+                            content: blocks,
+                        },
+                    );
+                }
+                None => {}
+            }
+            extra.remove(keys::DOCUMENTS);
+        }
+
+        let reasoning = read_cohere_reasoning(obj.get(keys::THINKING));
+        if reasoning.is_some() {
+            extra.remove(keys::THINKING);
+        }
+
+        let mut ir = crate::codec::ir::IrRequest {
+            block_origins,
+            reasoning,
+
+            logprobs,
+            system: system_blocks,
+            system_turns_folded,
+            system_folds,
+            messages,
+            tools,
+            max_tokens,
+            tool_choice,
+            stream,
+            response_format,
+            extra,
+            ..Default::default()
+        };
+        crate::codec::carry::read_fields(super::map::REQUEST, wire_obj, &mut ir);
+        Ok(ir)
+    }
 }

@@ -238,6 +238,22 @@ impl ProtocolReader for ResponsesReader {
         self.request_from(&body, wire_obj)
     }
 
+    fn read_request_body(
+        &self,
+        body: &[u8],
+    ) -> Result<crate::codec::ir::IrRequest, crate::codec::proto_codec::BodyRefused> {
+        use crate::codec::proto_codec::{read_request_tree, request_trees, BodyRefused};
+        // Every number keeps the caller's lexeme: the plane's tree is read from the bytes, not from
+        // the serde tree (whose scanner rewrites `1e2` as `1e+2` and `-0` as `0`).
+        let Some((exact, wire)) = request_trees(body) else {
+            return read_request_tree(self, body);
+        };
+        let wire_obj = wire
+            .as_object()
+            .ok_or_else(|| BodyRefused::Ir(ir_parse_error()))?;
+        self.request_from(&exact, wire_obj).map_err(BodyRefused::Ir)
+    }
+
     fn read_response_events(
         &self,
         _host: &dyn crate::codec::cells::CodecHost,
@@ -709,7 +725,7 @@ impl ResponsesReader {
                     tools.push(crate::codec::ir::IrTool {
                         name: String::new(),
                         description: None,
-                        input_schema: Default::default(),
+                        input_schema: crate::codec::json::RawJson::null(),
                         cache_control: None,
                         hosted: legacy::from_contract(tool_val),
                         strict: None,
@@ -728,8 +744,10 @@ impl ResponsesReader {
                 let input_schema = tool_val
                     .get(keys::PARAMETERS)
                     .or_else(|| tool_val.get("input_schema"))
-                    .and_then(legacy::from_contract)
-                    .unwrap_or_default();
+                    .map_or_else(
+                        crate::codec::json::RawJson::null,
+                        crate::codec::json::RawJson::from_tree,
+                    );
 
                 tools.push(crate::codec::ir::IrTool {
                     name,

@@ -619,6 +619,7 @@ fn native_nullable_schemas_survive_the_existing_reader_writer_path() {
     assert_eq!(
         request.tools[0]
             .input_schema
+            .to_serde()
             .pointer("/properties/value/type"),
         Some(&json!(["string", "null"]))
     );

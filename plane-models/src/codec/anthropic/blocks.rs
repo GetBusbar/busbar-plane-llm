@@ -574,10 +574,10 @@ pub(super) fn read_tool(tool_val: &Value) -> Result<crate::codec::ir::IrTool, Ir
     let description = obj
         .get(keys::DESCRIPTION)
         .and_then(|v| v.as_str().map(String::from));
-    let input_schema = obj
-        .get(keys::INPUT_SCHEMA)
-        .and_then(legacy::from_contract)
-        .unwrap_or_default();
+    let input_schema = obj.get(keys::INPUT_SCHEMA).map_or_else(
+        crate::codec::json::RawJson::null,
+        crate::codec::json::RawJson::from_tree,
+    );
     let cache_control = read_cache_control(obj.get(super::CACHE_CONTROL))?;
 
     let strict = obj.get(keys::STRICT).and_then(|v| v.as_bool());

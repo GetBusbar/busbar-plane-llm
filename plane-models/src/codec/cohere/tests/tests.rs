@@ -54,7 +54,7 @@ fn test_write_request() {
         tools: vec![crate::codec::ir::IrTool {
             name: "f".to_string(),
             description: Some("..".to_string()),
-            input_schema: serde_json::json!({}),
+            input_schema: serde_json::json!({}).into(),
             cache_control: None,
             hosted: None,
             strict: None,
@@ -4050,7 +4050,7 @@ fn ir_with_tool_choice(tc: Option<crate::codec::ir::IrToolChoice>) -> crate::cod
         tools: vec![crate::codec::ir::IrTool {
             name: "get_weather".to_string(),
             description: None,
-            input_schema: serde_json::json!({}),
+            input_schema: serde_json::json!({}).into(),
             cache_control: None,
 
             hosted: None,

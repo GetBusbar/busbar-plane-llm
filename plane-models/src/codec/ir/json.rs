@@ -222,6 +222,25 @@ impl RawJson {
     pub fn to_tree(&self) -> Value {
         parse::<Value>(&self.0).unwrap_or_default()
     }
+
+    /// Whether the text is `null`.
+    #[must_use]
+    pub fn is_null(&self) -> bool {
+        &*self.0 == b"null"
+    }
+
+    /// For dialects that still hold a serde tree (Gemini's schema projection, tests): the value read
+    /// by the serde seam. Its numbers are spelled as that seam spells them, so no lexeme survives it.
+    #[must_use]
+    pub fn to_serde(&self) -> serde_json::Value {
+        legacy::parse::<serde_json::Value>(&self.0).unwrap_or_default()
+    }
+}
+
+impl Default for RawJson {
+    fn default() -> Self {
+        Self::null()
+    }
 }
 
 /// Tests only: a tree compares with its text by meaning.

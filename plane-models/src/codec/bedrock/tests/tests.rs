@@ -74,7 +74,7 @@ fn test_write_request() {
         tools: vec![crate::codec::ir::IrTool {
             name: "get_weather".to_string(),
             description: Some("Get weather for a city".to_string()),
-            input_schema: serde_json::json!({"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}),
+            input_schema: serde_json::json!({"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}).into(),
             cache_control: None,
 
             hosted: None,
@@ -1332,7 +1332,7 @@ fn test_write_request_tool_config_cross_protocol_and_empty() {
         tools: vec![crate::codec::ir::IrTool {
             name: "f".to_string(),
             description: None,
-            input_schema: serde_json::json!({"type": "object"}),
+            input_schema: serde_json::json!({"type": "object"}).into(),
             cache_control: None,
 
             hosted: None,
@@ -4263,7 +4263,7 @@ fn tool_choice_req(tc: Option<crate::codec::ir::IrToolChoice>) -> crate::codec::
         tools: vec![crate::codec::ir::IrTool {
             name: "get_weather".to_string(),
             description: None,
-            input_schema: serde_json::json!({"type": "object"}),
+            input_schema: serde_json::json!({"type": "object"}).into(),
             cache_control: None,
 
             hosted: None,
@@ -4585,7 +4585,7 @@ fn test_cache_control_on_tool_emits_cache_point() {
         vec![crate::codec::ir::IrTool {
             name: "get_weather".to_string(),
             description: None,
-            input_schema: serde_json::json!({"type": "object"}),
+            input_schema: serde_json::json!({"type": "object"}).into(),
             cache_control: ephemeral(),
 
             hosted: None,

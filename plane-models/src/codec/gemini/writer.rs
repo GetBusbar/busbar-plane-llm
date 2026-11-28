@@ -283,7 +283,7 @@ impl ProtocolWriter for GeminiWriter {
                             }
                             decl.str(keys::NAME, &tool.name);
                             let (field, schema) = project_gemini_schema(
-                                &tool.input_schema,
+                                &tool.input_schema.to_serde(),
                                 keys::PARAMETERS,
                                 "parametersJsonSchema",
                             );

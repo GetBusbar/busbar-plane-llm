@@ -830,7 +830,7 @@ fn read_openai_tool(tool_val: &serde_json::Value) -> Result<crate::codec::ir::Ir
             return Ok(crate::codec::ir::IrTool {
                 name: String::new(),
                 description: None,
-                input_schema: serde_json::Value::Null,
+                input_schema: crate::codec::json::RawJson::null(),
                 cache_control: None,
                 hosted: Some(tool_val.clone()),
                 strict: None,
@@ -860,7 +860,7 @@ fn read_openai_tool(tool_val: &serde_json::Value) -> Result<crate::codec::ir::Ir
     Ok(crate::codec::ir::IrTool {
         name,
         description,
-        input_schema,
+        input_schema: input_schema.into(),
         cache_control: None,
         hosted: None,
 

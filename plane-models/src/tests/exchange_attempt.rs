@@ -1648,7 +1648,7 @@ fn released_path(
             "image" => "/v1/images/generations",
             "transcription" => "/v1/audio/transcriptions",
             "speech" => "/v1/audio/speech",
-            _ => "/v1/rerank",
+            _ => "/v1/chat/completions",
         }
         .to_string(),
         "anthropic" => match base {

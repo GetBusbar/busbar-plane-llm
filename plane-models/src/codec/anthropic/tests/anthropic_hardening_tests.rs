@@ -2699,7 +2699,7 @@ fn write_request_downgrades_forced_tool_choice_to_auto_when_thinking_emitted() {
             tools: vec![crate::codec::ir::IrTool {
                 name: "get_weather".to_string(),
                 description: Some("look up weather".to_string()),
-                input_schema: serde_json::json!({"type": "object"}),
+                input_schema: serde_json::json!({"type": "object"}).into(),
                 cache_control: None,
 
                 hosted: None,

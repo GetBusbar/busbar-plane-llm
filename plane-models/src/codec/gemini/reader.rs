@@ -1069,7 +1069,7 @@ fn read_request_doc(doc: Raw<'_>) -> Result<crate::codec::ir::IrRequest, IrError
                     tools.push(crate::codec::ir::IrTool {
                         name,
                         description,
-                        input_schema: parameters,
+                        input_schema: parameters.into(),
                         cache_control: None,
                         hosted: None,
                         strict: None,

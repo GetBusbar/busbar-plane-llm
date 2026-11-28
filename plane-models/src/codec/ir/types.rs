@@ -1098,7 +1098,8 @@ pub struct IrFileLocation {
 pub struct IrTool {
     pub name: String,
     pub description: Option<String>,
-    pub input_schema: Value,
+    /// The tool's schema as pass-through text: the caller's number lexemes are kept.
+    pub input_schema: crate::codec::json::RawJson,
     /// Anthropic `cache_control` on a tool definition. Only the Anthropic reader and writer touch it.
     pub cache_control: Option<CacheControl>,
     /// Hosted (built-in) tool passthrough: the raw Responses `tools[]` object for `web_search`,

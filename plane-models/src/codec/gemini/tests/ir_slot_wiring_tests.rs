@@ -62,7 +62,7 @@ fn gw() -> GeminiWriter {
 fn function_tool(name: &str) -> IrTool {
     IrTool {
         name: name.to_string(),
-        input_schema: json!({"type": "object"}),
+        input_schema: json!({"type": "object"}).into(),
         ..Default::default()
     }
 }

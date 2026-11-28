@@ -1764,7 +1764,7 @@ fn put_tool(list: &mut crate::codec::wire::Arr<'_>, tool: &crate::codec::ir::IrT
     if let Some(desc) = &tool.description {
         obj.str(keys::DESCRIPTION, desc);
     }
-    legacy::put(obj.key(keys::INPUT_SCHEMA), &tool.input_schema);
+    obj.canon(keys::INPUT_SCHEMA, tool.input_schema.canon());
     obj.str(keys::NAME, &tool.name);
     if let Some(strict) = tool.strict {
         obj.bool(keys::STRICT, strict);

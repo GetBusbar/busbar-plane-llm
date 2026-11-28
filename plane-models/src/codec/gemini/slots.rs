@@ -63,7 +63,7 @@ pub(super) fn read_gemini_hosted_tools(
                 raw_tools.push(IrTool {
                     name: String::new(),
                     description: None,
-                    input_schema: serde_json::Value::Null,
+                    input_schema: crate::codec::json::RawJson::null(),
                     cache_control: None,
                     hosted: Some(serde_json::Value::Object(raw)),
                     strict: None,

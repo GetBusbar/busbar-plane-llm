@@ -542,7 +542,7 @@ impl ResponsesWriter {
             }
 
             let params = if !tool.input_schema.is_null() {
-                legacy::to_contract(&tool.input_schema).unwrap_or_default()
+                tool.input_schema.to_tree()
             } else {
                 json!({})
             };

@@ -945,7 +945,8 @@ fn test_write_request() {
                 "type": "object",
                 "properties": {"city": {"type": "string"}},
                 "required": ["city"]
-            }),
+            })
+            .into(),
             cache_control: None,
             hosted: None,
             strict: None,

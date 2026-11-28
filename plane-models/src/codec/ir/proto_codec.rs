@@ -212,6 +212,38 @@ impl BodyRefused {
 /// does, though the plane's own bound (`MAX_JSON_DEPTH`) reads one more.
 pub const SERDE_DEFAULT_DEPTH: usize = 127;
 
+/// A request body read with every number keeping the caller's lexeme (`1e2` stays `1e2`, `-0` stays
+/// `-0`): the plane's tree of it, and the serde tree the shared carry helpers still take (read from
+/// the first, so the same document). `None` for a body the default tree read takes: one the serde
+/// reader refuses, or nests past its recursion limit ([`SERDE_DEFAULT_DEPTH`]); the caller then reads
+/// it as [`read_request_tree`], so every refusal keeps the parser's text.
+#[must_use]
+pub fn request_trees(body: &[u8]) -> Option<(crate::codec::json::Value, serde_json::Value)> {
+    if busbar_plugin_sdk::json::exceeds_max_depth(body, SERDE_DEFAULT_DEPTH)
+        || !crate::exchange::arrive::scan::valid(body)
+    {
+        return None;
+    }
+    let exact = crate::codec::json::parse::<crate::codec::json::Value>(body).ok()?;
+    let wire = crate::codec::json::legacy::from_contract(&exact)?;
+    Some((exact, wire))
+}
+
+/// [`ProtocolReader::read_request_body`]'s default: the body read into the shared tree and handed to
+/// [`ProtocolReader::read_request`].
+///
+/// # Errors
+/// As [`ProtocolReader::read_request_body`].
+#[cold]
+#[inline(never)]
+pub fn read_request_tree<R: ProtocolReader + ?Sized>(
+    reader: &R,
+    body: &[u8],
+) -> Result<crate::codec::ir::IrRequest, BodyRefused> {
+    let tree: serde_json::Value = serde_json::from_slice(body).map_err(BodyRefused::Tree)?;
+    reader.read_request(&tree).map_err(BodyRefused::Ir)
+}
+
 /// [`ProtocolReader::read_response_answer`]'s default (and [`ProtocolReader::read_response_body`]'s
 /// for a body past serde_json's default depth): the body read into the shared tree and handed to
 /// [`ProtocolReader::read_response`]. A reader that reads the answer in place falls back to it for

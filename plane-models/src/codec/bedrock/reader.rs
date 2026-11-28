@@ -755,8 +755,9 @@ impl BedrockReader {
                         {
                             input_schema
                                 .member(keys::JSON)
-                                .map(bedrock_owned_json)
-                                .unwrap_or_default()
+                                .map_or_else(crate::codec::json::RawJson::null, |schema| {
+                                    schema.capture_input(&mut scratch)
+                                })
                         } else {
                             Default::default()
                         };
@@ -1167,7 +1168,7 @@ impl BedrockReader {
     /// A whole answer read from its document (the trait's `read_response`), over the shared tree or
     /// over spans (SR5 ASK-1). `tree_of` gives a member as the shared tree, for the readers that
     /// still take one: the member itself for a tree, its own small tree for a span.
-    fn answer_from<'a, J: Json<'a>>(
+    fn answer_from<'a, J: RequestDocument<'a>>(
         &self,
         body: J,
         tree_of: impl Fn(J) -> std::borrow::Cow<'a, serde_json::Value>,
@@ -1230,15 +1231,11 @@ impl BedrockReader {
                         .and_then(Json::text)
                         .unwrap_or_default()
                         .into_owned();
-                    let input = tool_use.member(keys::INPUT).map_or_else(
-                        crate::codec::json::RawJson::null,
-                        |value| {
-                            let value = tree_of(value);
-                            crate::codec::json::RawJson::written(|out| {
-                                crate::codec::json::write_into(out, &*value)
-                            })
-                        },
-                    );
+                    let input = tool_use
+                        .member(keys::INPUT)
+                        .map_or_else(crate::codec::json::RawJson::null, |value| {
+                            value.capture_input(&mut crate::codec::wire::Scratch::default())
+                        });
 
                     content.push(crate::codec::ir::IrBlock::ToolUse {
                         id: tu_id,
