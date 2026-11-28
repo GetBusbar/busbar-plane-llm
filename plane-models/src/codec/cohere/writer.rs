@@ -68,6 +68,7 @@ impl ProtocolWriter for CohereWriter {
         legacy::from_contract(&tree).unwrap_or_default()
     }
 
+    #[cfg(test)]
     fn try_write_response_events(
         &self,
         host: &dyn crate::codec::cells::CodecHost,

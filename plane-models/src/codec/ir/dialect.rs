@@ -367,6 +367,7 @@ pub(crate) fn parse_sse_frame_checked(
 }
 
 /// Append an IR-derived `(event_type, data)` to `out` as ingress SSE bytes: a non-empty `event_type`
+#[cfg(test)]
 pub fn write_sse_frame(out: &mut Vec<u8>, event_type: &str, data: &serde_json::Value) {
     if !event_type.is_empty() {
         out.extend_from_slice(b"event: ");

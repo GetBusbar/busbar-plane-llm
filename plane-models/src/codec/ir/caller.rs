@@ -244,27 +244,16 @@ impl<S: ClientStream> ProtocolWriter for Writer<S> {
     fn set_translate_cap(&self, cap: usize) {
         self.0.lock().limit(cap);
     }
-    fn try_write_response_events(
-        &self,
-        host: &dyn CodecHost,
-        ev: &IrStreamEvent,
-    ) -> Result<Vec<(String, Value)>, IrError> {
-        Ok(self
-            .0
-            .lock()
-            .frames(host, ev)?
-            .into_iter()
-            .map(|v| (String::new(), v))
-            .collect())
-    }
+    /// The caller stream's frames carry no event name; each is its tree, written as the SSE framer
+    /// writes it.
     fn write_response_frames(
         &self,
         host: &dyn CodecHost,
         ev: &IrStreamEvent,
         out: &mut Frames,
     ) -> Result<(), IrError> {
-        for (event, data) in self.try_write_response_events(host, ev)? {
-            out.push_tree(&event, &data);
+        for data in self.0.lock().frames(host, ev)? {
+            out.push_tree("", &data);
         }
         Ok(())
     }

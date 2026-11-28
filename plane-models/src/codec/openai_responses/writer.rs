@@ -221,6 +221,7 @@ impl ProtocolWriter for ResponsesWriter {
             .unwrap_or_else(|_| vec![("error".into(), self.encoding_failure(host))])
     }
 
+    #[cfg(test)]
     fn try_write_response_events(
         &self,
         host: &dyn crate::codec::cells::CodecHost,

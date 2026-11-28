@@ -6,8 +6,8 @@
 
 use crate::codec::framework::STREAM_ABORT_DETAIL;
 use crate::codec::ir::dialect::{
-    line_spans, parse_sse_frame_checked, sse_data_start, write_sse_frame, write_sse_frame_bytes,
-    SSE_DONE_FRAME, SSE_DONE_SENTINEL,
+    line_spans, parse_sse_frame_checked, sse_data_start, write_sse_frame_bytes, SSE_DONE_FRAME,
+    SSE_DONE_SENTINEL,
 };
 use crate::codec::ir::{IrDelta, IrStreamEvent};
 use crate::codec::protocol::{find_frame_terminator, IrError};
@@ -963,22 +963,14 @@ impl StreamTranslate {
             }
             _ => None,
         };
-        // A framing that edits each frame's tree takes the trees; every other stream takes the
-        // writer's bytes into the frame buffer it keeps.
-        let edits_trees = self.framing.edits_frame_trees();
+        // Every stream takes the writer's bytes into the frame buffer it keeps; the framing edits
+        // each frame's bytes (`edit_frame_bytes`).
         let mut frames = std::mem::take(&mut self.frames);
         frames.clear();
-        let write = |writer: &dyn crate::codec::proto_codec::ProtocolWriter,
-                     frames: &mut crate::codec::proto_codec::Frames|
-         -> Result<Vec<(String, serde_json::Value)>, IrError> {
-            if edits_trees {
-                writer.try_write_response_events(host, ev)
-            } else {
-                writer
-                    .write_response_frames(host, ev, frames)
-                    .map(|()| Vec::new())
-            }
-        };
+        let write =
+            |writer: &dyn crate::codec::proto_codec::ProtocolWriter,
+             frames: &mut crate::codec::proto_codec::Frames|
+             -> Result<(), IrError> { writer.write_response_frames(host, ev, frames) };
         let encoded = if self.ingress.name_static() == self.egress.name_static() {
             crate::codec::ir::drops::with_block_origin(origin.as_ref(), || {
                 write(self.ingress.writer(), &mut frames)
@@ -998,52 +990,45 @@ impl StreamTranslate {
             self.decode.dropped = dropped;
             encoded
         };
-        let trees = match encoded {
-            Ok(trees) => trees,
-            Err(error) => {
-                self.bedrock_redacted = None;
-                frames.clear();
-                let native =
-                    self.ingress
-                        .writer()
-                        .encoding_error_frame_into(host, &error, &mut frames);
-                self.encoding_failed = true;
-                if self.terminal_error.is_none() {
-                    self.terminal_error = error.provider_signal.map(Cow::Owned);
-                }
+        if let Err(error) = encoded {
+            self.bedrock_redacted = None;
+            frames.clear();
+            let native = self
+                .ingress
+                .writer()
+                .encoding_error_frame_into(host, &error, &mut frames);
+            self.encoding_failed = true;
+            if self.terminal_error.is_none() {
+                self.terminal_error = error.provider_signal.map(Cow::Owned);
+            }
 
-                if native {
-                    for (kind, frame) in frames.iter() {
-                        write_sse_frame_bytes(out, kind, frame);
-                    }
-                    self.frames = frames;
-                    return;
+            if native {
+                for (kind, frame) in frames.iter() {
+                    write_sse_frame_bytes(out, kind, frame);
                 }
-                out.extend_from_slice(b"event: error\ndata: ");
-                if let crate::codec::ir::IrStreamEvent::Error(original) = ev {
-                    self.ingress.writer().write_error_into(
-                        host,
-                        500,
-                        "server_error",
-                        original
-                            .provider_signal
-                            .as_deref()
-                            .unwrap_or(UPSTREAM_STREAM_ERROR),
-                        out,
-                    );
-                } else {
-                    self.ingress.writer().encoding_failure_into(host, out);
-                }
-                out.extend_from_slice(b"\n\n");
                 self.frames = frames;
                 return;
             }
-        };
-        let produced = if edits_trees {
-            !trees.is_empty()
-        } else {
-            !frames.is_empty()
-        };
+            out.extend_from_slice(b"event: error\ndata: ");
+            if let crate::codec::ir::IrStreamEvent::Error(original) = ev {
+                self.ingress.writer().write_error_into(
+                    host,
+                    500,
+                    "server_error",
+                    original
+                        .provider_signal
+                        .as_deref()
+                        .unwrap_or(UPSTREAM_STREAM_ERROR),
+                    out,
+                );
+            } else {
+                self.ingress.writer().encoding_failure_into(host, out);
+            }
+            out.extend_from_slice(b"\n\n");
+            self.frames = frames;
+            return;
+        }
+        let produced = !frames.is_empty();
         // One clock read per translated event: every frame it fans out to carries the same latency.
         let elapsed_ms = if self.ingress_eventstream && produced {
             self.started_at
@@ -1076,22 +1061,6 @@ impl StreamTranslate {
         self.frame_edit = edited;
         self.frame_trailing = trailing;
         self.frames = frames;
-        for (out_et, mut out_data) in trees {
-            if self.ingress_eventstream {
-                self.framing
-                    .inject_streaming_metrics(&out_et, &mut out_data, elapsed_ms);
-                let payload = crate::codec::json::legacy::to_vec(&out_data).unwrap_or_default();
-
-                out.extend_from_slice(&crate::codec::eventstream::encode_frame(&out_et, &payload));
-            } else {
-                if let Some(trailing) = self.framing.on_egress_chunk(&mut out_data) {
-                    write_sse_frame(out, &out_et, &out_data);
-                    write_sse_frame(out, &out_et, &trailing);
-                    continue;
-                }
-                write_sse_frame(out, &out_et, &out_data);
-            }
-        }
     }
 
     /// Close every block awaiting a stop. `mem::take` first so re-entrant `emit_ir_event` calls

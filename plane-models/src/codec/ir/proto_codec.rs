@@ -1234,13 +1234,13 @@ pub trait ProtocolWriter: Send + Sync {
     /// The delta member a plain text delta of stream block `index` is written under, when this
     /// writer's whole answer to that event is the one chunk [`StreamFraming::write_text_chunk`]
     /// frames; `None` (the default) sends every event through
-    /// [`Self::try_write_response_events`].
+    /// [`Self::write_response_frames`].
     fn stream_text_delta_key(&self, _index: usize) -> Option<&'static str> {
         None
     }
 
     /// Frame a plain text delta of stream block `index` straight onto `out` as SSE, byte-identical
-    /// to [`Self::try_write_response_events`] under this writer's own (pass-through) framing and the
+    /// to [`Self::write_response_frames`] under this writer's own (pass-through) framing and the
     /// SSE frame; `false` (the default): nothing written, the general path frames it.
     fn write_text_delta_sse(&self, _index: usize, _text: &str, _out: &mut Vec<u8>) -> bool {
         false
@@ -1379,14 +1379,12 @@ pub trait ProtocolWriter: Send + Sync {
         self.try_write_response_events(host, ev).unwrap_or_default()
     }
 
-    /// One IR stream event's frames as trees, for a framing that edits frame trees
-    /// ([`StreamFraming::edits_frame_trees`]). The default reads back the frames
-    /// [`Self::write_response_frames`] wrote; a writer whose framing edits trees overrides it with
-    /// the trees it builds (Stage B: such framings edit bytes in [`StreamFraming::edit_frame_bytes`]
-    /// and this goes).
+    /// Test-only tree view of one IR stream event's frames: those [`Self::write_response_frames`]
+    /// wrote, read back.
     ///
     /// # Errors
     /// As [`Self::write_response_frames`].
+    #[cfg(test)]
     fn try_write_response_events(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -1817,29 +1815,17 @@ pub trait ProtocolWriter: Send + Sync {
 /// behind this trait in the owning protocol's module.
 pub trait StreamFraming: Send {
     /// Text-delta seam: frame one plain text delta (`key` its delta member, `text` its text) onto
-    /// `out` exactly as the writer's chunk, [`Self::on_egress_chunk`] and the SSE frame together
+    /// `out` exactly as the writer's chunk, [`Self::edit_frame_bytes`] and the SSE frame together
     /// would, without building the chunk. `false`: this framing has no such path, nothing written.
     fn write_text_chunk(&mut self, _key: &'static str, _text: &str, _out: &mut Vec<u8>) -> bool {
         false
     }
 
-    /// Whether this framing edits a frame's tree ([`Self::on_egress_chunk`],
-    /// [`Self::inject_streaming_metrics`]): the stream then writes each event through
-    /// [`ProtocolWriter::try_write_response_events`] and frames the edited trees, not through
-    /// [`ProtocolWriter::write_response_frames`]. A framing that edits frames as bytes answers
-    /// `false` (the default).
-    fn edits_frame_trees(&self) -> bool {
-        false
-    }
-
-    /// The byte form of [`Self::on_egress_chunk`] and [`Self::inject_streaming_metrics`], called for
-    /// each frame [`ProtocolWriter::write_response_frames`] wrote when [`Self::edits_frame_trees`] is
-    /// `false`: write the frame's final data into `out` and answer `true`, or answer `false` to send
-    /// the writer's data unchanged (the default, as the default tree hooks change nothing). A
-    /// trailing frame under the same event name (the include_usage un-fold) goes into `trailing`.
-    /// `elapsed_ms` is the event's latency on an event-stream ingress, else `None`. A framing that
-    /// overrides a tree hook answers `true` from [`Self::edits_frame_trees`] until it writes its
-    /// edits here.
+    /// The frame edit, called for each frame [`ProtocolWriter::write_response_frames`] wrote: write
+    /// the frame's final data into `out` and answer `true`, or answer `false` to send the writer's
+    /// data unchanged (the default). A trailing frame under the same event name (the include_usage
+    /// un-fold) goes into `trailing`. `elapsed_ms` is the event's latency on an event-stream
+    /// ingress, else `None`.
     fn edit_frame_bytes(
         &mut self,
         _event_type: &str,
@@ -1851,14 +1837,22 @@ pub trait StreamFraming: Send {
         false
     }
 
-    /// Egress-chunk seam (OpenAI ingress), called for every reframed `chat.completion.chunk` just
-    /// before framing. (a) Replays the latched stream identity (`id`/`created`/`model`) onto `chunk`
-    /// in place (the opening chunk latches it; later chunks lack it), so the stream shares one id as
-    /// a genuine OpenAI stream does. (b) For a usage-bearing finish chunk, removes the folded `usage`
-    /// from `chunk` and returns it as a separate trailing usage-only chunk (the include_usage
-    /// un-fold), framed after `chunk`.
+    /// Test-only tree form of the OpenAI chunk edit (identity replay, include_usage un-fold) the
+    /// stream now applies as bytes in [`Self::edit_frame_bytes`]; tests compare the two.
+    #[cfg(test)]
     fn on_egress_chunk(&mut self, _chunk: &mut serde_json::Value) -> Option<serde_json::Value> {
         None
+    }
+
+    /// Test-only tree form of the Bedrock metadata-metrics edit the stream now applies as bytes
+    /// in [`Self::edit_frame_bytes`].
+    #[cfg(test)]
+    fn inject_streaming_metrics(
+        &self,
+        _event_type: &str,
+        _data: &mut serde_json::Value,
+        _elapsed_ms: Option<u64>,
+    ) {
     }
 
     /// Whether to write a message delta after folding its usage into the stream totals.
@@ -1872,17 +1866,6 @@ pub trait StreamFraming: Send {
         _usage: Option<&crate::codec::ir::IrUsage>,
     ) -> Option<crate::codec::ir::IrStreamEvent> {
         None
-    }
-
-    /// Metadata-metrics seam (Bedrock ingress), called in the eventstream branch for each frame with
-    /// its event-type, built data object, and the milliseconds since the stream's first byte on the
-    /// translator's clock (`None`: timing unavailable).
-    fn inject_streaming_metrics(
-        &self,
-        _event_type: &str,
-        _data: &mut serde_json::Value,
-        _elapsed_ms: Option<u64>,
-    ) {
     }
 
     /// Stream-abort seam (eventstream ingress): the error type name this ingress emits as the
@@ -1902,7 +1885,7 @@ pub trait StreamFraming: Send {
     fn set_client_include_usage(&mut self, _include: bool) {}
 
     /// Same-protocol edit seam (OpenAI ingress). The same-protocol path re-emits each upstream frame
-    /// byte for byte and never routes it through [`on_egress_chunk`].
+    /// byte for byte and never routes it through [`Self::edit_frame_bytes`].
     fn same_proto_edit(&self, _payload: &[u8]) -> SameProtoEdit {
         SameProtoEdit::Keep
     }

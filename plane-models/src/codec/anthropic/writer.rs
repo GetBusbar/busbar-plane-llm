@@ -220,6 +220,7 @@ impl ProtocolWriter for AnthropicWriter {
         }
     }
 
+    #[cfg(test)]
     fn try_write_response_events(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
