@@ -862,6 +862,47 @@ pub trait ProtocolWriter: Send + Sync {
         crate::codec::json::legacy::write_into(out, &self.encoding_failure(host));
     }
 
+    /// [`Self::write_error_frame`] as bytes: the terminal error frame appended to `out`, `false`
+    /// when the dialect frames none. The default is the tree bridge.
+    fn write_error_frame_into(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        err: &IrError,
+        out: &mut Frames,
+    ) -> bool {
+        match self.write_error_frame(host, err) {
+            Some((event, data)) => {
+                out.push_tree(&event, &data);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A refusal's whole native answer as bytes: the [`Self::write_error`] envelope appended to
+    /// `out` and its [`Self::attach_error_response_headers`] head fields added to `headers`.
+    /// `false`: the envelope did not serialize (nothing appended; the caller answers its agnostic
+    /// envelope). The default is the tree bridge, one envelope for both.
+    fn write_error_response(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        status: u16,
+        kind: &str,
+        message: &str,
+        headers: &mut http::HeaderMap,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let envelope = self.write_error(host, status, kind, message);
+        self.attach_error_response_headers(host, headers, kind, &envelope);
+        match crate::codec::json::legacy::to_vec(&envelope) {
+            Ok(bytes) => {
+                out.extend_from_slice(&bytes);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Render a local encoding refusal independently of stream identity. A dialect's optional
     /// error correlation id may be absent when its entropy is unavailable.
     fn encoding_failure(&self, host: &dyn crate::codec::cells::CodecHost) -> serde_json::Value {
@@ -1061,6 +1102,25 @@ pub trait StreamFraming: Send {
     /// [`ProtocolWriter::write_response_frames`]. A framing that edits frames as bytes answers
     /// `false` (the default).
     fn edits_frame_trees(&self) -> bool {
+        false
+    }
+
+    /// The byte form of [`Self::on_egress_chunk`] and [`Self::inject_streaming_metrics`], called for
+    /// each frame [`ProtocolWriter::write_response_frames`] wrote when [`Self::edits_frame_trees`] is
+    /// `false`: write the frame's final data into `out` and answer `true`, or answer `false` to send
+    /// the writer's data unchanged (the default, as the default tree hooks change nothing). A
+    /// trailing frame under the same event name (the include_usage un-fold) goes into `trailing`.
+    /// `elapsed_ms` is the event's latency on an event-stream ingress, else `None`. A framing that
+    /// overrides a tree hook answers `true` from [`Self::edits_frame_trees`] until it writes its
+    /// edits here.
+    fn edit_frame_bytes(
+        &mut self,
+        _event_type: &str,
+        _data: &[u8],
+        _elapsed_ms: Option<u64>,
+        _out: &mut Vec<u8>,
+        _trailing: &mut Vec<u8>,
+    ) -> bool {
         false
     }
 
@@ -1428,6 +1488,39 @@ impl DialectCodec for DialectRef {
     }
     fn inject_response_metrics(&self, value: &mut serde_json::Value, elapsed_ms: Option<u64>) {
         with_writer(self.0, |w| w.inject_response_metrics(value, elapsed_ms));
+    }
+    fn write_error_response(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        status: u16,
+        kind: &str,
+        message: &str,
+        fields: &mut Vec<(String, Vec<u8>)>,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let mut headers = http::HeaderMap::new();
+        let written = with_writer(self.0, |w| {
+            w.write_error_response(host, status, kind, message, &mut headers, out)
+        });
+        fields.extend(
+            headers
+                .iter()
+                .map(|(n, v)| (n.as_str().to_string(), v.as_bytes().to_vec())),
+        );
+        // No writer by this name: the envelope is the empty tree, written as `null` (as the tree
+        // path wrote it).
+        written.unwrap_or_else(|| {
+            out.extend_from_slice(b"null");
+            true
+        })
+    }
+    fn write_error_frame_into(
+        &self,
+        host: &dyn crate::codec::cells::CodecHost,
+        err: &IrError,
+        out: &mut Frames,
+    ) -> bool {
+        with_writer(self.0, |w| w.write_error_frame_into(host, err, out)).unwrap_or(false)
     }
     fn error_response_fields(
         &self,

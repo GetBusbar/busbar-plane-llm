@@ -91,6 +91,24 @@ pub trait DialectCodec: Send + Sync {
         kind: &str,
         envelope: &serde_json::Value,
     ) -> Vec<(String, Vec<u8>)>;
+    /// A refusal's whole native answer as bytes: the envelope appended to `out`, its head fields
+    /// to `fields`. `false`: the envelope did not serialize (the caller answers its agnostic one).
+    fn write_error_response(
+        &self,
+        host: &dyn CodecHost,
+        status: u16,
+        kind: &str,
+        message: &str,
+        fields: &mut Vec<(String, Vec<u8>)>,
+        out: &mut Vec<u8>,
+    ) -> bool;
+    /// [`Self::write_error_frame`] as bytes, appended to `out`; `false` when the dialect frames none.
+    fn write_error_frame_into(
+        &self,
+        host: &dyn CodecHost,
+        err: &crate::sdk::upstream::CanonicalSignal,
+        out: &mut crate::codec::proto_codec::Frames,
+    ) -> bool;
     /// The dialect's array-stream framer for a JSON-array ingress client, or `None` when this
     fn make_array_stream_framer(&self) -> Option<Box<dyn ArrayStreamFramer>>;
     /// The upstream request path for a (streaming) request against this dialect — the health probe's

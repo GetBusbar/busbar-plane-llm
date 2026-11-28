@@ -63,9 +63,12 @@ pub fn render(
     )];
     let body = match decl(envelope).and_then(|d| d.dialect()) {
         Some(di) => {
-            let written = di.write_error(host, status, kind, message);
-            fields.extend(di.error_response_fields(host, kind, &written));
-            crate::codec::json::legacy::to_vec(&written).unwrap_or_else(|_| agnostic())
+            let mut body = Vec::new();
+            if di.write_error_response(host, status, kind, message, &mut fields, &mut body) {
+                body
+            } else {
+                agnostic()
+            }
         }
         None => agnostic(),
     };

@@ -19,6 +19,15 @@ use std::borrow::Cow;
 /// The terminal error a mid-stream upstream failure records when its reader carried no signal.
 const UPSTREAM_STREAM_ERROR: &str = "upstream stream error";
 
+/// One frame's bytes onto `out`: a binary event-stream frame for an event-stream ingress, else SSE.
+fn frame_bytes(out: &mut Vec<u8>, eventstream: bool, event_type: &str, data: &[u8]) {
+    if eventstream {
+        out.extend_from_slice(&crate::codec::eventstream::encode_frame(event_type, data));
+    } else {
+        write_sse_frame_bytes(out, event_type, data);
+    }
+}
+
 /// Pure cross-protocol response-stream translator. Feed egress-protocol SSE bytes, get ingress
 /// SSE bytes: `egress.reader().read_response_events` (wire to IR, stateful fan-out) composed with
 /// `ingress.writer().write_response_event` (IR to wire).
@@ -59,6 +68,9 @@ pub struct StreamTranslate {
     framing: Box<dyn StreamFraming>,
     /// The frames one translated event became, kept across events so the buffer is reused.
     frames: crate::codec::proto_codec::Frames,
+    /// A frame the framing rewrote as bytes, and its trailing frame (reused across frames).
+    frame_edit: Vec<u8>,
+    frame_trailing: Vec<u8>,
     bedrock_gemini: Option<BedrockGeminiStream>,
     bedrock_redacted: Option<RedactedStream>,
     /// A terminal frame was emitted by the Bedrock-to-Anthropic redacted block translator.
@@ -170,6 +182,8 @@ impl StreamTranslate {
             started_at: None,
             framing,
             frames: crate::codec::proto_codec::Frames::default(),
+            frame_edit: Vec::new(),
+            frame_trailing: Vec::new(),
             bedrock_gemini,
             bedrock_redacted,
             bedrock_redacted_terminal: None,
@@ -401,9 +415,14 @@ impl StreamTranslate {
             self.close_failed_blocks(host, out);
             self.encoding_failed = true;
             self.terminal_error = Some(Cow::Borrowed(detail));
-            if let Some((event, data)) = self.terminal_error_frame(host, &err) {
-                write_sse_frame(out, &event, &data);
+            let mut frames = std::mem::take(&mut self.frames);
+            frames.clear();
+            if self.terminal_error_frame_into(host, &err, &mut frames) {
+                if let Some((event, data)) = frames.iter().next() {
+                    write_sse_frame_bytes(out, event, data);
+                }
             }
+            self.frames = frames;
         } else {
             self.translate_ir_event(
                 host,
@@ -1006,13 +1025,29 @@ impl StreamTranslate {
         } else {
             None
         };
-        for (out_et, data) in frames.iter() {
-            if self.ingress_eventstream {
-                out.extend_from_slice(&crate::codec::eventstream::encode_frame(out_et, data));
+        let mut edited = std::mem::take(&mut self.frame_edit);
+        let mut trailing = std::mem::take(&mut self.frame_trailing);
+        for (out_et, written) in frames.iter() {
+            edited.clear();
+            trailing.clear();
+            let data = if self.framing.edit_frame_bytes(
+                out_et,
+                written,
+                elapsed_ms,
+                &mut edited,
+                &mut trailing,
+            ) {
+                edited.as_slice()
             } else {
-                write_sse_frame_bytes(out, out_et, data);
+                written
+            };
+            frame_bytes(out, self.ingress_eventstream, out_et, data);
+            if !trailing.is_empty() {
+                frame_bytes(out, self.ingress_eventstream, out_et, &trailing);
             }
         }
+        self.frame_edit = edited;
+        self.frame_trailing = trailing;
         self.frames = frames;
         for (out_et, mut out_data) in trees {
             if self.ingress_eventstream {
@@ -1486,7 +1521,9 @@ impl StreamTranslate {
     }
 
     /// Frame a terminal mid-stream error through the live ingress writer this translator has driven
-    /// since the first frame, the one that latched the stream's identity.
+    /// since the first frame, the one that latched the stream's identity (test view of
+    /// [`Self::terminal_error_frame_into`]).
+    #[cfg(test)]
     pub fn terminal_error_frame(
         &mut self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -1494,6 +1531,19 @@ impl StreamTranslate {
     ) -> Option<(String, serde_json::Value)> {
         self.bedrock_redacted = None;
         self.ingress.writer().write_error_frame(host, err)
+    }
+
+    /// Frame a terminal mid-stream error through the live ingress writer this translator has driven
+    /// since the first frame, the one that latched the stream's identity, appending it to `out`;
+    /// `false` when the writer frames none.
+    pub fn terminal_error_frame_into(
+        &mut self,
+        host: &dyn crate::codec::cells::CodecHost,
+        err: &IrError,
+        out: &mut crate::codec::proto_codec::Frames,
+    ) -> bool {
+        self.bedrock_redacted = None;
+        self.ingress.writer().write_error_frame_into(host, err, out)
     }
 
     /// Abandon the stream as unrecoverable: release the reassembly buffer, set `aborted` so further
