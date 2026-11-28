@@ -876,38 +876,6 @@ pub fn write_default_error_envelope(kind: &str, message: &str, out: &mut Vec<u8>
     out.extend_from_slice(b"}}");
 }
 
-/// The request bridge for a writer that still builds the contract's tree (Stage B: native): the
-/// router's tree shaping ([`crate::codec::json::legacy::strip_router_shim_keys`],
-/// [`ProtocolWriter::rewrite_model_if_needed`], [`ProtocolWriter::reshape_for_path_base`]) applied
-/// to `tree` and its bytes appended to `out`, exactly as the exchange shaped it.
-///
-/// # Errors
-/// [`WriteRefusal`]: the dialect refused the request, or the document does not cross.
-pub fn contract_request_into<W: ProtocolWriter + ?Sized>(
-    writer: &W,
-    tree: Result<Option<busbar_plugin_sdk::json::Value>, IrError>,
-    lane: &EgressLane<'_>,
-    out: &mut Vec<u8>,
-) -> Result<(), WriteRefusal> {
-    let tree = match tree {
-        Ok(Some(tree)) => tree,
-        Ok(None) => return Err(WriteRefusal::Unencodable),
-        Err(error) => return Err(WriteRefusal::Ir(error)),
-    };
-    let mut body =
-        crate::codec::json::legacy::from_contract(&tree).ok_or(WriteRefusal::Internal)?;
-    crate::codec::json::legacy::strip_router_shim_keys(&mut body, lane.egress);
-    if lane.shape.names_model && writer.body_names_model() {
-        let _ = rewrite_model_in_tree(&mut body, lane.model);
-    }
-    if lane.shape.path_base {
-        let _ = writer.reshape_for_path_base(&mut body);
-    }
-    let bytes = crate::codec::json::legacy::to_vec(&body).map_err(|_| WriteRefusal::Internal)?;
-    out.extend_from_slice(&bytes);
-    Ok(())
-}
-
 /// The minimum probe request `ping` for `model` through `writer`'s own request write, the model
 /// named as a lane that names it in the body would (no other router shaping).
 pub fn probe_body_of<W: ProtocolWriter + ?Sized>(
@@ -1514,8 +1482,7 @@ pub trait ProtocolWriter: Send + Sync {
 
     /// THE REQUEST WRITE, as bytes: the final egress body for `lane` written onto `out`, the
     /// router's shaping applied in place (the shim keys never written, the lane's `model` and the
-    /// `path_base` members written where the tree writer's key order puts them). A writer still
-    /// building trees bridges through [`contract_request_into`] (Stage B: native).
+    /// `path_base` members written where the tree writer's key order puts them).
     ///
     /// # Errors
     /// [`WriteRefusal`]: the dialect refused the request, or the document does not cross.
