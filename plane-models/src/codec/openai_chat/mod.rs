@@ -1340,3 +1340,7 @@ const TRANSCRIPT: &str = "transcript";
 #[cfg(test)]
 #[path = "tests/audit_tool_controls_tests.rs"]
 mod audit_tool_controls_tests;
+
+#[cfg(test)]
+#[path = "tests/number_lexeme_tests.rs"]
+mod number_lexeme_tests;
