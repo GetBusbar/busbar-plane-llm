@@ -155,6 +155,12 @@ static GRAMMAR: crate::codec::drops::Grammar = crate::codec::drops::Grammar {
     request_code_names: super::REQUEST_CODE_NAMES,
 };
 
+/// Whether `hay` holds `needle` with ASCII letters compared without case.
+fn contains_ascii_ci(hay: &[u8], needle: &str) -> bool {
+    hay.windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
 /// Smithy restJson1 error identity: suffix before namespace, preserving token case.
 fn normalize_error_identity(value: &str) -> Option<&str> {
     let value = value.trim();
@@ -186,9 +192,7 @@ impl ProtocolReader for BedrockReader {
         if let Some(trace) = super::super::usage_tail::isolate_tail_usage_object(tail, b"\"trace\"")
             .map(crate::codec::json::legacy::tree)
         {
-            let mut holder = Map::new();
-            holder.insert(String::from(TRACE), trace);
-            apply_guardrail_usage(&mut usage, guardrail_units(&Value::from(holder)).ok()?);
+            apply_guardrail_usage(&mut usage, guardrail_trace_units(Some(&trace)).ok()?);
         }
         Some(usage.to_token_usage())
     }
@@ -214,19 +218,15 @@ impl ProtocolReader for BedrockReader {
             });
         let provider_code = message.and_then(Raw::str).map(Str::decode);
         let body_identity = |value: Option<Raw<'_>>| {
-            value.and_then(Json::text).and_then(|text| {
-                let identity = normalize_error_identity(&text)?;
-                match text {
-                    std::borrow::Cow::Borrowed(_) => Some(String::from(identity)),
-                    std::borrow::Cow::Owned(ref owned) => {
-                        let start = owned.find(identity).expect("identity is a substring");
-                        let length = identity.len();
-                        let mut owned = text.into_owned();
-                        owned.drain(..start);
-                        owned.truncate(length);
-                        Some(owned)
-                    }
-                }
+            value.and_then(Json::string).and_then(|mut owned| {
+                let identity = normalize_error_identity(&owned)?;
+                let (start, length) = (
+                    owned.find(identity).expect("identity is a substring"),
+                    identity.len(),
+                );
+                owned.truncate(start + length);
+                owned.drain(..start);
+                Some(owned)
             })
         };
 
@@ -244,11 +244,10 @@ impl ProtocolReader for BedrockReader {
 
         // TODO(cold): a 400 body is classified on its lowercased text, as before.
         let provider_code = if status == StatusCode::BAD_REQUEST {
-            let lower = String::from_utf8_lossy(body).to_lowercase();
-            if lower.contains("input is longer than the maximum number of tokens")
-                || (lower.contains(keys::MAXIMUM_TOKENS) && lower.contains(keys::REQUESTED))
-                || (lower.contains("exceeds the maximum")
-                    && (lower.contains(keys::TOKEN) || lower.contains(keys::CONTEXT)))
+            let has = |needle: &str| contains_ascii_ci(body, needle);
+            if has("input is longer than the maximum number of tokens")
+                || (has(keys::MAXIMUM_TOKENS) && has(keys::REQUESTED))
+                || (has("exceeds the maximum") && (has(keys::TOKEN) || has(keys::CONTEXT)))
             {
                 Some(String::from(
                     crate::codec::framework::PROVIDER_CODE_CONTEXT_LENGTH,
@@ -390,7 +389,7 @@ impl BedrockReader {
         let extra = ir.extra.tree_mut();
         let mut scratch = crate::codec::wire::Scratch::default();
         body.members(|key, value| {
-            let key = key.into_owned();
+            let key = String::from(&*key);
             if !crate::codec::carry::models(super::map::REQUEST, &key) {
                 extra.insert(key, bedrock_owned_json(value));
             }
@@ -409,8 +408,8 @@ impl BedrockReader {
             .and_then(|s| (s.kind() == crate::codec::wire::Kind::Array).then_some(s))
         {
             for (idx, sys_val) in system_arr.elems().enumerate() {
-                if let Some(text_val) = sys_val.member(keys::TEXT).and_then(Json::text) {
-                    system_blocks.push(crate::codec::ir::IrBlock::text(text_val.into_owned()));
+                if let Some(text_val) = sys_val.member(keys::TEXT).and_then(Json::string) {
+                    system_blocks.push(crate::codec::ir::IrBlock::text(text_val));
                     block_origins.system.push(BlockOrigin::at(&SYSTEM_TEXT));
                 } else if let Some(cache_point) = sys_val.member(super::CACHE_POINT) {
                     parked_records(
@@ -485,23 +484,21 @@ impl BedrockReader {
                     .and_then(|c| (c.kind() == crate::codec::wire::Kind::Array).then_some(c))
                 {
                     for (block_idx, content_val) in content_arr.elems().enumerate() {
-                        if let Some(text_val) = content_val.member(keys::TEXT).and_then(Json::text)
+                        if let Some(text_val) =
+                            content_val.member(keys::TEXT).and_then(Json::string)
                         {
-                            msg_content
-                                .push(crate::codec::ir::IrBlock::text(text_val.into_owned()));
+                            msg_content.push(crate::codec::ir::IrBlock::text(text_val));
                             msg_origins.push(BlockOrigin::at(&MESSAGE_TEXT));
                         } else if let Some(tool_use) = content_val.member(super::TOOL_USE_CAMEL) {
                             let tu_id = tool_use
                                 .member(super::TOOL_USE_ID)
-                                .and_then(Json::text)
+                                .and_then(Json::string)
                                 .filter(|s| !s.is_empty())
-                                .ok_or_else(ir_parse_error)?
-                                .into_owned();
+                                .ok_or_else(ir_parse_error)?;
                             let name = tool_use
                                 .member(keys::NAME)
-                                .and_then(Json::text)
-                                .unwrap_or_default()
-                                .into_owned();
+                                .and_then(Json::string)
+                                .unwrap_or_default();
                             let input = tool_use
                                 .member(keys::INPUT)
                                 .map_or_else(crate::codec::json::RawJson::null, |value| {
@@ -520,9 +517,8 @@ impl BedrockReader {
                         } else if let Some(tool_result) = content_val.member(super::TOOL_RESULT) {
                             let tu_id = tool_result
                                 .member(super::TOOL_USE_ID)
-                                .and_then(Json::text)
-                                .unwrap_or_default()
-                                .into_owned();
+                                .and_then(Json::string)
+                                .unwrap_or_default();
 
                             let mut result = crate::codec::ir::IrBlock::ToolResult {
                                 tool_use_id: tu_id,
@@ -551,11 +547,10 @@ impl BedrockReader {
                             {
                                 for inner_val in inner_arr.elems() {
                                     if let Some(text_val) =
-                                        inner_val.member(keys::TEXT).and_then(Json::text)
+                                        inner_val.member(keys::TEXT).and_then(Json::string)
                                     {
-                                        inner_content.push(crate::codec::ir::IrBlock::text(
-                                            text_val.into_owned(),
-                                        ));
+                                        inner_content
+                                            .push(crate::codec::ir::IrBlock::text(text_val));
                                         inner_origins.push(BlockOrigin::at(&RESULT_TEXT));
                                     } else if let Some(json_val) = inner_val.member(keys::JSON) {
                                         inner_content.push(crate::codec::ir::IrBlock::Json(
@@ -727,13 +722,10 @@ impl BedrockReader {
                     {
                         let name = tool_spec
                             .member(keys::NAME)
-                            .and_then(Json::text)
-                            .unwrap_or_default()
-                            .into_owned();
-                        let description = tool_spec
-                            .member(keys::DESCRIPTION)
-                            .and_then(Json::text)
-                            .map(std::borrow::Cow::into_owned);
+                            .and_then(Json::string)
+                            .unwrap_or_default();
+                        let description =
+                            tool_spec.member(keys::DESCRIPTION).and_then(Json::string);
 
                         let input_schema = if let Some(input_schema) =
                             tool_spec.member(super::INPUT_SCHEMA_CAMEL)
@@ -865,14 +857,12 @@ impl BedrockReader {
                         if state.started {
                             let tu_id = tool_use
                                 .member(super::TOOL_USE_ID)
-                                .and_then(Json::text)
-                                .unwrap_or_default()
-                                .into_owned();
+                                .and_then(Json::string)
+                                .unwrap_or_default();
                             let name = tool_use
                                 .get(keys::NAME)
-                                .and_then(Json::text)
-                                .unwrap_or_default()
-                                .into_owned();
+                                .and_then(Json::string)
+                                .unwrap_or_default();
 
                             state.open_tools.insert(idx);
                             state
@@ -941,7 +931,7 @@ impl BedrockReader {
                     if delta_obj.get(keys::TEXT).is_some() {
                         let text_val = delta_obj
                             .get(keys::TEXT)
-                            .and_then(Json::text)
+                            .and_then(Json::string)
                             .unwrap_or_default();
 
                         if state.started && !state.text_block_open {
@@ -959,20 +949,18 @@ impl BedrockReader {
                         if state.text_block_open {
                             out.push(IrStreamEvent::BlockDelta {
                                 index: idx,
-                                delta: crate::codec::ir::IrDelta::TextDelta(text_val.into_owned()),
+                                delta: crate::codec::ir::IrDelta::TextDelta(text_val),
                             });
                         }
                     } else if let Some(tool_use) = delta_obj
                         .get(super::TOOL_USE_CAMEL)
                         .filter(|t| t.is_object())
                     {
-                        if let Some(input_str) = tool_use.get(keys::INPUT).and_then(Json::text) {
+                        if let Some(input_str) = tool_use.get(keys::INPUT).and_then(Json::string) {
                             if state.started && state.open_tools.contains(&idx) {
                                 out.push(IrStreamEvent::BlockDelta {
                                     index: idx,
-                                    delta: crate::codec::ir::IrDelta::InputJsonDelta(
-                                        input_str.into_owned(),
-                                    ),
+                                    delta: crate::codec::ir::IrDelta::InputJsonDelta(input_str),
                                 });
                             }
                         }
@@ -1029,29 +1017,26 @@ impl BedrockReader {
                             });
                         }
                         if state.thinking_block_open {
-                            if let Some(text) = reasoning.get(keys::TEXT).and_then(Json::text) {
+                            if let Some(text) = reasoning.get(keys::TEXT).and_then(Json::string) {
                                 out.push(IrStreamEvent::BlockDelta {
                                     index: idx,
-                                    delta: crate::codec::ir::IrDelta::ThinkingDelta(
-                                        text.into_owned(),
-                                    ),
+                                    delta: crate::codec::ir::IrDelta::ThinkingDelta(text),
                                 });
                             } else if let Some(sig) =
-                                reasoning.get(keys::SIGNATURE).and_then(Json::text)
+                                reasoning.get(keys::SIGNATURE).and_then(Json::string)
                             {
                                 out.push(IrStreamEvent::BlockDelta {
                                     index: idx,
-                                    delta: crate::codec::ir::IrDelta::SignatureDelta(
-                                        sig.into_owned(),
-                                    ),
+                                    delta: crate::codec::ir::IrDelta::SignatureDelta(sig),
                                 });
-                            } else if let Some(redacted) =
-                                reasoning.get(super::REDACTED_CONTENT).and_then(Json::text)
+                            } else if let Some(redacted) = reasoning
+                                .get(super::REDACTED_CONTENT)
+                                .and_then(Json::string)
                             {
                                 out.push(IrStreamEvent::BlockDelta {
                                     index: idx,
                                     delta: crate::codec::ir::IrDelta::RedactedReasoningDelta(
-                                        redacted.into_owned(),
+                                        redacted,
                                     ),
                                 });
                             }
@@ -1199,8 +1184,8 @@ impl BedrockReader {
                 .filter(|v| v.kind() == Kind::Array)
                 .ok_or_else(ir_parse_error)?;
             for block_val in content_arr.elems() {
-                if let Some(text_val) = block_val.member(keys::TEXT).and_then(Json::text) {
-                    content.push(crate::codec::ir::IrBlock::text(text_val.into_owned()));
+                if let Some(text_val) = block_val.member(keys::TEXT).and_then(Json::string) {
+                    content.push(crate::codec::ir::IrBlock::text(text_val));
                     block_origins.response.push(BlockOrigin::at(&RESPONSE_TEXT));
                 } else if let Some(tool_use) = block_val
                     .member(super::TOOL_USE_CAMEL)
@@ -1208,14 +1193,12 @@ impl BedrockReader {
                 {
                     let tu_id = tool_use
                         .member(super::TOOL_USE_ID)
-                        .and_then(Json::text)
-                        .unwrap_or_default()
-                        .into_owned();
+                        .and_then(Json::string)
+                        .unwrap_or_default();
                     let name = tool_use
                         .member(keys::NAME)
-                        .and_then(Json::text)
-                        .unwrap_or_default()
-                        .into_owned();
+                        .and_then(Json::string)
+                        .unwrap_or_default();
                     let input = tool_use
                         .member(keys::INPUT)
                         .map_or_else(crate::codec::json::RawJson::null, |value| {
@@ -1302,8 +1285,7 @@ impl BedrockReader {
         ir.stop_sequence = obj
             .member(super::ADDITIONAL_MODEL_RESPONSE_FIELDS)
             .and_then(|f| f.member(keys::STOP_SEQUENCE))
-            .and_then(Json::text)
-            .map(std::borrow::Cow::into_owned);
+            .and_then(Json::string);
         ir.stop_detail = stop_detail;
         ir.safety = super::read_guardrail_verdicts(trace.as_deref());
         Ok(ir)

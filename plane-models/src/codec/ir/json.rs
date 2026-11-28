@@ -322,6 +322,10 @@ mod tree_reads {
             JsonValueTrait::as_str(self).map(std::borrow::Cow::Borrowed)
         }
 
+        fn string(self) -> Option<String> {
+            JsonValueTrait::as_str(self).map(String::from)
+        }
+
         fn members(self, mut each: impl FnMut(std::borrow::Cow<'a, str>, Self)) -> bool {
             let Some(object) = JsonContainerTrait::as_object(self) else {
                 return false;

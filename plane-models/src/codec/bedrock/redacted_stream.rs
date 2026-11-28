@@ -185,7 +185,7 @@ impl RedactedStream {
             let needed = self.pending.len() + 1;
             reserve(&mut self.pending, needed, free)?;
             self.pending
-                .push((index, Blob::Opaque(fragment.to_owned())));
+                .push((index, Blob::Opaque(String::from(fragment))));
             return Ok(());
         };
 
@@ -220,7 +220,7 @@ impl RedactedStream {
     }
 
     fn finish_first_block(&mut self) -> Result<String, RedactedStreamError> {
-        let (_, blob) = self.pending.remove(0);
+        let (_, blob) = self.pending.drain(..1).next().ok_or(Incomplete)?;
         if self.pending.is_empty() {
             self.pending = Vec::new();
         }

@@ -25,14 +25,14 @@ impl ProtocolWriter for BedrockWriter {
     }
 
     fn upstream_path_for(&self, model: &str) -> String {
-        format!("/model/{}/converse", model)
+        super::model_path(model, "converse")
     }
 
     fn upstream_path_for_stream(&self, model: &str, stream: bool) -> String {
         if stream {
-            format!("/model/{}/converse-stream", model)
+            super::model_path(model, "converse-stream")
         } else {
-            format!("/model/{}/converse", model)
+            super::model_path(model, "converse")
         }
     }
 
@@ -58,13 +58,13 @@ impl ProtocolWriter for BedrockWriter {
         let Some(pairs) = crate::codec::dialect::rewrite_text_pairs(messages) else {
             return false;
         };
-        let framed: Vec<Value> = pairs
-            .into_iter()
-            .map(|(role, text)| json!({ (keys::ROLE): role, (keys::CONTENT): [{ (keys::TEXT): text }] }))
-            .collect();
+        let mut framed: Vec<Value> = Vec::new();
+        framed.extend(pairs.into_iter().map(
+            |(role, text)| json!({ (keys::ROLE): role, (keys::CONTENT): [{ (keys::TEXT): text }] }),
+        ));
         match legacy::from_contract(&Value::from(framed)) {
             Some(framed) => {
-                obj.insert(keys::MESSAGES.to_string(), framed);
+                obj.insert(String::from(keys::MESSAGES), framed);
                 true
             }
             None => false,
@@ -130,10 +130,13 @@ impl ProtocolWriter for BedrockWriter {
         host: &dyn crate::codec::cells::CodecHost,
         ev: &IrStreamEvent,
     ) -> Vec<(String, serde_json::Value)> {
-        self.events_tree(host, ev)
-            .into_iter()
-            .map(|(event, tree)| (event, legacy::from_contract(&tree).unwrap_or_default()))
-            .collect()
+        let mut out = Vec::new();
+        out.extend(
+            self.events_tree(host, ev)
+                .into_iter()
+                .map(|(event, tree)| (event, legacy::from_contract(&tree).unwrap_or_default())),
+        );
+        out
     }
 
     /// Maps an IR error to the `(exception_name, message)` of the modeled-exception event-stream
@@ -148,7 +151,7 @@ impl ProtocolWriter for BedrockWriter {
         self.finish_stream();
         let (exception_name, message) = bedrock_stream_exception_for(err);
         // TODO(cold): the exception frame owns its member name.
-        Some((exception_name.to_string(), String::from(message)))
+        Some((String::from(exception_name), String::from(message)))
     }
 
     fn write_response(
@@ -268,7 +271,7 @@ impl BedrockWriter {
             IrStreamEvent::MessageStart { .. } => {
                 self.begin_stream();
                 Some((
-                    ET_MESSAGE_START.to_string(),
+                    String::from(ET_MESSAGE_START),
                     json!({ (keys::ROLE): keys::ASSISTANT }),
                 ))
             }
@@ -281,7 +284,7 @@ impl BedrockWriter {
                 crate::codec::ir::IrBlockMeta::ToolUse { id, name } => {
                     let index = self.mark_block_open(*index);
                     Some((
-                        ET_CONTENT_BLOCK_START.to_string(),
+                        String::from(ET_CONTENT_BLOCK_START),
                         json!({
                             (super::CONTENT_BLOCK_INDEX): index,
                             (keys::START): { (super::TOOL_USE_CAMEL): { (super::TOOL_USE_ID): id, (keys::NAME): name } }
@@ -353,7 +356,7 @@ impl BedrockWriter {
                     self.implicit_block_index(*index)
                 };
                 Some((
-                    ET_CONTENT_BLOCK_DELTA.to_string(),
+                    String::from(ET_CONTENT_BLOCK_DELTA),
                     json!({
                         (super::CONTENT_BLOCK_INDEX): index,
                         (keys::DELTA): payload
@@ -364,7 +367,7 @@ impl BedrockWriter {
             IrStreamEvent::BlockStop { index } => {
                 if self.take_block_open(*index) {
                     Some((
-                        ET_CONTENT_BLOCK_STOP.to_string(),
+                        String::from(ET_CONTENT_BLOCK_STOP),
                         json!({ (super::CONTENT_BLOCK_INDEX): self.wire_index(*index) }),
                     ))
                 } else {
@@ -379,7 +382,7 @@ impl BedrockWriter {
                 stop_detail,
             } => match stop_reason {
                 Some(reason) => Some((
-                    ET_MESSAGE_STOP.to_string(),
+                    String::from(ET_MESSAGE_STOP),
                     json!({
                         (super::STOP_REASON): stop_reason_reverse_detailed(*reason, stop_detail.as_ref())
                     }),
@@ -410,7 +413,7 @@ impl BedrockWriter {
                     {
                         obj.insert(super::SERVICE_TIER_CAMEL, tier);
                     }
-                    Some((ET_METADATA.to_string(), metadata))
+                    Some((String::from(ET_METADATA), metadata))
                 }
             },
 
@@ -424,7 +427,7 @@ impl BedrockWriter {
                 let (exception_name, message) = bedrock_stream_exception_for(err);
                 // TODO(cold): the exception event owns its member name.
                 Some((
-                    exception_name.to_string(),
+                    String::from(exception_name),
                     json!({ (keys::MESSAGE): message }),
                 ))
             }
@@ -443,21 +446,21 @@ impl BedrockWriter {
         } = ev
         {
             if cits.len() > 1 {
-                return cits
-                    .iter()
-                    .filter_map(|c| {
-                        self.event_tree(
-                            host,
-                            &IrStreamEvent::BlockDelta {
-                                index: *index,
-                                delta: IrDelta::CitationsDelta(vec![c.clone()]),
-                            },
-                        )
-                    })
-                    .collect();
+                let mut events = Vec::new();
+                for c in cits.iter() {
+                    events.extend(self.event_tree(
+                        host,
+                        &IrStreamEvent::BlockDelta {
+                            index: *index,
+                            delta: IrDelta::CitationsDelta(vec![c.clone()]),
+                        },
+                    ));
+                }
+                return events;
             }
         }
-        self.event_tree(host, ev).into_iter().collect()
+        self.event_tree(host, ev)
+            .map_or_else(Vec::new, |event| vec![event])
     }
 
     /// Write the buffered answer from borrowed IR into its one output buffer. The trait's two
@@ -799,10 +802,8 @@ impl BedrockWriter {
                                  rejected (COH-17)"
                             );
                         } else {
-                            let cits: Vec<Value> = citations
-                                .iter()
-                                .filter_map(super::write_bedrock_citation)
-                                .collect();
+                            let mut cits: Vec<Value> = Vec::new();
+                            cits.extend(citations.iter().filter_map(super::write_bedrock_citation));
                             if cits.is_empty() {
                                 content_arr.push(json!({ (keys::TEXT): text }));
                             } else {

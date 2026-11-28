@@ -70,19 +70,20 @@ pub type HeadField = (String, Vec<u8>);
 /// answer is asked for in the event-stream framing.
 #[must_use]
 pub fn fields(mut fields: Vec<HeadField>, stream: bool) -> Vec<HeadField> {
-    fields.retain_mut(|(name, value)| {
-        if name.eq_ignore_ascii_case(VERSION_FIELD) {
-            return false;
-        }
-        if name.eq_ignore_ascii_case(BETA_FIELD) {
-            return false;
+    let mut kept = 0;
+    for at in 0..fields.len() {
+        let (name, value) = &mut fields[at];
+        if name.eq_ignore_ascii_case(VERSION_FIELD) || name.eq_ignore_ascii_case(BETA_FIELD) {
+            continue;
         }
         if stream && name.eq_ignore_ascii_case("accept") {
             value.clear();
             value.extend_from_slice(EVENTSTREAM.as_bytes());
         }
-        true
-    });
+        fields.swap(kept, at);
+        kept += 1;
+    }
+    fields.truncate(kept);
     fields
 }
 

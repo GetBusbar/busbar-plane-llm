@@ -238,9 +238,7 @@ pub(super) fn read_bedrock_citation<'a, J: Json<'a>>(c: J) -> crate::codec::ir::
                 int(Some(m), keys::START),
                 int(Some(m), keys::END),
                 if *kind == keys::SEARCH_RESULT_LOCATION {
-                    c.member(keys::SOURCE)
-                        .and_then(Json::text)
-                        .map(std::borrow::Cow::into_owned)
+                    c.member(keys::SOURCE).and_then(Json::string)
                 } else {
                     None
                 },
@@ -254,23 +252,17 @@ pub(super) fn read_bedrock_citation<'a, J: Json<'a>>(c: J) -> crate::codec::ir::
                 None,
                 None,
                 None,
-                m.member(keys::URL)
-                    .and_then(Json::text)
-                    .map(std::borrow::Cow::into_owned),
+                m.member(keys::URL).and_then(Json::string),
             ),
             None => (None, None, None, None, None),
         });
     let domain = member(keys::WEB)
         .and_then(|m| m.member(keys::DOMAIN))
-        .and_then(Json::text)
-        .map(std::borrow::Cow::into_owned);
+        .and_then(Json::string);
     let mut citation = crate::codec::ir::IrCitation {
         domain,
         kind: kind.map(String::from),
-        title: c
-            .member(keys::TITLE)
-            .and_then(Json::text)
-            .map(std::borrow::Cow::into_owned),
+        title: c.member(keys::TITLE).and_then(Json::string),
         url,
         document_index,
         start_index,
