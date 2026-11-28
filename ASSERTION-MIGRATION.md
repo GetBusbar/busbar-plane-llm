@@ -163,7 +163,7 @@ The request-id counter test is relocated, with all five original assertions and 
 to the actual private production component:
 `crates/busbar-kernel/src/state/request_id.rs::tests::request_id_counter_is_unique_and_monotonic_across_sequential_requests`.
 Kernel owner SOURCE_PEER_ACK authorizes this relocation at
-2720cb75d6fb66dcc3981373f2fac902bf101e57 (license follow-up 2674c54e5c).
+2720cb75d6fb66dcc3981373f2fac902bf101e57 (follow-up 2674c54e5c).
 The production App delegates to the extracted actual seed/fetch_add(Relaxed) helper; reviewer
 confirmed seed-body and assertions byte-identical. Component native proof remains pending;
 this is not an all-kernel-green claim. Only the duplicated TestApp-based source test is removed.
