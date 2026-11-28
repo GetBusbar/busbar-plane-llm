@@ -686,7 +686,7 @@ impl IrBlock {
         source: &str,
         title: &str,
         parts: impl IntoIterator<Item = T>,
-        citations_config: Option<Value>,
+        citations_config: Option<crate::codec::ir::IrJson>,
         cache_control: Option<CacheControl>,
     ) -> IrBlock {
         let header = search_result_header(source, title);
@@ -717,7 +717,7 @@ impl IrBlock {
             kind: Some(crate::codec::keys::SEARCH_RESULT_LOCATION.to_string()),
             title: (!title.is_empty()).then(|| title.to_string()),
             url: (!source.is_empty()).then(|| source.to_string()),
-            raw: citations_config.map(crate::codec::ir::IrJson::from_tree),
+            raw: citations_config,
             search_result_part_lengths: Some(part_lengths),
             ..Default::default()
         }];

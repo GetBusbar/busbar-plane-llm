@@ -1185,7 +1185,7 @@ impl BedrockReader {
 
     /// A whole answer read from its document (the trait's `read_response`), over the shared tree or
     /// over spans (SR5 ASK-1). A member the shared serde readers still take is handed over by
-    /// [`crate::codec::ir::JsonBridge::serde_tree`]: the member itself for a tree, its own small tree
+    /// the bridge tree: the member itself for a tree, its own small tree
     /// for a span.
     fn answer_from<'a, J: RequestDocument<'a>>(
         &self,

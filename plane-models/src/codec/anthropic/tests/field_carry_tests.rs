@@ -373,7 +373,7 @@ fn anthropic_search_result_dom_and_direct_writers_preserve_parts() {
         "https://kb.example/a",
         "Article A",
         ["", "first line\nsecond line", "Été 🧾"],
-        Some(serde_json::json!({"enabled": true})),
+        Some(serde_json::json!({"enabled": true}).into()),
         None,
     );
     let dom = super::write_block_in_context(&block, false);

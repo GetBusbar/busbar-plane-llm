@@ -873,8 +873,7 @@ fn read_bedrock_search_result<'a, J: crate::codec::ir::JsonBridge<'a>>(
         source.as_ref(),
         title.as_ref(),
         parts,
-        sr.member(keys::CITATIONS)
-            .map(|c| owned_json(c).into_tree()),
+        sr.member(keys::CITATIONS).map(owned_json),
         None,
     )
 }

@@ -19,7 +19,6 @@
 //! read), with the parser the field's readers used before the flip ([`legacy`]). Two values compare
 //! equal when they hold the same document, whichever arm holds it.
 
-use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use serde_json::{Map, Value};
@@ -377,20 +376,11 @@ impl std::fmt::Debug for IrMembers {
 pub trait JsonBridge<'a>: Json<'a> {
     /// The value as the IR's captured text; `None` when a span could not be read.
     fn capture_json(self, scratch: &mut Scratch) -> Option<RawJson>;
-
-    /// Bridge: the value as a serde tree, for a shared reader that still takes one: a tree node is
-    /// lent as it is; a span is read into its own small tree by the pre-flip parser
-    /// ([`legacy::tree`]), never the whole document.
-    fn serde_tree(self) -> Cow<'a, Value>;
 }
 
 impl<'a> JsonBridge<'a> for Raw<'a> {
     fn capture_json(self, scratch: &mut Scratch) -> Option<RawJson> {
         RawJson::capture(self, scratch)
-    }
-
-    fn serde_tree(self) -> Cow<'a, Value> {
-        Cow::Owned(legacy::tree(self))
     }
 }
 
@@ -399,9 +389,5 @@ impl<'a> JsonBridge<'a> for &'a Value {
         Some(RawJson::written(|out| {
             crate::codec::json::write_into(out, self)
         }))
-    }
-
-    fn serde_tree(self) -> Cow<'a, Value> {
-        Cow::Borrowed(self)
     }
 }

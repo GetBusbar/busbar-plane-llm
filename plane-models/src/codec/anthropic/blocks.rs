@@ -517,7 +517,9 @@ pub(super) fn read_block_with_origin(
                 source,
                 title,
                 parts,
-                obj.get(keys::CITATIONS).and_then(legacy::from_contract),
+                obj.get(keys::CITATIONS)
+                    .and_then(legacy::from_contract)
+                    .map(crate::codec::ir::IrJson::from_tree),
                 cache_control,
             ))
         }
