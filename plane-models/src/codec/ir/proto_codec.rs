@@ -1460,6 +1460,7 @@ impl DialectCodec for DialectRef {
         })
         .flatten()
     }
+    #[cfg(test)]
     fn write_error(
         &self,
         host: &dyn crate::codec::cells::CodecHost,
@@ -1478,13 +1479,6 @@ impl DialectCodec for DialectRef {
         err: &IrError,
     ) -> Option<(String, String)> {
         with_writer(self.0, |w| w.write_response_exception(host, err)).flatten()
-    }
-    fn write_error_frame(
-        &self,
-        host: &dyn crate::codec::cells::CodecHost,
-        err: &IrError,
-    ) -> Option<(String, serde_json::Value)> {
-        with_writer(self.0, |w| w.write_error_frame(host, err)).flatten()
     }
     fn inject_response_metrics(&self, value: &mut serde_json::Value, elapsed_ms: Option<u64>) {
         with_writer(self.0, |w| w.inject_response_metrics(value, elapsed_ms));
@@ -1522,6 +1516,7 @@ impl DialectCodec for DialectRef {
     ) -> bool {
         with_writer(self.0, |w| w.write_error_frame_into(host, err, out)).unwrap_or(false)
     }
+    #[cfg(test)]
     fn error_response_fields(
         &self,
         host: &dyn crate::codec::cells::CodecHost,

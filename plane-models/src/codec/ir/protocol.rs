@@ -65,6 +65,7 @@ pub trait DialectCodec: Send + Sync {
         host: &dyn CodecHost,
         upstream_request_id: Option<&str>,
     ) -> Option<(&'static str, String)>;
+    #[cfg(test)]
     fn write_error(
         &self,
         host: &dyn CodecHost,
@@ -78,13 +79,9 @@ pub trait DialectCodec: Send + Sync {
         host: &dyn CodecHost,
         err: &crate::sdk::upstream::CanonicalSignal,
     ) -> Option<(String, String)>;
-    fn write_error_frame(
-        &self,
-        host: &dyn CodecHost,
-        err: &crate::sdk::upstream::CanonicalSignal,
-    ) -> Option<(String, serde_json::Value)>;
     fn inject_response_metrics(&self, value: &mut serde_json::Value, elapsed_ms: Option<u64>);
     /// The head fields this dialect's error response carries beside its body, given the built
+    #[cfg(test)]
     fn error_response_fields(
         &self,
         host: &dyn CodecHost,
@@ -102,7 +99,7 @@ pub trait DialectCodec: Send + Sync {
         fields: &mut Vec<(String, Vec<u8>)>,
         out: &mut Vec<u8>,
     ) -> bool;
-    /// [`Self::write_error_frame`] as bytes, appended to `out`; `false` when the dialect frames none.
+    /// The terminal stream-error frame as bytes, appended to `out`; `false` when the dialect frames none.
     fn write_error_frame_into(
         &self,
         host: &dyn CodecHost,
