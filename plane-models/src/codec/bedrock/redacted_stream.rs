@@ -4,7 +4,7 @@
 //! Bedrock Blob deltas form one opaque Anthropic redacted-thinking block at the source stop.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::mem::size_of;
 
 use super::{
@@ -55,7 +55,7 @@ impl Blob {
 
 pub(crate) struct RedactedStream {
     pub(crate) cap: usize,
-    pending: Vec<(usize, Blob)>,
+    pending: VecDeque<(usize, Blob)>,
     ended: bool,
 }
 
@@ -63,7 +63,7 @@ impl Default for RedactedStream {
     fn default() -> Self {
         Self {
             cap: crate::codec::cells::TRANSLATE_BODY_MAX_BYTES_DEFAULT,
-            pending: Vec::new(),
+            pending: VecDeque::new(),
             ended: false,
         }
     }
@@ -190,7 +190,7 @@ impl RedactedStream {
             let needed = self.pending.len() + 1;
             reserve(&mut self.pending, needed, free)?;
             self.pending
-                .push((index, Blob::Opaque(String::from(fragment))));
+                .push_back((index, Blob::Opaque(String::from(fragment))));
             return Ok(());
         };
 
@@ -225,9 +225,9 @@ impl RedactedStream {
     }
 
     fn finish_first_block(&mut self) -> Result<String, RedactedStreamError> {
-        let (_, blob) = self.pending.drain(..1).next().ok_or(Incomplete)?;
+        let (_, blob) = self.pending.pop_front().ok_or(Incomplete)?;
         if self.pending.is_empty() {
-            self.pending = Vec::new();
+            self.pending = VecDeque::new();
         }
         match blob {
             Blob::Opaque(text) => Ok(text),
@@ -244,21 +244,59 @@ impl RedactedStream {
 
 /// Charge vector capacity, including spare items, before reserving heap storage. Grow
 /// geometrically within the available budget so arbitrarily small fragments stay amortized.
-fn reserve<T>(
-    buffer: &mut Vec<T>,
+fn reserve<B: Growable>(
+    buffer: &mut B,
     needed: usize,
     remaining: usize,
 ) -> Result<(), RedactedStreamError> {
-    let current = buffer.capacity();
+    let current = buffer.room();
     if needed > current {
-        let maximum = current.saturating_add(remaining / size_of::<T>());
+        let maximum = current.saturating_add(remaining / B::ITEM);
         if needed > maximum {
             return Err(Limit);
         }
         let target = needed.max(current.saturating_mul(2).min(maximum));
         buffer
-            .try_reserve_exact(target - buffer.len())
+            .grow_exact(target - buffer.held())
             .map_err(|_| Limit)?;
     }
     Ok(())
+}
+
+/// A growable buffer `reserve` charges against the stream's byte budget.
+trait Growable {
+    /// Bytes one item holds.
+    const ITEM: usize;
+    /// Items the buffer has room for.
+    fn room(&self) -> usize;
+    /// Items the buffer holds.
+    fn held(&self) -> usize;
+    /// Make room for `extra` more items.
+    fn grow_exact(&mut self, extra: usize) -> Result<(), std::collections::TryReserveError>;
+}
+
+impl<T> Growable for Vec<T> {
+    const ITEM: usize = size_of::<T>();
+    fn room(&self) -> usize {
+        self.capacity()
+    }
+    fn held(&self) -> usize {
+        self.len()
+    }
+    fn grow_exact(&mut self, extra: usize) -> Result<(), std::collections::TryReserveError> {
+        self.try_reserve_exact(extra)
+    }
+}
+
+impl<T> Growable for VecDeque<T> {
+    const ITEM: usize = size_of::<T>();
+    fn room(&self) -> usize {
+        self.capacity()
+    }
+    fn held(&self) -> usize {
+        self.len()
+    }
+    fn grow_exact(&mut self, extra: usize) -> Result<(), std::collections::TryReserveError> {
+        self.try_reserve_exact(extra)
+    }
 }

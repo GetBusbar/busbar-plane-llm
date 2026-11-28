@@ -1474,18 +1474,20 @@ fn read_bedrock_request_metadata<'a, J: wire::Json<'a>>(
         return;
     }
     // Fill the final pairs in tree order, replacing the last duplicate even when it is not text.
-    let pairs = slot.insert(Vec::new());
+    let mut staged: Vec<(String, Option<String>)> = Vec::new();
     metadata.members(|key, value| {
-        let position = pairs.binary_search_by(|(name, _)| name.as_str().cmp(key.as_ref()));
+        let position = staged.binary_search_by(|(name, _)| name.as_str().cmp(key.as_ref()));
         match (position, value.string()) {
-            (Ok(index), Some(value)) => pairs[index].1 = value,
-            (Ok(index), None) => {
-                pairs.drain(index..=index);
-            }
-            (Err(index), Some(value)) => pairs.insert(index, (String::from(&*key), value)),
+            (Ok(index), value) => staged[index].1 = value,
+            (Err(index), Some(value)) => staged.insert(index, (String::from(&*key), Some(value))),
             (Err(_), None) => {}
         }
     });
+    slot.insert(Vec::new()).extend(
+        staged
+            .into_iter()
+            .filter_map(|(key, value)| Some((key, value?))),
+    );
 }
 
 /// Converse's request-metadata member.
